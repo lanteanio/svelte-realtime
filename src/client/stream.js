@@ -2055,9 +2055,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
 
-				// Track sequence number for replay. An incremental answer (from the
-				// buffer or delta.fromSeq) never moves the cursor back; a loader answer
-				// sets a new baseline, which is lower after a buffer lost its history.
+				// Incremental answers can only advance the sequence. A loader that
+				// supplies a sequence sets a new baseline, which can be lower after
+				// a buffer loses history. An unnumbered answer keeps the cursor.
 				if (response.seq !== undefined && (response.replay !== true || _lastSeq === null || response.seq > _lastSeq)) _lastSeq = response.seq;
 
 				// Track version for delta sync
@@ -2149,13 +2149,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				store.set(currentValue);
 				_recordHistory();
 
-				// Replay buffered messages in batch. Only explicit replay members
-				// prove inclusion: response.seq is read after the snapshot/replay
-				// read, so using it as a cutoff would discard intervening live data.
-				// A `delta.fromSeq` answer is numbered by the application, so its
-				// sequences say nothing about the live frames. A `set` replay may
-				// skip a hole: its newest entry replaced the whole value, so a
-				// numbered live frame at or below it is older and does not apply.
+				// A loader can read the replay counter after taking its snapshot, so
+				// buffered live events may still be needed below that counter. For
+				// latest, skip a sequence explicitly included in the buffer replay.
+				// For set, the newest replay entry replaces every earlier value.
+				// Application fromSeq answers carry no buffer coverage guarantee.
 				if (buffer.length > 0) {
 					let included = null;
 					let replacedTo = -1;
@@ -2217,9 +2215,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * (currentValue, _index, _history, _lastSeq, _lastVersion, _cursor,
 	 * _hasMore, _schemaVersion, topic) intact so that a subscribe() call
 	 * landing during the resume-grace window can reattach listeners,
-	 * call fetchAndSubscribe() with the retained seq/version/cursor, and
-	 * let the server fill the gap from its replay buffer (or fromSeq, or
-	 * a truncated -> full rehydrate fallback) instead of cold-starting.
+	 * call fetchAndSubscribe() with the retained seq and version, and
+	 * let a buffered stream resume from replay or reload via its loader.
+	 * Without a buffer, a stream can use fromSeq or its loader.
 	 */
 	function _releaseSubscription() {
 		// A subscribe already sent goes to an orphan record together with the
@@ -2604,9 +2602,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// Resume during the grace window: WS handles were released but
 					// session state (currentValue, _lastSeq, _lastVersion, _cursor)
 					// is intact. Re-attach lifecycle listeners and call
-					// fetchAndSubscribe(); the retained cursors ride along on the
-					// subscribe envelope so the server can fill the gap from its
-					// replay buffer (or fromSeq, or truncated -> full rehydrate).
+					// fetchAndSubscribe() sends the retained seq and version on the
+					// subscribe envelope. A buffered stream uses replay or its loader.
+					// Without a buffer, a stream can use fromSeq or its loader.
 					if (_resumeGraceTimer) {
 						clearTimer(_resumeGraceTimer);
 						_resumeGraceTimer = null;

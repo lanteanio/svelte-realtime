@@ -881,20 +881,18 @@ export interface StreamOptions extends LiveOptions {
 	 * - **Seq-based delta** (`fromSeq`): the user-provided bridge for a
 	 *   stream without a replay buffer. On a resume the server calls
 	 *   `fromSeq(clientSeq, ctx, ...args)` to fetch missed events from the
-	 *   durable store (e.g., Postgres). Resolution order:
-	 *
-	 *   1. Replay buffer (bounded, fast) - if `replay: true` is set and the
-	 *      platform exposes `platform.replay`. A gap the buffer cannot cover
-	 *      goes to the loader, not to this hook; declaring both warns in dev.
-	 *   2. `delta.fromSeq(clientSeq, ctx, ...args)` - this hook, for a stream
-	 *      without one.
-	 *   3. Full rehydrate via the loader (always safe).
+	 *   durable store (e.g., Postgres). A stream configured for replay on a
+	 *   platform with a replay buffer uses the buffer or its loader. Only a
+	 *   stream without an active buffer can use this hook on a sequence resume.
 	 *
 	 *   Returning `null`/`undefined` falls through to rehydrate. Returning
 	 *   `[]` means "nothing missed" (no-op for the client). The client resumes
 	 *   from the `seq` of the last event it received, so publish every live
 	 *   event of the stream with the same number:
-	 *   `ctx.publish(topic, 'created', row, { seq: row.seq })`.
+	 *   `ctx.publish(topic, 'created', row, { seq: row.seq })`. On a multi-worker
+	 *   adapter, the ordered source fans out the numbered event to every worker,
+	 *   whose local adapter publish takes `{ seq: row.seq, relay: false }`.
+	 *   A loader for a stream without an active buffer sends no seq and the client keeps its cursor.
 	 *
 	 * Every hook receives, after its cursor, the `ctx` and arguments the
 	 * loader receives. A stream with a topic factory reads only the changes of
@@ -905,10 +903,10 @@ export interface StreamOptions extends LiveOptions {
 	delta?: {
 		/** Return the current version/hash of this topic's data. Must be fast. */
 		version?(ctx: LiveContext, ...args: any[]): any | Promise<any>;
-		/** Return only the items of this topic that changed since `sinceVersion`. Return null to force full refetch. */
+		/** Return only the items of this topic that changed since `sinceVersion`. Return null to try sequence recovery or reload through the loader. */
 		diff?(sinceVersion: any, ctx: LiveContext, ...args: any[]): any[] | Promise<any[] | null> | null;
 		/**
-		 * Bridge tier for seq-based reconnect of a stream without a replay
+		 * Read missed events for a sequence resume on a stream without a replay
 		 * buffer. Returns the `{ event, data, seq }` envelopes the client
 		 * missed, oldest first, or `null`/`undefined` to fall through to full
 		 * rehydrate.

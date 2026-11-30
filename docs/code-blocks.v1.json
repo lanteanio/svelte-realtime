@@ -2171,10 +2171,10 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "d2fe411bfc5832da9d748372aa015341bf289f69c4533bd78b2701a85db77b7f",
+			"fingerprint": "b39d0c5df43f88f393fe5dc57ea0e4ffa1719ad47bef9f456c65aad668360887",
 			"occurrence": 1,
 			"language": "js",
-			"section": "Delta sync and replay > Three-tier reconnect with `delta.fromSeq`",
+			"section": "Delta sync and replay > Sequence-based reconnect with `delta.fromSeq`",
 			"classification": "syntax",
 			"channel": "acorn",
 			"reason": "not runnable: ambient-identifiers live"

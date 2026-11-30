@@ -682,9 +682,9 @@ export function configure(config: {
 	 * Stream resume-grace window in ms. When the last subscriber of a stream
 	 * unsubs, the WS subscription is released immediately but the data model
 	 * (currentValue, seq, version, cursor) is kept for this long. A new
-	 * subscribe within the window resumes from the retained cursor so the
-	 * server can fill the gap from its replay buffer (or fromSeq, or
-	 * truncated -> full rehydrate) instead of cold-rehydrating. Covers
+	 * subscribe within the window sends the retained sequence and version.
+	 * An active replay buffer supplies covered events. Without a buffer,
+	 * a stream can use fromSeq. The loader supplies a fresh snapshot if needed. Covers
 	 * pause/resume UIs and browser back/forward navigation. Set to 0 to
 	 * disable the grace window.
 	 * @default 60000
@@ -693,8 +693,8 @@ export function configure(config: {
 	/**
 	 * Maximum connection-downtime for which a still-subscribed stream trusts
 	 * its retained replay cursor across a reconnect. A brief socket bounce
-	 * resumes from the retained seq (the server gap-fills from its replay
-	 * buffer); after an outage longer than this - a backgrounded tab, a device
+	 * sends the retained sequence for recovery from the active replay buffer
+	 * or, on a stream without one, fromSeq. After a longer outage - a backgrounded tab, a device
 	 * sleep, a tunnel drop - the stream drops the cursor and takes a full
 	 * rehydrate, since the server may have pruned data by time in a way the seq
 	 * alone does not reveal. Set to 0 to always rehydrate on reconnect.

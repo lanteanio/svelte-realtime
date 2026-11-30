@@ -1460,7 +1460,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		} catch {}
 	}
 
-	// Seq-delta (user-provided bridge for older-than-buffer reconnects)
+	// Consult the durable log when no replay buffer handles this resume.
 	if (!resumesFromBuffer && deltaOpts && typeof deltaOpts.fromSeq === 'function' && typeof clientSeq === 'number') {
 		try {
 			let events = await deltaOpts.fromSeq(clientSeq, ctx, ...streamArgs);
