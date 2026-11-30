@@ -109,6 +109,13 @@ function adaptExtensionsRegistry(metrics) {
 
 // - live() -------------------------------------------------------------------
 
+// Register the minute timer just before the boundary, then advance it in the test.
+function useCronMinuteBoundary(onTestFinished) {
+	vi.useFakeTimers({ now: Date.UTC(2026, 0, 1, 0, 0, 59, 990) });
+	installFakeRuntimeClock();
+	onTestFinished(() => { releaseRuntimeClock(); vi.useRealTimers(); });
+}
+
 describe('live()', () => {
 	it('returns the original function with __isLive = true', () => {
 		const fn = (ctx) => 'hello';
@@ -3101,15 +3108,15 @@ describe('live.cron()', () => {
 			expect(runs).toBe(0);
 		});
 
-		it('configureCron({ leader: null }) clears the gate and reverts to default', async () => {
+		it('configureCron({ leader: null }) clears the gate and reverts to default', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			configureCron({ leader: () => false });
 			configureCron({ leader: null });
 			__registerCron('test/cleared', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(1);
 		});
 
@@ -3918,7 +3925,8 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		expect(relays[0].data).toEqual({ orderId: 42 });
 	});
 
-	it('realtime({ bus, leader }) + cron tick relays EXACTLY ONCE', async () => {
+	it('realtime({ bus, leader }) + cron tick relays EXACTLY ONCE', async ({ onTestFinished }) => {
+		useCronMinuteBoundary(onTestFinished);
 		// Cron tick uses `_cronPlatform` directly - its `publish` is
 		// `derivedPublish` after `setCronPlatform` installed the wrap. No
 		// outer `_cronBus.wrap(...)` per fire any more; single relay.
@@ -3929,8 +3937,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		hooks.init({ platform });
 
 		__registerCron('regress/cron', live.cron('* * * * *', 'cron-regress-topic', async () => ({ tick: 1 })));
-		await _tickCron();
-		await new Promise((r) => setTimeout(r, 20));
+		await vi.advanceTimersByTimeAsync(20);
 
 		const relays = bus.relays.filter((r) => r.topic === 'cron-regress-topic');
 		expect(relays.length).toBe(1);
