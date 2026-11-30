@@ -32,6 +32,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: manual optimistic rollback.** A rollback returned by `stream.optimistic()` now removes the local change while keeping server updates that arrived during the request, so a failed edit in a list, a bounded feed or a replacement-value stream leaves other clients' accepted changes visible.
+  - **Affects:** Applications using manual optimistic updates on `crud`, `latest` or `set` streams.
+  - **Action:** Keep the returned function and call it when the operation fails.
+  - **Requires:** The client runtime from this release.
+  - **Compatibility:** The call signature and rollback function stay the same.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: server reports for deployment faults.** When a document, smooth stream or tenant publish requires a server capability missing from the deployment, operators now receive one diagnostic for each distinct configuration cause with the same actionable explanation the caller receives, so repeated requests keep the log readable.
   - **Affects:** Operators serving documents, smooth streams or tenant-scoped publishes.
   - **Action:** Follow the capability or initialization instruction in the diagnostic.
@@ -94,6 +100,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Manual optimistic rollbacks preserve subsequent server events in their merge order and retain the stream's resume sequence.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
 
