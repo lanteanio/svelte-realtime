@@ -37,11 +37,6 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** None.
   - **Requires:** A server from this release.
   - **Compatibility:** The scheduled deadline is the earliest reported fire time. Existing late-alarm and recovery policies still apply.
-- **Fixed: combined values from ordinary Svelte stores.** Reading `combine(...).current` before the first subscription or after the last subscriber leaves now gives the latest value of each ordinary Svelte input, so a view that combines writable stores picks up changes made while it was closed and can include a realtime stream without opening a wire subscription.
-  - **Affects:** Applications combining foreign Svelte stores with `combine()`.
-  - **Action:** None.
-  - **Requires:** A client from this release.
-  - **Compatibility:** Detached reads briefly subscribe to ordinary inputs. Realtime streams keep their cached reads.
   - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: scoped stream and channel subscribes.** `live.scoped(predicate, stream)`, `live.scoped(predicate, live.channel(...))` and `live.stream(topic, live.scoped(predicate, loader))` run the predicate before the socket joins the topic, so a connection the predicate refuses no longer receives a channel's publishes, a replay-buffer resume, a `delta` diff or a `delta.fromSeq` answer.
   - **Affects:** Applications that wrap a `live.stream`, a `live.channel` or a stream loader in `live.scoped`.
@@ -54,6 +49,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** None.
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** Buffered events and sequence numbers keep their tenant-scoped wire topics.
+  - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: combined values from ordinary Svelte stores.** Reading `combine(...).current` before the first subscription or after the last subscriber leaves now gives the latest value of each ordinary Svelte input, so a view that combines writable stores picks up changes made while it was closed and can include a realtime stream without opening a wire subscription.
+  - **Affects:** Applications combining foreign Svelte stores with `combine()`.
+  - **Action:** None.
+  - **Requires:** A client from this release.
+  - **Compatibility:** Detached reads briefly subscribe to ordinary inputs. Realtime streams keep their cached reads.
   - **Detail:** [Fixed engineering detail](#fixed).
 
 <!-- consumer-release-summary:end -->
