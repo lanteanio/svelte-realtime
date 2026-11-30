@@ -92,7 +92,7 @@ describe('runtime coverage', () => {
 	it('rejects missing Vite coverage and an undeclared EOL peer', () => {
 		const changed = structuredClone(input);
 		changed.table.combinations = changed.table.combinations.filter(row => row.vite !== 7);
-		expect(() => validateSupport(changed, today)).toThrow(/Vite has no compatible/);
+		expect(() => validateSupport(changed, today)).toThrow(/vite has no compatible CI combination/i);
 		const expired = structuredClone(input);
 		expired.table.peers.svelte.lines[1].end = '2026-10-01';
 		expect(() => validateSupport(expired, today)).toThrow(/EOL line/);
