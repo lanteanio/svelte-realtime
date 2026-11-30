@@ -113,6 +113,33 @@ describe('development server runtime configuration', () => {
 		expect(fallback.find.test('svelte-realtime/multiplayer')).toBe(false);
 		expect(fallback.replacement).toBe('/@svelte-realtime-server');
 	});
+	it.each([
+		['exact package', ['svelte-realtime'], true],
+		['package regex', /^svelte-realtime$/, true],
+		['glob', ['other', 'svelte-*'], true],
+		['all packages', true, true],
+		['unrelated package', ['svelte-realtime/server', 'other'], false]
+	])('warns for a matching resolved all-external SSR configuration (%s)', async (_label, noExternal, matches) => {
+		const p = plugin();
+		const logger = { warnOnce: vi.fn() };
+		await p.configResolved({ root, command: 'serve', build: {}, ssr: { external: true, noExternal }, logger });
+		expect(logger.warnOnce).toHaveBeenCalledTimes(matches ? 1 : 0);
+		if (matches) expect(logger.warnOnce.mock.calls[0][0]).toMatch(/ssr\.external.*ssr\.noExternal.*svelte-realtime\/server/s);
+	});
+	it('checks the final SSR environment and leaves previews and builds quiet', async () => {
+		const p = plugin(), logger = { warnOnce: vi.fn() };
+		const conflicting = { external: true, noExternal: ['svelte-realtime'] };
+		const clear = { external: true, noExternal: ['unrelated'] };
+		const config = { root, command: 'serve', build: {}, ssr: clear, logger };
+		await p.configResolved({ ...config, environments: { ssr: { resolve: conflicting } } });
+		expect(logger.warnOnce).toHaveBeenCalledOnce();
+		logger.warnOnce.mockClear();
+		await p.configResolved({ ...config, ssr: conflicting, environments: { ssr: { resolve: clear } } });
+		await p.configResolved({ ...config, ssr: conflicting, isPreview: true });
+		await p.configResolved({ ...config, ssr: conflicting, command: 'build' });
+		await p.configResolved({ ...config, ssr: { external: ['svelte-realtime/server'], noExternal: true } });
+		expect(logger.warnOnce).not.toHaveBeenCalled();
+	});
 	it('retains an all-external SSR configuration and leaves builds unchanged', () => {
 		const p = plugin();
 		const dev = { ssr: { external: true } };

@@ -133,6 +133,18 @@ export default function svelteRealtime(options) {
 			_fileCache.clear();
 				_codeCache.clear();
 				_warnedExports.clear();
+
+			// Vite 6+ resolves SSR options per environment. Vite 5 keeps them on ssr.
+			const ssr = config.environments?.ssr?.resolve ?? config.ssr;
+			if (isDev && !config.isPreview && ssr?.external === true && ssr.noExternal) {
+				const noExternal = ssr.noExternal;
+				return import('vite').then(({ createFilter }) => {
+					// Vite tests noExternal against the package name, even for a subpath.
+					if (noExternal === true || !createFilter(undefined, structuredClone(noExternal), { resolve: false })('svelte-realtime')) {
+						config.logger.warnOnce('[svelte-realtime] Vite ssr.external is true and ssr.noExternal matches svelte-realtime. The development server can load a separate live registry and report missing live functions. Remove the matching noExternal rule or use an ssr.external array containing svelte-realtime/server.');
+					}
+				});
+			}
 		},
 
 		buildStart() {
