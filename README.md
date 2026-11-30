@@ -1786,7 +1786,7 @@ The client coalesces concurrent connects into a single in-flight preflight, trea
 
 ## SvelteKit transport
 
-`realtimeTransport()` from `svelte-realtime/hooks` is a SvelteKit transport-hook preset that registers `RpcError` and `LiveError` serialization across the SSR / client boundary. An error that a `load` function or form action returns inside its data, for example after catching a failed `.load()` call, arrives in the browser as the same class with its `code`, `params` and `details`. Without the preset, SvelteKit cannot serialize the instance and the request fails. A `load` that throws goes through SvelteKit's `handleError` hook instead, which decides what `+error.svelte` receives; return the error's `code` from `handleError` to show it there.
+`realtimeTransport()` from `svelte-realtime/hooks` lets a server `load` function or form action return a caught `RpcError` or `LiveError` inside its data. In the browser, read the error's `code`, `message` and any `params` or `details`. For an `RpcError`, you can also use `instanceof RpcError` with the class from `svelte-realtime/client`. SvelteKit runs a universal `+page.js` or `+layout.js` load again in the browser during hydration, so its return value needs no transport. If a load throws an unexpected error, use SvelteKit's `handleError` hook to choose the fields that `+error.svelte` receives.
 
 ```js
 // src/hooks.js  (NOT hooks.server.js - the shared hook is required)

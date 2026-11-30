@@ -230,8 +230,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** The client from this release.
   - **Compatibility:** Matches browser behavior; optimistic settlement is unchanged.
   - **Detail:** [Fixed engineering detail](#fixed).
-- **Fixed: SvelteKit 2 development finds live functions.** Under `vite dev` on SvelteKit 2, a server `load` or endpoint that calls a stream's `.load()` now finds its live functions on a cold or warm Vite cache instead of failing with `NOT_FOUND`, because the server runtime is loaded once in Node and shared by routes, WebSocket hooks and live-module reloads.
-  - **Affects:** SvelteKit 2 applications that call `.load()` during SSR in development.
+- **Fixed: SvelteKit development finds live functions.** A server `load` or endpoint that calls a stream's `.load()` on SvelteKit 2 now finds its live functions on a cold or warm Vite cache because Node loads one server runtime for routes, WebSocket hooks and live-module reloads.
+  - **Affects:** All Vite serve configurations using the realtime plugin, including SvelteKit 2 and 3 development, dev-server restarts and Vitest.
   - **Action:** None.
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** Unchanged contract; production builds and SvelteKit 3 already found them.
@@ -435,7 +435,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Cold development starts leave Vite's client dependency crawl open until the first page loads. Eager generated-module warmup could finish that crawl before SvelteKit contributed its imports, forcing another optimization and reload that broke Svelte hydration on older supported Kit versions. Generated client dependencies remain included before navigation, and server-side live registration still completes before requests are served.
 
-- Development handlers share one native server runtime across dependency optimization and live-module reloads, including imports from both `svelte-realtime` and `svelte-realtime/server`. Cached WebSocket hooks and application Node imports keep seeing the current registry; client and rune modules retain their Vite transforms.
+- On every Vite `serve` command, the plugin externalizes `svelte-realtime/server` for SSR and aliases the bare `svelte-realtime` import to that entry. Node loads the server runtime natively, keeping development handlers on one registry across dependency optimization and live-module reloads. Cached WebSocket hooks and application Node imports keep seeing the current registry; client and rune modules retain their Vite transforms.
 
 - On Windows, `npx svelte-realtime` works when the package manager it detects is a native executable, such as the `bun.exe` the bun installer ships or a standalone `pnpm.exe`. The scaffolder used to run `<name>.cmd`, which exists only when the package manager came through npm or corepack, so it stopped with "'bun.cmd' is not recognized". It now looks each command up through `PATH` and `PATHEXT` like the command shell does, considering only `.com`, `.exe`, `.bat` and `.cmd` files and never the working directory or a relative `PATH` entry. An executable runs directly with its arguments; a `.cmd` shim runs through cmd.exe as one command line that quotes `^`, `&`, `|`, `<`, `>`, parentheses and spaces, and refuses arguments quoting cannot protect. This also stops Node's DEP0190 deprecation warning there.
 
@@ -3329,7 +3329,7 @@ Stable release of the changes described under [0.5.0-next.22](#050-next22---2026
 
   Requires `svelte-adapter-uws@^0.5.0-next.4` for the underlying `platform.request` and `onRequest` primitives.
 
-- **`realtimeTransport()` SvelteKit transport hook preset.** New `svelte-realtime/hooks` entry point. Auto-registers serialization for `RpcError` and `LiveError` across the SSR / client boundary so typed errors thrown during `+page.server.js` `load()` arrive at `+error.svelte` (and any client-side handler that rethrows them) preserved as the original class with `code` intact, rather than as plain `Error` instances.
+- **`realtimeTransport()` SvelteKit transport hook preset.** New `svelte-realtime/hooks` entry point. Registers serialization for a caught `RpcError` or `LiveError` returned inside server load or form action data. Browser code can read its `code`, `message` and any `params` or `details`.
 
   ```js
   // src/hooks.js

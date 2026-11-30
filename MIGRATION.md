@@ -455,9 +455,9 @@ configure({ upload: { frameSize: 1024 * 1024 } }); // safe; framework subtracts 
 
 ### `RpcError` and `LiveError` SvelteKit transport (opt-in)
 
-**What changed.** The new `realtimeTransport()` SvelteKit transport hook (from `svelte-realtime/hooks`) registers serialization for `RpcError` and `LiveError` across the SSR / client boundary. An error that a `load` function or form action returns inside its data then reaches the browser as the same class with its `code` intact; without the hook, SvelteKit cannot serialize the instance and the request fails.
+**What changed.** The opt-in `realtimeTransport()` hook from `svelte-realtime/hooks` lets a server `load` function or form action return a caught `RpcError` or `LiveError` inside its data. In the browser, use the error's `code`, `message` and any `params` or `details`. Universal load functions run again in the browser during hydration and can return these values directly.
 
-This is opt-in (additive). A `load` that throws is unaffected: SvelteKit passes the thrown error to its `handleError` hook, which decides what `+error.svelte` receives, so return the error's `code` from `handleError` to show it there.
+If a load throws an unexpected error, SvelteKit's `handleError` hook decides what `+error.svelte` receives.
 
 **How to migrate.** Wire the transport hook from `src/hooks.js` (NOT `hooks.server.js`):
 
