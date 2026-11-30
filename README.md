@@ -255,7 +255,7 @@ The `ctx` object passed to every server function contains:
 | `ctx.throttle` | `(topic, event, data, ms)` - publish at most once per `ms` ms |
 | `ctx.debounce` | `(topic, event, data, ms)` - publish after `ms` ms of silence |
 | `ctx.signal` | `(userId, event, data)` - point-to-point message (upload handlers use `ctx.abortSignal` for cancellation; their legacy `ctx.signal` is a deprecated cancellation alias - see [Streaming uploads](#streaming-uploads)) |
-| `ctx.batch` | `(messages)` - publish multiple messages in one call via `platform.batch()` |
+| `ctx.batch` / `ctx.publishBatched` | `ctx.batch(messages)` publishes individually. `ctx.publishBatched(messages, { compress: true })` requests native wire batching. Both accept logical topics in the connection's tenant scope. |
 
 For stable runtime IDs, exact emitted prefixes, causes, and recovery guidance, see
 the generated [runtime error reference](./docs/errors.md).
@@ -425,7 +425,7 @@ Events: `update` (add/update by key), `remove` (remove by key), `set` (replace a
 
 ### Redacting PII on the wire
 
-`piiRedact` strips, masks, or pseudonymizes sensitive fields before a stream's data leaves the process. It runs the SAME projection for every subscriber, on every egress path - the initial load, live publishes (including `ctx.publishThrottled` / `ctx.publishDebounced` / `ctx.batch`), server-pushed reloads, the out-of-band top-level `publish()`, cron ticks that target the stream, and replay. Redaction happens BEFORE the replay buffer, so raw PII never rests in the buffer and a reconnecting client's gap-fill cannot leak it.
+`piiRedact` strips, masks, or pseudonymizes sensitive fields before a stream's data leaves the process. It runs the SAME projection for every subscriber, on every egress path - the initial load, live publishes (including `ctx.publishThrottled` / `ctx.publishDebounced` / `ctx.batch` / `ctx.publishBatched`), server-pushed reloads, the out-of-band top-level `publish()`, cron ticks that target the stream, and replay. Redaction happens BEFORE the replay buffer, so raw PII never rests in the buffer and a reconnecting client's gap-fill cannot leak it.
 <!-- doc-code: ambient names="live" -->
 ```js
 // Strip the built-in sensitive-key set (token / secret / password / auth /
@@ -1122,7 +1122,7 @@ RPC batches accept at most 50 calls. An oversized incoming batch returns one bat
 
 ### Server-side batching
 
-Use `ctx.batch()` inside RPC handlers to publish multiple messages in a single call:
+Use `ctx.batch(messages)` to publish individual events, or `ctx.publishBatched(messages, options?)` for a wire batch. Both use the handler's tenant scope and uniform stream redaction. The adapter groups events into one frame when all interested local subscribers support batching and receive the same event list. Otherwise it sends individual events. The helper forwards per-entry options and coalescing keys, plus the optional batch-level compression setting. A custom platform without wire batching publishes through the list helper.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const resetBoard = live(async (ctx, boardId) => {

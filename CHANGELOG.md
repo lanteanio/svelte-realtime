@@ -14,6 +14,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
+- **Added: tenant-scoped wire batches.** A server handler can now publish a group of events to its connection's logical topics with the adapter's wire batching and optional compression, so applications can update several related streams together while preserving tenant topic names, stream redaction, and the adapter's negotiation of the delivery format.
+  - **Affects:** Server handlers that publish several events together.
+  - **Action:** Call `ctx.publishBatched(messages, options)` with logical topic names.
+  - **Requires:** This release and an adapter platform with `publishBatched` for wire batching.
+  - **Compatibility:** Additive. Existing batch and collector calls retain their behavior.
+  - **Detail:** [Added engineering detail](#added).
 - **Added: outbound webhook admission.** Applications can now limit first attempts to each webhook destination with a synchronous or asynchronous admission gate, see refusals recorded separately from delivery failures, and keep a refused event in a dead-letter store for replay when the destination has capacity to accept another request.
   - **Affects:** Applications configuring outbound webhooks.
   - **Action:** Set `webhooks.admission` to `true` for the built-in gate or supply a gate with `take(destination)`. Enable a dead-letter store to keep refused events.
@@ -92,6 +98,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Handlers can call `ctx.publishBatched(messages, options)` to apply tenant scoping, stream redaction and publish observation before delivering a native wire batch.
 - Outbound webhook delivery and dead-letter replay use the adapter's synchronous or asynchronous first-attempt admission gate. A refusal sends no request and records zero attempts. Operators can observe the `webhook.admission.denied` event and `svelte_realtime_webhook_admission_denied_total` counter.
 
 - `createDeadLetterStore()` stores expose `page({ topic?, limit?, maxBytes?, after? })`, which returns `{ records, next }` in descending `(failedAt, id)` order. One call examines at most `limit` candidates (default 100, maximum 1000), also for one topic, and returns at most `maxBytes` of payload (default 1 MiB, maximum 64 MiB), charged as the UTF-8 length of each payload's JSON text when the page reads it; a record larger than the budget is returned alone. The continuation holds the key of the last candidate the call passed, so removals, expiry and newer insertions between calls do not shift it, and an empty page can still continue. `DeadLetterStore.page` is optional for custom stores. [The store contract](docs/dead-letter-store.md#indexed-continuation) states cursor identity, how a durable store measures and indexes, and what a store without `page` offers.
