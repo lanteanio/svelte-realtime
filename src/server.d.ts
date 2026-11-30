@@ -5761,10 +5761,12 @@ export interface RealtimeConfig {
 	 * a probe succeeds), both keyed by the webhook's registration id. Each takes
 	 * `true` for the built-in single-instance default, an instance for a cluster
 	 * (a shared store / budget / breaker), or `false`/`null` to disable.
-	 * Equivalent to `configureWebhooks({ deadLetter, budget, breaker })`.
+	 * `webhooks.admission` gates first attempts per pinned destination address.
+	 * Equivalent to `configureWebhooks({ deadLetter, admission, budget, breaker })`.
 	 */
 	webhooks?: {
 		deadLetter?: boolean | DeadLetterStore | null;
+		admission?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookAdmission | null;
 		budget?: boolean | import('svelte-adapter-uws/plugins/webhooks').RetryBudget | null;
 		breaker?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookBreaker | null;
 	} | null;
@@ -5991,8 +5993,10 @@ export function createDeadLetterStore(options?: {
 }): MemoryDeadLetterStore;
 
 /**
- * Configure the outbound-webhook plane. `deadLetter` captures undeliverable
- * events; `budget` rations retry amplification; `breaker` ejects a
+ * Configure the outbound-webhook plane. `admission` gates first attempts per pinned
+ * address and may be asynchronous. False (including a Redis integer zero) refuses. A throwing gate admits.
+ * `deadLetter` retains refused and undeliverable events for replay.
+ * `budget` rations retry amplification; `breaker` ejects a
  * persistently-failing endpoint (fast-fail to the DLQ, healing after a probe
  * succeeds), keyed by the webhook's registration id. Each takes `true` for the
  * built-in single-instance default, an instance for a cluster (a shared store /
@@ -6001,6 +6005,7 @@ export function createDeadLetterStore(options?: {
  */
 export function configureWebhooks(config?: {
 	deadLetter?: boolean | DeadLetterStore | null;
+	admission?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookAdmission | null;
 	budget?: boolean | import('svelte-adapter-uws/plugins/webhooks').RetryBudget | null;
 	breaker?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookBreaker | null;
 }): void;

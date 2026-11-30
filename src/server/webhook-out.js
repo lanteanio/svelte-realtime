@@ -1,11 +1,11 @@
 // @ts-check
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createHmac } from 'node:crypto';
-import { deliverWebhook, redactUrl } from 'svelte-adapter-uws/plugins/webhooks';
+import { deliverWebhook, redactUrl, WebhookAdmissionDeniedError } from 'svelte-adapter-uws/plugins/webhooks';
 import { now, monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { state } from './state.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
-import { _createLane, _laneSubmit, LANE_FAILED, WEBHOOK_MAX_CONCURRENT, WEBHOOK_MAX_QUEUED } from './work-lane.js';
+import { _createLane, _laneSubmit, LANE_FAILED, WEBHOOK_MAX_CONCURRENT, WEBHOOK_MAX_QUEUED, LANE_SKIPPED } from './work-lane.js';
 import { LiveError } from './live-error.js';
 import { _bgRetryExhausted, _bgDeadLetterChanged } from './background-metrics.js';
 
@@ -20,15 +20,17 @@ export { redactUrl as _redactUrl };
  * Assemble the optional delivery-control hooks for one webhook entry: the
  * configured retry budget + endpoint-ejection breaker (wired via
  * `configureWebhooks` / `realtime({ webhooks })`), keyed by the webhook's
- * registration id so one endpoint's failures cannot trip or starve another.
- * Returns undefined when neither is configured, so an unconfigured delivery is
+ * registration id. The adapter keys first-attempt admission by pinned address.
+ * Returns undefined when no control or trace is configured, so an unconfigured delivery is
  * byte-identical to the bare call.
  */
 function _webhookHooks(entry, traceContext) {
+	const admission = state.webhookAdmission;
 	const budget = state.webhookBudget;
 	const breaker = state.webhookBreaker;
-	if (!budget && !breaker && !traceContext) return undefined;
+	if (!admission && !budget && !breaker && !traceContext) return undefined;
 	return {
+		admission: admission || undefined,
 		budget: budget || undefined,
 		breaker: breaker || undefined,
 		key: entry.id,
@@ -36,7 +38,21 @@ function _webhookHooks(entry, traceContext) {
 	};
 }
 
-function _reportWebhookOutFailure(config, err, event, data, attempts) {
+function _reportAdmissionDenied(entry) {
+	try { state.metricsInstruments?.webhookAdmissionDenied?.inc(); } catch { /* Reporting cannot prevent dead-letter capture. */ }
+	emitOperationalEvent({
+		source: 'svelte-realtime',
+		component: 'server.webhook',
+		event: 'webhook.admission.denied',
+		severity: 'warn',
+		dataClass: 'operational',
+		message: 'First-attempt admission refused an outbound webhook before a request was sent.',
+		attributes: { webhookId: entry.id, attempts: 0 }
+	});
+}
+
+function _reportWebhookOutFailure(entry, err, event, data, attempts, admissionDenied) {
+	const config = entry.config;
 	if (config.onFailure) {
 		try {
 			const r = config.onFailure(err, event, data, attempts);
@@ -44,6 +60,10 @@ function _reportWebhookOutFailure(config, err, event, data, attempts) {
 		} catch { /* swallow listener errors */ }
 	} else if (state.serverErrorHandler) {
 		try { state.serverErrorHandler('webhook', err); } catch {}
+	}
+	if (admissionDenied) {
+		_reportAdmissionDenied(entry);
+		return;
 	}
 	emitOperationalEvent({
 		source: 'svelte-realtime',
@@ -239,7 +259,8 @@ async function _fireWebhookOutInner(entry, topic, event, data, traceContext) {
 	// delivery the gate, the breaker, the retry budget or a non-retryable status
 	// stopped earlier is not counted.
 	if (r.attempts >= _retryAttempts(entry.config)) _bgRetryExhausted('webhook');
-	_reportWebhookOutFailure(entry.config, r.err, event, data, r.attempts);
+	const admissionDenied = r.attempts === 0 && r.err instanceof WebhookAdmissionDeniedError;
+	_reportWebhookOutFailure(entry, r.err, event, data, r.attempts, admissionDenied);
 	// The capture does not hold the delivery's lane slot: a slow dead-letter
 	// store must not stop this webhook's deliveries. Writes in flight are
 	// bounded per process instead.
@@ -262,7 +283,7 @@ async function _fireWebhookOutInner(entry, topic, event, data, traceContext) {
 			}
 		}
 	}
-	return LANE_FAILED;
+	return admissionDenied ? LANE_SKIPPED : LANE_FAILED;
 }
 
 /**
@@ -474,7 +495,9 @@ export async function _fireWebhookOut(entry, topic, event, data, platform) {
 async function _replayWebhookOutInner(entry, topic, event, data, traceContext) {
 	const r = await deliverWebhook(entry.config, topic, event, data, _webhookHooks(entry, traceContext));
 	if (r.ok) return { ok: true };
-	return { ok: false, error: String((r.err && r.err.message) || r.err || 'unknown') };
+	const admissionDenied = r.attempts === 0 && r.err instanceof WebhookAdmissionDeniedError;
+	if (admissionDenied) _reportAdmissionDenied(entry);
+	return { ok: false, admissionDenied, error: String((r.err && r.err.message) || r.err || 'unknown') };
 }
 
 export async function _replayWebhookOut(entry, topic, event, data, traceContext = null, platform = null) {

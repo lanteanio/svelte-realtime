@@ -1,6 +1,6 @@
 // @ts-check
 import { checkUrl } from 'svelte-adapter-uws/safe-url';
-import { createRetryBudget, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
+import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
 import { _redactUrl, _replayWebhookOut } from './webhook-out.js';
 import { state, _webhookOutById } from './state.js';
 import { createDeadLetterStore } from './dead-letter.js';
@@ -131,6 +131,9 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
 	};
 };
 
+/** The in-process gate stays warm across repeated calls with admission: true. */
+let _defaultWebhookAdmission = null;
+
 /**
  * Configure the outbound-webhook plane.
  *
@@ -139,9 +142,15 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
  * inspection + replay, instead of reporting then dropping them. Off by default -
  * a DLQ retains attacker-influenced event data, so it is opt-in.
  *
+ * `admission` gates first attempts. The adapter charges one unit per pinned
+ * destination address on the initial hop. Redirects cost no additional units.
+ * It awaits take(destination). False (including a Redis integer zero) refuses,
+ * and a throwing gate admits.
+ * A refusal is reported with zero attempts. Enable deadLetter to keep the event
+ * for replay, which checks admission again.
+ *
  * `budget` rations retry AMPLIFICATION so a storm of failing deliveries to one
- * endpoint cannot launch unbounded retry work (the first attempt of each
- * delivery always proceeds). `breaker` ejects a persistently-failing endpoint:
+ * endpoint cannot launch unbounded retry work. `breaker` ejects a persistently-failing endpoint:
  * an open circuit fast-fails to the dead-letter store without touching the
  * network, and heals after a probe succeeds. Both are keyed by the webhook's
  * registration id, so one endpoint cannot trip or starve another. Off by
@@ -151,10 +160,10 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
  * in-memory store / an in-process token bucket / an in-process breaker), an
  * instance for a cluster (e.g. a Redis dead-letter store, or a shared
  * budget/breaker coordinator) for cross-instance durability, or `false`/`null`
- * to disable. Also wired from `realtime({ webhooks: { deadLetter, budget,
- * breaker } })`.
+ * to disable. Also wired from `realtime({ webhooks: { deadLetter, admission,
+ * budget, breaker } })`.
  *
- * @param {{ deadLetter?: boolean | object | null, budget?: boolean | object | null, breaker?: boolean | object | null }} [config]
+ * @param {{ deadLetter?: boolean | object | null, admission?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookAdmission | null, budget?: boolean | object | null, breaker?: boolean | object | null }} [config]
  */
 export function configureWebhooks(config = {}) {
 	if (config.deadLetter !== undefined) {
@@ -166,6 +175,19 @@ export function configureWebhooks(config = {}) {
 			state.webhookDeadLetter = null;
 		}
 		_bgDeadLetterChanged();
+	}
+	if (config.admission !== undefined) {
+		const gate = config.admission;
+		if (gate === true) {
+			_defaultWebhookAdmission ??= createWebhookAdmission();
+			state.webhookAdmission = _defaultWebhookAdmission;
+		} else {
+			if (gate !== false && gate !== null && (typeof gate !== 'object' || typeof gate.take !== 'function')) {
+				throw new Error('[svelte-realtime] configureWebhooks({ admission }): an admission gate must have a take(destination) method (or pass true for the built-in)');
+			}
+			_defaultWebhookAdmission = null;
+			state.webhookAdmission = gate || null;
+		}
 	}
 	if (config.budget !== undefined) {
 		if (config.budget === true) {
@@ -303,22 +325,23 @@ export async function replayDeadLetter(opts = {}) {
 			outcome = { ok: false, error: String((err && err.message) || err) };
 		}
 		_bgInflight('dlq', -1);
-		_bgDone('dlq', startedAt, outcome.ok ? 'ok' : 'error');
+		_bgDone('dlq', startedAt, outcome.ok ? 'ok' : outcome.admissionDenied ? 'skipped' : 'error');
 		if (outcome.ok) {
 			replayed++;
 			if (await store.remove(rec.id)) removed++;
 			results.push({ id: rec.id, ok: true, status: 'replayed' });
 		} else {
-			results.push({ id: rec.id, ok: false, status: 'failed', error: outcome.error });
+			results.push({ id: rec.id, ok: false, status: outcome.admissionDenied ? 'admission-denied' : 'failed', error: outcome.error });
 		}
 	}
 	if (removed) _bgDeadLetterChanged();
+	const admissionDenied = results.filter((r) => r.status === 'admission-denied').length;
 	try {
 		emitOperationalEvent({
 			source: 'svelte-realtime', component: 'server.webhook', event: 'webhook.dead-letter.replayed',
 			severity: 'info', dataClass: 'application',
 			message: 'Dead-lettered webhook events were replayed.',
-			attributes: { initiator, dryRun, byIds: ids !== null, total: records.length, replayed, removed, failed: results.filter((r) => r.status === 'failed').length, unregistered: results.filter((r) => r.status === 'webhook-unregistered').length }
+			attributes: { initiator, dryRun, byIds: ids !== null, total: records.length, replayed, removed, ...(admissionDenied ? { admissionDenied } : {}), failed: results.filter((r) => r.status === 'failed').length, unregistered: results.filter((r) => r.status === 'webhook-unregistered').length }
 		});
 	} catch { /* Diagnostics must not fail a replay that already ran. */ }
 	return { dryRun, total: records.length, replayed, removed, results };

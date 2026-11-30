@@ -14,6 +14,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
+- **Added: outbound webhook admission.** Applications can now limit first attempts to each webhook destination with a synchronous or asynchronous admission gate, see refusals recorded separately from delivery failures, and keep a refused event in a dead-letter store for replay when the destination has capacity to accept another request.
+  - **Affects:** Applications configuring outbound webhooks.
+  - **Action:** Set `webhooks.admission` to `true` for the built-in gate or supply a gate with `take(destination)`. Enable a dead-letter store to keep refused events.
+  - **Requires:** The server from this release and its supported adapter.
+  - **Compatibility:** Opt-in. The default keeps sending without an admission gate.
+  - **Detail:** [Added engineering detail](#added).
 - **Added: dead-letter page continuation.** The built-in dead-letter store reads its queue in bounded pages through `page()`, returning records newest first with an opaque continuation that stays valid while records are added, removed or expire, so an operator tool can walk a large queue without loading it whole.
   - **Affects:** Applications and operator tools that list dead-lettered webhook events, and authors of custom dead-letter stores.
   - **Action:** None; call `store.page()` and continue while `next` is not null instead of raising a `list()` limit.
@@ -60,6 +66,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:end -->
 
 ### Added
+
+- Outbound webhook delivery and dead-letter replay use the adapter's synchronous or asynchronous first-attempt admission gate. A refusal sends no request and records zero attempts. Operators can observe the `webhook.admission.denied` event and `svelte_realtime_webhook_admission_denied_total` counter.
 
 - `createDeadLetterStore()` stores expose `page({ topic?, limit?, maxBytes?, after? })`, which returns `{ records, next }` in descending `(failedAt, id)` order. One call examines at most `limit` candidates (default 100, maximum 1000), also for one topic, and returns at most `maxBytes` of payload (default 1 MiB, maximum 64 MiB), charged as the UTF-8 length of each payload's JSON text when the page reads it; a record larger than the budget is returned alone. The continuation holds the key of the last candidate the call passed, so removals, expiry and newer insertions between calls do not shift it, and an empty page can still continue. `DeadLetterStore.page` is optional for custom stores. [The store contract](docs/dead-letter-store.md#indexed-continuation) states cursor identity, how a durable store measures and indexes, and what a store without `page` offers.
 
