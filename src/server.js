@@ -374,6 +374,9 @@ function _copyStreamMeta(target, source) {
 	if (source.__streamFilter) target.__streamFilter = source.__streamFilter;
 	if (source.__streamArgs) target.__streamArgs = source.__streamArgs;
 	if (source.__streamTransform) target.__streamTransform = source.__streamTransform;
+	if (source.__coalesceBy) target.__coalesceBy = source.__coalesceBy;
+	if (source.__classOfService) target.__classOfService = source.__classOfService;
+	if (source.__streamInvalidateOn) target.__streamInvalidateOn = source.__streamInvalidateOn;
 	if (source.__streamPiiRedact) target.__streamPiiRedact = source.__streamPiiRedact;
 	if (source.__streamVolatile) target.__streamVolatile = source.__streamVolatile;
 	if (source.__streamVersion !== undefined) target.__streamVersion = source.__streamVersion;
@@ -381,13 +384,17 @@ function _copyStreamMeta(target, source) {
 	if (source.__streamStaleAfterMs !== undefined) target.__streamStaleAfterMs = source.__streamStaleAfterMs;
 	if (source.__streamOnError) target.__streamOnError = source.__streamOnError;
 	if (source.__isChannel) target.__isChannel = source.__isChannel;
+	if (source.__isFlag) target.__isFlag = source.__isFlag;
+	if (source.__implicitReplay) target.__implicitReplay = source.__implicitReplay;
+	if (source.__hasOwner) target.__hasOwner = source.__hasOwner;
+	if (source.__hasPresence) target.__hasPresence = source.__hasPresence;
 	if (source.__isDerived) target.__isDerived = source.__isDerived;
+	if (source.__derivedDebounce !== undefined) target.__derivedDebounce = source.__derivedDebounce;
 	if (source.__derivedDynamic) {
 		target.__derivedDynamic = source.__derivedDynamic;
 		target.__derivedSourceFactory = source.__derivedSourceFactory;
 		target.__derivedScopeKey = source.__derivedScopeKey;
 		target.__derivedTopicArgs = source.__derivedTopicArgs;
-		target.__derivedDebounce = source.__derivedDebounce;
 	}
 	if (source.__derivedSources) target.__derivedSources = source.__derivedSources;
 	if (source.__isGated) {

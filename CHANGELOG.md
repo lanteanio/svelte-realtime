@@ -26,6 +26,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: wrapped stream subscriptions.** A stream wrapped in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` now reloads when its declared sources change, follows its admission class under pressure, and coalesces updates by its configured key, while wrapped flags can start with the latest replayed value.
+  - **Affects:** Applications using wrappers around streams with invalidation, admission, coalescing or flag replay.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Wrappers now apply the same dispatch policies as the underlying stream.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: room alarm deadlines.** A room alarm whose timer wakes early waits for its scheduled wall-clock time before running its handler, and a recovery poll leaves the durable alarm pending until the clock reaches its deadline, so handlers can use `ctx.alarm.firedAt` to measure how late each alarm ran.
   - **Affects:** Applications using `ctx.setAlarm(at)` or reading `ctx.alarm.firedAt`.
   - **Action:** None.
@@ -55,6 +61,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Wrapped streams carry their invalidation sources, admission class, coalescing key, flag replay settings and room owner and presence barriers into subscription dispatch. Derived streams keep their debounce interval for fixed and dynamic sources.
 - An alarm timer that wakes before its wall-clock deadline rearms for the remaining delay. Durable recovery leaves a row for the next poll if the clock moves back before the claim. If a claim has already begun, the handler uses the time observed at dispatch or the earlier observation that the alarm was due.
 - `live.scoped(predicate, fn)` around a stream or a channel installs the predicate as the stream's subscribe-time access filter, after any `access` the wrapped stream declares. The predicate used to run only inside the loader, and the stream subscribe called the loader after the socket had joined the topic and after the answers that skip it: a channel subscribe, a replay-buffer resume, a `delta.version` or `delta.diff` answer and a `delta.fromSeq` bridge. A connection the predicate refused got those answers and stayed subscribed, and on the loader path its socket was on the topic until the loader threw. The predicate now runs once per subscribe with the validated stream args; the loader that follows skips its own check for the ctx and args the filter just admitted. The record that lets the loader skip its check is dropped when the subscribe settles, so it never outlives the call. Every other loader call, a background reload under a copy of a subscriber's ctx or a direct call from server code, still checks the predicate, and a reload it refuses publishes nothing. `.load()` on the server runs it the same way. The stream's own `access` runs first, then nested `live.scoped` predicates from the outermost in, also with `pipe`, `live.gate` or `live.breaker` between them. A loader wrapped in `live.scoped` and passed to `live.stream` had the same gap; `live.stream` now finds its scoped layers through the wrappers' `__wrappedFn` chain and checks them at subscribe, after the stream's `access`. A predicate that throws fails the subscribe like a throwing `access` (a `LiveError` keeps its code, anything else answers `INTERNAL_ERROR`) and no longer reaches the stream's `onError`. The type declarations type `live.channel()` as the callable it is, so `live.scoped` accepts one.
 
