@@ -10,6 +10,7 @@
 // `live.idempotent({ store })` / `live.lock({ lock })`. A wired store also enables a
 // leader-gated recovery poll that re-fires alarms an instance left behind on restart.
 
+import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { state, registry } from './state.js';
 import { _IS_DEV } from './env.js';
 import { wallEpoch, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
@@ -114,10 +115,10 @@ export function configureAlarm(config) {
 	}
 	if (config.store !== undefined) {
 		if (config.store !== null && (typeof config.store !== 'object' || typeof config.store.set !== 'function' || typeof config.store.delete !== 'function' || typeof config.store.nextGeneration !== 'function' || typeof config.store.get !== 'function')) {
-			throw new Error('[svelte-realtime] configureAlarm: store must implement nextGeneration(topic), get(topic), set(topic, at, meta, generation) and delete(topic, generation)');
+			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT, ' The store must implement nextGeneration(topic), get(topic), set(topic, at, meta, generation) and delete(topic, generation).'));
 		}
 		if (config.store !== null && ['claim', 'complete', 'fail', 'getExecution', 'executions', 'requeue'].some(name => typeof config.store[name] !== 'function')) {
-			throw new Error('[svelte-realtime] configureAlarm: store must retain executions with claim, complete, fail, getExecution, executions and requeue');
+			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT, ' The store must retain executions with claim, complete, fail, getExecution, executions and requeue.'));
 		}
 		if (config.store !== null && config.store.due !== undefined && typeof config.store.due !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: store.due, when provided, must be a function due(nowMs)');

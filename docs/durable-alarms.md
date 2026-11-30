@@ -30,7 +30,7 @@ Always await `ctx.setAlarm(at)` and `ctx.deleteAlarm()`, or return their promise
 
 Upgrade every durable store implementation to the complete contract, including the generation fields returned by `get` and `due`. Assign existing scheduled rows valid generations and retain their resolver metadata. Keep allocation and committed watermarks at least as high as the assigned values. Legacy topic-only workers can delete arbitrary replacements, so do not run them concurrently with generation-aware workers against the same alarm namespace.
 
-The Redis and PostgreSQL stores belong to `svelte-adapter-uws-extensions`. Deploy a compatible store release with the realtime release; `configureAlarm` rejects a store missing `nextGeneration` or `get` rather than guessing whether its deletes are conditional.
+The Redis and PostgreSQL alarm stores require `svelte-adapter-uws-extensions` 0.6.0-next.65 or later. Install that package when using one of those stores. In-memory alarms and custom stores work independently of the extensions package. `configureAlarm` checks for the required methods and names them in the [store contract error](errors.md#realtime-err-alarm-store-contract). Custom stores must also enforce the generation match in each conditional delete.
 
 ## Renaming an alarmed stream
 
