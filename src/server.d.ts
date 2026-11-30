@@ -573,9 +573,11 @@ export interface LiveContext<UserData = RegisteredUser> {
 
 	/**
 	 * Fire-time visibility, present ONLY inside `onAlarm`: the scheduled
-	 * deadline (`at`), when the handler actually ran (`firedAt`), how late that
+	 * deadline (`at`), the wall time observed at dispatch (`firedAt`), how late that
 	 * is (`lateMs`, >= 0), and whether the cross-restart recovery poll rather
-	 * than the precise in-memory timer fired it (`recovered`). A recovered
+	 * than the precise in-memory timer fired it (`recovered`). If the clock moves
+	 * below `at` during a durable claim, `firedAt` is the wall time at which
+	 * the worker observed that the alarm was due. A recovered
 	 * alarm can run arbitrarily late - check `lateMs` before a time-sensitive
 	 * action, or declare `alarm.misfireMs` to skip stale fires declaratively.
 	 */
@@ -692,8 +694,8 @@ export interface StreamAlarmConfig {
 	 * data)` inside it publishes to this room; `ctx.setAlarm(...)` re-arms it.
 	 *
 	 * Inside the handler, `ctx.alarm` carries fire-time visibility:
-	 * `{ at, firedAt, lateMs, recovered }` - the scheduled deadline, when the
-	 * handler actually ran, how late that is, and whether the cross-restart
+	 * `{ at, firedAt, lateMs, recovered }` - the scheduled deadline, the
+	 * dispatch timestamp described by `LiveContext.alarm`, its lateness, and whether the cross-restart
 	 * recovery poll (rather than the precise in-memory timer) fired it. A
 	 * restart-recovered alarm can run arbitrarily late; check `ctx.alarm.lateMs`
 	 * when the action is time-sensitive.

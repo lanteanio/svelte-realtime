@@ -8,6 +8,7 @@ import { live, configureAlarm, _resetAlarms } from '../src/server.js';
 import { _bindAlarmCtx, _pollAlarms } from '../src/server/alarm.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { state, registry } from '../src/server/state.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
 const tick = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -216,6 +217,41 @@ describe('live.alarm', () => {
 		}
 		afterEach(() => { for (const p of registered) registry.delete(p); registered.length = 0; });
 
+		it('leaves a recovered row pending if the clock moves back before its claim', async () => {
+			const store = memStore();
+			let now = 100;
+			const due = store.due.bind(store);
+			const claimRow = store.claim.bind(store);
+			const fire = vi.fn();
+			registerAlarmStream('rooms/clock', fire);
+			store.seed('room:clock', 100, { path: 'rooms/clock', tenantId: null });
+			const claim = vi.spyOn(store, 'claim');
+			vi.spyOn(store, 'due').mockImplementationOnce(cutoff => {
+				const rows = due(cutoff);
+				now = 99;
+				return rows;
+			});
+			configureAlarm({ store });
+			setRuntimeEnv({ clock: { wallEpoch: () => now } });
+			try {
+				await _pollAlarms();
+				expect(claim).not.toHaveBeenCalled();
+				expect(fire).not.toHaveBeenCalled();
+				expect(store.rows.has('room:clock')).toBe(true);
+				now = 103;
+				// The row is due when claimed. A later clock step cannot undo that claim.
+				claim.mockImplementationOnce((...args) => {
+					now = 99;
+					return claimRow(...args);
+				});
+				await _pollAlarms();
+				expect(fire).toHaveBeenCalledTimes(1);
+				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at: 100, firedAt: 103, lateMs: 3, recovered: true });
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
 		it('fires an orphaned due alarm by re-resolving onAlarm from the persisted path', async () => {
 			let fired = null;
 			registerAlarmStream('rooms/orphan', (c) => { fired = c; });
@@ -400,6 +436,44 @@ describe('live.alarm', () => {
 
 	describe('fire-time visibility (ctx.alarm) + misfire policy', () => {
 
+
+		it.each(['memory', 'durable'])('waits for the wall deadline before a %s timer can fire', async (mode) => {
+			const store = memStore();
+			const claim = vi.spyOn(store, 'claim');
+			if (mode === 'durable') configureAlarm({ store });
+			let now = 100;
+			const timers = [];
+			setRuntimeEnv({
+				clock: { wallEpoch: () => now },
+				timers: {
+					set(callback, delay) {
+						const timer = { callback, delay };
+						timers.push(timer);
+						return timer;
+					},
+					clear() {}
+				}
+			});
+			try {
+				const fire = vi.fn();
+				const ctx = alarmCtx('room:clock', fire);
+				await ctx.setAlarm(110);
+				expect(timers[0].delay).toBe(10);
+				now = 109;
+				await timers.shift().callback();
+				expect(fire).not.toHaveBeenCalled();
+				expect(claim).not.toHaveBeenCalled();
+				expect(ctx.getAlarm()).toBe(110);
+				expect(timers[0].delay).toBe(1);
+				now = 110;
+				await timers.shift().callback();
+				expect(fire).toHaveBeenCalledTimes(1);
+				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at: 110, firedAt: 110, lateMs: 0, recovered: false });
+				expect(timers).toHaveLength(0);
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
 
 		it('exposes ctx.alarm = { at, firedAt, lateMs, recovered:false } on a timer fire', async () => {
 			let seen = null;

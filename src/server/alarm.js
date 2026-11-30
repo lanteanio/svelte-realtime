@@ -308,6 +308,13 @@ function _deleteAlarm(wireTopic) {
 	});
 }
 
+// A durable claim can outlast a wall-clock adjustment. If its completion is
+// now dated before the deadline, use the instant we observed that it was due.
+function _fireTime(at, dueAt) {
+	const now = wallEpoch();
+	return at !== null && now < at ? dueAt : now;
+}
+
 async function _fire(wireTopic, entry) {
 	if (_isShuttingDown()) return;
 	_enterInFlight();
@@ -317,6 +324,12 @@ async function _fire(wireTopic, entry) {
 
 async function _fireClaim(wireTopic, entry) {
 	if (_isShuttingDown() || _pending.get(wireTopic) !== entry) return;
+	const dueAt = wallEpoch();
+	if (dueAt < entry.at) {
+		// The timer can wake before the absolute wall-clock deadline.
+		entry.timer = _schedule(wireTopic, entry);
+		return;
+	}
 	if (_alarmLeader !== null && !entry.store) {
 		let isLeader;
 		try { isLeader = _alarmLeader(); }
@@ -355,8 +368,8 @@ async function _fireClaim(wireTopic, entry) {
 	// so the durable row is still consumed (a stale alarm is spent, not
 	// re-fired forever). Default (unset) keeps fire-when-late: "fire ASAP" is
 	// a valid intent for a merely-delayed timer.
-	const firedAt = wallEpoch();
-	const lateMs = Math.max(0, firedAt - entry.at);
+	const firedAt = _fireTime(entry.at, dueAt);
+	const lateMs = firedAt - entry.at;
 	if (typeof entry.misfireMs === 'number' && lateMs > entry.misfireMs) {
 		if (_IS_DEV) {
 			console.warn('[svelte-realtime] alarm for "' + wireTopic + '" missed its window by ' + lateMs + 'ms (misfireMs=' + entry.misfireMs + '); skipped.');
@@ -571,6 +584,9 @@ async function _pollAlarmRows() {
 		}
 		// Claim only after a unique resolver exists. The atomic transition arbitrates
 		// the recovery poll against the precise timer and other workers.
+		const at = typeof row.at === 'number' ? row.at : null;
+		const dueAt = wallEpoch();
+		if (at !== null && dueAt < at) continue;
 		let claimed;
 		try { claimed = await store.claim(wireTopic, row.generation); }
 		catch { continue; }
@@ -578,9 +594,8 @@ async function _pollAlarmRows() {
 		// Misfire policy on the recovery path: the stream's declared threshold is
 		// re-resolved from the registry (the persisted row stays policy-free). The
 		// claim above already consumed the row, so a skipped stale alarm is spent.
-		const at = typeof (row && row.at) === 'number' ? row.at : null;
-		const firedAt = wallEpoch();
-		const lateMs = at !== null ? Math.max(0, firedAt - at) : 0;
+		const firedAt = _fireTime(at, dueAt);
+		const lateMs = at !== null ? firedAt - at : 0;
 		const misfireMs = typeof alarmOpts.misfireMs === 'number' ? alarmOpts.misfireMs : undefined;
 		if (at !== null && misfireMs !== undefined && lateMs > misfireMs) {
 			if (_IS_DEV) {
