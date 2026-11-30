@@ -37,6 +37,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** Follow the capability or initialization instruction in the diagnostic.
   - **Requires:** A server from this release.
   - **Compatibility:** Existing RPC error codes and messages are preserved.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: live handlers after a development reload.** A SvelteKit development server that exports the realtime shutdown hook can serve RPCs and server loads after Vite replaces its handlers, including when it omits the initialization hook and first sees the new platform on a request, while the retiring platform keeps its original drain result.
   - **Affects:** Applications exporting `realtime().shutdown` with Vite development reloads.
   - **Action:** None.
