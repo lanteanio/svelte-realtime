@@ -20,11 +20,11 @@ export type TransportMap = Record<string, TransportEntry>;
  * SvelteKit `transport` hook preset that registers serialization for
  * `RpcError` and `LiveError` across the SSR / client boundary.
  *
- * An error that a `load` function or form action returns inside its data
- * reaches the browser as the same class with its `code`, `params` and
- * `details`. Without this, SvelteKit cannot serialize the instance and the
- * request fails. A `load` that throws goes through SvelteKit's
- * `handleError` hook instead, which decides what `+error.svelte` receives.
+ * A server `load` function or form action can return a caught error inside
+ * its data. In the browser, read its `code`, `message` and any `params` or
+ * `details`. A universal load runs again in the browser during hydration.
+ * For an unexpected error thrown by a load, SvelteKit's `handleError`
+ * hook decides what `+error.svelte` receives.
  *
  * Wire from the shared `src/hooks.js` (NOT `hooks.server.js`) - both
  * the server's `encode` and the client's `decode` need to be visible
