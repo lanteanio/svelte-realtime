@@ -16,6 +16,7 @@
  */
 
 export const REALTIME_ERROR_IDS = Object.freeze({
+	ALARM_STORE_CONTRACT: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
 	INVALID_USER_ID: 'REALTIME-ERR-INVALID-USER-ID',
 	LIVE_RESOLVE: 'REALTIME-ERR-LIVE-RESOLVE',
 	UPLOAD_START_LIMIT: 'REALTIME-ERR-UPLOAD-START-LIMIT',
@@ -30,6 +31,19 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 
 /** @type {ReadonlyArray<Readonly<RealtimeErrorDefinition>>} */
 export const REALTIME_ERROR_REGISTRY = Object.freeze([
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT,
+		code: null,
+		event: 'alarm.store.incompatible',
+		messagePrefix: '[svelte-realtime] configureAlarm: Redis and PostgreSQL alarm stores require svelte-adapter-uws-extensions 0.6.0-next.65 or later.',
+		cause: 'The supplied store is missing methods for generation-aware scheduling or retaining executions.',
+		consequence: 'configureAlarm throws before installing the supplied store.',
+		automaticRecovery: 'Configuration must be retried with a compatible store.',
+		nextAction: 'For the Redis or PostgreSQL store, upgrade svelte-adapter-uws-extensions to 0.6.0-next.65 or later. For a custom store, implement the methods named in the error. Follow the [durable alarm migration](durable-alarms.md#migration) when upgrading existing rows.',
+		sources: Object.freeze(['src/server/alarm.js']),
+		anchor: 'realtime-err-alarm-store-contract',
+		help: 'docs/errors.md#realtime-err-alarm-store-contract'
+	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.SMOOTH_CUSTOM_SHOT_CONFIG,
 		code: null,

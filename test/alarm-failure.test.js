@@ -44,7 +44,7 @@ describe('durable alarm execution retention', () => {
 
 	it.each(['claim', 'complete', 'fail', 'getExecution', 'executions', 'requeue'])('rejects a store missing %s while retaining the prior valid configuration', async method => {
 		const incomplete = { ...store }; delete incomplete[method];
-		expect(() => configureAlarm({ store: incomplete })).toThrow('must retain executions');
+		expect(() => configureAlarm({ store: incomplete })).toThrow(/svelte-adapter-uws-extensions 0\.6\.0-next\.65.*must retain executions.*\[REALTIME-ERR-ALARM-STORE-CONTRACT\].*docs\/errors\.md#realtime-err-alarm-store-contract/);
 		await ctx.setAlarm(10010); await vi.advanceTimersByTimeAsync(10);
 		expect(fired).toHaveBeenCalledTimes(1);
 	});

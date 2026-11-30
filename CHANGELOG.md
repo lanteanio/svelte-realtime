@@ -51,6 +51,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Buffered events and sequence numbers keep their tenant-scoped wire topics.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: alarm store upgrade guidance.** When an application configures a durable alarm store that cannot schedule by generation or retain failed executions, the startup error now identifies the first compatible Redis and PostgreSQL store release, lists the methods a custom store needs, and links to the migration guidance.
+  - **Affects:** Applications configuring a Redis, PostgreSQL or custom alarm store.
+  - **Action:** Upgrade the extensions alarm store to 0.6.0-next.65 or later, or implement the required methods on a custom store.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Existing compatible stores keep their current behavior.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -66,6 +73,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `createDeadLetterStore().add()` stamps a capture whose `failedAt` is not a finite number with the current time, because the failure time is an ordering key. Such a record used to keep the value it was given, and with `NaN` or `Infinity` it never expired.
 
 ### Fixed
+
+- `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 
 - Wrapped streams carry their invalidation sources, admission class, coalescing key, flag replay settings and room owner and presence barriers into subscription dispatch. Derived streams keep their debounce interval for fixed and dynamic sources.
 - An alarm timer that wakes before its wall-clock deadline rearms for the remaining delay. Durable recovery leaves a row for the next poll if the clock moves back before the claim. If a claim has already begun, the handler uses the time observed at dispatch or the earlier observation that the alarm was due.

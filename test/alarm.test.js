@@ -616,7 +616,10 @@ describe('live.alarm', () => {
 	describe('configureAlarm validation', () => {
 		it('rejects a bad store / leader and requires at least one field', () => {
 			expect(() => configureAlarm({})).toThrow(/at least one/);
-			expect(() => configureAlarm({ store: {} })).toThrow(/store must implement/);
+			expect(() => configureAlarm({ store: {} })).toThrow(expect.objectContaining({
+				constructor: Error,
+				message: expect.stringMatching(/svelte-adapter-uws-extensions 0\.6\.0-next\.65.*store must implement nextGeneration.*\[REALTIME-ERR-ALARM-STORE-CONTRACT\]/)
+			}));
 			expect(() => configureAlarm({ leader: 'x' })).toThrow(/leader must be a function/);
 			expect(() => configureAlarm(42)).toThrow(/object or null/);
 			expect(() => configureAlarm(null)).not.toThrow();
