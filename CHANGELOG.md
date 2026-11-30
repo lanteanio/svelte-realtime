@@ -38,6 +38,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Fixed behavior; a subscribe the predicate refuses, which a scoped channel, replay, delta or `fromSeq` answer used to admit, answers `UNAUTHENTICATED` or `FORBIDDEN` without a subscription, and a subscribe refusal no longer reaches the stream's `onError`.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: static replay topic retention.** Workers that publish or subscribe to a static replay stream now reuse the application's one logical topic registration for every tenant, so the registry stays the same size as tenants come and go while each tenant's events still reach its own replay buffer.
+  - **Affects:** Workers serving many tenants with static replay streams.
+  - **Action:** None.
+  - **Requires:** Nothing beyond this release.
+  - **Compatibility:** Buffered events and sequence numbers keep their tenant-scoped wire topics.
+  - **Detail:** [Fixed engineering detail](#fixed).
 
 <!-- consumer-release-summary:end -->
 
@@ -56,6 +62,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - An alarm timer that wakes before its wall-clock deadline rearms for the remaining delay. Durable recovery leaves a row for the next poll if the clock moves back before the claim. If a claim has already begun, the handler uses the time observed at dispatch or the earlier observation that the alarm was due.
+- Static replay streams resolve tenant-scoped wire topics against the declared logical topic. The replay router no longer retains a wire string for each tenant that uses a static stream.
+
 - `live.scoped(predicate, fn)` around a stream or a channel installs the predicate as the stream's subscribe-time access filter, after any `access` the wrapped stream declares. The predicate used to run only inside the loader, and the stream subscribe called the loader after the socket had joined the topic and after the answers that skip it: a channel subscribe, a replay-buffer resume, a `delta.version` or `delta.diff` answer and a `delta.fromSeq` bridge. A connection the predicate refused got those answers and stayed subscribed, and on the loader path its socket was on the topic until the loader threw. The predicate now runs once per subscribe with the validated stream args; the loader that follows skips its own check for the ctx and args the filter just admitted. The record that lets the loader skip its check is dropped when the subscribe settles, so it never outlives the call. Every other loader call, a background reload under a copy of a subscriber's ctx or a direct call from server code, still checks the predicate, and a reload it refuses publishes nothing. `.load()` on the server runs it the same way. The stream's own `access` runs first, then nested `live.scoped` predicates from the outermost in, also with `pipe`, `live.gate` or `live.breaker` between them. A loader wrapped in `live.scoped` and passed to `live.stream` had the same gap; `live.stream` now finds its scoped layers through the wrappers' `__wrappedFn` chain and checks them at subscribe, after the stream's `access`. A predicate that throws fails the subscribe like a throwing `access` (a `LiveError` keeps its code, anything else answers `INTERNAL_ERROR`) and no longer reaches the stream's `onError`. The type declarations type `live.channel()` as the callable it is, so `live.scoped` accepts one.
 
 ## [0.6.0-next.92] - 2026-11-06

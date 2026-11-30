@@ -1290,17 +1290,15 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	//
 	// Deliberate trade-off, and the opposite of room.js's ordering: registering
 	// AFTER `await platform.subscribe` leaves a narrow window where a concurrent
-	// publish to a first-subscribed dynamic/tenant topic is not yet
+	// publish to a first-subscribed dynamic topic is not yet
 	// replay-eligible and so misses the buffer. room.js registers before its
 	// subscribe precisely to close that window, but it is not taking an
 	// attacker-chosen topic string. Here the topic is client-influenced, so
 	// paying one possibly-unbuffered event on a first subscribe beats handing
 	// every denied frame a permanent registry entry. Do not "fix" the ordering
 	// without restoring an equivalent bound on denied registrations.
-	// Register the replay topic at subscribe for a dynamic (factory) topic so
-	// publishers auto-route through replay. A static topic is already registered at
-	// declaration with its raw string; under a tenant it must ALSO register the
-	// per-tenant WIRE topic here, or the wire-keyed publish would miss the buffer.
+	// Explicit static streams already have a logical registration. Internal
+	// streams and context-dependent factories can need an exact wire entry.
 	if (replayOpts && typeof topic === 'string' && (typeof rawTopic === 'function' || ctx.tenantId)) {
 		// An implicit-replay stream (internal, e.g. the room owner) engages the
 		// buffer only when the replay extension is present. Registering it without
