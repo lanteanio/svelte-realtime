@@ -21,9 +21,11 @@ import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../
  * holds on the LOGICAL topic on both paths (the wrapper checks before prefixing,
  * so a tenant cannot reach a `__signal:*` / `__replay:*` channel either).
  * @param {any} topic
+ * @returns {number} The first code unit, when present, for the caller's namespace check.
  */
 function _assertNotReservedTopic(topic) {
-	if (typeof topic === 'string' && topic.length >= 2 && topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) {
+	const first = typeof topic === 'string' ? topic.charCodeAt(0) : -1;
+	if (first === 95 && topic.charCodeAt(1) === 95) {
 		throw new LiveError(
 			'INVALID_TOPIC',
 			"ctx.publish() refuses '__'-prefixed topics; those are reserved for " +
@@ -31,6 +33,7 @@ function _assertNotReservedTopic(topic) {
 			'you genuinely need to broadcast on a system channel.'
 		);
 	}
+	return first;
 }
 
 /**
@@ -249,10 +252,9 @@ export function _getCtxHelpers(platform) {
 			pendingBatch.push({ topic, event, data, options: finalOptions });
 			return true;
 		};
-		// Only framework scope wrappers can supply a prevalidated logical name. The
-		// public helper derives it from the wire even if a caller passes extra arguments.
-		const makePublish = (scoped) => function publish(topic, event, data, options, logical) {
-			if (!scoped) logical = undefined;
+		// The public helper binds the leading argument. Only the framework scope
+		// wrappers supply a logical name, even if an app passes extra arguments.
+		const publishWithLogical = function publishWithLogical(logical, topic, event, data, options) {
 			// Reserve the `__` prefix for framework-internal channels
 			// (`__signal:userId`, `__rpc`, `__upload`, plugin `__presence:*` /
 			// `__group:*` / `__replay:*`). User code that publishes to those
@@ -263,7 +265,10 @@ export function _getCtxHelpers(platform) {
 			// genuinely need to broadcast on a `__`-prefixed topic should
 			// reach for the unwrapped `platform.publish` directly so the
 			// intent is explicit at the call site.
-			_assertNotReservedTopic(topic);
+			// Reuse the prefix checked by the reserved-topic guard. An ordinary wire
+			// topic already is its logical name.
+			const first = _assertNotReservedTopic(topic);
+			if (logical === undefined && first !== 64 /* '@' */) logical = topic;
 			// De-herd window validation: clamp the `{ jitterMs }` contract at the call
 			// site so a bad value is a clear error, not a silently-huge client defer.
 			// 0 / absent = immediate (today's behavior); 60s ceiling matches the wire.
@@ -424,8 +429,8 @@ export function _getCtxHelpers(platform) {
 			if (platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
 			return last;
 		};
-		const publish = makePublish(false);
-		const publishScoped = makePublish(true);
+		const publish = publishWithLogical.bind(null, undefined);
+		const publishScoped = (topic, event, data, options, logical) => publishWithLogical(logical, topic, event, data, options);
 		helpers = {
 			publish,
 			publishScoped,

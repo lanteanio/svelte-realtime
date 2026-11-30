@@ -214,7 +214,6 @@ function _logicalForWire(topic) {
  * @returns {boolean} true if routed through replay, false if caller should fall back
  */
 export function _maybeReplayPublish(platform, topic, event, data, logical) {
-	if (_replayEligibleTopics.size === 0 && _replayWireTopics.size === 0 && _replayEligiblePatterns.size === 0) return false;
 	if (typeof logical !== 'string') logical = _logicalForWire(topic);
 	const registered = _isRegisteredReplayTopic(topic, logical);
 	if (!registered && _replayEligiblePatterns.size === 0) return false;
