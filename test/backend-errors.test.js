@@ -8,6 +8,7 @@ const encoder = new TextEncoder();
 
 afterEach(() => {
 	server?._resetCrdt();
+	server?._resetSmooth();
 	restoreSink?.();
 	server = null; restoreSink = null;
 	vi.restoreAllMocks(); vi.unstubAllEnvs();
@@ -22,10 +23,10 @@ async function setup(mode = 'production') {
 	return { records, onError: vi.fn() };
 }
 
-async function reply(handler, observation) {
+async function reply(handler, observation, platform = mockPlatform(), args = [[], 1]) {
 	server.__register('private/read', server.live.public(handler));
-	const ws = mockWs({ id: 'member' }), platform = mockPlatform();
-	server.handleRpc(ws, encoder.encode(JSON.stringify({ rpc: 'private/read', id: 'private-call', args: [[], 1] })).buffer, platform, { onError: observation.onError });
+	const ws = mockWs({ id: 'member' });
+	server.handleRpc(ws, encoder.encode(JSON.stringify({ rpc: 'private/read', id: 'private-call', args })).buffer, platform, { onError: observation.onError });
 	await vi.waitFor(() => expect(platform.sent.find(frame => frame.topic === '__rpc')?.data).toBeDefined());
 	return platform.sent.find(frame => frame.topic === '__rpc').data;
 }
@@ -83,9 +84,45 @@ it.each(['_crdtLoadError', '_smoothLoadError'])('contains a throwing error-code 
 	assertPrivate(await reply(server.live(() => { throw error; }), observation), observation, cause);
 });
 
-it('preserves explicitly public application LiveErrors', async () => {
+it('reports an incompatible smooth coordinator once while every sync receives its typed error', async () => {
 	const observation = await setup();
-	const response = await reply(server.live(() => { throw new server.LiveError('FORBIDDEN', 'Public refusal', { params: { action: 'read' } }); }), observation);
-	expect(response).toMatchObject({ ok: false, code: 'FORBIDDEN', error: 'Public refusal', params: { action: 'read' } });
+	const smooth = server.live.smooth({
+		topic: 'deployment-errors', tickMs: 20, initial: { x: 0, y: 0 }, apply: state => state
+	});
+	const message = 'Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract';
+	for (let i = 0; i < 2; i++) {
+		const platform = mockPlatform();
+		platform.smooth = { ownershipVersion: 2 };
+		expect(await reply(smooth.__smoothSync, observation, platform, [])).toMatchObject({
+			ok: false, code: 'INTERNAL', error: message
+		});
+	}
+	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
+	expect(faults).toHaveLength(1);
+	expect(faults[0]).toMatchObject({
+		severity: 'error', dataClass: 'operational',
+		attributes: { reason: 'smooth-cluster-ownership', errorId: 'REALTIME-ERR-DEPLOYMENT-CAPABILITY' }
+	});
+	expect(faults[0].message).toContain(message);
+	expect(JSON.stringify(faults[0])).not.toContain('private-call');
+});
+
+it('reports distinct missing plugins separately and excludes private import context', async () => {
+	const observation = await setup();
+	const missing = Object.assign(new Error(marker), { code: 'ERR_MODULE_NOT_FOUND' });
+	for (const classify of [server._crdtLoadError, server._smoothLoadError, server._crdtLoadError]) {
+		const response = await reply(server.live(() => { throw classify(missing); }), observation);
+		expect(response.code).toBe('INTERNAL');
+	}
+	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
+	expect(faults.map(record => record.attributes.reason)).toEqual(['crdt-plugin', 'smooth-plugin']);
+	expect(JSON.stringify(faults)).not.toContain(marker);
+});
+
+it.each(['FORBIDDEN', 'VALIDATION', 'INTERNAL'])('preserves explicitly public application LiveErrors (%s)', async code => {
+	const observation = await setup();
+	const response = await reply(server.live(() => { throw new server.LiveError(code, 'Public refusal', { params: { action: 'read' } }); }), observation);
+	expect(response).toMatchObject({ ok: false, code, error: 'Public refusal', params: { action: 'read' } });
 	expect(observation.onError).not.toHaveBeenCalled();
+	expect(observation.records.filter(record => record.event === 'deployment.capability.missing')).toEqual([]);
 });

@@ -2,6 +2,7 @@
 import { live } from '../server.js';
 import { monotonicNow, wallEpoch, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
+import { reportDeploymentFault } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _setResponseFence } from './response-fence.js';
@@ -140,10 +141,10 @@ export function _smoothLoadError(err) {
 	let code;
 	try { code = err?.code; } catch {}
 	if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
-		return new LiveError(
+		return reportDeploymentFault('smooth-plugin', new LiveError(
 			'INTERNAL',
 			'live.smooth() requires svelte-adapter-uws 0.6.0-next.24 or newer (the smooth plugin is missing from the installed adapter)'
-		);
+		));
 	}
 	return new Error('live.smooth() failed to load the adapter smooth plugin', { cause: err });
 }
@@ -517,7 +518,7 @@ function _requireSmoothBudget(rt) {
 		_smoothBudgetSupport.set(factory, supported);
 	}
 	if (!supported) {
-		throw new LiveError('INTERNAL', 'live.smooth() maxCommandsPerTick requires an adapter with command drain limits; upgrade svelte-adapter-uws before enabling this option');
+		throw reportDeploymentFault('smooth-command-drain', new LiveError('INTERNAL', 'live.smooth() maxCommandsPerTick requires an adapter with command drain limits; upgrade svelte-adapter-uws before enabling this option'));
 	}
 }
 
@@ -729,10 +730,10 @@ export function _smoothRecord(name, cfg, platform, rt) {
 			// that implements it passes; an old adapter fails actionably here - the
 			// first sync/command for the topic - rather than deep in a tick.
 			if (typeof rec.authority.set !== 'function') {
-				throw new LiveError(
+				throw reportDeploymentFault('smooth-server-entities', new LiveError(
 					'INTERNAL',
 					'live.smooth() onTick requires svelte-adapter-uws 0.6.0-next.47 or newer (the installed adapter authority has no server-entity surface)'
-				);
+				));
 			}
 			rec.world = _smoothWorld(rec);
 		}
@@ -2260,7 +2261,7 @@ function _ensureSmoothCluster(smooth) {
 	if (!smooth) return;
 	const preV1 = smooth.ownershipVersion === undefined;
 	if ((smooth.ownershipVersion !== 1 && !preV1) || typeof smooth.acquireOwner !== 'function' || typeof smooth.renewOwner !== 'function' || typeof smooth.releaseOwner !== 'function') {
-		throw new LiveError('INTERNAL', 'Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract');
+		throw reportDeploymentFault('smooth-cluster-ownership', new LiveError('INTERNAL', 'Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract'));
 	}
 	if (preV1 && !_smoothPreV1Warned.has(smooth)) {
 		_smoothPreV1Warned.add(smooth);

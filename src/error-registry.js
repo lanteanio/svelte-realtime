@@ -26,11 +26,25 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	LAZY_REGISTRATION: 'REALTIME-ERR-LAZY-REGISTRATION',
 	ADAPTER_VERSION_SKEW: 'REALTIME-ERR-ADAPTER-VERSION-SKEW',
 	SMOOTH_CUSTOM_SHOT_CONFIG: 'REALTIME-ERR-SMOOTH-CUSTOM-SHOT-CONFIG',
+	DEPLOYMENT_CAPABILITY: 'REALTIME-ERR-DEPLOYMENT-CAPABILITY',
 	SMOOTH_LEASE_ANSWER: 'REALTIME-ERR-SMOOTH-LEASE-ANSWER'
 });
 
 /** @type {ReadonlyArray<Readonly<RealtimeErrorDefinition>>} */
 export const REALTIME_ERROR_REGISTRY = Object.freeze([
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.DEPLOYMENT_CAPABILITY,
+		code: 'INTERNAL',
+		event: 'deployment.capability.missing',
+		messagePrefix: '[svelte-realtime] Required server capability is unavailable.',
+		cause: 'A framework operation needs an adapter plugin, authority or coordinator method, or an active server platform. The message names the missing capability and the reason field identifies the configuration.',
+		consequence: 'The operation fails with its existing INTERNAL response. The server reports each of the six configuration reasons once per loaded runtime.',
+		automaticRecovery: 'The operation can succeed after the required capability is installed or initialized. Restart the server to load a replacement dependency or authority factory.',
+		nextAction: 'Follow the instruction in the message to install the supported adapter or coordinator, or to initialize the server platform before publishing.',
+		sources: Object.freeze(['src/server/deployment-error.js']),
+		anchor: 'realtime-err-deployment-capability',
+		help: 'docs/errors.md#realtime-err-deployment-capability'
+	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT,
 		code: null,

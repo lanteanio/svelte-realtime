@@ -433,6 +433,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'If another source event arrived during the failed run, it recomputes immediately. Otherwise the next source event triggers a recompute.',
 		nextAction: 'Fix the compute error reported in the `error` attribute. Check that the source streams return data in the shape the derived function expects.'
 	}),
+	'deployment.capability.missing': Object.freeze({
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, crdt-plugin, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.',
+		consequence: 'The operation returns its typed INTERNAL error. Requests with the same configuration fault share one operator report in this runtime.',
+		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
+		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing.'
+	}),
 	'rpc.module.load-failed': Object.freeze({
 		cause: 'Loading the live module behind a called path threw, for example a syntax error saved in development or a module whose top level throws. A path whose handler is already loaded serves the call directly and never reaches this event.',
 		consequence: 'The call is answered INTERNAL_ERROR with a generic message; the load error stays on the server in the `error` attribute. Each distinct error message is reported once per path while fewer than 256 paths and messages are tracked; past that bound every failure is reported.',
