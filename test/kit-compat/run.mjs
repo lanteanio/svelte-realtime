@@ -41,6 +41,8 @@ for (const entry of knownFailures) {
 	assert.ok(entry.checks === null || (Array.isArray(entry.checks) && entry.checks.length), 'A known adapter failure names its checks or null');
 	assert.ok(typeof entry.signature === 'string' && entry.signature, 'A known adapter failure needs an error signature');
 }
+const probeSsr = args.includes('--ssr-optimize');
+assert.ok(!probeSsr || (kit === '2' && viteMajor === 'locked' && mode === 'dev' && !hmr), '--ssr-optimize requires the locked Kit 2 development fixture without --hmr');
 const driveCase = option('--drive-case', 'as-invoked');
 assert.ok(['as-invoked', 'lower'].includes(driveCase), '--drive-case must be lower');
 assert.ok(driveCase === 'as-invoked' || (process.platform === 'win32' && kit === '3'), '--drive-case requires Windows and Kit 3');
@@ -53,7 +55,7 @@ const { WebSocket } = requireFixture('ws');
 // npm scripts start Vite under the same spelling as the working directory.
 const vite = path.join(workdir, 'node_modules', 'vite', 'bin', 'vite.js');
 const reportPath = path.resolve(option('--report', path.join(root, 'test-results',
-	'kit-compat-' + kit + (viteMajor === '5' ? '-vite5' : '') + '-' + mode + (devtools ? '' : '-no-devtools') + '.json')));
+	'kit-compat-' + kit + (viteMajor === '5' ? '-vite5' : '') + '-' + mode + (devtools ? '' : '-no-devtools') + (probeSsr ? '-ssr-optimize' : '') + '.json')));
 // The fixtures install this checkout as a packed copy (npm ci --install-links),
 // so a run must refuse an installed copy whose source differs from the checkout.
 async function sourceHash(directory) {
@@ -69,6 +71,7 @@ const sourceDigest = await sourceHash(path.join(root, 'src'));
 assert.equal(await sourceHash(path.join(fixture, 'node_modules', 'svelte-realtime', 'src')), sourceDigest,
 	'The fixture has a stale svelte-realtime copy. Run npm ci --install-links in ' + fixture);
 const report = {
+	ssrOptimize: probeSsr,
 	kit, vite: requireFixture('vite/package.json').version, mode, devtools, hmr, adapterMode, driveCase,
 	startedAt: new Date().toISOString(),
 	sourceHash: sourceDigest,
@@ -76,7 +79,6 @@ const report = {
 };
 const readinessToken = randomUUID();
 const env = { ...process.env, KIT_COMPAT_SECRET: 'fixture-secret', KIT_COMPAT_SESSION: readinessToken, KIT_COMPAT_DEVTOOLS: String(devtools), KIT_COMPAT_ADAPTER: adapterMode, KIT_COMPAT_REPORT_ROOT: String(driveCase !== 'as-invoked') };
-const probeSsr = kit === '2' && viteMajor === 'locked' && mode === 'dev' && hmr;
 const ssrCache = path.join(fixture, 'node_modules', '.vite-ssr-' + readinessToken);
 if (probeSsr) env.KIT_COMPAT_SSR_CACHE = ssrCache;
 // The server masks a call to an unregistered path as FORBIDDEN by default.
@@ -281,7 +283,7 @@ async function restartServer(after) {
 	}
 }
 
-try {
+async function runFixture() {
 	const port = await availablePort();
 	origin = 'http://127.0.0.1:' + port;
 	if (mode === 'production') {
@@ -353,6 +355,7 @@ try {
 			assert.notEqual(after.optimized.picocolors.fileHash, before.optimized.picocolors.fileHash, 'The existing SSR entry was not rebuilt');
 			await render();
 		});
+		return;
 	}
 
 	if (hmr && adapterMode === 'default') {
@@ -712,6 +715,10 @@ try {
 		const unexpected = report.serverCloseCodes.filter(code => code !== 1001 && code !== 1012);
 		assert.deepEqual(unexpected, [], 'Server closes used codes the client warns about: ' + JSON.stringify(report.serverCloseCodes));
 	});
+}
+
+try {
+	await runFixture();
 	report.status = report.checks.some(entry => entry.status === 'known-adapter-failure') ? 'known-adapter-failure' : 'passed';
 } catch (error) {
 	report.status = 'failed';

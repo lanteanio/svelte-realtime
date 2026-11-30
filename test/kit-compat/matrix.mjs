@@ -36,6 +36,7 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 		{ mode: 'production', args: [] },
 		{ mode: 'dev', args: ['--hmr'] },
 		{ mode: 'dev', args: ['--no-devtools'] },
+		...(kit === '2' ? [{ mode: 'dev', args: ['--ssr-optimize'] }] : []),
 		...(kit === '3' ? ['wrapped', 'none'].map(adapter => ({ mode: 'dev', args: ['--hmr', '--adapter', adapter], adapter })) : []),
 		...(kit === '3' && process.platform === 'win32' ? [
 			{ mode: 'production', args: ['--drive-case', 'lower'], driveCase: 'lower' },
@@ -70,11 +71,13 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 			if (vite === '5') assert.match(report.vite, /^5\./, name + ' did not run Vite 5');
 			assert.equal(report.mode, variant.mode);
 			assert.equal(report.hmr, variant.args.includes('--hmr'));
+			assert.equal(report.ssrOptimize, variant.args.includes('--ssr-optimize'));
 			assert.equal(report.adapterMode, variant.adapter || 'default');
 			assert.equal(report.devtools, !variant.args.includes('--no-devtools'));
 			assert.equal(report.driveCase, variant.driveCase || 'as-invoked');
-			const expected = [...commonChecks];
-			if (kit === '2' && vite === 'locked' && variant.args.includes('--hmr')) expected.push('Kit 2 renders stream.load across cold SSR dependency optimization');
+			const expected = variant.args.includes('--ssr-optimize')
+				? ['server startup', 'cold WebSocket RPC before any page load', 'Kit 2 renders stream.load across cold SSR dependency optimization']
+				: [...commonChecks];
 			if (vite === '5' && variant.args.includes('--hmr')) expected.push('Vite 5 invalidates shared state after resolving a live handler');
 			if (variant.mode === 'production') expected.push('production build');
 			if (variant.driveCase) expected.push('Vite and SvelteKit spell the root differently');
