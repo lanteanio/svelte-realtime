@@ -445,6 +445,9 @@ export const state = {
 	/** @type {any} Dead-letter store for undeliverable outbound webhooks (null = capture off). */
 	webhookDeadLetter: null,
 
+	/** @type {import('svelte-adapter-uws/plugins/webhooks').WebhookAdmission | null} First-attempt webhook admission. */
+	webhookAdmission: null,
+
 	/** @type {any} Retry budget for outbound webhooks (null = unrationed). */
 	webhookBudget: null,
 

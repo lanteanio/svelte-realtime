@@ -229,6 +229,7 @@ const _liveMetrics = function metrics(registry, options = {}) {
 		idempotencyCapacity: registry.counter({ name: 'svelte_realtime_idempotency_capacity_total', help: 'In-process idempotency admissions at a capacity limit, replaced or rejected', labelNames: ['outcome'] }),
 		cronErrors: registry.counter({ name: 'svelte_realtime_cron_errors_total', help: 'Total cron errors', labelNames: ['path'] }),
 		assertions: registry.counter({ name: 'svelte_realtime_assertion_violations_total', help: 'Production-assertion violations by category', labelNames: ['category'] }),
+		webhookAdmissionDenied: registry.counter({ name: 'svelte_realtime_webhook_admission_denied_total', help: 'Outbound webhook deliveries refused before their first attempt' }),
 		deadLetterFailures: registry.counter({ name: 'svelte_realtime_webhook_dead_letter_failures_total', help: 'Failed webhook deliveries the dead-letter store could not persist' }),
 		..._registerBackgroundMetrics(registry)
 	};

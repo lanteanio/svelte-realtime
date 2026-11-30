@@ -101,7 +101,7 @@ export function _bgClock() {
  * Count one item that ran, and observe its run time when it was clocked.
  * @param {OwnKind} kind
  * @param {number} startedAt - from `_bgClock()`
- * @param {'ok' | 'error' | 'timeout'} result
+ * @param {'ok' | 'error' | 'timeout' | 'skipped'} result
  */
 export function _bgDone(kind, startedAt, result) {
 	const mi = state.metricsInstruments;

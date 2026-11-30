@@ -4,15 +4,15 @@
 // adapter's deliverWebhook. The control MECHANICS are covered by the adapter
 // plugin's own suite; here we prove realtime installs and passes them.
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createServer } from 'node:http';
-import { createRetryBudget, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
-import { configureWebhooks, getDeadLetter, realtime, live, __registerWebhookOut, _prepareHmr } from '../src/server.js';
+import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
+import { configureWebhooks, getDeadLetter, replayDeadLetter, setOperationalEventSink, realtime, live, __registerWebhookOut, _prepareHmr } from '../src/server.js';
 import { _fireWebhookOut } from '../src/server/webhook-out.js';
 import { state, _webhookOutById } from '../src/server/state.js';
 
 function reset() {
-	configureWebhooks({ deadLetter: false, budget: false, breaker: false });
+	configureWebhooks({ deadLetter: false, budget: false, breaker: false, admission: false });
 }
 
 /** A scripted loopback server so a delivery has a real socket to reach. */
@@ -64,6 +64,26 @@ describe('configureWebhooks({ budget, breaker }) wiring', () => {
 		expect(state.webhookBreaker).toBeNull();
 	});
 
+	it('validates, installs and disables first-attempt admission on both configuration paths', () => {
+		expect(() => configureWebhooks({ admission: {} })).toThrow(/take\(destination\)/);
+		realtime({ webhooks: { admission: true } });
+		const builtin = state.webhookAdmission;
+		expect(typeof builtin.take).toBe('function');
+		configureWebhooks({ admission: true });
+		expect(state.webhookAdmission).toBe(builtin);
+		const custom = { take: async () => false };
+		configureWebhooks({ admission: custom });
+		expect(state.webhookAdmission).toBe(custom);
+		configureWebhooks({ admission: true });
+		expect(state.webhookAdmission).not.toBe(custom);
+		expect(state.webhookAdmission.take('127.0.0.1:80')).toBe(true);
+		for (const off of [false, null]) {
+			configureWebhooks({ admission: true });
+			configureWebhooks({ admission: off });
+			expect(state.webhookAdmission).toBeNull();
+		}
+	});
+
 	it('is also wired from realtime({ webhooks })', () => {
 		realtime({ webhooks: { budget: true, breaker: true } });
 		expect(state.webhookBudget).not.toBeNull();
@@ -101,6 +121,72 @@ describe('_fireWebhookOut threads the controls into delivery', () => {
 			expect(srv.received).toEqual(['/hook', '/hook']);
 			expect(resolves).toBe(expectedResolves);
 		} finally { _prepareHmr(); }
+	});
+
+	it.each(['sync', 'async'])('keeps a refusal from the %s gate for replay and charges the pinned destination', async (mode) => {
+		const take = vi.fn(() => false);
+		const admission = { take: mode === 'async' ? async destination => take(destination) : take };
+		const breaker = { guard: vi.fn(), failure: vi.fn(), success: vi.fn() };
+		const onFailure = vi.fn();
+		configureWebhooks({ admission, breaker, deadLetter: true });
+		__registerWebhookOut('orders/wh', live.webhooks.outbound(['orders'], entry({ onFailure }).config));
+		try {
+			const registered = _webhookOutById.get('orders/wh');
+			await _fireWebhookOut(registered, 'orders', 'created', { id: 1 }, null);
+			expect(srv.received).toEqual([]);
+			expect(take).toHaveBeenCalledTimes(1);
+			expect(take.mock.calls[0][0]).toContain('127.0.0.1');
+			expect(breaker.failure).not.toHaveBeenCalled();
+			expect(breaker.success).not.toHaveBeenCalled();
+			expect(onFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: 'WEBHOOK_ADMISSION_DENIED' }), 'created', { id: 1 }, 0);
+			const [record] = getDeadLetter().list();
+			expect(record).toMatchObject({ webhookId: 'orders/wh', attempts: 0, error: expect.stringContaining('first-attempt allowance') });
+			expect(await replayDeadLetter({ ids: [record.id] })).toMatchObject({ replayed: 0, removed: 0 });
+			expect(srv.received).toEqual([]);
+			take.mockReturnValue(true);
+			expect(await replayDeadLetter({ ids: [record.id] })).toMatchObject({ replayed: 1, removed: 1 });
+			expect(take).toHaveBeenCalledTimes(3);
+			expect(srv.received).toEqual(['/hook']);
+			expect(getDeadLetter().list()).toEqual([]);
+			expect(breaker.success).toHaveBeenCalledOnce();
+		} finally { _prepareHmr(); }
+	});
+
+	it('uses the adapter verdict for a shared gate that returns zero or rejects', async () => {
+		const take = vi.fn().mockResolvedValueOnce(0).mockRejectedValueOnce(new Error('gate offline'));
+		const onFailure = vi.fn();
+		configureWebhooks({ admission: { take } });
+		const outbound = entry({ onFailure });
+		await _fireWebhookOut(outbound, 'orders', 'created', {}, null);
+		expect(srv.received).toEqual([]);
+		await _fireWebhookOut(outbound, 'orders', 'created', {}, null);
+		expect(srv.received).toEqual(['/hook']);
+		expect(onFailure).toHaveBeenCalledTimes(1);
+	});
+
+	it('reports a refusal once without a store and counts it separately from exhausted deliveries', async () => {
+		const onFailure = vi.fn();
+		const records = [];
+		const instruments = state.metricsInstruments;
+		const denied = vi.fn();
+		state.metricsInstruments = { ...instruments, webhookAdmissionDenied: { inc: denied } };
+		setOperationalEventSink(record => records.push(record));
+		try {
+			const admission = createWebhookAdmission({ capacity: 1, refillPerSec: 0 });
+			configureWebhooks({ admission });
+			const outbound = entry({ onFailure });
+			await _fireWebhookOut(outbound, 'orders', 'created', {}, null);
+			await _fireWebhookOut(outbound, 'orders', 'created', {}, null);
+			expect(srv.received).toEqual(['/hook']);
+			expect(getDeadLetter()).toBeNull();
+			expect(onFailure).toHaveBeenCalledTimes(1);
+			expect(records.map(record => record.event)).toEqual(['webhook.admission.denied']);
+			expect(records[0].attributes).toMatchObject({ webhookId: 'orders/wh', attempts: 0 });
+			expect(denied).toHaveBeenCalledTimes(1);
+		} finally {
+			setOperationalEventSink(null);
+			state.metricsInstruments = instruments;
+		}
 	});
 
 	it('an open breaker ejects the delivery to the DLQ without touching the network', async () => {

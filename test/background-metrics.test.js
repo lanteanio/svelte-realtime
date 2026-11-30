@@ -346,9 +346,30 @@ describe('outbound webhook and dead-letter queue', () => {
 			url, urlMode: 'off', retry, onFailure: (err, event, data, attempts) => failures.push(attempts)
 		}));
 		env.platform.publish(topic, 'created', { i: 1 });
-		for (let i = 0; i < 200 && total('webhook', 'ok') + total('webhook', 'error') === 0; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 200 && total('webhook', 'ok') + total('webhook', 'error') + total('webhook', 'skipped') === 0; i++) await new Promise((r) => setTimeout(r, 5));
 		return { failures, path: 'hooks/' + topic };
 	}
+
+	it('counts admission refusals separately on delivery and replay', async () => {
+		const events = [];
+		setOperationalEventSink(record => events.push(record));
+		configureWebhooks({ admission: { take: () => false }, deadLetter: true });
+		try {
+			const { failures } = await deliver(await endpoint({ status: 200 }), { attempts: 1 });
+			expect(failures).toEqual([0]);
+			expect(total('webhook', 'skipped')).toBe(1);
+			expect(total('webhook', 'error')).toBe(0);
+			expect(total('webhook', 'ok')).toBe(0);
+			expect(durations('webhook', 'skipped')).toHaveLength(1);
+			expect(metrics.count(EXHAUSTED, { kind: 'webhook' })).toBe(0);
+			const outcome = await replayDeadLetter();
+			expect(outcome.results[0].status).toBe('admission-denied');
+			expect(total('dlq', 'skipped')).toBe(1);
+			expect(total('dlq', 'error')).toBe(0);
+			expect(events.filter(record => record.event === 'webhook.admission.denied')).toHaveLength(2);
+			expect(events.find(record => record.event === 'webhook.dead-letter.replayed').attributes).toMatchObject({ admissionDenied: 1, failed: 0 });
+		} finally { configureWebhooks({ admission: false }); }
+	});
 
 	it('counts a delivery that used every attempt as exhausted', async () => {
 		setOperationalEventSink(() => {});

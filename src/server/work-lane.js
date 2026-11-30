@@ -48,6 +48,14 @@ export const WEBHOOK_MAX_QUEUED = 10000;
  * reporting its own error. No value a handler returns can equal it.
  */
 export const LANE_FAILED = Symbol('lane-failed');
+/** A job deliberately skipped before its first attempt. */
+export const LANE_SKIPPED = Symbol('lane-skipped');
+
+/** @param {unknown} value */
+function _jobResult(value) {
+	if (value === LANE_FAILED) return 'error';
+	return value === LANE_SKIPPED ? 'skipped' : 'ok';
+}
 
 /** Queue slots consumed at the front before the backing array is compacted. */
 const _COMPACT_AT = 1024;
@@ -96,7 +104,7 @@ const _MIN_TIMEOUT_MS = 100;
 /**
  * @param {'effect' | 'webhook'} kind
  * @param {{ maxConcurrent: number, maxQueued: number, overflow?: 'reject' | 'coalesce', metered?: boolean, timeoutMs?: number }} limits
- * @param {(a: any, b: any, c: any, d: any) => any} run - starts one job from its submitted arguments; a returned promise holds its slot until it settles. A result of `LANE_FAILED` counts the job as an error.
+ * @param {(a: any, b: any, c: any, d: any) => any} run - starts one job from its submitted arguments; a returned promise holds its slot until it settles. `LANE_FAILED` counts an error and `LANE_SKIPPED` counts work skipped before its first attempt.
  * @param {{ onError?: (err: unknown) => void, onReject?: (lane: WorkLane, a: any, b: any, c: any, d: any) => void, onOverflowEnded?: (lane: WorkLane, rejected: number) => void, onTimeout?: (lane: WorkLane, released: number) => void }} [hooks]
  *   `onError` hears a throw from `run` or the rejection of a promise it
  *   returned (the job then counts as an error); `onReject` hears each rejected job (`lane.rejected` is 1 for the first of
@@ -277,7 +285,7 @@ function _start(lane, a, b, c, d) {
 		const h = startedAt ? _handlers(lane, tick, startedAt) : lane.shared && lane.shared.tick === tick ? lane.shared : (lane.shared = _handlers(lane, tick, 0));
 		promise.then(h.ok, h.err);
 	} else {
-		_settle(lane, startedAt, result === LANE_FAILED ? 'error' : 'ok');
+		_settle(lane, startedAt, _jobResult(result));
 	}
 }
 
@@ -293,7 +301,7 @@ function _handlers(lane, tick, startedAt) {
 	return {
 		tick,
 		ok: (v) => {
-			if (tick < 0 || _releasePending(lane, tick)) _settle(lane, startedAt, v === LANE_FAILED ? 'error' : 'ok');
+			if (tick < 0 || _releasePending(lane, tick)) _settle(lane, startedAt, _jobResult(v));
 			else _abandonedSettled(lane);
 		},
 		err: (e) => {
@@ -376,7 +384,7 @@ function _deadlineTick(lane) {
 /**
  * @param {WorkLane} lane
  * @param {number} startedAt - 0 for a job that was not timed
- * @param {'ok' | 'error' | 'timeout'} result
+ * @param {'ok' | 'error' | 'timeout' | 'skipped'} result
  */
 function _settle(lane, startedAt, result) {
 	if (lane.metered && state.metricsInstruments) _bgDone(lane.kind, startedAt, result);

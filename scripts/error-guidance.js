@@ -535,6 +535,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None needed. The late `next()` is refused so the handler cannot run after the answer.',
 		nextAction: 'Fix the middleware at the logged path so it calls `next()` once, before deciding the answer, and does not defer it.'
 	}),
+	'webhook.admission.denied': Object.freeze({
+		cause: 'The configured webhook admission gate refused a first attempt for a destination address. The webhookId attribute identifies the registration.',
+		consequence: 'The receiver saw no request. The webhook reports zero attempts, and svelte_realtime_webhook_admission_denied_total counts the refusal. A configured dead-letter store retains the event. Without a store the event is dropped.',
+		automaticRecovery: 'Later deliveries and dead-letter replays check the gate again. Replaying a refused record leaves it in the store until delivery succeeds.',
+		nextAction: 'Check the destination allowance and recent traffic. Replay retained events with replayDeadLetter() once the gate admits them.'
+	}),
 	'webhook.dead-letter.key-unavailable': Object.freeze({
 		cause: 'An outbound webhook delivery failed and its idempotency key could not be determined for the dead-letter capture: the `idempotencyKey` callback threw or did not settle within `callbackTimeoutMs` (default 10 seconds). The `webhookId` attribute names the webhook.',
 		consequence: 'The failed event is captured once without a key. If that single write fails, the event is lost and `webhook.dead-letter.persist-failed` follows; a repeated capture of the same delivery is not merged with it.',
