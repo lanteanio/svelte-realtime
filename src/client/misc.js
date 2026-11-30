@@ -1,5 +1,5 @@
 // @ts-check
-import { _withCurrent, _peekCurrent, _canPeek, _currentVersion } from './current.js';
+import { _withCurrent, _peekCurrent, _canPeek, _currentVersion, _currentReader } from './current.js';
 import { connect as _connect } from 'svelte-adapter-uws/client';
 import { now, setTimer, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from './internal-state.js';
@@ -912,6 +912,8 @@ export function combine(...args) {
 	let sourceVersions;
 	let currentVersion = 0;
 	const cacheable = sources.every(_canPeek);
+	let readers;
+	let activeReader;
 
 	function compute(nextValues) {
 		const versions = cacheable ? sources.map(_currentVersion) : null;
@@ -923,7 +925,30 @@ export function combine(...args) {
 	}
 
 	function snapshot() {
-		if (cacheable) currentValue = compute(sources.map(_peekCurrent));
+		if (!cacheable) {
+			if (subCount > 0) {
+				// A reaction can retain the existing combination when its explicit
+				// subscriber leaves. A plain read touches none of the inputs.
+				activeReader ??= _currentReader({ subscribe });
+				return activeReader.current;
+			}
+			readers ??= sources.map(_currentReader);
+			// Each read tracks its own inputs in a reaction. A detached foreign
+			// store has to supply its value through a synchronous subscription.
+			const next = readers.map(reader => reader.current);
+			const tokens = next.map((value, i) => _canPeek(sources[i]) ? _currentVersion(sources[i]) : value);
+			const unchanged = sourceVersions && tokens.every((token, i) => {
+				if (!Object.is(token, sourceVersions[i])) return false;
+				// A foreign store can set the same object after mutating it.
+				return _canPeek(sources[i]) || token === null || (typeof token !== 'object' && typeof token !== 'function');
+			});
+			if (!unchanged) {
+				currentValue = compute(next);
+				sourceVersions = tokens;
+			}
+		} else {
+			currentValue = compute(sources.map(_peekCurrent));
+		}
 		return currentValue;
 	}
 
@@ -937,14 +962,14 @@ export function combine(...args) {
 
 	function startSources() {
 		let initializing = true;
-		sourceUnsubs = sources.map((source, i) => {
-			return source.subscribe((v) => {
+		for (let i = 0; i < sources.length; i++) {
+			sourceUnsubs[i] = sources[i].subscribe((v) => {
 				values[i] = v;
 				if (!initializing) {
 					notify();
 				}
 			});
-		});
+		}
 		initializing = false;
 		// Compute once after all sources have emitted their initial values
 		currentValue = compute(values);
@@ -952,26 +977,42 @@ export function combine(...args) {
 	}
 
 	function stopSources() {
-		for (const unsub of sourceUnsubs) unsub();
+		const unsubs = sourceUnsubs;
 		sourceUnsubs = [];
+		for (const unsub of unsubs) unsub();
 	}
 
-	return _withCurrent({
-		subscribe(sub) {
-			if (subCount++ === 0) {
-				startSources();
+	function subscribe(sub) {
+		if (subCount++ === 0) {
+			try { startSources(); }
+			catch (error) {
+				subCount--;
+				stopSources();
+				throw error;
 			}
-			subscribers.add(sub);
-			sub(currentValue);
-
-			return () => {
-				subscribers.delete(sub);
-				if (--subCount === 0) {
-					stopSources();
-				}
-			};
 		}
-	}, snapshot, () => { snapshot(); return currentVersion; });
+		const size = subscribers.size;
+		subscribers.add(sub);
+		if (subscribers.size === size) {
+			const duplicate = sub;
+			sub = value => duplicate(value);
+			subscribers.add(sub);
+		}
+		try { sub(currentValue); }
+		catch (error) {
+			subscribers.delete(sub);
+			if (--subCount === 0) stopSources();
+			throw error;
+		}
+		return () => {
+			if (!sub) return;
+			subscribers.delete(sub);
+			sub = null;
+			if (--subCount === 0) stopSources();
+		};
+	}
+
+	return _withCurrent({ subscribe }, snapshot, () => { snapshot(); return currentVersion; }, !cacheable);
 }
 
 /**

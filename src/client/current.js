@@ -2,7 +2,7 @@
 import * as stores from 'svelte/store';
 import { microtask } from '../client-runtime.js';
 
-/** Snapshots do not subscribe, including when another projection reads them. */
+/** Realtime sources expose cached snapshots to projections without a wire subscription. */
 const snapshots = new WeakMap();
 const ssrSnapshot = Symbol.for('svelte-realtime.ssr-snapshot');
 
@@ -17,6 +17,14 @@ export function _peekCurrent(store) { return snapshots.has(store) ? snapshots.ge
 
 /** A stream's token changes even when its data is updated in place. */
 export function _currentVersion(store) { return snapshots.has(store) ? snapshots.get(store).version() : store.current; }
+
+/** Foreign stores expose their value only through the Svelte subscription contract. */
+export function _currentReader(store) {
+	if (_canPeek(store)) return store;
+	return typeof stores.fromStore === 'function' ? stores.fromStore(store) : {
+		get current() { return stores.get(store); }
+	};
+}
 
 /** Read a private, in-memory store, never a transport-backed public store. */
 export function _localValue(store) {
@@ -35,14 +43,15 @@ export function _localValue(store) {
  * @param {T} store
  * @param {() => any} read
  * @param {() => any} [version]
+ * @param {boolean} [tracksInputs] Whether read already tracks its source stores in a Svelte reaction.
  * @returns {T & { readonly current: any }}
  */
-export function _withCurrent(store, read, version = read) {
+export function _withCurrent(store, read, version = read, tracksInputs = false) {
 	let bridge;
 	snapshots.set(store, { read, version });
 	Object.defineProperty(store, 'current', {
 		enumerable: true,
-		get() {
+		get: tracksInputs ? read : function () {
 			if (typeof stores.fromStore === 'function') {
 				bridge ??= stores.fromStore({
 					subscribe(run) {
