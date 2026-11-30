@@ -150,6 +150,7 @@ const EXPECTED_SCRIPTS = {
 	"verify:browser": "npm run test:e2e",
 	"verify:chaos": "npm run test:chaos",
 	"verify:pr": "npm run verify:unit && npm run verify:sim && npm run verify:devtools && npm run verify:scaffold",
+	"verify:kit": "npm run test:kit",
 	"verify:full": "npm run verify:pr && npm run verify:browser && npm run verify:chaos",
 	"smoke": "node scripts/smoke.js",
 	"check:links": "node scripts/check-links.js",

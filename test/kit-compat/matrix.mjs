@@ -74,6 +74,8 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 			assert.equal(report.devtools, !variant.args.includes('--no-devtools'));
 			assert.equal(report.driveCase, variant.driveCase || 'as-invoked');
 			const expected = [...commonChecks];
+			if (kit === '2' && vite === 'locked' && variant.args.includes('--hmr')) expected.push('Kit 2 renders stream.load across cold SSR dependency optimization');
+			if (vite === '5' && variant.args.includes('--hmr')) expected.push('Vite 5 invalidates shared state after resolving a live handler');
 			if (variant.mode === 'production') expected.push('production build');
 			if (variant.driveCase) expected.push('Vite and SvelteKit spell the root differently');
 			if (variant.args.includes('--hmr') && !variant.adapter) expected.push('cron keeps ticking after a hooks-only reload');

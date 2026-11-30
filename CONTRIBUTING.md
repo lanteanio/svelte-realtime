@@ -246,6 +246,7 @@ first dependency and browser downloads take longer. CI uses the same scripts.
 | Production lifecycle or shutdown hooks | `npm run test:lifecycle` | 1-3 minutes |
 | Cluster recovery or Redis routing | `npm run verify:chaos` | 5-20 minutes |
 | Every pull request | `npm run verify:pr` | 5-15 minutes |
+| SvelteKit integration and dev HMR | `npm run verify:kit` (install the locked fixtures as described in `test/kit-compat/README.md`) | Varies by platform |
 | Broad refactor | `npm run verify:full` | 10-30 minutes |
 | Release candidate | `npm run verify:release` | 15-45 minutes |
 | Native adapter delivery or batch wire | `npm run test:smooth-stack` | 1-3 minutes |

@@ -18,7 +18,7 @@ Run all browser and WebSocket combinations in sequence (ten, plus two
 lowercase-drive cases on Windows):
 
 ```sh
-npm run test:kit
+npm run verify:kit
 ```
 
 Run one combination while developing:
@@ -42,6 +42,12 @@ Each fixture installs this checkout as a packed copy, so repeat its
 `npm ci --install-links` after changing `src/`; the runner refuses a fixture
 whose installed copy differs from the checkout. All fixtures use
 svelte-adapter-uws 0.6.0-next.97 from the registry.
+
+The default Kit 2 development run renders a server route that calls a stream's
+`.load()` before and after the SSR optimizer discovers a late dependency. The
+report records the changed dependency URL hash and the rebuilt entry's file
+hash. The Vite 5 run resolves the live handler, edits its shared state module,
+and checks that HTTP and WebSocket both return the same new instance ID.
 
 The runner uses each fixture's own Vite binary and an OS-assigned port.
 Readiness requires the fixture's `/readiness.json` route to return the spawned
