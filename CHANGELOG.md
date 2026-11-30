@@ -26,6 +26,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: combined values from ordinary Svelte stores.** Reading `combine(...).current` before the first subscription or after the last subscriber leaves now gives the latest value of each ordinary Svelte input, so a view that combines writable stores picks up changes made while it was closed and can include a realtime stream without opening a wire subscription.
+  - **Affects:** Applications combining foreign Svelte stores with `combine()`.
+  - **Action:** None.
+  - **Requires:** A client from this release.
+  - **Compatibility:** Detached reads briefly subscribe to ordinary inputs. Realtime streams keep their cached reads.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: scoped stream and channel subscribes.** `live.scoped(predicate, stream)`, `live.scoped(predicate, live.channel(...))` and `live.stream(topic, live.scoped(predicate, loader))` run the predicate before the socket joins the topic, so a connection the predicate refuses no longer receives a channel's publishes, a replay-buffer resume, a `delta` diff or a `delta.fromSeq` answer.
   - **Affects:** Applications that wrap a `live.stream`, a `live.channel` or a stream loader in `live.scoped`.
   - **Action:** None.
@@ -49,6 +55,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- A detached `combine().current` reads ordinary Svelte inputs through their store contract. It combines them with the current values of any realtime inputs, whose wire subscriptions stay idle.
 - `live.scoped(predicate, fn)` around a stream or a channel installs the predicate as the stream's subscribe-time access filter, after any `access` the wrapped stream declares. The predicate used to run only inside the loader, and the stream subscribe called the loader after the socket had joined the topic and after the answers that skip it: a channel subscribe, a replay-buffer resume, a `delta.version` or `delta.diff` answer and a `delta.fromSeq` bridge. A connection the predicate refused got those answers and stayed subscribed, and on the loader path its socket was on the topic until the loader threw. The predicate now runs once per subscribe with the validated stream args; the loader that follows skips its own check for the ctx and args the filter just admitted. The record that lets the loader skip its check is dropped when the subscribe settles, so it never outlives the call. Every other loader call, a background reload under a copy of a subscriber's ctx or a direct call from server code, still checks the predicate, and a reload it refuses publishes nothing. `.load()` on the server runs it the same way. The stream's own `access` runs first, then nested `live.scoped` predicates from the outermost in, also with `pipe`, `live.gate` or `live.breaker` between them. A loader wrapped in `live.scoped` and passed to `live.stream` had the same gap; `live.stream` now finds its scoped layers through the wrappers' `__wrappedFn` chain and checks them at subscribe, after the stream's `access`. A predicate that throws fails the subscribe like a throwing `access` (a `LiveError` keeps its code, anything else answers `INTERNAL_ERROR`) and no longer reaches the stream's `onError`. The type declarations type `live.channel()` as the callable it is, so `live.scoped` accepts one.
 
 ## [0.6.0-next.92] - 2026-11-06

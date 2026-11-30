@@ -1,4 +1,4 @@
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { resolve, dirname, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -13,6 +13,92 @@ import { live } from 'svelte-realtime/server';
 export const room = live.room({ topic: (ctx, id) => 'room:' + id, init: () => [], presence: ctx => ({ key: ctx.user.id }), cursors: true, owner: true });
 export const multi = live.multiplayer({ topic: (ctx, id) => 'multi:' + id, init: () => [], presence: ctx => ({ key: ctx.user.id }), cursors: true, owner: true, reactions: true });
 `;
+
+it('reads ordinary Svelte inputs before subscribing and after detaching', async () => {
+	const { writable } = await import('svelte/store');
+	const { combine } = await import('../src/client.js');
+	let starts = 0;
+	let stops = 0;
+	const a = writable(1, () => {
+		starts++;
+		return () => { stops++; };
+	});
+	const b = writable(2);
+	const sum = combine(a, b, (x, y) => x + y);
+	expect(sum.current).toBe(3);
+	expect([starts, stops]).toEqual([1, 1]);
+	const seen = [];
+	const stop = sum.subscribe(value => seen.push(value));
+	a.set(2);
+	expect(seen).toEqual([3, 4]);
+	stop();
+	a.set(3);
+	expect(sum.current).toBe(5);
+	expect(seen).toEqual([3, 4]);
+
+	const row = { n: 1 };
+	const item = writable(row);
+	const product = combine(item, sum, (value, total) => value.n * total);
+	expect(product.current).toBe(5);
+	row.n = 2;
+	item.set(row);
+	expect(product.current).toBe(10);
+});
+
+it('reads an active combination without resubscribing its foreign inputs', async () => {
+	const { writable } = await import('svelte/store');
+	const { combine } = await import('../src/client.js');
+	const source = writable(1);
+	const subscribe = vi.fn(run => source.subscribe(run));
+	const result = combine({ subscribe }, writable(2), (x, y) => x + y);
+	const stop = result.subscribe(() => {});
+	expect(result.current).toBe(3);
+	source.set(3);
+	expect(result.current).toBe(5);
+	expect(subscribe).toHaveBeenCalledTimes(1);
+	stop();
+});
+
+it('releases inputs when starting a combination fails', async () => {
+	const { writable } = await import('svelte/store');
+	const { combine } = await import('../src/client.js');
+	const stopSource = vi.fn();
+	const first = writable(1, () => stopSource);
+	let failInput = true;
+	const second = { subscribe(run) {
+		if (failInput) throw new Error('input unavailable');
+		run(2);
+		return () => {};
+	} };
+	const result = combine(first, second, (x, y) => {
+		if (x < 2) throw new Error('projection unavailable');
+		return x + y;
+	});
+	expect(() => result.subscribe(() => {})).toThrow('input unavailable');
+	expect(stopSource).toHaveBeenCalledTimes(1);
+	failInput = false;
+	expect(() => result.subscribe(() => {})).toThrow('projection unavailable');
+	expect(stopSource).toHaveBeenCalledTimes(2);
+	first.set(3);
+	expect(result.current).toBe(5);
+	expect(() => result.subscribe(() => { throw new Error('reader failed'); })).toThrow('reader failed');
+	const observed = vi.fn();
+	const stop = result.subscribe(observed);
+	const secondStop = result.subscribe(observed);
+	observed.mockClear();
+	first.set(4);
+	expect(observed.mock.calls).toEqual([[6], [6]]);
+	stop();
+	stop();
+	first.set(5);
+	expect(observed.mock.calls).toEqual([[6], [6], [7]]);
+	secondStop();
+	const fresh = result.subscribe(observed);
+	stop();
+	first.set(6);
+	expect(observed).toHaveBeenLastCalledWith(8);
+	fresh();
+});
 
 it('reads every client store through current with real Svelte effects and no cold wire subscriptions', () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
@@ -67,6 +153,12 @@ let projections = 0;
 let combinations = 0;
 const mapped = stream.map(row => { projections++; return row.value; });
 const combined = client.combine(mapped, client.pendingMutations, (rows, pending) => { combinations++; return { rows, pending }; });
+const { writable } = await import('svelte/store');
+const factor = writable(2);
+const weighted = client.combine(mapped, factor, (rows, n) => rows[0] * n);
+assert.equal(weighted.current, 4);
+factor.set(3);
+assert.equal(weighted.current, 6);
 const conditional = stream.when(true);
 const events = client.onDerived(value => 'derived:' + value, client.status);
 const stores = { stream, mapped, combined, conditional, error: stream.error, streamStatus: stream.status, pending: stream.pending, phase: stream.phase,
@@ -125,7 +217,6 @@ assert.equal(observers.uploading.values.at(-1), true);
 assert.equal(observers.health.values.at(-1), 'degraded');
 assert.equal(observers.degradation.values.at(-1).mitigation.retryAfterMs, 2000);
 assert.equal(observers.events.values.at(-1).data.value, 1);
-const { writable } = await import('svelte/store');
 const foreign = writable(1);
 foreign.current = 1;
 const wrapped = client.createReactiveStream(foreign);
@@ -136,8 +227,10 @@ await tick();
 assert.equal(foreignObserver.values.at(-1), 2, 'foreign current properties do not bypass the reactive bridge');
 foreignObserver.stop();
 const foreignCombined = client.combine(foreign, client.uploading, value => value);
+const explicitForeign = foreignCombined.subscribe(() => {});
 const foreignCombination = watch(() => foreignCombined.current);
 await tick();
+explicitForeign();
 foreign.set(3);
 await tick();
 assert.equal(foreignCombination.values.at(-1), 3, 'foreign snapshots do not suppress subscription updates');

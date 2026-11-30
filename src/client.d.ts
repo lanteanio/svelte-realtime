@@ -954,7 +954,8 @@ export function onPush<TData = any, TReply = any>(
 
 /**
  * Combine multiple stores into a single derived store.
- * When any source updates, the combining function re-runs.
+ * When any source updates, the combining function re-runs. A detached `.current`
+ * read uses realtime snapshots and briefly subscribes to ordinary Svelte inputs.
  *
  * @example
  * ```js
