@@ -5870,6 +5870,30 @@ export type DeadLetterCapture = Omit<DeadLetterRecord, 'id' | 'key'> & {
 	startedAt?: number;
 };
 
+/** A bounded keyset read over retained dead-letter records. */
+export interface DeadLetterPageOptions {
+	/** Match this exact topic; omitted means all topics. */
+	topic?: string;
+	/** Candidate records to examine, 1 to 1000. Default 100. */
+	limit?: number;
+	/**
+	 * Combined payload size one page may return, 1 to 67108864 bytes, charged
+	 * as the UTF-8 length of each payload's JSON text. Default 1048576. The
+	 * first record of a page is exempt, so a record larger than the budget is
+	 * returned alone.
+	 */
+	maxBytes?: number;
+	/** Opaque continuation from this store and topic. Omit or pass null to start. */
+	after?: string | null;
+}
+
+export interface DeadLetterPage {
+	/** Retained candidates in descending (failedAt, id) order. */
+	records: DeadLetterRecord[];
+	/** Continue even when records is empty; null means this traversal has ended. */
+	next: string | null;
+}
+
 /** Storage interface for dead-lettered outbound-webhook events. */
 export interface DeadLetterStore {
 	/**
@@ -5891,6 +5915,22 @@ export interface DeadLetterStore {
 	remove(id: string): boolean | Promise<boolean>;
 	count(filter?: { topic?: string }): number | Promise<number>;
 	list(filter?: { topic?: string; limit?: number }): DeadLetterRecord[] | Promise<DeadLetterRecord[]>;
+	/**
+	 * Optional indexed continuation. Examines at most `limit` candidate records
+	 * and returns at most `maxBytes` of payload (or one larger record), including
+	 * when filtering by topic. Missing or expired candidates count against
+	 * `limit`; an empty result may carry `next`. A cursor keeps the
+	 * last examined key, so removal of that record does not lose older records.
+	 * This is not a snapshot: inserts above the boundary appear on a fresh traversal.
+	 * Malformed or wrong-store/topic cursors and invalid limits or byte budgets
+	 * reject with a TypeError that carries `code: 'INVALID_REQUEST'`: the admin
+	 * route answers that as a bad request with its message. Any other failure,
+	 * a TypeError without the code included, fails the request. See
+	 * docs/dead-letter-store.md.
+	 * Stores without this method keep `list`; callers must not emulate continuation
+	 * with offsets or an increasing list limit.
+	 */
+	page?(filter?: DeadLetterPageOptions): DeadLetterPage | Promise<DeadLetterPage>;
 	summary(): DeadLetterSummary | Promise<DeadLetterSummary>;
 	/**
 	 * Right-to-erasure purge: drop every record whose capture-time userId
@@ -5920,6 +5960,7 @@ export interface MemoryDeadLetterStore extends DeadLetterStore {
 	remove(id: string): boolean;
 	count(filter?: { topic?: string }): number;
 	list(filter?: { topic?: string; limit?: number }): DeadLetterRecord[];
+	page(filter?: DeadLetterPageOptions): DeadLetterPage;
 	summary(): DeadLetterSummary;
 	purgeUser(tenantId: string | null, userId: string): number;
 	clear(): void;

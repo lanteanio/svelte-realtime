@@ -8,7 +8,8 @@
 // `configureWebhooks({ deadLetter })`. A cluster deployment passes a durable
 // store instance (Redis / Postgres) with the same interface.
 
-import { now, monotonicNow } from '../shared/runtime.js';
+import { createHash } from 'node:crypto';
+import { now, monotonicNow, randomUuid } from '../shared/runtime.js';
 import { _TENANT_TOPIC_NS, _topicInTenant } from './tenant.js';
 
 // A forget tombstone lives long enough to catch a webhook delivery that was
@@ -37,6 +38,102 @@ function _topicScope(topic) {
 }
 
 const _MAX_KEY_LENGTH = 256;
+const _PAGE_DEFAULT_LIMIT = 100;
+export const _PAGE_MAX_LIMIT = 1000;
+const _PAGE_DEFAULT_BYTES = 1048576;
+export const _PAGE_MAX_BYTES = 67108864;
+
+/** @typedef {{ id: string, failedAt: number, topic: string }} DeadLetterPosition */
+/** @typedef {DeadLetterPosition & { record: DeadLetterRecord }} DeadLetterEntry */
+/** @typedef {{ values: DeadLetterPosition[], start: number }} DeadLetterIndex */
+const _EMPTY_POSITION = { id: '', failedAt: 0, topic: '' };
+
+/** @param {DeadLetterPosition} a @param {DeadLetterPosition} b */
+function _comparePosition(a, b) {
+	if (a.failedAt !== b.failedAt) return a.failedAt < b.failedAt ? -1 : 1;
+	if (a.id.length !== b.id.length) return a.id.length - b.id.length;
+	return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+}
+
+/** @param {DeadLetterIndex} index @param {DeadLetterPosition} position */
+function _positionAt(index, position) {
+	let low = index.start;
+	let high = index.values.length;
+	while (low < high) {
+		const mid = low + ((high - low) >>> 1);
+		if (_comparePosition(index.values[mid], position) < 0) low = mid + 1;
+		else high = mid;
+	}
+	return low;
+}
+
+/** @param {DeadLetterIndex} index @param {DeadLetterPosition} position */
+function _insertPosition(index, position) {
+	const values = index.values;
+	if (values.length === index.start || _comparePosition(values[values.length - 1], position) < 0) values.push(position);
+	else values.splice(_positionAt(index, position), 0, position);
+}
+
+/** @param {DeadLetterIndex} index @param {DeadLetterPosition} position */
+function _removePosition(index, position) {
+	const values = index.values;
+	if (values[index.start] === position) {
+		// Release erased payload references immediately without moving every
+		// retained position on each capacity eviction.
+		values[index.start++] = _EMPTY_POSITION;
+		if (index.start === values.length) {
+			values.length = 0;
+			index.start = 0;
+		} else if (index.start >= 1024 && index.start * 2 >= values.length) {
+			index.values = values.slice(index.start);
+			index.start = 0;
+		}
+	} else if (values[values.length - 1] === position) values.pop();
+	else values.splice(_positionAt(index, position), 1);
+}
+
+/**
+ * What a page charges for a retained payload: the UTF-8 length of its JSON
+ * text. The store keeps payloads as live values that their owner can still
+ * change, so a page measures each one when it reads it and a capture pays
+ * nothing. A payload whose serialization throws (a cycle, a BigInt, a
+ * throwing toJSON) has no finite size and never shares a page; one with no
+ * JSON text (undefined, a function, a symbol) is charged nothing.
+ * @param {unknown} data
+ */
+function _payloadBytes(data) {
+	let text;
+	try { text = JSON.stringify(data); } catch { return Infinity; }
+	return text === undefined ? 0 : Buffer.byteLength(text);
+}
+
+/**
+ * Remove a set of positions from an index in one pass.
+ * @param {DeadLetterIndex} index @param {Set<DeadLetterPosition>} gone
+ */
+function _removePositions(index, gone) {
+	const kept = [];
+	for (let i = index.start; i < index.values.length; i++) {
+		if (!gone.has(index.values[i])) kept.push(index.values[i]);
+	}
+	index.values = kept;
+	index.start = 0;
+}
+
+/**
+ * The error for an argument `page` refuses. The code sets it apart from a
+ * TypeError a storage driver raises on its own (a failed fetch, a missing
+ * method), which is a failure of the store and not of the request.
+ * @param {string} message
+ */
+function _refused(message) {
+	return Object.assign(new TypeError(message), { code: 'INVALID_REQUEST' });
+}
+
+/** @param {string | undefined} topic */
+function _pageScope(topic) {
+	return topic === undefined ? null : createHash('sha256').update(JSON.stringify(topic)).digest('hex');
+}
 
 /**
  * The store-wide identity of a capture key: keys are scoped to their webhook
@@ -130,8 +227,16 @@ export function createDeadLetterStore(options = {}) {
 	// records are not user-purgeable (same contract as the durable stores'
 	// forgetUserId option).
 	const forgetUserId = options.forgetUserId;
-	/** @type {Map<string, DeadLetterRecord>} insertion-ordered */
+	/** @type {Map<string, DeadLetterEntry>} insertion-ordered */
 	const records = new Map();
+	// Both indexes hold the entries themselves, ordered by (failedAt, id). A
+	// page seeks directly to its boundary and never reads another topic's
+	// records or earlier pages.
+	/** @type {DeadLetterIndex} */
+	const ordered = { values: [], start: 0 };
+	/** @type {Map<string, DeadLetterIndex>} */
+	const byTopic = new Map();
+	const pageIdentity = randomUuid();
 	/** @type {Map<string, string>} scoped capture key -> its record id */
 	const keys = new Map();
 	let seq = 0;
@@ -154,16 +259,51 @@ export function createDeadLetterStore(options = {}) {
 	function _expire() {
 		if (!ttlMs) return;
 		const cutoff = now() - ttlMs;
-		for (const [id, rec] of records) {
-			if (rec.failedAt < cutoff) _drop(id, rec);
+		/** @type {DeadLetterEntry[] | undefined} */
+		let expired;
+		for (const rec of records.values()) {
+			if (rec.failedAt < cutoff) (expired ??= []).push(rec);
+		}
+		if (expired) _dropMany(expired);
+	}
+
+	// A single removal goes through here and several at once through
+	// `_dropMany`; both release the capture key with the record, so a key
+	// never outlives it.
+	/** @param {string} id @param {DeadLetterEntry} entry */
+	function _drop(id, entry) {
+		records.delete(id);
+		if (entry.record.key !== null) keys.delete(_scopedKey(entry.record.webhookId, entry.topic, entry.record.key));
+		_removePosition(ordered, entry);
+		const topicIndex = byTopic.get(entry.topic);
+		if (topicIndex) {
+			_removePosition(topicIndex, entry);
+			if (topicIndex.values.length === topicIndex.start) byTopic.delete(entry.topic);
 		}
 	}
 
-	// Every removal path goes through here so a key never outlives its record.
-	/** @param {string} id @param {DeadLetterRecord} rec */
-	function _drop(id, rec) {
-		records.delete(id);
-		if (rec.key !== null) keys.delete(_scopedKey(rec.webhookId, rec.topic, rec.key));
+	// Removing several records moves the rest of each index once, not once per
+	// record: an erasure or an expiry sweep can match a large share of the queue.
+	/** @param {DeadLetterEntry[]} entries */
+	function _dropMany(entries) {
+		if (entries.length === 1) {
+			_drop(entries[0].id, entries[0]);
+			return;
+		}
+		const gone = new Set(entries);
+		const topics = new Set();
+		for (const entry of entries) {
+			records.delete(entry.id);
+			if (entry.record.key !== null) keys.delete(_scopedKey(entry.record.webhookId, entry.topic, entry.record.key));
+			topics.add(entry.topic);
+		}
+		_removePositions(ordered, gone);
+		for (const topic of topics) {
+			const topicIndex = byTopic.get(topic);
+			if (!topicIndex) continue;
+			_removePositions(topicIndex, gone);
+			if (topicIndex.values.length === 0) byTopic.delete(topic);
+		}
 	}
 
 	// Drop tombstones older than the window: any delivery in flight across such an
@@ -242,12 +382,17 @@ export function createDeadLetterStore(options = {}) {
 				data: rec.data,
 				attempts: rec.attempts | 0,
 				error: rec.error,
-				failedAt: typeof rec.failedAt === 'number' ? rec.failedAt : now(),
+				failedAt: Number.isFinite(rec.failedAt) ? rec.failedAt : now(),
 				traceContext: rec.traceContext ?? null,
 				userId,
 				key
 			};
-			records.set(id, record);
+			const position = { id, failedAt: record.failedAt, topic: record.topic, record };
+			records.set(id, position);
+			_insertPosition(ordered, position);
+			let topicIndex = byTopic.get(record.topic);
+			if (!topicIndex) byTopic.set(record.topic, topicIndex = { values: [], start: 0 });
+			_insertPosition(topicIndex, position);
 			if (key !== null) keys.set(_scopedKey(record.webhookId, record.topic, key), id);
 			while (records.size > max) {
 				const oldest = records.entries().next().value;
@@ -260,7 +405,7 @@ export function createDeadLetterStore(options = {}) {
 		/** @param {string} id @returns {DeadLetterRecord | null} */
 		get(id) {
 			_expire();
-			return records.get(id) || null;
+			return records.get(id)?.record || null;
 		},
 
 		/** @param {string} id @returns {boolean} */
@@ -307,14 +452,12 @@ export function createDeadLetterStore(options = {}) {
 			if (users === undefined) purgedAt.set(scope, users = new Map());
 			users.set(userId, monotonicNow());
 			_sweepTombstones();
-			let n = 0;
-			for (const [id, rec] of records) {
-				if (rec.userId === userId && _topicInTenant(tenantId, rec.topic)) {
-					_drop(id, rec);
-					n++;
-				}
+			const matched = [];
+			for (const rec of records.values()) {
+				if (rec.record.userId === userId && _topicInTenant(tenantId, rec.topic)) matched.push(rec);
 			}
-			return n;
+			if (matched.length > 0) _dropMany(matched);
+			return matched.length;
 		},
 
 		/**
@@ -342,9 +485,82 @@ export function createDeadLetterStore(options = {}) {
 			const all = [...records.values()];
 			const out = [];
 			for (let i = all.length - 1; i >= 0 && out.length < limit; i--) {
-				if (filter.topic === undefined || all[i].topic === filter.topic) out.push(all[i]);
+				if (filter.topic === undefined || all[i].topic === filter.topic) out.push(all[i].record);
 			}
 			return out;
+		},
+
+		/**
+		 * Examine at most `limit` candidates in descending (failedAt, id) order
+		 * and return at most `maxBytes` of payload. Expired candidates count
+		 * against `limit`, so an empty page can still have a continuation.
+		 * @param {{ topic?: string, limit?: number, maxBytes?: number, after?: string | null }} [filter]
+		 * @returns {{ records: DeadLetterRecord[], next: string | null }}
+		 */
+		page(filter = {}) {
+			const limit = filter.limit === undefined ? _PAGE_DEFAULT_LIMIT : filter.limit;
+			if (!Number.isInteger(limit) || limit < 1 || limit > _PAGE_MAX_LIMIT) {
+				throw _refused('dead-letter: page limit must be an integer from 1 to ' + _PAGE_MAX_LIMIT);
+			}
+			const maxBytes = filter.maxBytes === undefined ? _PAGE_DEFAULT_BYTES : filter.maxBytes;
+			if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > _PAGE_MAX_BYTES) {
+				throw _refused('dead-letter: page maxBytes must be an integer from 1 to ' + _PAGE_MAX_BYTES);
+			}
+			if (filter.topic !== undefined && typeof filter.topic !== 'string') {
+				throw _refused('dead-letter: page topic must be a string');
+			}
+			const scope = _pageScope(filter.topic);
+			/** @type {DeadLetterPosition | null} */
+			let boundary = null;
+			if (filter.after != null) {
+				const token = filter.after;
+				let cursor;
+				if (typeof token === 'string' && token.length > 0 && token.length <= 4096 && /^[A-Za-z0-9_-]+$/.test(token)) {
+					try { cursor = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')); } catch { /* invalid cursor */ }
+				}
+				if (!Array.isArray(cursor) || cursor.length !== 5 || cursor[0] !== 1 || cursor[1] !== pageIdentity || cursor[2] !== scope ||
+					!Array.isArray(cursor[3]) || cursor[3].length !== 2 || !Number.isFinite(cursor[3][0]) ||
+					typeof cursor[3][1] !== 'string' || !/^[1-9][0-9]*$/.test(cursor[3][1]) || cursor[4] !== 'desc') {
+					throw _refused('dead-letter: invalid page cursor for this store and topic');
+				}
+				boundary = { failedAt: cursor[3][0], id: cursor[3][1], topic: filter.topic ?? '' };
+			}
+			const index = filter.topic === undefined ? ordered : byTopic.get(filter.topic) ?? { values: [], start: 0 };
+			const end = boundary ? _positionAt(index, boundary) : index.values.length;
+			const start = Math.max(index.start, end - limit);
+			const cutoff = ttlMs ? now() - ttlMs : -Infinity;
+			const out = [];
+			let used = 0;
+			// Index of the oldest candidate this call examined.
+			let stop = start;
+			for (let i = end - 1; i >= start; i--) {
+				const position = index.values[i];
+				if (position.failedAt < cutoff) continue;
+				const entry = records.get(position.id);
+				if (!entry) continue;
+				// The payload is read once per record and call: the record is
+				// copied first and measured from the copy.
+				const copy = { ...entry.record, id: position.id, failedAt: position.failedAt, topic: position.topic };
+				const bytes = _payloadBytes(copy.data);
+				// The first record of a page is exempt from the byte budget: a
+				// record larger than the budget is returned alone, so a traversal
+				// always moves past it. The candidate that would overrun the
+				// budget has been measured but is not returned, and the cursor
+				// stops before it, so it opens the next page.
+				if (out.length > 0 && used + bytes > maxBytes) {
+					stop = i + 1;
+					break;
+				}
+				used += bytes;
+				out.push(copy);
+			}
+			// Retain the key, not an offset or a reference to the boundary record:
+			// removals and newer insertions between calls do not shift the cursor.
+			const last = stop < end ? index.values[stop] : null;
+			const next = stop > index.start && last
+				? Buffer.from(JSON.stringify([1, pageIdentity, scope, [last.failedAt, last.id], 'desc'])).toString('base64url')
+				: null;
+			return { records: out, next };
 		},
 
 		/**
@@ -368,6 +584,9 @@ export function createDeadLetterStore(options = {}) {
 
 		clear() {
 			records.clear();
+			ordered.values.length = 0;
+			ordered.start = 0;
+			byTopic.clear();
 			keys.clear();
 			purgedAt.clear();
 		}

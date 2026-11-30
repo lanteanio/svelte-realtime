@@ -399,6 +399,8 @@ describe('admin /dlq commands', () => {
 		const off = await admin(new Request('http://x/__realtime/dlq'));
 		expect(off.status).toBe(200);
 		expect(await off.json()).toMatchObject({ enabled: false, total: 0 });
+		// A listing with no store ends at once for a caller that follows `next`.
+		expect(await (await admin(new Request('http://x/__realtime/dlq/orders'))).json()).toEqual({ enabled: false, topic: 'orders', count: 0, records: [], next: null });
 		// on, with a record
 		configureWebhooks({ deadLetter: true });
 		getDeadLetter().add({ webhookId: 'w', topic: 'orders', event: 'e', data: 1, attempts: 3, error: 'x', failedAt: 1 });
@@ -408,6 +410,200 @@ describe('admin /dlq commands', () => {
 		const body = await list.json();
 		expect(body.count).toBe(1);
 		expect(body.records[0]).toMatchObject({ topic: 'orders', event: 'e' });
+	});
+
+	it('GET /dlq/<topic> answers bounded pages with a continuation', async () => {
+		configureWebhooks({ deadLetter: true });
+		const store = getDeadLetter();
+		const added = [1, 2, 3, 4, 5].map((failedAt) => store.add({ webhookId: 'w', topic: 'orders', event: 'e', data: 'x'.repeat(98), attempts: 3, error: 'x', failedAt }));
+		store.add({ webhookId: 'w', topic: 'refunds', event: 'e', data: 1, attempts: 3, error: 'x', failedAt: 9 });
+		const admin = adminFor(() => true);
+		const get = async (query) => (await admin(new Request('http://x/__realtime/dlq/orders' + query))).json();
+		const first = await get('?limit=2');
+		expect(first).toMatchObject({ enabled: true, topic: 'orders', count: 5 });
+		expect(first.records.map((value) => value.id)).toEqual([added[4], added[3]]);
+		expect(typeof first.next).toBe('string');
+		const second = await get('?limit=2&after=' + encodeURIComponent(first.next));
+		expect(second.records.map((value) => value.id)).toEqual([added[2], added[1]]);
+		const third = await get('?limit=2&after=' + encodeURIComponent(second.next));
+		expect(third.records.map((value) => value.id)).toEqual([added[0]]);
+		expect(third.next).toBeNull();
+		// The byte budget ends a page before the record that would pass it.
+		const budgeted = await get('?maxBytes=250');
+		expect(budgeted.records.map((value) => value.id)).toEqual([added[4], added[3]]);
+		expect(typeof budgeted.next).toBe('string');
+		// No query: the default page holds all five and ends the listing.
+		const all = await get('');
+		expect(all.records).toHaveLength(5);
+		expect(all.next).toBeNull();
+	});
+
+	it('GET /dlq/<topic> answers 400 for a limit or byte budget out of range and for a refused cursor', async () => {
+		configureWebhooks({ deadLetter: true });
+		getDeadLetter().add({ webhookId: 'w', topic: 'orders', event: 'e', data: 1, attempts: 3, error: 'x', failedAt: 1 });
+		const admin = adminFor(() => true);
+		for (const query of ['?limit=0', '?limit=1001', '?limit=abc', '?limit=', '?limit=2.5', '?limit=-1', '?limit=+5', '?limit=%205', '?limit=1000000000000000', '?limit=9999999999999999', '?maxBytes=0', '?maxBytes=67108865', '?maxBytes=1e3', '?after=', '?after=garbage']) {
+			const res = await admin(new Request('http://x/__realtime/dlq/orders' + query));
+			expect(res.status, query).toBe(400);
+			expect(await res.json()).toMatchObject({ error: 'bad request' });
+		}
+		// Leading zeros spell the same integer; the first of a repeated parameter counts.
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=007'))).status).toBe(200);
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=5&limit=0'))).status).toBe(200);
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=0&limit=5'))).status).toBe(400);
+		// A cursor belongs to its topic.
+		getDeadLetter().add({ webhookId: 'w', topic: 'orders', event: 'e', data: 2, attempts: 3, error: 'x', failedAt: 2 });
+		const first = await (await admin(new Request('http://x/__realtime/dlq/orders?limit=1'))).json();
+		const other = await admin(new Request('http://x/__realtime/dlq/refunds?after=' + encodeURIComponent(first.next)));
+		expect(other.status).toBe(400);
+	});
+
+	it('GET /dlq/<topic> lists the first records of a store without page, with no continuation', async () => {
+		const inner = createDeadLetterStore();
+		const { page: _page, ...unpaged } = inner;
+		configureWebhooks({ deadLetter: unpaged });
+		for (const failedAt of [1, 2, 3]) inner.add({ webhookId: 'w', topic: 'orders', event: 'e', data: failedAt, attempts: 3, error: 'x', failedAt });
+		const admin = adminFor(() => true);
+		const body = await (await admin(new Request('http://x/__realtime/dlq/orders?limit=2'))).json();
+		expect(body.count).toBe(3);
+		expect(body.records.map((value) => value.data)).toEqual([3, 2]);
+		expect('next' in body).toBe(false);
+		// On this path a limit that cannot be read means the default.
+		const lenient = await (await admin(new Request('http://x/__realtime/dlq/orders?limit=abc'))).json();
+		expect(lenient.records).toHaveLength(3);
+	});
+
+	it('GET /dlq/<topic> pages through an asynchronous store and passes a store failure on', async () => {
+		const inner = createDeadLetterStore();
+		for (const failedAt of [1, 2, 3]) inner.add({ webhookId: 'w', topic: 'orders', event: 'e', data: failedAt, attempts: 3, error: 'x', failedAt });
+		let fail = null;
+		configureWebhooks({ deadLetter: {
+			...inner,
+			count: (filter) => Promise.resolve(inner.count(filter)),
+			page: (filter) => fail ? Promise.reject(fail) : new Promise((resolve, reject) => {
+				try { resolve(inner.page(filter)); } catch (err) { reject(err); }
+			})
+		} });
+		const admin = adminFor(() => true);
+		const first = await (await admin(new Request('http://x/__realtime/dlq/orders?limit=2'))).json();
+		expect(first.records.map((value) => value.data)).toEqual([3, 2]);
+		const second = await (await admin(new Request('http://x/__realtime/dlq/orders?limit=2&after=' + encodeURIComponent(first.next)))).json();
+		expect(second.records.map((value) => value.data)).toEqual([1]);
+		expect(second.next).toBeNull();
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=0'))).status).toBe(400);
+		// A storage failure is not a bad request.
+		fail = new Error('store unavailable');
+		await expect(admin(new Request('http://x/__realtime/dlq/orders'))).rejects.toThrow('store unavailable');
+	});
+
+	it('GET /dlq/<topic> holds the page ceilings for a store that would accept more', async () => {
+		const inner = createDeadLetterStore();
+		inner.add({ webhookId: 'w', topic: 'orders', event: 'e', data: 1, attempts: 3, error: 'x', failedAt: 1 });
+		const calls = [];
+		// A store whose own page() refuses nothing.
+		configureWebhooks({ deadLetter: { ...inner, page: (filter) => { calls.push(filter); return { records: inner.list(), next: null }; } } });
+		const admin = adminFor(() => true);
+		for (const query of ['?limit=1001', '?limit=0', '?limit=5000', '?limit=abc', '?maxBytes=0', '?maxBytes=67108865', '?maxBytes=x']) {
+			const res = await admin(new Request('http://x/__realtime/dlq/orders' + query));
+			expect(res.status, query).toBe(400);
+			expect((await res.json()).message, query).toMatch(/must be an integer from 1 to/);
+		}
+		expect(calls).toEqual([]);
+		const ok = await admin(new Request('http://x/__realtime/dlq/orders?limit=1000&maxBytes=67108864&after=abc'));
+		expect(ok.status).toBe(200);
+		expect(calls).toEqual([{ topic: 'orders', limit: 1000, maxBytes: 67108864, after: 'abc' }]);
+	});
+
+	it('GET /dlq/<topic> tells a refused argument from a failure of the store, and counts once', async () => {
+		const inner = createDeadLetterStore();
+		inner.add({ webhookId: 'w', topic: 'orders', event: 'e', data: 1, attempts: 3, error: 'x', failedAt: 1 });
+		let outcome = null;
+		let counted = 0;
+		configureWebhooks({ deadLetter: {
+			...inner,
+			count: (filter) => { counted++; return inner.count(filter); },
+			page: (filter) => { if (outcome) throw outcome; return inner.page(filter); }
+		} });
+		const admin = adminFor(() => true);
+		expect((await admin(new Request('http://x/__realtime/dlq/orders'))).status).toBe(200);
+		expect(counted).toBe(1);
+		// The marked refusal is a bad request with the store's message.
+		outcome = Object.assign(new TypeError('cursor of another namespace'), { code: 'INVALID_REQUEST' });
+		const refused = await admin(new Request('http://x/__realtime/dlq/orders?after=abc'));
+		expect(refused.status).toBe(400);
+		expect(await refused.json()).toEqual({ error: 'bad request', message: 'cursor of another namespace' });
+		// A driver's own TypeError is an outage, not the caller's mistake.
+		outcome = new TypeError('fetch failed');
+		await expect(admin(new Request('http://x/__realtime/dlq/orders?after=abc'))).rejects.toThrow('fetch failed');
+		expect(counted).toBe(1);
+	});
+
+	it('GET /dlq/<topic> lists a record whose data has no JSON form and continues behind it', async () => {
+		configureWebhooks({ deadLetter: true });
+		const store = getDeadLetter();
+		const cyclic = {};
+		cyclic.self = cyclic;
+		const oldest = store.add({ webhookId: 'w', topic: 'orders', event: 'e', data: { n: 1 }, attempts: 3, error: 'x', failedAt: 1 });
+		const big = store.add({ webhookId: 'w', topic: 'orders', event: 'e', data: 10n, attempts: 3, error: 'x', failedAt: 2 });
+		const loop = store.add({ webhookId: 'w', topic: 'orders', event: 'e', data: cyclic, attempts: 3, error: 'x', failedAt: 3 });
+		const newest = store.add({ webhookId: 'w', topic: 'orders', event: 'e', data: { n: 4 }, attempts: 3, error: 'x', failedAt: 4 });
+		const admin = adminFor(() => true);
+		const seen = [];
+		let after = '';
+		for (let calls = 0; calls < 10; calls++) {
+			const res = await admin(new Request('http://x/__realtime/dlq/orders' + after));
+			expect(res.status).toBe(200);
+			const body = await res.json();
+			expect(body).toMatchObject({ enabled: true, topic: 'orders', count: 4 });
+			seen.push(...body.records);
+			if (typeof body.next !== 'string') break;
+			after = '?after=' + encodeURIComponent(body.next);
+		}
+		expect(seen.map((value) => value.id)).toEqual([newest, loop, big, oldest]);
+		expect(seen[0]).toMatchObject({ data: { n: 4 } });
+		expect('unserializable' in seen[0]).toBe(false);
+		expect(seen[1]).toMatchObject({ id: loop, topic: 'orders', event: 'e', data: null, unserializable: true });
+		expect(seen[2]).toMatchObject({ id: big, data: null, unserializable: true });
+		expect(seen[3]).toMatchObject({ data: { n: 1 } });
+		// The same record through a store without page.
+		const { page: _page, ...unpaged } = store;
+		configureWebhooks({ deadLetter: unpaged });
+		const listed = await (await admin(new Request('http://x/__realtime/dlq/orders'))).json();
+		expect(listed.records.map((value) => value.id)).toEqual([newest, loop, big, oldest]);
+		expect(listed.records[1]).toMatchObject({ data: null, unserializable: true });
+		expect(listed.records[0]).toMatchObject({ data: { n: 4 } });
+		// Listing never changes what is retained for a replay.
+		expect(store.get(loop).data).toBe(cyclic);
+		expect(store.get(big).data).toBe(10n);
+		expect('unserializable' in store.get(loop)).toBe(false);
+	});
+
+	it('GET /dlq/<topic> answers valid JSON whatever a store hands back', async () => {
+		const cyclic = {};
+		cyclic.self = cyclic;
+		const records = [
+			{ id: '4', topic: 'orders', data: 1, traceContext: cyclic },
+			{ id: '3', topic: 'orders', data: 2, toJSON() { return undefined; } },
+			{ id: 3n, topic: 'orders', data: 3 },
+			undefined,
+			{ id: '1', topic: 'orders', data: { ok: true } }
+		];
+		let answer = records;
+		configureWebhooks({ deadLetter: { count: () => 5, list: () => answer, summary: () => ({}) } });
+		const admin = adminFor(() => true);
+		const res = await admin(new Request('http://x/__realtime/dlq/orders'));
+		expect(res.status).toBe(200);
+		const body = JSON.parse(await res.text());
+		expect(body.records).toEqual([
+			{ id: '4', data: null, unserializable: true },
+			{ id: '3', topic: 'orders', data: null, unserializable: true },
+			{ id: null, data: null, unserializable: true },
+			{ data: null, unserializable: true },
+			{ id: '1', topic: 'orders', data: { ok: true } }
+		]);
+		// A store that answers no array lists nothing.
+		answer = undefined;
+		expect((await (await admin(new Request('http://x/__realtime/dlq/orders'))).json()).records).toEqual([]);
 	});
 
 	it('POST /dlq/<topic>/replay runs a dry-run', async () => {

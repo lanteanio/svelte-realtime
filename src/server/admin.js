@@ -17,6 +17,7 @@
 
 import { introspect } from './introspect.js';
 import { getDeadLetter, replayDeadLetter } from './webhooks.js';
+import { _PAGE_MAX_LIMIT, _PAGE_MAX_BYTES } from './dead-letter.js';
 import { state } from './state.js';
 import { monotonicNow } from '../shared/runtime.js';
 
@@ -32,6 +33,46 @@ function _json(body, status) {
 /** Decode a single URL path segment (the topic in a DLQ path), tolerating a malformed encoding. */
 function _decodeSegment(seg) {
 	try { return decodeURIComponent(seg); } catch { return seg; }
+}
+
+/**
+ * A query value as the integer it spells, or NaN, so a value that cannot be
+ * read is refused instead of a guessed default taking its place.
+ * @param {string | null} value
+ */
+function _queryInteger(value) {
+	return value !== null && /^[0-9]{1,15}$/.test(value) ? Number(value) : NaN;
+}
+
+/**
+ * One dead-letter record as JSON text, whatever it holds. Event data is
+ * application-defined: a record that cannot be serialized (a BigInt, a cycle,
+ * a throwing toJSON) is listed with `data: null` and `unserializable: true`,
+ * and when another field is the cause, with its id alone.
+ * @param {any} record
+ */
+function _recordJson(record) {
+	try {
+		const text = JSON.stringify(record);
+		if (typeof text === 'string') return text;
+	} catch { /* listed without its data below */ }
+	try {
+		const text = JSON.stringify({ ...record, toJSON: undefined, data: null, unserializable: true });
+		if (typeof text === 'string') return text;
+	} catch { /* a field other than the data cannot be serialized either */ }
+	const id = record !== null && typeof record === 'object' && typeof record.id === 'string' ? record.id : null;
+	return JSON.stringify({ id, data: null, unserializable: true });
+}
+
+/**
+ * A dead-letter listing answer with every record serialized on its own, so
+ * one record that cannot be serialized does not take its page, and with it
+ * every older record, away from the operator.
+ * @param {Record<string, unknown>} body @param {unknown} records
+ */
+function _listing(body, records) {
+	const parts = Array.isArray(records) ? records.map(_recordJson) : [];
+	return new Response(JSON.stringify(body).slice(0, -1) + ',"records":[' + parts.join(',') + ']}', { status: 200, headers: _JSON_HEADERS });
 }
 
 /**
@@ -131,11 +172,42 @@ export function _createAdminHandler(adminConfig) {
 			if (method !== 'GET') return _json({ error: 'method not allowed' }, 405);
 			const topic = _decodeSegment(m[1]);
 			const store = getDeadLetter();
-			if (!store) return _json({ enabled: false, topic, count: 0, records: [] }, 200);
+			if (!store) return _json({ enabled: false, topic, count: 0, records: [], next: null }, 200);
+			// Store methods may be sync (in-memory) or async (Redis/Postgres); await tolerates both.
+			// A store that pages answers one bounded page and its continuation.
+			// The ceilings are checked here as well, so one answer stays bounded
+			// whatever the store itself would accept.
+			if (typeof store.page === 'function') {
+				const query = url.searchParams;
+				/** @type {{ topic: string, limit?: number, maxBytes?: number, after?: string }} */
+				const filter = { topic };
+				if (query.has('limit')) {
+					filter.limit = _queryInteger(query.get('limit'));
+					if (!(filter.limit >= 1 && filter.limit <= _PAGE_MAX_LIMIT)) {
+						return _json({ error: 'bad request', message: 'limit must be an integer from 1 to ' + _PAGE_MAX_LIMIT }, 400);
+					}
+				}
+				if (query.has('maxBytes')) {
+					filter.maxBytes = _queryInteger(query.get('maxBytes'));
+					if (!(filter.maxBytes >= 1 && filter.maxBytes <= _PAGE_MAX_BYTES)) {
+						return _json({ error: 'bad request', message: 'maxBytes must be an integer from 1 to ' + _PAGE_MAX_BYTES }, 400);
+					}
+				}
+				if (query.has('after')) filter.after = /** @type {string} */ (query.get('after'));
+				let page;
+				try {
+					page = await store.page(filter);
+				} catch (err) {
+					// A store marks an argument it refuses with this code. A TypeError
+					// without it (a failed fetch in a driver) is the store's own failure.
+					if (/** @type {any} */ (err)?.code === 'INVALID_REQUEST') return _json({ error: 'bad request', message: /** @type {any} */ (err).message }, 400);
+					throw err;
+				}
+				return _listing({ enabled: true, topic, count: await store.count({ topic }), next: page.next }, page.records);
+			}
 			const lim = parseInt(url.searchParams.get('limit') || '', 10);
 			const limit = Number.isInteger(lim) && lim > 0 ? lim : 100;
-			// Store methods may be sync (in-memory) or async (Redis/Postgres); await tolerates both.
-			return _json({ enabled: true, topic, count: await store.count({ topic }), records: await store.list({ topic, limit }) }, 200);
+			return _listing({ enabled: true, topic, count: await store.count({ topic }) }, await store.list({ topic, limit }));
 		}
 		if (pathname.endsWith('/dlq')) {
 			if (method !== 'GET') return _json({ error: 'method not allowed' }, 405);

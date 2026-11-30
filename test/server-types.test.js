@@ -36,7 +36,7 @@ new RpcError('LIMIT', 'Limit reached', { params: ['bad'] });
 if (publicError.params) publicError.params.count = 4;
 void metadata;
 
-import { configureWebhooks, createDeadLetterStore, type DeadLetterStore } from '../src/server.js';
+import { configureWebhooks, createDeadLetterStore, type DeadLetterStore, type DeadLetterPage, type DeadLetterPageOptions } from '../src/server.js';
 import type { RedisDeadLetterStore } from 'svelte-adapter-uws-extensions/redis/dead-letter';
 declare const redisDeadLetter: RedisDeadLetterStore;
 live(async (_ctx) => 1, { timeout: 300_000 });
@@ -63,6 +63,23 @@ const asyncDeadLetter: DeadLetterStore = {
 };
 configureWebhooks({ deadLetter: asyncDeadLetter });
 const memoryCount: number = createDeadLetterStore().count();
+const pageOptions: DeadLetterPageOptions = { topic: 'orders', limit: 10, maxBytes: 65536, after: null };
+const memoryPage: DeadLetterPage = createDeadLetterStore().page(pageOptions);
+const asyncPagedDeadLetter: DeadLetterStore = {
+  ...asyncDeadLetter, page: async (_options) => ({ records: [], next: null })
+};
+if (asyncPagedDeadLetter.page) {
+  const page: DeadLetterPage = await asyncPagedDeadLetter.page({ after: memoryPage.next });
+  void page;
+}
+// @ts-expect-error a continuation is an opaque string, not an offset
+createDeadLetterStore().page({ after: 10 });
+// @ts-expect-error the limit is numeric
+createDeadLetterStore().page({ limit: '10' });
+// @ts-expect-error the byte budget is numeric
+createDeadLetterStore().page({ maxBytes: '1mb' });
+// @ts-expect-error custom stores may omit continuation
+asyncDeadLetter.page();
 void memoryCount;
 const tenantConfig: TenantConfig = { metadata: { entitlement: 'pro', caps: { windowMs: 1000, actions: 1, bytes: 2048, recipientDeliveries: 2, storedBytes: 4096 } } };
 const tenant = live.tenant('acme', tenantConfig);

@@ -11,6 +11,36 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ## [Unreleased]
 
+<!-- consumer-release-summary:start -->
+### Consumer summary
+
+- **Added: dead-letter page continuation.** The built-in dead-letter store reads its queue in bounded pages through `page()`, returning records newest first with an opaque continuation that stays valid while records are added, removed or expire, so an operator tool can walk a large queue without loading it whole.
+  - **Affects:** Applications and operator tools that list dead-lettered webhook events, and authors of custom dead-letter stores.
+  - **Action:** None; call `store.page()` and continue while `next` is not null instead of raising a `list()` limit.
+  - **Requires:** Nothing beyond this release for the built-in store; a durable store needs a release that implements `page`.
+  - **Compatibility:** Additive; `page` is optional on `DeadLetterStore`, and `list()` and replay read as before.
+  - **Detail:** [Added engineering detail](#added).
+- **Changed: dead-letter admin listing.** The admin route that lists a topic's dead-lettered events now answers one bounded page with a `next` continuation when the store pages, which the built-in store does, so a single request can no longer pull an unbounded listing and a tool walks the queue by following `next`.
+  - **Affects:** Operator tools and scripts that call the dead-letter listing route of the admin plane.
+  - **Action:** Request at most 1000 records per call and follow `next` while it is a string; send `limit` as a plain integer.
+  - **Requires:** Nothing beyond this release.
+  - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
+  - **Detail:** [Changed engineering detail](#changed).
+
+<!-- consumer-release-summary:end -->
+
+### Added
+
+- `createDeadLetterStore()` stores expose `page({ topic?, limit?, maxBytes?, after? })`, which returns `{ records, next }` in descending `(failedAt, id)` order. One call examines at most `limit` candidates (default 100, maximum 1000), also for one topic, and returns at most `maxBytes` of payload (default 1 MiB, maximum 64 MiB), charged as the UTF-8 length of each payload's JSON text when the page reads it; a record larger than the budget is returned alone. The continuation holds the key of the last candidate the call passed, so removals, expiry and newer insertions between calls do not shift it, and an empty page can still continue. `DeadLetterStore.page` is optional for custom stores. [The store contract](docs/dead-letter-store.md#indexed-continuation) states cursor identity, how a durable store measures and indexes, and what a store without `page` offers.
+
+- The built-in store keeps two ordered indexes (all records, and per topic) beside its records, and an expiry sweep or `purgeUser` that removes several records filters each index once.
+
+### Changed
+
+- `GET /__realtime/dlq/<topic>` reads through `store.page()` when the store has it: `?limit=` (1 to 1000, default 100), `?maxBytes=` (1 to 67108864, default 1 MiB) and `?after=<next>` select one page, and the answer adds `next` (`null` on the last page, and on the answer of a deployment without a dead-letter store). The route refuses a limit or byte budget that is out of range or not a plain integer with 400, and answers 400 with the store's message for a cursor the store refuses (`code: 'INVALID_REQUEST'`). A store without `page` keeps the `list()` answer: its first `limit` records, a limit that cannot be read taken as 100, and no `next`. Paged records come in descending `(failedAt, id)` order, which differs from the earlier newest-capture-first order only for a backdated capture. A record that cannot be serialized (a BigInt, a cycle) is listed with `data: null` and `unserializable: true` on either path; it used to fail the whole request.
+
+- `createDeadLetterStore().add()` stamps a capture whose `failedAt` is not a finite number with the current time, because the failure time is an ordering key. Such a record used to keep the value it was given, and with `NaN` or `Infinity` it never expired.
+
 ## [0.6.0-next.92] - 2026-11-06
 
 <!-- consumer-release-summary:start -->
