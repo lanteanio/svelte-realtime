@@ -26,6 +26,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: wrapped stream subscriptions.** A stream wrapped in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` now reloads when its declared sources change, follows its admission class under pressure, and coalesces updates by its configured key, while wrapped flags can start with the latest replayed value.
+  - **Affects:** Applications using wrappers around streams with invalidation, admission, coalescing or flag replay.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Wrappers now apply the same dispatch policies as the underlying stream.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: room alarm deadlines.** A room alarm whose timer wakes early waits for its scheduled wall-clock time before running its handler, and a recovery poll leaves the durable alarm pending until the clock reaches its deadline, so handlers can use `ctx.alarm.firedAt` to measure how late each alarm ran.
   - **Affects:** Applications using `ctx.setAlarm(at)` or reading `ctx.alarm.firedAt`.
   - **Action:** None.
@@ -61,6 +67,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Wrapped streams carry their invalidation sources, admission class, coalescing key, flag replay settings and room owner and presence barriers into subscription dispatch. Derived streams keep their debounce interval for fixed and dynamic sources.
 - An alarm timer that wakes before its wall-clock deadline rearms for the remaining delay. Durable recovery leaves a row for the next poll if the clock moves back before the claim. If a claim has already begun, the handler uses the time observed at dispatch or the earlier observation that the alarm was due.
 - Static replay streams resolve tenant-scoped wire topics against the declared logical topic. The replay router no longer retains a wire string for each tenant that uses a static stream.
 

@@ -3362,7 +3362,7 @@ Today's aggregate runs on every worker, fed by the source topic via the adapter'
 
 ## Gates
 
-Conditional stream activation. On the server, a predicate controls whether the client subscribes. On the client, `.when()` manages the subscription lifecycle.
+Conditional stream activation. On the server, a predicate controls whether the client subscribes. On the client, `.when()` manages the subscription lifecycle. Wrapping a stream in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` preserves its `invalidateOn` reload sources, `classOfService` admission rule and `coalesceBy` delivery key. Wrapped flags still seed a fresh subscription from replay when available, and wrapped derived streams retain their debounce interval.
 
 ```js
 // src/live/beta.js
