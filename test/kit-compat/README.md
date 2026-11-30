@@ -14,7 +14,7 @@ npm ci --install-links --prefix test/fixtures/kit3
 `kit2-vite5` runs SvelteKit 2 on Vite 5, the oldest Vite the Kit 2 peer range
 admits; select it with `--kit 2 --vite 5`.
 
-Run all browser and WebSocket combinations in sequence (ten, plus two
+Run all compatibility combinations in sequence (eleven, plus two
 lowercase-drive cases on Windows):
 
 ```sh
@@ -26,6 +26,7 @@ Run one combination while developing:
 ```sh
 node test/kit-compat/run.mjs --kit 2 --mode production
 node test/kit-compat/run.mjs --kit 2 --mode dev --hmr
+node test/kit-compat/run.mjs --kit 2 --mode dev --ssr-optimize
 node test/kit-compat/run.mjs --kit 2 --vite 5 --mode production
 node test/kit-compat/run.mjs --kit 2 --vite 5 --mode dev --hmr
 node test/kit-compat/run.mjs --kit 3 --mode production
@@ -43,10 +44,11 @@ Each fixture installs this checkout as a packed copy, so repeat its
 whose installed copy differs from the checkout. All fixtures use
 svelte-adapter-uws 0.6.0-next.97 from the registry.
 
-The default Kit 2 development run renders a server route that calls a stream's
+The dedicated Kit 2 cold-optimization run renders a server route that calls a stream's
 `.load()` before and after the SSR optimizer discovers a late dependency. The
 report records the changed dependency URL hash and the rebuilt entry's file
-hash. The Vite 5 run resolves the live handler, edits its shared state module,
+hash. The hooks-reload matrix starts its own Vite server so its first edit has a clean registry.
+The Vite 5 run resolves the live handler, edits its shared state module,
 and checks that HTTP and WebSocket both return the same new instance ID.
 
 The runner uses each fixture's own Vite binary and an OS-assigned port.
