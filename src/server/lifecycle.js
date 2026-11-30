@@ -26,6 +26,7 @@
 // Zero-config: even with no `onShutdown` handler registered, the default drain
 // runs, so an app gets a graceful in-flight drain for free.
 
+import { _IS_DEV } from './env.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 
@@ -42,21 +43,93 @@ let _inFlight = 0;
 let _handlers = [];
 /** @type {(() => void) | null} cron scheduler stop, wired once at init (no import cycle). */
 let _stopScheduler = null;
+/** @type {((platform: any) => void) | null} rearm retained work after a Vite drain. */
+let _resumeScheduler = null;
 /** @type {Promise<ShutdownDrainResult> | null} latched so concurrent shutdown calls share one run. */
 let _shutdownPromise = null;
+
+/** The adapter gives each Vite hooks instance a new platform. */
+let _devPlatform = null;
+/** The first drain may belong to a hooks file that exported only shutdown. */
+let _shutdownPlatform = null;
+/** @type {WeakMap<object, Promise<ShutdownDrainResult> | null>} */
+let _retiredDevPlatforms = new WeakMap();
+
+/** The Vite adapter inherits its WebSocket and HTTP request platforms from
+ * the platform it hands to init and shutdown.
+ * @param {any} platform
+ */
+function currentViteOwner(platform) {
+	const current = globalThis.__uws_dev_platform;
+	return current && (platform === current || Object.getPrototypeOf(platform) === current) ? current : null;
+}
+
+/** @param {any} platform */
+export function _isRetiredLifecyclePlatform(platform) {
+	if (!_IS_DEV) return false;
+	if (_retiredDevPlatforms.has(platform) || _retiredDevPlatforms.has(Object.getPrototypeOf(platform))) return true;
+	const current = globalThis.__uws_dev_platform;
+	if (!current || currentViteOwner(platform)) return false;
+	// Each Vite server keeps its processId across handler reloads. This also
+	// identifies a timed-out init that application code had not called yet,
+	// without treating a different dev server's global as authoritative.
+	const id = platform.processId;
+	return typeof id === 'string' && id.length > 0 && id === current.processId;
+}
+
+/** Open the replacement development instance after its init succeeds.
+ * @param {object} platform
+ */
+export function _activateLifecyclePlatform(platform) {
+	if (!_IS_DEV) return;
+	platform = currentViteOwner(platform) ?? platform;
+	if (platform === _devPlatform) return;
+	const previous = _devPlatform ?? _shutdownPlatform;
+	if (previous !== null && previous !== platform) {
+		const drained = _shutdownPromise !== null;
+		_retiredDevPlatforms.set(previous, _shutdownPromise);
+		_shutdownPlatform = null;
+		_shutdownPromise = null;
+		_shuttingDown = false;
+		_devPlatform = platform;
+		if (drained) _resumeScheduler?.(platform);
+	} else {
+		_devPlatform = platform;
+	}
+}
 
 /**
  * Wire the cron-engine scheduler stop. Called once by server.js so this module
  * never imports cron-engine (keeps the dependency one-way: cron -> lifecycle is
  * fine, lifecycle -> cron would cycle).
  * @param {() => void} stopScheduler
+ * @param {(platform: any) => void} resumeScheduler
  */
-export function _installLifecycle(stopScheduler) {
+export function _installLifecycle(stopScheduler, resumeScheduler) {
 	_stopScheduler = stopScheduler;
+	_resumeScheduler = resumeScheduler;
 }
 
-/** @returns {boolean} true once a graceful shutdown has begun. */
-export function _isShuttingDown() {
+/**
+ * An app can export shutdown without init. Its replacement's request or
+ * shutdown hook still receives the current Vite platform explicitly.
+ * @param {object} platform
+ */
+function observeRequestPlatform(platform) {
+	const owner = currentViteOwner(platform);
+	if (!owner || owner === _devPlatform) return;
+	const previous = _devPlatform ?? _shutdownPlatform;
+	if (previous && previous.processId && previous.processId !== owner.processId) return;
+	_activateLifecyclePlatform(owner);
+}
+
+/** @param {object} [platform] @returns {boolean} whether this work is draining. */
+export function _isShuttingDown(platform) {
+	if (_IS_DEV && platform && platform !== _devPlatform &&
+			!(_devPlatform && Object.getPrototypeOf(platform) === _devPlatform)) {
+		if (_isRetiredLifecyclePlatform(platform)) return true;
+		observeRequestPlatform(platform);
+	}
 	return _shuttingDown;
 }
 
@@ -120,6 +193,21 @@ export function onShutdown(handler, options) {
  * @returns {Promise<ShutdownDrainResult>}
  */
 export function _runShutdown(ctx) {
+	const platform = ctx?.platform;
+	if (_IS_DEV && platform && typeof platform === 'object') {
+		if (!_retiredDevPlatforms.has(platform)) observeRequestPlatform(platform);
+		// A timed-out dev init can settle after its replacement is serving. A
+		// late cleanup observes the old drain without stopping the new instance.
+		if ((_devPlatform !== null && platform !== _devPlatform) || _isRetiredLifecyclePlatform(platform)) {
+			let retired = _retiredDevPlatforms.get(platform);
+			if (!retired) {
+				retired = _drainInFlight(0);
+				_retiredDevPlatforms.set(platform, retired);
+			}
+			return retired;
+		}
+		if (!_shutdownPromise) _shutdownPlatform = platform;
+	}
 	if (_shutdownPromise) return _shutdownPromise;
 	_shutdownPromise = _doShutdown(ctx || { platform: undefined });
 	return _shutdownPromise;
@@ -131,6 +219,9 @@ export function _runShutdown(ctx) {
  */
 async function _doShutdown(ctx) {
 	_shuttingDown = true; // gate up: new RPC / SSR / cron work is now rejected
+	// A replacement module can register its own teardown while this dev drain
+	// is waiting. Unregistering an old handler during the wait still takes effect.
+	const retiringHandlers = _IS_DEV && ctx.platform ? new Set(_handlers) : null;
 	if (_stopScheduler) {
 		try {
 			_stopScheduler();
@@ -150,8 +241,10 @@ async function _doShutdown(ctx) {
 			attributes: { ...drain }
 		});
 	} catch { /* Telemetry must not prevent teardown. */ }
-	for (const { handler } of _handlers) {
+	for (const entry of _handlers) {
+		if (retiringHandlers && !retiringHandlers.has(entry)) continue;
 		try {
+			const { handler } = entry;
 			await handler(/** @type {any} */ ({ ...ctx, drain }));
 		} catch (err) {
 			console.error('[svelte-realtime] onShutdown handler threw (ignored):', err);
@@ -193,6 +286,9 @@ function _drainInFlight(budgetMs) {
  * unwire `_installLifecycle` (the cron stop binding is process-stable).
  */
 export function _resetLifecycle() {
+	_devPlatform = null;
+	_shutdownPlatform = null;
+	_retiredDevPlatforms = new WeakMap();
 	_shuttingDown = false;
 	_inFlight = 0;
 	_handlers = [];

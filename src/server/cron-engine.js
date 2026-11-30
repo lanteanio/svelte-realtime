@@ -344,6 +344,15 @@ export function _stopCronScheduler() {
 	_cancelCronTimers();
 }
 
+/** Resume retained registrations after a development instance's shutdown. */
+export function _resumeCronScheduler(platform) {
+	_cronStopped = false;
+	// Live modules may register their first job after this handover.
+	if (state.cronPlatform !== platform) setCronPlatform(platform);
+	if (cronRegistry.size === 0 && !_lazyQueue.some(entry => entry.type === 'cron')) return;
+	_ensureCronInterval();
+}
+
 function _cancelCronTimers() {
 	if (_cronInterval !== null) {
 		clearTimer(_cronInterval);

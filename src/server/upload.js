@@ -624,7 +624,7 @@ export function _handleUploadChunkFrame(ws, data, platform, options) {
 		// Graceful shutdown: reject a NEW upload, symmetric with the RPC paths.
 		// Continuation frames (seq !== 0) for an already-running upload are
 		// in-flight work and fall through to the normal path below.
-		if (_isShuttingDown()) {
+		if (_isShuttingDown(platform)) {
 			_recordRejectedRpc(metricsPath, 'UNAVAILABLE', ws);
 			_respondUpload(ws, platform, streamId, {
 				ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down'

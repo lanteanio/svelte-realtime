@@ -76,6 +76,7 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 			const expected = [...commonChecks];
 			if (variant.mode === 'production') expected.push('production build');
 			if (variant.driveCase) expected.push('Vite and SvelteKit spell the root differently');
+			if (variant.args.includes('--hmr') && !variant.adapter) expected.push('cron keeps ticking after a hooks-only reload');
 			if (variant.args.includes('--hmr')) expected.push('HMR replaces and removes handlers', 'live stores after HMR', 'one registry reload per live-file save', 'route-only HMR shares HTTP and WebSocket state', 'new live files share HTTP and WebSocket state', 'removed live files unregister without splitting state', 'broken live modules recover without splitting state', 'hooks.ws edits keep live handlers and shared state', 'deleted and recreated hooks.ws restore live handlers and shared state', 'HMR closes sockets with a restart code and no Cloudflare Tunnel warning');
 			// The runner records the entry each known failure matched; check it again
 			// against this run's own list and the recorded error.

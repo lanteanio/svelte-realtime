@@ -139,6 +139,7 @@ const addedFile = path.join(fixture, 'src/live/extra.js');
 let ownsAddedFile = false;
 const liveFile = path.join(fixture, 'src', 'live', 'counter.js');
 const hooksFile = path.join(fixture, 'src', 'hooks.ws.js');
+const hooksAnchor = "return { id: 'compatibility-test' };";
 let originalHooks;
 
 async function check(name, fn) {
@@ -218,6 +219,22 @@ function rpc(name, args = []) {
 	});
 }
 
+// Upgrade data is fixed per connection, so each attempt opens a new one.
+async function freshRpc(name, accepts, args = []) {
+	const deadline = Date.now() + 20000;
+	let result;
+	let lastError;
+	while (Date.now() < deadline) {
+		try {
+			await connectSocket(origin);
+			result = await rpc(name, args);
+			if (accepts(result)) return result;
+		} catch (error) { lastError = error; }
+		await pause(200);
+	}
+	throw new Error(RELOAD + ': a new connection did not reach the expected state: ' + name + ' ' + (JSON.stringify(result) ?? lastError?.message));
+}
+
 let origin;
 let launch;
 let pages = [];
@@ -295,6 +312,27 @@ try {
 		assert.equal(response.ok, true, JSON.stringify(response));
 		assert.deepEqual(response.data, { value: 'cold-start', token: 'fixture-secret', label: 'initial' });
 	});
+
+	if (hmr && adapterMode === 'default') {
+		await check('cron keeps ticking after a hooks-only reload', async () => {
+			async function waitForTick() {
+				const start = await freshRpc('cronTicks', result => result.ok);
+				await freshRpc('cronTicks', result => result.ok && result.data > start.data);
+			}
+			await waitForTick();
+			originalHooks = await readFile(hooksFile);
+			const source = originalHooks.toString('utf8');
+			assert.equal(source.split(hooksAnchor).length, 2, 'hooks.ws anchor must occur once');
+			try {
+				await writeFile(hooksFile, source.replace(hooksAnchor, "return { id: 'compatibility-cron-reload' };"));
+				await freshRpc('connection', result => result.ok && result.data === 'compatibility-cron-reload');
+				await waitForTick();
+			} finally {
+				await writeFile(hooksFile, originalHooks);
+			}
+			await freshRpc('connection', result => result.ok && result.data === 'compatibility-test');
+		});
+	}
 
 	browser = await chromium.launch({ headless: true });
 	const context = await browser.newContext();
@@ -510,21 +548,6 @@ try {
 			await waitForRpc('extra/read', result => result.ok === false && result.code === UNREGISTERED);
 			await sharedStores(removedAt);
 		});
-		// Upgrade data is fixed per connection, so each attempt opens a new one.
-		async function freshRpc(name, accepts, args = []) {
-			const deadline = Date.now() + 20000;
-			let result;
-			let lastError;
-			while (Date.now() < deadline) {
-				try {
-					await connectSocket(origin);
-					result = await rpc(name, args);
-					if (accepts(result)) return result;
-				} catch (error) { lastError = error; }
-				await pause(200);
-			}
-			throw new Error(RELOAD + ': a new connection did not reach the expected state: ' + name + ' ' + (JSON.stringify(result) ?? lastError?.message));
-		}
 		// The adapter closes connections when it reloads the hooks, which can
 		// land after the reload a check waited for, so each call may reconnect.
 		async function registryAnswers(label) {
@@ -564,7 +587,6 @@ try {
 			liveLabel = 'repaired';
 			await sharedStores(repairedAt);
 		});
-		const hooksAnchor = "return { id: 'compatibility-test' };";
 		await check('hooks.ws edits keep live handlers and shared state', async () => {
 			originalHooks = await readFile(hooksFile);
 			const source = originalHooks.toString('utf8');
