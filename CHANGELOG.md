@@ -26,6 +26,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: scoped stream and channel subscribes.** `live.scoped(predicate, stream)`, `live.scoped(predicate, live.channel(...))` and `live.stream(topic, live.scoped(predicate, loader))` run the predicate before the socket joins the topic, so a connection the predicate refuses no longer receives a channel's publishes, a replay-buffer resume, a `delta` diff or a `delta.fromSeq` answer.
+  - **Affects:** Applications that wrap a `live.stream`, a `live.channel` or a stream loader in `live.scoped`.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Fixed behavior; a subscribe the predicate refuses, which a scoped channel, replay, delta or `fromSeq` answer used to admit, answers `UNAUTHENTICATED` or `FORBIDDEN` without a subscription, and a subscribe refusal no longer reaches the stream's `onError`.
+  - **Detail:** [Fixed engineering detail](#fixed).
 
 <!-- consumer-release-summary:end -->
 
@@ -40,6 +46,10 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `GET /__realtime/dlq/<topic>` reads through `store.page()` when the store has it: `?limit=` (1 to 1000, default 100), `?maxBytes=` (1 to 67108864, default 1 MiB) and `?after=<next>` select one page, and the answer adds `next` (`null` on the last page, and on the answer of a deployment without a dead-letter store). The route refuses a limit or byte budget that is out of range or not a plain integer with 400, and answers 400 with the store's message for a cursor the store refuses (`code: 'INVALID_REQUEST'`). A store without `page` keeps the `list()` answer: its first `limit` records, a limit that cannot be read taken as 100, and no `next`. Paged records come in descending `(failedAt, id)` order, which differs from the earlier newest-capture-first order only for a backdated capture. A record that cannot be serialized (a BigInt, a cycle) is listed with `data: null` and `unserializable: true` on either path; it used to fail the whole request.
 
 - `createDeadLetterStore().add()` stamps a capture whose `failedAt` is not a finite number with the current time, because the failure time is an ordering key. Such a record used to keep the value it was given, and with `NaN` or `Infinity` it never expired.
+
+### Fixed
+
+- `live.scoped(predicate, fn)` around a stream or a channel installs the predicate as the stream's subscribe-time access filter, after any `access` the wrapped stream declares. The predicate used to run only inside the loader, and the stream subscribe called the loader after the socket had joined the topic and after the answers that skip it: a channel subscribe, a replay-buffer resume, a `delta.version` or `delta.diff` answer and a `delta.fromSeq` bridge. A connection the predicate refused got those answers and stayed subscribed, and on the loader path its socket was on the topic until the loader threw. The predicate now runs once per subscribe with the validated stream args; the loader that follows skips its own check for the ctx and args the filter just admitted. The record that lets the loader skip its check is dropped when the subscribe settles, so it never outlives the call. Every other loader call, a background reload under a copy of a subscriber's ctx or a direct call from server code, still checks the predicate, and a reload it refuses publishes nothing. `.load()` on the server runs it the same way. The stream's own `access` runs first, then nested `live.scoped` predicates from the outermost in, also with `pipe`, `live.gate` or `live.breaker` between them. A loader wrapped in `live.scoped` and passed to `live.stream` had the same gap; `live.stream` now finds its scoped layers through the wrappers' `__wrappedFn` chain and checks them at subscribe, after the stream's `access`. A predicate that throws fails the subscribe like a throwing `access` (a `LiveError` keeps its code, anything else answers `INTERNAL_ERROR`) and no longer reaches the stream's `onError`. The type declarations type `live.channel()` as the callable it is, so `live.scoped` accepts one.
 
 ## [0.6.0-next.92] - 2026-11-06
 

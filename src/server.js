@@ -75,6 +75,7 @@ import { _shouldShed, _resetAdmission, installAdmission } from './server/admissi
 export { PRESSURE_REASONS } from './server/admission.js';
 export { BACKGROUND_METRICS } from './server/background-metrics.js';
 import { _getIdentityKey, _getAuthenticatedId, _isIdentityValue, _resetUnusableIdWarning } from './server/identity.js';
+import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './server/rate-limit.js';
@@ -1753,8 +1754,11 @@ live.stream = function stream(topic, initFn, options) {
 	// Tag a fresh function, never the caller's loader: the same loader may also
 	// be exported as a plain `live()` RPC or back a second stream, and stream
 	// metadata written onto it would leak into those entries.
+	/** @type {Array<{ owner: Function, predicate: Function }>} */
+	let scopedLoaderChecks = [];
 	if (typeof initFn === 'function') {
 		const loader = initFn;
+		scopedLoaderChecks = _scopedLoaderChecks(loader);
 		initFn = Object.assign(function streamLoader(/** @type {any} */ ctx, /** @type {any[]} */ ...args) {
 			return loader(ctx, ...args);
 		}, loader);
@@ -1766,6 +1770,8 @@ live.stream = function stream(topic, initFn, options) {
 		delete w.__rateLimitPath;
 		delete w.__isIdempotent;
 		delete w.__idempotencyPath;
+		delete w.__isScoped;
+		delete w.__scopedPredicate;
 		w.__wrappedFn = loader;
 	}
 	if (replay) {
@@ -1889,7 +1895,14 @@ live.stream = function stream(topic, initFn, options) {
 	if (onUnsubscribe) /** @type {any} */ (initFn).__onUnsubscribe = onUnsubscribe;
 	// Subscribe-time access predicate: (ctx) => boolean
 	const filterFn = access || filter;
-	if (filterFn) /** @type {any} */ (initFn).__streamFilter = filterFn;
+	if (scopedLoaderChecks.length > 0) {
+		// A loader wrapped in live.scoped: its predicates run at subscribe, after
+		// `access`, like live.scoped around the stream. Inside the loader alone
+		// they would miss every answer that does not call the loader.
+		const inherited = /** @type {any} */ (initFn).__streamFilter;
+		const base = filterFn || (inherited ? (inherited.__scopedChecks ? inherited.__scopedAccess : inherited) : null);
+		/** @type {any} */ (initFn).__streamFilter = _scopedStreamFilter(base, scopedLoaderChecks);
+	} else if (filterFn) /** @type {any} */ (initFn).__streamFilter = filterFn;
 	// Schema versioning
 	if (version !== undefined) /** @type {any} */ (initFn).__streamVersion = version;
 	if (migrate) /** @type {any} */ (initFn).__streamMigrate = migrate;
@@ -3421,9 +3434,15 @@ live.gate = function gate(predicate, fn) {
  * predicate returns false: UNAUTHENTICATED when the connection carries no
  * authenticated identity, FORBIDDEN otherwise. Predicate may be sync or async.
  *
- * For STREAMS, prefer the `access` option on `live.stream({ access: ... })`
- * so the gate fires before subscribe-side bookkeeping. Use `live.scoped`
- * for RPC handlers, where there is no `access` option.
+ * Around a stream or a channel the predicate is a subscribe-time access
+ * check, the same as the stream's `access` option, and runs after any
+ * `access` the wrapped stream declares. It gets the validated stream args and
+ * runs before the socket joins the topic, so a refused subscribe gets no
+ * subscription and no data: no loader result, channel answer, replay, delta
+ * or `fromSeq` answer. A throwing predicate refuses too; a `LiveError` keeps
+ * its code. Nested layers check from the outermost in. A background reload of
+ * the loader checks it again under the subscriber it runs as and does not
+ * publish what it refuses.
  *
  * Composes with `live.validated`, `live.rateLimit`, and other wrappers.
  *
@@ -3446,7 +3465,21 @@ live.scoped = function scoped(predicate, fn) {
 	if (typeof fn !== 'function') {
 		throw new Error('[svelte-realtime] live.scoped(predicate, fn) requires a handler function');
 	}
+	const isStream = !!(/** @type {any} */ (fn).__isStream);
+	// A stream's subscribe runs the predicate as its access filter, then calls
+	// the loader with the same ctx and args. The filter records that admission
+	// and the loader takes it, so one subscribe evaluates the predicate once;
+	// dispatch drops the record when the subscribe settles. Any other call (a
+	// reload runs under a copy of the ctx, a direct call from server code)
+	// finds no record and checks the predicate itself. Args are compared by
+	// identity, so the loader skips the check only for the exact values the
+	// predicate saw.
 	const wrapper = async function scopedWrapper(ctx, ...args) {
+		// Also when `fn` is a plain loader: live.stream folds a scoped loader's
+		// predicate into its filter, which records the admission for this wrapper.
+		if (ctx !== null && typeof ctx === 'object' && _takeStreamAdmission(ctx, wrapper, args)) {
+			return fn(ctx, ...args);
+		}
 		const ok = await predicate(ctx, ...args);
 		if (!ok) {
 			// Authenticated-identity semantics, not a ctx.user null check: the
@@ -3459,12 +3492,68 @@ live.scoped = function scoped(predicate, fn) {
 	};
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isScoped = true;
+	/** @type {any} */ (wrapper).__scopedPredicate = predicate;
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
-	if (/** @type {any} */ (fn).__isStream) {
+	if (isStream) {
 		_copyStreamMeta(wrapper, fn);
+		// Dispatch runs `__streamFilter` before the wire subscribe and before
+		// every answer that carries data. A nested scoped layer, also one
+		// reached through other wrappers, carries its chain on its filter, so
+		// the layers share one chain.
+		const prior = /** @type {any} */ (fn).__streamFilter;
+		const innerChecks = prior ? prior.__scopedChecks : undefined;
+		/** @type {any} */ (wrapper).__streamFilter = _scopedStreamFilter(
+			innerChecks ? prior.__scopedAccess : prior,
+			[{ owner: wrapper, predicate }, ...(innerChecks || [])]
+		);
 	}
 	return wrapper;
 };
+
+/**
+ * The subscribe-time access filter of a stream guarded by `live.scoped`. A
+ * false result is refused by dispatch with the same UNAUTHENTICATED or
+ * FORBIDDEN the loader would throw. The stream's own `access` runs first,
+ * then the scoped predicates from the outermost in, the order the loaders
+ * would check them. Admissions are recorded only once every check passed.
+ *
+ * @param {Function | null | undefined} access
+ * @param {Array<{ owner: Function, predicate: Function }>} checks
+ * @returns {Function}
+ */
+function _scopedStreamFilter(access, checks) {
+	const filter = async function scopedStreamFilter(ctx, ...args) {
+		if (access && !(await access(ctx, ...args))) return false;
+		for (const check of checks) {
+			if (!(await check.predicate(ctx, ...args))) return false;
+		}
+		if (ctx !== null && typeof ctx === 'object') {
+			for (const check of checks) _recordStreamAdmission(ctx, check.owner, args);
+		}
+		return true;
+	};
+	/** @type {any} */ (filter).__scopedChecks = checks;
+	/** @type {any} */ (filter).__scopedAccess = access || null;
+	return filter;
+}
+
+/**
+ * The `live.scoped` layers inside a stream loader, outermost first, found
+ * through the `__wrappedFn` chain every wrapper records.
+ *
+ * @param {Function} fn
+ * @returns {Array<{ owner: Function, predicate: Function }>}
+ */
+function _scopedLoaderChecks(fn) {
+	/** @type {Array<{ owner: Function, predicate: Function }>} */
+	const checks = [];
+	const seen = new Set();
+	for (let f = /** @type {any} */ (fn); typeof f === 'function' && !seen.has(f); f = f.__wrappedFn) {
+		seen.add(f);
+		if (f.__isScoped === true && typeof f.__scopedPredicate === 'function') checks.push({ owner: f, predicate: f.__scopedPredicate });
+	}
+	return checks;
+}
 
 /**
  * Compose stream transforms that apply to the initial data load. Each

@@ -198,6 +198,19 @@ const mixedConfigVariable: SmoothConfig = { ...config, hitTest: mixedProjectileV
 live.smooth({ ...config, hitTest: mixedProjectileVariable });
 void mixedRayVariable; void mixedConfigVariable;
 
+const scopedChannel = live.scoped((ctx) => ctx.user?.role === 'admin', live.channel('admin:alerts'));
+const scopedDynamicChannel = live.scoped(async (ctx, docId: string) => docId.length > 0, live.channel((ctx, docId: string) => 'cursors:' + docId));
+const scopedRpc = live.scoped((ctx, orgId: string) => orgId === 'acme', async (ctx, orgId: string) => orgId.length);
+const scopedRpcResult: Promise<number> = scopedRpc({} as any, 'acme');
+// @ts-expect-error the predicate must answer with a boolean
+live.scoped((ctx) => 'yes', live.channel('admin:alerts'));
+// @ts-expect-error the predicate's args must match the handler's
+live.scoped((ctx, orgId: number) => orgId > 0, async (ctx, orgId: string) => orgId.length);
+// @ts-expect-error the predicate cannot take more args than the handler
+live.scoped((ctx, orgId: string, extra: string) => orgId === extra, async (ctx, orgId: string) => orgId.length);
+const channelFn: Function = live.channel('admin:alerts');
+void scopedChannel; void scopedDynamicChannel; void scopedRpcResult; void channelFn;
+
 `;
 	const options = {
 		noEmit: true, strict: true, skipLibCheck: true,

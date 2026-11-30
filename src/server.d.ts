@@ -1909,7 +1909,7 @@ export namespace live {
 	function channel(
 		topic: string,
 		options?: { merge?: 'crud' | 'latest' | 'set' | 'presence' | 'cursor'; key?: string; max?: number }
-	): Function;
+	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
 
 	/**
 	 * Create an ephemeral pub/sub channel with a dynamic topic.
@@ -1928,7 +1928,7 @@ export namespace live {
 	function channel(
 		topicFn: (ctx: LiveContext, ...args: any[]) => string,
 		options?: { merge?: 'crud' | 'latest' | 'set' | 'presence' | 'cursor'; key?: string; max?: number }
-	): Function;
+	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
 
 	/**
 	 * Mark a function as a binary RPC handler.
@@ -3485,12 +3485,18 @@ export namespace live {
 
 	/**
 	 * Wrap a live function with an authorization predicate. Throws when
-	 * the predicate returns false: `UNAUTHENTICATED` if `ctx.user` is
-	 * null, `FORBIDDEN` otherwise. Predicate may be sync or async.
+	 * the predicate returns false: `UNAUTHENTICATED` when the connection
+	 * has no authenticated identity, `FORBIDDEN` otherwise. Predicate may
+	 * be sync or async.
 	 *
-	 * For STREAMS, prefer the `access` option on `live.stream({ access: ... })`
-	 * so the gate fires before subscribe-side bookkeeping. Use `live.scoped`
-	 * for RPC handlers, where there is no `access` option.
+	 * Around a stream or a channel the predicate is a subscribe-time access
+	 * check, the same as the stream's `access` option, run after any `access`
+	 * the wrapped stream declares. It runs once per subscribe with the stream
+	 * args, before the socket joins the topic, so a refused subscribe gets no
+	 * subscription and no data (no loader result, channel, replay, delta or
+	 * `fromSeq` answer). A throwing predicate refuses too; a `LiveError` keeps
+	 * its code. Nested layers check from the outermost in. A background reload
+	 * checks it again and publishes nothing it refuses.
 	 *
 	 * Composes with `live.validated`, `live.rateLimit`, and other wrappers.
 	 *

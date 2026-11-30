@@ -2143,7 +2143,7 @@ The opt-out returns `NOT_FOUND` and lets callers distinguish missing paths from 
 
 ### `live.scoped(predicate, fn)`
 
-Wrap an RPC handler with a per-call access predicate that throws `UNAUTHENTICATED` (no user) or `FORBIDDEN` (predicate rejects). Composes with `live.validated`, `live.rateLimit`, etc.
+Wrap an RPC handler with a per-call access predicate that throws `UNAUTHENTICATED` (no authenticated identity) or `FORBIDDEN` (predicate rejects). Composes with `live.validated`, `live.rateLimit`, etc.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const editOrgSettings = live.scoped(
@@ -2154,7 +2154,7 @@ export const editOrgSettings = live.scoped(
 );
 ```
 
-For streams, use the `access` option directly. `live.scoped` is the RPC equivalent.
+Around a stream or a channel, `live.scoped` is a subscribe-time access check, the same as a stream's `access` option, run after any `access` the wrapped stream declares. The predicate gets the stream args, runs once per subscribe and runs before the socket joins the topic, so a refused subscriber gets `UNAUTHENTICATED` or `FORBIDDEN`, no subscription and no data: no loader result, channel answer, replay-buffer resume, `delta` answer or `delta.fromSeq` answer. A predicate that throws refuses too: a `LiveError` keeps its code, any other error answers `INTERNAL_ERROR`. Nested `live.scoped` layers check from the outermost in, and a loader wrapped in `live.scoped` and passed to `live.stream` is checked the same way, after the stream's `access`. A subscribe refusal does not reach the stream's `onError`. A background reload of the loader checks the predicate again under the subscriber it runs as; what it refuses is not published and goes to `onError`. `live.channel` has no `access` option, so this is how to gate one: `live.scoped((ctx) => ctx.user?.role === 'admin', live.channel('admin:alerts'))`.
 
 ### Subscribe-denial codes on stream stores
 

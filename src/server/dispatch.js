@@ -19,6 +19,7 @@ import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from 
 import { state, registry, guards, cronRegistry, _declaredRedact, _pendingSubscribeHooks, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
 import { _ensureWrap } from './reactive.js';
+import { _endStreamAdmissions } from './stream-admission.js';
 import { _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
 import { _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './rate-limit.js';
 import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _rpcClosedSockets } from './metrics.js';
@@ -1032,7 +1033,14 @@ function _replayFilledTo(missed, clientSeq, currentSeq, merge) {
  * @returns {Promise<any>}
  */
 async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision) {
-	const result = await _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision);
+	let result;
+	try {
+		result = await _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision);
+	} finally {
+		// A scoped stream's access filter records its admission for the loader;
+		// answers that never call the loader leave it, so drop it here.
+		_endStreamAdmissions(ctx);
+	}
 	_assertRegistrationRevision(registrationRevision);
 	subscribedRef.loaded = result?.ok === true && result.gated !== true;
 	return result;
@@ -2277,30 +2285,36 @@ async function _runDirectCall(path, args, platform, options, execution) {
 			if (!(await predicate(ctx, ...args))) return null;
 		}
 		const streamFilter = /** @type {any} */ (fn).__streamFilter;
-		if (streamFilter && !(await streamFilter(ctx, ...args))) {
-			const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
-			throw new LiveError(code, code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied');
-		}
-		// Resolve the topic once so BOTH the loader-error handler and the
-		// redaction fail-closed handler below can pass it to onError. (The
-		// redact catch previously referenced an out-of-scope `topic`, throwing a
-		// ReferenceError instead of failing closed.) Resolution errors are
-		// swallowed - a best-effort label for onError.
 		let topic;
-		try {
-			const rawTopic = /** @type {any} */ (fn).__streamTopic;
-			topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, args) : rawTopic;
-		} catch {}
 		let result;
 		try {
-			_assertRegistrationRevision(registrationRevision);
-			result = await fn(ctx, ...args);
-		} catch (err) {
-			const streamOnError = /** @type {any} */ (fn).__streamOnError;
-			if (streamOnError) {
-				try { await streamOnError(err, ctx, topic); } catch {}
+			if (streamFilter && !(await streamFilter(ctx, ...args))) {
+				const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
+				throw new LiveError(code, code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied');
 			}
-			throw err;
+			// Resolve the topic once so BOTH the loader-error handler and the
+			// redaction fail-closed handler below can pass it to onError. (The
+			// redact catch previously referenced an out-of-scope `topic`, throwing a
+			// ReferenceError instead of failing closed.) Resolution errors are
+			// swallowed - a best-effort label for onError.
+			try {
+				const rawTopic = /** @type {any} */ (fn).__streamTopic;
+				topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, args) : rawTopic;
+			} catch {}
+			try {
+				_assertRegistrationRevision(registrationRevision);
+				result = await fn(ctx, ...args);
+			} catch (err) {
+				const streamOnError = /** @type {any} */ (fn).__streamOnError;
+				if (streamOnError) {
+					try { await streamOnError(err, ctx, topic); } catch {}
+				}
+				throw err;
+			}
+		} finally {
+			// The filter's admissions belong to this load: a loader skipped by a
+			// wrapper (an open breaker's fallback) leaves them, so drop them here.
+			_endStreamAdmissions(ctx);
 		}
 		const initTransform = /** @type {any} */ (fn).__streamTransform;
 		if (initTransform && result != null) {
