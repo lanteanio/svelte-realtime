@@ -28,6 +28,7 @@ import { NEVER_ABORTED, _openRpcConnection } from './server/rpc-admission.js';
  *   throttle: () => void,
  *   debounce: () => void,
  *   signal: () => boolean,
+ *   publishBatched: import('svelte-adapter-uws').Platform['publishBatched'],
  *   batch: (arg: Array<{ topic: string, event: string, data?: any, options?: any }> | ((ctx: any) => any)) => any,
  *   shed: () => boolean,
  *   connectionId: string | undefined,
@@ -66,6 +67,10 @@ export function createTestContext(options) {
 		debounce: () => {},
 		signal: () => true,
 		batch: /** @type {any} */ (() => {}),
+		publishBatched: (messages, options) => {
+			if (typeof contextPlatform?.publishBatched === 'function') contextPlatform.publishBatched(messages, options);
+			else ctx.batch(messages);
+		},
 		shed: () => false,
 		connectionId,
 		requestId,

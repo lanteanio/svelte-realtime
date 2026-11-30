@@ -69,6 +69,7 @@ export function createTestContext(options?: {
 	debounce: () => void;
 	signal: () => boolean;
 	batch: () => void;
+	publishBatched: import('svelte-adapter-uws').Platform['publishBatched'];
 	shed: () => boolean;
 	connectionId: string | undefined;
 	requestId: string;
