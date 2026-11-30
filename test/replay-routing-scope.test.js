@@ -5,9 +5,12 @@
 // `platform.replay.publish`, since a live frame carries a seq either way.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { live, __register, publish } from '../src/server.js';
+import { live, realtime, handleRpc, close, __register, publish } from '../src/server.js';
 import { state } from '../src/server/state.js';
-import { _resetReplayRouting } from '../src/server/replay-routing.js';
+import { _registeredReplayTopicCount, _resetReplayRouting } from '../src/server/replay-routing.js';
+import { _resetTenantResolver } from '../src/server/tenant.js';
+import { mockWs } from './helpers/mock-ws.js';
+import { toArrayBuffer } from './helpers/encode.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
 let n = 0;
@@ -25,7 +28,7 @@ function replayPlatform() {
 }
 
 beforeEach(() => { saved = state.cronPlatform; });
-afterEach(() => { state.cronPlatform = saved; _resetReplayRouting(); });
+afterEach(() => { state.cronPlatform = saved; _resetReplayRouting(); _resetTenantResolver(); });
 
 describe('replay buffer routing for a publisher without a local subscriber', () => {
 	it('routes a static topic, unscoped and tenant-scoped', () => {
@@ -35,8 +38,78 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		state.cronPlatform = platform;
 		publish(topic, 'created', { id: 1 });
 		live.tenant('acme').publish(topic, 'created', { id: 2 });
-		expect(buffered).toEqual([topic, '@t/acme/' + topic]);
-		expect(platform.published.map((p) => p.topic)).toEqual([topic, '@t/acme/' + topic]);
+		publish('@t/other/' + topic, 'created', { id: 3 });
+		expect(buffered).toEqual([topic, '@t/acme/' + topic, '@t/other/' + topic]);
+		expect(platform.published.map((p) => p.topic)).toEqual(buffered);
+	});
+
+	it('preserves a static logical name that itself starts with a tenant prefix', () => {
+		const leaf = 'rscope-' + ++n;
+		const topic = '@t/nested/' + leaf;
+		__register('rscope/nested' + n, live.stream(topic, async () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		const registered = _registeredReplayTopicCount();
+		publish(topic, 'set', 1);
+		live.tenant('outer').publish(topic, 'set', 2);
+		live.tenant('outer').publish(leaf, 'set', 3);
+		expect(buffered).toEqual([topic, '@t/outer/' + topic]);
+		expect(_registeredReplayTopicCount()).toBe(registered);
+	});
+
+	it('uses one static replay registration across successive tenant publishers', () => {
+		const topic = 'rscope-churn-' + ++n;
+		__register('rscope/churn' + n, live.stream(topic, async () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		const registered = _registeredReplayTopicCount();
+		const expected = [];
+		for (let i = 0; i < 128; i++) {
+			const tenant = 'tenant-' + i;
+			live.tenant(tenant).publish(topic, 'set', i);
+			expected.push('@t/' + tenant + '/' + topic);
+		}
+		live.tenant('tenant-0').publish(topic, 'set', 128);
+		expected.push('@t/tenant-0/' + topic);
+		expect(buffered).toEqual(expected);
+		expect(_registeredReplayTopicCount()).toBe(registered);
+	});
+
+	it('keeps the static registration count when tenant subscriptions open and close', async () => {
+		const topic = 'rscope-sub-' + ++n;
+		const route = 'rscope/sub' + n;
+		__register(route, live.stream(topic, async () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		realtime({ tenant: user => user.org });
+		const registered = _registeredReplayTopicCount();
+		for (const org of ['first', 'second']) {
+			const ws = mockWs({ id: 'user', org });
+			handleRpc(ws, toArrayBuffer({ rpc: route, id: org, args: [], stream: true, attach: true }), platform);
+			await vi.waitFor(() => expect(platform.sent.at(-1)?.data.ok).toBe(true));
+			expect(ws.isSubscribed('@t/' + org + '/' + topic)).toBe(true);
+			close(ws, { platform });
+			live.tenant(org).publish(topic, 'set', org);
+			expect(_registeredReplayTopicCount()).toBe(registered);
+			platform.sent.length = 0;
+		}
+		expect(buffered).toEqual(['@t/first/' + topic, '@t/second/' + topic]);
+	});
+
+	it('keeps a subscribed context-dependent factory topic eligible for its own tenant', async () => {
+		const prefix = 'rscope-dynamic-' + ++n + ':';
+		const route = 'rscope/dynamic' + n;
+		__register(route, live.stream(ctx => prefix + ctx.user.id, async () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		realtime({ tenant: user => user.org });
+		const ws = mockWs({ id: 'alice', org: 'first' });
+		handleRpc(ws, toArrayBuffer({ rpc: route, id: 'sub', args: [], stream: true, attach: true }), platform);
+		await vi.waitFor(() => expect(platform.sent.at(-1)?.data.ok).toBe(true));
+		live.tenant('first').publish(prefix + 'alice', 'set', 1);
+		live.tenant('second').publish(prefix + 'alice', 'set', 2);
+		close(ws, { platform });
+		expect(buffered).toEqual(['@t/first/' + prefix + 'alice']);
 	});
 
 	it('routes a topic factory, unscoped and tenant-scoped', () => {

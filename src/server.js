@@ -69,7 +69,7 @@ import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, 
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _registerReplayTopic, _registerReplayPattern, _registerFactoryOwner, _maybeReplayPublish } from './server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner, _maybeReplayPublish } from './server/replay-routing.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
 export { PRESSURE_REASONS } from './server/admission.js';
@@ -1783,7 +1783,7 @@ live.stream = function stream(topic, initFn, options) {
 		// subscriber of a resolved topic still writes the buffer; a factory
 		// that yields no safe pattern registers each resolved topic at
 		// subscribe time inside `_executeStreamRpc`.
-		if (typeof topic === 'string') _registerReplayTopic(topic);
+		if (typeof topic === 'string') _declareReplayTopic(topic);
 		else if (typeof topic === 'function') _registerReplayPattern(String(topic), () => _topicPatternOf(topic));
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
@@ -3817,7 +3817,7 @@ live.tenant = function tenant(id, config) {
 			if (!platform) {
 				throw new LiveError('INTERNAL', 'live.tenant(...).publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.tenant(id).publish instead).');
 			}
-			return _makeTenantScope(_getCtxHelpers(platform).publish, tenantId).publish(topic, event, data, options);
+			return _makeTenantScope(_getCtxHelpers(platform).publishScoped, tenantId).publish(topic, event, data, options);
 		}
 	};
 };

@@ -2,7 +2,7 @@
 import { _IS_DEV } from './env.js';
 import { _noteTopicPublish } from './publish-helpers.js';
 import { _declaredStreamTopic } from './state.js';
-import { _stripAnyTenantTopic, _TENANT_TOPIC_NS, _observeTenantWires, _observeTenantTopic, _resetObservedTenantTopicLengths } from './tenant.js';
+import { _stripAnyTenantTopic } from './tenant.js';
 
 /**
  * Topics declared with `live.stream(..., { replay: true })`. Populated at
@@ -18,20 +18,8 @@ import { _stripAnyTenantTopic, _TENANT_TOPIC_NS, _observeTenantWires, _observeTe
  * @type {Set<string>}
  */
 const _replayEligibleTopics = new Set();
-
-/**
- * Registered untenanted topics by length, so the logical part of a
- * tenant-scoped wire topic is compared against the few topics of its length
- * in place instead of being sliced out and hashed. A length with more than
- * `_BUCKET_MAX` topics maps to `null` and is looked up by slicing.
- *
- * @type {Map<number, string[] | null>}
- */
-const _registeredByLength = new Map();
-const _BUCKET_MAX = 8;
-
-/** `_topicSignature` of every registered untenanted topic. @type {Set<number>} */
-const _registeredSignatures = new Set();
+// Exact wire registrations, including a declaration that itself looks like a scoped wire name.
+const _replayWireTopics = new Set();
 
 /**
  * Replay streams whose topic is a factory, keyed by the topic pattern derived
@@ -88,31 +76,26 @@ const _implicitReplayTopics = new Set();
 export const WRAPPED_FOR_REPLAY = Symbol.for('svelte-realtime.wrapped-for-replay');
 
 /**
- * Register a topic as replay-eligible. Called from `live.stream` declaration
- * for static topics, and from `_executeStreamRpc` for dynamic topics on first
- * subscribe. Idempotent; a topic registered twice stays in the set once.
+ * Register a static logical topic exactly as the application declared it.
  *
  * @param {string} topic
  * @param {boolean} [implicit] - true when the topic's replay is a framework
  *   default (e.g. a flag's single-entry buffer) rather than a user opt-in;
  *   suppresses the missing-extension dev warn while still routing to the buffer.
  */
-export function _registerReplayTopic(topic, implicit) {
+export function _declareReplayTopic(topic, implicit) {
+	if (typeof topic !== 'string' || topic.length === 0) return;
+	_replayEligibleTopics.add(topic);
+	if (_stripAnyTenantTopic(topic) !== topic) _replayWireTopics.add(topic);
+	if (implicit) _implicitReplayTopics.add(topic);
+}
+
+/** Register a resolved wire topic when its logical name does not already route replay. @param {string} topic */
+export function _registerReplayTopic(topic) {
 	if (typeof topic === 'string' && topic.length > 0) {
-		if (!_replayEligibleTopics.has(topic)) {
-			_replayEligibleTopics.add(topic);
-			if (!topic.startsWith(_TENANT_TOPIC_NS)) {
-				_observeTenantTopic(topic);
-				_registeredSignatures.add(_topicSignature(topic, topic.length));
-				const bucket = _registeredByLength.get(topic.length);
-				if (bucket === undefined) _registeredByLength.set(topic.length, [topic]);
-				else if (bucket !== null) {
-					if (bucket.length < _BUCKET_MAX) bucket.push(topic);
-					else _registeredByLength.set(topic.length, null);
-				}
-			}
-		}
-		if (implicit) _implicitReplayTopics.add(topic);
+		const logical = _stripAnyTenantTopic(topic);
+		if (logical === topic) _replayEligibleTopics.add(topic);
+		else if (!_replayEligibleTopics.has(logical)) _replayWireTopics.add(topic);
 	}
 }
 
@@ -174,76 +157,27 @@ function _producedByOtherFactory(logical, replayPattern) {
 	return false;
 }
 
-const NOT_ELIGIBLE = 0;
-const ELIGIBLE_TOPIC = 1;
-const ELIGIBLE_PATTERN = 2;
-
-/**
- * Register the wire topic `_tenantTopic` built for a registered logical topic.
- * The logical topic is in hand there, so a tenant-scoped publish to it hits
- * the exact registry and a publish to any other topic pays nothing on the
- * publish path. Only a logical topic whose length a registered topic has is
- * looked up. Growth is bounded by tenants times registered topics.
- *
- * @param {string} wire
- * @param {string} logical
- */
-function _noteTenantWire(wire, logical) {
-	const n = logical.length;
-	if (!_registeredByLength.has(n)) return;
-	if (!_registeredSignatures.has(_topicSignature(logical, n))) return;
-	if (_replayEligibleTopics.has(logical)) _replayEligibleTopics.add(wire);
+/** @internal Number of retained replay topic entries. */
+export function _registeredReplayTopicCount() {
+	return _replayEligibleTopics.size + _replayWireTopics.size;
 }
 
-/**
- * Length, first and last character of a topic in one number: a cheap filter
- * that settles most topics of a registered length without hashing them.
- * @param {string} topic
- * @param {number} n - `topic.length`, at least 1
- */
-function _topicSignature(topic, n) {
-	return n * 65536 + topic.charCodeAt(0) * 256 + (topic.charCodeAt(n - 1) & 255);
+/** @param {string} topic @param {string} logical */
+function _isRegisteredReplayTopic(topic, logical) {
+	return _replayEligibleTopics.has(logical) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
 }
-_observeTenantWires(_noteTenantWire);
 
-/**
- * Whether a wire topic belongs to a replay stream: by its own registration
- * (a tenant-scoped wire topic of a registered topic is registered when it is
- * built), by the logical topic of a tenant-scoped topic built some other way,
- * or by a factory pattern. A topic another stream declared explicitly is
- * never claimed by a pattern. Without factory patterns a publish pays one set
- * lookup, as before.
- *
- * @param {string} topic
- * @returns {number}
- */
-function _replayEligibility(topic) {
-	if (_replayEligibleTopics.has(topic)) return ELIGIBLE_TOPIC;
-	if (_replayEligiblePatterns.size === 0 || typeof topic !== 'string') return NOT_ELIGIBLE;
-	// The logical topic of `@t/<id>/<topic>` starts at `start`; it is sliced
-	// out only for a registered length or a matching pattern prefix.
-	let start = 0;
-	// '@', 't', '/': the tenant namespace `_TENANT_TOPIC_NS`, compared by code.
-	if (topic.charCodeAt(0) === 64 && topic.charCodeAt(1) === 116 && topic.charCodeAt(2) === 47) {
-		const slash = topic.indexOf('/', 3);
-		if (slash !== -1) {
-			start = slash + 1;
-			const bucket = _registeredByLength.get(topic.length - start);
-			if (bucket === null) {
-				if (_replayEligibleTopics.has(topic.slice(start))) return ELIGIBLE_TOPIC;
-			} else if (bucket !== undefined) {
-				for (let i = 0; i < bucket.length; i++) if (topic.endsWith(bucket[i])) return ELIGIBLE_TOPIC;
-			}
-		}
-	}
+/** @param {string} logical */
+function _matchesReplayPattern(logical) {
+	if (_replayEligiblePatterns.size === 0 || typeof logical !== 'string') return false;
+	if (_declaredStreamTopic.has(logical)) return false;
 	for (const entry of _replayEligiblePatterns.values()) {
 		const own = _patternOf(entry);
-		if (own === null || !topic.startsWith(own.prefix, start)) continue;
-		const logical = start === 0 ? topic : topic.slice(start);
-		if (_declaredStreamTopic.has(logical)) return NOT_ELIGIBLE;
-		if (own.verify(logical)) return _producedByOtherFactory(logical, own.pattern) ? NOT_ELIGIBLE : ELIGIBLE_PATTERN;
+		if (own && logical.startsWith(own.prefix) && own.verify(logical)) {
+			return !_producedByOtherFactory(logical, own.pattern);
+		}
 	}
-	return NOT_ELIGIBLE;
+	return false;
 }
 
 /** @param {string} topic */
@@ -276,20 +210,27 @@ function _isImplicitReplayTopic(topic) {
  * @param {string} topic
  * @param {string} event
  * @param {any} data
+ * @param {string} [logical] - known logical name from a scoped publisher
  * @returns {boolean} true if routed through replay, false if caller should fall back
  */
-export function _maybeReplayPublish(platform, topic, event, data) {
-	// The common case first, at the cost it always had: no factory pattern
-	// could match and the topic is not registered.
-	if (_replayEligiblePatterns.size === 0 && !_replayEligibleTopics.has(topic)) return false;
+export function _maybeReplayPublish(platform, topic, event, data, logical) {
+	if (_replayEligibleTopics.size === 0 && _replayWireTopics.size === 0 && _replayEligiblePatterns.size === 0) return false;
+	if (typeof logical !== 'string') logical = typeof topic === 'string' && topic.charCodeAt(0) === 64 ? _stripAnyTenantTopic(topic) : topic;
+	const registered = _isRegisteredReplayTopic(topic, logical);
+	if (!registered && _replayEligiblePatterns.size === 0) return false;
+	return _publishReplayCandidate(platform, topic, event, data, logical, registered);
+}
+
+// Keep extension handling and diagnostics off the common unregistered publish path.
+function _publishReplayCandidate(platform, topic, event, data, logical, registered) {
 	const replay = platform && /** @type {any} */ (platform).replay;
 	if (!replay || typeof replay.publish !== 'function') {
 		// Without a buffer only the missing-extension warning needs an answer,
 		// and a pattern match never warns: internal streams declare factory
 		// topics with an implicit buffer, and a user's factory stream warns once
 		// a subscribe resolves its topic. So no pattern is evaluated here.
-		if (!_IS_DEV || !_replayEligibleTopics.has(topic) || _isImplicitReplayTopic(topic)) return false;
-		const warnKey = typeof topic === 'string' && topic.charCodeAt(0) === 64 ? _stripAnyTenantTopic(topic) : topic;
+		if (!_IS_DEV || !registered || _isImplicitReplayTopic(topic)) return false;
+		const warnKey = logical;
 		if (!_replayMissingWarned.has(warnKey)) {
 			_replayMissingWarned.add(warnKey);
 			console.warn(
@@ -303,7 +244,7 @@ export function _maybeReplayPublish(platform, topic, event, data) {
 		}
 		return false;
 	}
-	if (_replayEligibility(topic) === NOT_ELIGIBLE) return false;
+	if (!registered && !_matchesReplayPattern(logical)) return false;
 	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	// The extension broadcasts through platform.publish internally, so this
 	// is the only place the framework can observe the event for the dev watchdog.
@@ -341,7 +282,8 @@ export function _maybeReplayPublish(platform, topic, event, data) {
  */
 export function _confirmedReplayPublish(platform, topic, event, data) {
 	const replay = platform && platform.replay;
-	if (_replayEligibility(topic) === NOT_ELIGIBLE || !replay || typeof replay.publish !== 'function'
+	const logical = _stripAnyTenantTopic(topic);
+	if ((!_isRegisteredReplayTopic(topic, logical) && !_matchesReplayPattern(logical)) || !replay || typeof replay.publish !== 'function'
 		|| platform[WRAPPED_FOR_REPLAY]) return false;
 	_noteTopicPublish(topic);
 	return Promise.resolve(replay.publish(platform, topic, event, data)).then(() => true);
@@ -353,9 +295,7 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
  */
 export function _resetReplayRouting() {
 	_replayEligibleTopics.clear();
-	_registeredByLength.clear();
-	_registeredSignatures.clear();
-	_resetObservedTenantTopicLengths();
+	_replayWireTopics.clear();
 	_replayEligiblePatterns.clear();
 	_otherFactoryPatterns.clear();
 	_replayMissingWarned.clear();

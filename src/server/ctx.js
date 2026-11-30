@@ -37,9 +37,8 @@ function _assertNotReservedTopic(topic) {
  * Tenant-scoped publish wrappers, memoized per (raw-publish, tenantId) so a
  * multi-tenant deploy allocates one wrapper per tenant, not one per RPC. The
  * wrapper guards the LOGICAL topic then prefixes once to the tenant's wire
- * namespace before delegating to the raw `helpers.publish` (which keys every
- * topic-registry by the wire topic - matching the wire topic registered at
- * subscribe). Single-tenant ctx never touches this (ctx.publish stays the raw helper).
+ * namespace. The helper uses that logical name for replay eligibility and the
+ * wire name for delivery and subscriber registries. Single-tenant ctx never touches this (ctx.publish stays the raw helper).
  * @type {WeakMap<Function, Map<string, Function>>}
  */
 const _scopedPublishCache = new WeakMap();
@@ -50,7 +49,7 @@ function _getScopedPublish(rawPublish, tenantId) {
 	if (!scoped) {
 		scoped = function publish(topic, event, data, options) {
 			_assertNotReservedTopic(topic);
-			return rawPublish(_tenantTopic(tenantId, topic), event, data, options);
+			return rawPublish(_tenantTopic(tenantId, topic), event, data, options, topic);
 		};
 		byTenant.set(tenantId, scoped);
 	}
@@ -72,7 +71,7 @@ function _getUnscopedPublish(rawPublish) {
 	let scoped = _unscopedPublishCache.get(rawPublish);
 	if (!scoped) {
 		scoped = function publish(topic, event, data, options) {
-			return rawPublish(_ctxTopic(null, topic, 'ctx.publish'), event, data, options);
+			return rawPublish(_ctxTopic(null, topic, 'ctx.publish'), event, data, options, topic);
 		};
 		_unscopedPublishCache.set(rawPublish, scoped);
 	}
@@ -207,7 +206,7 @@ let _debounceDeprecatedWarned = false;
  * Get cached ctx helper methods for a platform.
  * Avoids creating new closures on every RPC call.
  * @param {import('svelte-adapter-uws').Platform} platform
- * @returns {{ publish: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function }}
+ * @returns {{ publish: Function, publishScoped: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function }}
  */
 export function _getCtxHelpers(platform) {
 	let helpers = _ctxHelpersCache.get(platform);
@@ -228,7 +227,7 @@ export function _getCtxHelpers(platform) {
 			pendingBatch = null;
 			if (batch && batch.length > 0) /** @type {any} */ (platform).publishBatched(batch);
 		};
-		const _plainPublish = (topic, event, data, finalOptions) => {
+		const _plainPublish = (topic, event, data, finalOptions, logical) => {
 			// A jittered publish carries a de-herd window `j` only on the single
 			// `platform.publish` envelope - not the replay buffer or the batch
 			// frame - so it takes the direct path. That is the right shape: jitter
@@ -241,7 +240,7 @@ export function _getCtxHelpers(platform) {
 			// internally, so the local broadcast still happens. Cannot
 			// batch through publishBatched in this case -- the extension's
 			// per-call write is what stamps the seq envelope.
-			if (!_jittered && _maybeReplayPublish(platform, topic, event, data)) return true;
+			if (!_jittered && _maybeReplayPublish(platform, topic, event, data, logical)) return true;
 			if (_jittered || !_hasBatched) return platform.publish(topic, event, data, finalOptions);
 			if (!pendingBatch) {
 				pendingBatch = [];
@@ -250,7 +249,10 @@ export function _getCtxHelpers(platform) {
 			pendingBatch.push({ topic, event, data, options: finalOptions });
 			return true;
 		};
-		const publish = function publish(topic, event, data, options) {
+		// Only framework scope wrappers can supply a prevalidated logical name. The
+		// public helper derives it from the wire even if a caller passes extra arguments.
+		const makePublish = (scoped) => function publish(topic, event, data, options, logical) {
+			if (!scoped) logical = undefined;
 			// Reserve the `__` prefix for framework-internal channels
 			// (`__signal:userId`, `__rpc`, `__upload`, plugin `__presence:*` /
 			// `__group:*` / `__replay:*`). User code that publishes to those
@@ -323,7 +325,7 @@ export function _getCtxHelpers(platform) {
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
 			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
-				return _plainPublish(topic, event, data, finalOptions);
+				return _plainPublish(topic, event, data, finalOptions, logical);
 			}
 			const t = _topicTransform.get(topic) || (c?.transform ? c : null);
 			// coalesceBy reads the ORIGINAL data (before transform) so the key
@@ -390,7 +392,7 @@ export function _getCtxHelpers(platform) {
 				// Transform-only topic: stays on the queued batched path,
 				// unless replay-eligible -- then route per-call so the
 				// extension can stamp the seq envelope before broadcast.
-				if (_maybeReplayPublish(platform, topic, event, wireData)) return true;
+				if (_maybeReplayPublish(platform, topic, event, wireData, logical)) return true;
 				if (!_hasBatched) return platform.publish(topic, event, wireData, finalOptions);
 				if (!pendingBatch) {
 					pendingBatch = [];
@@ -412,7 +414,7 @@ export function _getCtxHelpers(platform) {
 				// No local subscriber: fall back to ordinary publish when the relay
 				// cannot deliver, preserving the transformed and redacted wire data.
 				if (platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return true;
-				return _plainPublish(topic, event, wireData, finalOptions);
+				return _plainPublish(topic, event, wireData, finalOptions, logical);
 			}
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 			let last = true;
@@ -422,8 +424,11 @@ export function _getCtxHelpers(platform) {
 			if (platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
 			return last;
 		};
+		const publish = makePublish(false);
+		const publishScoped = makePublish(true);
 		helpers = {
 			publish,
+			publishScoped,
 			publishThrottled: (...args) => {
 				_checkPublishHelperArgs('publishThrottled', args);
 				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]));
@@ -507,7 +512,7 @@ export function _getCtxHelpers(platform) {
  * @param {any} user
  * @param {any} ws
  * @param {import('svelte-adapter-uws').Platform} platform
- * @param {{ publish: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function, skip: Function }} helpers
+ * @param {{ publish: Function, publishScoped?: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function, skip: Function }} helpers
  * @param {any} cursor
  * @param {string | null} [idempotencyKey] Envelope-supplied idempotency key, or null. Internal use only.
  * @returns {any}
@@ -747,7 +752,7 @@ export class LiveCallContext {
 		// every ctx (value swap, not shape change) to keep one hidden class.
 		this.tenantId = tenantId;
 		this._publishWire = helpers.publish;
-		this.tenant = (id) => _makeTenantScope(helpers.publish, id);
+		this.tenant = (id) => _makeTenantScope(helpers.publishScoped || helpers.publish, id);
 		// Null on a client call. A loader the framework re-runs later on a
 		// subscriber's behalf carries 'invalidateOn', 'staleAfterMs' or 'derived'
 		// here, so middleware can tell it apart from the call it serves.
@@ -798,7 +803,7 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 		contextPlatform,
 		// ctx.publish already guards `__` inside the raw helper closure, so the
 		// no-tenancy path can stay the bare reference here.
-		!tenancy ? helpers.publish : (tenantId ? _getScopedPublish(helpers.publish, tenantId) : _getUnscopedPublish(helpers.publish)),
+		!tenancy ? helpers.publish : (tenantId ? _getScopedPublish(helpers.publishScoped || helpers.publish, tenantId) : _getUnscopedPublish(helpers.publishScoped || helpers.publish)),
 		cursor,
 		scopedHelpers,
 		helpers,

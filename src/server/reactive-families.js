@@ -7,7 +7,7 @@ import { _aggregateByTopic } from './state.js';
 import { _normalizeAggregatePrivacy } from './differential-privacy.js';
 import { _awaitAggregateGeneration } from './aggregate-generation.js';
 import { _setResponseFence } from './response-fence.js';
-import { _registerReplayTopic } from './replay-routing.js';
+import { _declareReplayTopic } from './replay-routing.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 
@@ -122,7 +122,7 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	// re-registration only adds the implicit marker. A flag with an EXPLICIT
 	// `replay` is a real opt-in and stays un-marked, so it still warns.
 	if (implicitReplay) {
-		_registerReplayTopic(topic, true);
+		_declareReplayTopic(topic, true);
 		/** @type {any} */ (stream).__implicitReplay = true;
 	}
 	/**
