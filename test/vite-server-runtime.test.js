@@ -25,12 +25,24 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 	writeFileSync(file, source('before'));
 	writeFileSync(join(root, 'src/hooks.ws.js'), "export { message, close, unsubscribe, __directCall as call, __register as register } from 'svelte-realtime/server';");
 	writeFileSync(join(root, 'src/bare.js'), "export { __register as register } from 'svelte-realtime';");
+	// External Node imports bypass Vite's transforms. Probe the actual SSR
+	// module load, where Vite makes its externalization decision.
+	writeFileSync(join(root, 'src/rune.js'), "import * as multiplayer from 'svelte-realtime/multiplayer'; export const transformed = multiplayer.transformedByFixture;");
+	const runeProbe = {
+		name: 'fixture-rune-transform',
+		enforce: 'pre',
+		transform(_code, id, options) {
+			if (options?.ssr && id.replaceAll('\\', '/').endsWith('/src/client-multiplayer.svelte.js')) {
+				return 'export const transformedByFixture = true;';
+			}
+		}
+	};
 	let server;
 	try {
 		const plugin = realtime({ typedImports: false, devtools: false });
 		server = await createServer({ root, configFile: false, logLevel: 'silent',
 			server: { host: '127.0.0.1', port: 0, watch: null, fs: { allow: [root, packageRoot] } },
-			optimizeDeps: { noDiscovery: true }, ssr: { noExternal: ['svelte-realtime'] }, plugins: [plugin] });
+			optimizeDeps: { noDiscovery: true }, ssr: { noExternal: ['svelte-realtime'] }, plugins: [runeProbe, plugin] });
 		await server.listen();
 		const hooks = await server.ssrLoadModule('/src/hooks.ws.js');
 		const bare = await server.ssrLoadModule('/src/bare.js');
@@ -41,8 +53,7 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 		// Bypass Vitest's transformer for the linked layout, as application Node code does.
 		const native = createRequire(import.meta.url)(join(installed, 'src/server.js'));
 		expect(await native.__directCall('count/before', [], { user: { id: 'test' } })).toBe('before');
-		const rune = await server.pluginContainer.resolveId('svelte-realtime/multiplayer', join(root, 'src/entry.js'), { ssr: true });
-		expect(rune?.external).not.toBe(true);
+		expect((await server.ssrLoadModule('/src/rune.js')).transformed).toBe(true);
 		writeFileSync(file, source('after'));
 		await plugin.handleHotUpdate({ file, server });
 		expect(await hooks.call('count/after', [], { user: { id: 'test' } })).toBe('after');

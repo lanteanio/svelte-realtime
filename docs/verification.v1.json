@@ -276,6 +276,9 @@
       "playwright test --config test/e2e/playwright.config.js",
       "playwright test --config test/chaos/playwright.config.js"
     ],
+    "verify:kit": [
+      "node test/kit-compat/matrix.mjs"
+    ],
     "verify:pr": [
       "node scripts/check-lockfiles.js",
       "node scripts/check-ci-support.js",

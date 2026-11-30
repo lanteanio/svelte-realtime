@@ -76,6 +76,9 @@ const report = {
 };
 const readinessToken = randomUUID();
 const env = { ...process.env, KIT_COMPAT_SECRET: 'fixture-secret', KIT_COMPAT_SESSION: readinessToken, KIT_COMPAT_DEVTOOLS: String(devtools), KIT_COMPAT_ADAPTER: adapterMode, KIT_COMPAT_REPORT_ROOT: String(driveCase !== 'as-invoked') };
+const probeSsr = kit === '2' && viteMajor === 'locked' && mode === 'dev' && hmr;
+const ssrCache = path.join(fixture, 'node_modules', '.vite-ssr-' + readinessToken);
+if (probeSsr) env.KIT_COMPAT_SSR_CACHE = ssrCache;
 // The server masks a call to an unregistered path as FORBIDDEN by default.
 const UNREGISTERED = 'FORBIDDEN';
 // A shared-state failure carries SPLIT only when HTTP and WebSocket really
@@ -139,6 +142,8 @@ const addedFile = path.join(fixture, 'src/live/extra.js');
 let ownsAddedFile = false;
 const liveFile = path.join(fixture, 'src', 'live', 'counter.js');
 const hooksFile = path.join(fixture, 'src', 'hooks.ws.js');
+const stateFile = path.join(fixture, 'src', 'lib', 'server', 'state.js');
+let originalState;
 let originalHooks;
 
 async function check(name, fn) {
@@ -295,6 +300,43 @@ try {
 		assert.equal(response.ok, true, JSON.stringify(response));
 		assert.deepEqual(response.data, { value: 'cold-start', token: 'fixture-secret', label: 'initial' });
 	});
+
+	if (probeSsr) {
+		await check('Kit 2 renders stream.load across cold SSR dependency optimization', async () => {
+			const metadataFile = path.join(ssrCache, 'deps_ssr', '_metadata.json');
+			async function optimizerState(ready) {
+				const deadline = Date.now() + 20000;
+				let state;
+				do {
+					try { state = JSON.parse(await readFile(metadataFile, 'utf8')); }
+					catch (error) { if (error.code !== 'ENOENT') throw error; }
+					if (state && ready(state)) return state;
+					await pause(50);
+				} while (Date.now() < deadline);
+				assert.fail('SSR optimizer did not reach the expected generation: ' + JSON.stringify(state));
+			}
+			async function render() {
+				const response = await fetch(origin + '/ssr-counter', { signal: AbortSignal.timeout(15000) });
+				const html = await response.text();
+				assert.equal(response.status, 200, html.slice(0, 1000));
+				assert.match(html, /data-ssr-count="0"/, 'The server-rendered stream did not contain the fixture count');
+			}
+			await render();
+			const before = await optimizerState(state => state.optimized.picocolors);
+			assert.ok(!before.optimized['picocolors/picocolors.js'], 'The late dependency was already optimized');
+			const trigger = await fetch(origin + '/ssr-counter/optimize', { signal: AbortSignal.timeout(15000) });
+			assert.equal(await trigger.text(), 'optimizer-ready');
+			const after = await optimizerState(state => state.optimized['picocolors/picocolors.js']);
+			assert.notEqual(after.browserHash, before.browserHash, 'The SSR dependency URLs did not change');
+			report.ssrOptimization = {
+				before: { browserHash: before.browserHash, fileHash: before.optimized.picocolors.fileHash },
+				after: { browserHash: after.browserHash, fileHash: after.optimized.picocolors.fileHash }
+			};
+			assert.ok(before.optimized.picocolors.fileHash && after.optimized.picocolors.fileHash);
+			assert.notEqual(after.optimized.picocolors.fileHash, before.optimized.picocolors.fileHash, 'The existing SSR entry was not rebuilt');
+			await render();
+		});
+	}
 
 	browser = await chromium.launch({ headless: true });
 	const context = await browser.newContext();
@@ -610,6 +652,31 @@ try {
 			await registryAnswers(liveLabel);
 			await sharedStores(recreatedAt);
 		});
+		if (viteMajor === '5') await check('Vite 5 invalidates shared state after resolving a live handler', async () => {
+			async function httpInstance() {
+				const response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+				assert.equal(response.status, 200);
+				return (await response.json()).instance;
+			}
+			const before = await httpInstance();
+			const resolved = await freshRpc('instance', reply => reply.ok);
+			assert.equal(resolved.data, before, 'HTTP and the resolved handler must start in the same module');
+			originalState = await readFile(stateFile);
+			const source = originalState.toString('utf8');
+			const anchor = 'instance: randomUUID()';
+			assert.equal(source.split(anchor).length, 2, 'Shared-state edit must have one target');
+			await writeFile(stateFile, source.replace(anchor, "instance: 'after-invalidation-' + randomUUID()"));
+			const deadline = Date.now() + 20000;
+			let after;
+			do {
+				after = await httpInstance();
+				if (after.startsWith('after-invalidation-')) break;
+				await pause(100);
+			} while (Date.now() < deadline);
+			assert.match(after, /^after-invalidation-/, 'The updated state module never reached HTTP');
+			const updated = await freshRpc('instance', reply => reply.ok && reply.data === after);
+			assert.equal(updated.data, after, 'The resolved handler did not observe the same new module as HTTP');
+		});
 	}
 	await check('browser has no runtime errors', () => assert.deepEqual(pageErrors, []));
 	await check('no unsupported HTML hook warning', () => {
@@ -654,6 +721,11 @@ try {
 		if (ownsAddedFile) {
 			await unlink(addedFile).catch(error => { if (error.code !== 'ENOENT') throw error; });
 		}
+		if (originalState) {
+			await writeFile(stateFile, originalState);
+			assert.equal(hash(await readFile(stateFile)), hash(originalState), 'Shared state restored byte for byte');
+		}
+		if (probeSsr) await rm(ssrCache, { recursive: true, force: true });
 		report.output = output;
 		await mkdir(path.dirname(reportPath), { recursive: true });
 		await writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');

@@ -74,6 +74,8 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 			assert.equal(report.devtools, !variant.args.includes('--no-devtools'));
 			assert.equal(report.driveCase, variant.driveCase || 'as-invoked');
 			const expected = [...commonChecks];
+			if (kit === '2' && vite === 'locked' && variant.args.includes('--hmr')) expected.push('Kit 2 renders stream.load across cold SSR dependency optimization');
+			if (vite === '5' && variant.args.includes('--hmr')) expected.push('Vite 5 invalidates shared state after resolving a live handler');
 			if (variant.mode === 'production') expected.push('production build');
 			if (variant.driveCase) expected.push('Vite and SvelteKit spell the root differently');
 			if (variant.args.includes('--hmr')) expected.push('HMR replaces and removes handlers', 'live stores after HMR', 'one registry reload per live-file save', 'route-only HMR shares HTTP and WebSocket state', 'new live files share HTTP and WebSocket state', 'removed live files unregister without splitting state', 'broken live modules recover without splitting state', 'hooks.ws edits keep live handlers and shared state', 'deleted and recreated hooks.ws restore live handlers and shared state', 'HMR closes sockets with a restart code and no Cloudflare Tunnel warning');
