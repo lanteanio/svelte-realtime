@@ -32,6 +32,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: conflicting development SSR settings.** The Vite plugin now warns when the all-external SSR setting and a matching noExternal rule let Vite load a second server registry, a configuration that can make a registered live function appear missing when the development server handles a request.
+  - **Affects:** Projects using the Vite plugin with `ssr.external: true` and a matching `ssr.noExternal` package name, glob, regular expression or blanket rule.
+  - **Action:** Remove the matching rule or explicitly list `svelte-realtime/server` and any other required entries in `ssr.external`.
+  - **Requires:** The Vite plugin from this release.
+  - **Compatibility:** The warning preserves the configured externalization policy.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: server reports for deployment faults.** When a document, smooth stream or tenant publish requires a server capability missing from the deployment, operators now receive one diagnostic for each distinct configuration cause with the same actionable explanation the caller receives, so repeated requests keep the log readable.
   - **Affects:** Operators serving documents, smooth streams or tenant-scoped publishes.
   - **Action:** Follow the capability or initialization instruction in the diagnostic.
@@ -94,6 +100,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
 
