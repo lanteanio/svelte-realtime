@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { CANDIDATE, NOT_PUBLISHED, validateReleaseLedger } from '../scripts/check-release-ledger.js';
+import { CANDIDATE, NOT_PUBLISHED, parseManifest, validateReleaseLedger } from '../scripts/check-release-ledger.js';
 import { describe, expect, it } from 'vitest';
 import { anchorsOf, slugify } from '../scripts/check-links.js';
 import {
@@ -33,7 +33,11 @@ describe('consumer release summary', () => {
 		const governed = validateReleaseSummaries(CHANGELOG);
 		const newest = governed[0];
 		expect(newest).toBeDefined();
-		expect(newest.entries.map(e => e.kind)).toEqual(expect.arrayContaining(['Added', 'Changed', 'Fixed']));
+		expect(newest.entries.length).toBeGreaterThan(0);
+		// A published block never changes, so this one keeps its three kinds
+		// whatever the blocks above it carry.
+		const published = governed.find(item => item.block.version === '0.6.0-next.92');
+		expect(published.entries.map(e => e.kind)).toEqual(expect.arrayContaining(['Added', 'Changed', 'Fixed']));
 		// An Unreleased block that gains engineering sections must carry its own
 		// summary, even right after a release is cut.
 		const pending = CHANGELOG.replace(/^## \[Unreleased\]\n\n(?:<!-- consumer-release-summary:start -->[\s\S]*?<!-- consumer-release-summary:end -->\n\n)?/m, '## [Unreleased]\n\n### Fixed\n\n- A fix waiting for its release.\n\n');
@@ -124,35 +128,69 @@ describe('release status marker', () => {
 	const dated = (version, marker) => `## [${version}] - 2026-11-02\n\n${marker === undefined ? '' : marker + '\n\n'}${summary}\n\n`;
 	// The real published history from the baseline down, under a synthetic
 	// Unreleased block, so these cases do not depend on what is cut above it.
+	// A version the manifest records as published above the baseline keeps a
+	// plain dated block, and the versions under test take the numbers after
+	// the newest of them, so a publication never turns a fixture into a
+	// published version.
 	const baseline = CHANGELOG.search(/^## \[0\.6\.0-next\.91\]/m);
 	const preamble = CHANGELOG.slice(0, CHANGELOG.indexOf('## [Unreleased]'));
-	const insert = (...blocks) => preamble + '## [Unreleased]\n\n' + summary + '\n\n' + blocks.join('') + CHANGELOG.slice(baseline);
+	const recorded = new Set(parseManifest(manifest)['Published releases'].map(row => row[1]));
+	const blocks = releaseBlocks(CHANGELOG).map(item => item.version);
+	const released = blocks.slice(0, blocks.indexOf(SUMMARY_BASELINE)).filter(version => recorded.has(version));
+	const after = (version) => {
+		const next = /^(.*-next\.)(\d+)$/.exec(version);
+		if (next) return next[1] + (Number(next[2]) + 1);
+		const stable = /^(\d+\.\d+\.)(\d+)$/.exec(version);
+		return stable[1] + (Number(stable[2]) + 1) + '-next.0';
+	};
+	const candidate = after(released[0] ?? SUMMARY_BASELINE);
+	const following = after(candidate);
+	const insert = (...added) => preamble + '## [Unreleased]\n\n' + summary + '\n\n' + added.join('') + released.map(version => dated(version)).join('') + CHANGELOG.slice(baseline);
+
+	it('builds its fixtures from versions the manifest has not published', () => {
+		expect(recorded.has(candidate)).toBe(false);
+		expect(recorded.has(following)).toBe(false);
+		expect(after('0.6.0-next.9')).toBe('0.6.0-next.10');
+		expect(after('0.6.0')).toBe('0.6.1-next.0');
+		// With nothing added, the synthetic history itself satisfies both gates.
+		expect(validateReleaseLedger(manifest, insert(), candidate)).toEqual([]);
+		expect(validateReleaseSummaries(insert()).map(item => item.block.version)).toEqual(['Unreleased', ...released]);
+	});
 
 	it('accepts a candidate heading marker in both the ledger and the summary gate', () => {
-		const source = insert(dated('0.6.0-next.92', CANDIDATE));
-		expect(validateReleaseLedger(manifest, source, '0.6.0-next.92')).toEqual([]);
-		expect(validateReleaseSummaries(source).map(item => item.block.version)).toEqual(['Unreleased', '0.6.0-next.92']);
+		const source = insert(dated(candidate, CANDIDATE));
+		expect(validateReleaseLedger(manifest, source, candidate)).toEqual([]);
+		expect(validateReleaseSummaries(source).map(item => item.block.version)).toEqual(['Unreleased', candidate, ...released]);
+		// The marker names the current package version only.
+		expect(validateReleaseLedger(manifest, source, following)).toEqual(['Candidate marker must name the current package version: ' + candidate]);
+		// A published version cannot carry it.
+		if (released.length) {
+			const marked = insert().replace('## [' + released[0] + '] - 2026-11-02\n\n', '## [' + released[0] + '] - 2026-11-02\n\n' + CANDIDATE + '\n\n');
+			expect(validateReleaseLedger(manifest, marked, released[0])).toEqual(['Published version carries a not-published marker: ' + released[0]]);
+		}
 	});
 	it('accepts a superseded heading marker below the current candidate in both gates', () => {
-		const source = insert(dated('0.6.0-next.93', CANDIDATE), dated('0.6.0-next.92', NOT_PUBLISHED));
-		expect(validateReleaseLedger(manifest, source, '0.6.0-next.93')).toEqual([]);
-		expect(validateReleaseSummaries(source).map(item => item.block.version)).toEqual(['Unreleased', '0.6.0-next.93', '0.6.0-next.92']);
+		const source = insert(dated(following, CANDIDATE), dated(candidate, NOT_PUBLISHED));
+		expect(validateReleaseLedger(manifest, source, following)).toEqual([]);
+		expect(validateReleaseSummaries(source).map(item => item.block.version)).toEqual(['Unreleased', following, candidate, ...released]);
+		// An unpublished version without either marker is refused.
+		expect(validateReleaseLedger(manifest, insert(dated(candidate)), candidate)).toEqual(['Unrecorded version lacks a not-published marker: ' + candidate]);
 	});
 	it('still refuses any other line, or a second marker, before the summary', () => {
-		expect(() => validateReleaseSummaries(insert(dated('0.6.0-next.92', 'Intro first.')))).toThrow('first content');
-		expect(() => validateReleaseSummaries(insert(dated('0.6.0-next.92', CANDIDATE + '\n\nIntro first.')))).toThrow('first content');
-		expect(() => validateReleaseSummaries(insert(dated('0.6.0-next.92', CANDIDATE + '\n' + CANDIDATE)))).toThrow('first content');
-		expect(() => validateReleaseSummaries(insert(dated('0.6.0-next.92', 'Intro first.\n\n' + CANDIDATE)))).toThrow('first content');
+		expect(() => validateReleaseSummaries(insert(dated(candidate, 'Intro first.')))).toThrow('first content');
+		expect(() => validateReleaseSummaries(insert(dated(candidate, CANDIDATE + '\n\nIntro first.')))).toThrow('first content');
+		expect(() => validateReleaseSummaries(insert(dated(candidate, CANDIDATE + '\n' + CANDIDATE)))).toThrow('first content');
+		expect(() => validateReleaseSummaries(insert(dated(candidate, 'Intro first.\n\n' + CANDIDATE)))).toThrow('first content');
 		const unreleased = insert().replace('## [Unreleased]\n\n', '## [Unreleased]\n\n' + CANDIDATE + '\n\n');
 		expect(() => validateReleaseSummaries(unreleased)).toThrow('Unreleased consumer summary must be the first content');
 	});
 	it('renders the candidate page without the marker and without claiming a release', () => {
-		const source = insert(dated('0.6.0-next.92', CANDIDATE));
+		const source = insert(dated(candidate, CANDIDATE));
 		const page = renderReleasePage(releaseBlocks(source)[1]);
 		expect(page).not.toContain(CANDIDATE);
 		expect(page).not.toContain('Released 2026-11-02');
 		expect(page).toContain('Release candidate dated 2026-11-02; not published to npm.');
-		const published = renderReleasePage(releaseBlocks(insert(dated('0.6.0-next.92')))[1]);
+		const published = renderReleasePage(releaseBlocks(insert(dated(candidate)))[1]);
 		expect(published).toContain('Released 2026-11-02.');
 	});
 });
