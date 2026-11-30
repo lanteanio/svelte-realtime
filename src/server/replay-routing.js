@@ -18,7 +18,7 @@ import { _stripAnyTenantTopic } from './tenant.js';
  * @type {Set<string>}
  */
 const _replayEligibleTopics = new Set();
-// Exact wire registrations, including a declaration that itself looks like a scoped wire name.
+// Exact wire registrations for resolved topics without an eligible logical name.
 const _replayWireTopics = new Set();
 
 /**
@@ -86,7 +86,6 @@ export const WRAPPED_FOR_REPLAY = Symbol.for('svelte-realtime.wrapped-for-replay
 export function _declareReplayTopic(topic, implicit) {
 	if (typeof topic !== 'string' || topic.length === 0) return;
 	_replayEligibleTopics.add(topic);
-	if (_stripAnyTenantTopic(topic) !== topic) _replayWireTopics.add(topic);
 	if (implicit) _implicitReplayTopics.add(topic);
 }
 
@@ -180,9 +179,10 @@ function _matchesReplayPattern(logical) {
 	return false;
 }
 
-/** @param {string} topic */
-function _isImplicitReplayTopic(topic) {
-	return _implicitReplayTopics.has(topic) || (topic.charCodeAt(0) === 64 && _implicitReplayTopics.has(_stripAnyTenantTopic(topic)));
+/** A wire-only publisher may hold an exact literal declaration. @param {string} topic */
+function _logicalForWire(topic) {
+	return typeof topic === 'string' && topic.charCodeAt(0) === 64 && !_replayEligibleTopics.has(topic)
+		? _stripAnyTenantTopic(topic) : topic;
 }
 
 /**
@@ -215,7 +215,7 @@ function _isImplicitReplayTopic(topic) {
  */
 export function _maybeReplayPublish(platform, topic, event, data, logical) {
 	if (_replayEligibleTopics.size === 0 && _replayWireTopics.size === 0 && _replayEligiblePatterns.size === 0) return false;
-	if (typeof logical !== 'string') logical = typeof topic === 'string' && topic.charCodeAt(0) === 64 ? _stripAnyTenantTopic(topic) : topic;
+	if (typeof logical !== 'string') logical = _logicalForWire(topic);
 	const registered = _isRegisteredReplayTopic(topic, logical);
 	if (!registered && _replayEligiblePatterns.size === 0) return false;
 	return _publishReplayCandidate(platform, topic, event, data, logical, registered);
@@ -229,7 +229,7 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 		// and a pattern match never warns: internal streams declare factory
 		// topics with an implicit buffer, and a user's factory stream warns once
 		// a subscribe resolves its topic. So no pattern is evaluated here.
-		if (!_IS_DEV || !registered || _isImplicitReplayTopic(topic)) return false;
+		if (!_IS_DEV || !registered || _implicitReplayTopics.has(logical)) return false;
 		const warnKey = logical;
 		if (!_replayMissingWarned.has(warnKey)) {
 			_replayMissingWarned.add(warnKey);
@@ -282,7 +282,7 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
  */
 export function _confirmedReplayPublish(platform, topic, event, data) {
 	const replay = platform && platform.replay;
-	const logical = _stripAnyTenantTopic(topic);
+	const logical = _logicalForWire(topic);
 	if ((!_isRegisteredReplayTopic(topic, logical) && !_matchesReplayPattern(logical)) || !replay || typeof replay.publish !== 'function'
 		|| platform[WRAPPED_FOR_REPLAY]) return false;
 	_noteTopicPublish(topic);

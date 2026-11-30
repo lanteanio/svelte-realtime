@@ -53,6 +53,7 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		publish(topic, 'set', 1);
 		live.tenant('outer').publish(topic, 'set', 2);
 		live.tenant('outer').publish(leaf, 'set', 3);
+		live.tenant('nested').publish(leaf, 'set', 4);
 		expect(buffered).toEqual([topic, '@t/outer/' + topic]);
 		expect(_registeredReplayTopicCount()).toBe(registered);
 	});
