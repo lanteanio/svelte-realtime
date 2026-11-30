@@ -37,6 +37,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** Follow the capability or initialization instruction in the diagnostic.
   - **Requires:** A server from this release.
   - **Compatibility:** Existing RPC error codes and messages are preserved.
+- **Fixed: live handlers after a development reload.** A SvelteKit development server that exports the realtime shutdown hook can serve RPCs and server loads after Vite replaces its handlers, including when it omits the initialization hook and first sees the new platform on a request, while the retiring platform keeps its original drain result.
+  - **Affects:** Applications exporting `realtime().shutdown` with Vite development reloads.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Production retains its process-wide shutdown gate.
   - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: wrapped stream subscriptions.** A stream wrapped in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` now reloads when its declared sources change, follows its admission class under pressure, and coalesces updates by its configured key, while wrapped flags can start with the latest replayed value.
   - **Affects:** Applications using wrappers around streams with invalidation, admission, coalescing or flag replay.
@@ -96,6 +101,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
+- Initializing the replacement Vite platform, or observing it in a request or shutdown hook when the app omits `init`, starts a new shutdown cycle while preserving in-flight accounting and registered teardown handlers. Cron jobs resume on the replacement platform, along with configured retry timers. Export `init` to resume scheduled work before the first request. A repeated shutdown on a retired platform returns that instance's drain result.
 
 - Wrapped streams carry their invalidation sources, admission class, coalescing key, flag replay settings and room owner and presence barriers into subscription dispatch. Derived streams keep their debounce interval for fixed and dynamic sources.
 - An alarm timer that wakes before its wall-clock deadline rearms for the remaining delay. Durable recovery leaves a row for the next poll if the clock moves back before the claim. If a claim has already begun, the handler uses the time observed at dispatch or the earlier observation that the alarm was due.

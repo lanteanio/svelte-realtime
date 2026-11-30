@@ -88,7 +88,7 @@ import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtO
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
 import { _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve } from './server/lazy.js';
 import { validateFunctionTimeout } from './shared/function-timeout.js';
-import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler } from './server/cron-engine.js';
+import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
 export { setOperationalEventSink, emitOperationalEvent } from './shared/diagnostic.js';
 export { sourceGap } from './server/source-gap.js';
@@ -100,7 +100,7 @@ import { createForgetJobStore } from './server/forget-jobs.js';
 export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, createForgetJobStore };
 import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute } from './server/rpc-admission.js';
 export { configureRpc };
-import { onShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown } from './server/lifecycle.js';
+import { onShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecyclePlatform } from './server/lifecycle.js';
 export { onShutdown, _resetLifecycle };
 import { introspect } from './server/introspect.js';
 export { introspect };
@@ -108,7 +108,10 @@ import { _createAdminHandler } from './server/admin.js';
 // Bind framework-internal background teardown (cron scheduler + stale-reload
 // watchdogs) into the graceful-shutdown drain. One-way: lifecycle never imports
 // cron-engine / server.js, so this avoids an import cycle.
-_installLifecycle(_stopBackgroundWork);
+_installLifecycle(_stopBackgroundWork, platform => {
+	_resumeCronScheduler(platform);
+	_restartForgetTimers();
+});
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
@@ -4813,6 +4816,7 @@ export function realtime(config) {
 			if (!ctx || !ctx.platform) {
 				throw new Error('[svelte-realtime] realtime().init: missing platform on hook context (expected adapter init({ platform }) signature)');
 			}
+			if (_isRetiredLifecyclePlatform(ctx.platform)) return;
 			if (state.authorizeWireSubscribe) {
 				const arm = /** @type {any} */ (ctx.platform).authorizeWireSubscribe;
 				if (typeof arm !== 'function') {
@@ -4840,17 +4844,13 @@ export function realtime(config) {
 					);
 				}
 			}
-			if (deliveryPolicy === null) {
-				setCronPlatform(ctx.platform);
-				_activateDerived(ctx.platform);
-				return;
-			}
-			ensureDeliveryAuthorization(ctx.platform, deliveryPolicy);
+			if (deliveryPolicy !== null) ensureDeliveryAuthorization(ctx.platform, deliveryPolicy);
 			try {
 				setCronPlatform(ctx.platform);
 				_activateDerived(ctx.platform);
+				_activateLifecyclePlatform(ctx.platform);
 			} catch (error) {
-				abandonDeliveryAuthorization(ctx.platform);
+				if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 				throw error;
 			}
 		},

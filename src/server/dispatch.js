@@ -933,7 +933,7 @@ async function _rejectOversizedBatch(ws, platform, options, started) {
 	};
 	const protocol = _protocolRejection(ws, platform);
 	if (protocol) { respond(protocol); return; }
-	if (_isShuttingDown()) {
+	if (_isShuttingDown(platform)) {
 		respond({ ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down' });
 		return;
 	}
@@ -1594,7 +1594,7 @@ async function _executeSingleRpc(ws, msg, platform, options, track) {
 		_recordRejectedRpc(msg.rpc, protocolRejection.code, ws);
 		return { id: msg.id, ...protocolRejection, requestId };
 	}
-	if (_isShuttingDown()) {
+	if (_isShuttingDown(platform)) {
 		_recordRejectedRpc(msg.rpc, 'UNAVAILABLE', ws);
 		return { id: msg.id, ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down', requestId };
 	}
@@ -1878,7 +1878,7 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 		_respond(ws, platform, header.id, protocolRejection, requestId, header.rpc);
 		return;
 	}
-	if (_isShuttingDown()) {
+	if (_isShuttingDown(platform)) {
 		_recordRejectedRpc(header.rpc, 'UNAVAILABLE', ws);
 		_respond(ws, platform, header.id, { ok: false, code: 'UNAVAILABLE', error: 'Server is shutting down' }, requestId, header.rpc);
 		return;
@@ -2202,7 +2202,7 @@ export async function __directCall(path, args, platform, options) {
 }
 
 async function _runDirectCall(path, args, platform, options, execution) {
-	if (_isShuttingDown()) {
+	if (_isShuttingDown(platform)) {
 		// Reject new SSR loads during a drain. A caller that passed `fallback`
 		// gets it (the page renders degraded); otherwise the load throws
 		// UNAVAILABLE. __directCall counts this in-flight either way.

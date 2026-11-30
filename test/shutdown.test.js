@@ -8,7 +8,8 @@ import {
 	_exitInFlight,
 	inFlightCount
 } from '../src/server/lifecycle.js';
-import { __register, handleRpc, _clearCron, realtime, live } from '../src/server.js';
+import { __register, __registerCron, __directCall, handleRpc, _clearCron, realtime, live } from '../src/server.js';
+import { state } from '../src/server/state.js';
 import { _ensureCronInterval, _cronTimerActive } from '../src/server/cron-engine.js';
 import { _handleUploadChunkFrame } from '../src/server/upload.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -44,6 +45,7 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		_resetLifecycle();
 		_clearCron();
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 	});
 
 	it('onShutdown validates its arguments', () => {
@@ -74,6 +76,230 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		await p1;
 		await _runShutdown({ platform: mockPlatform() });
 		expect(runs).toBe(1);
+	});
+
+	it('a fresh development platform reopens the gate and keeps completed drains tied to their owner', async () => {
+		const hooks = realtime();
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		const teardown = vi.fn();
+		onShutdown(teardown);
+		hooks.init({ platform: previous });
+		const oldDrain = hooks.shutdown({ platform: previous });
+		await oldDrain;
+		hooks.init({ platform: previous });
+		expect(_isShuttingDown()).toBe(true);
+		hooks.init({ platform: current });
+		expect(_isShuttingDown()).toBe(false);
+		hooks.init({ platform: previous });
+		expect(state.cronPlatform).toBe(current);
+		expect(hooks.shutdown({ platform: previous })).toBe(oldDrain);
+		expect(_isShuttingDown()).toBe(false);
+		const newDrain = hooks.shutdown({ platform: current });
+		expect(newDrain).not.toBe(oldDrain);
+		await newDrain;
+		expect(teardown.mock.calls.map(([ctx]) => ctx.platform)).toEqual([previous, current]);
+	});
+
+	it('a pending development drain leaves replacement teardown handlers for their own shutdown', async () => {
+		const hooks = realtime();
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		const oldHandler = vi.fn();
+		const releasedHandler = vi.fn();
+		const newHandler = vi.fn();
+		hooks.init({ platform: previous });
+		onShutdown(oldHandler);
+		const off = onShutdown(releasedHandler);
+		_enterInFlight();
+		const retiring = hooks.shutdown({ platform: previous });
+		hooks.init({ platform: current });
+		onShutdown(newHandler);
+		off();
+		_exitInFlight();
+		await retiring;
+		expect(oldHandler).toHaveBeenCalledTimes(1);
+		expect(releasedHandler).not.toHaveBeenCalled();
+		expect(newHandler).not.toHaveBeenCalled();
+		await hooks.shutdown({ platform: current });
+		expect(newHandler.mock.calls.map(([ctx]) => ctx.platform)).toEqual([current]);
+	});
+
+	it('cleanup of a failed development init leaves the serving instance active', async () => {
+		const priorPolicy = state.authorizeWireSubscribe;
+		const hooks = realtime({ authorizeWireSubscribe: true });
+		const current = mockPlatform();
+		const failed = mockPlatform();
+		failed.authorizeWireSubscribe = () => { throw new Error('retired'); };
+		const teardown = vi.fn();
+		onShutdown(teardown);
+		try {
+			hooks.init({ platform: current });
+			expect(() => hooks.init({ platform: failed })).toThrow();
+			const cleanup = hooks.shutdown({ platform: failed });
+			expect(hooks.shutdown({ platform: failed })).toBe(cleanup);
+			await cleanup;
+			expect(_isShuttingDown()).toBe(false);
+			expect(state.cronPlatform).toBe(current);
+			expect(teardown).not.toHaveBeenCalled();
+		} finally { realtime({ authorizeWireSubscribe: priorPolicy }); }
+	});
+
+	it('an old development platform finishing cleanup late cannot stop its successor', async () => {
+		const hooks = realtime();
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		const teardown = vi.fn();
+		onShutdown(teardown);
+		hooks.init({ platform: previous });
+		hooks.init({ platform: current });
+		_enterInFlight();
+		try {
+			const drain = await hooks.shutdown({ platform: previous });
+			expect(drain.remaining).toBe(1);
+			expect(_isShuttingDown()).toBe(false);
+			expect(inFlightCount()).toBe(1);
+			expect(teardown).not.toHaveBeenCalled();
+		} finally { _exitInFlight(); }
+	});
+
+	it.each(['RPC', 'SSR'])('accepts a replacement Vite platform on its first %s without an init export', async kind => {
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		previous.processId = current.processId = 'same-dev-server';
+		const oldRequest = Object.create(previous);
+		const newRequest = Object.create(current);
+		vi.stubGlobal('__uws_dev_platform', previous);
+		const hooks = realtime();
+		__register('shutdown-test/handoff', live((_ctx, name) => name));
+		await hooks.shutdown({ platform: previous });
+		vi.stubGlobal('__uws_dev_platform', current);
+		await expect(__directCall('shutdown-test/handoff', ['old'], oldRequest))
+			.rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		if (kind === 'SSR') {
+			await expect(__directCall('shutdown-test/handoff', ['current'], newRequest)).resolves.toBe('current');
+		} else {
+			callRpc(mockWs({}), newRequest, 'shutdown-test/handoff', 'current', ['current']);
+			await flush();
+			expect(current.sent.find(message => message.event === 'current')?.data)
+				.toMatchObject({ ok: true, data: 'current' });
+		}
+		await expect(__directCall('shutdown-test/handoff', ['old'], oldRequest))
+			.rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		expect(_isShuttingDown()).toBe(false);
+	});
+
+	it('runs shutdown for a new Vite platform that served no requests and exported no init', async () => {
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		vi.stubGlobal('__uws_dev_platform', previous);
+		const { shutdown } = realtime();
+		const teardown = vi.fn();
+		onShutdown(teardown);
+		const first = shutdown({ platform: previous });
+		await first;
+		vi.stubGlobal('__uws_dev_platform', current);
+		const second = shutdown({ platform: current });
+		expect(second).not.toBe(first);
+		await second;
+		expect(teardown.mock.calls.map(([ctx]) => ctx.platform)).toEqual([previous, current]);
+	});
+
+	it('keeps a late user initializer from reclaiming the current opt-out Vite platform', async () => {
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		const priorPolicy = state.authorizeWireSubscribe;
+		previous.processId = current.processId = 'same-dev-server';
+		try {
+			vi.stubGlobal('__uws_dev_platform', previous);
+			const oldHooks = realtime({ authorizeWireSubscribe: false });
+			vi.stubGlobal('__uws_dev_platform', current);
+			const hooks = realtime({ authorizeWireSubscribe: false });
+			hooks.init({ platform: current });
+			oldHooks.init({ platform: previous });
+			expect(state.cronPlatform).toBe(current);
+			await oldHooks.shutdown({ platform: previous });
+			expect(_isShuttingDown()).toBe(false);
+			hooks.shutdown({ platform: current });
+			expect(_isShuttingDown()).toBe(true);
+		} finally { realtime({ authorizeWireSubscribe: priorPolicy }); }
+	});
+
+	it('keeps an unrelated Vite server global out of this worker’s shutdown and init', async () => {
+		const previous = mockPlatform();
+		const unrelated = mockPlatform();
+		const replacement = mockPlatform();
+		previous.processId = replacement.processId = 'application-worker';
+		unrelated.processId = 'other-vite-server';
+		vi.stubGlobal('__uws_dev_platform', previous);
+		const hooks = realtime();
+		hooks.init({ platform: previous });
+		await hooks.shutdown({ platform: previous });
+		vi.stubGlobal('__uws_dev_platform', unrelated);
+		await expect(__directCall('shutdown-test/handoff', [], Object.create(previous)))
+			.rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		await expect(__directCall('shutdown-test/handoff', [], Object.create(unrelated)))
+			.rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		expect(_isShuttingDown()).toBe(true);
+		hooks.init({ platform: replacement });
+		expect(state.cronPlatform).toBe(replacement);
+		expect(_isShuttingDown()).toBe(false);
+	});
+
+	it('calls teardown handlers with an undefined receiver', async () => {
+		let receiver = null;
+		onShutdown(function () { receiver = this; });
+		await _runShutdown({ platform: mockPlatform() });
+		expect(receiver).toBeUndefined();
+	});
+
+	it.each([true, false])('rearms registered cron jobs on a Vite replacement (init %s)', async withInit => {
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		previous.processId = current.processId = 'cron-dev-server';
+		vi.stubGlobal('__uws_dev_platform', previous);
+		const hooks = realtime();
+		__registerCron('shutdown-test/cron', live.cron('* * * * *', 'shutdown-cron', () => 1));
+		if (withInit) hooks.init({ platform: previous });
+		else {
+			__register('shutdown-test/ready', live(() => 'ready'));
+			await __directCall('shutdown-test/ready', [], Object.create(previous));
+		}
+		expect(_cronTimerActive()).toBe(true);
+		await hooks.shutdown({ platform: previous });
+		expect(_cronTimerActive()).toBe(false);
+		vi.stubGlobal('__uws_dev_platform', current);
+		if (withInit) hooks.init({ platform: current });
+		else await __directCall('shutdown-test/ready', [], Object.create(current));
+		expect(_cronTimerActive()).toBe(true);
+		expect(state.cronPlatform).toBe(current);
+		await hooks.shutdown({ platform: current });
+		expect(_cronTimerActive()).toBe(false);
+	});
+
+	it('publishes a newly registered cron on a no-init replacement after an empty handover', async () => {
+		const previous = mockPlatform();
+		const current = mockPlatform();
+		previous.processId = current.processId = 'late-cron-worker';
+		vi.stubGlobal('__uws_dev_platform', previous);
+		const hooks = realtime();
+		hooks.init({ platform: previous });
+		await hooks.shutdown({ platform: previous });
+		vi.stubGlobal('__uws_dev_platform', current);
+		__register('shutdown-test/late-ready', live(() => 'ready'));
+		await __directCall('shutdown-test/late-ready', [], Object.create(current));
+		expect(_cronTimerActive()).toBe(false);
+
+		vi.useFakeTimers({ now: new Date('2025-01-01T00:00:00Z') });
+		try {
+			__registerCron('shutdown-test/late', live.cron('* * * * * *', 'shutdown-late', () => 42));
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(current.published).toEqual([expect.objectContaining({ topic: 'shutdown-late', event: 'set', data: 42 })]);
+			expect(previous.published).toEqual([]);
+		} finally {
+			_clearCron();
+			vi.useRealTimers();
+		}
 	});
 
 	it('a throwing handler is contained and does not abort the rest', async () => {
