@@ -602,6 +602,24 @@ describe('__stream() mutate', () => {
 		ctx.unsub();
 	});
 
+	it('a set stream that holds null takes a live event while a mutate is pending', async () => {
+		const store = __stream('mut/setnull', { merge: 'set' });
+		const values = [];
+		const unsub = store.subscribe((v) => values.push(v));
+		await flush();
+		const sent = sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0];
+		simulateRpcResponse(sent.id, { ok: true, data: null, topic: 'mut-setnull', merge: 'set' });
+		let resolve;
+		const op = store.mutate(() => new Promise((r) => { resolve = r; }), { event: 'set', data: 'mine' });
+		expect(values[values.length - 1]).toBe('mine');
+		simulateTopicMessage('mut-setnull', { event: 'set', data: 'theirs' });
+		expect(getAssertionCounters().get('realtime/optimistic.queue.serverValue-iff-nonempty')).toBeUndefined();
+		resolve('ok');
+		await op;
+		expect(values[values.length - 1]).toBe('theirs');
+		unsub();
+	});
+
 	it('event-based: rolls back and throws when asyncOp rejects', async () => {
 		const ctx = await setupCrudStream('mut/fail', 'mut-fail', [{ id: 1, name: 'A' }]);
 
@@ -7556,8 +7574,8 @@ describe('__stream() cursor merge ordering', () => {
 			const sent = sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0];
 			simulateRpcResponse(sent.id, { ok: true, data: [], topic: 'cur-framepub', merge: 'cursor' });
 
-			// Frame dedup would keep only B's later arrival. A's sample must still
-			// reach the merge so A's mark moves to 5...
+			// B's later arrival does not replace A's sample in the frame: A's
+			// sample still reaches the merge, so A's mark moves to 5...
 			simulateTopicMessage('cur-framepub', { event: 'update', data: { key: 'u1', x: 1, _p: 'a', _n: 5 } });
 			simulateTopicMessage('cur-framepub', { event: 'update', data: { key: 'u1', x: 2, _p: 'b', _n: 1 } });
 			frame();
@@ -7612,10 +7630,9 @@ describe('__stream() cursor merge ordering', () => {
 	});
 
 	it('two presence updates for one key in one animation frame keep both their fields', async () => {
-		// Frame dedup keeps the newest sample per key, which is right for a
-		// cursor (the frame IS the sample) and wrong for a presence delta (the
-		// frame carries only what changed): collapsing them drops the fields the
-		// older one carried, a lock release behind a typing flag.
+		// A presence delta carries only the fields that changed: keeping only
+		// the newer of two would drop the fields the older one carried, a lock
+		// release behind a typing flag. The frame applies both, in order.
 		await withAnimationFrames(async (mod, frame) => {
 			const store = mod.__stream('doc/presfields', { merge: 'presence' });
 			const values = [];
@@ -10140,4 +10157,1003 @@ describe('__stream() crud rowVersion', () => {
 		expect(ctx.last()).toEqual([{ id: 'a', value: 'mine' }]);
 		ctx.unsub();
 	});
+});
+
+// - received frames waiting for an animation frame ---------------------------
+
+describe('__stream() received frames waiting for an animation frame', () => {
+	/**
+	 * Load a client whose received frames wait for an animation frame (the path
+	 * is chosen at module load, from a window with requestAnimationFrame). The
+	 * frames only run when the test runs them, as in a hidden tab, which renders
+	 * none. `runtime` is that client's runtime seam.
+	 */
+	async function withHeldFrames(body) {
+		const callbacks = new Map();
+		let nextId = 0;
+		const hadWindow = 'window' in globalThis;
+		const origWindow = globalThis.window;
+		const origRaf = globalThis.requestAnimationFrame;
+		const origCancel = globalThis.cancelAnimationFrame;
+		if (!hadWindow) globalThis.window = /** @type {any} */ ({});
+		globalThis.requestAnimationFrame = (cb) => { callbacks.set(++nextId, cb); return nextId; };
+		globalThis.cancelAnimationFrame = (id) => { callbacks.delete(id); };
+		let runtime = null;
+		try {
+			vi.resetModules();
+			const mod = await import('../src/client.js');
+			runtime = await import('../src/client-runtime.js');
+			const frames = {
+				/** Run the requested animation frame callbacks, as a visible tab would. */
+				run() {
+					const pending = [...callbacks.values()];
+					callbacks.clear();
+					for (const cb of pending) cb();
+					return pending.length;
+				},
+				/** Animation frame callbacks requested and neither run nor cancelled. */
+				get pending() { return callbacks.size; }
+			};
+			await body(mod, frames, runtime);
+		} finally {
+			runtime?.resetRuntimeEnv();
+			globalThis.requestAnimationFrame = origRaf;
+			globalThis.cancelAnimationFrame = origCancel;
+			if (hadWindow) globalThis.window = origWindow; else delete globalThis.window;
+		}
+	}
+
+	/**
+	 * Hold the client's long timers (a jitter window, the resume grace) until the
+	 * test fires them; shorter ones (the reconnect debounce, the subscribe
+	 * timeout) run for real.
+	 */
+	function holdLongTimers(runtime) {
+		const held = new Set();
+		runtime.setRuntimeEnv({
+			rng: { float: () => 0.99 },
+			timers: {
+				set: (cb, ms, ...a) => {
+					if (ms < 50000) return setTimeout(cb, ms, ...a);
+					const handle = { cb };
+					held.add(handle);
+					return handle;
+				},
+				clear: (h) => { if (held.has(h)) held.delete(h); else clearTimeout(h); }
+			}
+		}, { force: true });
+		return {
+			get count() { return held.size; },
+			fire() { for (const h of [...held]) { held.delete(h); h.cb(); } }
+		};
+	}
+
+	/** Capture `reportError` for the duration of `body`. */
+	async function withReported(body) {
+		const origReport = globalThis.reportError;
+		const reported = vi.fn();
+		globalThis.reportError = reported;
+		try {
+			await body(reported);
+		} finally {
+			if (origReport === undefined) delete globalThis.reportError; else globalThis.reportError = origReport;
+		}
+	}
+
+	/**
+	 * The store's current value, read by a subscriber of its own. Svelte's
+	 * stores stop notifying every subscriber after one throws, so a test reads
+	 * the value fresh rather than through a subscriber that saw the throw.
+	 */
+	function read(store) {
+		let value;
+		store.subscribe((v) => { value = v; })();
+		return value;
+	}
+
+	/** The newest subscribe request this test sent for `path`. */
+	function requestFor(path) {
+		for (let i = sendQueuedFn.mock.calls.length - 1; i >= 0; i--) {
+			const frame = sendQueuedFn.mock.calls[i][0];
+			if (frame && frame.rpc === path) return frame;
+		}
+		throw new Error('no subscribe request for ' + path);
+	}
+
+	/** Subscribe a stream and answer its subscribe with `response`. */
+	async function open(streamFn, path, options, response) {
+		const store = streamFn(path, options);
+		const values = [];
+		const unsub = store.subscribe((v) => values.push(v));
+		await flush();
+		simulateRpcResponse(requestFor(path).id, { ok: true, data: [], merge: options.merge, ...response });
+		return { store, values, unsub, last: () => values[values.length - 1] };
+	}
+
+	/** A value nested `depth` objects deep below the value holding it. */
+	function nest(depth) {
+		let v = { leaf: true };
+		for (let i = 0; i < depth; i++) v = { n: v };
+		return v;
+	}
+
+	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+	it('an ordinary burst waits for its animation frame and publishes once', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/burst', { merge: 'crud', key: 'id' }, { topic: 'fq-burst', key: 'id' });
+			const before = s.values.length;
+			for (let i = 0; i < 100; i++) simulateTopicMessage('fq-burst', { event: 'created', data: { id: i } });
+			await flush();
+			expect(s.values.length).toBe(before);
+			expect(frames.pending).toBe(1);
+			expect(frames.run()).toBe(1);
+			expect(s.values.length).toBe(before + 1);
+			expect(s.last().length).toBe(100);
+			s.unsub();
+		});
+	});
+
+	it('applies waiting frames in a microtask once 1024 wait, and never holds more while frames stay deferred', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/count', { merge: 'latest', max: 10000 }, { topic: 'fq-count', max: 10000 });
+			const before = s.values.length;
+			for (let i = 0; i < 1023; i++) simulateTopicMessage('fq-count', { event: 'msg', data: i });
+			await flush();
+			expect(s.values.length).toBe(before);
+			simulateTopicMessage('fq-count', { event: 'msg', data: 1023 });
+			// Not inside the dispatch that delivered it: in a microtask after it.
+			expect(s.values.length).toBe(before);
+			await flush();
+			expect(s.values.length).toBe(before + 1);
+			expect(s.last().length).toBe(1024);
+			// The animation frame they waited for is cancelled, not left to fire.
+			expect(frames.pending).toBe(0);
+			// A hidden tab keeps receiving, one message per task.
+			for (let i = 1024; i < 5000; i++) {
+				simulateTopicMessage('fq-count', { event: 'msg', data: i });
+				await flush();
+				expect(i + 1 - s.last().length).toBeLessThan(1024);
+			}
+			expect(frames.run()).toBe(1);
+			expect(s.last().length).toBe(5000);
+			expect(s.last()[4999]).toBe(4999);
+			s.unsub();
+		});
+	});
+
+	it('keeps the previous browser snapshot intact while updates for its rows arrive', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/snapshot', { merge: 'crud', key: 'id' }, { topic: 'fq-snapshot', data: [{ id: 1, n: 0 }] });
+			const published = s.last();
+			const next = { id: 1, n: 9 };
+			// Application-supplied events may reuse an existing displayed array.
+			simulateTopicMessage('fq-snapshot', { event: 'refreshed', data: published });
+			simulateTopicMessage('fq-snapshot', { event: 'updated', data: { id: 1, n: 1 } });
+			simulateTopicMessage('fq-snapshot', { event: 'updated', data: next });
+			await flush();
+			expect(read(s.store)).toBe(published);
+			expect(s.store.current).toBe(published);
+			expect(published).toEqual([{ id: 1, n: 0 }]);
+			expect(frames.run()).toBe(1);
+			expect(s.last()).toEqual([next]);
+			expect(published).toEqual([{ id: 1, n: 0 }]);
+			s.unsub();
+		});
+	});
+
+	it('does not inspect nested data to schedule a set, and retains the final replacement', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/replacement', { merge: 'set' }, { topic: 'fq-replacement', data: null });
+			const readField = vi.fn(() => 'ordinary data');
+			const superseded = { nested: { get text() { return readField(); } } };
+			const last = { newest: true };
+			simulateTopicMessage('fq-replacement', { event: 'set', data: superseded });
+			simulateTopicMessage('fq-replacement', { event: 'set', data: last });
+			await flush();
+			expect(s.last()).toBeNull();
+			expect(frames.run()).toBe(1);
+			expect(s.last()).toBe(last);
+			expect(readField).not.toHaveBeenCalled();
+			s.unsub();
+		});
+	});
+
+	it('a later hydration and undo use the events already received', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/replace', { merge: 'crud', key: 'id' }, { topic: 'fq-replace', data: [{ id: 1, n: 0 }] });
+			s.store.enableHistory();
+			simulateTopicMessage('fq-replace', { event: 'updated', data: { id: 1, n: 1 } });
+			s.store.undo();
+			expect(s.last()).toEqual([{ id: 1, n: 0 }]);
+			expect(frames.run()).toBe(0);
+			s.store.redo();
+			expect(s.last()).toEqual([{ id: 1, n: 1 }]);
+			simulateTopicMessage('fq-replace', { event: 'created', data: { id: 2 } });
+			s.store.hydrate([{ id: 3 }]);
+			expect(frames.run()).toBe(0);
+			simulateTopicMessage('fq-replace', { event: 'updated', data: { id: 3, n: 2 } });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 3, n: 2 }]);
+			s.unsub();
+		});
+	});
+
+	it('a page response merges with already received rows while rendering is held', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/page', { merge: 'crud', key: 'id' }, { topic: 'fq-page', hasMore: true, cursor: 'c1', rowVersion: 'rev', data: [{ id: 'a', rev: 1 }] });
+			const page = s.store.loadMore();
+			const sent = requestFor('fq/page');
+			simulateTopicMessage('fq-page', { event: 'updated', data: { id: 'a', rev: 3 } });
+			simulateRpcResponse(sent.id, { ok: true, data: [{ id: 'a', rev: 2 }, { id: 'b' }], hasMore: false });
+			await page;
+			expect(s.last()).toEqual([{ id: 'a', rev: 3 }, { id: 'b' }]);
+			expect(frames.run()).toBe(0);
+			s.unsub();
+		});
+	});
+
+	it('folds a cursor burst on its age or count limit while a held render still sees the prior snapshot', async () => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			let clock = 0;
+			runtime.setRuntimeEnv({ clock: { monotonic: () => clock } }, { force: true });
+			const s = await open(mod.__stream, 'fq/cursor-batch', { merge: 'cursor' }, { topic: 'fq-cursor-batch' });
+			const key = vi.fn(() => 'peer');
+			const send = (n) => simulateTopicMessage('fq-cursor-batch', { event: 'update', data: { get key() { return key(); }, n } });
+			send(1);
+			clock = 99;
+			for (let n = 2; n < 16; n++) send(n);
+			expect(key).not.toHaveBeenCalled();
+			clock = 100;
+			send(16);
+			expect(key).toHaveBeenCalled();
+			key.mockClear();
+			send(4);
+			expect(key).toHaveBeenCalled();
+			expect(s.last()).toEqual([]);
+			frames.run();
+			expect(s.last()[0].n).toBe(4);
+
+			key.mockClear();
+			for (let n = 0; n < 255; n++) send(n);
+			expect(key).not.toHaveBeenCalled();
+			send(255);
+			expect(key).toHaveBeenCalled();
+			expect(s.last()[0].n).toBe(4);
+			frames.run();
+			expect(s.last()[0].n).toBe(255);
+			s.unsub();
+		});
+	});
+
+	it('publishes the latest window in arrival order across wrap, refresh and a local change', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/window', { merge: 'latest', max: 3 }, { topic: 'fq-window', max: 3, data: [0, 1, 2] });
+			const seed = s.last();
+			for (let n = 3; n <= 7; n++) simulateTopicMessage('fq-window', { event: 'msg', data: n });
+			expect(seed).toEqual([0, 1, 2]);
+			frames.run();
+			expect(s.last()).toEqual([5, 6, 7]);
+			simulateTopicMessage('fq-window', { event: 'msg', data: 8 });
+			simulateTopicMessage('fq-window', { event: 'refreshed', data: [21, 22, 23] });
+			simulateTopicMessage('fq-window', { event: 'msg', data: 24 });
+			const rollback = s.store.optimistic('msg', 25);
+			expect(s.last()).toEqual([23, 24, 25]);
+			rollback();
+			expect(s.last()).toEqual([22, 23, 24]);
+			expect(frames.run()).toBe(0);
+			s.unsub();
+		});
+	});
+
+	it('a deep payload waits for its animation frame like any other', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/deep', { merge: 'latest', max: 10 }, { topic: 'fq-deep', max: 10 });
+			for (const depth of [40, 10000]) {
+				const before = s.values.length;
+				const data = { depth, meta: nest(depth) };
+				simulateTopicMessage('fq-deep', { event: 'msg', data });
+				await flush();
+				expect(s.values.length).toBe(before);
+				expect(frames.pending).toBe(1);
+				expect(frames.run()).toBe(1);
+				expect(s.values.length).toBe(before + 1);
+				expect(s.last()[s.last().length - 1]).toBe(data);
+			}
+			s.unsub();
+		});
+	});
+
+	it('a visible tab that receives 100 deep payloads in one frame publishes once', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/deepburst', { merge: 'latest', max: 200 }, { topic: 'fq-deepburst', max: 200 });
+			const before = s.values.length;
+			for (let i = 0; i < 100; i++) simulateTopicMessage('fq-deepburst', { event: 'msg', data: { i, meta: nest(40) } });
+			await flush();
+			expect(s.values.length).toBe(before);
+			expect(frames.run()).toBe(1);
+			expect(s.values.length).toBe(before + 1);
+			expect(s.last().length).toBe(100);
+			expect(s.last()[99].i).toBe(99);
+			s.unsub();
+		});
+	});
+
+	it('a frame that throws on arrival is reported once, and the frames around it still apply', async () => {
+		await withReported(async (reported) => {
+			await withHeldFrames(async (mod, frames) => {
+				const s = await open(mod.__stream, 'fq/throw', { merge: 'crud', key: 'id' }, { topic: 'fq-throw', key: 'id' });
+				// One malformed application-provided row does not discard its neighbors.
+				const broken = { get id() { throw new Error('broken row'); } };
+				simulateTopicMessage('fq-throw', { event: 'created', data: { id: 'a' } });
+				simulateTopicMessage('fq-throw', { event: 'created', data: broken });
+				simulateTopicMessage('fq-throw', { event: 'created', data: { id: 'c' } });
+				await flush();
+				expect(frames.pending).toBe(1);
+				frames.run();
+				expect(s.last().map((r) => r.id)).toEqual(['a', 'c']);
+				expect(reported).toHaveBeenCalledTimes(1);
+				expect(reported.mock.calls[0][0].message).toBe('broken row');
+				// Later frames apply on their own; the broken one is not applied again.
+				simulateTopicMessage('fq-throw', { event: 'created', data: { id: 'd' } });
+				frames.run();
+				simulateTopicMessage('fq-throw', { event: 'created', data: { id: 'e' } });
+				frames.run();
+				expect(s.last().map((r) => r.id)).toEqual(['a', 'c', 'd', 'e']);
+				expect(reported).toHaveBeenCalledTimes(1);
+				// A frame whose only event throws publishes nothing, as on its own.
+				const published = s.values.length;
+				simulateTopicMessage('fq-throw', { event: 'created', data: { get id() { throw new Error('broken row'); } } });
+				frames.run();
+				expect(s.values.length).toBe(published);
+				expect(reported).toHaveBeenCalledTimes(2);
+				s.unsub();
+			});
+		});
+	});
+
+	it('teardown discards waiting frames and what they counted; the next subscription starts empty', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			mod.configure({ resumeGraceMs: 0 });
+			const s = await open(mod.__stream, 'fq/teardown', { merge: 'latest', max: 10000 }, { topic: 'fq-teardown', max: 10000 });
+			const text = 'y'.repeat(512 * 1024);
+			for (let i = 0; i < 1000; i++) simulateTopicMessage('fq-teardown', { event: 'msg', data: i });
+			for (let i = 0; i < 7; i++) simulateTopicMessage('fq-teardown', { event: 'big', data: text });
+			await flush();
+			expect(frames.pending).toBe(1);
+			s.unsub();
+			await flush();
+			await flush();
+			expect(frames.pending).toBe(0);
+
+			const values = [];
+			const unsub = s.store.subscribe((v) => values.push(v));
+			await flush();
+			simulateRpcResponse(requestFor('fq/teardown').id, { ok: true, data: [], topic: 'fq-teardown', merge: 'latest', max: 10000 });
+			const before = values.length;
+			// The previous subscription already discarded its 1007 events.
+			for (let i = 0; i < 100; i++) simulateTopicMessage('fq-teardown', { event: 'msg', data: i });
+			for (let i = 0; i < 2; i++) simulateTopicMessage('fq-teardown', { event: 'big', data: text });
+			await flush();
+			expect(values.length).toBe(before);
+			expect(frames.run()).toBe(1);
+			expect(values[values.length - 1].length).toBe(102);
+			unsub();
+		});
+	});
+
+	it.each([0, 60000])('optimistic() applies at once, after the frames received before it, and its rollback keeps them (jitter %i ms)', async (j) => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/optimistic', { merge: 'crud', key: 'id' }, { topic: 'fq-optimistic', key: 'id', data: [{ id: 'a', v: 1 }] });
+			simulateTopicMessage('fq-optimistic', { event: 'updated', data: { id: 'a', v: 2 }, j });
+			const rollback = s.store.optimistic('created', { id: 'b', v: 'mine' });
+			expect(s.last()).toEqual([{ id: 'a', v: 2 }, { id: 'b', v: 'mine' }]);
+			// The call failed before the tab rendered another frame.
+			rollback();
+			expect(s.last()).toEqual([{ id: 'a', v: 2 }]);
+			frames.run();
+			expect(s.last()).toEqual([{ id: 'a', v: 2 }]);
+			expect(timers.count).toBe(0);
+			s.unsub();
+		});
+	});
+
+	it.each([0, 60000])('optimistic() rollback restores the value from before the change, whether later frames waited or applied (jitter %i ms)', async (j) => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/rollback', { merge: 'crud', key: 'id' }, { topic: 'fq-rollback', key: 'id', data: [{ id: 'a' }] });
+			const rollback = s.store.optimistic('created', { id: 'b' });
+			simulateTopicMessage('fq-rollback', { event: 'created', data: { id: 'c' }, j });
+			rollback();
+			frames.run();
+			expect(s.last()).toEqual([{ id: 'a' }]);
+			expect(timers.count).toBe(0);
+			s.unsub();
+		});
+	});
+
+	it('a frame that changes nothing does not publish after an optimistic change', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/nochange', { merge: 'cursor' }, { topic: 'fq-nochange' });
+			simulateTopicMessage('fq-nochange', { event: 'update', data: { key: 'u1', x: 1, _p: 'a', _n: 2 } });
+			frames.run();
+			s.store.optimistic('update', { key: 'u2', x: 5 });
+			const published = s.values.length;
+			// A sample its publisher already superseded.
+			simulateTopicMessage('fq-nochange', { event: 'update', data: { key: 'u1', x: 0, _p: 'a', _n: 1 } });
+			frames.run();
+			expect(s.values.length).toBe(published);
+			s.unsub();
+		});
+	});
+
+	it('a store subscriber that throws while waiting frames apply ahead of a local change is reported, and the change applies', async () => {
+		await withReported(async (reported) => {
+			await withHeldFrames(async (mod) => {
+				const s = await open(mod.__stream, 'fq/subthrow', { merge: 'crud', key: 'id' }, { topic: 'fq-subthrow', key: 'id', data: [{ id: 'a', v: 1 }] });
+				let armed = true;
+				const off = s.store.subscribe((v) => {
+					if (armed && Array.isArray(v) && v[0]?.v === 2) { armed = false; throw new Error('subscriber'); }
+				});
+				simulateTopicMessage('fq-subthrow', { event: 'updated', data: { id: 'a', v: 2 } });
+				s.store.optimistic('created', { id: 'b' });
+				expect(reported).toHaveBeenCalledTimes(1);
+				expect(reported.mock.calls[0][0].message).toBe('subscriber');
+				expect(read(s.store)).toEqual([{ id: 'a', v: 2 }, { id: 'b' }]);
+				off();
+				s.unsub();
+			});
+		});
+	});
+
+	it('a store subscriber that throws while waiting frames apply ahead of mutate() is reported, and the mutate settles as its call does', async () => {
+		await withReported(async (reported) => {
+			await withHeldFrames(async (mod) => {
+				const s = await open(mod.__stream, 'fq/mutthrow', { merge: 'crud', key: 'id' }, { topic: 'fq-mutthrow', key: 'id', data: [{ id: 'a', v: 1 }] });
+				let armed = true;
+				const off = s.store.subscribe((v) => {
+					if (armed && Array.isArray(v) && v[0]?.v === 2) { armed = false; throw new Error('subscriber'); }
+				});
+				simulateTopicMessage('fq-mutthrow', { event: 'updated', data: { id: 'a', v: 2 } });
+				await expect(s.store.mutate(() => Promise.resolve('ok'), { event: 'created', data: { id: 'b' } })).resolves.toBe('ok');
+				expect(reported).toHaveBeenCalledTimes(1);
+				expect(read(s.store)).toEqual([{ id: 'a', v: 2 }, { id: 'b' }]);
+				off();
+				s.unsub();
+			});
+		});
+	});
+
+	it('a store subscriber that throws while waiting frames apply as a mutate() settles is reported, and the change still settles', async () => {
+		await withReported(async (reported) => {
+			await withHeldFrames(async (mod, frames) => {
+				const s = await open(mod.__stream, 'fq/setthrow', { merge: 'crud', key: 'id' }, { topic: 'fq-setthrow', key: 'id', data: [{ id: 'a' }] });
+				let resolve;
+				const op = s.store.mutate(() => new Promise((r) => { resolve = r; }), { event: 'created', data: { id: 'b' } });
+				let armed = true;
+				const off = s.store.subscribe((v) => {
+					if (armed && Array.isArray(v) && v.some((r) => r.id === 'c')) { armed = false; throw new Error('subscriber'); }
+				});
+				simulateTopicMessage('fq-setthrow', { event: 'created', data: { id: 'c' } });
+				resolve('ok');
+				await expect(op).resolves.toBe('ok');
+				expect(reported).toHaveBeenCalledTimes(1);
+				// The change left the queue: a later event applies to the plain value.
+				simulateTopicMessage('fq-setthrow', { event: 'created', data: { id: 'd' } });
+				frames.run();
+				expect(read(s.store).map((r) => r.id)).toEqual(['a', 'c', 'b', 'd']);
+				off();
+				s.unsub();
+			});
+		});
+	});
+
+	it('a store subscriber that throws while waiting frames apply ahead of a resubscribe does not stop the resubscribe', async () => {
+		await withReported(async (reported) => {
+			await withHeldFrames(async (mod) => {
+				const s = await open(mod.__stream, 'fq/resubthrow', { merge: 'crud', key: 'id' }, { topic: 'fq-resubthrow', key: 'id', data: [{ id: 1 }], seq: 10 });
+				let armed = true;
+				const off = s.store.subscribe((v) => {
+					if (armed && Array.isArray(v) && v.length === 2) { armed = false; throw new Error('subscriber'); }
+				});
+				simulateTopicMessage('fq-resubthrow', { event: 'created', data: { id: 2 }, seq: 11 });
+				simulateStatus('disconnected');
+				simulateStatus('open');
+				await sleep(250);
+				expect(reported).toHaveBeenCalledTimes(1);
+				expect(read(s.store)).toEqual([{ id: 1 }, { id: 2 }]);
+				expect(requestFor('fq/resubthrow').seq).toBe(11);
+				off();
+				s.unsub();
+			});
+		});
+	});
+
+	it('an optimistic change from a subscriber runs after remaining held jitter events', async () => {
+		const runtime = await import('../src/client-runtime.js');
+		const timers = holdLongTimers(runtime);
+		try {
+			const s = await open(__stream, 'fq/jitter-order', { merge: 'crud', key: 'id' }, { topic: 'fq-jitter-order', data: [{ id: 'a', n: 0 }] });
+			let armed = true;
+			const off = s.store.subscribe((rows) => {
+				if (armed && rows?.[0]?.n === 1) {
+					armed = false;
+					s.store.optimistic('updated', { id: 'a', n: 99 });
+				}
+			});
+			for (let n = 1; n <= 3; n++) simulateTopicMessage('fq-jitter-order', { event: 'updated', data: { id: 'a', n }, j: n === 1 ? 60000 : undefined });
+			timers.fire();
+			expect(read(s.store)).toEqual([{ id: 'a', n: 99 }]);
+			off();
+			s.unsub();
+		} finally {
+			runtime.resetRuntimeEnv();
+		}
+	});
+
+	it('outside a browser, a store subscriber that throws on one event a jitter window held leaves the events held after it to apply before a channel resubscribes', async () => {
+		const runtime = await import('../src/client-runtime.js');
+		const timers = holdLongTimers(runtime);
+		try {
+			await withReported(async (reported) => {
+				const s = await open(__stream, 'fq/nodejitter', { merge: 'crud', key: 'id' }, { topic: 'fq-nodejitter', key: 'id', channel: true });
+				let armed = true;
+				const off = s.store.subscribe((v) => {
+					if (armed && Array.isArray(v) && v.length === 1) { armed = false; throw new Error('subscriber'); }
+				});
+				simulateTopicMessage('fq-nodejitter', { event: 'created', data: { id: 1 }, j: 60000 });
+				simulateTopicMessage('fq-nodejitter', { event: 'created', data: { id: 2 } });
+				simulateTopicMessage('fq-nodejitter', { event: 'created', data: { id: 3 } });
+				expect(timers.count).toBe(1);
+				expect(read(s.store)).toEqual([]);
+				simulateStatus('disconnected');
+				simulateStatus('open');
+				await sleep(250);
+				expect(timers.count).toBe(0);
+				expect(reported).toHaveBeenCalledTimes(1);
+				expect(reported.mock.calls[0][0].message).toBe('subscriber');
+				// A channel's answer carries nothing: what the stream shows is what it applied.
+				simulateRpcResponse(requestFor('fq/nodejitter').id, { ok: true, data: [], topic: 'fq-nodejitter', merge: 'crud', key: 'id', channel: true });
+				expect(read(s.store).map((r) => r.id)).toEqual([1, 2, 3]);
+				off();
+				s.unsub();
+			});
+		} finally {
+			runtime.resetRuntimeEnv();
+		}
+	});
+
+	it('a drain queued before optimistic() applied everything leaves later frames to their animation frame', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/redrain', { merge: 'latest', max: 10000 }, { topic: 'fq-redrain', max: 10000 });
+			for (let i = 0; i < 1024; i++) simulateTopicMessage('fq-redrain', { event: 'msg', data: i });
+			s.store.optimistic('msg', 'mine');
+			expect(s.last().length).toBe(1025);
+			const published = s.values.length;
+			simulateTopicMessage('fq-redrain', { event: 'msg', data: 'later' });
+			await flush();
+			expect(s.values.length).toBe(published);
+			expect(frames.run()).toBe(1);
+			expect(s.last()[1025]).toBe('later');
+			s.unsub();
+		});
+	});
+
+	it.each([0, 60000])('mutate(): a frame received before the change is not taken as the server confirming it (jitter %i ms)', async (j) => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/mutate', { merge: 'crud', key: 'id' }, { topic: 'fq-mutate', key: 'id', data: [{ id: 'a', v: 1 }] });
+			simulateTopicMessage('fq-mutate', { event: 'updated', data: { id: 'a', v: 'theirs' }, j });
+			let resolve;
+			const op = s.store.mutate(() => new Promise((r) => { resolve = r; }), { event: 'updated', data: { id: 'a', v: 'mine' } });
+			expect(s.last()).toEqual([{ id: 'a', v: 'mine' }]);
+			frames.run();
+			expect(s.last()).toEqual([{ id: 'a', v: 'mine' }]);
+			resolve('ok');
+			await op;
+			expect(s.last()).toEqual([{ id: 'a', v: 'mine' }]);
+			expect(timers.count).toBe(0);
+			s.unsub();
+		});
+	});
+
+	it.each([0, 60000])('mutate(): the server event still waiting when the call settles supersedes the change, so it shows once (jitter %i ms)', async (j) => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/settle', { merge: 'latest', max: 50 }, { topic: 'fq-settle', max: 50 });
+			let resolve;
+			const op = s.store.mutate(() => new Promise((r) => { resolve = r; }), { event: 'msg', data: 'm' });
+			expect(s.last()).toEqual(['m']);
+			// The server publishes the committed change, then answers the call.
+			simulateTopicMessage('fq-settle', { event: 'msg', data: 'm', j });
+			resolve('ok');
+			await op;
+			frames.run();
+			expect(s.last()).toEqual(['m']);
+			expect(timers.count).toBe(0);
+			s.unsub();
+		});
+	});
+
+	it('a subscriber invoked while draining can fill the last mutation slot', async () => {
+		await withHeldFrames(async (mod) => {
+			mod._setCapsForTest({ optimisticQueueDepth: 1 });
+			const s = await open(mod.__stream, 'fq/admission', { merge: 'latest', max: 10 }, { topic: 'fq-admission' });
+			let nested;
+			let settle;
+			let waiting = true;
+			const stop = s.store.subscribe(rows => {
+				if (!waiting || !rows?.includes('received')) return;
+				waiting = false;
+				nested = s.store.mutate(() => new Promise(resolve => { settle = resolve; }), { event: 'msg', data: 'nested' });
+			});
+			try {
+				simulateTopicMessage('fq-admission', { event: 'msg', data: 'received' });
+				const outer = vi.fn();
+				await expect(s.store.mutate(outer, { event: 'msg', data: 'outer' })).rejects.toThrow(/MAX_OPTIMISTIC_QUEUE_DEPTH=1/);
+				expect(outer).not.toHaveBeenCalled();
+				expect(s.last()).toEqual(['received', 'nested']);
+			} finally {
+				settle?.();
+				await nested;
+				stop();
+				s.unsub();
+				mod._resetCapsForTest();
+			}
+		});
+	});
+
+	it('mutate(): a frame that changes no value but confirms the pending change updates what the frame shows', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/confirm', { merge: 'cursor' }, { topic: 'fq-confirm' });
+			simulateTopicMessage('fq-confirm', { event: 'update', data: { key: 'b', x: 0, _p: 'p', _n: 1 } });
+			frames.run();
+			const op = s.store.mutate(() => new Promise(() => {}), { event: 'update', data: { key: 'b', x: 5 } });
+			expect(s.last()).toEqual([{ key: 'b', x: 5 }]);
+			// A re-delivered sample: the merge drops it, yet it confirms the change.
+			simulateTopicMessage('fq-confirm', { event: 'update', data: { key: 'b', x: 0, _p: 'p', _n: 1 } });
+			frames.run();
+			expect(s.last()).toEqual([{ key: 'b', x: 0, _p: 'p', _n: 1 }]);
+			op.catch(() => {});
+			s.unsub();
+		});
+	});
+
+	it('a resubscribe applies waiting frames first: the resume starts after them and its answer is not followed by them', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/resume', { merge: 'crud', key: 'id' }, { topic: 'fq-resume', key: 'id', data: [{ id: 1 }], seq: 10 });
+			simulateTopicMessage('fq-resume', { event: 'created', data: { id: 2 }, seq: 11 });
+			simulateTopicMessage('fq-resume', { event: 'created', data: { id: 3, v: 'old' }, seq: 12 });
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await sleep(250);
+			const resume = requestFor('fq/resume');
+			expect(resume.seq).toBe(12);
+			simulateRpcResponse(resume.id, { ok: true, data: [{ id: 1 }, { id: 2 }, { id: 3, v: 'new' }], topic: 'fq-resume', merge: 'crud', key: 'id', seq: 13 });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 1 }, { id: 2 }, { id: 3, v: 'new' }]);
+			s.unsub();
+		});
+	});
+
+	it('a resubscribe applies frames a jitter window still holds back before it asks to resume', async () => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/jitter', { merge: 'crud', key: 'id' }, { topic: 'fq-jitter', key: 'id', data: [{ id: 1 }], seq: 10 });
+			simulateTopicMessage('fq-jitter', { event: 'created', data: { id: 2 }, seq: 11, j: 60000 });
+			simulateTopicMessage('fq-jitter', { event: 'created', data: { id: 3, v: 'held' }, seq: 12 });
+			expect(timers.count).toBe(1);
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await sleep(250);
+			expect(timers.count).toBe(0);
+			const resume = requestFor('fq/jitter');
+			expect(resume.seq).toBe(12);
+			// The answer carries nothing new, as a buffer with nothing after the cursor
+			// or a channel answers: the held frames must already be in the value.
+			simulateRpcResponse(resume.id, { ok: true, data: [], replay: true, topic: 'fq-jitter', merge: 'crud', key: 'id', seq: 12 });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 1 }, { id: 2 }, { id: 3, v: 'held' }]);
+			s.unsub();
+		});
+	});
+
+	it('a release that keeps the state for a resume applies the received frames first', async () => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/grace', { merge: 'crud', key: 'id' }, { topic: 'fq-grace', key: 'id', data: [{ id: 1 }], seq: 10 });
+			simulateTopicMessage('fq-grace', { event: 'created', data: { id: 2 }, seq: 11 });
+			simulateTopicMessage('fq-grace', { event: 'created', data: { id: 3 }, seq: 12, j: 60000 });
+			s.unsub();
+			await flush();
+			await flush();
+			expect(frames.pending).toBe(0);
+			const values = [];
+			const unsub = s.store.subscribe((v) => values.push(v));
+			await flush();
+			expect(values[values.length - 1]).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+			expect(requestFor('fq/grace').seq).toBe(12);
+			unsub();
+			timers.fire();
+		});
+	});
+
+	it('frames held behind a jitter window after a truncated replay marker stay unapplied once it refetches', async () => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/jtrunc', { merge: 'crud', key: 'id' }, { topic: 'fq-jtrunc', key: 'id', data: [{ id: 1 }], seq: 10 });
+			simulateTopicMessage('fq-jtrunc', { event: 'created', data: { id: 2 }, seq: 11, j: 60000 });
+			simulateTopicMessage('fq-jtrunc', { event: 'end', data: { reqId: 'r1', truncated: true } });
+			simulateTopicMessage('fq-jtrunc', { event: 'created', data: { id: 3, v: 'stale' }, seq: 12 });
+			timers.fire();
+			await flush();
+			const refetch = requestFor('fq/jtrunc');
+			expect(refetch.seq).toBeUndefined();
+			simulateRpcResponse(refetch.id, { ok: true, data: [{ id: 1 }, { id: 2 }, { id: 3, v: 'fresh' }], topic: 'fq-jtrunc', merge: 'crud', key: 'id', seq: 12 });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 1 }, { id: 2 }, { id: 3, v: 'fresh' }]);
+			s.unsub();
+		});
+	});
+
+	it('a gap marker still asks for a full snapshot when frames were waiting', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/gap', { merge: 'crud', key: 'id' }, { topic: 'fq-gap', key: 'id', data: [{ id: 1 }], seq: 10 });
+			simulateTopicMessage('fq-gap', { event: 'created', data: { id: 2 }, seq: 11 });
+			simulateTopicMessage('fq-gap', { event: '__realtime.gap', data: { source: 'test' } });
+			await sleep(20);
+			const refetch = requestFor('fq/gap');
+			expect(refetch.seq).toBeUndefined();
+			simulateRpcResponse(refetch.id, { ok: true, data: [{ id: 1 }, { id: 2, v: 'snapshot' }], topic: 'fq-gap', merge: 'crud', key: 'id', seq: 12 });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 1 }, { id: 2, v: 'snapshot' }]);
+			s.unsub();
+		});
+	});
+
+	it('a truncated replay still asks for a full snapshot when frames were waiting', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/truncated', { merge: 'crud', key: 'id' }, { topic: 'fq-truncated', key: 'id', data: [{ id: 1 }], seq: 10 });
+			simulateTopicMessage('fq-truncated', { event: 'created', data: { id: 2 }, seq: 11 });
+			simulateTopicMessage('fq-truncated', { event: 'end', data: { reqId: 'r1', truncated: true } });
+			await flush();
+			const refetch = requestFor('fq/truncated');
+			expect(refetch.seq).toBeUndefined();
+			simulateRpcResponse(refetch.id, { ok: true, data: [{ id: 1 }, { id: 2, v: 'snapshot' }], topic: 'fq-truncated', merge: 'crud', key: 'id', seq: 12 });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 1 }, { id: 2, v: 'snapshot' }]);
+			s.unsub();
+		});
+	});
+
+	it('observes a replay marker exactly once during an unjittered production cursor burst', async () => {
+		vi.stubEnv('PROD', true);
+		try {
+			await withHeldFrames(async (mod, frames) => {
+				const s = await open(mod.__stream, 'fq/cmarker', { merge: 'cursor' }, { topic: 'fq-cmarker', seq: 10 });
+				simulateTopicMessage('fq-cmarker', { event: 'update', data: { key: 'u', x: 1 }, seq: 11 });
+				const marker = vi.fn(() => 'replay');
+				simulateTopicMessage('fq-cmarker', { event: 'end', data: { get reqId() { return marker(); }, truncated: true } });
+				await flush();
+				expect(marker).toHaveBeenCalledTimes(1);
+				const refetch = requestFor('fq/cmarker');
+				expect(refetch.seq).toBeUndefined();
+				simulateRpcResponse(refetch.id, { ok: true, data: [{ key: 'u', x: 9 }], topic: 'fq-cmarker', merge: 'cursor', seq: 12 });
+				frames.run();
+				expect(s.last()).toEqual([{ key: 'u', x: 9 }]);
+				s.unsub();
+			});
+		} finally { vi.unstubAllEnvs(); }
+	});
+
+	it('continues a production cursor burst after reading an application marker getter drains its queue', async () => {
+		vi.stubEnv('PROD', true);
+		try {
+			await withHeldFrames(async (mod, frames) => {
+				const s = await open(mod.__stream, 'fq/cgetter', { merge: 'cursor' }, { topic: 'fq-cgetter' });
+				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'before' } });
+				const marker = vi.fn(() => { s.store.hydrate([{ key: 'hydrated' }]); });
+				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'after', get reqId() { return marker(); } } });
+				expect(marker).toHaveBeenCalledTimes(1);
+				expect(s.store.current.map(row => row.key)).toEqual(['hydrated']);
+				frames.run();
+				expect(s.last().map(row => row.key)).toEqual(['hydrated', 'after']);
+				s.unsub();
+			});
+		} finally { vi.unstubAllEnvs(); }
+	});
+
+	it('merges a ready jitter cursor burst without holding its samples for a second queue', async () => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/cjready', { merge: 'cursor' }, { topic: 'fq-cjready' });
+			const key = vi.fn(() => 'peer');
+			simulateTopicMessage('fq-cjready', { event: 'update', data: { get key() { return key(); }, x: 1 }, j: 60000 });
+			key.mockClear(); // The jitter byte estimate already read this property.
+			timers.fire();
+			expect(key).toHaveBeenCalled();
+			expect(s.store.current).toEqual([]);
+			expect(frames.run()).toBe(1);
+			expect(s.last().map(row => row.x)).toEqual([1]);
+			s.unsub();
+		});
+	});
+
+	it('merges an expiring jittered cursor burst after earlier samples and publishes it once', async () => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/cjitter', { merge: 'cursor' }, { topic: 'fq-cjitter' });
+			const seen = s.values.length;
+			simulateTopicMessage('fq-cjitter', { event: 'update', data: { key: 'first', x: 1 } });
+			simulateTopicMessage('fq-cjitter', { event: 'remove', data: { key: 'first' }, j: 60000 });
+			simulateTopicMessage('fq-cjitter', { event: 'update', data: { key: 'second', x: 2 } });
+			timers.fire();
+			expect(s.values).toHaveLength(seen);
+			simulateTopicMessage('fq-cjitter', { event: 'update', data: { key: 'first', x: 3 } });
+			expect(frames.run()).toBe(1);
+			expect(s.values).toHaveLength(seen + 1);
+			expect(s.last()).toEqual([{ key: 'second', x: 2 }, { key: 'first', x: 3 }]);
+			s.unsub();
+		});
+	});
+
+	it('cursor samples across a remove in one frame end where they would one at a time', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/cremove', { merge: 'cursor' }, { topic: 'fq-cremove' });
+			simulateTopicMessage('fq-cremove', { event: 'update', data: { key: 'u1', x: 9, _p: 'a', _n: 9 } });
+			simulateTopicMessage('fq-cremove', { event: 'remove', data: { key: 'u1' } });
+			simulateTopicMessage('fq-cremove', { event: 'update', data: { key: 'u1', x: 1, _p: 'a', _n: 1 } });
+			frames.run();
+			expect(s.last()).toEqual([{ key: 'u1', x: 1, _p: 'a', _n: 1 }]);
+			s.unsub();
+		});
+	});
+
+	it('rowVersion: a stale write that arrives last in a frame does not hide a newer one before it', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/rowversion', { merge: 'crud', key: 'id' }, { topic: 'fq-rowversion', key: 'id', rowVersion: 'rev', data: [{ id: 'a', rev: 5 }] });
+			simulateTopicMessage('fq-rowversion', { event: 'updated', data: { id: 'a', rev: 7 } });
+			simulateTopicMessage('fq-rowversion', { event: 'updated', data: { id: 'a', rev: 4 } });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 'a', rev: 7 }]);
+			s.unsub();
+		});
+	});
+
+	// Each merge mode, a random run of received frames, optimistic changes and
+	// mutates that settle or fail. The browser client, with animation frames
+	// and microtask drains at random points, must reach the value the client
+	// that applies every frame on arrival reaches, after every animation frame
+	// and at the end.
+	const keyOf = fc.constantFrom('a', 'b');
+	const token = fc.option(fc.record({ _p: fc.constantFrom('p', 'q'), _n: fc.integer({ min: 1, max: 6 }) }), { nil: undefined });
+	// Exercise binary and nested values alongside ordinary events.
+	const deep = fc.integer({ min: 0, max: 5 });
+	const withDeep = (data, d) => (d === 0 ? { ...data, heavy: true } : d === 1 ? { ...data, meta: nest(40) } : data);
+	// Share a binary view across generated events.
+	const HEAVY = new Uint8Array([0]);
+	const copy = (data) => {
+		const c = structuredClone(data);
+		if (c && c.heavy === true) c.heavy = HEAVY;
+		return c;
+	};
+	const eventsFor = {
+		crud: fc.oneof(
+			{
+				arbitrary: fc.record({ event: fc.constantFrom('created', 'updated', 'deleted'), id: keyOf, v: fc.integer({ min: 0, max: 9 }), rev: fc.option(fc.integer({ min: 0, max: 6 }), { nil: undefined }), d: deep })
+					.map(({ event, id, v, rev, d }) => ({ event, data: withDeep(rev === undefined ? { id, v } : { id, v, rev }, d) })),
+				weight: 9
+			},
+			{ arbitrary: fc.uniqueArray(keyOf, { maxLength: 2 }).map((ids) => ({ event: 'refreshed', data: ids.map((id) => ({ id, v: -1 })) })), weight: 1 }
+		),
+		cursor: fc.oneof(
+			{
+				arbitrary: fc.record({ key: keyOf, x: fc.integer({ min: 0, max: 9 }), t: token, d: deep })
+					.map(({ key, x, t, d }) => ({ event: 'update', data: withDeep({ key, x, ...(t || {}) }, d) })),
+				weight: 8
+			},
+			{ arbitrary: keyOf.map((key) => ({ event: 'remove', data: { key } })), weight: 2 },
+			{ arbitrary: fc.uniqueArray(keyOf, { maxLength: 2 }).map((keys) => ({ event: 'set', data: keys.map((key) => ({ key, x: -1 })) })), weight: 1 }
+		),
+		presence: fc.oneof(
+			{
+				arbitrary: fc.record({ key: keyOf, typing: fc.boolean(), t: token, d: deep })
+					.map(({ key, typing, t, d }) => ({ event: 'update', data: withDeep({ key, typing, ...(t || {}) }, d) })),
+				weight: 5
+			},
+			{ arbitrary: fc.record({ key: keyOf, name: fc.constantFrom('A', 'B') }).map(({ key, name }) => ({ event: 'join', data: { key, data: { name } } })), weight: 3 },
+			{ arbitrary: keyOf.map((key) => ({ event: 'leave', data: { key } })), weight: 2 }
+		),
+		latest: fc.record({ n: fc.integer({ min: 0, max: 99 }), d: deep }).map(({ n, d }) => ({ event: 'msg', data: withDeep({ n }, d) })),
+		set: fc.record({ n: fc.integer({ min: 0, max: 99 }), d: deep }).map(({ n, d }) => ({ event: 'set', data: withDeep({ n }, d) }))
+	};
+	const action = (eventArb) => fc.oneof(
+		{ arbitrary: eventArb.map((envelope) => ({ kind: 'frame', envelope })), weight: 12 },
+		{ arbitrary: fc.constant({ kind: 'animation-frame' }), weight: 4 },
+		{ arbitrary: fc.constant({ kind: 'microtask' }), weight: 3 },
+		{ arbitrary: eventArb.map((envelope) => ({ kind: 'optimistic', envelope })), weight: 1 },
+		{ arbitrary: eventArb.map((envelope) => ({ kind: 'mutate', envelope })), weight: 1 },
+		{ arbitrary: fc.boolean().map((ok) => ({ kind: 'settle', ok })), weight: 1 }
+	);
+	let run = 0;
+
+	for (const [merge, eventArb] of Object.entries(eventsFor)) {
+		for (const rowVersion of merge === 'crud' ? [undefined, 'rev'] : [undefined]) {
+			it(`property: ${merge}${rowVersion ? ' with rowVersion' : ''} reaches the value applying each frame on arrival reaches`, async () => {
+				// A broken invariant inside a browser frame is reported, not thrown:
+				// a run passes only when nothing was reported on either client.
+				const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+				try {
+					await withReported((reported) => withHeldFrames(async (mod, frames) => {
+						// Frames the browser stream deferred to an animation frame: none would
+						// mean it applied everything on arrival and compared Node with Node.
+						let deferred = 0;
+						const envelopeCopy = (envelope) => ({ event: envelope.event, data: copy(envelope.data) });
+						await fc.assert(
+							fc.asyncProperty(fc.array(action(eventArb), { maxLength: 40 }), async (script) => {
+								reported.mockClear();
+								errors.mockClear();
+								const id = ++run;
+								const options = merge === 'crud' ? { merge, key: 'id' } : { merge };
+								const response = { key: merge === 'crud' ? 'id' : undefined, rowVersion, max: 20, data: merge === 'set' ? null : [] };
+								const node = await open(__stream, 'fq/node' + id, options, { ...response, topic: 'fq-node-' + id });
+								const browser = await open(mod.__stream, 'fq/browser' + id, options, { ...response, topic: 'fq-browser-' + id });
+								/** @type {{ resolve: Function, reject: Function, done: Promise<unknown> }[][]} */
+								const pending = [];
+								const start = () => {
+									let resolve, reject;
+									const call = new Promise((res, rej) => { resolve = res; reject = rej; });
+									return { resolve, reject, call };
+								};
+								for (const step of script) {
+									if (step.kind === 'frame') {
+										simulateTopicMessage('fq-node-' + id, envelopeCopy(step.envelope));
+										simulateTopicMessage('fq-browser-' + id, envelopeCopy(step.envelope));
+									} else if (step.kind === 'animation-frame') {
+										// A browser runs pending microtasks before it renders a frame.
+										await flush();
+										deferred += frames.run();
+										expect(browser.last()).toEqual(node.last());
+									} else if (step.kind === 'microtask') {
+										await flush();
+									} else if (step.kind === 'optimistic') {
+										node.store.optimistic(step.envelope.event, copy(step.envelope.data));
+										browser.store.optimistic(step.envelope.event, copy(step.envelope.data));
+									} else if (step.kind === 'mutate') {
+										const pair = [node, browser].map((s) => {
+											const c = start();
+											const done = s.store.mutate(() => c.call, { event: step.envelope.event, data: copy(step.envelope.data) }).catch(() => {});
+											return { resolve: c.resolve, reject: c.reject, done };
+										});
+										pending.push(pair);
+									} else if (step.kind === 'settle' && pending.length > 0) {
+										const pair = /** @type {any} */ (pending.shift());
+										for (const c of pair) step.ok ? c.resolve('ok') : c.reject(new Error('refused'));
+										await Promise.all(pair.map((c) => c.done));
+									}
+								}
+								for (const pair of pending) {
+									for (const c of pair) c.resolve('ok');
+									await Promise.all(pair.map((c) => c.done));
+								}
+								await flush();
+								deferred += frames.run();
+								expect(browser.last()).toEqual(node.last());
+								node.unsub();
+								browser.unsub();
+								await flush();
+								expect(reported).not.toHaveBeenCalled();
+								expect(errors).not.toHaveBeenCalled();
+							}),
+							{ numRuns: 200 }
+						);
+						expect(deferred).toBeGreaterThan(0);
+					}));
+				} finally {
+					errors.mockRestore();
+				}
+			}, 60000);
+		}
+	}
 });

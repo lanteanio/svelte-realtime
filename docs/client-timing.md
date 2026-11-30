@@ -43,3 +43,55 @@ Handle loading in your template:
 ```
 
 For delayed attach indicators, observe `store.pending` as described in [stream state](../README.md#error-handling).
+
+## Animation frames
+
+A browser stream keeps the published value stable until the next animation
+frame. It merges live updates in arrival order and publishes the resulting
+model once for the batch. Each publication records one undo history entry
+when history is enabled. Appends, keyed rows and presence members stay in
+the model according to the stream's merge rules and configured row limit.
+
+Cursor streams collect a short burst to process their samples together.
+The 256th arrival folds the whole burst into the pending model. Every 16th
+arrival also checks whether the oldest sample has waited 100 ms and folds
+the burst if it has. Further cursor
+events apply on arrival until rendering resumes. Before that cutover a
+stream retains at most 255 waiting cursor events between messages, each
+limited by the adapter's per-message size bound. With no further arrivals
+they wait for delivery. A jitter timer that releases a cursor burst when no
+earlier samples are waiting also merges it directly. Other merge modes update the pending model on
+arrival. All streams also publish in a microtask after 1,024 arrivals when
+animation frames remain suspended.
+
+When a publisher uses `jitterMs`, the stream can defer the merge to its
+jitter deadline. The 1,024th arrival always flushes the hold. The opening
+event is estimated immediately and flushes if it exceeds 4 MiB. A rolled
+delay of at least 100 ms measures each subsequent event and flushes when
+the total passes 4 MiB. For shorter delays the event count and the
+adapter's per-message limit bound the initial hold. The first successor
+checks the clock, then one in every 16 arrivals checks again. When a
+check observes that 100 ms has elapsed, it estimates the held events once and
+charges subsequent arrivals against the same budget. With no further
+arrivals, the hold lasts until its timer runs, even if a hidden tab delays
+the timer. The estimate counts string lengths, binary backing buffers and
+nested entries. The client reports a merge exception through `reportError`
+and continues applying later events.
+
+The stream publishes its pending changes before `hydrate()`, `undo()`,
+`redo()`, a page response, `optimistic()` and its rollback, `mutate()`
+start and settlement, a resubscribe, and a release that keeps the stream's
+state for a resume.
+
+`optimistic()` shows its change at once, after the events received before it.
+Its rollback puts back the value from before the change, which also undoes the
+events applied since, those it applies first included; a `mutate()` whose call
+fails removes only its own change, and the events received since stay. A
+`mutate()` does not take an event received before it as the server confirming
+it, and recognizes the server's own event when it settles. A resubscribe and
+such a release also apply the events a jitter window still holds back, so a
+resume starts after them and an answer that carries nothing new, as a
+channel's does, loses none of them. Store subscribers must not throw: one that
+throws while these events apply is reported and the operation goes on, but
+Svelte's stores share one notification queue and stop notifying after a
+subscriber throws, so the page's stores stay stale until it reloads.

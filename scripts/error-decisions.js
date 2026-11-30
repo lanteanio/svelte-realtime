@@ -60,6 +60,7 @@ export const CONSOLE_EXCLUDED_MODULES = Object.freeze({
 	'src/client-multiplayer.svelte.js': 'browser client, printing into devtools for the developer of the page rather than the operator of the server',
 	'src/client/connection.js': 'browser client, printing into devtools for the developer of the page',
 	'src/client/health.js': 'browser client, printing into devtools for the developer of the page',
+	'src/client/jitter-dispatch.js': 'browser client, printing into devtools for the developer of the page',
 	'src/client/misc.js': 'browser client, printing into devtools for the developer of the page',
 	'src/client/offline-store.js': 'browser client, printing into devtools for the developer of the page',
 	'src/client/offline.js': 'browser client, printing into devtools for the developer of the page',

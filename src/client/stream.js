@@ -354,6 +354,23 @@ function _admitOrdered(marks, data) {
 	return true;
 }
 
+// Publish at least once per batch in a tab whose animation callbacks stop.
+const _FRAME_PUBLISH_MAX = 1024;
+// Cursor traffic arrives in bursts. Fold a short foreground batch together.
+// Once rendering falls behind, fold the remaining arrivals individually.
+const _CURSOR_BATCH_MAX = 256;
+const _CURSOR_BATCH_MS = 100;
+
+/**
+ * Report an error thrown while applying received frames: by one frame's merge,
+ * whose neighbors still apply as each would on its own outside a browser.
+ * @param {unknown} err
+ */
+function _reportFrameError(err) {
+	if (typeof globalThis.reportError === 'function') globalThis.reportError(err);
+	else console.error('[svelte-realtime] stream event:', err);
+}
+
 /**
  * Queue a stream subscribe RPC to be sent in a batch within the current microtask.
  * If only one request queues, it's sent as a single frame (no batch overhead).
@@ -1069,18 +1086,22 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
-	 * Apply a merge event in place (mutates currentValue, updates _index).
-	 * Does NOT call store.set or _recordHistory.
-	 * Returns true if currentValue was replaced with a new reference (no copy needed).
-	 * @param {{ event: string, data: any, seq?: number }} envelope
-	 * @returns {boolean}
+	 * Apply a cursor sample to the keyed array, keeping publisher order.
+	 * @param {any[]} value
+	 * @param {Map<any, number>} index
+	 * @param {any} data
+	 * @param {boolean} local
 	 */
-	/** @type {boolean} Whether _applyMerge has changed currentValue since last flush */
-	let _dirty = false;
-
-	/** Advance the monotonic resume cursor from an envelope that is not applied. @param {any} envelope */
-	function _advanceSeq(envelope) {
-		if (envelope && envelope.seq !== undefined && (_lastSeq === null || envelope.seq > _lastSeq)) _lastSeq = envelope.seq;
+	function _writeCursorSample(value, index, data, local) {
+		const idx = index.get(data.key);
+		if (idx === undefined) {
+			index.set(data.key, value.length);
+			value.push(data);
+		} else {
+			if (!local && !_admitCursor(value[idx], data)) return false;
+			value[idx] = data;
+		}
+		return true;
 	}
 
 	/**
@@ -1088,7 +1109,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * `index` in place; closure constants
 	 * (`merge`, `key`, `prepend`, `max`) are captured from the enclosing
 	 * stream scope. Does not touch `currentValue`, `_index`, `_lastSeq`,
-	 * `_dirty`, the store, or history - the closure wrapper is
+	 * the store, or history - the closure wrapper is
 	 * responsible for those.
 	 *
 	 * Lifted out of `_applyMerge` so that future code paths can apply the
@@ -1299,20 +1320,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			if (!Array.isArray(value)) { value = []; index.clear(); }
 			if (event === 'update') {
-				const idx = index.get(data.key);
-				if (idx !== undefined) {
-					// Samples carry their publisher's ordering token (`_p`, `_n`).
-					// A sample its publisher already superseded is a reordered
-					// or re-delivered one: applying it would roll the cursor
-					// back to a stale point and leave it there. Frames without
-					// a token (an older server) keep the unconditional
-					// last-write-wins.
-					if (!local && !_admitCursor(value[idx], data)) return { value, replaced: false, modified: false };
-					value[idx] = data;
-				} else {
-					index.set(data.key, value.length);
-					value.push(data);
-				}
+				if (!_writeCursorSample(value, index, data, local)) return { value, replaced: false, modified: false };
 			} else if (event === 'remove') {
 				if (!local) _cursorOrder.delete(data.key);
 				const idx = index.get(data.key);
@@ -1353,17 +1361,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * is in flight), routes to `_serverValue` / `_serverIndex` and runs
 	 * the optimistic-absorption check so a server event matching a
 	 * queue entry's key is recognised and the entry is graduated. Tracks
-	 * `_lastSeq` and `_dirty`. Does NOT call store.set or _recordHistory;
+	 * `_lastSeq`. Does NOT call store.set or _recordHistory;
 	 * callers handle the publish.
 	 *
 	 * @param {{ event: string, data: any, seq?: number }} envelope
+	 * @param {boolean} [frame] - merge into the pending browser display
 	 * @returns {boolean | null} null when neither the value nor queue changed;
 	 *   true if currentValue was replaced with a fresh
 	 *   reference (caller can skip the defensive `.slice()` before
 	 *   publish). False when queue display may have changed - recompute
 	 *   the display via `_recomputeDisplay()` instead.
 	 */
-	function _applyMerge(envelope) {
+	function _applyMerge(envelope, frame = false) {
 		// Monotonic resume cursor: `_lastSeq` is what a resubscribe sends as
 		// `request.seq` for gap-fill, so it must only ADVANCE. A multi-node
 		// cluster can deliver two concurrently-published events with inverted
@@ -1376,24 +1385,46 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_optimisticQueue.length > 0) {
 			// optimistic.queue invariant: when queue is non-empty the un-overlaid
 			// server state pair (_serverValue, _serverIndex) must be set. Both
-			// are paired across mutate-push and _drainQueue.
-			assert(_serverValue !== null && _serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerValue: _serverValue !== null, hasServerIndex: _serverIndex !== null });
+			// are paired across mutate-push and _drainQueue. The index marks it:
+			// the value itself is null for a `set` stream that holds null.
+			assert(_serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerIndex: _serverIndex !== null });
 			const result = _applyMergeFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), envelope);
 			_serverValue = result.value;
-			// Accumulate across one flush: a later no-op event (an identical
-			// `set`, a superseded cursor sample) must not hide an earlier
-			// modification made in place.
-			if (result.modified) _dirty = true;
 			// A crud row dropped as stale is not the write a pending change
 			// is waiting for, nor one that supersedes it.
-			else if (merge === 'crud') return null;
+			if (!result.modified && merge === 'crud') return null;
 			_absorbCheck(envelope);
 			return false;
 		}
-		const result = _applyMergeFn(currentValue, _index, envelope);
-		currentValue = result.value;
+		if (frame && Array.isArray(_frameValue)) {
+			if (merge === 'latest' && envelope.event !== 'refreshed' && max > 0) {
+				if (_frameValue.length + 1 <= max) {
+					_frameValue.push(envelope.data);
+					return false;
+				}
+				if (_frameValue.length === max) {
+					// Only the pending display sees this ring. Each replacement
+					// immediately releases the oldest data without copying max rows.
+					_frameValue[_latestHead] = envelope.data;
+					if (++_latestHead === max) _latestHead = 0;
+					return false;
+				}
+			}
+			if (merge === 'cursor' && !max && envelope.event === 'update') {
+				const data = sanitizeRowData(envelope.data);
+				if (data == null || data.key === undefined) { _warnMissingKey(); return null; }
+				return _writeCursorSample(_frameValue, _index, data, false) ? false : null;
+			}
+		}
+		const result = _applyMergeFn(frame ? _frameValue : currentValue, _index, envelope);
+		if (frame) {
+			_latestHead = 0;
+			// A replacement supplied by a caller can itself be a published
+			// snapshot. Later keyed or append events in this batch mutate it.
+			const borrowed = result.replaced && merge !== 'set' && (envelope.event === 'refreshed' || envelope.event === 'set');
+			_frameValue = borrowed && Array.isArray(result.value) ? result.value.slice() : result.value;
+		} else currentValue = result.value;
 		if (!result.modified) return null;
-		_dirty = true;
 		return result.replaced;
 	}
 
@@ -1611,158 +1642,202 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_publish(reporting);
 	}
 
-	/** Double-buffer swap pattern: two pre-allocated arrays reused every frame */
-	let _bufA = [];
-	let _bufB = [];
-	let _activeBuf = _bufA;
+	// Merge into the next display as messages arrive. The store and its
+	// synchronous getters retain the previously published value until delivery.
+	/** @type {any} */ let _frameValue;
+	let _frameCount = 0;
+	let _latestHead = 0;
+	/** @type {{ event: string, data: any }[] | null} */ let _cursorFrames = null;
+	let _cursorNext = 0;
+	let _cursorDeadline = 0;
+	let _cursorDirect = false;
+	let _frameChanged = false;
+	let _drainQueued = false;
+	/** @type {number | null} */ let _rafId = null;
 
-	/** @type {number | null} */
-	let _rafId = null;
-
-	/** Idempotent events where the latest value per key wins (safe to dedup) */
-	const _IDEMPOTENT = new Set(['updated', 'update', 'join']);
-
-	/**
-	 * Flush all queued events in a single batch, then update the store once.
-	 * Uses double-buffer swap to avoid allocating new arrays per frame.
-	 * Deduplicates idempotent events by entity key within a single frame.
-	 */
 	function _flushEvents() {
 		_rafId = null;
-		const queue = _activeBuf;
-		_activeBuf = _activeBuf === _bufA ? _bufB : _bufA;
-		if (queue.length === 0) return;
+		_cursorDirect = false;
+		_publishFrame(false);
+	}
 
-		// RAF dedup: for keyed merge strategies, keep only the last idempotent
-		// event per key. Two ordered frames from one publisher (cursor updates
-		// carry `_p` / `_n`) keep the newer sequence rather than the later
-		// arrival, so a burst that arrived reordered within one frame still lands
-		// on its newest sample; unordered events keep arrival order.
-		if (queue.length > 1 && merge !== 'set' && merge !== 'latest') {
-			const keyField = mergeKeyField(merge, key);
-			const seen = new Map();
-			for (let i = queue.length - 1; i >= 0; i--) {
-				if (!_IDEMPOTENT.has(queue[i].event)) continue;
-				// A presence `update` carries only the fields that changed, so
-				// two of them for one key inside a frame are not substitutes:
-				// dropping the older one drops the fields only it carried (a
-				// lock release lost behind a typing flag). They are cheap and
-				// rare next to cursor samples, and the per-field order guard in
-				// the merge already settles their order. Nor are two joins: the
-				// first lands on fields an update seeded and the second replaces
-				// that entry, so keeping only the second would keep the fields.
-				if (merge === 'presence' && (queue[i].event === 'update' || queue[i].event === 'join')) continue;
-				const k = queue[i].data?.[keyField];
-				if (k !== undefined) {
-					const kept = seen.get(k);
-					if (kept === undefined) {
-						seen.set(k, i);
-					} else {
-						const later = queue[kept].data;
-						const earlier = queue[i].data;
-						const laterOrdered = _isOrdered(later);
-						if (_isOrdered(earlier) !== laterOrdered) {
-							// One ordered, one not (an older server during a
-							// rollout): leave both to the merge, which settles
-							// them exactly as it would one event at a time.
-							continue;
-						}
-						if (laterOrdered) {
-							// Two publishers are not ordered against each other:
-							// leave both to the merge, which records each one's
-							// mark, so a reordered sample from either that arrives
-							// afterwards is still recognised as superseded.
-							if (earlier._p !== later._p) continue;
-							// One publisher: keep its newer sample, and on a tie
-							// (a re-delivery) the first copy, as the merge would.
-							if (earlier._n >= later._n) {
-								// The dropped later arrival may carry the higher
-								// replay seq; keep the resume cursor monotonic
-								// regardless of which envelope is applied.
-								_advanceSeq(queue[kept]);
-								queue[kept] = null;
-								seen.set(k, i);
-								continue;
-							}
-						}
-						_advanceSeq(queue[i]);
-						queue[i] = null;
-					}
-				}
-			}
-			for (let i = 0; i < queue.length; i++) {
-				if (queue[i] !== null) _applyMerge(queue[i]);
-			}
+	function _drainFrames() {
+		if (_drainQueued) _applyWaitingFrames(false);
+	}
+
+	/** @param {boolean} reporting - a subscriber error must not interrupt a local change. */
+	function _applyWaitingFrames(reporting) {
+		if (_rafId !== null) {
+			cancelAnimationFrame(_rafId);
+			_rafId = null;
+		}
+		_publishFrame(reporting);
+	}
+
+	/** @param {boolean} reporting */
+	function _publishFrame(reporting) {
+		_foldCursorFrames();
+		const changed = _frameChanged;
+		if (changed && _optimisticQueue.length === 0) {
+			currentValue = _latestHead === 0 ? _frameValue : _frameValue.slice(_latestHead).concat(_frameValue.slice(0, _latestHead));
+		}
+		_frameValue = undefined;
+		_frameCount = 0;
+		_latestHead = 0;
+		_frameChanged = false;
+		_drainQueued = false;
+		if (!changed) return;
+		if (_optimisticQueue.length > 0) _recomputeDisplay(reporting);
+		else _publish(reporting);
+	}
+
+	/** @param {{ event: string, data: any }} envelope */
+	function _mergeFrame(envelope) {
+		try {
+			if (_applyMerge(envelope, true) !== null) _frameChanged = true;
+		} catch (err) {
+			_reportFrameError(err);
+		}
+	}
+
+	function _beginFrame() {
+		if (_frameCount === 0 && _optimisticQueue.length === 0) {
+			// Array merge strategies mutate their working array. Copy the
+			// published array once, before the first merge in this batch.
+			_frameValue = merge !== 'set' && Array.isArray(currentValue) ? currentValue.slice() : currentValue;
+		}
+	}
+
+	function _foldCursorFrames() {
+		const batch = _cursorFrames;
+		if (batch === null) return;
+		_beginFrame();
+		while (_cursorFrames === batch) {
+			const envelope = batch[_cursorNext++];
+			if (_cursorNext === batch.length) { _cursorFrames = null; _cursorNext = 0; }
+			_frameCount++;
+			_mergeFrame(envelope);
+		}
+	}
+
+	/** @param {{ event: string, data: any }} envelope */
+	function _stageFrame(envelope) {
+		if (merge === 'cursor' && !_cursorDirect) {
+			_cursorFrames = [envelope];
+			_cursorDeadline = monotonicNow() + _CURSOR_BATCH_MS;
 		} else {
-			for (let i = 0; i < queue.length; i++) {
-				_applyMerge(queue[i]);
+			_beginFrame();
+			_frameCount++;
+			_mergeFrame(envelope);
+			if (_frameCount === _FRAME_PUBLISH_MAX) {
+				_drainQueued = true;
+				microtask(_drainFrames);
+				return;
 			}
 		}
-
-		queue.length = 0; // Reuse the array, don't allocate a new one
-		if (!_dirty) return;
-		_dirty = false;
-		if (_optimisticQueue.length > 0) {
-			_recomputeDisplay();
-			return;
-		}
-		if (Array.isArray(currentValue)) currentValue = currentValue.slice();
-		store.set(currentValue);
-		_recordHistory();
+		if (_rafId === null) _rafId = requestAnimationFrame(_flushEvents);
 	}
 
 	/**
-	 * Apply a pub/sub event to the store. In the browser, events are queued
-	 * and flushed once per animation frame to reduce reactive updates from
-	 * N-per-event to 1-per-frame. In Node/SSR, events apply immediately.
-	 *
-	 * Handles replay end markers from adapter 0.4.0 extensions:
-	 * - `{ reqId }` signals replay complete (no action needed)
-	 * - `{ reqId, truncated: true }` signals a cache miss; triggers full refetch
+	 * Finish the pending browser publication and any newer jittered events
+	 * before taking a resume cursor. A forced full snapshot keeps its reset.
+	 */
+	function _applyReceivedFrames() {
+		const snapshotAsked = _lastSeq === null;
+		_drainReceivedFrames();
+		if (snapshotAsked) _lastSeq = null;
+	}
+
+	/** Apply the jitter queue after earlier received frames and before a local change. */
+	function _drainReceivedFrames() {
+		if (_jitter.holding()) _jitter.flush();
+		if (_useRAF && (_frameCount || _cursorFrames !== null)) _applyWaitingFrames(true);
+	}
+
+	/**
+	 * Apply one event to the store and publish.
 	 * @param {{ event: string, data: any }} envelope
 	 */
-	function applyEvent(envelope) {
-		// Replay end marker (adapter 0.4.0 extensions): object with reqId
-		if (envelope.data && typeof envelope.data === 'object' && envelope.data.reqId !== undefined) {
-			if (envelope.data.truncated === true) {
-				// Cache miss - trigger a full refetch (reset seq so we get full data)
-				_lastSeq = null;
-				if (topicUnsub) { topicUnsub(); topicUnsub = null; }
-				_jitter.clear();
-				initialLoaded = false;
-				fetching = false;
-				buffer = [];
-				fetchAndSubscribe();
-			}
-			// Non-truncated end marker - replay complete, nothing to do
-			return;
+	function _applyNow(envelope) {
+		const replaced = _applyMerge(envelope);
+		if (replaced === null) return;
+		if (_optimisticQueue.length > 0) {
+			_recomputeDisplay();
+		} else {
+			if (!replaced && Array.isArray(currentValue)) currentValue = currentValue.slice();
+			store.set(currentValue);
+			_recordHistory();
 		}
+	}
+
+	/** @param {any} data A replay marker carries a reqId instead of stream data. */
+	function _finishReplayMarker(data) {
+		if (data === null || typeof data !== 'object' || data.reqId === undefined) return false;
+		_finishReplay(data);
+		return true;
+	}
+
+	/** @param {any} data */
+	function _finishReplay(data) {
+		if (data.truncated !== true) return;
+		_lastSeq = null;
+		if (topicUnsub) { topicUnsub(); topicUnsub = null; }
+		_jitter.clear();
+		initialLoaded = false;
+		fetching = false;
+		buffer = [];
+		fetchAndSubscribe();
+	}
+
+	/** @param {{ event: string, data: any }} envelope */
+	function applyEvent(envelope) {
+		if (_finishReplayMarker(envelope.data)) return;
 
 		_devtoolsStreamEvent(path, envelope.event, envelope.data);
 		if (_IS_DEV) _maybeHintPublishRate(path, options);
 
-		if (_useRAF) {
-			_activeBuf.push(envelope);
-			if (_rafId === null) {
-				_rafId = requestAnimationFrame(_flushEvents);
-			}
-		} else {
-			const replaced = _applyMerge(envelope);
-			if (replaced === null) return;
-			if (_optimisticQueue.length > 0) {
-				_recomputeDisplay();
-			} else {
-				if (!replaced && Array.isArray(currentValue)) currentValue = currentValue.slice();
-				store.set(currentValue);
-				_recordHistory();
-			}
+		if (_useRAF) _queueBrowserEvent(envelope);
+		else _applyNow(envelope);
+	}
+
+	/** @param {{ event: string, data: any }} envelope */
+	function receiveFrame(envelope) {
+		if (!_finishReplayMarker(envelope.data)) _queueBrowserEvent(envelope);
+	}
+
+	/** @param {{ event: string, data: any }} envelope */
+	function _queueBrowserEvent(envelope) {
+		// Read the current queue after the replay marker check: a custom
+		// accessor can hydrate the stream and drain an earlier burst.
+		const batch = _cursorFrames;
+		if (batch === null) { _stageFrame(envelope); return; }
+		const count = batch.push(envelope);
+		if ((count & 15) === 0) _checkCursorBurst(count);
+	}
+
+	/** @param {number} count */
+	function _checkCursorBurst(count) {
+		if (count >= _CURSOR_BATCH_MAX || monotonicNow() >= _cursorDeadline) {
+			_cursorDirect = true;
+			_foldCursorFrames();
 		}
 	}
+
+	// Select the production browser receive path once. Development still
+	// observes every event, and Node publishes immediately.
+	const receive = _useRAF && !_IS_DEV ? receiveFrame : applyEvent;
 
 	// De-herd dispatch: defers a frame carrying a jitter window `j` by a local
 	// random delay so this client's reaction spreads across the window instead of
 	// firing at t+0. Per stream instance (each client rolls its own offset).
-	const _jitter = createJitterDispatch(applyEvent);
+	/** @param {{ event: string, data: any }} envelope */
+	function applyHeld(envelope) {
+		// Expiry already delivers a burst in one loop. Merge it directly
+		// unless older samples are waiting in their normal arrival queue.
+		if (_useRAF && merge === 'cursor' && _cursorFrames === null) _cursorDirect = true;
+		receive(envelope);
+	}
+	const _jitter = createJitterDispatch(receive, applyHeld);
 
 	/**
 	 * Install this stream's live-event listener (idempotent). Inbound frames buffer
@@ -1950,6 +2025,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		_setPhase('attaching');
 		fetching = true;
+		// Frames received before this subscribe must not land after its
+		// answer, and an answer need not carry them again (a channel resends
+		// nothing): apply them now, so a resume starts after them.
+		_applyReceivedFrames();
 		initialLoaded = false;
 		buffer = [];
 		_attachInstalledListener = false;
@@ -2262,9 +2341,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_rafId = null;
 		}
 		_jitter.clear();
-		_bufA.length = 0;
-		_bufB.length = 0;
-		_activeBuf = _bufA;
+		_cursorFrames = null;
+		_cursorNext = 0;
+		_cursorDirect = false;
+		_frameValue = undefined;
+		_frameCount = 0;
+		_latestHead = 0;
+		_frameChanged = false;
+		_drainQueued = false;
 		fetching = false;
 		_setPhase('detached');
 	}
@@ -2675,7 +2759,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								// retain session state for graceMs to support pause/resume
 								// and back/forward navigation patterns. If a new
 								// subscribe() lands before the timer fires, it resumes
-								// from the retained seq via fetchAndSubscribe.
+								// from the retained seq via fetchAndSubscribe. The retained
+								// state takes what was received before the release.
+								_applyReceivedFrames();
 								_releaseSubscription();
 								_inGracePeriod = true;
 								// Start (or keep) the cursor-aging clock: a socket that
@@ -2706,11 +2792,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {() => void} Rollback function
 		 */
 		optimistic(event, data) {
+			// Frames received before this change apply before it, as they
+			// would have on arrival, and the rollback keeps them.
+			_drainReceivedFrames();
 			const snapshot = Array.isArray(currentValue) ? currentValue.slice() : currentValue;
 
-			applyEvent({ event, data });
+			_devtoolsStreamEvent(path, event, data);
+			_applyNow({ event, data });
 
 			return function rollback() {
+				// The rollback restores the value from before the change, so what
+				// arrived after the change goes with it, applied or still waiting.
+				_drainReceivedFrames();
 				currentValue = snapshot;
 				_rebuildIndex();
 				store.set(currentValue);
@@ -2779,6 +2872,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				throw new Error('[svelte-realtime] mutate: optimisticChange must be { event, data } or a function (current) => newValue');
 			}
 
+			// Draining can notify a subscriber that starts another mutation. Check
+			// capacity after those callbacks so each admitted call owns its slot.
+			_drainReceivedFrames();
 			if (_optimisticQueue.length >= clientState.maxOptimisticQueueDepth) {
 				throw new Error(
 					'[svelte-realtime] mutate(): in-flight optimistic queue depth ' +
@@ -2848,6 +2944,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 			/** @param {boolean} success */
 			const settle = (success) => {
+				// The server publishes a committed change before it answers the
+				// call, so its own event can still be waiting for jitter or a
+				// render. Apply it first so it can confirm this entry.
+				_drainReceivedFrames();
 				// optimistic.queue invariant: settle is the only consumer that
 				// removes its own entry; the queue-replay refactor relies on
 				// the entry shape staying intact between push and settle.
@@ -2960,6 +3060,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						_hasMore = response.hasMore ?? false;
 						_cursor = response.cursor ?? null;
 
+						_drainReceivedFrames();
 						// Queue mode: currentValue is a display overlay recomputed
 						// from _serverValue on every queue transition, so a page
 						// concatenated into currentValue would vanish on the next
@@ -3041,6 +3142,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {{ subscribe: Function, optimistic: Function, hydrate: Function }}
 		 */
 		hydrate(initialData) {
+			_drainReceivedFrames();
 			// Dev-only shape check: keyed and array-shaped merge strategies
 			// (crud, latest, presence, cursor) hand later code an array; if a
 			// load() callsite returns the wrong shape (a forgotten `.data`
@@ -3089,6 +3191,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * Undo the last change. Restores the previous snapshot.
 		 */
 		undo() {
+			_drainReceivedFrames();
 			if (!_historyEnabled) {
 				_historyEnabled = true;
 				// Record baseline snapshot (same as enableHistory)
@@ -3112,6 +3215,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * Redo the last undone change.
 		 */
 		redo() {
+			_drainReceivedFrames();
 			if (!_historyEnabled) {
 				_historyEnabled = true;
 				// Record baseline snapshot (same as enableHistory)

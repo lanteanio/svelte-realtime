@@ -5535,9 +5535,9 @@ These kernel examples use `Map<key, index>` lookups and array copies; the CRUD a
 
 ### Event batching (browser)
 
-In the browser, incoming pub/sub events are queued and flushed once per `requestAnimationFrame` instead of triggering a Svelte store update per event. This is automatic - no configuration needed.
+In the browser, a stream folds incoming pub/sub events into its next display value in arrival order. Cursor streams group short bursts of samples. The stream publishes the resulting value to Svelte subscribers on the next `requestAnimationFrame`. This batching is automatic.
 
-With high-frequency streams (e.g. 1000 cursors at 20 updates/sec), this reduces reactive store updates from ~20,000/sec to ~60/sec (one per frame). All merge operations still run, but Svelte only diffs and re-renders once per frame.
+With high-frequency streams (e.g. 1000 cursors at 20 updates/sec), this reduces reactive store updates from ~20,000/sec to ~60/sec (one per frame). All merge operations still run, but Svelte only diffs and re-renders once per frame. The [client timing guide](docs/client-timing.md#animation-frames) describes publication in a hidden tab and the order of local and received changes.
 
 In Node/SSR (tests, `__directCall`, etc.), events apply synchronously - no batching overhead.
 
