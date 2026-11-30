@@ -19,6 +19,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
 import { LiveError } from './server/live-error.js';
+import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
 import { _subscribeTracked } from './server/membership.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
@@ -3822,7 +3823,7 @@ live.tenant = function tenant(id, config) {
 			// ctx.tenant(id).publish, which carries the connection's own platform.
 			const platform = state.derivedPlatform || state.cronPlatform;
 			if (!platform) {
-				throw new LiveError('INTERNAL', 'live.tenant(...).publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.tenant(id).publish instead).');
+				throw reportDeploymentFault('tenant-platform', new LiveError('INTERNAL', 'live.tenant(...).publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.tenant(id).publish instead).'));
 			}
 			return _makeTenantScope(_getCtxHelpers(platform).publishScoped, tenantId).publish(topic, event, data, options);
 		}

@@ -26,6 +26,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: server reports for deployment faults.** When a document, smooth stream or tenant publish requires a server capability missing from the deployment, operators now receive one diagnostic for each distinct configuration cause with the same actionable explanation the caller receives, so repeated requests keep the log readable.
+  - **Affects:** Operators serving documents, smooth streams or tenant-scoped publishes.
+  - **Action:** Follow the capability or initialization instruction in the diagnostic.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Existing RPC error codes and messages are preserved.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: wrapped stream subscriptions.** A stream wrapped in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` now reloads when its declared sources change, follows its admission class under pressure, and coalesces updates by its configured key, while wrapped flags can start with the latest replayed value.
   - **Affects:** Applications using wrappers around streams with invalidation, admission, coalescing or flag replay.
   - **Action:** None.
@@ -72,6 +78,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `createDeadLetterStore().add()` stamps a capture whose `failedAt` is not a finite number with the current time, because the failure time is an ordering key. Such a record used to keep the value it was given, and with `NaN` or `Infinity` it never expired.
 
 ### Fixed
+
+- Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
 
 - Wrapped streams carry their invalidation sources, admission class, coalescing key, flag replay settings and room owner and presence barriers into subscription dispatch. Derived streams keep their debounce interval for fixed and dynamic sources.
 - An alarm timer that wakes before its wall-clock deadline rearms for the remaining delay. Durable recovery leaves a row for the next poll if the clock moves back before the claim. If a claim has already begun, the handler uses the time observed at dispatch or the earlier observation that the alarm was due.

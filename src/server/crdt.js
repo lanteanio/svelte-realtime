@@ -2,6 +2,7 @@
 import { live } from '../server.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
+import { reportDeploymentFault } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
@@ -76,10 +77,10 @@ export function _crdtLoadError(err) {
 	let code;
 	try { code = err?.code; } catch {}
 	if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
-		return new LiveError(
+		return reportDeploymentFault('crdt-plugin', new LiveError(
 			'INTERNAL',
 			'live.doc() requires svelte-adapter-uws 0.6.0-next.25 or newer (the CRDT replica plugin is missing from the installed adapter)'
-		);
+		));
 	}
 	return new Error('live.doc() failed to load the adapter CRDT plugin', { cause: err });
 }
