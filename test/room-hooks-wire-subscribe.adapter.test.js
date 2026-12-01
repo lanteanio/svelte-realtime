@@ -216,19 +216,39 @@ describe('the arming memo', () => {
 		expect(errors.filter((line) => line.includes('wire-subscribe.unavailable'))).toHaveLength(3);
 	});
 
-	it('does not log a false alarm on a seam without authorizeWireSubscribe once init has armed the live platform', () => {
+	it('arms every instance of a class-based platform wrapper rather than memoizing on the class prototype', () => {
+		const calls = [];
+		class WrappedPlatform {
+			constructor(name) { this.name = name; }
+			publish() {}
+			authorizeWireSubscribe(mode) { calls.push([this.name, mode]); return 'strict'; }
+		}
+		const first = new WrappedPlatform('epoch-1');
+		const second = new WrappedPlatform('epoch-2');
+		api.handleRpc({}, empty(), first);
+		api.handleRpc({}, empty(), first);
+		api.handleRpc({}, empty(), second);
+		expect(calls).toEqual([['epoch-1', 'strict'], ['epoch-2', 'strict']]);
+	});
+
+	it('deduplicates unavailable reports per base platform and per socket, and keeps reporting across servers', () => {
 		const errors = [];
 		vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args.map(String).join(' ')); });
-		let initCalls = 0;
-		const base = {
-			publish() {},
-			authorizeWireSubscribe(mode) { initCalls++; return mode === 'strict' ? 'strict' : 'legacy'; }
-		};
-		board.hooks.init({ platform: base });
-		expect(initCalls).toBe(1);
-		// A custom hook handing handleRpc a seam without authorizeWireSubscribe must not false-alarm.
-		api.handleRpc({}, empty(), { publish() {} });
-		expect(errors.filter((line) => line.includes('wire-subscribe.unavailable'))).toEqual([]);
+		// Server A arms via init; that must not suppress reporting on a separate bare platform.
+		board.hooks.init({
+			platform: { publish() {}, authorizeWireSubscribe: () => 'strict' }
+		});
+		// Older adapter: per-connection Object.create(baseWithoutMethod) logs once for the whole base platform.
+		const baseWithoutMethod = { publish() {} };
+		api.message({}, { data: empty(), platform: Object.create(baseWithoutMethod) });
+		api.message({}, { data: empty(), platform: Object.create(baseWithoutMethod) });
+		// Per-frame bare wrappers on one socket through message() log once for that socket, not every frame.
+		const ws = {};
+		api.message(ws, { data: empty(), platform: { publish() {} } });
+		api.message(ws, { data: empty(), platform: { publish() {} } });
+		const reports = errors.filter((line) => line.includes('wire-subscribe.unavailable'));
+		expect(reports).toHaveLength(2);
+		expect(reports[0]).toContain('This platform object did not confirm strict wire-subscribe authorization; unless the worker already armed it');
 	});
 
 	it('reports a platform without authorizeWireSubscribe and asks again on the next frame', () => {

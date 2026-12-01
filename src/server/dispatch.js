@@ -2508,7 +2508,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
  * @param {{ data: ArrayBuffer, platform: import('svelte-adapter-uws').Platform }} ctx
  */
 export function message(ws, { data, platform, msg }) {
-	_ensureWrap(platform);
+	_ensureWrap(platform, ws);
 	// Protocol-compat signal: a client advertises its baked protocol version once on
 	// connect as { type: 'proto', v }. It is not an RPC, so handle it here and return
 	// (it never reaches handleRpc). `msg` is the adapter's forwarded parse of a
@@ -2551,7 +2551,7 @@ export function createMessage(options) {
 		// callback sees the wrapped publish path (correct ordering for
 		// non-bus transforms like metrics instrumentation; double-wrap
 		// detected and warned for legacy bus.wrap callbacks).
-		_ensureWrap(platform);
+		_ensureWrap(platform, ws);
 		let p;
 		if (transformPlatform) {
 			// Dev-only nudge: a `platform` callback against an
