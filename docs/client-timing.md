@@ -85,6 +85,11 @@ without a sequence or version. This also applies during a reconnect, delta
 resume or gap recovery. Frames received while waiting for the new snapshot
 get their own budget. A rejected subscription reports its original error.
 
+A delta or replay commits its received server writes when the client applies
+those writes to the model. If replaying an application mutation then produces
+a new synchronous burst that overflows, the stream keeps the committed writes
+and their optimistic confirmations, and requests a snapshot for the later gap.
+
 A loader-backed stream recovers the server state from that fresh snapshot.
 An ephemeral `live.channel` has no loader history. It resumes live delivery
 after resubscribing, and events lost during overflow cannot be reconstructed.

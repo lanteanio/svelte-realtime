@@ -2329,16 +2329,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					return;
 				}
 
-				// A function-shaped optimistic change can synchronously publish while
-				// it replays over the answer. Preserve its prior server baseline
-				// until the answer and the pending live frames can be committed.
-				const canReenter = _optimisticQueue.some(entry => typeof entry.change === 'function');
+				// An incremental answer contains received server writes. Applying
+				// them confirms matching optimistic handles, so retain those facts
+				// if an app callback delivers a later burst during settlement.
+				const incremental = response.delta === true || response.replay === true;
 				const oldServer = _serverValue;
 				let replaceManual = false;
-				const patch = response.delta === true || response.replay === true;
-				const oldFlags = canReenter && patch
-					? _optimisticQueue.map(entry => [entry, entry.serverConfirmed, entry.superseded]) : null;
-				if (canReenter && patch && Array.isArray(_serverValue)) _serverValue = _serverValue.slice();
 
 				if (response.delta === true && Array.isArray(response.data)) {
 					// Delta rows update the same baseline that _applyMerge writes.
@@ -2379,13 +2375,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 				if (_optimisticQueue.length > 0) {
 					const displayed = _replayQueue().value;
-					if (bufferWeight < 0) {
+					if (bufferWeight < 0 && !incremental) {
 						_serverValue = oldServer;
 						_rebuildIndexFn(_serverValue, _serverIndex);
-						if (oldFlags) for (const [entry, confirmed, superseded] of oldFlags) {
-							entry.serverConfirmed = confirmed;
-							entry.superseded = superseded;
-						}
 						retryFullSubscribe();
 						return;
 					}
@@ -2408,6 +2400,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (Array.isArray(currentValue)) currentValue = currentValue.slice();
 				store.set(currentValue);
 				_recordHistory();
+				if (bufferWeight < 0) { retryFullSubscribe(); return; }
 
 				// A loader can read the replay counter after taking its snapshot, so
 				// buffered live events may still be needed below that counter. For

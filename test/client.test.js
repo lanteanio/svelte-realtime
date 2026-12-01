@@ -7534,6 +7534,52 @@ describe('__stream() early attach frame', () => {
 		} finally { off(); vi.useRealTimers(); }
 	});
 
+	it.each([false, true])('keeps accepted delta writes when a later replay callback overflows (overflow: %s)', async overflow => {
+		vi.useFakeTimers();
+		const path = 'early/delta-handles';
+		const wire = 'early:delta-handles';
+		const stream = __stream(path, { merge: 'crud', key: 'id' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge: 'crud', key: 'id', data: [{ id: 'a', v: 1 }], version: 1 });
+			const undo = stream.optimistic('updated', { id: 'a', v: 'manual' });
+			let reject, burst = overflow;
+			const operation = stream.mutate(() => new Promise((_, no) => { reject = no; }), rows => {
+				if (burst && rows.some(row => row.id === 'confirmed')) {
+					burst = false;
+					for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'created', data: { id: i } });
+				}
+				return [...rows, { id: 'local' }];
+			});
+			simulateStatus('open');
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(250);
+			const pending = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(pending.id, { attach: true, topic: wire });
+			const accepted = [{ id: 'a', v: 2 }, { id: 'confirmed' }];
+			simulateRpcResponse(pending.id, { ok: true, topic: wire, delta: true, data: accepted, version: 2 });
+			await flush();
+			expect(stream.current).toEqual([...accepted, { id: 'local' }]);
+			undo();
+			expect(stream.current).toEqual([...accepted, { id: 'local' }]);
+			const refused = expect(operation).rejects.toThrow('refused');
+			reject(Error('refused'));
+			await refused;
+			expect(stream.current).toEqual(accepted);
+			const requests = sendQueuedFn.mock.calls.map(([frame]) => frame).filter(frame => frame.rpc === path);
+			expect(requests).toHaveLength(overflow ? 3 : 2);
+			if (overflow) {
+				expect(requests[2].version).toBeUndefined();
+				expect(requests[2].seq).toBeUndefined();
+				simulateRpcResponse(requests[2].id, { ok: true, topic: wire, data: [{ id: 'recovered' }], version: 3 });
+				expect(stream.current).toEqual([{ id: 'recovered' }]);
+			}
+		} finally { off(); vi.useRealTimers(); }
+	});
+
 	it('an ephemeral channel resumes live delivery after pre-answer overflow', async () => {
 		const wire = 'early:channel';
 		const stream = __stream('early/channel', { merge: 'set' });
