@@ -784,3 +784,62 @@ describe('live.scoped outside live.breaker', () => {
 		expect(joined).toEqual(['joined']);
 	});
 });
+
+describe('nested stream as a live.stream loader', () => {
+	const loader = async () => [{ id: 1, secret: 'S-nested' }];
+	const a1 = (ctx) => ctx.user?.role === 'admin';
+	const a2 = (ctx) => ctx.user?.id !== 'blocked';
+
+	for (const [label, build] of [
+		['another live.stream with access', () => api.live.stream('t1', loader, { access: a1 })],
+		['a live.channel', () => api.live.channel('c1')],
+		['a static live.derived', () => api.live.derived(['src'], loader)],
+		['a dynamic live.derived', () => api.live.derived(() => ['src'], loader)],
+		['a live.flag', () => api.live.flag('flag-nested-' + nextId++, false)],
+		['a single-state live.aggregate', () => api.live.aggregate('src', { n: { init: () => 0, reduce: (v) => v + 1 } }, { topic: 'agg-' + nextId++ })],
+		['a windowed live.aggregate', () => api.live.aggregate('src', { n: { init: () => 0, reduce: (v) => v + 1 } }, { topic: 'wagg-' + nextId++, windows: { all: { type: 'lifetime' } } })],
+		['live.scoped around a stream', () => api.live.scoped(a1, api.live.stream('t1-scoped', loader))],
+		['pipe around a stream', () => api.pipe(api.live.stream('t1-pipe', loader, { access: a1 }))],
+		['live.gate around a stream', () => api.live.gate(() => true, api.live.stream('t1-gate', loader, { access: a1 }))],
+		['live.validated around a stream', () => api.live.validated(permissive, api.live.stream('t1-val', loader, { access: a1 }))],
+		['live.rateLimit around a stream', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.stream('t1-rl', loader, { access: a1 }))],
+		['a cyclic wrapper chain ending in a stream', () => {
+			const inner = api.live.stream('t1-cycle', loader, { access: a1 });
+			const ring = async (...args) => inner(...args);
+			ring.__wrappedFn = inner;
+			inner.__wrappedFn = ring;
+			return ring;
+		}]
+	]) {
+		it(`is refused at declaration when the loader is ${label}`, () => {
+			let error = null;
+			try {
+				api.live.stream('t2', build(), { access: a2 });
+			} catch (err) {
+				error = err;
+			}
+			expect(error).toBeInstanceOf(api.LiveError);
+			expect(error.code).toBe('VALIDATION');
+			expect(error.message).toContain('[REALTIME-ERR-NESTED-STREAM-LOADER]');
+		});
+	}
+
+	it('enforces composed access checks through live.scoped around a stream on the real adapter', async () => {
+		const order = [];
+		await start({
+			'm/composed': api.live.scoped(
+				(ctx) => { order.push('a2'); return a2(ctx); },
+				api.live.stream('t2-composed', loader, { access: (ctx) => { order.push('a1'); return a1(ctx); } })
+			)
+		});
+		expect(await subscribeStream(await connect(guest), 'm/composed')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(order).toEqual(['a1']);
+		order.length = 0;
+		expect(await subscribeStream(await connect({ id: 'blocked', role: 'admin' }), 'm/composed')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(order).toEqual(['a1', 'a2']);
+		expect(subscribed).toEqual([]);
+		order.length = 0;
+		expect(await subscribeStream(await connect(admin), 'm/composed')).toMatchObject({ ok: true, topic: 't2-composed', data: [{ id: 1, secret: 'S-nested' }] });
+		expect(order).toEqual(['a1', 'a2']);
+	});
+});

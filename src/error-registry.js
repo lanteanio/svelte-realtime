@@ -29,7 +29,8 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	SMOOTH_CUSTOM_SHOT_CONFIG: 'REALTIME-ERR-SMOOTH-CUSTOM-SHOT-CONFIG',
 	DEPLOYMENT_CAPABILITY: 'REALTIME-ERR-DEPLOYMENT-CAPABILITY',
 	SMOOTH_LEASE_ANSWER: 'REALTIME-ERR-SMOOTH-LEASE-ANSWER',
-	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX'
+	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX',
+	NESTED_STREAM_LOADER: 'REALTIME-ERR-NESTED-STREAM-LOADER'
 });
 
 /** @type {ReadonlyArray<Readonly<RealtimeErrorDefinition>>} */
@@ -111,6 +112,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server/breaker.js']),
 		anchor: 'realtime-err-breaker-around-scoped',
 		help: 'docs/errors.md#realtime-err-breaker-around-scoped'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.NESTED_STREAM_LOADER,
+		code: 'VALIDATION',
+		event: 'stream.declaration.nested-stream',
+		messagePrefix: '[svelte-realtime] live.stream() cannot wrap another stream as its loader',
+		cause: 'The loader passed to `live.stream(topic, initFn, options)` (or another stream-registering primitive such as `live.derived()` or `live.room()`) is itself a stream or wraps one in its wrapper chain (for example `live.stream`, `live.channel`, `live.derived`, `live.flag`, or `live.aggregate`). Nesting one stream as another stream\'s loader would discard or conflict with the inner stream\'s topic, access filter, replay buffer, and lifecycle hooks.',
+		consequence: 'The declaration throws when the module loads and no stream is registered.',
+		automaticRecovery: 'None; the declaration has to change.',
+		nextAction: 'Pass the underlying loader function directly and compose subscribe-time access checks with `live.scoped()` or the stream\'s `access` option.',
+		sources: Object.freeze(['src/server.js', 'src/server/reactive-families.js', 'src/server/room.js']),
+		anchor: 'realtime-err-nested-stream-loader',
+		help: 'docs/errors.md#realtime-err-nested-stream-loader'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.LIVE_RESOLVE,

@@ -62,7 +62,7 @@ import {
 	_dynamicDerivedByFn
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
-import { REALTIME_ERROR_IDS, realtimeErrorMessage } from './error-registry.js';
+import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
 import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
@@ -1762,6 +1762,7 @@ live.stream = function stream(topic, initFn, options) {
 	/** @type {Array<{ owner: Function, predicate: Function }>} */
 	let scopedLoaderChecks = [];
 	if (typeof initFn === 'function') {
+		if (_hasNestedStream(initFn)) throw _nestedStreamError('live.stream()');
 		const loader = initFn;
 		scopedLoaderChecks = _scopedLoaderChecks(loader);
 		initFn = Object.assign(function streamLoader(/** @type {any} */ ctx, /** @type {any[]} */ ...args) {
@@ -1904,9 +1905,7 @@ live.stream = function stream(topic, initFn, options) {
 		// A loader wrapped in live.scoped: its predicates run at subscribe, after
 		// `access`, like live.scoped around the stream. Inside the loader alone
 		// they would miss every answer that does not call the loader.
-		const inherited = /** @type {any} */ (initFn).__streamFilter;
-		const base = filterFn || (inherited ? (inherited.__scopedChecks ? inherited.__scopedAccess : inherited) : null);
-		/** @type {any} */ (initFn).__streamFilter = _scopedStreamFilter(base, scopedLoaderChecks);
+		/** @type {any} */ (initFn).__streamFilter = _scopedStreamFilter(filterFn || null, scopedLoaderChecks);
 	} else if (filterFn) /** @type {any} */ (initFn).__streamFilter = filterFn;
 	// Schema versioning
 	if (version !== undefined) /** @type {any} */ (initFn).__streamVersion = version;
@@ -3561,6 +3560,40 @@ function _scopedLoaderChecks(fn) {
 		if (f.__isScoped === true && typeof f.__scopedPredicate === 'function') checks.push({ owner: f, predicate: f.__scopedPredicate });
 	}
 	return checks;
+}
+
+/**
+ * Report whether `fn` is itself a stream/aggregate or wraps one along its
+ * `__wrappedFn` chain. Passing a stream as another stream's loader would
+ * overwrite or drop the inner stream's access filter and lifecycle hooks.
+ *
+ * @param {Function} fn
+ * @returns {boolean}
+ */
+function _hasNestedStream(fn) {
+	const seen = new Set();
+	for (let f = /** @type {any} */ (fn); typeof f === 'function' && !seen.has(f); f = f.__wrappedFn) {
+		seen.add(f);
+		if (f.__isStream === true || f.__isAggregate === true) return true;
+	}
+	return false;
+}
+
+/**
+ * Build the registered declaration error for nesting a stream as another
+ * stream primitive's loader.
+ *
+ * @param {string} [primitive]
+ * @returns {LiveError}
+ */
+function _nestedStreamError(primitive = 'live.stream()') {
+	return new LiveError(
+		realtimeErrorCode(REALTIME_ERROR_IDS.NESTED_STREAM_LOADER),
+		realtimeErrorMessage(
+			REALTIME_ERROR_IDS.NESTED_STREAM_LOADER,
+			' (' + primitive + '): pass the underlying loader function directly and compose access checks with live.scoped() or the access option'
+		)
+	);
 }
 
 /**

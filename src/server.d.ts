@@ -1858,6 +1858,11 @@ export namespace live {
 	/**
 	 * Mark a function as a stream provider with a static topic.
 	 *
+	 * Passing another stream or aggregate as `initFn` throws
+	 * `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration; pass the underlying
+	 * loader function directly and compose access checks with `live.scoped()` or
+	 * the `access` option.
+	 *
 	 * @param topic - Pub/sub topic name
 	 * @param initFn - Function that returns the initial data
 	 * @param options - Merge strategy and options
