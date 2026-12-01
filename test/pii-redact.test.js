@@ -655,15 +655,17 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		expect(platform.published[0].data).toEqual({ id: 1 });
 	});
 
-	it.each([false, true])('drops a failed member of a mixed batch (native=%s)', native => {
+	it.each(['publish', 'batch', 'publishBatched'])('drops a failed member of a mixed batch (%s)', method => {
 		__register('pii/mixed', live.stream((ctx, id) => 'mixed:' + id, async () => null, {
 			piiRedact: () => { throw new Error('No projection'); }, onError() {}
 		}));
 		__register('pii/mixed-sibling', live.channel('mixed:typing'));
 		const platform = mockPlatform();
-		if (!native) delete platform.batch;
+		if (method === 'publish') delete platform.batch;
+		if (method === 'publishBatched') platform.publishBatched = platform.batch;
 		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
-		ctx.batch([
+		const send = method === 'publishBatched' ? ctx.publishBatched : ctx.batch;
+		send([
 			{ topic: 'mixed:room', event: 'set', data: { ssn: 'NEVER-SEND' } },
 			{ topic: 'mixed:typing', event: 'set', data: { typing: true } }
 		]);

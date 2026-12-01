@@ -78,7 +78,10 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 			const expected = variant.args.includes('--ssr-optimize')
 				? ['server startup', 'cold WebSocket RPC before any page load', 'Kit 2 renders stream.load across cold SSR dependency optimization']
 				: [...commonChecks];
-			if (vite === '5' && variant.args.includes('--hmr')) expected.push('Vite 5 invalidates shared state after resolving a live handler');
+			if (vite === '5' && variant.args.includes('--hmr')) expected.push(
+				'Vite 5 honors the application server alias during dependency resolution',
+				'Vite 5 invalidates shared state after resolving a live handler'
+			);
 			if (variant.mode === 'production') expected.push('production build');
 			if (variant.driveCase) expected.push('Vite and SvelteKit spell the root differently');
 			if (variant.args.includes('--hmr') && !variant.adapter) expected.push('cron keeps ticking after a hooks-only reload');

@@ -305,6 +305,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * batch rather than broadcast raw.
 	 */
 	batch(messages: Array<{ topic: string; event: string; data?: any; options?: any }>): void;
+	/** Publish logical topics in the connection's tenant scope. The adapter sends one shared batch when every interested local subscriber supports batching and receives the same events, or individual events otherwise. */
+	publishBatched: Platform['publishBatched'];
 	/**
 	 * Atomic publish collector: runs `fn`, buffers every `ctx.publish` it makes
 	 * - across `await`s - then publishes them all when `fn` returns (or its

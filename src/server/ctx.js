@@ -137,15 +137,29 @@ function _ctxTopic(tenantId, topic, surface) {
  * @param {any} messages
  * @param {string | null} tenantId
  */
-function _mapBatchTopics(messages, tenantId) {
+function _mapBatchTopics(messages, tenantId, surface = 'ctx.batch') {
 	if (messages == null || typeof messages === 'string') return messages;
 	const list = Array.isArray(messages)
 		? messages
 		: (typeof messages[Symbol.iterator] === 'function' ? Array.from(messages) : null);
 	if (list === null) return messages; // not iterable: let helpers.batch reject it
 	return list.map((m) => (m && typeof m === 'object'
-		? { ...m, topic: _ctxTopic(tenantId, m.topic, 'ctx.batch') }
+		? { ...m, topic: _ctxTopic(tenantId, m.topic, surface) }
 		: m));
+}
+
+/** Apply stream redaction and notify the watchdog before native batch dispatch. */
+function _prepareNativeBatch(messages) {
+	if (_topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0) {
+		const out = [];
+		for (const m of messages) {
+			const data = _redactOrDrop(m.topic, m.data);
+			if (data !== REDACT_DROP) out.push(data === m.data ? m : { ...m, data });
+		}
+		messages = out;
+	}
+	if (_silentTopicWatch.size > 0) for (const m of messages) _noteTopicPublish(m.topic);
+	return messages;
 }
 
 const _scopedHelperCache = new WeakMap();
@@ -177,6 +191,7 @@ function _getScopedHelpers(helpers, tenantId) {
 			// generator sail past the namespace rule with its topics untouched -
 			// the guard has to cover every iterable, not just the literal form.
 			batch: (messages) => helpers.batch(_mapBatchTopics(messages, tenantId)),
+			publishBatched: (messages, options) => helpers.publishBatched(_mapBatchTopics(messages, tenantId, 'ctx.publishBatched'), options),
 			// The skip gate map is process-wide, so a key one tenant chose must not
 			// gate another tenant's call. Tenant ids never contain NUL and the
 			// unscoped prefix differs from every tenant prefix, so no caller key
@@ -209,7 +224,7 @@ let _debounceDeprecatedWarned = false;
  * Get cached ctx helper methods for a platform.
  * Avoids creating new closures on every RPC call.
  * @param {import('svelte-adapter-uws').Platform} platform
- * @returns {{ publish: Function, publishScoped: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function }}
+ * @returns {{ publish: Function, publishScoped: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, shed: Function }}
  */
 export function _getCtxHelpers(platform) {
 	let helpers = _ctxHelpersCache.get(platform);
@@ -481,27 +496,13 @@ export function _getCtxHelpers(platform) {
 				return platform.publish('__signal:' + userId, event, data, UNSEQUENCED);
 			},
 			batch: (messages) => {
-					// No native batch: fall back to the redacting `publish` closure
-					// per message (it applies piiRedact + replay routing itself).
-					if (!platform.batch) { for (const m of messages) publish(m.topic, m.event, m.data, m.options); return; }
-					// Native batch bypasses the `publish` closure, so apply uniform
-					// piiRedact here. Fail-closed: a message whose redactor throws is
-					// dropped from the batch rather than broadcast raw.
-					if (_topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0) {
-						const out = [];
-						for (const m of messages) {
-							const d = _redactOrDrop(m.topic, m.data);
-							if (d === REDACT_DROP) continue;
-							out.push(d === m.data ? m : { ...m, data: d });
-						}
-						messages = out;
-					}
-					// The native batch bypasses the `publish` closure's watchdog
-					// observation too; a handler that publishes only through
-					// ctx.batch must disarm the silent-topic watchdog like any other.
-					if (_silentTopicWatch.size > 0) for (const m of messages) _noteTopicPublish(m.topic);
-					return platform.batch(messages);
-				},
+				if (platform.batch) return platform.batch(_prepareNativeBatch(messages));
+				for (const m of messages) publish(m.topic, m.event, m.data, m.options);
+			},
+			publishBatched: (messages, options) => {
+				if (_hasBatched) return platform.publishBatched(_prepareNativeBatch(messages), options);
+				helpers.batch(messages);
+			},
 			shed: (className) => _shouldShed(platform, className),
 			skip: (key, ms) => _skipGate(key, ms)
 		};
@@ -517,7 +518,7 @@ export function _getCtxHelpers(platform) {
  * @param {any} user
  * @param {any} ws
  * @param {import('svelte-adapter-uws').Platform} platform
- * @param {{ publish: Function, publishScoped?: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function, skip: Function }} helpers
+ * @param {{ publish: Function, publishScoped?: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, shed: Function, skip: Function }} helpers
  * @param {any} cursor
  * @param {string | null} [idempotencyKey] Envelope-supplied idempotency key, or null. Internal use only.
  * @returns {any}
@@ -709,6 +710,7 @@ export class LiveCallContext {
 		this.debounce = scopedHelpers.debounce;
 		this.signal = helpers.signal;
 		this.batch = scopedHelpers.batch;
+		this.publishBatched = scopedHelpers.publishBatched;
 		this.shed = helpers.shed;
 		this.skip = skip;
 		this.connectionId = connectionId;

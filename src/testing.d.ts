@@ -4,7 +4,7 @@
  * without a real WebSocket server.
  */
 
-import { LiveError, type RegisteredUser } from './server.js';
+import { LiveError, type RealtimeHooks, type RegisteredUser } from './server.js';
 import type { WebSocket } from 'svelte-adapter-uws';
 
 /**
@@ -26,6 +26,12 @@ import type { WebSocket } from 'svelte-adapter-uws';
  */
 export function createTestEnv(options?: {
 	dev?: boolean;
+	/** Subscribe exports from hooks.ws or realtime(). An explicit empty object models missing exports. */
+	hooks?: Partial<Record<keyof RealtimeHooks, unknown>> & {
+		unsubscribe?: RealtimeHooks['unsubscribe'];
+		subscribe?: (...args: Parameters<RealtimeHooks['subscribe']>) => boolean | string | void | Promise<boolean | string | void>;
+		subscribeBatch?: (...args: Parameters<NonNullable<RealtimeHooks['subscribeBatch']>>) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
+	};
 	chaos?: { dropRate?: number; seed?: string } | null;
 }): TestEnv;
 
@@ -69,6 +75,7 @@ export function createTestContext(options?: {
 	debounce: () => void;
 	signal: () => boolean;
 	batch: () => void;
+	publishBatched: import('svelte-adapter-uws').Platform['publishBatched'];
 	shed: () => boolean;
 	connectionId: string | undefined;
 	requestId: string;

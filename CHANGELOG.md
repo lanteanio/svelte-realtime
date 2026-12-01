@@ -14,6 +14,18 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
+- **Added: tenant-scoped wire batches.** A server handler can now publish a group of events to its connection's logical topics with the adapter's wire batching and optional compression, so applications can update several related streams together while preserving tenant topic names, stream redaction, and the adapter's negotiation of the delivery format.
+  - **Affects:** Server handlers that publish several events together.
+  - **Action:** Call `ctx.publishBatched(messages, options)` with logical topic names.
+  - **Requires:** This release and an adapter platform with `publishBatched` for wire batching.
+  - **Compatibility:** Additive. Existing batch and collector calls retain their behavior.
+  - **Detail:** [Added engineering detail](#added).
+- **Added: application subscription hooks in tests.** Applications can pass their WebSocket hook exports to `createTestEnv({ hooks })` to check which stream subscriptions a user receives, verify which topic their gate passes to a plugin, and catch missing tenant hook exports before starting a WebSocket server.
+  - **Affects:** Application test suites using `svelte-realtime/testing`.
+  - **Action:** Pass the application's hook exports to exercise its subscription policy.
+  - **Requires:** This version of the testing helpers.
+  - **Compatibility:** The option is additive. Existing calls keep the built-in tenant guard.
+  - **Detail:** [Added engineering detail](#added).
 - **Added: outbound webhook admission.** Applications can now limit first attempts to each webhook destination with a synchronous or asynchronous admission gate, see refusals recorded separately from delivery failures, and keep a refused event in a dead-letter store for replay when the destination has capacity to accept another request.
   - **Affects:** Applications configuring outbound webhooks.
   - **Action:** Set `webhooks.admission` to `true` for the built-in gate or supply a gate with `take(destination)`. Enable a dead-letter store to keep refused events.
@@ -32,6 +44,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: client dependency resolution in development.** A browser dependency that imports the bare package name can now be optimized with Vite, including when a project maps the public server entry to a test replacement, so a client test and its dependencies can use the same configured module.
+  - **Affects:** Projects whose client dependency graph includes the bare `svelte-realtime` specifier, including jsdom tests with a server-entry alias.
+  - **Action:** None.
+  - **Requires:** The Vite plugin from this release.
+  - **Compatibility:** Existing application aliases have priority and development SSR continues to share the native server registry.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: conflicting development SSR settings.** The Vite plugin now warns when the all-external SSR setting and a matching noExternal rule let Vite load a second server registry, a configuration that can make a registered live function appear missing when the development server handles a request.
   - **Affects:** Projects using the Vite plugin with `ssr.external: true` and a matching `ssr.noExternal` package name, glob, regular expression or blanket rule.
   - **Action:** Remove the matching rule or explicitly list `svelte-realtime/server` and any other required entries in `ssr.external`.
@@ -98,6 +116,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Handlers can call `ctx.publishBatched(messages, options)` to apply tenant scoping, stream redaction and publish observation before delivering a native wire batch.
+- `createTestEnv({ hooks })` uses the application's exported batch or single subscribe hook for test stream admission. Passing an empty hook set exercises the production missing-tenant-hook error.
+
 - Outbound webhook delivery and dead-letter replay use the adapter's synchronous or asynchronous first-attempt admission gate. A refusal sends no request and records zero attempts. Operators can observe the `webhook.admission.denied` event and `svelte_realtime_webhook_admission_denied_total` counter.
 
 - `createDeadLetterStore()` stores expose `page({ topic?, limit?, maxBytes?, after? })`, which returns `{ records, next }` in descending `(failedAt, id)` order. One call examines at most `limit` candidates (default 100, maximum 1000), also for one topic, and returns at most `maxBytes` of payload (default 1 MiB, maximum 64 MiB), charged as the UTF-8 length of each payload's JSON text when the page reads it; a record larger than the budget is returned alone. The continuation holds the key of the last candidate the call passed, so removals, expiry and newer insertions between calls do not shift it, and an empty page can still continue. `DeadLetterStore.page` is optional for custom stores. [The store contract](docs/dead-letter-store.md#indexed-continuation) states cursor identity, how a durable store measures and indexes, and what a store without `page` offers.
@@ -112,6 +133,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The development bare-package alias resolves a public package entry during client dependency optimization and uses the private server re-export only in the SSR graph.
 - The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.

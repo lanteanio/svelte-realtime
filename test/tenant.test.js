@@ -474,6 +474,37 @@ describe('live.tenant: unscoped (null-tenant) connections cannot enter the @t/ w
 		});
 	}
 
+	it.each([null, 'blue'])('sends one native wire batch in tenant %s and preserves adapter options', tenant => {
+		_setTenantResolver(user => user.org);
+		const calls = [];
+		const platform = mockPlatform();
+		platform.publishBatched = (messages, options) => calls.push({ messages, options });
+		const ctx = ctxFor(platform, { id: 'editor', org: tenant });
+		const messages = [
+			{ topic: 'board', event: 'updated', data: { x: 2 }, coalesceKey: 'move', options: { seq: 4, relay: false } },
+			{ topic: 'activity', event: 'added', data: 'moved' }
+		];
+		const options = { compress: true };
+		ctx.publishBatched(messages, options);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].messages).toEqual(messages.map(entry => ({
+			...entry, topic: tenant ? '@t/' + tenant + '/' + entry.topic : entry.topic
+		})));
+		expect(calls[0].options).toBe(options);
+		expect(messages[0].topic).toBe('board');
+		expect(platform.published).toHaveLength(0);
+	});
+
+	it('uses the scoped list fallback on a platform without native wire batching', () => {
+		_setTenantResolver(user => user.org);
+		const platform = mockPlatform();
+		ctxFor(platform, { id: 'editor', org: 'blue' }).publishBatched([
+			{ topic: 'board', event: 'updated', data: 4 }
+		]);
+		expect(platform.published.map(({ topic, event, data }) => ({ topic, event, data })))
+			.toEqual([{ topic: '@t/blue/board', event: 'updated', data: 4 }]);
+	});
+
 	// helpers.batch iterates whatever it is handed, so an Array.isArray check
 	// alone let a Set or a generator past the namespace rule with its topics
 	// untouched - the guard has to cover every iterable shape.

@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile, readdir, writeFile, mkdir, rename, unlink, rm } from 'node:fs/promises';
+import { readFile, readdir, writeFile, mkdir, rename, unlink, rm, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium, expect as baseExpect } from '@playwright/test';
 import { waitForFixture } from './server-ready.mjs';
 import { matchKnown, RELOAD, SPLIT } from './known-failures.mjs';
@@ -676,6 +676,21 @@ async function runFixture() {
 			await freshRpc('connection', result => result.ok === true && result.data === 'compatibility-test-recreated');
 			await registryAnswers(liveLabel);
 			await sharedStores(recreatedAt);
+		});
+		if (viteMajor === '5') await check('Vite 5 honors the application server alias during dependency resolution', async () => {
+			const { resolveConfig } = requireFixture('vite');
+			const { default: realtimePlugin } = await import(pathToFileURL(requireFixture.resolve('svelte-realtime/vite')).href);
+			const mock = path.join(fixture, 'src/lib/server/state.js');
+			const config = await resolveConfig({
+				root: fixture, configFile: false, logLevel: 'silent',
+				resolve: { alias: [{ find: /^svelte-realtime\/server$/, replacement: mock }] },
+				plugins: [realtimePlugin({ emitTypes: false, devtools: false })]
+			}, 'serve');
+			const resolveClient = config.createResolver();
+			const importer = path.join(fixture, 'src/live/counter.js');
+			const subpath = await resolveClient('svelte-realtime/server', importer);
+			assert.equal(await realpath(subpath), await realpath(mock));
+			assert.equal(await resolveClient('svelte-realtime', importer), subpath);
 		});
 		if (viteMajor === '5') await check('Vite 5 invalidates shared state after resolving a live handler', async () => {
 			async function httpInstance() {
