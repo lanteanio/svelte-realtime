@@ -35,8 +35,10 @@ function encodeBinaryRpcFrame(rpc, id, payloadBytes, args) {
 	return out;
 }
 
-function encodeUploadChunkFrame(streamId, chunkSeq, payloadBytes, { rpc, args, isLast = false } = {}) {
-	const header = chunkSeq === 0 ? enc.encode(JSON.stringify({ rpc, args: args || [] })) : null;
+function encodeUploadChunkFrame(streamId, chunkSeq, payloadBytes, { rpc, path, args, isLast = false } = {}) {
+	const header = chunkSeq === 0
+		? enc.encode(JSON.stringify(path !== undefined ? { path, args: args || [] } : { rpc, args: args || [] }))
+		: null;
 	const start = header ? 12 + header.length : 10;
 	const out = new Uint8Array(start + payloadBytes.length);
 	const view = new DataView(out.buffer);
@@ -68,6 +70,7 @@ async function connect(user) {
 	ws.binaryType = 'arraybuffer';
 	const rpcReplies = new Map();
 	const uploadReplies = new Map();
+	const uploadFrames = new Map();
 	ws.addEventListener('message', (event) => {
 		if (typeof event.data !== 'string') return;
 		const frame = JSON.parse(event.data);
@@ -79,11 +82,16 @@ async function connect(user) {
 				clearTimeout(p.timer);
 				p.resolve(item.data);
 			}
-			if (item.topic === '__upload' && uploadReplies.has(item.event)) {
-				const p = uploadReplies.get(item.event);
-				uploadReplies.delete(item.event);
-				clearTimeout(p.timer);
-				p.resolve(item.data);
+			if (item.topic === '__upload') {
+				let seen = uploadFrames.get(item.event);
+				if (!seen) { seen = []; uploadFrames.set(item.event, seen); }
+				seen.push(item.data);
+				if (uploadReplies.has(item.event) && item.data && 'ok' in item.data) {
+					const p = uploadReplies.get(item.event);
+					uploadReplies.delete(item.event);
+					clearTimeout(p.timer);
+					p.resolve(item.data);
+				}
 			}
 		}
 	});
@@ -120,6 +128,32 @@ async function connect(user) {
 					}));
 				}
 			});
+		},
+		async creditUpload(path, chunks, args = []) {
+			const streamId = ++seq;
+			const key = streamId.toString(16).padStart(8, '0');
+			const replyPromise = new Promise((resolve, reject) => {
+				const timer = setTimeout(() => { uploadReplies.delete(key); reject(new Error('Credit upload timeout')); }, 4000);
+				uploadReplies.set(key, { resolve, timer });
+			});
+			ws.send(encodeUploadChunkFrame(streamId, 0, chunks[0], {
+				path,
+				args,
+				isLast: chunks.length === 1
+			}));
+			if (chunks.length > 1) {
+				await until(() => (uploadFrames.get(key) || []).some((f) => f.flow === 1 || 'ok' in f), 'credit grant or settlement');
+				const framesSoFar = uploadFrames.get(key) || [];
+				if (!framesSoFar.some((f) => 'ok' in f)) {
+					for (let i = 1; i < chunks.length; i++) {
+						ws.send(encodeUploadChunkFrame(streamId, i, chunks[i], {
+							isLast: i === chunks.length - 1
+						}));
+					}
+				}
+			}
+			const reply = await replyPromise;
+			return { reply, frames: [...(uploadFrames.get(key) || [])] };
 		}
 	};
 }
@@ -239,5 +273,30 @@ describe('live.rateLimits across JSON RPC, 0x00 binary RPC, and 0x01 upload fram
 		expect(await acme.upload('rl/up-override', [new Uint8Array([1])])).toMatchObject({ ok: true });
 		expect(await acme.upload('rl/up-override', [new Uint8Array([1])])).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
 		expect(await globex.upload('rl/up-override', [new Uint8Array([1])])).toMatchObject({ ok: true });
+	});
+
+	it('rejects a rate-limited credit-mode multi-chunk upload before granting flow credit', async () => {
+		let runs = 0;
+		__register('rl/up-credit', live.upload(async (ctx) => {
+			runs++;
+			let total = 0;
+			for await (const chunk of ctx.stream) total += chunk.byteLength;
+			return total;
+		}));
+
+		live.rateLimits({ default: { points: 1, window: 60_000 } });
+		await startServer();
+		const client = await connect({ id: 'credit-u1' });
+
+		const first = await client.creditUpload('rl/up-credit', [new Uint8Array([1, 2]), new Uint8Array([3, 4, 5])]);
+		expect(first.reply).toMatchObject({ ok: true, data: 5 });
+		expect(first.frames.some((f) => f.flow === 1 && typeof f.creditEnd === 'number')).toBe(true);
+
+		const second = await client.creditUpload('rl/up-credit', [new Uint8Array([6, 7]), new Uint8Array([8, 9])]);
+		expect(second.reply).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+		expect(typeof second.reply.retryAfter).toBe('number');
+		expect(second.frames.some((f) => f.flow === 1 || 'creditEnd' in f)).toBe(false);
+		expect(second.frames).toHaveLength(1);
+		expect(runs).toBe(1);
 	});
 });

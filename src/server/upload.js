@@ -929,6 +929,15 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			// type and configured limits become visible only after access succeeds.
 			if (!/** @type {any} */ (fn).__isUpload) throw new LiveError('INVALID_REQUEST', 'Not an upload endpoint');
 			const uploadOptions = /** @type {any} */ (fn).__uploadOptions;
+			if (upload.bytesReceived > uploadOptions.maxSize) throw new LiveError(
+				realtimeErrorCode(REALTIME_ERROR_IDS.UPLOAD_MAX_SIZE),
+				realtimeErrorMessage(REALTIME_ERROR_IDS.UPLOAD_MAX_SIZE)
+			);
+			if (options?.beforeExecute) {
+				await options.beforeExecute(ws, path, args);
+				_assertRegistrationRevision(registrationRevision);
+				if (upload.phase === 'settled') return;
+			}
 			// The session counts its admitted uploads until their slots are
 			// released, plus the starts still awaiting authorization.
 			let session = _sessionSlots.get(ws);
@@ -955,6 +964,13 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 				realtimeErrorCode(REALTIME_ERROR_IDS.UPLOAD_MAX_SIZE),
 				realtimeErrorMessage(REALTIME_ERROR_IDS.UPLOAD_MAX_SIZE)
 			);
+
+			const _retryAfter = _checkRegistryRateLimit(fn, path, ctx);
+			if (_retryAfter !== null) {
+				const err = new LiveError('RATE_LIMITED', 'Too many requests');
+				/** @type {any} */ (err).retryAfter = _retryAfter;
+				throw err;
+			}
 
 			upload._slot = true;
 			_totalActiveUploads++;
@@ -992,18 +1008,6 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 				upload._reauthCtx = ctx;
 				upload._reauthEvery = uploadOptions.reauthEvery;
 				upload._lastReauthBytes = upload.bytesReceived;
-			}
-
-			if (options?.beforeExecute) {
-				await options.beforeExecute(ws, path, args);
-				if (upload.phase === 'settled') return;
-			}
-
-			const _retryAfter = _checkRegistryRateLimit(fn, path, ctx);
-			if (_retryAfter !== null) {
-				const err = new LiveError('RATE_LIMITED', 'Too many requests');
-				/** @type {any} */ (err).retryAfter = _retryAfter;
-				throw err;
 			}
 
 			_assertRegistrationRevision(registrationRevision);

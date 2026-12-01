@@ -229,7 +229,7 @@ export function _resolveRegistryRateLimit(path) {
  * RPC, or upload start unless `fn` already has a per-handler `live.rateLimit`
  * wrapper anywhere in its chain (`__rateLimitedChain`, recorded at
  * registration) or `path` is exempt. Returns `null` when admitted, or the
- * retry-after seconds when limited.
+ * retry-after milliseconds when limited.
  * @param {any} fn
  * @param {string} path
  * @param {any} ctx
