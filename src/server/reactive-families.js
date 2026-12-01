@@ -222,7 +222,6 @@ export function _configureDynamicDerived(fn, baseTopic) {
 		if (topicArgs.size > 10000) topicArgs.delete(topicArgs.keys().next().value);
 		return topic;
 	};
-	topicFn.__topicUsesCtx = true;
 	fn.__streamTopic = topicFn;
 	fn.__derivedTopicArgs = topicArgs;
 	fn.__onSubscribe = (ctx, topic, args) => _activateDynamicDerived(fn, topic, ctx, args);

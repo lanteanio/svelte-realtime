@@ -62,6 +62,7 @@ import {
 	_dynamicDerivedByFn
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
+import { REALTIME_ERROR_IDS, realtimeErrorMessage } from './error-registry.js';
 import { _createSubscribeHooks } from './server/subscribe-gate.js';
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
@@ -281,47 +282,21 @@ export function _resetCapsForTest() {
 /** @type {Set<Function>} Streams with onUnsubscribe hooks (for iterating static matches in close) */
 const _streamsWithUnsubscribe = new Set();
 
-/**
- * Tag a topic function with __topicUsesCtx by inspecting its first parameter name.
- *
- * Auto-detects only named ctx params: ctx, context, _ctx -> __topicUsesCtx = true.
- * Everything else is left unset, falling back to fn.length in _callTopicFn.
- *
- * If fn.length is wrong (defaults, destructuring with defaults), the user must
- * opt in explicitly by setting fn.__topicUsesCtx = true before registering.
- * live.room already does this for its topic function.
- *
- * @param {Function} fn
- */
-function _tagTopicFn(fn) {
-	try {
-		const src = fn.toString();
-		// Bare arrow: ctx => ... or context => ...
-		const arrow = src.match(/^\s*([\w$]+)\s*=>/);
-		if (arrow) {
-			const name = arrow[1];
-			if (name === 'ctx' || name === 'context' || name === '_ctx') {
-				/** @type {any} */ (fn).__topicUsesCtx = true;
-			}
-			return;
-		}
-		// Parenthesized: extract first token inside (...)
-		const paren = src.match(/\(\s*([\w$]+)/);
-		if (paren) {
-			const name = paren[1];
-			if (name === 'ctx' || name === 'context' || name === '_ctx') {
-				/** @type {any} */ (fn).__topicUsesCtx = true;
-			}
-		}
-		// Destructured, rest, empty, or unrecognized -> leave unset
-	} catch {}
-}
+/** Factories already warned about a resolved topic with "undefined" in it. */
+const _undefinedTopicWarned = new WeakSet();
 
 /**
- * Call a topic factory function, deciding whether to inject ctx.
+ * Call a stream or channel topic factory. A factory is always called as
+ * `fn(ctx, ...args)`: nothing in the client's frame (how many arguments, of
+ * what kind) and nothing about the factory (what its first parameter is
+ * called, which a minified build renames) changes what sits in the ctx slot.
+ * Arguments beyond the factory's parameters are ignored, as JavaScript does,
+ * so a loader may take more stream arguments than its topic factory.
  *
- * If __topicUsesCtx was set by _tagTopicFn or explicitly, honor it.
- * Otherwise fall back to fn.length vs args.length heuristic.
+ * A topic containing "[object Object]" is refused. With only primitive client
+ * arguments the object came from ctx: a factory written for the client
+ * arguments alone, a deployment fault reported on the server with a
+ * registered error. With an object client argument it is a client error.
  *
  * @param {Function} fn
  * @param {any} ctx
@@ -329,16 +304,28 @@ function _tagTopicFn(fn) {
  * @returns {any}
  */
 function _callTopicFn(fn, ctx, args) {
-	let result;
-	if (fn.__topicUsesCtx === true) result = fn(ctx, ...args);
-	else if (fn.__topicUsesCtx === false) result = fn(...args);
-	else {
-		result = fn.length <= args.length ? fn(...args) : fn(ctx, ...args);
+	const result = fn(ctx, ...args);
+	if (result === ctx && ctx !== null && typeof ctx === 'object') {
+		throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX, '; write it as (ctx, ...args) => topic'));
 	}
 	if (typeof result !== 'string') {
 		throw new LiveError('INVALID_REQUEST',
 			'Topic function must return a string, got ' + (result && typeof result === 'object' && typeof result.then === 'function' ? 'Promise (topic functions must not be async)' : typeof result)
 		);
+	}
+	if (result.includes('[object Object]')) {
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if ((arg !== null && (typeof arg === 'object' || typeof arg === 'function')) ||
+				(typeof arg === 'string' && arg.includes('[object Object]'))) {
+				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+			}
+		}
+		throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX, '; write it as (ctx, ...args) => topic'));
+	}
+	if (_IS_DEV && !_undefinedTopicWarned.has(fn) && /(^|[^\w$])undefined([^\w$]|$)/.test(result)) {
+		_undefinedTopicWarned.add(fn);
+		console.warn('[svelte-realtime] A stream topic factory resolved a topic containing undefined. A topic factory is called as (ctx, ...args): its first parameter is ctx and the client arguments start at the second.\n  See: https://svti.me/streams');
 	}
 	return result;
 }
@@ -1641,7 +1628,6 @@ live.stream = function stream(topic, initFn, options) {
 		if (topic.constructor?.name === 'AsyncFunction') {
 			throw new Error(`[svelte-realtime] live.stream topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
-		_tagTopicFn(topic);
 	}
 	const { replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
 	_validateRouteConcurrent(perRouteConcurrent, 'live.stream');
@@ -1943,7 +1929,6 @@ live.channel = function channel(topic, options) {
 		if (topic.constructor?.name === 'AsyncFunction') {
 			throw new Error(`[svelte-realtime] live.channel topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
-		_tagTopicFn(topic);
 	}
 	const merge = options?.merge || 'set';
 	/** @type {any} */

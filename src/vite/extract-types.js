@@ -119,31 +119,18 @@ export function _extractStreamReturnType(source, name) {
  *
  * String-topic form (`live.stream('items', ...)`) is always static.
  *
- * Function-topic form is classified by the topic-fn's arity, mirroring the
- * server's `_callTopicFn` arity dispatch so the plugin and runtime agree:
+ * A stream or channel topic factory is always called with ctx first, so its
+ * client arguments start at the second parameter, whatever the first is
+ * named or however it is destructured:
  *
- *  - `() => topic`                  - static (no ctx, no client args)
- *  - `(ctx) => topic(ctx.user.id)`  - static (topic derived purely from
- *                                      authenticated ctx; secure-by-
- *                                      construction since the client has
- *                                      no input that could be tampered
- *                                      with to reach another user's data)
- *  - `(ctx, roomId) => topic(roomId)`  - dynamic factory (1 client arg)
- *  - `(roomId) => topic(roomId)`    - dynamic factory (server interprets
- *                                      single non-ctx param as omitted
- *                                      ctx + 1 client arg)
- *  - `({ user }) => topic(user.id)` - dynamic (destructured first param
- *                                      is ambiguous: could be ctx or
- *                                      payload; safest is to assume
- *                                      payload and emit the factory
- *                                      shape, matching the existing
- *                                      fallback in
- *                                      _extractDynamicFactoryParams)
+ *  - `() => topic` or `(ctx) => topic(ctx.user.id)` - static (no client
+ *    args; a topic derived purely from the authenticated ctx)
+ *  - `(ctx, roomId) => topic(roomId)` - dynamic factory (1 client arg)
+ *  - `(...args) => topic` - dynamic (a rest first parameter takes ctx and
+ *    every client arg)
  *
- * Ctx detection uses `_isCtxParam` - the same check that
- * `_extractDynamicFactoryParams` uses to decide whether to drop the first
- * param. Sharing that check keeps the dynamic/static decision consistent
- * with the param-extraction step.
+ * A `live.derived` source factory is called with the client args alone, so
+ * there every parameter is a client arg unless the first is ctx-named.
  *
  * @param {string} source
  * @param {string} name
@@ -167,8 +154,24 @@ export function _isDynamicExport(source, name, apiName) {
 	if (!sig) return true;
 	const params = _splitParams(sig.paramsStr);
 	if (params.length === 0) return false;
+	if (_isCtxFirstApi(apiName)) return params.length > 1 || _isRestParam(params[0]);
 	if (params.length === 1 && _isCtxParam(params[0])) return false;
 	return true;
+}
+
+/**
+ * Whether the server calls this API's topic factory with ctx first, the
+ * convention of `live.stream` and `live.channel`.
+ * @param {string} apiName
+ * @returns {boolean}
+ */
+function _isCtxFirstApi(apiName) {
+	return apiName === 'live\\.stream' || apiName === 'live\\.channel';
+}
+
+/** @param {string} param */
+function _isRestParam(param) {
+	return param.trim().startsWith('...');
 }
 
 /**
@@ -258,14 +261,16 @@ export function _extractDynamicFactoryParams(source, name, apiName) {
 	const sig = _parseCallbackSignature(source, argStart);
 	if (!sig) return fallback;
 	const params = _splitParams(sig.paramsStr);
-	// Destructured first param is ambiguous (could be ctx or a payload object).
-	// Fall back to a safe generic signature instead of emitting a wrong one.
-	if (params.length > 0 && params[0].trim().startsWith('{')) return fallback;
-	// Only drop the first param if it looks like a ctx parameter.
-	// The server uses arity-aware dispatch: if fn.length <= args.length,
-	// the user omitted ctx and all params are client args.
-	if (params.length > 0 && _isCtxParam(params[0])) {
+	if (_isCtxFirstApi(apiName)) {
+		// The first parameter is ctx however it is written; a rest first
+		// parameter takes ctx and the client args together.
+		if (params.length > 0 && _isRestParam(params[0])) return fallback;
 		params.shift();
+	} else {
+		// A derived source factory gets the client args alone. A destructured
+		// first parameter has no safe name to emit.
+		if (params.length > 0 && params[0].trim().startsWith('{')) return fallback;
+		if (params.length > 0 && _isCtxParam(params[0])) params.shift();
 	}
 	const cleanParams = _stripParamDefaults(params);
 	return cleanParams.length > 0 ? `(${cleanParams.join(', ')})` : '()';

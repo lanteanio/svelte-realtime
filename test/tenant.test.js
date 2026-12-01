@@ -373,7 +373,7 @@ describe('live.tenant: unscoped (null-tenant) connections cannot enter the @t/ w
 		// Pass-through factory topic (client arg becomes the topic verbatim),
 		// the documented dynamic-topic shape the attack needs.
 		__register('feed/view', live.stream(
-			(x) => x,
+			(ctx, x) => x,
 			async (ctx, x) => ['snapshot:' + x],
 			{ merge: 'latest' }
 		));

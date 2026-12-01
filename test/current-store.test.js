@@ -467,7 +467,7 @@ it('renders current values, maps and combinations from generated SSR stores', ()
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		const source = resolve(dir, 'live.js');
-		writeFileSync(source, roomSource + `\nexport const rows = live.stream('rows', () => []);\nexport const page = live.stream(id => 'page:' + id, () => []);\nexport const readable = live.stream('readable', () => []);`);
+		writeFileSync(source, roomSource + `\nexport const rows = live.stream('rows', () => []);\nexport const page = live.stream((ctx, id) => 'page:' + id, () => []);\nexport const readable = live.stream('readable', () => []);`);
 		const code = _generateSsrStubs(source, 'current');
 		// The generator writes a Vite-resolved source path. This probe executes
 		// only its client-shaped stores under Node, without re-exporting handlers.

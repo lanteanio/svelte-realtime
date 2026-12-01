@@ -17,7 +17,7 @@ export const slow = live(async () => 1, options);
 export const normal = live(async () => ({ timeout: 20 }));
 export const wrapped = live.public(live(async () => 2, { ...options, timeout: 400_000 }));
 export const feed = live.stream('feed', async () => [], options);
-export const dynamic = live.stream((id) => 'feed:' + id, async () => [], options);
+export const dynamic = live.stream((ctx, id) => 'feed:' + id, async () => [], options);
 export const upload = live.upload(async () => 1, options);
 `);
 			const code = _generateClientStubs(file, 'budget', dir);

@@ -379,7 +379,7 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 	});
 
 	it('skips a pure pass-through (x) => x topic - no match-everything footgun', () => {
-		__register('pii/passthrough', live.stream((x) => x, async () => ({}), { merge: 'set', piiRedact: true }));
+		__register('pii/passthrough', live.stream((ctx, x) => x, async () => ({}), { merge: 'set', piiRedact: true }));
 		// The derived pattern is {arg0} alone (no literal anchor); registering it
 		// would redact every topic, so it is intentionally not registered.
 		expect(_declaredRedactPattern.size).toBe(0);

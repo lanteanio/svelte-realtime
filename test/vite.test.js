@@ -1380,10 +1380,9 @@ export const profile = live.stream(
 		expect(code).not.toContain('true);');
 	});
 
-	// Single-param topic-fn where the param is NOT ctx-shaped: the server's
-	// arity dispatch interprets this as "user omitted ctx, single client arg".
-	// Plugin must agree - emit a dynamic factory so the client passes args.
-	it('single non-ctx param is treated as dynamic (omitted-ctx + 1 client arg)', () => {
+	// The server calls every stream topic factory as (ctx, ...args), so a single
+	// parameter is ctx whatever it is called: the stream takes no client args.
+	it('a single parameter is ctx whatever its name: the stream is static', () => {
 		setup({
 			'f.js': `
 import { live } from 'svelte-realtime/server';
@@ -1399,13 +1398,11 @@ export const room = live.stream(
 		const code = plugin.load('\0live:f', { ssr: false });
 
 		expect(code).toContain('export const room = __stream("f/room"');
-		expect(code).toContain('true);');
+		expect(code).not.toContain('true);');
 	});
 
-	// Destructured first param is ambiguous (could be ctx or payload). Match
-	// the existing safe fallback in _extractDynamicFactoryParams: stay
-	// dynamic so the server's arity dispatch can call fn(payload).
-	it('destructured first param stays dynamic (ambiguity fallback)', () => {
+	// A destructured first parameter destructures ctx.
+	it('a destructured single parameter is ctx: the stream is static', () => {
 		setup({
 			'g.js': `
 import { live } from 'svelte-realtime/server';
@@ -1421,7 +1418,24 @@ export const feed = live.stream(
 		const code = plugin.load('\0live:g', { ssr: false });
 
 		expect(code).toContain('export const feed = __stream("g/feed"');
-		expect(code).toContain('true);');
+		expect(code).not.toContain('true);');
+	});
+
+	it('a renamed ctx followed by a client arg is dynamic, and so is a rest first parameter', () => {
+		setup({
+			'h.js': `
+import { live } from 'svelte-realtime/server';
+export const renamed = live.stream((c, roomId) => 'room:' + roomId, async (ctx, roomId) => [], { merge: 'set' });
+export const rest = live.channel((...parts) => 'path:' + parts.slice(1).join('/'), { merge: 'set' });
+`
+		});
+
+		const plugin = createPlugin();
+		const code = plugin.load('\0live:h', { ssr: false });
+		const line = (name) => code.split('\n').find((l) => l.startsWith('export const ' + name + ' ='));
+
+		expect(line('renamed')).toContain('true);');
+		expect(line('rest')).toContain('true);');
 	});
 
 	// Same arity logic must apply to the .d.ts emission so the typed surface
@@ -1448,6 +1462,49 @@ export const inbox = live.stream(
 		// Static shape: bare StreamStore, no `(...) =>` factory wrapper before the &
 		expect(content).toMatch(/export const inbox: StreamStore<[^>]+> & \{ load\(/);
 		expect(content).not.toMatch(/export const inbox: \([^)]*\) => StreamStore/);
+	});
+
+	it('emits matching .d.ts and SSR stubs for function(c), destructured ctx, rest first param, and derived', () => {
+		setup({
+			'shapes.ts': `
+import { live } from 'svelte-realtime/server';
+export const byFn = live.stream(
+  function (c) { return 'u:' + c.user.id; },
+  async (ctx) => [],
+  { merge: 'set' }
+);
+export const byDestruct = live.stream(
+  ({ user }) => 'u:' + user.id,
+  async (ctx) => [],
+  { merge: 'set' }
+);
+export const byRest = live.channel(
+  (...parts) => 'p:' + parts.slice(1).join('/'),
+  { merge: 'set' }
+);
+export const byDerived = live.derived(
+  (roomId: string) => ['room:' + roomId],
+  async (ctx, roomId: string) => [],
+  { merge: 'set' }
+);
+`
+		});
+
+		const plugin = createPlugin();
+		plugin.buildStart();
+
+		const dts = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
+		expect(dts).toMatch(/export const byFn: StreamStore<[^>]+> & \{ load\(/);
+		expect(dts).toMatch(/export const byDestruct: StreamStore<[^>]+> & \{ load\(/);
+		expect(dts).toMatch(/export const byRest: \(\(\.\.\.args: any\[\]\) => StreamStore<[^>]+>\) & \{ load\(/);
+		expect(dts).toMatch(/export const byDerived: \(\(roomId: string\) => StreamStore<[^>]+>\) & \{ load\(/);
+
+		const ssr = plugin.load('\0live:shapes', { ssr: true });
+		const ssrDecl = (name) => ssr.split('\n').find((l) => l.startsWith('const _' + name + ' ='));
+		expect(ssrDecl('byFn')).toContain('Object.assign(readable(undefined)');
+		expect(ssrDecl('byDestruct')).toContain('Object.assign(readable(undefined)');
+		expect(ssrDecl('byRest')).toContain('(...args) =>');
+		expect(ssrDecl('byDerived')).toContain('(...args) =>');
 	});
 });
 
@@ -1597,7 +1654,7 @@ export const sendMessage = live(async (ctx: LiveContext, text: string, roomId: n
 		expect(content).toContain('Promise<{ id: number }>');
 	});
 
-	it('falls back to generic args for destructured ctx topic param', () => {
+	it('a destructured first parameter is ctx: the client args start at the second', () => {
 		setup({
 			'feed.ts': `
 import { live } from 'svelte-realtime/server';
@@ -1615,11 +1672,11 @@ export const feed = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/feed"');
-		expect(content).toContain('...args: any[]');
+		expect(content).toMatch(/export const feed: \(\(roomId: string\) => StreamStore/);
 		expect(content).not.toContain('{ user }');
 	});
 
-	it('falls back to generic args for destructured payload topic param', () => {
+	it('a lone destructured parameter is ctx: the stream takes no client args', () => {
 		setup({
 			'rooms.ts': `
 import { live } from 'svelte-realtime/server';
@@ -1637,10 +1694,10 @@ export const room = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/rooms"');
-		expect(content).toContain('...args: any[]');
+		expect(content).toMatch(/export const room: StreamStore<[^>]+> & \{ load\(/);
 	});
 
-	it('falls back to generic args for destructured param with ctx-like names', () => {
+	it('a lone destructured parameter with ctx-like names is ctx', () => {
 		setup({
 			'mixed.ts': `
 import { live } from 'svelte-realtime/server';
@@ -1658,7 +1715,7 @@ export const mixed = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/mixed"');
-		expect(content).toContain('...args: any[]');
+		expect(content).toMatch(/export const mixed: StreamStore<[^>]+> & \{ load\(/);
 		expect(content).not.toContain('{ user');
 	});
 
@@ -1668,7 +1725,7 @@ export const mixed = live.stream(
 import { live } from 'svelte-realtime/server';
 
 export const feed = live.stream(
-  (roomId: string = 'a,b') => 'r:' + roomId,
+  (ctx, roomId: string = 'a,b') => 'r:' + roomId,
   async (ctx) => [],
   { merge: 'crud' }
 );
@@ -1690,7 +1747,7 @@ export const feed = live.stream(
 import { live } from 'svelte-realtime/server';
 
 export const feed = live.stream(
-  (roomId = 1 < 2 ? 'yes' : 'no', docId: string) => 'r:' + docId,
+  (ctx, roomId = 1 < 2 ? 'yes' : 'no', docId: string) => 'r:' + docId,
   async (ctx) => [],
   { merge: 'crud' }
 );
@@ -2035,7 +2092,7 @@ export const messages = live.stream('messages', async (ctx) => [], { merge: 'cru
 		setup({
 			'board.js': `
 import { live } from 'svelte-realtime/server';
-export const notes = live.stream((boardId) => 'notes/' + boardId, async (ctx) => [], { merge: 'crud', key: 'id' });
+export const notes = live.stream((ctx, boardId) => 'notes/' + boardId, async (ctx) => [], { merge: 'crud', key: 'id' });
 `
 		});
 
@@ -2164,7 +2221,7 @@ export const messages = live.stream('messages', async (ctx) => [], { merge: 'cru
 		setup({
 			'board.js': `
 import { live } from 'svelte-realtime/server';
-export const notes = live.stream((boardId) => 'notes/' + boardId, async (ctx) => [], { merge: 'crud', key: 'id' });
+export const notes = live.stream((ctx, boardId) => 'notes/' + boardId, async (ctx) => [], { merge: 'crud', key: 'id' });
 `
 		});
 

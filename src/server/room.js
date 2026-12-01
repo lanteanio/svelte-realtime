@@ -85,8 +85,6 @@ export const _roomRegister = function room(config) {
 		}
 	}
 
-	/** @type {any} */ (topicFn).__topicUsesCtx = true;
-
 	// Room enumeration (opt-in: a `meta` function or `enumerable`). When on, a
 	// per-export registry tracks which of this room's topics currently have
 	// subscribers (and how many), so `game.rooms()` can render a live lobby

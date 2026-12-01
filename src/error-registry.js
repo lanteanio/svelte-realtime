@@ -28,7 +28,8 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	ADAPTER_VERSION_SKEW: 'REALTIME-ERR-ADAPTER-VERSION-SKEW',
 	SMOOTH_CUSTOM_SHOT_CONFIG: 'REALTIME-ERR-SMOOTH-CUSTOM-SHOT-CONFIG',
 	DEPLOYMENT_CAPABILITY: 'REALTIME-ERR-DEPLOYMENT-CAPABILITY',
-	SMOOTH_LEASE_ANSWER: 'REALTIME-ERR-SMOOTH-LEASE-ANSWER'
+	SMOOTH_LEASE_ANSWER: 'REALTIME-ERR-SMOOTH-LEASE-ANSWER',
+	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX'
 });
 
 /** @type {ReadonlyArray<Readonly<RealtimeErrorDefinition>>} */
@@ -175,6 +176,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server/crdt.js']),
 		anchor: 'realtime-err-doc-persist',
 		help: 'docs/errors.md#realtime-err-doc-persist'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX,
+		code: 'INTERNAL_ERROR',
+		event: 'rpc.execution.non-live-error',
+		messagePrefix: '[svelte-realtime] A stream or channel topic factory resolved a topic containing "[object Object]": the first argument of a topic factory is ctx',
+		cause: 'A `live.stream` or `live.channel` topic factory returned `ctx` directly or interpolated an object into its topic while no client argument was an object or carried `"[object Object]"`. Topic factories are always called as `(ctx, ...args)`, so a factory written for the client arguments alone, such as `(id) => "feed:" + id` or `(id) => id`, receives `ctx` where it expects the first argument (a destructured first parameter such as `({ roomId }) => ...` reads `ctx.roomId` instead).',
+		consequence: 'The subscribe is refused: the client gets `INTERNAL_ERROR`, the socket is not subscribed and no data is sent. The server reports the error through `rpc.execution.non-live-error` with the RPC path.',
+		automaticRecovery: 'None. Every subscribe to the stream is refused until its factory is fixed.',
+		nextAction: 'Write the factory with ctx first and the client arguments after it, for example `(ctx, id) => "feed:" + id`.',
+		sources: Object.freeze(['src/server.js']),
+		anchor: 'realtime-err-topic-factory-ctx',
+		help: 'docs/errors.md#realtime-err-topic-factory-ctx'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.LAZY_REGISTRATION,

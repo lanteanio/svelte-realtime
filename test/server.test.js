@@ -10358,7 +10358,7 @@ describe('room guard on sub-streams', () => {
 // - Topic function ctx handling -----------------------------------------------
 
 describe('topic function ctx handling', () => {
-	it('no-ctx topic fn resolves correctly', async () => {
+	it('a topic factory written without ctx is refused instead of reading a client value as ctx', async () => {
 		let receivedArg;
 		const stream = live.stream(
 			(boardId) => {
@@ -10377,9 +10377,9 @@ describe('topic function ctx handling', () => {
 
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
-		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('notes/board42');
-		expect(receivedArg).toBe('board42');
+		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(response.topic).toBeUndefined();
+		expect(receivedArg.user.id).toBe('u1');
 	});
 
 	it('ctx-only topic fn (zero user args) resolves correctly', async () => {
@@ -10457,7 +10457,7 @@ describe('topic function ctx handling', () => {
 		expect(receivedCtx.user).toBeDefined();
 	});
 
-	it('no-ctx channel topic resolves correctly', async () => {
+	it('a channel factory written without ctx is refused', async () => {
 		let receivedArg;
 		const ch = live.channel(
 			(docId) => {
@@ -10475,9 +10475,9 @@ describe('topic function ctx handling', () => {
 
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
-		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('cursors:doc99');
-		expect(receivedArg).toBe('doc99');
+		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(response.topic).toBeUndefined();
+		expect(receivedArg.user.id).toBe('u1');
 	});
 });
 
@@ -10626,8 +10626,8 @@ describe('room action rate-limit isolation', () => {
 
 // - Topic fn with defaulted/rest no-ctx params -------------------------------
 
-describe('topic fn with defaulted/rest no-ctx params', () => {
-	it('defaulted no-ctx param resolves correctly', async () => {
+describe('topic fn first parameter with a default or rest', () => {
+	it('a defaulted first parameter still receives ctx', async () => {
 		let receivedArg;
 		const stream = live.stream(
 			(roomId = 'lobby') => {
@@ -10646,17 +10646,17 @@ describe('topic fn with defaulted/rest no-ctx params', () => {
 
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
-		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('room:arena');
-		expect(receivedArg).toBe('arena');
+		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(response.topic).toBeUndefined();
+		expect(receivedArg.user.id).toBe('u1');
 	});
 
-	it('rest-only no-ctx param resolves correctly', async () => {
+	it('a rest-only factory receives ctx first', async () => {
 		let receivedParts;
 		const stream = live.stream(
 			(...parts) => {
 				receivedParts = parts;
-				return 'path:' + parts.join('/');
+				return 'path:' + parts.slice(1).join('/');
 			},
 			async (ctx) => [],
 			{ merge: 'crud' }
@@ -10672,10 +10672,10 @@ describe('topic fn with defaulted/rest no-ctx params', () => {
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('path:a/b');
-		expect(receivedParts).toEqual(['a', 'b']);
+		expect(receivedParts.slice(1)).toEqual(['a', 'b']); expect(receivedParts[0].user.id).toBe('u1');
 	});
 
-	it('defaulted no-ctx channel param resolves correctly', async () => {
+	it('a defaulted channel first parameter still receives ctx', async () => {
 		let receivedArg;
 		const ch = live.channel(
 			(docId = 'main') => {
@@ -10693,9 +10693,9 @@ describe('topic fn with defaulted/rest no-ctx params', () => {
 
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
-		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('doc:draft');
-		expect(receivedArg).toBe('draft');
+		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(response.topic).toBeUndefined();
+		expect(receivedArg.user.id).toBe('u1');
 	});
 });
 
@@ -10892,7 +10892,7 @@ describe('room action topic arg slicing', () => {
 // - ctx alias / destructured / typed topic params ----------------------------
 
 describe('ctx alias and destructured topic params', () => {
-	it('(c, roomId) => ... uses fn.length heuristic (not rejected)', async () => {
+	it('a renamed first parameter receives ctx whatever the client sends', async () => {
 		let receivedC;
 		const stream = live.stream(
 			(c, roomId) => { receivedC = c; return 'alias:' + roomId; },
@@ -10903,7 +10903,7 @@ describe('ctx alias and destructured topic params', () => {
 
 		const ws = mockWs({ id: 'u1' });
 		const platform = mockPlatform();
-		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/alias', id: 'al1', args: ['room7'], stream: true }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/alias', id: 'al1', args: ['room7', 'extra', { user: { id: 'victim' } }], stream: true }), platform);
 
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
@@ -10913,7 +10913,7 @@ describe('ctx alias and destructured topic params', () => {
 		expect(receivedC.user).toBeDefined();
 	});
 
-	it('destructured ({ user }, roomId) => ... is detected as ctx-aware', async () => {
+	it('a destructured first parameter receives ctx', async () => {
 		let receivedUser;
 		const stream = live.stream(
 			({ user }, roomId) => { receivedUser = user; return 'destr:' + roomId; },
@@ -10933,7 +10933,7 @@ describe('ctx alias and destructured topic params', () => {
 		expect(receivedUser.id).toBe('u9');
 	});
 
-	it('destructured non-ctx ({ roomId }) => ... is NOT treated as ctx-aware', async () => {
+	it('a lone destructured parameter is ctx, so a client object cannot fill it', async () => {
 		let receivedArg;
 		const stream = live.stream(
 			({ roomId }) => { receivedArg = roomId; return 'room:' + roomId; },
@@ -10949,15 +10949,14 @@ describe('ctx alias and destructured topic params', () => {
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('room:abc');
-		expect(receivedArg).toBe('abc');
+		expect(response.topic).toBe('room:undefined');
+		expect(receivedArg).toBeUndefined();
 	});
 
-	it('destructured ctx with defaults requires explicit opt-in via __topicUsesCtx', async () => {
+	it('destructured ctx with defaults receives ctx without any opt-in', async () => {
 		let receivedUser, receivedRoom;
 		const fallback = { user: { id: 'fallback' } };
 		const topicFn = ({ user } = fallback, roomId) => { receivedUser = user; receivedRoom = roomId; return 'dctx:' + roomId; };
-		topicFn.__topicUsesCtx = true;
 		const stream = live.stream(
 			topicFn,
 			async (ctx) => [],
@@ -10977,11 +10976,10 @@ describe('ctx alias and destructured topic params', () => {
 		expect(receivedRoom).toBe('lobby');
 	});
 
-	it('destructured ctx channel with defaults requires explicit opt-in', async () => {
+	it('a destructured ctx channel with defaults receives ctx without any opt-in', async () => {
 		let receivedUser, receivedDoc;
 		const fallback = { user: { id: 'fallback' } };
 		const topicFn = ({ user } = fallback, docId) => { receivedUser = user; receivedDoc = docId; return 'cdctx:' + docId; };
-		topicFn.__topicUsesCtx = true;
 		const ch = live.channel(
 			topicFn,
 			{ merge: 'set' }
@@ -11000,7 +10998,7 @@ describe('ctx alias and destructured topic params', () => {
 		expect(receivedDoc).toBe('draft');
 	});
 
-	it('destructured payload with ctx-like names ({ user, roomId }) uses payload not ctx', async () => {
+	it('a lone destructured parameter with ctx-like names reads ctx, not the client payload', async () => {
 		let receivedUser, receivedRoom;
 		const stream = live.stream(
 			({ user, roomId }) => { receivedUser = user; receivedRoom = roomId; return 'mixed:' + roomId; },
@@ -11016,9 +11014,9 @@ describe('ctx alias and destructured topic params', () => {
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('mixed:r1');
-		expect(receivedUser).toBe('alice');
-		expect(receivedRoom).toBe('r1');
+		expect(response.topic).toBe('mixed:undefined');
+		expect(receivedUser.id).toBe('u1');
+		expect(receivedRoom).toBeUndefined();
 	});
 });
 
@@ -11151,11 +11149,11 @@ describe('topic function validation', () => {
 
 // - Topic fn with defaults and fn.length heuristic --------------------------
 
-describe('topic fn with defaults uses fn.length heuristic', () => {
-	it('defaulted param uses fn.length (no source parsing)', async () => {
+describe('topic fn with defaults', () => {
+	it('a defaulted parameter after ctx resolves (no source parsing)', async () => {
 		let receivedArg;
 		const stream = live.stream(
-			(roomId = 'a,b') => { receivedArg = roomId; return 'r:' + roomId; },
+			(ctx, roomId = 'a,b') => { receivedArg = roomId; return 'r:' + roomId; },
 			async (ctx) => [],
 			{ merge: 'crud' }
 		);
@@ -11172,10 +11170,10 @@ describe('topic fn with defaults uses fn.length heuristic', () => {
 		expect(receivedArg).toBe('test');
 	});
 
-	it('single-param arrow without parens resolves correctly', async () => {
+	it('a single parameter without parens is ctx', async () => {
 		let receivedArg;
 		const stream = live.stream(
-			roomId => { receivedArg = roomId; return ['x', roomId].join(','); },
+			ctx => { receivedArg = ctx; return ['x', ctx.user.id].join(','); },
 			async (ctx) => [],
 			{ merge: 'crud' }
 		);
@@ -11183,19 +11181,19 @@ describe('topic fn with defaults uses fn.length heuristic', () => {
 
 		const ws = mockWs({ id: 'u1' });
 		const platform = mockPlatform();
-		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/noparen', id: 'np1', args: ['y'], stream: true }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/noparen', id: 'np1', args: [], stream: true }), platform);
 
 		await new Promise((r) => setTimeout(r, 10));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('x,y');
-		expect(receivedArg).toBe('y');
+		expect(response.topic).toBe('x,u1');
+		expect(receivedArg.user.id).toBe('u1');
 	});
 
-	it('defaulted channel param uses fn.length (no source parsing)', async () => {
+	it('a defaulted channel parameter after ctx resolves (no source parsing)', async () => {
 		let receivedArg;
 		const ch = live.channel(
-			(docId = 'a,b') => { receivedArg = docId; return 'doc:' + docId; },
+			(ctx, docId = 'a,b') => { receivedArg = docId; return 'doc:' + docId; },
 			{ merge: 'set' }
 		);
 		__register('topicfn/chstrcomma', ch);
