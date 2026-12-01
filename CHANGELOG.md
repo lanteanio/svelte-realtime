@@ -32,6 +32,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: smooth ownership after a concurrent demotion.** When a smooth room sync acquires a coordinator lease after its server has already lost ownership, the server now releases that grant so another server can take over and resume ticks for connected clients without waiting for the abandoned lease to expire.
+  - **Affects:** Clustered applications using `live.smooth`.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Both epoch-fenced and older boolean coordinators keep their existing method signatures.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: server reports for deployment faults.** When a document, smooth stream or tenant publish requires a server capability missing from the deployment, operators now receive one diagnostic for each distinct configuration cause with the same actionable explanation the caller receives, so repeated requests keep the log readable.
   - **Affects:** Operators serving documents, smooth streams or tenant-scoped publishes.
   - **Action:** Follow the capability or initialization instruction in the diagnostic.
@@ -95,6 +101,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
+- A discarded smooth ownership grant releases its exact epoch on a versioned coordinator. An older coordinator finishes its instance-only deletion before the same server reacquires that room. A stalled deletion still permits remote sync.
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
 
 - Wrapped streams carry their invalidation sources, admission class, coalescing key, flag replay settings and room owner and presence barriers into subscription dispatch. Derived streams keep their debounce interval for fixed and dynamic sources.
