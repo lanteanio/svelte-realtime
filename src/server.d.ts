@@ -2158,8 +2158,10 @@ export namespace live {
 	 *   4. `default` is set -> default rule applies.
 	 *   5. Otherwise -> no rate limit.
 	 *
-	 * Stream subscribes are NOT rate-limited by this primitive (subscribe-rate
-	 * shaping is the adapter's concern). Pass `null` to clear the registry.
+	 * Applies to JSON RPCs, `live.binary()` calls, `live.upload()` starts (once per
+	 * upload, not per chunk), and binary smooth commands. Stream subscribes are NOT
+	 * rate-limited by this primitive (subscribe-rate shaping is the adapter's
+	 * concern). Pass `null` to clear the registry.
 	 *
 	 * @example
 	 * ```js

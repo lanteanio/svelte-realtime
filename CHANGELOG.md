@@ -183,6 +183,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Topics without `piiRedact`, `transform`, or `replay` keep the existing direct unsequenced publish path; failed redactors answer HTTP 200 and drop the wire publish.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: registry rate limits across binary RPCs and uploads.** `live.rateLimits()` now enforces its default and override rules on `0x00` binary RPC frames and `0x01` streaming upload starts in addition to JSON RPCs and binary smooth commands, charging each call or upload start once while continuing to skip handlers that declare their own `live.rateLimit()`.
+  - **Affects:** Applications using `live.rateLimits()` alongside `live.binary()` or `live.upload()` endpoints.
+  - **Action:** Add high-volume binary or upload paths to `overrides` or `exempt` if the default budget is too tight.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Binary RPCs and upload starts that exceed the configured registry rule now answer `RATE_LIMITED` with `retryAfter`; stream subscribes remain outside `live.rateLimits()`.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: binary smooth command authorization.** A binary smooth command frame runs only a smooth command handler and goes through the same chain as the JSON command call from that connection, including the message hook's platform transform, `beforeExecute` and `onError`; a client could previously bind any registered RPC and call it with chosen leading arguments past `beforeExecute`.
   - **Affects:** Applications that declare a `live.smooth()` export and gate calls in `beforeExecute`, `onError` or a `createMessage` platform transform.
   - **Action:** None; gates that an application runs in its own message hook before realtime's never see binary frames and belong in `beforeExecute`.
@@ -264,6 +270,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `live.forget(..., { tenantId, cascade: { crdt } })` now qualifies each `cascade.crdt` document name through `_tenantTopic(tenantId, name)` before calling `_purgeCrdtDocs`, so tenanted replicas (`@t/<tenant>/<name>`) are dropped rather than missed or confused with an unscoped replica, and `_cascadeProblem` refuses any `cascade.crdt` entry already carrying the `@t/` prefix (including on `resumeForgetJobs` replay).
 - `live.idempotent()` now rejects client-supplied envelope `idempotencyKey` strings containing ASCII control characters (`< 0x20`, including NUL) with `INVALID_REQUEST` and prefixes anonymous envelope keys with `a\0` so an anonymous key can never collide with an authenticated caller's `<32-hex-hash>\0<key>` slot.
 - Inbound `live.webhook()` publishing (`src/server/webhooks.js`) now routes through registered `_topicTransform`, `_redactOrDrop` (dropping the publish and answering HTTP 200 on `REDACT_DROP`), and `_maybeReplayPublish` before falling back to `_platformPublish(..., UNSEQUENCED)`, matching top-level `publish()`.
+- Registry-level rate limiting (`live.rateLimits()`) now runs through a shared `_checkRegistryRateLimit` helper across JSON RPCs (`_executeSingleRpc`), `0x00` binary RPC frames (`_executeBinaryRpcInner`), and `0x01` upload starts (`_startUpload`, charged once per upload start rather than per chunk), respecting `exempt`, `overrides`, `__rateLimitedChain`, and tenant-scoped buckets.
 
 ### Security
 

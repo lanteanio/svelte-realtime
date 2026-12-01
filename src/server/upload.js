@@ -12,6 +12,7 @@ import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
+import { _checkRegistryRateLimit } from './rate-limit.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 
 const textDecoder = new TextDecoder();
@@ -996,6 +997,13 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			if (options?.beforeExecute) {
 				await options.beforeExecute(ws, path, args);
 				if (upload.phase === 'settled') return;
+			}
+
+			const _retryAfter = _checkRegistryRateLimit(fn, path, ctx);
+			if (_retryAfter !== null) {
+				const err = new LiveError('RATE_LIMITED', 'Too many requests');
+				/** @type {any} */ (err).retryAfter = _retryAfter;
+				throw err;
 			}
 
 			_assertRegistrationRevision(registrationRevision);

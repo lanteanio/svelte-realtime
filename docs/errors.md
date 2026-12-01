@@ -616,7 +616,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Automatic recovery: None. Rate-limit buckets refill as their window passes; CRDT document mount capacity frees only when mounts close or the socket disconnects. Refused calls are not retried.
 - Next action: Wait for `retryAfter` before retrying when present, or close unused document stores when the document mount limit is reached. If legitimate traffic is refused, tune points and window or look for clients calling or mounting in a loop.
 - Message patterns: <code>Document mount limit reached; close unused document stores</code>; <code>Too many concurrent rate-limit identities</code>; <code>Too many requests</code>; <code>smooth re-sync rate exceeded (max 5 per 1000ms per identity); back off and retry</code>
-- Owning sources: [src/server/crdt.js](../src/server/crdt.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/rate-limit.js](../src/server/rate-limit.js), [src/server/smooth.js](../src/server/smooth.js)
+- Owning sources: [src/server/crdt.js](../src/server/crdt.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/rate-limit.js](../src/server/rate-limit.js), [src/server/smooth.js](../src/server/smooth.js), [src/server/upload.js](../src/server/upload.js)
 
 <a id="live-error-service-unavailable"></a>
 ### `SERVICE_UNAVAILABLE`

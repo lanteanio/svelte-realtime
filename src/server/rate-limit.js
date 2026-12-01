@@ -224,6 +224,27 @@ export function _resolveRegistryRateLimit(path) {
 	return _rateLimitConfig.default;
 }
 
+/**
+ * Apply the registry-level rate limit (`live.rateLimits`) to an RPC, binary
+ * RPC, or upload start unless `fn` already has a per-handler `live.rateLimit`
+ * wrapper anywhere in its chain (`__rateLimitedChain`, recorded at
+ * registration) or `path` is exempt. Returns `null` when admitted, or the
+ * retry-after seconds when limited.
+ * @param {any} fn
+ * @param {string} path
+ * @param {any} ctx
+ * @returns {number | null}
+ */
+export function _checkRegistryRateLimit(fn, path, ctx) {
+	if (!_rateLimitConfig || (fn.__rateLimitedChain ?? fn.__isRateLimited)) return null;
+	const rule = _resolveRegistryRateLimit(path);
+	if (!rule) return null;
+	const userKey = _getIdentityKey(ctx);
+	// Tenant-scope the registry-level bucket too (null tenant -> unchanged).
+	const result = _consumeRateLimitBucket(_tenantKey(ctx.tenantId, path + '\0' + userKey), rule.points, rule.window);
+	return result.ok ? null : (result.retryAfter ?? 0);
+}
+
 /** Test-only reset of the registry rate-limit config. */
 export function _resetRateLimits() {
 	_rateLimitConfig = null;

@@ -21,7 +21,7 @@ import { _getBus } from './bus.js';
 import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
-import { _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './rate-limit.js';
+import { _checkRegistryRateLimit } from './rate-limit.js';
 import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _rpcClosedSockets } from './metrics.js';
 import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
@@ -1864,19 +1864,9 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			// registry check is skipped -- "explicit per-handler wins over
 			// central config". A function registration never saw keeps the
 			// top-level test.
-			if (_rateLimitConfig && !(/** @type {any} */ (fn).__rateLimitedChain ?? /** @type {any} */ (fn).__isRateLimited)) {
-				const rule = _resolveRegistryRateLimit(path);
-				if (rule) {
-					const userKey = _getIdentityKey(ctx);
-					// Tenant-scope the registry-level bucket too (null tenant -> unchanged).
-					const r = _consumeRateLimitBucket(_tenantKey(ctx.tenantId, path + '\0' + userKey), rule.points, rule.window);
-					if (!r.ok) {
-						/** @type {any} */
-						const out = { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests' };
-						out.retryAfter = r.retryAfter;
-						return out;
-					}
-				}
+			const _retryAfter = _checkRegistryRateLimit(fn, path, ctx);
+			if (_retryAfter !== null) {
+				return { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter };
 			}
 			_assertRegistrationRevision(registrationRevision);
 			const result = await fn(ctx, ...args);
@@ -2113,6 +2103,11 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 
 			if (options?.beforeExecute) {
 				await options.beforeExecute(ws, path, [payload, ...(extraArgs || [])]);
+			}
+
+			const _retryAfter = _checkRegistryRateLimit(fn, path, ctx);
+			if (_retryAfter !== null) {
+				return { ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter };
 			}
 
 			_assertRegistrationRevision(registrationRevision);
