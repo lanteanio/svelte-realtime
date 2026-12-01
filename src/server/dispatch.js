@@ -1345,7 +1345,15 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				if (ctx.tenantId) _guard = _beginGuardedSubscribe(ws, topic);
 				_subscribeDenial = await platform.subscribe(ws, topic);
 				if (_subscribeDenial || _streamReleaseGeneration(ws) === releases || state.registrationRevision !== registrationRevision) break;
-				if (_guard) { _cancelGuardedSubscribe(ws, topic, _guard); _guard = null; }
+				if (_guard) {
+					const _unguarded = _endGuardedSubscribe(ws, topic, _guard, _subscribeDenial);
+					_guard = null;
+					if (_unguarded !== null) {
+						_undoUnguardedSubscribe(platform, ws, topic);
+						_subscribeDenial = _unguarded;
+						break;
+					}
+				}
 			}
 		} else {
 			_subscribeDenial = _subscribeTracked(ws, topic);

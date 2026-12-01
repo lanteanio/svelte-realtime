@@ -255,10 +255,11 @@ function _markGuarded(ws, topic, capturedPending = null) {
 	const tokens = _pendingGuards.get(ws)?.get(topic);
 	if (tokens && tokens.size > 0) {
 		for (const token of tokens) token.ran = true;
-		return;
 	}
 	if (capturedPending && capturedPending.entry.epoch === capturedPending.epoch && capturedPending.entry.granted !== true) {
-		_recordGuardedTopic(ws, topic, capturedPending);
+		if (_guardedTopics.get(ws)?.get(topic) !== true) {
+			_recordGuardedTopic(ws, topic, capturedPending);
+		}
 	}
 }
 

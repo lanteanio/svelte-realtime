@@ -337,4 +337,38 @@ describe('a tenant-scoped stream subscribe the hooks never saw', () => {
 			warn.mockRestore();
 		}
 	});
+
+	it('commits provenance across a retry triggered by an unrelated sibling stream rollback on the same socket', async () => {
+		let releaseA;
+		const hooks = realtime({
+			tenant: (user) => user.org ?? null,
+			subscribe: async (_ws, logical) => {
+				if (logical === 'audit:acme') {
+					await new Promise((resolve) => { releaseA = resolve; });
+				}
+				return true;
+			}
+		});
+		const id = ++n;
+		__register('tgate/streamA' + id, live.stream(() => 'audit:acme', async () => [{ id: 'a1' }], { merge: 'crud', key: 'id' }));
+		__register('tgate/streamB' + id, live.stream(() => 'other:acme', async () => { throw new Error('loader failed'); }, { merge: 'crud', key: 'id' }));
+
+		const platform = mockPlatform();
+		platform.subscribeHook = hooks.subscribe;
+		const ws = mockWs({ id: 'a', org: 'acme' });
+
+		// Start Stream A (pauses in async subscribe hook), then Stream B fails its loader
+		// and rolls back its unrelated topic (bumping ws's release generation).
+		handleRpc(ws, toArrayBuffer({ rpc: 'tgate/streamA' + id, id: 'sa', args: [], stream: true }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'tgate/streamB' + id, id: 'sb', args: [], stream: true }), platform);
+		await flush();
+		expect(platform.sent.find((f) => f.event === 'sb')?.data).toMatchObject({ ok: false });
+
+		// Now Stream A's subscribe resolves and retries due to the release generation bump.
+		releaseA();
+		await flush();
+		await flush();
+		expect(platform.sent.find((f) => f.event === 'sa')?.data).toMatchObject({ ok: true, topic: '@t/acme/audit:acme' });
+		expect(ws.isSubscribed('@t/acme/audit:acme')).toBe(true);
+	});
 });

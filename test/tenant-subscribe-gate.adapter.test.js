@@ -250,4 +250,41 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(denied).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
 		expect(openedWs.getUserData()[WS_SUBS].has('@t/acme/audit:acme')).toBe(false);
 	});
+
+	it('preserves open() subscribe provenance when a concurrent guarded stream subscribe denies first', async () => {
+		let releaseOpen;
+		let calls = 0;
+		await start({
+			subscribe: async (_ws, logical) => {
+				if (logical === 'audit:acme') {
+					if (++calls === 1) {
+						await new Promise((resolve) => { releaseOpen = resolve; });
+						return true;
+					}
+					return 'RATE_LIMITED';
+				}
+				return false;
+			}
+		}, (hooks) => ({
+			open(ws, ctx) {
+				hooks.open?.(ws, ctx);
+				void ctx.platform.subscribe(ws, '@t/acme/audit:acme');
+			}
+		}));
+		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
+		await until(() => releaseOpen, 'open subscribe paused in async gate');
+
+		// Start a concurrent guarded stream subscribe while open()'s subscribe is still awaiting;
+		// the stream subscribe gets RATE_LIMITED while open() resolves true and lands membership.
+		const firstStreamPromise = alice.stream('auditlog/feed', 'acme');
+		await sleep(15);
+		releaseOpen();
+		const firstStream = await firstStreamPromise;
+		expect(firstStream).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+		await sleep(15);
+
+		// A subsequent stream subscribe must recognize open()'s settled provenance instead of evicting it.
+		const secondStream = await alice.stream('auditlog/count', 'acme');
+		expect(secondStream).toMatchObject({ ok: true, topic: '@t/acme/audit:acme', data: { count: 1 } });
+	});
 });
