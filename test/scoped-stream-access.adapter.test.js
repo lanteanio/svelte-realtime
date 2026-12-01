@@ -986,3 +986,205 @@ describe('nested stream as a live.stream loader', () => {
 		expect(order).toEqual(['a1', 'a2']);
 	});
 });
+
+describe('live.scoped folded into live.derived, live.room, live.multiplayer, live.flag and live.aggregate', () => {
+	it('gates static live.derived(sources, live.scoped(...)) before wire subscribe, attach frame and compute, and still recomputes for admitted clients', async () => {
+		let predCalls = 0;
+		let computes = 0;
+		let counter = 10;
+		const sharedCompute = api.live.scoped((ctx) => { predCalls++; return isAdmin(ctx); }, async () => {
+			computes++;
+			return { total: counter, secret: 'S-static-derived-' + counter };
+		});
+		const derived = api.live.derived(['orders:static'], sharedCompute);
+		// Caller's scoped function is not mutated into a stream.
+		expect(sharedCompute.__isStream).toBeUndefined();
+		expect(sharedCompute.__isDerived).toBeUndefined();
+
+		api.__registerDerived('m/static-derived', derived);
+		await start({ 'm/static-derived': derived });
+		api._activateDerived(server.platform);
+
+		const refused = await connect(guest);
+		expect((await subscribeStream(refused, 'open/lobby')).ok).toBe(true);
+		const id = 'r' + nextId++;
+		refused.ws.send(JSON.stringify({ rpc: 'm/static-derived', id, stream: true, attach: true }));
+		await vi.waitFor(() => expect(refused.replies.has(id)).toBe(true));
+		expect(refused.replies.get(id)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(refused.rpcFrames.filter((f) => f.event === id)).toHaveLength(1);
+		expect(JSON.stringify(refused.rpcFrames)).not.toContain('m/static-derived');
+		expect(subscribed).toEqual(['lobby']);
+		expect(computes).toBe(0);
+		expect(predCalls).toBe(1);
+
+		const stranger = await connect(anonymous);
+		expect(await subscribeStream(stranger, 'm/static-derived')).toMatchObject({ ok: false, code: 'UNAUTHENTICATED' });
+		expect(subscribed).toEqual(['lobby']);
+		expect(computes).toBe(0);
+
+		// Admitted admin runs predicate once per subscribe and receives live recomputes.
+		const allowed = await connect(admin);
+		predCalls = 0;
+		expect(await subscribeStream(allowed, 'm/static-derived')).toMatchObject({ ok: true, data: { total: 10, secret: 'S-static-derived-10' } });
+		expect(predCalls).toBe(1);
+		expect(computes).toBe(1);
+
+		counter = 20;
+		server.platform.publish('orders:static', 'created', { id: 2 });
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === 'm/static-derived' && f.data?.total === 20)).toBe(true));
+		expect(await deliveredAfterPublish(refused, 'm/static-derived', 'S-static-derived-after')).toBe(false);
+	});
+
+	it('gates dynamic live.derived(sourceFactory, live.scoped(...)) before wire subscribe, attach frame and activation', async () => {
+		let predCalls = 0;
+		let factoryCalls = 0;
+		let computes = 0;
+		let val = 1;
+		const derived = api.live.derived(
+			(roomId) => { factoryCalls++; return ['dyn-src:' + roomId]; },
+			api.live.scoped((ctx, roomId) => { predCalls++; return isAdmin(ctx) && roomId === 'vip'; }, async (_ctx, roomId) => {
+				computes++;
+				return { roomId, val, secret: 'S-dyn-' + roomId + '-' + val };
+			})
+		);
+		api.__registerDerived('m/dyn-derived', derived);
+		await start({ 'm/dyn-derived': derived });
+		api._activateDerived(server.platform);
+
+		const refused = await connect(guest);
+		expect((await subscribeStream(refused, 'open/lobby')).ok).toBe(true);
+		const id = 'r' + nextId++;
+		refused.ws.send(JSON.stringify({ rpc: 'm/dyn-derived', id, stream: true, args: ['vip'], attach: true }));
+		await vi.waitFor(() => expect(refused.replies.has(id)).toBe(true));
+		expect(refused.replies.get(id)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(refused.rpcFrames.filter((f) => f.event === id)).toHaveLength(1);
+		expect(JSON.stringify(refused.rpcFrames)).not.toContain('m/dyn-derived');
+		expect(subscribed).toEqual(['lobby']);
+		expect(factoryCalls).toBe(0);
+		expect(computes).toBe(0);
+		expect(predCalls).toBe(1);
+
+		const stranger = await connect(anonymous);
+		expect(await subscribeStream(stranger, 'm/dyn-derived', { args: ['vip'] })).toMatchObject({ ok: false, code: 'UNAUTHENTICATED' });
+		expect(factoryCalls).toBe(0);
+		expect(computes).toBe(0);
+
+		// Admitted admin runs predicate once, activates dynamic instance, and gets recomputes.
+		const allowed = await connect(admin);
+		predCalls = 0;
+		const okReply = await subscribeStream(allowed, 'm/dyn-derived', { args: ['vip'] });
+		expect(okReply).toMatchObject({ ok: true, data: { roomId: 'vip', val: 1 } });
+		expect(predCalls).toBe(1);
+		expect(factoryCalls).toBe(1);
+		expect(computes).toBe(1);
+
+		val = 2;
+		server.platform.publish('dyn-src:vip', 'updated', { id: 1 });
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === okReply.topic && f.data?.val === 2)).toBe(true));
+		expect(await deliveredAfterPublish(refused, okReply.topic, 'S-dyn-after')).toBe(false);
+	});
+
+	it('gates live.room({ init: live.scoped(...) }) and live.multiplayer({ init: live.scoped(...) }) before wire subscribe and join', async () => {
+		let roomPredCalls = 0;
+		let roomJoins = 0;
+		const order = [];
+		const room = api.live.room({
+			topic: (_ctx, id) => 'scoped-room:' + id,
+			guard: (ctx) => { order.push('guard'); if (!ctx.user?.id) throw new api.LiveError('UNAUTHENTICATED', 'Sign in'); },
+			init: api.live.scoped((ctx, id) => { order.push('scoped:' + id); roomPredCalls++; return isAdmin(ctx); }, async (_ctx, id) => [{ id }]),
+			onJoin: () => { roomJoins++; }
+		});
+		let mpPredCalls = 0;
+		let mpJoins = 0;
+		const mp = api.live.multiplayer({
+			topic: (_ctx, id) => 'scoped-mp:' + id,
+			init: api.live.scoped((ctx) => { mpPredCalls++; return isAdmin(ctx); }, async (_ctx, id) => [{ id }]),
+			onJoin: () => { mpJoins++; }
+		});
+		await start({
+			'r/room/__data': room.__dataStream,
+			'r/mp/__data': mp.__dataStream
+		});
+
+		const refused = await connect(guest);
+		expect((await subscribeStream(refused, 'open/lobby')).ok).toBe(true);
+		expect(await subscribeStream(refused, 'r/room/__data', { args: ['a1'], attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await subscribeStream(refused, 'r/mp/__data', { args: ['m1'], attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(order).toEqual(['guard', 'scoped:a1']);
+		expect(roomJoins).toBe(0);
+		expect(mpJoins).toBe(0);
+		expect(subscribed).toEqual(['lobby']);
+
+		// Admitted admin runs each predicate once.
+		order.length = 0;
+		roomPredCalls = 0;
+		mpPredCalls = 0;
+		const allowed = await connect(admin);
+		expect(await subscribeStream(allowed, 'r/room/__data', { args: ['a1'] })).toMatchObject({ ok: true, data: [{ id: 'a1' }] });
+		expect(await subscribeStream(allowed, 'r/mp/__data', { args: ['m1'] })).toMatchObject({ ok: true, data: [{ id: 'm1' }] });
+		expect(order).toEqual(['guard', 'scoped:a1']);
+		expect(roomPredCalls).toBe(1);
+		expect(mpPredCalls).toBe(1);
+		expect(roomJoins).toBe(1);
+		expect(mpJoins).toBe(1);
+	});
+
+	it('gates live.scoped around live.flag and single/windowed live.aggregate before wire subscribe', async () => {
+		let flagPredCalls = 0;
+		const flag = api.live.scoped((ctx) => { flagPredCalls++; return isAdmin(ctx); }, api.live.flag('flag-scoped-' + nextId++, false, { replay: false }));
+		expect(flag.get()).toBe(false);
+
+		const singleAgg = api.live.scoped(isAdmin, api.live.aggregate(
+			'agg-src-single',
+			{ total: { init: () => 0, reduce: (n) => n + 1 } },
+			{ topic: 'agg-out-single' }
+		));
+		const windowedAgg = api.live.scoped(isAdmin, api.live.aggregate(
+			'agg-src-win',
+			{ total: { init: () => 0, reduce: (n) => n + 1 } },
+			{ topic: 'agg-out-win', windows: { all: { type: 'lifetime' } } }
+		));
+
+		api.__registerAggregate('m/agg-single', singleAgg);
+		api.__registerAggregate('m/agg-win', windowedAgg);
+		await start({
+			'm/flag': flag,
+			'm/agg-single': singleAgg,
+			'm/agg-win/__window/all': windowedAgg.__windowStreams.all
+		});
+		api._activateDerived(server.platform);
+
+		const refused = await connect(guest);
+		expect((await subscribeStream(refused, 'open/lobby')).ok).toBe(true);
+		expect(await subscribeStream(refused, 'm/flag')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await subscribeStream(refused, 'm/agg-single')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await subscribeStream(refused, 'm/agg-win/__window/all')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(subscribed).toEqual(['lobby']);
+
+		const allowed = await connect(admin);
+		flagPredCalls = 0;
+		expect(await subscribeStream(allowed, 'm/flag')).toMatchObject({ ok: true, data: false });
+		expect(flagPredCalls).toBe(1);
+		expect(await subscribeStream(allowed, 'm/agg-single')).toMatchObject({ ok: true, data: { total: 0 } });
+		expect(await subscribeStream(allowed, 'm/agg-win/__window/all')).toMatchObject({ ok: true, data: { total: 0 } });
+
+		server.platform.publish('agg-src-single', 'created', { id: 1 });
+		server.platform.publish('agg-src-win', 'created', { id: 1 });
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === 'agg-out-single' && f.data?.total === 1)).toBe(true));
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === 'agg-out-win:all' && f.data?.total === 1)).toBe(true));
+		expect(await deliveredAfterPublish(refused, 'agg-out-single', 'S-agg-single')).toBe(false);
+		expect(await deliveredAfterPublish(refused, 'agg-out-win:all', 'S-agg-win')).toBe(false);
+	});
+
+	it('refuses buried live.scoped and nested streams at declaration in live.derived and live.room', () => {
+		const fn = async () => [];
+		expect(() => api.live.derived(['src'], api.live.validated(permissive, api.live.scoped(isAdmin, fn))))
+			.toThrow(/REALTIME-ERR-SCOPED-BELOW-WRAPPER/);
+		expect(() => api.live.derived(['src'], api.live.stream('inner-d', fn)))
+			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
+		expect(() => api.live.room({ topic: () => 'r', init: api.live.rateLimit({ points: 5, window: 60000 }, api.live.scoped(isAdmin, fn)) }))
+			.toThrow(/REALTIME-ERR-SCOPED-BELOW-WRAPPER/);
+		expect(() => api.live.room({ topic: () => 'r', init: api.live.stream('inner-r', fn) }))
+			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
+	});
+});

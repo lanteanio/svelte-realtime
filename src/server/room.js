@@ -26,9 +26,14 @@ const _NAMESPACE_MEMBERS = new Set(['data', 'presence', 'cursors', 'owner', 'roo
 // path writes _rollingBack and the room onUnsubscribe reads it. Set at init
 // (mirrors installSmooth).
 let _callTopicFn, _isRollingBack;
+let _leadingScopedLoaderChecks, _scopedStreamFilter, _hasNestedStream, _nestedStreamError;
 export function installRoom(seams) {
 	_callTopicFn = seams.callTopicFn;
 	_isRollingBack = seams.isRollingBack;
+	_leadingScopedLoaderChecks = seams.leadingScopedLoaderChecks;
+	_scopedStreamFilter = seams.scopedStreamFilter;
+	_hasNestedStream = seams.hasNestedStream;
+	_nestedStreamError = seams.nestedStreamError;
 }
 
 /**
@@ -384,6 +389,9 @@ export const _roomRegister = function room(config) {
 		? (ctx, args) => _runGuard((c) => guardFn(c, ...args), ctx)
 		: null;
 
+	if (typeof initFn === 'function' && _hasNestedStream(initFn)) throw _nestedStreamError('live.room()');
+	const initScopedChecks = typeof initFn === 'function' ? _leadingScopedLoaderChecks(initFn, 'live.room()') : [];
+
 	const roomInit = async function roomInit(ctx, ...args) {
 		// The pre-subscribe filter below already ran the guard for a wire
 		// subscribe (and stamped the ctx); this loader-stage run covers the
@@ -631,7 +639,11 @@ export const _roomRegister = function room(config) {
 			return true;
 		}
 		: null;
-	if (roomGuardFilter) /** @type {any} */ (dataStream).__streamFilter = roomGuardFilter;
+	if (initScopedChecks.length > 0) {
+		/** @type {any} */ (dataStream).__streamFilter = _scopedStreamFilter(roomGuardFilter, initScopedChecks);
+	} else if (roomGuardFilter) {
+		/** @type {any} */ (dataStream).__streamFilter = roomGuardFilter;
+	}
 	// Expose initFn on roomInit after stream registration so wrapper path
 	// propagation (__idempotencyPath, __rateLimitPath) and breaker checks see it.
 	/** @type {any} */ (roomInit).__wrappedFn = initFn;

@@ -392,6 +392,24 @@ function _copyStreamMeta(target, source) {
 		target.__isGated = true;
 		target.__gatePredicate = source.__gatePredicate;
 	}
+	if (source.__isAggregate) {
+		target.__isAggregate = true;
+		if (source.__aggregateSource !== undefined) target.__aggregateSource = source.__aggregateSource;
+		if (source.__aggregateReducers !== undefined) target.__aggregateReducers = source.__aggregateReducers;
+		if (source.__aggregateForget !== undefined) target.__aggregateForget = source.__aggregateForget;
+		if (source.__aggregateBaseTopic !== undefined) target.__aggregateBaseTopic = source.__aggregateBaseTopic;
+		if (source.__aggregateSnapshot !== undefined) target.__aggregateSnapshot = source.__aggregateSnapshot;
+		if (source.__aggregateSnapshots !== undefined) target.__aggregateSnapshots = source.__aggregateSnapshots;
+		if (source.__aggregateDebounce !== undefined) target.__aggregateDebounce = source.__aggregateDebounce;
+		if (source.__aggregateWindows !== undefined) target.__aggregateWindows = source.__aggregateWindows;
+		if (source.__aggregateWindowKeys !== undefined) target.__aggregateWindowKeys = source.__aggregateWindowKeys;
+		if (source.__aggregatePrivacy !== undefined) target.__aggregatePrivacy = source.__aggregatePrivacy;
+	}
+	if (source.__isAggregateWindow) {
+		target.__isAggregateWindow = true;
+		target.__aggregateRoot = source.__aggregateRoot;
+		target.__aggregateWindowName = source.__aggregateWindowName;
+	}
 }
 
 /** @internal Exported only so tests can drive the coalesce registry without a full subscribe round-trip. */
@@ -2553,7 +2571,15 @@ live.cron = function cron(schedule, topic, fn) {
 	return fn;
 };
 
-installReactiveFamilies({ flagCell: _flagCell, installFlagWatcher: _installFlagWatcher, validateWindowSpec: _validateWindowSpec });
+installReactiveFamilies({
+	flagCell: _flagCell,
+	installFlagWatcher: _installFlagWatcher,
+	validateWindowSpec: _validateWindowSpec,
+	leadingScopedLoaderChecks: _leadingScopedLoaderChecks,
+	scopedStreamFilter: _scopedStreamFilter,
+	hasNestedStream: _hasNestedStream,
+	nestedStreamError: _nestedStreamError
+});
 
 // live.flag/derived/effect/aggregate registration bodies live in
 // src/server/reactive-families.js; these thin wrappers keep them on the factory.
@@ -3512,6 +3538,21 @@ live.scoped = function scoped(predicate, fn) {
 			innerChecks ? prior.__scopedAccess : prior,
 			[{ owner: wrapper, predicate }, ...(innerChecks || [])]
 		);
+		if (/** @type {any} */ (fn).__isFlag) {
+			/** @type {any} */ (wrapper).get = /** @type {any} */ (fn).get;
+			/** @type {any} */ (wrapper).set = /** @type {any} */ (fn).set;
+			/** @type {any} */ (wrapper).getLatest = /** @type {any} */ (fn).getLatest;
+		}
+	} else if (/** @type {any} */ (fn).__isAggregate && /** @type {any} */ (fn).__windowStreams) {
+		// Windowed aggregate root: propagate the predicate onto every per-window
+		// stream so subscribing to any window checks the predicate before joining.
+		_copyStreamMeta(wrapper, fn);
+		/** @type {Record<string, Function>} */
+		const wrappedWindows = {};
+		for (const [wn, winFn] of Object.entries(/** @type {any} */ (fn).__windowStreams)) {
+			wrappedWindows[wn] = live.scoped(predicate, /** @type {Function} */ (winFn));
+		}
+		/** @type {any} */ (wrapper).__windowStreams = wrappedWindows;
 	}
 	return wrapper;
 };
@@ -3634,6 +3675,25 @@ function _nestedStreamError(primitive = 'live.stream()') {
 }
 
 /**
+ * Unwrap leading `live.scoped` and `live.derived` wrapper frames so a static
+ * `live.derived()` background recompute (which has no subscriber ctx) calls the
+ * underlying compute function directly while subscribe-time admission remains
+ * gated by `__streamFilter`.
+ *
+ * @param {Function} fn
+ * @returns {Function}
+ */
+function _unwrapStaticDerivedCompute(fn) {
+	const seen = new Set();
+	let cur = /** @type {any} */ (fn);
+	while (typeof cur === 'function' && !seen.has(cur) && (cur.__isScoped === true || cur.__isDerivedWrapper === true) && typeof cur.__wrappedFn === 'function') {
+		seen.add(cur);
+		cur = cur.__wrappedFn;
+	}
+	return cur;
+}
+
+/**
  * Compose stream transforms that apply to the initial data load. Each
  * transform's `transformInit(data, ctx)` runs once per subscription. For
  * per-event projection on live publishes, use the `transform` option on
@@ -3746,7 +3806,14 @@ pipe.join = function pipeJoin(field, resolver, as) {
 	};
 };
 
-installRoom({ callTopicFn: _callTopicFn, isRollingBack: _isRollingBack });
+installRoom({
+	callTopicFn: _callTopicFn,
+	isRollingBack: _isRollingBack,
+	leadingScopedLoaderChecks: _leadingScopedLoaderChecks,
+	scopedStreamFilter: _scopedStreamFilter,
+	hasNestedStream: _hasNestedStream,
+	nestedStreamError: _nestedStreamError
+});
 
 // live.room builds a collaborative room (data stream, presence, cursors, scoped
 // actions); its registration body lives in src/server/room.js. This thin wrapper
@@ -3934,7 +4001,11 @@ export function __registerDerived(path, fn) {
 	const sources = /** @type {any} */ (fn).__derivedSources;
 	const debounce = /** @type {any} */ (fn).__derivedDebounce || 0;
 	if (!sources) return;
-	derivedRegistry.set(path, { sources, fn, topic: path, debounce, timer: null, active: true, generation: 0, running: false, pending: false });
+	// Static derived streams recompute globally without a subscriber ctx; skip
+	// leading live.scoped layers on background recompute while keeping them on
+	// the exported stream's subscribe filter and direct calls.
+	const computeFn = _unwrapStaticDerivedCompute(fn);
+	derivedRegistry.set(path, { sources, fn: computeFn, topic: path, debounce, timer: null, active: true, generation: 0, running: false, pending: false });
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);
 		if (!set) { set = new Set(); _derivedBySource.set(src, set); }

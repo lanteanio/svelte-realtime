@@ -3514,11 +3514,13 @@ export namespace live {
 	 * has no authenticated identity, `FORBIDDEN` otherwise. Predicate may
 	 * be sync or async.
 	 *
-	 * Around a stream or a channel the predicate is a subscribe-time access
-	 * check, the same as the stream's `access` option, run after any `access`
-	 * the wrapped stream declares. It runs once per subscribe with the stream
-	 * args, before the socket joins the topic, so a refused subscribe gets no
-	 * subscription and no data (no loader result, channel, replay, delta or
+	 * Around a stream, channel, flag, derived stream, or aggregate (single-state
+	 * or windowed), or leading the loader of `live.stream`, `live.derived`,
+	 * `live.room({ init })`, or `live.multiplayer({ init })`, the predicate is a
+	 * subscribe-time access check, run after any stream `access` or room `guard`.
+	 * It runs once per subscribe with the stream args, before the socket joins
+	 * the topic, so a refused subscribe gets no subscription, attach frame,
+	 * derived activation, or data (no loader result, channel, replay, delta or
 	 * `fromSeq` answer). A throwing predicate refuses too; a `LiveError` keeps
 	 * its code. Nested layers check from the outermost in. A background reload
 	 * checks it again and publishes nothing it refuses.

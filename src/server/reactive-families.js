@@ -11,14 +11,19 @@ import { _declareReplayTopic } from './replay-routing.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 
-// Seam: the flag cell/watcher and the window-spec validator stay in server.js
-// (shared with the staying __register* shims); the reactive families reach them
-// through this, set at init (mirrors installSmooth).
+// Seam: the flag cell/watcher, window-spec validator, and scoped-loader
+// helpers stay in server.js (shared with live.stream and live.room); the
+// reactive families reach them through this, set at init (mirrors installSmooth).
 let _flagCell, _installFlagWatcher, _validateWindowSpec;
+let _leadingScopedLoaderChecks, _scopedStreamFilter, _hasNestedStream, _nestedStreamError;
 export function installReactiveFamilies(seams) {
 	_flagCell = seams.flagCell;
 	_installFlagWatcher = seams.installFlagWatcher;
 	_validateWindowSpec = seams.validateWindowSpec;
+	_leadingScopedLoaderChecks = seams.leadingScopedLoaderChecks;
+	_scopedStreamFilter = seams.scopedStreamFilter;
+	_hasNestedStream = seams.hasNestedStream;
+	_nestedStreamError = seams.nestedStreamError;
 }
 
 // Derived streams take a stable per-registration id from this counter; its
@@ -183,6 +188,8 @@ export const _flagRegister = function flag(topic, initialValue, options) {
  * @returns {Function}
  */
 export const _derivedRegister = function derived(sources, fn, options) {
+	if (typeof fn === 'function' && _hasNestedStream(fn)) throw _nestedStreamError('live.derived()');
+	const scopedChecks = typeof fn === 'function' ? _leadingScopedLoaderChecks(fn, 'live.derived()') : [];
 	const baseTopic = /** @type {any} */ (fn).__derivedTopic || ('__derived:' + (_derivedIdCounter++));
 	const merge = options?.merge || 'set';
 	const debounce = options?.debounce || 0;
@@ -191,26 +198,50 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		throw new Error('[svelte-realtime] live.derived() scopeKey must be a function');
 	}
 	if (!dynamic && options?.scopeKey) throw new Error('[svelte-realtime] live.derived() scopeKey requires dynamic sources');
-	/** @type {any} */ (fn).__derivedScopeKey = options?.scopeKey;
 
-	/** @type {any} */ (fn).__isDerived = true;
-	/** @type {any} */ (fn).__isStream = true;
-	/** @type {any} */ (fn).__isLive = true;
-	/** @type {any} */ (fn).__streamOptions = merge === 'crud' ? { merge, key: 'id' } : { merge };
-	/** @type {any} */ (fn).__derivedDebounce = debounce;
+	// Wrap a fresh function so tagging stream metadata never leaks back onto
+	// a shared compute function or scoped wrapper passed in by the caller.
+	const inner = fn;
+	const derivedFn = typeof inner === 'function'
+		? Object.assign(function derivedLoader(/** @type {any[]} */ ...args) {
+			return inner(...args);
+		}, inner)
+		: fn;
+	if (typeof inner === 'function') {
+		const w = /** @type {any} */ (derivedFn);
+		delete w.__isRateLimited;
+		delete w.__rateLimitPath;
+		delete w.__isIdempotent;
+		delete w.__idempotencyPath;
+		delete w.__isScoped;
+		delete w.__scopedPredicate;
+		w.__isDerivedWrapper = true;
+		w.__wrappedFn = inner;
+	}
+
+	/** @type {any} */ (derivedFn).__derivedScopeKey = options?.scopeKey;
+
+	/** @type {any} */ (derivedFn).__isDerived = true;
+	/** @type {any} */ (derivedFn).__isStream = true;
+	/** @type {any} */ (derivedFn).__isLive = true;
+	/** @type {any} */ (derivedFn).__streamOptions = merge === 'crud' ? { merge, key: 'id' } : { merge };
+	/** @type {any} */ (derivedFn).__derivedDebounce = debounce;
+	if (scopedChecks.length > 0) {
+		/** @type {any} */ (derivedFn).__streamFilter = _scopedStreamFilter(null, scopedChecks);
+	}
 
 	if (dynamic) {
-		/** @type {any} */ (fn).__derivedDynamic = true;
-		/** @type {any} */ (fn).__derivedSourceFactory = sources;
-		_configureDynamicDerived(fn, baseTopic);
+		/** @type {any} */ (derivedFn).__derivedDynamic = true;
+		/** @type {any} */ (derivedFn).__derivedSourceFactory = sources;
+		_configureDynamicDerived(derivedFn, baseTopic);
 	} else {
-		/** @type {any} */ (fn).__streamTopic = baseTopic;
-		/** @type {any} */ (fn).__derivedSources = sources;
+		/** @type {any} */ (derivedFn).__streamTopic = baseTopic;
+		/** @type {any} */ (derivedFn).__derivedSources = sources;
 	}
-	/** @type {any} */ (fn).__onSubscribeSuccess = options?.onSubscribe;
-	/** @type {any} */ (fn).__onUnsubscribePublic = options?.onUnsubscribe;
+	/** @type {any} */ (derivedFn).__onSubscribeSuccess = options?.onSubscribe;
+	/** @type {any} */ (derivedFn).__onUnsubscribePublic = options?.onUnsubscribe;
 
-	return fn;
+	return derivedFn;
 };
 
 /** @param {any} fn @param {string} baseTopic */
