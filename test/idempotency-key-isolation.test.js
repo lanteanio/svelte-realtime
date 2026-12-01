@@ -4,7 +4,8 @@
 
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { live, __register, handleRpc, _prepareHmr, _resetDefaultIdempotencyStore } from '../src/server.js';
+import { live, __register, handleRpc, _prepareHmr } from '../src/server.js';
+import { _resetIdempotencyStore } from '../src/server/idempotency.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -26,12 +27,12 @@ async function rpcCall(ws, platform, rpc, args, idempotencyKey) {
 }
 
 beforeEach(() => {
-	_resetDefaultIdempotencyStore();
+	_resetIdempotencyStore();
 	_prepareHmr();
 });
 
 afterEach(() => {
-	_resetDefaultIdempotencyStore();
+	_resetIdempotencyStore();
 	_prepareHmr();
 });
 
