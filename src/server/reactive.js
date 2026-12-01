@@ -9,7 +9,7 @@ import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
-import { _resolveTenant, _tenantTopic, _stripTenantTopic, _isTenancyEnabled } from './tenant.js';
+import { _resolveTenant, _tenantTopic, _resolveTenantTopic, _stripTenantTopic, _isTenancyEnabled } from './tenant.js';
 import { _redactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration } from './aggregate-generation.js';
@@ -1285,7 +1285,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs) {
 		}
 		return;
 	}
-	const resolvedSources = tenantId ? rawSources.map((s) => _tenantTopic(tenantId, s)) : rawSources;
+	const resolvedSources = rawSources.map((s) => _resolveTenantTopic(tenantId, s));
 
 	const instance = {
 		fn: entry.fn,

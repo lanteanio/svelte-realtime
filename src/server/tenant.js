@@ -131,6 +131,24 @@ export function _tenantTopic(tenantId, topic) {
 }
 
 /**
+ * Resolve a client-influenced logical topic into its wire topic for `tenantId`.
+ * Scoped connections wrap the whole logical name under `@t/<tenantId>/`; an
+ * unscoped (null-tenant) connection refuses `@t/`-prefixed names with
+ * `INVALID_REQUEST` so it cannot enter another tenant's wire namespace, while
+ * ordinary names return unchanged.
+ * @param {string | null | undefined} tenantId
+ * @param {string} topic
+ * @returns {string}
+ */
+export function _resolveTenantTopic(tenantId, topic) {
+	if (tenantId) return _TENANT_TOPIC_NS + tenantId + '/' + topic;
+	if (typeof topic === 'string' && topic.startsWith(_TENANT_TOPIC_NS)) {
+		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+	}
+	return topic;
+}
+
+/**
  * Prefix a derived key (idempotency / lock / roster) with the tenant, or return
  * it unchanged. The tenant segment is FIRST and `\0`-delimited; a validated id has
  * no `\0`, so the concatenation is unambiguous even when the rest of the key

@@ -27,7 +27,7 @@ import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { _registerReplayTopic } from './replay-routing.js';
-import { _tenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
+import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
@@ -1219,22 +1219,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		return { id, ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' };
 	}
 	// Same boundary for the tenant namespace on an UNSCOPED (null-tenant)
-	// connection: its namespace is "every topic NOT starting with @t/"
-	// (_topicInTenant), but no prefix is applied below for a null tenant, so a
-	// client-influenced dynamic topic starting with '@t/' would resolve RAW and
-	// land the socket inside another tenant's wire channel. A SCOPED connection
-	// is safe - the prefix below wraps the whole logical topic into its own
-	// namespace - so only the null tenant is rejected here.
-	if (!ctx.tenantId && typeof topic === 'string' && topic.startsWith('@t/')) {
-		return { id, ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' };
-	}
-	// Tenant prefix once, here, at the boundary: from this point `topic` is the
-	// WIRE topic, so subscribe bookkeeping, replay registration, the
-	// subscribe/unsubscribe hooks, and the topic-keyed registries
-	// (coalesce/transform/volatile/stale/invalidation, all registered below by
-	// `topic`) are all keyed by the tenant-scoped string - and a publish, which
-	// prefixes the same way, matches. Null tenant -> unchanged (zero cost).
-	if (ctx.tenantId && typeof topic === 'string') topic = _tenantTopic(ctx.tenantId, topic);
+	// connection: refuse `@t/`-prefixed logical topics so a client-influenced
+	// dynamic topic cannot land inside another tenant's wire channel, and apply
+	// the tenant prefix once for scoped connections.
+	if (typeof topic === 'string') topic = _resolveTenantTopic(ctx.tenantId, topic);
 	if (/** @type {any} */ (fn).__derivedDynamic) {
 		const scopeKey = /** @type {any} */ (fn).__derivedScopeKey;
 		const admittedScope = _derivedScope(ctx, streamArgs, scopeKey);

@@ -6,7 +6,7 @@ import { reportDeploymentFault } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
-import { _tenantTopic } from './tenant.js';
+import { _resolveTenantTopic } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
@@ -500,7 +500,7 @@ export function _crdtRegister(kind, config) {
 	// wire topic (rec.prefix + name), its record key, and every sub-stream / relay
 	// derivation agree per-tenant. Null tenant -> unchanged (byte-identical).
 	const resolveName = (ctx, roomArgs) =>
-		_tenantTopic(ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
+		_resolveTenantTopic(ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
 
 	let warnedNoGuard = false;
 

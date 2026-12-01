@@ -12,7 +12,7 @@ import { _clusterPresenceAcquire, _removeCursorIfDeparted, _retireCursorPublishe
 import { _clusterRoomsAcquire, _clusterRoomsRelease, _clusterRoomsList, _stableEnumId, _ENUM_TOPIC_PREFIX } from './rooms-cluster.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './history-compensation.js';
 import { _getIdentityKey } from './identity.js';
-import { _tenantTopic, _tenantKey, _stripTenantTopic } from './tenant.js';
+import { _tenantTopic, _resolveTenantTopic, _tenantKey, _stripTenantTopic, _TENANT_TOPIC_NS } from './tenant.js';
 import { _registerEnumGate, _seedEnumVisibility } from './rooms-gate.js';
 import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
 import { _registerReplayTopic } from './replay-routing.js';
@@ -650,6 +650,7 @@ export const _roomRegister = function room(config) {
 		const isMember = (/** @type {string | null} */ tenantId, /** @type {string} */ topic, /** @type {string} */ key, /** @type {any} */ ws) => {
 			const hit = ws ? lastYes.get(ws) : undefined;
 			if (hit !== undefined && !hit.ref.gone && hit.topic === topic && hit.tenantId === tenantId && hit.key === key) return true;
+			if (!tenantId && typeof topic === 'string' && topic.startsWith(_TENANT_TOPIC_NS)) return false;
 			const ref = _presenceRef.get(_tenantTopic(tenantId, topic) + '\0' + key);
 			if (ref === undefined) return false;
 			if (!ref.joining) {
@@ -779,7 +780,7 @@ export const _roomRegister = function room(config) {
 				// onSubscribe acquired it with the tenant-prefixed topic), so the
 				// loader must prefix the same way or a tenant would read an empty /
 				// wrong roster. Null tenant -> unchanged.
-				const dataTopic = _tenantTopic(ctx.tenantId, topicFn(ctx, ...args));
+				const dataTopic = _resolveTenantTopic(ctx.tenantId, topicFn(ctx, ...args));
 				// Cluster-shared roster when `platform.redis` is wired; falls
 				// back to the local _presenceRef iteration otherwise. The
 				// loader reconstructs the roster even when this user's join
@@ -823,7 +824,7 @@ export const _roomRegister = function room(config) {
 				// The owner store is keyed by the WIRE data topic (the data
 				// stream's onSubscribe joined with the tenant-prefixed topic),
 				// so the loader must prefix the same way. Null tenant -> unchanged.
-				const dataTopic = _tenantTopic(ctx.tenantId, topicFn(ctx, ...args));
+				const dataTopic = _resolveTenantTopic(ctx.tenantId, topicFn(ctx, ...args));
 				// First-joiner delivery: if this socket's paired data-join is claiming
 				// ownership in this same batch, return the CLAIMED owner as the snapshot -
 				// sequenced strictly after the claim, so it rides the very response the
@@ -891,7 +892,7 @@ export const _roomRegister = function room(config) {
 				// per-topic store, so its key must be the WIRE topic or two tenants on the
 				// same room id would share one ring (cross-tenant state read). Null tenant
 				// -> wireRoomTopic === roomTopic, byte-identical.
-				const wireRoomTopic = _tenantTopic(ctx.tenantId, roomTopic);
+				const wireRoomTopic = _resolveTenantTopic(ctx.tenantId, roomTopic);
 				if (alarmCfg) {
 					// ctx.setAlarm/getAlarm/deleteAlarm inside a room action arm the room's
 					// single pending alarm, keyed by the wire room topic. Durable recovery

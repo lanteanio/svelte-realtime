@@ -8,7 +8,7 @@ import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../
 import { _setResponseFence } from './response-fence.js';
 import { _subscribeTracked, releaseSubscription } from './membership.js';
 import { _getIdentityKey } from './identity.js';
-import { _tenantTopic, _topicInTenant } from './tenant.js';
+import { _resolveTenantTopic, _topicInTenant } from './tenant.js';
 import { createInterestState, targetDelayMs } from './interest.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
 import { createRttTracker } from './rtt.js';
@@ -3601,7 +3601,7 @@ export const _smoothRegister = function smooth(config) {
 	// scoping it here isolates an entire smooth entity per tenant. Null tenant ->
 	// unchanged (byte-identical single-tenant path).
 	const resolveName = (ctx, roomArgs) =>
-		_tenantTopic(ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
+		_resolveTenantTopic(ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
 
 	const smoothExport = /** @type {any} */ ({});
 	smoothExport.__isSmooth = true;
