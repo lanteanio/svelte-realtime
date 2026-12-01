@@ -386,6 +386,7 @@ function _copyStreamMeta(target, source) {
 		target.__derivedSourceFactory = source.__derivedSourceFactory;
 		target.__derivedScopeKey = source.__derivedScopeKey;
 		target.__derivedTopicArgs = source.__derivedTopicArgs;
+		target.__derivedTopicPure = source.__derivedTopicPure;
 	}
 	if (source.__derivedSources) target.__derivedSources = source.__derivedSources;
 	if (source.__isGated) {

@@ -1188,3 +1188,94 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
 	});
 });
+
+describe('pre-filter subscribe ordering: authorization before live.gate and pure dynamic derived topic resolution', () => {
+	it('runs authorization before live.gate on both WS subscribe and .load() so refused callers never see gated: true', async () => {
+		let gateCalls = 0;
+		let predCalls = 0;
+		let gateOpen = false;
+		const order = [];
+		const scopedOuter = api.live.scoped(
+			(ctx) => { predCalls++; order.push('scoped'); return isAdmin(ctx); },
+			api.live.gate((_ctx) => { gateCalls++; order.push('gate'); return gateOpen; }, api.live.stream('sg-outer', async () => [{ id: 1 }]))
+		);
+		const gateOuter = api.live.gate(
+			(_ctx) => { gateCalls++; order.push('gate'); return gateOpen; },
+			api.live.scoped((ctx) => { predCalls++; order.push('scoped'); return isAdmin(ctx); }, api.live.stream('sg-inner', async () => [{ id: 2 }]))
+		);
+		const accessInner = api.live.gate(
+			(_ctx) => { gateCalls++; order.push('gate'); return gateOpen; },
+			api.live.stream('sg-access', async () => [{ id: 3 }], { access: (ctx) => { order.push('access'); return isAdmin(ctx); } })
+		);
+		await start({ 'm/sg-outer': scopedOuter, 'm/sg-inner': gateOuter, 'm/sg-access': accessInner });
+
+		const refused = await connect(guest);
+		const stranger = await connect(anonymous);
+		for (const rpc of ['m/sg-outer', 'm/sg-inner', 'm/sg-access']) {
+			expect(await subscribeStream(refused, rpc)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			expect(await subscribeStream(stranger, rpc)).toMatchObject({ ok: false, code: 'UNAUTHENTICATED' });
+			await expect(api.__directCall(rpc, [], server.platform, { user: guest })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		}
+		expect(gateCalls).toBe(0);
+		expect(subscribed).toEqual([]);
+
+		// Admitted admin runs authorization then gate; when closed, receives gated: true (WS) / null (.load()),
+		// and the unused admission does not leak to a later direct call.
+		const allowed = await connect(admin);
+		order.length = 0;
+		expect(await subscribeStream(allowed, 'm/sg-outer')).toMatchObject({ ok: true, data: null, gated: true });
+		expect(order).toEqual(['scoped', 'gate']);
+		order.length = 0;
+		expect(await api.__directCall('m/sg-outer', [], server.platform, { user: admin })).toBeNull();
+		expect(order).toEqual(['scoped', 'gate']);
+		expect(subscribed).toEqual([]);
+
+		// When the gate opens, admin subscribes cleanly and predicate runs once.
+		gateOpen = true;
+		predCalls = 0;
+		expect(await subscribeStream(allowed, 'm/sg-outer')).toMatchObject({ ok: true, topic: 'sg-outer', data: [{ id: 1 }] });
+		expect(predCalls).toBe(1);
+	});
+
+	it('does not write dynamic live.derived __derivedTopicArgs during dispatch so refused subscribes cannot pollute or break active recomputes', async () => {
+		let val = 1;
+		const derived = api.live.derived(
+			(roomId) => ['pure-src:' + roomId],
+			api.live.scoped((ctx) => isAdmin(ctx), async (_ctx, roomId) => ({ roomId, val }))
+		);
+		api.__registerDerived('m/pure-dyn', derived);
+		await start({ 'm/pure-dyn': derived });
+		api._activateDerived(server.platform);
+
+		const allowed = await connect(admin);
+		const okReply = await subscribeStream(allowed, 'm/pure-dyn', { args: ['vip'] });
+		expect(okReply).toMatchObject({ ok: true, data: { roomId: 'vip', val: 1 } });
+		expect(derived.__derivedTopicArgs.size).toBe(0);
+
+		// Refused subscribes with distinct args leave __derivedTopicArgs untouched.
+		const refused = await connect(guest);
+		for (let i = 0; i < 20; i++) {
+			expect(await subscribeStream(refused, 'm/pure-dyn', { args: ['probe-' + i] }))
+				.toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		}
+		expect(derived.__derivedTopicArgs.size).toBe(0);
+
+		// Even subscribes that pass the filter and are refused later by the adapter subscribe hook
+		// do not write __derivedTopicArgs, and the active subscriber still recomputes cleanly.
+		const origSub = server.platform.subscribe;
+		server.platform.subscribe = function (ws, topic) {
+			if (ws.getUserData()?.blockAdapter) return 'FORBIDDEN';
+			return origSub.apply(this, arguments);
+		};
+		const adapterRefused = await connect({ id: 'alice-2', role: 'admin', blockAdapter: true });
+		for (let i = 0; i < 20; i++) {
+			expect(await subscribeStream(adapterRefused, 'm/pure-dyn', { args: ['hook-denied-' + i] }))
+				.toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		}
+		expect(derived.__derivedTopicArgs.size).toBe(0);
+
+		val = 2;
+		server.platform.publish('pure-src:vip', 'updated', { id: 1 });
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === okReply.topic && f.data?.val === 2)).toBe(true));
+	});
+});

@@ -2103,7 +2103,9 @@ export namespace live {
 	 * Wrap a stream with a server-side gate predicate.
 	 * If the predicate returns false (or a `Promise` resolving to false),
 	 * the client receives a graceful no-op (`{ data: null, gated: true }`)
-	 * instead of an error.
+	 * instead of an error. Runs after stream `access` and `live.scoped`
+	 * authorization checks so an unauthorized caller receives `UNAUTHENTICATED`
+	 * or `FORBIDDEN` rather than learning the gate's verdict.
 	 *
 	 * @param predicate - Function checked before subscribing. Sync or async;
 	 *                    the framework awaits the return.

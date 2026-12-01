@@ -1200,6 +1200,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (Array.isArray(result.data)) streamArgs = result.data;
 	}
 
+	// Authorization (`access` / `live.scoped` / `room.guard`) runs BEFORE
+	// `live.gate` and BEFORE topic resolution so an unauthorized client neither
+	// learns a gate predicate's verdict (`gated: true`) nor triggers topic
+	// factory work or claim-barrier allocation.
+	const streamFilter = /** @type {any} */ (fn).__streamFilter;
+	if (streamFilter && !(await streamFilter(ctx, ...streamArgs))) {
+		const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
+		return { id, ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
+	}
+
+	_assertRegistrationRevision(registrationRevision);
 	if (/** @type {any} */ (fn).__isGated) {
 		const predicate = /** @type {any} */ (fn).__gatePredicate;
 		// Await the predicate so an async predicate that returns `false`
@@ -1208,10 +1219,13 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (!(await predicate(ctx, ...streamArgs))) {
 			return { id, ok: true, data: null, gated: true };
 		}
+		_assertRegistrationRevision(registrationRevision);
 	}
 
-	_assertRegistrationRevision(registrationRevision);
-	const rawTopic = /** @type {any} */ (fn).__streamTopic;
+	// Dynamic derived streams expose a pure topic resolver (`__derivedTopicPure`)
+	// because dispatch passes `streamArgs` directly to `__onSubscribe`, so
+	// refused subscribes never write or evict entries in `__derivedTopicArgs`.
+	const rawTopic = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
 	let topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, streamArgs) : rawTopic;
 	// The reserved-prefix guard runs on the LOGICAL topic (an app cannot subscribe
 	// to a `__` system channel) before the tenant prefix is applied.
@@ -1251,14 +1265,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// loader awaits the joiner's own roster entry off the data-join.
 	if (typeof topic === 'string' && /** @type {any} */ (fn).__hasPresence) _presenceClaimBegin(ws, topic);
 	// Record the topic whose barriers we just opened so the caller's catch settles
-	// them if a throw escapes before the happy-path settle below - the room guard
-	// (`__streamFilter`) denies by THROWING, not returning false, so a guarded
-	// room's data-join throws straight past the early-return settles. The paired
-	// sub-stream loaders throw on the same guard before awaiting, so the batch does
-	// not hang today, but the open barrier would otherwise outlive the failed join
-	// (no subscribe = no unsubscribe drain to clear it) and a LATER lone
-	// :presence / :owner subscribe on this socket would await it forever. Cleared
-	// at the happy-path settle so a later loader throw never re-settles a consumed
+	// them if a throw escapes before the happy-path settle below - cleared at
+	// the happy-path settle so a later loader throw never re-settles a consumed
 	// barrier. Set only when a barrier actually opened.
 	if (typeof topic === 'string' && (/** @type {any} */ (fn).__hasOwner || /** @type {any} */ (fn).__hasPresence)) subscribedRef.claimTopic = topic;
 	const streamOpts = /** @type {any} */ (fn).__streamOptions;
@@ -1277,13 +1285,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// happen AFTER the access filter + subscribe admission below - a denied
 	// subscribe must leave no permanent registry entry (and must not make an
 	// attacker-chosen topic replay-eligible).
-
-	const streamFilter = /** @type {any} */ (fn).__streamFilter;
-	if (streamFilter && !(await streamFilter(ctx, ...streamArgs))) {
-		_settleClaimBarriers(ws, topic, fn);
-		const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
-		return { id, ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
-	}
 
 	/** @type {string[] | null | undefined} */
 	let resolvedDerivedSources;
@@ -2420,13 +2421,6 @@ async function _runDirectCall(path, args, platform, options, execution) {
 			args = Array.isArray(result.data) ? result.data : args;
 		}
 
-		if (/** @type {any} */ (fn).__isGated) {
-			const predicate = /** @type {any} */ (fn).__gatePredicate;
-			// Await for parity with the wire-level path: an async predicate
-			// that returns `false` would otherwise produce a truthy Promise
-			// here and be treated as "allow".
-			if (!(await predicate(ctx, ...args))) return null;
-		}
 		const streamFilter = /** @type {any} */ (fn).__streamFilter;
 		let topic;
 		let result;
@@ -2435,13 +2429,21 @@ async function _runDirectCall(path, args, platform, options, execution) {
 				const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
 				throw new LiveError(code, code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied');
 			}
+			if (/** @type {any} */ (fn).__isGated) {
+				const predicate = /** @type {any} */ (fn).__gatePredicate;
+				// Await for parity with the wire-level path: an async predicate
+				// that returns `false` would otherwise produce a truthy Promise
+				// here and be treated as "allow". Runs after `__streamFilter` so
+				// an unauthorized caller never learns the gate's verdict.
+				if (!(await predicate(ctx, ...args))) return null;
+			}
 			// Resolve the topic once so BOTH the loader-error handler and the
 			// redaction fail-closed handler below can pass it to onError. (The
 			// redact catch previously referenced an out-of-scope `topic`, throwing a
 			// ReferenceError instead of failing closed.) Resolution errors are
 			// swallowed - a best-effort label for onError.
 			try {
-				const rawTopic = /** @type {any} */ (fn).__streamTopic;
+				const rawTopic = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
 				topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, args) : rawTopic;
 			} catch {}
 			try {

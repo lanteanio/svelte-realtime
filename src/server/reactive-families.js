@@ -247,13 +247,15 @@ export const _derivedRegister = function derived(sources, fn, options) {
 /** @param {any} fn @param {string} baseTopic */
 export function _configureDynamicDerived(fn, baseTopic) {
 	const topicArgs = new Map();
+	const pureTopicFn = (ctx, ...args) => _derivedTopic(baseTopic, _derivedScope(ctx, args, fn.__derivedScopeKey), args);
 	const topicFn = (ctx, ...args) => {
-		const topic = _derivedTopic(baseTopic, _derivedScope(ctx, args, fn.__derivedScopeKey), args);
+		const topic = pureTopicFn(ctx, ...args);
 		topicArgs.set(topic, args);
 		if (topicArgs.size > 10000) topicArgs.delete(topicArgs.keys().next().value);
 		return topic;
 	};
 	fn.__streamTopic = topicFn;
+	fn.__derivedTopicPure = pureTopicFn;
 	fn.__derivedTopicArgs = topicArgs;
 	fn.__onSubscribe = (ctx, topic, args, resolvedSources) => _activateDynamicDerived(fn, topic, ctx, args, resolvedSources);
 	fn.__onUnsubscribe = (ctx, topic) => {
