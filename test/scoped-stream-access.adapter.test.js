@@ -945,10 +945,10 @@ describe('nested stream as a live.stream loader', () => {
 		['a live.room export object', () => api.live.room({ topic: () => 'r-' + nextId++, init: loader })],
 		['a live.room data stream', () => api.live.room({ topic: () => 'rs-' + nextId++, init: loader }).__dataStream],
 		['a live.multiplayer export object', () => api.live.multiplayer({ topic: () => 'mp-' + nextId++, init: loader })],
-		['a live.doc export object', () => api.live.doc('doc-' + nextId++)],
-		['a live.map export object', () => api.live.map('map-' + nextId++)],
-		['a live.array export object', () => api.live.array('arr-' + nextId++)],
-		['a live.smooth export object', () => api.live.smooth('sm-' + nextId++, { initialState: () => ({}), tick: (s) => s })],
+		['a live.doc export object', () => api.live.doc({ topic: 'doc-' + nextId++ })],
+		['a live.map export object', () => api.live.map({ topic: 'map-' + nextId++ })],
+		['a live.array export object', () => api.live.array({ topic: 'arr-' + nextId++ })],
+		['a live.smooth export object', () => api.live.smooth({ topic: 'sm-' + nextId++, initial: () => ({}), apply: (s) => s })],
 		['live.validated around a live.room object', () => api.live.validated(permissive, api.live.room({ topic: () => 'rv-' + nextId++, init: loader }))],
 		['live.rateLimit around a live.room object', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.room({ topic: () => 'rrl-' + nextId++, init: loader }))],
 		['live.gate around a live.room object', () => api.live.gate(() => true, api.live.room({ topic: () => 'rg-' + nextId++, init: loader }))],
@@ -972,9 +972,10 @@ describe('nested stream as a live.stream loader', () => {
 		}]
 	]) {
 		it(`is refused at declaration when the loader is ${label}`, () => {
+			const nested = build();
 			let error = null;
 			try {
-				api.live.stream('t2', build(), { access: a2 });
+				api.live.stream('t2', nested, { access: a2 });
 			} catch (err) {
 				error = err;
 			}
