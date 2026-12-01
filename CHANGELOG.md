@@ -171,6 +171,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Names already starting with `@t/` are now refused with `INVALID_REQUEST`; bare names drop only the named tenant's loaded replicas.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: anonymous idempotency key isolation.** Client-supplied envelope `idempotencyKey` values now reject ASCII control characters below `0x20` with `INVALID_REQUEST` and anonymous callers use their own fixed key prefix separate from authenticated user hashes, so an anonymous request can never collide with or read an authenticated user's cached result.
+  - **Affects:** Applications exposing `live.idempotent` RPCs reachable by both anonymous and authenticated callers.
+  - **Action:** None; client-generated UUIDs and printable keys are unchanged.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Envelope `idempotencyKey` values containing ASCII control characters now answer `INVALID_REQUEST`, and existing cached anonymous entries cold-miss once under the new prefix.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: binary smooth command authorization.** A binary smooth command frame runs only a smooth command handler and goes through the same chain as the JSON command call from that connection, including the message hook's platform transform, `beforeExecute` and `onError`; a client could previously bind any registered RPC and call it with chosen leading arguments past `beforeExecute`.
   - **Affects:** Applications that declare a `live.smooth()` export and gate calls in `beforeExecute`, `onError` or a `createMessage` platform transform.
   - **Action:** None; gates that an application runs in its own message hook before realtime's never see binary frames and belong in `beforeExecute`.
@@ -250,6 +256,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Shared tenant topic resolution (`_resolveTenantTopic`) now refuses non-string topic values and `@t/`-prefixed logical names on unscoped (null-tenant) connections with `INVALID_REQUEST` (`Reserved topic prefix`) across `live.stream`, `live.channel`, `live.doc`, `live.smooth`, `live.room` actions and sub-streams (including `.load()`), `live.multiplayer` cursor/presence/reaction handlers, and dynamic `live.derived` source factories (which also validate sources once after access filtering and refuse `__`-prefixed system topics). Scoped connections continue to wrap the full logical name under `@t/<tenantId>/`, and unscoped connections with ordinary names are unchanged.
 - Tenant subscribe-gate provenance (`src/server/subscribe-gate.js`) now records each allowed topic per socket in a `WeakMap` only after the `realtime()` `subscribe` or `subscribeBatch` hook (or `_scopeSubscribe` in test harnesses) permits it, and clears it on denial, rollback, unsubscribe, and socket close. `_beginGuardedSubscribe` no longer trusts bare adapter membership alone: a pre-existing membership admitted outside the `realtime()` hooks still requires hook execution, fails closed with `TENANT_GUARD_REQUIRED` when the adapter skips hooks for the held topic, and is unsubscribed before the loader runs.
 - `live.forget(..., { tenantId, cascade: { crdt } })` now qualifies each `cascade.crdt` document name through `_tenantTopic(tenantId, name)` before calling `_purgeCrdtDocs`, so tenanted replicas (`@t/<tenant>/<name>`) are dropped rather than missed or confused with an unscoped replica, and `_cascadeProblem` refuses any `cascade.crdt` entry already carrying the `@t/` prefix (including on `resumeForgetJobs` replay).
+- `live.idempotent()` now rejects client-supplied envelope `idempotencyKey` strings containing ASCII control characters (`< 0x20`, including NUL) with `INVALID_REQUEST` and prefixes anonymous envelope keys with `a\0` so an anonymous key can never collide with an authenticated caller's `<32-hex-hash>\0<key>` slot.
 
 ### Security
 

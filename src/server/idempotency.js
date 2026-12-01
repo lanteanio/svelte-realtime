@@ -810,25 +810,36 @@ const _liveIdempotent = function idempotent(config, fn) {
 				'idempotencyKey must be a string no longer than 256 characters'
 			);
 		}
+		if (!keyFrom) {
+			for (let i = 0; i < userKey.length; i++) {
+				if (userKey.charCodeAt(i) < 0x20) {
+					throw new LiveError(
+						'INVALID_REQUEST',
+						'idempotencyKey must not contain control characters'
+					);
+				}
+			}
+		}
 		// Identity-scope the CLIENT-SUPPLIED envelope key (the keyFrom path is
 		// app-owned - the app encodes identity there if it wants per-user, and a
 		// deliberately shared key must keep working). The client controls the
 		// envelope key, so two different users sending the SAME key under the same
 		// RPC + tenant would otherwise collide in one slot and the second caller
 		// would receive the first's cached result - a cross-user leak / authz
-		// bypass. Folding a non-privileged fingerprint of the authenticated user id
-		// into the key gives each user their own slot, structurally. Anonymous
-		// callers (no authenticated id) are unchanged - a constant segment, so a
-		// client-random key still dedupes as before; a deliberately shared key
-		// across anonymous users stays the app's concern. Legacy entries (old key
-		// shape) cold-miss once and age out.
+		// bypass. Folding a non-privileged 32-hex fingerprint of the authenticated
+		// user id into the key gives each user their own slot, and giving anonymous
+		// callers their own single-character segment ('a\0') keeps anonymous keys
+		// structurally disjoint from authenticated slots even if a client crafts a
+		// digest prefix. Legacy entries (old key shape) cold-miss once and age out.
 		// The caller's authenticated identity (null for anonymous). Folded into
 		// the envelope key for per-user slotting (below) and recorded under the
 		// user for `live.forget` right-to-erasure (further down).
 		const uid = _getAuthenticatedId(ctx);
 		let scopedKey = userKey;
-		if (!keyFrom && uid !== null) {
-			scopedKey = _fingerprintIdentity(uid) + '\0' + userKey;
+		if (!keyFrom) {
+			scopedKey = uid !== null
+				? _fingerprintIdentity(uid) + '\0' + userKey
+				: 'a\0' + userKey;
 		}
 		// Namespace the cache key by registered RPC path so the same
 		// userKey across different RPCs lands in different slots, then by the
