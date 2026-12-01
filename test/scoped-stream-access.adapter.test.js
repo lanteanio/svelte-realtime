@@ -591,7 +591,7 @@ describe('live.breaker around a live.scoped layer', () => {
 		['live.validated around a scoped function', () => api.live.validated(permissive, api.live.scoped(isAdmin, loader))],
 		['live.idempotent around a scoped function', () => api.live.idempotent({}, api.live.scoped(isAdmin, loader))],
 		['live.lock around a scoped function', () => api.live.lock('declared', api.live.scoped(isAdmin, loader))],
-		['pipe around a scoped stream', () => api.pipe(api.live.scoped(isAdmin, api.live.stream('declared-' + nextId++, loader)), api.pipe.map((x) => x))],
+		['pipe around a scoped stream', () => api.pipe(api.live.scoped(isAdmin, api.live.stream('declared-' + nextId++, loader)), api.pipe.filter(() => true))],
 		['live.gate around a scoped stream', () => api.live.gate(() => true, api.live.scoped(isAdmin, api.live.stream('declared-' + nextId++, loader)))],
 		['a cyclic wrapper chain ending in a scoped function', () => {
 			const scoped = api.live.scoped(isAdmin, loader);
