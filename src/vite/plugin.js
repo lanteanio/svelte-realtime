@@ -193,16 +193,7 @@ export default function svelteRealtime(options) {
 			// The server re-export module is server-only too.
 			const ssr = serverGraph(this, resolveOptions);
 			if (id === REGISTRY_ID || id === REGISTRY_PUBLIC_ID) return ssr ? REGISTRY_ID : null;
-			if (id === SERVER_ID) return ssr ? SERVER_ID : null;
-			if (id === SERVER_PUBLIC_ID) {
-				if (ssr) return SERVER_ID;
-				// The development alias for bare `svelte-realtime` applies to every
-				// environment. A client-graph import of it that goes through plugin
-				// resolution, such as a live module in a jsdom test, gets the file the
-				// package's `.` export names, its server entry; that file is public
-				// package code, unlike the registry.
-				return this?.resolve ? this.resolve('svelte-realtime/server', importer, { ...resolveOptions, skipSelf: true }) : null;
-			}
+			if (id === SERVER_ID || id === SERVER_PUBLIC_ID) return ssr ? SERVER_ID : null;
 			if (id.startsWith('$live/')) {
 				const modulePath = id.slice(6); // strip '$live/'
 				// Shared helper modules (e.g. board.shared.js) are plain modules the app
@@ -329,14 +320,20 @@ export default function svelteRealtime(options) {
 				if (config.ssr.external !== true) {
 					config.ssr.external = [...new Set([...(config.ssr.external ?? []), 'svelte-realtime/server'])];
 				}
-				// The bare package exports the same server entry. Route it through
-				// its re-export module without externalizing client rune subpaths.
-				// User aliases retain priority, including custom server replacements.
+				// Use a real package entry during dependency optimization. SSR alone
+				// needs the private re-export so Node and Vite share the same registry.
 				config.resolve ??= {};
 				const aliases = config.resolve.alias ?? [];
 				config.resolve.alias = [
 					...(Array.isArray(aliases) ? aliases : Object.entries(aliases).map(([find, replacement]) => ({ find, replacement }))),
-					{ find: /^svelte-realtime$/, replacement: SERVER_PUBLIC_ID }
+					{
+						find: /^svelte-realtime$/, replacement: 'svelte-realtime/server',
+						customResolver(id, importer, options) {
+							if (serverGraph(this, options)) return SERVER_ID;
+							// Re-enter Vite 5's alias plugin so application subpath aliases also apply.
+							return this.resolve(id, importer, { ...options, skipSelf: false });
+						}
+					}
 				];
 			}
 			// During SSR build, inject the registry as an additional input

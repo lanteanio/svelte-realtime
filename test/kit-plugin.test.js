@@ -111,7 +111,11 @@ describe('development server runtime configuration', () => {
 		const fallback = config.resolve.alias.at(-1);
 		expect(fallback.find.test('svelte-realtime')).toBe(true);
 		expect(fallback.find.test('svelte-realtime/multiplayer')).toBe(false);
-		expect(fallback.replacement).toBe('/@svelte-realtime-server');
+		expect(fallback.replacement).toBe('svelte-realtime/server');
+		const resolve = vi.fn(() => '/custom-subpath.js');
+		expect(fallback.customResolver.call({ resolve }, fallback.replacement, 'entry.js', { ssr: false })).toBe('/custom-subpath.js');
+		expect(resolve).toHaveBeenCalledWith('svelte-realtime/server', 'entry.js', { ssr: false, skipSelf: false });
+		expect(fallback.customResolver.call({ resolve }, fallback.replacement, 'entry.js', { ssr: true })).toBe('\0live-server');
 	});
 	it.each([
 		['exact package', ['svelte-realtime'], true],

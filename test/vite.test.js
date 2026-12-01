@@ -53,6 +53,7 @@ describe('resolveId', () => {
 		expect(plugin.resolveId('\0live:__registry', undefined, { ssr: false })).toBeNull();
 		expect(plugin.resolveId('/@svelte-realtime-registry', undefined, { ssr: false })).toBeNull();
 		expect(plugin.resolveId('/@svelte-realtime-registry')).toBeNull();
+		expect(plugin.resolveId('/@svelte-realtime-server')).toBeNull();
 	});
 
 	it('returns null for non-$live imports', () => {
