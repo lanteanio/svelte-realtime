@@ -164,7 +164,8 @@ export let _rateLimitConfig = null;
  *
  * Resolution order (per RPC call):
  *   1. Path is in `exempt` -> no rate limit.
- *   2. Path has a per-handler `live.rateLimit(...)` wrapping -> per-handler
+ *   2. Path has a per-handler `live.rateLimit(...)` anywhere in its wrapper
+ *      chain, also below `live.validated` or `live.breaker` -> per-handler
  *      rule applies (this registry is bypassed entirely for that path).
  *   3. Path is in `overrides` -> override config applies.
  *   4. `default` is set -> default applies.
@@ -210,7 +211,8 @@ const _liveRateLimits = function rateLimits(config) {
  * Resolve the registry-level rate-limit rule for a given path, or null if none.
  * Returns null if the path is exempt OR no default/override is configured.
  * Caller is responsible for skipping when the handler has its own per-handler
- * rate-limit wrapper (`fn.__isRateLimited`).
+ * rate-limit wrapper anywhere in its chain (`fn.__rateLimitedChain`, recorded
+ * at registration).
  * @param {string} path
  * @returns {{ points: number, window: number } | null}
  */

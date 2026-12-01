@@ -2,18 +2,29 @@
 import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { wallEpoch } from '../shared/runtime.js';
+import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 
-// Seam: _copyStreamMeta (copies stream registration metadata onto a wrapper)
-// stays in server.js, where several live.* families share it; breaker reaches
-// it through this, set at init (mirrors installSmooth).
+// Seams: _copyStreamMeta (copies stream registration metadata onto a wrapper)
+// and _scopedLoaderChecks (the live.scoped layers of a wrapper chain) stay in
+// server.js, where several live.* families share them; breaker reaches them
+// through this, set at init (mirrors installSmooth).
 let _copyStreamMeta;
+let _scopedLoaderChecks;
 export function installBreaker(seams) {
 	_copyStreamMeta = seams.copyStreamMeta;
+	_scopedLoaderChecks = seams.scopedLoaderChecks;
 }
 
 /**
  * Wrap a stream initFn call with a circuit breaker.
  * When the breaker is open, returns the fallback value or throws SERVICE_UNAVAILABLE.
+ *
+ * Wrappers run in the order they are declared, so a `live.scoped` predicate
+ * inside the breaker would run after the breaker admitted the call: its
+ * refusal would be a breaker failure, and an open breaker would answer the
+ * refused caller with the fallback. A `live.scoped` layer anywhere in the
+ * chain of `fn` is therefore refused at declaration; the predicate goes
+ * outside, `live.scoped(predicate, live.breaker(options, fn))`.
  *
  * @param {{ breaker: any, name?: string, fallback?: any }} options
  * @param {Function} fn - The stream initFn
@@ -25,6 +36,12 @@ export const _breakerRegister = function breaker(options, fn) {
 	const usesGuard = typeof cb?.guard === 'function';
 	if (!usesGuard && typeof cb?.isOpen !== 'function') {
 		throw new LiveError('VALIDATION', 'live.breaker requires a breaker with guard() or isOpen()');
+	}
+	if (_scopedLoaderChecks(fn).length > 0) {
+		throw new LiveError(
+			realtimeErrorCode(REALTIME_ERROR_IDS.BREAKER_AROUND_SCOPED),
+			realtimeErrorMessage(REALTIME_ERROR_IDS.BREAKER_AROUND_SCOPED, ' (breaker "' + name + '"): declare the predicate outside it, live.scoped(predicate, live.breaker(options, fn))')
+		);
 	}
 	let openReported = false;
 	const refused = () => {
@@ -71,5 +88,8 @@ export const _breakerRegister = function breaker(options, fn) {
 		}
 	};
 	_copyStreamMeta(wrapper, fn);
+	// Chain walkers (route options, rate-limit and idempotency paths,
+	// deprecation and volatile markers) see through the breaker.
+	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	return wrapper;
 };

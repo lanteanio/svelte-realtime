@@ -3365,6 +3365,13 @@ export namespace live {
 	 * Wrap a stream initFn call with a circuit breaker.
 	 * When the breaker is open, returns the fallback value or throws SERVICE_UNAVAILABLE.
 	 *
+	 * An authorization predicate goes outside the breaker:
+	 * `live.scoped(predicate, live.breaker(options, fn))`, so a refused caller
+	 * never reaches the breaker in any state and never gets the fallback.
+	 * Wrappers run in the order they are declared, so this throws
+	 * `REALTIME-ERR-BREAKER-AROUND-SCOPED` (code `VALIDATION`) at declaration
+	 * when a `live.scoped` layer is anywhere in the wrapper chain of `fn`.
+	 *
 	 * @param options - Circuit breaker instance and optional fallback
 	 * @param fn - The stream initFn to wrap
 	 *
@@ -3500,7 +3507,10 @@ export namespace live {
 	 * its code. Nested layers check from the outermost in. A background reload
 	 * checks it again and publishes nothing it refuses.
 	 *
-	 * Composes with `live.validated`, `live.rateLimit`, and other wrappers.
+	 * Composes with `live.validated`, `live.rateLimit`, and other wrappers, in
+	 * the order they are declared. Declare it outside `live.breaker`:
+	 * `live.scoped(predicate, live.breaker(options, fn))`; `live.breaker`
+	 * refuses a scoped function at declaration.
 	 *
 	 * @example
 	 * ```js

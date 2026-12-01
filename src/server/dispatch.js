@@ -1718,11 +1718,13 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (isStreamEntry) {
 			return await _executeStreamRpc(ws, platform, fn, ctx, args, msg, _subscribedRef, registrationRevision);
 		} else {
-			// Registry-level rate limit. Per-handler `live.rateLimit(...)`
-			// wraps fn directly and runs its own check inside the wrapper, so
-			// we skip the registry check when __isRateLimited is set --
-			// "explicit per-handler wins over central config".
-			if (_rateLimitConfig && !(/** @type {any} */ (fn).__isRateLimited)) {
+			// Registry-level rate limit. A per-handler `live.rateLimit(...)`
+			// anywhere in fn's wrapper chain runs its own check and charges the
+			// same `path\0user` bucket, so registration records it on fn and the
+			// registry check is skipped -- "explicit per-handler wins over
+			// central config". A function registration never saw keeps the
+			// top-level test.
+			if (_rateLimitConfig && !(/** @type {any} */ (fn).__rateLimitedChain ?? /** @type {any} */ (fn).__isRateLimited)) {
 				const rule = _resolveRegistryRateLimit(path);
 				if (rule) {
 					const userKey = _getIdentityKey(ctx);
@@ -2311,7 +2313,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 			}
 		} finally {
 			// The filter's admissions belong to this load: a loader skipped by a
-			// wrapper (an open breaker's fallback) leaves them, so drop them here.
+			// wrapper (such as a rate limiter) leaves them, so drop them here.
 			_endStreamAdmissions(ctx);
 		}
 		const initTransform = /** @type {any} */ (fn).__streamTransform;

@@ -1215,17 +1215,24 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
  * Walk a wrapper chain (max depth 10) and stamp the registered RPC path
  * on every rate-limit or idempotency frame. The path stamps let those
  * wrappers namespace their state by RPC path so user-supplied keys
- * cannot collide across different RPCs.
+ * cannot collide across different RPCs. Also record on `fn` whether the
+ * chain has a rate-limit frame: the registry default limiter skips such a
+ * function, which would otherwise charge the bucket that frame charges.
  * @param {any} fn
  * @param {string} path
  */
 function _propagateWrapperPath(fn, path) {
+	let limited = false;
 	let cur = fn;
 	for (let depth = 0; cur && depth < 10; depth++) {
-		if (cur.__isRateLimited) cur.__rateLimitPath = path;
+		if (cur.__isRateLimited) {
+			cur.__rateLimitPath = path;
+			limited = true;
+		}
 		if (cur.__isIdempotent) cur.__idempotencyPath = path;
 		cur = cur.__wrappedFn || null;
 	}
+	fn.__rateLimitedChain = limited;
 }
 
 /**
@@ -3455,7 +3462,10 @@ live.gate = function gate(predicate, fn) {
  * the loader checks it again under the subscriber it runs as and does not
  * publish what it refuses.
  *
- * Composes with `live.validated`, `live.rateLimit`, and other wrappers.
+ * Composes with `live.validated`, `live.rateLimit`, and other wrappers, in
+ * the order they are declared. Declare it outside `live.breaker`:
+ * `live.scoped(predicate, live.breaker(options, fn))`; `live.breaker` refuses
+ * a scoped function at declaration.
  *
  * @param {(ctx: any, ...args: any[]) => boolean | Promise<boolean>} predicate
  * @param {Function} fn - Live function to wrap
@@ -3550,7 +3560,8 @@ function _scopedStreamFilter(access, checks) {
 
 /**
  * The `live.scoped` layers inside a stream loader, outermost first, found
- * through the `__wrappedFn` chain every wrapper records.
+ * through the `__wrappedFn` chain every wrapper records. `live.stream` folds
+ * them into its subscribe filter; `live.breaker` refuses a function with any.
  *
  * @param {Function} fn
  * @returns {Array<{ owner: Function, predicate: Function }>}
@@ -3788,7 +3799,7 @@ installAdmission(live);
 
 installMetrics(live);
 
-installBreaker({ copyStreamMeta: _copyStreamMeta });
+installBreaker({ copyStreamMeta: _copyStreamMeta, scopedLoaderChecks: _scopedLoaderChecks });
 
 // live.breaker wraps a stream initFn with a circuit breaker; the body lives in
 // src/server/breaker.js. This thin wrapper keeps live.breaker on the factory

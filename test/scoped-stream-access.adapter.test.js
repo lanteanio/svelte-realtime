@@ -7,9 +7,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 
 let api, server;
 const clients = [];
+const breakers = [];
 let pendingUsers = [];
 let subscribed = [];
 let nextId = 0;
@@ -28,6 +30,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	for (const client of clients.splice(0)) client.ws.close();
+	for (const cb of breakers.splice(0)) cb.destroy();
 	await server?.close();
 	server = null;
 	vi.restoreAllMocks();
@@ -318,9 +321,7 @@ describe('live.scoped inside other stream wrappers', () => {
 
 	for (const [label, wrap] of [
 		['live.gate', (inner) => api.live.gate(() => true, inner)],
-		['pipe', (inner) => api.pipe(inner)],
-		['live.breaker (closed)', (inner) => api.live.breaker({ breaker: { isOpen: () => false } }, inner)],
-		['live.breaker (open, with a fallback)', (inner) => api.live.breaker({ breaker: { isOpen: () => true }, fallback: [{ id: 0, secret: 'S-fallback' }] }, inner)]
+		['pipe', (inner) => api.pipe(inner)]
 	]) {
 		it(`${label} keeps the subscribe refused`, async () => {
 			const topic = 'wrapped-' + nextId++;
@@ -431,13 +432,14 @@ describe('live.scoped check order and arguments', () => {
 	it('drops a .load() admission when an outer wrapper skips the loader', async () => {
 		const seen = [];
 		let admittedCtx = null;
-		const inner = api.live.scoped((ctx) => { seen.push('check'); admittedCtx = ctx; return true; }, api.live.stream('ssr-breaker', async () => [{ id: 1 }]));
-		await start({ 'm/ssr-breaker': api.live.breaker({ breaker: { isOpen: () => true }, fallback: [{ id: 0 }] }, inner) });
-		expect(await api.__directCall('m/ssr-breaker', [], server.platform, { user: admin })).toEqual([{ id: 0 }]);
-		expect(seen).toEqual(['check']);
-		// The open breaker never called the scoped loader; its admission must not survive the load.
-		expect(await inner(admittedCtx)).toEqual([{ id: 1 }]);
+		const inner = api.live.scoped((ctx) => { seen.push('check'); admittedCtx = ctx; return true; }, async () => [{ id: 1 }]);
+		await start({ 'm/ssr-limited': api.live.stream('ssr-limited', api.live.rateLimit({ points: 1, window: 60000 }, inner)) });
+		expect(await api.__directCall('m/ssr-limited', [], server.platform, { user: admin })).toEqual([{ id: 1 }]);
+		await expect(api.__directCall('m/ssr-limited', [], server.platform, { user: admin })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
 		expect(seen).toEqual(['check', 'check']);
+		// The limiter refused before the scoped loader; that load's admission must not survive it.
+		expect(await inner(admittedCtx)).toEqual([{ id: 1 }]);
+		expect(seen).toEqual(['check', 'check', 'check']);
 	});
 });
 
@@ -503,5 +505,282 @@ describe('live.scoped around a stream on the server-side load path', () => {
 		expect(await api.__directCall('m/ssr', [], server.platform, { user: admin })).toEqual([{ id: 1 }]);
 		expect(calls).toBe(2);
 		expect(loads).toBe(1);
+	});
+});
+
+/** A real circuit breaker from the extensions package, destroyed after the test. */
+function circuit(options = {}) {
+	const cb = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 60000, ...options });
+	breakers.push(cb);
+	return cb;
+}
+
+const permissive = { '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value }) } };
+
+describe('live.scoped loader inside another wrapper, inside live.stream', () => {
+	for (const [label, wrap] of [
+		['live.rateLimit', (inner) => api.live.rateLimit({ points: 1000, window: 60000 }, inner)],
+		['live.validated', (inner) => api.live.validated(permissive, inner)],
+		['live.idempotent', (inner) => api.live.idempotent({}, inner)],
+		['live.lock', (inner) => api.live.lock('scoped-lock', inner)]
+	]) {
+		it(`${label}: refuses the loader, replay, version, diff and fromSeq answers`, async () => {
+			const n = nextId++;
+			const reads = [];
+			const hooks = [];
+			let loads = 0;
+			const loader = async () => { loads++; return [{ id: 1, secret: 'S-load' }]; };
+			const replay = {
+				async seq() { reads.push('seq'); return 2; },
+				async since() {
+					reads.push('since');
+					return [{ seq: 1, event: 'created', data: { id: 1, secret: 'S-replay' } }, { seq: 2, event: 'created', data: { id: 2, secret: 'S-replay' } }];
+				},
+				publish() {}
+			};
+			const buffered = 'wrapped-replay-' + n;
+			const versioned = 'wrapped-delta-' + n;
+			await start({
+				'm/buffered': api.live.stream(buffered, wrap(api.live.scoped(isAdmin, loader)), { replay: { size: 50 } }),
+				'm/versioned': api.live.stream(versioned, wrap(api.live.scoped(isAdmin, loader)), {
+					delta: {
+						version: async () => { hooks.push('version'); return 2; },
+						diff: async () => { hooks.push('diff'); return [{ id: 1, secret: 'S-diff' }]; },
+						fromSeq: async () => { hooks.push('fromSeq'); return [{ seq: 3, secret: 'S-bridge' }]; }
+					}
+				})
+			}, { replay });
+			const client = await connect(guest);
+			expect((await subscribeStream(client, 'open/lobby')).ok).toBe(true);
+			for (const [rpc, extra] of [
+				['m/buffered', {}], ['m/buffered', { seq: 0 }],
+				['m/versioned', {}], ['m/versioned', { version: 1 }], ['m/versioned', { version: 2 }], ['m/versioned', { seq: 0 }]
+			]) {
+				const reply = await subscribeStream(client, rpc, extra);
+				expect(reply, rpc + ' ' + JSON.stringify(extra)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+				expect(JSON.stringify(reply)).not.toContain('S-');
+			}
+			expect(reads).toEqual([]);
+			expect(hooks).toEqual([]);
+			expect(loads).toBe(0);
+			expect(subscribed).toEqual(['lobby']);
+			expect(await deliveredAfterPublish(client, buffered, 'S-live-buffered')).toBe(false);
+			expect(await deliveredAfterPublish(client, versioned, 'S-live-versioned')).toBe(false);
+
+			const allowed = await connect(admin);
+			expect(await subscribeStream(allowed, 'm/buffered', { seq: 0 })).toMatchObject({ ok: true, replay: true, seq: 2 });
+			expect(await subscribeStream(allowed, 'm/versioned')).toMatchObject({ ok: true, data: [{ id: 1 }] });
+			expect(loads).toBe(1);
+		});
+	}
+});
+
+describe('live.breaker around a live.scoped layer', () => {
+	const loader = async () => [{ id: 1 }];
+	const shapes = [
+		['guard', () => ({ guard() {}, success() {}, failure() {} })],
+		['isOpen', () => ({ isOpen: () => false })]
+	];
+
+	for (const [label, build] of [
+		['a scoped function', () => api.live.scoped(isAdmin, loader)],
+		['a scoped stream', () => api.live.scoped(isAdmin, api.live.stream('declared-' + nextId++, loader))],
+		['a scoped channel', () => api.live.scoped(isAdmin, api.live.channel('declared-' + nextId++))],
+		['a stream whose loader is scoped', () => api.live.stream('declared-' + nextId++, api.live.scoped(isAdmin, loader))],
+		['live.rateLimit around a scoped function', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.scoped(isAdmin, loader))],
+		['live.validated around a scoped function', () => api.live.validated(permissive, api.live.scoped(isAdmin, loader))],
+		['live.idempotent around a scoped function', () => api.live.idempotent({}, api.live.scoped(isAdmin, loader))],
+		['live.lock around a scoped function', () => api.live.lock('declared', api.live.scoped(isAdmin, loader))],
+		['pipe around a scoped stream', () => api.pipe(api.live.scoped(isAdmin, api.live.stream('declared-' + nextId++, loader)), api.pipe.map((x) => x))],
+		['live.gate around a scoped stream', () => api.live.gate(() => true, api.live.scoped(isAdmin, api.live.stream('declared-' + nextId++, loader)))],
+		['a cyclic wrapper chain ending in a scoped function', () => {
+			const scoped = api.live.scoped(isAdmin, loader);
+			const ring = async (...args) => scoped(...args);
+			ring.__wrappedFn = scoped;
+			scoped.__wrappedFn = ring;
+			return ring;
+		}]
+	]) {
+		it(`is refused at declaration around ${label}, for both breaker shapes`, () => {
+			for (const [shape, make] of shapes) {
+				let error = null;
+				try {
+					api.live.breaker({ breaker: make(), name: 'db', fallback: [] }, build());
+				} catch (err) {
+					error = err;
+				}
+				expect(error, shape).toBeInstanceOf(api.LiveError);
+				expect(error.code).toBe('VALIDATION');
+				expect(error.message).toContain('[REALTIME-ERR-BREAKER-AROUND-SCOPED]');
+				expect(error.message).toContain('breaker "db"');
+				expect(error.message).toContain('live.scoped(predicate, live.breaker(options, fn))');
+			}
+		});
+	}
+
+	it('declares around a chain without a scoped layer', () => {
+		for (const [, make] of shapes) {
+			expect(() => api.live.breaker({ breaker: make() }, loader)).not.toThrow();
+			expect(() => api.live.breaker({ breaker: make() }, api.live.stream('declared-' + nextId++, loader, { access: isAdmin }))).not.toThrow();
+			expect(() => api.live.breaker({ breaker: make() }, api.live.rateLimit({ points: 5, window: 60000 }, loader))).not.toThrow();
+		}
+	});
+});
+
+// The order the declaration error asks for: the predicate outside the breaker.
+describe('live.scoped outside live.breaker', () => {
+	for (const state of ['healthy', 'broken', 'probing']) {
+		it(`refuses on every stream path before a ${state} breaker is asked, and lets an admitted caller reach it`, async () => {
+			const cb = circuit({ failureThreshold: 1, resetTimeout: state === 'probing' ? 20 : 60000 });
+			if (state !== 'healthy') cb.failure(new Error('backend down'));
+			if (state === 'probing') await vi.waitFor(() => expect(cb.state).toBe('probing'));
+			const failures = cb.failures;
+			const n = nextId++;
+			const reads = [];
+			const hooks = [];
+			let loads = 0;
+			const fallback = [{ id: 0, secret: 'S-fallback' }];
+			const guarded = () => api.live.scoped(isAdmin, api.live.breaker({ breaker: cb, fallback }, async () => { loads++; return [{ id: 1, secret: 'S-load' }]; }));
+			const replay = {
+				async seq() { reads.push('seq'); return 1; },
+				async since() { reads.push('since'); return [{ seq: 1, event: 'created', data: { id: 1, secret: 'S-replay' } }]; },
+				publish() {}
+			};
+			const buffered = 'outer-replay-' + n;
+			const versioned = 'outer-delta-' + n;
+			const stream = api.live.stream(versioned, guarded(), {
+				delta: {
+					version: async () => { hooks.push('version'); return 2; },
+					diff: async () => { hooks.push('diff'); return [{ id: 1, secret: 'S-diff' }]; },
+					fromSeq: async () => { hooks.push('fromSeq'); return [{ seq: 3, secret: 'S-bridge' }]; }
+				}
+			});
+			const rpc = api.live.scoped(isAdmin, api.live.breaker({ breaker: cb, fallback }, api.live(async () => { loads++; return { secret: 'S-rpc' }; })));
+			await start({ 'm/buffered': api.live.stream(buffered, guarded(), { replay: { size: 50 } }), 'm/versioned': stream, 'm/rpc': rpc }, { replay });
+			for (const method of ['guard', 'success', 'failure']) vi.spyOn(cb, method);
+
+			const client = await connect(guest);
+			expect((await subscribeStream(client, 'open/lobby')).ok).toBe(true);
+			const replies = [];
+			for (const [path, extra] of [
+				['m/buffered', {}], ['m/buffered', { seq: 0 }],
+				['m/versioned', {}], ['m/versioned', { version: 1 }], ['m/versioned', { version: 2 }], ['m/versioned', { seq: 0 }]
+			]) {
+				const reply = await subscribeStream(client, path, extra);
+				expect(reply, path + ' ' + JSON.stringify(extra)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+				replies.push(reply);
+			}
+			replies.push(await request(client, 'm/rpc'));
+			expect(replies.at(-1)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			const stranger = await connect(anonymous);
+			replies.push(await subscribeStream(stranger, 'm/versioned'), await request(stranger, 'm/rpc'));
+			expect(replies.slice(-2).map((r) => r.code)).toEqual(['UNAUTHENTICATED', 'UNAUTHENTICATED']);
+			expect(JSON.stringify(replies)).not.toContain('S-');
+			// Server code calling the same functions is refused the same way.
+			await expect(stream({ user: guest })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+			await expect(rpc({ user: guest })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+			await expect(api.__directCall('m/versioned', [], server.platform, { user: guest })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+			expect(reads).toEqual([]);
+			expect(hooks).toEqual([]);
+			expect(loads).toBe(0);
+			expect(subscribed).toEqual(['lobby']);
+			expect(await deliveredAfterPublish(client, buffered, 'S-live-buffered')).toBe(false);
+			expect(await deliveredAfterPublish(client, versioned, 'S-live-versioned')).toBe(false);
+			expect(cb.state).toBe(state);
+			expect(cb.failures).toBe(failures);
+			expect(cb.guard).not.toHaveBeenCalled();
+			expect(cb.success).not.toHaveBeenCalled();
+			expect(cb.failure).not.toHaveBeenCalled();
+
+			// An admitted caller is the one the breaker decides about; a probing
+			// breaker still has its probe for it.
+			const answer = await subscribeStream(await connect(admin), 'm/versioned');
+			if (state === 'broken') expect(answer).toMatchObject({ ok: true, data: fallback });
+			else expect(answer).toMatchObject({ ok: true, data: [{ id: 1, secret: 'S-load' }] });
+			expect(cb.state).toBe(state === 'broken' ? 'broken' : 'healthy');
+		});
+	}
+
+	it('refuses before a legacy isOpen breaker that is open', async () => {
+		const asked = [];
+		const breaker = { isOpen: () => { asked.push('isOpen'); return true; }, success: () => asked.push('success'), failure: () => asked.push('failure') };
+		const fallback = [{ id: 0, secret: 'S-fallback' }];
+		const stream = api.live.stream('legacy-open', api.live.scoped(isAdmin, api.live.breaker({ breaker, fallback }, async () => [{ id: 1 }])));
+		const rpc = api.live.scoped(isAdmin, api.live.breaker({ breaker, fallback }, api.live(async () => 'S-rpc')));
+		await start({ 'm/legacy': stream, 'm/legacy-rpc': rpc });
+		const client = await connect(guest);
+		expect(await subscribeStream(client, 'm/legacy')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await request(client, 'm/legacy-rpc')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		await expect(stream({ user: guest })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		expect(asked).toEqual([]);
+		expect(subscribed).toEqual([]);
+		expect(await subscribeStream(await connect(admin), 'm/legacy')).toMatchObject({ ok: true, data: fallback });
+		expect(asked).toEqual(['isOpen']);
+	});
+
+	it('leaves the breaker healthy after twenty refused subscribes and id-less frames, and checks an admitted call once', async () => {
+		const cb = circuit({ failureThreshold: 5 });
+		let checks = 0;
+		const guarded = api.live.stream('guarded', api.live.scoped((ctx) => { checks++; return isAdmin(ctx); }, api.live.breaker({ breaker: cb, fallback: [{ id: 0, secret: 'S-fallback' }] }, async () => [{ id: 1 }])));
+		await start({ 'm/guarded': guarded });
+		const client = await connect(guest);
+		for (let i = 0; i < 20; i++) expect(await subscribeStream(client, 'm/guarded')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		// A subscribe frame without an id gets no answer, and runs the same checks.
+		for (let i = 0; i < 6; i++) client.ws.send(JSON.stringify({ rpc: 'm/guarded', stream: true }));
+		await vi.waitFor(() => expect(checks).toBe(26));
+		expect(cb.state).toBe('healthy');
+		expect(cb.failures).toBe(0);
+		expect(subscribed).toEqual([]);
+		expect(JSON.stringify(client.rpcFrames)).not.toContain('S-fallback');
+		expect(await subscribeStream(await connect(admin), 'm/guarded')).toMatchObject({ ok: true, data: [{ id: 1 }] });
+		expect(checks).toBe(27);
+		expect(await guarded({ user: admin })).toEqual([{ id: 1 }]);
+		expect(checks).toBe(28);
+	});
+
+	it('does not count a reload under a revoked subscriber against the breaker, nor publish its fallback', async () => {
+		const cb = circuit({ failureThreshold: 2 });
+		let allow = true;
+		const reruns = [];
+		await start({
+			'm/report': api.live.stream('breaker-report', api.live.scoped((ctx) => {
+				if (ctx.rerun) reruns.push(ctx.rerun);
+				return allow && isAdmin(ctx);
+			}, api.live.breaker({ breaker: cb, fallback: [{ id: 0, secret: 'S-fallback' }] }, async () => [{ id: 1 }])), { staleAfterMs: 40 })
+		});
+		const client = await connect(admin);
+		expect(await subscribeStream(client, 'm/report')).toMatchObject({ ok: true, data: [{ id: 1 }] });
+		await vi.waitFor(() => expect(client.frames.some((f) => f.topic === 'breaker-report' && f.event === 'refreshed')).toBe(true));
+
+		allow = false;
+		let seen = reruns.length;
+		await vi.waitFor(() => expect(reruns.length).toBeGreaterThan(seen + 3));
+		expect(cb.state).toBe('healthy');
+		expect(cb.failures).toBe(0);
+
+		cb.failure(new Error('backend down'));
+		cb.failure(new Error('backend down'));
+		expect(cb.state).toBe('broken');
+		seen = reruns.length;
+		await vi.waitFor(() => expect(reruns.length).toBeGreaterThan(seen + 3));
+		expect(JSON.stringify(client.frames)).not.toContain('S-fallback');
+	});
+
+	it('fires no onSubscribe for a refused subscribe, and a raw wire subscribe after it is denied', async () => {
+		const joined = [];
+		await start({
+			'm/joined': api.live.stream('joined', api.live.scoped(isAdmin, api.live.breaker({ breaker: { isOpen: () => false } }, async () => [])), {
+				onSubscribe: (_ctx, topic) => { joined.push(topic); }
+			})
+		});
+		const client = await connect(guest);
+		expect((await subscribeStream(client, 'open/lobby')).ok).toBe(true);
+		expect(await subscribeStream(client, 'm/joined')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(joined).toEqual([]);
+		client.ws.send(JSON.stringify({ type: 'subscribe', topic: 'joined', ref: 1 }));
+		await vi.waitFor(() => expect(client.frames.some((f) => f.type === 'subscribe-denied' && f.topic === 'joined')).toBe(true));
+		expect(await deliveredAfterPublish(client, 'joined', 'S-joined')).toBe(false);
+		expect(await subscribeStream(await connect(admin), 'm/joined')).toMatchObject({ ok: true });
+		expect(joined).toEqual(['joined']);
 	});
 });

@@ -17,6 +17,7 @@
 
 export const REALTIME_ERROR_IDS = Object.freeze({
 	ALARM_STORE_CONTRACT: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
+	BREAKER_AROUND_SCOPED: 'REALTIME-ERR-BREAKER-AROUND-SCOPED',
 	INVALID_USER_ID: 'REALTIME-ERR-INVALID-USER-ID',
 	LIVE_RESOLVE: 'REALTIME-ERR-LIVE-RESOLVE',
 	UPLOAD_START_LIMIT: 'REALTIME-ERR-UPLOAD-START-LIMIT',
@@ -96,6 +97,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server/ctx.js']),
 		anchor: 'realtime-err-invalid-user-id',
 		help: 'docs/errors.md#realtime-err-invalid-user-id'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.BREAKER_AROUND_SCOPED,
+		code: 'VALIDATION',
+		event: 'breaker.declaration.scoped-inside',
+		messagePrefix: '[svelte-realtime] live.breaker() cannot wrap a live.scoped function',
+		cause: 'The function passed to `live.breaker(options, fn)` has a `live.scoped` layer in its wrapper chain: `fn` is a `live.scoped` function, a stream whose loader is one, or another wrapper such as `live.rateLimit`, `live.validated`, `live.lock`, `live.gate` or `pipe` around one. Wrappers run in the order they are declared, so the predicate would run only after the breaker admitted the call.',
+		consequence: 'The declaration throws when the module loads and no breaker is installed. Declared that way, a refused caller would count as a breaker failure, spend the probe of a probing breaker, and get the fallback once the breaker opened.',
+		automaticRecovery: 'None; the declaration has to change.',
+		nextAction: 'Declare the predicate outside the breaker, `live.scoped(predicate, live.breaker(options, fn))`, and for a stream `live.stream(topic, live.scoped(predicate, live.breaker(options, loader)))`. A caller the predicate refuses then never reaches the breaker.',
+		sources: Object.freeze(['src/server/breaker.js']),
+		anchor: 'realtime-err-breaker-around-scoped',
+		help: 'docs/errors.md#realtime-err-breaker-around-scoped'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.LIVE_RESOLVE,

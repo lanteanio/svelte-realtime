@@ -2154,7 +2154,7 @@ export const editOrgSettings = live.scoped(
 );
 ```
 
-Around a stream or a channel, `live.scoped` is a subscribe-time access check, the same as a stream's `access` option, run after any `access` the wrapped stream declares. The predicate gets the stream args, runs once per subscribe and runs before the socket joins the topic, so a refused subscriber gets `UNAUTHENTICATED` or `FORBIDDEN`, no subscription and no data: no loader result, channel answer, replay-buffer resume, `delta` answer or `delta.fromSeq` answer. A predicate that throws refuses too: a `LiveError` keeps its code, any other error answers `INTERNAL_ERROR`. Nested `live.scoped` layers check from the outermost in, and a loader wrapped in `live.scoped` and passed to `live.stream` is checked the same way, after the stream's `access`. A subscribe refusal does not reach the stream's `onError`. A background reload of the loader checks the predicate again under the subscriber it runs as; what it refuses is not published and goes to `onError`. `live.channel` has no `access` option, so this is how to gate one: `live.scoped((ctx) => ctx.user?.role === 'admin', live.channel('admin:alerts'))`.
+Around a stream or a channel, `live.scoped` is a subscribe-time access check, the same as a stream's `access` option, run after any `access` the wrapped stream declares. The predicate gets the stream args, runs once per subscribe and runs before the socket joins the topic, so a refused subscriber gets `UNAUTHENTICATED` or `FORBIDDEN`, no subscription and no data: no loader result, channel answer, replay-buffer resume, `delta` answer or `delta.fromSeq` answer. A predicate that throws refuses too: a `LiveError` keeps its code, any other error answers `INTERNAL_ERROR`. Nested `live.scoped` layers check from the outermost in, and a loader wrapped in `live.scoped` and passed to `live.stream` is checked the same way, after the stream's `access`. A subscribe refusal does not reach the stream's `onError`. A background reload of the loader checks the predicate again under the subscriber it runs as; what it refuses is not published and goes to `onError`. `live.channel` has no `access` option, so this is how to gate one: `live.scoped((ctx) => ctx.user?.role === 'admin', live.channel('admin:alerts'))`. With a [circuit breaker](#circuit-breaker) the predicate goes outside it, `live.scoped(predicate, live.breaker(options, fn))`; the other order is refused at declaration.
 
 ### Subscribe-denial codes on stream stores
 
@@ -2282,7 +2282,7 @@ live.rateLimits({
 });
 ```
 
-Resolution order per call: `exempt` -> per-handler `live.rateLimit(...)` wrapping (explicit wins over central) -> `overrides[path]` -> `default` -> none. Stream subscribes are not rate-limited by this primitive. Pass `null` to clear the registry.
+Resolution order per call: `exempt` -> a per-handler `live.rateLimit(...)` anywhere in the handler's wrapper chain, also below `live.validated` or `live.breaker` (explicit wins over central, and the call is charged once) -> `overrides[path]` -> `default` -> none. Stream subscribes are not rate-limited by this primitive. Pass `null` to clear the registry.
 
 ### Global rate limiting with Redis
 
@@ -2795,7 +2795,7 @@ export const items = live.stream('items',
 
 The wrapper calls the breaker's `guard()` before each operation, including recovery probes, and records successful or failed operations. Legacy breakers exposing `isOpen(): boolean` are also supported. Registration throws `VALIDATION` unless the breaker exposes a callable `guard()` or `isOpen()`; a `state` property alone is not sufficient. Both APIs may provide `success()` and `failure(error)` callbacks. Without a fallback, an open breaker returns `SERVICE_UNAVAILABLE` with a retry message. The optional `name` identifies the breaker in operator events (trimmed to 120 characters); it is never sent in that error response. One `breaker.open` operational event is emitted on the first refusal after registration or an admitted operation. Its `openObservedAt` is the epoch time when this wrapper observed a refusal, not the breaker's original trip time.
 
-If `fallback` is omitted and the circuit is open, the call throws `LiveError('SERVICE_UNAVAILABLE', ...)`.
+An authorization predicate goes outside the breaker: `live.scoped(predicate, live.breaker(options, fn))`, and for a stream `live.stream('items', live.scoped(predicate, live.breaker(options, loader)))`, so a caller the predicate refuses never reaches the breaker in any state and never gets the fallback. Wrappers run in the order they are declared, so `live.breaker` throws [`REALTIME-ERR-BREAKER-AROUND-SCOPED`](docs/errors.md#realtime-err-breaker-around-scoped) at declaration when a `live.scoped` layer is anywhere in the wrapper chain of `fn`. A scoped function that `fn` calls from its own body is not part of that chain: its refusal reaches the breaker like any other error `fn` throws.
 
 ---
 
