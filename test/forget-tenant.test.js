@@ -1,13 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { live, configureForget, configureWebhooks, pushHooks, _resetForget, _resetPushRegistry } from '../src/server.js';
+import * as Y from 'yjs';
+import { live, realtime, configureForget, configureWebhooks, pushHooks, __register, handleRpc, _resetForget, _resetPushRegistry, _resetCrdt, _prepareHmr } from '../src/server.js';
 import { _pushRegistry } from '../src/server/push.js';
+import { _crdtDecls } from '../src/server/crdt.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { state } from '../src/server/state.js';
+import { mockWs } from './helpers/mock-ws.js';
+import { mockPlatform } from './helpers/mock-platform.js';
+import { toArrayBuffer } from './helpers/encode.js';
 
 function reset() {
 	_resetForget();
 	_resetPushRegistry();
+	_resetCrdt();
 	_resetTenantResolver();
+	_prepareHmr();
 	configureWebhooks({ deadLetter: false });
 }
 beforeEach(reset);
@@ -78,5 +85,120 @@ describe('forget scope with configured tenant-qualified stores', () => {
 		configureForget({ platform: {}, hashKey: 'a'.repeat(32) });
 		register();
 		await expect(live.forget('member', {})).resolves.toMatchObject({ surfaces: { push: 1 } });
+	});
+});
+
+describe('forget cascade.crdt under tenancy', () => {
+	it('qualifies bare cascade.crdt names to tenantId so drop hits only that tenant\'s replica', async () => {
+		realtime({ tenant: (u) => u?.orgId ?? null });
+		const loaded = new Set(['@t/acme/notes:42', '@t/globex/notes:42', 'notes:42']);
+		const dropped = [];
+		_crdtDecls.set('decl-tenant', {
+			key: 'decl-tenant',
+			authority: {
+				drop(name) {
+					dropped.push(name);
+					return loaded.delete(name);
+				}
+			}
+		});
+
+		const res = await live.forget('alice', { tenantId: 'acme', cascade: { crdt: ['notes:42', 'notes:missing'] } });
+
+		expect(dropped).toEqual(['@t/acme/notes:42', '@t/acme/notes:missing']);
+		expect(res.ok).toBe(true);
+		expect(res.surfaces.crdtDocs).toBe(1);
+		expect(loaded.has('@t/acme/notes:42')).toBe(false);
+		expect(loaded.has('@t/globex/notes:42')).toBe(true);
+		expect(loaded.has('notes:42')).toBe(true);
+
+		// A second erasure when no replica is loaded in acme reports crdtDocs: 0
+		// without touching globex or the unscoped replica.
+		const again = await live.forget('alice', { tenantId: 'acme', cascade: { crdt: ['notes:42'] } });
+		expect(again.surfaces.crdtDocs).toBe(0);
+		expect(loaded.has('@t/globex/notes:42')).toBe(true);
+		expect(loaded.has('notes:42')).toBe(true);
+
+		// Explicit null scope drops only the unscoped replica.
+		const unscoped = await live.forget('alice', { tenantId: null, cascade: { crdt: ['notes:42'] } });
+		expect(unscoped.surfaces.crdtDocs).toBe(1);
+		expect(loaded.has('notes:42')).toBe(false);
+		expect(loaded.has('@t/globex/notes:42')).toBe(true);
+	});
+
+	it('refuses @t/-prefixed names in cascade.crdt before touching any surface', async () => {
+		realtime({ tenant: (u) => u?.orgId ?? null });
+		const dropped = [];
+		_crdtDecls.set('decl-prefix', {
+			key: 'decl-prefix',
+			authority: { drop(name) { dropped.push(name); return true; } }
+		});
+
+		await expect(live.forget('alice', { tenantId: 'acme', cascade: { crdt: ['@t/globex/notes:42'] } }))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(live.forget('alice', { tenantId: null, cascade: { crdt: ['@t/acme/notes:42'] } }))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		expect(dropped).toEqual([]);
+	});
+
+	it('drops a real live.doc tenant replica so a subsequent sync no longer returns forgotten content', async () => {
+		realtime({ tenant: (u) => u?.orgId ?? null });
+		const doc = live.doc({
+			topic: (_ctx, id) => 'notes:' + id,
+			topicArgs: 1,
+			guard: () => ({ read: true, write: true }),
+			persistOnEmpty: false
+		});
+		__register('ft/doc/__doc/sync', live.public(doc.__docSync), 'ft');
+		__register('ft/doc/__doc/update', live.public(doc.__docUpdate), 'ft');
+
+		const platform = mockPlatform();
+		const call = async (ws, rpc, args) => {
+			const id = 'ft-' + platform.sent.length + '-' + Math.random();
+			handleRpc(ws, toArrayBuffer({ rpc, id, args }), platform);
+			const end = Date.now() + 2000;
+			while (Date.now() < end) {
+				const found = platform.sent.find((f) => f.topic === '__rpc' && f.event === id);
+				if (found) return found.data;
+				await new Promise((r) => setTimeout(r, 5));
+			}
+			throw new Error('Timed out waiting for ' + rpc);
+		};
+
+		const acmeWs = mockWs({ id: 'alice', orgId: 'acme' });
+		const globexWs = mockWs({ id: 'bob', orgId: 'globex' });
+
+		expect((await call(acmeWs, 'ft/doc/__doc/sync', ['42', [], 1])).ok).toBe(true);
+		expect((await call(globexWs, 'ft/doc/__doc/sync', ['42', [], 1])).ok).toBe(true);
+
+		const acmeWrite = new Y.Doc();
+		acmeWrite.getMap('body').set('secret', 'alice-pii');
+		expect((await call(acmeWs, 'ft/doc/__doc/update', ['42', Array.from(Y.encodeStateAsUpdate(acmeWrite))])).ok).toBe(true);
+		acmeWrite.destroy();
+
+		const globexWrite = new Y.Doc();
+		globexWrite.getMap('body').set('secret', 'bob-data');
+		expect((await call(globexWs, 'ft/doc/__doc/update', ['42', Array.from(Y.encodeStateAsUpdate(globexWrite))])).ok).toBe(true);
+		globexWrite.destroy();
+
+		const res = await live.forget('alice', { tenantId: 'acme', cascade: { crdt: ['notes:42'] } });
+		expect(res.ok).toBe(true);
+		expect(res.surfaces.crdtDocs).toBe(1);
+
+		// A fresh acme sync sees no forgotten content; globex keeps its replica intact.
+		const acmeWs2 = mockWs({ id: 'carol', orgId: 'acme' });
+		const acmeAfter = await call(acmeWs2, 'ft/doc/__doc/sync', ['42', [], 1]);
+		expect(acmeAfter.ok).toBe(true);
+		const acmeDoc = new Y.Doc();
+		Y.applyUpdate(acmeDoc, Uint8Array.from(acmeAfter.data.diff));
+		expect(acmeDoc.getMap('body').toJSON()).toEqual({});
+		acmeDoc.destroy();
+
+		const globexAfter = await call(globexWs, 'ft/doc/__doc/sync', ['42', [], 2]);
+		expect(globexAfter.ok).toBe(true);
+		const globexDoc = new Y.Doc();
+		Y.applyUpdate(globexDoc, Uint8Array.from(globexAfter.data.diff));
+		expect(globexDoc.getMap('body').toJSON()).toEqual({ secret: 'bob-data' });
+		globexDoc.destroy();
 	});
 });

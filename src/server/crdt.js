@@ -271,7 +271,7 @@ function _crdtRelease(rec, ws, name) {
  * no other holder, since one that appeared since (a declaration whose
  * authority loaded later) holds only data written after the erasure. A
  * failed holder whose declaration is gone moves to `never`.
- * @param {string[]} names bare document topic names
+ * @param {string[]} names document topic keys (tenant-qualified when scoped)
  * @param {{ done: Set<string>, failed: Set<string>, never: Set<string>, known: Set<string>, scoped: boolean }} [holders]
  * @returns {number}
  */

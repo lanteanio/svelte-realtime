@@ -21,7 +21,7 @@ import { _IS_DEV } from './env.js';
 import { wallEpoch, monotonicNow, randomUuid, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _enterInFlight, _exitInFlight } from './lifecycle.js';
-import { _validTenantId, _tenantKey, _isTenancyEnabled } from './tenant.js';
+import { _validTenantId, _tenantKey, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './tenant.js';
 import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
 import { LiveError } from './live-error.js';
 import { createHash, createHmac, createSecretKey } from 'node:crypto';
@@ -510,15 +510,19 @@ function _reportJobUnrecorded(job, outcome) {
 
 /**
  * What is wrong with a cascade option, or null when it is valid: a boolean, or
- * an object whose optional `crdt` is an array of non-empty document names.
+ * an object whose optional `crdt` is an array of non-empty bare document names
+ * (without the internal `@t/` tenant prefix).
  * @param {unknown} cascade
- * @returns {'crdt' | 'shape' | null}
+ * @returns {'crdt' | 'crdt-prefix' | 'shape' | null}
  */
 function _cascadeProblem(cascade) {
 	if (typeof cascade === 'boolean') return null;
 	if (cascade === null || typeof cascade !== 'object') return 'shape';
 	const crdt = /** @type {any} */ (cascade).crdt;
-	if (crdt !== undefined && (!Array.isArray(crdt) || crdt.some((n) => typeof n !== 'string' || n.length === 0))) return 'crdt';
+	if (crdt !== undefined) {
+		if (!Array.isArray(crdt) || crdt.some((n) => typeof n !== 'string' || n.length === 0)) return 'crdt';
+		if (crdt.some((n) => n.startsWith(_TENANT_TOPIC_NS))) return 'crdt-prefix';
+	}
 	return null;
 }
 
@@ -570,6 +574,9 @@ const _liveForget = async function forget(userId, opts) {
 	const cascadeProblem = _cascadeProblem(cascade);
 	if (cascadeProblem === 'crdt') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt must be an array of non-empty document topic names');
+	}
+	if (cascadeProblem === 'crdt-prefix') {
+		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt names must be bare document names without the @t/ tenant prefix');
 	}
 	if (cascadeProblem === 'shape') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade must be a boolean or an object ({ crdt?: string[] })');
@@ -1155,7 +1162,8 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 		stopIfCancelled();
 		let dropped = 0;
 		try {
-			dropped = _purgeCrdtDocs(crdtDocs, holders?.get('crdtDocs'));
+			const scopedDocs = tenantId ? crdtDocs.map((name) => _tenantTopic(tenantId, name)) : crdtDocs;
+			dropped = _purgeCrdtDocs(scopedDocs, holders?.get('crdtDocs'));
 			doneSurfaces.push('crdtDocs');
 		} catch {
 			failedSurfaces.push('crdtDocs');
