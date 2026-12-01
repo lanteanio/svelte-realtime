@@ -884,7 +884,7 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 				replay: true,
 				// Reads a sensitive field (proving transform runs BEFORE redaction) and emits a new
 				// sensitive field (proving redaction runs AFTER transform).
-				transform: (row) => ({ id: row.id, amount: row.amount, hadJwt: Boolean(row.jwt), derived_secret: row.jwt }),
+				transform: (row) => ({ id: row.id, amount: row.amount, sawRawFlag: Boolean(row.jwt), derived_secret: row.jwt }),
 				piiRedact: true
 			}));
 			handleRpc(ws, toArrayBuffer({ rpc: 'wh/tr-replay', id: 's1', args: [], stream: true }), platform);
@@ -904,7 +904,7 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 			expect(replayWrites).toEqual([{
 				topic: 'wh-tr-replay',
 				event: 'created',
-				data: { id: 'e1', amount: 50, hadJwt: true }
+				data: { id: 'e1', amount: 50, sawRawFlag: true }
 			}]);
 			expect(replayWrites[0].data.jwt).toBeUndefined();
 			expect(replayWrites[0].data.derived_secret).toBeUndefined();
