@@ -63,7 +63,7 @@ import {
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from './error-registry.js';
-import { _createSubscribeHooks } from './server/subscribe-gate.js';
+import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
@@ -1104,6 +1104,7 @@ function _streamReleaseGeneration(ws) {
  */
 function _releaseStreamMembership(ws, topic) {
 	_streamReleases.set(ws, _streamReleaseGeneration(ws) + 1);
+	_forgetGuardedTopic(ws, topic);
 	let released = false;
 	try { released = releaseSubscription(ws, topic); } catch {}
 	if (!released) {
@@ -4270,6 +4271,7 @@ export function unsubscribe(ws, topic, { platform }) {
 
 function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant) {
 	forgetDeliverySubscription(ws, topic);
+	_forgetGuardedTopic(ws, topic);
 	const topicMap = _wsStreamOwners.get(ws);
 	if (!topicMap) return;
 	const owners = topicMap.get(topic);
@@ -4341,6 +4343,7 @@ const _firedUnsubscribes = new WeakMap();
  */
 export function close(ws, { platform, subscriptions }) {
 	forgetDeliverySubscription(ws);
+	_forgetGuardedTopic(ws);
 	if (state.metricsInstruments) _rpcClosedSockets.add(ws);
 	const topicMap = _wsStreamOwners.get(ws);
 	let user = null;

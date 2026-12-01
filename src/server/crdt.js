@@ -3,7 +3,7 @@ import { live } from '../server.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
 import { _resolveTenantTopic } from './tenant.js';
@@ -168,10 +168,12 @@ function _hasCrdtSyncOwner(ws, key, config) {
 
 /** @param {any} ctx @param {any} rec @param {string} name */
 function _unsubscribeCrdtTopic(ctx, rec, name) {
+	const topic = rec.prefix + name;
+	_forgetGuardedTopic(ctx.ws, topic);
 	if (ctx.platform && typeof ctx.platform.unsubscribe === 'function') {
-		try { ctx.platform.unsubscribe(ctx.ws, rec.prefix + name); } catch { /* freed handle */ }
+		try { ctx.platform.unsubscribe(ctx.ws, topic); } catch { /* freed handle */ }
 	} else if (typeof ctx.ws.unsubscribe === 'function') {
-		try { trackedUnsubscribe(ctx.ws, rec.prefix + name); } catch { /* freed handle */ }
+		try { trackedUnsubscribe(ctx.ws, topic); } catch { /* freed handle */ }
 	}
 }
 const MAX_DOC_MOUNTS = 128;

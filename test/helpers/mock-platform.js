@@ -45,11 +45,9 @@ export function mockPlatform() {
 		// legacy-adapter behavior delete p.subscribe before handleRpc.
 		subscribeHook: undefined,
 		async subscribe(ws, topic) {
-			// Like the adapter, a topic the socket already holds runs no hook.
-			if (ws.isSubscribed?.(topic)) {
-				try { ws.subscribe(topic); } catch { return 'CONNECTION_CLOSED'; }
-				return null;
-			}
+			// Like the adapter, a topic the socket already holds runs no hook
+			// and does not add a duplicate membership.
+			if (ws.isSubscribed?.(topic)) return null;
 			if (p.subscribeHook === undefined) {
 				// The default hooks decide synchronously, so the membership below
 				// still lands before the first await, as it always did here.

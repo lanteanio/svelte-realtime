@@ -34,7 +34,7 @@ function auditGate(ws, topic) {
 	return match ? match[1] === ws.getUserData().org : true;
 }
 
-async function start(options = {}) {
+async function start(options = {}, handlerOverrides = {}) {
 	__register('auditlog/feed', live.stream(
 		(ctx, org) => 'audit:' + org,
 		async (ctx, org) => AUDIT.filter((row) => row.org === org),
@@ -46,7 +46,8 @@ async function start(options = {}) {
 		{ merge: 'set' }
 	));
 	const hooks = realtime({ tenant: (user) => user.tenant ?? null, subscribe: auditGate, ...options });
-	server = await createTestServer({ handler: { ...hooks, upgrade() { return users.shift(); } } });
+	const extra = typeof handlerOverrides === 'function' ? handlerOverrides(hooks) : handlerOverrides;
+	server = await createTestServer({ handler: { ...hooks, ...extra, upgrade() { return users.shift(); } } });
 }
 
 async function connect(user) {
@@ -125,5 +126,54 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(await alice.wire('@t/acme/audit:acme')).toMatchObject({ type: 'subscribed' });
 		const anonymous = await connect({ id: 'anon' });
 		expect(await anonymous.wire('@t/acme/audit:acme')).toMatchObject({ type: 'subscribe-denied', reason: 'FORBIDDEN' });
+	});
+
+	it('refuses pre-existing wire membership admitted under an overriding direct subscribe hook', async () => {
+		// Old hook configuration: app spreads realtime() hooks and overrides
+		// `subscribe` with its own logical-topic gate directly, so wire topics
+		// bypass realtime()'s prefix stripping.
+		await start({ subscribe: undefined, authorizeWireSubscribe: false }, { subscribe: auditGate });
+		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
+		// Under the overriding hook, /^audit:(acme|globex)$/ does not match the
+		// wire topic, so the raw wire subscribe establishes pre-existing membership.
+		expect(await alice.wire('@t/acme/audit:globex')).toMatchObject({ type: 'subscribed' });
+		const denied = await alice.stream('auditlog/feed', 'globex');
+		expect(denied).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+		expect(JSON.stringify(alice.frames)).not.toContain('wire transfer');
+		// The unguarded membership was evicted synchronously on refusal.
+		server.platform.publish('@t/acme/audit:globex', 'created', { id: 'g2', org: 'globex', action: 'secret payout' });
+		await sleep(40);
+		expect(JSON.stringify(alice.frames)).not.toContain('secret payout');
+	});
+
+	it('refuses pre-existing server membership admitted in open() under an overriding direct subscribe hook', async () => {
+		await start({ subscribe: undefined }, (hooks) => ({
+			subscribe: auditGate,
+			async open(ws, ctx) {
+				hooks.open?.(ws, ctx);
+				await ctx.platform.subscribe(ws, '@t/acme/audit:globex');
+			}
+		}));
+		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
+		await sleep(20);
+		const denied = await alice.stream('auditlog/feed', 'globex');
+		expect(denied).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+		expect(JSON.stringify(alice.frames)).not.toContain('wire transfer');
+		server.platform.publish('@t/acme/audit:globex', 'created', { id: 'g3', org: 'globex', action: 'secret payout' });
+		await sleep(40);
+		expect(JSON.stringify(alice.frames)).not.toContain('secret payout');
+	});
+
+	it('admits a pre-existing membership granted through the realtime() subscribe hooks', async () => {
+		await start({}, (hooks) => ({
+			async open(ws, ctx) {
+				hooks.open?.(ws, ctx);
+				await ctx.platform.subscribe(ws, '@t/acme/audit:acme');
+			}
+		}));
+		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
+		await sleep(20);
+		const own = await alice.stream('auditlog/feed', 'acme');
+		expect(own).toMatchObject({ ok: true, topic: '@t/acme/audit:acme', data: [{ id: 'a1', org: 'acme', action: 'login' }] });
 	});
 });

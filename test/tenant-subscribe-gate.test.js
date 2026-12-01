@@ -6,7 +6,7 @@
 // A tenant-scoped server subscribe that the hooks never saw fails closed.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { live, realtime, __register, handleRpc } from '../src/server.js';
+import { live, realtime, __register, handleRpc, unsubscribe } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -195,5 +195,76 @@ describe('a tenant-scoped stream subscribe the hooks never saw', () => {
 		handleRpc(anonymous, toArrayBuffer({ rpc: path, id: 's2', args: ['public'], stream: true }), bare);
 		await flush();
 		expect(bare.sent[0].data).toMatchObject({ ok: true, topic: 'audit:public' });
+	});
+
+	it('refuses pre-existing membership admitted outside the realtime() hooks, evicts it, and runs no loader', async () => {
+		realtime({ tenant: (user) => user.org ?? null });
+		const { path, loads } = declare();
+		const platform = mockPlatform();
+		platform.subscribeHook = null;
+		const ws = mockWs({ id: 'a', org: 'acme' });
+		ws.subscribe('@t/acme/audit:globex');
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			handleRpc(ws, toArrayBuffer({ rpc: path, id: 's1', args: ['globex'], stream: true }), platform);
+			await flush();
+			expect(platform.sent[0].data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+			expect(ws.getTopics()).toEqual([]);
+			expect(loads).toEqual([]);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('does not record guard provenance when the application subscribe gate denies', async () => {
+		const gate = auditGate();
+		const hooks = realtime({ tenant: (user) => user.org ?? null, subscribe: gate });
+		const { path, loads } = declare();
+		const platform = mockPlatform();
+		platform.subscribeHook = hooks.subscribe;
+		const ws = mockWs({ id: 'a', org: 'acme' });
+
+		expect(await hooks.subscribe(ws, '@t/acme/audit:globex', { platform })).toBe(false);
+		// Simulate an unguarded membership sneaking in after the gate denied.
+		ws.subscribe('@t/acme/audit:globex');
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			handleRpc(ws, toArrayBuffer({ rpc: path, id: 's1', args: ['globex'], stream: true }), platform);
+			await flush();
+			expect(platform.sent[0].data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+			expect(ws.getTopics()).toEqual([]);
+			expect(loads).toEqual([]);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('forgets guard provenance on unsubscribe so a later unguarded membership is refused', async () => {
+		const hooks = realtime({ tenant: (user) => user.org ?? null, subscribe: auditGate() });
+		const { path, loads } = declare();
+		const platform = mockPlatform();
+		platform.subscribeHook = hooks.subscribe;
+		const ws = mockWs({ id: 'a', org: 'acme' });
+
+		handleRpc(ws, toArrayBuffer({ rpc: path, id: 's1', args: ['acme'], stream: true }), platform);
+		await flush();
+		expect(platform.sent[0].data).toMatchObject({ ok: true, topic: '@t/acme/audit:acme' });
+
+		ws.unsubscribe('@t/acme/audit:acme');
+		unsubscribe(ws, '@t/acme/audit:acme', { platform });
+
+		// Re-add membership directly without passing the realtime() hooks.
+		platform.subscribeHook = null;
+		ws.subscribe('@t/acme/audit:acme');
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			handleRpc(ws, toArrayBuffer({ rpc: path, id: 's2', args: ['acme'], stream: true }), platform);
+			await flush();
+			expect(platform.sent[1].data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+			expect(ws.getTopics()).toEqual([]);
+			expect(loads).toEqual(['acme']);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });

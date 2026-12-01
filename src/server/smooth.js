@@ -3,7 +3,7 @@ import { live } from '../server.js';
 import { monotonicNow, wallEpoch, setTimer, clearTimer, setImmediateTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
-import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe } from './subscribe-gate.js';
+import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _setResponseFence } from './response-fence.js';
 import { _subscribeTracked, releaseSubscription } from './membership.js';
@@ -1191,6 +1191,7 @@ function _updateCellSubs(rec, identity, ws, x, y) {
 	}
 	for (const ck of cur) {
 		if (!keep.has(ck)) {
+			_forgetGuardedTopic(ws, cells.prefix + ck);
 			if (typeof platform.unsubscribe === 'function') platform.unsubscribe(ws, cells.prefix + ck);
 			cur.delete(ck);
 		}
@@ -1282,6 +1283,7 @@ function _smoothSyncPlacement(rec, identity, ws, place, valid) {
 			if (current) for (const cell of current) {
 				if (before && before.has(cell)) continue;
 				const topic = cells.prefix + cell;
+				_forgetGuardedTopic(ws, topic);
 				let released = false;
 				try { released = releaseSubscription(ws, topic); } catch { /* freed handle */ }
 				if (!released) try { ws.unsubscribe(topic); } catch { /* freed handle */ }
@@ -3837,6 +3839,7 @@ export const _smoothRegister = function smooth(config) {
 				if (!join.retained && ctx.ws && !_smoothClosedWs.has(ctx.ws)) {
 					// Rollback releases this reservation without revoking another
 					// subscribe still awaiting its independent admission hook.
+					_forgetGuardedTopic(ctx.ws, rec.wireTopic);
 					let released = false;
 					try { released = releaseSubscription(ctx.ws, rec.wireTopic); } catch { /* freed handle */ }
 					if (!released) {
