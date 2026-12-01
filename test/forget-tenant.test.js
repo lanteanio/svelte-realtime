@@ -270,13 +270,14 @@ describe('forget cascade.crdt under tenancy', () => {
 		});
 
 		const crdt = ['notes:a', 'notes:b'];
-		await expect(live.forget('alice', { tenantId: 'acme', cascade: { crdt } }))
-			.rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		const err = await live.forget('alice', { tenantId: 'acme', cascade: { crdt } }).catch((e) => e);
+		expect(err).toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(typeof err.job).toBe('string');
 		expect(calls).toEqual(['@t/acme/notes:a', '@t/acme/notes:b']);
 
 		// Even if caller mutates crdt before retry, local job keeps its snapshot.
 		crdt[0] = '@t/globex/notes:evil';
-		const resumed = await resumeForgetJobs();
+		const resumed = await resumeForgetJobs({ id: err.job });
 		expect(resumed.completed).toBe(1);
 		// Retry drops ONLY the failed doc '@t/acme/notes:a' (no double prefix, no re-drop of notes:b).
 		expect(calls).toEqual(['@t/acme/notes:a', '@t/acme/notes:b', '@t/acme/notes:a']);

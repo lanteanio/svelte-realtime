@@ -526,14 +526,14 @@ function _validateCascade(cascade) {
 	if (crdt !== undefined) {
 		if (!Array.isArray(crdt)) return { problem: 'crdt', value: false };
 		/** @type {string[]} */
-		const names = new Array(crdt.length);
+		const names = [];
 		let hasPrefix = false;
 		for (let i = 0; i < crdt.length; i++) {
 			if (!(i in crdt)) return { problem: 'crdt', value: false };
 			const name = crdt[i];
 			if (typeof name !== 'string' || name.length === 0) return { problem: 'crdt', value: false };
 			if (name.startsWith(_TENANT_TOPIC_NS)) hasPrefix = true;
-			names[i] = name;
+			names.push(name);
 		}
 		if (hasPrefix) return { problem: 'crdt-prefix', value: false };
 		copy.crdt = names;
