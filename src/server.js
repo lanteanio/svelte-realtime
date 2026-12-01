@@ -3541,9 +3541,9 @@ live.scoped = function scoped(predicate, fn) {
 			[{ owner: wrapper, predicate }, ...(innerChecks || [])]
 		);
 		if (/** @type {any} */ (fn).__isFlag) {
-			/** @type {any} */ (wrapper).get = /** @type {any} */ (fn).get;
-			/** @type {any} */ (wrapper).set = /** @type {any} */ (fn).set;
-			/** @type {any} */ (wrapper).getLatest = /** @type {any} */ (fn).getLatest;
+			if (typeof (/** @type {any} */ (fn).get) === 'function') /** @type {any} */ (wrapper).get = /** @type {any} */ (fn).get;
+			if (typeof (/** @type {any} */ (fn).set) === 'function') /** @type {any} */ (wrapper).set = /** @type {any} */ (fn).set;
+			if (typeof (/** @type {any} */ (fn).getLatest) === 'function') /** @type {any} */ (wrapper).getLatest = /** @type {any} */ (fn).getLatest;
 		}
 	} else if (/** @type {any} */ (fn).__isAggregate && /** @type {any} */ (fn).__windowStreams) {
 		// Windowed aggregate root: propagate the predicate onto every per-window
@@ -3628,7 +3628,9 @@ function _leadingScopedLoaderChecks(fn, primitive = 'live.stream()') {
 			if (sawNonScoped) {
 				const hint = primitive === 'live.stream()'
 					? ': move live.scoped() outermost (live.stream(topic, live.scoped(predicate, wrapper(loader)))) or, when the predicate needs validated input, validate with the stream args option (live.stream(topic, live.scoped(predicate, loader), { args: schema })), which runs before the subscribe filter'
-					: ' (' + primitive + '): move live.scoped() outermost so it leads the loader chain or wraps the stream declaration';
+					: primitive === 'live.room()'
+						? ' (live.room()): move live.scoped() outermost on init or gate the room with its guard option'
+						: ' (' + primitive + '): move live.scoped() outermost so it leads the loader chain or wraps the stream declaration';
 				throw new LiveError(
 					realtimeErrorCode(REALTIME_ERROR_IDS.SCOPED_BELOW_WRAPPER),
 					realtimeErrorMessage(REALTIME_ERROR_IDS.SCOPED_BELOW_WRAPPER, hint)

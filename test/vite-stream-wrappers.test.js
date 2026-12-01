@@ -52,8 +52,12 @@ const cases = [
 	['live.public(live.channel)', `live.public(live.channel('c1', { merge: 'latest' }))`, `live.channel('c1', { merge: 'latest' })`],
 	['live.gate(pred, live.channel)', `live.gate(() => true, live.channel('c2'))`, `live.channel('c2')`],
 	['live.public(live.derived)', `live.public(live.derived(['src'], async () => 1))`, `live.derived(['src'], async () => 1)`],
+	['live.scoped(pred, live.derived)', `live.scoped((ctx) => !!ctx.user, live.derived(['src'], async () => 1))`, `live.derived(['src'], async () => 1)`],
+	['live.scoped(pred, dynamic live.derived)', `live.scoped((ctx, id) => !!ctx.user, live.derived((id) => ['src:' + id], async (ctx, id) => id))`, `live.derived((id) => ['src:' + id], async (ctx, id) => id)`],
 	['live.public(live.flag)', `live.public(live.flag('f1', false))`, `live.flag('f1', false)`],
+	['live.scoped(pred, live.flag)', `live.scoped((ctx) => !!ctx.user, live.flag('f2', false))`, `live.flag('f2', false)`],
 	['live.public(live.aggregate)', `live.public(live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n1' }))`, `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n1' })`],
+	['live.scoped(pred, live.aggregate)', `live.scoped((ctx) => !!ctx.user, live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n2' }))`, `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n2' })`],
 	['live.public(live.gate(pred, live.stream))', `live.public(live.gate(() => true, live.stream('t4', async () => [])))`, `live.stream('t4', async () => [])`]
 ];
 
@@ -125,15 +129,35 @@ describe('codegen for wrapped streams', () => {
 		expect(warns.filter((w) => w.includes('_guard'))).toEqual([]);
 	});
 
-	for (const wrapper of ['live.gate', 'live.scoped']) {
-		for (const kind of [`live.derived(['src'], async () => 1)`, `live.flag('f2', false)`, `live.aggregate('o', { n: { init: () => 0, reduce: (n) => n } }, { topic: 'n2' })`]) {
-			it(`${wrapper} around ${kind.slice(0, kind.indexOf('('))} fails the build with a clear message`, () => {
-				setup({ 'bad.js': header + `export const feed = ${wrapper}(() => true, ${kind});\n` });
-				const plugin = createPlugin();
-				expect(() => plugin.load('\0live:bad', { ssr: false })).toThrow(/'feed' wraps live\.\w+\(\) in live\.(gate|scoped)\(\).*Export the live\.\w+\(\) itself/s);
-				expect(() => plugin.load('\0live:__registry', { ssr: true })).toThrow(/'feed' wraps/);
-			});
-		}
+	it('live.scoped around a windowed live.aggregate generates what the unwrapped declaration generates', () => {
+		const winDecl = `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'wagg', windows: { all: { type: 'lifetime' } } })`;
+		setup({
+			'wrapped.js': header + `export const feed = live.scoped((ctx) => !!ctx.user, ${winDecl});\n`,
+			'plain.js': header + `export const feed = ${winDecl.replace("'wagg'", "'waggp'")};\n`
+		});
+		const plugin = createPlugin();
+		const norm = (s, mod) => s.replaceAll(mod + '/', 'M/').replaceAll(mod + '.js', 'M.js').replace(/"[^"]*M\.js"/g, '""');
+		expect(norm(code(plugin.load('\0live:wrapped', { ssr: false })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: false })), 'plain'));
+		expect(norm(code(plugin.load('\0live:wrapped', { ssr: true })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: true })), 'plain'));
+		const registry = code(plugin.load('\0live:__registry', { ssr: true })).split('\n');
+		const reg = (mod) => registry.filter((l) => l.includes(mod + '/feed') || l.includes(mod + '.js')).map((l) => norm(l, mod)).sort();
+		expect(reg('wrapped')).toEqual(reg('plain'));
+		const dts = _generateTypeDeclarations(liveDir, 'src/live');
+		const block = (mod) => {
+			const start = dts.indexOf(`declare module "$live/${mod}"`);
+			const end = dts.indexOf('\n}', start);
+			return dts.slice(start, end).split('\n').filter((l) => /\bfeed\b/.test(l)).join('\n');
+		};
+		expect(block('wrapped')).toBe(block('plain'));
+	});
+
+	for (const kind of [`live.derived(['src'], async () => 1)`, `live.flag('f2', false)`, `live.aggregate('o', { n: { init: () => 0, reduce: (n) => n } }, { topic: 'n2' })`]) {
+		it(`live.gate around ${kind.slice(0, kind.indexOf('('))} fails the build with a clear message`, () => {
+			setup({ 'bad.js': header + `export const feed = live.gate(() => true, ${kind});\n` });
+			const plugin = createPlugin();
+			expect(() => plugin.load('\0live:bad', { ssr: false })).toThrow(/'feed' wraps live\.\w+\(\) in live\.gate\(\).*Export the live\.\w+\(\) itself/s);
+			expect(() => plugin.load('\0live:__registry', { ssr: true })).toThrow(/'feed' wraps/);
+		});
 	}
 
 	it('ignores wrapped declarations inside comments and strings', () => {

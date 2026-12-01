@@ -2903,7 +2903,7 @@ export namespace live {
 		topic: string,
 		initialValue?: V,
 		options?: { replay?: boolean | { size?: number } }
-	): Function & { set(value: V): any; get(): V; getLatest(): Promise<V> };
+	): ((ctx: LiveContext, ...args: any[]) => Promise<V>) & { set(value: V): any; get(): V; getLatest(): Promise<V> };
 
 	/**
 	 * Create a real-time incremental aggregation over a source topic.
@@ -3031,7 +3031,7 @@ export namespace live {
 			 */
 			privacy?: AggregatePrivacyConfig;
 		}
-	): Function;
+	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
 
 	/**
 	 * Create a server-side reactive side effect.
@@ -3523,6 +3523,9 @@ export namespace live {
 	 * or windowed), or leading the loader of `live.stream`, `live.derived`,
 	 * `live.room({ init })`, or `live.multiplayer({ init })`, the predicate is a
 	 * subscribe-time access check, run after any stream `access` or room `guard`.
+	 * On `live.room` / `live.multiplayer`, a scoped `init` gates the room's data
+	 * stream only; use the room's `guard` option to gate sub-streams (`:presence`,
+	 * `:cursors`, `:owner`, `:reactions`, `:rooms`) and actions as well.
 	 * It runs once per subscribe with the stream args, before the socket joins
 	 * the topic, so a refused subscribe gets no subscription, attach frame,
 	 * derived activation, or data (no loader result, channel, replay, delta or

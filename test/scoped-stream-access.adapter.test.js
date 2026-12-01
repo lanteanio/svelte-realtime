@@ -1207,6 +1207,158 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
 		expect(() => api.live.room({ topic: () => 'r', init: api.live.room({ topic: () => 'r-in-r', init: fn }) }))
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
+		// live.breaker refuses wrapping a derived stream or room data stream with scoped loader.
+		expect(() => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.derived(['src'], api.live.scoped(isAdmin, fn))))
+			.toThrow(/REALTIME-ERR-BREAKER-AROUND-SCOPED/);
+		expect(() => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.room({ topic: () => 'r-brk', init: api.live.scoped(isAdmin, fn) }).__dataStream))
+			.toThrow(/REALTIME-ERR-BREAKER-AROUND-SCOPED/);
+	});
+
+	it('supports outer live.scoped around static and dynamic live.derived and re-checks dynamic recompute after revocation', async () => {
+		let staticVal = 1;
+		let staticPredCalls = 0;
+		const outerStatic = api.live.scoped((ctx) => { staticPredCalls++; return isAdmin(ctx); }, api.live.derived(['outer-s'], async () => ({ v: staticVal })));
+
+		let dynVal = 10;
+		let allowAdmin = true;
+		let dynPredCalls = 0;
+		const outerDyn = api.live.scoped(
+			(ctx, key) => { dynPredCalls++; return allowAdmin && isAdmin(ctx) && key === 'vip'; },
+			api.live.derived((key) => ['outer-d:' + key], async (_ctx, key) => ({ key, v: dynVal }))
+		);
+
+		let innerDynVal = 100;
+		let allowInner = true;
+		const innerDyn = api.live.derived(
+			(key) => ['inner-d:' + key],
+			api.live.scoped((ctx) => allowInner && isAdmin(ctx), async (_ctx, key) => ({ key, v: innerDynVal }))
+		);
+
+		api.__registerDerived('m/outer-static', outerStatic);
+		api.__registerDerived('m/outer-dyn', outerDyn);
+		api.__registerDerived('m/inner-dyn-rev', innerDyn);
+		await start({ 'm/outer-static': outerStatic, 'm/outer-dyn': outerDyn, 'm/inner-dyn-rev': innerDyn });
+		api._activateDerived(server.platform);
+
+		const refused = await connect(guest);
+		expect(await subscribeStream(refused, 'm/outer-static', { attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await subscribeStream(refused, 'm/outer-dyn', { args: ['vip'], attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(subscribed).toEqual([]);
+
+		const allowed = await connect(admin);
+		staticPredCalls = 0;
+		expect(await subscribeStream(allowed, 'm/outer-static')).toMatchObject({ ok: true, data: { v: 1 } });
+		expect(staticPredCalls).toBe(1);
+		staticVal = 2;
+		server.platform.publish('outer-s', 'updated', {});
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === 'm/outer-static' && f.data?.v === 2)).toBe(true));
+
+		dynPredCalls = 0;
+		const outerReply = await subscribeStream(allowed, 'm/outer-dyn', { args: ['vip'] });
+		expect(outerReply).toMatchObject({ ok: true, data: { key: 'vip', v: 10 } });
+		expect(dynPredCalls).toBe(1);
+
+		const innerReply = await subscribeStream(allowed, 'm/inner-dyn-rev', { args: ['vip'] });
+		expect(innerReply).toMatchObject({ ok: true, data: { key: 'vip', v: 100 } });
+
+		// Revoke access before source publishes: neither outer nor inner dynamic derived publishes revoked data.
+		allowAdmin = false;
+		allowInner = false;
+		dynVal = 999;
+		innerDynVal = 999;
+		expect((await subscribeStream(allowed, 'open/lobby')).ok).toBe(true);
+		server.platform.publish('outer-d:vip', 'updated', {});
+		server.platform.publish('inner-d:vip', 'updated', {});
+		await new Promise((r) => setTimeout(r, 40));
+		expect(allowed.frames.some((f) => f.topic === outerReply.topic && f.data?.v === 999)).toBe(false);
+		expect(allowed.frames.some((f) => f.topic === innerReply.topic && f.data?.v === 999)).toBe(false);
+	});
+
+	it('leaves presence, owner, and rooms enumeration untouched when live.room({ init: live.scoped(...) }) refuses, and gates flag replay and nested windowed aggregates', async () => {
+		const room = api.live.room({
+			topic: (_ctx, id) => 'full-room:' + id,
+			init: api.live.scoped(isAdmin, async (_ctx, id) => [{ id }]),
+			presence: (ctx) => ({ name: ctx.user?.id }),
+			owner: true,
+			enumerable: true
+		});
+
+		const replayReads = [];
+		const replay = {
+			async seq() { replayReads.push('seq'); return 1; },
+			async since(topic, after) {
+				replayReads.push(['since', topic, after]);
+				return [{ seq: 1, event: 'set', data: 'S-flag-replayed' }];
+			},
+			publish() {}
+		};
+		const flagTopic = 'flag-replayed-' + nextId++;
+		const flag = api.live.scoped(isAdmin, api.live.flag(flagTopic, 'default'));
+
+		const winOrder = [];
+		let singlePredCalls = 0;
+		let winPredCalls = 0;
+		const singleAgg = api.live.scoped((ctx) => { singlePredCalls++; return isAdmin(ctx); }, api.live.aggregate(
+			'agg-src-s2',
+			{ total: { init: () => 0, reduce: (n) => n + 1 } },
+			{ topic: 'agg-out-s2' }
+		));
+		const nestedWinAgg = api.live.scoped(
+			(ctx) => { winOrder.push('outer'); winPredCalls++; return ctx.user?.id !== 'blocked'; },
+			api.live.scoped(
+				(ctx) => { winOrder.push('inner'); return isAdmin(ctx); },
+				api.live.aggregate('agg-src-w2', { total: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'agg-out-w2', windows: { all: { type: 'lifetime' } } })
+			)
+		);
+
+		api.__registerAggregate('m/agg-s2', singleAgg);
+		api.__registerAggregate('m/agg-w2', nestedWinAgg);
+		await start({
+			'r/full/__data': room.__dataStream,
+			'r/full/__presence': room.__presenceStream,
+			'r/full/__owner': room.__ownerStream,
+			'r/full/__rooms': room.__roomsStream,
+			'm/flag-replay': flag,
+			'm/agg-s2': singleAgg,
+			'm/agg-w2/__window/all': nestedWinAgg.__windowStreams.all
+		}, { replay });
+		api._activateDerived(server.platform);
+
+		const observer = await connect(admin);
+		expect(await subscribeStream(observer, 'r/full/__rooms')).toMatchObject({ ok: true, data: [] });
+		const refused = await connect(guest);
+		expect(await subscribeStream(refused, 'r/full/__data', { args: ['r1'], attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		// Presence, owner, and rooms enumeration remain empty after the refused join.
+		expect(await subscribeStream(observer, 'r/full/__presence', { args: ['r1'] })).toMatchObject({ ok: true, data: [] });
+		expect(await subscribeStream(observer, 'r/full/__owner', { args: ['r1'] })).toMatchObject({ ok: true, data: { key: null, reason: null } });
+		expect(observer.frames.filter((f) => f.topic === room.__roomsStream.__streamTopic)).toEqual([]);
+
+		// Flag with default replay refuses before reading platform.replay.since.
+		expect(await subscribeStream(refused, 'm/flag-replay', { attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(replayReads).toEqual([]);
+		expect(await subscribeStream(observer, 'm/flag-replay')).toMatchObject({ ok: true, data: 'S-flag-replayed' });
+		expect(replayReads.length).toBeGreaterThan(0);
+
+		// Single-state and nested windowed aggregates check UNAUTHENTICATED, attach, outer->inner order, and single pred evaluation.
+		const stranger = await connect(anonymous);
+		expect(await subscribeStream(stranger, 'm/agg-s2', { attach: true })).toMatchObject({ ok: false, code: 'UNAUTHENTICATED' });
+		expect(await subscribeStream(stranger, 'm/agg-w2/__window/all', { attach: true })).toMatchObject({ ok: false, code: 'UNAUTHENTICATED' });
+		expect(stranger.rpcFrames.some((f) => f.data?.attach === true)).toBe(false);
+
+		winOrder.length = 0;
+		expect(await subscribeStream(await connect({ id: 'blocked', role: 'admin' }), 'm/agg-w2/__window/all')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(winOrder).toEqual(['outer']);
+
+		singlePredCalls = 0;
+		winPredCalls = 0;
+		winOrder.length = 0;
+		expect(await subscribeStream(observer, 'm/agg-s2')).toMatchObject({ ok: true, data: { total: 0 } });
+		expect(await subscribeStream(observer, 'm/agg-w2/__window/all')).toMatchObject({ ok: true, data: { total: 0 } });
+		expect(singlePredCalls).toBe(1);
+		expect(winPredCalls).toBe(1);
+		expect(winOrder).toEqual(['outer', 'inner']);
+		server.platform.publish('agg-src-w2', 'created', { id: 1 });
+		await vi.waitFor(() => expect(observer.frames.some((f) => f.topic === 'agg-out-w2:all' && f.data?.total === 1)).toBe(true));
 	});
 });
 

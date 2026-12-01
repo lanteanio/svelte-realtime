@@ -1460,11 +1460,11 @@ function _streamWrapperCuts(scan, file) {
 		}
 		const kind = _STREAM_KIND_RE.exec(scan.slice(pos, pos + 32));
 		if (!kind) continue;
-		const wrapping = wrappers.find((w) => w !== 'public');
+		const wrapping = wrappers.find((w) => w !== 'public' && w !== 'scoped');
 		if (wrapping && kind[1] !== 'stream' && kind[1] !== 'channel') {
 			throw new Error(
 				`[svelte-realtime] ${file ? file + ': ' : ''}'${name}' wraps live.${kind[1]}() in live.${wrapping}(), which cannot be registered as a ${kind[1]}. ` +
-				`Export the live.${kind[1]}() itself and gate access with the module _guard.\n  See: https://svti.me/streams`
+				`Export the live.${kind[1]}() itself and gate access with live.scoped() or the module _guard.\n  See: https://svti.me/streams`
 			);
 		}
 		all.push(...cuts);
