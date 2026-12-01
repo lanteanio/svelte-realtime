@@ -48,7 +48,7 @@ The dedicated Kit 2 cold-optimization run renders a server route that calls a st
 `.load()` before and after the SSR optimizer discovers a late dependency. The
 report records the changed dependency URL hash and the rebuilt entry's file
 hash. The hooks-reload matrix starts its own Vite server so its first edit has a clean registry.
-The Vite 5 run resolves the live handler, edits its shared state module,
+The Vite 5 run checks both the cron registry size and fresh scheduled ticks after adding and removing an unrelated live file. It also resolves the live handler, edits its shared state module,
 and checks that HTTP and WebSocket both return the same new instance ID.
 
 The runner uses each fixture's own Vite binary and an OS-assigned port.

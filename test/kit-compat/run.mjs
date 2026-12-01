@@ -578,6 +578,15 @@ async function runFixture() {
 			await sameState((await after.json()).count, count, 'HTTP reads another count');
 			return count;
 		}
+		// Read a separate, unchanged live module after each edit. A callable RPC
+		// alone does not establish that its scheduled callback is still running.
+		async function scheduledTick() {
+			const first = await freshRpc('scheduling/status', result => result.ok);
+			const next = await freshRpc('scheduling/status', result => result.ok &&
+				result.data.instance === first.data.instance && result.data.jobs === 2 && result.data.ticks > first.data.ticks);
+			return next.data;
+		}
+		if (viteMajor === '5') report.cronFileChanges = { before: await scheduledTick() };
 		await check('new live files share HTTP and WebSocket state', async () => {
 			await assert.rejects(readFile(addedFile), { code: 'ENOENT' });
 			ownsAddedFile = true;
@@ -587,11 +596,17 @@ async function runFixture() {
 			const count = await sharedStores(addedAt);
 			await sameState((await rpc('extra/read')).data, count, 'the new live file reads another count');
 		});
+		if (viteMajor === '5') await check('existing cron jobs fire after adding a live file', async () => {
+			report.cronFileChanges.added = await scheduledTick();
+		});
 		await check('removed live files unregister without splitting state', async () => {
 			const removedAt = Date.now();
 			await unlink(addedFile);
 			await waitForRpc('extra/read', result => result.ok === false && result.code === UNREGISTERED);
 			await sharedStores(removedAt);
+		});
+		if (viteMajor === '5') await check('existing cron jobs fire after removing a live file', async () => {
+			report.cronFileChanges.removed = await scheduledTick();
 		});
 		// The adapter closes connections when it reloads the hooks, which can
 		// land after the reload a check waited for, so each call may reconnect.
