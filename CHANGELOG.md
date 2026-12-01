@@ -19,6 +19,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** Call `ctx.publishBatched(messages, options)` with logical topic names.
   - **Requires:** This release and an adapter platform with `publishBatched` for wire batching.
   - **Compatibility:** Additive. Existing batch and collector calls retain their behavior.
+  - **Detail:** [Added engineering detail](#added).
 - **Added: application subscription hooks in tests.** Applications can pass their WebSocket hook exports to `createTestEnv({ hooks })` to check which stream subscriptions a user receives, verify which topic their gate passes to a plugin, and catch missing tenant hook exports before starting a WebSocket server.
   - **Affects:** Application test suites using `svelte-realtime/testing`.
   - **Action:** Pass the application's hook exports to exercise its subscription policy.
