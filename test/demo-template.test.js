@@ -6,11 +6,28 @@ import { tmpdir } from 'node:os';
 import { checkoutDemoTemplate } from '../src/cli-utils.js';
 
 const directories = [];
-const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// Each fixture owns its repositories and an empty global config file (avoiding
+// os.devNull, which Git for Windows rejects as \\.\nul). Inherited index, hook,
+// signing or author settings from the invoking environment must not affect it.
+const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')));
+const gitWith = (env) => (args, cwd) => execFileSync('git', args, {
+	cwd, env, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+}).trim();
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 function fixture() {
 	const root = mkdtempSync(join(tmpdir(), 'realtime-demo-pin-'));
 	directories.push(root);
+	const emptyConfig = join(root, 'empty.gitconfig');
+	writeFileSync(emptyConfig, '');
+	const git = gitWith({
+		...baseEnv,
+		GIT_CONFIG_NOSYSTEM: '1',
+		GIT_CONFIG_GLOBAL: emptyConfig,
+		GIT_AUTHOR_NAME: 'Template fixture',
+		GIT_AUTHOR_EMAIL: 'template@example.invalid',
+		GIT_COMMITTER_NAME: 'Template fixture',
+		GIT_COMMITTER_EMAIL: 'template@example.invalid'
+	});
 	const repository = join(root, 'upstream');
 	git(['init', '--initial-branch=main', repository]);
 	const commit = text => {
@@ -19,16 +36,18 @@ function fixture() {
 		git(['commit', '-m', 'Update template'], repository);
 		return git(['rev-parse', 'HEAD'], repository);
 	};
-	return { root, repository, commit };
+	return { root, repository, commit, git };
 }
 
-it('keeps the same vetted template after the remote default branch moves', () => {
-	const { root, repository, commit } = fixture();
+// Both checkouts spawn real Git subprocesses. Even isolated from user hooks,
+// 13 spawns take ~1.2 s on idle Windows and several times longer under load.
+it('keeps the same vetted template after the remote default branch moves', { timeout: 30_000 }, () => {
+	const { root, repository, commit, git } = fixture();
 	const revision = commit('vetted');
 	const run = (file, args, cwd) => { expect(file).toBe('git'); git(args, cwd); };
 	const first = join(root, 'first');
 	checkoutDemoTemplate({ repository, revision, dest: first, run });
-	commit('changed default branch');
+	expect(commit('changed default branch')).not.toBe(revision);
 	const second = join(root, 'second');
 	checkoutDemoTemplate({ repository, revision, dest: second, run });
 	expect(readFileSync(join(first, 'template.txt'), 'utf8')).toBe('vetted');
