@@ -4,7 +4,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createPiiRedactor, SENSITIVE_KEY_RE } from '../src/server/pii-redact.js';
-import { live, __register, handleRpc, close, publish, setBus, _activateDerived, _resetRedactRegistry } from '../src/server.js';
+import { live, __register, handleRpc, close, publish, setBus, _activateDerived, _resetRedactRegistry, _resetTransformRegistry } from '../src/server.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, state } from '../src/server/state.js';
 import { _registerReplayTopic, _resetReplayRouting, _maybeReplayPublish } from '../src/server/replay-routing.js';
@@ -790,6 +790,7 @@ describe('piiRedact/replay registration is post-admission', () => {
 describe('inbound live.webhook egress routing (transform, piiRedact, replay)', () => {
 	afterEach(() => {
 		_resetRedactRegistry();
+		_resetTransformRegistry();
 		_resetReplayRouting();
 	});
 
@@ -815,31 +816,58 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 		expect(platform.published[0].data.client_secret).toBeUndefined();
 	});
 
-	it('drops the publish fail-closed and still answers 200 OK when a custom redactor throws', async () => {
+	it('drops the publish fail-closed (including replay) with or without onError when a custom redactor throws', async () => {
+		const replayWrites = [];
 		const platform = mockPlatform();
+		platform.replay = {
+			publish(_platform, topic, event, data) {
+				replayWrites.push({ topic, event, data });
+				return true;
+			}
+		};
 		const observed = [];
 		__register('wh/bad-redact', live.stream('wh-bad-redact', async () => [], {
 			merge: 'crud',
+			replay: true,
 			piiRedact: () => { throw new Error('redactor boom'); },
 			onError: (err) => observed.push(err.message)
 		}));
-		const hook = live.webhook('wh-bad-redact', {
+		const hookWithErr = live.webhook('wh-bad-redact', {
 			verify: ({ body }) => JSON.parse(body),
 			transform: (e) => ({ event: 'created', data: e })
 		});
 
-		const res = await hook.handle({
+		const res1 = await hookWithErr.handle({
 			body: JSON.stringify({ id: '1', token: 'secret' }),
 			headers: {},
 			platform
 		});
-
-		expect(res).toEqual({ status: 200, body: 'OK' });
+		expect(res1).toEqual({ status: 200, body: 'OK' });
 		expect(platform.published).toEqual([]);
+		expect(replayWrites).toEqual([]);
 		expect(observed).toEqual(['redactor boom']);
+
+		// Without onError: still drops fail-closed and answers 200 OK without touching replay or wire.
+		__register('wh/bad-redact-silent', live.stream('wh-bad-redact-silent', async () => [], {
+			merge: 'crud',
+			replay: true,
+			piiRedact: () => { throw new Error('silent boom'); }
+		}));
+		const hookNoErr = live.webhook('wh-bad-redact-silent', {
+			verify: ({ body }) => JSON.parse(body),
+			transform: (e) => ({ event: 'created', data: e })
+		});
+		const res2 = await hookNoErr.handle({
+			body: JSON.stringify({ id: '2', token: 'secret-2' }),
+			headers: {},
+			platform
+		});
+		expect(res2).toEqual({ status: 200, body: 'OK' });
+		expect(platform.published).toEqual([]);
+		expect(replayWrites).toEqual([]);
 	});
 
-	it('applies registered stream transform before redaction and routes replay-eligible topics through replay.publish', async () => {
+	it('applies registered stream transform strictly before redaction and routes replay-eligible topics through replay.publish', async () => {
 		const replayWrites = [];
 		const platform = mockPlatform();
 		platform.replay = {
@@ -849,33 +877,145 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 			}
 		};
 		const ws = mockWs({ id: 'u1' });
-		__register('wh/tr-replay', live.stream('wh-tr-replay', async () => [], {
+		try {
+			__register('wh/tr-replay', live.stream('wh-tr-replay', async () => [], {
+				merge: 'crud',
+				key: 'id',
+				replay: true,
+				// Reads a sensitive field (proving transform runs BEFORE redaction) and emits a new
+				// sensitive field (proving redaction runs AFTER transform).
+				transform: (row) => ({ id: row.id, amount: row.amount, hadJwt: Boolean(row.jwt), derived_secret: row.jwt }),
+				piiRedact: true
+			}));
+			handleRpc(ws, toArrayBuffer({ rpc: 'wh/tr-replay', id: 's1', args: [], stream: true }), platform);
+			await new Promise((r) => setTimeout(r, 20));
+
+			const hook = live.webhook('wh-tr-replay', {
+				verify: ({ body }) => JSON.parse(body),
+				transform: (e) => ({ event: 'created', data: e })
+			});
+			const res = await hook.handle({
+				body: JSON.stringify({ id: 'e1', amount: 50, jwt: 'top-secret' }),
+				headers: {},
+				platform
+			});
+
+			expect(res).toEqual({ status: 200, body: 'OK' });
+			expect(replayWrites).toEqual([{
+				topic: 'wh-tr-replay',
+				event: 'created',
+				data: { id: 'e1', amount: 50, hadJwt: true }
+			}]);
+			expect(replayWrites[0].data.jwt).toBeUndefined();
+			expect(replayWrites[0].data.derived_secret).toBeUndefined();
+			expect(platform.published).toEqual([]);
+		} finally {
+			close(ws, { platform });
+		}
+	});
+
+	it('handles throwing stream transforms with onError (drop + 200) and without onError (reject) without publishing', async () => {
+		const replayWrites = [];
+		const platform = mockPlatform();
+		platform.replay = {
+			publish(_platform, topic, event, data) {
+				replayWrites.push({ topic, event, data });
+				return true;
+			}
+		};
+		const observed = [];
+		const ws = mockWs({ id: 'u1' });
+		try {
+			__register('wh/tr-err-handled', live.stream('wh-tr-err-handled', async () => [], {
+				merge: 'crud',
+				replay: true,
+				transform: () => { throw new Error('transform failed'); },
+				onError: (err, ctx, topic) => observed.push({ msg: err.message, ctx, topic })
+			}));
+			__register('wh/tr-err-unhandled', live.stream('wh-tr-err-unhandled', async () => [], {
+				merge: 'crud',
+				replay: true,
+				transform: () => { throw new Error('unhandled transform'); }
+			}));
+			handleRpc(ws, toArrayBuffer({ rpc: 'wh/tr-err-handled', id: 's1', args: [], stream: true }), platform);
+			handleRpc(ws, toArrayBuffer({ rpc: 'wh/tr-err-unhandled', id: 's2', args: [], stream: true }), platform);
+			await new Promise((r) => setTimeout(r, 20));
+
+			const handledHook = live.webhook('wh-tr-err-handled', {
+				verify: ({ body }) => JSON.parse(body),
+				transform: (e) => ({ event: 'created', data: e })
+			});
+			const res = await handledHook.handle({ body: JSON.stringify({ id: '1' }), headers: {}, platform });
+			expect(res).toEqual({ status: 200, body: 'OK' });
+			expect(observed).toEqual([{ msg: 'transform failed', ctx: null, topic: 'wh-tr-err-handled' }]);
+			expect(replayWrites).toEqual([]);
+			expect(platform.published).toEqual([]);
+
+			const unhandledHook = live.webhook('wh-tr-err-unhandled', {
+				verify: ({ body }) => JSON.parse(body),
+				transform: (e) => ({ event: 'created', data: e })
+			});
+			await expect(unhandledHook.handle({ body: JSON.stringify({ id: '2' }), headers: {}, platform }))
+				.rejects.toThrow('unhandled transform');
+			expect(replayWrites).toEqual([]);
+			expect(platform.published).toEqual([]);
+		} finally {
+			close(ws, { platform });
+		}
+	});
+
+	it('redacts and routes dynamic factory-topic and tenanted webhook topics with zero subscribers and keeps redacted data on replay fallback', async () => {
+		const replayWrites = [];
+		let throwReplay = false;
+		const platform = mockPlatform();
+		platform.replay = {
+			publish(_platform, topic, event, data) {
+				if (throwReplay) throw new Error('replay unavailable');
+				replayWrites.push({ topic, event, data });
+				return true;
+			}
+		};
+
+		// Dynamic factory stream with piiRedact + replay and ZERO active subscribers.
+		__register('wh/dyn', live.stream((_ctx, id) => 'wh-dyn:' + id, async () => [], {
 			merge: 'crud',
-			key: 'id',
 			replay: true,
-			transform: (row) => ({ ...row, projected: true }),
 			piiRedact: true
 		}));
-		handleRpc(ws, toArrayBuffer({ rpc: 'wh/tr-replay', id: 's1', args: [], stream: true }), platform);
-		await new Promise((r) => setTimeout(r, 20));
 
-		const hook = live.webhook('wh-tr-replay', {
+		// Tenant-qualified webhook topic matching the factory pattern.
+		const tenantedHook = live.webhook('@t/acme/wh-dyn:42', {
 			verify: ({ body }) => JSON.parse(body),
 			transform: (e) => ({ event: 'created', data: e })
 		});
-		const res = await hook.handle({
-			body: JSON.stringify({ id: 'e1', amount: 50, jwt: 'top-secret' }),
+		const res1 = await tenantedHook.handle({
+			body: JSON.stringify({ id: 'd1', password: 'pw', ok: 1 }),
 			headers: {},
 			platform
 		});
-
-		expect(res).toEqual({ status: 200, body: 'OK' });
+		expect(res1).toEqual({ status: 200, body: 'OK' });
 		expect(replayWrites).toEqual([{
-			topic: 'wh-tr-replay',
+			topic: '@t/acme/wh-dyn:42',
 			event: 'created',
-			data: { id: 'e1', amount: 50, projected: true }
+			data: { id: 'd1', ok: 1 }
 		}]);
 		expect(platform.published).toEqual([]);
-		close(ws, { platform });
+
+		// Sync-throwing replay.publish falls back to unsequenced platform.publish with redacted data.
+		throwReplay = true;
+		const res2 = await tenantedHook.handle({
+			body: JSON.stringify({ id: 'd2', api_token: 'tok', ok: 2 }),
+			headers: {},
+			platform
+		});
+		expect(res2).toEqual({ status: 200, body: 'OK' });
+		expect(platform.published).toHaveLength(1);
+		expect(platform.published[0]).toMatchObject({
+			topic: '@t/acme/wh-dyn:42',
+			event: 'created',
+			data: { id: 'd2', ok: 2 },
+			options: { seq: false }
+		});
+		expect(platform.published[0].data.api_token).toBeUndefined();
 	});
 });
