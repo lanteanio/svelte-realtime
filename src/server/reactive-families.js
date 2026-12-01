@@ -3,7 +3,6 @@ import { live, getPlatform, publish } from '../server.js';
 import { _activateDynamicDerived, _deactivateDynamicDerived, _computeAggregateState, _createAggregateState, _computeWindowState, _rollTumblingWindow } from './reactive.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { _derivedScope, _derivedTopic } from './derived-topic.js';
-import { _resolveTenantTopic } from './tenant.js';
 import { _aggregateByTopic } from './state.js';
 import { _normalizeAggregatePrivacy } from './differential-privacy.js';
 import { _awaitAggregateGeneration } from './aggregate-generation.js';
@@ -218,12 +217,6 @@ export const _derivedRegister = function derived(sources, fn, options) {
 export function _configureDynamicDerived(fn, baseTopic) {
 	const topicArgs = new Map();
 	const topicFn = (ctx, ...args) => {
-		if (!ctx.tenantId && typeof fn.__derivedSourceFactory === 'function') {
-			const sources = fn.__derivedSourceFactory(...args);
-			if (Array.isArray(sources)) {
-				for (const s of sources) _resolveTenantTopic(null, s);
-			}
-		}
 		const topic = _derivedTopic(baseTopic, _derivedScope(ctx, args, fn.__derivedScopeKey), args);
 		topicArgs.set(topic, args);
 		if (topicArgs.size > 10000) topicArgs.delete(topicArgs.keys().next().value);
@@ -231,7 +224,7 @@ export function _configureDynamicDerived(fn, baseTopic) {
 	};
 	fn.__streamTopic = topicFn;
 	fn.__derivedTopicArgs = topicArgs;
-	fn.__onSubscribe = (ctx, topic, args) => _activateDynamicDerived(fn, topic, ctx, args);
+	fn.__onSubscribe = (ctx, topic, args, resolvedSources) => _activateDynamicDerived(fn, topic, ctx, args, resolvedSources);
 	fn.__onUnsubscribe = (ctx, topic) => {
 		// A revoked scope already drained this lifetime synchronously.
 		if (ctx?._releasedDerived !== fn) _deactivateDynamicDerived(fn, topic, ctx);

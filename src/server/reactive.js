@@ -9,7 +9,7 @@ import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
-import { _resolveTenant, _tenantTopic, _resolveTenantTopic, _stripTenantTopic, _isTenancyEnabled } from './tenant.js';
+import { _resolveTenant, _resolveTenantTopic, _stripTenantTopic, _isTenancyEnabled } from './tenant.js';
 import { _redactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration } from './aggregate-generation.js';
@@ -1260,14 +1260,59 @@ export function _purgeAggregateCohorts(contributorId, platform = state.cronPlatf
 }
 
 /**
+ * Validate and resolve the source topics returned by a dynamic `live.derived`
+ * source factory. Refuses non-strings, reserved `__` system topics, and (on
+ * unscoped connections) `@t/`-prefixed tenant namespaces.
+ * @param {string | null | undefined} tenantId
+ * @param {any} rawSources
+ * @returns {string[] | null}
+ */
+function _resolveDerivedSources(tenantId, rawSources) {
+	if (!Array.isArray(rawSources) || rawSources.length === 0) return null;
+	/** @type {string[]} */
+	const resolved = new Array(rawSources.length);
+	for (let i = 0; i < rawSources.length; i++) {
+		const raw = rawSources[i];
+		if (typeof raw !== 'string') {
+			throw new LiveError('INVALID_REQUEST', 'Topic function must return a string, got ' + typeof raw);
+		}
+		if (raw.startsWith('__')) {
+			throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+		}
+		resolved[i] = _resolveTenantTopic(tenantId, raw);
+	}
+	return resolved;
+}
+
+/**
+ * Evaluate and validate a dynamic `live.derived` stream's watched sources once
+ * per subscribe, after access filtering and before topic subscription. Reuses
+ * the validated sources when an active instance already exists for this topic.
+ * @param {any} fn
+ * @param {string} resolvedTopic
+ * @param {string | null | undefined} tenantId
+ * @param {any[]} args
+ * @returns {string[] | null | undefined}
+ */
+export function _prepareDynamicDerivedSources(fn, resolvedTopic, tenantId, args) {
+	const entry = _dynamicDerivedByFn.get(fn);
+	const existing = entry?.instances.get(resolvedTopic);
+	if (existing) return existing.resolvedSources;
+	const factory = entry ? entry.sourceFactory : fn.__derivedSourceFactory;
+	if (typeof factory !== 'function') return undefined;
+	return _resolveDerivedSources(tenantId, factory(...args));
+}
+
+/**
  * Activate a dynamic derived instance for a resolved topic.
  * Wires the instance's resolved sources into _derivedBySource so publishes trigger recomputation.
  * @param {Function} fn - The derived compute function
  * @param {string} resolvedTopic - The resolved output topic
  * @param {any} ctx - The subscribing connection context
  * @param {any[]} [subscribeArgs] - Original stream arguments
+ * @param {string[] | null} [preResolvedSources] - Pre-validated source topics from dispatch
  */
-export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs) {
+export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, preResolvedSources) {
 	ctx ||= {};
 	const user = ctx.user;
 	const entry = _dynamicDerivedByFn.get(fn);
@@ -1302,14 +1347,15 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs) {
 	const args = subscribeArgs || (topicArgs && topicArgs.get(_stripTenantTopic(tenantId, resolvedTopic)));
 	if (!args) return;
 
-	const rawSources = entry.sourceFactory(...args);
-	if (!Array.isArray(rawSources) || rawSources.length === 0) {
+	const resolvedSources = preResolvedSources !== undefined
+		? preResolvedSources
+		: _resolveDerivedSources(tenantId, entry.sourceFactory(...args));
+	if (!resolvedSources || resolvedSources.length === 0) {
 		if (_IS_DEV) {
 			console.warn(`[svelte-realtime] Dynamic derived sourceFactory returned empty sources for topic '${resolvedTopic}'\n  See: https://svti.me/derived`);
 		}
 		return;
 	}
-	const resolvedSources = rawSources.map((s) => _resolveTenantTopic(tenantId, s));
 
 	const instance = {
 		fn: entry.fn,

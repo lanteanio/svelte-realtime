@@ -18,7 +18,7 @@ import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { state, registry, guards, cronRegistry, _declaredRedact, _pendingSubscribeHooks, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
-import { _ensureWrap, _armWireSubscribe } from './reactive.js';
+import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
 import { _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './rate-limit.js';
@@ -1285,6 +1285,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		return { id, ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
 	}
 
+	/** @type {string[] | null | undefined} */
+	let resolvedDerivedSources;
+	if (/** @type {any} */ (fn).__derivedDynamic && typeof topic === 'string') {
+		resolvedDerivedSources = _prepareDynamicDerivedSources(fn, topic, ctx.tenantId, streamArgs);
+	}
+
 	_assertRegistrationRevision(registrationRevision);
 	const classOfService = /** @type {any} */ (fn).__classOfService;
 	if (classOfService && state.admissionConfig) {
@@ -1454,7 +1460,11 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		// when a drain actually needs to wait, avoiding an extra hook microtask.
 		const joining = /** @type {import('./state.js').PendingSubscribeHook} */ ({ topic, complete: null, promise: null, next: _pendingSubscribeHooks.get(ws) || null });
 		_pendingSubscribeHooks.set(ws, joining);
-		try { await /** @type {any} */ (fn).__onSubscribe(ctx, topic, streamArgs); } catch {}
+		try {
+			await (resolvedDerivedSources !== undefined
+				? /** @type {any} */ (fn).__onSubscribe(ctx, topic, streamArgs, resolvedDerivedSources)
+				: /** @type {any} */ (fn).__onSubscribe(ctx, topic, streamArgs));
+		} catch {}
 		finally {
 			joining.complete?.();
 			const head = _pendingSubscribeHooks.get(ws);

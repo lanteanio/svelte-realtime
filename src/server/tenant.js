@@ -141,8 +141,11 @@ export function _tenantTopic(tenantId, topic) {
  * @returns {string}
  */
 export function _resolveTenantTopic(tenantId, topic) {
+	if (typeof topic !== 'string') {
+		throw new LiveError('INVALID_REQUEST', 'Topic function must return a string, got ' + typeof topic);
+	}
 	if (tenantId) return _TENANT_TOPIC_NS + tenantId + '/' + topic;
-	if (typeof topic === 'string' && topic.startsWith(_TENANT_TOPIC_NS)) {
+	if (topic.startsWith(_TENANT_TOPIC_NS)) {
 		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
 	}
 	return topic;

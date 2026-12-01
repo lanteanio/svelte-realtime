@@ -493,7 +493,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 	// a burst never grows unbounded.
 	if (config.reactions) {
 		const reactionStream = live.stream(
-			(ctx, ...args) => topicFn(ctx, ...args) + ':reactions',
+			(ctx, ...args) => _callTopicFn(topicFn, ctx, args) + ':reactions',
 			async (ctx, ...args) => {
 				if (/** @type {any} */ (ctx)._roomGuardRan !== true && _cursorGuard) await _cursorGuard(ctx, ...args);
 				return [];

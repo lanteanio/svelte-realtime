@@ -650,7 +650,7 @@ export const _roomRegister = function room(config) {
 		const isMember = (/** @type {string | null} */ tenantId, /** @type {string} */ topic, /** @type {string} */ key, /** @type {any} */ ws) => {
 			const hit = ws ? lastYes.get(ws) : undefined;
 			if (hit !== undefined && !hit.ref.gone && hit.topic === topic && hit.tenantId === tenantId && hit.key === key) return true;
-			if (!tenantId && typeof topic === 'string' && topic.startsWith(_TENANT_TOPIC_NS)) return false;
+			if (typeof topic !== 'string' || (!tenantId && topic.startsWith(_TENANT_TOPIC_NS))) return false;
 			const ref = _presenceRef.get(_tenantTopic(tenantId, topic) + '\0' + key);
 			if (ref === undefined) return false;
 			if (!ref.joining) {
@@ -773,14 +773,14 @@ export const _roomRegister = function room(config) {
 	// Presence stream (if enabled)
 	if (presenceFn) {
 		/** @type {any} */ (roomExport).__presenceStream = live.stream(
-			(ctx, ...args) => topicFn(ctx, ...args) + ':presence',
+			(ctx, ...args) => _callTopicFn(topicFn, ctx, args) + ':presence',
 			async (ctx, ...args) => {
 				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
 				// The roster is keyed by the WIRE data topic (the data-stream's
 				// onSubscribe acquired it with the tenant-prefixed topic), so the
 				// loader must prefix the same way or a tenant would read an empty /
 				// wrong roster. Null tenant -> unchanged.
-				const dataTopic = _resolveTenantTopic(ctx.tenantId, topicFn(ctx, ...args));
+				const dataTopic = _resolveTenantTopic(ctx.tenantId, _callTopicFn(topicFn, ctx, args));
 				// Cluster-shared roster when `platform.redis` is wired; falls
 				// back to the local _presenceRef iteration otherwise. The
 				// loader reconstructs the roster even when this user's join
@@ -818,13 +818,13 @@ export const _roomRegister = function room(config) {
 	// snapshot is not a transition, so it carries null.
 	if (ownerEnabled) {
 		/** @type {any} */ (roomExport).__ownerStream = live.stream(
-			(ctx, ...args) => topicFn(ctx, ...args) + ':owner',
+			(ctx, ...args) => _callTopicFn(topicFn, ctx, args) + ':owner',
 			async (ctx, ...args) => {
 				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
 				// The owner store is keyed by the WIRE data topic (the data
 				// stream's onSubscribe joined with the tenant-prefixed topic),
 				// so the loader must prefix the same way. Null tenant -> unchanged.
-				const dataTopic = _resolveTenantTopic(ctx.tenantId, topicFn(ctx, ...args));
+				const dataTopic = _resolveTenantTopic(ctx.tenantId, _callTopicFn(topicFn, ctx, args));
 				// First-joiner delivery: if this socket's paired data-join is claiming
 				// ownership in this same batch, return the CLAIMED owner as the snapshot -
 				// sequenced strictly after the claim, so it rides the very response the
@@ -850,7 +850,7 @@ export const _roomRegister = function room(config) {
 	// Cursor stream (if enabled)
 	if (cursorConfig) {
 		/** @type {any} */ (roomExport).__cursorStream = live.stream(
-			(ctx, ...args) => topicFn(ctx, ...args) + ':cursors',
+			(ctx, ...args) => _callTopicFn(topicFn, ctx, args) + ':cursors',
 			async (ctx, ...args) => {
 				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
 				return [];

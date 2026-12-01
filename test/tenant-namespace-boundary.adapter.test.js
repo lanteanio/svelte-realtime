@@ -1,8 +1,8 @@
 // Real-socket tenant namespace boundary checks: an unscoped (null-tenant)
 // connection must never enter another tenant's `@t/<tenant>/` namespace through
 // a pass-through topic function on live.doc, live.smooth, live.room,
-// live.multiplayer, or dynamic live.derived, while ordinary names for
-// null-tenant connections and `@t/`-prefixed names for scoped tenants stay
+// live.multiplayer, live.channel, or dynamic live.derived, while ordinary names
+// for null-tenant connections and `@t/`-prefixed names for scoped tenants stay
 // isolated in their own namespaces.
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -10,12 +10,12 @@ import * as Y from 'yjs';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import {
-	live, realtime, __register, __registerDerived, _prepareHmr, _resetCrdt, _resetSmooth,
-	_setSmoothRuntime, _resetLifecycle
+	live, realtime, __register, __registerDerived, __directCall, _prepareHmr,
+	_resetCrdt, _resetSmooth, _setSmoothRuntime, _resetLifecycle
 } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { _smoothTopics } from '../src/server/smooth.js';
-import { _derivedBySource } from '../src/server/state.js';
+import { _derivedBySource, _presenceRef } from '../src/server/state.js';
 
 let server;
 let users = [];
@@ -100,7 +100,7 @@ afterEach(async () => {
 });
 
 describe('tenant namespace boundary on null-tenant connections', () => {
-	it('refuses @t/ names on live.doc for null-tenant sockets without reading or mutating another tenant', async () => {
+	it('refuses @t/ and non-string names on live.doc across sync, update, and close', async () => {
 		const doc = live.doc({
 			topic: (_ctx, room) => room,
 			topicArgs: 1,
@@ -126,13 +126,20 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		writer.destroy();
 		await sleep(30);
 
-		// Null-tenant guest attempting '@t/B/r1' is refused and never reads or writes tenant B.
-		const attackSync = await guest.rpc('ns/doc/__doc/sync', ['@t/B/r1', [], 1]);
-		expect(attackSync).toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		// Null-tenant guest attempting '@t/B/r1' is refused on sync, update, and close.
+		expect(await guest.rpc('ns/doc/__doc/sync', ['@t/B/r1', [], 1]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/doc/__doc/sync', [['@t/B/r1'], [], 1]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
 		const tamper = new Y.Doc();
 		tamper.getMap('secret').set('token', 'tampered');
-		guest.fire('ns/doc/__doc/update', ['@t/B/r1', Array.from(Y.encodeStateAsUpdate(tamper))]);
+		const tamperBytes = Array.from(Y.encodeStateAsUpdate(tamper));
 		tamper.destroy();
+		expect(await guest.rpc('ns/doc/__doc/update', ['@t/B/r1', tamperBytes]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		guest.fire('ns/doc/__doc/update', ['@t/B/r1', tamperBytes]);
+		expect(await guest.rpc('ns/doc/__doc/close', ['@t/B/r1', 1]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
 		await sleep(30);
 
 		// Confirm tenant B's document is completely untouched.
@@ -158,7 +165,7 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		expect(scopedA.data.topic).toBe('@t/A/@t/B/r1');
 	});
 
-	it('refuses @t/ names on live.smooth for null-tenant sockets without joining or commanding another tenant', async () => {
+	it('refuses @t/ names on live.smooth across sync, command, center, and shoot', async () => {
 		const applied = [];
 		const entity = live.smooth({
 			topic: (_ctx, room) => room,
@@ -170,6 +177,8 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		});
 		__register('ns/smooth/__smooth/sync', live.public(entity.__smoothSync), 'ns');
 		__register('ns/smooth/__smooth/command', live.public(entity.__smoothCommand), 'ns');
+		__register('ns/smooth/__smooth/center', live.public(entity.__smoothCenter), 'ns');
+		__register('ns/smooth/__smooth/shoot', live.public(entity.__smoothShoot), 'ns');
 		await startServer();
 
 		const tenantB = await connect({ id: 'b1', tid: 'B' });
@@ -182,9 +191,15 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		tenantB.fire('ns/smooth/__smooth/command', ['arena', [{ id: 1, cmd: { dx: 7 } }]]);
 		await until(() => applied.some((c) => c.dx === 7), 'tenant B command applied');
 
-		// Null-tenant guest targeting '@t/B/arena' is refused; command is also refused.
-		const attackSync = await guest.rpc('ns/smooth/__smooth/sync', ['@t/B/arena']);
-		expect(attackSync).toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		// Null-tenant guest targeting '@t/B/arena' is refused across all smooth entry points.
+		expect(await guest.rpc('ns/smooth/__smooth/sync', ['@t/B/arena']))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/smooth/__smooth/command', ['@t/B/arena', [{ id: 1, cmd: { dx: 999 } }]]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/smooth/__smooth/center', ['@t/B/arena', { x: 10, y: 20 }]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/smooth/__smooth/shoot', ['@t/B/arena', { cmd: { fire: true } }]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
 		guest.fire('ns/smooth/__smooth/command', ['@t/B/arena', [{ id: 1, cmd: { dx: 999 } }]]);
 		await sleep(40);
 		expect(applied.some((c) => c.dx === 999)).toBe(false);
@@ -201,16 +216,19 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		expect(scopedA.data.topic).toBe('@t/A/@t/B/arena');
 	});
 
-	it('refuses @t/ names on room actions, multiplayer volatile sends, and dynamic live.derived for null-tenant sockets', async () => {
+	it('refuses @t/ and non-string names across room sub-streams, actions, multiplayer sends, .load(), and channels', async () => {
 		const actionRuns = [];
 		const room = live.multiplayer({
 			topic: (_ctx, roomId) => roomId,
 			topicArgs: 1,
 			guard: () => true,
 			init: async () => [],
+			owner: true,
 			presence: (ctx) => ({ id: ctx.user.id }),
 			cursors: true,
 			typing: true,
+			locks: true,
+			selections: true,
 			reactions: true,
 			actions: {
 				touch: async (ctx, roomId) => {
@@ -220,46 +238,176 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 			}
 		});
 		__register('ns/mp/__data', live.public(room.__dataStream), 'ns');
+		__register('ns/mp/__presence', live.public(room.__presenceStream), 'ns');
+		__register('ns/mp/__owner', live.public(room.__ownerStream), 'ns');
+		__register('ns/mp/__cursors', live.public(room.__cursorStream), 'ns');
+		__register('ns/mp/__reactions', live.public(room.__reactionStream), 'ns');
 		__register('ns/mp/touch', live.public(room.__actions.touch), 'ns');
 		__register('ns/mp/__cursorMove', live.public(room.__cursorMove), 'ns');
+		__register('ns/mp/__cursorViewport', live.public(room.__cursorReportViewport), 'ns');
 		__register('ns/mp/__presenceUpdate', live.public(room.__presenceUpdate), 'ns');
 		__register('ns/mp/__reactionEmit', live.public(room.__reactionEmit), 'ns');
 
+		// Presence-less / owner-less multiplayer room where _isMember is null.
+		const openRoom = live.multiplayer({
+			topic: (_ctx, roomId) => roomId,
+			topicArgs: 1,
+			guard: () => true,
+			init: async () => [],
+			cursors: true,
+			reactions: true
+		});
+		__register('ns/open/__data', live.public(openRoom.__dataStream), 'ns');
+		__register('ns/open/__cursors', live.public(openRoom.__cursorStream), 'ns');
+		__register('ns/open/__reactions', live.public(openRoom.__reactionStream), 'ns');
+		__register('ns/open/__cursorMove', live.public(openRoom.__cursorMove), 'ns');
+		__register('ns/open/__cursorViewport', live.public(openRoom.__cursorReportViewport), 'ns');
+		__register('ns/open/__reactionEmit', live.public(openRoom.__reactionEmit), 'ns');
+
+		const chan = live.public(live.channel((_ctx, name) => name));
+		__register('ns/chan', chan, 'ns');
+		await startServer();
+
+		const tenantB = await connect({ id: 'b1', tid: 'B' });
+		// Colliding identity (same user id 'b1', no tenant) proves the boundary is
+		// enforced by _resolveTenantTopic and isMember rather than identity mismatch.
+		const guest = await connect({ id: 'b1' });
+		const tenantA = await connect({ id: 'a1', tid: 'A' });
+
+		// Tenant B subscribes to ALL room sub-streams so any leak reaches its socket.
+		expect((await tenantB.rpc('ns/mp/__data', ['room1'], { stream: true })).ok).toBe(true);
+		expect((await tenantB.rpc('ns/mp/__presence', ['room1'], { stream: true })).ok).toBe(true);
+		expect((await tenantB.rpc('ns/mp/__owner', ['room1'], { stream: true })).ok).toBe(true);
+		expect((await tenantB.rpc('ns/mp/__cursors', ['room1'], { stream: true })).ok).toBe(true);
+		expect((await tenantB.rpc('ns/mp/__reactions', ['room1'], { stream: true })).ok).toBe(true);
+
+		expect((await tenantB.rpc('ns/open/__data', ['open1'], { stream: true })).ok).toBe(true);
+		expect((await tenantB.rpc('ns/open/__cursors', ['open1'], { stream: true })).ok).toBe(true);
+		expect((await tenantB.rpc('ns/open/__reactions', ['open1'], { stream: true })).ok).toBe(true);
+
+		const beforeCount = tenantB.frames.length;
+		const rosterBefore = JSON.stringify(_presenceRef.get('@t/B/room1\0b1')?.data);
+
+		// Sub-streams and actions refuse '@t/B/room1' over WebSocket.
+		for (const path of ['ns/mp/__presence', 'ns/mp/__owner', 'ns/mp/__cursors', 'ns/mp/__reactions']) {
+			expect(await guest.rpc(path, ['@t/B/room1'], { stream: true }))
+				.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		}
+		expect(await guest.rpc('ns/mp/touch', ['@t/B/room1']))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(actionRuns).toEqual([]);
+
+		// Direct .load() (__directCall) refuses both string and non-string array '@t/' names.
+		const directEvent = { locals: { user: { id: 'b1' } }, platform: server.platform };
+		await expect(__directCall('ns/mp/__presence', ['@t/B/room1'], directEvent))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST', message: 'Reserved topic prefix' });
+		await expect(__directCall('ns/mp/__presence', [['@t/B/room1']], directEvent))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(__directCall('ns/mp/__owner', ['@t/B/room1'], directEvent))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST', message: 'Reserved topic prefix' });
+		await expect(__directCall('ns/mp/__owner', [['@t/B/room1']], directEvent))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+		// Multiplayer sends with colliding identity refuse '@t/B/room1' and never mutate roster or deliver frames.
+		expect(await guest.rpc('ns/mp/__cursorMove', ['@t/B/room1', 10, 20]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/mp/__cursorViewport', ['@t/B/room1', { x: 0, y: 0, width: 100, height: 100 }]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/mp/__presenceUpdate', ['@t/B/room1', { typing: true, locks: { field1: true } }]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/mp/__reactionEmit', ['@t/B/room1', 'wave']))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+
+		// Presence-less multiplayer room (where _isMember is null) also refuses '@t/B/open1'.
+		expect(await guest.rpc('ns/open/__cursorMove', ['@t/B/open1', 10, 20]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/open/__cursorViewport', ['@t/B/open1', { x: 0, y: 0, width: 100, height: 100 }]))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/open/__reactionEmit', ['@t/B/open1', 'wave']))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		guest.fire('ns/open/__cursorMove', ['@t/B/open1', 10, 20]);
+		guest.fire('ns/open/__reactionEmit', ['@t/B/open1', 'wave']);
+		await sleep(40);
+		expect(tenantB.frames.length).toBe(beforeCount);
+		expect(JSON.stringify(_presenceRef.get('@t/B/room1\0b1')?.data)).toBe(rosterBefore);
+
+		// live.channel refuses '@t/' for null-tenant, allows ordinary names, and isolates scoped tenant A.
+		expect(await guest.rpc('ns/chan', ['@t/B/chan1'], { stream: true }))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(await guest.rpc('ns/chan', ['chan1'], { stream: true }))
+			.toMatchObject({ ok: true, topic: 'chan1' });
+		expect(await tenantA.rpc('ns/chan', ['@t/B/chan1'], { stream: true }))
+			.toMatchObject({ ok: true, topic: '@t/A/@t/B/chan1' });
+
+		// Ordinary room action still works for null-tenant guest.
+		expect(await guest.rpc('ns/mp/touch', ['room1'])).toMatchObject({ ok: true, data: 'touched' });
+	});
+
+	it('validates dynamic live.derived sources once after access filtering and refuses @t/, __, and non-strings', async () => {
+		let openFactoryCalls = 0;
 		const derived = live.public(live.derived(
-			(sourceTopic) => [sourceTopic],
+			(sourceTopic) => {
+				openFactoryCalls++;
+				return [sourceTopic];
+			},
 			async (_ctx, sourceTopic) => ({ sourceTopic }),
 			{ merge: 'set' }
 		));
 		__register('ns/derived', derived, 'ns');
 		__registerDerived('ns/derived', derived);
+
+		let scopedFactoryCalls = 0;
+		const scopedDerived = live.scoped(
+			(ctx) => Boolean(ctx.user && ctx.user.role === 'member'),
+			live.derived(
+				(filter) => {
+					scopedFactoryCalls++;
+					return ['orders:' + filter.orgId];
+				},
+				async (_ctx, filter) => ({ orgId: filter.orgId }),
+				{ merge: 'set' }
+			)
+		);
+		__register('ns/scopedDerived', scopedDerived, 'ns');
+		__registerDerived('ns/scopedDerived', scopedDerived);
 		await startServer();
 
-		const tenantB = await connect({ id: 'b1', tid: 'B' });
 		const guest = await connect({ id: 'guest1' });
+		const tenantA = await connect({ id: 'a1', tid: 'A' });
 
-		// Tenant B joins its room so its roster exists under '@t/B/room1'.
-		expect((await tenantB.rpc('ns/mp/__data', ['room1'], { stream: true })).ok).toBe(true);
+		// Unauthorized caller on live.scoped(..., live.derived(...)) is refused by the
+		// access filter BEFORE sourceFactory runs (even with args that would crash it).
+		expect(await guest.rpc('ns/scopedDerived', [null], { stream: true }))
+			.toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(scopedFactoryCalls).toBe(0);
 
-		// Null-tenant guest calling room action on '@t/B/room1' is refused before handler runs.
-		const attackAction = await guest.rpc('ns/mp/touch', ['@t/B/room1']);
-		expect(attackAction).toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
-		expect(actionRuns).toEqual([]);
-
-		// Null-tenant guest calling multiplayer volatile sends targeting '@t/B/room1' does not publish to tenant B.
-		const beforeCount = tenantB.frames.length;
-		guest.fire('ns/mp/__cursorMove', ['@t/B/room1', 10, 20]);
-		guest.fire('ns/mp/__presenceUpdate', ['@t/B/room1', { typing: true }]);
-		guest.fire('ns/mp/__reactionEmit', ['@t/B/room1', 'wave']);
-		await sleep(40);
-		expect(tenantB.frames.length).toBe(beforeCount);
-
-		// Null-tenant guest subscribing to dynamic live.derived watching '@t/B/orders' is refused.
-		const attackDerived = await guest.rpc('ns/derived', ['@t/B/orders'], { stream: true });
-		expect(attackDerived).toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		// Null-tenant caller is refused for '@t/', reserved '__', and non-string sources.
+		expect(await guest.rpc('ns/derived', ['@t/B/orders'], { stream: true }))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
 		expect(_derivedBySource.has('@t/B/orders')).toBe(false);
 
-		// Ordinary room action and derived source still work for null-tenant guest.
-		expect(await guest.rpc('ns/mp/touch', ['room1'])).toMatchObject({ ok: true, data: 'touched' });
-		expect(await guest.rpc('ns/derived', ['orders:public'], { stream: true })).toMatchObject({ ok: true });
+		expect(await guest.rpc('ns/derived', ['__signal:b1'], { stream: true }))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(_derivedBySource.has('__signal:b1')).toBe(false);
+
+		expect(await guest.rpc('ns/derived', ['__crdt:@t/B/r1'], { stream: true }))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' });
+		expect(_derivedBySource.has('__crdt:@t/B/r1')).toBe(false);
+
+		expect(await guest.rpc('ns/derived', [['@t/B/orders']], { stream: true }))
+			.toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+
+		// Valid ordinary source on null-tenant runs sourceFactory exactly ONCE.
+		openFactoryCalls = 0;
+		expect(await guest.rpc('ns/derived', ['orders:public'], { stream: true }))
+			.toMatchObject({ ok: true });
+		expect(openFactoryCalls).toBe(1);
+		expect(_derivedBySource.has('orders:public')).toBe(true);
+
+		// Scoped tenant A asking for '@t/B/orders' watches only '@t/A/@t/B/orders'.
+		expect(await tenantA.rpc('ns/derived', ['@t/B/orders'], { stream: true }))
+			.toMatchObject({ ok: true });
+		expect(_derivedBySource.has('@t/A/@t/B/orders')).toBe(true);
+		expect(_derivedBySource.has('@t/B/orders')).toBe(false);
 	});
 });
