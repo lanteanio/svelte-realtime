@@ -5250,7 +5250,7 @@ realtime({ devtools: false })
 
 ## Testing
 
-Use `createTestEnv()` from `svelte-realtime/testing` to test your live functions without a real WebSocket server.
+Use `createTestEnv()` from `svelte-realtime/testing` to test your live functions without a WebSocket server. Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv({ hooks })` to exercise the app's subscription gates. The batch hook takes precedence. Pass `hooks: {}` to test a missing tenant hook export; omitting the option uses the built-in tenant guard.
 
 ```js
 import { describe, it, expect, afterEach } from 'vitest';

@@ -14,6 +14,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
+- **Added: application subscription hooks in tests.** Applications can pass their WebSocket hook exports to `createTestEnv({ hooks })` to check which stream subscriptions a user receives, verify which topic their gate passes to a plugin, and catch missing tenant hook exports before starting a WebSocket server.
+  - **Affects:** Application test suites using `svelte-realtime/testing`.
+  - **Action:** Pass the application's hook exports to exercise its subscription policy.
+  - **Requires:** This version of the testing helpers.
+  - **Compatibility:** The option is additive. Existing calls keep the built-in tenant guard.
+  - **Detail:** [Added engineering detail](#added).
 - **Added: outbound webhook admission.** Applications can now limit first attempts to each webhook destination with a synchronous or asynchronous admission gate, see refusals recorded separately from delivery failures, and keep a refused event in a dead-letter store for replay when the destination has capacity to accept another request.
   - **Affects:** Applications configuring outbound webhooks.
   - **Action:** Set `webhooks.admission` to `true` for the built-in gate or supply a gate with `take(destination)`. Enable a dead-letter store to keep refused events.
@@ -91,6 +97,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:end -->
 
 ### Added
+
+- `createTestEnv({ hooks })` uses the application's exported batch or single subscribe hook for test stream admission. Passing an empty hook set exercises the production missing-tenant-hook error.
 
 - Outbound webhook delivery and dead-letter replay use the adapter's synchronous or asynchronous first-attempt admission gate. A refusal sends no request and records zero attempts. Operators can observe the `webhook.admission.denied` event and `svelte_realtime_webhook_admission_denied_total` counter.
 

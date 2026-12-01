@@ -17,6 +17,12 @@ interface User { id: string; role: 'reader' | 'writer' }
 export async function upgrade() { return { id: '1', role: 'reader' as User['role'] }; }
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
+createTestEnv({ hooks: realtime({}) });
+createTestEnv({ hooks: {} });
+createTestEnv({ hooks: { subscribe(ws, topic, ctx) {
+  const role: User['role'] = ws.getUserData().role;
+  return role === 'writer' && topic.length > 0;
+}, subscribeBatch(ws, topics) { return { [topics[0]]: false }; } } });
 declare const allowed: boolean;
 async function upgradeWrapped() { return allowed ? upgradeResponse({ id: '1', role: 'reader' as User['role'] }, { 'X-Example': 'ok' }) : false; }
 type UnwrapUpgrade<U> = U extends { __upgradeResponse: true; userData: infer D } ? D : U;

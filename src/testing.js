@@ -4,6 +4,7 @@ import { isStaleRow } from './shared/merge.js';
 import { sanitizeRowData } from './shared/safe-assign.js';
 import { _noteTopicPublish } from './server/publish-helpers.js';
 import { _scopeSubscribe } from './server/subscribe-gate.js';
+import { trackedUnsubscribe } from './server/membership.js';
 import { NEVER_ABORTED, _openRpcConnection } from './server/rpc-admission.js';
 
 /**
@@ -327,11 +328,15 @@ function _seedRng(seed) {
  * Provides mock WebSockets, platform, and helper methods for calling live functions
  * and subscribing to streams without a real WebSocket connection.
  *
- * @param {{ dev?: boolean, chaos?: { dropRate?: number, seed?: string } | null }} [options]
+ * @param {{ dev?: boolean, hooks?: { subscribe?: Function, subscribeBatch?: Function, unsubscribe?: Function }, chaos?: { dropRate?: number, seed?: string } | null }} [options]
  * @returns {TestEnv}
  */
 export function createTestEnv(options) {
 	const isDev = options?.dev ?? false;
+	const hooks = options?.hooks;
+	/** Hook-installed membership stays provisional until a subscribe completes. */
+	/** @type {WeakMap<object, Map<string, { count: number, confirmed: boolean, epoch: number }>>} */
+	const pendingSubscriptions = new WeakMap();
 
 	/** @type {Map<string, Set<any>>} Subscribed sockets, independent of local stream listeners. */
 	const topicSubscribers = new Map();
@@ -382,6 +387,65 @@ export function createTestEnv(options) {
 
 	if (options?.chaos != null) _applyChaos(options.chaos);
 
+	/** @param {any} ws @param {string} topic */
+	async function checkSubscribe(ws, topic) {
+		if (hooks === undefined) return _scopeSubscribe(ws, topic);
+		try {
+			let decision;
+			if (hooks.subscribeBatch) {
+				const result = await hooks.subscribeBatch(ws, [topic], { platform });
+				// The adapter normalizes all enumerable own entries and rejects
+				// the batch if reading any decision throws.
+				if (result && typeof result === 'object') {
+					for (const [wire, value] of Object.entries(result)) {
+						if (wire === topic) decision = value;
+					}
+				}
+			} else {
+				decision = await hooks.subscribe?.(ws, topic, { platform });
+			}
+			return decision === false ? 'FORBIDDEN' : typeof decision === 'string' ? decision : null;
+		} catch {
+			return 'INTERNAL_ERROR';
+		}
+	}
+
+	/** @param {any} ws @param {string} topic */
+	async function subscribeWithHooks(ws, topic) {
+		let pending = pendingSubscriptions.get(ws);
+		let entry = pending?.get(topic);
+		if (ws.isSubscribed?.(topic) && (!entry || entry.confirmed)) return null;
+		if (!pending) pendingSubscriptions.set(ws, pending = new Map());
+		if (!entry) pending.set(topic, entry = { count: 0, confirmed: false, epoch: 0 });
+		entry.count++;
+		const epoch = entry.epoch;
+		let denial = await checkSubscribe(ws, topic);
+		// The harness reuses its socket object on reconnect. A completion
+		// must never change the next connection's membership.
+		if (pendingSubscriptions.get(ws) !== pending) return 'CONNECTION_CLOSED';
+		if (denial === null && entry.epoch !== epoch && !entry.confirmed) denial = 'FORBIDDEN';
+		if (denial === null) {
+			try {
+				if (!ws.isSubscribed?.(topic)) ws.subscribe(topic);
+				entry.confirmed = true;
+			} catch { denial = 'CONNECTION_CLOSED'; }
+		}
+		if (--entry.count === 0) {
+			pending.delete(topic);
+			if (!entry.confirmed && ws.isSubscribed?.(topic)) {
+				// A plugin joined while its gate was pending. The last refusal
+				// releases that join, including the plugin's cleanup hook.
+				trackedUnsubscribe(ws, topic);
+				const reportCleanupError = () => console.error('[svelte-realtime] The test environment reported an unsubscribe hook failure during subscription cleanup.');
+				try {
+					const cleanup = hooks?.unsubscribe?.(ws, topic, { platform });
+					if (cleanup) Promise.resolve(cleanup).catch(reportCleanupError);
+				} catch { reportCleanupError(); }
+			}
+		}
+		return denial;
+	}
+
 	const platform = {
 		connections: 0,
 		/**
@@ -422,21 +486,14 @@ export function createTestEnv(options) {
 		subscribers(topic) {
 			return topicSubscribers.get(topic)?.size || 0;
 		},
-		// platform.subscribe / platform.checkSubscribe mirrors of the real
-		// adapter shape, for an app that exports the subscribe hooks from
-		// realtime() without a gate of its own: a topic of another tenant is
-		// refused, anything else is allowed. Tests that need to exercise
-		// gate-denial paths can replace this mock with a custom platform.
 		async subscribe(ws, topic) {
-			// Like the adapter, a topic the socket already holds runs no hook.
+			if (hooks !== undefined) return subscribeWithHooks(ws, topic);
 			const denial = ws.isSubscribed?.(topic) ? null : _scopeSubscribe(ws, topic);
-			if (denial) return denial;
+			if (denial !== null) return denial;
 			try { ws.subscribe(topic); } catch { return 'CONNECTION_CLOSED'; }
 			return null;
 		},
-		async checkSubscribe(ws, topic) {
-			return _scopeSubscribe(ws, topic);
-		},
+		checkSubscribe,
 		topic(t) {
 			return {
 				publish: (event, data) => platform.publish(t, event, data),
@@ -539,6 +596,7 @@ export function createTestEnv(options) {
 		const ws = {
 			getUserData: () => userData,
 			subscribe: (topic) => {
+				if (!connected) throw new Error('Disconnected');
 				if (subscribedTopics.has(topic)) return true;
 				subscribedTopics.add(topic);
 				if (!topicSubscribers.has(topic)) topicSubscribers.set(topic, new Set());
@@ -547,6 +605,8 @@ export function createTestEnv(options) {
 				return true;
 			},
 			unsubscribe: (topic) => {
+				const entry = pendingSubscriptions.get(ws)?.get(topic);
+				if (entry) { entry.epoch++; entry.confirmed = false; }
 				subscribedTopics.delete(topic);
 				const sockets = topicSubscribers.get(topic);
 				sockets?.delete(ws);
@@ -804,6 +864,7 @@ export function createTestEnv(options) {
 
 		function disconnect() {
 			connected = false;
+			pendingSubscriptions.delete(ws);
 			platform.connections--;
 			for (const [id, entry] of pendingCalls) {
 				entry.reject(new LiveError('DISCONNECTED', 'WebSocket connection lost'));
