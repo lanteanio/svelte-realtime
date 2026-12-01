@@ -24,6 +24,30 @@ and spreads may be module-local constants too). A visible `timeout` the build ca
 resolve fails the build. Options built at runtime still work on the server, but
 their timeout does not reach the client stub; use `.with()` there.
 
+## Manual optimistic rollback
+
+On `crud`, `latest` and `set` streams, the rollback returned by
+`stream.optimistic(event, data)` can run before or after a server event. In a browser, both the local edit and
+its rollback first publish any server frames already received. The edit appears
+immediately. Rollback removes that edit and keeps the accepted server updates. On keyed lists, rollback starts with the current server window. Surviving local
+edits keep their original positions and the newest write to a key wins. The cap
+then applies. An evicted server row can return through a subsequent server write or snapshot. A full loader or hydration
+snapshot supersedes earlier manual changes. The stream retains its received
+sequence for reconnects.
+
+For example, if a list starts with A, the page creates B optimistically, and the
+server creates C before the call fails, rolling back B leaves A and C. The merge
+rules for lists, bounded feeds and replacement values are in the
+[optimistic updates guide](../README.md#optimistic-updates).
+
+For a capped CRUD list with room for two rows, start with A and B. Hide B
+locally, add D locally, and receive C from the server. The server window now
+contains B and C. Rolling back D leaves C while B is hidden. Rolling back the
+delete shows B and C. The stream keeps one authoritative window. In runtimes
+with `FinalizationRegistry`, garbage collection compacts edits whose rollback
+handles the application discarded. In older runtimes, those edits stay tracked
+until rollback, a superseding server update or an authoritative snapshot.
+
 ## Loading indicators
 
 Handle loading in your template:
@@ -84,10 +108,9 @@ start and settlement, a resubscribe, and a release that keeps the stream's
 state for a resume.
 
 `optimistic()` shows its change at once, after the events received before it.
-Its rollback puts back the value from before the change, which also undoes the
-events applied since, those it applies first included; a `mutate()` whose call
-fails removes only its own change, and the events received since stay. A
-`mutate()` does not take an event received before it as the server confirming
+On `crud`, `latest` and `set` streams, rolling back a manual edit keeps the
+server updates received since. A failed `mutate()` also removes its own change.
+A `mutate()` does not take an event received before it as the server confirming
 it, and recognizes the server's own event when it settles. A resubscribe and
 such a release also apply the events a jitter window still holds back, so a
 resume starts after them and an answer that carries nothing new, as a

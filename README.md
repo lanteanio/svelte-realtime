@@ -1248,13 +1248,13 @@ Apply changes to a stream store instantly, then roll back if the server call fai
 </script>
 ```
 
-`optimistic(event, data)` returns a rollback function that restores the store to its previous state. It works with all merge strategies:
+`optimistic(event, data)` returns a function that removes that local change when called. On the following merge modes, rollback keeps server updates that have arrived since the change. Calling the same rollback again has no effect.
 
 | Merge | Events | Behavior |
 |---|---|---|
-| `crud` | `created`, `updated`, `deleted` | Modifies array by key. Server event with same key replaces the optimistic entry. |
-| `latest` | any event name | Appends data to the ring buffer. |
-| `set` | any event name | Replaces the entire value. |
+| `crud` | `created`, `updated`, `deleted` | Rollback starts with the current server window. Surviving local edits keep their positions and the newest write to a key wins. The configured cap then applies. A server write to the same key supersedes earlier local edits. |
+| `latest` | any event name | Rollback removes that append and keeps the most recent `max` remaining entries in arrival order. Equal-valued entries remain distinct. |
+| `set` | any event name | Rollback keeps a later server replacement. If none has arrived, it restores the preceding value. |
 
 ### Auto-rollback with `store.mutate()`
 

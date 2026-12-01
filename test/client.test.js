@@ -464,9 +464,250 @@ describe('__stream()', () => {
 	});
 });
 
+/**
+ * Load a client whose events are batched per animation frame (the path is
+ * chosen at module load, from a window with requestAnimationFrame) and run
+ * `body` with a function that flushes the pending frame.
+ */
+async function withAnimationFrames(body) {
+	const rafCallbacks = [];
+	const hadWindow = 'window' in globalThis;
+	const origWindow = globalThis.window;
+	const origRaf = globalThis.requestAnimationFrame;
+	const origCancel = globalThis.cancelAnimationFrame;
+	if (!hadWindow) globalThis.window = /** @type {any} */ ({});
+	globalThis.requestAnimationFrame = (cb) => { rafCallbacks.push(cb); return rafCallbacks.length; };
+	globalThis.cancelAnimationFrame = () => {};
+	try {
+		vi.resetModules();
+		const mod = await import('../src/client.js');
+		const frame = () => {
+			const pending = rafCallbacks.splice(0);
+			expect(pending).toHaveLength(1);
+			pending[0]();
+		};
+		await body(mod, frame);
+	} finally {
+		globalThis.requestAnimationFrame = origRaf;
+		globalThis.cancelAnimationFrame = origCancel;
+		if (hadWindow) globalThis.window = origWindow; else delete globalThis.window;
+	}
+}
+
 // - __stream() optimistic updates ---------------------------------------------
 
 describe('__stream() optimistic', () => {
+	for (const browser of [false, true]) {
+		it.each([
+			['crud', [{ id: 'a' }], 'created', { id: 'b' }, { id: 'c' }, [{ id: 'a' }, { id: 'c' }]],
+			['latest', ['old', 'a'], 'push', 'b', 'c', ['a', 'c']],
+			['set', 'a', 'set', 'b', 'c', 'c']
+		])('retains accepted %s events after manual rollback (' + (browser ? 'animation frame' : 'Node') + ')', async (merge, initial, event, local, accepted, expected) => {
+			async function run(mod, frame) {
+				const topic = 'manual-' + merge;
+				const stream = mod.__stream('manual/' + merge, { merge, key: 'id', max: 2 });
+				const off = stream.subscribe(() => {});
+				try {
+					await flush();
+					const request = sendQueuedFn.mock.calls.at(-1)[0];
+					simulateRpcResponse(request.id, { ok: true, topic, merge, data: initial, seq: 11 });
+					const rollback = stream.optimistic(event, local);
+					simulateTopicMessage(topic, { event, data: accepted, seq: 12 });
+					frame();
+					rollback();
+					expect(stream.current).toEqual(expected);
+					rollback();
+					expect(stream.current).toEqual(expected);
+				} finally { off(); }
+			}
+			if (browser) await withAnimationFrames(run);
+			else await run({ __stream }, () => {});
+		});
+	}
+
+	it.each([true, false])('keeps duplicate latest samples when overlapping rollbacks settle (earliest first %s)', async earliestFirst => {
+		const stream = __stream('manual/overlap', { merge: 'latest', max: 3 }).hydrate(['a', 'b']);
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const request = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(request.id, { ok: true, topic: 'overlap', merge: 'latest', data: ['a', 'b'] });
+			const first = stream.optimistic('push', 'x');
+			simulateTopicMessage('overlap', { event: 'push', data: 'c', seq: 1 });
+			const second = stream.optimistic('push', 'x');
+			simulateTopicMessage('overlap', { event: 'push', data: 'x', seq: 2 });
+			expect(stream.current).toEqual(['c', 'x', 'x']);
+			if (earliestFirst) {
+				first();
+				expect(stream.current).toEqual(['c', 'x', 'x']);
+				second();
+			} else {
+				second();
+				expect(stream.current).toEqual(['x', 'c', 'x']);
+				first();
+			}
+			expect(stream.current).toEqual(['b', 'c', 'x']);
+		} finally { off(); }
+	});
+
+	it.each([false, true])('preserves local and authoritative CRUD arrival order through a later rollback (prepend %s)', async prepend => {
+		const stream = __stream('manual/ordered', { merge: 'crud', key: 'id', max: 2, prepend });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'ordered-manual', merge: 'crud', data: [] });
+			const first = stream.optimistic('created', { id: 'b' });
+			simulateTopicMessage('ordered-manual', { event: 'created', data: { id: 'c' }, seq: 1 });
+			const second = stream.optimistic('created', { id: 'd' });
+			second();
+			expect(stream.current.map(row => row.id)).toEqual(prepend ? ['c', 'b'] : ['b', 'c']);
+			first();
+			expect(stream.current).toEqual([{ id: 'c' }]);
+		} finally { off(); }
+	});
+
+	it('rebuilds capped CRUD from the retained server window after an overlapping rollback', async () => {
+		const stream = __stream('manual/keep-capacity', { merge: 'crud', key: 'id', max: 2 });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'keep-capacity', merge: 'crud', data: [{ id: 'a' }, { id: 'b' }] });
+			const first = stream.optimistic('deleted', { id: 'b' });
+			const second = stream.optimistic('created', { id: 'd' });
+			simulateTopicMessage('keep-capacity', { event: 'created', data: { id: 'c' }, seq: 1 });
+			second();
+			expect(stream.current.map(row => row.id)).toEqual(['c']);
+			first();
+			expect(stream.current.map(row => row.id)).toEqual(['b', 'c']);
+		} finally { off(); }
+	});
+
+	it.each([false, true])('keeps the authoritative window through three overlapping CRUD rollbacks (prepend %s)', async prepend => {
+		const stream = __stream('manual/three', { merge: 'crud', key: 'id', max: 2, prepend });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'three-manual', merge: 'crud', data: [{ id: 'a' }, { id: 'b' }] });
+			const showA = stream.optimistic('deleted', { id: 'a' });
+			const showB = stream.optimistic('deleted', { id: 'b' });
+			simulateTopicMessage('three-manual', { event: 'created', data: { id: 'w' } });
+			const removeR = stream.optimistic('created', { id: 'r' });
+			showA();
+			expect(stream.current.map(row => row.id)).toEqual(prepend ? ['r', 'w'] : ['w', 'r']);
+			removeR();
+			expect(stream.current.map(row => row.id)).toEqual(prepend ? ['w', 'a'] : ['w']);
+			showB();
+			expect(stream.current.map(row => row.id)).toEqual(prepend ? ['w', 'a'] : ['b', 'w']);
+		} finally { off(); }
+	});
+
+	it.each([false, true])('discards evicted wire samples with two rollback handles (release latest first %s)', async releaseLatest => {
+		const stream = __stream('manual/retention', { merge: 'latest', max: 2 });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'retention', merge: 'latest', data: [] });
+			const first = stream.optimistic('push', 'first');
+			const second = stream.optimistic('push', 'second');
+			if (releaseLatest) second();
+			let reads = 0;
+			for (let i = 0; i < 256; i++) {
+				simulateTopicMessage('retention', { get event() { reads++; return 'push'; }, data: i, seq: i + 1 });
+			}
+			const before = reads;
+			first();
+			second();
+			expect(reads).toBe(before);
+			expect(stream.current).toEqual([254, 255]);
+		} finally { off(); }
+	});
+
+	it.each(['deleted', 'updated'])('accepts a server update after a local %s even if the display cannot apply it directly', async event => {
+		const stream = __stream('manual/authoritative', { merge: 'crud', key: 'id', rowVersion: 'v' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'authoritative', merge: 'crud', data: [{ id: 'a', v: 1 }, { id: 'b', v: 1 }] });
+			const rollback = stream.optimistic(event, { id: 'a', v: 10 });
+			simulateTopicMessage('authoritative', { event: 'updated', data: { id: 'a', v: 2 }, seq: 1 });
+			expect(stream.current).toEqual([{ id: 'a', v: 2 }, { id: 'b', v: 1 }]);
+			rollback();
+			expect(stream.current).toEqual([{ id: 'a', v: 2 }, { id: 'b', v: 1 }]);
+		} finally { off(); }
+	});
+
+	it('preserves both same-key server confirmation and a later authoritative snapshot', async () => {
+		const stream = __stream('manual/snapshot', { merge: 'crud', key: 'id' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const request = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(request.id, { ok: true, topic: 'confirmed', merge: 'crud', data: [] });
+			const first = stream.optimistic('created', { id: 'a', v: 'pending' });
+			simulateTopicMessage('confirmed', { event: 'created', data: { id: 'a', v: 'server' }, seq: 1 });
+			first();
+			expect(stream.current).toEqual([{ id: 'a', v: 'server' }]);
+			const updated = stream.optimistic('created', { id: 'b', v: 'pending' });
+			simulateTopicMessage('confirmed', { event: 'updated', data: { id: 'b', v: 'confirmed' }, seq: 2 });
+			updated();
+			expect(stream.current).toEqual([{ id: 'a', v: 'server' }, { id: 'b', v: 'confirmed' }]);
+			const second = stream.optimistic('deleted', { id: 'a' });
+			stream.hydrate([{ id: 'from snapshot' }]);
+			second();
+			expect(stream.current).toEqual([{ id: 'from snapshot' }]);
+		} finally { off(); }
+	});
+
+	it('keeps a successful queued change after an independent manual rollback', async () => {
+		const stream = __stream('manual/mutate', { merge: 'crud', key: 'id' }).hydrate([{ id: 'a' }]);
+		const rollback = stream.optimistic('created', { id: 'b' });
+		await stream.mutate(() => Promise.resolve(), { event: 'created', data: { id: 'c' } });
+		rollback();
+		expect(stream.current).toEqual([{ id: 'a' }, { id: 'c' }]);
+	});
+
+	it.each(['hydrate', 'loader'])('lets a %s snapshot supersede an immediate manual edit before the next browser frame', async kind => {
+		await withAnimationFrames(async (mod, frame) => {
+			const stream = mod.__stream('manual/queued-snapshot', { merge: 'crud', key: 'id' });
+			const off = stream.subscribe(() => {});
+			try {
+				await flush();
+				const request = sendQueuedFn.mock.calls.at(-1)[0];
+				const rollback = stream.optimistic('created', { id: 'b' });
+				expect(stream.current).toEqual([{ id: 'b' }]);
+				const data = [{ id: 'snapshot' }];
+				if (kind === 'hydrate') stream.hydrate(data);
+				else simulateRpcResponse(request.id, { ok: true, topic: 'queued-snapshot', merge: 'crud', data });
+				expect(stream.current).toEqual(data);
+				rollback();
+				expect(stream.current).toEqual(data);
+			} finally { off(); }
+		});
+	});
+
+	it('drains earlier and later wire data around an immediate manual rollback', async () => {
+		await withAnimationFrames(async (mod, frame) => {
+			const stream = mod.__stream('manual/cancel', { merge: 'crud', key: 'id' });
+			const off = stream.subscribe(() => {});
+			try {
+				await flush();
+				const request = sendQueuedFn.mock.calls.at(-1)[0];
+				simulateRpcResponse(request.id, { ok: true, topic: 'cancel', merge: 'crud', data: [{ id: 'a' }] });
+				simulateTopicMessage('cancel', { event: 'created', data: { id: 'first' }, seq: 11 });
+				const rollback = stream.optimistic('created', { id: 'b' });
+				expect(stream.current.map(row => row.id)).toEqual(['a', 'first', 'b']);
+				simulateTopicMessage('cancel', { event: 'created', data: { id: 'c' }, seq: 12 });
+				rollback();
+				expect(stream.current.map(row => row.id)).toEqual(['a', 'first', 'c']);
+			} finally { off(); }
+		});
+	});
+
 	it('optimistic created immediately adds item to store', async () => {
 		const store = __stream('opt/items', { merge: 'crud', key: 'id' });
 		const values = [];
@@ -7376,35 +7617,6 @@ describe('__stream() cursor merge ordering', () => {
 		return { store, values, unsub, last: () => values[values.length - 1] };
 	}
 
-	/**
-	 * Load a client whose events are batched per animation frame (the path is
-	 * chosen at module load, from a window with requestAnimationFrame) and run
-	 * `body` with a function that flushes the pending frame.
-	 */
-	async function withAnimationFrames(body) {
-		const rafCallbacks = [];
-		const hadWindow = 'window' in globalThis;
-		const origWindow = globalThis.window;
-		const origRaf = globalThis.requestAnimationFrame;
-		const origCancel = globalThis.cancelAnimationFrame;
-		if (!hadWindow) globalThis.window = /** @type {any} */ ({});
-		globalThis.requestAnimationFrame = (cb) => { rafCallbacks.push(cb); return rafCallbacks.length; };
-		globalThis.cancelAnimationFrame = () => {};
-		try {
-			vi.resetModules();
-			const mod = await import('../src/client.js');
-			const frame = () => {
-				const pending = rafCallbacks.splice(0);
-				expect(pending).toHaveLength(1);
-				pending[0]();
-			};
-			await body(mod, frame);
-		} finally {
-			globalThis.requestAnimationFrame = origRaf;
-			globalThis.cancelAnimationFrame = origCancel;
-			if (hadWindow) globalThis.window = origWindow; else delete globalThis.window;
-		}
-	}
 
 	it('drops a sample its publisher already superseded', async () => {
 		const { unsub, last } = await cursorStream('doc/order', 'cur-order');
@@ -10127,6 +10339,23 @@ describe('__stream() crud rowVersion', () => {
 		ctx.unsub();
 	});
 
+	it.each([1, 3])('checks paged rows against the server version with a manual edit outstanding (page %s)', async rev => {
+		const original = { id: 'a', rev: 2, value: 'server' };
+		const edited = { id: 'a', rev: 99, value: 'local' };
+		const remote = { id: 'a', rev, value: 'page' };
+		const ctx = await setup('rv/manual-page', 'rv-manual-page', [original], { rowVersion: 'rev', hasMore: true, cursor: 'c1' });
+		try {
+			const undo = ctx.store.optimistic('updated', edited);
+			const more = ctx.store.loadMore();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, data: [remote], hasMore: false });
+			await more;
+			expect(ctx.last()).toEqual([rev < original.rev ? edited : remote]);
+			undo();
+			expect(ctx.last()).toEqual([rev < original.rev ? original : remote]);
+		} finally { ctx.unsub(); }
+	});
+
 	it('keeps a newer live row over an older copy in a page', async () => {
 		const ctx = await setup('rv/page', 'rv-page', [{ id: 'a', rev: 1 }], { rowVersion: 'rev', hasMore: true, cursor: 'c1' });
 		simulateTopicMessage('rv-page', { event: 'updated', data: { id: 'a', rev: 3 } });
@@ -10559,7 +10788,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		});
 	});
 
-	it.each([0, 60000])('optimistic() rollback restores the value from before the change, whether later frames waited or applied (jitter %i ms)', async (j) => {
+	it.each([0, 60000])('optimistic() rollback keeps later server updates, whether frames waited or applied (jitter %i ms)', async (j) => {
 		await withHeldFrames(async (mod, frames, runtime) => {
 			const timers = holdLongTimers(runtime);
 			const s = await open(mod.__stream, 'fq/rollback', { merge: 'crud', key: 'id' }, { topic: 'fq-rollback', key: 'id', data: [{ id: 'a' }] });
@@ -10567,9 +10796,26 @@ describe('__stream() received frames waiting for an animation frame', () => {
 			simulateTopicMessage('fq-rollback', { event: 'created', data: { id: 'c' }, j });
 			rollback();
 			frames.run();
-			expect(s.last()).toEqual([{ id: 'a' }]);
+			expect(s.last()).toEqual([{ id: 'a' }, { id: 'c' }]);
 			expect(timers.count).toBe(0);
 			s.unsub();
+		});
+	});
+
+	it('publishes the accepted row from the pending frame after an earlier swap-delete moved its key', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const s = await open(mod.__stream, 'fq/manual-version', { merge: 'crud', key: 'id', rowVersion: 'v' },
+				{ topic: 'fq-manual-version', data: [{ id: 'x', v: 1 }, { id: 'a', v: 1 }] });
+			try {
+				const undo = s.store.optimistic('updated', { id: 'a', v: 99 });
+				simulateTopicMessage('fq-manual-version', { event: 'deleted', data: { id: 'x', v: 2 } });
+				simulateTopicMessage('fq-manual-version', { event: 'updated', data: { id: 'a', v: 2 } });
+				expect(s.last()).toEqual([{ id: 'x', v: 1 }, { id: 'a', v: 99 }]);
+				expect(frames.run()).toBe(1);
+				expect(s.last()).toEqual([{ id: 'a', v: 2 }]);
+				undo();
+				expect(s.last()).toEqual([{ id: 'a', v: 2 }]);
+			} finally { s.unsub(); }
 		});
 	});
 

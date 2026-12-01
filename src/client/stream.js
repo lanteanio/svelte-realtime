@@ -265,6 +265,7 @@ import { mergeKeyField, rebuildIndex, isStaleRow } from '../shared/merge.js';
 import { sanitizeRowData } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
+import { createManualRollbacks } from './manual-rollback.js';
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { clientState, RpcError, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './health.js';
@@ -948,6 +949,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @type {Array<{ change: any, optimisticKey: any, touched: Set<any> | null | undefined, serverConfirmed: boolean, superseded: boolean }>}
 	 */
 	const _optimisticQueue = [];
+	/** @type {ReturnType<typeof createManualRollbacks> | null} */
+	let _manualRollbacks = null;
+	let _manualSnapshot = 0;
+	function _replaceManualSnapshot() {
+		_manualRollbacks?.clear();
+		_manualSnapshot++;
+		_manualRollbacks = null;
+	}
 	/** How many queue entries a replay has hidden; see `_replayQueue`. */
 	let _hiddenCount = 0;
 
@@ -1051,9 +1060,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @param {any[]} value
 	 * @param {Map<any, number>} index
 	 * @param {any[]} page
+	 * @param {any[] | null} [accepted] Rows accepted against the authoritative view.
+	 * @param {boolean} [checked] Page already checked against that view.
 	 * @returns {any[]}
 	 */
-	function _appendPage(value, index, page) {
+	function _appendPage(value, index, page, accepted = null, checked = false) {
 		let base = value;
 		let fresh = page;
 		if (merge !== 'set' && merge !== 'latest') {
@@ -1068,7 +1079,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					continue;
 				}
 				const existing = index.get(kv);
-				if (existing !== undefined && merge === 'crud' && isStaleRow(rowVersion, item, value[existing])) continue;
+				if (!checked && existing !== undefined && merge === 'crud' && isStaleRow(rowVersion, item, value[existing])) continue;
+				if (accepted) accepted.push(item);
 				if (existing !== undefined) {
 					// Copy before the first in-place write: `value` may be an
 					// array the store has already emitted, or - after hydrate() -
@@ -1383,6 +1395,57 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		return { value, replaced: false, modified: false };
 	}
 
+	function _trackManualMerge(envelope, manual, frame) {
+		let rollback = _manualRollbacks;
+		let corrected;
+		let stale = false;
+		if (manual) {
+			if (manual.cancelled || manual.snapshot !== _manualSnapshot) return null;
+			if (!rollback) {
+				const queued = _optimisticQueue.length > 0;
+				rollback = createManualRollbacks(queued ? _serverValue : currentValue, queued ? _serverIndex : _index, key, prepend, merge, max);
+				_manualRollbacks = rollback;
+			}
+			const change = { event: envelope.event, data: merge === 'crud' ? sanitizeRowData(envelope.data) : envelope.data };
+			const rowKey = merge === 'crud' ? envelope.data?.[key] : undefined;
+			manual.owner = rollback;
+			manual.entry = rollback.add(change, rowKey, manual, (_serverIndex ?? _index).has(rowKey));
+		} else if (rollback) {
+			if (envelope.event === 'refreshed' || merge === 'set') {
+				rollback.clear();
+				_manualRollbacks = null;
+			}
+			else {
+				const rowKey = merge === 'crud' ? envelope.data?.[key] : undefined;
+				const base = rollback.base;
+				// A server update can confirm a row introduced by a local create.
+				const confirmed = rowKey !== undefined && envelope.event === 'updated' &&
+					!base.index.has(rowKey) && (_serverIndex ?? _index).has(rowKey);
+				const change = confirmed ? { event: 'created', data: envelope.data } : envelope;
+				const first = rowKey !== undefined ? base.value?.[0]?.[key] : undefined;
+				const last = rowKey !== undefined ? base.value?.at?.(-1)?.[key] : undefined;
+				const result = _applyMergeFn(base.value, base.index, change);
+				base.value = result.value;
+				const keyedWrite = rowKey !== undefined && (change.event === 'created' || change.event === 'updated' || change.event === 'deleted');
+				if (result.modified && keyedWrite) rollback.row(change.event, rowKey, last, prepend ? last : first);
+				if (merge === 'latest') rollback.append(1);
+				else if (keyedWrite && result.modified && rollback.confirm(rowKey)) {
+					const visibleIndex = (_serverIndex ?? _index).get(rowKey);
+					const visible = _serverIndex ? _serverValue : frame ? _frameValue : currentValue;
+					const visibleRow = visibleIndex === undefined ? undefined : visible[visibleIndex];
+					// The optimistic edit may have removed the updated row, or
+					// supplied a version that would conceal a real server write.
+					if ((visibleIndex === undefined && envelope.event === 'updated') ||
+						(rowVersion && visibleRow && isStaleRow(rowVersion, envelope.data, visibleRow, envelope.event === 'deleted'))) {
+						corrected = rollback.display();
+					}
+				} else if (merge === 'crud' && !result.modified) stale = true;
+				if (!rollback.active) { rollback.clear(); _manualRollbacks = null; }
+			}
+		}
+		return stale ? null : corrected;
+	}
+
 	/**
 	 * Apply a merge event to the stream's authoritative state. In the
 	 * steady-state hot path (queue empty), mutates currentValue / _index
@@ -1395,13 +1458,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 *
 	 * @param {{ event: string, data: any, seq?: number }} envelope
 	 * @param {boolean} [frame] - merge into the pending browser display
+	 * @param {any} [manual] - the rollback state for an immediate local edit
 	 * @returns {boolean | null} null when neither the value nor queue changed;
 	 *   true if currentValue was replaced with a fresh
 	 *   reference (caller can skip the defensive `.slice()` before
 	 *   publish). False when queue display may have changed - recompute
 	 *   the display via `_recomputeDisplay()` instead.
 	 */
-	function _applyMerge(envelope, frame = false) {
+	function _applyMerge(envelope, frame = false, manual = null) {
 		// Monotonic resume cursor: `_lastSeq` is what a resubscribe sends as
 		// `request.seq` for gap-fill, so it must only ADVANCE. A multi-node
 		// cluster can deliver two concurrently-published events with inverted
@@ -1411,18 +1475,39 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// on the next reconnect. A fresh session starts from null, and a full
 		// rehydrate response reassigns the cursor authoritatively elsewhere.
 		if (envelope.seq !== undefined && (_lastSeq === null || envelope.seq > _lastSeq)) _lastSeq = envelope.seq;
+		if (manual || _manualRollbacks) {
+			const corrected = _trackManualMerge(envelope, manual, frame);
+			if (corrected === null) return null;
+			if (corrected) {
+				if (_optimisticQueue.length > 0) {
+					_serverValue = corrected.value;
+					_serverIndex = corrected.index;
+					_absorbCheck(envelope);
+					return false;
+				}
+				if (frame) {
+					_frameValue = corrected.value;
+					_latestHead = 0;
+					_rebuildIndexFn(_frameValue, _index);
+				} else {
+					currentValue = corrected.value;
+					_rebuildIndex();
+				}
+				return true;
+			}
+		}
 		if (_optimisticQueue.length > 0) {
 			// optimistic.queue invariant: when queue is non-empty the un-overlaid
 			// server state pair (_serverValue, _serverIndex) must be set. Both
 			// are paired across mutate-push and _drainQueue. The index marks it:
 			// the value itself is null for a `set` stream that holds null.
 			assert(_serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerIndex: _serverIndex !== null });
-			const result = _applyMergeFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), envelope);
+			const result = _applyMergeFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), envelope, !!manual);
 			_serverValue = result.value;
 			// A crud row dropped as stale is not the write a pending change
 			// is waiting for, nor one that supersedes it.
 			if (!result.modified && merge === 'crud') return null;
-			_absorbCheck(envelope);
+			if (!manual) _absorbCheck(envelope);
 			return false;
 		}
 		if (frame && Array.isArray(_frameValue)) {
@@ -1445,7 +1530,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				return _writeCursorSample(_frameValue, _index, data, false) ? false : null;
 			}
 		}
-		const result = _applyMergeFn(frame ? _frameValue : currentValue, _index, envelope);
+		const result = _applyMergeFn(frame ? _frameValue : currentValue, _index, envelope, !!manual);
 		if (frame) {
 			_latestHead = 0;
 			// A replacement supplied by a caller can itself be a published
@@ -1786,9 +1871,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/**
 	 * Apply one event to the store and publish.
 	 * @param {{ event: string, data: any }} envelope
+	 * @param {any} [manual] - the rollback state for an immediate local edit
 	 */
-	function _applyNow(envelope) {
-		const replaced = _applyMerge(envelope);
+	function _applyNow(envelope, manual = null) {
+		const replaced = _applyMerge(envelope, false, manual);
 		if (replaced === null) return;
 		if (_optimisticQueue.length > 0) {
 			_recomputeDisplay();
@@ -2220,6 +2306,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// hydration, or during a disconnect) reaches this client only
 					// through this response.
 				} else {
+					_replaceManualSnapshot();
 					if (_optimisticQueue.length > 0) {
 						_serverValue = _prepareRows(response.data);
 						_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
@@ -2402,6 +2489,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * subscribe() is a true cold start.
 	 */
 	function _resetSession() {
+		_replaceManualSnapshot();
 		// Keep only identity while this store is cached without subscribers.
 		// The adapter may still own the event and replay it on a cold attach;
 		// once it releases that event, this marker must not retain user data.
@@ -2820,21 +2908,43 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {() => void} Rollback function
 		 */
 		optimistic(event, data) {
-			// Frames received before this change apply before it, as they
-			// would have on arrival, and the rollback keeps them.
 			_drainReceivedFrames();
-			const snapshot = Array.isArray(currentValue) ? currentValue.slice() : currentValue;
-
 			_devtoolsStreamEvent(path, event, data);
-			_applyNow({ event, data });
-
-			return function rollback() {
-				// The rollback restores the value from before the change, so what
-				// arrived after the change goes with it, applied or still waiting.
+			// Presence and cursor have their own per-publisher ordering state.
+			if (merge === 'presence' || merge === 'cursor') {
+				const snapshot = Array.isArray(currentValue) ? currentValue.slice() : currentValue;
+				_applyNow({ event, data });
+				return () => {
+					_drainReceivedFrames();
+					currentValue = snapshot;
+					_rebuildIndex();
+					store.set(currentValue);
+				};
+			}
+			const manual = { snapshot: _manualSnapshot, cancelled: false, owner: null, entry: null };
+			_applyNow({ event, data }, manual);
+			return () => {
+				if (manual.cancelled) return;
 				_drainReceivedFrames();
-				currentValue = snapshot;
-				_rebuildIndex();
-				store.set(currentValue);
+				manual.cancelled = true;
+				const owner = manual.owner;
+				let model;
+				if (owner && owner === _manualRollbacks && owner.remove(manual.entry)) {
+					model = owner.display();
+				}
+				manual.owner = null;
+				manual.entry = null;
+				if (!model) return;
+				if (!owner.active) { owner.clear(); _manualRollbacks = null; }
+				if (_optimisticQueue.length > 0) {
+					_serverValue = model.value;
+					_serverIndex = model.index;
+					_recomputeDisplay();
+				} else {
+					currentValue = model.value;
+					_rebuildIndex();
+					store.set(currentValue);
+				}
 			};
 		},
 
@@ -2996,6 +3106,21 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							/** @type {Map<any, number>} */ (_serverIndex),
 							entry.change
 						);
+						const manual = _manualRollbacks;
+						if (manual) {
+							const base = manual.base;
+							const prior = base.value;
+							try {
+								base.value = _applyChange(prior, base.index, entry.change);
+								if (merge === 'latest') manual.append(typeof entry.change === 'function' ?
+									Math.max(0, (base.value?.length ?? 0) - (prior?.length ?? 0)) : 1);
+								else if (merge === 'set') { manual.clear(); _manualRollbacks = null; }
+								else {
+									manual.reindex();
+									if (entry.optimisticKey !== _NO_OPTIMISTIC_KEY) manual.confirm(entry.optimisticKey);
+								}
+							} catch { /* A change that does not apply to the server baseline is omitted. */ }
+						}
 					} catch (err) {
 						_reportMutateError('the optimistic change threw when applied to the server state, so it is not shown until the server publishes it', err);
 					}
@@ -3085,10 +3210,27 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 						if (heldTopic) _sendManagedRelease(heldTopic);
 						_loadingMore = false;
+						_drainReceivedFrames();
+						let page = response.data;
+						let checked = false;
+						const manual = _manualRollbacks;
+						if (manual && response.data !== undefined) {
+							const base = manual.base;
+							if (Array.isArray(response.data) && Array.isArray(base.value)) {
+								const accepted = merge === 'crud' ? [] : null;
+								base.value = _appendPage(base.value, base.index, page, accepted);
+								if (accepted) { page = accepted; checked = true; }
+								if (merge === 'latest' && !prepend) manual.append(response.data.length);
+								else if (merge === 'crud') {
+									manual.reindex();
+									for (const row of page) manual.confirm(row[key]);
+									if (!manual.active) { manual.clear(); _manualRollbacks = null; }
+								}
+							} else _replaceManualSnapshot();
+						}
 						_hasMore = response.hasMore ?? false;
 						_cursor = response.cursor ?? null;
 
-						_drainReceivedFrames();
 						// Queue mode: currentValue is a display overlay recomputed
 						// from _serverValue on every queue transition, so a page
 						// concatenated into currentValue would vanish on the next
@@ -3096,7 +3238,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						// server state and recompute the display instead.
 						if (_optimisticQueue.length > 0) {
 							if (Array.isArray(response.data) && Array.isArray(_serverValue)) {
-								_serverValue = _appendPage(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), response.data);
+								_serverValue = _appendPage(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), page, null, checked);
 							} else if (response.data !== undefined) {
 								_serverValue = _prepareRows(response.data);
 								_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
@@ -3118,7 +3260,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 
 						if (Array.isArray(response.data) && Array.isArray(currentValue)) {
-							currentValue = _appendPage(currentValue, _index, response.data);
+							currentValue = _appendPage(currentValue, _index, page, null, checked);
 						} else if (response.data !== undefined) {
 							currentValue = _prepareRows(response.data);
 							_rebuildIndex();
@@ -3171,6 +3313,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 */
 		hydrate(initialData) {
 			_drainReceivedFrames();
+			_replaceManualSnapshot();
 			// Dev-only shape check: keyed and array-shaped merge strategies
 			// (crud, latest, presence, cursor) hand later code an array; if a
 			// load() callsite returns the wrong shape (a forgotten `.data`
@@ -3232,6 +3375,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			if (_historyIndex <= 0) return;
 			_historyIndex--;
+			_replaceManualSnapshot();
 			currentValue = Array.isArray(_history[_historyIndex])
 				? [..._history[_historyIndex]]
 				: _history[_historyIndex];
@@ -3256,6 +3400,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			if (_historyIndex >= _history.length - 1) return;
 			_historyIndex++;
+			_replaceManualSnapshot();
 			currentValue = Array.isArray(_history[_historyIndex])
 				? [..._history[_historyIndex]]
 				: _history[_historyIndex];

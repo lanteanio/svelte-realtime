@@ -49,6 +49,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** None.
   - **Requires:** The Vite plugin from this release.
   - **Compatibility:** Existing application aliases have priority and development SSR continues to share the native server registry.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: smooth join announcements during cluster sync.** When a client joins through a non-owner worker, other clients see its arrival and the joining socket receives its own entity just once in the sync reply, even if the corresponding announcement reaches the worker before that reply finishes.
   - **Affects:** Clustered `live.smooth` topics using broadcast updates with echo suppression.
   - **Action:** None.
@@ -60,11 +61,18 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** Remove the matching rule or explicitly list `svelte-realtime/server` and any other required entries in `ssr.external`.
   - **Requires:** The Vite plugin from this release.
   - **Compatibility:** The warning preserves the configured externalization policy.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: smooth ownership after a concurrent demotion.** When a smooth room sync acquires a coordinator lease after its server has already lost ownership, the server now releases that grant so another server can take over and resume ticks for connected clients without waiting for the abandoned lease to expire.
   - **Affects:** Clustered applications using `live.smooth`.
   - **Action:** None.
   - **Requires:** A server from this release.
   - **Compatibility:** Both epoch-fenced and older boolean coordinators keep their existing method signatures.
+  - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: manual optimistic rollback.** A rollback returned by `stream.optimistic()` now removes the local change while keeping server updates that arrived during the request, so a failed edit in a list, a bounded feed or a replacement-value stream leaves other clients' accepted changes visible.
+  - **Affects:** Applications using manual optimistic updates on `crud`, `latest` or `set` streams.
+  - **Action:** Keep the returned function and call it when the operation fails.
+  - **Requires:** The client runtime from this release.
+  - **Compatibility:** The call signature and rollback function stay the same.
   - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: server reports for deployment faults.** When a document, smooth stream or tenant publish requires a server capability missing from the deployment, operators now receive one diagnostic for each distinct configuration cause with the same actionable explanation the caller receives, so repeated requests keep the log readable.
   - **Affects:** Operators serving documents, smooth streams or tenant-scoped publishes.
@@ -147,6 +155,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A scheduled job in Vite development calls the current live module after SSR dependency optimization, so its publications and RPC handlers continue to share application state.
 - Non-owner smooth delivery can exclude a joining socket during its remote sync. The committed identity binding still changes only after the owner reply is accepted.
 - The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.
+- Manual optimistic rollbacks preserve subsequent server events in their merge order and retain the stream's resume sequence.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - A discarded smooth ownership grant releases its exact epoch on a versioned coordinator. An older coordinator finishes its instance-only deletion before the same server reacquires that room. A stalled deletion still permits remote sync.
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
