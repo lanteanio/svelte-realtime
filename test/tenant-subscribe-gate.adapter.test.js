@@ -176,4 +176,78 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		const own = await alice.stream('auditlog/feed', 'acme');
 		expect(own).toMatchObject({ ok: true, topic: '@t/acme/audit:acme', data: [{ id: 'a1', org: 'acme', action: 'login' }] });
 	});
+
+	it('does not mint provenance from checkSubscribe preflight or a denying wrapper hook', async () => {
+		let openedWs;
+		await start({ authorizeWireSubscribe: false }, (hooks) => ({
+			open(ws, ctx) {
+				openedWs = ws;
+				hooks.open?.(ws, ctx);
+			},
+			async subscribe(ws, topic, ctx) {
+				// Calls realtime()'s hook (which allows audit:acme), then wrapper denies.
+				await hooks.subscribe(ws, topic, ctx);
+				return false;
+			}
+		}));
+		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
+		await until(() => openedWs, 'opened socket');
+
+		// 1. Pure preflight checkSubscribe runs hooks.subscribe without subscribing.
+		expect(await server.platform.checkSubscribe(openedWs, '@t/acme/audit:acme')).toBe('FORBIDDEN');
+		// 2. Wire subscribe runs hooks.subscribe then is denied by the outer wrapper.
+		expect(await alice.wire('@t/acme/audit:acme')).toMatchObject({ type: 'subscribe-denied', reason: 'FORBIDDEN' });
+
+		// 3. Inject an unguarded membership directly (bypassing hooks). Neither the
+		// preflight nor the denied wire subscribe may have minted provenance.
+		const WS_SUBS = Symbol.for('adapter-uws.ws.subscriptions');
+		openedWs.subscribe('@t/acme/audit:acme');
+		openedWs.getUserData()[WS_SUBS].add('@t/acme/audit:acme');
+
+		// 4. Even another denied wire subscribe while held must not promote standing unguarded membership.
+		expect(await alice.wire('@t/acme/audit:acme')).toMatchObject({ type: 'subscribe-denied', reason: 'FORBIDDEN' });
+
+		const denied = await alice.stream('auditlog/feed', 'acme');
+		expect(denied).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+		expect(openedWs.getUserData()[WS_SUBS].has('@t/acme/audit:acme')).toBe(false);
+	});
+
+	it('does not mint provenance when an async open() subscribe is revoked mid-await', async () => {
+		let openedWs;
+		let releaseGate;
+		await start({
+			subscribe: async (ws, topic) => {
+				if (topic === 'audit:acme') {
+					await new Promise((resolve) => { releaseGate = resolve; });
+					return true;
+				}
+				return false;
+			}
+		}, (hooks) => ({
+			open(ws, ctx) {
+				openedWs = ws;
+				hooks.open?.(ws, ctx);
+				// Fire async subscribe that will be tombstoned before gate resolves.
+				void ctx.platform.subscribe(ws, '@t/acme/audit:acme');
+			}
+		}));
+		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
+		await until(() => releaseGate && openedWs, 'async gate paused');
+
+		// Revoke while gate is paused, then let the stale gate resolve true.
+		server.platform.unsubscribe(openedWs, '@t/acme/audit:acme');
+		releaseGate();
+		await sleep(25);
+
+		const WS_SUBS = Symbol.for('adapter-uws.ws.subscriptions');
+		expect(openedWs.getUserData()[WS_SUBS].has('@t/acme/audit:acme')).toBe(false);
+
+		// Inject unguarded membership after the revoked attempt settled; must NOT be trusted.
+		openedWs.subscribe('@t/acme/audit:acme');
+		openedWs.getUserData()[WS_SUBS].add('@t/acme/audit:acme');
+
+		const denied = await alice.stream('auditlog/feed', 'acme');
+		expect(denied).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+		expect(openedWs.getUserData()[WS_SUBS].has('@t/acme/audit:acme')).toBe(false);
+	});
 });

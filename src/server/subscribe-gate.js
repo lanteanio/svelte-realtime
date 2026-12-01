@@ -16,19 +16,20 @@ export const TENANT_GUARD_REQUIRED = 'TENANT_GUARD_REQUIRED';
 
 /**
  * Server-side subscribes of tenant-scoped connections that are waiting for the
- * adapter's subscribe hook chain: socket -> wire topic -> token. The hooks
- * from `realtime()` mark a token when they allow its topic, so the subscribe
- * call can tell whether they are in the path.
- * @type {WeakMap<object, Map<string, { ran: boolean }>>}
+ * adapter's subscribe hook chain: socket -> wire topic -> Set<token>. One fresh
+ * token per `_beginGuardedSubscribe` call keeps concurrent subscribes to the
+ * same `(ws, topic)` isolated when one fails or cancels before another settles.
+ * @type {WeakMap<object, Map<string, Set<{ ran: boolean }>>>}
  */
 const _pendingGuards = new WeakMap();
 
 /**
  * Topics whose current membership on a socket was admitted through the
  * subscribe hooks from `realtime()` (or `_scopeSubscribe` in test harnesses):
- * socket -> Set<wire topic>. Existing adapter membership without an entry here
- * has no guard provenance and is never trusted by `_beginGuardedSubscribe`.
- * @type {WeakMap<object, Set<string>>}
+ * socket -> Map<wire topic, true | { entry: { epoch: number, inflight: number, granted: boolean }, epoch: number }>.
+ * Existing adapter membership without a verified entry here has no guard
+ * provenance and is never trusted by `_beginGuardedSubscribe`.
+ * @type {WeakMap<object, Map<string, true | { entry: { epoch: number, inflight: number, granted: boolean }, epoch: number }>>}
  */
 const _guardedTopics = new WeakMap();
 
@@ -36,6 +37,9 @@ let _warnedGuardMissing = false;
 
 /** The adapter's per-connection subscription registry, a registered slot. */
 const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
+
+/** The adapter's per-connection pending-subscribe registry, a registered slot. */
+const WS_PENDING_SUBSCRIBES = Symbol.for('adapter-uws.ws.pending-subscribes');
 
 /**
  * Whether the socket already holds `topic`.
@@ -52,17 +56,69 @@ function _holdsTopic(ws, topic) {
 	}
 }
 
-/** @param {any} ws @param {string} topic */
-function _hasGuardedTopic(ws, topic) {
-	return _guardedTopics.get(ws)?.has(topic) === true;
+/**
+ * Capture the adapter's current ungranted pending-subscribe record for
+ * `(ws, topic)` before an async hook runs, so only a subscribe attempt that
+ * actually settles as granted at the same epoch can establish provenance.
+ * Returns null for preflight checks (`platform.checkSubscribe`), non-adapter
+ * mocks, or topics already held before this attempt enrolled.
+ * @param {any} ws
+ * @param {string} topic
+ * @returns {{ entry: { epoch: number, inflight: number, granted: boolean }, epoch: number } | null}
+ */
+function _capturePendingAdapterSubscribe(ws, topic) {
+	if (!_isTenancyEnabled() || !ws || typeof ws !== 'object') return null;
+	let ud;
+	try { ud = ws.getUserData?.(); } catch { return null; }
+	if (!(ud?.[WS_SUBSCRIPTIONS] instanceof Set)) return null;
+	const entry = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+	if (!entry || entry.granted === true) return null;
+	return { entry, epoch: entry.epoch };
 }
 
 /** @param {any} ws @param {string} topic */
-function _recordGuardedTopic(ws, topic) {
+function _hasGuardedTopic(ws, topic) {
+	const topics = _guardedTopics.get(ws);
+	const record = topics?.get(topic);
+	if (record === undefined) return false;
+	if (record === true) return true;
+	if (record.entry.granted === true && record.entry.epoch === record.epoch) {
+		topics.set(topic, true);
+		return true;
+	}
+	if (record.entry.inflight <= 0 || record.entry.epoch !== record.epoch) {
+		topics.delete(topic);
+		if (topics.size === 0) _guardedTopics.delete(ws);
+	}
+	return false;
+}
+
+/**
+ * Whether an in-flight guarded server subscribe for `(ws, topic)` already
+ * passed the `realtime()` hooks (covers the microtask between adapter
+ * membership installation and `_endGuardedSubscribe`).
+ * @param {any} ws
+ * @param {string} topic
+ */
+function _hasCompletedPendingGuard(ws, topic) {
+	const tokens = _pendingGuards.get(ws)?.get(topic);
+	if (!tokens) return false;
+	for (const token of tokens) {
+		if (token.ran) return true;
+	}
+	return false;
+}
+
+/**
+ * @param {any} ws
+ * @param {string} topic
+ * @param {true | { entry: { epoch: number, inflight: number, granted: boolean }, epoch: number }} record
+ */
+function _recordGuardedTopic(ws, topic, record = true) {
 	if (!_isTenancyEnabled() || !ws || typeof ws !== 'object') return;
 	let topics = _guardedTopics.get(ws);
-	if (!topics) { topics = new Set(); _guardedTopics.set(ws, topics); }
-	topics.add(topic);
+	if (!topics) { topics = new Map(); _guardedTopics.set(ws, topics); }
+	topics.set(topic, record);
 }
 
 /**
@@ -86,8 +142,8 @@ export function _forgetGuardedTopic(ws, topic) {
 /**
  * Start a server-side subscribe of `topic` for a tenant-scoped connection.
  * Returns null only when the socket already holds the topic AND its membership
- * has recorded provenance from the `realtime()` subscribe hooks. A pre-existing
- * membership without that provenance still gets a pending token so
+ * has verified provenance from the `realtime()` subscribe hooks. A pre-existing
+ * membership without that provenance still gets a fresh pending token so
  * `_endGuardedSubscribe` refuses it when the adapter skips hooks for a held topic.
  * @param {object} ws
  * @param {string} topic
@@ -95,16 +151,16 @@ export function _forgetGuardedTopic(ws, topic) {
  */
 export function _beginGuardedSubscribe(ws, topic) {
 	if (_holdsTopic(ws, topic)) {
-		if (_hasGuardedTopic(ws, topic)) return null;
+		if (_hasGuardedTopic(ws, topic) || _hasCompletedPendingGuard(ws, topic)) return null;
 	} else {
 		_forgetGuardedTopic(ws, topic);
 	}
 	let byTopic = _pendingGuards.get(ws);
 	if (!byTopic) { byTopic = new Map(); _pendingGuards.set(ws, byTopic); }
-	const existing = byTopic.get(topic);
-	if (existing) return existing;
+	let tokens = byTopic.get(topic);
+	if (!tokens) { tokens = new Set(); byTopic.set(topic, tokens); }
 	const token = { ran: false };
-	byTopic.set(topic, token);
+	tokens.add(token);
 	return token;
 }
 
@@ -126,7 +182,7 @@ export function _endGuardedSubscribe(ws, topic, token, denial) {
 		return null;
 	}
 	if (token.ran) {
-		_recordGuardedTopic(ws, topic);
+		if (_holdsTopic(ws, topic)) _recordGuardedTopic(ws, topic, true);
 		return null;
 	}
 	_forgetGuardedTopic(ws, topic);
@@ -149,9 +205,12 @@ export function _endGuardedSubscribe(ws, topic, token, denial) {
  */
 export function _cancelGuardedSubscribe(ws, topic, token) {
 	const byTopic = _pendingGuards.get(ws);
-	if (byTopic && byTopic.get(topic) === token) {
-		byTopic.delete(topic);
-		if (byTopic.size === 0) _pendingGuards.delete(ws);
+	const tokens = byTopic?.get(topic);
+	if (tokens && tokens.delete(token)) {
+		if (tokens.size === 0) {
+			byTopic.delete(topic);
+			if (byTopic.size === 0) _pendingGuards.delete(ws);
+		}
 	}
 }
 
@@ -166,19 +225,41 @@ export function _cancelGuardedSubscribe(ws, topic, token) {
 export function _undoUnguardedSubscribe(platform, ws, topic) {
 	_forgetGuardedTopic(ws, topic);
 	try {
-		if (platform && typeof platform.unsubscribe === 'function') platform.unsubscribe(ws, topic);
-		else if (ws && typeof ws.unsubscribe === 'function') ws.unsubscribe(topic);
+		if (platform && typeof platform.unsubscribe === 'function') {
+			platform.unsubscribe(ws, topic);
+			if (ws && typeof ws.isSubscribed === 'function' && ws.isSubscribed(topic) === true && typeof ws.unsubscribe === 'function') {
+				ws.unsubscribe(topic);
+			}
+		} else if (ws && typeof ws.unsubscribe === 'function') {
+			ws.unsubscribe(topic);
+		}
 	} catch { /* a closed socket holds no membership */ }
 }
 
 /** The client-facing message of a `TENANT_GUARD_REQUIRED` refusal; the server-side warning names the fix. */
 export const TENANT_GUARD_CLIENT_MESSAGE = 'Subscribe refused: the server does not route subscribes through its tenant hooks';
 
-/** @param {object} ws @param {string} topic */
-function _markGuarded(ws, topic) {
-	const token = _pendingGuards.get(ws)?.get(topic);
-	if (token) token.ran = true;
-	_recordGuardedTopic(ws, topic);
+/**
+ * Record that the `realtime()` hooks allowed `topic` on `ws`.
+ * For guarded server subscribes (`_beginGuardedSubscribe`), marks all pending
+ * tokens; provenance is committed in `_endGuardedSubscribe` only if the
+ * subscribe lands without denial. For unguarded entry points (`open()`
+ * `platform.subscribe` or wire subscribe), binds provenance to the adapter's
+ * pending-subscribe record captured before the hook ran so only a settled,
+ * non-revoked grant counts.
+ * @param {object} ws
+ * @param {string} topic
+ * @param {{ entry: { epoch: number, inflight: number, granted: boolean }, epoch: number } | null} [capturedPending]
+ */
+function _markGuarded(ws, topic, capturedPending = null) {
+	const tokens = _pendingGuards.get(ws)?.get(topic);
+	if (tokens && tokens.size > 0) {
+		for (const token of tokens) token.ran = true;
+		return;
+	}
+	if (capturedPending && capturedPending.entry.epoch === capturedPending.epoch && capturedPending.entry.granted !== true) {
+		_recordGuardedTopic(ws, topic, capturedPending);
+	}
 }
 
 /**
@@ -254,7 +335,8 @@ function _noteSubscribeArm(ws, status) {
 function _isUngrantedPreArmSubscribe(ws, topic) {
 	if (!ws || typeof ws !== 'object' || !_armedInSubscribeTurn.has(ws)) return false;
 	if (_holdsTopic(ws, topic)) return false;
-	if (_pendingGuards.get(ws)?.has(topic)) return false;
+	const pending = _pendingGuards.get(ws)?.get(topic);
+	if (pending && pending.size > 0) return false;
 	return true;
 }
 
@@ -295,10 +377,11 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		if (_isUngrantedPreArmSubscribe(ws, topic)) return 'FORBIDDEN';
 		const scoped = _scopeTopic(ws, topic);
 		if (scoped.denial !== null) return scoped.denial;
+		const captured = _capturePendingAdapterSubscribe(ws, topic);
 		if (appSubscribe) {
 			const raw = appSubscribe(ws, scoped.logical, gateCtx(ctx, scoped.tenantId, { wireTopic: topic }));
 			const answer = raw && typeof raw.then === 'function' ? await raw : raw;
-			if (answer !== false && typeof answer !== 'string') _markGuarded(ws, topic);
+			if (answer !== false && typeof answer !== 'string') _markGuarded(ws, topic, captured);
 			return answer;
 		}
 		if (appSubscribeBatch) {
@@ -306,10 +389,10 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 			const result = raw && typeof raw.then === 'function' ? await raw : raw;
 			const value = result && typeof result === 'object' ? result[scoped.logical] : undefined;
 			if (value === false || typeof value === 'string') return value;
-			_markGuarded(ws, topic);
+			_markGuarded(ws, topic, captured);
 			return undefined;
 		}
-		_markGuarded(ws, topic);
+		_markGuarded(ws, topic, captured);
 		return undefined;
 	}
 
@@ -331,6 +414,8 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		const logicals = [];
 		/** @type {string[]} */
 		const wires = [];
+		/** @type {Array<{ entry: { epoch: number, inflight: number, granted: boolean }, epoch: number } | null>} */
+		const captured = [];
 		const connectionTenant = _connectionTenant(ws);
 		let tenantId = null;
 		for (const topic of topics) {
@@ -340,22 +425,26 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 			tenantId = scoped.tenantId;
 			logicals.push(scoped.logical);
 			wires.push(topic);
+			captured.push(_capturePendingAdapterSubscribe(ws, topic));
 		}
 		if (logicals.length === 0) return result;
 		const raw = /** @type {(ws: any, topics: string[], ctx: any) => any} */ (appSubscribeBatch)(ws, logicals, gateCtx(ctx, tenantId, { wireTopics: wires }));
 		const answer = raw && typeof raw.then === 'function' ? await raw : raw;
 		if (!answer || typeof answer !== 'object') {
-			for (let i = 0; i < wires.length; i++) _markGuarded(ws, wires[i]);
+			for (let i = 0; i < wires.length; i++) _markGuarded(ws, wires[i], captured[i]);
 			return result;
 		}
-		/** @type {string[]} */
+		/** @type {number[]} */
 		const allowed = [];
 		for (let i = 0; i < logicals.length; i++) {
 			const value = answer[logicals[i]];
 			if (value === false || typeof value === 'string') result[wires[i]] = value;
-			else allowed.push(wires[i]);
+			else allowed.push(i);
 		}
-		for (let i = 0; i < allowed.length; i++) _markGuarded(ws, allowed[i]);
+		for (let i = 0; i < allowed.length; i++) {
+			const idx = allowed[i];
+			_markGuarded(ws, wires[idx], captured[idx]);
+		}
 		return result;
 	}
 

@@ -1333,7 +1333,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// A tenant-scoped topic must pass the subscribe hooks from realtime(), which
 	// hand the application's gate the logical topic; a gate that sees the wire
 	// topic would match none of its patterns and let the subscribe through.
-	const _guard = ctx.tenantId && typeof platform.subscribe === 'function' ? _beginGuardedSubscribe(ws, topic) : null;
+	let _guard = null;
 	try {
 		if (typeof platform.subscribe === 'function') {
 			// Another stream's failed admission on this socket may release the
@@ -1342,8 +1342,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// topic it no longer holds through the subscribe hook.
 			for (;;) {
 				const releases = _streamReleaseGeneration(ws);
+				if (ctx.tenantId) _guard = _beginGuardedSubscribe(ws, topic);
 				_subscribeDenial = await platform.subscribe(ws, topic);
 				if (_subscribeDenial || _streamReleaseGeneration(ws) === releases || state.registrationRevision !== registrationRevision) break;
+				if (_guard) { _cancelGuardedSubscribe(ws, topic, _guard); _guard = null; }
 			}
 		} else {
 			_subscribeDenial = _subscribeTracked(ws, topic);

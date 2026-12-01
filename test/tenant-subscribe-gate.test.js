@@ -6,7 +6,8 @@
 // A tenant-scoped server subscribe that the hooks never saw fails closed.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { live, realtime, __register, handleRpc, unsubscribe } from '../src/server.js';
+import * as smooth from 'svelte-adapter-uws/plugins/smooth';
+import { live, realtime, __register, handleRpc, unsubscribe, _resetCrdt, _resetSmooth, _setSmoothRuntime } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -17,7 +18,12 @@ const flush = () => new Promise((r) => setTimeout(r, 10));
 const ctx = { platform: { marker: true, authorizeWireSubscribe: () => 'strict' } };
 let n = 0;
 
-afterEach(() => { _resetTenantResolver(); });
+afterEach(() => {
+	_resetCrdt();
+	_resetSmooth();
+	_setSmoothRuntime(null);
+	_resetTenantResolver();
+});
 
 /** The anchored gate an application writes against logical topic names. */
 function auditGate() {
@@ -263,6 +269,70 @@ describe('a tenant-scoped stream subscribe the hooks never saw', () => {
 			expect(platform.sent[1].data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
 			expect(ws.getTopics()).toEqual([]);
 			expect(loads).toEqual(['acme']);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('keeps a concurrent guarded subscribe alive when a sibling subscribe on the same topic fails first', async () => {
+		let releaseFirst;
+		let calls = 0;
+		const hooks = realtime({
+			tenant: (user) => user.org ?? null,
+			subscribe: async () => {
+				if (++calls === 1) {
+					await new Promise((resolve) => { releaseFirst = resolve; });
+					return true;
+				}
+				return 'RATE_LIMITED';
+			}
+		});
+		const { path, loads } = declare();
+		const platform = mockPlatform();
+		platform.subscribeHook = hooks.subscribe;
+		const ws = mockWs({ id: 'a', org: 'acme' });
+
+		handleRpc(ws, toArrayBuffer({ rpc: path, id: 's1', args: ['acme'], stream: true }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: path, id: 's2', args: ['acme'], stream: true }), platform);
+		await flush();
+		// Second subscribe settled with RATE_LIMITED before first finished.
+		const s2 = platform.sent.find((f) => f.event === 's2')?.data;
+		expect(s2).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+
+		releaseFirst();
+		await flush();
+		const s1 = platform.sent.find((f) => f.event === 's1')?.data;
+		expect(s1).toMatchObject({ ok: true, topic: '@t/acme/audit:acme' });
+		expect(ws.isSubscribed('@t/acme/audit:acme')).toBe(true);
+		expect(loads).toEqual(['acme']);
+	});
+
+	it('refuses pre-existing unguarded membership on live.doc and live.smooth', async () => {
+		realtime({ tenant: (user) => user.org ?? null });
+		_setSmoothRuntime(smooth);
+		const doc = live.doc({ topic: (_c, id) => 'doc:' + id, topicArgs: 1, guard: () => ({ read: true, write: true }), persistOnEmpty: false });
+		const sm = live.smooth({ topic: (_c, id) => 'sm:' + id, topicArgs: 1, tickMs: 20, initial: { x: 0 }, guard: () => true, apply: (s) => s });
+		const docPath = 'tgate/doc' + ++n + '/__doc/sync';
+		const smPath = 'tgate/sm' + ++n + '/__smooth/sync';
+		__register(docPath, live.public(doc.__docSync));
+		__register(smPath, live.public(sm.__smoothSync));
+
+		const platform = mockPlatform();
+		platform.subscribeHook = null;
+		const ws = mockWs({ id: 'a', org: 'acme' });
+		ws.subscribe('__crdt:@t/acme/doc:1');
+		ws.subscribe('__smooth:@t/acme/sm:1');
+
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			handleRpc(ws, toArrayBuffer({ rpc: docPath, id: 'd1', args: ['1', [], 1] }), platform);
+			handleRpc(ws, toArrayBuffer({ rpc: smPath, id: 'm1', args: ['1'] }), platform);
+			await flush();
+			await flush();
+			expect(platform.sent.find((f) => f.event === 'd1')?.data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+			expect(platform.sent.find((f) => f.event === 'm1')?.data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+			expect(ws.isSubscribed('__crdt:@t/acme/doc:1')).toBe(false);
+			expect(ws.isSubscribed('__smooth:@t/acme/sm:1')).toBe(false);
 		} finally {
 			warn.mockRestore();
 		}
