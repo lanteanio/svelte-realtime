@@ -4694,12 +4694,13 @@ export class LiveError extends Error {
  * (pass through to your own logic).
  *
  * It also arms the adapter's strict wire-subscribe authorization, as realtime's
- * own `message` hook does, on each call until the platform or the socket has
- * confirmed it: a client's raw subscribe frame is then honored only for a
- * topic a stream RPC granted it. Unlike `realtime().init`, the frame path
- * still serves the frame and logs `wire-subscribe.unavailable` when the
- * platform cannot confirm strict support. A hybrid app that relies on raw
- * client subscribes opts out with
+ * `open`, `subscribe`, `subscribeBatch` and `message` hooks do, on each call
+ * until the platform or the socket has confirmed it: a client's raw subscribe
+ * frame is then honored only for a topic a stream RPC granted it. When the
+ * platform cannot confirm strict support and the socket was not already armed
+ * through realtime's hook set, the connection is closed with code 1011 and
+ * `wire-subscribe.unavailable` is reported once per platform owner or socket.
+ * A hybrid app that relies on raw client subscribes opts out with
  * `realtime({ authorizeWireSubscribe: false })`.
  *
  * @param ws - The WebSocket connection

@@ -1,6 +1,7 @@
 // @ts-check
 import { _IS_DEV } from './env.js';
 import { _isTenancyEnabled, _resolveTenant, _TENANT_TOPIC_NS } from './tenant.js';
+import { _armWireSubscribe } from './reactive.js';
 
 /**
  * The adapter's marker for a hook that never takes the topic decision away from
@@ -204,6 +205,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 	 * @param {any} ctx
 	 */
 	async function subscribe(ws, topic, ctx) {
+		if (!_armWireSubscribe(ctx?.platform, ws, true)) return 'FORBIDDEN';
 		const scoped = _scopeTopic(ws, topic);
 		if (scoped.denial !== null) return scoped.denial;
 		_markGuarded(ws, topic);
@@ -224,6 +226,10 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 	async function subscribeBatch(ws, topics, ctx) {
 		/** @type {Record<string, string | boolean>} */
 		const result = Object.create(null);
+		if (!_armWireSubscribe(ctx?.platform, ws, true)) {
+			for (const topic of topics) result[topic] = 'FORBIDDEN';
+			return result;
+		}
 		/** @type {string[]} */
 		const logicals = [];
 		/** @type {string[]} */

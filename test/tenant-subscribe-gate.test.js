@@ -14,7 +14,7 @@ import { toArrayBuffer } from './helpers/encode.js';
 
 const SIDE_EFFECT_ONLY = Symbol.for('adapter-uws.hook.side-effect-only');
 const flush = () => new Promise((r) => setTimeout(r, 10));
-const ctx = { platform: { marker: true } };
+const ctx = { platform: { marker: true, authorizeWireSubscribe: () => 'strict' } };
 let n = 0;
 
 afterEach(() => { _resetTenantResolver(); });

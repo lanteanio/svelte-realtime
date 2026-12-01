@@ -2246,7 +2246,7 @@ A tenant-scoped wire topic is `@t/<tenantId>/<topic>`, and the tenant id is a pl
 
 This is on by default and needs no configuration. realtime's own client never sends a raw subscribe frame for a stream topic (it attaches server-resolved topics without one), so there is no behavior change and no extra wire traffic. The same gate protects **room guards** and any per-topic authorization, not just tenancy.
 
-Exporting `init` from `realtime()` (or a room's `.hooks`) fails startup closed if the installed `svelte-adapter-uws` cannot confirm strict support; without `init`, the message hooks and `handleRpc` arm it on the first frame and log `wire-subscribe.unavailable` while still serving the frame if the platform cannot confirm strict. Upgrade the adapter, or opt out with `realtime({ authorizeWireSubscribe: false })` **only** if your hybrid app deliberately uses raw client-initiated adapter subscriptions and accepts responsibility for authorizing every one of them itself.
+Exporting `init` from `realtime()` (or a room's `.hooks`) fails startup closed if the installed `svelte-adapter-uws` cannot confirm strict support; without `init`, `open` (`pushHooks.open`), `subscribe`, `subscribeBatch`, the message hooks and `handleRpc` arm strict mode and record the socket, or close the connection with code `1011` and log `wire-subscribe.unavailable` once per platform owner or socket if strict cannot be confirmed on an unarmed socket. Upgrade the adapter, or opt out with `realtime({ authorizeWireSubscribe: false })` **only** if your hybrid app deliberately uses raw client-initiated adapter subscriptions and accepts responsibility for authorizing every one of them itself.
 
 ---
 
@@ -5154,7 +5154,7 @@ export function message(ws, { data, platform }) {
 }
 ```
 
-**Progression:** `export { message, close, unsubscribe }` -> `createMessage({...})` -> manual `handleRpc`. Start simple, add options when needed, drop to full control only if you have to. Each of them arms strict wire-subscribe authorization on the platform when it handles the first frame; export `init` from `realtime()` as well so it is armed before any client connects.
+**Progression:** `export { message, close, unsubscribe }` -> `createMessage({...})` -> manual `handleRpc`. Start simple, add options when needed, drop to full control only if you have to. Each of them, along with `open`, `subscribe` and `subscribeBatch`, arms strict wire-subscribe authorization and closes with `1011` if strict cannot be confirmed on an unarmed socket; export `init` and `open` from `realtime()` so it is armed before any client frame arrives.
 
 ---
 

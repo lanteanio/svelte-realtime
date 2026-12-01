@@ -6,6 +6,7 @@ import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
 import { _IS_DEV } from './env.js';
 import { state } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
+import { _armWireSubscribe } from './reactive.js';
 import { close } from '../server.js';
 
 /**
@@ -232,6 +233,7 @@ export const pushHooks = {
 		if (!ctx || !ctx.platform) {
 			throw new Error('[svelte-realtime] pushHooks.open: missing platform on hook context');
 		}
+		if (!_armWireSubscribe(ctx.platform, ws, true)) return;
 		// Declare the connection's RPC admission slot before any call reads it.
 		// A socket at open is new, so it never inherits a record.
 		_openRpcConnection(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined, ws, true);

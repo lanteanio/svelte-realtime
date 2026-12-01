@@ -63,6 +63,9 @@ async function connect(user) {
 		if (frame.type === 'batch' && Array.isArray(frame.events)) frames.push(...frame.events);
 		else frames.push(frame);
 	});
+	const closed = new Promise((resolve) => {
+		socket.addEventListener('close', (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true });
+	});
 	await new Promise((resolve, reject) => {
 		socket.addEventListener('open', resolve, { once: true });
 		socket.addEventListener('error', reject, { once: true });
@@ -71,6 +74,8 @@ async function connect(user) {
 	let next = 0;
 	const reply = (id) => frames.find((f) => f.topic === '__rpc' && f.event === id && typeof f.data?.ok === 'boolean')?.data;
 	return {
+		socket,
+		closed,
 		frames,
 		async call(path, args = [], extra = {}) {
 			const id = 'c' + (++next);
@@ -248,7 +253,7 @@ describe('the arming memo', () => {
 		api.message(ws, { data: empty(), platform: { publish() {} } });
 		const reports = errors.filter((line) => line.includes('wire-subscribe.unavailable'));
 		expect(reports).toHaveLength(2);
-		expect(reports[0]).toContain('This platform object did not confirm strict wire-subscribe authorization; unless the worker already armed it');
+		expect(reports[0]).toContain('This platform object did not confirm strict wire-subscribe authorization; connections without an armed hook are closed.');
 	});
 
 	it('reports a platform without authorizeWireSubscribe and asks again on the next frame', () => {
@@ -350,5 +355,142 @@ describe('the arming memo', () => {
 		expect(baseCalls).toBe(1);
 		expect(seamCalls).toBe(0);
 		expect(await client.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', reason: 'FORBIDDEN' });
+	});
+});
+
+describe('arming before first message and fail-closed frame path', () => {
+	const rpcFrame = (path, id = 'r1') => new TextEncoder().encode(JSON.stringify({ rpc: path, id, args: [] })).buffer;
+
+	it('arms strict wire-subscribe at open when init is omitted from realtime()', async () => {
+		const { open, close, message, unsubscribe } = api.realtime();
+		await start({ open, close, message, unsubscribe });
+		const intruder = await connect({ id: 'mallory' });
+		// Very first frame on the worker, before any RPC: must already be denied.
+		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		expect(await leaks(intruder)).toBe(false);
+	});
+
+	it('arms strict wire-subscribe at open when init is omitted from board.hooks', async () => {
+		const { open, close, message, unsubscribe } = board.hooks;
+		await start({ open, close, message, unsubscribe });
+		const intruder = await connect({ id: 'mallory' });
+		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		expect(await leaks(intruder)).toBe(false);
+	});
+
+	it('arms strict wire-subscribe from the subscribe hook when init and open are omitted', async () => {
+		const { subscribe, close, message, unsubscribe } = api.realtime();
+		await start({ subscribe, close, message, unsubscribe });
+		const intruder = await connect({ id: 'mallory' });
+		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		expect(await leaks(intruder)).toBe(false);
+	});
+
+	it('arms strict wire-subscribe from subscribeBatch when init and open are omitted', async () => {
+		const { subscribeBatch, close, message, unsubscribe } = api.realtime({ subscribeBatch: () => ({}) });
+		await start({ subscribeBatch, close, message, unsubscribe });
+		const intruder = await connect({ id: 'mallory' });
+		expect(await intruder.wireBatch(['board:secret'])).toEqual([
+			expect.objectContaining({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' })
+		]);
+		expect(await leaks(intruder)).toBe(false);
+	});
+
+	it('closes the connection with 1011 when handleRpc sees an unconfirmable platform on an unarmed socket', async () => {
+		const errors = [];
+		vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args.map(String).join(' ')); });
+		let executed = false;
+		api.__register('collab/sentinel', api.live(async () => { executed = true; return 'ok'; }), 'collab');
+		await start({
+			message(ws, { data, platform }) {
+				// Seam without authorizeWireSubscribe, and no init/open/subscribe exported.
+				const seam = {
+					publish: platform.publish.bind(platform),
+					send: platform.send.bind(platform)
+				};
+				api.handleRpc(ws, data, seam);
+			},
+			close: api.close,
+			unsubscribe: api.unsubscribe
+		});
+		const client = await connect({ id: 'mallory' });
+		client.socket.send(JSON.stringify({ rpc: 'collab/sentinel', id: 'c1', args: [] }));
+		const ev = await client.closed;
+		expect(ev.code).toBe(1011);
+		expect(executed).toBe(false);
+		const reports = errors.filter((line) => line.includes('wire-subscribe.unavailable'));
+		expect(reports).toHaveLength(1);
+		expect(reports[0]).toContain('"closeCode":1011');
+	});
+
+	it('serves a handleRpc seam without authorizeWireSubscribe when open already armed the socket', async () => {
+		const errors = [];
+		vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args.map(String).join(' ')); });
+		const { open, close, unsubscribe } = api.realtime();
+		await start({
+			open,
+			message(ws, { data, platform }) {
+				// Seam intentionally omits authorizeWireSubscribe; open already recorded ws as armed.
+				const seam = {
+					publish: platform.publish.bind(platform),
+					send: platform.send.bind(platform)
+				};
+				api.handleRpc(ws, data, seam);
+			},
+			close,
+			unsubscribe
+		});
+		const client = await connect({ id: 'mallory' });
+		expect(await client.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
+		expect(await client.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		expect(errors.filter((line) => line.includes('wire-subscribe.unavailable'))).toEqual([]);
+	});
+
+	it('pushHooks.open arms strict on a valid platform and closes with 1011 on an unconfirmable one', () => {
+		const errors = [];
+		vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args.map(String).join(' ')); });
+		const calls = [];
+		const armedWs = { getUserData: () => ({ userId: 'u1' }), end: vi.fn() };
+		api.pushHooks.open(armedWs, {
+			platform: { publish() {}, authorizeWireSubscribe(m) { calls.push(m); return 'strict'; } }
+		});
+		expect(calls).toEqual(['strict']);
+		expect(armedWs.end).not.toHaveBeenCalled();
+		// Socket recorded at open is allowed through a seam without authorizeWireSubscribe.
+		expect(api.handleRpc(armedWs, rpcFrame('collab/ping'), { publish() {}, send() {} })).toBe(true);
+
+		const badWs = { getUserData: () => ({ userId: 'u2' }), end: vi.fn() };
+		api.pushHooks.open(badWs, { platform: { publish() {} } });
+		expect(badWs.end).toHaveBeenCalledWith(1011, expect.stringContaining('Wire-subscribe authorization'));
+		expect(errors.filter((line) => line.includes('wire-subscribe.unavailable'))).toHaveLength(1);
+	});
+
+	it('subscribe and subscribeBatch fail closed with 1011 and FORBIDDEN on an unconfirmable platform', async () => {
+		const errors = [];
+		vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args.map(String).join(' ')); });
+		const gate = vi.fn(() => true);
+		const batchGate = vi.fn(() => ({}));
+		const single = api.realtime({ subscribe: gate });
+		const batched = api.realtime({ subscribeBatch: batchGate });
+		const ws1 = { getUserData: () => ({}), end: vi.fn() };
+		expect(await single.subscribe(ws1, 'board:secret', { platform: { publish() {} } })).toBe('FORBIDDEN');
+		expect(ws1.end).toHaveBeenCalledWith(1011, expect.any(String));
+		expect(gate).not.toHaveBeenCalled();
+
+		const ws2 = { getUserData: () => ({}), end: vi.fn() };
+		expect({ ...await batched.subscribeBatch(ws2, ['a', 'b'], { platform: { publish() {} } }) }).toEqual({ a: 'FORBIDDEN', b: 'FORBIDDEN' });
+		expect(ws2.end).toHaveBeenCalledWith(1011, expect.any(String));
+		expect(batchGate).not.toHaveBeenCalled();
+		expect(errors.filter((line) => line.includes('wire-subscribe.unavailable'))).toHaveLength(2);
+	});
+
+	it('allows bare mock platforms across open, subscribe and handleRpc when opted out', async () => {
+		const hooks = api.realtime({ authorizeWireSubscribe: false, subscribe: () => true });
+		const ws = { getUserData: () => ({ userId: 'u1' }), end: vi.fn() };
+		const bare = { publish() {}, send() {} };
+		hooks.open(ws, { platform: bare });
+		expect(await hooks.subscribe(ws, 'board:secret', { platform: bare })).toBe(true);
+		expect(api.handleRpc(ws, rpcFrame('collab/ping'), bare)).toBe(true);
+		expect(ws.end).not.toHaveBeenCalled();
 	});
 });

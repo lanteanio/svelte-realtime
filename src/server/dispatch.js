@@ -672,9 +672,10 @@ export function _unknownPathReply(ws, path) {
  */
 export function handleRpc(ws, data, platform, options) {
 	// An app's own message hook may route frames here without realtime's
-	// `message` hook or `init`; arm wire-subscribe authorization until the
-	// platform or this socket has a confirmed answer.
-	_armWireSubscribe(platform, ws);
+	// `init`, `open` or `message` hook; arm wire-subscribe authorization until
+	// the platform or socket has a confirmed answer, and close with 1011 when
+	// strict mode cannot be confirmed.
+	if (!_armWireSubscribe(platform, ws, true)) return false;
 	return _handleRpc(ws, data, platform, options, null);
 }
 
@@ -2508,7 +2509,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
  * @param {{ data: ArrayBuffer, platform: import('svelte-adapter-uws').Platform }} ctx
  */
 export function message(ws, { data, platform, msg }) {
-	_ensureWrap(platform, ws);
+	if (!_ensureWrap(platform, ws, true)) return;
 	// Protocol-compat signal: a client advertises its baked protocol version once on
 	// connect as { type: 'proto', v }. It is not an RPC, so handle it here and return
 	// (it never reaches handleRpc). `msg` is the adapter's forwarded parse of a
@@ -2551,7 +2552,7 @@ export function createMessage(options) {
 		// callback sees the wrapped publish path (correct ordering for
 		// non-bus transforms like metrics instrumentation; double-wrap
 		// detected and warned for legacy bus.wrap callbacks).
-		_ensureWrap(platform, ws);
+		if (!_ensureWrap(platform, ws, true)) return;
 		let p;
 		if (transformPlatform) {
 			// Dev-only nudge: a `platform` callback against an

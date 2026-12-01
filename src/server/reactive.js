@@ -315,12 +315,16 @@ const _activatedPlatforms = new WeakSet();
  *
  * @param {any} platform
  * @param {object} [ws]
+ * @param {boolean} [failClosed]
+ * @returns {boolean} false when `failClosed` refused an unconfirmable connection
  */
-export function _ensureWrap(platform, ws) {
-	if (!platform) return;
+export function _ensureWrap(platform, ws, failClosed = false) {
+	if (!platform) {
+		return failClosed ? _armWireSubscribe(platform, ws, true) : true;
+	}
 	// Per platform object, before the wrap memo below: a platform that did not
 	// confirm strict mode is asked again on its next frame.
-	_armWireSubscribe(platform, ws);
+	if (!_armWireSubscribe(platform, ws, failClosed)) return false;
 	// svelte-adapter-uws hands hooks a per-connection platform created via
 	// Object.create(basePlatform). Wrapping that per-connection object would
 	// leave every other connection's inherited publish / publishBatched
@@ -329,9 +333,10 @@ export function _ensureWrap(platform, ws) {
 	// to all connections that share it. Test mocks pass plain objects whose
 	// proto is Object.prototype - in that case wrap the object itself.
 	const target = _resolveWrapTarget(platform);
-	if (_activatedPlatforms.has(target)) return;
+	if (_activatedPlatforms.has(target)) return true;
 	_activatedPlatforms.add(target);
 	_wrapPlatformPublish(target);
+	return true;
 }
 
 /**
@@ -406,30 +411,89 @@ export function _noteInitWireArmed(platform) {
 	_wireArmedVia.add(owner || platform);
 }
 
+/** Sentinel key for reporting a missing platform when no socket is available. */
+const _wireArmNoPlatformKey = {};
+
+/** @param {any} socket */
+function _closeWireSubscribeUnavailable(socket) {
+	if (socket === null) return;
+	try {
+		if (typeof socket.end === 'function') socket.end(1011, 'Wire-subscribe authorization unavailable');
+		else if (typeof socket.close === 'function') socket.close();
+	} catch {}
+}
+
+/**
+ * Emit the operational diagnostic for an unconfirmable wire-subscribe platform.
+ * @param {boolean} failClosed
+ * @param {boolean} threw
+ * @param {any} arm
+ * @param {any} mode
+ * @param {unknown} failure
+ */
+function _reportWireSubscribeUnavailable(failClosed, threw, arm, mode, failure) {
+	try {
+		console.error(formatDiagnostic({
+			source: 'svelte-realtime',
+			component: 'server.wire-subscribe',
+			event: 'wire-subscribe.unavailable',
+			severity: 'error',
+			message: 'This platform object did not confirm strict wire-subscribe authorization; connections without an armed hook are closed. Upgrade svelte-adapter-uws, or opt out with realtime({ authorizeWireSubscribe: false }).',
+			attributes: {
+				closeCode: failClosed ? 1011 : null,
+				answer: threw ? null : typeof arm !== 'function' ? 'no authorizeWireSubscribe' : typeof mode === 'string' ? mode : typeof mode,
+				error: threw ? diagnosticErrorMessage(failure) : null
+			}
+		}));
+	} catch {}
+}
+
 /**
  * Arm the adapter's strict wire-subscribe authorization (default on): a
  * client's raw subscribe frame is then honored only for a topic the server
  * already granted that connection through a stream RPC. Called from every
- * point realtime first sees a platform: `realtime().init`, `setCronPlatform`,
- * `_activateDerived`, the `message` hooks and the exported `handleRpc`, so a
- * room's `.hooks` or an app's own RPC hook arms it too. The realtime() init
- * hook confirms strict mode and fails closed before reaching this point; the
- * frame path serves the frame and reports an unconfirmable platform once per
- * platform owner or socket, asking again on the next frame.
+ * point realtime first sees a platform: `realtime().init`, `open`
+ * (`pushHooks.open`), `subscribe`, `subscribeBatch`, `setCronPlatform`,
+ * `_activateDerived`, the `message` hooks and the exported `handleRpc`.
+ *
+ * `init` confirms strict mode and fails startup closed before reaching this
+ * point. Connection hooks (`open`, `subscribe`, `subscribeBatch`, `message`,
+ * `createMessage`, `handleRpc`) pass `failClosed = true`: once a platform
+ * confirms strict, both the platform owner and socket are recorded so an app
+ * exporting the hook set is never hit even when it hands `handleRpc` a seam
+ * without `authorizeWireSubscribe`. If the platform cannot confirm strict and
+ * the socket was not already recorded as armed, the connection is closed with
+ * code 1011 and `wire-subscribe.unavailable` is reported once per platform
+ * owner or socket.
  *
  * @param {any} platform
- * @param {object} [ws] The socket whose frame is being handled, if any
+ * @param {object} [ws] The socket whose connection or frame is being handled, if any
+ * @param {boolean} [failClosed] Close `ws` with 1011 and return false when strict cannot be confirmed
+ * @returns {boolean} true if the connection/frame may proceed
  */
-export function _armWireSubscribe(platform, ws) {
-	if (!state.authorizeWireSubscribe || !platform) return;
-	if (typeof platform !== 'object' && typeof platform !== 'function') return;
+export function _armWireSubscribe(platform, ws, failClosed = false) {
+	if (!state.authorizeWireSubscribe) return true;
+	const socket = ws !== undefined && ws !== null && typeof ws === 'object' ? ws : null;
+	if (socket !== null && _wireArmedSockets.has(socket)) return true;
+	const hasPlatform = !!platform && (typeof platform === 'object' || typeof platform === 'function');
+	if (!hasPlatform) {
+		if (!failClosed) return true;
+		const reportKey = socket || _wireArmNoPlatformKey;
+		if (!_wireArmFailureReported.has(reportKey)) {
+			_wireArmFailureReported.add(reportKey);
+			_reportWireSubscribeUnavailable(true, false, undefined, undefined, undefined);
+		}
+		_closeWireSubscribeUnavailable(socket);
+		return false;
+	}
 	const owner = _wireSubscribeOwner(platform);
 	const memoKey = owner || platform;
-	if (_wireArmedVia.has(memoKey)) return;
-	const socket = ws !== undefined && ws !== null && typeof ws === 'object' ? ws : null;
-	if (socket !== null && _wireArmedSockets.has(socket)) return;
-	// Nothing here may throw out of a frame handler: a getter or Proxy on the
-	// platform, the adapter call and the report itself are all contained.
+	if (_wireArmedVia.has(memoKey)) {
+		if (socket !== null) _wireArmedSockets.add(socket);
+		return true;
+	}
+	// Nothing here may throw out of a hook or frame handler: a getter or Proxy
+	// on the platform, the adapter call, the report and the close are contained.
 	/** @type {any} */
 	let arm;
 	let mode;
@@ -446,33 +510,29 @@ export function _armWireSubscribe(platform, ws) {
 		_wireArmedVia.add(memoKey);
 		// Only after a confirmed answer: a socket recorded here is never asked again.
 		if (socket !== null) _wireArmedSockets.add(socket);
-		return;
+		return true;
 	}
 	try {
-		if (_isRetiredLifecyclePlatform(platform)) return;
+		if (_isRetiredLifecyclePlatform(platform)) return true;
 	} catch {}
 	const baseKey = owner || _wireSubscribeReportBase(platform);
+	let shouldReport;
 	if (baseKey) {
-		if (_wireArmFailureReported.has(baseKey)) return;
-		_wireArmFailureReported.add(baseKey);
+		shouldReport = !_wireArmFailureReported.has(baseKey);
+		if (shouldReport) _wireArmFailureReported.add(baseKey);
 	} else {
-		if (_wireArmFailureReported.has(platform) || (socket !== null && _wireArmFailureReported.has(socket))) return;
-		_wireArmFailureReported.add(platform);
-		if (socket !== null) _wireArmFailureReported.add(socket);
+		shouldReport = !_wireArmFailureReported.has(platform) && (socket === null || !_wireArmFailureReported.has(socket));
+		if (shouldReport) {
+			_wireArmFailureReported.add(platform);
+			if (socket !== null) _wireArmFailureReported.add(socket);
+		}
 	}
-	try {
-		console.error(formatDiagnostic({
-			source: 'svelte-realtime',
-			component: 'server.wire-subscribe',
-			event: 'wire-subscribe.unavailable',
-			severity: 'error',
-			message: 'This platform object did not confirm strict wire-subscribe authorization; unless the worker already armed it through another platform reference, a client may subscribe to topics the server never granted it. Upgrade svelte-adapter-uws, or opt out with realtime({ authorizeWireSubscribe: false }).',
-			attributes: {
-				answer: threw ? null : typeof arm !== 'function' ? 'no authorizeWireSubscribe' : typeof mode === 'string' ? mode : typeof mode,
-				error: threw ? diagnosticErrorMessage(failure) : null
-			}
-		}));
-	} catch {}
+	if (shouldReport) _reportWireSubscribeUnavailable(failClosed, threw, arm, mode, failure);
+	if (failClosed) {
+		_closeWireSubscribeUnavailable(socket);
+		return false;
+	}
+	return true;
 }
 
 /**
