@@ -511,7 +511,7 @@ await live.forget(targetUserId, {
 });
 ```
 
-The named documents' loaded server replicas are destroyed WITHOUT persisting (an erasure never writes back the state it erases; requires `svelte-adapter-uws >= 0.6.0-next.71`), connected editors observe them as unloaded, and a re-open cold-loads from your persistence - deleting the persisted copies is your `persist`-store's half of the erasure. There is deliberately no `anonymize` mode: for durable rows the row delete is the only clean erasure, and aggregate privacy controls do not establish that arbitrary reducers contain no personal data.
+The named documents' loaded server replicas are destroyed WITHOUT persisting (an erasure never writes back the state it erases; requires `svelte-adapter-uws >= 0.6.0-next.71`), connected editors observe them as unloaded, and a re-open cold-loads from your persistence - deleting the persisted copies is your `persist`-store's half of the erasure. Under tenancy, pass bare document names alongside `tenantId`: realtime qualifies them to that tenant before dropping replicas and rejects names already starting with `@t/` (`INVALID_REQUEST`). There is deliberately no `anonymize` mode: for durable rows the row delete is the only clean erasure, and aggregate privacy controls do not establish that arbitrary reducers contain no personal data.
 
 ### Reconnection
 

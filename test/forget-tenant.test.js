@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { live, realtime, configureForget, configureWebhooks, pushHooks, __register, handleRpc, _resetForget, _resetPushRegistry, _resetCrdt, _prepareHmr } from '../src/server.js';
+import { live, realtime, configureForget, configureWebhooks, resumeForgetJobs, pushHooks, __register, handleRpc, _resetForget, _resetPushRegistry, _resetCrdt, _prepareHmr } from '../src/server.js';
 import { _pushRegistry } from '../src/server/push.js';
 import { _crdtDecls } from '../src/server/crdt.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
@@ -200,5 +200,85 @@ describe('forget cascade.crdt under tenancy', () => {
 		Y.applyUpdate(globexDoc, Uint8Array.from(globexAfter.data.diff));
 		expect(globexDoc.getMap('body').toJSON()).toEqual({ secret: 'bob-data' });
 		globexDoc.destroy();
+	});
+
+	it('rejects sparse cascade.crdt arrays and array-shaped cascade values', async () => {
+		realtime({ tenant: (u) => u?.orgId ?? null });
+		const sparse = [];
+		sparse[1] = 'notes:42';
+		await expect(live.forget('alice', { tenantId: 'acme', cascade: { crdt: new Array(1) } }))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(live.forget('alice', { tenantId: 'acme', cascade: { crdt: sparse } }))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(live.forget('alice', { tenantId: 'acme', cascade: ['notes:42'] }))
+			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+	});
+
+	it('snapshots cascade.crdt up front so post-call mutation cannot smuggle @t/ names or corrupt retries', async () => {
+		realtime({ tenant: (u) => u?.orgId ?? null });
+		const dropped = [];
+		_crdtDecls.set('decl-snap', {
+			key: 'decl-snap',
+			authority: { drop(name) { dropped.push(name); return true; } }
+		});
+		const crdt = ['notes:42'];
+		const pending = live.forget('alice', { tenantId: null, cascade: { crdt } });
+		// Mutate the caller's array immediately after calling live.forget, before async steps finish.
+		crdt[0] = '@t/globex/notes:42';
+		const res = await pending;
+		expect(res.ok).toBe(true);
+		expect(dropped).toEqual(['notes:42']);
+	});
+
+	it('threads bare cascade.crdt to durable purgeUser while qualifying authority.drop and mergePending', async () => {
+		realtime({ tenant: (u) => u?.orgId ?? null });
+		const purgeUser = vi.fn(async () => 1);
+		configureForget({ store: { purgeUser } });
+		const dropped = [];
+		const mergePending = new Set(['@t/acme/notes:42', '@t/globex/notes:42']);
+		_crdtDecls.set('decl-durable', {
+			key: 'decl-durable',
+			mergePending,
+			authority: { drop(name) { dropped.push(name); return name === '@t/acme/notes:42'; } }
+		});
+
+		const res = await live.forget('alice', { tenantId: 'acme', cascade: { crdt: ['notes:42'] } });
+		expect(res.ok).toBe(true);
+		expect(dropped).toEqual(['@t/acme/notes:42']);
+		expect(mergePending.has('@t/acme/notes:42')).toBe(false);
+		expect(mergePending.has('@t/globex/notes:42')).toBe(true);
+		expect(purgeUser).toHaveBeenCalledWith('acme', 'alice', { crdt: ['notes:42'] });
+	});
+
+	it('retries only failed tenanted CRDT docs under resumeForgetJobs without double-prefixing or re-dropping succeeded docs', async () => {
+		realtime({ tenant: (u) => u?.orgId ?? null });
+		configureForget({ jobs: true });
+		let failFirst = true;
+		const calls = [];
+		_crdtDecls.set('decl-retry', {
+			key: 'decl-retry',
+			authority: {
+				drop(name) {
+					calls.push(name);
+					if (name === '@t/acme/notes:a' && failFirst) {
+						failFirst = false;
+						throw new Error('transient drop failure');
+					}
+					return true;
+				}
+			}
+		});
+
+		const crdt = ['notes:a', 'notes:b'];
+		await expect(live.forget('alice', { tenantId: 'acme', cascade: { crdt } }))
+			.rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(calls).toEqual(['@t/acme/notes:a', '@t/acme/notes:b']);
+
+		// Even if caller mutates crdt before retry, local job keeps its snapshot.
+		crdt[0] = '@t/globex/notes:evil';
+		const resumed = await resumeForgetJobs();
+		expect(resumed.completed).toBe(1);
+		// Retry drops ONLY the failed doc '@t/acme/notes:a' (no double prefix, no re-drop of notes:b).
+		expect(calls).toEqual(['@t/acme/notes:a', '@t/acme/notes:b', '@t/acme/notes:a']);
 	});
 });

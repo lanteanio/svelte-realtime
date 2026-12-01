@@ -649,7 +649,7 @@ describe('erasure input and store bounds', () => {
 		const purgeUser = vi.fn(async () => 0);
 		configureForget({ store: partial(), jobs });
 		await live.forget('alice', { tenantId: null }).catch(() => {});
-		for (const cascade of [{ crdt: 'notes:1' }, 'yes', { crdt: [''] }]) {
+		for (const cascade of [{ crdt: 'notes:1' }, 'yes', ['notes:1'], { crdt: [''] }, { crdt: new Array(1) }, { crdt: ['@t/acme/notes:1'] }]) {
 			configureForget({ store: { purgeUser }, jobs: { ...jobs, claim: (r) => { const c = jobs.claim(r); return c && { ...c, cascade }; } } });
 			const [job] = await listForgetJobs();
 			const res = await resumeForgetJobs({ id: job.id });

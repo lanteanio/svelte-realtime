@@ -509,21 +509,36 @@ function _reportJobUnrecorded(job, outcome) {
 }
 
 /**
- * What is wrong with a cascade option, or null when it is valid: a boolean, or
- * an object whose optional `crdt` is an array of non-empty bare document names
- * (without the internal `@t/` tenant prefix).
+ * Validate and snapshot a cascade option: a boolean, or a plain object whose
+ * optional `crdt` is a dense array of non-empty bare document names (without
+ * the internal `@t/` tenant prefix). Snapshotting once prevents post-call
+ * mutation or repeated getter evaluation across async steps and retries.
  * @param {unknown} cascade
- * @returns {'crdt' | 'crdt-prefix' | 'shape' | null}
+ * @returns {{ problem: 'crdt' | 'crdt-prefix' | 'shape' | null, value: boolean | { crdt?: string[], [k: string]: any } }}
  */
-function _cascadeProblem(cascade) {
-	if (typeof cascade === 'boolean') return null;
-	if (cascade === null || typeof cascade !== 'object') return 'shape';
-	const crdt = /** @type {any} */ (cascade).crdt;
-	if (crdt !== undefined) {
-		if (!Array.isArray(crdt) || crdt.some((n) => typeof n !== 'string' || n.length === 0)) return 'crdt';
-		if (crdt.some((n) => n.startsWith(_TENANT_TOPIC_NS))) return 'crdt-prefix';
+function _validateCascade(cascade) {
+	if (typeof cascade === 'boolean') return { problem: null, value: cascade };
+	if (cascade === null || typeof cascade !== 'object' || Array.isArray(cascade)) {
+		return { problem: 'shape', value: false };
 	}
-	return null;
+	const copy = { .../** @type {Record<string, any>} */ (cascade) };
+	const crdt = copy.crdt;
+	if (crdt !== undefined) {
+		if (!Array.isArray(crdt)) return { problem: 'crdt', value: false };
+		/** @type {string[]} */
+		const names = new Array(crdt.length);
+		let hasPrefix = false;
+		for (let i = 0; i < crdt.length; i++) {
+			if (!(i in crdt)) return { problem: 'crdt', value: false };
+			const name = crdt[i];
+			if (typeof name !== 'string' || name.length === 0) return { problem: 'crdt', value: false };
+			if (name.startsWith(_TENANT_TOPIC_NS)) hasPrefix = true;
+			names[i] = name;
+		}
+		if (hasPrefix) return { problem: 'crdt-prefix', value: false };
+		copy.crdt = names;
+	}
+	return { problem: null, value: copy };
 }
 
 /**
@@ -570,17 +585,17 @@ const _liveForget = async function forget(userId, opts) {
 	// the whole-document drop is the only true erasure; only the app knows
 	// which documents the user contributed to). The value is also threaded to
 	// every descriptor and the durable store unchanged.
-	const cascade = o.cascade === undefined ? true : o.cascade;
-	const cascadeProblem = _cascadeProblem(cascade);
-	if (cascadeProblem === 'crdt') {
+	const checkedCascade = _validateCascade(o.cascade === undefined ? true : o.cascade);
+	if (checkedCascade.problem === 'crdt') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt must be an array of non-empty document topic names');
 	}
-	if (cascadeProblem === 'crdt-prefix') {
+	if (checkedCascade.problem === 'crdt-prefix') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt names must be bare document names without the @t/ tenant prefix');
 	}
-	if (cascadeProblem === 'shape') {
+	if (checkedCascade.problem === 'shape') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade must be a boolean or an object ({ crdt?: string[] })');
 	}
+	const cascade = checkedCascade.value;
 	const aggregateErasure = _readAggregateErasure(o.aggregateErasure);
 	const onForget = o.onForget;
 	if (onForget !== undefined && typeof onForget !== 'function') {
@@ -1535,10 +1550,11 @@ export async function resumeForgetJobs(opts = {}) {
 			const scope = tenantId == null ? null : _validTenantId(tenantId);
 			// The stored cascade is replayed only in a shape live.forget accepts,
 			// so a damaged record cannot run a different erasure than requested.
-			const stored = cascade ?? true;
-			if (_cascadeProblem(stored) !== null) {
+			const checkedStored = _validateCascade(cascade ?? true);
+			if (checkedStored.problem !== null) {
 				throw _invalidJobRequest('resumeForgetJobs: the stored job has an invalid cascade');
 			}
+			const stored = checkedStored.value;
 			const userIdHash = typeof claim.userIdHash === 'string' ? claim.userIdHash : _hashUserId(userId, _forgetHashKey);
 			started = true;
 			await _runErasure(jobs, job, { userId, userIdHash, tenantId: scope, cascade: stored }, onForget);

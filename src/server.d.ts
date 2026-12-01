@@ -2599,9 +2599,12 @@ export namespace live {
 	 * the named CRDT documents' loaded server replicas whole (a forgotten
 	 * user's edits are merged with no per-user attribution, so the
 	 * whole-document drop is the only true erasure; only the app knows which
-	 * documents the user contributed to). The drop never persists; deleting
-	 * the durably persisted copies is the app's half, in its own `persist`
-	 * store. The cascade value is also threaded to the durable store.
+	 * documents the user contributed to). Pass bare logical document names:
+	 * when `tenantId` is non-null each name is qualified to that tenant before
+	 * dropping, and names already starting with `@t/` are rejected with
+	 * `INVALID_REQUEST`. The drop never persists; deleting the durably
+	 * persisted copies is the app's half, in its own `persist` store. The
+	 * cascade value (with bare names) is also threaded to the durable store.
 	 *
 	 * Push routing still requires globally unique userIds, but erasure matches
 	 * each user and session route's tenant captured at registration. An equal
