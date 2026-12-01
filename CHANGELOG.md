@@ -55,6 +55,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** Remove the matching rule or explicitly list `svelte-realtime/server` and any other required entries in `ssr.external`.
   - **Requires:** The Vite plugin from this release.
   - **Compatibility:** The warning preserves the configured externalization policy.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: smooth ownership after a concurrent demotion.** When a smooth room sync acquires a coordinator lease after its server has already lost ownership, the server now releases that grant so another server can take over and resume ticks for connected clients without waiting for the abandoned lease to expire.
   - **Affects:** Clustered applications using `live.smooth`.
   - **Action:** None.
