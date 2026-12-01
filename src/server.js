@@ -1764,7 +1764,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (typeof initFn === 'function') {
 		if (_hasNestedStream(initFn)) throw _nestedStreamError('live.stream()');
 		const loader = initFn;
-		scopedLoaderChecks = _scopedLoaderChecks(loader);
+		scopedLoaderChecks = _leadingScopedLoaderChecks(loader, 'live.stream()');
 		initFn = Object.assign(function streamLoader(/** @type {any} */ ctx, /** @type {any[]} */ ...args) {
 			return loader(ctx, ...args);
 		}, loader);
@@ -3544,9 +3544,9 @@ function _scopedStreamFilter(access, checks) {
 }
 
 /**
- * The `live.scoped` layers inside a stream loader, outermost first, found
- * through the `__wrappedFn` chain every wrapper records. `live.stream` folds
- * them into its subscribe filter; `live.breaker` refuses a function with any.
+ * The `live.scoped` layers anywhere inside a wrapper chain, outermost first,
+ * found through the `__wrappedFn` chain every wrapper records. `live.breaker`
+ * uses this to refuse any scoped layer anywhere below it.
  *
  * @param {Function} fn
  * @returns {Array<{ owner: Function, predicate: Function }>}
@@ -3560,6 +3560,43 @@ function _scopedLoaderChecks(fn) {
 		if (f.__isScoped === true && typeof f.__scopedPredicate === 'function') checks.push({ owner: f, predicate: f.__scopedPredicate });
 	}
 	return checks;
+}
+
+/**
+ * Leading `live.scoped` layers of a stream loader chain (the outermost layer
+ * and any `live.scoped` layers directly below it). Declared order is the
+ * semantics: a `live.scoped` layer sitting below any other wrapper
+ * (`live.validated`, `live.rateLimit`, `live.idempotent`, `live.lock`, etc.)
+ * is refused at declaration with `REALTIME-ERR-SCOPED-BELOW-WRAPPER` rather
+ * than running the predicate ahead of the outer wrapper.
+ *
+ * @param {Function} fn
+ * @param {string} [primitive]
+ * @returns {Array<{ owner: Function, predicate: Function }>}
+ */
+function _leadingScopedLoaderChecks(fn, primitive = 'live.stream()') {
+	/** @type {Array<{ owner: Function, predicate: Function }>} */
+	const leading = [];
+	let sawNonScoped = false;
+	const seen = new Set();
+	for (let f = /** @type {any} */ (fn); typeof f === 'function' && !seen.has(f); f = f.__wrappedFn) {
+		seen.add(f);
+		if (f.__isScoped === true && typeof f.__scopedPredicate === 'function') {
+			if (sawNonScoped) {
+				const hint = primitive === 'live.stream()'
+					? ': move live.scoped() outermost (live.stream(topic, live.scoped(predicate, wrapper(loader)))) or, when the predicate needs validated input, validate with the stream args option (live.stream(topic, live.scoped(predicate, loader), { args: schema })), which runs before the subscribe filter'
+					: ' (' + primitive + '): move live.scoped() outermost so it leads the loader chain or wraps the stream declaration';
+				throw new LiveError(
+					realtimeErrorCode(REALTIME_ERROR_IDS.SCOPED_BELOW_WRAPPER),
+					realtimeErrorMessage(REALTIME_ERROR_IDS.SCOPED_BELOW_WRAPPER, hint)
+				);
+			}
+			leading.push({ owner: f, predicate: f.__scopedPredicate });
+		} else {
+			sawNonScoped = true;
+		}
+	}
+	return leading;
 }
 
 /**

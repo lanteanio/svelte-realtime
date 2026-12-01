@@ -3523,8 +3523,13 @@ export namespace live {
 	 * its code. Nested layers check from the outermost in. A background reload
 	 * checks it again and publishes nothing it refuses.
 	 *
-	 * Composes with `live.validated`, `live.rateLimit`, and other wrappers, in
-	 * the order they are declared. Declare it outside `live.breaker`:
+	 * Composes with `live.validated`, `live.rateLimit`, `live.idempotent`, and
+	 * `live.lock` in declared order. On a plain RPC each layer runs in place;
+	 * inside a stream loader only leading `live.scoped` layers are folded into
+	 * the subscribe filter, and placing `live.scoped` below another wrapper
+	 * throws `REALTIME-ERR-SCOPED-BELOW-WRAPPER` at declaration (move
+	 * `live.scoped` outermost, or use `live.stream(..., { args: schema })` when
+	 * the predicate needs validated input). Declare it outside `live.breaker`:
 	 * `live.scoped(predicate, live.breaker(options, fn))`; `live.breaker`
 	 * refuses a scoped function at declaration.
 	 *

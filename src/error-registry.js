@@ -30,7 +30,8 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	DEPLOYMENT_CAPABILITY: 'REALTIME-ERR-DEPLOYMENT-CAPABILITY',
 	SMOOTH_LEASE_ANSWER: 'REALTIME-ERR-SMOOTH-LEASE-ANSWER',
 	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX',
-	NESTED_STREAM_LOADER: 'REALTIME-ERR-NESTED-STREAM-LOADER'
+	NESTED_STREAM_LOADER: 'REALTIME-ERR-NESTED-STREAM-LOADER',
+	SCOPED_BELOW_WRAPPER: 'REALTIME-ERR-SCOPED-BELOW-WRAPPER'
 });
 
 /** @type {ReadonlyArray<Readonly<RealtimeErrorDefinition>>} */
@@ -125,6 +126,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server.js', 'src/server/reactive-families.js', 'src/server/room.js']),
 		anchor: 'realtime-err-nested-stream-loader',
 		help: 'docs/errors.md#realtime-err-nested-stream-loader'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.SCOPED_BELOW_WRAPPER,
+		code: 'VALIDATION',
+		event: 'stream.declaration.scoped-below-wrapper',
+		messagePrefix: '[svelte-realtime] live.scoped() cannot sit below another wrapper in a stream loader',
+		cause: 'The loader passed to `live.stream()` (or another stream-registering primitive such as `live.derived()` or `live.room()`) has a `live.scoped()` layer below a non-scoped wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock`. Wrappers run in declared order, so the stream cannot evaluate a scoped predicate ahead of a wrapper declared outside it.',
+		consequence: 'The declaration throws when the module loads and no stream is registered.',
+		automaticRecovery: 'None; the declaration has to change.',
+		nextAction: 'Move `live.scoped()` outermost so it leads the loader chain (for example `live.stream(topic, live.scoped(predicate, wrapper(loader)))`), or when the predicate needs validated input, validate with the stream `args` schema option (`live.stream(topic, live.scoped(predicate, loader), { args: schema })`), which runs before the subscribe filter.',
+		sources: Object.freeze(['src/server.js', 'src/server/reactive-families.js', 'src/server/room.js']),
+		anchor: 'realtime-err-scoped-below-wrapper',
+		help: 'docs/errors.md#realtime-err-scoped-below-wrapper'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.LIVE_RESOLVE,

@@ -429,17 +429,27 @@ describe('live.scoped check order and arguments', () => {
 		expect(seen).toEqual([7]);
 	});
 
-	it('drops a .load() admission when an outer wrapper skips the loader', async () => {
+	it('drops a .load() admission when the load aborts before calling the loader', async () => {
 		const seen = [];
 		let admittedCtx = null;
-		const inner = api.live.scoped((ctx) => { seen.push('check'); admittedCtx = ctx; return true; }, async () => [{ id: 1 }]);
-		await start({ 'm/ssr-limited': api.live.stream('ssr-limited', api.live.rateLimit({ points: 1, window: 60000 }, inner)) });
-		expect(await api.__directCall('m/ssr-limited', [], server.platform, { user: admin })).toEqual([{ id: 1 }]);
-		await expect(api.__directCall('m/ssr-limited', [], server.platform, { user: admin })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
-		expect(seen).toEqual(['check', 'check']);
-		// The limiter refused before the scoped loader; that load's admission must not survive it.
+		let bumpOnce = true;
+		const inner = api.live.scoped((ctx) => {
+			seen.push('check');
+			admittedCtx = ctx;
+			if (bumpOnce) {
+				bumpOnce = false;
+				// Simulate an HMR registration revision bump while the filter runs
+				// so .load() aborts with UNAVAILABLE before invoking the loader.
+				api.__register('m/unrelated', api.live(async () => 'ok'));
+			}
+			return true;
+		}, async () => [{ id: 1 }]);
+		await start({ 'm/ssr-aborted': api.live.stream('ssr-aborted', inner) });
+		await expect(api.__directCall('m/ssr-aborted', [], server.platform, { user: admin })).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		expect(seen).toEqual(['check']);
+		// The aborted load never invoked the scoped loader; its admission must not survive it.
 		expect(await inner(admittedCtx)).toEqual([{ id: 1 }]);
-		expect(seen).toEqual(['check', 'check', 'check']);
+		expect(seen).toEqual(['check', 'check']);
 	});
 });
 
@@ -517,19 +527,49 @@ function circuit(options = {}) {
 
 const permissive = { '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value }) } };
 
-describe('live.scoped loader inside another wrapper, inside live.stream', () => {
+describe('live.scoped below another wrapper in a live.stream loader', () => {
+	const loader = async () => [{ id: 1, secret: 'S-load' }];
+
 	for (const [label, wrap] of [
 		['live.rateLimit', (inner) => api.live.rateLimit({ points: 1000, window: 60000 }, inner)],
 		['live.validated', (inner) => api.live.validated(permissive, inner)],
 		['live.idempotent', (inner) => api.live.idempotent({}, inner)],
-		['live.lock', (inner) => api.live.lock('scoped-lock', inner)]
+		['live.lock', (inner) => api.live.lock('scoped-lock', inner)],
+		['leading live.scoped then live.validated then inner live.scoped', (inner) => api.live.scoped(() => true, api.live.validated(permissive, inner))],
+		['a cyclic wrapper chain with non-scoped outer layer', (inner) => {
+			const outer = async (...args) => inner(...args);
+			outer.__wrappedFn = inner;
+			inner.__wrappedFn = outer;
+			return outer;
+		}]
 	]) {
-		it(`${label}: refuses the loader, replay, version, diff and fromSeq answers`, async () => {
+		it(`refuses at declaration when live.scoped sits below ${label}`, () => {
+			let error = null;
+			try {
+				api.live.stream('buried-' + nextId++, wrap(api.live.scoped(isAdmin, loader)));
+			} catch (err) {
+				error = err;
+			}
+			expect(error).toBeInstanceOf(api.LiveError);
+			expect(error.code).toBe('VALIDATION');
+			expect(error.message).toContain('[REALTIME-ERR-SCOPED-BELOW-WRAPPER]');
+			expect(error.message).toContain('live.scoped');
+			expect(error.message).toContain('args');
+		});
+	}
+
+	for (const [label, wrap] of [
+		['live.rateLimit', (inner) => api.live.rateLimit({ points: 1, window: 60000 }, inner)],
+		['live.validated', (inner) => api.live.validated(permissive, inner)],
+		['live.idempotent', (inner) => api.live.idempotent({ keyFrom: () => 'k1' }, inner)],
+		['live.lock', (inner) => api.live.lock('scoped-lock-ok', inner)]
+	]) {
+		it(`folds leading live.scoped placed outside ${label} across loader, replay, delta and fromSeq`, async () => {
 			const n = nextId++;
 			const reads = [];
 			const hooks = [];
 			let loads = 0;
-			const loader = async () => { loads++; return [{ id: 1, secret: 'S-load' }]; };
+			const run = async () => { loads++; return [{ id: 1, secret: 'S-load' }]; };
 			const replay = {
 				async seq() { reads.push('seq'); return 2; },
 				async since() {
@@ -538,11 +578,11 @@ describe('live.scoped loader inside another wrapper, inside live.stream', () => 
 				},
 				publish() {}
 			};
-			const buffered = 'wrapped-replay-' + n;
-			const versioned = 'wrapped-delta-' + n;
+			const buffered = 'leading-replay-' + n;
+			const versioned = 'leading-delta-' + n;
 			await start({
-				'm/buffered': api.live.stream(buffered, wrap(api.live.scoped(isAdmin, loader)), { replay: { size: 50 } }),
-				'm/versioned': api.live.stream(versioned, wrap(api.live.scoped(isAdmin, loader)), {
+				'm/buffered': api.live.stream(buffered, api.live.scoped(isAdmin, wrap(run)), { replay: { size: 50 } }),
+				'm/versioned': api.live.stream(versioned, api.live.scoped(isAdmin, wrap(run)), {
 					delta: {
 						version: async () => { hooks.push('version'); return 2; },
 						diff: async () => { hooks.push('diff'); return [{ id: 1, secret: 'S-diff' }]; },
@@ -569,10 +609,113 @@ describe('live.scoped loader inside another wrapper, inside live.stream', () => 
 
 			const allowed = await connect(admin);
 			expect(await subscribeStream(allowed, 'm/buffered', { seq: 0 })).toMatchObject({ ok: true, replay: true, seq: 2 });
-			expect(await subscribeStream(allowed, 'm/versioned')).toMatchObject({ ok: true, data: [{ id: 1 }] });
+			expect(await subscribeStream(allowed, 'm/versioned')).toMatchObject({ ok: true, data: [{ id: 1, secret: 'S-load' }] });
 			expect(loads).toBe(1);
 		});
 	}
+
+	it('hands parsed args from stream { args } to leading live.scoped once across loader, replay, delta and fromSeq, and rejects invalid input with VALIDATION', async () => {
+		let schemaCalls = 0;
+		let predCalls = 0;
+		const seenByPred = [];
+		const onErrorCalls = [];
+		const transformingSchema = {
+			'~standard': {
+				version: 1,
+				vendor: 'test',
+				validate(value) {
+					schemaCalls++;
+					if (!Array.isArray(value) || typeof value[0] !== 'string' || !/^\d+$/.test(value[0])) {
+						return { issues: [{ message: 'expected digit string' }] };
+					}
+					return { value: [{ orgId: Number(value[0]) }] };
+				}
+			}
+		};
+		const pred = (ctx, parsed) => {
+			predCalls++;
+			seenByPred.push(parsed);
+			return typeof parsed?.orgId === 'number' && parsed.orgId === 42 && isAdmin(ctx);
+		};
+		const replay = {
+			async seq() { return 1; },
+			async since() { return [{ seq: 1, event: 'created', data: { id: 1 } }]; },
+			publish() {}
+		};
+		const onError = (err) => onErrorCalls.push(err);
+		await start({
+			'm/parsed-replay': api.live.stream(
+				(_ctx, parsed) => 'parsed-replay:' + parsed.orgId,
+				api.live.scoped(pred, async (_ctx, parsed) => [{ id: parsed.orgId }]),
+				{ args: transformingSchema, replay: { size: 10 }, onError }
+			),
+			'm/parsed-delta': api.live.stream(
+				(_ctx, parsed) => 'parsed-delta:' + parsed.orgId,
+				api.live.scoped(pred, async (_ctx, parsed) => [{ id: parsed.orgId }]),
+				{
+					args: transformingSchema,
+					onError,
+					delta: {
+						version: async () => 2,
+						diff: async () => [{ id: 2 }],
+						fromSeq: async () => [{ seq: 3, event: 'created', data: { id: 3 } }]
+					}
+				}
+			),
+			// Plain RPC outside streams keeps declared order: live.validated runs before live.scoped.
+			'm/plain-rpc': api.live.validated(
+				{
+					'~standard': {
+						version: 1,
+						vendor: 'test',
+						validate(v) {
+							return typeof v === 'string' && /^\d+$/.test(v)
+								? { value: { orgId: Number(v) } }
+								: { issues: [{ message: 'digits only' }] };
+						}
+					}
+				},
+				api.live.scoped((ctx, parsed) => parsed.orgId === 42 && isAdmin(ctx), async (_ctx, parsed) => ({ okOrg: parsed.orgId }))
+			)
+		}, { replay });
+
+		const client = await connect(admin);
+		// Invalid input answers VALIDATION with issues, no subscribe, no predicate call, no onError.
+		const bad = await subscribeStream(client, 'm/parsed-replay', { args: ['not-a-number'] });
+		expect(bad).toMatchObject({ ok: false, code: 'VALIDATION' });
+		expect(Array.isArray(bad.issues) && bad.issues.length > 0).toBe(true);
+		expect(predCalls).toBe(0);
+		expect(onErrorCalls).toEqual([]);
+		expect(subscribed).toEqual([]);
+
+		// Loader path: schema and predicate each run exactly once with parsed value.
+		schemaCalls = 0;
+		predCalls = 0;
+		seenByPred.length = 0;
+		expect(await subscribeStream(client, 'm/parsed-replay', { args: ['42'] }))
+			.toMatchObject({ ok: true, topic: 'parsed-replay:42', data: [{ id: 42 }] });
+		expect(schemaCalls).toBe(1);
+		expect(predCalls).toBe(1);
+		expect(seenByPred).toEqual([{ orgId: 42 }]);
+
+		// Replay seq, delta version/diff, and fromSeq paths all hand parsed value to predicate.
+		for (const [rpc, extra] of [
+			['m/parsed-replay', { args: ['42'], seq: 0 }],
+			['m/parsed-delta', { args: ['42'], version: 1 }],
+			['m/parsed-delta', { args: ['42'], version: 2 }],
+			['m/parsed-delta', { args: ['42'], seq: 0 }]
+		]) {
+			seenByPred.length = 0;
+			const reply = await subscribeStream(client, rpc, extra);
+			expect(reply.ok, rpc + ' ' + JSON.stringify(extra)).toBe(true);
+			expect(seenByPred).toEqual([{ orgId: 42 }]);
+		}
+
+		// Plain RPC outside streams keeps declared order (validated -> scoped).
+		expect(await request(client, 'm/plain-rpc', { args: ['42'] })).toMatchObject({ ok: true, data: { okOrg: 42 } });
+		expect(await request(client, 'm/plain-rpc', { args: ['bad'] })).toMatchObject({ ok: false, code: 'VALIDATION' });
+		expect(onErrorCalls).toEqual([]);
+	});
 });
 
 describe('live.breaker around a live.scoped layer', () => {
