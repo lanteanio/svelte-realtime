@@ -30,7 +30,7 @@ const _NO_OPTIMISTIC_KEY = Symbol('no optimistic key');
 // more is not waited on: its orphan record releases what it subscribed after
 // its answer. A page request (`loadMore`) subscribes the socket again too,
 // and holds the stream's topic until it is answered.
-/** @type {Map<string, { count: number, release: () => void }>} managed adapter refs */
+/** @type {Map<string, { count: number, listeners: number, release: (() => void) | null }>} managed adapter refs */
 const _managedTopicRefs = new Map();
 
 /** @type {number} Live stream subscribes on the wire whose topic the server has not named yet */
@@ -47,7 +47,36 @@ function _managedRefAcquire(t) {
 	if (held) { held.count++; return; }
 	setTopicManaged(t);
 	const release = _conn().on(t).subscribe(() => {});
-	_managedTopicRefs.set(t, { count: 1, release });
+	_managedTopicRefs.set(t, { count: 1, listeners: 0, release });
+}
+
+/**
+ * A live data listener can hold the adapter membership itself. Transfer the
+ * reference after attaching it, and restore an idle listener before the
+ * last data listener leaves if an owner still needs the subscription.
+ * @param {string} topic
+ * @param {(envelope: any) => void} fn
+ */
+function _listenToTopic(topic, fn) {
+	const held = _managedTopicRefs.get(topic);
+	const stop = _conn().on(topic).subscribe(fn);
+	// The store can synchronously replay its last value during subscribe.
+	if (!held || _managedTopicRefs.get(topic) !== held) return stop;
+	held.listeners++;
+	if (held.release) {
+		const release = held.release;
+		held.release = null;
+		release();
+	}
+	let active = true;
+	return () => {
+		if (!active) return;
+		active = false;
+		if (--held.listeners === 0 && _managedTopicRefs.get(topic) === held) {
+			held.release = _conn().on(topic).subscribe(() => {});
+		}
+		stop();
+	};
 }
 
 // Releasing the held adapter ref lets the adapter send the unsubscribe once
@@ -66,7 +95,7 @@ function _releaseManagedRef(releasedTopic) {
 	const held = _managedTopicRefs.get(releasedTopic);
 	if (!held || --held.count > 0) return;
 	_managedTopicRefs.delete(releasedTopic);
-	held.release();
+	held.release?.();
 }
 
 function _armWaitingTimer() {
@@ -1856,8 +1885,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_lastEnvelope = _coldEnvelope.deref() ?? null;
 			_coldEnvelope = null;
 		}
-		const topicStore = _conn().on(topic);
-		topicUnsub = topicStore.subscribe((envelope) => {
+		topicUnsub = _listenToTopic(topic, (envelope) => {
 			// The adapter's topic store hands a new listener the last event it
 			// dispatched. One this stream already received predates the snapshot
 			// a resubscribe loads, so replaying it would overwrite fresher data.

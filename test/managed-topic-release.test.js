@@ -135,6 +135,47 @@ describe('managed-topic wire release', () => {
 });
 
 
+it('uses one data listener per stream and preserves an external adapter subscriber', async () => {
+	const topic = 'shared:adapter';
+	const adapter = await import('svelte-adapter-uws/client');
+	const direct = vi.fn();
+	const stopDirect = adapter.on(topic).subscribe(direct);
+	const stopA = await joinResolved('hold/a', topic);
+	const stopB = await joinResolved('hold/b', topic);
+	expect(topicCallbacks.get(topic).size).toBe(3);
+	stopA(); await flush();
+	expect(topicCallbacks.get(topic).size).toBe(2);
+	stopB(); await flush();
+	expect(topicCallbacks.get(topic).size).toBe(1);
+	expect(releaseFrames(topic)).toHaveLength(0);
+	const envelope = { event: 'set', data: 'after streams' };
+	for (const receive of topicCallbacks.get(topic)) receive(envelope);
+	expect(direct).toHaveBeenLastCalledWith(envelope);
+	stopDirect();
+	expect(releaseFrames(topic)).toHaveLength(1);
+});
+
+it('retains the idle adapter reference while an unnamed subscribe can take the same topic', async () => {
+	const topic = 'shared:handoff';
+	const stopFirst = await joinResolved('handoff/first', topic);
+	const second = __stream('handoff/second', { merge: 'set' });
+	const history = [];
+	const stopSecond = second.subscribe(value => history.push(value));
+	await flush();
+	const request = queuedFrames.at(-1);
+	stopFirst(); await flush();
+	expect(topicCallbacks.get(topic).size).toBe(1);
+	expect(releaseFrames(topic)).toHaveLength(0);
+	simulateRpcResponse(request.id, { attach: true, topic });
+	simulateRpcResponse(request.id, { ok: true, topic, merge: 'set', data: 'loaded' });
+	await flush();
+	expect(topicCallbacks.get(topic).size).toBe(1);
+	for (const receive of topicCallbacks.get(topic)) receive({ event: 'set', data: 'updated' });
+	expect(history.at(-1)).toBe('updated');
+	stopSecond(); await flush();
+	expect(releaseFrames(topic)).toHaveLength(1);
+});
+
 describe('overlapping subscribes on one managed topic', () => {
 	it.each(['unnamed', 'named', 'resolved'])('a refused attach keeps its sibling alive (%s sibling)', async phase => {
 		const first = __stream('overlap/first', { merge: 'crud', key: 'id' });
