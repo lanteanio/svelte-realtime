@@ -573,6 +573,7 @@ export function _smoothRecord(name, cfg, platform, rt) {
 			syncPending: 0,
 			surrogates: new Map(),
 			pendingSync: new Map(),
+			joiningSockets: null, // identity -> sockets awaiting the remote sync outcome
 			eventSeq: _smoothSeqFloor,
 			// Outbound correlation id for events emitted by the shoot RPC's onHit (a
 			// hit has no commanded apply, so it cannot borrow a command id). Distinct
@@ -2382,8 +2383,14 @@ function _ensureSmoothCluster(smooth) {
 					rec.pendingRelay.delete(data.key);
 				}
 			}
-			const excludeWs = excludeIdentity !== undefined ? rec.registry.get(excludeIdentity) : undefined;
-			if (!rec.owned) _smoothPublish(rec, event, data, excludeWs, accepted);
+			if (rec.owned) return;
+			let excludeWs = excludeIdentity !== undefined ? rec.registry.get(excludeIdentity) : undefined;
+			// A forwarded join already holds wire membership. Its owner can announce
+			// it before this socket has finished validating and installing the reply.
+			if (excludeIdentity !== undefined && excludeWs === undefined) {
+				excludeWs = rec.joiningSockets?.get(excludeIdentity)?.find(ws => !_smoothClosedWs.has(ws));
+			}
+			_smoothPublish(rec, event, data, excludeWs, accepted);
 		},
 		// The commanding client's instance: deliver the owner's ack to its socket.
 		onAck: (wireTopic, identity, payload, epoch) => {
@@ -3490,6 +3497,7 @@ export const _smoothRegister = function smooth(config) {
 		if (join) join.pending++;
 		rec.syncPending++;
 		let remoteSync = false;
+		let joining = null;
 		try {
 			// Walk-visible membership for the reserved wire topic: the platform
 			// subscribe updates the adapter's per-connection subscription state,
@@ -3598,6 +3606,10 @@ export const _smoothRegister = function smooth(config) {
 				// local-empty basis - incoming broadcasts reconcile the client.
 				const corr = cluster.instanceId + ':' + (++_smoothCorrSeq);
 				remoteSync = true;
+				const joiningSockets = rec.joiningSockets ??= new Map();
+				joining = joiningSockets.get(key);
+				if (!joining) joiningSockets.set(key, joining = []);
+				joining.push(ctx.ws);
 				const received = await _smoothRequestSync(rec, cluster, key, corr, ctx.ws);
 				const reply = received && received.payload;
 				const valid = () => !received || received.epoch === rec.lastSeenEpoch;
@@ -3676,6 +3688,12 @@ export const _smoothRegister = function smooth(config) {
 				...(rec.cells && { cells: 1 })
 			};
 		} finally {
+			// Keep the socket available for echo exclusion until sync has committed
+			// or failed, even if a broadcast shares the turn with the owner's reply.
+			if (joining) {
+				joining.splice(joining.indexOf(ctx.ws), 1);
+				if (joining.length === 0) rec.joiningSockets.delete(key);
+			}
 			rec.syncPending--;
 			if (join && --join.pending === 0) {
 				// A sibling sync on this socket can have succeeded while this one

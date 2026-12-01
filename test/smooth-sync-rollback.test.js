@@ -88,6 +88,38 @@ async function move(name, author, peer, id) {
 	await until(() => updates(peer).some(frame => frame.data.data.x === id * 2));
 }
 
+it.each([false, true])('excludes the joining socket while its owner reply is in flight (pre-v1=%s)', async preV1 => {
+	let handlers;
+	const state = { x: 0, y: 0 };
+	const epoch = preV1 ? undefined : '1';
+	server.platform.smooth = {
+		...(!preV1 && { ownershipVersion: 1 }), instanceId: 'edge',
+		acquireOwner: async () => preV1 ? false : null, renewOwner: async () => preV1 ? false : null, releaseOwner() {},
+		onMessage(next) { handlers = next; },
+		requestSync(wire, key, origin, corr) {
+			const reply = () => handlers.onSyncReply(wire, corr, { ack: 0, states: [{ key, state }] }, epoch);
+			if (key !== 'later') { reply(); return; }
+			// A coordinator may deliver either side of the reply in one turn.
+			const announce = seq => handlers.onBroadcast(wire, 'update', { key, data: state }, key, seq, 'owner', epoch);
+			announce(1);
+			reply();
+			announce(2);
+		}
+	};
+	const name = shape(state);
+	const earlier = await connect(), later = await connect();
+	earlier.native.getUserData().id = 'earlier';
+	later.native.getUserData().id = 'later';
+	expect((await rpc(earlier, name + '/sync')).ok).toBe(true);
+	expect((await rpc(later, name + '/sync')).ok).toBe(true);
+	await rpc(earlier, pingPath);
+	expect(updates(earlier).map(frame => frame.data.key)).toEqual(['later', 'later']);
+	expect(updates(later)).toEqual([]);
+	handlers.onBroadcast(wireTopic, 'update', { key: 'later', data: { x: 4, y: 0 } }, undefined, 3, 'owner', epoch);
+	await rpc(later, pingPath);
+	expect(updates(later).map(frame => frame.data.data.x)).toEqual([4]);
+});
+
 describe('failed smooth sync against the installed adapter', () => {
 	for (const asyncSubscribe of [false, true]) {
 		it(`rolls back initial failure, excludes the refused peer, and permits retry (async subscribe: ${asyncSubscribe})`, async () => {
@@ -283,6 +315,7 @@ describe('failed smooth sync against the installed adapter', () => {
 		expect((await rpc(refused, name + '/sync')).ok).toBe(false);
 		expect(refused.native.isSubscribed(wireTopic)).toBe(false);
 		expect(rec.registry.get('shared-pack')).toBe(accepted.native);
+		expect(rec.joiningSockets.size).toBe(0);
 		expect(relayLeave).toHaveBeenCalledTimes(1);
 	});
 
