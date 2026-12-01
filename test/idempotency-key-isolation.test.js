@@ -182,10 +182,11 @@ describe('envelope idempotencyKey isolation and control-character rejection', ()
 		__register('orders/unstamped', live(async (ctx, ...args) => inner(ctx, ...args)));
 
 		// live.room({ init: live.idempotent(...) }) should also get path-stamped via roomInit.__wrappedFn.
-		const room = live.room('idem-room', {
+		const room = live.room({
+			topic: () => 'idem-room',
 			init: live.idempotent({ store: sharedStore }, async () => [{ id: 'room-row' }])
 		});
-		__register('rooms/idem', room);
+		__register('rooms/idem/__data', room.__dataStream, 'rooms/idem');
 
 		const platform = mockPlatform();
 		const tenantA = mockWs({ id: 'u1', orgId: 'a' });
@@ -195,17 +196,17 @@ describe('envelope idempotencyKey isolation and control-character rejection', ()
 		expect(await rpcCall(tenantA, platform, 'orders/tenant-a', ['order-1001']))
 			.toMatchObject({ ok: true, data: { secret: 'tenant-a-only', tenant: 'a' } });
 
-		// Unscoped anonymous caller tries to hit tenant 'a's store key via unstamped wrapper.
-		const unstampedRes = await rpcCall(unscopedAnon, platform, 'orders/unstamped', [], 'rpc:orders/tenant-a:order-1001');
+		// Unscoped anonymous caller tries to hit tenant 'a's store key via unstamped wrapper (matching args).
+		const unstampedRes = await rpcCall(unscopedAnon, platform, 'orders/unstamped', ['order-1001'], 'rpc:orders/tenant-a:order-1001');
 		expect(unstampedRes).toMatchObject({ ok: true, data: { from: 'unstamped' } });
 
 		// Unscoped anonymous caller subscribes to room with idempotent init using the same crafted key.
-		const roomRes = await rpcCall(unscopedAnon, platform, 'rooms/idem', [], 'rpc:orders/tenant-a:order-1001', { stream: true });
+		const roomRes = await rpcCall(unscopedAnon, platform, 'rooms/idem/__data', ['order-1001'], 'rpc:orders/tenant-a:order-1001', { stream: true });
 		expect(roomRes).toMatchObject({ ok: true, data: [{ id: 'room-row' }] });
 
 		expect(seenKeys[0]).toBe('a\0rpc:orders/tenant-a:order-1001');
 		expect(seenKeys[1]).toBe('rpc::a:rpc:orders/tenant-a:order-1001');
-		expect(seenKeys[2]).toBe('rpc:rooms/idem:a:rpc:orders/tenant-a:order-1001');
+		expect(seenKeys[2]).toBe('rpc:rooms/idem/__data:a:rpc:orders/tenant-a:order-1001');
 	});
 
 	it('isolates same-tenant anonymous vs authenticated callers, batch/volatile RPCs, edge user shapes, and leaves keyFrom untouched', async () => {
