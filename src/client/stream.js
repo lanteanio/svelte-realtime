@@ -798,7 +798,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @param {{ event: string, data: any }} envelope */
 	function bufferBeforeAnswer(envelope) {
-		if (discardedEnvelope?.has(envelope)) { _lastEnvelope = null; return; }
 		const batch = buffer;
 		if (bufferWeight >= 0 && batch.length < _PRE_ANSWER_MAX) {
 			// Reserve arrival order before inspecting a payload: a getter can
@@ -2013,6 +2012,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// dispatched. One this stream already received predates the snapshot
 			// a resubscribe loads, so replaying it would overwrite fresher data.
 			if (!envelope || envelope === _lastEnvelope) return;
+			if (discardedEnvelope?.has(envelope)) { _lastEnvelope = null; return; }
+			discardedEnvelope = null;
 			_lastEnvelope = envelope;
 			if (envelope.event === SOURCE_GAP_EVENT) { _onGapMarker(envelope); return; }
 			if (_hiddenAt !== null) _hiddenAt = now();
@@ -2290,9 +2291,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_clearError();
 				_status = 'connected';
 				_statusStore.set('connected');
-				_setPhase('attached');
 				// Status and phase observers run synchronously. An observer may
 				// have delivered more frames while this answer was settling.
+				if (bufferWeight < 0) { retryFullSubscribe(); return; }
+				_setPhase('attached');
 				if (bufferWeight < 0) { retryFullSubscribe(); return; }
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
@@ -2332,7 +2334,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// An incremental answer contains received server writes. Applying
 				// them confirms matching optimistic handles, so retain those facts
 				// if an app callback delivers a later burst during settlement.
-				const incremental = response.delta === true || response.replay === true;
+				const incremental = (response.delta === true || response.replay === true) && Array.isArray(response.data);
 				const oldServer = _serverValue;
 				let replaceManual = false;
 
@@ -2377,7 +2379,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					const displayed = _replayQueue().value;
 					if (bufferWeight < 0 && !incremental) {
 						_serverValue = oldServer;
-						_rebuildIndexFn(_serverValue, _serverIndex);
+						_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
 						retryFullSubscribe();
 						return;
 					}
@@ -2396,11 +2398,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				if (response.schemaVersion !== undefined) _schemaVersion = response.schemaVersion;
 
-				initialLoaded = true;
+				const overflowed = bufferWeight < 0;
+				if (!overflowed) initialLoaded = true;
 				if (Array.isArray(currentValue)) currentValue = currentValue.slice();
 				store.set(currentValue);
 				_recordHistory();
-				if (bufferWeight < 0) { retryFullSubscribe(); return; }
+				if (overflowed || bufferWeight < 0) {
+					if (!fetching) retryFullSubscribe();
+					return;
+				}
 
 				// A loader can read the replay counter after taking its snapshot, so
 				// buffered live events may still be needed below that counter. For

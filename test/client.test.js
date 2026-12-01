@@ -7473,10 +7473,11 @@ describe('__stream() early attach frame', () => {
 		} finally { off(); }
 	});
 
-	it('resnapshots when a status observer fills the pre-answer buffer during settlement', async () => {
+	it('resnapshots when a status observer fills the pre-answer buffer during settlement without resolving attach early', async () => {
 		const wire = 'early:observer';
 		const stream = __stream('early/observer', { merge: 'set' });
-		const off = stream.subscribe(() => {});
+		let attached = false;
+		const attaching = stream.attach().then(() => { attached = true; });
 		let filled = false;
 		const offStatus = stream.status.subscribe(status => {
 			if (status !== 'connected' || filled) return;
@@ -7491,10 +7492,59 @@ describe('__stream() early attach frame', () => {
 			await flush();
 			const retry = sendQueuedFn.mock.calls.at(-1)[0];
 			expect(retry.id).not.toBe(sent.id);
+			expect(attached).toBe(false);
 			expect(stream.current).toBeUndefined();
 			simulateRpcResponse(retry.id, { ok: true, topic: wire, merge: 'set', data: 'fresh' });
+			await attaching;
+			expect(attached).toBe(true);
 			expect(stream.current).toBe('fresh');
-		} finally { offStatus(); off(); }
+		} finally { offStatus(); stream.detach(); }
+	});
+
+	it('does not apply a synchronous store-subscriber frame across an overflowed incremental gap', async () => {
+		vi.useFakeTimers();
+		const path = 'early/delta-store-reentry';
+		const wire = 'early:delta-store-reentry';
+		const stream = __stream(path, { merge: 'crud', key: 'id' });
+		let injectedPostGap = false;
+		const off = stream.subscribe(rows => {
+			if (!injectedPostGap && Array.isArray(rows) && rows.some(r => r.id === 'confirmed')) {
+				injectedPostGap = true;
+				simulateTopicMessage(wire, { event: 'created', data: { id: 'post-gap' } });
+			}
+		});
+		try {
+			await flush();
+			const first = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(first.id, { ok: true, topic: wire, merge: 'crud', key: 'id', data: [{ id: 'a' }], version: 1 });
+			let reject, burst = true;
+			const operation = stream.mutate(() => new Promise((_, no) => { reject = no; }), rows => {
+				if (burst && rows.some(r => r.id === 'confirmed')) {
+					burst = false;
+					for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'created', data: { id: i } });
+				}
+				return [...rows, { id: 'local' }];
+			});
+			simulateStatus('open');
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(250);
+			const pending = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(pending.id, { attach: true, topic: wire });
+			simulateRpcResponse(pending.id, { ok: true, topic: wire, delta: true, data: [{ id: 'confirmed' }], version: 2 });
+			await flush();
+			expect(injectedPostGap).toBe(true);
+			expect(stream.current.map(r => r.id)).toEqual(['a', 'confirmed', 'local']);
+			const refused = expect(operation).rejects.toThrow('refused');
+			reject(Error('refused'));
+			await refused;
+			expect(stream.current.map(r => r.id)).toEqual(['a', 'confirmed']);
+			const retry = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(retry.id).not.toBe(pending.id);
+			expect(retry.version).toBeUndefined();
+			simulateRpcResponse(retry.id, { ok: true, topic: wire, data: [{ id: 'recovered' }], version: 3 });
+			expect(stream.current).toEqual([{ id: 'recovered' }]);
+		} finally { off(); vi.useRealTimers(); }
 	});
 
 	it('keeps the previous model when an optimistic callback fills the pre-answer buffer', async () => {
