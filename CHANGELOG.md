@@ -32,6 +32,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** For a store with `page`, a `limit` outside 1 to 1000 or one that is not a plain integer now answers 400 instead of being applied or replaced by the default; a store without `page` answers as before.
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: client dependency resolution in development.** A browser dependency that imports the bare package name can now be optimized with Vite, including when a project maps the public server entry to a test replacement, so a client test and its dependencies can use the same configured module.
+  - **Affects:** Projects whose client dependency graph includes the bare `svelte-realtime` specifier, including jsdom tests with a server-entry alias.
+  - **Action:** None.
+  - **Requires:** The Vite plugin from this release.
+  - **Compatibility:** Existing application aliases have priority and development SSR continues to share the native server registry.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: conflicting development SSR settings.** The Vite plugin now warns when the all-external SSR setting and a matching noExternal rule let Vite load a second server registry, a configuration that can make a registered live function appear missing when the development server handles a request.
   - **Affects:** Projects using the Vite plugin with `ssr.external: true` and a matching `ssr.noExternal` package name, glob, regular expression or blanket rule.
   - **Action:** Remove the matching rule or explicitly list `svelte-realtime/server` and any other required entries in `ssr.external`.
@@ -106,6 +112,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The development bare-package alias resolves a public package entry during client dependency optimization and uses the private server re-export only in the SSR graph.
 - The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
