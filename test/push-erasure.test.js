@@ -8,10 +8,12 @@ function reset() { _resetForget(); _resetPushRegistry(); _resetTenantResolver();
 beforeEach(reset);
 afterEach(reset);
 
+const strictPlatform = { authorizeWireSubscribe: () => 'strict' };
+
 function open(userId, sessionId, tenant) {
 	const data = { userId, sessionId, tenant };
 	const ws = { getUserData: vi.fn(() => data) };
-	pushHooks.open(ws, { platform: {} });
+	pushHooks.open(ws, { platform: strictPlatform });
 	return { ws, data };
 }
 
@@ -96,7 +98,7 @@ describe('push erasure uses registration identity', () => {
 		const member = open('same', 'old-session', 'a');
 		member.data.tenant = 'b';
 		member.data.sessionId = 'new-session';
-		pushHooks.open(member.ws, { platform: {} });
+		pushHooks.open(member.ws, { platform: strictPlatform });
 		expect(_purgePushUser('a', 'same')).toBe(1);
 		expect(_pushRegistry.get('same').ws).toBe(member.ws);
 		expect(_wsToPushUserId.get(member.ws)).toBe('same');
@@ -115,7 +117,7 @@ describe('push erasure uses registration identity', () => {
 			live.configurePush({ identify: () => 'same', sessionIdentify: () => 'session' });
 			candidate.getUserData = () => { throw new Error('unavailable'); };
 		}
-		expect(() => pushHooks.open(candidate, { platform: {} })).toThrow();
+		expect(() => pushHooks.open(candidate, { platform: strictPlatform })).toThrow();
 		expect(_pushRegistry.get('same').ws).toBe(original.ws);
 		expect(_pushSessionRegistry.get('session').ws).toBe(original.ws);
 		expect(_wsToPushUserId.has(candidate)).toBe(false);

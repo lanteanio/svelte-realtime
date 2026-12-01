@@ -13,7 +13,7 @@ afterEach(reset);
 
 function open(data) {
 	const ws = { getUserData: () => data };
-	pushHooks.open(ws, { platform: {} });
+	pushHooks.open(ws, { platform: { authorizeWireSubscribe: () => 'strict' } });
 	return ws;
 }
 

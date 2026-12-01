@@ -37,7 +37,7 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 
 function registerPush(userId, data = {}) {
 	const ws = { getUserData: () => ({ ...data, userId }) };
-	pushHooks.open(ws, { platform: {} });
+	pushHooks.open(ws, { platform: { authorizeWireSubscribe: () => 'strict' } });
 	return ws;
 }
 

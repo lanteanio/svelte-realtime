@@ -96,7 +96,7 @@ describe('live.push / live.notify cluster routing', () => {
 		});
 
 		it('falls back to the local session registry when requestSession is absent', async () => {
-			const platform = { request: async (ws, event) => ({ local: true, event }) };
+			const platform = { authorizeWireSubscribe: () => 'strict', request: async (ws, event) => ({ local: true, event }) };
 			pushHooks.open(mockWs({ session_id: 'sess-2' }), { platform });
 			live.configurePush({ remoteRegistry: { request: async () => ({}) } }); // no requestSession
 			const reply = await live.push({ sessionId: 'sess-2' }, 'confirm', {});
@@ -104,7 +104,7 @@ describe('live.push / live.notify cluster routing', () => {
 		});
 
 		it('falls back to the fresher local entry on a registry-offline race', async () => {
-			const platform = { request: async () => ({ local: true }) };
+			const platform = { authorizeWireSubscribe: () => 'strict', request: async () => ({ local: true }) };
 			pushHooks.open(mockWs({ session_id: 'sess-3' }), { platform });
 			live.configurePush({ remoteRegistry: {
 				request: async () => ({}),
@@ -133,7 +133,7 @@ describe('live.push / live.notify cluster routing', () => {
 		});
 
 		it('stays single-instance when no remoteRegistry is configured', async () => {
-			const platform = { request: async () => ({ local: true }) };
+			const platform = { authorizeWireSubscribe: () => 'strict', request: async () => ({ local: true }) };
 			pushHooks.open(mockWs({ session_id: 'sess-solo' }), { platform });
 			const reply = await live.push({ sessionId: 'sess-solo' }, 'e', {});
 			expect(reply).toEqual({ local: true });

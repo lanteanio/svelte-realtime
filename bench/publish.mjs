@@ -26,6 +26,7 @@ function createMockWs(userData) {
 function createMockPlatform() {
 	return {
 		connections: 1,
+		authorizeWireSubscribe() { return 'strict'; },
 		published: 0,
 		coalesced: 0,
 		publish() { this.published++; return true; },

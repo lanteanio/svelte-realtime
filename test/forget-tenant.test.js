@@ -14,7 +14,7 @@ beforeEach(reset);
 afterEach(reset);
 
 function register() {
-	pushHooks.open({ getUserData: () => ({ userId: 'member' }) }, { platform: {} });
+	pushHooks.open({ getUserData: () => ({ userId: 'member' }) }, { platform: { authorizeWireSubscribe: () => 'strict' } });
 }
 
 function configure(kind) {
