@@ -10,7 +10,7 @@ import { _ensureWrap } from './reactive.js';
 import { _maybeReplayPublish } from './replay-routing.js';
 import { _redactOrDrop, REDACT_DROP, _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
-import { _resolveAllLazy, _isLazyResolved } from './lazy.js';
+import { _queueLazy, _resolveAllLazy, _isLazyResolved } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 
 /** @type {ReturnType<typeof setTimeout> | null} */
@@ -84,7 +84,7 @@ export function onCronError(handler) {
  */
 export function __registerCron(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
-		_lazyQueue.push({ type: 'cron', path, loader: fn });
+		_queueLazy({ type: 'cron', path, loader: fn });
 		_ensureCronInterval();
 		return;
 	}

@@ -24,17 +24,23 @@ let _lazyGeneration = 0;
 /** @type {{ queue: any[], index: number, promise: Promise<any> | null } | null} */
 let _activeQueue = null;
 
+/** Add a declaration even when a request drained the queue during an HMR import.
+ * @param {(typeof _lazyQueue)[number]} entry
+ */
+export function _queueLazy(entry) {
+	_lazyResolved = false;
+	_lazyQueue.push(entry);
+}
+
 /**
  * Resolve all deferred (lazy) cron/derived/effect/aggregate/room-action registrations.
- * Safe to call multiple times - only the first call does work, concurrent callers
- * await the same promise.
+ * Concurrent callers await one drain. A later registration starts a new drain.
  */
 export async function _resolveAllLazy() {
 	if (_lazyResolved) return;
 	if (_lazyInitPromise) {
-		const generation = _lazyGeneration;
 		await _lazyInitPromise;
-		if (generation !== _lazyGeneration) return _resolveAllLazy();
+		if (!_lazyResolved) return _resolveAllLazy();
 		return;
 	}
 	if (_lazyQueue.length === 0) { _lazyResolved = true; return; }
@@ -97,6 +103,7 @@ export async function _resolveAllLazy() {
 		}
 		if (generation !== _lazyGeneration) return;
 		if (_activeQueue === active) _activeQueue = null;
+		_lazyInitPromise = null;
 		_lazyResolved = true;
 		// Config assertions that need the FULL registration set have to re-run
 		// here: the Vite codegen registers every aggregate lazily, so at
@@ -121,7 +128,7 @@ export async function _resolveAllLazy() {
 	});
 	_lazyInitPromise = loading;
 	await loading;
-	if (generation !== _lazyGeneration) return _resolveAllLazy();
+	if (!_lazyResolved) return _resolveAllLazy();
 }
 
 /** @type {(() => void) | null} Hook run once the lazy queue has fully drained. */

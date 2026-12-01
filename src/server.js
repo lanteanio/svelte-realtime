@@ -86,7 +86,7 @@ import { _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.j
 import { _ensureWrap, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtDeclRegistrations, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
-import { _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve } from './server/lazy.js';
+import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve } from './server/lazy.js';
 import { validateFunctionTimeout } from './shared/function-timeout.js';
 import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
@@ -2604,7 +2604,7 @@ live.effect = function effect(...args) { return _effectRegister(...args); };
  */
 export function __registerEffect(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
-		_lazyQueue.push({ type: 'effect', path, loader: fn });
+		_queueLazy({ type: 'effect', path, loader: fn });
 		_hasLazyReactive = true;
 		return;
 	}
@@ -2630,7 +2630,7 @@ export function __registerEffect(path, fn) {
  */
 export function __registerWebhookOut(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
-		_lazyQueue.push({ type: 'webhookOut', path, loader: fn });
+		_queueLazy({ type: 'webhookOut', path, loader: fn });
 		_hasLazyReactive = true;
 		return;
 	}
@@ -3025,7 +3025,7 @@ live.aggregate = function aggregate(...args) { return _aggregateRegister(...args
  */
 export function __registerAggregate(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
-		_lazyQueue.push({ type: 'aggregate', path, loader: fn });
+		_queueLazy({ type: 'aggregate', path, loader: fn });
 		_hasLazyReactive = true;
 		return;
 	}
@@ -3840,7 +3840,7 @@ live.tenant = function tenant(id, config) {
  */
 export function __registerDerived(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
-		_lazyQueue.push({ type: 'derived', path, loader: fn });
+		_queueLazy({ type: 'derived', path, loader: fn });
 		_hasDynamicDerived = true;
 		_hasLazyReactive = true;
 		return;
@@ -3950,7 +3950,7 @@ installLazy({ registerCron: __registerCron, register: __register, registerDerive
  * @param {Function} loader - Lazy loader that resolves to the room export
  */
 export function __registerRoomActions(basePath, loader) {
-	_lazyQueue.push({ type: 'room-actions', path: basePath, loader });
+	_queueLazy({ type: 'room-actions', path: basePath, loader });
 }
 
 let _hmrGeneration = 0;
