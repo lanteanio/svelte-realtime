@@ -594,7 +594,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "52c4df810880a32c4226732a89778630e94b6a7675351761b2cc336fe9b6b652",
+			"fingerprint": "6b025ecead240df686c09bf7a4e4b19488a9d37f317a1d7d54d718da947747d7",
 			"occurrence": 1,
 			"language": "svelte",
 			"section": "Optimistic updates",
@@ -604,13 +604,13 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "0914cc4c84e669fd0953a45e028db2d21899e43e3419ed3d032a2477465fa22b",
+			"fingerprint": "2d9304a42898ee67e0c22b42a164a104866b219b0aaabbf70d7f8e512526eec1",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Optimistic updates > Auto-rollback with `store.mutate()`",
 			"classification": "syntax",
 			"channel": "acorn",
-			"reason": "not runnable: ambient-identifiers addTodo, id, removeTodo, tempId, text, todos"
+			"reason": "not runnable: ambient-identifiers addTodo, id, removeTodo, text, todos"
 		},
 		{
 			"document": "README.md",

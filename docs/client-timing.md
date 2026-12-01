@@ -103,8 +103,8 @@ stream retains at most 255 waiting cursor events between messages, each
 limited by the adapter's per-message size bound. With no further arrivals
 they wait for delivery. A jitter timer that releases a cursor burst when no
 earlier samples are waiting also merges it directly. Other merge modes update the pending model on
-arrival. All streams also publish in a microtask after 1,024 arrivals when
-animation frames remain suspended.
+arrival. All streams also publish in a microtask after 1,024 arrivals within one
+frame, whether the tab is visible or animation frames remain suspended.
 
 When a publisher uses `jitterMs`, the stream can defer the merge to its
 jitter deadline. The 1,024th arrival always flushes the hold. The opening

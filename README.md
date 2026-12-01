@@ -1234,12 +1234,12 @@ Apply changes to a stream store instantly, then roll back if the server call fai
   import { todos, addTodo } from '$live/todos';
 
   async function add(text) {
-    const tempId = 'temp-' + Date.now();
-    const rollback = todos.optimistic('created', { id: tempId, text });
+    const id = crypto.randomUUID();
+    const rollback = todos.optimistic('created', { id, text });
 
     try {
-      await addTodo(text);
-      // Server broadcasts the real 'created' event, which replaces the
+      await addTodo({ id, text });
+      // Server keeps the same id and broadcasts 'created', which replaces the
       // optimistic entry (matched by key) with the confirmed data.
     } catch {
       rollback();
@@ -1261,10 +1261,10 @@ Apply changes to a stream store instantly, then roll back if the server call fai
 `store.mutate(asyncOp, optimisticChange)` wraps the apply-await-rollback pattern. Starts the RPC, applies the optimistic change synchronously, awaits the RPC, and on rejection rolls back and re-throws. The call goes out before subscribers see the change, so a subscriber that sends in reaction to it never gets its frame onto the wire first. An optimistic change that throws rejects the mutate before the RPC starts. Store subscribers must not throw: the call is already out when they run, so a subscriber that throws is reported through `reportError` and the mutate still settles as its call did, but Svelte's stores share one notification queue and stop notifying after a subscriber throws, so the page's stores stay stale until it reloads.
 
 ```js
-// Event-based: server's confirming event reconciles the placeholder by key
+// Event-based: pass the client-generated id so the confirming event reconciles by key
 const todo = await todos.mutate(
-  () => addTodo(text),
-  { event: 'created', data: { id: tempId(), text } }
+  () => addTodo({ id, text }),
+  { event: 'created', data: { id, text } }
 );
 
 // Free-form mutator: arbitrary local change, no merge-strategy assumptions
@@ -5537,7 +5537,7 @@ These kernel examples use `Map<key, index>` lookups and array copies; the CRUD a
 
 In the browser, a stream folds incoming pub/sub events into its next display value in arrival order. Cursor streams group short bursts of samples. The stream publishes the resulting value to Svelte subscribers on the next `requestAnimationFrame`. This batching is automatic. Before its subscribe answer, a stream can hold up to 1,024 frames and 4 MiB of estimated payloads. On overflow, a loader-backed stream requests a full snapshot. An ephemeral `live.channel` resumes future events because its server stores no history.
 
-With high-frequency streams (e.g. 1000 cursors at 20 updates/sec), this reduces reactive store updates from ~20,000/sec to ~60/sec (one per frame). All merge operations still run, but Svelte only diffs and re-renders once per frame. The [client timing guide](docs/client-timing.md#animation-frames) describes publication in a hidden tab and the order of local and received changes.
+With high-frequency streams (e.g. 1000 cursors at 20 updates/sec), this reduces reactive store updates from ~20,000/sec to ~60/sec (one per frame, or in a microtask after 1,024 arrivals within one frame). All merge operations still run, but Svelte only diffs and re-renders once per batch. The [client timing guide](docs/client-timing.md#animation-frames) describes the 1,024-arrival flush, hidden-tab behavior, and the order of local and received changes.
 
 In Node/SSR (tests, `__directCall`, etc.), events apply synchronously - no batching overhead.
 
