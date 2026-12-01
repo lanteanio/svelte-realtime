@@ -201,7 +201,7 @@ async function connectSocket(origin, { probe = false } = {}) {
 }
 
 let requestId = 0;
-function rpc(name, args = []) {
+function rpc(name, args = [], stream = false) {
 	const id = 'compat-' + (++requestId);
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => finish(new Error('RPC timed out: ' + name)), 10000);
@@ -222,7 +222,7 @@ function rpc(name, args = []) {
 		socket.on('message', message);
 		socket.on('error', fail);
 		socket.on('close', closed);
-		socket.send(JSON.stringify({ rpc: name.includes('/') ? name : 'counter/' + name, id, args }));
+		socket.send(JSON.stringify({ rpc: name.includes('/') ? name : 'counter/' + name, id, args, ...(stream ? { stream: true } : {}) }));
 	});
 }
 
@@ -354,6 +354,23 @@ async function runFixture() {
 			assert.ok(before.optimized.picocolors.fileHash && after.optimized.picocolors.fileHash);
 			assert.notEqual(after.optimized.picocolors.fileHash, before.optimized.picocolors.fileHash, 'The existing SSR entry was not rebuilt');
 			await render();
+		});
+		await check('cron publishes from the current module after SSR optimization', async () => {
+			await connectSocket(origin);
+			const start = await rpc('clock', [], true);
+			assert.equal(start.ok, true, JSON.stringify(start));
+			assert.equal(typeof start.data.instance, 'string');
+			const deadline = AbortSignal.timeout(10000);
+			let frame;
+			do {
+				const [bytes] = await once(socket, 'message', { signal: deadline });
+				frame = JSON.parse(bytes.toString());
+			} while (frame.topic !== 'compat:clock' || frame.event !== 'set' || frame.data.ticks <= start.data.ticks);
+			const current = await rpc('clockState');
+			assert.equal(current.ok, true);
+			assert.equal(frame.data.instance, start.data.instance);
+			assert.equal(current.data.instance, frame.data.instance, 'The scheduled publication and the live RPC used different modules');
+			assert.ok(current.data.ticks >= frame.data.ticks);
 		});
 		return;
 	}

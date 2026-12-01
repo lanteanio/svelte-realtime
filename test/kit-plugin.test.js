@@ -156,6 +156,36 @@ describe('development server runtime configuration', () => {
 });
 
 describe('SvelteKit development module loading', () => {
+	it('runs the last working cron while a changed module cannot be loaded', async () => {
+		const p = plugin();
+		writeFileSync(join(root, 'src/live/jobs.js'), "import { live } from 'svelte-realtime/server';\nexport const tick = live.cron('* * * * * *', 'clock', () => 1);\n");
+		const code = p.load('\0live:__registry', { ssr: true });
+		const body = code.split('\n').filter(line => !line.startsWith('import ') && !line.startsWith('if (import.meta.hot)')).join('\n')
+			.replaceAll('import(', 'loadModule(');
+		const register = vi.fn();
+		const loadModule = vi.fn();
+		const noop = () => {};
+		new Function('__statSync', '__register', '__registerGuard', '__registerCron', 'loadModule', body)(noop, noop, noop, register, loadModule);
+		const [[, loadCron]] = register.mock.calls;
+		const receiver = {};
+		const first = Object.assign(function () { return this; }, { __cronParsed: [1], __cronTopic: 'clock' });
+		loadModule.mockResolvedValue({ tick: first });
+		const tick = await loadCron();
+		expect(tick.__cronParsed).toBe(first.__cronParsed);
+		expect(tick.__cronTopic).toBe('clock');
+		expect(await tick.call(receiver, {})).toBe(receiver);
+		const current = vi.fn(() => 'current');
+		loadModule.mockResolvedValue({ tick: current });
+		expect(await tick({})).toBe('current');
+		loadModule.mockRejectedValueOnce(new Error('broken edit')).mockResolvedValueOnce({});
+		expect(await tick({})).toBe('current');
+		expect(await tick({})).toBe('current');
+		const error = new Error('application callback');
+		loadModule.mockResolvedValue({ tick() { throw error; } });
+		await expect(tick({})).rejects.toBe(error);
+		expect(current).toHaveBeenCalledTimes(3);
+	});
+
 	it.each(['wrapped', 'none'])('uses the Kit 3 graph with a %s adapter configuration', async adapterMode => {
 		const p = plugin();
 		const s = server();
