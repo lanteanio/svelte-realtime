@@ -74,6 +74,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Production retains its process-wide shutdown gate.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: scheduled work during live module changes.** Existing cron jobs keep firing when a developer adds or removes an unrelated live module in Vite, including when a request arrives while the server is rebuilding its registry and reaches the application before the new scheduled declarations have finished loading.
+  - **Affects:** Development servers using `live.cron`.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Existing schedules and handler signatures continue to work.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: wrapped stream subscriptions.** A stream wrapped in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` now reloads when its declared sources change, follows its admission class under pressure, and coalesces updates by its configured key, while wrapped flags can start with the latest replayed value.
   - **Affects:** Applications using wrappers around streams with invalidation, admission, coalescing or flag replay.
   - **Action:** None.
@@ -139,6 +145,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- A deferred declaration queued after a completed or empty registration pass wakes the next drain. Cron timers can load new declarations after a live-file edit even before the next RPC.
 - The development bare-package alias resolves a public package entry during client dependency optimization and uses the private server re-export only in the SSR graph.
 - A scheduled job in Vite development calls the current live module after SSR dependency optimization, so its publications and RPC handlers continue to share application state.
 - The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.

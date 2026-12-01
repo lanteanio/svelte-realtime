@@ -79,6 +79,8 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 				? ['server startup', 'cold WebSocket RPC before any page load', 'Kit 2 renders stream.load across cold SSR dependency optimization', 'cron publishes from the current module after SSR optimization']
 				: [...commonChecks];
 			if (vite === '5' && variant.args.includes('--hmr')) expected.push(
+				'existing cron jobs fire after adding a live file',
+				'existing cron jobs fire after removing a live file',
 				'Vite 5 honors the application server alias during dependency resolution',
 				'Vite 5 invalidates shared state after resolving a live handler'
 			);

@@ -164,6 +164,27 @@ it.each([false, true])('a rollback restores pending effects including an active 
 	else expect(pending.started.calls).toBe(1);
 });
 
+it.each([false, true])('a cron registered after the reload queue settled fires without another RPC (earlier job: %s)', async earlier => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+	try {
+		const platform = mockPlatform();
+		setCronPlatform(platform);
+		const schedule = path => __registerCron(path, Object.assign(async () =>
+			live.cron('* * * * * *', path, () => 'fired'), { __lazy: true }));
+		_prepareHmr();
+		if (earlier) schedule('reload:first');
+		await _resolveAllLazy();
+		schedule('reload:late');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(platform.published.filter(frame => frame.topic === 'reload:late')).toHaveLength(1);
+		if (earlier) expect(platform.published.filter(frame => frame.topic === 'reload:first')).toHaveLength(1);
+	} finally {
+		_prepareHmr();
+		vi.useRealTimers();
+	}
+});
+
 it('a restored pending cron declaration fires without an RPC to load it', async () => {
 	vi.useFakeTimers();
 	vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
