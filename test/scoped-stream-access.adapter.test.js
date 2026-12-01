@@ -1284,16 +1284,20 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 			enumerable: true
 		});
 
+		const flagTopic = 'flag-replayed-' + nextId++;
 		const replayReads = [];
 		const replay = {
-			async seq() { replayReads.push('seq'); return 1; },
+			async seq(topic) {
+				if (topic === flagTopic) { replayReads.push('seq'); return 1; }
+				return 0;
+			},
 			async since(topic, after) {
+				if (topic !== flagTopic) return [];
 				replayReads.push(['since', topic, after]);
 				return [{ seq: 1, event: 'set', data: 'S-flag-replayed' }];
 			},
 			publish() {}
 		};
-		const flagTopic = 'flag-replayed-' + nextId++;
 		const flag = api.live.scoped(isAdmin, api.live.flag(flagTopic, 'default'));
 
 		const winOrder = [];

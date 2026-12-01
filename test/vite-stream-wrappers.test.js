@@ -136,7 +136,7 @@ describe('codegen for wrapped streams', () => {
 			'plain.js': header + `export const feed = ${winDecl.replace("'wagg'", "'waggp'")};\n`
 		});
 		const plugin = createPlugin();
-		const norm = (s, mod) => s.replaceAll(mod + '/', 'M/').replaceAll(mod + '.js', 'M.js').replace(/"[^"]*M\.js"/g, '""');
+		const norm = (s, mod) => s.replaceAll(mod + '/', 'M/').replaceAll(mod + '.js', 'M.js').replaceAll('"' + mod + '"', '"M"').replace(/"[^"]*M\.js"/g, '""');
 		expect(norm(code(plugin.load('\0live:wrapped', { ssr: false })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: false })), 'plain'));
 		expect(norm(code(plugin.load('\0live:wrapped', { ssr: true })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: true })), 'plain'));
 		const registry = code(plugin.load('\0live:__registry', { ssr: true })).split('\n');
