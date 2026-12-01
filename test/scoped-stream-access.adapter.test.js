@@ -1451,4 +1451,122 @@ describe('pre-filter subscribe ordering: authorization before live.gate and pure
 		server.platform.publish('pure-src:vip', 'updated', { id: 1 });
 		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === okReply.topic && f.data?.val === 2)).toBe(true));
 	});
+
+	it('preserves first-joiner :owner and :presence self delivery on parallel batched room joins with sync/async scoped init and async guard', async () => {
+		let topicCalls = 0;
+		const makeRoom = (name, cfg) => api.live.room({
+			topic: (_ctx, id) => { topicCalls++; return name + ':' + id; },
+			presence: (ctx) => ({ name: ctx.user?.id }),
+			owner: true,
+			...cfg
+		});
+		const syncScopedRoom = makeRoom('batch-sync', {
+			init: api.live.scoped(isAdmin, async (_ctx, id) => [{ id }])
+		});
+		const asyncScopedRoom = makeRoom('batch-async', {
+			init: api.live.scoped(async (ctx) => { await new Promise((r) => setTimeout(r, 15)); return isAdmin(ctx); }, async (_ctx, id) => [{ id }])
+		});
+		const asyncGuardRoom = makeRoom('batch-guard', {
+			guard: async (ctx) => { await new Promise((r) => setTimeout(r, 15)); if (!isAdmin(ctx)) throw new api.LiveError('FORBIDDEN', 'Denied'); },
+			init: async (_ctx, id) => [{ id }]
+		});
+
+		await start({
+			'b/sync/__data': syncScopedRoom.__dataStream,
+			'b/sync/__presence': syncScopedRoom.__presenceStream,
+			'b/sync/__owner': syncScopedRoom.__ownerStream,
+			'b/async/__data': asyncScopedRoom.__dataStream,
+			'b/async/__presence': asyncScopedRoom.__presenceStream,
+			'b/async/__owner': asyncScopedRoom.__ownerStream,
+			'b/guard/__data': asyncGuardRoom.__dataStream,
+			'b/guard/__presence': asyncGuardRoom.__presenceStream,
+			'b/guard/__owner': asyncGuardRoom.__ownerStream
+		});
+
+		async function joinBatch(client, prefix, roomId) {
+			client.replies.delete('__batch');
+			client.ws.send(JSON.stringify({
+				batch: [
+					{ rpc: prefix + '/__data', id: 'd', args: [roomId], stream: true },
+					{ rpc: prefix + '/__presence', id: 'p', args: [roomId], stream: true },
+					{ rpc: prefix + '/__owner', id: 'o', args: [roomId], stream: true }
+				]
+			}));
+			await vi.waitFor(() => expect(client.replies.has('__batch')).toBe(true));
+			return client.replies.get('__batch').batch;
+		}
+
+		// Denied batch on asyncGuardRoom never hangs and never calls topicFn for refused items.
+		const refused = await connect(guest);
+		topicCalls = 0;
+		const deniedBatch = await joinBatch(refused, 'b/guard', 'r-denied');
+		expect(deniedBatch.every((r) => r.ok === false && r.code === 'FORBIDDEN')).toBe(true);
+		expect(topicCalls).toBe(0);
+
+		// Denied __data on syncScopedRoom does not hang paired :presence/:owner items.
+		const deniedSync = await joinBatch(refused, 'b/sync', 'r-denied-sync');
+		expect(deniedSync[0]).toMatchObject({ id: 'd', ok: false, code: 'FORBIDDEN' });
+		expect(deniedSync[1]).toMatchObject({ id: 'p', ok: true, data: [] });
+		expect(deniedSync[2]).toMatchObject({ id: 'o', ok: true, data: { key: null, reason: null } });
+
+		// Admitted first joiner receives self in :presence AND claimed owner in :owner across all three shapes.
+		for (const [prefix, roomId] of [['b/sync', 'r1'], ['b/async', 'r2'], ['b/guard', 'r3']]) {
+			const joiner = await connect(admin);
+			const [dataReply, presReply, ownerReply] = await joinBatch(joiner, prefix, roomId);
+			expect(dataReply, prefix + ' data').toMatchObject({ id: 'd', ok: true, data: [{ id: roomId }] });
+			expect(presReply, prefix + ' presence').toMatchObject({ id: 'p', ok: true, data: [{ key: 'alice', data: { name: 'alice' } }] });
+			expect(ownerReply, prefix + ' owner').toMatchObject({ id: 'o', ok: true, data: { key: 'alice', reason: 'claimed' } });
+		}
+	});
+
+	it('keeps __derivedTopicArgs empty for wrapped dynamic derived streams and .load(), and cleans up gated admissions on the same ctx', async () => {
+		let val = 1;
+		const scopedDyn = api.live.scoped(
+			(ctx) => isAdmin(ctx),
+			api.live.derived((id) => ['wrap-src:' + id], async (_ctx, id) => ({ id, val }))
+		);
+		const gatedDyn = api.live.gate(
+			() => true,
+			api.live.derived((id) => ['gwrap-src:' + id], async (_ctx, id) => ({ id, val }))
+		);
+		let predCalls = 0;
+		let capturedCtx = null;
+		const gatedScoped = api.live.scoped(
+			(ctx) => { predCalls++; capturedCtx = ctx; return isAdmin(ctx); },
+			api.live.gate(() => false, api.live.stream('same-ctx-gate', async () => [{ id: 1 }]))
+		);
+
+		api.__registerDerived('m/scoped-dyn-pure', scopedDyn);
+		api.__registerDerived('m/gated-dyn-pure', gatedDyn);
+		await start({ 'm/scoped-dyn-pure': scopedDyn, 'm/gated-dyn-pure': gatedDyn, 'm/same-ctx-gate': gatedScoped });
+		api._activateDerived(server.platform);
+
+		const allowed = await connect(admin);
+		const r1 = await subscribeStream(allowed, 'm/scoped-dyn-pure', { args: ['x1'] });
+		const r2 = await subscribeStream(allowed, 'm/gated-dyn-pure', { args: ['x2'] });
+		expect(r1).toMatchObject({ ok: true, data: { id: 'x1', val: 1 } });
+		expect(r2).toMatchObject({ ok: true, data: { id: 'x2', val: 1 } });
+		expect(await api.__directCall('m/scoped-dyn-pure', ['x3'], server.platform, { user: admin })).toEqual({ id: 'x3', val: 1 });
+		expect(scopedDyn.__derivedTopicArgs.size).toBe(0);
+		expect(gatedDyn.__derivedTopicArgs.size).toBe(0);
+
+		val = 2;
+		server.platform.publish('wrap-src:x1', 'updated', {});
+		server.platform.publish('gwrap-src:x2', 'updated', {});
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === r1.topic && f.data?.val === 2)).toBe(true));
+		await vi.waitFor(() => expect(allowed.frames.some((f) => f.topic === r2.topic && f.data?.val === 2)).toBe(true));
+
+		// Same-ctx admission cleanup after gated exit on WS and .load(): a direct call on capturedCtx re-runs pred.
+		predCalls = 0;
+		expect(await subscribeStream(allowed, 'm/same-ctx-gate')).toMatchObject({ ok: true, data: null, gated: true });
+		expect(predCalls).toBe(1);
+		expect(await gatedScoped(capturedCtx)).toEqual([{ id: 1 }]);
+		expect(predCalls).toBe(2);
+
+		predCalls = 0;
+		expect(await api.__directCall('m/same-ctx-gate', [], server.platform, { user: admin })).toBeNull();
+		expect(predCalls).toBe(1);
+		expect(await gatedScoped(capturedCtx)).toEqual([{ id: 1 }]);
+		expect(predCalls).toBe(2);
+	});
 });

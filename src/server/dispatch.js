@@ -29,7 +29,7 @@ import { _bindAlarmCtx } from './alarm.js';
 import { _registerReplayTopic } from './replay-routing.js';
 import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
-import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve } from './room-owner.js';
+import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
@@ -1203,72 +1203,77 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// Authorization (`access` / `live.scoped` / `room.guard`) runs BEFORE
 	// `live.gate` and BEFORE topic resolution so an unauthorized client neither
 	// learns a gate predicate's verdict (`gated: true`) nor triggers topic
-	// factory work or claim-barrier allocation.
-	const streamFilter = /** @type {any} */ (fn).__streamFilter;
-	if (streamFilter && !(await streamFilter(ctx, ...streamArgs))) {
-		const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
-		return { id, ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
-	}
-
-	_assertRegistrationRevision(registrationRevision);
-	if (/** @type {any} */ (fn).__isGated) {
-		const predicate = /** @type {any} */ (fn).__gatePredicate;
-		// Await the predicate so an async predicate that returns `false`
-		// is denied correctly. A sync predicate is awaited just the same
-		// (await unwraps non-Promise values transparently).
-		if (!(await predicate(ctx, ...streamArgs))) {
-			return { id, ok: true, data: null, gated: true };
+	// factory work or claim-barrier allocation. For owner/presence room data
+	// streams, open a lightweight per-socket pre-topic gate synchronously first
+	// so paired `:owner` and `:presence` items in the same parallel batch wait
+	// until this item either opens its per-(ws, topic) claim barriers or exits.
+	const needsClaimBarrier = !!(/** @type {any} */ (fn).__hasOwner || /** @type {any} */ (fn).__hasPresence);
+	let _claimGate = needsClaimBarrier ? _claimGateBegin(ws) : null;
+	let rawTopic;
+	let topic;
+	try {
+		const streamFilter = /** @type {any} */ (fn).__streamFilter;
+		if (streamFilter && !(await streamFilter(ctx, ...streamArgs))) {
+			const code = _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
+			return { id, ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
 		}
-		_assertRegistrationRevision(registrationRevision);
-	}
 
-	// Dynamic derived streams expose a pure topic resolver (`__derivedTopicPure`)
-	// because dispatch passes `streamArgs` directly to `__onSubscribe`, so
-	// refused subscribes never write or evict entries in `__derivedTopicArgs`.
-	const rawTopic = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
-	let topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, streamArgs) : rawTopic;
-	// The reserved-prefix guard runs on the LOGICAL topic (an app cannot subscribe
-	// to a `__` system channel) before the tenant prefix is applied.
-	if (typeof topic === 'string' && topic.startsWith('__')) {
-		return { id, ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' };
+		_assertRegistrationRevision(registrationRevision);
+		if (/** @type {any} */ (fn).__isGated) {
+			const predicate = /** @type {any} */ (fn).__gatePredicate;
+			// Await the predicate so an async predicate that returns `false`
+			// is denied correctly. A sync predicate is awaited just the same
+			// (await unwraps non-Promise values transparently).
+			if (!(await predicate(ctx, ...streamArgs))) {
+				return { id, ok: true, data: null, gated: true };
+			}
+			_assertRegistrationRevision(registrationRevision);
+		}
+
+		// Dynamic derived streams expose a pure topic resolver (`__derivedTopicPure`)
+		// because dispatch passes `streamArgs` directly to `__onSubscribe`, so
+		// refused subscribes never write or evict entries in `__derivedTopicArgs`.
+		rawTopic = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
+		topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, streamArgs) : rawTopic;
+		// The reserved-prefix guard runs on the LOGICAL topic (an app cannot subscribe
+		// to a `__` system channel) before the tenant prefix is applied.
+		if (typeof topic === 'string' && topic.startsWith('__')) {
+			return { id, ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' };
+		}
+		// Same boundary for the tenant namespace on an UNSCOPED (null-tenant)
+		// connection: refuse `@t/`-prefixed logical topics so a client-influenced
+		// dynamic topic cannot land inside another tenant's wire channel, and apply
+		// the tenant prefix once for scoped connections.
+		if (typeof topic === 'string') topic = _resolveTenantTopic(ctx.tenantId, topic);
+		if (/** @type {any} */ (fn).__derivedDynamic) {
+			const scopeKey = /** @type {any} */ (fn).__derivedScopeKey;
+			const admittedScope = _derivedScope(ctx, streamArgs, scopeKey);
+			subscribedRef.validate = () => {
+				try {
+					if (subscribedRef.isActive && !subscribedRef.isActive()) throw new Error('Subscription revoked');
+					const user = ws.getUserData();
+					const current = _buildCtx(user, ws, platform, _getCtxHelpers(platform), ctx.cursor);
+					const scope = _derivedScope(current, streamArgs, scopeKey);
+					if (_resolveTenant(user) === ctx.tenantId && scope[0] === admittedScope[0] && scope[1] === admittedScope[1]) return;
+				} catch {}
+				throw new LiveError('FORBIDDEN', 'Derived scope changed; resubscribe to receive the current view');
+			};
+		}
+		// First-joiner owner and presence delivery: open the per-(socket, topic)
+		// claim barriers now that authorization and topic resolution succeeded, then
+		// release the pre-topic gate so paired `:owner` and `:presence` loaders in
+		// the same batch immediately observe these barriers.
+		if (typeof topic === 'string' && /** @type {any} */ (fn).__hasOwner) _ownerClaimBegin(ws, topic);
+		if (typeof topic === 'string' && /** @type {any} */ (fn).__hasPresence) _presenceClaimBegin(ws, topic);
+		// Record the topic whose barriers we just opened so the caller's catch settles
+		// them if a throw escapes before the happy-path settle below - cleared at
+		// the happy-path settle so a later loader throw never re-settles a consumed
+		// barrier. Set only when a barrier actually opened.
+		if (typeof topic === 'string' && needsClaimBarrier) subscribedRef.claimTopic = topic;
+		if (_claimGate) { _claimGateEnd(ws, _claimGate); _claimGate = null; }
+	} finally {
+		if (_claimGate) _claimGateEnd(ws, _claimGate);
 	}
-	// Same boundary for the tenant namespace on an UNSCOPED (null-tenant)
-	// connection: refuse `@t/`-prefixed logical topics so a client-influenced
-	// dynamic topic cannot land inside another tenant's wire channel, and apply
-	// the tenant prefix once for scoped connections.
-	if (typeof topic === 'string') topic = _resolveTenantTopic(ctx.tenantId, topic);
-	if (/** @type {any} */ (fn).__derivedDynamic) {
-		const scopeKey = /** @type {any} */ (fn).__derivedScopeKey;
-		const admittedScope = _derivedScope(ctx, streamArgs, scopeKey);
-		subscribedRef.validate = () => {
-			try {
-				if (subscribedRef.isActive && !subscribedRef.isActive()) throw new Error('Subscription revoked');
-				const user = ws.getUserData();
-				const current = _buildCtx(user, ws, platform, _getCtxHelpers(platform), ctx.cursor);
-				const scope = _derivedScope(current, streamArgs, scopeKey);
-				if (_resolveTenant(user) === ctx.tenantId && scope[0] === admittedScope[0] && scope[1] === admittedScope[1]) return;
-			} catch {}
-			throw new LiveError('FORBIDDEN', 'Derived scope changed; resubscribe to receive the current view');
-		};
-	}
-	// First-joiner owner delivery: if this is an owner-room DATA stream, open the
-	// per-(socket, topic) claim barrier now, before this item awaits anything
-	// further. The data-join resolves it with the claimed owner; the paired
-	// :owner loader in the same batch awaits it after its own shared-store
-	// read, which is what orders the two in practice. A paired loader that
-	// runs ahead of this line finds no barrier and serves the store as read
-	// (the barrier is soft), so the worst case is a missing self entry, never
-	// a hang. Sequencing the value into the subscribe response is what closes
-	// the race a timer could not (see room-owner.js).
-	if (typeof topic === 'string' && /** @type {any} */ (fn).__hasOwner) _ownerClaimBegin(ws, topic);
-	// Same sequencing for a presence room's DATA stream: the paired :presence
-	// loader awaits the joiner's own roster entry off the data-join.
-	if (typeof topic === 'string' && /** @type {any} */ (fn).__hasPresence) _presenceClaimBegin(ws, topic);
-	// Record the topic whose barriers we just opened so the caller's catch settles
-	// them if a throw escapes before the happy-path settle below - cleared at
-	// the happy-path settle so a later loader throw never re-settles a consumed
-	// barrier. Set only when a barrier actually opened.
-	if (typeof topic === 'string' && (/** @type {any} */ (fn).__hasOwner || /** @type {any} */ (fn).__hasPresence)) subscribedRef.claimTopic = topic;
 	const streamOpts = /** @type {any} */ (fn).__streamOptions;
 	// Per-room alarm (live.alarm): when this stream declares an `alarm` config, bind
 	// ctx.setAlarm/getAlarm/deleteAlarm to the resolved WIRE topic so the loader (and
@@ -1282,9 +1287,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 	const replayOpts = /** @type {any} */ (fn).__replay;
 	// NOTE: replay-topic and dynamic-piiRedact registration for this topic
-	// happen AFTER the access filter + subscribe admission below - a denied
-	// subscribe must leave no permanent registry entry (and must not make an
-	// attacker-chosen topic replay-eligible).
+	// happen AFTER subscribe admission below (the access filter already ran
+	// above) - a denied subscribe must leave no permanent registry entry (and
+	// must not make an attacker-chosen topic replay-eligible).
 
 	/** @type {string[] | null | undefined} */
 	let resolvedDerivedSources;
@@ -1942,11 +1947,12 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (!_subscribedRef.cancelled) {
 			if (_subscribedRef.topic) _rollbackStreamSubscribe(ws, _subscribedRef.topic, fn, ctx, _subscribedRef.isActive);
 			// A throw that escaped after the claim barriers opened but before the
-			// happy-path settle (the guard `__streamFilter` throws, an internal
-			// bookkeeping failure) would leave a paired :owner/:presence loader in this
-			// batch - and any later lone sub-stream subscribe on this socket - awaiting
-			// a claim that never resolves. Settle to null here (cleared on the happy
-			// path, so this only fires on that pre-settle throw window).
+			// happy-path settle (an internal bookkeeping failure, dynamic derived
+			// source validation throw, or registration revision bump) would leave a
+			// paired :owner/:presence loader in this batch - and any later lone
+			// sub-stream subscribe on this socket - awaiting a claim that never
+			// resolves. Settle to null here (cleared on the happy path, so this only
+			// fires on that pre-settle throw window).
 			if (_subscribedRef.claimTopic) _settleClaimBarriers(ws, _subscribedRef.claimTopic, fn);
 		}
 		_recordRpcMetrics(path, err instanceof LiveError ? err.code : 'INTERNAL_ERROR', _metricsStart, ws);

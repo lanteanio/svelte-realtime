@@ -79,6 +79,49 @@ const _OWNER_TTL_SEC = 3600;
 /** @type {WeakMap<any, Map<string, { promise: Promise<any>, resolve: (v: any) => void, expected: boolean, settled: boolean }>>} */
 const _ownerClaimByWs = new WeakMap();
 
+// Per-socket pre-topic admission gates opened synchronously by a room's
+// data-stream subscribe before awaiting `__streamFilter` or `__gatePredicate`.
+// Paired `:owner` and `:presence` loaders in the same parallel batch wait on
+// this gate before reading `_ownerClaimByWs`, so an admitted join always opens
+// its per-(ws, topic) claim barrier first while a refused, gated, or throwing
+// join releases the gate in `finally` without running `topicFn` or allocating
+// a per-topic slot.
+/** @type {WeakMap<any, Set<{ promise: Promise<void>, resolve: () => void }>>} */
+const _pendingClaimGatesByWs = new WeakMap();
+
+/**
+ * Open a per-socket pre-topic claim gate for an entering room data-stream.
+ * @param {any} ws
+ * @returns {{ promise: Promise<void>, resolve: () => void } | null}
+ */
+export function _claimGateBegin(ws) {
+	if (!ws) return null;
+	let set = _pendingClaimGatesByWs.get(ws);
+	if (!set) { set = new Set(); _pendingClaimGatesByWs.set(ws, set); }
+	let resolve = () => {};
+	const promise = new Promise((r) => { resolve = r; });
+	const gate = { promise, resolve };
+	set.add(gate);
+	return gate;
+}
+
+/**
+ * Release a pre-topic claim gate (idempotent). Called right after opening the
+ * per-(ws, topic) claim barriers on admission, or in `finally` on any early
+ * exit or throw.
+ * @param {any} ws
+ * @param {{ promise: Promise<void>, resolve: () => void } | null} gate
+ */
+export function _claimGateEnd(ws, gate) {
+	if (!ws || !gate) return;
+	const set = _pendingClaimGatesByWs.get(ws);
+	if (set) {
+		set.delete(gate);
+		if (set.size === 0) _pendingClaimGatesByWs.delete(ws);
+	}
+	gate.resolve();
+}
+
 // The same barrier machinery serves the `:presence` sub-stream's first-joiner
 // self delivery: the data-join's presence acquire races the paired `:presence`
 // loader inside one parallel subscribe batch (the acquire's shared-roster write
@@ -127,6 +170,11 @@ function _claimResolveKey(ws, key, value) {
 }
 
 async function _claimAwaitKey(ws, key) {
+	for (;;) {
+		const gates = ws ? _pendingClaimGatesByWs.get(ws) : undefined;
+		if (!gates || gates.size === 0) break;
+		await Promise.all([...gates].map((g) => g.promise));
+	}
 	const slot = _ownerClaimSlot(ws, key, false);
 	if (!slot || !slot.expected) return undefined;
 	const value = await slot.promise;

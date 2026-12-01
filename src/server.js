@@ -3999,7 +3999,7 @@ export function __registerDerived(path, fn) {
 		const debounce = /** @type {any} */ (fn).__derivedDebounce || 0;
 
 		_configureDynamicDerived(fn, path);
-		const topicFn = /** @type {any} */ (fn).__streamTopic;
+		const topicFn = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
 
 		const entry = {
 			sources: null, sourceFactory, fn, topic: topicFn,
