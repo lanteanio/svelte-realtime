@@ -1731,7 +1731,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "5fa0af60fb84ff2be070da703ff0c4c55905dde8020a4ffb105d97c4c0d0fb77",
+			"fingerprint": "6b70039cce3eae06e747a2b8c309a7bab0588158557592f27f7abe29a036339b",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Rooms > Room hooks shortcut",

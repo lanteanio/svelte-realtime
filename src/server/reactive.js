@@ -14,7 +14,8 @@ import { _redactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQU
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration } from './aggregate-generation.js';
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
-import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
+import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
+import { _isRetiredLifecyclePlatform } from './lifecycle.js';
 import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 
@@ -316,6 +317,9 @@ const _activatedPlatforms = new WeakSet();
  */
 export function _ensureWrap(platform) {
 	if (!platform) return;
+	// Per platform object, before the wrap memo below: a platform that did not
+	// confirm strict mode is asked again on its next frame.
+	_armWireSubscribe(platform);
 	// svelte-adapter-uws hands hooks a per-connection platform created via
 	// Object.create(basePlatform). Wrapping that per-connection object would
 	// leave every other connection's inherited publish / publishBatched
@@ -327,18 +331,125 @@ export function _ensureWrap(platform) {
 	if (_activatedPlatforms.has(target)) return;
 	_activatedPlatforms.add(target);
 	_wrapPlatformPublish(target);
-	// Arm wire-subscribe authorization on the adapter (default on): a client's
-	// raw subscribe frame is then honored only for a topic the server already
-	// authorized for that connection via a stream RPC. Runs once per platform,
-	// here at the universal capture point so it covers every wiring path
-	// (`realtime().init`, `setCronPlatform`, `_activateDerived`, or first
-	// message). The realtime() init hook feature-detects and confirms strict mode
-	// before reaching this point; direct primitive wiring remains best-effort.
-	// The `platform` reference (possibly a bus-wrapped seam) is used so a
-	// clustered deployment reaches the real flag through the forwarded method.
-	if (state.authorizeWireSubscribe && typeof (/** @type {any} */ (platform).authorizeWireSubscribe) === 'function') {
-		try { /** @type {any} */ (platform).authorizeWireSubscribe('strict'); } catch {}
+}
+
+/**
+ * Platform owners (or objects) that reached a confirmed strict arm: a base
+ * platform, a standalone platform object, or a bus seam. Held here, never
+ * written onto the adapter's objects, so a platform built from another one's
+ * own keys (a dev server reload copies them) is asked again.
+ */
+const _wireArmedVia = new WeakSet();
+
+/**
+ * Sockets whose frames already reached a confirmed arm through `handleRpc`,
+ * which an app may hand a fresh platform wrapper on every frame.
+ */
+const _wireArmedSockets = new WeakSet();
+
+/**
+ * Platform owners / sockets that have already reported an unconfirmed arm, so
+ * one unconfirmable platform (or a retiring dev platform) cannot silence a
+ * later real failure on another platform.
+ */
+const _wireArmFailureReported = new WeakSet();
+
+/** Most recent platform confirmed strict by `realtime().init`. */
+let _initArmedPlatform = null;
+
+/**
+ * Find the object in `platform`'s prototype chain that owns
+ * `authorizeWireSubscribe`, so per-connection `Object.create(basePlatform)`
+ * views share one confirmed memo on their base platform without mutating it.
+ * @param {any} platform
+ * @returns {object | null}
+ */
+function _wireSubscribeOwner(platform) {
+	try {
+		for (let cur = platform; cur && cur !== Object.prototype; cur = Object.getPrototypeOf(cur)) {
+			if (Object.hasOwn(cur, 'authorizeWireSubscribe')) return cur;
+		}
+	} catch {}
+	return null;
+}
+
+/**
+ * Record that `realtime().init` confirmed strict wire-subscribe authorization
+ * on `platform`, so later hooks on the same worker do not re-ask or log a
+ * false alarm on a seam without `authorizeWireSubscribe`.
+ * @param {any} platform
+ */
+export function _noteInitWireArmed(platform) {
+	if (!platform || (typeof platform !== 'object' && typeof platform !== 'function')) return;
+	_initArmedPlatform = platform;
+	const owner = _wireSubscribeOwner(platform);
+	_wireArmedVia.add(owner || platform);
+}
+
+/**
+ * Arm the adapter's strict wire-subscribe authorization (default on): a
+ * client's raw subscribe frame is then honored only for a topic the server
+ * already granted that connection through a stream RPC. Called from every
+ * point realtime first sees a platform: `realtime().init`, `setCronPlatform`,
+ * `_activateDerived`, the `message` hooks and the exported `handleRpc`, so a
+ * room's `.hooks` or an app's own RPC hook arms it too. The realtime() init
+ * hook confirms strict mode and fails closed before reaching this point; the
+ * frame path serves the frame and reports an unconfirmable platform once per
+ * platform or socket, asking again on the next frame.
+ *
+ * @param {any} platform
+ * @param {object} [ws] The socket whose frame is being handled, if any
+ */
+export function _armWireSubscribe(platform, ws) {
+	if (!state.authorizeWireSubscribe || !platform) return;
+	if (typeof platform !== 'object' && typeof platform !== 'function') return;
+	const owner = _wireSubscribeOwner(platform);
+	const memoKey = owner || platform;
+	if (_wireArmedVia.has(memoKey)) return;
+	const socket = ws !== undefined && ws !== null && typeof ws === 'object' ? ws : null;
+	if (socket !== null && _wireArmedSockets.has(socket)) return;
+	// Nothing here may throw out of a frame handler: a getter or Proxy on the
+	// platform, the adapter call and the report itself are all contained.
+	/** @type {any} */
+	let arm;
+	let mode;
+	let threw = false;
+	let failure;
+	try {
+		arm = platform.authorizeWireSubscribe;
+		if (typeof arm === 'function') mode = arm.call(platform, 'strict');
+	} catch (error) {
+		threw = true;
+		failure = error;
 	}
+	if (mode === 'strict') {
+		_wireArmedVia.add(memoKey);
+		// Only after a confirmed answer: a socket recorded here is never asked again.
+		if (socket !== null) _wireArmedSockets.add(socket);
+		return;
+	}
+	// A seam without authorizeWireSubscribe is harmless when init already armed
+	// the live worker platform; a retired dev platform is shutting down.
+	if (!threw && typeof arm !== 'function' && _initArmedPlatform !== null && !_isRetiredLifecyclePlatform(_initArmedPlatform)) return;
+	try {
+		if (_isRetiredLifecyclePlatform(platform)) return;
+	} catch {}
+	const reportKey = owner || socket || platform;
+	if (_wireArmFailureReported.has(reportKey)) return;
+	_wireArmFailureReported.add(reportKey);
+	try {
+		console.error(formatDiagnostic({
+			source: 'svelte-realtime',
+			component: 'server.wire-subscribe',
+			event: 'wire-subscribe.unavailable',
+			severity: 'error',
+			message: 'The platform did not confirm strict wire-subscribe authorization; a client may subscribe to topics the server never granted it. Upgrade svelte-adapter-uws, or opt out with realtime({ authorizeWireSubscribe: false }).',
+			attributes: {
+				answer: threw ? null : typeof arm !== 'function' ? 'no authorizeWireSubscribe' : typeof mode === 'string' ? mode : typeof mode,
+				error: threw ? diagnosticErrorMessage(failure) : null
+			}
+		}));
+	} catch {}
 }
 
 /**

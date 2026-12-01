@@ -2246,7 +2246,7 @@ A tenant-scoped wire topic is `@t/<tenantId>/<topic>`, and the tenant id is a pl
 
 This is on by default and needs no configuration. realtime's own client never sends a raw subscribe frame for a stream topic (it attaches server-resolved topics without one), so there is no behavior change and no extra wire traffic. The same gate protects **room guards** and any per-topic authorization, not just tenancy.
 
-Startup fails closed if the installed `svelte-adapter-uws` cannot confirm strict support; this prevents a package mismatch from silently restoring the bypass. Upgrade the adapter, or opt out with `realtime({ authorizeWireSubscribe: false })` **only** if your hybrid app deliberately uses raw client-initiated adapter subscriptions and accepts responsibility for authorizing every one of them itself.
+Exporting `init` from `realtime()` (or a room's `.hooks`) fails startup closed if the installed `svelte-adapter-uws` cannot confirm strict support; without `init`, the message hooks and `handleRpc` arm it on the first frame and log `wire-subscribe.unavailable` while still serving the frame if the platform cannot confirm strict. Upgrade the adapter, or opt out with `realtime({ authorizeWireSubscribe: false })` **only** if your hybrid app deliberately uses raw client-initiated adapter subscriptions and accepts responsibility for authorizing every one of them itself.
 
 ---
 
@@ -3630,13 +3630,13 @@ The keys that shape the client - `presence`, `cursors`, `owner`, `typing`, `lock
 
 ### Room hooks shortcut
 
-Rooms expose a `.hooks` property for one-liner wiring in `hooks.ws.js`:
+Rooms expose a `.hooks` property for one-liner wiring in `hooks.ws.js`. It is the hook set `realtime()` returns with no options (one frozen object shared by every room), so `init` arms strict wire-subscribe authorization at startup and a raw subscribe frame cannot reach a guarded room's topic; use `realtime({ ... })` itself when the app needs options:
 
 ```js
 // src/hooks.ws.js
 import { board } from './live/collab.js';
 
-export const { message, close, unsubscribe } = board.hooks;
+export const { open, close, message, unsubscribe, init, shutdown } = board.hooks;
 ```
 
 ### Lag compensation
@@ -5154,7 +5154,7 @@ export function message(ws, { data, platform }) {
 }
 ```
 
-**Progression:** `export { message, close, unsubscribe }` -> `createMessage({...})` -> manual `handleRpc`. Start simple, add options when needed, drop to full control only if you have to.
+**Progression:** `export { message, close, unsubscribe }` -> `createMessage({...})` -> manual `handleRpc`. Start simple, add options when needed, drop to full control only if you have to. Each of them arms strict wire-subscribe authorization on the platform when it handles the first frame; export `init` from `realtime()` as well so it is armed before any client connects.
 
 ---
 

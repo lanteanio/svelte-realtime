@@ -18,7 +18,7 @@ import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { state, registry, guards, cronRegistry, _declaredRedact, _pendingSubscribeHooks, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
-import { _ensureWrap } from './reactive.js';
+import { _ensureWrap, _armWireSubscribe } from './reactive.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
 import { _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './rate-limit.js';
@@ -671,6 +671,10 @@ export function _unknownPathReply(ws, path) {
  * @returns {boolean} true if the message was an RPC request
  */
 export function handleRpc(ws, data, platform, options) {
+	// An app's own message hook may route frames here without realtime's
+	// `message` hook or `init`; arm wire-subscribe authorization until the
+	// platform or this socket has a confirmed answer.
+	_armWireSubscribe(platform, ws);
 	return _handleRpc(ws, data, platform, options, null);
 }
 

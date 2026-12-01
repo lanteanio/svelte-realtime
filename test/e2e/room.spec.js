@@ -12,8 +12,9 @@ import { DEV_PORT, PROD_PORT } from './ports.js';
 // declared (live, live.stream, live.room). All scenarios below
 // implicitly verify the room's data + presence + cursor + action
 // wiring flows end-to-end through that single message export, which
-// is the same wiring `board.hooks.message` would provide. No
-// dedicated test required.
+// is the same `message` that `board.hooks` hands out (the hook set
+// realtime() returns). The raw-subscribe gate of that wiring is pinned
+// in test/room-hooks-wire-subscribe.adapter.test.js.
 
 async function openRoom(browser, baseURL, identity) {
 	const url = new URL(baseURL);

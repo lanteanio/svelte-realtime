@@ -451,6 +451,8 @@ export function createTestEnv(options) {
 		return denial;
 	}
 
+	/** @type {'legacy' | 'strict'} */
+	let wireSubscribeMode = 'legacy';
 	const platform = {
 		connections: 0,
 		/**
@@ -490,6 +492,16 @@ export function createTestEnv(options) {
 		},
 		subscribers(topic) {
 			return topicSubscribers.get(topic)?.size || 0;
+		},
+		// Answers like the adapter, strict latching once asked. The harness
+		// routes every subscribe through platform.subscribe, so there is no raw
+		// wire to gate.
+		authorizeWireSubscribe(mode = 'legacy') {
+			if (mode !== 'legacy' && mode !== 'strict') {
+				throw new TypeError("authorizeWireSubscribe: mode must be 'legacy' or 'strict'");
+			}
+			if (mode === 'strict') wireSubscribeMode = 'strict';
+			return wireSubscribeMode;
 		},
 		async subscribe(ws, topic) {
 			if (hooks !== undefined) return subscribeWithHooks(ws, topic);

@@ -3684,6 +3684,16 @@ export interface RoomExport {
 	 */
 	__setEnumId?: (id: string) => void;
 	__actions?: Record<string, any>;
+	/**
+	 * The hook set `realtime()` returns with no options, for wiring
+	 * `hooks.ws.js` from a room module:
+	 * `export const { open, close, message, unsubscribe, init, shutdown } = board.hooks;`.
+	 * `init` arms strict wire-subscribe authorization and fails closed without
+	 * it, so a raw subscribe frame cannot reach a guarded room's topic. Use
+	 * `realtime({ ... })` directly when the app needs options. Every room
+	 * returns the same frozen object.
+	 */
+	readonly hooks: Readonly<RealtimeHooks>;
 }
 
 /**
@@ -4682,6 +4692,15 @@ export class LiveError extends Error {
  *
  * Returns `true` if the message was an RPC request (handled), `false` otherwise
  * (pass through to your own logic).
+ *
+ * It also arms the adapter's strict wire-subscribe authorization, as realtime's
+ * own `message` hook does, on each call until the platform or the socket has
+ * confirmed it: a client's raw subscribe frame is then honored only for a
+ * topic a stream RPC granted it. Unlike `realtime().init`, the frame path
+ * still serves the frame and logs `wire-subscribe.unavailable` when the
+ * platform cannot confirm strict support. A hybrid app that relies on raw
+ * client subscribes opts out with
+ * `realtime({ authorizeWireSubscribe: false })`.
  *
  * @param ws - The WebSocket connection
  * @param data - Raw message data from the adapter's message hook

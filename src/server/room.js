@@ -1,6 +1,6 @@
 // @ts-check
 import { UNSEQUENCED } from './publish-helpers.js';
-import { live, close, unsubscribe, handleRpc } from '../server.js';
+import { live, realtime } from '../server.js';
 import { wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { _runGuard } from './dispatch.js';
 import { LiveError } from './live-error.js';
@@ -985,17 +985,21 @@ export const _roomRegister = function room(config) {
 		}
 	}
 
-	// Convenience .hooks property for one-liner wiring in hooks.ws.js:
-	// export const { subscribe, unsubscribe, message, close } = myRoom.hooks;
-	/** @type {any} */ (roomExport).hooks = {
-		message(ws, ctx) {
-			handleRpc(ws, ctx.data, ctx.platform);
-		},
-		close(ws, ctx) {
-			close(ws, ctx);
-		},
-		unsubscribe: unsubscribe
-	};
+	// One-liner wiring for hooks.ws.js:
+	// export const { open, close, message, unsubscribe, init, shutdown } = myRoom.hooks;
+	// It is the hook set realtime() returns with no options, so a room module
+	// wires the same guarantees: init arms strict wire-subscribe authorization
+	// and fails closed without it, and message arms it on the first frame.
+	Object.defineProperty(roomExport, 'hooks', { enumerable: true, configurable: true, get: _roomHooks });
 
 	return roomExport;
 };
+
+/** @type {any} */
+let _defaultHooks = null;
+
+/** The shared default hook set behind every room's `.hooks`: one frozen object. */
+function _roomHooks() {
+	if (_defaultHooks === null) _defaultHooks = Object.freeze(realtime());
+	return _defaultHooks;
+}

@@ -355,6 +355,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The policy stays installed and is applied to all later frames. Frames sent before the install are not checked afterwards.',
 		nextAction: 'Export `init` (or at least `open`) from the same `realtime()` call that configures `authorizeDelivery`.'
 	}),
+	'wire-subscribe.unavailable': Object.freeze({
+		cause: 'A hook other than `realtime().init` (a `message` hook, `handleRpc` or a cron or derived capture) asked the platform for strict wire-subscribe authorization, and `platform.authorizeWireSubscribe` threw, answered something other than `strict`, or is missing (for example on a wrapper that copied the own properties of the adapter platform and lost the inherited method when `init` has not already armed the active worker platform). Reported once per platform or socket.',
+		consequence: 'The frame is still served. Until a later frame arms the gate, a client can subscribe with a raw subscribe frame to topics the server never granted that connection.',
+		automaticRecovery: 'Every later frame that reaches `handleRpc` or a realtime message hook asks its platform again, so a platform without the method arms only through a frame whose platform has it; a cron or derived capture does not ask again. A raw subscription accepted before the gate armed is kept.',
+		nextAction: 'Upgrade svelte-adapter-uws to a release whose `platform.authorizeWireSubscribe` answers `strict`, and export `init` from `realtime()` so startup fails closed instead. A hybrid app that relies on raw client subscribes opts out with `realtime({ authorizeWireSubscribe: false })`. Check the `answer` and `error` attributes.'
+	}),
 	'direct-call.fallback.used': Object.freeze({
 		cause: 'A server-side direct call to a live function, such as a `.load()` from SSR, throws during the guard, validation, loader or filter, and the call was given a `fallback` option.',
 		consequence: 'The caller gets the configured fallback instead of real data, so the rendered page shows placeholder content for that stream. The original error is not rethrown.',
