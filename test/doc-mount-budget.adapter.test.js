@@ -220,3 +220,55 @@ it('bounds aggregate mounts and rolls back rejected new-document reservations', 
 	const other = await connect();
 	expect((await call(other, 'sync', 'over-budget', 1)).ok).toBe(true);
 }, 15000);
+
+it('collapses out-of-domain mount IDs to 0 while keeping valid unsigned 32-bit IDs distinct', async () => {
+	const peer = await setup();
+	// Absent, fractional, negative, huge, and non-numeric mount IDs all collapse
+	// to the shared mount 0 rather than occupying separate mount slots.
+	for (const raw of [undefined, null, 1.5, -1, 0x100000000, 1e300, '42', {}, -0, 0]) {
+		expect((await call(peer, 'sync', 'domain', raw)).ok).toBe(true);
+	}
+	// Mount 0 is 1 slot; 127 distinct valid u32 mounts (including 0xFFFFFFFF) fill 128.
+	for (let mount = 1; mount <= 126; mount++) {
+		expect((await call(peer, 'sync', 'domain', mount)).ok).toBe(true);
+	}
+	expect((await call(peer, 'sync', 'domain', 0xffffffff)).ok).toBe(true);
+	expect(await call(peer, 'sync', 'domain', 0xfffffffe)).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+	// Closing out-of-domain values closes mount 0, freeing that single slot.
+	expect((await call(peer, 'close', 'domain', 1.5)).ok).toBe(true);
+	expect((await call(peer, 'sync', 'domain', 0xfffffffe)).ok).toBe(true);
+	for (let mount = 1; mount <= 126; mount++) expect((await call(peer, 'close', 'domain', mount)).ok).toBe(true);
+	expect((await call(peer, 'close', 'domain', 0xffffffff)).ok).toBe(true);
+	expect((await call(peer, 'close', 'domain', 0xfffffffe)).ok).toBe(true);
+	expect(record.authority.has('mount-board:domain')).toBe(false);
+	expect(server.platform.subscribers('__crdt:mount-board:domain')).toBe(0);
+});
+
+it('returns authority references and topic subscriptions to baseline after closing a socket at the 1024-mount ceiling', async () => {
+	const peer = await setup();
+	for (let room = 0; room < 8; room++) {
+		for (let mount = 1; mount <= 128; mount++) {
+			const mountId = room === 7 && mount === 128 ? 0xffffffff : mount;
+			expect((await call(peer, 'sync', 'hc-' + room, mountId)).ok).toBe(true);
+		}
+	}
+	expect(await call(peer, 'sync', 'hc-overflow', 1)).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+	for (let room = 0; room < 8; room++) {
+		expect(record.authority.has('mount-board:hc-' + room)).toBe(true);
+		expect(server.platform.subscribers('__crdt:mount-board:hc-' + room)).toBe(1);
+	}
+	peer.socket.close();
+	await until(() => {
+		for (let room = 0; room < 8; room++) {
+			if (record.authority.has('mount-board:hc-' + room)) return false;
+			if (server.platform.subscribers('__crdt:mount-board:hc-' + room) !== 0) return false;
+		}
+		return true;
+	});
+	// A new connection starts from a clean baseline and can acquire the same documents.
+	const fresh = await connect();
+	expect((await call(fresh, 'sync', 'hc-0', 1)).ok).toBe(true);
+	expect((await call(fresh, 'close', 'hc-0', 1)).ok).toBe(true);
+	expect(record.authority.has('mount-board:hc-0')).toBe(false);
+	expect(server.platform.subscribers('__crdt:mount-board:hc-0')).toBe(0);
+}, 15000);

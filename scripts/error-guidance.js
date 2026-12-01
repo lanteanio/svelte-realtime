@@ -208,10 +208,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Raise `offline.maxQueue` if long offline periods are expected, coalesce repeated edits, and handle `onReplayError` to tell the user what was lost.'
 	}),
 	RATE_LIMITED: Object.freeze({
-		cause: 'A `live.rateLimit` or registry `rateLimits` bucket is exhausted, the limiter reaches its cap on tracked identities, or a smooth client re-syncs more often than its per-identity window allows.',
-		consequence: 'The call is refused before the handler runs. Client and direct-call errors carry `retryAfter` in milliseconds when the limiter supplied it.',
-		automaticRecovery: 'None. Buckets refill as their window passes, but refused calls are not retried.',
-		nextAction: 'Wait for `retryAfter` before retrying when present. If legitimate traffic is refused, tune points and window or look for clients calling in a loop.'
+		cause: 'A `live.rateLimit` or registry `rateLimits` bucket is exhausted, the limiter reaches its cap on tracked identities, a smooth client re-syncs more often than its per-identity window allows, or a connection reaches the CRDT document mount limit (128 mounts per document or 1,024 per connection).',
+		consequence: 'For rate limiters, the call is refused before the handler runs and client and direct-call errors carry `retryAfter` in milliseconds when supplied. For the CRDT document mount limit, the refusal runs inside document sync after the guard and leaves existing mounts intact without acquiring a new slot.',
+		automaticRecovery: 'None. Rate-limit buckets refill as their window passes; CRDT document mount capacity frees only when mounts close or the socket disconnects. Refused calls are not retried.',
+		nextAction: 'Wait for `retryAfter` before retrying when present, or close unused document stores when the document mount limit is reached. If legitimate traffic is refused, tune points and window or look for clients calling or mounting in a loop.'
 	}),
 	SERVICE_UNAVAILABLE: Object.freeze({
 		cause: 'A function wrapped with `live.breaker` is called while its circuit breaker is open and no `fallback` is configured.',

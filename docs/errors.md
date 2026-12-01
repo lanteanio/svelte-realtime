@@ -611,10 +611,10 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 <a id="live-error-rate-limited"></a>
 ### `RATE_LIMITED`
 
-- Cause: A `live.rateLimit` or registry `rateLimits` bucket is exhausted, the limiter reaches its cap on tracked identities, or a smooth client re-syncs more often than its per-identity window allows.
-- Consequence: The call is refused before the handler runs. Client and direct-call errors carry `retryAfter` in milliseconds when the limiter supplied it.
-- Automatic recovery: None. Buckets refill as their window passes, but refused calls are not retried.
-- Next action: Wait for `retryAfter` before retrying when present. If legitimate traffic is refused, tune points and window or look for clients calling in a loop.
+- Cause: A `live.rateLimit` or registry `rateLimits` bucket is exhausted, the limiter reaches its cap on tracked identities, a smooth client re-syncs more often than its per-identity window allows, or a connection reaches the CRDT document mount limit (128 mounts per document or 1,024 per connection).
+- Consequence: For rate limiters, the call is refused before the handler runs and client and direct-call errors carry `retryAfter` in milliseconds when supplied. For the CRDT document mount limit, the refusal runs inside document sync after the guard and leaves existing mounts intact without acquiring a new slot.
+- Automatic recovery: None. Rate-limit buckets refill as their window passes; CRDT document mount capacity frees only when mounts close or the socket disconnects. Refused calls are not retried.
+- Next action: Wait for `retryAfter` before retrying when present, or close unused document stores when the document mount limit is reached. If legitimate traffic is refused, tune points and window or look for clients calling or mounting in a loop.
 - Message patterns: <code>Document mount limit reached; close unused document stores</code>; <code>Too many concurrent rate-limit identities</code>; <code>Too many requests</code>; <code>smooth re-sync rate exceeded (max 5 per 1000ms per identity); back off and retry</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/rate-limit.js](../src/server/rate-limit.js), [src/server/smooth.js](../src/server/smooth.js)
 

@@ -431,6 +431,17 @@ function _mergeAndFanOut(rec, topic, bytes) {
 
 const NEVER_ABORTED = new AbortController().signal;
 
+/**
+ * Normalize a client mount identifier to the unsigned 32-bit integer domain
+ * (`0..0xFFFFFFFF`) emitted by the CRDT client. Absent or out-of-domain values
+ * collapse to the shared mount id `0`.
+ * @param {unknown} rawMount
+ * @returns {number}
+ */
+function _normalizeCrdtMountId(rawMount) {
+	return typeof rawMount === 'number' && (rawMount >>> 0) === rawMount ? (rawMount >>> 0) : 0;
+}
+
 export function _crdtRegister(kind, config) {
 	const label = 'live.' + kind + '()';
 	if (!config || typeof config !== 'object') {
@@ -639,7 +650,7 @@ export function _crdtRegister(kind, config) {
 		// sends its own). Absent or malformed collapses to one shared id -
 		// the single-mount semantics.
 		const rawMount = args[argCount + 1];
-		const mountId = typeof rawMount === 'number' && Number.isFinite(rawMount) ? rawMount : 0;
+		const mountId = _normalizeCrdtMountId(rawMount);
 		let access;
 		if (guard) {
 			try {
@@ -901,7 +912,7 @@ export function _crdtRegister(kind, config) {
 	docExport.__docClose = live.volatile(async (ctx, ...args) => {
 		const roomArgs = args.slice(0, argCount);
 		const rawMount = args[argCount];
-		const mountId = typeof rawMount === 'number' && Number.isFinite(rawMount) ? rawMount : 0;
+		const mountId = _normalizeCrdtMountId(rawMount);
 		if (!ctx.ws) return;
 		const rec = _crdtDecls.get(declKey);
 		if (!rec) return;
