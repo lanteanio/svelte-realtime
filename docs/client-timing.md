@@ -76,6 +76,19 @@ model once for the batch. Each publication records one undo history entry
 when history is enabled. Appends, keyed rows and presence members stay in
 the model according to the stream's merge rules and configured row limit.
 
+While a stream waits for its subscribe answer, it holds at most 1,024 topic
+frames and 4 MiB of estimated payloads. The estimate charges each envelope,
+its nested entries, string lengths and binary backing buffers. If the next
+frame exceeds either limit, the stream releases the backlog and waits for
+the outstanding request to settle. On success it requests a fresh snapshot
+without a sequence or version. This also applies during a reconnect, delta
+resume or gap recovery. Frames received while waiting for the new snapshot
+get their own budget. A rejected subscription reports its original error.
+
+A loader-backed stream recovers the server state from that fresh snapshot.
+An ephemeral `live.channel` has no loader history. It resumes live delivery
+after resubscribing, and events lost during overflow cannot be reconstructed.
+
 Cursor streams collect a short burst to process their samples together.
 The 256th arrival folds the whole burst into the pending model. Every 16th
 arrival also checks whether the oldest sample has waited 100 ms and folds

@@ -266,6 +266,7 @@ import { sanitizeRowData } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
 import { createManualRollbacks } from './manual-rollback.js';
+import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { clientState, RpcError, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './health.js';
@@ -324,6 +325,9 @@ let _subscribeBatch = null;
  * have a frame in flight, so the least recently active is forgotten first.
  */
 const _ORDER_MARKS_MAX = 4;
+
+/** Frames retained between early topic attachment and its subscribe answer. */
+const _PRE_ANSWER_MAX = 1024;
 
 /**
  * Does a replay answer from the buffer continue a resume from `cursor`? Its
@@ -782,6 +786,39 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @type {Array<{ event: string, data: any }>} */
 	let buffer = [];
+	// A negative weight means the pending answer cannot cover an overflow.
+	let bufferWeight = 0;
+	/** @type {WeakSet<object> | null} Last discarded frame the adapter may replay on attachment. */
+	let discardedEnvelope = null;
+
+	function resetBuffer() {
+		buffer = [];
+		bufferWeight = 0;
+	}
+
+	/** @param {{ event: string, data: any }} envelope */
+	function bufferBeforeAnswer(envelope) {
+		if (discardedEnvelope?.has(envelope)) { _lastEnvelope = null; return; }
+		const batch = buffer;
+		if (bufferWeight >= 0 && batch.length < _PRE_ANSWER_MAX) {
+			// Reserve arrival order before inspecting a payload: a getter can
+			// synchronously deliver another frame or settle this request.
+			batch.push(envelope);
+			const weight = envelopeWeight(envelope, WAITING_WEIGHT_MAX - bufferWeight);
+			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
+			bufferWeight += weight;
+			if (bufferWeight <= WAITING_WEIGHT_MAX) { discardedEnvelope = null; return; }
+		}
+		batch.length = 0;
+		bufferWeight = -1;
+		_resnapshotOwed = true;
+		const last = _lastEnvelope;
+		_lastEnvelope = null;
+		// The adapter can synchronously repeat this object when a new
+		// listener attaches. An identity marker does not retain its payload.
+		discardedEnvelope = last && typeof last === 'object' ? new WeakSet([last]) : null;
+	}
+
 
 	/** @type {boolean} */
 	let initialLoaded = false;
@@ -1900,7 +1937,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_jitter.clear();
 		initialLoaded = false;
 		fetching = false;
-		buffer = [];
+		resetBuffer();
 		fetchAndSubscribe();
 	}
 
@@ -1979,7 +2016,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_lastEnvelope = envelope;
 			if (envelope.event === SOURCE_GAP_EVENT) { _onGapMarker(envelope); return; }
 			if (_hiddenAt !== null) _hiddenAt = now();
-			if (!initialLoaded) buffer.push(envelope);
+			if (!initialLoaded) bufferBeforeAnswer(envelope);
 			else _jitter.dispatch(envelope);
 		});
 	}
@@ -2010,7 +2047,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_jitter.clear();
 			initialLoaded = false;
 			fetching = false;
-			buffer = [];
+			resetBuffer();
 			fetchAndSubscribe();
 		}, delay);
 	}
@@ -2088,7 +2125,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_attachInstalledListener && topicUnsub) {
 			topicUnsub();
 			topicUnsub = null;
-			buffer = [];
+			resetBuffer();
 		}
 		let kept = null;
 		if (_attachAcquiredRef && _managedHeldTopic) {
@@ -2124,6 +2161,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		return null;
 	}
 
+	// The pending stream answer missed data. Keep the existing displayed value
+	// until the new loader establishes a complete baseline.
+	function retryFullSubscribe() {
+		if (topicUnsub) { topicUnsub(); topicUnsub = null; }
+		_jitter.clear();
+		_dropResumeCursors();
+		fetchAndSubscribe();
+	}
+
 	/**
 	 * Fetch initial data and subscribe to live updates.
 	 */
@@ -2144,7 +2190,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// nothing): apply them now, so a resume starts after them.
 		_applyReceivedFrames();
 		initialLoaded = false;
-		buffer = [];
+		resetBuffer();
 		_attachInstalledListener = false;
 		_attachAcquiredRef = false;
 
@@ -2224,15 +2270,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// Bound and settled before any store update runs app code.
 				_bindTopic(response.topic || null);
 				_subscribeDone(ticket);
+				// Without early attach the adapter can replay its current frame on
+				// this listener's installation, including an oversized frame.
+				_subscribeLive();
 				// A buffer replay that cannot fill the gap is not applied: the
 				// stream subscribes again without a cursor and takes the full
 				// snapshot. A `delta.fromSeq` answer carries the application's own
 				// numbering and is applied as given.
-				if (response.replay === true && response.fromSeq !== true && !_replayContinues(response, ticket.request.seq, response.merge || merge)) {
-					if (topicUnsub) { topicUnsub(); topicUnsub = null; }
-					_jitter.clear();
-					_dropResumeCursors();
-					fetchAndSubscribe();
+				if (bufferWeight < 0 || (response.replay === true && response.fromSeq !== true && !_replayContinues(response, ticket.request.seq, response.merge || merge))) {
+					retryFullSubscribe();
 					return;
 				}
 				// The answer is the cursor's new baseline: an outage before it no
@@ -2245,6 +2291,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_status = 'connected';
 				_statusStore.set('connected');
 				_setPhase('attached');
+				// Status and phase observers run synchronously. An observer may
+				// have delivered more frames while this answer was settling.
+				if (bufferWeight < 0) { retryFullSubscribe(); return; }
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
 
@@ -2266,7 +2315,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 				// Handle unchanged response (delta sync - nothing changed)
 				if (response.unchanged === true) {
-					_subscribeLive();
 					initialLoaded = true;
 					// Drain anything buffered between listener attach and now
 					if (buffer.length > 0) {
@@ -2276,10 +2324,21 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							if (Array.isArray(currentValue)) currentValue = currentValue.slice();
 							store.set(currentValue);
 						}
-						buffer = [];
+						resetBuffer();
 					}
 					return;
 				}
+
+				// A function-shaped optimistic change can synchronously publish while
+				// it replays over the answer. Preserve its prior server baseline
+				// until the answer and the pending live frames can be committed.
+				const canReenter = _optimisticQueue.some(entry => typeof entry.change === 'function');
+				const oldServer = _serverValue;
+				let replaceManual = false;
+				const patch = response.delta === true || response.replay === true;
+				const oldFlags = canReenter && patch
+					? _optimisticQueue.map(entry => [entry, entry.serverConfirmed, entry.superseded]) : null;
+				if (canReenter && patch && Array.isArray(_serverValue)) _serverValue = _serverValue.slice();
 
 				if (response.delta === true && Array.isArray(response.data)) {
 					// Delta rows update the same baseline that _applyMerge writes.
@@ -2306,7 +2365,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// hydration, or during a disconnect) reaches this client only
 					// through this response.
 				} else {
-					_replaceManualSnapshot();
+					replaceManual = true;
 					if (_optimisticQueue.length > 0) {
 						_serverValue = _prepareRows(response.data);
 						_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
@@ -2318,7 +2377,21 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					_cursorOrder.clear();
 				}
 
-				if (_optimisticQueue.length > 0) currentValue = _replayQueue().value;
+				if (_optimisticQueue.length > 0) {
+					const displayed = _replayQueue().value;
+					if (bufferWeight < 0) {
+						_serverValue = oldServer;
+						_rebuildIndexFn(_serverValue, _serverIndex);
+						if (oldFlags) for (const [entry, confirmed, superseded] of oldFlags) {
+							entry.serverConfirmed = confirmed;
+							entry.superseded = superseded;
+						}
+						retryFullSubscribe();
+						return;
+					}
+					currentValue = displayed;
+				}
+				if (replaceManual) _replaceManualSnapshot();
 				_rebuildIndex();
 
 				if (response.delta === true || response.replay === true) {
@@ -2330,13 +2403,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					_cursor = response.cursor ?? null;
 				}
 				if (response.schemaVersion !== undefined) _schemaVersion = response.schemaVersion;
-
-				// Usually a no-op: the attach frame installed the listener before
-				// the loader ran, and `buffer` holds what arrived since. Only a
-				// response without an attach frame installs it here, and the
-				// adapter client dropped any frame for this topic that came
-				// before it. Either way it goes in before initialLoaded flips.
-				_subscribeLive();
 
 				initialLoaded = true;
 				if (Array.isArray(currentValue)) currentValue = currentValue.slice();
@@ -2372,7 +2438,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						_recordHistory();
 					}
 				}
-				buffer = [];
+				resetBuffer();
 			},
 			reject(err) {
 				fetching = false;
@@ -2429,6 +2495,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			topicUnsub = null;
 		}
 		_stopGapListener();
+		resetBuffer();
 		// Let go of the held adapter ref once this stream has no pending work.
 		if (_managedHeldTopic) {
 			const releasedTopic = _managedHeldTopic;
@@ -2503,7 +2570,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (topic) _unregisterTopicErrorSetter(topic, _setError);
 		topic = null;
 		initialLoaded = false;
-		buffer = [];
+		resetBuffer();
 		currentValue = undefined;
 		store.set(undefined);
 		_error = null;
@@ -2675,7 +2742,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 					initialLoaded = false;
 					fetching = false;
-					buffer = [];
+					resetBuffer();
 					// Cursor time-check: if the connection was down longer than a
 					// retained cursor is trusted, a seq/version gap-fill could
 					// silently miss data the server pruned by time (not by seq).

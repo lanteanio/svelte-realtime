@@ -7432,6 +7432,182 @@ describe('__stream() early attach frame', () => {
 		unsub();
 	});
 
+	it.each(['crud', 'set', 'latest', 'presence', 'cursor'])('recovers %s from a full snapshot after pre-answer count overflow', async merge => {
+		const path = 'early/overflow';
+		const wire = 'early:overflow';
+		const stream = __stream(path, { merge, key: 'id' });
+		const values = [];
+		const off = stream.subscribe(value => values.push(value));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { attach: true, topic: wire });
+			for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'created', data: { id: i }, seq: i });
+			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge, data: 'incomplete', seq: 9, version: 3 });
+			await flush();
+			expect(values).toEqual([undefined]);
+			const retry = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(retry.id).not.toBe(sent.id);
+			expect(retry.seq).toBeUndefined();
+			expect(retry.version).toBeUndefined();
+			const fresh = merge === 'set' ? 'fresh' : [{ id: 'fresh', key: 'fresh' }];
+			simulateRpcResponse(retry.id, { ok: true, topic: wire, merge, data: fresh, seq: 1026 });
+			expect(stream.current).toEqual(fresh);
+		} finally { off(); }
+	});
+
+	it('keeps pre-answer arrival order when reading a payload delivers the next frame', async () => {
+		const wire = 'early:reentrant';
+		const stream = __stream('early/reentrant', { merge: 'set' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { attach: true, topic: wire });
+			const earlier = { get item() { simulateTopicMessage(wire, { event: 'set', data: 'later' }); return 'earlier'; } };
+			simulateTopicMessage(wire, { event: 'set', data: earlier });
+			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge: 'set', data: 'initial' });
+			expect(stream.current).toBe('later');
+			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+		} finally { off(); }
+	});
+
+	it('resnapshots when a status observer fills the pre-answer buffer during settlement', async () => {
+		const wire = 'early:observer';
+		const stream = __stream('early/observer', { merge: 'set' });
+		const off = stream.subscribe(() => {});
+		let filled = false;
+		const offStatus = stream.status.subscribe(status => {
+			if (status !== 'connected' || filled) return;
+			filled = true;
+			for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'set', data: i });
+		});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { attach: true, topic: wire });
+			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge: 'set', data: 'old' });
+			await flush();
+			const retry = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(retry.id).not.toBe(sent.id);
+			expect(stream.current).toBeUndefined();
+			simulateRpcResponse(retry.id, { ok: true, topic: wire, merge: 'set', data: 'fresh' });
+			expect(stream.current).toBe('fresh');
+		} finally { offStatus(); off(); }
+	});
+
+	it('keeps the previous model when an optimistic callback fills the pre-answer buffer', async () => {
+		vi.useFakeTimers();
+		const wire = 'early:mutation';
+		const stream = __stream('early/mutation', { merge: 'set' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const first = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(first.id, { ok: true, topic: wire, merge: 'set', data: 'old' });
+			const undo = stream.optimistic('set', 'manual');
+			let reject;
+			const operation = stream.mutate(() => new Promise((_, no) => { reject = no; }), value => {
+				if (value === 'incomplete') for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'set', data: i });
+				return value + ' edited';
+			});
+			simulateStatus('open');
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(250);
+			const pending = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(pending.id, { attach: true, topic: wire });
+			simulateRpcResponse(pending.id, { ok: true, topic: wire, merge: 'set', data: 'incomplete' });
+			await flush();
+			const retry = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(retry.id).not.toBe(pending.id);
+			expect(stream.current).toBe('manual edited');
+			const refused = expect(operation).rejects.toThrow('refused');
+			reject(Error('refused'));
+			await refused;
+			expect(stream.current).toBe('manual');
+			undo();
+			expect(stream.current).toBe('old');
+			simulateRpcResponse(retry.id, { ok: true, topic: wire, merge: 'set', data: 'fresh' });
+			expect(stream.current).toBe('fresh');
+		} finally { off(); vi.useRealTimers(); }
+	});
+
+	it('an ephemeral channel resumes live delivery after pre-answer overflow', async () => {
+		const wire = 'early:channel';
+		const stream = __stream('early/channel', { merge: 'set' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { attach: true, topic: wire });
+			for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'set', data: i });
+			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge: 'set', channel: true, data: null });
+			await flush();
+			const retry = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(retry.id).not.toBe(sent.id);
+			simulateRpcResponse(retry.id, { ok: true, topic: wire, merge: 'set', channel: true, data: null });
+			expect(stream.current).toBe(null);
+			simulateTopicMessage(wire, { event: 'set', data: 'new live value' });
+			expect(stream.current).toBe('new live value');
+		} finally { off(); }
+	});
+
+	it('keeps exactly 1024 small frames that fit the pre-answer budget', async () => {
+		const stream = __stream('early/boundary', { merge: 'set' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { attach: true, topic: 'early:boundary' });
+			for (let i = 0; i < 1024; i++) simulateTopicMessage('early:boundary', { event: 'set', data: i });
+			simulateRpcResponse(sent.id, { ok: true, topic: 'early:boundary', merge: 'set', data: 'snapshot' });
+			expect(stream.current).toBe(1023);
+			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+		} finally { off(); }
+	});
+
+	it.each(['unchanged', 'delta', 'replay', 'fromSeq', 'source gap'])('drops an oversized pre-answer backlog during %s recovery', async kind => {
+		vi.useFakeTimers();
+		const wire = 'early:resume';
+		const stream = __stream('early/resume', { merge: 'crud', key: 'id' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const original = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(original.id, { ok: true, topic: wire, merge: 'crud', key: 'id', data: [{ id: 'old' }], seq: 10, version: 1 });
+			simulateStatus('open');
+			if (kind === 'source gap') simulateTopicMessage('__replay:' + wire, { event: 'gap', data: { lost: 1 } });
+			else { simulateStatus('disconnected'); simulateStatus('open'); }
+			await vi.advanceTimersByTimeAsync(250);
+			const pending = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(pending.id).not.toBe(original.id);
+			expect(pending.seq).toBe(kind === 'source gap' ? undefined : 10);
+			simulateRpcResponse(pending.id, { attach: true, topic: wire });
+			// Each small view holds its full backing allocation while queued.
+			for (let i = 0; i < 5; i++) {
+				const bytes = new Uint8Array(new ArrayBuffer(900 * 1024), 0, 1);
+				simulateTopicMessage(wire, { event: 'created', data: { id: i, bytes } });
+			}
+			const partial = kind === 'unchanged' ? { unchanged: true } :
+				kind === 'delta' ? { delta: true, data: [{ id: 'partial' }] } :
+				kind === 'source gap' ? { data: [{ id: 'partial' }] } :
+				{ replay: true, fromSeq: kind === 'fromSeq', data: [{ event: 'created', data: { id: 'partial' }, seq: 11 }] };
+			simulateRpcResponse(pending.id, { ok: true, topic: wire, seq: 11, version: 2, ...partial });
+			await flush();
+			expect(stream.current).toEqual([{ id: 'old' }]);
+			const retry = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(retry.id).not.toBe(pending.id);
+			expect(retry.seq).toBeUndefined();
+			expect(retry.version).toBeUndefined();
+			simulateRpcResponse(retry.id, { attach: true, topic: wire });
+			simulateTopicMessage(wire, { event: 'created', data: { id: 'after' } });
+			simulateRpcResponse(retry.id, { ok: true, topic: wire, data: [{ id: 'fresh' }], seq: 12, version: 3 });
+			expect(stream.current).toEqual([{ id: 'fresh' }, { id: 'after' }]);
+		} finally { off(); vi.useRealTimers(); }
+	});
+
 	it('without the attach frame the same window frame is lost (the drop the attach frame exists for)', async () => {
 		const store = __stream('board/presence', { merge: 'presence' });
 		const values = [];

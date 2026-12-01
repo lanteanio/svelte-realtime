@@ -104,6 +104,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Existing schedules and handler signatures continue to work.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: waiting for a stream snapshot.** A browser stream now limits the live frames it keeps while its subscription is loading and asks for a fresh snapshot if that limit is exceeded, so a slow initial load or reconnect can recover the current server state with bounded buffering.
+  - **Affects:** Streams receiving live events before their initial load or resume completes.
+  - **Action:** None.
+  - **Requires:** A client from this release.
+  - **Compatibility:** Ephemeral channels resume future events. Loader-backed streams recover their server snapshot.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: wrapped stream subscriptions.** A stream wrapped in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` now reloads when its declared sources change, follows its admission class under pressure, and coalesces updates by its configured key, while wrapped flags can start with the latest replayed value.
   - **Affects:** Applications using wrappers around streams with invalidation, admission, coalescing or flag replay.
   - **Action:** None.
@@ -191,6 +197,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - A deferred declaration queued after a completed or empty registration pass wakes the next drain. Cron timers can load new declarations after a live-file edit even before the next RPC.
+- Pre-answer stream buffers accept up to 1,024 envelopes and 4 MiB of estimated payloads. On overflow the next successful answer triggers a cursor-free subscription. Previous data remains visible until the replacement snapshot lands.
 - The development bare-package alias resolves a public package entry during client dependency optimization and uses the private server re-export only in the SSR graph.
 - A scheduled job in Vite development calls the current live module after SSR dependency optimization, so its publications and RPC handlers continue to share application state.
 - Non-owner smooth delivery can exclude a joining socket during its remote sync. The committed identity binding still changes only after the owner reply is accepted.

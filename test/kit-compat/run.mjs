@@ -426,6 +426,11 @@ async function runFixture() {
 		assert.ok(frames.sent.some(frame => frame.includes('counter/echo')), 'RPC request crossed /ws');
 		assert.ok(frames.received.some(frame => frame.includes('wire-value')), 'RPC response crossed /ws');
 	});
+	if (viteMajor === '5' && hmr) await check('a generated store refetches after overflow before its first answer', async () => {
+		const value = await pages[0].evaluate(() => window.compat.readEarly());
+		assert.equal(value, 'fresh snapshot');
+		assert.equal(frames.sent.filter(frame => frame.includes('counter/early')).length, 2);
+	});
 	await check('server-published live stores', async () => {
 		assert.equal(await pages[0].evaluate(() => window.compat.increment(2)), 2);
 		for (const page of pages) await expect(page.getByTestId('counter')).toHaveText('2');

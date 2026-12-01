@@ -81,6 +81,7 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 			if (vite === '5' && variant.args.includes('--hmr')) expected.push(
 				'existing cron jobs fire after adding a live file',
 				'existing cron jobs fire after removing a live file',
+				'a generated store refetches after overflow before its first answer',
 				'Vite 5 honors the application server alias during dependency resolution',
 				'Vite 5 invalidates shared state after resolving a live handler'
 			);

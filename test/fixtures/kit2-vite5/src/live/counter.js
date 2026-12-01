@@ -16,4 +16,11 @@ export const increment = live((ctx, amount) => {
 	return state.count;
 });
 
+let earlyLoads = 0;
+export const early = live.stream('compat:early', ctx => {
+	if (++earlyLoads > 1) return 'fresh snapshot';
+	for (let i = 0; i < 1025; i++) ctx.publish('compat:early', 'set', i);
+	return 'first snapshot';
+}, { merge: 'set' });
+
 export const removed = live(() => 'original');

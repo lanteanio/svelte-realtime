@@ -1,8 +1,14 @@
 <script>
 	import { onMount } from 'svelte';
-	import { counter, echo, increment } from '$live/counter';
+	import { counter, early, echo, increment } from '$live/counter';
 	onMount(() => {
-		window.compat = { echo, increment };
+		window.compat = {
+			echo, increment,
+			async readEarly() {
+				try { await early.attach(); return early.current; }
+				finally { early.detach(); }
+			}
+		};
 		return () => { delete window.compat; };
 	});
 </script>
