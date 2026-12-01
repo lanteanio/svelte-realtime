@@ -3688,10 +3688,11 @@ export interface RoomExport {
 	 * The hook set `realtime()` returns with no options, for wiring
 	 * `hooks.ws.js` from a room module:
 	 * `export const { open, close, message, unsubscribe, init, shutdown } = board.hooks;`.
-	 * `init` arms strict wire-subscribe authorization and fails closed without
-	 * it, so a raw subscribe frame cannot reach a guarded room's topic. Use
-	 * `realtime({ ... })` directly when the app needs options. Every room
-	 * returns the same frozen object.
+	 * `init` arms strict wire-subscribe authorization at startup, and `open`,
+	 * `subscribe`, `subscribeBatch` and `message` arm it and fail closed with
+	 * code 1011 without strict support, so a raw subscribe frame cannot reach a
+	 * guarded room's topic. Use `realtime({ ... })` directly when the app needs
+	 * options. Every room returns the same frozen object.
 	 */
 	readonly hooks: Readonly<RealtimeHooks>;
 }
@@ -5861,8 +5862,10 @@ export interface RealtimeConfig {
 	 * a topic it was never granted - a private room, another tenant's channel -
 	 * and receives its fan-out. realtime's own client never sends such raw
 	 * frames (it attaches server-managed topics without a wire subscribe), so
-	 * pure-realtime apps see no behavior change. Startup fails closed when the
-	 * adapter cannot confirm strict support. Set `false` only for a hybrid app
+	 * pure-realtime apps see no behavior change. Startup (`init`) fails closed
+	 * when the adapter cannot confirm strict support, and `open`, `subscribe`,
+	 * `subscribeBatch`, `message`, `createMessage` and `handleRpc` close an
+	 * unarmed connection with code 1011. Set `false` only for a hybrid app
 	 * that deliberately uses raw client-initiated adapter subscriptions and
 	 * accepts responsibility for authorizing them another way. @default true
 	 */

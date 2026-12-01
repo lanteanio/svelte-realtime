@@ -378,21 +378,39 @@ describe('arming before first message and fail-closed frame path', () => {
 		expect(await leaks(intruder)).toBe(false);
 	});
 
-	it('arms strict wire-subscribe from the subscribe hook when init and open are omitted', async () => {
-		const { subscribe, close, message, unsubscribe } = api.realtime();
-		await start({ subscribe, close, message, unsubscribe });
+	it('arms strict wire-subscribe from the subscribe hook without invoking appSubscribe or resume when init and open are omitted', async () => {
+		const appSubscribe = vi.fn(() => true);
+		const resume = vi.fn(() => {});
+		const { subscribe, close, message, unsubscribe } = api.realtime({ subscribe: appSubscribe });
+		await start({ subscribe, resume, close, message, unsubscribe });
 		const intruder = await connect({ id: 'mallory' });
-		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		// Raw subscribe-batch fans out through wsModule.subscribe in one synchronous turn;
+		// none of the ungranted topics may reach appSubscribe or resume.
+		expect(await intruder.wireBatch(['board:secret', 'board:other'])).toEqual([
+			expect.objectContaining({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' }),
+			expect.objectContaining({ type: 'subscribe-denied', topic: 'board:other', reason: 'FORBIDDEN' })
+		]);
+		expect(appSubscribe).not.toHaveBeenCalled();
+		expect(resume).not.toHaveBeenCalled();
+		// A raw subscribe with recover must also be denied without invoking resume.
+		const ref = 999;
+		intruder.socket.send(JSON.stringify({ type: 'subscribe', topic: 'board:secret', ref, recover: { offset: 0 } }));
+		await until(() => intruder.frames.some((f) => f.ref === ref && f.type === 'subscribe-denied'), 'recover subscribe denied');
+		expect(intruder.frames.find((f) => f.ref === ref)).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		expect(resume).not.toHaveBeenCalled();
 		expect(await leaks(intruder)).toBe(false);
 	});
 
-	it('arms strict wire-subscribe from subscribeBatch when init and open are omitted', async () => {
-		const { subscribeBatch, close, message, unsubscribe } = api.realtime({ subscribeBatch: () => ({}) });
+	it('arms strict wire-subscribe from subscribeBatch without invoking appSubscribeBatch when init and open are omitted', async () => {
+		const appSubscribeBatch = vi.fn(() => ({}));
+		const { subscribeBatch, close, message, unsubscribe } = api.realtime({ subscribeBatch: appSubscribeBatch });
 		await start({ subscribeBatch, close, message, unsubscribe });
 		const intruder = await connect({ id: 'mallory' });
-		expect(await intruder.wireBatch(['board:secret'])).toEqual([
-			expect.objectContaining({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' })
+		expect(await intruder.wireBatch(['board:secret', 'board:other'])).toEqual([
+			expect.objectContaining({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' }),
+			expect.objectContaining({ type: 'subscribe-denied', topic: 'board:other', reason: 'FORBIDDEN' })
 		]);
+		expect(appSubscribeBatch).not.toHaveBeenCalled();
 		expect(await leaks(intruder)).toBe(false);
 	});
 
@@ -443,6 +461,10 @@ describe('arming before first message and fail-closed frame path', () => {
 		const client = await connect({ id: 'mallory' });
 		expect(await client.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
 		expect(await client.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		// A second connection exercises the already-armed base-platform fast path in open().
+		const second = await connect({ id: 'trudy' });
+		expect(await second.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
+		expect(await second.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
 		expect(errors.filter((line) => line.includes('wire-subscribe.unavailable'))).toEqual([]);
 	});
 

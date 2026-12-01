@@ -1,7 +1,8 @@
 // @ts-check
 import { _IS_DEV } from './env.js';
+import { microtask } from '../shared/runtime.js';
 import { _isTenancyEnabled, _resolveTenant, _TENANT_TOPIC_NS } from './tenant.js';
-import { _armWireSubscribe } from './reactive.js';
+import { _armWireSubscribeStatus } from './reactive.js';
 
 /**
  * The adapter's marker for a hook that never takes the topic decision away from
@@ -175,6 +176,35 @@ export function _scopeSubscribe(ws, topic) {
 }
 
 /**
+ * Sockets whose very first raw subscribe frame is what armed strict mode on an
+ * adapter worker that omitted `init` and `open`. Scoped to the current turn so
+ * every topic in a `subscribe-batch` fan-out is refused before `appSubscribe`
+ * or `appSubscribeBatch` can run side effects (such as a presence plugin join).
+ * @type {WeakSet<object>}
+ */
+const _armedInSubscribeTurn = new WeakSet();
+
+/** @param {any} ws @param {0 | 1 | 2} status */
+function _noteSubscribeArm(ws, status) {
+	if (status !== 2 || !ws || typeof ws !== 'object') return;
+	try {
+		if (!(ws.getUserData?.()?.[WS_SUBSCRIPTIONS] instanceof Set)) return;
+	} catch { return; }
+	if (!_armedInSubscribeTurn.has(ws)) {
+		_armedInSubscribeTurn.add(ws);
+		microtask(() => { _armedInSubscribeTurn.delete(ws); });
+	}
+}
+
+/** @param {any} ws @param {string} topic */
+function _isUngrantedPreArmSubscribe(ws, topic) {
+	if (!ws || typeof ws !== 'object' || !_armedInSubscribeTurn.has(ws)) return false;
+	if (_holdsTopic(ws, topic)) return false;
+	if (_pendingGuards.get(ws)?.has(topic)) return false;
+	return true;
+}
+
+/**
  * Build the `subscribe` hook `realtime()` returns, and a `subscribeBatch` hook
  * when the application passes a batch gate. Each refuses a tenant-scoped topic
  * outside the connection's own tenant before any application gate runs, then
@@ -205,7 +235,10 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 	 * @param {any} ctx
 	 */
 	async function subscribe(ws, topic, ctx) {
-		if (!_armWireSubscribe(ctx?.platform, ws, true)) return 'FORBIDDEN';
+		const armStatus = _armWireSubscribeStatus(ctx?.platform, ws, true);
+		if (armStatus === 0) return 'FORBIDDEN';
+		_noteSubscribeArm(ws, armStatus);
+		if (_isUngrantedPreArmSubscribe(ws, topic)) return 'FORBIDDEN';
 		const scoped = _scopeTopic(ws, topic);
 		if (scoped.denial !== null) return scoped.denial;
 		_markGuarded(ws, topic);
@@ -226,10 +259,12 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 	async function subscribeBatch(ws, topics, ctx) {
 		/** @type {Record<string, string | boolean>} */
 		const result = Object.create(null);
-		if (!_armWireSubscribe(ctx?.platform, ws, true)) {
+		const armStatus = _armWireSubscribeStatus(ctx?.platform, ws, true);
+		if (armStatus === 0) {
 			for (const topic of topics) result[topic] = 'FORBIDDEN';
 			return result;
 		}
+		_noteSubscribeArm(ws, armStatus);
 		/** @type {string[]} */
 		const logicals = [];
 		/** @type {string[]} */
@@ -237,6 +272,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		const connectionTenant = _connectionTenant(ws);
 		let tenantId = null;
 		for (const topic of topics) {
+			if (_isUngrantedPreArmSubscribe(ws, topic)) { result[topic] = 'FORBIDDEN'; continue; }
 			const scoped = _scopeTopic(ws, topic, connectionTenant);
 			if (scoped.denial !== null) { result[topic] = scoped.denial; continue; }
 			_markGuarded(ws, topic);

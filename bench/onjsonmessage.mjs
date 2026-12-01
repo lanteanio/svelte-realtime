@@ -29,6 +29,7 @@ function toArrayBuffer(obj) {
 
 function mockPlatform() {
 	return {
+		authorizeWireSubscribe() { return 'strict'; },
 		publish() {},
 		send() {},
 		batch() {},

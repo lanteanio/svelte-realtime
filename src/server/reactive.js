@@ -375,7 +375,8 @@ function _isClassPrototype(obj) {
  */
 function _wireSubscribeOwner(platform) {
 	try {
-		for (let cur = platform; cur && cur !== Object.prototype; cur = Object.getPrototypeOf(cur)) {
+		let depth = 0;
+		for (let cur = platform; cur && cur !== Object.prototype && depth < 32; cur = Object.getPrototypeOf(cur), depth++) {
 			if (Object.hasOwn(cur, 'authorizeWireSubscribe')) {
 				if (cur !== platform && _isClassPrototype(cur)) return null;
 				return cur;
@@ -471,26 +472,37 @@ function _reportWireSubscribeUnavailable(failClosed, threw, arm, mode, failure) 
  * @param {boolean} [failClosed] Close `ws` with 1011 and return false when strict cannot be confirmed
  * @returns {boolean} true if the connection/frame may proceed
  */
-export function _armWireSubscribe(platform, ws, failClosed = false) {
-	if (!state.authorizeWireSubscribe) return true;
+/**
+ * Arm strict wire-subscribe authorization and return:
+ * - `0`: `failClosed` refused an unconfirmable connection (closed with 1011)
+ * - `1`: already armed (or opted out / retired dev platform / non-failClosed)
+ * - `2`: this call newly confirmed `'strict'` on `platform`'s owner
+ *
+ * @param {any} platform
+ * @param {object} [ws] The socket whose connection or frame is being handled, if any
+ * @param {boolean} [failClosed] Close `ws` with 1011 and return 0 when strict cannot be confirmed
+ * @returns {0 | 1 | 2}
+ */
+export function _armWireSubscribeStatus(platform, ws, failClosed = false) {
+	if (!state.authorizeWireSubscribe) return 1;
 	const socket = ws !== undefined && ws !== null && typeof ws === 'object' ? ws : null;
-	if (socket !== null && _wireArmedSockets.has(socket)) return true;
+	if (socket !== null && _wireArmedSockets.has(socket)) return 1;
 	const hasPlatform = !!platform && (typeof platform === 'object' || typeof platform === 'function');
 	if (!hasPlatform) {
-		if (!failClosed) return true;
+		if (!failClosed) return 1;
 		const reportKey = socket || _wireArmNoPlatformKey;
 		if (!_wireArmFailureReported.has(reportKey)) {
 			_wireArmFailureReported.add(reportKey);
 			_reportWireSubscribeUnavailable(true, false, undefined, undefined, undefined);
 		}
 		_closeWireSubscribeUnavailable(socket);
-		return false;
+		return 0;
 	}
 	const owner = _wireSubscribeOwner(platform);
 	const memoKey = owner || platform;
 	if (_wireArmedVia.has(memoKey)) {
 		if (socket !== null) _wireArmedSockets.add(socket);
-		return true;
+		return 1;
 	}
 	// Nothing here may throw out of a hook or frame handler: a getter or Proxy
 	// on the platform, the adapter call, the report and the close are contained.
@@ -510,10 +522,10 @@ export function _armWireSubscribe(platform, ws, failClosed = false) {
 		_wireArmedVia.add(memoKey);
 		// Only after a confirmed answer: a socket recorded here is never asked again.
 		if (socket !== null) _wireArmedSockets.add(socket);
-		return true;
+		return 2;
 	}
 	try {
-		if (_isRetiredLifecyclePlatform(platform)) return true;
+		if (_isRetiredLifecyclePlatform(platform)) return 1;
 	} catch {}
 	const baseKey = owner || _wireSubscribeReportBase(platform);
 	let shouldReport;
@@ -530,9 +542,21 @@ export function _armWireSubscribe(platform, ws, failClosed = false) {
 	if (shouldReport) _reportWireSubscribeUnavailable(failClosed, threw, arm, mode, failure);
 	if (failClosed) {
 		_closeWireSubscribeUnavailable(socket);
-		return false;
+		return 0;
 	}
-	return true;
+	return 1;
+}
+
+/**
+ * Boolean wrapper over `_armWireSubscribeStatus` for hooks that only need to
+ * know whether the connection/frame may proceed.
+ * @param {any} platform
+ * @param {object} [ws]
+ * @param {boolean} [failClosed]
+ * @returns {boolean}
+ */
+export function _armWireSubscribe(platform, ws, failClosed = false) {
+	return _armWireSubscribeStatus(platform, ws, failClosed) !== 0;
 }
 
 /**
