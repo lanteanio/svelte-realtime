@@ -47,7 +47,8 @@ svelte-adapter-uws 0.6.0-next.97 from the registry.
 The dedicated Kit 2 cold-optimization run renders a server route that calls a stream's
 `.load()` before and after the SSR optimizer discovers a late dependency. The
 report records the changed dependency URL hash and the rebuilt entry's file
-hash. The hooks-reload matrix starts its own Vite server so its first edit has a clean registry.
+hash. A fresh WebSocket receives a scheduled event and verifies that the current live handler sees the same counter.
+The hooks-reload matrix starts its own Vite server so its first edit has a clean registry.
 The Vite 5 run resolves the live handler, edits its shared state module,
 and checks that HTTP and WebSocket both return the same new instance ID.
 

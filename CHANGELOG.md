@@ -106,6 +106,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- A scheduled job in Vite development calls the current live module after SSR dependency optimization, so its publications and RPC handlers continue to share application state.
 - The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.

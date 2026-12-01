@@ -76,7 +76,7 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 			assert.equal(report.devtools, !variant.args.includes('--no-devtools'));
 			assert.equal(report.driveCase, variant.driveCase || 'as-invoked');
 			const expected = variant.args.includes('--ssr-optimize')
-				? ['server startup', 'cold WebSocket RPC before any page load', 'Kit 2 renders stream.load across cold SSR dependency optimization']
+				? ['server startup', 'cold WebSocket RPC before any page load', 'Kit 2 renders stream.load across cold SSR dependency optimization', 'cron publishes from the current module after SSR optimization']
 				: [...commonChecks];
 			if (vite === '5' && variant.args.includes('--hmr')) expected.push('Vite 5 invalidates shared state after resolving a live handler');
 			if (variant.mode === 'production') expected.push('production build');

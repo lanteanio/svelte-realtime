@@ -224,6 +224,21 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		`const __L = fn => (fn.__lazy = true, fn);\n`
 	];
 
+	// Vite can replace an SSR module when the optimizer discovers a dependency.
+	// Keep the first schedule and topic, and call the current export on each tick.
+	if (development) lines.push(
+		`const __devCron = load => __L(async () => {`,
+		`  const initial = await load();`,
+		`  if (typeof initial !== 'function') return initial;`,
+		`  let current = initial;`,
+		`  return Object.assign(async function(ctx) {`,
+		`    try { const next = await load(); if (typeof next === 'function') current = next; }`,
+		`    catch { /* A broken edit keeps the previously registered callback. */ }`,
+		`    return current.call(this, ctx);`,
+		`  }, { __cronParsed: initial.__cronParsed, __cronTopic: initial.__cronTopic });`,
+		`});`
+	);
+
 	/** @type {Set<string>} */
 	const seenTopics = new Set();
 	/** @type {Set<string>} Track already-warned (file:topic) pairs to avoid duplicates */
@@ -339,7 +354,10 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		while ((match = CRON_EXPORT_RE.exec(scan)) !== null) {
 			const name = match[1];
 			if (!/^\w+$/.test(name)) continue;
-			lines.push(`__registerCron(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+			const loader = development
+				? `__devCron(() => import(${_importPath}).then(m => m.${name}))`
+				: _lazy(name);
+			lines.push(`__registerCron(${JSON.stringify(rel + '/' + name)}, ${loader});`);
 		}
 
 		// Register live.derived() exports

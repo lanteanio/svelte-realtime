@@ -1,9 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { live } from 'svelte-realtime/server';
 import { state } from '../lib/server/state.js';
 import { token } from '../lib/server/environment.js';
 
+const clockInstance = randomUUID();
 let scheduledTicks = 0;
-export const scheduled = live.cron('* * * * * *', 'compat:clock', () => { scheduledTicks++; });
+function readClock() { return { instance: clockInstance, ticks: scheduledTicks }; }
+export const clock = live.stream('compat:clock', readClock, { merge: 'set' });
+export const clockState = live(() => readClock());
+export const scheduled = live.cron('* * * * * *', 'compat:clock', () => { scheduledTicks++; return readClock(); });
 export const cronTicks = live(() => scheduledTicks);
 
 export const echo = live((_ctx, value) => ({ value, token, label: 'initial' }));
