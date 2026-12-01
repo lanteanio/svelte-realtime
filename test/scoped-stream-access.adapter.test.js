@@ -941,11 +941,28 @@ describe('nested stream as a live.stream loader', () => {
 		['a live.flag', () => api.live.flag('flag-nested-' + nextId++, false)],
 		['a single-state live.aggregate', () => api.live.aggregate('src', { n: { init: () => 0, reduce: (v) => v + 1 } }, { topic: 'agg-' + nextId++ })],
 		['a windowed live.aggregate', () => api.live.aggregate('src', { n: { init: () => 0, reduce: (v) => v + 1 } }, { topic: 'wagg-' + nextId++, windows: { all: { type: 'lifetime' } } })],
+		['a windowed aggregate window stream', () => api.live.aggregate('src', { n: { init: () => 0, reduce: (v) => v + 1 } }, { topic: 'wagg-s-' + nextId++, windows: { all: { type: 'lifetime' } } }).__windowStreams.all],
+		['a live.room export object', () => api.live.room({ topic: () => 'r-' + nextId++, init: loader })],
+		['a live.room data stream', () => api.live.room({ topic: () => 'rs-' + nextId++, init: loader }).__dataStream],
+		['a live.multiplayer export object', () => api.live.multiplayer({ topic: () => 'mp-' + nextId++, init: loader })],
+		['a live.doc export object', () => api.live.doc('doc-' + nextId++)],
+		['a live.map export object', () => api.live.map('map-' + nextId++)],
+		['a live.array export object', () => api.live.array('arr-' + nextId++)],
+		['a live.smooth export object', () => api.live.smooth('sm-' + nextId++, { initialState: () => ({}), tick: (s) => s })],
+		['live.validated around a live.room object', () => api.live.validated(permissive, api.live.room({ topic: () => 'rv-' + nextId++, init: loader }))],
+		['live.rateLimit around a live.room object', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.room({ topic: () => 'rrl-' + nextId++, init: loader }))],
+		['live.gate around a live.room object', () => api.live.gate(() => true, api.live.room({ topic: () => 'rg-' + nextId++, init: loader }))],
+		['pipe around a live.room object', () => api.pipe(api.live.room({ topic: () => 'rp-' + nextId++, init: loader }))],
+		['live.breaker around a live.room object', () => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.room({ topic: () => 'rb-' + nextId++, init: loader }))],
+		['a __lazy registry wrapper', () => Object.assign(async () => api.live.stream('lazy-' + nextId++, loader), { __lazy: true })],
 		['live.scoped around a stream', () => api.live.scoped(a1, api.live.stream('t1-scoped', loader))],
 		['pipe around a stream', () => api.pipe(api.live.stream('t1-pipe', loader, { access: a1 }))],
 		['live.gate around a stream', () => api.live.gate(() => true, api.live.stream('t1-gate', loader, { access: a1 }))],
 		['live.validated around a stream', () => api.live.validated(permissive, api.live.stream('t1-val', loader, { access: a1 }))],
 		['live.rateLimit around a stream', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.stream('t1-rl', loader, { access: a1 }))],
+		['live.idempotent around a stream', () => api.live.idempotent({}, api.live.stream('t1-idem', loader, { access: a1 }))],
+		['live.lock around a stream', () => api.live.lock('l1', api.live.stream('t1-lock', loader, { access: a1 }))],
+		['live.breaker around a stream', () => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.stream('t1-brk', loader, { access: a1 }))],
 		['a cyclic wrapper chain ending in a stream', () => {
 			const inner = api.live.stream('t1-cycle', loader, { access: a1 });
 			const ring = async (...args) => inner(...args);
@@ -1182,9 +1199,13 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 			.toThrow(/REALTIME-ERR-SCOPED-BELOW-WRAPPER/);
 		expect(() => api.live.derived(['src'], api.live.stream('inner-d', fn)))
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
+		expect(() => api.live.derived(['src'], api.live.room({ topic: () => 'r-in-d', init: fn })))
+			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
 		expect(() => api.live.room({ topic: () => 'r', init: api.live.rateLimit({ points: 5, window: 60000 }, api.live.scoped(isAdmin, fn)) }))
 			.toThrow(/REALTIME-ERR-SCOPED-BELOW-WRAPPER/);
 		expect(() => api.live.room({ topic: () => 'r', init: api.live.stream('inner-r', fn) }))
+			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
+		expect(() => api.live.room({ topic: () => 'r', init: api.live.room({ topic: () => 'r-in-r', init: fn }) }))
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
 	});
 });

@@ -1780,8 +1780,8 @@ live.stream = function stream(topic, initFn, options) {
 	// metadata written onto it would leak into those entries.
 	/** @type {Array<{ owner: Function, predicate: Function }>} */
 	let scopedLoaderChecks = [];
+	if (_hasNestedStream(initFn)) throw _nestedStreamError('live.stream()');
 	if (typeof initFn === 'function') {
-		if (_hasNestedStream(initFn)) throw _nestedStreamError('live.stream()');
 		const loader = initFn;
 		scopedLoaderChecks = _leadingScopedLoaderChecks(loader, 'live.stream()');
 		initFn = Object.assign(function streamLoader(/** @type {any} */ ctx, /** @type {any[]} */ ...args) {
@@ -1797,6 +1797,7 @@ live.stream = function stream(topic, initFn, options) {
 		delete w.__idempotencyPath;
 		delete w.__isScoped;
 		delete w.__scopedPredicate;
+		delete w.__lazy;
 		w.__wrappedFn = loader;
 	}
 	if (replay) {
@@ -3642,18 +3643,28 @@ function _leadingScopedLoaderChecks(fn, primitive = 'live.stream()') {
 }
 
 /**
- * Report whether `fn` is itself a stream/aggregate or wraps one along its
- * `__wrappedFn` chain. Passing a stream as another stream's loader would
- * overwrite or drop the inner stream's access filter and lifecycle hooks.
+ * Report whether `fn` is itself a stream/realtime primitive (including
+ * object-shaped primitives such as `live.room`, `live.multiplayer`, `live.doc`,
+ * `live.smooth`, and lazy registry wrappers) or wraps one along its
+ * `__wrappedFn` chain. Passing a stream or realtime primitive as another
+ * stream's loader would overwrite or drop its access filter and lifecycle hooks.
  *
- * @param {Function} fn
+ * @param {any} fn
  * @returns {boolean}
  */
 function _hasNestedStream(fn) {
 	const seen = new Set();
-	for (let f = /** @type {any} */ (fn); typeof f === 'function' && !seen.has(f); f = f.__wrappedFn) {
+	for (let f = /** @type {any} */ (fn); (typeof f === 'function' || (typeof f === 'object' && f !== null)) && !seen.has(f); f = f.__wrappedFn) {
 		seen.add(f);
-		if (f.__isStream === true || f.__isAggregate === true) return true;
+		if (
+			f.__isStream === true ||
+			f.__isAggregate === true ||
+			f.__isRoom === true ||
+			f.__isMultiplayer === true ||
+			f.__isDoc === true ||
+			f.__isSmooth === true ||
+			f.__lazy === true
+		) return true;
 	}
 	return false;
 }

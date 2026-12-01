@@ -389,7 +389,7 @@ export const _roomRegister = function room(config) {
 		? (ctx, args) => _runGuard((c) => guardFn(c, ...args), ctx)
 		: null;
 
-	if (typeof initFn === 'function' && _hasNestedStream(initFn)) throw _nestedStreamError('live.room()');
+	if (_hasNestedStream(initFn)) throw _nestedStreamError('live.room()');
 	const initScopedChecks = typeof initFn === 'function' ? _leadingScopedLoaderChecks(initFn, 'live.room()') : [];
 
 	const roomInit = async function roomInit(ctx, ...args) {

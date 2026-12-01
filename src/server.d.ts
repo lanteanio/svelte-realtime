@@ -1884,7 +1884,10 @@ export namespace live {
 	 * Mark a function as a stream provider with a dynamic topic.
 	 *
 	 * The topic function receives the same context and arguments as the init function,
-	 * enabling per-entity streams (e.g., per-room, per-user).
+	 * enabling per-entity streams (e.g., per-room, per-user). Passing another stream
+	 * or realtime primitive as `initFn` throws `REALTIME-ERR-NESTED-STREAM-LOADER` at
+	 * declaration; pass the underlying loader function directly and compose access
+	 * checks with `live.scoped()` or the `access` option.
 	 *
 	 * @param topicFn - Function that computes the topic from context and arguments
 	 * @param initFn - Function that returns the initial data

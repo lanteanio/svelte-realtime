@@ -188,7 +188,7 @@ export const _flagRegister = function flag(topic, initialValue, options) {
  * @returns {Function}
  */
 export const _derivedRegister = function derived(sources, fn, options) {
-	if (typeof fn === 'function' && _hasNestedStream(fn)) throw _nestedStreamError('live.derived()');
+	if (_hasNestedStream(fn)) throw _nestedStreamError('live.derived()');
 	const scopedChecks = typeof fn === 'function' ? _leadingScopedLoaderChecks(fn, 'live.derived()') : [];
 	const baseTopic = /** @type {any} */ (fn).__derivedTopic || ('__derived:' + (_derivedIdCounter++));
 	const merge = options?.merge || 'set';
@@ -215,6 +215,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		delete w.__idempotencyPath;
 		delete w.__isScoped;
 		delete w.__scopedPredicate;
+		delete w.__lazy;
 		w.__isDerivedWrapper = true;
 		w.__wrappedFn = inner;
 	}
