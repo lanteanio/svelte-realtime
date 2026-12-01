@@ -19,6 +19,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** Call `ctx.publishBatched(messages, options)` with logical topic names.
   - **Requires:** This release and an adapter platform with `publishBatched` for wire batching.
   - **Compatibility:** Additive. Existing batch and collector calls retain their behavior.
+- **Added: application subscription hooks in tests.** Applications can pass their WebSocket hook exports to `createTestEnv({ hooks })` to check which stream subscriptions a user receives, verify which topic their gate passes to a plugin, and catch missing tenant hook exports before starting a WebSocket server.
+  - **Affects:** Application test suites using `svelte-realtime/testing`.
+  - **Action:** Pass the application's hook exports to exercise its subscription policy.
+  - **Requires:** This version of the testing helpers.
+  - **Compatibility:** The option is additive. Existing calls keep the built-in tenant guard.
   - **Detail:** [Added engineering detail](#added).
 - **Added: outbound webhook admission.** Applications can now limit first attempts to each webhook destination with a synchronous or asynchronous admission gate, see refusals recorded separately from delivery failures, and keep a refused event in a dead-letter store for replay when the destination has capacity to accept another request.
   - **Affects:** Applications configuring outbound webhooks.
@@ -99,6 +104,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Added
 
 - Handlers can call `ctx.publishBatched(messages, options)` to apply tenant scoping, stream redaction and publish observation before delivering a native wire batch.
+- `createTestEnv({ hooks })` uses the application's exported batch or single subscribe hook for test stream admission. Passing an empty hook set exercises the production missing-tenant-hook error.
+
 - Outbound webhook delivery and dead-letter replay use the adapter's synchronous or asynchronous first-attempt admission gate. A refusal sends no request and records zero attempts. Operators can observe the `webhook.admission.denied` event and `svelte_realtime_webhook_admission_denied_total` counter.
 
 - `createDeadLetterStore()` stores expose `page({ topic?, limit?, maxBytes?, after? })`, which returns `{ records, next }` in descending `(failedAt, id)` order. One call examines at most `limit` candidates (default 100, maximum 1000), also for one topic, and returns at most `maxBytes` of payload (default 1 MiB, maximum 64 MiB), charged as the UTF-8 length of each payload's JSON text when the page reads it; a record larger than the budget is returned alone. The continuation holds the key of the last candidate the call passed, so removals, expiry and newer insertions between calls do not shift it, and an empty page can still continue. `DeadLetterStore.page` is optional for custom stores. [The store contract](docs/dead-letter-store.md#indexed-continuation) states cursor identity, how a durable store measures and indexes, and what a store without `page` offers.
