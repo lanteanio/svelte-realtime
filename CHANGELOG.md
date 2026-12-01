@@ -49,6 +49,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** None.
   - **Requires:** The Vite plugin from this release.
   - **Compatibility:** Existing application aliases have priority and development SSR continues to share the native server registry.
+- **Fixed: smooth join announcements during cluster sync.** When a client joins through a non-owner worker, other clients see its arrival and the joining socket receives its own entity just once in the sync reply, even if the corresponding announcement reaches the worker before that reply finishes.
+  - **Affects:** Clustered `live.smooth` topics using broadcast updates with echo suppression.
+  - **Action:** None.
+  - **Requires:** The server from this release.
+  - **Compatibility:** Works with both supported smooth coordinator contracts.
   - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: conflicting development SSR settings.** The Vite plugin now warns when the all-external SSR setting and a matching noExternal rule let Vite load a second server registry, a configuration that can make a registered live function appear missing when the development server handles a request.
   - **Affects:** Projects using the Vite plugin with `ssr.external: true` and a matching `ssr.noExternal` package name, glob, regular expression or blanket rule.
@@ -140,6 +145,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - The development bare-package alias resolves a public package entry during client dependency optimization and uses the private server re-export only in the SSR graph.
 - A scheduled job in Vite development calls the current live module after SSR dependency optimization, so its publications and RPC handlers continue to share application state.
+- Non-owner smooth delivery can exclude a joining socket during its remote sync. The committed identity binding still changes only after the owner reply is accepted.
 - The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
 - A discarded smooth ownership grant releases its exact epoch on a versioned coordinator. An older coordinator finishes its instance-only deletion before the same server reacquires that room. A stalled deletion still permits remote sync.
