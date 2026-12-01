@@ -177,6 +177,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Envelope `idempotencyKey` values containing ASCII control characters now answer `INVALID_REQUEST`, and existing cached anonymous entries cold-miss once under the new prefix.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: inbound webhook redaction, transforms, and replay.** Inbound `live.webhook` handlers now apply any registered stream `transform` projection, `piiRedact` redaction rule, and replay-buffer capture before publishing events onto a topic, matching top-level `publish()`, so sensitive fields are never leaked onto the wire, failed redactors drop cleanly, and resuming clients receive webhook updates.
+  - **Affects:** Applications ingesting events with `live.webhook()` into streams that use `piiRedact`, `transform`, or `replay`.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Topics without `piiRedact`, `transform`, or `replay` keep the existing direct unsequenced publish path; failed redactors answer HTTP 200 and drop the wire publish.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: binary smooth command authorization.** A binary smooth command frame runs only a smooth command handler and goes through the same chain as the JSON command call from that connection, including the message hook's platform transform, `beforeExecute` and `onError`; a client could previously bind any registered RPC and call it with chosen leading arguments past `beforeExecute`.
   - **Affects:** Applications that declare a `live.smooth()` export and gate calls in `beforeExecute`, `onError` or a `createMessage` platform transform.
   - **Action:** None; gates that an application runs in its own message hook before realtime's never see binary frames and belong in `beforeExecute`.
@@ -257,6 +263,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Tenant subscribe-gate provenance (`src/server/subscribe-gate.js`) now tracks per-call pending guard tokens and commits provenance for a `(ws, topic)` only after membership actually lands without denial (binding unguarded adapter entry points such as `open()` `platform.subscribe` and wire subscribes to the adapter's pending-subscribe epoch so preflight `checkSubscribe`, post-hook denials, revocations, and denying wrapper hooks never mint provenance), clearing it on rollback, `realtime().unsubscribe`, and `close`. `_beginGuardedSubscribe` no longer trusts bare adapter membership alone: a pre-existing membership admitted outside the `realtime()` hooks still requires hook execution, fails closed with `TENANT_GUARD_REQUIRED` when the adapter skips hooks for the held topic, and is unsubscribed before the loader runs.
 - `live.forget(..., { tenantId, cascade: { crdt } })` now qualifies each `cascade.crdt` document name through `_tenantTopic(tenantId, name)` before calling `_purgeCrdtDocs`, so tenanted replicas (`@t/<tenant>/<name>`) are dropped rather than missed or confused with an unscoped replica, and `_cascadeProblem` refuses any `cascade.crdt` entry already carrying the `@t/` prefix (including on `resumeForgetJobs` replay).
 - `live.idempotent()` now rejects client-supplied envelope `idempotencyKey` strings containing ASCII control characters (`< 0x20`, including NUL) with `INVALID_REQUEST` and prefixes anonymous envelope keys with `a\0` so an anonymous key can never collide with an authenticated caller's `<32-hex-hash>\0<key>` slot.
+- Inbound `live.webhook()` publishing (`src/server/webhooks.js`) now routes through registered `_topicTransform`, `_redactOrDrop` (dropping the publish and answering HTTP 200 on `REDACT_DROP`), and `_maybeReplayPublish` before falling back to `_platformPublish(..., UNSEQUENCED)`, matching top-level `publish()`.
 
 ### Security
 

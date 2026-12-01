@@ -786,3 +786,96 @@ describe('piiRedact/replay registration is post-admission', () => {
 		expect(replayWrites).toEqual(['room-1:room']);
 	});
 });
+
+describe('inbound live.webhook egress routing (transform, piiRedact, replay)', () => {
+	afterEach(() => {
+		_resetRedactRegistry();
+		_resetReplayRouting();
+	});
+
+	it('redacts sensitive fields on a piiRedact: true stream before publishing', async () => {
+		const platform = mockPlatform();
+		__register('wh/payments', live.stream('wh-payments', async () => [], { merge: 'crud', key: 'id', piiRedact: true }));
+		const hook = live.webhook('wh-payments', {
+			verify: ({ body }) => JSON.parse(body),
+			transform: (e) => ({ event: 'created', data: e.data.object })
+		});
+
+		const res = await hook.handle({
+			body: JSON.stringify({ data: { object: { id: 'pi_1', client_secret: 'pi_1_secret_abc', receipt_email: 'a@b.c', amount: 100 } } }),
+			headers: {},
+			platform
+		});
+
+		expect(res).toEqual({ status: 200, body: 'OK' });
+		expect(platform.published).toHaveLength(1);
+		expect(platform.published[0].topic).toBe('wh-payments');
+		expect(platform.published[0].event).toBe('created');
+		expect(platform.published[0].data).toEqual({ id: 'pi_1', receipt_email: 'a@b.c', amount: 100 });
+		expect(platform.published[0].data.client_secret).toBeUndefined();
+	});
+
+	it('drops the publish fail-closed and still answers 200 OK when a custom redactor throws', async () => {
+		const platform = mockPlatform();
+		const observed = [];
+		__register('wh/bad-redact', live.stream('wh-bad-redact', async () => [], {
+			merge: 'crud',
+			piiRedact: () => { throw new Error('redactor boom'); },
+			onError: (err) => observed.push(err.message)
+		}));
+		const hook = live.webhook('wh-bad-redact', {
+			verify: ({ body }) => JSON.parse(body),
+			transform: (e) => ({ event: 'created', data: e })
+		});
+
+		const res = await hook.handle({
+			body: JSON.stringify({ id: '1', token: 'secret' }),
+			headers: {},
+			platform
+		});
+
+		expect(res).toEqual({ status: 200, body: 'OK' });
+		expect(platform.published).toEqual([]);
+		expect(observed).toEqual(['redactor boom']);
+	});
+
+	it('applies registered stream transform before redaction and routes replay-eligible topics through replay.publish', async () => {
+		const replayWrites = [];
+		const platform = mockPlatform();
+		platform.replay = {
+			publish(topic, event, data) {
+				replayWrites.push({ topic, event, data });
+				return true;
+			}
+		};
+		const ws = mockWs({ id: 'u1' });
+		__register('wh/tr-replay', live.stream('wh-tr-replay', async () => [], {
+			merge: 'crud',
+			key: 'id',
+			replay: true,
+			transform: (row) => ({ ...row, projected: true }),
+			piiRedact: true
+		}));
+		handleRpc(ws, toArrayBuffer({ rpc: 'wh/tr-replay', id: 's1', args: [], stream: true }), platform);
+		await new Promise((r) => setTimeout(r, 20));
+
+		const hook = live.webhook('wh-tr-replay', {
+			verify: ({ body }) => JSON.parse(body),
+			transform: (e) => ({ event: 'created', data: e })
+		});
+		const res = await hook.handle({
+			body: JSON.stringify({ id: 'e1', amount: 50, jwt: 'top-secret' }),
+			headers: {},
+			platform
+		});
+
+		expect(res).toEqual({ status: 200, body: 'OK' });
+		expect(replayWrites).toEqual([{
+			topic: 'wh-tr-replay',
+			event: 'created',
+			data: { id: 'e1', amount: 50, projected: true }
+		}]);
+		expect(platform.published).toEqual([]);
+		close(ws, { platform });
+	});
+});
