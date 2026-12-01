@@ -384,7 +384,7 @@ export const _roomRegister = function room(config) {
 		? (ctx, args) => _runGuard((c) => guardFn(c, ...args), ctx)
 		: null;
 
-	const dataStream = live.stream(topicFn, async function roomInit(ctx, ...args) {
+	const roomInit = async function roomInit(ctx, ...args) {
 		// The pre-subscribe filter below already ran the guard for a wire
 		// subscribe (and stamped the ctx); this loader-stage run covers the
 		// paths with no filter - `.load()` and the stale-reload re-run.
@@ -395,7 +395,8 @@ export const _roomRegister = function room(config) {
 			try { await onJoin(ctx, ...args); } catch {}
 		}
 		return result;
-	}, {
+	};
+	const dataStream = live.stream(topicFn, roomInit, {
 		merge: mergeMode,
 		key: keyField,
 		alarm: alarmCfg,
@@ -631,6 +632,9 @@ export const _roomRegister = function room(config) {
 		}
 		: null;
 	if (roomGuardFilter) /** @type {any} */ (dataStream).__streamFilter = roomGuardFilter;
+	// Expose initFn on roomInit after stream registration so wrapper path
+	// propagation (__idempotencyPath, __rateLimitPath) and breaker checks see it.
+	/** @type {any} */ (roomInit).__wrappedFn = initFn;
 
 	// Whether the identity `key` is a member of the room at `topic` (logical,
 	// in `tenantId`'s scope) on this instance: it holds the membership a

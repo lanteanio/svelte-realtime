@@ -753,7 +753,10 @@ function _assertConfigShape(helperName, cfg, allowed, hints) {
  * user's cached result by sending the same key - a client-controlled key is not
  * an authz bypass. The `keyFrom` path is app-owned: encode `ctx.user` into the
  * returned key yourself for per-user idempotency, or omit it for a deliberately
- * shared slot. Anonymous callers are not identity-scoped (the key is used as-is).
+ * shared slot. Anonymous envelope keys are isolated into a separate segment
+ * from authenticated callers (while still shared among anonymous callers), and
+ * envelope keys containing ASCII control characters are rejected with
+ * `INVALID_REQUEST`.
  *
  * Only successful results are cached. A throwing handler aborts the slot so
  * the next caller re-runs. Reusing the same key with a DIFFERENT request
@@ -812,7 +815,8 @@ const _liveIdempotent = function idempotent(config, fn) {
 		}
 		if (!keyFrom) {
 			for (let i = 0; i < userKey.length; i++) {
-				if (userKey.charCodeAt(i) < 0x20) {
+				const c = userKey.charCodeAt(i);
+				if (c < 0x20 || c === 0x7F) {
 					throw new LiveError(
 						'INVALID_REQUEST',
 						'idempotencyKey must not contain control characters'
@@ -828,9 +832,11 @@ const _liveIdempotent = function idempotent(config, fn) {
 		// would receive the first's cached result - a cross-user leak / authz
 		// bypass. Folding a non-privileged 32-hex fingerprint of the authenticated
 		// user id into the key gives each user their own slot, and giving anonymous
-		// callers their own single-character segment ('a\0') keeps anonymous keys
-		// structurally disjoint from authenticated slots even if a client crafts a
-		// digest prefix. Legacy entries (old key shape) cold-miss once and age out.
+		// callers their own colon-delimited segment ('a:') keeps anonymous keys
+		// structurally disjoint from authenticated slots (index 1 is ':' rather
+		// than hex) without introducing NUL bytes into single-tenant anonymous
+		// keys stored in PostgreSQL TEXT columns. Legacy entries (old key shape)
+		// cold-miss once and age out.
 		// The caller's authenticated identity (null for anonymous). Folded into
 		// the envelope key for per-user slotting (below) and recorded under the
 		// user for `live.forget` right-to-erasure (further down).
@@ -839,17 +845,19 @@ const _liveIdempotent = function idempotent(config, fn) {
 		if (!keyFrom) {
 			scopedKey = uid !== null
 				? _fingerprintIdentity(uid) + '\0' + userKey
-				: 'a\0' + userKey;
+				: 'a:' + userKey;
 		}
 		// Namespace the cache key by registered RPC path so the same
-		// userKey across different RPCs lands in different slots, then by the
-		// connection's tenant (when one is resolved) so the same key under two
-		// tenants can NEVER share a slot - the framework auto-scopes the security
-		// boundary; the app's keyFrom no longer has to encode the tenant. The
-		// tenant segment is first and `\0`-delimited (a validated tenant id has no
-		// `\0`), so it stays unambiguous. Null tenant -> unchanged.
+		// userKey across different RPCs lands in different slots (always carrying
+		// a leading `rpc:` prefix so even an unstamped wrapper cannot collide with
+		// a `<tenantId>\0...` tenanted slot), then by the connection's tenant
+		// (when one is resolved) so the same key under two tenants can NEVER share
+		// a slot - the framework auto-scopes the security boundary; the app's
+		// keyFrom no longer has to encode the tenant. The tenant segment is first
+		// and `\0`-delimited (a validated tenant id has no `\0` or `:`), so it
+		// stays unambiguous. Null tenant -> unchanged.
 		const path = /** @type {any} */ (wrapper).__idempotencyPath;
-		const key = _tenantKey(ctx.tenantId, path ? 'rpc:' + path + ':' + scopedKey : scopedKey);
+		const key = _tenantKey(ctx.tenantId, (path ? 'rpc:' + path + ':' : 'rpc::') + scopedKey);
 		// Fingerprint the request payload so a replayed key carrying a DIFFERENT
 		// body is rejected, not silently answered with the first call's result.
 		const fp = _fingerprintArgs(args);

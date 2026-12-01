@@ -11644,8 +11644,8 @@ describe('live.idempotent()', () => {
 
 		// Two distinct cache keys: each handler ran exactly once.
 		expect(acquireCalls).toEqual([
-			'rpc:iso/private:a\0abc',
-			'rpc:iso/public:a\0abc'
+			'rpc:iso/private:a:abc',
+			'rpc:iso/public:a:abc'
 		]);
 		expect(platform.sent[0].data.data).toEqual({ from: 'private', secret: 'do-not-leak' });
 		expect(platform.sent[1].data.data).toEqual({ from: 'public' });

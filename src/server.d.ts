@@ -2283,8 +2283,10 @@ export namespace live {
 	 * the caller's authenticated identity, so one user can never receive another
 	 * user's cached result by sending the same key. The `keyFrom` path is
 	 * app-owned: encode `ctx.user` into the returned key yourself for per-user
-	 * idempotency, or omit it for a deliberately shared slot. Anonymous callers
-	 * are not identity-scoped (the key is used as-is).
+	 * idempotency, or omit it for a deliberately shared slot. Anonymous envelope
+	 * keys are isolated into a separate segment from authenticated callers (still
+	 * shared among anonymous callers), and envelope keys containing ASCII control
+	 * characters are rejected with `INVALID_REQUEST`.
 	 *
 	 * Only successful results are cached. A throwing handler aborts the slot
 	 * so the next caller re-runs. Reusing the same key with a DIFFERENT request
