@@ -1,0 +1,528 @@
+// Binary smooth commands against a real adapter: a client that advertised
+// `wire.ingress:1` binds a destination with an `ingress-bind` control frame and
+// then sends `0x03` frames for it. The bind target is client input, so the route
+// may run only a smooth command handler, and a command it runs goes through the
+// chain a JSON fire-and-forget frame from the same socket goes through: the
+// message hook's platform transform, beforeExecute and onError, then middleware,
+// guards, admission and rate limits. Raw sockets send the frames byte for byte;
+// the last test drives the shipped clients.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import * as smooth from 'svelte-adapter-uws/plugins/smooth';
+import {
+	live, message, createMessage, handleRpc, close, __register, _setSmoothRuntime, _resetSmooth,
+	LiveError, setOperationalEventSink
+} from '../src/server.js';
+import { configureRpc } from '../src/server/rpc-admission.js';
+import { _smoothTopics } from '../src/server/smooth.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
+
+const smoothUrl = new URL(import.meta.resolve('svelte-adapter-uws/plugins/smooth'));
+const { buildBinaryFrame } = await import(new URL('../../runtime/wire.js', smoothUrl).href);
+const { encodeSmoothCommandBatch } = await import(new URL('./codec.js', smoothUrl).href);
+
+const REFUSED = 'smooth.command.frame-refused';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(check, what, timeout = 5000) {
+	const end = Date.now() + timeout;
+	for (;;) {
+		const value = check();
+		if (value) return value;
+		if (Date.now() > end) throw new Error('Timed out waiting for ' + what);
+		await sleep(5);
+	}
+}
+
+let server, sockets, events, unsink, serial = 0;
+
+beforeEach(() => {
+	sockets = [];
+	events = [];
+	unsink = setOperationalEventSink((record) => { events.push(record); });
+});
+
+afterEach(async () => {
+	for (const ws of sockets) { try { ws.close(); } catch { /* already closed */ } }
+	await server?.close();
+	server = null;
+	unsink();
+	_resetSmooth();
+	_setSmoothRuntime(null);
+	live.rateLimits(null);
+	configureRpc(null);
+	resetRuntimeEnv();
+	vi.restoreAllMocks();
+});
+
+const refusals = () => events.filter((e) => e.event === REFUSED);
+
+/**
+ * Start a real adapter test server. `hook` is a message hook, or 'handleRpc'
+ * for a hook that hands JSON frames to handleRpc itself with the server platform.
+ */
+async function start(hook = message, extra = {}) {
+	const handler = { close, ...extra };
+	handler.message = hook === 'handleRpc'
+		? (ws, ctx) => { if (!ctx.isBinary && ctx.msg === undefined) handleRpc(ws, ctx.data, server.platform); }
+		: hook;
+	server = await createTestServer({ handler });
+	_setSmoothRuntime(smooth);
+}
+
+/** Declare a smooth export and register its sync and command paths. */
+function declare(extra = {}) {
+	const name = 'ingress' + ++serial;
+	const applied = [];
+	const shape = live.smooth({
+		topic: (ctx, room) => name + ':' + room,
+		topicArgs: 1,
+		tickMs: 20,
+		initial: { x: 0 },
+		apply: (state, cmd) => { applied.push(cmd); return { x: state.x + (cmd.dx || 0) }; },
+		...extra
+	});
+	const sync = name + '/shape/__smooth/sync';
+	const command = name + '/shape/__smooth/command';
+	__register(sync, shape.__smoothSync, name);
+	__register(command, shape.__smoothCommand, name);
+	return { name, applied, sync, command };
+}
+
+/** A raw WebSocket client that speaks the frames by hand. */
+async function connect({ ingress = true } = {}) {
+	const ws = new WebSocket(server.wsUrl);
+	ws.binaryType = 'arraybuffer';
+	sockets.push(ws);
+	const json = [];
+	ws.addEventListener('message', (e) => {
+		if (typeof e.data === 'string') { try { json.push(JSON.parse(e.data)); } catch { /* not JSON */ } }
+	});
+	await new Promise((resolve, reject) => {
+		ws.addEventListener('open', resolve, { once: true });
+		ws.addEventListener('error', reject, { once: true });
+	});
+	if (ingress) {
+		ws.send(JSON.stringify({ type: 'hello', caps: ['wire.ingress:1'] }));
+		await until(() => json.some((m) => m.type === 'ingress-ok'), 'ingress-ok');
+	}
+	let seq = 0;
+	return {
+		ws,
+		json,
+		async rpc(path, args = []) {
+			const id = 'r' + ++seq;
+			ws.send(JSON.stringify({ rpc: path, id, args }));
+			return (await until(() => json.find((m) => m.topic === '__rpc' && m.event === id), 'the reply to ' + path)).data;
+		},
+		fire(path, args = []) {
+			ws.send(JSON.stringify({ rpc: path, args }));
+		},
+		async bind(id, target) {
+			ws.send(JSON.stringify({ type: 'ingress-bind', id, kind: 'smooth.command:1', target }));
+			await until(() => json.some((m) => m.type === 'ingress-bound' && m.id === id), 'ingress-bound ' + id);
+		},
+		command(id, batch) {
+			ws.send(buildBinaryFrame(1, id, ++seq, encodeSmoothCommandBatch(batch)));
+		}
+	};
+}
+
+describe('the binary command route runs only smooth command handlers', () => {
+	it('does not run a plain RPC bound by the three-frame sequence', async () => {
+		await start();
+		const runs = [];
+		__register('probe/effect', live((ctx, ...args) => { runs.push(args); }));
+		const shape = declare();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		// Exactly the bytes of the frame sequence: hello, ingress-bind, then a
+		// 0x03 frame for id 1 carrying an empty command batch.
+		await c.bind(1, { path: 'probe/effect', room: [] });
+		const mark = c.json.length;
+		c.ws.send(new Uint8Array([0x03, 0x01, 0x01, 0x00, 0x00]));
+		// Frames are handled in order: once a later valid command applies, the
+		// refused one has been handled.
+		await c.bind(2, { path: shape.command, room: ['r1'] });
+		c.command(2, [{ id: 1, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'the valid command');
+		await sleep(60);
+		expect(runs).toEqual([]);
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+		// No answer of any kind on the wire for the refused frame.
+		expect(c.json.slice(mark).filter((m) => m.topic === '__rpc' || (m.type !== undefined && m.type !== 'ingress-bound'))).toEqual([]);
+		expect(refusals()).toHaveLength(1);
+		expect(refusals()[0].attributes).toMatchObject({ reason: 'handler', refused: 1 });
+	});
+
+	const targets = [
+		['a plain RPC with leading arguments', () => ({ path: 'probe/effect', room: ['a', 1] }), 'handler'],
+		['a path with the command suffix that smooth did not register', () => ({ path: 'probe/x/__smooth/command', room: ['r1'] }), 'handler'],
+		['the smooth sync handler', (shape) => ({ path: shape.sync, room: ['r1'] }), 'handler'],
+		['a stream', () => ({ path: 'probe/feed', room: [] }), 'handler'],
+		['an unknown path', () => ({ path: 'probe/nothing-here', room: [] }), 'handler'],
+		['a target without a path', () => ({ room: ['r1'] }), 'target'],
+		['a target whose path is not a valid RPC path', () => ({ path: '../probe/effect', room: [] }), 'target'],
+		['a target whose room is not an array', (shape) => ({ path: shape.command, room: 'r1' }), 'target']
+	];
+	it.each(targets)('runs nothing for %s', async (_label, target, reason) => {
+		await start();
+		const runs = [];
+		let loads = 0;
+		__register('probe/effect', live((ctx, ...args) => { runs.push(args); }));
+		__register('probe/x/__smooth/command', live.volatile((ctx, ...args) => { runs.push(args); }));
+		__register('probe/feed', live.stream('probe-feed', async () => { loads++; return []; }));
+		const shape = declare();
+		const other = declare();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, target(other));
+		await c.bind(2, { path: shape.command, room: ['r1'] });
+		const mark = c.json.length;
+		c.command(1, [{ id: 1, cmd: { dx: 100 } }]);
+		c.command(2, [{ id: 1, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'the valid command');
+		await sleep(60);
+		expect(runs).toEqual([]);
+		expect(loads).toBe(0);
+		expect(other.applied).toEqual([]);
+		expect(_smoothTopics.has(other.name + ':r1')).toBe(false);
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+		expect(c.json.slice(mark).filter((m) => m.topic === '__rpc' || (m.type !== undefined && m.type !== 'ingress-bound'))).toEqual([]);
+		expect(refusals()).toHaveLength(1);
+		expect(refusals()[0].attributes.reason).toBe(reason);
+	});
+
+	it('refuses a command from a socket that no message hook has served yet', async () => {
+		await start();
+		const shape = declare();
+		const c = await connect();
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		c.command(1, [{ id: 1, cmd: { dx: 5 } }]);
+		await until(() => refusals().length === 1, 'the refusal');
+		// Once a JSON frame of this socket went through the hook, the same
+		// binding runs commands.
+		await c.rpc(shape.sync, ['r1']);
+		c.command(1, [{ id: 2, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'the command after the sync');
+		await sleep(60);
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+		expect(refusals()[0].attributes).toMatchObject({ reason: 'connection', refused: 1 });
+	});
+
+	it('refuses a command at exactly the nesting depth the JSON lane refuses', async () => {
+		await start();
+		const shape = declare();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		// Inside { rpc, args: ['r1', [{ id, cmd }]] } the cmd object sits at
+		// depth 5, so `levels` wrappers put its innermost object at 5 + levels;
+		// the default bound is 64.
+		const nest = (levels, mark) => { let v = { dx: 1, mark }; for (let i = 0; i < levels; i++) v = { d: v }; return v; };
+		const depthOf = (v) => (v !== null && typeof v === 'object' ? 1 + Math.max(0, ...Object.values(v).map(depthOf)) : 0);
+		c.fire(shape.command, ['r1', [{ id: 1, cmd: nest(59, 'json-64') }]]);
+		await until(() => shape.applied.length === 1, 'the JSON command at depth 64');
+		c.fire(shape.command, ['r1', [{ id: 2, cmd: nest(60, 'json-65') }]]);
+		c.command(1, [{ id: 3, cmd: nest(59, 'binary-64') }]);
+		await until(() => shape.applied.length === 2, 'the binary command at depth 64');
+		c.command(1, [{ id: 4, cmd: nest(60, 'binary-65') }]);
+		c.command(1, [{ id: 5, cmd: { dx: 1, mark: 'last' } }]);
+		await until(() => shape.applied.length === 3, 'the last command');
+		await sleep(60);
+		expect(shape.applied.map(depthOf)).toEqual([60, 60, 1]);
+		expect(JSON.stringify(shape.applied)).not.toContain('-65');
+		expect(refusals()).toHaveLength(1);
+		expect(refusals()[0].attributes.reason).toBe('depth');
+	});
+
+	it('reports refused frames at most once a minute, with the count', async () => {
+		let shift = 0;
+		setRuntimeEnv({ clock: { monotonic: () => performance.now() + shift } });
+		await start();
+		__register('probe/effect', live(() => {}));
+		const shape = declare();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: 'probe/effect', room: [] });
+		await c.bind(2, { path: shape.command, room: ['r1'] });
+		for (let i = 0; i < 50; i++) c.command(1, []);
+		c.command(2, [{ id: 1, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'the valid command');
+		await sleep(30);
+		expect(refusals()).toHaveLength(1);
+		expect(refusals()[0].attributes.refused).toBe(1);
+		expect(refusals()[0]).toMatchObject({ severity: 'warn', component: 'server.smooth' });
+		expect(JSON.stringify(refusals()[0].attributes)).not.toContain('probe/effect');
+		shift += 61000;
+		c.command(1, []);
+		await until(() => refusals().length === 2, 'the next report');
+		expect(refusals()[1].attributes.refused).toBe(50);
+	});
+});
+
+describe('a binary command runs the chain of a JSON fire-and-forget frame', () => {
+	it('stops at a refusing beforeExecute before anything is enqueued', async () => {
+		let refuse = true;
+		const seen = [];
+		await start(createMessage({
+			beforeExecute(ws, path) {
+				if (!path.endsWith('/__smooth/command')) return;
+				seen.push(path);
+				if (refuse) throw new LiveError('FORBIDDEN', 'not now');
+			}
+		}));
+		const shape = declare();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		c.command(1, [{ id: 1, cmd: { dx: 100 } }]);
+		c.fire(shape.command, ['r1', [{ id: 2, cmd: { dx: 50 } }]]);
+		await until(() => seen.length === 2, 'both refusals');
+		refuse = false;
+		c.command(1, [{ id: 3, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'the allowed command');
+		await sleep(60);
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+		expect(refusals()).toEqual([]);
+	});
+
+	it('hands beforeExecute the socket, path and arguments of the JSON frame', async () => {
+		const calls = [];
+		await start(createMessage({
+			beforeExecute(ws, path, args) {
+				if (path.endsWith('/__smooth/command')) calls.push({ ws, path, args: structuredClone(args) });
+			}
+		}));
+		const shape = declare();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		const batch = [{ id: 1, cmd: { dx: 2, tag: 'same' } }];
+		c.fire(shape.command, ['r1', batch]);
+		await until(() => calls.length === 1, 'the JSON frame');
+		c.command(1, batch);
+		await until(() => calls.length === 2, 'the binary frame');
+		expect(calls[1].ws).toBe(calls[0].ws);
+		expect(calls[1].path).toBe(calls[0].path);
+		expect(calls[1].args).toEqual(calls[0].args);
+		expect(calls[1].args).toEqual(['r1', batch]);
+	});
+
+	it('limits a burst of 200 binary frames the way it limits 200 JSON frames', async () => {
+		// Admission bounds are off so only the limiter decides.
+		configureRpc({ perConnectionConcurrent: 0, perConnectionQueue: 0 });
+		const budgets = new Map();
+		const offered = new Map();
+		await start(createMessage({
+			beforeExecute(ws, path) {
+				if (!path.endsWith('/__smooth/command')) return;
+				offered.set(ws, (offered.get(ws) || 0) + 1);
+				const left = budgets.has(ws) ? budgets.get(ws) : 10;
+				budgets.set(ws, left - 1);
+				if (left <= 0) throw new LiveError('RATE_LIMITED', 'Too many requests');
+			}
+		}));
+		const reached = new Map();
+		const shape = declare({ guard: (ctx) => { reached.set(ctx.ws, (reached.get(ctx.ws) || 0) + 1); } });
+		async function burst(lane, room) {
+			const c = await connect();
+			await c.rpc(shape.sync, [room]);
+			await c.bind(1, { path: shape.command, room: [room] });
+			// The sync ran the guard once for this socket, so it is the newest key.
+			const socket = [...reached.keys()].at(-1);
+			const before = reached.get(socket);
+			for (let i = 1; i <= 200; i++) {
+				const batch = [{ id: i, cmd: { dx: 1 } }];
+				if (lane === 'json') c.fire(shape.command, [room, batch]);
+				else c.command(1, batch);
+			}
+			await until(() => offered.get(socket) === 200 || reached.get(socket) - before >= 200, 'the burst on the ' + lane + ' lane');
+			await sleep(30);
+			return { offered: offered.get(socket) || 0, ran: reached.get(socket) - before };
+		}
+		const json = await burst('json', 'a');
+		const binary = await burst('binary', 'b');
+		expect(json).toEqual({ offered: 200, ran: 10 });
+		expect(binary).toEqual(json);
+	});
+
+	it('applies live.rateLimits to binary frames', async () => {
+		configureRpc({ perConnectionConcurrent: 0, perConnectionQueue: 0 });
+		const shape = declare();
+		live.rateLimits({ overrides: { [shape.command]: { points: 3, window: 60000 } } });
+		await start();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		for (let i = 1; i <= 20; i++) c.command(1, [{ id: i, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length >= 3, 'the allowed commands');
+		await sleep(120);
+		expect(shape.applied).toHaveLength(3);
+	});
+
+	it('reports a failure to onError and runs on the transformed platform', async () => {
+		const failures = [];
+		const platforms = [];
+		const transform = (p) => { const t = Object.create(p); t.lane = 'transformed'; return t; };
+		await start(createMessage({ platform: transform, onError: (path, error, ctx) => { failures.push({ path, error, ctx }); } }));
+		const shape = declare({
+			guard: (ctx, room) => {
+				platforms.push(ctx.platform);
+				if (room === 'boom') throw new Error('guard failed');
+			}
+		});
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: shape.command, room: ['boom'] });
+		await c.bind(2, { path: shape.command, room: ['r1'] });
+		c.command(1, [{ id: 1, cmd: { dx: 9 } }]);
+		c.command(2, [{ id: 2, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'the valid command');
+		await until(() => failures.length === 1, 'the onError report');
+		expect(failures[0].path).toBe(shape.command);
+		expect(failures[0].error.message).toBe('guard failed');
+		expect(failures[0].ctx.platform.lane).toBe('transformed');
+		expect(platforms).toHaveLength(3);
+		expect(platforms.every((p) => p.lane === 'transformed')).toBe(true);
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+	});
+
+	it('runs nothing when the platform transform throws for the frame', async () => {
+		let broken = false;
+		await start(createMessage({ platform: (p) => { if (broken) throw new Error('transform failed'); return p; } }));
+		const shape = declare();
+		const c = await connect();
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		broken = true;
+		c.command(1, [{ id: 1, cmd: { dx: 9 } }]);
+		await until(() => refusals().length === 1, 'the refusal');
+		broken = false;
+		c.command(1, [{ id: 2, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'the next command');
+		await sleep(60);
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+		expect(refusals()[0].attributes.reason).toBe('platform');
+	});
+
+	it('runs every client-reachable frame kind through the hook options', async () => {
+		const seen = new Set();
+		const ran = [];
+		await start(createMessage({
+			beforeExecute(ws, path) {
+				seen.add(path);
+				throw new LiveError('FORBIDDEN', 'refused');
+			}
+		}));
+		__register('probe/call', live(() => { ran.push('call'); }));
+		__register('probe/fire', live.volatile(() => { ran.push('fire'); }));
+		__register('probe/batched', live(() => { ran.push('batched'); }));
+		__register('probe/stream', live.stream('probe:stream', () => { ran.push('stream'); return []; }));
+		__register('probe/bin', live.binary(() => { ran.push('bin'); }));
+		__register('probe/up', live.upload(async () => { ran.push('up'); }));
+		const shape = declare();
+		const c = await connect();
+		c.ws.send(JSON.stringify({ rpc: 'probe/call', id: 'c1', args: [] }));
+		c.fire('probe/fire');
+		c.ws.send(JSON.stringify({ batch: [{ rpc: 'probe/batched', id: 'b1', args: [] }] }));
+		c.ws.send(JSON.stringify({ rpc: 'probe/stream', id: 's1', stream: true, args: [] }));
+		const header = new TextEncoder().encode(JSON.stringify({ rpc: 'probe/bin', id: 'n1' }));
+		const binaryRpc = new Uint8Array(3 + header.length + 2);
+		new DataView(binaryRpc.buffer).setUint16(1, header.length);
+		binaryRpc.set(header, 3);
+		c.ws.send(binaryRpc);
+		const args = new TextEncoder().encode(JSON.stringify({ rpc: 'probe/up', args: [] }));
+		const upload = new Uint8Array(12 + args.length);
+		const view = new DataView(upload.buffer);
+		view.setUint8(0, 0x01);
+		view.setUint8(1, 0x03);
+		view.setUint32(2, 7, false);
+		view.setUint32(6, 0, false);
+		view.setUint16(10, args.length, false);
+		upload.set(args, 12);
+		c.ws.send(upload);
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		c.command(1, [{ id: 1, cmd: { dx: 1 } }]);
+		const paths = ['probe/call', 'probe/fire', 'probe/batched', 'probe/stream', 'probe/bin', 'probe/up', shape.command];
+		await until(() => paths.every((p) => seen.has(p)), 'beforeExecute to see every frame kind');
+		await sleep(60);
+		expect(ran).toEqual([]);
+		expect(shape.applied).toEqual([]);
+	});
+});
+
+describe('a correct client keeps its binary commands', () => {
+	it.each(['message', 'createMessage', 'handleRpc'])('applies binary commands after the JSON sync with the %s hook', async (kind) => {
+		const transform = (p) => { const t = Object.create(p); t.lane = 'transformed'; return t; };
+		await start(kind === 'message' ? message : kind === 'createMessage' ? createMessage({ platform: transform, onError() {} }) : 'handleRpc');
+		const platforms = [];
+		const shape = declare({ guard: (ctx) => { platforms.push(ctx.platform); } });
+		const c = await connect();
+		const reply = await c.rpc(shape.sync, ['r1']);
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		c.command(1, [{ id: 1, cmd: { dx: 1 } }]);
+		c.command(1, [{ id: 2, cmd: { dx: 2 } }, { id: 3, cmd: { dx: 3 } }]);
+		await until(() => shape.applied.length === 3, 'the commands');
+		await until(() => c.json.some((m) => m.event === 'ack' && m.data?.id === 3 && m.data?.state?.x === 6), 'the acknowledgement');
+		expect(reply.ok).toBe(true);
+		expect(refusals()).toEqual([]);
+		expect(platforms).toHaveLength(3);
+		// ctx.platform is a per-call view over the platform the call ran with.
+		const base = platforms.map((p) => Object.getPrototypeOf(p));
+		if (kind === 'createMessage') expect(platforms.every((p) => p.lane === 'transformed')).toBe(true);
+		else expect(base[1]).toBe(base[0]);
+		if (kind === 'handleRpc') expect(base[1]).toBe(server.platform);
+	});
+
+	it('keeps the shipped clients on the binary lane without a refusal, across a reconnect', async () => {
+		const Native = globalThis.WebSocket;
+		const binarySends = [];
+		globalThis.WebSocket = class extends Native {
+			send(data) {
+				if (typeof data !== 'string') binarySends.push(new Uint8Array(data.buffer ?? data)[0]);
+				super.send(data);
+			}
+		};
+		const serverSockets = [];
+		let conn, channel;
+		try {
+			await start(createMessage({ onError() {} }), { open(ws) { serverSockets.push(ws); } });
+			const shape = declare();
+			const { connect: connectAdapter } = await import('svelte-adapter-uws/client');
+			const realtimeClient = await import('../src/client.js');
+			const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
+			conn = connectAdapter({ url: server.wsUrl, reconnectInterval: 20, maxReconnectInterval: 50 });
+			let syncs = 0;
+			const commandRpc = realtimeClient.__rpc(shape.command);
+			const syncRpc = realtimeClient.__rpc(shape.sync);
+			channel = createSmoothChannel({
+				apply: (state, cmd) => ({ x: state.x + cmd.dx }),
+				initial: { x: 0 },
+				transport: {
+					sendCommand: (batch) => commandRpc.fireAndForget('r1', batch),
+					sync: async () => { const reply = await syncRpc('r1'); syncs++; return reply; },
+					ingress: { path: shape.command, room: ['r1'] }
+				}
+			});
+			async function drive(count) {
+				for (let i = 0; i < count; i++) { channel.command({ dx: 1 }); await sleep(10); }
+			}
+			await drive(40);
+			await until(() => shape.applied.length === 40, 'the first 40 commands');
+			const firstBinary = binarySends.filter((b) => b === 0x03).length;
+			expect(firstBinary).toBeGreaterThan(0);
+			// The server drops the socket; the client reconnects on a new one.
+			serverSockets[0].end(1012, 'restart');
+			await until(() => serverSockets.length === 2 && syncs >= 2, 'the reconnect and its sync');
+			await drive(40);
+			await until(() => shape.applied.length === 80, 'the commands after the reconnect');
+			expect(binarySends.filter((b) => b === 0x03).length).toBeGreaterThan(firstBinary);
+			expect(refusals()).toEqual([]);
+		} finally {
+			channel?.destroy();
+			conn?.close();
+			globalThis.WebSocket = Native;
+		}
+	}, 20000);
+});

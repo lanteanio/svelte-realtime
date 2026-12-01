@@ -147,6 +147,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Fixed behavior; such a handler is limited by its own limiter only, not also by the registry default, and an idempotency key recorded inside a breaker before the upgrade is not found after it.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: binary smooth command authorization.** A binary smooth command frame runs only a smooth command handler and goes through the same chain as the JSON command call from that connection, including the message hook's platform transform, `beforeExecute` and `onError`; a client could previously bind any registered RPC and call it with chosen leading arguments past `beforeExecute`.
+  - **Affects:** Applications that declare a `live.smooth()` export and gate calls in `beforeExecute`, `onError` or a `createMessage` platform transform.
+  - **Action:** None; gates that an application runs in its own message hook before realtime's never see binary frames and belong in `beforeExecute`.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Fixed behavior; a binary frame bound to anything but a smooth command handler, or sent before any frame of its connection reached the message hook, runs nothing and is reported as `smooth.command.frame-refused`; the shipped client sends neither.
+  - **Detail:** [Fixed engineering detail](#fixed).
 
 <!-- consumer-release-summary:end -->
 
@@ -204,6 +210,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Browser streams fold live events into a pending display in arrival order and keep the published snapshot stable. A cursor stream batches up to 256 samples or until an arrival sees a 100 ms wait. It then merges samples immediately until rendering resumes. Each stream also publishes after 1,024 arrivals in a microtask. A `jitterMs` hold flushes at its deadline or at 1,024 events. An opening event estimated above 4 MiB flushes immediately. A rolled delay of at least 100 ms enforces the estimate throughout. Shorter delays use the count and the adapter's per-message limit until a clock check on the first successor or every 16 arrivals after it observes a 100 ms wait, when the client charges the backlog and subsequent arrivals against the same byte budget. A truncated replay clears the remaining jitter hold before refetch.
 
+
+- The binary smooth command route (ingress kind `smooth.command:1`) ran the path in the client's bind target as a fire-and-forget call without the message hook's options, so any registered non-stream RPC could be called over it with client-chosen leading arguments, past `beforeExecute` and `onError` and on the untransformed platform. The route now runs only the command handlers `live.smooth()` creates, checked on the resolved function before admission, the module guard and `beforeExecute`; an unknown path, any other handler, a target that is not a valid path with an array of room arguments, and a command nested deeper than the envelope depth cap of the JSON lane run nothing. An accepted command runs as the fire-and-forget call a JSON command frame from the same connection makes: `handleRpc` records per connection the platform and options its message hook passed, plus the platform transform of a `createMessage` hook, which is applied again for each binary frame, and the route runs with that record. A connection without one, none of whose frames a message hook has served, is refused. Refused frames get no answer on the wire; the operational event `smooth.command.frame-refused` reports them at most once a minute per process, with the reason and a count. The shipped smooth client sends its JSON sync before its first binary command on every connection, so it is never refused.
 
 ## [0.6.0-next.92] - 2026-11-06
 

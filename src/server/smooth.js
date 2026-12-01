@@ -13,7 +13,9 @@ import { createInterestState, targetDelayMs } from './interest.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
 import { createRttTracker } from './rtt.js';
 import { createMonotonicClock } from './monoclock.js';
-import { _executeVolatileRpc } from './dispatch.js';
+import { _executeIngressRpc } from './dispatch.js';
+import { _validPathRe } from './validate.js';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 
@@ -71,14 +73,58 @@ let _smoothSpecifier = _SMOOTH_PLUGIN_SPECIFIER;
 // before any client binds.
 let _ingressRouteRegistered = false;
 
+// The command handlers `live.smooth()` creates. The binary command route runs
+// a handler only when it is in this set: the bind target that names the path is
+// client input, so the path is checked against what smooth created, never by
+// its spelling.
+/** @type {WeakSet<Function>} */
+const _smoothCommandHandlers = new WeakSet();
+
+/** @param {any} fn */
+function _acceptSmoothCommand(fn) {
+	if (_smoothCommandHandlers.has(fn)) return true;
+	_refuseCommandFrame('handler');
+	return false;
+}
+
+// Refused binary command frames are reported at most once a minute per
+// process, with the number refused since the previous report: a client that
+// sends refused frames in a loop cannot flood the log. The report names the
+// reason only; the path and room are client input.
+const _REFUSED_REPORT_INTERVAL_MS = 60000;
+let _refusedFrames = 0;
+let _refusedReportedAt = -Infinity;
+
+/** @param {'target' | 'connection' | 'depth' | 'platform' | 'handler'} reason */
+function _refuseCommandFrame(reason) {
+	_refusedFrames++;
+	const at = monotonicNow();
+	if (at - _refusedReportedAt < _REFUSED_REPORT_INTERVAL_MS) return;
+	_refusedReportedAt = at;
+	const refused = _refusedFrames;
+	_refusedFrames = 0;
+	emitOperationalEvent({
+		source: 'svelte-realtime',
+		component: 'server.smooth',
+		event: 'smooth.command.frame-refused',
+		severity: 'warn',
+		dataClass: 'operational',
+		message: 'A binary smooth command frame was refused; nothing ran for it.',
+		attributes: { reason, refused, help: 'https://svti.me/smooth' }
+	});
+}
+
 /**
  * Register the smooth command ingress route with the adapter, if the loaded
  * runtime exposes the ingress surface (an adapter older than the ingress
  * feature simply lacks it, and the client then stays on the JSON command path -
  * no ack, no binary, no loss). Decode turns a `0x03` payload back into the
- * `Array<{id,cmd}>` batch; route replays it through the SAME volatile-RPC
- * executor the JSON path uses, so guards, `wire.command.unpack`, ownership,
- * cross-node relay, and `authority.enqueue(key, batch)` all run identically.
+ * `Array<{id,cmd}>` batch. The route runs it as the fire-and-forget call a JSON
+ * command frame from the same connection makes: the connection's message hook
+ * options and platform, guards, middleware, rate limits, `wire.command.unpack`,
+ * ownership, cross-node relay and `authority.enqueue(key, batch)`. The bind
+ * target is client input; anything but a smooth command handler runs nothing,
+ * and no refusal is answered on the wire.
  * @param {any} rt - the loaded adapter smooth plugin module
  */
 function _registerSmoothIngress(rt) {
@@ -91,9 +137,14 @@ function _registerSmoothIngress(rt) {
 		decode: (payload, schemaVersion) => rt.decodeSmoothCommandBatch(payload, schemaVersion),
 		route: (ws, target, batch, platform) => {
 			// target = { path: '<module>/<name>/__smooth/command', room: [...roomArgs] }.
-			if (!ws || !target || typeof target.path !== 'string') return;
-			const room = Array.isArray(target.room) ? target.room : [];
-			_executeVolatileRpc(ws, { rpc: target.path, args: [...room, batch] }, platform);
+			if (!ws || target === null || typeof target !== 'object' || typeof target.path !== 'string' ||
+				!_validPathRe.test(target.path) || (target.room !== undefined && !Array.isArray(target.room))) {
+				_refuseCommandFrame('target');
+				return;
+			}
+			const args = target.room === undefined ? [batch] : [...target.room, batch];
+			const refused = _executeIngressRpc(ws, platform, target.path, args, _acceptSmoothCommand);
+			if (refused !== null) _refuseCommandFrame(refused);
 		}
 	});
 }
@@ -470,6 +521,8 @@ export function _resetSmooth() {
 	}
 	_smoothTopics.clear();
 	_smoothSeqFloor = 0;
+	_refusedFrames = 0;
+	_refusedReportedAt = -Infinity;
 }
 
 /**
@@ -3861,6 +3914,8 @@ export const _smoothRegister = function smooth(config) {
 		}
 		if ((!cluster || _smoothOwnerValid(rec)) && rec.authority.enqueue(key, batch)) _armSmoothTick(rec);
 	});
+	// The binary command route accepts this handler and no other function.
+	_smoothCommandHandlers.add(smoothExport.__smoothCommand);
 
 	// Report (or clear) a subscriber's area-of-interest center - the optional
 	// `smooth-center` override for a spectator / free-cam whose view is not its own

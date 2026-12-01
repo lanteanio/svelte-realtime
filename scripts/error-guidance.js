@@ -529,6 +529,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. `onShutdown` handlers still run and receive the drain outcome; the adapter `SHUTDOWN_TIMEOUT` is the hard cap.',
 		nextAction: 'Find long-running handlers, or raise `drainMs` while keeping it below the adapter shutdown timeout. Make interrupted work safe to retry, for example with `live.idempotent`.'
 	}),
+	'smooth.command.frame-refused': Object.freeze({
+		cause: 'A client sent a binary smooth command frame that the server will not run. The `reason` attribute says why: `target` (the bound destination is not a valid path with an array of room arguments), `handler` (the path is not a smooth command handler, including unknown paths), `connection` (no frame of this connection has been served by the message hook yet, so its options are unknown), `depth` (nested deeper than the JSON lane accepts) or `platform` (the message hook platform transform threw).',
+		consequence: 'Nothing runs for the frame and the client gets no answer, the same as for a refused fire-and-forget call. The event is emitted at most once a minute per process; `refused` counts the frames refused since the previous event.',
+		automaticRecovery: 'None needed. The shipped client binds only command handlers and sends its JSON sync before its first binary command, so it never meets these refusals; later frames are judged one by one.',
+		nextAction: 'Steady `handler`, `target` or `depth` refusals come from a client other than the shipped one sending crafted frames; the refusal already stops them, and connections that should not exist belong in the adapter upgrade or authentication hook. Fix a `platform` refusal in the `platform` callback given to `createMessage`.'
+	}),
 	'upload.execution.failed': Object.freeze({
 		cause: 'A `live.upload` handler, its guard, `beforeExecute`, or a middleware throws something that is not a LiveError, including a middleware that returns without calling `next()` or a failure envelope.',
 		consequence: 'The upload fails. The client gets INTERNAL_ERROR with a generic message, queued chunk bytes are released, and the upload stream is aborted. The `onError` option, if set, receives the error.',

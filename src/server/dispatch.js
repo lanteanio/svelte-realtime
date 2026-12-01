@@ -364,6 +364,34 @@ const _protocolSignaled = new WeakSet();
  */
 const _protocolAdvertisement = new WeakMap();
 
+/**
+ * What the JSON lane of each connection last ran with: the platform and options
+ * handleRpc received from the message hook that serves the connection, and that
+ * hook's platform transform when createMessage built it. A binary ingress frame
+ * reaches realtime from the adapter without passing a message hook, so it runs
+ * with this record; a connection without one has never had a frame served by a
+ * hook, and its ingress frames run nothing. Keyed by ws, GC'd with the socket.
+ * @type {WeakMap<object, { platform: any, options: any, transform: ((p: any) => any) | null }>}
+ */
+const _rpcLanes = new WeakMap();
+
+/**
+ * @param {object} ws
+ * @param {any} platform
+ * @param {any} options
+ * @param {((p: any) => any) | null} transform
+ */
+function _noteRpcLane(ws, platform, options, transform) {
+	const lane = _rpcLanes.get(ws);
+	if (lane === undefined) {
+		_rpcLanes.set(ws, { platform, options, transform });
+	} else if (lane.platform !== platform || lane.options !== options || lane.transform !== transform) {
+		lane.platform = platform;
+		lane.options = options;
+		lane.transform = transform;
+	}
+}
+
 /** @param {object} ws */
 function _protocolMismatch(ws) {
 	const policy = state.serverProtocolPolicy;
@@ -643,6 +671,22 @@ export function _unknownPathReply(ws, path) {
  * @returns {boolean} true if the message was an RPC request
  */
 export function handleRpc(ws, data, platform, options) {
+	return _handleRpc(ws, data, platform, options, null);
+}
+
+/**
+ * handleRpc with the platform transform of the createMessage hook that called
+ * it (null otherwise), recorded with the platform and options for the binary
+ * ingress frames of the same connection.
+ * @param {any} ws
+ * @param {ArrayBuffer} data
+ * @param {import('svelte-adapter-uws').Platform} platform
+ * @param {any} options
+ * @param {((p: any) => any) | null} transform
+ * @returns {boolean}
+ */
+function _handleRpc(ws, data, platform, options, transform) {
+	if (ws !== null && typeof ws === 'object') _noteRpcLane(ws, platform, options, transform);
 	// Auto-capture platform for cron jobs
 	if (!state.cronPlatform && cronRegistry.size > 0) state.cronPlatform = platform;
 
@@ -798,22 +842,106 @@ async function _executeRpc(ws, msg, platform, options) {
  * @param {{ rpc: string, args?: any[] }} msg
  * @param {import('svelte-adapter-uws').Platform} platform
  * @param {{ beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void }} [options]
+ * @param {(fn: any) => boolean} [accepts] - decides on the resolved handler
+ *   before anything else runs; a refused call runs nothing
  */
-export async function _executeVolatileRpc(ws, msg, platform, options) {
+async function _executeVolatileRpc(ws, msg, platform, options, accepts) {
 	const path = msg.rpc;
 	// A lazy entry is checked after the call has loaded it, so a module that
 	// fails to load is imported once per call, not twice.
-	const entry = _IS_DEV ? registry.get(path) : null;
-	const checkAfter = _IS_DEV && (!entry || !!(/** @type {any} */ (entry).__lazy));
+	// An ingress call names only handlers its kind declares, and a refused one
+	// is reported by that kind: neither is a misused fire-and-forget call.
+	const warn = _IS_DEV && accepts === undefined;
+	const entry = warn ? registry.get(path) : null;
+	const checkAfter = warn && (!entry || !!(/** @type {any} */ (entry).__lazy));
 	if (entry && !checkAfter) _warnUnmarkedVolatile(path, entry);
 	/** @type {any} */ (msg).id = randomUuid();
 	/** @type {any} */ (msg).__volatile = true;
-	await _executeSingleRpc(ws, /** @type {any} */ (msg), platform, options);
+	await _executeSingleRpc(ws, /** @type {any} */ (msg), platform, options, undefined, accepts);
 	// No _respond - fire-and-forget contract.
 	if (checkAfter) {
 		const fn = registry.get(path);
 		if (fn && !/** @type {any} */ (fn).__lazy) _warnUnmarkedVolatile(path, fn);
 	}
+}
+
+/**
+ * Run one decoded binary ingress frame of `ws` as a fire-and-forget call, with
+ * what a JSON fire-and-forget frame from the same connection runs with: the
+ * options its message hook handed to handleRpc (beforeExecute, onError), the
+ * platform it ran on (the hook's transform is applied again to the adapter's
+ * platform for this frame), the same envelope depth cap, and then the volatile
+ * executor with middleware, guards, admission and rate limits. `accepts`
+ * decides on the resolved handler before any of that runs.
+ *
+ * @param {any} ws
+ * @param {any} platform - the adapter's platform for this connection
+ * @param {string} path
+ * @param {any[]} args
+ * @param {(fn: any) => boolean} accepts
+ * @returns {'connection' | 'depth' | 'platform' | null} why the frame was
+ *   refused before dispatch, or null when it was dispatched
+ */
+export function _executeIngressRpc(ws, platform, path, args, accepts) {
+	const lane = _rpcLanes.get(ws);
+	if (lane === undefined) return 'connection';
+	const maxEnvelopeDepth = (lane.options && lane.options.maxEnvelopeDepth) || _DEFAULT_MAX_ENVELOPE_DEPTH;
+	if (_ingressArgsTooDeep(args, maxEnvelopeDepth)) return 'depth';
+	const msg = { rpc: path, args };
+	let p = lane.platform;
+	if (lane.transform !== null) {
+		try {
+			_ensureWrap(platform);
+			p = lane.transform(platform);
+		} catch {
+			return 'platform';
+		}
+	}
+	_executeVolatileRpc(ws, msg, p, lane.options, accepts).catch(_dispatchFailed);
+	return null;
+}
+
+// Bounds up to this use the recursive walk below; a larger configured bound
+// takes the iterative one, so recursion never goes deeper than this.
+const _RECURSIVE_DEPTH_BOUND = 256;
+const _hasOwn = Object.prototype.hasOwnProperty;
+
+/**
+ * exceedsEnvelopeDepth for the args of one ingress frame, counted inside the
+ * `{ rpc, args }` envelope a JSON frame would carry them in (args at depth 2),
+ * so both lanes refuse at the same depth. Allocates nothing, which keeps the
+ * check affordable on every binary frame.
+ * @param {any[]} args
+ * @param {number} max
+ */
+function _ingressArgsTooDeep(args, max) {
+	if (max > _RECURSIVE_DEPTH_BOUND) return exceedsEnvelopeDepth({ rpc: '', args }, max);
+	return _deeperThan(args, 2, max);
+}
+
+/**
+ * @param {any} value - an array or object at `depth`
+ * @param {number} depth
+ * @param {number} max
+ * @returns {boolean}
+ */
+function _deeperThan(value, depth, max) {
+	if (depth > max) return true;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			const v = value[i];
+			if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
+		}
+		return false;
+	}
+	// Own enumerable string keys, as Object.keys in exceedsEnvelopeDepth, without
+	// the key array it allocates.
+	for (const key in value) {
+		if (!_hasOwn.call(value, key)) continue;
+		const v = value[key];
+		if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
+	}
+	return false;
 }
 
 /**
@@ -1587,7 +1715,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
  * waits for it to settle. Counting happens before the first `await` so there is
  * no gap between the gate check and the in-flight increment.
  */
-async function _executeSingleRpc(ws, msg, platform, options, track) {
+async function _executeSingleRpc(ws, msg, platform, options, track, accepts) {
 	const requestId = _operationRequestId(msg.id);
 	const protocolRejection = _protocolRejection(ws, platform);
 	if (protocolRejection) {
@@ -1606,15 +1734,15 @@ async function _executeSingleRpc(ws, msg, platform, options, track) {
 				kind: 'server',
 				parent: platform.traceContext,
 				attributes: { 'rpc.system': 'svelte-realtime' }
-			}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track))
-			: await _executeSingleRpcInner(ws, msg, platform, options, requestId, track);
+			}, () => _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts))
+			: await _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts);
 		return _withFailureRequestId(result, requestId);
 	} finally {
 		_exitInFlight();
 	}
 }
 
-async function _executeSingleRpcInner(ws, msg, platform, options, requestId, track) {
+async function _executeSingleRpcInner(ws, msg, platform, options, requestId, track, accepts) {
 	const { rpc: path, id, args: rawArgs, stream: isStream, cursor: clientCursor } = msg;
 	const _metricsStart = state.metricsInstruments ? monotonicNow() : 0;
 
@@ -1645,6 +1773,13 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			return { id, ...resolved.failure };
 		}
 		fn = resolved.fn;
+	}
+	// An ingress call may run only the handlers its kind accepts. Checked on the
+	// function that would run, after every await above, before admission, the
+	// guard and beforeExecute. Unknown paths are refused here too, by the kind.
+	if (accepts !== undefined && !accepts(fn)) {
+		_recordRpcMetrics('__invalid__', 'INVALID_REQUEST', _metricsStart);
+		return { id, ok: false, code: 'INVALID_REQUEST', error: 'Invalid path' };
 	}
 	if (!fn) {
 		// Fold the unregistered (client-controlled) path to a bounded label - an
@@ -2377,7 +2512,7 @@ export function message(ws, { data, platform, msg }) {
 	// older adapter / binary / parse-miss, in which case a proto frame simply isn't
 	// recognized (a no-op fall-through to handleRpc, which returns false for it).
 	if (_maybeHandleProto(ws, msg, platform)) return;
-	handleRpc(ws, data, platform);
+	_handleRpc(ws, data, platform, undefined, null);
 }
 
 /**
@@ -2442,7 +2577,7 @@ export function createMessage(options) {
 		// not an RPC and never reaches handleRpc / onJsonMessage. Intercept it here so
 		// the signal works on the custom-hook (cluster / rate-limited) path too.
 		if (_maybeHandleProto(ws, forwardedMsg, p)) return;
-		const handled = handleRpc(ws, data, p, hasRpcOpts ? rpcOpts : undefined);
+		const handled = _handleRpc(ws, data, p, hasRpcOpts ? rpcOpts : undefined, transformPlatform || null);
 		if (handled) return;
 		// A strict range mismatch contains custom JSON/plugin dispatch too. RPCs
 		// above receive their typed PROTOCOL_MISMATCH response; untyped custom
