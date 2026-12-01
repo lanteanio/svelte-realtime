@@ -55,6 +55,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Action:** Remove the matching rule or explicitly list `svelte-realtime/server` and any other required entries in `ssr.external`.
   - **Requires:** The Vite plugin from this release.
   - **Compatibility:** The warning preserves the configured externalization policy.
+- **Fixed: smooth ownership after a concurrent demotion.** When a smooth room sync acquires a coordinator lease after its server has already lost ownership, the server now releases that grant so another server can take over and resume ticks for connected clients without waiting for the abandoned lease to expire.
+  - **Affects:** Clustered applications using `live.smooth`.
+  - **Action:** None.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Both epoch-fenced and older boolean coordinators keep their existing method signatures.
   - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: server reports for deployment faults.** When a document, smooth stream or tenant publish requires a server capability missing from the deployment, operators now receive one diagnostic for each distinct configuration cause with the same actionable explanation the caller receives, so repeated requests keep the log readable.
   - **Affects:** Operators serving documents, smooth streams or tenant-scoped publishes.
@@ -136,6 +141,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The development bare-package alias resolves a public package entry during client dependency optimization and uses the private server re-export only in the SSR graph.
 - The development plugin checks Vite's resolved SSR environment and warns once when a matching noExternal rule takes precedence over the all-external default for the server registry.
 - `configureAlarm` reports `REALTIME-ERR-ALARM-STORE-CONTRACT` when a durable store lacks generation or retained-execution methods. The error names the first compatible Redis and PostgreSQL alarm store release and links to [the error reference](docs/errors.md#realtime-err-alarm-store-contract).
+- A discarded smooth ownership grant releases its exact epoch on a versioned coordinator. An older coordinator finishes its instance-only deletion before the same server reacquires that room. A stalled deletion still permits remote sync.
 - Missing framework deployment capabilities emit a bounded operational diagnostic with the original remediation and a stable reason.
 - Initializing the replacement Vite platform, or observing it in a request or shutdown hook when the app omits `init`, starts a new shutdown cycle while preserving in-flight accounting and registered teardown handlers. Cron jobs resume on the replacement platform, along with configured retry timers. Export `init` to resume scheduled work before the first request. A repeated shutdown on a retired platform returns that instance's drain result.
 

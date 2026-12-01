@@ -30,6 +30,7 @@ function declare(extra = {}) {
 	__register(topic + '/sync', shape.__smoothSync, topic);
 	__register(topic + '/command', shape.__smoothCommand, topic);
 	__register(topic + '/shoot', shape.__smoothShoot, topic);
+	return shape;
 }
 async function rpc(action, args = []) {
 	const id = 'lease-' + ++seq;
@@ -54,6 +55,200 @@ async function answerSync(pending, epoch = '2') {
 	handlers.onSyncReply(wire, corr, { ack: 0, states: [] }, epoch);
 	return pending;
 }
+
+it.each(['v1', 'pre-v1'])('releases a %s grant that arrives after a concurrent renewal demotes its owner', async version => {
+	const coordinator = platform.smooth;
+	const legacy = version === 'pre-v1';
+	if (legacy) {
+		delete coordinator.ownershipVersion;
+		coordinator.acquireOwner.mockResolvedValue(true);
+	}
+	declare();
+	expect((await rpc('sync')).ok).toBe(true);
+	const record = _smoothTopics.get(topic);
+	let resolveRenew, resolveAcquire;
+	coordinator.renewOwner.mockImplementationOnce(() => new Promise(resolve => { resolveRenew = resolve; }));
+	coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveAcquire = resolve; }));
+	fire();
+	await settle();
+	expect(resolveRenew).toBeTypeOf('function');
+	const pendingSync = rpc('sync');
+	await settle();
+	expect(resolveAcquire).toBeTypeOf('function');
+	resolveRenew(legacy ? false : null);
+	await settle();
+	expect(record.owned).toBe(false);
+	resolveAcquire(legacy ? true : { epoch: '2', leaseMs: 100 });
+	const reply = await answerSync(pendingSync);
+	expect(reply.ok).toBe(true);
+	expect(record.owned).toBe(false);
+	expect(coordinator.releaseOwner.mock.calls).toEqual([legacy ? [record.wireTopic] : [record.wireTopic, '2']]);
+});
+
+it('waits for the retired record to release its boolean grant before its replacement acquires', async () => {
+	const coordinator = platform.smooth;
+	delete coordinator.ownershipVersion;
+	let finishAcquire, finishRelease, held = false;
+	coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => {
+		finishAcquire = () => { held = true; resolve(true); };
+	})).mockImplementationOnce(async () => {
+		if (held) return false;
+		held = true;
+		return true;
+	});
+	coordinator.releaseOwner.mockImplementationOnce(() => new Promise(resolve => {
+		finishRelease = () => { held = false; resolve(); };
+	}));
+	declare();
+	const retired = rpc('sync');
+	await settle();
+	expect(finishAcquire).toBeTypeOf('function');
+	_prepareHmr();
+	close(ws, { platform });
+	declare();
+	ws = mockWs({ id: 'replacement' });
+	const replacement = rpc('sync');
+	await settle();
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(1);
+	finishAcquire();
+	await settle();
+	expect(coordinator.releaseOwner.mock.calls).toEqual([['__smooth:' + topic]]);
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(1);
+	finishRelease();
+	expect((await retired).ok).toBe(false);
+	expect((await replacement).ok).toBe(true);
+	expect(held).toBe(true);
+	expect(_smoothTopics.get(topic).owned).toBe(true);
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(2);
+});
+
+it('accepts a newer v1 epoch while an older release remains pending', async () => {
+	const coordinator = platform.smooth;
+	const wire = '__smooth:' + topic;
+	declare();
+	expect((await rpc('sync')).ok).toBe(true);
+	let resolveAcquire, finishRelease;
+	coordinator.renewOwner.mockResolvedValueOnce(null);
+	coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveAcquire = resolve; }));
+	coordinator.releaseOwner.mockImplementationOnce(() => new Promise(resolve => { finishRelease = resolve; }));
+	const stale = rpc('sync');
+	await settle();
+	fire();
+	await settle();
+	grant = { epoch: '2', leaseMs: 100 };
+	resolveAcquire(grant);
+	expect((await answerSync(stale)).ok).toBe(true);
+	expect(coordinator.releaseOwner.mock.calls).toEqual([[wire, '2']]);
+	coordinator.requestSync.mockClear();
+	expect((await answerSync(rpc('sync'))).ok).toBe(true);
+	expect(_smoothTopics.get(topic).owned).toBe(false);
+	grant = { epoch: '3', leaseMs: 100 };
+	expect((await rpc('sync')).ok).toBe(true);
+	finishRelease();
+	await settle();
+	expect(_smoothTopics.get(topic).ownerEpoch).toBe('3');
+	expect(_smoothTopics.get(topic).owned).toBe(true);
+	expect(coordinator.releaseOwner.mock.calls).toEqual([[wire, '2']]);
+});
+
+it('coalesces an acquisition when the coordinator starts a second sync synchronously', async () => {
+	const shape = declare();
+	let inner;
+	platform.smooth.acquireOwner.mockImplementationOnce(() => {
+		inner = shape.__smoothSync({ platform, user: { id: 'inner' } });
+		return grant;
+	});
+	expect((await rpc('sync')).ok).toBe(true);
+	expect((await inner).topic).toBe(topic);
+	expect(platform.smooth.acquireOwner).toHaveBeenCalledTimes(1);
+});
+
+it('can ask a remote owner while a legacy deletion is stalled', async () => {
+	const coordinator = platform.smooth;
+	delete coordinator.ownershipVersion;
+	coordinator.acquireOwner.mockResolvedValue(true);
+	let finishRelease;
+	coordinator.releaseOwner.mockImplementationOnce(() => new Promise(resolve => { finishRelease = resolve; }));
+	declare();
+	expect((await rpc('sync')).ok).toBe(true);
+	close(ws, { platform });
+	ws = mockWs({ id: 'replacement' });
+	const replacement = rpc('sync');
+	await settle();
+	const waiting = [...timers].find(([, timer]) => timer.at === mono + 2000);
+	expect(waiting).toBeDefined();
+	timers.delete(waiting[0]);
+	mono = waiting[1].at;
+	waiting[1].fn();
+	expect((await answerSync(replacement)).ok).toBe(true);
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(1);
+	expect(_smoothTopics.get(topic).owned).toBe(false);
+	finishRelease();
+	await settle();
+	expect((await rpc('sync')).ok).toBe(true);
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(2);
+});
+
+it('lets a replacement use a remote owner while the retired record waits for its snapshot', async () => {
+	const coordinator = platform.smooth;
+	let finishSnapshot;
+	coordinator.readSnapshot.mockImplementationOnce(() => new Promise(resolve => { finishSnapshot = resolve; }));
+	declare({ snapshot: true });
+	const retired = rpc('sync');
+	await settle();
+	expect(finishSnapshot).toBeTypeOf('function');
+	_prepareHmr();
+	close(ws, { platform });
+	declare();
+	ws = mockWs({ id: 'replacement' });
+	const replacement = rpc('sync');
+	await settle();
+	const waiting = [...timers].find(([, timer]) => timer.at === mono + 2000);
+	expect(waiting).toBeDefined();
+	timers.delete(waiting[0]);
+	mono = waiting[1].at;
+	waiting[1].fn();
+	expect((await answerSync(replacement)).ok).toBe(true);
+	coordinator.requestSync.mockClear();
+	expect((await answerSync(rpc('sync'))).ok).toBe(true);
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(1);
+	finishSnapshot([]);
+	expect((await retired).ok).toBe(false);
+	grant = { epoch: '3', leaseMs: 100 };
+	expect((await rpc('sync')).ok).toBe(true);
+	expect(_smoothTopics.get(topic).ownerEpoch).toBe('3');
+});
+
+it('finishes both legacy deletions after a clock fence and a late positive grant', async () => {
+	const coordinator = platform.smooth;
+	delete coordinator.ownershipVersion;
+	coordinator.acquireOwner.mockResolvedValue(true);
+	const finishes = [];
+	coordinator.releaseOwner.mockImplementation(() => new Promise(resolve => finishes.push(resolve)));
+	declare();
+	expect((await rpc('sync')).ok).toBe(true);
+	let resolveAcquire;
+	coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveAcquire = resolve; }));
+	const stale = rpc('sync');
+	await settle();
+	platform.clockFence = { fenced: () => true };
+	fire();
+	await settle();
+	expect(finishes).toHaveLength(1);
+	platform.clockFence = { fenced: () => false };
+	resolveAcquire(true);
+	expect((await answerSync(stale)).ok).toBe(true);
+	const replacement = rpc('sync');
+	await settle();
+	finishes[0]();
+	await settle();
+	expect(finishes).toHaveLength(2);
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(2);
+	finishes[1]();
+	expect((await replacement).ok).toBe(true);
+	expect(coordinator.acquireOwner).toHaveBeenCalledTimes(3);
+	expect(_smoothTopics.get(topic).owned).toBe(true);
+});
 
 it('fences a stalled owner before draining queued commands or accepting relays', async () => {
 	declare(); expect((await rpc('sync')).ok).toBe(true);
@@ -381,8 +576,10 @@ describe('a coordinator without ownershipVersion', () => {
 
 it('does not promote an acquisition whose lease elapsed while awaiting its reply', async () => {
 	platform.smooth.acquireOwner = async () => { mono = 101; return grant; };
+	platform.smooth.releaseOwner.mockRejectedValueOnce(Error('coordinator unavailable'));
 	declare(); const pending = rpc('sync');
 	await answerSync(pending);
+	expect(platform.smooth.releaseOwner).toHaveBeenCalledWith('__smooth:' + topic, '1');
 	expect(_smoothTopics.get(topic).owned).toBe(false);
 	expect(_smoothTopics.get(topic).authority.size).toBe(0);
 });

@@ -584,7 +584,6 @@ export function _smoothRecord(name, cfg, platform, rt) {
 			ownerEpoch: null,
 			ownerDeadline: 0,
 			ownerGeneration: 0,
-			ownerAcquiring: null,
 			// An acquisition is loading the snapshot of a granted tenure.
 			ownerLoading: false,
 			ownerRenewing: false,
@@ -1575,7 +1574,7 @@ function _smoothOwnerValid(rec, epoch = rec.ownerEpoch) {
 	try { fenced = fence && typeof fence.fenced === 'function' && fence.fenced() === true; } catch { /* duration lease still bounds this tenure */ }
 	if (fenced) {
 		_smoothDemote(rec);
-		try { Promise.resolve(rec.platform.smooth.releaseOwner(rec.wireTopic, epoch)).catch(() => {}); } catch { /* expires at its deadline */ }
+		_smoothReleaseOwner(rec, rec.platform.smooth, epoch);
 		return false;
 	}
 	if (monotonicNow() < rec.ownerDeadline) return true;
@@ -1694,11 +1693,73 @@ function _smoothRenew(rec, cluster) {
 	});
 }
 
+// A clock fence or the last subscriber can also release a lease while a sync is
+// waiting. Keep each release in order, even when the coordinator answers slowly.
+const _smoothReleases = new WeakMap();
+function _smoothReleaseOwner(rec, cluster, epoch) {
+	let topics = _smoothReleases.get(cluster);
+	if (!topics) _smoothReleases.set(cluster, topics = new Map());
+	const topic = rec.wireTopic;
+	const prior = topics.get(topic);
+	const legacy = cluster.ownershipVersion !== 1;
+	// A fenced deletion can only remove its epoch. A grant at a greater epoch
+	// proves the older tenure has already ended.
+	if (!legacy && prior && _smoothCompareEpoch(epoch, prior.epoch) <= 0) return prior.pending;
+	let finish;
+	const pending = new Promise(resolve => { finish = resolve; });
+	const release = { epoch, pending, wait: null };
+	topics.set(topic, release);
+	async function run() {
+		try {
+			if (legacy && prior) await prior.pending;
+			if (legacy) await cluster.releaseOwner(topic);
+			else await cluster.releaseOwner(topic, epoch);
+		} catch { /* on coordinator failure its TTL still bounds the lease */ }
+		finally {
+			if (topics.get(topic) === release) topics.delete(topic);
+			finish();
+		}
+	}
+	void run();
+	return pending;
+}
+
+// Share one wait budget for a retired record or an instance-only deletion.
+// A timeout lets callers ask the remote owner while the operation stays fenced.
+function _smoothWaitForOperation(operation) {
+	return operation.wait ??= new Promise(resolve => {
+		const timer = setTimer(() => resolve(false), _SMOOTH_SYNC_TIMEOUT_MS);
+		const settled = () => { clearTimer(timer); resolve(true); };
+		operation.pending.then(settled, settled);
+	});
+}
+
+// A hot reload can replace a record while its coordinator still holds an acquisition.
+// Serialize that wire topic through the release so a legacy compare-and-delete
+// cannot remove a lease that the same instance has already acquired again.
+const _smoothAcquisitions = new WeakMap();
 function _smoothAcquire(rec, cluster) {
-	if (rec.ownerAcquiring !== null) return rec.ownerAcquiring;
-	const started = monotonicNow();
-	let generation = rec.ownerGeneration;
+	let topics = _smoothAcquisitions.get(cluster);
+	if (!topics) _smoothAcquisitions.set(cluster, topics = new Map());
+	const previous = topics.get(rec.wireTopic);
+	if (previous?.record === rec) return previous.pending;
+	if (previous) {
+		return _smoothWaitForOperation(previous).then(settled => {
+			if (!settled || _smoothTopics.get(rec.name) !== rec) return false;
+			return _smoothAcquire(rec, cluster);
+		});
+	}
 	const pending = (async () => {
+		// Register the shared promise before a coordinator callback can reenter.
+		await Promise.resolve();
+		const legacy = cluster.ownershipVersion !== 1;
+		const releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
+		if (legacy && releaseAtStart) {
+			if (!(await _smoothWaitForOperation(releaseAtStart)) || _smoothReleases.get(cluster)?.has(rec.wireTopic)) return false;
+		}
+		if (_smoothTopics.get(rec.name) !== rec) return false;
+		const started = monotonicNow();
+		let generation = rec.ownerGeneration;
 		let grant;
 		if (cluster.ownershipVersion !== 1) {
 			try { grant = await _smoothPreV1Grant(rec, cluster, 'acquireOwner', null); } catch (err) {
@@ -1709,50 +1770,72 @@ function _smoothAcquire(rec, cluster) {
 		} else {
 			try { grant = await cluster.acquireOwner(rec.wireTopic); } catch { grant = null; }
 		}
-		if (_smoothTopics.get(rec.name) !== rec || rec.ownerGeneration !== generation) return false;
-		if (rec.owned && monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
-		if (!_smoothLease(grant, started) || _smoothCompareEpoch(grant.epoch, rec.lastSeenEpoch) < 0
-			|| (!rec.owned && rec.ownerEpoch !== null && _smoothCompareEpoch(grant.epoch, rec.ownerEpoch) <= 0)) {
-			_smoothDemote(rec);
-			return false;
-		}
-		if (rec.ownerEpoch !== grant.epoch || !rec.owned) {
-			rec.owned = false;
-			generation = ++rec.ownerGeneration;
-			rec.ownerRenewing = false;
-			// A reacquisition starts with no queued commands or state from the old
-			// tenure. Reconnecting clients rebind from the persisted snapshot.
-			if (rec.ownerEpoch !== null) {
-				rec.authority = rec.runtime.createSmoothAuthority({ apply: rec.cfg.apply, onMissing: rec.cfg.onMissing,
-					queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
-				rec.surrogates.clear();
-				if (rec.lagComp !== null) rec.lagComp.reset();
-				if (rec.cells) rec.cells.entityCell.clear();
-				if (rec.cfg.onTick) rec.world = _smoothWorld(rec);
+		let adopted = false;
+		try {
+			if (!legacy && _smoothEpoch(grant?.epoch)) {
+				const concurrentRelease = _smoothReleases.get(cluster)?.get(rec.wireTopic);
+				if ((releaseAtStart && _smoothCompareEpoch(grant.epoch, releaseAtStart.epoch) <= 0)
+						|| (concurrentRelease && _smoothCompareEpoch(grant.epoch, concurrentRelease.epoch) <= 0)) return false;
 			}
-			_smoothClearSnapshotState(rec);
-			rec.ownerEpoch = grant.epoch;
-			// A v1 receiver resets its watermark on the new epoch. A pre-v1 one sees
-			// only this instance again, so the counter has to continue.
-			if (cluster.ownershipVersion === 1) rec.eventSeq = 0;
+			if (_smoothTopics.get(rec.name) !== rec || rec.ownerGeneration !== generation) return false;
+			if (rec.owned && monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
+			if (!_smoothLease(grant, started) || _smoothCompareEpoch(grant.epoch, rec.lastSeenEpoch) < 0
+				|| (!rec.owned && rec.ownerEpoch !== null && _smoothCompareEpoch(grant.epoch, rec.ownerEpoch) <= 0)) {
+				_smoothDemote(rec);
+				return false;
+			}
+			if (rec.ownerEpoch !== grant.epoch || !rec.owned) {
+				rec.owned = false;
+				generation = ++rec.ownerGeneration;
+				rec.ownerRenewing = false;
+				// A reacquisition starts with no queued commands or state from the old
+				// tenure. Reconnecting clients rebind from the persisted snapshot.
+				if (rec.ownerEpoch !== null) {
+					rec.authority = rec.runtime.createSmoothAuthority({ apply: rec.cfg.apply, onMissing: rec.cfg.onMissing,
+						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
+					rec.surrogates.clear();
+					if (rec.lagComp !== null) rec.lagComp.reset();
+					if (rec.cells) rec.cells.entityCell.clear();
+					if (rec.cfg.onTick) rec.world = _smoothWorld(rec);
+				}
+				_smoothClearSnapshotState(rec);
+				rec.ownerEpoch = grant.epoch;
+				// A v1 receiver resets its watermark on the new epoch. A pre-v1 one sees
+				// only this instance again, so the counter has to continue.
+				if (cluster.ownershipVersion === 1) rec.eventSeq = 0;
+			}
+			rec.ownerDeadline = started + grant.leaseMs;
+			rec.ownerRenewMs = Math.min(_SMOOTH_RENEW_MS, grant.leaseMs / 3);
+			rec.lastRenew = started - _SMOOTH_RENEW_MS;
+			if (!_smoothAcceptEpoch(rec, grant.epoch, cluster.instanceId)) { _smoothDemote(rec); return false; }
+			if (rec.cfg.snapshot) {
+				// A new tenure is granted but not owned until its snapshot loads. A
+				// pre-v1 relay arriving meanwhile comes from an owner it replaced.
+				rec.ownerLoading = true;
+				try { await _smoothLoadSnapshot(rec, cluster); } finally { rec.ownerLoading = false; }
+			}
+			if (rec.ownerGeneration !== generation || _smoothTopics.get(rec.name) !== rec) return false;
+			if (monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
+			rec.owned = true;
+			adopted = true;
+			return true;
+		} finally {
+			if (!adopted && _smoothEpoch(grant?.epoch)) {
+				// A failed reload may have restored a record that still owns this tenure.
+				const current = _smoothTopics.get(rec.name);
+				const sameTenure = current && current !== rec && current.platform?.smooth === cluster
+					&& current.owned && (legacy || current.ownerEpoch === grant.epoch);
+				if (!sameTenure || monotonicNow() >= current.ownerDeadline) {
+					if (sameTenure) _smoothDemote(current);
+					_smoothReleaseOwner(rec, cluster, grant.epoch);
+				}
+			}
 		}
-		rec.ownerDeadline = started + grant.leaseMs;
-		rec.ownerRenewMs = Math.min(_SMOOTH_RENEW_MS, grant.leaseMs / 3);
-		rec.lastRenew = started - _SMOOTH_RENEW_MS;
-		if (!_smoothAcceptEpoch(rec, grant.epoch, cluster.instanceId)) { _smoothDemote(rec); return false; }
-		if (rec.cfg.snapshot) {
-			// A new tenure is granted but not owned until its snapshot loads. A
-			// pre-v1 relay arriving meanwhile comes from an owner it replaced.
-			rec.ownerLoading = true;
-			try { await _smoothLoadSnapshot(rec, cluster); } finally { rec.ownerLoading = false; }
-		}
-		if (rec.ownerGeneration !== generation || _smoothTopics.get(rec.name) !== rec) return false;
-		if (monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
-		rec.owned = true;
-		return true;
 	})();
-	rec.ownerAcquiring = pending;
-	pending.finally(() => { if (rec.ownerAcquiring === pending) rec.ownerAcquiring = null; }).catch(() => {});
+	const operation = { record: rec, pending, wait: null };
+	topics.set(rec.wireTopic, operation);
+	const settled = () => { if (topics.get(rec.wireTopic) === operation) topics.delete(rec.wireTopic); };
+	pending.then(settled, settled);
 	return pending;
 }
 
@@ -2202,7 +2285,7 @@ function _smoothForget(rec) {
 	const cluster = rec.platform && rec.platform.smooth;
 	if (removed && rec.owned && cluster && typeof cluster.releaseOwner === 'function') {
 		_smoothDemote(rec);
-		try { Promise.resolve(cluster.releaseOwner(rec.wireTopic, rec.ownerEpoch)).catch(() => {}); } catch { /* best-effort; the lease TTL is the safety net */ }
+		_smoothReleaseOwner(rec, cluster, rec.ownerEpoch);
 	}
 	if (removed && rec.cfg.onEmpty) {
 		try { rec.cfg.onEmpty(rec.name); }
