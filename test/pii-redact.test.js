@@ -843,7 +843,7 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 		const replayWrites = [];
 		const platform = mockPlatform();
 		platform.replay = {
-			publish(topic, event, data) {
+			publish(_platform, topic, event, data) {
 				replayWrites.push({ topic, event, data });
 				return true;
 			}
