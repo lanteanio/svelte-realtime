@@ -515,7 +515,9 @@ describe('live.alarm', () => {
 				now += timers[0].delay;
 				await timers.shift().callback();
 				expect(fire).not.toHaveBeenCalled();
+				if (claim) expect(claim).not.toHaveBeenCalled();
 				expect(timers).toHaveLength(1);
+				expect(timers[0].delay).toBeGreaterThan(0);
 				expect(timers[0].delay).toBeLessThanOrEqual(1000);
 				// Clock is corrected back before the misfire window elapses (at T+62s).
 				now = at + 2_000;
@@ -523,6 +525,42 @@ describe('live.alarm', () => {
 				expect(fire).toHaveBeenCalledTimes(1);
 				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at, firedAt: at + 2_000, lateMs: 2_000, recovered: false });
 				expect(timers).toHaveLength(0);
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
+		it('long-hop alarm (> 24.8 days) recovers promptly from a transient backward clock step at hop boundary', async () => {
+			const MAX_DELAY = 2147483647;
+			const T = 10_000_000;
+			const at = T + MAX_DELAY + 60_000;
+			let now = T;
+			const { timers, env } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
+			try {
+				const fire = vi.fn();
+				const ctx = alarmCtx('room:long-hop-step', fire);
+				await ctx.setAlarm(at);
+				expect(timers).toHaveLength(1);
+				expect(timers[0].delay).toBe(MAX_DELAY);
+				// Wall clock steps back two hours before hop wakes at real T + MAX_DELAY.
+				now = T + MAX_DELAY - 2 * 60 * 60 * 1000;
+				await timers.shift().callback();
+				expect(fire).not.toHaveBeenCalled();
+				expect(timers).toHaveLength(1);
+				expect(timers[0].delay).toBeGreaterThan(0);
+				expect(timers[0].delay).toBeLessThanOrEqual(1000);
+				// Clock recovers 10 seconds after hop boundary (still 50 seconds before at).
+				now = T + MAX_DELAY + 10_000;
+				await timers.shift().callback();
+				expect(fire).not.toHaveBeenCalled();
+				expect(timers).toHaveLength(1);
+				expect(timers[0].delay).toBe(50_000);
+				// Final fire runs on time at `at`.
+				now = at;
+				await timers.shift().callback();
+				expect(fire).toHaveBeenCalledTimes(1);
+				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at, firedAt: at, lateMs: 0, recovered: false });
 			} finally {
 				resetRuntimeEnv();
 			}
@@ -570,6 +608,7 @@ describe('live.alarm', () => {
 				expect(rearmed.cleared).toBe(true);
 				expect(timers).toHaveLength(0);
 				expect(ctx.getAlarm()).toBeNull();
+				if (store) expect(store.get('room:early-cancel')).toBeNull();
 				// Even if a stale callback reference runs after cancellation, it must not fire.
 				now = 120;
 				await rearmed.callback();
@@ -597,6 +636,7 @@ describe('live.alarm', () => {
 				expect(rearmed.cleared).toBe(true);
 				expect(timers).toHaveLength(1);
 				expect(timers[0].delay).toBe(91);
+				if (store) expect(store.get('room:early-resched')).toMatchObject({ at: 200 });
 				// Invoking the cleared timer at the old deadline must not fire.
 				now = 110;
 				await rearmed.callback();
@@ -793,11 +833,42 @@ describe('live.alarm', () => {
 				attributes: { errorId: 'REALTIME-ERR-ALARM-STORE-CONTRACT', reason: 'not-an-object', receivedType: 'function', missing: [] }
 			});
 
-			let primErr;
-			try { configureAlarm({ store: 'redis' }); } catch (e) { primErr = e; }
-			expect(primErr).toBeInstanceOf(Error);
-			expect(primErr.message).toMatch(/got string/);
-			expect(primErr.message).not.toContain('svelte-adapter-uws-extensions');
+			for (const [bad, expectedType] of [['redis', 'string'], [[], 'array'], [new Map(), 'Map'], [new WeakMap(), 'WeakMap']]) {
+				let err;
+				try { configureAlarm({ store: bad }); } catch (e) { err = e; }
+				expect(err).toBeInstanceOf(Error);
+				expect(err.message).toContain(`got ${expectedType}`);
+				expect(err.message).not.toContain('svelte-adapter-uws-extensions');
+				expect(diagnostics.at(-1)).toMatchObject({
+					event: 'alarm.store.incompatible',
+					dataClass: 'operational',
+					attributes: { reason: 'not-an-object', receivedType: expectedType, missing: [] }
+				});
+			}
+
+			// Generic KV stores, partial custom stores, and null-prototype objects do not receive the extensions upgrade hint.
+			for (const badObj of [Object.create(null), { get() {}, set() {}, delete() {} }, { nextGeneration() {}, set() {}, delete() {} }, { ...memStore(), claim: undefined, requeue: undefined }]) {
+				let err;
+				try { configureAlarm({ store: badObj }); } catch (e) { err = e; }
+				expect(err).toBeInstanceOf(Error);
+				expect(err.message).toMatch(/\[REALTIME-ERR-ALARM-STORE-CONTRACT\]/);
+				expect(err.message).not.toContain('svelte-adapter-uws-extensions');
+				expect(diagnostics.at(-1)).toMatchObject({
+					event: 'alarm.store.incompatible',
+					dataClass: 'operational',
+					attributes: { reason: 'missing-methods' }
+				});
+			}
+		});
+
+		it('leaves prior pollMs and leader unchanged when store validation fails', async () => {
+			const validStore = memStore();
+			let leaderCalls = 0;
+			configureAlarm({ store: validStore, leader: () => { leaderCalls++; return true; }, pollMs: 100000 });
+			expect(() => configureAlarm({ store: {}, leader: () => false, pollMs: 5 })).toThrow(/REALTIME-ERR-ALARM-STORE-CONTRACT/);
+			// Prior leader must still be active and pollMs must not have been overwritten to 5ms.
+			await _pollAlarms();
+			expect(leaderCalls).toBeGreaterThan(0);
 		});
 
 		it('includes the extensions minimum release only for legacy store shapes', () => {

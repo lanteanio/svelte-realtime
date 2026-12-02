@@ -58,7 +58,7 @@ describe('durable alarm execution retention', () => {
 		expect(diagnostics).toContainEqual(expect.objectContaining({
 			event: 'alarm.store.incompatible',
 			severity: 'error',
-			dataClass: 'code',
+			dataClass: 'operational',
 			attributes: {
 				errorId: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
 				reason: 'missing-methods',

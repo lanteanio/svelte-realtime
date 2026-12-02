@@ -35,7 +35,7 @@ import { _validTenantId, _topicInTenant } from './tenant.js';
  * Per-room pending alarms (the in-memory store). One entry per room, keyed by the
  * WIRE topic (already tenant-scoped, so two tenants' same logical room never
  * collide). `setAlarm` replaces the entry.
- * @type {Map<string, { at: number, timer: any, onAlarm: Function, meta: AlarmMeta | null, misfireMs?: number, store?: any, generation?: string | null, epoch?: number }>}
+ * @type {Map<string, { at: number, timer: any, onAlarm: Function, meta: AlarmMeta | null, misfireMs?: number, store?: any, generation?: string | null, epoch?: number, earlyWake?: boolean, hopTarget?: number }>}
  */
 const _pending = new Map();
 const _mutations = new Map();
@@ -94,7 +94,7 @@ function _rejectAlarmStore(detail, attributes) {
 			component: 'server.alarm',
 			event: 'alarm.store.incompatible',
 			severity: 'error',
-			dataClass: 'code',
+			dataClass: 'operational',
 			message: realtimeErrorMessage(REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT, detail),
 			attributes: {
 				errorId: REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT,
@@ -132,59 +132,69 @@ export function configureAlarm(config) {
 	if (typeof config !== 'object') {
 		throw new Error('[svelte-realtime] configureAlarm: config must be an object or null');
 	}
-	if (config.store === undefined && config.leader === undefined && config.pollMs === undefined) {
+	const { store, leader, pollMs } = config;
+	if (store === undefined && leader === undefined && pollMs === undefined) {
 		throw new Error('[svelte-realtime] configureAlarm: config must include at least one of store or leader');
 	}
-	if (config.pollMs !== undefined) {
-		if (typeof config.pollMs !== 'number' || !Number.isFinite(config.pollMs) || config.pollMs < 1) {
+	if (pollMs !== undefined) {
+		if (typeof pollMs !== 'number' || !Number.isFinite(pollMs) || pollMs < 1) {
 			throw new Error('[svelte-realtime] configureAlarm: pollMs must be a positive number');
 		}
 	}
-	if (config.store !== undefined && config.store !== null) {
-		if (typeof config.store === 'function') {
+	if (store !== undefined && store !== null) {
+		if (typeof store === 'function') {
 			_rejectAlarmStore(' - expected a store object or null, got function (call the store factory first).', {
 				reason: 'not-an-object',
 				receivedType: 'function',
 				missing: []
 			});
 		}
-		if (typeof config.store !== 'object' || Array.isArray(config.store)) {
-			const receivedType = Array.isArray(config.store) ? 'array' : typeof config.store;
+		if (typeof store !== 'object' || Array.isArray(store) || store instanceof Map || store instanceof WeakMap) {
+			const receivedType = Array.isArray(store) ? 'array'
+				: store instanceof Map ? 'Map'
+					: store instanceof WeakMap ? 'WeakMap'
+						: typeof store;
 			_rejectAlarmStore(' - expected a store object or null, got ' + receivedType + '.', {
 				reason: 'not-an-object',
 				receivedType,
 				missing: []
 			});
 		}
-		const missingRuntime = _REQUIRED_RUNTIME_STORE_METHODS.filter(name => typeof config.store[name] !== 'function');
-		const missingOperator = _REQUIRED_OPERATOR_STORE_METHODS.filter(name => typeof config.store[name] !== 'function');
+		const missingRuntime = _REQUIRED_RUNTIME_STORE_METHODS.filter(name => typeof store[name] !== 'function');
+		const missingOperator = _REQUIRED_OPERATOR_STORE_METHODS.filter(name => typeof store[name] !== 'function');
 		if (missingRuntime.length > 0 || missingOperator.length > 0) {
 			const parts = [];
 			if (missingRuntime.length > 0) parts.push('missing required method(s): ' + missingRuntime.join(', '));
 			if (missingOperator.length > 0) parts.push('missing operator-contract method(s): ' + missingOperator.join(', ') + ' (required for execution inspection and explicit retry)');
-			const isLegacyStore = typeof config.store.set === 'function'
-				&& typeof config.store.delete === 'function'
-				&& _EXECUTION_RETENTION_STORE_METHODS.every(name => typeof config.store[name] !== 'function');
+			const missing = [...missingRuntime, ...missingOperator];
+			const missingSet = new Set(missing);
+			// Legacy extensions stores implemented either { set, delete, due? }
+			// or { nextGeneration, get, set, delete, due? } without any execution-retention method.
+			const isLegacyStore = !missingSet.has('set')
+				&& !missingSet.has('delete')
+				&& missingSet.has('nextGeneration') === missingSet.has('get')
+				&& _EXECUTION_RETENTION_STORE_METHODS.every(name => missingSet.has(name));
 			const upgradeHint = isLegacyStore
 				? ` Redis and PostgreSQL alarm stores require svelte-adapter-uws-extensions ${ALARM_STORE_MIN_EXTENSIONS_VERSION} or later.`
 				: '';
 			_rejectAlarmStore(' - ' + parts.join('; ') + '.' + upgradeHint, {
 				reason: isLegacyStore ? 'legacy-store' : 'missing-methods',
-				missing: [...missingRuntime, ...missingOperator]
+				missing
 			});
 		}
-		if (config.store.due !== undefined && typeof config.store.due !== 'function') {
+		const due = store.due;
+		if (due !== undefined && typeof due !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: store.due, when provided, must be a function due(nowMs)');
 		}
 	}
-	if (config.leader !== undefined) {
-		if (config.leader !== null && typeof config.leader !== 'function') {
+	if (leader !== undefined) {
+		if (leader !== null && typeof leader !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: leader must be a function or null');
 		}
 	}
-	if (config.pollMs !== undefined) _alarmPollMs = config.pollMs;
-	if (config.store !== undefined) _alarmStore = config.store;
-	if (config.leader !== undefined) _alarmLeader = config.leader;
+	if (pollMs !== undefined) _alarmPollMs = pollMs;
+	if (store !== undefined) _alarmStore = store;
+	if (leader !== undefined) _alarmLeader = leader;
 	// (Re)start or stop the recovery poll to match the current store. A store with
 	// `due` polls; anything else does not (and a store without `due` warns once).
 	_clearAlarmPoll();
@@ -314,10 +324,13 @@ const _MAX_TIMER_DELAY_MS = 2147483647;
  * @returns {any} the timer handle
  */
 function _schedule(wireTopic, entry, maxDelay = _MAX_TIMER_DELAY_MS) {
-	const remaining = entry.at - wallEpoch();
+	const now = wallEpoch();
+	const remaining = entry.at - now;
 	const capped = remaining > maxDelay;
+	const isHop = capped && maxDelay === _MAX_TIMER_DELAY_MS;
+	entry.hopTarget = isHop ? now + maxDelay : 0;
 	const timer = setTimer(
-		capped && maxDelay === _MAX_TIMER_DELAY_MS ? () => _hop(wireTopic, entry) : () => _fire(wireTopic, entry),
+		isHop ? () => _hop(wireTopic, entry) : () => _fire(wireTopic, entry),
 		capped ? maxDelay : Math.max(0, remaining)
 	);
 	if (timer && timer.unref) timer.unref();
@@ -327,11 +340,22 @@ function _schedule(wireTopic, entry, maxDelay = _MAX_TIMER_DELAY_MS) {
 /**
  * A long-deadline hop woke up: re-arm toward the SAME absolute deadline (another
  * capped hop, or the final fire when the remaining time now fits in one timer).
- * The entry's `at` is unchanged; only its timer handle advances.
+ * If the wall clock stepped backward before this hop's expected wall time, wake
+ * again in a short bounded interval until the clock recovers so a transient
+ * backward step cannot delay the final fire by the step size.
  */
 function _hop(wireTopic, entry) {
 	if (_isShuttingDown()) return;
 	if (_pending.get(wireTopic) !== entry) return;
+	const now = wallEpoch();
+	if (entry.hopTarget && now < entry.hopTarget) {
+		entry.earlyWake = true;
+		const timer = setTimer(() => _hop(wireTopic, entry), Math.min(_EARLY_WAKE_MAX_DELAY_MS, entry.hopTarget - now));
+		if (timer && timer.unref) timer.unref();
+		entry.timer = timer;
+		return;
+	}
+	entry.earlyWake = false;
 	entry.timer = _schedule(wireTopic, entry);
 }
 
@@ -385,6 +409,7 @@ async function _fireClaim(wireTopic, entry) {
 		// wall-clock step). Bound the re-arm so a transient backward step that is
 		// corrected later fires within a short interval instead of sleeping for
 		// the full step size.
+		entry.earlyWake = true;
 		entry.timer = _schedule(wireTopic, entry, _EARLY_WAKE_MAX_DELAY_MS);
 		return;
 	}
@@ -695,7 +720,7 @@ function _clearAlarmPoll() {
 export function _resumeAlarms() {
 	for (const [wireTopic, entry] of _pending) {
 		clearTimer(entry.timer);
-		entry.timer = _schedule(wireTopic, entry);
+		entry.timer = _schedule(wireTopic, entry, entry.earlyWake ? _EARLY_WAKE_MAX_DELAY_MS : _MAX_TIMER_DELAY_MS);
 	}
 	if (_alarmStore && typeof _alarmStore.due === 'function') {
 		_ensureAlarmPoll();

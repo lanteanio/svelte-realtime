@@ -3,6 +3,7 @@ import { live, configureAlarm, _resetAlarms } from '../src/server.js';
 import { _bindAlarmCtx, _pollAlarms } from '../src/server/alarm.js';
 import { state, registry } from '../src/server/state.js';
 import { _runShutdown, _resetLifecycle, inFlightCount } from '../src/server/lifecycle.js';
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { memoryAlarmStore } from './helpers/alarm-store.js';
 
@@ -40,7 +41,12 @@ describe('durable alarm generations', () => {
 	});
 
 	it('rejects legacy topic-only stores instead of silently accepting unfenced claims', () => {
-		expect(() => configureAlarm({ store: { set() {}, delete() {} } })).toThrow(/nextGeneration/);
+		const restore = setOperationalEventSink(() => {});
+		try {
+			expect(() => configureAlarm({ store: { set() {}, delete() {} } })).toThrow(/nextGeneration/);
+		} finally {
+			restore();
+		}
 	});
 
 	it('awaits a committed write before arming and propagates storage rejection', async () => {

@@ -128,7 +128,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Wrappers now apply the same dispatch policies as the underlying stream.
   - **Detail:** [Fixed engineering detail](#fixed).
-- **Fixed: room alarm deadlines.** A room alarm whose timer wakes early waits for its scheduled wall-clock time before running its handler, and a recovery poll leaves the durable alarm pending until the clock reaches its deadline, so handlers can use `ctx.alarm.firedAt` to measure how late each alarm ran.
+- **Fixed: room alarm deadlines.** An alarm timer that wakes early re-arms in bounded 1 s steps until its wall-clock deadline so transient backward clock steps recover promptly, and recovery polls leave durable alarms pending until due, keeping `ctx.alarm.firedAt` accurate for measuring lateness.
   - **Affects:** Applications using `ctx.setAlarm(at)` or reading `ctx.alarm.firedAt`.
   - **Action:** None.
   - **Requires:** A server from this release.
@@ -153,9 +153,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Detached reads briefly subscribe to ordinary inputs. Realtime streams keep their cached reads.
   - **Detail:** [Fixed engineering detail](#fixed).
 
-- **Fixed: alarm store upgrade guidance.** When an application configures a durable alarm store that cannot schedule by generation or retain failed executions, the startup error now identifies the first compatible Redis and PostgreSQL store release, lists the methods a custom store needs, and links to the migration guidance.
+- **Fixed: alarm store upgrade guidance.** When `configureAlarm` rejects an incompatible store, it emits `alarm.store.incompatible`, identifies non-object inputs (such as an uncalled store factory), names the exact missing runtime or operator-contract methods, and appends the minimum compatible Redis and PostgreSQL store release only for legacy store shapes.
   - **Affects:** Applications configuring a Redis, PostgreSQL or custom alarm store.
-  - **Action:** Upgrade the extensions alarm store to 0.6.0-next.65 or later, or implement the required methods on a custom store.
+  - **Action:** Call store factories before passing them, implement any missing methods named in the error, or upgrade a legacy extensions alarm store to the minimum release named in [the error reference](docs/errors.md#realtime-err-alarm-store-contract) and [durable alarm migration](docs/durable-alarms.md#migration).
   - **Requires:** A server from this release.
   - **Compatibility:** Existing compatible stores keep their current behavior.
   - **Detail:** [Fixed engineering detail](#fixed).
