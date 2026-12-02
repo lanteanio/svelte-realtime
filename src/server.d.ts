@@ -2118,7 +2118,9 @@ export namespace live {
 	 * the client receives a graceful no-op (`{ data: null, gated: true }`)
 	 * instead of an error. Runs after stream `access` and `live.scoped`
 	 * authorization checks so an unauthorized caller receives `UNAUTHENTICATED`
-	 * or `FORBIDDEN` rather than learning the gate's verdict.
+	 * or `FORBIDDEN` rather than learning the gate's verdict. Stacked
+	 * `live.gate()` wrappers compose and evaluate outer-to-inner with
+	 * short-circuiting so every declared gate must pass before subscribing.
 	 *
 	 * @param predicate - Function checked before subscribing. Sync or async;
 	 *                    the framework awaits the return.

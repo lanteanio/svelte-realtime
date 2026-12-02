@@ -3465,8 +3465,10 @@ export function _resetAggregates() {
 /**
  * Conditional stream activation. Wraps a stream function with a predicate.
  * If the predicate returns false, responds with a gated (no-op) response.
+ * Stacked gates evaluate outer-to-inner with short-circuiting so every
+ * declared gate must pass before subscribing.
  *
- * @param {(ctx: any, ...args: any[]) => boolean} predicate
+ * @param {(ctx: any, ...args: any[]) => boolean | Promise<boolean>} predicate
  * @param {Function} fn - The stream function to wrap
  * @returns {Function}
  */
@@ -3476,8 +3478,16 @@ live.gate = function gate(predicate, fn) {
 	};
 
 	_copyStreamMeta(wrapper, fn);
+	const prior = /** @type {any} */ (fn).__isGated && typeof (/** @type {any} */ (fn).__gatePredicate) === 'function'
+		? /** @type {any} */ (fn).__gatePredicate
+		: null;
 	/** @type {any} */ (wrapper).__isGated = true;
-	/** @type {any} */ (wrapper).__gatePredicate = predicate;
+	/** @type {any} */ (wrapper).__gatePredicate = prior
+		? async function composedGatePredicate(ctx, ...args) {
+			if (!(await predicate(ctx, ...args))) return false;
+			return Boolean(await prior(ctx, ...args));
+		}
+		: predicate;
 	// Registration walks this chain to stamp the path onto rate-limit and
 	// idempotency wrappers inside the gated function.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
