@@ -1872,12 +1872,12 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (isStreamEntry) {
 			return await _executeStreamRpc(ws, platform, fn, ctx, args, msg, _subscribedRef, registrationRevision);
 		} else {
-			// Registry-level rate limit. A per-handler `live.rateLimit(...)`
-			// anywhere in fn's wrapper chain runs its own check and charges the
-			// same `path\0user` bucket, so registration records it on fn and the
-			// registry check is skipped -- "explicit per-handler wins over
-			// central config". A function registration never saw keeps the
-			// top-level test.
+			// Registry-level rate limit. An outermost `live.rateLimit(...)`
+			// runs its own check immediately and bypasses the registry; an
+			// inner `live.rateLimit(...)` below another wrapper pre-charges a
+			// separate registry bucket so calls rejected before reaching it
+			// remain bounded, and refunds that pre-charge on entry so calls
+			// reaching the inner limiter are charged once.
 			const _retryAfter = _checkRegistryRateLimit(fn, path, ctx);
 			if (_retryAfter !== null) {
 				return { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter };

@@ -1228,8 +1228,9 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
  * on every rate-limit or idempotency frame. The path stamps let those
  * wrappers namespace their state by RPC path so user-supplied keys
  * cannot collide across different RPCs. Also record on `fn` whether the
- * chain has a rate-limit frame: the registry default limiter skips such a
- * function, which would otherwise charge the bucket that frame charges.
+ * chain has an inner rate-limit frame so `_checkRegistryRateLimit` can
+ * pre-charge calls rejected by an outer wrapper and refund once the inner
+ * limiter runs.
  * @param {any} fn
  * @param {string} path
  */

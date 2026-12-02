@@ -165,4 +165,34 @@ describe('the live.rateLimits registry default with a limiter inside the chain',
 		expect(await admitted(client, 'limit/validated-plain', 8)).toBe(2);
 		expect(await admitted(client, 'limit/plain', 8)).toBe(2);
 	});
+
+	it('bounds calls refused above an inner live.rateLimit to the registry default', async () => {
+		let scopedCalls = 0;
+		let schemaCalls = 0;
+		const rejectingSchema = { '~standard': { version: 1, vendor: 'test', validate: () => { schemaCalls++; return { issues: [{ message: 'bad' }] }; } } };
+		const open = circuit({ failureThreshold: 1 });
+		try { await open.guard(async () => { throw new Error('trip'); }); } catch {}
+
+		api.live.rateLimits({ default: { points: 2, window: 60000 } });
+		await start({
+			'refused/scoped': api.live.scoped(() => { scopedCalls++; return false; }, api.live.rateLimit({ points: 5, window: 60000 }, async () => 'ok')),
+			'refused/validated': api.live.validated(rejectingSchema, api.live.rateLimit({ points: 5, window: 60000 }, async () => 'ok')),
+			'refused/breaker': api.live.breaker({ breaker: open, fallback: 'fb' }, api.live.rateLimit({ points: 5, window: 60000 }, async () => 'ok'))
+		});
+
+		const client = await connect();
+		expect(await request(client, 'refused/scoped')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await request(client, 'refused/scoped')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await request(client, 'refused/scoped')).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+		expect(scopedCalls).toBe(2);
+
+		expect(await request(client, 'refused/validated', { args: [{}] })).toMatchObject({ ok: false, code: 'VALIDATION' });
+		expect(await request(client, 'refused/validated', { args: [{}] })).toMatchObject({ ok: false, code: 'VALIDATION' });
+		expect(await request(client, 'refused/validated', { args: [{}] })).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+		expect(schemaCalls).toBe(2);
+
+		expect(await request(client, 'refused/breaker')).toMatchObject({ ok: true, data: 'fb' });
+		expect(await request(client, 'refused/breaker')).toMatchObject({ ok: true, data: 'fb' });
+		expect(await request(client, 'refused/breaker')).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+	});
 });

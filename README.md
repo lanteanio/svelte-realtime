@@ -2282,7 +2282,7 @@ live.rateLimits({
 });
 ```
 
-Resolution order per call (JSON RPCs, binary RPCs, upload starts, and binary smooth commands): `exempt` -> a per-handler `live.rateLimit(...)` anywhere in the handler's wrapper chain, also below `live.validated` or `live.breaker` (explicit wins over central, and the call is charged once) -> `overrides[path]` -> `default` -> none. Stream subscribes are not rate-limited by this primitive. Pass `null` to clear the registry.
+Resolution order per call (JSON RPCs, binary RPCs, upload starts, and binary smooth commands): `exempt` -> an outermost per-handler `live.rateLimit(...)` (skips the registry completely) -> an inner `live.rateLimit(...)` below another wrapper such as `live.scoped`, `live.validated`, `live.lock`, `live.idempotent`, or `live.breaker` (calls refused or short-circuited before reaching it count against `overrides[path]` / `default`; calls that reach it refund the pre-charge and are charged once by the inner limiter) -> `overrides[path]` -> `default` -> none. Stream subscribes are not rate-limited by this primitive. Pass `null` to clear the registry.
 
 ### Global rate limiting with Redis
 

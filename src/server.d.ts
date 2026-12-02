@@ -2172,11 +2172,16 @@ export namespace live {
 	 *
 	 * Resolution order per RPC call:
 	 *   1. Path is in `exempt` -> no rate limit.
-	 *   2. Path has a per-handler `live.rateLimit(...)` wrapping -> per-handler
-	 *      rule applies (registry is bypassed entirely for that path).
-	 *   3. Path is in `overrides` -> override rule applies.
-	 *   4. `default` is set -> default rule applies.
-	 *   5. Otherwise -> no rate limit.
+	 *   2. Outermost wrapper is `live.rateLimit(...)` -> per-handler rule applies
+	 *      immediately (registry is bypassed for that path).
+	 *   3. A per-handler `live.rateLimit(...)` sits below another wrapper
+	 *      (`live.scoped`, `live.validated`, `live.lock`, `live.breaker`,
+	 *      `live.idempotent`) -> calls refused or short-circuited before reaching
+	 *      it count against `overrides` / `default`; calls that reach it refund
+	 *      the pre-charge and are charged once by the inner limiter.
+	 *   4. Path is in `overrides` -> override rule applies.
+	 *   5. `default` is set -> default rule applies.
+	 *   6. Otherwise -> no rate limit.
 	 *
 	 * Applies to JSON RPCs, `live.binary()` calls, `live.upload()` starts (once per
 	 * upload, not per chunk), and binary smooth commands. Stream subscribes are NOT

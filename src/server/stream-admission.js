@@ -12,8 +12,8 @@
  */
 const _admissions = new WeakMap();
 
-/** Set once any scoped stream records, so other apps skip the cleanup. */
-let _recorded = false;
+/** Count of live ctx entries currently holding recorded stream admissions. */
+let _active = 0;
 
 /**
  * @param {object} ctx
@@ -25,9 +25,9 @@ export function _recordStreamAdmission(ctx, owner, args) {
 	if (byOwner === undefined) {
 		byOwner = new Map();
 		_admissions.set(ctx, byOwner);
+		_active++;
 	}
 	byOwner.set(owner, args);
-	_recorded = true;
 }
 
 /**
@@ -41,7 +41,7 @@ export function _recordStreamAdmission(ctx, owner, args) {
  * @returns {boolean}
  */
 export function _takeStreamAdmission(ctx, owner, args) {
-	if (!_recorded) return false;
+	if (_active === 0) return false;
 	const byOwner = _admissions.get(ctx);
 	if (byOwner === undefined) return false;
 	const recorded = byOwner.get(owner);
@@ -61,5 +61,7 @@ export function _takeStreamAdmission(ctx, owner, args) {
  * @param {object} ctx
  */
 export function _endStreamAdmissions(ctx) {
-	if (_recorded && ctx !== null && typeof ctx === 'object') _admissions.delete(ctx);
+	if (_active > 0 && ctx !== null && typeof ctx === 'object' && _admissions.delete(ctx)) {
+		_active--;
+	}
 }

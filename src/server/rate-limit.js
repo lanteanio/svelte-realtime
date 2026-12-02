@@ -12,8 +12,18 @@ let _rateLimitLastSweep = runtimeNow();
 const _RATE_LIMIT_MAX = 5000;
 
 /**
+ * Per-call symbol carrying a pre-charged registry rate-limit slot when a
+ * handler has an inner `live.rateLimit(...)` below another wrapper (such as
+ * `live.scoped`, `live.validated`, `live.lock`, or `live.breaker`). Calls
+ * refused or short-circuited before reaching the inner limiter keep the
+ * registry charge; calls that reach the inner limiter refund it once and are
+ * charged solely by the inner limiter.
+ */
+const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
+
+/**
  * Sliding-window rate-limit bucket consume. Mutates the shared `_rateLimits` map.
- * Returns `{ ok: true }` on accept, `{ ok: false, retryAfter }` on reject.
+ * Returns `{ ok: true, bucket, windowStart }` on accept, `{ ok: false, retryAfter }` on reject.
  * Throws `LiveError('RATE_LIMITED', ...)` only when bucket-cap is exhausted
  * (memory-pressure escape hatch). Shared by per-handler `live.rateLimit` and
  * registry `live.rateLimits` configs.
@@ -21,7 +31,7 @@ const _RATE_LIMIT_MAX = 5000;
  * @param {string} bucketKey
  * @param {number} points
  * @param {number} windowMs
- * @returns {{ ok: boolean, retryAfter?: number }}
+ * @returns {{ ok: boolean, retryAfter?: number, bucket?: { prev: number, curr: number, windowStart: number, windowMs: number }, windowStart?: number }}
  */
 export function _consumeRateLimitBucket(bucketKey, points, windowMs) {
 	const now = runtimeNow();
@@ -74,7 +84,7 @@ export function _consumeRateLimitBucket(bucketKey, points, windowMs) {
 	}
 
 	bucket.curr++;
-	return { ok: true };
+	return { ok: true, bucket, windowStart: bucket.windowStart };
 }
 
 /**
@@ -117,6 +127,20 @@ const _liveRateLimit = function rateLimit(config, fn) {
 	const keyFn = config.key || ((ctx) => _getIdentityKey(ctx));
 
 	const wrapper = async function rateLimitedWrapper(ctx, ...args) {
+		if (ctx !== null && typeof ctx === 'object') {
+			const pre = /** @type {any} */ (ctx)[_REG_PRECHARGED];
+			if (pre && !pre.refunded) {
+				pre.refunded = true;
+				if (pre.bucket.windowStart === pre.windowStart && pre.bucket.curr > 0) {
+					pre.bucket.curr--;
+				} else if (pre.bucket.windowStart === pre.windowStart + pre.windowMs && pre.bucket.prev > 0) {
+					pre.bucket.prev--;
+				}
+				if (pre.bucket.curr === 0 && pre.bucket.prev === 0 && _rateLimits.get(pre.bucketKey) === pre.bucket) {
+					_rateLimits.delete(pre.bucketKey);
+				}
+			}
+		}
 		const userKey = keyFn(ctx);
 		// Tenant-scope the bucket so a custom `key` resolver that returns a
 		// tenant-ambiguous value cannot let one tenant spend (or evade) another's
@@ -164,12 +188,17 @@ export let _rateLimitConfig = null;
  *
  * Resolution order (per RPC call):
  *   1. Path is in `exempt` -> no rate limit.
- *   2. Path has a per-handler `live.rateLimit(...)` anywhere in its wrapper
- *      chain, also below `live.validated` or `live.breaker` -> per-handler
- *      rule applies (this registry is bypassed entirely for that path).
- *   3. Path is in `overrides` -> override config applies.
- *   4. `default` is set -> default applies.
- *   5. Otherwise -> no rate limit.
+ *   2. Outermost wrapper is `live.rateLimit(...)` -> per-handler rule applies
+ *      immediately and this registry is bypassed.
+ *   3. A per-handler `live.rateLimit(...)` sits below another wrapper
+ *      (`live.scoped`, `live.validated`, `live.lock`, `live.breaker`,
+ *      `live.idempotent`) -> this registry pre-charges a separate per-path
+ *      bucket so calls refused or short-circuited before reaching the inner
+ *      limiter remain bounded; calls that reach the inner limiter refund the
+ *      pre-charge and are charged once by the inner limiter.
+ *   4. Path is in `overrides` -> override config applies.
+ *   5. `default` is set -> default applies.
+ *   6. Otherwise -> no rate limit.
  *
  * @param {{ default?: { points: number, window: number } | null, overrides?: Record<string, { points: number, window: number }>, exempt?: string[] } | null} config
  */
@@ -226,9 +255,13 @@ export function _resolveRegistryRateLimit(path) {
 
 /**
  * Apply the registry-level rate limit (`live.rateLimits`) to an RPC, binary
- * RPC, or upload start unless `fn` already has a per-handler `live.rateLimit`
- * wrapper anywhere in its chain (`__rateLimitedChain`, recorded at
- * registration) or `path` is exempt. Returns `null` when admitted, or the
+ * RPC, or upload start. Skips completely when `live.rateLimit(...)` is the
+ * outermost wrapper (`fn.__isRateLimited`) or `path` is exempt. When a
+ * per-handler `live.rateLimit(...)` sits below another wrapper
+ * (`fn.__rateLimitedChain` with `!fn.__isRateLimited`), pre-charges a separate
+ * `__reg` bucket that the inner limiter refunds on entry, so calls refused or
+ * short-circuited by an outer wrapper remain bounded while admitted calls are
+ * charged once by the inner limiter. Returns `null` when admitted, or the
  * retry-after milliseconds when limited.
  * @param {any} fn
  * @param {string} path
@@ -236,10 +269,25 @@ export function _resolveRegistryRateLimit(path) {
  * @returns {number | null}
  */
 export function _checkRegistryRateLimit(fn, path, ctx) {
-	if (!_rateLimitConfig || (fn.__rateLimitedChain ?? fn.__isRateLimited)) return null;
+	if (!_rateLimitConfig || fn.__isRateLimited) return null;
 	const rule = _resolveRegistryRateLimit(path);
 	if (!rule) return null;
 	const userKey = _getIdentityKey(ctx);
+	if (fn.__rateLimitedChain) {
+		const regKey = _tenantKey(ctx.tenantId, '__reg\0' + path + '\0' + userKey);
+		const result = _consumeRateLimitBucket(regKey, rule.points, rule.window);
+		if (!result.ok) return result.retryAfter ?? 0;
+		if (ctx !== null && typeof ctx === 'object') {
+			/** @type {any} */ (ctx)[_REG_PRECHARGED] = {
+				bucketKey: regKey,
+				bucket: result.bucket,
+				windowStart: result.windowStart,
+				windowMs: rule.window,
+				refunded: false
+			};
+		}
+		return null;
+	}
 	// Tenant-scope the registry-level bucket too (null tenant -> unchanged).
 	const result = _consumeRateLimitBucket(_tenantKey(ctx.tenantId, path + '\0' + userKey), rule.points, rule.window);
 	return result.ok ? null : (result.retryAfter ?? 0);

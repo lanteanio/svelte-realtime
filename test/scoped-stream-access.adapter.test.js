@@ -503,16 +503,21 @@ describe('live.scoped refusals on the wire', () => {
 });
 
 describe('live.scoped around a stream on the server-side load path', () => {
-	it('runs the predicate once and refuses before the loader', async () => {
+	it('runs the predicate once, refuses before the loader or channel short-circuit, and skips onError', async () => {
 		let loads = 0;
 		let calls = 0;
+		const reported = [];
 		await start({
-			'm/ssr': api.live.scoped((ctx) => { calls++; return isAdmin(ctx); }, api.live.stream('ssr', async () => { loads++; return [{ id: 1 }]; }))
+			'm/ssr': api.live.scoped((ctx) => { calls++; return isAdmin(ctx); }, api.live.stream('ssr', async () => { loads++; return [{ id: 1 }]; }, { onError: (err) => { reported.push(err); } })),
+			'm/ssr-channel': api.live.scoped(isAdmin, api.live.channel('ssr-channel'))
 		});
 		await expect(api.__directCall('m/ssr', [], server.platform, { user: guest })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(api.__directCall('m/ssr-channel', [], server.platform, { user: guest })).rejects.toMatchObject({ code: 'FORBIDDEN' });
 		expect(loads).toBe(0);
 		expect(calls).toBe(1);
+		expect(reported).toEqual([]);
 		expect(await api.__directCall('m/ssr', [], server.platform, { user: admin })).toEqual([{ id: 1 }]);
+		expect(await api.__directCall('m/ssr-channel', [], server.platform, { user: admin })).toBeNull();
 		expect(calls).toBe(2);
 		expect(loads).toBe(1);
 	});
