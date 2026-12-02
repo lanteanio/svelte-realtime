@@ -102,7 +102,7 @@ import { createForgetJobStore } from './server/forget-jobs.js';
 export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, createForgetJobStore };
 import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute } from './server/rpc-admission.js';
 export { configureRpc };
-import { onShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecyclePlatform, _noteViteLifecycleOwner } from './server/lifecycle.js';
+import { onShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
 export { onShutdown, _resetLifecycle };
 import { introspect } from './server/introspect.js';
 export { introspect };
@@ -5640,7 +5640,7 @@ export function realtime(config) {
 		state.serverErrorHandler = onError;
 	}
 
-	if (_IS_DEV) _noteViteLifecycleOwner();
+	const lifecycleGen = _IS_DEV ? _beginLifecycleGeneration() : 0;
 	const hooks = {
 		open: pushHooks.open,
 		close: pushHooks.close,
@@ -5652,7 +5652,7 @@ export function realtime(config) {
 			if (!ctx || !ctx.platform) {
 				throw new Error('[svelte-realtime] realtime().init: missing platform on hook context (expected adapter init({ platform }) signature)');
 			}
-			if (_isRetiredLifecyclePlatform(ctx.platform)) return;
+			if (_isRetiredLifecycleInit(ctx.platform, lifecycleGen)) return;
 			if (state.authorizeWireSubscribe) {
 				const arm = /** @type {any} */ (ctx.platform).authorizeWireSubscribe;
 				if (typeof arm !== 'function') {
@@ -5685,7 +5685,7 @@ export function realtime(config) {
 			try {
 				setCronPlatform(ctx.platform);
 				_activateDerived(ctx.platform);
-				_activateLifecyclePlatform(ctx.platform);
+				_activateLifecyclePlatform(ctx.platform, lifecycleGen);
 			} catch (error) {
 				if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 				throw error;
@@ -5697,7 +5697,7 @@ export function realtime(config) {
 		// onShutdown() handlers. Idempotent and zero-config (drains even with no
 		// handler registered). Composes with an app's own teardown via onShutdown.
 		shutdown(ctx) {
-			return _runShutdown(ctx);
+			return _runShutdown(ctx, lifecycleGen);
 		},
 	};
 	if (deliveryPolicy !== null) {

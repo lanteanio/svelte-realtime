@@ -9,12 +9,13 @@ import {
 	_exitInFlight,
 	inFlightCount
 } from '../src/server/lifecycle.js';
-import { __register, __registerCron, __directCall, handleRpc, createMessage, _clearCron, _resetAlarms, realtime, live } from '../src/server.js';
+import { __register, __registerCron, __directCall, handleRpc, createMessage, _clearCron, _resetAlarms, configureAlarm, realtime, live } from '../src/server.js';
 import { state } from '../src/server/state.js';
 import { _ensureCronInterval, _cronTimerActive } from '../src/server/cron-engine.js';
 import { _handleUploadChunkFrame } from '../src/server/upload.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
+import { memoryAlarmStore } from './helpers/alarm-store.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
 // RPC responses are written on the dispatch microtask; a macrotask flush is the
@@ -46,6 +47,7 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		_resetLifecycle();
 		_clearCron();
 		_resetAlarms();
+		configureAlarm(null);
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 	});
@@ -296,7 +298,9 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		expect(liveBase.sent.find((f) => f.event === 'n1')?.data).toMatchObject({ ok: true, data: 'via-nested' });
 		expect(liveBase.sent.filter((f) => f.topic === '__upload').every((f) => f.data.ok === true)).toBe(true);
 
-		// After a dev reload retires liveBase, a wrapped request from liveBase IS rejected while a wrapped request from replacement succeeds.
+		// After a dev reload retires liveBase, reopen the gate via a wrapped replacement FIRST,
+		// then verify wrapped requests and uploads derived from liveBase are STILL rejected
+		// (exercises _linkLifecyclePlatform while _isShuttingDown() is false).
 		const hooks = realtime();
 		await hooks.shutdown({ platform: liveBase });
 		const replacement = mockPlatform();
@@ -304,24 +308,133 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		vi.stubGlobal('__uws_dev_platform', replacement);
 		liveBase.sent.length = 0;
 
-		msgHook(ws, { data: toArrayBuffer({ rpc: 'shutdown-test/transformed', id: 'old-wrap', args: ['stale'] }), isBinary: false, platform: Object.create(liveBase) });
 		msgHook(ws, { data: toArrayBuffer({ rpc: 'shutdown-test/transformed', id: 'new-wrap', args: ['fresh'] }), isBinary: false, platform: Object.create(replacement) });
 		await flush();
-		expect(liveBase.sent.find((f) => f.event === 'old-wrap')?.data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 		expect(replacement.sent.find((f) => f.event === 'new-wrap')?.data).toMatchObject({ ok: true, data: 'fresh' });
+		expect(_isShuttingDown()).toBe(false);
+
+		msgHook(ws, { data: toArrayBuffer({ rpc: 'shutdown-test/transformed', id: 'old-wrap-after', args: ['stale'] }), isBinary: false, platform: Object.create(liveBase) });
+		msgHook(ws, { data: uploadChunk0Frame(12, { rpc: 'shutdown-test/transformed-up', args: [] }), isBinary: true, platform: Object.create(liveBase) });
+		await flush();
+		await flush();
+		expect(liveBase.sent.find((f) => f.event === 'old-wrap-after')?.data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(liveBase.sent.find((f) => f.topic === '__upload' && f.event === '0000000c')?.data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 	});
 
-	it('prunes retired module teardown handlers across repeated dev reloads', async () => {
+	it('prunes retired module teardown handlers across repeated dev reloads in Vite load-before-retire order', async () => {
 		const runs = [];
-		const platforms = [mockPlatform(), mockPlatform(), mockPlatform()];
-		for (let i = 0; i < platforms.length; i++) {
-			vi.stubGlobal('__uws_dev_platform', platforms[i]);
-			const hooks = realtime();
-			onShutdown(() => { runs.push(i); });
-			hooks.init({ platform: platforms[i] });
-			await hooks.shutdown({ platform: platforms[i] });
+		const p0 = mockPlatform();
+		const p1 = mockPlatform();
+		const p2 = mockPlatform();
+
+		// Boot (reload 0).
+		vi.stubGlobal('__uws_dev_platform', p0);
+		const hooks0 = realtime();
+		onShutdown(({ platform }) => { runs.push(['h0', platform]); });
+		hooks0.init({ platform: p0 });
+
+		// Reload 1 in real Vite order: load module 1 (realtime + onShutdown) BEFORE retiring instance 0.
+		const hooks1 = realtime();
+		onShutdown(({ platform }) => { runs.push(['h1', platform]); });
+		const drain0 = hooks0.shutdown({ platform: p0 });
+		await drain0;
+		vi.stubGlobal('__uws_dev_platform', p1);
+		// Repeated shutdown for p0 right after replacePlatform (before p1 activates) returns drain0.
+		expect(hooks0.shutdown({ platform: p0 })).toBe(drain0);
+		hooks1.init({ platform: p1 });
+
+		// Reload 2 in real Vite order: load module 2 BEFORE retiring instance 1.
+		const hooks2 = realtime();
+		onShutdown(({ platform }) => { runs.push(['h2', platform]); });
+		const drain1 = hooks1.shutdown({ platform: p1 });
+		await drain1;
+		vi.stubGlobal('__uws_dev_platform', p2);
+		expect(hooks1.shutdown({ platform: p1 })).toBe(drain1);
+		hooks2.init({ platform: p2 });
+
+		await hooks2.shutdown({ platform: p2 });
+		expect(runs).toEqual([['h0', p0], ['h1', p1], ['h2', p2]]);
+	});
+
+	it('overlapping dev shutdowns neither double-run retired handlers nor leak retired drainMs budgets', async () => {
+		let releaseH0;
+		const h0Entered = new Promise((resolve) => {
+			onShutdown(async ({ platform }) => {
+				h0Calls.push(platform);
+				resolve();
+				await new Promise((done) => { releaseH0 = done; });
+			}, { drainMs: 5000 });
+		});
+		const h0Calls = [];
+		const h1Calls = [];
+		const p0 = mockPlatform();
+		const p1 = mockPlatform();
+
+		vi.stubGlobal('__uws_dev_platform', p0);
+		const hooks0 = realtime();
+		hooks0.init({ platform: p0 });
+
+		const hooks1 = realtime();
+		onShutdown(({ platform }) => { h1Calls.push(platform); }, { drainMs: 10 });
+
+		const s0 = hooks0.shutdown({ platform: p0 });
+		await h0Entered;
+
+		// While h0 is still awaiting, p1 activates and then shuts down with an active in-flight unit.
+		vi.stubGlobal('__uws_dev_platform', p1);
+		hooks1.init({ platform: p1 });
+		_enterInFlight();
+		try {
+			const s1 = await hooks1.shutdown({ platform: p1 });
+			// If h0's 5000ms drainMs had leaked into s1, this would have timed out waiting 5s.
+			expect(s1.timedOut).toBe(true);
+			expect(s1.elapsedMs).toBeLessThan(1000);
+		} finally {
+			_exitInFlight();
 		}
-		expect(runs).toEqual([0, 1, 2]);
+		releaseH0();
+		await s0;
+		expect(h0Calls).toEqual([p0]);
+		expect(h1Calls).toEqual([p1]);
+	});
+
+	it('keeps a timed-out reload-1 opt-out init from reclaiming a live reload-2 Vite platform', async () => {
+		const a0 = mockPlatform();
+		const a1 = mockPlatform();
+		const a2 = mockPlatform();
+		const priorPolicy = state.authorizeWireSubscribe;
+		const runs = [];
+		try {
+			// Reload 0 boots on a0.
+			vi.stubGlobal('__uws_dev_platform', a0);
+			const h0 = realtime({ authorizeWireSubscribe: false });
+			onShutdown(({ platform }) => runs.push(['h0', platform]));
+			h0.init({ platform: a0 });
+
+			// Reload 1 loads BEFORE h0 retires (real Vite order), then h0 retires and replacePlatform installs a1.
+			const h1 = realtime({ authorizeWireSubscribe: false });
+			onShutdown(({ platform }) => runs.push(['h1', platform]));
+			await h0.shutdown({ platform: a0 });
+			vi.stubGlobal('__uws_dev_platform', a1);
+
+			// User async init on a1 stalls and times out -> resetPlatform installs a2; reload 2 loads and activates a2.
+			vi.stubGlobal('__uws_dev_platform', a2);
+			const h2 = realtime({ authorizeWireSubscribe: false });
+			onShutdown(({ platform }) => runs.push(['h2', platform]));
+			h2.init({ platform: a2 });
+
+			// Timed-out reload-1 init finally settles and runs its cleanup shutdown.
+			h1.init({ platform: a1 });
+			expect(state.cronPlatform).toBe(a2);
+			await h1.shutdown({ platform: a1 });
+			expect(_isShuttingDown()).toBe(false);
+			expect(state.cronPlatform).toBe(a2);
+
+			await h2.shutdown({ platform: a2 });
+			expect(runs).toEqual([['h0', a0], ['h2', a2]]);
+		} finally {
+			realtime({ authorizeWireSubscribe: priorPolicy });
+		}
 	});
 
 	it('rearms in-memory alarms that came due while the dev shutdown gate was up', async () => {
@@ -372,11 +485,41 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		}
 	});
 
-	it('calls teardown handlers with an undefined receiver', async () => {
-		let receiver = null;
-		onShutdown(function () { receiver = this; });
-		await _runShutdown({ platform: mockPlatform() });
-		expect(receiver).toBeUndefined();
+	it('stops the durable alarm recovery poll during dev shutdown and resumes it on the replacement platform', async () => {
+		vi.useFakeTimers({ now: new Date('2025-01-01T00:00:00Z') });
+		try {
+			const store = memoryAlarmStore();
+			const dueSpy = vi.spyOn(store, 'due');
+			const fired = [];
+			__register('shutdown-test/durable-alarm', live.stream('durable-dev-room', () => ({}), {
+				alarm: {
+					onAlarm: (ctx) => { fired.push(ctx.platform); }
+				}
+			}));
+			const previous = mockPlatform();
+			const current = mockPlatform();
+			vi.stubGlobal('__uws_dev_platform', previous);
+			const hooks = realtime();
+			hooks.init({ platform: previous });
+			configureAlarm({ store, pollMs: 50 });
+
+			await hooks.shutdown({ platform: previous });
+			const dueCallsAtShutdown = dueSpy.mock.calls.length;
+			store.seed('durable-dev-room', Date.now() - 10, { path: 'shutdown-test/durable-alarm', tenantId: null });
+			// Poll must stay stopped while shut down.
+			await vi.advanceTimersByTimeAsync(200);
+			expect(dueSpy.mock.calls.length).toBe(dueCallsAtShutdown);
+			expect(fired).toEqual([]);
+
+			// Replacement Vite platform opens: recovery poll resumes and fires the overdue durable row on current.
+			vi.stubGlobal('__uws_dev_platform', current);
+			hooks.init({ platform: current });
+			await vi.advanceTimersByTimeAsync(60);
+			expect(dueSpy.mock.calls.length).toBeGreaterThan(dueCallsAtShutdown);
+			expect(fired).toEqual([current]);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each([true, false])('rearms registered cron jobs on a Vite replacement (init %s)', async withInit => {

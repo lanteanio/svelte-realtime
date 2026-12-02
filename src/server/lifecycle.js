@@ -39,7 +39,7 @@ const _DRAIN_POLL_MS = 25;
 
 let _shuttingDown = false;
 let _inFlight = 0;
-/** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined }>} */
+/** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined, generation: number, cancelled: boolean }>} */
 let _handlers = [];
 /** @type {(() => void) | null} cron scheduler stop, wired once at init (no import cycle). */
 let _stopScheduler = null;
@@ -54,6 +54,10 @@ let _shutdownPromise = null;
 let _devPlatform = null;
 /** The first drain may belong to a hooks file that exported only shutdown. */
 let _shutdownPlatform = null;
+/** Monotonic generation minted per dev `realtime()` call so a new module's teardown stays separate from the retiring module's drain. */
+let _lifecycleGeneration = 0;
+/** Generation of the currently active dev `realtime()` hooks instance. */
+let _activeGeneration = 0;
 /** @type {WeakMap<object, Promise<ShutdownDrainResult> | null>} */
 let _retiredDevPlatforms = new WeakMap();
 /** Dev Vite base platforms seen on globalThis.__uws_dev_platform. */
@@ -104,11 +108,16 @@ function _hasKnownViteOwnerInProtoChain(obj) {
 	return false;
 }
 
-/** Record the current Vite dev global platform as a known owner. */
-export function _noteViteLifecycleOwner() {
-	if (!_IS_DEV) return;
+/**
+ * Mint a dev lifecycle generation for a `realtime()` call and record the
+ * current Vite global platform as a known owner.
+ * @returns {number}
+ */
+export function _beginLifecycleGeneration() {
+	if (!_IS_DEV) return 0;
 	const current = globalThis.__uws_dev_platform;
 	if (_isObj(current)) _knownViteOwners.add(current);
+	return ++_lifecycleGeneration;
 }
 
 /** Link a transformed platform wrapper (e.g. createMessage({ platform })) to its raw source in dev. */
@@ -151,14 +160,48 @@ export function _isRetiredLifecyclePlatform(platform) {
 	}
 }
 
+/**
+ * Determine whether a dev `realtime().init({ platform })` call belongs to a
+ * retired or superseded reload (for example a timed-out async `init` settling
+ * after `resetPlatform` and a newer reload already activated).
+ * @param {any} platform
+ * @param {number} [generation]
+ * @returns {boolean}
+ */
+export function _isRetiredLifecycleInit(platform, generation = 0) {
+	if (!_IS_DEV || !_isObj(platform)) return false;
+	if (_isRetiredLifecyclePlatform(platform)) return true;
+	try {
+		const base = _resolveOrigin(platform);
+		const supersededByNewerGen = generation > 0 && (
+			(_activeGeneration > 0 && generation < _activeGeneration) ||
+			(_lifecycleGeneration > generation && _devPlatform !== null && !_inProtoChain(base, _devPlatform))
+		);
+		const current = globalThis.__uws_dev_platform;
+		const supersededByLiveVitePlatform = _devPlatform !== null
+			&& _isObj(current)
+			&& _devPlatform === current
+			&& currentViteOwner(base) === null;
+		if (supersededByNewerGen || supersededByLiveVitePlatform) {
+			if (!_retiredDevPlatforms.has(base)) _retiredDevPlatforms.set(base, null);
+			return true;
+		}
+	} catch {
+		return false;
+	}
+	return false;
+}
+
 /** Open the replacement development instance after its init succeeds.
  * @param {object} platform
+ * @param {number} [generation]
  */
-export function _activateLifecyclePlatform(platform) {
+export function _activateLifecyclePlatform(platform, generation = 0) {
 	if (!_IS_DEV) return;
 	const current = globalThis.__uws_dev_platform;
 	if (_isObj(current)) _knownViteOwners.add(current);
 	platform = currentViteOwner(platform) ?? platform;
+	if (generation > _activeGeneration) _activeGeneration = generation;
 	if (platform === _devPlatform) return;
 	const previous = _devPlatform ?? _shutdownPlatform;
 	if (previous !== null && previous !== platform) {
@@ -277,9 +320,10 @@ export function onShutdown(handler, options) {
 			throw new Error('[svelte-realtime] onShutdown: drainMs must be a non-negative finite number');
 		}
 	}
-	const entry = { handler, drainMs };
+	const entry = { handler, drainMs, generation: _IS_DEV ? _lifecycleGeneration : 0, cancelled: false };
 	_handlers.push(entry);
 	return () => {
+		entry.cancelled = true;
 		const i = _handlers.indexOf(entry);
 		if (i !== -1) _handlers.splice(i, 1);
 	};
@@ -291,15 +335,25 @@ export function onShutdown(handler, options) {
  * Wired as the `realtime()` `shutdown` hook the adapter invokes on SIGTERM.
  *
  * @param {{ platform?: any }} [ctx]
+ * @param {number} [generation]
  * @returns {Promise<ShutdownDrainResult>}
  */
-export function _runShutdown(ctx) {
+export function _runShutdown(ctx, generation = 0) {
 	const platform = ctx?.platform;
 	if (_IS_DEV && platform && typeof platform === 'object') {
+		// If replacePlatform already rotated globalThis.__uws_dev_platform before
+		// the next instance activated, a repeated shutdown for _shutdownPlatform
+		// still returns its original drain promise instead of synthesizing a fresh one.
+		if (platform === _shutdownPlatform && _shutdownPromise) {
+			return _shutdownPromise;
+		}
 		if (!_retiredDevPlatforms.has(platform)) observeRequestPlatform(platform);
 		// A timed-out dev init can settle after its replacement is serving. A
 		// late cleanup observes the old drain without stopping the new instance.
 		if ((_devPlatform !== null && platform !== _devPlatform) || _isRetiredLifecyclePlatform(platform)) {
+			if (generation > 0 && generation !== _activeGeneration) {
+				_handlers = _handlers.filter((entry) => entry.generation !== generation);
+			}
 			let retired = _retiredDevPlatforms.get(platform);
 			if (!retired) {
 				retired = _drainInFlight(0);
@@ -310,19 +364,33 @@ export function _runShutdown(ctx) {
 		if (!_shutdownPromise) _shutdownPlatform = platform;
 	}
 	if (_shutdownPromise) return _shutdownPromise;
-	_shutdownPromise = _doShutdown(ctx || { platform: undefined });
+	_shutdownPromise = _doShutdown(ctx || { platform: undefined }, generation);
 	return _shutdownPromise;
 }
 
 /**
  * @param {{ platform?: any }} ctx
+ * @param {number} [generation]
  * @returns {Promise<ShutdownDrainResult>}
  */
-async function _doShutdown(ctx) {
+async function _doShutdown(ctx, generation = 0) {
 	_shuttingDown = true; // gate up: new RPC / SSR / cron work is now rejected
-	// A replacement module can register its own teardown while this dev drain
-	// is waiting. Unregistering an old handler during the wait still takes effect.
-	const retiringHandlers = _IS_DEV && ctx.platform ? new Set(_handlers) : null;
+	// In dev, synchronously claim only the handlers belonging to this (or an
+	// earlier) module generation so a newly loaded replacement module's
+	// handlers are neither run nor pruned during the retiring drain, and an
+	// overlapping replacement shutdown cannot double-run or inherit drainMs.
+	const devScoped = _IS_DEV && Boolean(ctx.platform);
+	let claimedHandlers = null;
+	if (devScoped) {
+		const maxGen = typeof generation === 'number' && generation > 0 ? generation : Infinity;
+		claimedHandlers = [];
+		const remaining = [];
+		for (const entry of _handlers) {
+			if (entry.generation <= maxGen) claimedHandlers.push(entry);
+			else remaining.push(entry);
+		}
+		_handlers = remaining;
+	}
 	if (_stopScheduler) {
 		try {
 			_stopScheduler();
@@ -330,7 +398,8 @@ async function _doShutdown(ctx) {
 			console.error('[svelte-realtime] shutdown: cron scheduler stop threw (ignored):', err);
 		}
 	}
-	const specified = /** @type {number[]} */ (_handlers.map((h) => h.drainMs).filter((ms) => ms !== undefined));
+	const budgetSource = claimedHandlers ?? _handlers;
+	const specified = /** @type {number[]} */ (budgetSource.map((h) => h.drainMs).filter((ms) => ms !== undefined));
 	const budget = specified.length ? Math.max(...specified) : _DEFAULT_DRAIN_MS;
 	const drain = await _drainInFlight(budget);
 	try {
@@ -342,18 +411,16 @@ async function _doShutdown(ctx) {
 			attributes: { ...drain }
 		});
 	} catch { /* Telemetry must not prevent teardown. */ }
-	for (const entry of _handlers.slice()) {
-		if (retiringHandlers && !retiringHandlers.has(entry)) continue;
-		if (!_handlers.includes(entry)) continue;
+	const toRun = claimedHandlers ?? _handlers.slice();
+	for (const entry of toRun) {
+		if (entry.cancelled) continue;
+		if (!claimedHandlers && !_handlers.includes(entry)) continue;
 		try {
 			const { handler } = entry;
 			await handler(/** @type {any} */ ({ ...ctx, drain }));
 		} catch (err) {
 			console.error('[svelte-realtime] onShutdown handler threw (ignored):', err);
 		}
-	}
-	if (retiringHandlers) {
-		_handlers = _handlers.filter((entry) => !retiringHandlers.has(entry));
 	}
 	return drain;
 }
@@ -393,6 +460,8 @@ function _drainInFlight(budgetMs) {
 export function _resetLifecycle() {
 	_devPlatform = null;
 	_shutdownPlatform = null;
+	_lifecycleGeneration = 0;
+	_activeGeneration = 0;
 	_retiredDevPlatforms = new WeakMap();
 	_knownViteOwners = new WeakSet();
 	_platformOrigin = new WeakMap();
