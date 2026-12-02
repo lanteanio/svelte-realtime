@@ -3875,15 +3875,33 @@ function _parseFnSignature(src) {
 		if (src[i] === '*') i = _skipJsTrivia(src, i + 1);
 		while (i < src.length && /[$_\w]/.test(src[i])) i++;
 		i = _skipJsTrivia(src, i);
-	} else if (src[i] !== '(' && /[$_\w]/.test(src[i] || '')) {
-		const start = i;
-		while (i < src.length && /[$_\w]/.test(src[i])) i++;
-		const word = src.slice(start, i);
-		i = _skipJsTrivia(src, i);
-		if (src.startsWith('=>', i)) {
-			return { isArrow: true, params: [word], body: src.slice(i + 2) };
+	} else {
+		if (src[i] === '*') i = _skipJsTrivia(src, i + 1);
+		if (src[i] === '\'' || src[i] === '"') {
+			i = _skipJsTrivia(src, _skipJsString(src, i));
+		} else if (src[i] === '[') {
+			let bDepth = 1;
+			i++;
+			while (i < src.length && bDepth > 0) {
+				const next = _skipJsTrivia(src, i);
+				if (next !== i) { i = next; continue; }
+				const ch = src[i];
+				if (ch === '\'' || ch === '"' || ch === '`') { i = _skipJsString(src, i); continue; }
+				i++;
+				if (ch === '[') bDepth++;
+				else if (ch === ']') bDepth--;
+			}
+			i = _skipJsTrivia(src, i);
+		} else if (src[i] !== '(' && /[$_\w]/.test(src[i] || '')) {
+			const start = i;
+			while (i < src.length && /[$_\w]/.test(src[i])) i++;
+			const word = src.slice(start, i);
+			i = _skipJsTrivia(src, i);
+			if (src.startsWith('=>', i)) {
+				return { isArrow: true, params: [word], body: src.slice(i + 2) };
+			}
+			// Method shorthand (`name(...) { ... }`) falls through to '('
 		}
-		// Method shorthand (`name(...) { ... }`) falls through to '('
 	}
 	if (src[i] !== '(') return null;
 	const paramStart = i + 1;
@@ -3933,13 +3951,50 @@ function _stripBodyNoise(body) {
 			i = end < 0 ? body.length : end + 2;
 			continue;
 		}
-		if (ch === '\'' || ch === '"' || ch === '`') {
+		if (ch === '\'' || ch === '"') {
 			const end = _skipJsString(body, i);
 			const lit = body.slice(i, end);
 			const inner = lit.slice(1, -1);
 			if (inner === 'user' || inner === 'ws') out += lit;
 			else out += ch + ch;
 			i = end;
+			continue;
+		}
+		if (ch === '`') {
+			const tplStart = i;
+			i++;
+			let hasExpr = false;
+			let exprs = '';
+			while (i < body.length) {
+				const c = body[i++];
+				if (c === '\\') { i++; continue; }
+				if (c === '$' && body[i] === '{') {
+					hasExpr = true;
+					i++;
+					const exprStart = i;
+					let depth = 1;
+					while (i < body.length && depth > 0) {
+						i = _skipJsTrivia(body, i);
+						if (i >= body.length) break;
+						const ec = body[i];
+						if (ec === '\'' || ec === '"' || ec === '`') { i = _skipJsString(body, i); continue; }
+						i++;
+						if (ec === '{') depth++;
+						else if (ec === '}') depth--;
+					}
+					const exprSlice = body.slice(exprStart, depth === 0 ? i - 1 : i);
+					exprs += ' ( ' + _stripBodyNoise(exprSlice) + ' ) ';
+					continue;
+				}
+				if (c === '`') break;
+			}
+			if (!hasExpr) {
+				const lit = body.slice(tplStart, i);
+				const inner = lit.slice(1, -1);
+				out += (inner === 'user' || inner === 'ws') ? lit : '``';
+			} else {
+				out += ' ' + exprs + ' ';
+			}
 			continue;
 		}
 		out += ch;

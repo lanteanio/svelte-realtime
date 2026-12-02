@@ -47,7 +47,10 @@ describe('background reload isolation and refusal fallback', () => {
 				{ transformInit(data = [], ctx) { return data.filter(row => row.owner === ctx.user?.id); } },
 				{ transformInit(data, ...rest) { return data.filter(row => row.owner === rest[0]?.user?.id); } },
 				{ transformInit(...args) { return args[0]; } },
-				{ transformInit(data) { const c = arguments[1]; return c ? data : []; } }
+				{ transformInit(data) { const c = arguments[1]; return c ? data : []; } },
+				{ transformInit(data) { return `${arguments[1]?.user?.id}` ? data : []; } },
+				{ 'transformInit'(data, ctx = {}) { return data.filter(row => row.owner === ctx.user?.id); } },
+				{ ['transformInit'](data, ctx = {}) { return data.filter(row => row.owner === ctx.user?.id); } }
 			];
 			for (const custom of variants) {
 				expect(() => pipe(
@@ -154,12 +157,17 @@ describe('background reload isolation and refusal fallback', () => {
 
 			live.stream('shared-paren-default', async (ctx, x = '(') => ({ x, id: ctx.user.id }), { staleAfterMs: 1000 });
 			expect(warn).toHaveBeenCalledTimes(11);
+
+			live.stream('shared-template-expr', async (ctx) => `hi ${ctx.user.id}`, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(12);
 		});
 
 		it('stays quiet for per-viewer dynamic topics, tenant-only loaders, leading live.scoped predicates, and non-ctx accesses', () => {
 			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			const foo = { ctx: { user: { id: 'x' } } };
 			live.stream((ctx) => 'inbox:' + ctx.user.id, async (ctx) => ctx.user.id, { staleAfterMs: 1000 });
+			live.stream((ctx) => `inbox:${ctx.user.id}`, async (ctx) => ctx.user.id, { staleAfterMs: 1000 });
+			live.stream((ctx) => `a:${`${ctx.user.id}`}`, async (ctx) => ctx.user.id, { staleAfterMs: 1000 });
 			live.stream(({ user }) => 'inbox:' + user.id, async ({ user }) => user.id, { invalidateOn: 'inbox:*' });
 			live.stream(({ meta: { a }, user }) => 'inbox:' + a + ':' + user.id, async ({ user }) => user.id, { staleAfterMs: 1000 });
 			live.stream('orders', async (ctx) => ctx.tenantId, { staleAfterMs: 1000 });
@@ -170,6 +178,7 @@ describe('background reload isolation and refusal fallback', () => {
 			live.stream('sub-prop', async (ctx) => { const { user } = ctx.meta || {}; return user; }, { staleAfterMs: 1000 });
 			live.stream('nested-key-only', async ({ meta: { user } = {} }) => user, { staleAfterMs: 1000 });
 			live.stream('comment-and-string', async (ctx) => { /* ctx.user */ return 'ctx.user:' + ctx.rerun; }, { staleAfterMs: 1000 });
+			live.stream('tpl-static', async (ctx) => `ctx.user: ${ctx.rerun}`, { staleAfterMs: 1000 });
 			expect(warn).not.toHaveBeenCalled();
 		});
 	});
