@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { live, pipe, LiveError, _resetInvalidationWatch, _resetStaleWatch } from '../src/server.js';
+import { LIVE_ERROR_BRAND } from '../src/shared/error-brand.js';
 import { createTestEnv } from '../src/testing.js';
 
 describe('background reload isolation and refusal fallback', () => {
@@ -38,16 +39,32 @@ describe('background reload isolation and refusal fallback', () => {
 			}
 		});
 
-		it('refuses a custom ctx-taking transformInit on staleAfterMs and invalidateOn streams', () => {
-			const custom = { transformInit: (data, ctx) => data.filter(row => row.owner === ctx.user?.id) };
+		it('refuses a custom ctx-taking transformInit on staleAfterMs and invalidateOn streams, including defaulted, rest, and arguments forms', () => {
+			const variants = [
+				{ transformInit: (data, ctx) => data.filter(row => row.owner === ctx.user?.id) },
+				{ transformInit(data, ctx = {}) { return data.filter(row => row.owner === ctx.user?.id); } },
+				{ transformInit(data, { user } = {}) { return data.filter(row => row.owner === user?.id); } },
+				{ transformInit(data = [], ctx) { return data.filter(row => row.owner === ctx.user?.id); } },
+				{ transformInit(data, ...rest) { return data.filter(row => row.owner === rest[0]?.user?.id); } },
+				{ transformInit(...args) { return args[0]; } },
+				{ transformInit(data) { const c = arguments[1]; return c ? data : []; } }
+			];
+			for (const custom of variants) {
+				expect(() => pipe(
+					live.stream('items', async () => [], { staleAfterMs: 1000 }),
+					custom
+				)).toThrow(LiveError);
+				expect(() => pipe(
+					live.stream('items', async () => [], { invalidateOn: 'items:*' }),
+					custom
+				)).toThrow(LiveError);
+				expect(() => live.stream('items-inner', pipe(async () => [], custom), { staleAfterMs: 1000 })).toThrow(LiveError);
+			}
+			// A 1-arg transformInit with a default value does not accept ctx and stays allowed.
 			expect(() => pipe(
-				live.stream('items', async () => [], { staleAfterMs: 1000 }),
-				custom
-			)).toThrow(LiveError);
-			expect(() => pipe(
-				live.stream('items', async () => [], { invalidateOn: 'items:*' }),
-				custom
-			)).toThrow(LiveError);
+				live.stream('items-ok', async () => [], { staleAfterMs: 1000 }),
+				{ transformInit(data = []) { return data; } }
+			)).not.toThrow();
 		});
 
 		it('refuses nested pipe(pipe(...)) and wrapped live.scoped(...) combinations with pipe.filter', () => {
@@ -118,16 +135,41 @@ describe('background reload isolation and refusal fallback', () => {
 
 			live.stream((ctx, orgId) => 'org:' + orgId, async (ctx, orgId) => ({ orgId, u: ctx.user.id }), { staleAfterMs: 1000 });
 			expect(warn).toHaveBeenCalledTimes(5);
+
+			live.stream('shared-nested-body', async (ctx) => { const { user: { id } } = ctx; return id; }, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(6);
+
+			live.stream('shared-default-body', async (ctx) => { const { user = {} } = ctx; return user.id; }, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(7);
+
+			live.stream('shared-nested-param', async ({ meta: { a }, user }) => ({ a, id: user.id }), { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(8);
+
+			live.stream('shared-multiline-member', async (ctx) => ctx
+				.user.id, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(9);
+
+			live.stream('shared-template-key', async (ctx) => ctx[`user`].id, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(10);
+
+			live.stream('shared-paren-default', async (ctx, x = '(') => ({ x, id: ctx.user.id }), { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(11);
 		});
 
-		it('stays quiet for per-viewer dynamic topics, tenant-only loaders, and leading live.scoped predicates', () => {
+		it('stays quiet for per-viewer dynamic topics, tenant-only loaders, leading live.scoped predicates, and non-ctx accesses', () => {
 			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const foo = { ctx: { user: { id: 'x' } } };
 			live.stream((ctx) => 'inbox:' + ctx.user.id, async (ctx) => ctx.user.id, { staleAfterMs: 1000 });
 			live.stream(({ user }) => 'inbox:' + user.id, async ({ user }) => user.id, { invalidateOn: 'inbox:*' });
+			live.stream(({ meta: { a }, user }) => 'inbox:' + a + ':' + user.id, async ({ user }) => user.id, { staleAfterMs: 1000 });
 			live.stream('orders', async (ctx) => ctx.tenantId, { staleAfterMs: 1000 });
 			live.stream('audit', async (ctx) => ({ rerun: ctx.rerun }), { invalidateOn: 'audit:*' });
 			live.stream((ctx, orgId) => 'audit:' + orgId, async (ctx, orgId) => orgId, { staleAfterMs: 1000 });
 			live.stream('scoped-shared', live.scoped((ctx) => ctx.user?.role === 'admin', async () => []), { staleAfterMs: 1000 });
+			live.stream('other-obj', async (ctx) => ({ r: ctx.rerun, u: foo.ctx.user.id }), { staleAfterMs: 1000 });
+			live.stream('sub-prop', async (ctx) => { const { user } = ctx.meta || {}; return user; }, { staleAfterMs: 1000 });
+			live.stream('nested-key-only', async ({ meta: { user } = {} }) => user, { staleAfterMs: 1000 });
+			live.stream('comment-and-string', async (ctx) => { /* ctx.user */ return 'ctx.user:' + ctx.rerun; }, { staleAfterMs: 1000 });
 			expect(warn).not.toHaveBeenCalled();
 		});
 	});
@@ -238,6 +280,62 @@ describe('background reload isolation and refusal fallback', () => {
 			await env.connect({ id: 'carol' }).call('err/bump');
 			await vi.waitFor(() => expect(errors).toEqual(['db unavailable']));
 			expect(loads).toEqual(['alice', 'bob', 'alice']);
+		});
+
+		it('skips UNAUTHENTICATED and cross-realm LIVE_ERROR_BRAND refusals, but stops when a scoped predicate throws a non-LiveError', async () => {
+			let mode = 'allow';
+			const errors = [];
+			const loads = [];
+			env.register('brand', {
+				feed: live.stream('brand:inv', async (ctx) => {
+					loads.push(ctx.user?.id ?? 'anon');
+					if (ctx.rerun && !ctx.user?.id && mode === 'unauth') {
+						throw new LiveError('UNAUTHENTICATED', 'Authentication required');
+					}
+					if (ctx.rerun && !ctx.user?.id && mode === 'branded') {
+						const crossRealm = Object.assign(new Error('denied'), { code: 'FORBIDDEN', [LIVE_ERROR_BRAND]: true });
+						throw crossRealm;
+					}
+					return { n: loads.length };
+				}, { merge: 'set', invalidateOn: 'brand:bump', onError: (err) => { errors.push(err.message); } }),
+				scopedErr: live.scoped(
+					(ctx) => {
+						if (ctx.rerun && ctx.user?.id === 'alice') throw new Error('auth backend down');
+						return true;
+					},
+					live.stream('brand:scoped-err', async (ctx) => ({ by: ctx.user?.id }), {
+						merge: 'set',
+						invalidateOn: 'brand:scoped-bump',
+						onError: (err) => { errors.push(err.message); }
+					})
+				),
+				bump: live((ctx, t) => ctx.publish(t, 'changed', {}))
+			});
+
+			const anon = env.connect({});
+			const bob = env.connect({ id: 'bob' });
+			await anon.subscribe('brand/feed').waitFor(v => v?.n === 1);
+			const sb = bob.subscribe('brand/feed');
+			await sb.waitFor(v => v?.n === 2);
+
+			mode = 'unauth';
+			await bob.call('brand/bump', 'brand:bump');
+			await sb.waitFor(v => v?.n === 4);
+			expect(loads.at(-1)).toBe('bob');
+
+			mode = 'branded';
+			await bob.call('brand/bump', 'brand:bump');
+			await sb.waitFor(v => v?.n === 6);
+			expect(loads.at(-1)).toBe('bob');
+			expect(errors).toEqual([]);
+
+			// A non-LiveError thrown by a live.scoped predicate aborts the reload immediately.
+			const alice = env.connect({ id: 'alice' });
+			await alice.subscribe('brand/scopedErr').waitFor(v => v?.by === 'alice');
+			const bobScoped = bob.subscribe('brand/scopedErr');
+			await bobScoped.waitFor(v => v?.by === 'bob');
+			await bob.call('brand/bump', 'brand:scoped-bump');
+			await vi.waitFor(() => expect(errors).toEqual(['auth backend down']));
 		});
 	});
 });

@@ -1936,7 +1936,7 @@ live.stream = function stream(topic, initFn, options) {
 				console.warn(
 					'[svelte-realtime] live.stream() combines staleAfterMs or invalidateOn with a loader that reads ctx.user or ctx.ws on a shared topic. ' +
 					'Background reloads run once under one subscriber and broadcast the refreshed payload to every subscriber of the topic. ' +
-					'Scope the topic per viewer (for example `(ctx) => `inbox:${ctx.user.id}``) or keep viewer-specific data out of a shared reloadable topic.\n' +
+					"Scope the topic per viewer (for example `(ctx) => 'inbox:' + ctx.user.id`) or keep viewer-specific data out of a shared reloadable topic.\n" +
 					'  See: https://svti.me/streams'
 				);
 			}
@@ -3763,13 +3763,286 @@ function _hasPerSubscriberPipe(fn) {
 	return false;
 }
 
+/**
+ * Advance past whitespace and comments in a JS source string.
+ * @param {string} src
+ * @param {number} i
+ * @returns {number}
+ */
+function _skipJsTrivia(src, i) {
+	while (i < src.length) {
+		if (/\s/.test(src[i])) { i++; continue; }
+		if (src[i] === '/' && src[i + 1] === '/') {
+			const nl = src.indexOf('\n', i + 2);
+			i = nl < 0 ? src.length : nl + 1;
+			continue;
+		}
+		if (src[i] === '/' && src[i + 1] === '*') {
+			const end = src.indexOf('*/', i + 2);
+			i = end < 0 ? src.length : end + 2;
+			continue;
+		}
+		break;
+	}
+	return i;
+}
+
+/**
+ * Advance past a quoted string or template literal starting at `src[i]`.
+ * Handles escapes and nested `${...}` expressions inside template literals.
+ * @param {string} src
+ * @param {number} i
+ * @returns {number}
+ */
+function _skipJsString(src, i) {
+	const quote = src[i++];
+	while (i < src.length) {
+		const ch = src[i++];
+		if (ch === '\\') { i++; continue; }
+		if (quote === '`' && ch === '$' && src[i] === '{') {
+			i++;
+			let depth = 1;
+			while (i < src.length && depth > 0) {
+				i = _skipJsTrivia(src, i);
+				if (i >= src.length) break;
+				const c = src[i];
+				if (c === '\'' || c === '"' || c === '`') { i = _skipJsString(src, i); continue; }
+				i++;
+				if (c === '{') depth++;
+				else if (c === '}') depth--;
+			}
+			continue;
+		}
+		if (ch === quote) return i;
+	}
+	return src.length;
+}
+
+/**
+ * Split a comma-separated JS parameter list at top-level depth 0, skipping
+ * comments, strings, templates, and nested brackets/braces/parens.
+ * @param {string} paramsStr
+ * @returns {string[]}
+ */
+function _splitTopLevelParams(paramsStr) {
+	const out = [];
+	let start = 0;
+	let depth = 0;
+	let i = 0;
+	while (i < paramsStr.length) {
+		const next = _skipJsTrivia(paramsStr, i);
+		if (next !== i) { i = next; continue; }
+		const ch = paramsStr[i];
+		if (ch === '\'' || ch === '"' || ch === '`') { i = _skipJsString(paramsStr, i); continue; }
+		if (ch === '(' || ch === '{' || ch === '[') depth++;
+		else if (ch === ')' || ch === '}' || ch === ']') depth--;
+		else if (ch === ',' && depth === 0) {
+			const part = paramsStr.slice(start, i).trim();
+			if (part) out.push(part);
+			start = i + 1;
+		}
+		i++;
+	}
+	const tail = paramsStr.slice(start).trim();
+	if (tail) out.push(tail);
+	return out;
+}
+
+/**
+ * Parse a JS function's source into `{ isArrow, params, body }`.
+ * Returns `null` for native or unrecognized forms.
+ * @param {string} src
+ * @returns {{ isArrow: boolean, params: string[], body: string } | null}
+ */
+function _parseFnSignature(src) {
+	let i = _skipJsTrivia(src, 0);
+	if (src.startsWith('async', i) && !/[$_\w]/.test(src[i + 5] || '')) {
+		i = _skipJsTrivia(src, i + 5);
+	}
+	let isArrow = false;
+	if (src.startsWith('function', i) && !/[$_\w]/.test(src[i + 8] || '')) {
+		i = _skipJsTrivia(src, i + 8);
+		if (src[i] === '*') i = _skipJsTrivia(src, i + 1);
+		while (i < src.length && /[$_\w]/.test(src[i])) i++;
+		i = _skipJsTrivia(src, i);
+	} else if (src[i] !== '(' && /[$_\w]/.test(src[i] || '')) {
+		const start = i;
+		while (i < src.length && /[$_\w]/.test(src[i])) i++;
+		const word = src.slice(start, i);
+		i = _skipJsTrivia(src, i);
+		if (src.startsWith('=>', i)) {
+			return { isArrow: true, params: [word], body: src.slice(i + 2) };
+		}
+		// Method shorthand (`name(...) { ... }`) falls through to '('
+	}
+	if (src[i] !== '(') return null;
+	const paramStart = i + 1;
+	let depth = 1;
+	i++;
+	while (i < src.length && depth > 0) {
+		const next = _skipJsTrivia(src, i);
+		if (next !== i) { i = next; continue; }
+		const ch = src[i];
+		if (ch === '\'' || ch === '"' || ch === '`') { i = _skipJsString(src, i); continue; }
+		i++;
+		if (ch === '(' || ch === '{' || ch === '[') depth++;
+		else if (ch === ')' || ch === '}' || ch === ']') depth--;
+	}
+	if (depth !== 0) return null;
+	const params = _splitTopLevelParams(src.slice(paramStart, i - 1));
+	const afterParams = _skipJsTrivia(src, i);
+	if (src.startsWith('=>', afterParams)) {
+		isArrow = true;
+		return { isArrow, params, body: src.slice(afterParams + 2) };
+	}
+	return { isArrow, params, body: src.slice(afterParams) };
+}
+
+/**
+ * Strip comments and string/template literal contents from a JS body while
+ * preserving exact `'user'`, `"user"`, `` `user` ``, `'ws'`, `"ws"`, `` `ws` ``
+ * keys so bracket property lookups remain detectable without false positives
+ * from comments or arbitrary string literals.
+ * @param {string} body
+ * @returns {string}
+ */
+function _stripBodyNoise(body) {
+	let out = '';
+	let i = 0;
+	while (i < body.length) {
+		const ch = body[i];
+		if (ch === '/' && body[i + 1] === '/') {
+			const nl = body.indexOf('\n', i + 2);
+			out += ' ';
+			i = nl < 0 ? body.length : nl;
+			continue;
+		}
+		if (ch === '/' && body[i + 1] === '*') {
+			const end = body.indexOf('*/', i + 2);
+			out += ' ';
+			i = end < 0 ? body.length : end + 2;
+			continue;
+		}
+		if (ch === '\'' || ch === '"' || ch === '`') {
+			const end = _skipJsString(body, i);
+			const lit = body.slice(i, end);
+			const inner = lit.slice(1, -1);
+			if (inner === 'user' || inner === 'ws') out += lit;
+			else out += ch + ch;
+			i = end;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out;
+}
+
+/**
+ * Report whether an object destructuring pattern (`{ ... }`) binds top-level
+ * property `user` or `ws` (ignoring nested sub-objects, default expressions,
+ * and alias target names like `{ a: user }`).
+ * @param {string} pattern
+ * @returns {boolean}
+ */
+function _destructPatternHasViewerKey(pattern) {
+	const trimmed = pattern.trim();
+	if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+	const inner = trimmed.slice(1, -1);
+	const entries = _splitTopLevelParams(inner);
+	for (const entry of entries) {
+		let i = _skipJsTrivia(entry, 0);
+		if (entry.startsWith('...', i)) continue;
+		let key = '';
+		const ch = entry[i];
+		if (ch === '\'' || ch === '"') {
+			const end = _skipJsString(entry, i);
+			key = entry.slice(i + 1, end - 1);
+			i = _skipJsTrivia(entry, end);
+		} else {
+			const start = i;
+			while (i < entry.length && /[$_\w]/.test(entry[i])) i++;
+			key = entry.slice(start, i);
+			i = _skipJsTrivia(entry, i);
+		}
+		if ((key === 'user' || key === 'ws') && (i >= entry.length || entry[i] === ':' || entry[i] === '=')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Strip a top-level default initializer (`= ...`) from a single parameter.
+ * @param {string} param
+ * @returns {string}
+ */
+function _stripParamDefault(param) {
+	let depth = 0;
+	let i = 0;
+	while (i < param.length) {
+		const next = _skipJsTrivia(param, i);
+		if (next !== i) { i = next; continue; }
+		const ch = param[i];
+		if (ch === '\'' || ch === '"' || ch === '`') { i = _skipJsString(param, i); continue; }
+		if (ch === '(' || ch === '{' || ch === '[') depth++;
+		else if (ch === ')' || ch === '}' || ch === ']') depth--;
+		else if (ch === '=' && depth === 0) return param.slice(0, i).trim();
+		i++;
+	}
+	return param.trim();
+}
+
+/**
+ * Report whether a `pipe()` transform's `transformInit` can observe the
+ * subscriber `ctx` (2nd argument) - including default params, rest params,
+ * and `arguments` access in non-arrow functions.
+ * @param {any} t
+ * @returns {boolean}
+ */
+function _transformInitTakesCtx(t) {
+	if (!t) return false;
+	if (t.__usesCtx === true) return true;
+	const fn = t.transformInit;
+	if (typeof fn !== 'function') return false;
+	if (fn.length >= 2) return true;
+	let src;
+	try { src = Function.prototype.toString.call(fn); } catch { return false; }
+	const sig = _parseFnSignature(src);
+	if (!sig) return false;
+	if (sig.params.length >= 2) return true;
+	if (sig.params.length === 1 && sig.params[0].startsWith('...')) return true;
+	if (!sig.isArrow) {
+		const cleanBody = _stripBodyNoise(sig.body);
+		if (/(?<![$_\w.])arguments(?![$_\w])/.test(cleanBody)) return true;
+	}
+	return false;
+}
+
 /** @param {string} body @param {string} name */
 function _bodyReadsViewerField(body, name) {
+	const clean = _stripBodyNoise(body);
 	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	const memberRe = new RegExp(`(?<![$_\\w])${escaped}(?:\\?\\.|\\.)(?:user|ws)(?![$_\\w])|(?<![$_\\w])${escaped}(?:\\?\\.)?\\[(?:'(?:user|ws)'|"(?:user|ws)")\\]`);
-	if (memberRe.test(body)) return true;
-	const destructRe = new RegExp(`\\{(?:[^{}]*,)?\\s*(?:user|ws)\\s*(?:[:,=][^{}]*)?\\}\\s*=\\s*${escaped}(?![$_\\w])`);
-	return destructRe.test(body);
+	const memberRe = new RegExp(`(?<![$_\\w.])${escaped}\\s*(?:\\?\\.\\s*|\\.\\s*)(?:user|ws)(?![$_\\w])|(?<![$_\\w.])${escaped}\\s*(?:\\?\\.\\s*)?\\[\\s*(?:'(?:user|ws)'|"(?:user|ws)"|\`(?:user|ws)\`)\\s*\\]`);
+	if (memberRe.test(clean)) return true;
+	// Match balanced `{ ... } = ctx` (excluding sub-properties like `= ctx.meta` or `= ctx[k]`).
+	const assignRe = new RegExp(`\\}\\s*=\\s*${escaped}(?![$_\\w.\\[]|\\?\\.)`, 'g');
+	let match;
+	while ((match = assignRe.exec(clean)) !== null) {
+		let pos = match.index;
+		let depth = 1;
+		pos--;
+		while (pos >= 0 && depth > 0) {
+			const c = clean[pos];
+			if (c === '}') depth++;
+			else if (c === '{') depth--;
+			if (depth > 0) pos--;
+		}
+		if (depth === 0 && _destructPatternHasViewerKey(clean.slice(pos, match.index + 1))) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -3784,58 +4057,15 @@ function _fnReadsViewerCtx(fn) {
 	if (typeof fn !== 'function') return false;
 	let src;
 	try { src = Function.prototype.toString.call(fn); } catch { return false; }
-	let i = 0;
-	const skipWs = () => {
-		while (i < src.length) {
-			if (/\s/.test(src[i])) { i++; continue; }
-			if (src[i] === '/' && src[i + 1] === '/') { i = src.indexOf('\n', i); if (i < 0) i = src.length; continue; }
-			if (src[i] === '/' && src[i + 1] === '*') { const end = src.indexOf('*/', i + 2); i = end < 0 ? src.length : end + 2; continue; }
-			break;
-		}
-	};
-	skipWs();
-	if (src.startsWith('async', i) && !/[$_\w]/.test(src[i + 5] || '')) { i += 5; skipWs(); }
-	if (src.startsWith('function', i) && !/[$_\w]/.test(src[i + 8] || '')) {
-		i += 8; skipWs();
-		if (src[i] === '*') { i++; skipWs(); }
-		while (i < src.length && /[$_\w]/.test(src[i])) i++;
-		skipWs();
-	} else if (src[i] !== '(' && /[$_\w]/.test(src[i] || '')) {
-		const start = i;
-		while (i < src.length && /[$_\w]/.test(src[i])) i++;
-		const word = src.slice(start, i);
-		skipWs();
-		if (src.startsWith('=>', i)) {
-			return _bodyReadsViewerField(src.slice(i + 2), word);
-		}
-	}
-	if (src[i] !== '(') return false;
-	const paramStart = i + 1;
-	let depth = 1;
-	i++;
-	while (i < src.length && depth > 0) {
-		const ch = src[i++];
-		if (ch === '(' || ch === '{' || ch === '[') depth++;
-		else if (ch === ')' || ch === '}' || ch === ']') depth--;
-	}
-	const paramsStr = src.slice(paramStart, i - 1).trim();
-	if (!paramsStr) return false;
-	let firstEnd = 0;
-	let d = 0;
-	while (firstEnd < paramsStr.length) {
-		const ch = paramsStr[firstEnd];
-		if (ch === '(' || ch === '{' || ch === '[') d++;
-		else if (ch === ')' || ch === '}' || ch === ']') d--;
-		else if (d === 0 && (ch === ',' || ch === '=')) break;
-		firstEnd++;
-	}
-	const firstParam = paramsStr.slice(0, firstEnd).trim();
-	if (!firstParam) return false;
+	const sig = _parseFnSignature(src);
+	if (!sig || sig.params.length === 0) return false;
+	const firstParam = _stripParamDefault(sig.params[0]);
+	if (!firstParam || firstParam.startsWith('...')) return false;
 	if (firstParam.startsWith('{')) {
-		return /^\{(?:[^}]*,)?\s*(?:user|ws)(?:\s*[:,}=])/.test(firstParam);
+		return _destructPatternHasViewerKey(firstParam);
 	}
 	if (!/^[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*$/u.test(firstParam)) return false;
-	return _bodyReadsViewerField(src.slice(i), firstParam);
+	return _bodyReadsViewerField(sig.body, firstParam);
 }
 
 /**
@@ -3849,9 +4079,7 @@ function _fnReadsViewerCtx(fn) {
  * @returns {Function}
  */
 export function pipe(stream, ...transforms) {
-	const hasPerSubscriberTransform = transforms.some(
-		(t) => t && (/** @type {any} */ (t).__usesCtx === true || (typeof t.transformInit === 'function' && t.transformInit.length >= 2))
-	);
+	const hasPerSubscriberTransform = transforms.some(_transformInitTakesCtx);
 	if (hasPerSubscriberTransform && stream && (/** @type {any} */ (stream).__streamStaleAfterMs || /** @type {any} */ (stream).__streamInvalidateOn)) {
 		throw new LiveError(
 			'VALIDATION',
