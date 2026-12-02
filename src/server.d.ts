@@ -2552,6 +2552,13 @@ export namespace live {
 	 * compile time. Pass `null` (in place of the whole config object) to clear
 	 * all slots at once.
 	 *
+	 * **Multi-tenancy:** Push and session routes are keyed by the bare id returned
+	 * by `identify` / `sessionIdentify` and are NOT auto-scoped by `live.tenant`.
+	 * Under a tenant resolver, return globally unique ids (or encode the tenant
+	 * into the returned id and use the same encoded id in `live.push` /
+	 * `live.notify` and any cluster `remoteRegistry`), otherwise an equal id in
+	 * another tenant replaces the active route.
+	 *
 	 * @example
 	 * ```js
 	 * import { live } from 'svelte-realtime/server';
@@ -2699,6 +2706,12 @@ export namespace live {
 	 * push (any instance routing to any user's ws) requires the connection
 	 * registry primitive in the extensions package.
 	 *
+	 * **Multi-tenancy:** `live.push` is connection-less and is NOT auto-scoped by
+	 * `live.tenant`. Under a tenant resolver, `userId` and `sessionId` must be
+	 * globally unique (or tenant-encoded via `live.configurePush({ identify, sessionIdentify })`
+	 * and passed with the same prefix here); otherwise an equal id in another
+	 * tenant replaces the active route. `{ topic }` targets are used verbatim.
+	 *
 	 * Target by `{ sessionId }` instead of `{ userId }` to route to a specific
 	 * session's connection (resume-aware: a reconnecting session keeps its id and
 	 * the push follows it to the live socket). Exactly one target key is required.
@@ -2783,6 +2796,12 @@ export namespace live {
 	 * Validation throws SYNCHRONOUSLY for programming errors (bad target,
 	 * empty event name) - those are bugs at the call site, not request-
 	 * scoped failures, and you want them surfaced loud.
+	 *
+	 * **Multi-tenancy:** `live.notify` is connection-less and is NOT auto-scoped
+	 * by `live.tenant`. Under a tenant resolver, `userId` and `sessionId` must be
+	 * globally unique (or tenant-encoded via `live.configurePush({ identify, sessionIdentify })`
+	 * and passed with the same prefix here), and `{ topic }` targets are used
+	 * verbatim.
 	 *
 	 * @example
 	 * ```js

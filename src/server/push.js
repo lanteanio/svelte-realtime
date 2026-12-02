@@ -59,6 +59,24 @@ let _pushRegistryWarnFired = false;
 /** One-shot flag for the MAX_PUSH_REGISTRY warning (sessionId). Reset by `_resetPushRegistry`. */
 let _pushSessionRegistryWarnFired = false;
 
+/** One-shot flag for cross-tenant push route collision warning. Reset by `_resetPushRegistry`. */
+let _pushCrossTenantWarnFired = false;
+
+/**
+ * Warn once in development when a socket in another tenant replaces an active
+ * bare userId or sessionId push route under multi-tenancy.
+ * @param {'userId' | 'sessionId'} kind
+ */
+function _warnCrossTenantPushCollision(kind) {
+	if (!_IS_DEV || _pushCrossTenantWarnFired) return;
+	_pushCrossTenantWarnFired = true;
+	console.warn(
+		'[svelte-realtime] pushHooks.open: a connection in another tenant replaced an active ' + kind + ' push route. ' +
+		'live.push() and live.notify() are not auto-scoped by live.tenant; use globally unique userId/sessionId values or encode the tenant in configurePush({ identify, sessionIdentify }) and at the call site.\n' +
+		'  See: https://svti.me/push-registry'
+	);
+}
+
 /**
  * Default identify: read user_id then userId from ws.getUserData().
  * Returns undefined for anonymous connections (skipped by pushHooks.open).
@@ -273,8 +291,11 @@ export const pushHooks = {
 				}
 			} else {
 				const previous = _pushRegistry.get(userId);
-				if (previous && previous.ws !== ws && _wsToPushUserId.get(previous.ws) === userId) {
-					_wsToPushUserId.delete(previous.ws);
+				if (previous && previous.ws !== ws) {
+					if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('userId');
+					if (_wsToPushUserId.get(previous.ws) === userId) {
+						_wsToPushUserId.delete(previous.ws);
+					}
 				}
 				_pushRegistry.set(userId, { ws, platform, tenantId });
 				_wsToPushUserId.set(ws, userId);
@@ -298,8 +319,11 @@ export const pushHooks = {
 				}
 			} else {
 				const previous = _pushSessionRegistry.get(sessionId);
-				if (previous && previous.ws !== ws && _wsToPushSessionId.get(previous.ws) === sessionId) {
-					_wsToPushSessionId.delete(previous.ws);
+				if (previous && previous.ws !== ws) {
+					if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('sessionId');
+					if (_wsToPushSessionId.get(previous.ws) === sessionId) {
+						_wsToPushSessionId.delete(previous.ws);
+					}
 				}
 				_pushSessionRegistry.set(sessionId, { ws, platform, tenantId, userId: userId || null });
 				_wsToPushSessionId.set(ws, sessionId);
@@ -947,6 +971,7 @@ export function _resetPushRegistry() {
 	_remoteRegistry = null;
 	_pushRegistryWarnFired = false;
 	_pushSessionRegistryWarnFired = false;
+	_pushCrossTenantWarnFired = false;
 }
 
 export function installPush(live) {
