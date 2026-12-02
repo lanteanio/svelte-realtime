@@ -3,7 +3,7 @@ import { now as runtimeNow, microtask } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
-import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped } from './replay-routing.js';
+import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
@@ -11,7 +11,6 @@ import { NEVER_ABORTED, _openCallSignal } from './rpc-admission.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
-import { _noteTopicPublish } from './publish-helpers.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _isTenancyEnabled, _validTenantId } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 
@@ -121,42 +120,36 @@ function _ctxTopic(tenantId, topic, surface) {
 }
 
 /**
- * Tenant-aware wrappers for the publish surfaces that are NOT `ctx.publish`:
- * the timer-deferred helpers and the list form of `ctx.batch`. Memoized per
- * (helpers, tenant) so the single-tenant default path allocates one set per
- * platform rather than one per RPC.
- * @type {WeakMap<object, Map<string, any>>}
- */
-/**
- * Apply the connection's tenant namespace to every message in a batch, whatever
- * iterable shape it arrived in. Returns an ARRAY so downstream consumers get a
- * stable, re-iterable value (a generator would already be drained by the map).
+ * Validate and materialize a batch message list. Refuses non-iterable values
+ * (including array-like objects `{ length, 0 }`, strings, null, undefined)
+ * BEFORE anything is published so an array-like cannot bypass tenant topic
+ * mapping and reach a native adapter loop untouched. Arrays are returned
+ * directly with zero copy; other iterables materialize once into a stable
+ * array.
  * @param {any} messages
- * @param {string | null} tenantId
+ * @param {string} surface
+ * @returns {any[]}
  */
-function _mapBatchTopics(messages, tenantId, surface = 'ctx.batch') {
-	if (messages == null || typeof messages === 'string') return messages;
-	const list = Array.isArray(messages)
-		? messages
-		: (typeof messages[Symbol.iterator] === 'function' ? Array.from(messages) : null);
-	if (list === null) return messages; // not iterable: let helpers.batch reject it
-	return list.map((m) => (m && typeof m === 'object'
-		? { ...m, topic: _ctxTopic(tenantId, m.topic, surface) }
-		: m));
+function _requireBatchArray(messages, surface) {
+	if (Array.isArray(messages)) return messages;
+	if (messages !== null && messages !== undefined && typeof messages !== 'string' && typeof messages[Symbol.iterator] === 'function') {
+		return Array.from(messages);
+	}
+	throw new TypeError(surface + '() expects an array or iterable of message objects');
 }
 
-/** Apply stream redaction and notify the watchdog before native batch dispatch. */
-function _prepareNativeBatch(messages) {
-	if (_topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0) {
-		const out = [];
-		for (const m of messages) {
-			const data = _redactOrDrop(m.topic, m.data);
-			if (data !== REDACT_DROP) out.push(data === m.data ? m : { ...m, data });
+/**
+ * Validate per-publish `jitterMs` option range.
+ * @param {any} options
+ * @param {string} surface
+ */
+function _validateJitter(options, surface) {
+	if (options && options.jitterMs !== undefined) {
+		const j = options.jitterMs;
+		if (typeof j !== 'number' || !Number.isFinite(j) || j < 0 || j > 60000) {
+			throw new LiveError('VALIDATION', `[svelte-realtime] ${surface} jitterMs must be a finite number of milliseconds in [0, 60000]`);
 		}
-		messages = out;
 	}
-	if (_silentTopicWatch.size > 0) for (const m of messages) _noteTopicPublish(m.topic);
-	return messages;
 }
 
 const _scopedHelperCache = new WeakMap();
@@ -182,13 +175,8 @@ function _getScopedHelpers(helpers, tenantId) {
 			publishDebounced: wrapTopic(helpers.publishDebounced, 'ctx.publishDebounced'),
 			throttle: wrapTopic(helpers.throttle, 'ctx.throttle'),
 			debounce: wrapTopic(helpers.debounce, 'ctx.debounce'),
-			// NORMALIZE first, then map. `helpers.batch` iterates whatever it is
-			// given (the no-native fallback uses for..of, and an adapter's native
-			// batch does too), so an Array.isArray check alone let a Set or a
-			// generator sail past the namespace rule with its topics untouched -
-			// the guard has to cover every iterable, not just the literal form.
-			batch: (messages) => helpers.batch(_mapBatchTopics(messages, tenantId)),
-			publishBatched: (messages, options) => helpers.publishBatched(_mapBatchTopics(messages, tenantId, 'ctx.publishBatched'), options),
+			batch: (messages) => helpers._batchScoped(messages, tenantId, 'ctx.batch'),
+			publishBatched: (messages, options) => helpers._publishBatchedScoped(messages, options, tenantId, 'ctx.publishBatched'),
 			// The skip gate map is process-wide, so a key one tenant chose must not
 			// gate another tenant's call. Tenant ids never contain NUL and the
 			// unscoped prefix differs from every tenant prefix, so no caller key
@@ -221,7 +209,7 @@ let _debounceDeprecatedWarned = false;
  * Get cached ctx helper methods for a platform.
  * Avoids creating new closures on every RPC call.
  * @param {import('svelte-adapter-uws').Platform} platform
- * @returns {{ publish: Function, publishScoped: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, shed: Function }}
+ * @returns {{ publish: Function, publishScoped: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, _batchScoped: Function, _publishBatchedScoped: Function, shed: Function, skip: Function }}
  */
 export function _getCtxHelpers(platform) {
 	let helpers = _ctxHelpersCache.get(platform);
@@ -406,6 +394,223 @@ export function _getCtxHelpers(platform) {
 			}
 			return _publishComplex(topic, event, data, finalOptions, c, logical);
 		};
+		// Single bare platform.batch choke point for scripts/check-publish-routing.js.
+		const _callNativeBatch = (list) => platform.batch(list);
+		const _dispatchBatch = (messages, tenantId, surface, useWireBatch, batchOptions) => {
+			const raw = _requireBatchArray(messages, surface);
+			const len = raw.length;
+			if (pendingBatch !== null) _flushBatch();
+			if (len === 0) {
+				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched([], batchOptions);
+				if (platform.batch) return _callNativeBatch([]);
+				return;
+			}
+			const hasFeatures = _hasReplayRouting()
+				|| _topicTransform.size > 0
+				|| _topicVolatile.size > 0
+				|| _topicStaleWatch.size > 0
+				|| _topicInvalidationWatch.size > 0
+				|| _topicCoalesce.size > 0
+				|| _declaredCoalesce.size > 0
+				|| _declaredCoalescePattern.size > 0
+				|| _topicRedact.size > 0
+				|| _declaredRedact.size > 0
+				|| _declaredRedactPattern.size > 0
+				|| _silentTopicWatch.size > 0;
+			if (!hasFeatures) {
+				if (tenantId === null) {
+					let needsSlow = false;
+					for (let i = 0; i < len; i++) {
+						const m = raw[i];
+						if (m && typeof m === 'object') {
+							const t = m.topic;
+							if (typeof t === 'string') {
+								const c0 = t.charCodeAt(0);
+								if (c0 === 95 && t.charCodeAt(1) === 95) _assertNotReservedTopic(t);
+								else if (c0 === 64 && t.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, t, surface);
+							}
+							const o = m.options;
+							if (o !== undefined) {
+								_validateJitter(o, surface);
+								if (o.volatile || o.jitterMs > 0) needsSlow = true;
+							}
+						}
+					}
+					if (!needsSlow) {
+						if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched(raw, batchOptions);
+						if (platform.batch) return _callNativeBatch(raw);
+						for (let i = 0; i < len; i++) {
+							const m = raw[i];
+							_deliverPlain(m.topic, m.event, m.data, m.options, false);
+						}
+						return;
+					}
+				} else {
+					let needsSlow = false;
+					const mapped = new Array(len);
+					for (let i = 0; i < len; i++) {
+						const m = raw[i];
+						if (m && typeof m === 'object') {
+							const wireTopic = _ctxTopic(tenantId, m.topic, surface);
+							const o = m.options;
+							if (o !== undefined) {
+								_validateJitter(o, surface);
+								if (o.volatile || o.jitterMs > 0) needsSlow = true;
+							}
+							mapped[i] = { ...m, topic: wireTopic };
+						} else {
+							mapped[i] = m;
+						}
+					}
+					if (!needsSlow) {
+						if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched(mapped, batchOptions);
+						if (platform.batch) return _callNativeBatch(mapped);
+						for (let i = 0; i < len; i++) {
+							const m = mapped[i];
+							_deliverPlain(m.topic, m.event, m.data, m.options, false);
+						}
+						return;
+					}
+				}
+			}
+			// Atomic validation pass: reject any forbidden topic or invalid jitterMs
+			// across the entire batch before publishing a single entry.
+			const wireTopics = new Array(len);
+			for (let i = 0; i < len; i++) {
+				const m = raw[i];
+				if (m && typeof m === 'object') {
+					wireTopics[i] = _ctxTopic(tenantId, m.topic, surface);
+					if (m.options !== undefined) _validateJitter(m.options, surface);
+				}
+			}
+			const hasNativeWire = useWireBatch && _hasBatched;
+			const hasNativeList = !hasNativeWire && typeof platform.batch === 'function';
+			const hasNative = hasNativeWire || hasNativeList;
+			const hasStale = _topicStaleWatch.size > 0;
+			const hasSilent = _silentTopicWatch.size > 0;
+			const hasInval = _topicInvalidationWatch.size > 0;
+			const hasVol = _topicVolatile.size > 0;
+			const hasCoalesce = _topicCoalesce.size > 0 || _declaredCoalesce.size > 0 || _declaredCoalescePattern.size > 0;
+			const hasTransform = _topicTransform.size > 0;
+			const hasRedact = _topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0;
+			const hasReplay = _hasReplayRouting();
+			/** @type {any[] | null} */
+			let plainRun = null;
+			const flushPlain = () => {
+				if (!plainRun || plainRun.length === 0) return undefined;
+				const run = plainRun;
+				plainRun = null;
+				if (hasNativeWire) return /** @type {any} */ (platform).publishBatched(run, batchOptions);
+				if (hasNativeList) return _callNativeBatch(run);
+				return undefined;
+			};
+			for (let i = 0; i < len; i++) {
+				const m = raw[i];
+				if (!m || typeof m !== 'object') {
+					if (hasNative) {
+						if (!plainRun) plainRun = [];
+						plainRun.push(m);
+					} else {
+						_deliverPlain(m.topic, m.event, m.data, m.options, false);
+					}
+					continue;
+				}
+				const wireTopic = wireTopics[i];
+				const event = m.event;
+				const rawData = m.data;
+				let entryOptions = m.options;
+				if ((entryOptions && entryOptions.volatile) || (hasVol && _topicVolatile.has(wireTopic))) {
+					entryOptions = { ...(entryOptions || {}), seq: false };
+				}
+				if (hasStale) _resetStaleTimer(wireTopic);
+				if (hasSilent) _observeSilentTopicPublish(wireTopic);
+				if (hasInval && event !== 'refreshed') _fireInvalidation(wireTopic);
+				const c = hasCoalesce ? (_topicCoalesce.get(wireTopic) || (platform.relayCoalesced ? _resolveCoalesce(wireTopic) : null)) : null;
+				let coalesceKey;
+				if (c) {
+					try {
+						coalesceKey = c.coalesceBy(rawData);
+					} catch (err) {
+						if (c.onError) {
+							try { c.onError(err, null, wireTopic); } catch {}
+							continue;
+						}
+						throw err;
+					}
+				}
+				const t = (hasTransform ? _topicTransform.get(wireTopic) : null) || (c?.transform ? c : null);
+				let wireData = rawData;
+				if (t) {
+					try {
+						wireData = t.transform(rawData);
+					} catch (err) {
+						if (t.onError) {
+							try { t.onError(err, null, wireTopic); } catch {}
+							continue;
+						}
+						throw err;
+					}
+				}
+				if (hasRedact) {
+					const redacted = _redactOrDrop(wireTopic, wireData);
+					if (redacted === REDACT_DROP) continue;
+					wireData = redacted;
+				}
+				const jittered = !!(entryOptions && entryOptions.jitterMs > 0);
+				if (c) {
+					flushPlain();
+					if ((c.ws.size ?? c.ws.length) === 0) {
+						if (platform.relayCoalesced && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) continue;
+					} else {
+						const fullKey = wireTopic + '\0' + (coalesceKey == null ? '' : coalesceKey);
+						for (const ws of c.ws) {
+							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: wireData });
+						}
+						if (platform.relayCoalesced) platform.relayCoalesced(wireTopic, event, wireData, coalesceKey);
+						continue;
+					}
+				}
+				if (jittered) {
+					flushPlain();
+					_deliverPlain(wireTopic, event, wireData, entryOptions, true);
+					continue;
+				}
+				if (hasReplay) {
+					const logical = tenantId !== null ? m.topic : undefined;
+					let routed = false;
+					if (plainRun && plainRun.length > 0) {
+						if (_wouldReplayPublish(platform, wireTopic, logical)) {
+							flushPlain();
+							routed = logical !== undefined
+								? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical)
+								: (typeof wireTopic === 'string' && wireTopic.charCodeAt(0) !== 64
+									? _maybeReplayPublishPlain(platform, wireTopic, event, wireData)
+									: _maybeReplayPublish(platform, wireTopic, event, wireData));
+						} else if (_IS_DEV && !(platform && /** @type {any} */ (platform).replay)) {
+							if (logical !== undefined) _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical);
+							else if (typeof wireTopic === 'string' && wireTopic.charCodeAt(0) !== 64) _maybeReplayPublishPlain(platform, wireTopic, event, wireData);
+							else _maybeReplayPublish(platform, wireTopic, event, wireData);
+						}
+					} else {
+						routed = logical !== undefined
+							? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical)
+							: (typeof wireTopic === 'string' && wireTopic.charCodeAt(0) !== 64
+								? _maybeReplayPublishPlain(platform, wireTopic, event, wireData)
+								: _maybeReplayPublish(platform, wireTopic, event, wireData));
+					}
+					if (routed) continue;
+				}
+				if (hasNative) {
+					if (!plainRun) plainRun = [];
+					plainRun.push(wireTopic === m.topic && wireData === rawData && entryOptions === m.options
+						? m
+						: { ...m, topic: wireTopic, data: wireData, options: entryOptions });
+				} else {
+					_deliverPlain(wireTopic, event, wireData, entryOptions, false);
+				}
+			}
+			return flushPlain();
+		};
 		helpers = {
 			publish,
 			publishScoped,
@@ -455,14 +660,10 @@ export function _getCtxHelpers(platform) {
 				}
 				return platform.publish('__signal:' + userId, event, data, UNSEQUENCED);
 			},
-			batch: (messages) => {
-				if (platform.batch) return platform.batch(_prepareNativeBatch(messages));
-				for (const m of messages) publish(m.topic, m.event, m.data, m.options);
-			},
-			publishBatched: (messages, options) => {
-				if (_hasBatched) return platform.publishBatched(_prepareNativeBatch(messages), options);
-				helpers.batch(messages);
-			},
+			batch: (messages) => _dispatchBatch(messages, null, 'ctx.batch', false, undefined),
+			publishBatched: (messages, options) => _dispatchBatch(messages, null, 'ctx.publishBatched', true, options),
+			_batchScoped: (messages, tenantId, surface) => _dispatchBatch(messages, tenantId, surface, false, undefined),
+			_publishBatchedScoped: (messages, options, tenantId, surface) => _dispatchBatch(messages, tenantId, surface, true, options),
 			shed: (className) => _shouldShed(platform, className),
 			skip: (key, ms) => _skipGate(key, ms)
 		};
@@ -515,20 +716,22 @@ function _alarmGetUnavailable() {
  * - The client-side `batch(fn)` shares the name and callback shape but has the
  *   opposite failure contract (each collected RPC settles independently).
  *
- * Only `ctx.publish` is collected. `publishThrottled` / `publishDebounced`
+ * `ctx.publish`, `ctx.batch(list)`, and `ctx.publishBatched(list, options)` are
+ * all collected in exact call order (list and wire-batch inputs are validated
+ * and snapshotted eagerly at call time). `publishThrottled` / `publishDebounced`
  * (timer-deferred), `signal` (point-to-point), `ctx.tenant(id).publish` (an
  * explicit cross-tenant escape), and the framework-internal `_publishWire`
  * all pass through immediately - they are not broadcast side-effects of the
  * handler's own resolution.
  *
- * Buffered messages flush through the REAL publish closure, so tenant
- * scoping, redaction, replay routing, invalidation, and the microtask
- * auto-batch all still apply - the collector only defers, it never bypasses.
+ * Buffered messages flush through the REAL publish/batch closures, so tenant
+ * scoping, redaction, transform, replay routing, coalescing, invalidation, and
+ * wire batching all still apply - the collector only defers, it never bypasses.
  * Nesting composes: the inner collector's flush routes into the outer
  * collector's shadow. The shadow lives on the per-invocation ctx object, so
  * concurrent handlers can never observe each other's collector.
  *
- * Residual edge (accepted): a throw DURING flush (e.g. a redactor throwing at
+ * Residual edge (accepted): a throw DURING flush (e.g. a transform throwing at
  * commit time) can leave earlier buffered messages already published - the
  * drop-before-flush guarantee covers `fn`'s own failure, which is the
  * atomicity the feature promises.
@@ -537,22 +740,46 @@ function _alarmGetUnavailable() {
  * @param {(ctx: any) => any} fn
  */
 function _collectBatch(ctx, fn) {
-	// Capture the EXACT current publish reference: the tenant-scoped wrapper
-	// when the connection is tenant-resolved, or an outer collector's shadow
-	// when nested.
+	// Capture the EXACT current publish/batch references: the tenant-scoped
+	// wrappers when the connection is tenant-resolved, or an outer collector's
+	// shadows when nested.
 	const realPublish = ctx.publish;
-	/** @type {Array<[string, string, any, any]>} */
+	const realBatch = ctx.batch;
+	const realPublishBatched = ctx.publishBatched;
+	/** @type {Array<{ kind: 0 | 1 | 2, args: any[] }>} */
 	const buffer = [];
 	ctx.publish = (topic, event, data, options) => {
-		buffer.push([topic, event, data, options]);
+		buffer.push({ kind: 0, args: [topic, event, data, options] });
 		return true;
 	};
-	const flush = () => {
+	ctx.publishBatched = (messages, options) => {
+		const raw = _requireBatchArray(messages, 'ctx.publishBatched');
+		const snap = raw.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+		const optsSnap = options && typeof options === 'object' ? { ...options } : options;
+		buffer.push({ kind: 2, args: [snap, optsSnap] });
+	};
+	ctx.batch = (arg) => {
+		if (typeof arg === 'function') return _collectBatch(ctx, arg);
+		const raw = _requireBatchArray(arg, 'ctx.batch');
+		const snap = raw.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+		buffer.push({ kind: 1, args: [snap] });
+	};
+	const restore = () => {
 		ctx.publish = realPublish;
-		for (const [topic, event, data, options] of buffer) realPublish(topic, event, data, options);
+		ctx.batch = realBatch;
+		ctx.publishBatched = realPublishBatched;
+	};
+	const flush = () => {
+		restore();
+		for (let i = 0; i < buffer.length; i++) {
+			const entry = buffer[i];
+			if (entry.kind === 0) realPublish(entry.args[0], entry.args[1], entry.args[2], entry.args[3]);
+			else if (entry.kind === 1) realBatch(entry.args[0]);
+			else realPublishBatched(entry.args[0], entry.args[1]);
+		}
 	};
 	const drop = () => {
-		ctx.publish = realPublish;
+		restore();
 		buffer.length = 0;
 	};
 	let result;

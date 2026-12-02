@@ -14,7 +14,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
-- **Added: tenant-scoped wire batches.** A server handler can now publish a group of events to its connection's logical topics with the adapter's wire batching and optional compression, so applications can update several related streams together while preserving tenant topic names, stream redaction, and the adapter's negotiation of the delivery format.
+- **Added: tenant-scoped wire batches.** A server handler can now publish a group of events to its connection's logical topics with the adapter's wire batching and optional compression, while honoring every stream declaration (replay, transform, redaction, invalidation, staleness, volatility, and coalescing), atomic collection inside `ctx.batch(fn)`, and strict array/iterable input checks.
   - **Affects:** Server handlers that publish several events together.
   - **Action:** Call `ctx.publishBatched(messages, options)` with logical topic names.
   - **Requires:** This release and an adapter platform with `publishBatched` for wire batching.
@@ -236,7 +236,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
-- Handlers can call `ctx.publishBatched(messages, options)` to apply tenant scoping, stream redaction and publish observation before delivering a native wire batch.
+- Handlers can call `ctx.publishBatched(messages, options)` (and `ctx.batch(messages)`) to publish arrays or iterables in the connection's tenant scope while honoring `replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog. Non-iterable and array-like inputs (such as `{ length: 1, 0: ... }`) are refused with `TypeError` before anything is published, entries needing replay/coalescing/jitter divert in order while contiguous plain entries share one native batch or wire batch (with zero per-entry object allocation on the null-tenant plain path), and `ctx.batch(fn)` collects `ctx.publish`, `ctx.batch(list)`, and `ctx.publishBatched(list, options)` atomically. On platforms without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` / per-entry delivery (dropping batch-level `compress` and per-entry wire-batch `coalesceKey`).
 - `createTestEnv({ hooks })` uses the application's exported batch or single subscribe hook for test stream admission. Passing an empty hook set exercises the production missing-tenant-hook error.
 
 - Outbound webhook delivery and dead-letter replay use the adapter's synchronous or asynchronous first-attempt admission gate. A refusal sends no request and records zero attempts. Operators can observe the `webhook.admission.denied` event and `svelte_realtime_webhook_admission_denied_total` counter.

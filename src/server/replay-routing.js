@@ -228,6 +228,37 @@ function _producedByOtherFactory(logical, replayPattern) {
 	return false;
 }
 
+/** @internal Fast-path check for whether any replay topic or pattern exists. */
+export function _hasReplayRouting() {
+	return _hasAnyReplay;
+}
+
+/**
+ * Pure read-only check for whether a publish would route through
+ * `platform.replay.publish`, without emitting warnings or publishing. Used by
+ * batch dispatch to flush preceding plain entries only when a subsequent entry
+ * actually diverts to the replay buffer, preserving order without splitting
+ * non-replay batches.
+ *
+ * @param {any} platform
+ * @param {string} topic
+ * @param {string | undefined} [logical]
+ * @returns {boolean}
+ */
+export function _wouldReplayPublish(platform, topic, logical) {
+	if (!_hasAnyReplay) return false;
+	const replay = platform && /** @type {any} */ (platform).replay;
+	if (!replay || typeof replay.publish !== 'function' || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
+	if (logical !== undefined) {
+		if (_replayEligibleTopics.has(logical) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return true;
+		return (_replayPatternList.length !== 0 || _pendingReplayPatterns.length !== 0) && _matchesReplayPattern(logical);
+	}
+	if (_replayEligibleTopics.has(topic) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return true;
+	const resolved = _logicalForWire(topic);
+	if (resolved !== topic && _replayEligibleTopics.has(resolved)) return true;
+	return (_replayPatternList.length !== 0 || _pendingReplayPatterns.length !== 0) && _matchesReplayPattern(resolved);
+}
+
 /** @internal Number of retained replay topic entries. */
 export function _registeredReplayTopicCount() {
 	return _replayEligibleTopics.size + _replayWireTopics.size;

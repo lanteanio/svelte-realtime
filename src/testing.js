@@ -91,10 +91,38 @@ export function createTestContext(options) {
 			return;
 		}
 		const realPublish = ctx.publish;
+		const realBatch = ctx.batch;
+		const realPublishBatched = ctx.publishBatched;
+		/** @type {Array<[number, any[]]>} */
 		const buffer = [];
-		ctx.publish = (topic, event, data, o) => { buffer.push([topic, event, data, o]); return true; };
-		const flush = () => { ctx.publish = realPublish; for (const args of buffer) realPublish(...args); };
-		const drop = () => { ctx.publish = realPublish; buffer.length = 0; };
+		ctx.publish = (topic, event, data, o) => { buffer.push([0, [topic, event, data, o]]); return true; };
+		ctx.publishBatched = (messages, o) => {
+			const snap = Array.isArray(messages)
+				? messages.map((m) => (m && typeof m === 'object' ? { ...m } : m))
+				: (messages != null && typeof messages !== 'string' && typeof messages[Symbol.iterator] === 'function'
+					? Array.from(messages, (m) => (m && typeof m === 'object' ? { ...m } : m))
+					: messages);
+			buffer.push([2, [snap, o && typeof o === 'object' ? { ...o } : o]]);
+		};
+		ctx.batch = (inner) => {
+			if (typeof inner === 'function') return realBatch(inner);
+			const snap = Array.isArray(inner)
+				? inner.map((m) => (m && typeof m === 'object' ? { ...m } : m))
+				: (inner != null && typeof inner !== 'string' && typeof inner[Symbol.iterator] === 'function'
+					? Array.from(inner, (m) => (m && typeof m === 'object' ? { ...m } : m))
+					: inner);
+			buffer.push([1, [snap]]);
+		};
+		const restore = () => { ctx.publish = realPublish; ctx.batch = realBatch; ctx.publishBatched = realPublishBatched; };
+		const flush = () => {
+			restore();
+			for (const [kind, args] of buffer) {
+				if (kind === 0) realPublish(...args);
+				else if (kind === 1) realBatch(...args);
+				else realPublishBatched(...args);
+			}
+		};
+		const drop = () => { restore(); buffer.length = 0; };
 		let result;
 		try {
 			result = arg(ctx);

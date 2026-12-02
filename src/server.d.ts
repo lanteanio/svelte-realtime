@@ -119,19 +119,37 @@ export function sourceGap(
 export interface CronContext {
 	/** The platform API (publish, send, topic helpers). */
 	platform: Platform;
-	/** Shorthand for `platform.publish` - delegates to whatever platform was passed in. */
+	/**
+	 * Publish an event on a topic, honoring every stream declaration (`replay`,
+	 * `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`,
+	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
+	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
+	 * microtask-batch through `platform.publishBatched` when supported.
+	 */
 	publish: Platform['publish'];
 	/**
 	 * Publish a value to a topic at most once per `ms` milliseconds.
 	 * The latest value always arrives (trailing edge). Outbound publish
 	 * helper - does NOT gate handler execution. For per-key handler gating
 	 * use `ctx.skip(key, ms)`.
+	 *
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
+	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
+	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * stream through `publishThrottled`.
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
 	 * Publish a value to a topic after `ms` milliseconds of silence. Outbound
 	 * publish helper - does NOT gate handler execution. For per-key handler
 	 * gating use `ctx.skip(key, ms)`.
+	 *
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
+	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
+	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * stream through `publishDebounced`.
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -260,7 +278,13 @@ export interface LiveContext<UserData = RegisteredUser> {
 	ws: WebSocket<UserData>;
 	/** The platform API (publish, send, topic helpers). */
 	platform: LiveOperationPlatform;
-	/** Shorthand for `platform.publish` - delegates to whatever platform was passed in. */
+	/**
+	 * Publish an event on a topic, honoring every stream declaration (`replay`,
+	 * `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`,
+	 * `coalesceBy`, and the dev silent-topic watchdog). Refuses `__`-prefixed
+	 * topics (and `@t/` on unscoped tenant-aware connections). Plain publishes
+	 * microtask-batch through `platform.publishBatched` when supported.
+	 */
 	publish: Platform['publish'];
 	/** Cursor value sent by the client for paginated stream requests. `null` if not paginated. */
 	cursor: any;
@@ -269,12 +293,24 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * The latest value always arrives (trailing edge). Outbound publish
 	 * helper - does NOT gate handler execution. For per-key handler gating
 	 * use `ctx.skip(key, ms)`.
+	 *
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
+	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
+	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * stream through `publishThrottled`.
 	 */
 	publishThrottled(topic: string, event: string, data: any, ms: number): void;
 	/**
 	 * Publish a value to a topic after `ms` milliseconds of silence. Outbound
 	 * publish helper - does NOT gate handler execution. For per-key handler
 	 * gating use `ctx.skip(key, ms)`.
+	 *
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
+	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
+	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
+	 * stream through `publishDebounced`.
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -299,19 +335,45 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 */
 	signal(userId: string, event: string, data: any): void;
 	/**
-	 * Publish a list of messages in one call. Uses the adapter's native batch
-	 * primitive when present (per-message `ctx.publish` otherwise). Uniform
-	 * redaction applies; a message whose redactor throws is dropped from the
-	 * batch rather than broadcast raw.
+	 * Publish a list or iterable of messages in one call, mapped into the
+	 * connection's tenant scope. Refuses non-iterable and array-like inputs
+	 * with `TypeError` before anything is published.
+	 *
+	 * Honors every stream declaration on each member's topic: `replay`,
+	 * `transform`, `piiRedact` (a throwing redactor drops the member rather
+	 * than broadcasting raw), `invalidateOn`, `staleAfterMs`, `volatile`,
+	 * `coalesceBy`, and the dev silent-topic watchdog. Members requiring
+	 * `replay`, `coalesceBy`, or `jitterMs` divert through those paths in
+	 * order while remaining contiguous members use the adapter's native
+	 * `platform.batch` (or per-message fallback when absent).
 	 */
-	batch(messages: Array<{ topic: string; event: string; data?: any; options?: any }>): void;
-	/** Publish logical topics in the connection's tenant scope. The adapter sends one shared batch when every interested local subscriber supports batching and receives the same events, or individual events otherwise. */
+	batch(messages: Iterable<{ topic: string; event: string; data?: any; options?: any }>): void;
+	/**
+	 * Publish a list or iterable of messages on logical topics in the
+	 * connection's tenant scope using native wire batching (`platform.publishBatched`)
+	 * when supported. Refuses non-iterable and array-like inputs with `TypeError`
+	 * before anything is published.
+	 *
+	 * Honors every stream declaration on each member's topic: `replay`,
+	 * `transform`, `piiRedact` (a throwing redactor drops the member rather
+	 * than broadcasting raw), `invalidateOn`, `staleAfterMs`, `volatile`,
+	 * `coalesceBy`, and the dev silent-topic watchdog. Members requiring
+	 * `replay`, `coalesceBy`, or `jitterMs` divert through those paths in
+	 * order while remaining contiguous members share one wire batch frame
+	 * when all interested local subscribers support batching and receive
+	 * the same events.
+	 *
+	 * On a custom platform without `platform.publishBatched`, falls back to
+	 * `ctx.batch` / per-entry publish, dropping batch-level `compress` and
+	 * per-entry wire-batch `coalesceKey`.
+	 */
 	publishBatched: Platform['publishBatched'];
 	/**
-	 * Atomic publish collector: runs `fn`, buffers every `ctx.publish` it makes
-	 * - across `await`s - then publishes them all when `fn` returns (or its
-	 * promise resolves) and drops them ALL when it throws (or rejects). A
-	 * rejected handler never leaves a partial publish trail.
+	 * Atomic publish collector: runs `fn`, buffers every `ctx.publish`,
+	 * `ctx.batch(list)`, and `ctx.publishBatched(list, options)` it makes
+	 * - across `await`s - then publishes them all in call order when `fn`
+	 * returns (or its promise resolves) and drops them ALL when it throws
+	 * (or rejects). A rejected handler never leaves a partial publish trail.
 	 *
 	 * Contrast with bare `ctx.publish`, which flushes at each microtask
 	 * boundary (an `await` splits publishes into separate wire batches, and a
@@ -321,11 +383,13 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * shares the shape but settles each collected RPC independently; the
 	 * server collector is deliberately all-or-nothing.
 	 *
-	 * Only `ctx.publish` is collected: `publishThrottled` / `publishDebounced`,
-	 * `signal`, and `ctx.tenant(id).publish` pass through immediately.
-	 * Buffered messages flush through the real publish path (tenant scoping,
-	 * redaction, replay routing, and the microtask auto-batch all apply).
-	 * Nesting composes. Returns `fn`'s return value.
+	 * `ctx.publish`, `ctx.batch(list)`, and `ctx.publishBatched(list, options)`
+	 * are collected (list iterables are validated and snapshotted at call time);
+	 * `publishThrottled` / `publishDebounced`, `signal`, and `ctx.tenant(id).publish`
+	 * pass through immediately. Buffered calls flush through the real publish/batch
+	 * path (tenant scoping, redaction, transform, replay routing, coalescing,
+	 * invalidation, and wire batching all apply). Nesting composes. Returns
+	 * `fn`'s return value.
 	 */
 	batch<T>(fn: (ctx: this) => T): T;
 	/**
