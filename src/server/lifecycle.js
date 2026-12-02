@@ -173,16 +173,27 @@ export function _isRetiredLifecycleInit(platform, generation = 0) {
 	if (_isRetiredLifecyclePlatform(platform)) return true;
 	try {
 		const base = _resolveOrigin(platform);
-		const supersededByNewerGen = generation > 0 && (
-			(_activeGeneration > 0 && generation < _activeGeneration) ||
-			(_lifecycleGeneration > generation && _devPlatform !== null && !_inProtoChain(base, _devPlatform))
-		);
 		const current = globalThis.__uws_dev_platform;
-		const supersededByLiveVitePlatform = _devPlatform !== null
-			&& _isObj(current)
-			&& _devPlatform === current
-			&& currentViteOwner(base) === null;
-		if (supersededByNewerGen || supersededByLiveVitePlatform) {
+		if (_isObj(current)) {
+			// If base is (or inherits from) the current live Vite global platform,
+			// it is live - never let a generation counter retire it (e.g. multiple
+			// realtime() calls, cached room.hooks, or a failed double-save).
+			if (currentViteOwner(base) !== null) return false;
+			// Otherwise globalThis.__uws_dev_platform has already rotated past base
+			// (e.g. resetPlatform after a timed-out init). Allow another Vite server
+			// with a distinct processId unless a newer generation already activated.
+			const distinctServer = typeof base.processId === 'string' && base.processId.length > 0
+				&& typeof current.processId === 'string' && current.processId.length > 0
+				&& base.processId !== current.processId;
+			const supersededByRotation = !distinctServer && (_devPlatform !== null || _shutdownPlatform !== null);
+			const supersededByActiveGen = generation > 0 && _activeGeneration > 0 && generation < _activeGeneration;
+			if (supersededByRotation || supersededByActiveGen) {
+				if (!_retiredDevPlatforms.has(base)) _retiredDevPlatforms.set(base, null);
+				return true;
+			}
+			return false;
+		}
+		if (generation > 0 && _activeGeneration > 0 && generation < _activeGeneration) {
 			if (!_retiredDevPlatforms.has(base)) _retiredDevPlatforms.set(base, null);
 			return true;
 		}
@@ -351,7 +362,7 @@ export function _runShutdown(ctx, generation = 0) {
 		// A timed-out dev init can settle after its replacement is serving. A
 		// late cleanup observes the old drain without stopping the new instance.
 		if ((_devPlatform !== null && platform !== _devPlatform) || _isRetiredLifecyclePlatform(platform)) {
-			if (generation > 0 && generation !== _activeGeneration) {
+			if (generation > 0 && _activeGeneration > 0 && generation < _activeGeneration) {
 				_handlers = _handlers.filter((entry) => entry.generation !== generation);
 			}
 			let retired = _retiredDevPlatforms.get(platform);

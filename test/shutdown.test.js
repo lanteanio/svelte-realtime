@@ -437,6 +437,77 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		}
 	});
 
+	it('allows live globalThis.__uws_dev_platform init even when another realtime() call bumped the generation', async () => {
+		const p0 = mockPlatform();
+		const p1 = mockPlatform();
+		vi.stubGlobal('__uws_dev_platform', p0);
+		const main0 = realtime();
+		main0.init({ platform: p0 });
+		await main0.shutdown({ platform: p0 });
+
+		// Reload 1: main1 gets gen N, a second realtime() call (or cached room.hooks reuse) bumps gen to N+1.
+		const main1 = realtime();
+		realtime({ admin: { requires: () => true } });
+		vi.stubGlobal('__uws_dev_platform', p1);
+		main1.init({ platform: p1 });
+		expect(_isShuttingDown()).toBe(false);
+		expect(_isShuttingDown(p1)).toBe(false);
+		expect(state.cronPlatform).toBe(p1);
+
+		// Also verify cached hooks from an earlier generation still initialize the current live Vite platform.
+		const p2 = mockPlatform();
+		await main1.shutdown({ platform: p1 });
+		vi.stubGlobal('__uws_dev_platform', p2);
+		main0.init({ platform: p2 });
+		expect(_isShuttingDown()).toBe(false);
+		expect(_isShuttingDown(p2)).toBe(false);
+		expect(state.cronPlatform).toBe(p2);
+	});
+
+	it('rejects a timed-out reload-1 init that settles after resetPlatform even before reload 2 loads', async () => {
+		const a0 = mockPlatform();
+		const a1 = mockPlatform();
+		const a2 = mockPlatform();
+		a0.processId = a1.processId = a2.processId = 'same-dev-server';
+		const priorPolicy = state.authorizeWireSubscribe;
+		try {
+			vi.stubGlobal('__uws_dev_platform', a0);
+			const h0 = realtime({ authorizeWireSubscribe: false });
+			h0.init({ platform: a0 });
+			const h1 = realtime({ authorizeWireSubscribe: false });
+			await h0.shutdown({ platform: a0 });
+			vi.stubGlobal('__uws_dev_platform', a1);
+			// Timeout rotates globalThis.__uws_dev_platform to a2 before reload 2 has even loaded.
+			vi.stubGlobal('__uws_dev_platform', a2);
+			h1.init({ platform: a1 });
+			expect(state.cronPlatform).not.toBe(a1);
+			expect(_isShuttingDown()).toBe(true);
+		} finally {
+			realtime({ authorizeWireSubscribe: priorPolicy });
+		}
+	});
+
+	it('repeated shutdown on a retired platform preserves active handlers when init is omitted and hooks are reused', async () => {
+		const p0 = mockPlatform();
+		const p1 = mockPlatform();
+		const runs = [];
+		vi.stubGlobal('__uws_dev_platform', p0);
+		const sharedHooks = realtime();
+		onShutdown(({ platform }) => runs.push(['h0', platform]));
+		__register('shutdown-test/shared-no-init', live(() => 'ok'));
+		await sharedHooks.shutdown({ platform: p0 });
+
+		// Activate p1 via request without init, register h1, then receive a late/repeated shutdown(p0).
+		vi.stubGlobal('__uws_dev_platform', p1);
+		await expect(__directCall('shutdown-test/shared-no-init', [], Object.create(p1))).resolves.toBe('ok');
+		onShutdown(({ platform }) => runs.push(['h1', platform]));
+		await sharedHooks.shutdown({ platform: p0 });
+		expect(_isShuttingDown()).toBe(false);
+
+		await sharedHooks.shutdown({ platform: p1 });
+		expect(runs).toEqual([['h0', p0], ['h1', p1]]);
+	});
+
 	it('rearms in-memory alarms that came due while the dev shutdown gate was up', async () => {
 		vi.useFakeTimers({ now: new Date('2025-01-01T00:00:00Z') });
 		try {
