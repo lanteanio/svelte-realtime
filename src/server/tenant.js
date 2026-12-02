@@ -263,8 +263,8 @@ export function _resolveTenant(user) {
  * A scoped publisher targeting a DIFFERENT tenant than the connection's own - the
  * explicit cross-tenant escape hatch (`ctx.tenant(otherId).publish(...)`), for
  * admin/system handlers that must publish into another tenant. Validates the
- * target id. Routes through the connection's internal wire-publish (`publishWire`
- * = the raw, non-prefixing `helpers.publish`), so cluster fan-out and replay
+ * target id. Routes through the connection's internal scoped wire-publish
+ * (`helpers.publishScoped || helpers.publish`), so cluster fan-out and replay
  * behave normally; the topic is prefixed for the TARGET tenant exactly once.
  * @param {(topic: string, event: string, data: any, options?: any, logical?: string) => any} publishWire
  * @param {unknown} id

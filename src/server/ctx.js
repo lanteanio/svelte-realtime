@@ -3,7 +3,7 @@ import { now as runtimeNow, microtask } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
-import { _maybeReplayPublish } from './replay-routing.js';
+import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
@@ -21,11 +21,9 @@ import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../
  * holds on the LOGICAL topic on both paths (the wrapper checks before prefixing,
  * so a tenant cannot reach a `__signal:*` / `__replay:*` channel either).
  * @param {any} topic
- * @returns {number} The first code unit, when present, for the caller's namespace check.
  */
 function _assertNotReservedTopic(topic) {
-	const first = typeof topic === 'string' ? topic.charCodeAt(0) : -1;
-	if (first === 95 && topic.charCodeAt(1) === 95) {
+	if (typeof topic === 'string' && topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) {
 		throw new LiveError(
 			'INVALID_TOPIC',
 			"ctx.publish() refuses '__'-prefixed topics; those are reserved for " +
@@ -33,7 +31,6 @@ function _assertNotReservedTopic(topic) {
 			'you genuinely need to broadcast on a system channel.'
 		);
 	}
-	return first;
 }
 
 /**
@@ -74,7 +71,7 @@ function _getUnscopedPublish(rawPublish) {
 	let scoped = _unscopedPublishCache.get(rawPublish);
 	if (!scoped) {
 		scoped = function publish(topic, event, data, options) {
-			return rawPublish(_ctxTopic(null, topic, 'ctx.publish'), event, data, options, topic);
+			return rawPublish(_ctxTopic(null, topic, 'ctx.publish'), event, data, options);
 		};
 		_unscopedPublishCache.set(rawPublish, scoped);
 	}
@@ -245,7 +242,16 @@ export function _getCtxHelpers(platform) {
 			pendingBatch = null;
 			if (batch && batch.length > 0) /** @type {any} */ (platform).publishBatched(batch);
 		};
-		const _plainPublish = (topic, event, data, finalOptions, logical) => {
+		const _deliverPlain = (topic, event, data, finalOptions, jittered) => {
+			if (jittered || !_hasBatched) return platform.publish(topic, event, data, finalOptions);
+			if (!pendingBatch) {
+				pendingBatch = [];
+				microtask(_flushBatch);
+			}
+			pendingBatch.push({ topic, event, data, options: finalOptions });
+			return true;
+		};
+		const _plainPublish = (topic, event, data, finalOptions, firstChar) => {
 			// A jittered publish carries a de-herd window `j` only on the single
 			// `platform.publish` envelope - not the replay buffer or the batch
 			// frame - so it takes the direct path. That is the right shape: jitter
@@ -258,102 +264,18 @@ export function _getCtxHelpers(platform) {
 			// internally, so the local broadcast still happens. Cannot
 			// batch through publishBatched in this case -- the extension's
 			// per-call write is what stamps the seq envelope.
-			if (!_jittered && _maybeReplayPublish(platform, topic, event, data, logical)) return true;
-			if (_jittered || !_hasBatched) return platform.publish(topic, event, data, finalOptions);
-			if (!pendingBatch) {
-				pendingBatch = [];
-				microtask(_flushBatch);
-			}
-			pendingBatch.push({ topic, event, data, options: finalOptions });
-			return true;
+			if (!_jittered && (firstChar !== 64 ? _maybeReplayPublishPlain(platform, topic, event, data) : _maybeReplayPublish(platform, topic, event, data))) return true;
+			return _deliverPlain(topic, event, data, finalOptions, _jittered);
 		};
-		// The public helper binds the leading argument. Only the framework scope
-		// wrappers supply a logical name, even if an app passes extra arguments.
-		const publishWithLogical = function publishWithLogical(logical, topic, event, data, options) {
-			// Reserve the `__` prefix for framework-internal channels
-			// (`__signal:userId`, `__rpc`, `__upload`, plugin `__presence:*` /
-			// `__group:*` / `__replay:*`). User code that publishes to those
-			// channels can spoof framework-internal frames; combined with the
-			// wire-side block on subscribing to system topics, the only
-			// legitimate publisher of internal channels is the framework
-			// itself via the lower-level `platform.publish(...)`. Apps that
-			// genuinely need to broadcast on a `__`-prefixed topic should
-			// reach for the unwrapped `platform.publish` directly so the
-			// intent is explicit at the call site.
-			// Reuse the prefix checked by the reserved-topic guard. An ordinary wire
-			// topic already is its logical name.
-			const first = _assertNotReservedTopic(topic);
-			if (logical === undefined && first !== 64 /* '@' */) logical = topic;
-			// De-herd window validation: clamp the `{ jitterMs }` contract at the call
-			// site so a bad value is a clear error, not a silently-huge client defer.
-			// 0 / absent = immediate (today's behavior); 60s ceiling matches the wire.
-			if (options && options.jitterMs !== undefined) {
-				const _j = options.jitterMs;
-				if (typeof _j !== 'number' || !Number.isFinite(_j) || _j < 0 || _j > 60000) {
-					throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish jitterMs must be a finite number of milliseconds in [0, 60000]');
-				}
-			}
-			// Volatile option translation. Per-call `options.volatile` or a
-			// topic registered as volatile turns into `seq: false` on the wire
-			// so reconnect with `lastSeenSeq` won't try to backfill the gap.
-			// Wire-level drop-on-backpressure is the adapter's job
-			// (uWS maxBackpressure auto-skips backpressured subscribers); this
-			// only governs seq stamping and intent declaration. The check
-			// short-circuits when no caller passes volatile and no stream
-			// registered it - no alloc on the common case.
-			let finalOptions = options;
-			if ((options && options.volatile) || (_topicVolatile.size > 0 && _topicVolatile.has(topic))) {
-				finalOptions = { ...(options || {}), seq: false };
-			}
-			// Reset the staleness watchdog: a publish proves the topic is
-			// live, so the silence clock restarts. The size check makes
-			// this free for apps that don't use staleAfterMs.
-			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
-			// Mark the topic as live for the silent-topic dev warning.
-			// One Map.size check on the publish hot path; constant-folded
-			// in production builds via the _IS_DEV gate when the registry
-			// is never armed.
-			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
-			// Topic-driven invalidation: every publish whose topic matches
-			// a registered `invalidateOn` pattern triggers a loader re-run
-			// for the watching stream. Skipped for `refreshed` events --
-			// those are emitted BY the reload itself, so honoring them
-			// would loop. Size-zero short-circuit keeps this free for apps
-			// that don't use the feature.
-			if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') {
-				for (const entry of _topicInvalidationWatch.values()) {
-					// Literal-prefix fast-fail: cheap startsWith filters the
-					// majority of unrelated patterns before we touch the
-					// regex engine. For `prefix*` patterns the regex is
-					// equivalent to startsWith + at-least-one-more-char, so
-					// we skip it entirely on the common case.
-					if (entry.prefix && !topic.startsWith(entry.prefix)) continue;
-					if (entry.prefixOnly) {
-						if (topic.length <= entry.prefix.length) continue;
-					} else if (!entry.regex.test(topic)) continue;
-					for (const watcher of entry.watchers) _invalidationReload(watcher);
-				}
-			}
-			// Fast path: no per-topic feature registry hits and adapter exposes
-			// publishBatched -> queue for microtask flush. The cross-worker
-			// relay already coalesces per-microtask postMessages; this lifts
-			// the same idea to the wire level so subscribers receive ONE frame
-			// per microtask containing every event they're entitled to.
-			// Declared coalescing without a local subscriber only matters to a
-			// platform that relays coalesced envelopes. Without one, the plain
-			// publish is what reaches subscribers on other workers.
-			let c;
-			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
-			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
-				return _plainPublish(topic, event, data, finalOptions, logical);
-			}
+		const _plainPublishScoped = (topic, event, data, finalOptions, logical) => {
+			const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
+			if (!_jittered && _maybeReplayPublishScoped(platform, topic, event, data, logical)) return true;
+			return _deliverPlain(topic, event, data, finalOptions, _jittered);
+		};
+		const _publishComplex = (topic, event, data, finalOptions, c, logical) => {
 			const t = _topicTransform.get(topic) || (c?.transform ? c : null);
 			// coalesceBy reads the ORIGINAL data (before transform) so the key
 			// extractor sees the un-projected fields it was written against.
-			// Throws are routed to the registered stream's onError (if any),
-			// dropping the publish silently. Without an observer, the throw
-			// propagates so apps that haven't opted into the observer pattern
-			// still see failures.
 			let coalesceKey;
 			if (c) {
 				try {
@@ -368,12 +290,6 @@ export function _getCtxHelpers(platform) {
 			}
 			// Transform produces the wire data once - applied here, before
 			// fan-out, so every subscriber sees the same projected shape.
-			// Throws are routed to the registered stream's onError (if any).
-			// With an observer set, the publish is dropped silently (return
-			// false) - transform failure means the wire data is invalid, so
-			// fanning out wouldn't help. Without an observer, the throw
-			// propagates so apps that haven't opted into the observer pattern
-			// still see failures.
 			let wireData;
 			if (t) {
 				try {
@@ -389,12 +305,8 @@ export function _getCtxHelpers(platform) {
 				wireData = data;
 			}
 			// PII redaction runs immediately after transform and before BOTH
-			// the replay buffer (_maybeReplayPublish below) and the fan-out, so
-			// it is uniform across every subscriber and raw PII never rests in
-			// the replay store. Fail-closed: a throwing redactor drops the
-			// publish (routed to the stream's onError if set) rather than
-			// broadcasting un-redacted data. The redactor is non-mutating, so a
-			// transform-less topic (wireData === data) is not corrupted in place.
+			// the replay buffer and the fan-out, so raw PII never rests in
+			// the replay store. Fail-closed on throw.
 			const r = (_topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size) ? _resolveRedactor(topic) : null;
 			if (r) {
 				try {
@@ -409,11 +321,11 @@ export function _getCtxHelpers(platform) {
 				}
 			}
 			if (!c) {
-				// Transform-only topic: stays on the queued batched path,
-				// unless replay-eligible -- then route per-call so the
-				// extension can stamp the seq envelope before broadcast.
-				if (_maybeReplayPublish(platform, topic, event, wireData, logical)) return true;
-				if (!_hasBatched) return platform.publish(topic, event, wireData, finalOptions);
+				const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
+				if (!_jittered && (logical !== undefined
+					? _maybeReplayPublishScoped(platform, topic, event, wireData, logical)
+					: _maybeReplayPublish(platform, topic, event, wireData))) return true;
+				if (_jittered || !_hasBatched) return platform.publish(topic, event, wireData, finalOptions);
 				if (!pendingBatch) {
 					pendingBatch = [];
 					microtask(_flushBatch);
@@ -421,20 +333,12 @@ export function _getCtxHelpers(platform) {
 				pendingBatch.push({ topic, event, data: wireData, options: finalOptions });
 				return true;
 			}
-			// coalesceBy topic: per-ws sendCoalesced replacement. Distinct
-			// adapter primitive (latest-value-wins per-ws-per-key); not folded
-			// into publishBatched because the two have incompatible wire
-			// shapes (separate per-subscriber Map vs shared batched frame).
-			// Cross-instance: sendCoalesced only reaches THIS instance's sockets, so a
-			// platform that relays coalesced envelopes re-coalesces the latest value
-			// onto every other instance's subscribers. A platform that reaches no
-			// other instance answers an explicit false (a relay that predates the
-			// boolean answer returns nothing, and has relayed).
+			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if ((c.ws.size ?? c.ws.length) === 0) {
-				// No local subscriber: fall back to ordinary publish when the relay
-				// cannot deliver, preserving the transformed and redacted wire data.
 				if (platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return true;
-				return _plainPublish(topic, event, wireData, finalOptions, logical);
+				return logical !== undefined
+					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
+					: _plainPublish(topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
 			}
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 			let last = true;
@@ -444,8 +348,64 @@ export function _getCtxHelpers(platform) {
 			if (platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
 			return last;
 		};
-		const publish = publishWithLogical.bind(null, undefined);
-		const publishScoped = (topic, event, data, options, logical) => publishWithLogical(logical, topic, event, data, options);
+		const _fireInvalidation = (topic) => {
+			for (const entry of _topicInvalidationWatch.values()) {
+				if (entry.prefix && !topic.startsWith(entry.prefix)) continue;
+				if (entry.prefixOnly) {
+					if (topic.length <= entry.prefix.length) continue;
+				} else if (!entry.regex.test(topic)) continue;
+				for (const watcher of entry.watchers) _invalidationReload(watcher);
+			}
+		};
+		// Direct 4-arg function (no Function.prototype.bind wrapper) so the
+		// single-tenant / null-tenant hot path pays zero extra call overhead.
+		const publish = function publish(topic, event, data, options) {
+			const first = typeof topic === 'string' ? topic.charCodeAt(0) : -1;
+			if (first === 95 && topic.charCodeAt(1) === 95) _assertNotReservedTopic(topic);
+			if (options && options.jitterMs !== undefined) {
+				const _j = options.jitterMs;
+				if (typeof _j !== 'number' || !Number.isFinite(_j) || _j < 0 || _j > 60000) {
+					throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish jitterMs must be a finite number of milliseconds in [0, 60000]');
+				}
+			}
+			let finalOptions = options;
+			if ((options && options.volatile) || (_topicVolatile.size > 0 && _topicVolatile.has(topic))) {
+				finalOptions = { ...(options || {}), seq: false };
+			}
+			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
+			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
+			if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
+			let c;
+			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
+			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
+				return _plainPublish(topic, event, data, finalOptions, first);
+			}
+			return _publishComplex(topic, event, data, finalOptions, c, undefined);
+		};
+		// Framework-internal tenant-scoped variant: carries the already-known
+		// logical topic so replay routing avoids re-stripping `@t/<id>/`.
+		const publishScoped = function publishScoped(topic, event, data, options, logical) {
+			_assertNotReservedTopic(topic);
+			if (options && options.jitterMs !== undefined) {
+				const _j = options.jitterMs;
+				if (typeof _j !== 'number' || !Number.isFinite(_j) || _j < 0 || _j > 60000) {
+					throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish jitterMs must be a finite number of milliseconds in [0, 60000]');
+				}
+			}
+			let finalOptions = options;
+			if ((options && options.volatile) || (_topicVolatile.size > 0 && _topicVolatile.has(topic))) {
+				finalOptions = { ...(options || {}), seq: false };
+			}
+			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
+			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
+			if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
+			let c;
+			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
+			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
+				return _plainPublishScoped(topic, event, data, finalOptions, logical);
+			}
+			return _publishComplex(topic, event, data, finalOptions, c, logical);
+		};
 		helpers = {
 			publish,
 			publishScoped,
@@ -810,7 +770,7 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 		contextPlatform,
 		// ctx.publish already guards `__` inside the raw helper closure, so the
 		// no-tenancy path can stay the bare reference here.
-		!tenancy ? helpers.publish : (tenantId ? _getScopedPublish(helpers.publishScoped || helpers.publish, tenantId) : _getUnscopedPublish(helpers.publishScoped || helpers.publish)),
+		!tenancy ? helpers.publish : (tenantId ? _getScopedPublish(helpers.publishScoped || helpers.publish, tenantId) : _getUnscopedPublish(helpers.publish)),
 		cursor,
 		scopedHelpers,
 		helpers,

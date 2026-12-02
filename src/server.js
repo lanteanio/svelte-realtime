@@ -1864,6 +1864,9 @@ live.stream = function stream(topic, initFn, options) {
 	if (typeof topic === 'string' && topic.startsWith('__')) {
 		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
 	}
+	if (typeof topic === 'string' && topic.startsWith('@t/')) {
+		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
+	}
 	if (typeof topic === 'function') {
 		if (topic.constructor?.name === 'AsyncFunction') {
 			throw new Error(`[svelte-realtime] live.stream topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
@@ -2183,6 +2186,9 @@ live.stream = function stream(topic, initFn, options) {
 live.channel = function channel(topic, options) {
 	if (typeof topic === 'string' && topic.startsWith('__')) {
 		throw new Error(`[svelte-realtime] live.channel topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
+	}
+	if (typeof topic === 'string' && topic.startsWith('@t/')) {
+		throw new Error(`[svelte-realtime] live.channel topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
 	}
 	if (typeof topic === 'function') {
 		if (topic.constructor?.name === 'AsyncFunction') {

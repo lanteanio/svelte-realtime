@@ -18,8 +18,13 @@ import { _stripAnyTenantTopic } from './tenant.js';
  * @type {Set<string>}
  */
 const _replayEligibleTopics = new Set();
-// Exact wire registrations for resolved topics without an eligible logical name.
+// Bounded wire registrations for resolved dynamic topics without a static or pattern match.
 const _replayWireTopics = new Set();
+const _REPLAY_WIRE_MAX = 10000;
+/** Fast-path flag: false while no static topic, wire topic, or pattern is registered. */
+let _hasAnyReplay = false;
+/** True when non-`@` publishes may match a replay pattern or a dynamic wire topic. */
+let _hasPlainSlow = false;
 
 /**
  * Replay streams whose topic is a factory, keyed by the topic pattern derived
@@ -32,6 +37,9 @@ const _replayWireTopics = new Set();
  * @type {Map<string, LazyPattern>}
  */
 const _replayEligiblePatterns = new Map();
+/** Flat array mirror of `_replayEligiblePatterns` values so pattern scans allocate zero Map iterators. */
+/** @type {LazyPattern[]} */
+let _replayPatternList = [];
 
 /**
  * Dev-warn dedup for "stream declared replay: true but the adapter does
@@ -87,15 +95,23 @@ export function _declareReplayTopic(topic, implicit) {
 	if (typeof topic !== 'string' || topic.length === 0) return;
 	_replayEligibleTopics.add(topic);
 	if (implicit) _implicitReplayTopics.add(topic);
+	_hasAnyReplay = true;
 }
 
-/** Register a resolved wire topic when its logical name does not already route replay. @param {string} topic */
+/** Register a resolved wire topic when neither a static topic nor a replay pattern already covers it. @param {string} topic */
 export function _registerReplayTopic(topic) {
-	if (typeof topic === 'string' && topic.length > 0) {
-		const logical = _stripAnyTenantTopic(topic);
-		if (logical === topic) _replayEligibleTopics.add(topic);
-		else if (!_replayEligibleTopics.has(logical)) _replayWireTopics.add(topic);
+	if (typeof topic !== 'string' || topic.length === 0) return;
+	const logical = _stripAnyTenantTopic(topic);
+	if (_replayEligibleTopics.has(logical) || _matchesReplayPattern(logical)) return;
+	if (!_replayWireTopics.has(topic)) {
+		if (_replayWireTopics.size >= _REPLAY_WIRE_MAX) {
+			const oldest = _replayWireTopics.values().next().value;
+			if (oldest !== undefined) _replayWireTopics.delete(oldest);
+		}
+		_replayWireTopics.add(topic);
 	}
+	if (topic.charCodeAt(0) !== 64) _hasPlainSlow = true;
+	_hasAnyReplay = true;
 }
 
 /**
@@ -115,6 +131,9 @@ export function _registerReplayTopic(topic) {
  */
 export function _registerReplayPattern(key, resolve) {
 	_replayEligiblePatterns.set(key, { resolve, value: undefined });
+	_replayPatternList = Array.from(_replayEligiblePatterns.values());
+	_hasPlainSlow = true;
+	_hasAnyReplay = true;
 }
 
 /**
@@ -156,67 +175,117 @@ function _producedByOtherFactory(logical, replayPattern) {
 	return false;
 }
 
+/** @internal Fast-path check for whether any replay topic or pattern exists. */
+export function _hasReplayRouting() {
+	return _hasAnyReplay;
+}
+
 /** @internal Number of retained replay topic entries. */
 export function _registeredReplayTopicCount() {
 	return _replayEligibleTopics.size + _replayWireTopics.size;
 }
 
-/** @param {string} topic @param {string} logical */
-function _isRegisteredReplayTopic(topic, logical) {
-	return _replayEligibleTopics.has(logical) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
-}
-
 /** @param {string} logical */
 function _matchesReplayPattern(logical) {
-	if (_replayEligiblePatterns.size === 0 || typeof logical !== 'string') return false;
-	if (_declaredStreamTopic.has(logical)) return false;
-	for (const entry of _replayEligiblePatterns.values()) {
-		const own = _patternOf(entry);
-		if (own && logical.startsWith(own.prefix) && own.verify(logical)) {
+	const len = _replayPatternList.length;
+	if (len === 0 || typeof logical !== 'string') return false;
+	for (let i = 0; i < len; i++) {
+		const own = _patternOf(_replayPatternList[i]);
+		if (own !== null && logical.startsWith(own.prefix) && own.verify(logical)) {
+			if (_declaredStreamTopic.has(logical)) return false;
 			return !_producedByOtherFactory(logical, own.pattern);
 		}
 	}
 	return false;
 }
 
-/** A wire-only publisher may hold an exact literal declaration. @param {string} topic */
+/** @param {string} topic */
 function _logicalForWire(topic) {
-	return typeof topic === 'string' && topic.charCodeAt(0) === 64 && !_replayEligibleTopics.has(topic)
+	return typeof topic === 'string' && topic.charCodeAt(0) === 64
 		? _stripAnyTenantTopic(topic) : topic;
 }
 
 /**
- * Replay-route a publish through `platform.replay.publish(...)` when the
- * topic is in the replay-eligible registry AND the platform exposes a
- * `replay` surface. Returns `true` when the publish was routed (caller
- * should NOT fall back to `platform.publish` -- replay.publish handles the
- * local broadcast internally) and `false` when it was not (caller should
- * call its own publish path: bare `platform.publish`, batched, or
- * coalesced).
- *
- * Skips routing when:
- * - The topic is not registered as replay-eligible.
- * - The adapter exposes no `platform.replay` (replay extension not
- *   installed). A one-time dev warn fires per topic so the misconfig is
- *   visible during development.
- * - The platform is marked `[WRAPPED_FOR_REPLAY] = true` (a user-managed
- *   proxy is already routing replay; framework defers).
- *
- * Failures inside `replay.publish` are logged in dev and otherwise
- * swallowed -- the local broadcast still happens via the extension's own
- * fallback, and we don't want a Redis hiccup to crash the publisher.
+ * Hot-path replay check for a topic already known NOT to start with `'@'`
+ * (ordinary unscoped / single-tenant `ctx.publish`). Cannot match `@t/` wire
+ * entries or tenant-stripped logical topics, so when no factory patterns exist
+ * it pays at most one Set lookup - identical to the pre-tenancy fast path -
+ * and zero Set lookups when no replay topics are declared.
  *
  * @param {any} platform
  * @param {string} topic
  * @param {string} event
  * @param {any} data
- * @param {string} [logical] - known logical name from a scoped publisher
+ * @returns {boolean}
+ */
+export function _maybeReplayPublishPlain(platform, topic, event, data) {
+	if (!_hasPlainSlow) {
+		if (_replayEligibleTopics.size === 0 || !_replayEligibleTopics.has(topic)) return false;
+		return _publishReplayCandidate(platform, topic, event, data, topic, true);
+	}
+	return _maybeReplayPlainSlow(platform, topic, event, data);
+}
+
+function _maybeReplayPlainSlow(platform, topic, event, data) {
+	if (_replayEligibleTopics.has(topic) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) {
+		return _publishReplayCandidate(platform, topic, event, data, topic, true);
+	}
+	const replay = platform && /** @type {any} */ (platform).replay;
+	if (!replay || typeof replay.publish !== 'function') return false;
+	if (!_matchesReplayPattern(topic)) return false;
+	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
+	return _dispatchReplay(platform, replay, topic, event, data);
+}
+
+/**
+ * Replay-route an unscoped or raw publish through `platform.replay.publish(...)`
+ * when the topic is replay-eligible AND the platform exposes `platform.replay`.
+ * Handles both ordinary logical topics and raw `'@t/<id>/<logical>'` wire
+ * topics.
+ *
+ * @param {any} platform
+ * @param {string} topic
+ * @param {string} event
+ * @param {any} data
  * @returns {boolean} true if routed through replay, false if caller should fall back
  */
-export function _maybeReplayPublish(platform, topic, event, data, logical) {
-	if (typeof logical !== 'string') logical = _logicalForWire(topic);
-	const registered = _isRegisteredReplayTopic(topic, logical);
-	if (!registered && _replayEligiblePatterns.size === 0) return false;
+export function _maybeReplayPublish(platform, topic, event, data) {
+	if (!_hasAnyReplay) return false;
+	if (!_hasPlainSlow && !_replayEligibleTopics.has(topic) && (typeof topic !== 'string' || topic.charCodeAt(0) !== 64)) {
+		return false;
+	}
+	return _maybeReplaySlow(platform, topic, event, data);
+}
+
+function _maybeReplaySlow(platform, topic, event, data) {
+	if (_replayEligibleTopics.has(topic) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) {
+		return _publishReplayCandidate(platform, topic, event, data, topic, true);
+	}
+	if (typeof topic === 'string' && topic.charCodeAt(0) === 64) {
+		const logical = _stripAnyTenantTopic(topic);
+		const registered = logical !== topic && _replayEligibleTopics.has(logical);
+		if (!registered && _replayPatternList.length === 0) return false;
+		return _publishReplayCandidate(platform, topic, event, data, logical, registered);
+	}
+	return _publishReplayCandidate(platform, topic, event, data, topic, false);
+}
+
+/**
+ * Replay-route a tenant-scoped publish whose logical topic is already known,
+ * avoiding a tenant-prefix strip on the scoped publish path.
+ *
+ * @param {any} platform
+ * @param {string} topic - tenant-prefixed wire topic
+ * @param {string} event
+ * @param {any} data
+ * @param {string} logical - unprefixed logical topic
+ * @returns {boolean}
+ */
+export function _maybeReplayPublishScoped(platform, topic, event, data, logical) {
+	if (!_hasAnyReplay) return false;
+	const registered = _replayEligibleTopics.has(logical)
+		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
+	if (!registered && _replayPatternList.length === 0) return false;
 	return _publishReplayCandidate(platform, topic, event, data, logical, registered);
 }
 
@@ -245,6 +314,10 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	}
 	if (!registered && !_matchesReplayPattern(logical)) return false;
 	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
+	return _dispatchReplay(platform, replay, topic, event, data);
+}
+
+function _dispatchReplay(platform, replay, topic, event, data) {
 	// The extension broadcasts through platform.publish internally, so this
 	// is the only place the framework can observe the event for the dev watchdog.
 	_noteTopicPublish(topic);
@@ -280,9 +353,12 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
  * @internal
  */
 export function _confirmedReplayPublish(platform, topic, event, data) {
+	if (!_hasAnyReplay) return false;
 	const replay = platform && platform.replay;
 	const logical = _logicalForWire(topic);
-	if ((!_isRegisteredReplayTopic(topic, logical) && !_matchesReplayPattern(logical)) || !replay || typeof replay.publish !== 'function'
+	const registered = _replayEligibleTopics.has(logical)
+		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
+	if ((!registered && !_matchesReplayPattern(logical)) || !replay || typeof replay.publish !== 'function'
 		|| platform[WRAPPED_FOR_REPLAY]) return false;
 	_noteTopicPublish(topic);
 	return Promise.resolve(replay.publish(platform, topic, event, data)).then(() => true);
@@ -296,7 +372,10 @@ export function _resetReplayRouting() {
 	_replayEligibleTopics.clear();
 	_replayWireTopics.clear();
 	_replayEligiblePatterns.clear();
+	_replayPatternList = [];
 	_otherFactoryPatterns.clear();
 	_replayMissingWarned.clear();
 	_implicitReplayTopics.clear();
+	_hasPlainSlow = false;
+	_hasAnyReplay = false;
 }
