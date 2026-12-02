@@ -6,7 +6,7 @@ import { _findLiveFiles } from './codegen-registry.js';
 import { _warnUnsafeExports } from './scanner.js';
 import { _extractFunctionSignature, _extractFunctionSignatureFor, _extractErrorCodes, _isDynamicExport, _extractStreamReturnType, _extractDynamicFactoryParams } from './extract-types.js';
 import { _extractAggregateWindows, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
-import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE } from './patterns.js';
+import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE } from './patterns.js';
 
 // The `.load()` SSR-degradation options, shared across every generated stream
 // kind so the documented `fallback` / `onError` stay typed in one place
@@ -312,6 +312,23 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 					exports.push(`  export const ${name}: ${sig};`);
 				} else {
 					exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
+				}
+			}
+		}
+
+		// Detect live.breaker() and live.scoped() RPC exports - inner handler at arg index 1.
+		for (const [re, apiName] of /** @type {const} */ ([[BREAKER_EXPORT_RE, 'live\\.breaker'], [SCOPED_EXPORT_RE, 'live\\.scoped']])) {
+			re.lastIndex = 0;
+			while ((match = re.exec(scan)) !== null) {
+				const name = match[1];
+				handledNames.add(name);
+				if (!exports.some(e => e.includes(`export const ${name}:`))) {
+					if (isTS) {
+						const sig = _extractFunctionSignatureFor(source, name, apiName, 1);
+						exports.push(`  export const ${name}: ${sig};`);
+					} else {
+						exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
+					}
 				}
 			}
 		}

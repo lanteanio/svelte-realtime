@@ -561,8 +561,15 @@ export function createTestEnv(options) {
 			} else if (fn?.__isEffect) {
 				__registerEffect(moduleName + '/' + name, fn);
 			} else if (fn?.__isAggregate) {
-				__register(moduleName + '/' + name, fn);
-				__registerAggregate(moduleName + '/' + name, fn);
+				if (fn.__windowStreams) {
+					__registerAggregate(moduleName + '/' + name, fn);
+					for (const [wn, winFn] of Object.entries(fn.__windowStreams)) {
+						__register(moduleName + '/' + name + '/__window/' + wn, winFn, moduleName);
+					}
+				} else {
+					__register(moduleName + '/' + name, fn);
+					__registerAggregate(moduleName + '/' + name, fn);
+				}
 			} else if (fn?.__isLive) {
 				__register(moduleName + '/' + name, fn);
 			} else if (fn?.__isCron) {

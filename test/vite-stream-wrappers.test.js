@@ -4,16 +4,19 @@
 // the stream it wraps.
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, writeFileSync, rmSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync } from 'fs';
+import { tmpdir } from 'os';
 import { resolve } from 'path';
 import svelteRealtime from '../src/vite.js';
 import { _fileCache, _codeCache, _warnedExports } from '../src/vite/source-cache.js';
 import { _generateTypeDeclarations } from '../src/vite/codegen-types.js';
 
-const testRoot = resolve(import.meta.dirname, '__fixtures_stream_wrappers__');
-const liveDir = resolve(testRoot, 'src/live');
+let testRoot;
+let liveDir;
 
 function setup(files) {
+	testRoot = mkdtempSync(resolve(tmpdir(), 'realtime-stream-wrappers-'));
+	liveDir = resolve(testRoot, 'src/live');
 	mkdirSync(liveDir, { recursive: true });
 	for (const [name, content] of Object.entries(files)) writeFileSync(resolve(liveDir, name), content);
 }
@@ -42,23 +45,37 @@ function lineFor(text, mod, name) {
 	return line?.replaceAll(mod + '/', 'M/').replace(new RegExp(`\\b${name}\\b`, 'g'), 'X');
 }
 
-const header = `import { live, guard } from 'svelte-realtime/server';\nexport const _guard = guard(() => {});\n`;
+const header = `import { live, guard, pipe } from 'svelte-realtime/server';\nexport const _guard = guard(() => {});\n`;
 
 const cases = [
 	['live.public(live.stream)', `live.public(live.stream('t1', async () => [], { merge: 'latest', max: 20 }))`, `live.stream('t1', async () => [], { merge: 'latest', max: 20 })`],
 	['live.public(dynamic live.stream)', `live.public(live.stream((ctx, id) => 'd:' + id, async (ctx, id) => [], { key: 'slug' }))`, `live.stream((ctx, id) => 'd:' + id, async (ctx, id) => [], { key: 'slug' })`],
 	['live.gate(pred, live.stream)', `live.gate(\n  (ctx) => !!ctx.user,\n  live.stream('t2', async () => [], { merge: 'set' })\n)`, `live.stream('t2', async () => [], { merge: 'set' })`],
 	['live.scoped(pred, live.stream)', `live.scoped((ctx) => true, live.stream('t3', async () => []),)`, `live.stream('t3', async () => [])`],
+	['pipe(live.stream, ...transforms)', `pipe(\n  live.stream((ctx) => 'n:' + ctx.user.id, async () => [], { merge: 'crud', key: 'id' }),\n  pipe.filter((ctx, item) => !item.dismissed),\n  pipe.sort('createdAt', 'desc'),\n  pipe.limit(20),\n)`, `live.stream((ctx) => 'n:' + ctx.user.id, async () => [], { merge: 'crud', key: 'id' })`],
+	['live.breaker(opts, live.stream)', `live.breaker({ breaker: cb, fallback: [] }, live.stream('t5', async () => [], { timeout: 15000 }))`, `live.stream('t5', async () => [], { timeout: 15000 })`],
 	['live.public(live.channel)', `live.public(live.channel('c1', { merge: 'latest' }))`, `live.channel('c1', { merge: 'latest' })`],
 	['live.gate(pred, live.channel)', `live.gate(() => true, live.channel('c2'))`, `live.channel('c2')`],
+	['pipe(live.channel, ...)', `pipe(live.channel('c3', { merge: 'latest' }), pipe.limit(5))`, `live.channel('c3', { merge: 'latest' })`],
+	['live.breaker(opts, live.channel)', `live.breaker({ breaker: cb }, live.channel('c4'))`, `live.channel('c4')`],
 	['live.public(live.derived)', `live.public(live.derived(['src'], async () => 1))`, `live.derived(['src'], async () => 1)`],
+	['live.gate(pred, live.derived)', `live.gate((ctx) => !!ctx.user, live.derived(['src'], async () => 1))`, `live.derived(['src'], async () => 1)`],
 	['live.scoped(pred, live.derived)', `live.scoped((ctx) => !!ctx.user, live.derived(['src'], async () => 1))`, `live.derived(['src'], async () => 1)`],
 	['live.scoped(pred, dynamic live.derived)', `live.scoped((ctx, id) => !!ctx.user, live.derived((id) => ['src:' + id], async (ctx, id) => id))`, `live.derived((id) => ['src:' + id], async (ctx, id) => id)`],
+	['pipe(live.derived, ...)', `pipe(live.derived(['src'], async () => []), pipe.limit(10))`, `live.derived(['src'], async () => [])`],
+	['live.breaker(opts, live.derived)', `live.breaker({ breaker: cb }, live.derived(['src'], async () => 1))`, `live.derived(['src'], async () => 1)`],
 	['live.public(live.flag)', `live.public(live.flag('f1', false))`, `live.flag('f1', false)`],
+	['live.gate(pred, live.flag)', `live.gate((ctx) => !!ctx.user, live.flag('f3', false))`, `live.flag('f3', false)`],
 	['live.scoped(pred, live.flag)', `live.scoped((ctx) => !!ctx.user, live.flag('f2', false))`, `live.flag('f2', false)`],
+	['pipe(live.flag, ...)', `pipe(live.flag('f4', false), { transformInit: (v) => v })`, `live.flag('f4', false)`],
+	['live.breaker(opts, live.flag)', `live.breaker({ breaker: cb }, live.flag('f5', false))`, `live.flag('f5', false)`],
 	['live.public(live.aggregate)', `live.public(live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n1' }))`, `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n1' })`],
+	['live.gate(pred, live.aggregate)', `live.gate((ctx) => !!ctx.user, live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n3' }))`, `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n3' })`],
 	['live.scoped(pred, live.aggregate)', `live.scoped((ctx) => !!ctx.user, live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n2' }))`, `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n2' })`],
-	['live.public(live.gate(pred, live.stream))', `live.public(live.gate(() => true, live.stream('t4', async () => [])))`, `live.stream('t4', async () => [])`]
+	['pipe(live.aggregate, ...)', `pipe(live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n4' }), { transformInit: (v) => v })`, `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n4' })`],
+	['live.breaker(opts, live.aggregate)', `live.breaker({ breaker: cb }, live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n5' }))`, `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'n5' })`],
+	['live.public(live.gate(pred, live.stream))', `live.public(live.gate(() => true, live.stream('t4', async () => [])))`, `live.stream('t4', async () => [])`],
+	['nested scoped(gate(pipe(breaker(live.stream))))', `live.scoped(() => true, live.gate(() => true, pipe(live.breaker({ breaker: cb }, live.stream('t6', async () => [], { merge: 'set', timeout: 12000 })), pipe.limit(5))))`, `live.stream('t6', async () => [], { merge: 'set', timeout: 12000 })`]
 ];
 
 describe('codegen for wrapped streams', () => {
@@ -68,7 +85,8 @@ describe('codegen for wrapped streams', () => {
 		_warnedExports.clear();
 	});
 	afterEach(() => {
-		if (existsSync(testRoot)) rmSync(testRoot, { recursive: true, force: true });
+		if (testRoot && existsSync(testRoot)) rmSync(testRoot, { recursive: true, force: true });
+		testRoot = null;
 	});
 
 	for (const [label, wrapped, plain] of cases) {
@@ -129,36 +147,60 @@ describe('codegen for wrapped streams', () => {
 		expect(warns.filter((w) => w.includes('_guard'))).toEqual([]);
 	});
 
-	it('live.scoped around a windowed live.aggregate generates what the unwrapped declaration generates', () => {
-		const winDecl = `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'wagg', windows: { all: { type: 'lifetime' } } })`;
-		setup({
-			'wrapped.js': header + `export const feed = live.scoped((ctx) => !!ctx.user, ${winDecl});\n`,
-			'plain.js': header + `export const feed = ${winDecl.replace("'wagg'", "'waggp'")};\n`
-		});
-		const plugin = createPlugin();
-		const norm = (s, mod) => s.replaceAll(mod + '/', 'M/').replaceAll(mod + '.js', 'M.js').replaceAll('"' + mod + '"', '"M"').replace(/"[^"]*M\.js"/g, '""');
-		expect(norm(code(plugin.load('\0live:wrapped', { ssr: false })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: false })), 'plain'));
-		expect(norm(code(plugin.load('\0live:wrapped', { ssr: true })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: true })), 'plain'));
-		const registry = code(plugin.load('\0live:__registry', { ssr: true })).split('\n');
-		const reg = (mod) => registry.filter((l) => l.includes(mod + '/feed') || l.includes(mod + '.js')).map((l) => norm(l, mod)).sort();
-		expect(reg('wrapped')).toEqual(reg('plain'));
-		const dts = _generateTypeDeclarations(liveDir, 'src/live');
-		const block = (mod) => {
-			const start = dts.indexOf(`declare module "$live/${mod}"`);
-			const end = dts.indexOf('\n}', start);
-			return dts.slice(start, end).split('\n').filter((l) => /\bfeed\b/.test(l)).join('\n');
-		};
-		expect(block('wrapped')).toBe(block('plain'));
-	});
-
-	for (const kind of [`live.derived(['src'], async () => 1)`, `live.flag('f2', false)`, `live.aggregate('o', { n: { init: () => 0, reduce: (n) => n } }, { topic: 'n2' })`]) {
-		it(`live.gate around ${kind.slice(0, kind.indexOf('('))} fails the build with a clear message`, () => {
-			setup({ 'bad.js': header + `export const feed = live.gate(() => true, ${kind});\n` });
+	for (const [label, wrapExpr] of [
+		['live.scoped', (inner) => `live.scoped((ctx) => !!ctx.user, ${inner})`],
+		['live.gate', (inner) => `live.gate((ctx) => !!ctx.user, ${inner})`],
+		['pipe', (inner) => `pipe(${inner}, { transformInit: (v) => v })`],
+		['live.breaker', (inner) => `live.breaker({ breaker: cb }, ${inner})`]
+	]) {
+		it(`${label} around a windowed live.aggregate generates what the unwrapped declaration generates`, () => {
+			const winDecl = `live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'wagg', windows: { all: { type: 'lifetime' } } })`;
+			setup({
+				'wrapped.js': header + `export const feed = ${wrapExpr(winDecl)};\n`,
+				'plain.js': header + `export const feed = ${winDecl.replace("'wagg'", "'waggp'")};\n`
+			});
 			const plugin = createPlugin();
-			expect(() => plugin.load('\0live:bad', { ssr: false })).toThrow(/'feed' wraps live\.\w+\(\) in live\.gate\(\).*Export the live\.\w+\(\) itself/s);
-			expect(() => plugin.load('\0live:__registry', { ssr: true })).toThrow(/'feed' wraps/);
+			const norm = (s, mod) => s.replaceAll(mod + '/', 'M/').replaceAll(mod + '.js', 'M.js').replaceAll('"' + mod + '"', '"M"').replace(/"[^"]*M\.js"/g, '""');
+			expect(norm(code(plugin.load('\0live:wrapped', { ssr: false })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: false })), 'plain'));
+			expect(norm(code(plugin.load('\0live:wrapped', { ssr: true })), 'wrapped')).toBe(norm(code(plugin.load('\0live:plain', { ssr: true })), 'plain'));
+			const registry = code(plugin.load('\0live:__registry', { ssr: true })).split('\n');
+			const reg = (mod) => registry.filter((l) => l.includes(mod + '/feed') || l.includes(mod + '.js')).map((l) => norm(l, mod)).sort();
+			expect(reg('wrapped')).toEqual(reg('plain'));
+			const dts = _generateTypeDeclarations(liveDir, 'src/live');
+			const block = (mod) => {
+				const start = dts.indexOf(`declare module "$live/${mod}"`);
+				const end = dts.indexOf('\n}', start);
+				return dts.slice(start, end).split('\n').filter((l) => /\bfeed\b/.test(l)).join('\n');
+			};
+			expect(block('wrapped')).toBe(block('plain'));
 		});
 	}
+
+	it('live.breaker and live.scoped around plain live() RPCs emit RPC stubs and extract timeout', () => {
+		setup({
+			'rpcs.js': header +
+				`export const guarded = live.scoped((ctx) => !!ctx.user, live(async (ctx) => 1, { timeout: 9000 }));\n` +
+				`export const protectedOp = live.breaker({ breaker: cb }, live(async (ctx) => 2, { timeout: 11000 }));\n`
+		});
+		const plugin = createPlugin();
+		const out = code(plugin.load('\0live:rpcs', { ssr: false }));
+		expect(out).toContain('export const guarded = __rpc("rpcs/guarded", {"timeout":9000})');
+		expect(out).toContain('export const protectedOp = __rpc("rpcs/protectedOp", {"timeout":11000})');
+		const reg = code(plugin.load('\0live:__registry', { ssr: true }));
+		expect(reg).toContain('__register("rpcs/guarded"');
+		expect(reg).toContain('__register("rpcs/protectedOp"');
+	});
+
+	it('does not touch a pipe() call that does not wrap a live stream', () => {
+		setup({
+			'helper.js': header +
+				`const helper = pipe(otherFn, x => x);\n` +
+				`export const feed = live.stream('plain-t', async () => []);\n`
+		});
+		const out = code(createPlugin().load('\0live:helper', { ssr: false }));
+		expect(out).toContain('export const feed = __stream("helper/feed"');
+		expect(out).not.toContain('helper/helper');
+	});
 
 	it('ignores wrapped declarations inside comments and strings', () => {
 		setup({

@@ -3362,7 +3362,7 @@ Today's aggregate runs on every worker, fed by the source topic via the adapter'
 
 ## Gates
 
-Conditional stream activation. On the server, a predicate controls whether the client subscribes (running after stream `access` and `live.scoped` authorization so refused callers never observe `gated: true`; stacked `live.gate` wrappers evaluate outer-to-inner with short-circuiting so every gate must pass). On the client, `.when()` manages the subscription lifecycle. Wrapping a stream in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` preserves its `invalidateOn` reload sources, `classOfService` admission rule and `coalesceBy` delivery key. Wrapped flags still seed a fresh subscription from replay when available, and wrapped derived streams retain their debounce interval.
+Conditional stream activation. On the server, a predicate controls whether the client subscribes (running after stream `access` and `live.scoped` authorization so refused callers never observe `gated: true`; stacked `live.gate` wrappers evaluate outer-to-inner with short-circuiting so every gate must pass). On the client, `.when()` manages the subscription lifecycle. Wrapping a stream in `live.gate`, `live.scoped`, `pipe`, or `live.breaker` preserves its `invalidateOn` reload sources, `classOfService` admission rule and `coalesceBy` delivery key; wrapped flags still seed a fresh subscription from replay when available, wrapped derived streams retain their debounce interval, and wrapped aggregates keep reducing source events.
 
 ```js
 // src/live/beta.js

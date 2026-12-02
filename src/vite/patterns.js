@@ -72,5 +72,7 @@ export const IDEMPOTENT_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.idempote
 // is attached by the `__rpc()` factory itself - so the codegen emits the same
 // `__rpc(...)` line as a plain `live()` export.
 export const VOLATILE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.volatile\s*\(/g;
+export const BREAKER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.breaker\s*\(/g;
+export const SCOPED_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.scoped\s*\(/g;
 
 export const _validSegmentReVite = /^[a-zA-Z0-9_]+$/;

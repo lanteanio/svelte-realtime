@@ -37,7 +37,10 @@ export const _breakerRegister = function breaker(options, fn) {
 	if (!usesGuard && typeof cb?.isOpen !== 'function') {
 		throw new LiveError('VALIDATION', 'live.breaker requires a breaker with guard() or isOpen()');
 	}
-	if (_scopedLoaderChecks(fn).length > 0) {
+	if (
+		_scopedLoaderChecks(fn).length > 0 ||
+		(/** @type {any} */ (fn)?.__windowStreams && Object.values(/** @type {any} */ (fn).__windowStreams).some((w) => _scopedLoaderChecks(w).length > 0))
+	) {
 		throw new LiveError(
 			realtimeErrorCode(REALTIME_ERROR_IDS.BREAKER_AROUND_SCOPED),
 			realtimeErrorMessage(REALTIME_ERROR_IDS.BREAKER_AROUND_SCOPED, ' (breaker "' + name + '"): declare the predicate outside it, live.scoped(predicate, live.breaker(options, fn))')
@@ -91,5 +94,13 @@ export const _breakerRegister = function breaker(options, fn) {
 	// Chain walkers (route options, rate-limit and idempotency paths,
 	// deprecation and volatile markers) see through the breaker.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	if (/** @type {any} */ (fn)?.__isAggregate && /** @type {any} */ (fn).__windowStreams) {
+		/** @type {Record<string, Function>} */
+		const wrappedWindows = {};
+		for (const [wn, winFn] of Object.entries(/** @type {any} */ (fn).__windowStreams)) {
+			wrappedWindows[wn] = _breakerRegister(options, /** @type {Function} */ (winFn));
+		}
+		/** @type {any} */ (wrapper).__windowStreams = wrappedWindows;
+	}
 	return wrapper;
 };

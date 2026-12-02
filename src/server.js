@@ -376,7 +376,12 @@ function _copyStreamMeta(target, source) {
 	if (source.__streamStaleAfterMs !== undefined) target.__streamStaleAfterMs = source.__streamStaleAfterMs;
 	if (source.__streamOnError) target.__streamOnError = source.__streamOnError;
 	if (source.__isChannel) target.__isChannel = source.__isChannel;
-	if (source.__isFlag) target.__isFlag = source.__isFlag;
+	if (source.__isFlag) {
+		target.__isFlag = source.__isFlag;
+		if (typeof source.get === 'function') target.get = source.get;
+		if (typeof source.set === 'function') target.set = source.set;
+		if (typeof source.getLatest === 'function') target.getLatest = source.getLatest;
+	}
 	if (source.__implicitReplay) target.__implicitReplay = source.__implicitReplay;
 	if (source.__hasOwner) target.__hasOwner = source.__hasOwner;
 	if (source.__hasPresence) target.__hasPresence = source.__hasPresence;
@@ -3491,6 +3496,14 @@ live.gate = function gate(predicate, fn) {
 	// Registration walks this chain to stamp the path onto rate-limit and
 	// idempotency wrappers inside the gated function.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	if (/** @type {any} */ (fn).__isAggregate && /** @type {any} */ (fn).__windowStreams) {
+		/** @type {Record<string, Function>} */
+		const wrappedWindows = {};
+		for (const [wn, winFn] of Object.entries(/** @type {any} */ (fn).__windowStreams)) {
+			wrappedWindows[wn] = live.gate(predicate, /** @type {Function} */ (winFn));
+		}
+		/** @type {any} */ (wrapper).__windowStreams = wrappedWindows;
+	}
 
 	return wrapper;
 };
@@ -3575,11 +3588,6 @@ live.scoped = function scoped(predicate, fn) {
 			innerChecks ? prior.__scopedAccess : prior,
 			[{ owner: wrapper, predicate }, ...(innerChecks || [])]
 		);
-		if (/** @type {any} */ (fn).__isFlag) {
-			if (typeof (/** @type {any} */ (fn).get) === 'function') /** @type {any} */ (wrapper).get = /** @type {any} */ (fn).get;
-			if (typeof (/** @type {any} */ (fn).set) === 'function') /** @type {any} */ (wrapper).set = /** @type {any} */ (fn).set;
-			if (typeof (/** @type {any} */ (fn).getLatest) === 'function') /** @type {any} */ (wrapper).getLatest = /** @type {any} */ (fn).getLatest;
-		}
 	} else if (/** @type {any} */ (fn).__isAggregate && /** @type {any} */ (fn).__windowStreams) {
 		// Windowed aggregate root: propagate the predicate onto every per-window
 		// stream so subscribing to any window checks the predicate before joining.
@@ -3735,7 +3743,12 @@ function _nestedStreamError(primitive = 'live.stream()') {
 function _unwrapStaticDerivedCompute(fn) {
 	const seen = new Set();
 	let cur = /** @type {any} */ (fn);
-	while (typeof cur === 'function' && !seen.has(cur) && (cur.__isScoped === true || cur.__isDerivedWrapper === true) && typeof cur.__wrappedFn === 'function') {
+	while (
+		typeof cur === 'function' &&
+		!seen.has(cur) &&
+		(cur.__isScoped === true || cur.__isGated === true || cur.__isPiped === true || cur.__isDerivedWrapper === true) &&
+		typeof cur.__wrappedFn === 'function'
+	) {
 		seen.add(cur);
 		cur = cur.__wrappedFn;
 	}
@@ -4177,8 +4190,17 @@ export function pipe(stream, ...transforms) {
 	};
 
 	_copyStreamMeta(wrapper, stream);
+	/** @type {any} */ (wrapper).__isPiped = true;
 	/** @type {any} */ (wrapper).__wrappedFn = stream;
 	if (hasPerSubscriberTransform) /** @type {any} */ (wrapper).__hasPerSubscriberPipe = true;
+	if (stream && /** @type {any} */ (stream).__isAggregate && /** @type {any} */ (stream).__windowStreams) {
+		/** @type {Record<string, Function>} */
+		const wrappedWindows = {};
+		for (const [wn, winFn] of Object.entries(/** @type {any} */ (stream).__windowStreams)) {
+			wrappedWindows[wn] = pipe(/** @type {Function} */ (winFn), ...transforms);
+		}
+		/** @type {any} */ (wrapper).__windowStreams = wrappedWindows;
+	}
 
 	return wrapper;
 }

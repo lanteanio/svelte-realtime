@@ -41,11 +41,14 @@ export function _extractFunctionTimeout(source, name) {
 			}
 			return validateFunctionTimeout(Number(raw.replaceAll('_', '')));
 		}
-		if (/^live\.(?:public|validated|lock|idempotent|rateLimit|volatile)$/.test(call.callee)) {
+		if (/^live\.(?:public|validated|lock|idempotent|rateLimit|volatile|breaker|scoped|gate)$/.test(call.callee)) {
 			for (const arg of args) {
 				const timeout = read(arg, depth + 1);
 				if (timeout !== undefined) return timeout;
 			}
+		}
+		if (call.callee === 'pipe' && args.length > 0) {
+			return read(args[0], depth + 1);
 		}
 		return undefined;
 	}
@@ -1408,68 +1411,83 @@ export function _extractBraceContent(str) {
 
 // - Stream wrappers -----------------------------------------------------------
 //
-// `live.public`, `live.gate` and `live.scoped` keep a wrapped stream a stream:
-// the server answers it only to a subscribe. The codegen reads declarations as
-// `export const name = live.stream(...)`, so a wrapped stream is read as the
-// stream it wraps; the wrapper changes access, not the client surface.
+// `live.public`, `live.gate`, `live.scoped`, `live.breaker` and `pipe` keep a
+// wrapped stream a stream: the server answers it only to a subscribe, and
+// runtime metadata preserves derived, aggregate, flag and channel behavior.
+// Codegen reads declarations as `export const name = live.<stream kind>(...)`,
+// so a wrapped stream is read as the stream it wraps.
 
-const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.(public|gate|scoped)\s*\(/g;
+const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker)|(pipe))\s*\(/g;
 const _STREAM_KIND_RE = /^live\.(stream|channel|derived|aggregate|flag)\s*\(/;
-const _WRAPPER_CALL_RE = /^live\.(public|gate|scoped)\s*\(/;
+const _WRAPPER_CALL_RE = /^(?:live\.(public|gate|scoped|breaker)|(pipe))\s*\(/;
 
 /**
- * The ranges to blank so each `export const name = live.public|gate|scoped(...,
- * live.<stream kind>(...))` reads `export const name = live.<stream kind>(...)`.
- * `live.gate` and `live.scoped` wrap the stream function itself, which a
- * derived, aggregate or flag export cannot be registered through, so those
- * fail the build.
+ * The ranges to blank so each wrapped stream declaration
+ * (`live.public`, `live.gate`, `live.scoped`, `live.breaker`, `pipe`, in any
+ * nesting) reads as the underlying `live.<stream kind>(...)`.
  * @param {string} scan - the source with non-code declarations hidden
- * @param {string} [file]
- * @returns {Array<[number, number]>}
+ * @returns {{ cuts: Array<[number, number]>, publicMarked: boolean }}
  */
-function _streamWrapperCuts(scan, file) {
+function _streamWrapperCuts(scan) {
 	/** @type {Array<[number, number]>} */
 	const all = [];
-	if (!scan.includes('live.public') && !scan.includes('live.gate') && !scan.includes('live.scoped')) return all;
+	let publicMarked = false;
+	if (
+		!scan.includes('live.public') &&
+		!scan.includes('live.gate') &&
+		!scan.includes('live.scoped') &&
+		!scan.includes('live.breaker') &&
+		!scan.includes('pipe')
+	) {
+		return { cuts: all, publicMarked };
+	}
 	_WRAPPER_EXPORT_RE.lastIndex = 0;
 	let m;
 	next: while ((m = _WRAPPER_EXPORT_RE.exec(scan)) !== null) {
-		const name = m[1];
 		/** @type {string[]} */
 		const wrappers = [];
 		/** @type {Array<[number, number]>} */
 		const cuts = [];
-		let pos = m.index + m[0].lastIndexOf('live.');
+		let pos = m.index + m[0].lastIndexOf(m[2] ? 'live.' : 'pipe');
 		for (;;) {
 			const w = _WRAPPER_CALL_RE.exec(scan.slice(pos, pos + 24));
 			if (!w) break;
+			const kindName = w[1] || w[2];
 			const open = pos + w[0].length;
 			let innerStart = _skipBlank(scan, open);
-			if (w[1] !== 'public') {
-				const predEnd = _expressionEnd(scan, open);
-				if (scan[predEnd] !== ',') continue next;
-				innerStart = _skipBlank(scan, predEnd + 1);
+			let innerEnd;
+			let close;
+			if (kindName === 'pipe') {
+				// pipe(stream, ...transforms) wraps argument 0.
+				innerEnd = _expressionEnd(scan, innerStart);
+				close = innerEnd;
+				while (scan[close] === ',') {
+					const nextArg = _skipBlank(scan, close + 1);
+					if (scan[nextArg] === ')') { close = nextArg; break; }
+					close = _expressionEnd(scan, nextArg);
+				}
+				if (scan[close] !== ')') continue next;
+			} else {
+				if (kindName !== 'public') {
+					const firstEnd = _expressionEnd(scan, open);
+					if (scan[firstEnd] !== ',') continue next;
+					innerStart = _skipBlank(scan, firstEnd + 1);
+				}
+				innerEnd = _expressionEnd(scan, innerStart);
+				close = innerEnd;
+				if (scan[close] === ',') close = _skipBlank(scan, close + 1);
+				if (scan[close] !== ')') continue next;
 			}
-			const innerEnd = _expressionEnd(scan, innerStart);
-			let close = innerEnd;
-			if (scan[close] === ',') close = _skipBlank(scan, close + 1);
-			if (scan[close] !== ')') continue next;
-			wrappers.push(w[1]);
+			wrappers.push(kindName);
 			cuts.push([pos, innerStart], [innerEnd, close + 1]);
 			pos = innerStart;
 		}
 		const kind = _STREAM_KIND_RE.exec(scan.slice(pos, pos + 32));
 		if (!kind) continue;
-		const wrapping = wrappers.find((w) => w !== 'public' && w !== 'scoped');
-		if (wrapping && kind[1] !== 'stream' && kind[1] !== 'channel') {
-			throw new Error(
-				`[svelte-realtime] ${file ? file + ': ' : ''}'${name}' wraps live.${kind[1]}() in live.${wrapping}(), which cannot be registered as a ${kind[1]}. ` +
-				`Export the live.${kind[1]}() itself and gate access with live.scoped() or the module _guard.\n  See: https://svti.me/streams`
-			);
-		}
+		if (wrappers.includes('public')) publicMarked = true;
 		all.push(...cuts);
 	}
-	return all.sort((x, y) => x[0] - y[0]);
+	return { cuts: all.sort((x, y) => x[0] - y[0]), publicMarked };
 }
 
 /**
@@ -1510,9 +1528,9 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  */
 export function _liveSource(source, file) {
 	const hidden = _hideNonCodeExports(source, file);
-	const cuts = _streamWrapperCuts(hidden, file);
+	const { cuts, publicMarked } = _streamWrapperCuts(hidden);
 	const scan = _applyCuts(hidden, cuts);
 	const text = _applyCuts(source, cuts);
 	_rememberScan(text, scan);
-	return { scan, text, publicMarked: _PUBLIC_EXPORT_RE.test(hidden) };
+	return { scan, text, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(hidden) };
 }
