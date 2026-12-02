@@ -1341,7 +1341,7 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 		// Flag with default replay refuses before reading platform.replay.since.
 		expect(await subscribeStream(refused, 'm/flag-replay', { attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
 		expect(replayReads).toEqual([]);
-		expect(await subscribeStream(observer, 'm/flag-replay')).toMatchObject({ ok: true, data: 'S-flag-replayed' });
+		expect(await subscribeStream(observer, 'm/flag-replay')).toMatchObject({ ok: true, replay: true, seq: 1, data: [{ seq: 1, event: 'set', data: 'S-flag-replayed' }] });
 		expect(replayReads.length).toBeGreaterThan(0);
 
 		// Single-state and nested windowed aggregates check UNAUTHENTICATED, attach, outer->inner order, and single pred evaluation.
