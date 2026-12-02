@@ -19,6 +19,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
 import { LiveError } from './server/live-error.js';
+import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
 import { _subscribeTracked } from './server/membership.js';
@@ -660,9 +661,11 @@ function _invalidationScope(topic) {
  * subscriber. Bindings are tried in subscribe order; a socket that has left
  * the topic is forgotten. The run goes through the middleware chain with a
  * copy of that subscriber's ctx marked `rerun: kind`. Middleware that throws
- * before calling `next` refuses that subscriber and the next one is tried;
- * middleware that returns without calling `next` skips the reload; a loader
- * throw ends the attempt. Resolves `null` when nothing should be published.
+ * before calling `next`, or a loader refusal (`UNAUTHENTICATED` or `FORBIDDEN`
+ * LiveError such as a `live.scoped` predicate that no longer passes), skips
+ * that subscriber and tries the next binding; middleware that returns without
+ * calling `next` skips the reload; any other loader throw ends the attempt.
+ * Resolves `null` when nothing should be published.
  *
  * @param {string} topic
  * @param {Map<any, Map<any, { ctx: any, args: any[], platform: any, fn: any }>>} bindings
@@ -690,7 +693,9 @@ async function _rerunStreamLoader(topic, bindings, kind) {
 			if (!entered) return null;
 			return { result, ctx, platform: binding.platform, fn: binding.fn };
 		} catch (err) {
-			if (entered) throw new _RerunFailure(err, ctx, binding.fn);
+			const isAuthRefusal = (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
+				&& (/** @type {any} */ (err).code === 'UNAUTHENTICATED' || /** @type {any} */ (err).code === 'FORBIDDEN');
+			if (entered && !isAuthRefusal) throw new _RerunFailure(err, ctx, binding.fn);
 			refused = { err, ctx, fn: binding.fn };
 		}
 	}
@@ -1917,6 +1922,25 @@ live.stream = function stream(topic, initFn, options) {
 	if (staleAfterMs) /** @type {any} */ (initFn).__streamStaleAfterMs = staleAfterMs;
 	if (streamOnError) /** @type {any} */ (initFn).__streamOnError = streamOnError;
 	if (invalidatePatterns) /** @type {any} */ (initFn).__streamInvalidateOn = invalidatePatterns;
+	if (staleAfterMs || invalidatePatterns) {
+		if (_hasPerSubscriberPipe(initFn)) {
+			throw new LiveError(
+				'VALIDATION',
+				'[svelte-realtime] live.stream(): cannot combine staleAfterMs or invalidateOn with a per-subscriber pipe transform (such as pipe.filter); background reloads broadcast one refreshed event to every subscriber of the topic. Scope the topic per viewer and filter inside the loader, or use the stream transform option instead.'
+			);
+		}
+		if (_IS_DEV) {
+			const innerLoader = _innermostWrappedFn(initFn);
+			if (_fnReadsViewerCtx(innerLoader) && (typeof topic === 'string' || !_fnReadsViewerCtx(topic))) {
+				console.warn(
+					'[svelte-realtime] live.stream() combines staleAfterMs or invalidateOn with a loader that reads ctx.user or ctx.ws on a shared topic. ' +
+					'Background reloads run once under one subscriber and broadcast the refreshed payload to every subscriber of the topic. ' +
+					'Scope the topic per viewer (for example `(ctx) => `inbox:${ctx.user.id}``) or keep viewer-specific data out of a shared reloadable topic.\n' +
+					'  See: https://svti.me/streams'
+				);
+			}
+		}
+	}
 	if (onSubscribe) /** @type {any} */ (initFn).__onSubscribe = onSubscribe;
 	if (onUnsubscribe) /** @type {any} */ (initFn).__onUnsubscribe = onUnsubscribe;
 	// Subscribe-time access predicate: (ctx) => boolean
@@ -3708,6 +3732,112 @@ function _unwrapStaticDerivedCompute(fn) {
 }
 
 /**
+ * Walk `__wrappedFn` to the innermost loader function for static inspection.
+ * @param {any} fn
+ * @returns {any}
+ */
+function _innermostWrappedFn(fn) {
+	const seen = new Set();
+	let cur = fn;
+	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function') {
+		seen.add(cur);
+		cur = cur.__wrappedFn;
+	}
+	return cur;
+}
+
+/**
+ * Report whether `fn` or any layer along its `__wrappedFn` chain carries a
+ * per-subscriber `pipe()` transform (`pipe.filter` or a ctx-taking
+ * `transformInit`).
+ * @param {any} fn
+ * @returns {boolean}
+ */
+function _hasPerSubscriberPipe(fn) {
+	const seen = new Set();
+	for (let f = fn; typeof f === 'function' && !seen.has(f); f = f.__wrappedFn) {
+		seen.add(f);
+		if (f.__hasPerSubscriberPipe === true) return true;
+	}
+	return false;
+}
+
+/** @param {string} body @param {string} name */
+function _bodyReadsViewerField(body, name) {
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const memberRe = new RegExp(`(?<![$_\\w])${escaped}(?:\\?\\.|\\.)(?:user|ws)(?![$_\\w])|(?<![$_\\w])${escaped}(?:\\?\\.)?\\[(?:'(?:user|ws)'|"(?:user|ws)")\\]`);
+	if (memberRe.test(body)) return true;
+	const destructRe = new RegExp(`\\{(?:[^}]*,)?\\s*(?:user|ws)(?:\\s*[:,}=])[^}]*\\}\\s*=\\s*${escaped}(?![$_\\w])`);
+	return destructRe.test(body);
+}
+
+/**
+ * Heuristic dev check: report whether a function reads per-connection
+ * viewer identity (`ctx.user` or `ctx.ws`) from its first parameter.
+ * Used only to emit a dev warning on reloadable shared-topic streams.
+ *
+ * @param {any} fn
+ * @returns {boolean}
+ */
+function _fnReadsViewerCtx(fn) {
+	if (typeof fn !== 'function') return false;
+	let src;
+	try { src = Function.prototype.toString.call(fn); } catch { return false; }
+	let i = 0;
+	const skipWs = () => {
+		while (i < src.length) {
+			if (/\s/.test(src[i])) { i++; continue; }
+			if (src[i] === '/' && src[i + 1] === '/') { i = src.indexOf('\n', i); if (i < 0) i = src.length; continue; }
+			if (src[i] === '/' && src[i + 1] === '*') { const end = src.indexOf('*/', i + 2); i = end < 0 ? src.length : end + 2; continue; }
+			break;
+		}
+	};
+	skipWs();
+	if (src.startsWith('async', i) && !/[$_\w]/.test(src[i + 5] || '')) { i += 5; skipWs(); }
+	if (src.startsWith('function', i) && !/[$_\w]/.test(src[i + 8] || '')) {
+		i += 8; skipWs();
+		if (src[i] === '*') { i++; skipWs(); }
+		while (i < src.length && /[$_\w]/.test(src[i])) i++;
+		skipWs();
+	} else if (src[i] !== '(' && /[$_\w]/.test(src[i] || '')) {
+		const start = i;
+		while (i < src.length && /[$_\w]/.test(src[i])) i++;
+		const word = src.slice(start, i);
+		skipWs();
+		if (src.startsWith('=>', i)) {
+			return _bodyReadsViewerField(src.slice(i + 2), word);
+		}
+	}
+	if (src[i] !== '(') return false;
+	const paramStart = i + 1;
+	let depth = 1;
+	i++;
+	while (i < src.length && depth > 0) {
+		const ch = src[i++];
+		if (ch === '(' || ch === '{' || ch === '[') depth++;
+		else if (ch === ')' || ch === '}' || ch === ']') depth--;
+	}
+	const paramsStr = src.slice(paramStart, i - 1).trim();
+	if (!paramsStr) return false;
+	let firstEnd = 0;
+	let d = 0;
+	while (firstEnd < paramsStr.length) {
+		const ch = paramsStr[firstEnd];
+		if (ch === '(' || ch === '{' || ch === '[') d++;
+		else if (ch === ')' || ch === '}' || ch === ']') d--;
+		else if (d === 0 && (ch === ',' || ch === '=')) break;
+		firstEnd++;
+	}
+	const firstParam = paramsStr.slice(0, firstEnd).trim();
+	if (!firstParam) return false;
+	if (firstParam.startsWith('{')) {
+		return /^\{(?:[^}]*,)?\s*(?:user|ws)(?:\s*[:,}=])/.test(firstParam);
+	}
+	if (!/^[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*$/u.test(firstParam)) return false;
+	return _bodyReadsViewerField(src.slice(i), firstParam);
+}
+
+/**
  * Compose stream transforms that apply to the initial data load. Each
  * transform's `transformInit(data, ctx)` runs once per subscription. For
  * per-event projection on live publishes, use the `transform` option on
@@ -3718,6 +3848,15 @@ function _unwrapStaticDerivedCompute(fn) {
  * @returns {Function}
  */
 export function pipe(stream, ...transforms) {
+	const hasPerSubscriberTransform = transforms.some(
+		(t) => t && (/** @type {any} */ (t).__usesCtx === true || (typeof t.transformInit === 'function' && t.transformInit.length >= 2))
+	);
+	if (hasPerSubscriberTransform && stream && (/** @type {any} */ (stream).__streamStaleAfterMs || /** @type {any} */ (stream).__streamInvalidateOn)) {
+		throw new LiveError(
+			'VALIDATION',
+			'[svelte-realtime] pipe(): cannot combine a per-subscriber transform (such as pipe.filter) with staleAfterMs or invalidateOn; background reloads broadcast one refreshed event to every subscriber of the topic. Scope the topic per viewer and filter inside the loader, or use the stream transform option instead.'
+		);
+	}
 	const wrapper = async function pipedWrapper(ctx, ...args) {
 		let data = await stream(ctx, ...args);
 
@@ -3745,6 +3884,7 @@ export function pipe(stream, ...transforms) {
 
 	_copyStreamMeta(wrapper, stream);
 	/** @type {any} */ (wrapper).__wrappedFn = stream;
+	if (hasPerSubscriberTransform) /** @type {any} */ (wrapper).__hasPerSubscriberPipe = true;
 
 	return wrapper;
 }
@@ -3760,6 +3900,7 @@ export function pipe(stream, ...transforms) {
  */
 pipe.filter = function pipeFilter(predicate) {
 	return {
+		__usesCtx: true,
 		transformInit(data, ctx) {
 			if (!Array.isArray(data)) return data;
 			return data.filter(item => predicate(ctx, item));

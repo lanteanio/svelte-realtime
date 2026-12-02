@@ -1966,7 +1966,7 @@ export const auditFeed = live.stream(
 );
 ```
 
-Watchdog state is per-topic. Multiple subscribers share one timer; the timer arms on the first subscribe and clears when the last subscriber leaves. The reload uses the first subscriber's `ctx` and `args`, which is correct for shared topics since the loader's output is identical regardless of which subscriber's ctx triggers it.
+Watchdog state is per-topic. Multiple subscribers share one timer; the timer arms on the first subscribe and clears when the last subscriber leaves. The reload runs once under one current subscriber's `ctx` and `args` (skipping subscribers whose auth check refuses with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding) and broadcasts `refreshed` to every subscriber of the topic. Because the broadcast is shared, `staleAfterMs` and `invalidateOn` require topic-identical loader output: scope the topic per viewer (for example `(ctx) => \`inbox:\${ctx.user.id}\``) for viewer-specific data, and do not combine them with per-subscriber pipe transforms such as `pipe.filter` (refused at declaration).
 
 `onError(err, ctx, topic)` is observer-only. It fires on loader throws across three paths - the initial subscribe, the staleness-driven reload, and the `.load()` SSR path. Errors thrown inside `onError` are silently swallowed so a buggy logger never breaks the original error path. Apps that want a topic-scoped degraded signal can publish a system event from inside the handler:
 
@@ -3404,7 +3404,7 @@ Composable server-side stream transforms. Apply filter, sort, limit, and join op
 import { live, pipe } from 'svelte-realtime/server';
 
 export const myNotifications = pipe(
-  live.stream('notifications', async (ctx) => {
+  live.stream((ctx) => `notifications:${ctx.user.id}`, async (ctx) => {
     return db.notifications.forUser(ctx.user.id);
   }, { merge: 'crud', key: 'id' }),
 

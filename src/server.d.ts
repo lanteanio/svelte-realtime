@@ -1113,10 +1113,15 @@ export interface StreamOptions extends LiveOptions {
 	 * Watchdog state is per-topic, not per-subscriber. Multiple
 	 * subscribers to the same topic share one timer; the timer arms on
 	 * the first subscribe for the topic and clears when the last
-	 * subscriber leaves. The reload uses the first subscriber's `ctx`
-	 * and `args`, which is correct for shared topics (the loader's
-	 * output is identical regardless of which subscriber's ctx triggers
-	 * it).
+	 * subscriber leaves. The reload runs once under one current
+	 * subscriber's `ctx` and `args` (skipping a subscriber whose auth
+	 * check throws `UNAUTHENTICATED` or `FORBIDDEN` to try the next
+	 * binding) and broadcasts `refreshed` to every subscriber of the
+	 * topic. Because the broadcast is shared, the loader's output must
+	 * be identical for all subscribers of that topic - use a per-viewer
+	 * dynamic topic for user-specific data, and do not combine
+	 * `staleAfterMs` with per-subscriber `pipe` transforms such as
+	 * `pipe.filter` (refused with `VALIDATION` at declaration).
 	 *
 	 * Every publish to the topic resets the watchdog - a publish is
 	 * proof the topic is live. If the reload's loader throws, `onError`
@@ -1149,8 +1154,13 @@ export interface StreamOptions extends LiveOptions {
 	/**
 	 * Topic pattern(s) that invalidate this stream's cached load. When a
 	 * `ctx.publish` (or any broadcast) hits a matching topic, the loader is
-	 * re-run and a `refreshed` event is broadcast to subscribers. A single
-	 * glob-style pattern, or an array of them.
+	 * re-run once under a current subscriber (skipping subscribers refused
+	 * with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding) and a
+	 * `refreshed` event is broadcast to every subscriber of the topic. A
+	 * single glob-style pattern, or an array of them. Because the broadcast
+	 * is shared, loader output must be identical across subscribers of the
+	 * topic and per-subscriber `pipe` transforms such as `pipe.filter` are
+	 * refused at declaration.
 	 */
 	invalidateOn?: string | string[];
 
@@ -4617,7 +4627,12 @@ export interface PipeTransform {
  */
 export function pipe<T extends Function>(stream: T, ...transforms: PipeTransform[]): T;
 export namespace pipe {
-	/** Filter items from initial data. Does NOT apply to live events. */
+	/**
+	 * Filter items from initial data. Does NOT apply to live events.
+	 * Cannot be combined with `staleAfterMs` or `invalidateOn` (refused with
+	 * `VALIDATION` at declaration), because background reloads broadcast one
+	 * `refreshed` event to every subscriber of the topic.
+	 */
 	function filter(predicate: (ctx: LiveContext, item: any) => boolean): PipeTransform;
 	/** Sort initial data by a field. */
 	function sort(field: string, direction?: 'asc' | 'desc'): PipeTransform;
