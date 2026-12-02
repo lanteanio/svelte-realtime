@@ -370,7 +370,7 @@ const _protocolAdvertisement = new WeakMap();
  * frame reaches realtime from the adapter without passing a message hook, so it
  * runs with this record; a connection without one has never had a frame served
  * by the current hook, and a connection served under more than one options
- * object or platform transform (by identity) is marked ambiguous so binary
+ * object or platform transform (by reference) is marked ambiguous so binary
  * ingress refuses it rather than guessing. Keyed by ws, GC'd with the socket.
  * @type {WeakMap<object, { platform: any, rawPlatform: any, options: any, transform: ((p: any) => any) | null, epoch: number, ambiguous: boolean }>}
  */
