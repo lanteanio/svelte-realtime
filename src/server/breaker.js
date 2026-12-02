@@ -63,7 +63,8 @@ export const _breakerRegister = function breaker(options, fn) {
 		throw new LiveError('SERVICE_UNAVAILABLE', 'Service is temporarily unavailable, try again shortly');
 	};
 	// Select the stable breaker API once, outside the operation hot path.
-	const wrapper = usesGuard ? async function breakerWrapper(ctx, ...args) {
+	/** @param {Function} target */
+	const makeWrapper = (target) => usesGuard ? async function breakerWrapper(ctx, ...args) {
 		try { cb.guard(); }
 		catch (err) {
 			if (err?.name !== 'CircuitBrokenError') throw err;
@@ -71,7 +72,7 @@ export const _breakerRegister = function breaker(options, fn) {
 		}
 		openReported = false;
 		try {
-			const result = await (args.length === 0 ? fn(ctx) : fn(ctx, ...args));
+			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
 			if (cb.success) cb.success();
 			return result;
 		} catch (err) {
@@ -82,7 +83,7 @@ export const _breakerRegister = function breaker(options, fn) {
 		if (cb.isOpen && cb.isOpen()) return refused();
 		openReported = false;
 		try {
-			const result = await (args.length === 0 ? fn(ctx) : fn(ctx, ...args));
+			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
 			if (cb.success) cb.success();
 			return result;
 		} catch (err) {
@@ -90,10 +91,15 @@ export const _breakerRegister = function breaker(options, fn) {
 			throw err;
 		}
 	};
+	const wrapper = makeWrapper(fn);
 	_copyStreamMeta(wrapper, fn);
+	// Mark plain-callback breaker exports as live endpoints (matching live.scoped)
+	// so createTestEnv() and dev direct-load register them.
+	/** @type {any} */ (wrapper).__isLive = true;
 	// Chain walkers (route options, rate-limit and idempotency paths,
 	// deprecation and volatile markers) see through the breaker.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	/** @type {any} */ (wrapper).__breakerRewrap = makeWrapper;
 	if (/** @type {any} */ (fn)?.__isAggregate && /** @type {any} */ (fn).__windowStreams) {
 		/** @type {Record<string, Function>} */
 		const wrappedWindows = {};

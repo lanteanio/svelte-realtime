@@ -29,10 +29,45 @@ export function _extractFunctionSignature(source, name) {
 	return _extractFunctionSignatureFor(source, name, 'live', 0);
 }
 
+const _RPC_WRAPPER_RE = /(?:live(?:\.(public|volatile|validated|rateLimit|lock|idempotent|breaker|scoped|gate))?|(pipe))\s*\(/y;
+const _RPC_ARG1_WRAPPERS = new Set(['validated', 'rateLimit', 'lock', 'idempotent', 'breaker', 'scoped', 'gate']);
+
+/**
+ * Unwrap nested RPC wrapper calls (`live(...)`, `live.validated(...)`,
+ * `live.scoped(...)`, `live.breaker(...)`, etc.) to reach the inner handler
+ * callback for `.d.ts` signature extraction.
+ * @param {string} source
+ * @param {number} start
+ * @returns {number}
+ */
+function _unwrapRpcCallbackStart(source, start) {
+	let pos = start;
+	for (let depth = 0; depth < 16 && pos >= 0 && pos < source.length; depth++) {
+		while (pos < source.length) {
+			if (/\s/.test(source[pos])) { pos++; continue; }
+			if (source[pos] === '/' && (source[pos + 1] === '/' || source[pos + 1] === '*')) {
+				const skip = _skipNonCode(source, pos);
+				if (skip >= 0) { pos = skip + 1; continue; }
+			}
+			break;
+		}
+		_RPC_WRAPPER_RE.lastIndex = pos;
+		const m = _RPC_WRAPPER_RE.exec(source);
+		if (!m) return pos;
+		const sub = m[1];
+		const argIdx = sub && _RPC_ARG1_WRAPPERS.has(sub) ? 1 : 0;
+		const next = _findNthArgStart(source, pos + m[0].length, argIdx);
+		if (next < 0) return -1;
+		pos = next;
+	}
+	return pos;
+}
+
 /**
  * Shared signature extractor for live(), live.validated(), and live.rateLimit().
  * Finds the callback at the given argument position, handles both arrow functions
- * and function expressions, and extracts params + return type.
+ * and function expressions (including nested RPC wrappers), and extracts params
+ * + return type.
  * @param {string} source
  * @param {string} name
  * @param {string} liveCall - e.g. 'live', 'live\\.validated', 'live\\.rateLimit'
@@ -50,7 +85,9 @@ export function _extractFunctionSignatureFor(source, name, liveCall, callbackArg
 	if (!startMatch) return fallback;
 
 	const afterOpen = startMatch.index + startMatch[0].length;
-	const cbStart = _findNthArgStart(source, afterOpen, callbackArgIndex);
+	let cbStart = _findNthArgStart(source, afterOpen, callbackArgIndex);
+	if (cbStart < 0) return fallback;
+	cbStart = _unwrapRpcCallbackStart(source, cbStart);
 	if (cbStart < 0) return fallback;
 
 	const sig = _parseCallbackSignature(source, cbStart);

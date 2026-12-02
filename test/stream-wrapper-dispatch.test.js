@@ -185,12 +185,13 @@ describe.each(wrappers)('%s stream metadata', (name, wrap) => {
 });
 
 describe('stream route options through live.breaker', () => {
-	let api, platform, ws1, ws2;
+	let api, testing, platform, ws1, ws2;
 	let requestId = 0;
 
 	beforeEach(async () => {
 		vi.resetModules();
 		api = await import('../src/server.js');
+		testing = await import('../src/testing.js');
 		platform = mockPlatform();
 		ws1 = mockWs({ id: 'u1' });
 		ws2 = mockWs({ id: 'u2' });
@@ -299,5 +300,57 @@ describe('stream route options through live.breaker', () => {
 		const winAgg = api.live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'w-brk-scoped', windows: { all: { type: 'lifetime' } } });
 		const scopedWin = api.live.scoped((ctx) => Boolean(ctx.user), winAgg);
 		expect(() => api.live.breaker({ breaker: { isOpen: () => false } }, scopedWin)).toThrow(/REALTIME-ERR-BREAKER-AROUND-SCOPED|breaker/i);
+	});
+
+	it('marks live.breaker(opts, plainCallback) as live so createTestEnv registers and calls it', async () => {
+		const op = api.live.breaker({ breaker: { isOpen: () => false } }, async (ctx, value) => `${ctx.user.id}:${value}`);
+		expect(op.__isLive).toBe(true);
+
+		const env = testing.createTestEnv();
+		env.register('brk', { op });
+		const client = env.connect({ id: 'alice' });
+		expect(await client.call('brk/op', 'ok')).toBe('alice:ok');
+		env.cleanup();
+	});
+
+	it('recomputes static live.derived through live.breaker(pipe(..., pipe.filter)) without tripping the breaker and honors open fallback', async () => {
+		let open = false;
+		let failures = 0;
+		let runs = 0;
+		const cb = {
+			isOpen: () => open,
+			failure: () => { failures++; }
+		};
+		const derived = api.live.breaker(
+			{ breaker: cb, fallback: [{ id: 'fb', owner: 'alice' }] },
+			api.pipe(
+				api.live.derived(['brk-pipe-src'], async () => {
+					runs++;
+					return [{ id: 'a' + runs, owner: 'alice' }, { id: 'b' + runs, owner: 'bob' }];
+				}),
+				api.pipe.filter((ctx, item) => item.owner === ctx.user.id)
+			)
+		);
+
+		const env = testing.createTestEnv();
+		env.register('brk', { derived });
+		const client = env.connect({ id: 'alice' });
+		const sub = client.subscribe('brk/derived');
+		await sub.waitFor((v) => Array.isArray(v) && v.length === 1 && v[0].id === 'a1');
+		expect(failures).toBe(0);
+
+		// Source update triggers background recompute without ctx; pipe.filter must not crash or trip cb.failure.
+		env.platform.publish('brk-pipe-src', 'updated', {});
+		await vi.waitFor(() => expect(runs).toBe(2));
+		await sub.waitFor((v) => Array.isArray(v) && v.some((item) => item.id === 'a2'));
+		expect(failures).toBe(0);
+
+		// When the breaker opens, background recompute publishes fallback without calling compute.
+		open = true;
+		env.platform.publish('brk-pipe-src', 'updated', {});
+		await sub.waitFor((v) => Array.isArray(v) && v.length === 1 && v[0].id === 'fb');
+		expect(runs).toBe(2);
+		expect(failures).toBe(0);
+		env.cleanup();
 	});
 });

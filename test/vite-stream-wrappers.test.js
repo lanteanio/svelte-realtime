@@ -56,6 +56,7 @@ const cases = [
 	['live.breaker(opts, live.stream)', `live.breaker({ breaker: cb, fallback: [] }, live.stream('t5', async () => [], { timeout: 15000 }))`, `live.stream('t5', async () => [], { timeout: 15000 })`],
 	['live.public(live.channel)', `live.public(live.channel('c1', { merge: 'latest' }))`, `live.channel('c1', { merge: 'latest' })`],
 	['live.gate(pred, live.channel)', `live.gate(() => true, live.channel('c2'))`, `live.channel('c2')`],
+	['live.scoped(pred, live.channel)', `live.scoped((ctx) => !!ctx.user, live.channel('c5'))`, `live.channel('c5')`],
 	['pipe(live.channel, ...)', `pipe(live.channel('c3', { merge: 'latest' }), pipe.limit(5))`, `live.channel('c3', { merge: 'latest' })`],
 	['live.breaker(opts, live.channel)', `live.breaker({ breaker: cb }, live.channel('c4'))`, `live.channel('c4')`],
 	['live.public(live.derived)', `live.public(live.derived(['src'], async () => 1))`, `live.derived(['src'], async () => 1)`],
@@ -141,13 +142,21 @@ describe('codegen for wrapped streams', () => {
 		expect(out).toContain('export const later = __rpc("rpc/later")');
 	});
 
-	it('live.public around a stream still counts as the module public marker', () => {
-		setup({ 'open.js': `import { live } from 'svelte-realtime/server';\nexport const feed = live.public(live.stream('open', async () => []));\nexport const send = live(async () => {});\n` });
-		const warns = captureWarns(() => createPlugin().load('\0live:open', { ssr: false }));
+	it('live.public around a stream (including inside pipe) still counts as the module public marker', () => {
+		setup({
+			'open.js': `import { live } from 'svelte-realtime/server';\nexport const feed = live.public(live.stream('open', async () => []));\nexport const send = live(async () => {});\n`,
+			'piped.js': `import { live, pipe } from 'svelte-realtime/server';\nexport const feed = pipe(live.public(live.stream('open2', async () => [])), pipe.limit(5));\nexport const send = live(async () => {});\n`
+		});
+		const plugin = createPlugin();
+		const warns = captureWarns(() => {
+			plugin.load('\0live:open', { ssr: false });
+			plugin.load('\0live:piped', { ssr: false });
+		});
 		expect(warns.filter((w) => w.includes('_guard'))).toEqual([]);
 	});
 
 	for (const [label, wrapExpr] of [
+		['live.public', (inner) => `live.public(${inner})`],
 		['live.scoped', (inner) => `live.scoped((ctx) => !!ctx.user, ${inner})`],
 		['live.gate', (inner) => `live.gate((ctx) => !!ctx.user, ${inner})`],
 		['pipe', (inner) => `pipe(${inner}, { transformInit: (v) => v })`],
@@ -176,19 +185,38 @@ describe('codegen for wrapped streams', () => {
 		});
 	}
 
-	it('live.breaker and live.scoped around plain live() RPCs emit RPC stubs and extract timeout', () => {
+	it('live.breaker and live.scoped around plain live() RPCs emit RPC stubs, extract timeout, and preserve TS signatures', () => {
 		setup({
-			'rpcs.js': header +
-				`export const guarded = live.scoped((ctx) => !!ctx.user, live(async (ctx) => 1, { timeout: 9000 }));\n` +
-				`export const protectedOp = live.breaker({ breaker: cb }, live(async (ctx) => 2, { timeout: 11000 }));\n`
+			'rpcs.ts': header +
+				`export const guarded = live.scoped((ctx) => !!ctx.user, live(async (ctx, orgId: string): Promise<number> => 1, { timeout: 9000 }));\n` +
+				`export const validated = live.scoped((ctx) => !!ctx.user, live.validated(schema, async (ctx, orgId: string, patch: { name: string }): Promise<boolean> => true));\n` +
+				`export const protectedOp = live.breaker({ breaker: cb }, live(async (ctx, x: string): Promise<number> => 2, { timeout: 11000 }));\n`
 		});
 		const plugin = createPlugin();
 		const out = code(plugin.load('\0live:rpcs', { ssr: false }));
 		expect(out).toContain('export const guarded = __rpc("rpcs/guarded", {"timeout":9000})');
+		expect(out).toContain('export const validated = __rpc("rpcs/validated")');
 		expect(out).toContain('export const protectedOp = __rpc("rpcs/protectedOp", {"timeout":11000})');
 		const reg = code(plugin.load('\0live:__registry', { ssr: true }));
 		expect(reg).toContain('__register("rpcs/guarded"');
+		expect(reg).toContain('__register("rpcs/validated"');
 		expect(reg).toContain('__register("rpcs/protectedOp"');
+		const dts = _generateTypeDeclarations(liveDir, 'src/live');
+		expect(dts).toContain('export const guarded: (orgId: string) => Promise<number>;');
+		expect(dts).toContain('export const validated: (orgId: string, patch: { name: string }) => Promise<boolean>;');
+		expect(dts).toContain('export const protectedOp: (x: string) => Promise<number>;');
+	});
+
+	it('handles arbitrary whitespace and newlines between wrapper name and opening paren', () => {
+		setup({
+			'spaced.js': header +
+				`export const feed = live.breaker               ({ breaker: cb }, live.stream               ('spaced', async () => []));\n` +
+				`export const other = live.scoped\n                ((ctx) => !!ctx.user, live.flag\n                ('spaced-flag', false));\n`
+		});
+		const out = code(createPlugin().load('\0live:spaced', { ssr: false }));
+		expect(out).toContain('export const feed = __stream("spaced/feed"');
+		expect(out).toContain('export const other = __stream("spaced/other"');
+		expect(out).not.toContain('__rpc("spaced/');
 	});
 
 	it('does not touch a pipe() call that does not wrap a live stream', () => {

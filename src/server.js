@@ -3732,25 +3732,30 @@ function _nestedStreamError(primitive = 'live.stream()') {
 }
 
 /**
- * Unwrap leading `live.scoped` and `live.derived` wrapper frames so a static
- * `live.derived()` background recompute (which has no subscriber ctx) calls the
- * underlying compute function directly while subscribe-time admission remains
- * gated by `__streamFilter`.
+ * Unwrap subscriber-only wrapper frames (`live.scoped`, `live.gate`, `pipe`,
+ * and `live.derived`'s subscribe wrapper) so a static `live.derived()`
+ * background recompute (which has no subscriber ctx) calls the underlying
+ * compute function directly while subscribe-time admission remains gated by
+ * `__streamFilter` and any `live.breaker` layer keeps guarding recomputes.
  *
  * @param {Function} fn
+ * @param {Set<any>} [seen]
  * @returns {Function}
  */
-function _unwrapStaticDerivedCompute(fn) {
-	const seen = new Set();
+function _unwrapStaticDerivedCompute(fn, seen = new Set()) {
 	let cur = /** @type {any} */ (fn);
-	while (
-		typeof cur === 'function' &&
-		!seen.has(cur) &&
-		(cur.__isScoped === true || cur.__isGated === true || cur.__isPiped === true || cur.__isDerivedWrapper === true) &&
-		typeof cur.__wrappedFn === 'function'
-	) {
-		seen.add(cur);
-		cur = cur.__wrappedFn;
+	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function') {
+		if (cur.__isScoped === true || cur.__isGated === true || cur.__isPiped === true || cur.__isDerivedWrapper === true) {
+			seen.add(cur);
+			cur = cur.__wrappedFn;
+			continue;
+		}
+		if (typeof cur.__breakerRewrap === 'function') {
+			seen.add(cur);
+			const inner = _unwrapStaticDerivedCompute(cur.__wrappedFn, seen);
+			return inner === cur.__wrappedFn ? cur : cur.__breakerRewrap(inner);
+		}
+		break;
 	}
 	return cur;
 }

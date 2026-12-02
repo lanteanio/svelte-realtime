@@ -1418,8 +1418,8 @@ export function _extractBraceContent(str) {
 // so a wrapped stream is read as the stream it wraps.
 
 const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker)|(pipe))\s*\(/g;
-const _STREAM_KIND_RE = /^live\.(stream|channel|derived|aggregate|flag)\s*\(/;
-const _WRAPPER_CALL_RE = /^(?:live\.(public|gate|scoped|breaker)|(pipe))\s*\(/;
+const _STREAM_KIND_RE = /live\.(stream|channel|derived|aggregate|flag)\s*\(/y;
+const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker)|(pipe))\s*\(/y;
 
 /**
  * The ranges to blank so each wrapped stream declaration
@@ -1450,7 +1450,8 @@ function _streamWrapperCuts(scan) {
 		const cuts = [];
 		let pos = m.index + m[0].lastIndexOf(m[2] ? 'live.' : 'pipe');
 		for (;;) {
-			const w = _WRAPPER_CALL_RE.exec(scan.slice(pos, pos + 24));
+			_WRAPPER_CALL_RE.lastIndex = pos;
+			const w = _WRAPPER_CALL_RE.exec(scan);
 			if (!w) break;
 			const kindName = w[1] || w[2];
 			const open = pos + w[0].length;
@@ -1482,7 +1483,8 @@ function _streamWrapperCuts(scan) {
 			cuts.push([pos, innerStart], [innerEnd, close + 1]);
 			pos = innerStart;
 		}
-		const kind = _STREAM_KIND_RE.exec(scan.slice(pos, pos + 32));
+		_STREAM_KIND_RE.lastIndex = pos;
+		const kind = _STREAM_KIND_RE.exec(scan);
 		if (!kind) continue;
 		if (wrappers.includes('public')) publicMarked = true;
 		all.push(...cuts);
