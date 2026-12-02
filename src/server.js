@@ -94,7 +94,7 @@ import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, 
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
 export { setOperationalEventSink, emitOperationalEvent } from './shared/diagnostic.js';
 export { sourceGap } from './server/source-gap.js';
-import { configureAlarm, _resetAlarms } from './server/alarm.js';
+import { configureAlarm, _resetAlarms, _resumeAlarms, _stopAlarmPoll } from './server/alarm.js';
 export { configureAlarm, _resetAlarms };
 import { normalizeProtocolPolicy } from './server/protocol-policy.js';
 import { configureForget, _resetForget, installForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, _stopForgetTimers, _restartForgetTimers } from './server/forget.js';
@@ -102,7 +102,7 @@ import { createForgetJobStore } from './server/forget-jobs.js';
 export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, createForgetJobStore };
 import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute } from './server/rpc-admission.js';
 export { configureRpc };
-import { onShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecyclePlatform } from './server/lifecycle.js';
+import { onShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecyclePlatform, _noteViteLifecycleOwner } from './server/lifecycle.js';
 export { onShutdown, _resetLifecycle };
 import { introspect } from './server/introspect.js';
 export { introspect };
@@ -113,6 +113,7 @@ import { _createAdminHandler } from './server/admin.js';
 _installLifecycle(_stopBackgroundWork, platform => {
 	_resumeCronScheduler(platform);
 	_restartForgetTimers();
+	_resumeAlarms();
 }, _invalidateRpcLanes);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
@@ -1188,6 +1189,7 @@ export function _resetStaleWatch() {
 function _stopBackgroundWork() {
 	_stopCronScheduler();
 	_stopForgetTimers();
+	_stopAlarmPoll();
 	for (const entry of _topicStaleWatch.values()) clearTimer(entry.timerId);
 }
 
@@ -5638,6 +5640,7 @@ export function realtime(config) {
 		state.serverErrorHandler = onError;
 	}
 
+	if (_IS_DEV) _noteViteLifecycleOwner();
 	const hooks = {
 		open: pushHooks.open,
 		close: pushHooks.close,

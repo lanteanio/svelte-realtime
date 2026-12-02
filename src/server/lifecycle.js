@@ -56,17 +56,79 @@ let _devPlatform = null;
 let _shutdownPlatform = null;
 /** @type {WeakMap<object, Promise<ShutdownDrainResult> | null>} */
 let _retiredDevPlatforms = new WeakMap();
+/** Dev Vite base platforms seen on globalThis.__uws_dev_platform. */
+let _knownViteOwners = new WeakSet();
+/** Dev link from a transformed platform wrapper (e.g. bus.wrap(p)) to its raw source. */
+let _platformOrigin = new WeakMap();
+
+const _MAX_PROTO_HOPS = 16;
+
+function _isObj(v) {
+	return v !== null && (typeof v === 'object' || typeof v === 'function');
+}
+
+function _resolveOrigin(platform) {
+	let cur = platform;
+	for (let i = 0; i < 4; i++) {
+		const next = _platformOrigin.get(cur);
+		if (!next || next === cur) break;
+		cur = next;
+	}
+	return cur;
+}
+
+function _inProtoChain(obj, target) {
+	let cur = obj;
+	for (let i = 0; cur && i < _MAX_PROTO_HOPS; i++) {
+		if (cur === target) return true;
+		cur = Object.getPrototypeOf(cur);
+	}
+	return false;
+}
+
+function _hasRetiredInProtoChain(obj) {
+	let cur = obj;
+	for (let i = 0; cur && i < _MAX_PROTO_HOPS; i++) {
+		if (_retiredDevPlatforms.has(cur)) return true;
+		cur = Object.getPrototypeOf(cur);
+	}
+	return false;
+}
+
+function _hasKnownViteOwnerInProtoChain(obj) {
+	let cur = obj;
+	for (let i = 0; cur && i < _MAX_PROTO_HOPS; i++) {
+		if (_knownViteOwners.has(cur)) return true;
+		cur = Object.getPrototypeOf(cur);
+	}
+	return false;
+}
+
+/** Record the current Vite dev global platform as a known owner. */
+export function _noteViteLifecycleOwner() {
+	if (!_IS_DEV) return;
+	const current = globalThis.__uws_dev_platform;
+	if (_isObj(current)) _knownViteOwners.add(current);
+}
+
+/** Link a transformed platform wrapper (e.g. createMessage({ platform })) to its raw source in dev. */
+export function _linkLifecyclePlatform(derived, source) {
+	if (!_IS_DEV || !_isObj(derived) || !_isObj(source) || derived === source) return;
+	_platformOrigin.set(derived, _resolveOrigin(source));
+}
 
 /** The Vite adapter inherits its WebSocket and HTTP request platforms from
- * the platform it hands to init and shutdown.
+ * the platform it hands to init and shutdown (possibly multiple prototype hops
+ * or wrapped via createMessage({ platform })).
  * @param {any} platform
  */
 function currentViteOwner(platform) {
-	if (!platform || (typeof platform !== 'object' && typeof platform !== 'function')) return null;
+	if (!_isObj(platform)) return null;
 	const current = globalThis.__uws_dev_platform;
-	if (!current) return null;
+	if (!_isObj(current)) return null;
 	try {
-		return (platform === current || Object.getPrototypeOf(platform) === current) ? current : null;
+		const base = _resolveOrigin(platform);
+		return _inProtoChain(base, current) ? current : null;
 	} catch {
 		return null;
 	}
@@ -74,16 +136,16 @@ function currentViteOwner(platform) {
 
 /** @param {any} platform */
 export function _isRetiredLifecyclePlatform(platform) {
-	if (!_IS_DEV || !platform || (typeof platform !== 'object' && typeof platform !== 'function')) return false;
+	if (!_IS_DEV || !_isObj(platform)) return false;
 	try {
-		if (_retiredDevPlatforms.has(platform) || _retiredDevPlatforms.has(Object.getPrototypeOf(platform))) return true;
+		const base = _resolveOrigin(platform);
+		if (_hasRetiredInProtoChain(base)) return true;
 		const current = globalThis.__uws_dev_platform;
-		if (!current || currentViteOwner(platform)) return false;
-		// Each Vite server keeps its processId across handler reloads. This also
-		// identifies a timed-out init that application code had not called yet,
-		// without treating a different dev server's global as authoritative.
-		const id = platform.processId;
-		return typeof id === 'string' && id.length > 0 && id === current.processId;
+		if (!_isObj(current) || _inProtoChain(base, current)) return false;
+		// Only a previously observed Vite global owner (never an arbitrary wrapper
+		// forwarding processId) is considered retired when superseded by a newer
+		// globalThis.__uws_dev_platform.
+		return _hasKnownViteOwnerInProtoChain(base);
 	} catch {
 		return false;
 	}
@@ -94,6 +156,8 @@ export function _isRetiredLifecyclePlatform(platform) {
  */
 export function _activateLifecyclePlatform(platform) {
 	if (!_IS_DEV) return;
+	const current = globalThis.__uws_dev_platform;
+	if (_isObj(current)) _knownViteOwners.add(current);
 	platform = currentViteOwner(platform) ?? platform;
 	if (platform === _devPlatform) return;
 	const previous = _devPlatform ?? _shutdownPlatform;
@@ -126,14 +190,13 @@ export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformRepl
 
 /**
  * An app can export shutdown without init. Its replacement's request or
- * shutdown hook still receives the current Vite platform explicitly.
+ * shutdown hook still receives the current Vite platform explicitly, both on
+ * hooks reloads and across Vite dev-server restarts (which mint a new processId).
  * @param {object} platform
  */
 function observeRequestPlatform(platform) {
 	const owner = currentViteOwner(platform);
 	if (!owner || owner === _devPlatform) return;
-	const previous = _devPlatform ?? _shutdownPlatform;
-	if (previous && previous.processId && previous.processId !== owner.processId) return;
 	_activateLifecyclePlatform(owner);
 }
 
@@ -144,11 +207,12 @@ function observeRequestPlatform(platform) {
  * @param {any} platform
  */
 export function _observeLifecyclePlatform(platform) {
-	if (!_IS_DEV || !platform || (typeof platform !== 'object' && typeof platform !== 'function')) return;
+	if (!_IS_DEV || !_isObj(platform)) return;
 	try {
-		if (platform === _devPlatform || (_devPlatform && Object.getPrototypeOf(platform) === _devPlatform)) return;
-		if (_isRetiredLifecyclePlatform(platform)) return;
-		observeRequestPlatform(platform);
+		const base = _resolveOrigin(platform);
+		if (_devPlatform && _inProtoChain(base, _devPlatform)) return;
+		if (_isRetiredLifecyclePlatform(base)) return;
+		observeRequestPlatform(base);
 	} catch {
 		// Ignore exotic platform wrappers whose traps throw.
 	}
@@ -156,11 +220,12 @@ export function _observeLifecyclePlatform(platform) {
 
 /** @param {object} [platform] @returns {boolean} whether this work is draining. */
 export function _isShuttingDown(platform) {
-	if (_IS_DEV && platform && (typeof platform === 'object' || typeof platform === 'function')) {
+	if (_IS_DEV && _isObj(platform)) {
 		try {
-			if (platform !== _devPlatform && !(_devPlatform && Object.getPrototypeOf(platform) === _devPlatform)) {
-				if (_isRetiredLifecyclePlatform(platform)) return true;
-				observeRequestPlatform(platform);
+			const base = _resolveOrigin(platform);
+			if (!(_devPlatform && _inProtoChain(base, _devPlatform))) {
+				if (_isRetiredLifecyclePlatform(base)) return true;
+				observeRequestPlatform(base);
 			}
 		} catch {
 			// Ignore exotic platform wrappers whose traps throw.
@@ -277,14 +342,18 @@ async function _doShutdown(ctx) {
 			attributes: { ...drain }
 		});
 	} catch { /* Telemetry must not prevent teardown. */ }
-	for (const entry of _handlers) {
+	for (const entry of _handlers.slice()) {
 		if (retiringHandlers && !retiringHandlers.has(entry)) continue;
+		if (!_handlers.includes(entry)) continue;
 		try {
 			const { handler } = entry;
 			await handler(/** @type {any} */ ({ ...ctx, drain }));
 		} catch (err) {
 			console.error('[svelte-realtime] onShutdown handler threw (ignored):', err);
 		}
+	}
+	if (retiringHandlers) {
+		_handlers = _handlers.filter((entry) => !retiringHandlers.has(entry));
 	}
 	return drain;
 }
@@ -325,6 +394,8 @@ export function _resetLifecycle() {
 	_devPlatform = null;
 	_shutdownPlatform = null;
 	_retiredDevPlatforms = new WeakMap();
+	_knownViteOwners = new WeakSet();
+	_platformOrigin = new WeakMap();
 	_shuttingDown = false;
 	_inFlight = 0;
 	_handlers = [];

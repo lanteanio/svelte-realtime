@@ -629,6 +629,28 @@ function _clearAlarmPoll() {
 }
 
 /**
+ * Rearm pending alarm timers (and recovery poll) after a dev lifecycle reload
+ * clears the shutdown gate. An alarm whose timer fired while the gate was up
+ * returned early leaving a spent timer in `_pending`; re-scheduling here fires
+ * overdue alarms on the next tick and restores future deadlines.
+ * @internal
+ */
+export function _resumeAlarms() {
+	for (const [wireTopic, entry] of _pending) {
+		clearTimer(entry.timer);
+		entry.timer = _schedule(wireTopic, entry);
+	}
+	if (_alarmStore && typeof _alarmStore.due === 'function') {
+		_ensureAlarmPoll();
+	}
+}
+
+/** Stop the recovery poll on graceful shutdown. @internal */
+export function _stopAlarmPoll() {
+	_clearAlarmPoll();
+}
+
+/**
  * Reset all alarms (clears timers + the pending map + warn-once flags). Tests +
  * HMR. The store + leader config are user-provided refs captured once per process,
  * so they are intentionally NOT cleared (mirrors `_clearCron`).

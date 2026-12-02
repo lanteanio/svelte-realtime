@@ -4,11 +4,12 @@ import {
 	_runShutdown,
 	_resetLifecycle,
 	_isShuttingDown,
+	_activateLifecyclePlatform,
 	_enterInFlight,
 	_exitInFlight,
 	inFlightCount
 } from '../src/server/lifecycle.js';
-import { __register, __registerCron, __directCall, handleRpc, _clearCron, realtime, live } from '../src/server.js';
+import { __register, __registerCron, __directCall, handleRpc, createMessage, _clearCron, _resetAlarms, realtime, live } from '../src/server.js';
 import { state } from '../src/server/state.js';
 import { _ensureCronInterval, _cronTimerActive } from '../src/server/cron-engine.js';
 import { _handleUploadChunkFrame } from '../src/server/upload.js';
@@ -44,6 +45,7 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 	afterEach(() => {
 		_resetLifecycle();
 		_clearCron();
+		_resetAlarms();
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 	});
@@ -78,18 +80,20 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		expect(runs).toBe(1);
 	});
 
-	it('a fresh development platform reopens the gate and keeps completed drains tied to their owner', async () => {
+	it('a fresh development platform reopens the gate, prunes retired teardowns, and keeps completed drains tied to their owner', async () => {
 		const hooks = realtime();
 		const previous = mockPlatform();
 		const current = mockPlatform();
-		const teardown = vi.fn();
-		onShutdown(teardown);
+		const teardownPrev = vi.fn();
+		const teardownCurr = vi.fn();
+		onShutdown(teardownPrev);
 		hooks.init({ platform: previous });
 		const oldDrain = hooks.shutdown({ platform: previous });
 		await oldDrain;
 		hooks.init({ platform: previous });
 		expect(_isShuttingDown()).toBe(true);
 		hooks.init({ platform: current });
+		onShutdown(teardownCurr);
 		expect(_isShuttingDown()).toBe(false);
 		hooks.init({ platform: previous });
 		expect(state.cronPlatform).toBe(current);
@@ -98,7 +102,8 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		const newDrain = hooks.shutdown({ platform: current });
 		expect(newDrain).not.toBe(oldDrain);
 		await newDrain;
-		expect(teardown.mock.calls.map(([ctx]) => ctx.platform)).toEqual([previous, current]);
+		expect(teardownPrev.mock.calls.map(([ctx]) => ctx.platform)).toEqual([previous]);
+		expect(teardownCurr.mock.calls.map(([ctx]) => ctx.platform)).toEqual([current]);
 	});
 
 	it('a pending development drain leaves replacement teardown handlers for their own shutdown', async () => {
@@ -194,15 +199,18 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		const current = mockPlatform();
 		vi.stubGlobal('__uws_dev_platform', previous);
 		const { shutdown } = realtime();
-		const teardown = vi.fn();
-		onShutdown(teardown);
+		const teardown1 = vi.fn();
+		onShutdown(teardown1);
 		const first = shutdown({ platform: previous });
 		await first;
 		vi.stubGlobal('__uws_dev_platform', current);
+		const teardown2 = vi.fn();
+		onShutdown(teardown2);
 		const second = shutdown({ platform: current });
 		expect(second).not.toBe(first);
 		await second;
-		expect(teardown.mock.calls.map(([ctx]) => ctx.platform)).toEqual([previous, current]);
+		expect(teardown1.mock.calls.map(([ctx]) => ctx.platform)).toEqual([previous]);
+		expect(teardown2.mock.calls.map(([ctx]) => ctx.platform)).toEqual([current]);
 	});
 
 	it('keeps a late user initializer from reclaiming the current opt-out Vite platform', async () => {
@@ -225,25 +233,143 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		} finally { realtime({ authorizeWireSubscribe: priorPolicy }); }
 	});
 
-	it('keeps an unrelated Vite server global out of this worker’s shutdown and init', async () => {
+	it('reopens without init across a Vite server restart that mints a new processId while keeping the retired platform closed', async () => {
 		const previous = mockPlatform();
-		const unrelated = mockPlatform();
-		const replacement = mockPlatform();
-		previous.processId = replacement.processId = 'application-worker';
-		unrelated.processId = 'other-vite-server';
+		const restarted = mockPlatform();
+		previous.processId = 'vite-server-1';
+		restarted.processId = 'vite-server-2';
 		vi.stubGlobal('__uws_dev_platform', previous);
 		const hooks = realtime();
-		hooks.init({ platform: previous });
+		__register('shutdown-test/restart-handoff', live((_ctx, v) => v));
 		await hooks.shutdown({ platform: previous });
-		vi.stubGlobal('__uws_dev_platform', unrelated);
-		await expect(__directCall('shutdown-test/handoff', [], Object.create(previous)))
+		vi.stubGlobal('__uws_dev_platform', restarted);
+		await expect(__directCall('shutdown-test/restart-handoff', ['old'], Object.create(previous)))
 			.rejects.toMatchObject({ code: 'UNAVAILABLE' });
-		await expect(__directCall('shutdown-test/handoff', [], Object.create(unrelated)))
-			.rejects.toMatchObject({ code: 'UNAVAILABLE' });
-		expect(_isShuttingDown()).toBe(true);
-		hooks.init({ platform: replacement });
-		expect(state.cronPlatform).toBe(replacement);
+		await expect(__directCall('shutdown-test/restart-handoff', ['fresh'], Object.create(restarted)))
+			.resolves.toBe('fresh');
 		expect(_isShuttingDown()).toBe(false);
+		await expect(__directCall('shutdown-test/restart-handoff', ['old-again'], Object.create(previous)))
+			.rejects.toMatchObject({ code: 'UNAVAILABLE' });
+	});
+
+	it('treats transformed platforms (bus wrappers) and nested Object.create request platforms as live in dev', async () => {
+		const liveBase = mockPlatform();
+		liveBase.processId = 'dev-proc-1';
+		vi.stubGlobal('__uws_dev_platform', liveBase);
+		_activateLifecyclePlatform(liveBase);
+
+		const directChild = Object.create(liveBase);
+		const nestedChild = Object.create(directChild);
+		const wrapped = {
+			processId: liveBase.processId,
+			publish: (...args) => liveBase.publish(...args),
+			send: (...args) => liveBase.send(...args),
+			authorizeWireSubscribe: () => 'strict'
+		};
+		const otherServer = { processId: 'other-dev-proc' };
+
+		expect(_isShuttingDown(liveBase)).toBe(false);
+		expect(_isShuttingDown(directChild)).toBe(false);
+		expect(_isShuttingDown(nestedChild)).toBe(false);
+		expect(_isShuttingDown(wrapped)).toBe(false);
+		expect(_isShuttingDown(otherServer)).toBe(false);
+
+		__register('shutdown-test/transformed', live((_ctx, v) => v));
+		__register('shutdown-test/transformed-up', live.upload(async () => ({ ok: true })));
+
+		// Transformed wrapper via createMessage({ platform }) and nested Object.create serve RPCs and uploads.
+		const wrapFn = (p) => ({
+			processId: p.processId,
+			publish: (...args) => p.publish(...args),
+			send: (...args) => p.send(...args),
+			authorizeWireSubscribe: () => 'strict'
+		});
+		const msgHook = createMessage({ platform: wrapFn });
+		const ws = mockWs({ id: 'u1' });
+		msgHook(ws, { data: toArrayBuffer({ rpc: 'shutdown-test/transformed', id: 'w1', args: ['via-wrap'] }), isBinary: false, platform: directChild });
+		callRpc(ws, nestedChild, 'shutdown-test/transformed', 'n1', ['via-nested']);
+		_handleUploadChunkFrame(ws, uploadChunk0Frame(10, { rpc: 'shutdown-test/transformed-up', args: [] }), wrapped, {});
+		_handleUploadChunkFrame(ws, uploadChunk0Frame(11, { rpc: 'shutdown-test/transformed-up', args: [] }), nestedChild, {});
+		await flush();
+		await flush();
+		expect(liveBase.sent.find((f) => f.event === 'w1')?.data).toMatchObject({ ok: true, data: 'via-wrap' });
+		expect(liveBase.sent.find((f) => f.event === 'n1')?.data).toMatchObject({ ok: true, data: 'via-nested' });
+		expect(liveBase.sent.filter((f) => f.topic === '__upload').every((f) => f.data.ok === true)).toBe(true);
+
+		// After a dev reload retires liveBase, a wrapped request from liveBase IS rejected while a wrapped request from replacement succeeds.
+		const hooks = realtime();
+		await hooks.shutdown({ platform: liveBase });
+		const replacement = mockPlatform();
+		replacement.processId = 'dev-proc-1';
+		vi.stubGlobal('__uws_dev_platform', replacement);
+		liveBase.sent.length = 0;
+
+		msgHook(ws, { data: toArrayBuffer({ rpc: 'shutdown-test/transformed', id: 'old-wrap', args: ['stale'] }), isBinary: false, platform: Object.create(liveBase) });
+		msgHook(ws, { data: toArrayBuffer({ rpc: 'shutdown-test/transformed', id: 'new-wrap', args: ['fresh'] }), isBinary: false, platform: Object.create(replacement) });
+		await flush();
+		expect(liveBase.sent.find((f) => f.event === 'old-wrap')?.data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(replacement.sent.find((f) => f.event === 'new-wrap')?.data).toMatchObject({ ok: true, data: 'fresh' });
+	});
+
+	it('prunes retired module teardown handlers across repeated dev reloads', async () => {
+		const runs = [];
+		const platforms = [mockPlatform(), mockPlatform(), mockPlatform()];
+		for (let i = 0; i < platforms.length; i++) {
+			vi.stubGlobal('__uws_dev_platform', platforms[i]);
+			const hooks = realtime();
+			onShutdown(() => { runs.push(i); });
+			hooks.init({ platform: platforms[i] });
+			await hooks.shutdown({ platform: platforms[i] });
+		}
+		expect(runs).toEqual([0, 1, 2]);
+	});
+
+	it('rearms in-memory alarms that came due while the dev shutdown gate was up', async () => {
+		vi.useFakeTimers({ now: new Date('2025-01-01T00:00:00Z') });
+		try {
+			const previous = mockPlatform();
+			const current = mockPlatform();
+			vi.stubGlobal('__uws_dev_platform', previous);
+			const hooks = realtime();
+			hooks.init({ platform: previous });
+
+			const fired = [];
+			const ws = mockWs({ id: 'u1' });
+			const stream = live.stream('alarm-dev-room', async (ctx) => {
+				await ctx.setAlarm(Date.now() + 30);
+				return { ok: true };
+			}, {
+				alarm: {
+					onAlarm: async (ctx) => {
+						fired.push(ctx.platform);
+						ctx.publish('rung', true);
+					}
+				}
+			});
+			__register('shutdown-test/alarm-room', stream);
+			handleRpc(ws, toArrayBuffer({ rpc: 'shutdown-test/alarm-room', id: 'arm1', args: [], stream: true }), previous);
+			await vi.advanceTimersByTimeAsync(5);
+			expect(previous.sent.find((f) => f.event === 'arm1')?.data).toMatchObject({ ok: true });
+
+			// Raise shutdown gate and hold drain open past the 30ms alarm deadline.
+			_enterInFlight();
+			const draining = hooks.shutdown({ platform: previous });
+			await vi.advanceTimersByTimeAsync(50);
+			expect(fired).toEqual([]);
+			_exitInFlight();
+			await vi.advanceTimersByTimeAsync(30);
+			await draining;
+			expect(fired).toEqual([]);
+
+			// Replacement Vite platform opens: the overdue in-memory alarm must rearm and fire on current.
+			vi.stubGlobal('__uws_dev_platform', current);
+			hooks.init({ platform: current });
+			await vi.advanceTimersByTimeAsync(10);
+			expect(fired).toEqual([current]);
+			expect(current.published.some((p) => p.topic === 'alarm-dev-room' && p.event === 'rung')).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('calls teardown handlers with an undefined receiver', async () => {

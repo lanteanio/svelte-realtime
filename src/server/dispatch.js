@@ -31,7 +31,7 @@ import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
-import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform } from './lifecycle.js';
+import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
 import { RPC_ROUTE, rpcTick, _rpcRoute, _admitRpc, _releaseRpc } from './rpc-admission.js';
@@ -920,6 +920,7 @@ export function _executeIngressRpc(ws, platform, path, args, accepts) {
 		try {
 			_ensureWrap(platform);
 			p = lane.transform(platform);
+			if (_IS_DEV && p && p !== platform) _linkLifecyclePlatform(p, platform);
 		} catch {
 			return 'platform';
 		}
@@ -2608,6 +2609,7 @@ export function createMessage(options) {
 				);
 			}
 			p = transformPlatform(platform);
+			if (_IS_DEV && p && p !== platform) _linkLifecyclePlatform(p, platform);
 		} else {
 			p = platform;
 		}
