@@ -147,6 +147,13 @@ let _remoteRegistry = null;
  *
  * The whole-config form `null` clears both slots.
  *
+ * **Multi-tenancy:** Push and session routes are keyed by the bare id returned
+ * by `identify` / `sessionIdentify` and are NOT auto-scoped by `live.tenant`.
+ * Under a tenant resolver, use globally unique ids (or store the tenant-encoded
+ * id on `ws.getUserData()` so `live.forget` matches push routes alongside every
+ * other surface, or also pass the encoded push id to `live.forget`), and align
+ * any cluster `remoteRegistry` to the same identifier.
+ *
  * **Recommended call site (svelte-adapter-uws >= 0.5.0-next.15):** the
  * `init({ platform })` hook in `hooks.ws.js`, alongside
  * `setCronPlatform`. The Redis client is typically already connected by
@@ -471,6 +478,11 @@ export function _deregisterPushSession(ws) {
  * Multi-device users see most-recent-connection-wins routing within
  * each instance, and cluster-wide most-recent-wins via the registry's
  * Redis hash.
+ *
+ * **Multi-tenancy:** `live.push` is connection-less and NOT auto-scoped by
+ * `live.tenant`. Under a tenant resolver, `userId` and `sessionId` must be
+ * globally unique (or tenant-encoded via `live.configurePush({ identify, sessionIdentify })`),
+ * and `{ topic }` targets are matched verbatim.
  *
  * Requires `svelte-adapter-uws` >= 0.5.0-next.4 for `platform.request`.
  *
@@ -813,6 +825,11 @@ const _NOTIFY_INTERNAL_TIMEOUT_MS = 1000;
  * throw in `.catch(() => {})` silently swallows it - the push never
  * fires, the recipient never sees anything, no diagnostic anywhere.
  * Use `live.notify` instead.
+ *
+ * **Multi-tenancy:** `live.notify` is connection-less and NOT auto-scoped by
+ * `live.tenant`. Under a tenant resolver, `userId` and `sessionId` must be
+ * globally unique (or tenant-encoded via `live.configurePush({ identify, sessionIdentify })`),
+ * and `{ topic }` targets are matched verbatim.
  *
  * @param {{ userId: string }} target
  * @param {string} event

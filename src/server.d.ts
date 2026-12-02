@@ -2562,7 +2562,10 @@ export namespace live {
 	 * Under a tenant resolver, return globally unique ids (or encode the tenant
 	 * into the returned id and use the same encoded id in `live.push` /
 	 * `live.notify` and any cluster `remoteRegistry`), otherwise an equal id in
-	 * another tenant replaces the active route.
+	 * another tenant replaces the active route. Because `live.forget` matches the
+	 * registered `identify` key when purging push routes, store the globally
+	 * unique or tenant-encoded id on `ws.getUserData()` itself (or also pass the
+	 * encoded push id to `live.forget`).
 	 *
 	 * @example
 	 * ```js
@@ -2762,6 +2765,10 @@ export namespace live {
 	 * times out / errors / closed lands in `errors`, never failing the whole
 	 * call. Single-instance today (the cross-instance broadcast is a separate
 	 * extensions primitive). Needs `svelte-adapter-uws >= 0.6.0-next.39`.
+	 *
+	 * **Multi-tenancy:** `topic` is matched verbatim and is NOT auto-scoped by
+	 * `live.tenant`. Under a tenant resolver, pass an already-tenant-qualified
+	 * wire topic.
 	 */
 	function push<TReply = unknown>(
 		target: { topic: string },

@@ -122,4 +122,26 @@ describe('live.push and live.notify under multi-tenancy', () => {
 		pushHooks.open(ws, { platform });
 		expect(warn).not.toHaveBeenCalled();
 	});
+
+	it('warns on null-vs-string tenant collision, stays quiet on null-to-null, and keeps close bookkeeping clean', async () => {
+		_setTenantResolver(user => user?.tenant ?? null);
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const platform = makePlatform();
+
+		// null -> null in the same untenanted scope does not warn.
+		const wsNull1 = connectSocket(platform, { userId: 'u-null', tenant: null });
+		const wsNull2 = connectSocket(platform, { userId: 'u-null', tenant: null });
+		expect(warn).not.toHaveBeenCalled();
+		pushHooks.close(wsNull1);
+		pushHooks.close(wsNull2);
+
+		// null -> string tenant collides across scopes and warns once; closing old socket preserves replacement route.
+		const wsUnscoped = connectSocket(platform, { userId: 'shared', tenant: null });
+		const wsScoped = connectSocket(platform, { userId: 'shared', tenant: 'acme' });
+		expect(warn).toHaveBeenCalledTimes(1);
+		pushHooks.close(wsUnscoped);
+		const reply = await live.push({ userId: 'shared' }, 'check', {});
+		expect(reply).toEqual({ deliveredTo: 'acme:shared', event: 'check' });
+		pushHooks.close(wsScoped);
+	});
 });
