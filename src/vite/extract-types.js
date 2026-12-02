@@ -211,23 +211,6 @@ function _isRestParam(param) {
 }
 
 /**
- * Extract the client-facing parameter list from a dynamic stream/channel's
- * topic factory function. Drops the leading ctx param and returns a
- * parenthesized param string like `(roomId: string, page: number)`.
- * Falls back to `(...args: any[])` if parsing fails.
- * @param {string} source
- * @param {string} name
- * @param {string} apiName
- * @returns {string}
- */
-/**
- * Check whether a parameter string looks like a ctx/context parameter.
- * Returns true if the param name (before : type annotation) is ctx, context,
- * or is typed with a known context type pattern.
- * @param {string} param - A single parameter string, e.g. 'ctx: Ctx', 'context', 'roomId: string'
- * @returns {boolean}
- */
-/**
  * Strip default initializers from parameter strings for .d.ts output.
  * `count: number = 1` -> `count?: number`
  * `label = 'x'` -> `label?: any`
@@ -265,25 +248,18 @@ export function _stripParamDefaults(params) {
 	});
 }
 
-export function _isCtxParam(param) {
-	const trimmed = param.trim();
-	// Destructured first param - never auto-classify. We cannot distinguish
-	// ctx destructuring from payload-object destructuring by property names.
-	if (trimmed.startsWith('{')) return false;
-	// Extract the bare name (strip type annotation, default value)
-	const nameMatch = trimmed.match(/^([\w$]+)/);
-	if (!nameMatch) return false;
-	const name = nameMatch[1];
-	if (name === 'ctx' || name === 'context' || name === '_ctx') return true;
-	// Check if typed as a context-like type
-	const typeMatch = trimmed.match(/:\s*(.+)/);
-	if (typeMatch) {
-		const type = typeMatch[1].trim();
-		if (/^(?:Ctx|Context|RequestContext|ServerContext|LiveContext)\b/.test(type)) return true;
-	}
-	return false;
-}
-
+/**
+ * Extract the client-facing parameter list from a dynamic stream, channel, or
+ * derived factory function. For `live.stream` and `live.channel`, drops the
+ * leading ctx parameter; for `live.derived`, keeps every parameter because the
+ * server calls the source factory with client arguments alone. Returns a
+ * parenthesized param string like `(roomId: string, page: number)` or falls
+ * back to `(...args: any[])` if parsing fails.
+ * @param {string} source
+ * @param {string} name
+ * @param {string} apiName
+ * @returns {string}
+ */
 export function _extractDynamicFactoryParams(source, name, apiName) {
 	const fallback = '(...args: any[])';
 	const pattern = new RegExp(

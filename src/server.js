@@ -285,9 +285,147 @@ const _streamsWithUnsubscribe = new Set();
 
 /** Topic factories that have already reported REALTIME-ERR-TOPIC-FACTORY-CTX. */
 const _topicFactoryFaultReported = new WeakSet();
+/** Cached parameter-list metadata for topic factories (populated only on error paths). */
+const _topicFactoryArity = new WeakMap();
+/** Depth counter suppressing fault reports during best-effort probes (e.g. `.load()`). */
+let _suppressTopicFactoryReport = 0;
 
 const _UNDEFINED_SEGMENT_RE = /(^|[^\w$])undefined([^\w$]|$)/;
 const _NAN_SEGMENT_RE = /(^|[^\w$])NaN([^\w$]|$)/;
+
+/**
+ * Skip a JS string, template literal, or comment starting at `i` in `src`.
+ * Returns the index of the closing character, or `-1` if `src[i]` is code.
+ * @param {string} src
+ * @param {number} i
+ * @returns {number}
+ */
+function _skipJsNonCode(src, i) {
+	const ch = src[i];
+	if (ch === "'" || ch === '"' || ch === '`') {
+		for (let j = i + 1; j < src.length; j++) {
+			if (src[j] === '\\') { j++; continue; }
+			if (ch === '`' && src[j] === '$' && src[j + 1] === '{') {
+				let depth = 1;
+				j += 2;
+				while (j < src.length && depth > 0) {
+					const inner = _skipJsNonCode(src, j);
+					if (inner >= 0) { j = inner + 1; continue; }
+					if (src[j] === '{') depth++;
+					else if (src[j] === '}') depth--;
+					j++;
+				}
+				j--;
+				continue;
+			}
+			if (src[j] === ch) return j;
+		}
+		return src.length - 1;
+	}
+	if (ch === '/' && src[i + 1] === '/') {
+		const nl = src.indexOf('\n', i + 2);
+		return nl < 0 ? src.length - 1 : nl;
+	}
+	if (ch === '/' && src[i + 1] === '*') {
+		const end = src.indexOf('*/', i + 2);
+		return end < 0 ? src.length - 1 : end + 1;
+	}
+	return -1;
+}
+
+/**
+ * Inspect a topic factory's declared parameters lazily on the error path so
+ * rest and default parameters (which JS `fn.length` omits) are attributed
+ * accurately between client arguments and server factory bugs. Zero cost on
+ * the happy path.
+ * @param {Function} fn
+ * @returns {{ takesClientArgs: boolean, requiredClientArgs: number, hasRest: boolean }}
+ */
+function _inspectTopicFactory(fn) {
+	const cached = _topicFactoryArity.get(fn);
+	if (cached) return cached;
+	let info;
+	try {
+		const src = Function.prototype.toString.call(fn).trim();
+		if (src.includes('[native code]')) {
+			info = { takesClientArgs: fn.length >= 2, requiredClientArgs: Math.max(0, fn.length - 1), hasRest: false };
+		} else {
+			// Check for an unparenthesized single-identifier arrow: `x => ...` or `async x => ...`.
+			const bareArrow = /^(?:async\s+)?[\w$]+\s*=>/.test(src);
+			if (bareArrow) {
+				info = { takesClientArgs: false, requiredClientArgs: 0, hasRest: false };
+			} else {
+				const open = src.indexOf('(');
+				if (open < 0) {
+					info = { takesClientArgs: fn.length >= 2, requiredClientArgs: Math.max(0, fn.length - 1), hasRest: false };
+				} else {
+					let depth = 1;
+					let close = -1;
+					for (let i = open + 1; i < src.length; i++) {
+						const skip = _skipJsNonCode(src, i);
+						if (skip >= 0) { i = skip; continue; }
+						const ch = src[i];
+						if (ch === '(') depth++;
+						else if (ch === ')') {
+							depth--;
+							if (depth === 0) { close = i; break; }
+						}
+					}
+					if (close < 0) {
+						info = { takesClientArgs: fn.length >= 2, requiredClientArgs: Math.max(0, fn.length - 1), hasRest: false };
+					} else {
+						const paramsStr = src.slice(open + 1, close);
+						const params = [];
+						let pDepth = 0;
+						let segStart = 0;
+						for (let i = 0; i < paramsStr.length; i++) {
+							const skip = _skipJsNonCode(paramsStr, i);
+							if (skip >= 0) { i = skip; continue; }
+							const ch = paramsStr[i];
+							if (ch === '(' || ch === '{' || ch === '[') pDepth++;
+							else if (ch === ')' || ch === '}' || ch === ']') pDepth--;
+							else if (ch === ',' && pDepth === 0) {
+								const part = paramsStr.slice(segStart, i).trim();
+								if (part) params.push(part);
+								segStart = i + 1;
+							}
+						}
+						const tail = paramsStr.slice(segStart).trim();
+						if (tail) params.push(tail);
+						let hasRest = false;
+						let requiredClientArgs = 0;
+						for (let idx = 0; idx < params.length; idx++) {
+							const p = params[idx];
+							if (p.startsWith('...')) { hasRest = true; continue; }
+							if (idx === 0) continue;
+							// A client param is required when it has no top-level `=` default initializer.
+							let hasDefault = false;
+							let d = 0;
+							for (let j = 0; j < p.length; j++) {
+								const skip = _skipJsNonCode(p, j);
+								if (skip >= 0) { j = skip; continue; }
+								const ch = p[j];
+								if (ch === '(' || ch === '{' || ch === '[') d++;
+								else if (ch === ')' || ch === '}' || ch === ']') d--;
+								else if (ch === '=' && d === 0 && p[j + 1] !== '>') { hasDefault = true; break; }
+							}
+							if (!hasDefault) requiredClientArgs++;
+						}
+						info = {
+							takesClientArgs: params.length >= 2 || hasRest,
+							requiredClientArgs,
+							hasRest
+						};
+					}
+				}
+			}
+		}
+	} catch {
+		info = { takesClientArgs: fn.length >= 2, requiredClientArgs: Math.max(0, fn.length - 1), hasRest: false };
+	}
+	_topicFactoryArity.set(fn, info);
+	return info;
+}
 
 /**
  * Refuse a server-blamed topic-factory fault with `INTERNAL_ERROR`, reporting
@@ -300,7 +438,7 @@ const _NAN_SEGMENT_RE = /(^|[^\w$])NaN([^\w$]|$)/;
  * @returns {never}
  */
 function _throwTopicFactoryFault(fn, detail, report) {
-	if (report && !_topicFactoryFaultReported.has(fn)) {
+	if (report && _suppressTopicFactoryReport === 0 && !_topicFactoryFaultReported.has(fn)) {
 		_topicFactoryFaultReported.add(fn);
 		throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX, detail));
 	}
@@ -332,7 +470,13 @@ function _throwTopicFactoryFault(fn, detail, report) {
  * @returns {any}
  */
 function _callTopicFn(fn, ctx, args, report = true) {
-	const result = fn(ctx, ...args);
+	let result;
+	if (!report) _suppressTopicFactoryReport++;
+	try {
+		result = fn(ctx, ...args);
+	} finally {
+		if (!report) _suppressTopicFactoryReport--;
+	}
 	if (result === ctx && ctx !== null && typeof ctx === 'object') {
 		_throwTopicFactoryFault(fn, '; the factory returned ctx instead of a string; write it as (ctx, ...args) => topic', report);
 	}
@@ -342,46 +486,53 @@ function _callTopicFn(fn, ctx, args, report = true) {
 		);
 	}
 	if (result.includes('[object Object]')) {
-		for (let i = 0; i < args.length; i++) {
-			const arg = args[i];
-			if ((arg !== null && (typeof arg === 'object' || typeof arg === 'function')) ||
-				(typeof arg === 'string' && arg.includes('[object Object]'))) {
-				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+		const info = _inspectTopicFactory(fn);
+		if (info.takesClientArgs) {
+			for (let i = 0; i < args.length; i++) {
+				const arg = args[i];
+				if ((arg !== null && (typeof arg === 'object' || typeof arg === 'function')) ||
+					(typeof arg === 'string' && arg.includes('[object Object]'))) {
+					throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+				}
 			}
 		}
 		_throwTopicFactoryFault(fn, '; resolved topic contains "[object Object]"; write it as (ctx, ...args) => topic', report);
 	}
 	if (result.includes('undefined') && _UNDEFINED_SEGMENT_RE.test(result)) {
-		if (fn.length >= 2 && args.length < fn.length - 1) {
-			throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
-		}
-		for (let i = 0; i < args.length; i++) {
-			const arg = args[i];
-			if (arg === undefined ||
-				(typeof arg === 'string' && arg.includes('undefined')) ||
-				(fn.length >= 2 && (arg === null || typeof arg === 'object'))) {
+		const info = _inspectTopicFactory(fn);
+		if (info.takesClientArgs) {
+			if (args.length < info.requiredClientArgs || (info.hasRest && args.length === 0)) {
 				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+			}
+			for (let i = 0; i < args.length; i++) {
+				const arg = args[i];
+				if (arg === undefined ||
+					arg === null ||
+					typeof arg === 'object' ||
+					(typeof arg === 'string' && arg.includes('undefined'))) {
+					throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+				}
 			}
 		}
 		_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; write it as (ctx, ...args) => topic', report);
 	}
 	if (result.includes('NaN') && _NAN_SEGMENT_RE.test(result)) {
-		if (fn.length >= 2 && args.length < fn.length - 1) {
-			throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
-		}
-		for (let i = 0; i < args.length; i++) {
-			const arg = args[i];
-			if ((typeof arg === 'number' && Number.isNaN(arg)) ||
-				(typeof arg === 'string' && arg.includes('NaN')) ||
-				(fn.length >= 2 && (
+		const info = _inspectTopicFactory(fn);
+		if (info.takesClientArgs) {
+			if (args.length < info.requiredClientArgs || (info.hasRest && args.length === 0)) {
+				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+			}
+			for (let i = 0; i < args.length; i++) {
+				const arg = args[i];
+				if ((typeof arg === 'number' && Number.isNaN(arg)) ||
+					(typeof arg === 'string' && (arg.trim() === '' || arg.includes('NaN') || Number.isNaN(Number(arg)))) ||
 					arg === null ||
 					arg === undefined ||
 					typeof arg === 'boolean' ||
 					typeof arg === 'object' ||
-					typeof arg === 'function' ||
-					(typeof arg === 'string' && (arg.trim() === '' || Number.isNaN(Number(arg))))
-				))) {
-				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+					typeof arg === 'function') {
+					throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+				}
 			}
 		}
 		_throwTopicFactoryFault(fn, '; resolved topic contains a "NaN" segment; write it as (ctx, ...args) => topic', report);

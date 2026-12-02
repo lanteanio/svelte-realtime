@@ -1058,7 +1058,7 @@ export async function load({ platform, locals }) {
 
 The hydrated store still subscribes for live updates on first render. It keeps the SSR data visible instead of showing `undefined` during the initial fetch. Guards still run during `.load()` calls. Pass `{ user }` as the second argument if your guard or init function needs user data.
 
-For dynamic streams (streams with a topic function), call the stream first to get the store, then hydrate:
+For dynamic streams (streams whose topic function takes client arguments), call the stream first to get the store, then hydrate:
 
 ```js
 // src/routes/team/[id]/+page.server.js

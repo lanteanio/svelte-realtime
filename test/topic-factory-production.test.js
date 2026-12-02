@@ -91,19 +91,68 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		expect(nanReports[0].attributes.error.message).not.toContain('[object Object]');
 	});
 
-	it('does not lose the once-per-declaration fault report when .load() runs before the first WebSocket subscribe', async () => {
+	it('does not lose the once-per-declaration fault report when .load() runs before the first WebSocket subscribe (including nested room sub-streams)', async () => {
 		const stream = api.live.stream(({ roomId }) => 'room:' + roomId, async () => ['loaded']);
+		const room = api.live.room({
+			topic: ({ roomId }) => 'rsub:' + roomId,
+			init: async () => ['room-data'],
+			cursors: true
+		});
 		api.__register('prod/loadfirst', stream);
+		api.__register('prod/roomload/__data', room.__dataStream);
+		api.__register('prod/roomload/__cursors', room.__cursorStream);
 
 		const loaded = await api.__directCall('prod/loadfirst', [], { user: { id: 'u1' } });
 		expect(loaded).toEqual(['loaded']);
 		expect(faultReports('prod/loadfirst')).toEqual([]);
+
+		// Room cursor sub-stream wraps topicFn in a nested _callTopicFn call; .load() must not consume the report.
+		const cursorLoaded = await api.__directCall('prod/roomload/__cursors', [], { user: { id: 'u1' } });
+		expect(cursorLoaded).toEqual([]);
+		expect(faultReports('prod/roomload/__cursors')).toEqual([]);
 
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'u1' });
 		expect(await sendRpc(ws, platform, 'prod/loadfirst', [])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(faultReports('prod/loadfirst')).toHaveLength(1);
 		expect(faultReports('prod/loadfirst')[0].attributes.error.message).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+
+		expect(await sendRpc(ws, platform, 'prod/roomload/__data', [])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(faultReports('prod/roomload/__data')).toHaveLength(1);
+		expect(faultReports('prod/roomload/__data')[0].attributes.error.message).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+	});
+
+	it('attributes rest/default ctx-first factories to client INVALID_REQUEST and 1-param factories with object args to server fault', async () => {
+		api.__register('rest/undef', api.live.stream((ctx, ...parts) => 'path:' + parts[0], async () => []));
+		api.__register('rest/obj', api.live.stream((ctx, ...parts) => 'room:' + parts[0]?.id, async () => []));
+		api.__register('rest/nan', api.live.stream((ctx, ...parts) => 'b:' + Number(parts[0]), async () => []));
+		api.__register('rest/allargs', api.live.stream((...args) => 'room:' + args[1], async () => []));
+		api.__register('rest/allnan', api.live.stream((...args) => 'b:' + Number(args[1]), async () => []));
+		api.__register('def/destr-undef', api.live.stream(({ user } = {}, roomId) => 'room:' + roomId, async () => []));
+		api.__register('def/destr-nan', api.live.stream(({ user } = {}, id) => 'b:' + Number(id), async () => []));
+		api.__register('def/opts', api.live.stream((ctx, opts = {}) => 'room:' + opts.id, async () => []));
+		api.__register('def/num', api.live.stream((ctx, id = 'x') => 'b:' + Number(id), async () => []));
+		api.__register('legacy/one-obj', api.live.stream((id) => 'feed:' + id, async () => []));
+
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'u1' });
+
+		// Valid ctx-first rest/default factories with missing or malformed client args -> INVALID_REQUEST, 0 server reports.
+		expect(await sendRpc(ws, platform, 'rest/undef', [])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'rest/obj', [{}])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'rest/nan', ['abc'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'rest/allargs', [])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'rest/allnan', ['abc'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'def/destr-undef', [])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'def/destr-nan', ['abc'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'def/opts', [{}])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'def/num', ['abc'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(faultReports()).toEqual([]);
+
+		// Broken 1-param factory cannot read client args, so even an object client arg is a server fault.
+		expect(await sendRpc(ws, platform, 'legacy/one-obj', [{ id: 'x' }])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(faultReports('legacy/one-obj')).toHaveLength(1);
+		expect(faultReports('legacy/one-obj')[0].attributes.error.message).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
 	});
 
 	it('refuses invalid topic factories across channel, room, multiplayer, doc, and smooth with a surface-agnostic message', async () => {

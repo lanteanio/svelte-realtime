@@ -817,7 +817,7 @@ describe('handleRpc() dynamic topic', () => {
 		const data = toArrayBuffer({ rpc: 'rooms/messages', id: 'dt1', args: ['room-42'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 
 		expect(ws.isSubscribed('chat:room-42')).toBe(true);
 		expect(platform.sent[0].data.ok).toBe(true);
@@ -833,7 +833,7 @@ describe('handleRpc() dynamic topic', () => {
 		const data = toArrayBuffer({ rpc: 'static/items', id: 'dt2', args: [], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 
 		expect(ws.isSubscribed('static-topic')).toBe(true);
 		expect(platform.sent[0].data.topic).toBe('static-topic');
@@ -2111,7 +2111,7 @@ describe('handleRpc() dynamic topic guard', () => {
 
 		const data = toArrayBuffer({ rpc: 'topic/guard', id: 'tg1', args: ['attack'], stream: true });
 		handleRpc(ws, data, platform);
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 
 		expect(platform.sent[0].data.ok).toBe(false);
 		expect(platform.sent[0].data.code).toBe('INVALID_REQUEST');
@@ -2128,7 +2128,7 @@ describe('handleRpc() dynamic topic guard', () => {
 
 		const data = toArrayBuffer({ rpc: 'topic/ok', id: 'tg2', args: ['lobby'], stream: true });
 		handleRpc(ws, data, platform);
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 
 		expect(platform.sent[0].data.ok).toBe(true);
 		expect(platform.sent[0].data.topic).toBe('chat:lobby');
@@ -2156,7 +2156,7 @@ describe('handleRpc() dynamic topic guard', () => {
 
 		const data = toArrayBuffer({ rpc: 'topic/dynres', id: 'tg3', args: [], stream: true });
 		handleRpc(ws, data, platform);
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 
 		expect(platform.sent[0].data.ok).toBe(false);
 		expect(platform.sent[0].data.code).toBe('INVALID_REQUEST');
@@ -10747,7 +10747,7 @@ describe('room presence/cursor topic resolution', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'pres/chat/__presence', id: 'pt1', args: ['abc'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('proom:abc:presence');
@@ -10765,7 +10765,7 @@ describe('room presence/cursor topic resolution', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'curs/chat/__cursors', id: 'ct1', args: ['xyz'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('croom:xyz:cursors');
@@ -10791,7 +10791,7 @@ describe('ctx-aware dynamic topics with rest/default params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/ctxrest', id: 'cr1', args: ['a', 'b'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('path:a/b');
@@ -10814,7 +10814,7 @@ describe('ctx-aware dynamic topics with rest/default params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/ctxdef', id: 'cd1', args: ['arena'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('room:arena');
@@ -10883,7 +10883,7 @@ describe('room action topic arg slicing', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'argsroom/r/__action/addCard', id: 'as1', args: ['b1', 's2', 'My Card'] }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		expect(platform.sent[0]?.data.ok).toBe(true);
 		expect(resolvedTopic).toBe('board:b1:s2');
 	});
@@ -11065,7 +11065,7 @@ describe('topicArgs required for rooms with actions', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'taroom/r/__action/addCard', id: 'ta1', args: ['b1', 's2', 'My Card'] }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		expect(platform.sent[0]?.data.ok).toBe(true);
 		expect(resolvedTopic).toBe('board:b1:s2');
 	});
@@ -11088,7 +11088,7 @@ describe('topicArgs required for rooms with actions', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'ta0room/r/__action/send', id: 'ta01', args: ['hello'] }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		expect(platform.sent[0]?.data.ok).toBe(true);
 		expect(resolvedTopic).toBe('inbox:u1');
 	});
@@ -11140,7 +11140,7 @@ describe('topic function validation', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/nonstr', id: 'ns1', args: [], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(false);
 		expect(response.code).toBe('INVALID_REQUEST');
@@ -11163,7 +11163,7 @@ describe('topic fn with defaults', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/strcomma', id: 'sc1', args: ['test'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('r:test');
@@ -11183,7 +11183,7 @@ describe('topic fn with defaults', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/noparen', id: 'np1', args: [], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('x,u1');
@@ -11202,7 +11202,7 @@ describe('topic fn with defaults', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/chstrcomma', id: 'csc1', args: ['draft'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('doc:draft');
