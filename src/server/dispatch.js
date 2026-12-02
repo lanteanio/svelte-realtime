@@ -1470,7 +1470,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		// a platform.replay would burn a permanent registry slot and make
 		// _maybeReplayPublish warn about a missing extension the app never opted
 		// into; a user-declared replay stream still registers (and warns) as before.
-		if (!(/** @type {any} */ (fn).__implicitReplay) || platform.replay) _registerReplayTopic(topic);
+		if (!(/** @type {any} */ (fn).__implicitReplay) || platform.replay) _registerReplayTopic(topic, Boolean(platform.replay));
 	}
 	// Dynamic (factory) topic piiRedact: a factory topic has no static
 	// `_declaredRedact` entry (that map is keyed by the declaration-time string).

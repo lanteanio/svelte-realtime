@@ -7,7 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { live, realtime, handleRpc, close, __register, publish } from '../src/server.js';
 import { state } from '../src/server/state.js';
-import { _registeredReplayTopicCount, _registerReplayTopic, _resetReplayRouting } from '../src/server/replay-routing.js';
+import { _confirmedReplayPublish, _registeredReplayTopicCount, _registerReplayTopic, _resetReplayRouting } from '../src/server/replay-routing.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -278,6 +278,77 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			live.tenant('acme').publish('rscope-wstatic-' + id, 'created', { id: 1 });
 			expect(missing()).toHaveLength(1);
 			expect(platform.published).toHaveLength(3);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('preserves replay routing across helper-built factories and multiple owner rooms sharing closure source text', () => {
+		const id = ++n;
+		const makeStream = (pfx) => live.stream((ctx, roomId) => pfx + ':' + roomId, async () => [], { merge: 'crud', key: 'id', replay: true });
+		__register('rscope/helper-a' + id, makeStream('rscope-ha-' + id));
+		const roomA = live.room({ topic: (ctx, roomId) => 'rscope-game-' + id + ':' + roomId, owner: true });
+		__register('rscope/room-a' + id, roomA);
+
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		publish('rscope-ha-' + id + ':1', 'created', { id: 1 });
+		publish('rscope-game-' + id + ':7:owner', 'set', { key: 'alice' });
+
+		// Registering a second helper-built stream and a second owner room must not evict the first.
+		__register('rscope/helper-b' + id, makeStream('rscope-hb-' + id));
+		const roomB = live.room({ topic: (ctx, roomId) => 'rscope-lobby-' + id + ':' + roomId, owner: true });
+		__register('rscope/room-b' + id, roomB);
+
+		publish('rscope-ha-' + id + ':2', 'created', { id: 2 });
+		publish('rscope-hb-' + id + ':3', 'created', { id: 3 });
+		publish('rscope-game-' + id + ':7:owner', 'set', { key: 'bob' });
+		publish('rscope-lobby-' + id + ':9:owner', 'set', { key: 'carol' });
+
+		expect(buffered).toEqual([
+			'rscope-ha-' + id + ':1',
+			'rscope-game-' + id + ':7:owner',
+			'rscope-ha-' + id + ':2',
+			'rscope-hb-' + id + ':3',
+			'rscope-game-' + id + ':7:owner',
+			'rscope-lobby-' + id + ':9:owner'
+		]);
+	});
+
+	it('does not probe factory streams when platform.replay is absent and warns once after subscribe', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const id = ++n;
+			let factoryCalls = 0;
+			const route = 'rscope/noprobe' + id;
+			__register(route, live.stream((ctx, roomId) => {
+				factoryCalls++;
+				return 'rscope-noprobe-' + id + ':' + roomId;
+			}, async () => [], { merge: 'crud', key: 'id', replay: true }));
+			const platform = mockPlatform(); // no platform.replay
+			state.cronPlatform = platform;
+			realtime({ tenant: (user) => user.org ?? null });
+
+			// Pre-subscribe publish and confirmed check must neither probe nor warn.
+			publish('rscope-noprobe-' + id + ':42', 'created', { id: 1 });
+			expect(_confirmedReplayPublish(platform, 'rscope-noprobe-' + id + ':42', 'created', { id: 1 })).toBe(false);
+			expect(factoryCalls).toBe(0);
+			const missing = () => warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('exposes no `platform.replay`'));
+			expect(missing()).toEqual([]);
+
+			// Subscribe invokes the factory exactly once (no eager pattern probing).
+			const ws = mockWs({ id: 'u1', org: 'acme' });
+			handleRpc(ws, toArrayBuffer({ rpc: route, id: 'sub1', args: ['42'], stream: true, attach: true }), platform);
+			await vi.waitFor(() => expect(platform.sent.at(-1)?.data.ok).toBe(true));
+			expect(factoryCalls).toBe(1);
+
+			// Post-subscribe publishes warn once (deduped across raw and scoped forms) with zero extra factory calls.
+			publish('rscope-noprobe-' + id + ':42', 'created', { id: 2 });
+			live.tenant('acme').publish('rscope-noprobe-' + id + ':42', 'created', { id: 3 });
+			publish('@t/beta/rscope-noprobe-' + id + ':42', 'created', { id: 4 });
+			expect(missing()).toHaveLength(1);
+			expect(factoryCalls).toBe(1);
+			close(ws, { platform });
 		} finally {
 			warn.mockRestore();
 		}

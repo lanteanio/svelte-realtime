@@ -91,6 +91,12 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	if (typeof topic !== 'string' || topic.length === 0) {
 		throw new Error('[svelte-realtime] live.flag topic must be a non-empty string');
 	}
+	if (topic.startsWith('__')) {
+		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
+	}
+	if (topic.startsWith('@t/')) {
+		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
+	}
 	// The flag's value lives in a per-topic cell shared with the eager
 	// registry-load watcher (installed by `__registerFlag`). Binding to the
 	// cell instead of a private closure variable decouples the value from this
