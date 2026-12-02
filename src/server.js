@@ -3767,7 +3767,7 @@ function _bodyReadsViewerField(body, name) {
 	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	const memberRe = new RegExp(`(?<![$_\\w])${escaped}(?:\\?\\.|\\.)(?:user|ws)(?![$_\\w])|(?<![$_\\w])${escaped}(?:\\?\\.)?\\[(?:'(?:user|ws)'|"(?:user|ws)")\\]`);
 	if (memberRe.test(body)) return true;
-	const destructRe = new RegExp(`\\{(?:[^}]*,)?\\s*(?:user|ws)(?:\\s*[:,}=])[^}]*\\}\\s*=\\s*${escaped}(?![$_\\w])`);
+	const destructRe = new RegExp(`\\{(?:[^{}]*,)?\\s*(?:user|ws)\\s*(?:[:,=][^{}]*)?\\}\\s*=\\s*${escaped}(?![$_\\w])`);
 	return destructRe.test(body);
 }
 
