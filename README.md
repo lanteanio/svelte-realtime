@@ -2287,7 +2287,7 @@ Resolution order per call (JSON RPCs, binary RPCs, upload starts, and binary smo
 
 ### Global rate limiting with Redis
 
-Use the `beforeExecute` hook with the rate limit extension for global per-connection throttling. It runs for every call, binary smooth command frames included; those frames reach realtime without passing your message hook, so code you put in a hook of your own before realtime's never sees them - keep per-call gates in `beforeExecute`:
+Use the `beforeExecute` hook with the rate limit extension for global per-connection throttling. It runs for every call, binary smooth command frames included; those frames reach realtime without passing your message hook, so code you put in a hook of your own before realtime's never sees them - keep per-call gates in `beforeExecute` and pass one stable options object per connection (a hand-written hook that switches options objects per frame causes binary smooth commands on that connection to be refused):
 
 ```js
 import { realtime, createMessage, LiveError } from 'svelte-realtime/server';

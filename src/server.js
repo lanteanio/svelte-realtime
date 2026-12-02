@@ -113,7 +113,7 @@ import { _createAdminHandler } from './server/admin.js';
 _installLifecycle(_stopBackgroundWork, platform => {
 	_resumeCronScheduler(platform);
 	_restartForgetTimers();
-});
+}, _invalidateRpcLanes);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
@@ -124,7 +124,7 @@ export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterSto
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
-import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports } from './server/dispatch.js';
+import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyInitTransform });
 export { _resetUploadAutoDiscovery };
@@ -4638,6 +4638,8 @@ export function _prepareHmr() {
 	_resetLazy();
 	// A reload can fix a module that failed before, so its next failure reports.
 	_clearLoadFailureReports();
+	// Invalidate recorded message-hook lanes so binary ingress does not reuse stale hook options.
+	_invalidateRpcLanes();
 
 	// Clear all registries and lookup maps
 	registry.clear();

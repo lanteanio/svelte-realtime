@@ -163,7 +163,10 @@ describe('the binary command route runs only smooth command handlers', () => {
 		['an unknown path', () => ({ path: 'probe/nothing-here', room: [] }), 'handler'],
 		['a target without a path', () => ({ room: ['r1'] }), 'target'],
 		['a target whose path is not a valid RPC path', () => ({ path: '../probe/effect', room: [] }), 'target'],
-		['a target whose room is not an array', (shape) => ({ path: shape.command, room: 'r1' }), 'target']
+		['a target whose room is not an array', (shape) => ({ path: shape.command, room: 'r1' }), 'target'],
+		['a target whose room has extra arguments beyond topic arity', (shape) => ({ path: shape.command, room: ['r1', [{ id: 1, cmd: { dx: 99 } }]] }), 'target'],
+		['a target whose room is empty for a 1-arg smooth handler', (shape) => ({ path: shape.command, room: [] }), 'target'],
+		['a target whose room is omitted for a 1-arg smooth handler', (shape) => ({ path: shape.command }), 'target']
 	];
 	it.each(targets)('runs nothing for %s', async (_label, target, reason) => {
 		await start();
@@ -258,6 +261,74 @@ describe('the binary command route runs only smooth command handlers', () => {
 		c.command(1, []);
 		await until(() => refusals().length === 2, 'the next report');
 		expect(refusals()[1].attributes.refused).toBe(50);
+	});
+
+	it('tracks refusal counts and rate limits per reason so one reason never hides another', async () => {
+		let shift = 0;
+		setRuntimeEnv({ clock: { monotonic: () => performance.now() + shift } });
+		await start();
+		__register('probe/effect', live(() => {}));
+		const shape = declare();
+		const c = await connect();
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		// First refusal is reason 'connection' (before any message hook frame).
+		c.command(1, [{ id: 1, cmd: { dx: 1 } }]);
+		await until(() => refusals().some((r) => r.attributes.reason === 'connection'), 'connection refusal');
+
+		// Establish the connection lane, then send a burst of 'handler' refusals within the same minute.
+		await c.rpc(shape.sync, ['r1']);
+		await c.bind(2, { path: 'probe/effect', room: [] });
+		for (let i = 0; i < 20; i++) c.command(2, []);
+		c.command(1, [{ id: 2, cmd: { dx: 1 } }]);
+		await until(() => shape.applied.length === 1, 'valid command after burst');
+		await sleep(30);
+		const handlerReports = refusals().filter((r) => r.attributes.reason === 'handler');
+		expect(handlerReports).toHaveLength(1);
+		expect(handlerReports[0].attributes.refused).toBe(1);
+
+		shift += 61000;
+		c.command(2, []);
+		await until(() => refusals().filter((r) => r.attributes.reason === 'handler').length === 2, 'second handler report');
+		expect(refusals().filter((r) => r.attributes.reason === 'handler')[1].attributes.refused).toBe(20);
+	});
+
+	it('refuses binary commands when a connection is served under more than one options object', async () => {
+		const seenByAdmin = [];
+		const seenByUser = [];
+		const adminOpts = {
+			beforeExecute(_ws, path) {
+				seenByAdmin.push(path);
+				if (path === 'admin/check') throw new LiveError('FORBIDDEN', 'admin only');
+			}
+		};
+		const userOpts = {
+			beforeExecute(_ws, path) {
+				seenByUser.push(path);
+			}
+		};
+		await start((ws, ctx) => {
+			if (ctx.isBinary || ctx.msg !== undefined) return;
+			let parsed;
+			try { parsed = JSON.parse(new TextDecoder().decode(ctx.data)); } catch { return; }
+			const opts = typeof parsed?.rpc === 'string' && parsed.rpc.startsWith('admin/') ? adminOpts : userOpts;
+			handleRpc(ws, ctx.data, ctx.platform, opts);
+		});
+		__register('admin/check', live(() => 'ok'), 'admin');
+		const shape = declare();
+		const c = await connect();
+
+		// Sync runs under userOpts; a subsequent admin/check runs under adminOpts (even though refused).
+		expect(await c.rpc(shape.sync, ['r1'])).toMatchObject({ ok: true });
+		expect(await c.rpc('admin/check')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+		// Binary command must be refused with reason 'options' and never reach adminOpts or apply.
+		await c.bind(1, { path: shape.command, room: ['r1'] });
+		c.command(1, [{ id: 1, cmd: { dx: 99 } }]);
+		await until(() => refusals().some((r) => r.attributes.reason === 'options'), 'options refusal');
+		await sleep(60);
+		expect(shape.applied).toEqual([]);
+		expect(seenByAdmin).toEqual(['admin/check']);
+		expect(seenByUser).toEqual([shape.sync]);
 	});
 });
 

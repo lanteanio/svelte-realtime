@@ -73,36 +73,49 @@ let _smoothSpecifier = _SMOOTH_PLUGIN_SPECIFIER;
 // before any client binds.
 let _ingressRouteRegistered = false;
 
-// The command handlers `live.smooth()` creates. The binary command route runs
-// a handler only when it is in this set: the bind target that names the path is
-// client input, so the path is checked against what smooth created, never by
-// its spelling.
-/** @type {WeakSet<Function>} */
-const _smoothCommandHandlers = new WeakSet();
+// The command handlers `live.smooth()` creates, mapped to their declared topic
+// argument arity (`argCount`). The binary command route runs a handler only
+// when it is in this map and the bind target's room array matches its arity:
+// the bind target is client input, so neither the path spelling nor extra room
+// elements may steer or spoof the batch argument.
+/** @type {WeakMap<Function, number>} */
+const _smoothCommandArity = new WeakMap();
 
-/** @param {any} fn */
-function _acceptSmoothCommand(fn) {
-	if (_smoothCommandHandlers.has(fn)) return true;
-	_refuseCommandFrame('handler');
-	return false;
+/** @param {any} fn @param {any[]} args */
+function _acceptSmoothCommand(fn, args) {
+	const expectedArity = _smoothCommandArity.get(fn);
+	if (expectedArity === undefined) {
+		_refuseCommandFrame('handler');
+		return false;
+	}
+	if (args.length - 1 !== expectedArity) {
+		_refuseCommandFrame('target');
+		return false;
+	}
+	return true;
 }
 
-// Refused binary command frames are reported at most once a minute per
-// process, with the number refused since the previous report: a client that
-// sends refused frames in a loop cannot flood the log. The report names the
-// reason only; the path and room are client input.
+// Refused binary command frames are reported at most once a minute per reason
+// per process, with that reason's count since its previous report: a burst of
+// one reason cannot flood the log or hide another reason's count. The report
+// names the reason only; the path and room are client input.
 const _REFUSED_REPORT_INTERVAL_MS = 60000;
-let _refusedFrames = 0;
-let _refusedReportedAt = -Infinity;
+/** @type {Map<string, { count: number, reportedAt: number }>} */
+const _refusedByReason = new Map();
 
-/** @param {'target' | 'connection' | 'depth' | 'platform' | 'handler'} reason */
+/** @param {'target' | 'connection' | 'options' | 'depth' | 'platform' | 'handler'} reason */
 function _refuseCommandFrame(reason) {
-	_refusedFrames++;
+	let bucket = _refusedByReason.get(reason);
+	if (bucket === undefined) {
+		bucket = { count: 0, reportedAt: -Infinity };
+		_refusedByReason.set(reason, bucket);
+	}
+	bucket.count++;
 	const at = monotonicNow();
-	if (at - _refusedReportedAt < _REFUSED_REPORT_INTERVAL_MS) return;
-	_refusedReportedAt = at;
-	const refused = _refusedFrames;
-	_refusedFrames = 0;
+	if (at - bucket.reportedAt < _REFUSED_REPORT_INTERVAL_MS) return;
+	bucket.reportedAt = at;
+	const refused = bucket.count;
+	bucket.count = 0;
 	emitOperationalEvent({
 		source: 'svelte-realtime',
 		component: 'server.smooth',
@@ -521,8 +534,7 @@ export function _resetSmooth() {
 	}
 	_smoothTopics.clear();
 	_smoothSeqFloor = 0;
-	_refusedFrames = 0;
-	_refusedReportedAt = -Infinity;
+	_refusedByReason.clear();
 }
 
 /**
@@ -3917,8 +3929,8 @@ export const _smoothRegister = function smooth(config) {
 		}
 		if ((!cluster || _smoothOwnerValid(rec)) && rec.authority.enqueue(key, batch)) _armSmoothTick(rec);
 	});
-	// The binary command route accepts this handler and no other function.
-	_smoothCommandHandlers.add(smoothExport.__smoothCommand);
+	// The binary command route accepts this handler and validates its room arity.
+	_smoothCommandArity.set(smoothExport.__smoothCommand, argCount);
 
 	// Report (or clear) a subscriber's area-of-interest center - the optional
 	// `smooth-center` override for a spectator / free-cam whose view is not its own

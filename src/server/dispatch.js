@@ -31,7 +31,7 @@ import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
-import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
+import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
 import { RPC_ROUTE, rpcTick, _rpcRoute, _admitRpc, _releaseRpc } from './rpc-admission.js';
@@ -365,15 +365,23 @@ const _protocolSignaled = new WeakSet();
 const _protocolAdvertisement = new WeakMap();
 
 /**
- * What the JSON lane of each connection last ran with: the platform and options
- * handleRpc received from the message hook that serves the connection, and that
- * hook's platform transform when createMessage built it. A binary ingress frame
- * reaches realtime from the adapter without passing a message hook, so it runs
- * with this record; a connection without one has never had a frame served by a
- * hook, and its ingress frames run nothing. Keyed by ws, GC'd with the socket.
- * @type {WeakMap<object, { platform: any, options: any, transform: ((p: any) => any) | null }>}
+ * Per-connection message hook lane: the platform and options handleRpc saw, and
+ * that hook's platform transform when createMessage built it. A binary ingress
+ * frame reaches realtime from the adapter without passing a message hook, so it
+ * runs with this record; a connection without one has never had a frame served
+ * by the current hook, and a connection served under more than one options
+ * object or platform transform (by identity) is marked ambiguous so binary
+ * ingress refuses it rather than guessing. Keyed by ws, GC'd with the socket.
+ * @type {WeakMap<object, { platform: any, options: any, transform: ((p: any) => any) | null, epoch: number, ambiguous: boolean }>}
  */
 const _rpcLanes = new WeakMap();
+/** Monotonic epoch bumped on HMR / dev hooks reload so stale lanes cannot outlive replaced hooks. */
+let _rpcLaneEpoch = 0;
+
+/** Invalidate recorded connection lanes (HMR and dev hooks reload). */
+export function _invalidateRpcLanes() {
+	_rpcLaneEpoch++;
+}
 
 /**
  * @param {object} ws
@@ -383,13 +391,14 @@ const _rpcLanes = new WeakMap();
  */
 function _noteRpcLane(ws, platform, options, transform) {
 	const lane = _rpcLanes.get(ws);
-	if (lane === undefined) {
-		_rpcLanes.set(ws, { platform, options, transform });
-	} else if (lane.platform !== platform || lane.options !== options || lane.transform !== transform) {
-		lane.platform = platform;
-		lane.options = options;
-		lane.transform = transform;
+	if (lane === undefined || lane.epoch !== _rpcLaneEpoch || (_IS_DEV && _isRetiredLifecyclePlatform(lane.platform))) {
+		_rpcLanes.set(ws, { platform, options, transform, epoch: _rpcLaneEpoch, ambiguous: false });
+		return;
 	}
+	if (lane.options !== options || lane.transform !== transform) {
+		lane.ambiguous = true;
+	}
+	if (lane.platform !== platform) lane.platform = platform;
 }
 
 /** @param {object} ws */
@@ -847,8 +856,8 @@ async function _executeRpc(ws, msg, platform, options) {
  * @param {{ rpc: string, args?: any[] }} msg
  * @param {import('svelte-adapter-uws').Platform} platform
  * @param {{ beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void }} [options]
- * @param {(fn: any) => boolean} [accepts] - decides on the resolved handler
- *   before anything else runs; a refused call runs nothing
+ * @param {(fn: any, args: any[]) => boolean} [accepts] - decides on the resolved handler
+ *   and args before anything else runs; a refused call runs nothing
  */
 async function _executeVolatileRpc(ws, msg, platform, options, accepts) {
 	const path = msg.rpc;
@@ -883,13 +892,14 @@ async function _executeVolatileRpc(ws, msg, platform, options, accepts) {
  * @param {any} platform - the adapter's platform for this connection
  * @param {string} path
  * @param {any[]} args
- * @param {(fn: any) => boolean} accepts
- * @returns {'connection' | 'depth' | 'platform' | null} why the frame was
+ * @param {(fn: any, args: any[]) => boolean} accepts
+ * @returns {'connection' | 'options' | 'depth' | 'platform' | null} why the frame was
  *   refused before dispatch, or null when it was dispatched
  */
 export function _executeIngressRpc(ws, platform, path, args, accepts) {
 	const lane = _rpcLanes.get(ws);
-	if (lane === undefined) return 'connection';
+	if (lane === undefined || lane.epoch !== _rpcLaneEpoch || (_IS_DEV && _isRetiredLifecyclePlatform(lane.platform))) return 'connection';
+	if (lane.ambiguous) return 'options';
 	const maxEnvelopeDepth = (lane.options && lane.options.maxEnvelopeDepth) || _DEFAULT_MAX_ENVELOPE_DEPTH;
 	if (_ingressArgsTooDeep(args, maxEnvelopeDepth)) return 'depth';
 	const msg = { rpc: path, args };
@@ -1796,7 +1806,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	// An ingress call may run only the handlers its kind accepts. Checked on the
 	// function that would run, after every await above, before admission, the
 	// guard and beforeExecute. Unknown paths are refused here too, by the kind.
-	if (accepts !== undefined && !accepts(fn)) {
+	if (accepts !== undefined && !accepts(fn, args)) {
 		_recordRpcMetrics('__invalid__', 'INVALID_REQUEST', _metricsStart);
 		return { id, ok: false, code: 'INVALID_REQUEST', error: 'Invalid path' };
 	}

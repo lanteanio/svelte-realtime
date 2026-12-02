@@ -1201,8 +1201,12 @@ export interface HandleRpcOptions {
 	 * Optional async hook that runs after the guard but before the live function.
 	 * Throw `LiveError` to reject the call.
 	 * Use for rate limiting, logging, metrics.
-	 * Binary smooth command frames of a connection run with the options its last
-	 * JSON frame passed here, so this hook sees them with the same path and args.
+	 * Binary smooth command frames of a connection run with the options its
+	 * message hook passed here, as long as every frame of that connection used
+	 * the same options object and platform transform (by identity); if a hook
+	 * passes different options objects per frame on the same connection, binary
+	 * smooth commands for that connection are refused (`options`) rather than
+	 * guessing which options apply.
 	 */
 	beforeExecute?(ws: WebSocket<RegisteredUser>, rpcPath: string, args: any[]): Promise<void> | void;
 
@@ -1236,6 +1240,9 @@ export interface CreateMessageOptions {
 	/**
 	 * Transform the platform before passing to `handleRpc`.
 	 * Use for wrapping with Redis pub/sub bus.
+	 * Also runs on every binary smooth command frame for the connection; if the
+	 * transform throws, that frame is refused without running any handler
+	 * (`smooth.command.frame-refused` with reason `platform`).
 	 *
 	 * @example
 	 * ```js

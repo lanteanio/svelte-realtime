@@ -45,6 +45,8 @@ let _handlers = [];
 let _stopScheduler = null;
 /** @type {((platform: any) => void) | null} rearm retained work after a Vite drain. */
 let _resumeScheduler = null;
+/** @type {(() => void) | null} invalidate cached hook-lane bindings after a Vite hooks reload. */
+let _onPlatformReplaced = null;
 /** @type {Promise<ShutdownDrainResult> | null} latched so concurrent shutdown calls share one run. */
 let _shutdownPromise = null;
 
@@ -92,6 +94,7 @@ export function _activateLifecyclePlatform(platform) {
 		_shutdownPromise = null;
 		_shuttingDown = false;
 		_devPlatform = platform;
+		_onPlatformReplaced?.();
 		if (drained) _resumeScheduler?.(platform);
 	} else {
 		_devPlatform = platform;
@@ -105,9 +108,10 @@ export function _activateLifecyclePlatform(platform) {
  * @param {() => void} stopScheduler
  * @param {(platform: any) => void} resumeScheduler
  */
-export function _installLifecycle(stopScheduler, resumeScheduler) {
+export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null) {
 	_stopScheduler = stopScheduler;
 	_resumeScheduler = resumeScheduler;
+	_onPlatformReplaced = onPlatformReplaced;
 }
 
 /**
