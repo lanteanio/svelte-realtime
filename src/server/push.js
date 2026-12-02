@@ -1,5 +1,6 @@
 // @ts-check
 import { LiveError } from './live-error.js';
+import { reportDeploymentFault } from './deployment-error.js';
 import { _openRpcConnection } from './rpc-admission.js';
 import { assert } from '../shared/assert.js';
 import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
@@ -722,7 +723,7 @@ async function _broadcastTopicRequest(topic, event, data, options) {
 			throw _translatePushError(err);
 		}
 	} else {
-		throw new LiveError('VALIDATION', '[svelte-realtime] live.push({ topic }): requires a captured platform with requestTopic (svelte-adapter-uws >= 0.6.0-next.39). Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.');
+		throw reportDeploymentFault('push-topic-platform', new LiveError('VALIDATION', '[svelte-realtime] live.push({ topic }): requires a captured platform with requestTopic (svelte-adapter-uws >= 0.6.0-next.39). Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.'));
 	}
 	return _aggregateTopicResults(results);
 }

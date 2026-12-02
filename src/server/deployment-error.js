@@ -2,7 +2,7 @@
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 
-/** @typedef {'crdt-plugin' | 'smooth-plugin' | 'smooth-command-drain' | 'smooth-server-entities' | 'smooth-cluster-ownership' | 'tenant-platform'} DeploymentFault */
+/** @typedef {'crdt-plugin' | 'smooth-plugin' | 'smooth-command-drain' | 'smooth-server-entities' | 'smooth-cluster-ownership' | 'tenant-platform' | 'push-topic-platform'} DeploymentFault */
 
 /** @type {Set<DeploymentFault>} */
 const reported = new Set();
