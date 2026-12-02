@@ -62,21 +62,31 @@ let _retiredDevPlatforms = new WeakMap();
  * @param {any} platform
  */
 function currentViteOwner(platform) {
+	if (!platform || (typeof platform !== 'object' && typeof platform !== 'function')) return null;
 	const current = globalThis.__uws_dev_platform;
-	return current && (platform === current || Object.getPrototypeOf(platform) === current) ? current : null;
+	if (!current) return null;
+	try {
+		return (platform === current || Object.getPrototypeOf(platform) === current) ? current : null;
+	} catch {
+		return null;
+	}
 }
 
 /** @param {any} platform */
 export function _isRetiredLifecyclePlatform(platform) {
-	if (!_IS_DEV) return false;
-	if (_retiredDevPlatforms.has(platform) || _retiredDevPlatforms.has(Object.getPrototypeOf(platform))) return true;
-	const current = globalThis.__uws_dev_platform;
-	if (!current || currentViteOwner(platform)) return false;
-	// Each Vite server keeps its processId across handler reloads. This also
-	// identifies a timed-out init that application code had not called yet,
-	// without treating a different dev server's global as authoritative.
-	const id = platform.processId;
-	return typeof id === 'string' && id.length > 0 && id === current.processId;
+	if (!_IS_DEV || !platform || (typeof platform !== 'object' && typeof platform !== 'function')) return false;
+	try {
+		if (_retiredDevPlatforms.has(platform) || _retiredDevPlatforms.has(Object.getPrototypeOf(platform))) return true;
+		const current = globalThis.__uws_dev_platform;
+		if (!current || currentViteOwner(platform)) return false;
+		// Each Vite server keeps its processId across handler reloads. This also
+		// identifies a timed-out init that application code had not called yet,
+		// without treating a different dev server's global as authoritative.
+		const id = platform.processId;
+		return typeof id === 'string' && id.length > 0 && id === current.processId;
+	} catch {
+		return false;
+	}
 }
 
 /** Open the replacement development instance after its init succeeds.
@@ -127,12 +137,34 @@ function observeRequestPlatform(platform) {
 	_activateLifecyclePlatform(owner);
 }
 
+/**
+ * Observe a dev-mode adapter platform so a hooks reload without an `init` hook
+ * retires the previous platform and bumps dependent state before per-connection
+ * lane checks run. Safe against null, primitives, and throwing Proxy traps.
+ * @param {any} platform
+ */
+export function _observeLifecyclePlatform(platform) {
+	if (!_IS_DEV || !platform || (typeof platform !== 'object' && typeof platform !== 'function')) return;
+	try {
+		if (platform === _devPlatform || (_devPlatform && Object.getPrototypeOf(platform) === _devPlatform)) return;
+		if (_isRetiredLifecyclePlatform(platform)) return;
+		observeRequestPlatform(platform);
+	} catch {
+		// Ignore exotic platform wrappers whose traps throw.
+	}
+}
+
 /** @param {object} [platform] @returns {boolean} whether this work is draining. */
 export function _isShuttingDown(platform) {
-	if (_IS_DEV && platform && platform !== _devPlatform &&
-			!(_devPlatform && Object.getPrototypeOf(platform) === _devPlatform)) {
-		if (_isRetiredLifecyclePlatform(platform)) return true;
-		observeRequestPlatform(platform);
+	if (_IS_DEV && platform && (typeof platform === 'object' || typeof platform === 'function')) {
+		try {
+			if (platform !== _devPlatform && !(_devPlatform && Object.getPrototypeOf(platform) === _devPlatform)) {
+				if (_isRetiredLifecyclePlatform(platform)) return true;
+				observeRequestPlatform(platform);
+			}
+		} catch {
+			// Ignore exotic platform wrappers whose traps throw.
+		}
 	}
 	return _shuttingDown;
 }

@@ -241,4 +241,186 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		expect(refusals('handler')[1].attributes.refused).toBe(100);
 		expect(refusals('target')[1].attributes.refused).toBe(50);
 	});
+
+	it('handles dev hooks reload without init: allows single-options client, blocks multi-options bypass, and ignores stale platforms', async () => {
+		const userSeen = [];
+		const adminSeen = [];
+		const userOpts = { beforeExecute(_ws, path) { userSeen.push(path); } };
+		const adminOpts = {
+			beforeExecute(_ws, path) {
+				adminSeen.push(path);
+				if (path === 'admin/x') throw new api.LiveError('FORBIDDEN', 'admin only');
+			}
+		};
+		api.__register('admin/x', api.live(() => 'secret'), 'admin');
+		const shape = registerSmooth({ dynamic: true });
+
+		// First dev hooks instance (never calls init; _devPlatform activates lazily).
+		const base1 = mockPlatform();
+		base1.processId = 'dev-no-init-1';
+		globalThis.__uws_dev_platform = base1;
+		const p1 = Object.create(base1);
+
+		const wsSingle = mockWs({ id: 'single' });
+		const wsMulti = mockWs({ id: 'multi' });
+		expect(await sendJsonRpc(wsSingle, p1, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
+		expect(await sendJsonRpc(wsMulti, p1, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
+
+		// Simulate dev hooks reload without init: __uws_dev_platform swaps to base2 (same processId).
+		const base2 = mockPlatform();
+		base2.processId = 'dev-no-init-1';
+		globalThis.__uws_dev_platform = base2;
+		const p2 = Object.create(base2);
+
+		// Post-reload JSON sync on p2 must establish a fresh lane at the post-reload epoch so
+		// subsequent binary frames succeed under userOpts (no false 'connection' refusal).
+		expect(await sendJsonRpc(wsSingle, p2, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
+		// A late stale JSON frame arriving on retired p1 must be ignored and must not taint wsSingle.
+		api.handleRpc(wsSingle, toArrayBuffer({ rpc: 'admin/x', id: 'stale1', args: [] }), p1, adminOpts);
+		ingressRoute(wsSingle, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 12 } }], p2);
+		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 12 }]));
+		expect(refusals('connection')).toEqual([]);
+		expect(refusals('options')).toEqual([]);
+
+		// Post-reload multi-options sequence on wsMulti must mark ambiguous (not overwrite epoch)
+		// and refuse binary frames with 'options'.
+		expect(await sendJsonRpc(wsMulti, p2, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
+		expect(await sendJsonRpc(wsMulti, p2, 'admin/x', [], adminOpts)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		ingressRoute(wsMulti, { path: shape.cmdPath, room: ['r1'] }, [{ id: 2, cmd: { dx: 999 } }], p2);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(shape.applied).toEqual([{ dx: 12 }]);
+		expect(refusals('options')).toHaveLength(1);
+	});
+
+	it('invalidates lanes on dev hooks reload even when createMessage({ platform }) returns a plain wrapper without prototype or processId', async () => {
+		const oldSeen = [];
+		const shape = registerSmooth({ dynamic: true });
+		const stripTransform = (p) => ({
+			send: (...a) => p.send(...a),
+			publish: (...a) => p.publish(...a),
+			subscribe: (...a) => p.subscribe(...a),
+			unsubscribe: (...a) => p.unsubscribe(...a),
+			authorizeWireSubscribe: () => 'strict'
+		});
+		const oldHook = api.createMessage({
+			platform: stripTransform,
+			beforeExecute(_ws, path) { oldSeen.push(path); }
+		});
+
+		const base1 = mockPlatform();
+		base1.processId = 'dev-strip-1';
+		globalThis.__uws_dev_platform = base1;
+		const p1 = Object.create(base1);
+
+		const ws = mockWs({ id: 'u1' });
+		oldHook(ws, { data: toArrayBuffer({ rpc: shape.syncPath, id: 'st1', args: ['r1'] }), platform: p1 });
+		await vi.waitFor(() => expect(base1.sent.find((f) => f.event === 'st1')).toBeDefined());
+		expect(oldSeen).toEqual([shape.syncPath]);
+
+		// Reload without init: __uws_dev_platform swaps to base2.
+		const base2 = mockPlatform();
+		base2.processId = 'dev-strip-1';
+		globalThis.__uws_dev_platform = base2;
+		const p2 = Object.create(base2);
+
+		// Binary frame on p2 must be refused with 'connection', never invoking oldHook's beforeExecute.
+		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 777 } }], p2);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(shape.applied).toEqual([]);
+		expect(oldSeen).toEqual([shape.syncPath]);
+		expect(refusals('connection')).toHaveLength(1);
+	});
+
+	it('does not throw in dev mode when platform is null, undefined, or a throwing proxy', async () => {
+		const shape = registerSmooth({ dynamic: true });
+		const base = mockPlatform();
+		base.processId = 'dev-null-1';
+		globalThis.__uws_dev_platform = base;
+
+		const ws = mockWs({ id: 'u1' });
+		const undefHook = api.createMessage({ platform: () => undefined });
+		expect(() => undefHook(ws, { data: toArrayBuffer({ rpc: shape.syncPath, id: 'n1', args: ['r1'] }), platform: base })).not.toThrow();
+		expect(() => undefHook(ws, { data: toArrayBuffer({ rpc: shape.syncPath, id: 'n2', args: ['r1'] }), platform: base })).not.toThrow();
+		expect(() => ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 1 } }], base)).not.toThrow();
+
+		const throwingProxy = new Proxy({}, {
+			getPrototypeOf() { throw new Error('trap boom'); },
+			get(_t, prop) { if (prop === 'processId') throw new Error('prop boom'); return undefined; }
+		});
+		api.realtime({ authorizeWireSubscribe: false });
+		const ws2 = mockWs({ id: 'u2' });
+		expect(() => api.handleRpc(ws2, toArrayBuffer({ rpc: shape.syncPath, id: 'n3', args: ['r1'] }), null)).not.toThrow();
+		expect(() => api.handleRpc(ws2, toArrayBuffer({ rpc: shape.syncPath, id: 'n4', args: ['r1'] }), throwingProxy)).not.toThrow();
+		expect(() => ingressRoute(ws2, { path: shape.cmdPath, room: ['r1'] }, [{ id: 2, cmd: { dx: 2 } }], throwingProxy)).not.toThrow();
+		api.realtime({ authorizeWireSubscribe: true });
+	});
+
+	it('refuses binary commands in reverse and alternating multi-options order', async () => {
+		const userOpts = { beforeExecute() {} };
+		const adminOpts = {
+			beforeExecute(_ws, path) {
+				if (path === 'admin/x') throw new api.LiveError('FORBIDDEN', 'admin only');
+			}
+		};
+		api.__register('admin/x', api.live(() => 'secret'), 'admin');
+		const shape = registerSmooth({ dynamic: true });
+		const platform = mockPlatform();
+
+		// Reverse: adminOpts (refused) -> userOpts -> binary must refuse with 'options'.
+		const wsRev = mockWs({ id: 'rev' });
+		expect(await sendJsonRpc(wsRev, platform, 'admin/x', [], adminOpts)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await sendJsonRpc(wsRev, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
+		ingressRoute(wsRev, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 1 } }], platform);
+
+		// Alternating: userOpts -> adminOpts -> userOpts -> binary must still stay ambiguous.
+		const wsAlt = mockWs({ id: 'alt' });
+		expect(await sendJsonRpc(wsAlt, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
+		expect(await sendJsonRpc(wsAlt, platform, 'admin/x', [], adminOpts)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await sendJsonRpc(wsAlt, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
+		ingressRoute(wsAlt, { path: shape.cmdPath, room: ['r1'] }, [{ id: 2, cmd: { dx: 2 } }], platform);
+
+		await new Promise((r) => setTimeout(r, 20));
+		expect(shape.applied).toEqual([]);
+		expect(refusals('options')).toHaveLength(1);
+	});
+
+	it('rejects invalid room arity before guard and beforeExecute, and accepts omitted room for 0-arg topic functions', async () => {
+		const guardCalls = [];
+		const beforeCalls = [];
+		const opts = { beforeExecute(_ws, path) { beforeCalls.push(path); } };
+		const shape = registerSmooth({ dynamic: true });
+		api.__registerGuard(shape.id, () => { guardCalls.push('guard'); });
+
+		const zeroApplied = [];
+		const zeroFn = api.live.smooth({
+			topic: (ctx) => `zero:${ctx.user.id}`,
+			topicArgs: 0,
+			tickMs: 50,
+			initial: { x: 0 },
+			apply: (state, cmd) => { zeroApplied.push(cmd); return { x: state.x + (cmd.dx || 0) }; }
+		});
+		api.__register('z0/shape/__smooth/sync', zeroFn.__smoothSync, 'z0');
+		api.__register('z0/shape/__smooth/command', zeroFn.__smoothCommand, 'z0');
+
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'u1' });
+		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], opts)).toMatchObject({ ok: true });
+		expect(await sendJsonRpc(ws, platform, 'z0/shape/__smooth/sync', [], opts)).toMatchObject({ ok: true });
+		guardCalls.length = 0;
+		beforeCalls.length = 0;
+
+		// Invalid arity must be refused before module guard or beforeExecute runs.
+		ingressRoute(ws, { path: shape.cmdPath, room: ['r1', 'extra'] }, [{ id: 1, cmd: { dx: 50 } }], platform);
+		ingressRoute(ws, { path: shape.cmdPath }, [{ id: 2, cmd: { dx: 60 } }], platform);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(shape.applied).toEqual([]);
+		expect(guardCalls).toEqual([]);
+		expect(beforeCalls).toEqual([]);
+		expect(refusals('target')).toHaveLength(1);
+
+		// 0-arg dynamic topic function (topicArgs: 0) accepts omitted room and empty array.
+		ingressRoute(ws, { path: 'z0/shape/__smooth/command' }, [{ id: 3, cmd: { dx: 7 } }], platform);
+		ingressRoute(ws, { path: 'z0/shape/__smooth/command', room: [] }, [{ id: 4, cmd: { dx: 8 } }], platform);
+		await vi.waitFor(() => expect(zeroApplied).toEqual([{ dx: 7 }, { dx: 8 }]));
+	});
 });

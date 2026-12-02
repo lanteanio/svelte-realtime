@@ -31,7 +31,7 @@ import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
-import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform } from './lifecycle.js';
+import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
 import { RPC_ROUTE, rpcTick, _rpcRoute, _admitRpc, _releaseRpc } from './rpc-admission.js';
@@ -372,7 +372,7 @@ const _protocolAdvertisement = new WeakMap();
  * by the current hook, and a connection served under more than one options
  * object or platform transform (by identity) is marked ambiguous so binary
  * ingress refuses it rather than guessing. Keyed by ws, GC'd with the socket.
- * @type {WeakMap<object, { platform: any, options: any, transform: ((p: any) => any) | null, epoch: number, ambiguous: boolean }>}
+ * @type {WeakMap<object, { platform: any, rawPlatform: any, options: any, transform: ((p: any) => any) | null, epoch: number, ambiguous: boolean }>}
  */
 const _rpcLanes = new WeakMap();
 /** Monotonic epoch bumped on HMR / dev hooks reload so stale lanes cannot outlive replaced hooks. */
@@ -386,19 +386,25 @@ export function _invalidateRpcLanes() {
 /**
  * @param {object} ws
  * @param {any} platform
+ * @param {any} rawPlatform
  * @param {any} options
  * @param {((p: any) => any) | null} transform
  */
-function _noteRpcLane(ws, platform, options, transform) {
+function _noteRpcLane(ws, platform, rawPlatform, options, transform) {
+	if (_IS_DEV) {
+		_observeLifecyclePlatform(rawPlatform);
+		if (_isRetiredLifecyclePlatform(rawPlatform)) return;
+	}
 	const lane = _rpcLanes.get(ws);
-	if (lane === undefined || lane.epoch !== _rpcLaneEpoch || (_IS_DEV && _isRetiredLifecyclePlatform(lane.platform))) {
-		_rpcLanes.set(ws, { platform, options, transform, epoch: _rpcLaneEpoch, ambiguous: false });
+	if (lane === undefined || lane.epoch !== _rpcLaneEpoch || (_IS_DEV && _isRetiredLifecyclePlatform(lane.rawPlatform))) {
+		_rpcLanes.set(ws, { platform, rawPlatform, options, transform, epoch: _rpcLaneEpoch, ambiguous: false });
 		return;
 	}
 	if (lane.options !== options || lane.transform !== transform) {
 		lane.ambiguous = true;
 	}
 	if (lane.platform !== platform) lane.platform = platform;
+	if (lane.rawPlatform !== rawPlatform) lane.rawPlatform = rawPlatform;
 }
 
 /** @param {object} ws */
@@ -685,22 +691,23 @@ export function handleRpc(ws, data, platform, options) {
 	// the platform or socket has a confirmed answer, and close with 1011 when
 	// strict mode cannot be confirmed.
 	if (!_armWireSubscribe(platform, ws, true)) return false;
-	return _handleRpc(ws, data, platform, options, null);
+	return _handleRpc(ws, data, platform, options, null, platform);
 }
 
 /**
  * handleRpc with the platform transform of the createMessage hook that called
- * it (null otherwise), recorded with the platform and options for the binary
- * ingress frames of the same connection.
+ * it (null otherwise) and the raw adapter platform, recorded with the platform
+ * and options for the binary ingress frames of the same connection.
  * @param {any} ws
  * @param {ArrayBuffer} data
  * @param {import('svelte-adapter-uws').Platform} platform
  * @param {any} options
  * @param {((p: any) => any) | null} transform
+ * @param {any} rawPlatform
  * @returns {boolean}
  */
-function _handleRpc(ws, data, platform, options, transform) {
-	if (ws !== null && typeof ws === 'object') _noteRpcLane(ws, platform, options, transform);
+function _handleRpc(ws, data, platform, options, transform, rawPlatform) {
+	if (ws !== null && typeof ws === 'object') _noteRpcLane(ws, platform, rawPlatform, options, transform);
 	// Auto-capture platform for cron jobs
 	if (!state.cronPlatform && cronRegistry.size > 0) state.cronPlatform = platform;
 
@@ -897,8 +904,13 @@ async function _executeVolatileRpc(ws, msg, platform, options, accepts) {
  *   refused before dispatch, or null when it was dispatched
  */
 export function _executeIngressRpc(ws, platform, path, args, accepts) {
+	if (_IS_DEV) _observeLifecyclePlatform(platform);
 	const lane = _rpcLanes.get(ws);
-	if (lane === undefined || lane.epoch !== _rpcLaneEpoch || (_IS_DEV && _isRetiredLifecyclePlatform(lane.platform))) return 'connection';
+	if (
+		lane === undefined ||
+		lane.epoch !== _rpcLaneEpoch ||
+		(_IS_DEV && (_isRetiredLifecyclePlatform(lane.rawPlatform) || _isRetiredLifecyclePlatform(platform)))
+	) return 'connection';
 	if (lane.ambiguous) return 'options';
 	const maxEnvelopeDepth = (lane.options && lane.options.maxEnvelopeDepth) || _DEFAULT_MAX_ENVELOPE_DEPTH;
 	if (_ingressArgsTooDeep(args, maxEnvelopeDepth)) return 'depth';
@@ -2538,7 +2550,7 @@ export function message(ws, { data, platform, msg }) {
 	// older adapter / binary / parse-miss, in which case a proto frame simply isn't
 	// recognized (a no-op fall-through to handleRpc, which returns false for it).
 	if (_maybeHandleProto(ws, msg, platform)) return;
-	_handleRpc(ws, data, platform, undefined, null);
+	_handleRpc(ws, data, platform, undefined, null, platform);
 }
 
 /**
@@ -2603,7 +2615,7 @@ export function createMessage(options) {
 		// not an RPC and never reaches handleRpc / onJsonMessage. Intercept it here so
 		// the signal works on the custom-hook (cluster / rate-limited) path too.
 		if (_maybeHandleProto(ws, forwardedMsg, p)) return;
-		const handled = _handleRpc(ws, data, p, hasRpcOpts ? rpcOpts : undefined, transformPlatform || null);
+		const handled = _handleRpc(ws, data, p, hasRpcOpts ? rpcOpts : undefined, transformPlatform || null, platform);
 		if (handled) return;
 		// A strict range mismatch contains custom JSON/plugin dispatch too. RPCs
 		// above receive their typed PROTOCOL_MISMATCH response; untyped custom
