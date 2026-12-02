@@ -24,7 +24,7 @@ Message patterns show the literal text the runtime prints. `<name>` stands for a
 
 | Stable ID | Runtime code | Event | Message prefix |
 |---|---|---|---|
-| [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](#realtime-err-deployment-capability) | `INTERNAL` | `deployment.capability.missing` | `[svelte-realtime] Required server capability is unavailable.` |
+| [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](#realtime-err-deployment-capability) | - | `deployment.capability.missing` | `[svelte-realtime] Required server capability is unavailable.` |
 | [`REALTIME-ERR-ALARM-STORE-CONTRACT`](#realtime-err-alarm-store-contract) | - | `alarm.store.incompatible` | `[svelte-realtime] configureAlarm: Redis and PostgreSQL alarm stores require svelte-adapter-uws-extensions 0.6.0-next.65 or later.` |
 | [`REALTIME-ERR-SMOOTH-CUSTOM-SHOT-CONFIG`](#realtime-err-smooth-custom-shot-config) | - | `smooth.custom-shot.invalid-config` | `[svelte-realtime] live.smooth() hitTest.resolveShot` |
 | [`REALTIME-ERR-SMOOTH-LEASE-ANSWER`](#realtime-err-smooth-lease-answer) | `INTERNAL` | `smooth.cluster.lease-answer-invalid` | `[svelte-realtime] live.smooth() cluster coordinator without ownershipVersion answered a lease call with neither true nor false` |
@@ -44,13 +44,13 @@ Message patterns show the literal text the runtime prints. `<name>` stands for a
 <a id="realtime-err-deployment-capability"></a>
 ### `REALTIME-ERR-DEPLOYMENT-CAPABILITY`
 
-- Runtime code: [`INTERNAL`](#live-error-internal)
+- Runtime code: none
 - Event: `deployment.capability.missing`
 - Message prefix: `[svelte-realtime] Required server capability is unavailable.`
 - Cause: A framework operation needs an adapter plugin, authority or coordinator method, or an active server platform. The message names the missing capability and the reason field identifies the configuration.
 - Consequence: The operation fails with its existing typed response (INTERNAL, or VALIDATION for live.push({ topic }) without requestTopic). The server reports each configuration reason once per loaded runtime.
 - Automatic recovery: The operation can succeed after the required capability is installed or initialized. Restart the server to load a replacement dependency or authority factory.
-- Next action: Follow the instruction in the message to install the supported adapter or coordinator, or to initialize the server platform before publishing.
+- Next action: Follow the instruction in the message to install the supported adapter or coordinator, or to initialize the server platform before publishing or pushing.
 - Runtime help: `docs/errors.md#realtime-err-deployment-capability`
 - Runtime sources: [`src/server/deployment-error.js`](../src/server/deployment-error.js)
 
@@ -449,7 +449,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Consequence: The `live.doc`, `live.smooth` or tenant publish call throws an INTERNAL LiveError, and the client receives it as RpcError INTERNAL. The document or smooth topic does not attach.
 - Automatic recovery: A failed plugin load is attempted again on the next call, and after a lease answer outside the contract the coordinator's next valid answer is used as usual. Version and wiring errors, an unknown `ownershipVersion` and a missing lease method persist until the deployment changes.
 - Next action: Upgrade svelte-adapter-uws to the version named in the message, fix the coordinator as the message says, or publish only after the realtime server is wired. Inside handlers, use `ctx.tenant(id).publish`.
-- Stable IDs: [`REALTIME-ERR-DEPLOYMENT-CAPABILITY`](#realtime-err-deployment-capability), [`REALTIME-ERR-SMOOTH-LEASE-ANSWER`](#realtime-err-smooth-lease-answer)
+- Stable IDs: [`REALTIME-ERR-SMOOTH-LEASE-ANSWER`](#realtime-err-smooth-lease-answer)
 - Message patterns: <code>Smooth cluster requires ownershipVersion: 1 and fenced lease methods; upgrade the coordinator to the SmoothCluster contract</code>; <code>[svelte-realtime] live.smooth() cluster coordinator without ownershipVersion answered a lease call with neither true nor false</code>; <code>live.doc() requires svelte-adapter-uws 0.6.0-next.25 or newer (the CRDT replica plugin is missing from the installed adapter)</code>; <code>live.smooth() maxCommandsPerTick requires an adapter with command drain limits; upgrade svelte-adapter-uws before enabling this option</code>; <code>live.smooth() onTick requires svelte-adapter-uws 0.6.0-next.47 or newer (the installed adapter authority has no server-entity surface)</code>; <code>live.smooth() requires svelte-adapter-uws 0.6.0-next.24 or newer (the smooth plugin is missing from the installed adapter)</code>; <code>live.tenant(...).publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.tenant(id).publish instead).</code>
 - Owning sources: [src/server.js](../src/server.js), [src/server/crdt.js](../src/server/crdt.js), [src/server/smooth.js](../src/server/smooth.js)
 
@@ -890,10 +890,10 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Severity: error
 - Delivered to: operational event sink
 - Message patterns: <code>[svelte-realtime] Required server capability is unavailable.</code>
-- Cause: The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, crdt-plugin, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.
-- Consequence: The operation returns its typed INTERNAL error. Requests with the same configuration fault share one operator report in this runtime.
+- Cause: The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, push-topic-platform, crdt-plugin, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.
+- Consequence: The operation returns its typed error (INTERNAL, or VALIDATION for live.push({ topic }) without requestTopic). Requests with the same configuration fault share one operator report in this runtime.
 - Automatic recovery: After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.
-- Next action: Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing.
+- Next action: Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing.
 - Owning sources: [src/server/deployment-error.js](../src/server/deployment-error.js)
 
 <a id="diagnostic-direct-call.fallback.used"></a>
