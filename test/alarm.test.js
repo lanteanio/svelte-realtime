@@ -8,6 +8,8 @@ import { live, configureAlarm, _resetAlarms } from '../src/server.js';
 import { _bindAlarmCtx, _pollAlarms } from '../src/server/alarm.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { state, registry } from '../src/server/state.js';
+import { ALARM_STORE_MIN_EXTENSIONS_VERSION } from '../src/error-registry.js';
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
@@ -435,25 +437,33 @@ describe('live.alarm', () => {
 	});
 
 	describe('fire-time visibility (ctx.alarm) + misfire policy', () => {
-
-
-		it.each(['memory', 'durable'])('waits for the wall deadline before a %s timer can fire', async (mode) => {
-			const store = memStore();
-			const claim = vi.spyOn(store, 'claim');
-			if (mode === 'durable') configureAlarm({ store });
-			let now = 100;
+		function createFakeTimers() {
 			const timers = [];
-			setRuntimeEnv({
-				clock: { wallEpoch: () => now },
-				timers: {
+			return {
+				timers,
+				env: {
 					set(callback, delay) {
-						const timer = { callback, delay };
+						const timer = { callback, delay, cleared: false };
 						timers.push(timer);
 						return timer;
 					},
-					clear() {}
+					clear(timer) {
+						if (!timer) return;
+						timer.cleared = true;
+						const index = timers.indexOf(timer);
+						if (index !== -1) timers.splice(index, 1);
+					}
 				}
-			});
+			};
+		}
+
+		it.each(['memory', 'durable'])('waits for the wall deadline before a %s timer can fire', async (mode) => {
+			const store = mode === 'durable' ? memStore() : null;
+			const claim = store ? vi.spyOn(store, 'claim') : null;
+			if (store) configureAlarm({ store });
+			let now = 100;
+			const { timers, env } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
 			try {
 				const fire = vi.fn();
 				const ctx = alarmCtx('room:clock', fire);
@@ -462,13 +472,140 @@ describe('live.alarm', () => {
 				now = 109;
 				await timers.shift().callback();
 				expect(fire).not.toHaveBeenCalled();
-				expect(claim).not.toHaveBeenCalled();
+				if (claim) expect(claim).not.toHaveBeenCalled();
 				expect(ctx.getAlarm()).toBe(110);
+				expect(timers).toHaveLength(1);
 				expect(timers[0].delay).toBe(1);
 				now = 110;
 				await timers.shift().callback();
 				expect(fire).toHaveBeenCalledTimes(1);
 				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at: 110, firedAt: 110, lateMs: 0, recovered: false });
+				expect(timers).toHaveLength(0);
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
+		it.each(['memory', 'durable'])('transient backward clock step recovers within a short bounded interval (%s mode)', async (mode) => {
+			const store = mode === 'durable' ? memStore() : null;
+			const claim = store ? vi.spyOn(store, 'claim') : null;
+			if (store) configureAlarm({ store });
+			const T = 10_000_000;
+			const at = T + 60_000;
+			let now = T;
+			const { timers, env } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
+			try {
+				const fire = vi.fn();
+				const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+				_bindAlarmCtx(ctx, { wireTopic: 'room:transient-step', onAlarm: fire, misfireMs: 5_000 });
+				await ctx.setAlarm(at);
+				expect(timers).toHaveLength(1);
+				expect(timers[0].delay).toBe(60_000);
+				// Wall clock steps back two hours before the deadline; initial timer wakes at T+60s.
+				now = at - 2 * 60 * 60 * 1000;
+				await timers.shift().callback();
+				expect(fire).not.toHaveBeenCalled();
+				if (claim) expect(claim).not.toHaveBeenCalled();
+				expect(timers).toHaveLength(1);
+				// Re-arm must be bounded (at most 1000 ms), NOT the 2-hour wall remainder.
+				expect(timers[0].delay).toBeGreaterThan(0);
+				expect(timers[0].delay).toBeLessThanOrEqual(1000);
+				// Another wake while still stepped back stays bounded.
+				now += timers[0].delay;
+				await timers.shift().callback();
+				expect(fire).not.toHaveBeenCalled();
+				expect(timers).toHaveLength(1);
+				expect(timers[0].delay).toBeLessThanOrEqual(1000);
+				// Clock is corrected back before the misfire window elapses (at T+62s).
+				now = at + 2_000;
+				await timers.shift().callback();
+				expect(fire).toHaveBeenCalledTimes(1);
+				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at, firedAt: at + 2_000, lateMs: 2_000, recovered: false });
+				expect(timers).toHaveLength(0);
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
+		it('timer path keeps observed dueAt when the wall clock steps back during durable claim', async () => {
+			const store = memStore();
+			const claimRow = store.claim.bind(store);
+			let now = 100;
+			vi.spyOn(store, 'claim').mockImplementationOnce((...args) => {
+				now = 95;
+				return claimRow(...args);
+			});
+			configureAlarm({ store });
+			const { timers, env } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
+			try {
+				const fire = vi.fn();
+				const ctx = alarmCtx('room:claim-step', fire);
+				await ctx.setAlarm(110);
+				now = 112;
+				await timers.shift().callback();
+				expect(fire).toHaveBeenCalledTimes(1);
+				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at: 110, firedAt: 112, lateMs: 2, recovered: false });
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
+		it.each(['memory', 'durable'])('deleteAlarm after an early wake clears the re-armed timer (%s mode)', async (mode) => {
+			const store = mode === 'durable' ? memStore() : null;
+			if (store) configureAlarm({ store });
+			let now = 100;
+			const { timers, env } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
+			try {
+				const fire = vi.fn();
+				const ctx = alarmCtx('room:early-cancel', fire);
+				await ctx.setAlarm(110);
+				now = 109;
+				await timers.shift().callback();
+				expect(timers).toHaveLength(1);
+				const rearmed = timers[0];
+				await ctx.deleteAlarm();
+				expect(rearmed.cleared).toBe(true);
+				expect(timers).toHaveLength(0);
+				expect(ctx.getAlarm()).toBeNull();
+				// Even if a stale callback reference runs after cancellation, it must not fire.
+				now = 120;
+				await rearmed.callback();
+				expect(fire).not.toHaveBeenCalled();
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
+		it.each(['memory', 'durable'])('setAlarm reschedule after an early wake clears the re-armed timer (%s mode)', async (mode) => {
+			const store = mode === 'durable' ? memStore() : null;
+			if (store) configureAlarm({ store });
+			let now = 100;
+			const { timers, env } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
+			try {
+				const fire = vi.fn();
+				const ctx = alarmCtx('room:early-resched', fire);
+				await ctx.setAlarm(110);
+				now = 109;
+				await timers.shift().callback();
+				expect(timers).toHaveLength(1);
+				const rearmed = timers[0];
+				await ctx.setAlarm(200);
+				expect(rearmed.cleared).toBe(true);
+				expect(timers).toHaveLength(1);
+				expect(timers[0].delay).toBe(91);
+				// Invoking the cleared timer at the old deadline must not fire.
+				now = 110;
+				await rearmed.callback();
+				expect(fire).not.toHaveBeenCalled();
+				// Advancing to the rescheduled deadline fires once with the new deadline.
+				now = 200;
+				await timers.shift().callback();
+				expect(fire).toHaveBeenCalledTimes(1);
+				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at: 200, firedAt: 200, lateMs: 0, recovered: false });
 				expect(timers).toHaveLength(0);
 			} finally {
 				resetRuntimeEnv();
@@ -614,15 +751,73 @@ describe('live.alarm', () => {
 	});
 
 	describe('configureAlarm validation', () => {
+		let diagnostics, restoreSink;
+		beforeEach(() => {
+			diagnostics = [];
+			restoreSink = setOperationalEventSink(record => diagnostics.push(record));
+		});
+		afterEach(() => restoreSink());
+
 		it('rejects a bad store / leader and requires at least one field', () => {
 			expect(() => configureAlarm({})).toThrow(/at least one/);
-			expect(() => configureAlarm({ store: {} })).toThrow(expect.objectContaining({
-				constructor: Error,
-				message: expect.stringMatching(/svelte-adapter-uws-extensions 0\.6\.0-next\.65.*store must implement nextGeneration.*\[REALTIME-ERR-ALARM-STORE-CONTRACT\]/)
+			let emptyErr;
+			try { configureAlarm({ store: {} }); } catch (e) { emptyErr = e; }
+			expect(emptyErr).toBeInstanceOf(Error);
+			expect(emptyErr.message).toMatch(/incompatible alarm store/);
+			expect(emptyErr.message).toMatch(/missing required method\(s\): nextGeneration, get, set, delete, claim, complete, fail/);
+			expect(emptyErr.message).toMatch(/missing operator-contract method\(s\): getExecution, executions, requeue/);
+			expect(emptyErr.message).toMatch(/\[REALTIME-ERR-ALARM-STORE-CONTRACT\]/);
+			expect(emptyErr.message).not.toContain('svelte-adapter-uws-extensions');
+			expect(diagnostics).toContainEqual(expect.objectContaining({
+				event: 'alarm.store.incompatible',
+				severity: 'error',
+				attributes: expect.objectContaining({
+					errorId: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
+					reason: 'missing-methods'
+				})
 			}));
 			expect(() => configureAlarm({ leader: 'x' })).toThrow(/leader must be a function/);
 			expect(() => configureAlarm(42)).toThrow(/object or null/);
 			expect(() => configureAlarm(null)).not.toThrow();
+		});
+
+		it('identifies an uncalled store factory or non-object store without extensions upgrade guidance', () => {
+			let fnErr;
+			try { configureAlarm({ store: () => memStore() }); } catch (e) { fnErr = e; }
+			expect(fnErr).toBeInstanceOf(Error);
+			expect(fnErr.message).toMatch(/got function \(call the store factory first\)/);
+			expect(fnErr.message).toMatch(/\[REALTIME-ERR-ALARM-STORE-CONTRACT\]/);
+			expect(fnErr.message).not.toContain('svelte-adapter-uws-extensions');
+			expect(diagnostics.at(-1)).toMatchObject({
+				event: 'alarm.store.incompatible',
+				attributes: { errorId: 'REALTIME-ERR-ALARM-STORE-CONTRACT', reason: 'not-an-object', receivedType: 'function', missing: [] }
+			});
+
+			let primErr;
+			try { configureAlarm({ store: 'redis' }); } catch (e) { primErr = e; }
+			expect(primErr).toBeInstanceOf(Error);
+			expect(primErr.message).toMatch(/got string/);
+			expect(primErr.message).not.toContain('svelte-adapter-uws-extensions');
+		});
+
+		it('includes the extensions minimum release only for legacy store shapes', () => {
+			const legacyTopicOnly = { set() {}, delete() {}, due() {} };
+			let topicErr;
+			try { configureAlarm({ store: legacyTopicOnly }); } catch (e) { topicErr = e; }
+			expect(topicErr.message).toContain(`svelte-adapter-uws-extensions ${ALARM_STORE_MIN_EXTENSIONS_VERSION}`);
+			expect(topicErr.message).toMatch(/missing required method\(s\): nextGeneration, get, claim, complete, fail/);
+			expect(topicErr.message).toMatch(/missing operator-contract method\(s\): getExecution, executions, requeue/);
+			expect(diagnostics.at(-1)).toMatchObject({
+				event: 'alarm.store.incompatible',
+				attributes: { reason: 'legacy-store' }
+			});
+
+			const legacyGenOnly = { nextGeneration() {}, get() {}, set() {}, delete() {}, due() {} };
+			let genErr;
+			try { configureAlarm({ store: legacyGenOnly }); } catch (e) { genErr = e; }
+			expect(genErr.message).toContain(`svelte-adapter-uws-extensions ${ALARM_STORE_MIN_EXTENSIONS_VERSION}`);
+			expect(genErr.message).toMatch(/missing required method\(s\): claim, complete, fail/);
+			expect(genErr.message).toMatch(/missing operator-contract method\(s\): getExecution, executions, requeue/);
 		});
 	});
 });

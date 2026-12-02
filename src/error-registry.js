@@ -15,6 +15,8 @@
  * @property {string} help Package-local help route.
  */
 
+export const ALARM_STORE_MIN_EXTENSIONS_VERSION = '0.6.0-next.65';
+
 export const REALTIME_ERROR_IDS = Object.freeze({
 	ALARM_STORE_CONTRACT: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
 	BREAKER_AROUND_SCOPED: 'REALTIME-ERR-BREAKER-AROUND-SCOPED',
@@ -53,11 +55,11 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		id: REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT,
 		code: null,
 		event: 'alarm.store.incompatible',
-		messagePrefix: '[svelte-realtime] configureAlarm: Redis and PostgreSQL alarm stores require svelte-adapter-uws-extensions 0.6.0-next.65 or later.',
-		cause: 'The supplied store is missing methods for generation-aware scheduling or retaining executions.',
-		consequence: 'configureAlarm throws before installing the supplied store.',
+		messagePrefix: '[svelte-realtime] configureAlarm: incompatible alarm store',
+		cause: 'configureAlarm({ store }) received a non-object value (such as an uncalled store factory) or a store object missing required scheduling/execution or operator-contract methods.',
+		consequence: 'configureAlarm emits alarm.store.incompatible and throws before installing the supplied store.',
 		automaticRecovery: 'Configuration must be retried with a compatible store.',
-		nextAction: 'For the Redis or PostgreSQL store, upgrade svelte-adapter-uws-extensions to 0.6.0-next.65 or later. For a custom store, implement the methods named in the error. Follow the [durable alarm migration](durable-alarms.md#migration) when upgrading existing rows.',
+		nextAction: `Pass a store object implementing every missing method named in the error (call a store factory first if a function was passed). If using a legacy Redis or PostgreSQL store from svelte-adapter-uws-extensions, upgrade to ${ALARM_STORE_MIN_EXTENSIONS_VERSION} or later and follow the [durable alarm migration](durable-alarms.md#migration).`,
 		sources: Object.freeze(['src/server/alarm.js']),
 		anchor: 'realtime-err-alarm-store-contract',
 		help: 'docs/errors.md#realtime-err-alarm-store-contract'

@@ -10,7 +10,7 @@
 // `live.idempotent({ store })` / `live.lock({ lock })`. A wired store also enables a
 // leader-gated recovery poll that re-fires alarms an instance left behind on restart.
 
-import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { REALTIME_ERROR_IDS, ALARM_STORE_MIN_EXTENSIONS_VERSION, realtimeErrorMessage } from '../error-registry.js';
 import { state, registry } from './state.js';
 import { _IS_DEV } from './env.js';
 import { wallEpoch, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
@@ -72,10 +72,38 @@ const _MAX_UNRESOLVED_WARNINGS = 256;
  */
 let _alarmStore = null;
 
-/** Recovery-poll cadence in ms (the leader sweeps `store.due(now)` this often). */
+const _REQUIRED_RUNTIME_STORE_METHODS = ['nextGeneration', 'get', 'set', 'delete', 'claim', 'complete', 'fail'];
+const _REQUIRED_OPERATOR_STORE_METHODS = ['getExecution', 'executions', 'requeue'];
+const _EXECUTION_RETENTION_STORE_METHODS = ['claim', 'complete', 'fail', 'getExecution', 'executions', 'requeue'];
+/** Upper bound on re-arm delay after an early timer wake so a transient backward clock step recovers promptly. */
+const _EARLY_WAKE_MAX_DELAY_MS = 1000;
 let _alarmPollMs = 15000;
 /** @type {any} */ let _alarmPollTimer = null;
 /** @type {any} */ let _alarmStartupTimer = null;
+
+/**
+ * Emit `alarm.store.incompatible` and throw the registered contract error.
+ * @param {string} detail
+ * @param {Record<string, any>} attributes
+ */
+function _rejectAlarmStore(detail, attributes) {
+	const message = realtimeErrorMessage(REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT, detail);
+	try {
+		emitOperationalEvent({
+			source: 'svelte-realtime',
+			component: 'server.alarm',
+			event: 'alarm.store.incompatible',
+			severity: 'error',
+			dataClass: 'code',
+			message: realtimeErrorMessage(REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT, detail),
+			attributes: {
+				errorId: REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT,
+				...attributes
+			}
+		});
+	} catch { /* Preserve the validation throw if the diagnostic sink fails. */ }
+	throw new Error(message);
+}
 
 /**
  * Optional leader gate (default null = every instance fires its own in-memory
@@ -111,26 +139,52 @@ export function configureAlarm(config) {
 		if (typeof config.pollMs !== 'number' || !Number.isFinite(config.pollMs) || config.pollMs < 1) {
 			throw new Error('[svelte-realtime] configureAlarm: pollMs must be a positive number');
 		}
-		_alarmPollMs = config.pollMs;
 	}
-	if (config.store !== undefined) {
-		if (config.store !== null && (typeof config.store !== 'object' || typeof config.store.set !== 'function' || typeof config.store.delete !== 'function' || typeof config.store.nextGeneration !== 'function' || typeof config.store.get !== 'function')) {
-			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT, ' The store must implement nextGeneration(topic), get(topic), set(topic, at, meta, generation) and delete(topic, generation).'));
+	if (config.store !== undefined && config.store !== null) {
+		if (typeof config.store === 'function') {
+			_rejectAlarmStore(' - expected a store object or null, got function (call the store factory first).', {
+				reason: 'not-an-object',
+				receivedType: 'function',
+				missing: []
+			});
 		}
-		if (config.store !== null && ['claim', 'complete', 'fail', 'getExecution', 'executions', 'requeue'].some(name => typeof config.store[name] !== 'function')) {
-			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT, ' The store must retain executions with claim, complete, fail, getExecution, executions and requeue.'));
+		if (typeof config.store !== 'object' || Array.isArray(config.store)) {
+			const receivedType = Array.isArray(config.store) ? 'array' : typeof config.store;
+			_rejectAlarmStore(' - expected a store object or null, got ' + receivedType + '.', {
+				reason: 'not-an-object',
+				receivedType,
+				missing: []
+			});
 		}
-		if (config.store !== null && config.store.due !== undefined && typeof config.store.due !== 'function') {
+		const missingRuntime = _REQUIRED_RUNTIME_STORE_METHODS.filter(name => typeof config.store[name] !== 'function');
+		const missingOperator = _REQUIRED_OPERATOR_STORE_METHODS.filter(name => typeof config.store[name] !== 'function');
+		if (missingRuntime.length > 0 || missingOperator.length > 0) {
+			const parts = [];
+			if (missingRuntime.length > 0) parts.push('missing required method(s): ' + missingRuntime.join(', '));
+			if (missingOperator.length > 0) parts.push('missing operator-contract method(s): ' + missingOperator.join(', ') + ' (required for execution inspection and explicit retry)');
+			const isLegacyStore = typeof config.store.set === 'function'
+				&& typeof config.store.delete === 'function'
+				&& _EXECUTION_RETENTION_STORE_METHODS.every(name => typeof config.store[name] !== 'function');
+			const upgradeHint = isLegacyStore
+				? ` Redis and PostgreSQL alarm stores require svelte-adapter-uws-extensions ${ALARM_STORE_MIN_EXTENSIONS_VERSION} or later.`
+				: '';
+			_rejectAlarmStore(' - ' + parts.join('; ') + '.' + upgradeHint, {
+				reason: isLegacyStore ? 'legacy-store' : 'missing-methods',
+				missing: [...missingRuntime, ...missingOperator]
+			});
+		}
+		if (config.store.due !== undefined && typeof config.store.due !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: store.due, when provided, must be a function due(nowMs)');
 		}
-		_alarmStore = config.store;
 	}
 	if (config.leader !== undefined) {
 		if (config.leader !== null && typeof config.leader !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: leader must be a function or null');
 		}
-		_alarmLeader = config.leader;
 	}
+	if (config.pollMs !== undefined) _alarmPollMs = config.pollMs;
+	if (config.store !== undefined) _alarmStore = config.store;
+	if (config.leader !== undefined) _alarmLeader = config.leader;
 	// (Re)start or stop the recovery poll to match the current store. A store with
 	// `due` polls; anything else does not (and a store without `due` warns once).
 	_clearAlarmPoll();
@@ -259,12 +313,12 @@ const _MAX_TIMER_DELAY_MS = 2147483647;
  * intent, not an error.
  * @returns {any} the timer handle
  */
-function _schedule(wireTopic, entry) {
+function _schedule(wireTopic, entry, maxDelay = _MAX_TIMER_DELAY_MS) {
 	const remaining = entry.at - wallEpoch();
-	const long = remaining > _MAX_TIMER_DELAY_MS;
+	const capped = remaining > maxDelay;
 	const timer = setTimer(
-		long ? () => _hop(wireTopic, entry) : () => _fire(wireTopic, entry),
-		long ? _MAX_TIMER_DELAY_MS : Math.max(0, remaining)
+		capped && maxDelay === _MAX_TIMER_DELAY_MS ? () => _hop(wireTopic, entry) : () => _fire(wireTopic, entry),
+		capped ? maxDelay : Math.max(0, remaining)
 	);
 	if (timer && timer.unref) timer.unref();
 	return timer;
@@ -327,8 +381,11 @@ async function _fireClaim(wireTopic, entry) {
 	if (_isShuttingDown() || _pending.get(wireTopic) !== entry) return;
 	const dueAt = wallEpoch();
 	if (dueAt < entry.at) {
-		// The timer can wake before the absolute wall-clock deadline.
-		entry.timer = _schedule(wireTopic, entry);
+		// The timer woke before the absolute wall-clock deadline (e.g. a backward
+		// wall-clock step). Bound the re-arm so a transient backward step that is
+		// corrected later fires within a short interval instead of sleeping for
+		// the full step size.
+		entry.timer = _schedule(wireTopic, entry, _EARLY_WAKE_MAX_DELAY_MS);
 		return;
 	}
 	if (_alarmLeader !== null && !entry.store) {

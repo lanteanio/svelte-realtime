@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { live, configureAlarm, _resetAlarms } from '../src/server.js';
 import { _bindAlarmCtx, _pollAlarms } from '../src/server/alarm.js';
+import { ALARM_STORE_MIN_EXTENSIONS_VERSION } from '../src/error-registry.js';
 import { state, registry } from '../src/server/state.js';
 import { _runShutdown, _resetLifecycle, inFlightCount } from '../src/server/lifecycle.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
@@ -42,11 +44,34 @@ describe('durable alarm execution retention', () => {
 		vi.useRealTimers();
 	});
 
-	it.each(['claim', 'complete', 'fail', 'getExecution', 'executions', 'requeue'])('rejects a store missing %s while retaining the prior valid configuration', async method => {
+	it.each(['nextGeneration', 'get', 'set', 'delete', 'claim', 'complete', 'fail', 'getExecution', 'executions', 'requeue'])('rejects a custom store missing %s, names it, emits alarm.store.incompatible, and retains the prior valid configuration', async method => {
 		const incomplete = { ...store }; delete incomplete[method];
-		expect(() => configureAlarm({ store: incomplete })).toThrow(/svelte-adapter-uws-extensions 0\.6\.0-next\.65.*must retain executions.*\[REALTIME-ERR-ALARM-STORE-CONTRACT\].*docs\/errors\.md#realtime-err-alarm-store-contract/);
+		let caught;
+		try { configureAlarm({ store: incomplete }); } catch (error) { caught = error; }
+		expect(caught).toBeInstanceOf(Error);
+		expect(caught.message).toMatch(/\[REALTIME-ERR-ALARM-STORE-CONTRACT\].*docs\/errors\.md#realtime-err-alarm-store-contract/);
+		expect(caught.message).toContain(method);
+		expect(caught.message).not.toContain('svelte-adapter-uws-extensions');
+		const isOperator = ['getExecution', 'executions', 'requeue'].includes(method);
+		if (isOperator) expect(caught.message).toMatch(/operator-contract method\(s\):.*required for execution inspection and explicit retry/);
+		else expect(caught.message).toMatch(/missing required method\(s\):/);
+		expect(diagnostics).toContainEqual(expect.objectContaining({
+			event: 'alarm.store.incompatible',
+			severity: 'error',
+			dataClass: 'code',
+			attributes: {
+				errorId: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
+				reason: 'missing-methods',
+				missing: [method]
+			}
+		}));
 		await ctx.setAlarm(10010); await vi.advanceTimersByTimeAsync(10);
 		expect(fired).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps docs/durable-alarms.md aligned with ALARM_STORE_MIN_EXTENSIONS_VERSION', () => {
+		const doc = readFileSync(new URL('../docs/durable-alarms.md', import.meta.url), 'utf8');
+		expect(doc).toContain(`\`svelte-adapter-uws-extensions\` ${ALARM_STORE_MIN_EXTENSIONS_VERSION}`);
 	});
 
 	it('exposes explicit non-durable alarm identity in memory mode', async () => {

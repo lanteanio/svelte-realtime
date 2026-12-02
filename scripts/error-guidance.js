@@ -5,6 +5,8 @@
 // runtime emits has an entry here, and refuses entries for codes or events the
 // runtime no longer emits. Fields are plain ASCII prose.
 
+import { ALARM_STORE_MIN_EXTENSIONS_VERSION } from '../src/error-registry.js';
+
 /** @typedef {{ cause: string, consequence: string, automaticRecovery: string, nextAction: string }} Guidance */
 
 /** @type {Readonly<Record<string, Readonly<Guidance>>>} */
@@ -318,6 +320,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		consequence: 'The alarm does not run. Its row is kept in the store unclaimed, so no data is lost, but the scheduled work is delayed until a compatible release handles it.',
 		automaticRecovery: 'Each later poll skips the row again. It runs automatically once a release that resolves it handles the poll. The event is logged once per id or path.',
 		nextAction: 'Restore or rename the stream that declares this alarm id, remove the duplicate id, or roll back to a compatible release. Check the `alarmId`, `path` and `reason` attributes.'
+	}),
+	'alarm.store.incompatible': Object.freeze({
+		cause: 'configureAlarm({ store }) received a non-object value (such as an uncalled store factory) or a store object missing one or more required scheduling/execution or operator-contract methods.',
+		consequence: 'configureAlarm throws before installing the store, leaving any previously configured alarm store intact.',
+		automaticRecovery: 'None. Configuration must be retried with a compatible store.',
+		nextAction: `Pass a store object implementing every missing method listed in the \`missing\` attribute (call a store factory first if \`reason\` is \`not-an-object\`). If using a legacy Redis or PostgreSQL store from svelte-adapter-uws-extensions, upgrade to ${ALARM_STORE_MIN_EXTENSIONS_VERSION} or later.`
 	}),
 	'breaker.open': Object.freeze({
 		cause: 'A `live.breaker` wrapper finds its breaker open: `guard()` throws `CircuitBrokenError`, or `isOpen()` returns true. This is logged once per open period.',
