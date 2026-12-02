@@ -2417,6 +2417,31 @@ export const summary = live.derived(['orders', 'inventory'], async () => {
 
 		expect(code).toContain('(...args)');
 	});
+
+	it('keeps a ctx-named first parameter on a live.derived source factory (matches server sourceFactory(...args))', () => {
+		setup({
+			'ctxparam.ts': [
+				"import { live } from 'svelte-realtime/server';",
+				'export const scoped = live.derived(',
+				'  (ctx: string) => ["src:" + ctx],',
+				'  async (liveCtx, ctx: string): Promise<string> => ctx',
+				');'
+			].join('\n')
+		});
+
+		const plugin = createPlugin();
+		plugin.buildStart();
+
+		const clientCode = plugin.load('\0live:ctxparam', { ssr: false });
+		expect(clientCode).toContain('__stream("ctxparam/scoped"');
+		expect(clientCode).toContain(', true)');
+
+		const ssrCode = plugin.load('\0live:ctxparam', { ssr: true });
+		expect(ssrCode).toContain('const _scoped = (...args) =>');
+
+		const dts = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
+		expect(dts).toMatch(/export const scoped: \(\(ctx: string\) => StreamStore<[^>]+>\) & \{ load\(/);
+	});
 });
 
 // - live.flag() client stubs and registry ------------------------------------

@@ -166,8 +166,8 @@ export function _extractStreamReturnType(source, name) {
  *  - `(...args) => topic` - dynamic (a rest first parameter takes ctx and
  *    every client arg)
  *
- * A `live.derived` source factory is called with the client args alone, so
- * there every parameter is a client arg unless the first is ctx-named.
+ * A `live.derived` source factory is called with the client args alone
+ * (`sourceFactory(...args)`), so every declared parameter is a client arg.
  *
  * @param {string} source
  * @param {string} name
@@ -192,7 +192,6 @@ export function _isDynamicExport(source, name, apiName) {
 	const params = _splitParams(sig.paramsStr);
 	if (params.length === 0) return false;
 	if (_isCtxFirstApi(apiName)) return params.length > 1 || _isRestParam(params[0]);
-	if (params.length === 1 && _isCtxParam(params[0])) return false;
 	return true;
 }
 
@@ -304,10 +303,9 @@ export function _extractDynamicFactoryParams(source, name, apiName) {
 		if (params.length > 0 && _isRestParam(params[0])) return fallback;
 		params.shift();
 	} else {
-		// A derived source factory gets the client args alone. A destructured
-		// first parameter has no safe name to emit.
+		// A derived source factory gets the client args alone (`sourceFactory(...args)`),
+		// never ctx. A destructured first parameter has no safe name to emit.
 		if (params.length > 0 && params[0].trim().startsWith('{')) return fallback;
-		if (params.length > 0 && _isCtxParam(params[0])) params.shift();
 	}
 	const cleanParams = _stripParamDefaults(params);
 	return cleanParams.length > 0 ? `(${cleanParams.join(', ')})` : '()';

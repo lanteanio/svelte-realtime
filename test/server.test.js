@@ -10375,7 +10375,7 @@ describe('topic function ctx handling', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/noctx', id: 'tn1', args: ['board42'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(response.topic).toBeUndefined();
@@ -10399,7 +10399,7 @@ describe('topic function ctx handling', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/ctxonly', id: 'tc1', args: [], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('user:u5');
@@ -10425,7 +10425,7 @@ describe('topic function ctx handling', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/ctxargs', id: 'ta1', args: ['lobby'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('room:lobby');
@@ -10449,7 +10449,7 @@ describe('topic function ctx handling', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/roomdef/__data', id: 'rd1', args: ['myroom'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('room:myroom');
@@ -10473,7 +10473,7 @@ describe('topic function ctx handling', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/channel', id: 'ch1', args: ['doc99'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(response.topic).toBeUndefined();
@@ -10613,13 +10613,13 @@ describe('room action rate-limit isolation', () => {
 		const platform = mockPlatform();
 
 		// Call actionA - should succeed (first call)
-		handleRpc(ws, toArrayBuffer({ rpc: 'rlroom/r1/__action/actionA', id: 'rla1', args: [] }), platform);
-		await new Promise((r) => setTimeout(r, 10));
+		handleRpc(ws, toArrayBuffer({ rpc: 'rlroom/r1/__action/actionA', id: 'rla1', args: ['r1'] }), platform);
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThanOrEqual(1));
 		expect(platform.sent[0]?.data.ok).toBe(true);
 
 		// Call actionB - should ALSO succeed (different action, different bucket)
-		handleRpc(ws, toArrayBuffer({ rpc: 'rlroom/r1/__action/actionB', id: 'rla2', args: [] }), platform);
-		await new Promise((r) => setTimeout(r, 10));
+		handleRpc(ws, toArrayBuffer({ rpc: 'rlroom/r1/__action/actionB', id: 'rla2', args: ['r1'] }), platform);
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThanOrEqual(2));
 		expect(platform.sent[1]?.data.ok).toBe(true);
 	});
 });
@@ -10644,7 +10644,7 @@ describe('topic fn first parameter with a default or rest', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/defnoctx', id: 'dn1', args: ['arena'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(response.topic).toBeUndefined();
@@ -10668,7 +10668,7 @@ describe('topic fn first parameter with a default or rest', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/restnoctx', id: 'rn1', args: ['a', 'b'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('path:a/b');
@@ -10691,7 +10691,7 @@ describe('topic fn first parameter with a default or rest', () => {
 		const data = toArrayBuffer({ rpc: 'topicfn/defchannel', id: 'dch1', args: ['draft'], stream: true });
 		handleRpc(ws, data, platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(response.topic).toBeUndefined();
@@ -10905,7 +10905,7 @@ describe('ctx alias and destructured topic params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/alias', id: 'al1', args: ['room7', 'extra', { user: { id: 'victim' } }], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('alias:room7');
@@ -10926,14 +10926,14 @@ describe('ctx alias and destructured topic params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/destr', id: 'ds1', args: ['room8'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('destr:room8');
 		expect(receivedUser.id).toBe('u9');
 	});
 
-	it('a lone destructured parameter is ctx, so a client object cannot fill it', async () => {
+	it('a lone destructured parameter is ctx, so a client object cannot fill it and undefined segment is refused', async () => {
 		let receivedArg;
 		const stream = live.stream(
 			({ roomId }) => { receivedArg = roomId; return 'room:' + roomId; },
@@ -10946,10 +10946,10 @@ describe('ctx alias and destructured topic params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/destrnoctx', id: 'dnc1', args: [{ roomId: 'abc' }], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
-		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('room:undefined');
+		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(response.topic).toBeUndefined();
 		expect(receivedArg).toBeUndefined();
 	});
 
@@ -10968,7 +10968,7 @@ describe('ctx alias and destructured topic params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/defdestrctx', id: 'ddc1', args: ['lobby'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('dctx:lobby');
@@ -10990,7 +10990,7 @@ describe('ctx alias and destructured topic params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/defdestrch', id: 'ddc2', args: ['draft'], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
 		expect(response.ok).toBe(true);
 		expect(response.topic).toBe('cdctx:draft');
@@ -10998,7 +10998,7 @@ describe('ctx alias and destructured topic params', () => {
 		expect(receivedDoc).toBe('draft');
 	});
 
-	it('a lone destructured parameter with ctx-like names reads ctx, not the client payload', async () => {
+	it('a lone destructured parameter with ctx-like names reads ctx and refuses the unresolved undefined segment', async () => {
 		let receivedUser, receivedRoom;
 		const stream = live.stream(
 			({ user, roomId }) => { receivedUser = user; receivedRoom = roomId; return 'mixed:' + roomId; },
@@ -11011,10 +11011,10 @@ describe('ctx alias and destructured topic params', () => {
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'topicfn/mixeddestr', id: 'md1', args: [{ user: 'alice', roomId: 'r1' }], stream: true }), platform);
 
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.waitFor(() => expect(platform.sent.length).toBeGreaterThan(0));
 		const response = platform.sent[0]?.data;
-		expect(response.ok).toBe(true);
-		expect(response.topic).toBe('mixed:undefined');
+		expect(response).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(response.topic).toBeUndefined();
 		expect(receivedUser.id).toBe('u1');
 		expect(receivedRoom).toBeUndefined();
 	});

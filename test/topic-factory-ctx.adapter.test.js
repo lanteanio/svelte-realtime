@@ -139,14 +139,33 @@ describe('a factory written without ctx', () => {
 	});
 });
 
-describe('a resolved topic with an interpolated undefined', () => {
-	it('warns once per stream in development', async () => {
-		const warnings = [];
-		vi.spyOn(console, 'warn').mockImplementation((...args) => { warnings.push(args.map(String).join(' ')); });
+describe('a resolved topic with an interpolated undefined or NaN segment', () => {
+	it('refuses a missing client argument with INVALID_REQUEST and no server fault report', async () => {
 		await start({ 'room/missing': api.live.stream((ctx, roomId) => 'room:' + roomId, async () => []) });
 		const client = await connect(victim);
-		expect(await client.subscribe('room/missing', [])).toMatchObject({ ok: true, topic: 'room:undefined' });
-		expect(await client.subscribe('room/missing', [])).toMatchObject({ ok: true });
-		expect(warnings.filter((line) => line.includes('resolved a topic containing undefined'))).toHaveLength(1);
+		expect(await client.subscribe('room/missing', [])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(JSON.stringify(events)).not.toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+	});
+
+	it('refuses legacy destructured and numeric-coercion factories with INTERNAL_ERROR and reports once per declaration', async () => {
+		await start({
+			'room/destr': api.live.stream(({ roomId }) => 'room:' + roomId, async () => []),
+			'board/num': api.live.stream((id) => 'b:' + Number(id), async () => [])
+		});
+		const client = await connect(victim);
+
+		expect(await client.subscribe('room/destr', [{ roomId: 'r1' }])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(await client.subscribe('room/destr', [{ roomId: 'r2' }])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		const destrReports = events.filter((e) => e.event === 'rpc.execution.non-live-error' && e.attributes?.path === 'room/destr');
+		expect(destrReports).toHaveLength(1);
+		expect(JSON.stringify(destrReports[0])).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+		expect(JSON.stringify(destrReports[0])).toContain('"undefined" segment');
+
+		expect(await client.subscribe('board/num', [42])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(await client.subscribe('board/num', ['99'])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		const numReports = events.filter((e) => e.event === 'rpc.execution.non-live-error' && e.attributes?.path === 'board/num');
+		expect(numReports).toHaveLength(1);
+		expect(JSON.stringify(numReports[0])).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+		expect(JSON.stringify(numReports[0])).toContain('"NaN" segment');
 	});
 });

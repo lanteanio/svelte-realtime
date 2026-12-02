@@ -851,9 +851,9 @@ export const _guard = guard(
 
 ## Dynamic topics
 
-Use a function instead of a string as the first argument to `live.stream()` for per-entity streams. The client-side stub becomes a factory function - call it with arguments to get a cached store for that entity. The function is always called as `(ctx, ...args)`: its first parameter is ctx however it is named or destructured, and the client arguments start at the second. A function written for a client argument alone, such as `(id) => 'feed:' + id` or `(id) => id`, refuses every subscribe; a destructured first parameter reads fields from ctx.
+Use a function instead of a string as the first argument to `live.stream()` for per-user or per-entity streams. The function is always called as `(ctx, ...args)`: its first parameter is ctx however it is named or destructured, and client arguments start at the second. A function written for client arguments alone, such as `(id) => 'feed:' + id`, `({ roomId }) => 'room:' + roomId`, or `(id) => 'b:' + Number(id)`, resolves an invalid topic and refuses every subscribe in development and production.
 
-> **The first argument's shape decides the client export.** If the first argument is a string, the export is a Svelte store and you read it as `messages.current`. If the first argument is a function, the export is a factory that returns a store, and you must call it first: `const messages = roomMessages(data.roomId); ... messages.current`. Forgetting the call gives `Svelte error: store_invalid_shape - 'roomMessages' is not a store with a 'subscribe' method` during SSR. If the topic does not depend on arguments, prefer the string form.
+> **The first argument's shape decides the client export.** A string topic or a zero- or one-parameter topic function (`() => ...`, `(ctx) => ...`, `(c) => ...`, `({ user }) => ...`) exports a plain Svelte store that you read as `messages.current` (calling it as `inbox()` gives a TypeScript type error or a JavaScript runtime `TypeError`). A function taking client arguments after ctx (`(ctx, roomId) => ...` or `(...args) => ...`) exports a factory that you must call first: `const messages = roomMessages(data.roomId); ... messages.current` - forgetting the call gives `Svelte error: store_invalid_shape` during SSR.
 
 ```js
 // src/live/rooms.js

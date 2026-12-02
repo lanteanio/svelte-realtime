@@ -2472,7 +2472,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 			// swallowed - a best-effort label for onError.
 			try {
 				const rawTopic = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
-				topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, args) : rawTopic;
+				topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, args, false) : rawTopic;
 			} catch {}
 			try {
 				_assertRegistrationRevision(registrationRevision);

@@ -283,31 +283,58 @@ export function _resetCapsForTest() {
 /** @type {Set<Function>} Streams with onUnsubscribe hooks (for iterating static matches in close) */
 const _streamsWithUnsubscribe = new Set();
 
-/** Factories already warned about a resolved topic with "undefined" in it. */
-const _undefinedTopicWarned = new WeakSet();
+/** Topic factories that have already reported REALTIME-ERR-TOPIC-FACTORY-CTX. */
+const _topicFactoryFaultReported = new WeakSet();
+
+const _UNDEFINED_SEGMENT_RE = /(^|[^\w$])undefined([^\w$]|$)/;
+const _NAN_SEGMENT_RE = /(^|[^\w$])NaN([^\w$]|$)/;
 
 /**
- * Call a stream or channel topic factory. A factory is always called as
- * `fn(ctx, ...args)`: nothing in the client's frame (how many arguments, of
- * what kind) and nothing about the factory (what its first parameter is
- * called, which a minified build renames) changes what sits in the ctx slot.
- * Arguments beyond the factory's parameters are ignored, as JavaScript does,
- * so a loader may take more stream arguments than its topic factory.
+ * Refuse a server-blamed topic-factory fault with `INTERNAL_ERROR`, reporting
+ * `REALTIME-ERR-TOPIC-FACTORY-CTX` through `rpc.execution.non-live-error` at
+ * most once per factory declaration so steady traffic cannot flood server logs.
  *
- * A topic containing "[object Object]" is refused. With only primitive client
- * arguments the object came from ctx: a factory written for the client
- * arguments alone, a deployment fault reported on the server with a
- * registered error. With an object client argument it is a client error.
+ * @param {Function} fn
+ * @param {string} detail
+ * @param {boolean} report
+ * @returns {never}
+ */
+function _throwTopicFactoryFault(fn, detail, report) {
+	if (report && !_topicFactoryFaultReported.has(fn)) {
+		_topicFactoryFaultReported.add(fn);
+		throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX, detail));
+	}
+	throw new LiveError('INTERNAL_ERROR', 'Internal server error');
+}
+
+/**
+ * Call a topic factory (`live.stream`, `live.channel`, `live.room`,
+ * `live.multiplayer`, `live.doc`/`live.map`/`live.array`, `live.smooth`). A
+ * factory is always called as `fn(ctx, ...args)`: nothing in the client's
+ * frame (how many arguments, of what kind) and nothing about the factory (what
+ * its first parameter is called, which a minified build renames) changes what
+ * sits in the ctx slot. Arguments beyond the factory's parameters are ignored,
+ * as JavaScript does, so a loader may take more stream arguments than its
+ * topic factory.
+ *
+ * Returning `ctx` directly or resolving a topic with `"[object Object]"`, a
+ * standalone `"undefined"` segment, or a standalone `"NaN"` segment is refused
+ * in both development and production. When the bad segment comes from client
+ * input (missing required argument, object/bad-value argument), the client
+ * receives `INVALID_REQUEST` with no server fault report; otherwise the fault
+ * belongs to the factory declaration and answers `INTERNAL_ERROR`, reporting
+ * `REALTIME-ERR-TOPIC-FACTORY-CTX` once per declaration.
  *
  * @param {Function} fn
  * @param {any} ctx
  * @param {any[]} args
+ * @param {boolean} [report]
  * @returns {any}
  */
-function _callTopicFn(fn, ctx, args) {
+function _callTopicFn(fn, ctx, args, report = true) {
 	const result = fn(ctx, ...args);
 	if (result === ctx && ctx !== null && typeof ctx === 'object') {
-		throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX, '; write it as (ctx, ...args) => topic'));
+		_throwTopicFactoryFault(fn, '; the factory returned ctx instead of a string; write it as (ctx, ...args) => topic', report);
 	}
 	if (typeof result !== 'string') {
 		throw new LiveError('INVALID_REQUEST',
@@ -322,11 +349,42 @@ function _callTopicFn(fn, ctx, args) {
 				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 			}
 		}
-		throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX, '; write it as (ctx, ...args) => topic'));
+		_throwTopicFactoryFault(fn, '; resolved topic contains "[object Object]"; write it as (ctx, ...args) => topic', report);
 	}
-	if (_IS_DEV && !_undefinedTopicWarned.has(fn) && /(^|[^\w$])undefined([^\w$]|$)/.test(result)) {
-		_undefinedTopicWarned.add(fn);
-		console.warn('[svelte-realtime] A stream topic factory resolved a topic containing undefined. A topic factory is called as (ctx, ...args): its first parameter is ctx and the client arguments start at the second.\n  See: https://svti.me/streams');
+	if (result.includes('undefined') && _UNDEFINED_SEGMENT_RE.test(result)) {
+		if (fn.length >= 2 && args.length < fn.length - 1) {
+			throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+		}
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if (arg === undefined ||
+				(typeof arg === 'string' && arg.includes('undefined')) ||
+				(fn.length >= 2 && (arg === null || typeof arg === 'object'))) {
+				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+			}
+		}
+		_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; write it as (ctx, ...args) => topic', report);
+	}
+	if (result.includes('NaN') && _NAN_SEGMENT_RE.test(result)) {
+		if (fn.length >= 2 && args.length < fn.length - 1) {
+			throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+		}
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if ((typeof arg === 'number' && Number.isNaN(arg)) ||
+				(typeof arg === 'string' && arg.includes('NaN')) ||
+				(fn.length >= 2 && (
+					arg === null ||
+					arg === undefined ||
+					typeof arg === 'boolean' ||
+					typeof arg === 'object' ||
+					typeof arg === 'function' ||
+					(typeof arg === 'string' && (arg.trim() === '' || Number.isNaN(Number(arg))))
+				))) {
+				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+			}
+		}
+		_throwTopicFactoryFault(fn, '; resolved topic contains a "NaN" segment; write it as (ctx, ...args) => topic', report);
 	}
 	return result;
 }
