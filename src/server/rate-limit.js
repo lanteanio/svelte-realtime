@@ -127,6 +127,16 @@ const _liveRateLimit = function rateLimit(config, fn) {
 	const keyFn = config.key || ((ctx) => _getIdentityKey(ctx));
 
 	const wrapper = async function rateLimitedWrapper(ctx, ...args) {
+		const userKey = keyFn(ctx);
+		// Tenant-scope the bucket so a custom `key` resolver that returns a
+		// tenant-ambiguous value cannot let one tenant spend (or evade) another's
+		// limit. Null tenant -> unchanged. The default identity key is already
+		// per-user, so this is a fairness/consistency guard more than a leak fix.
+		const bucketKey = _tenantKey(ctx.tenantId, /** @type {any} */ (wrapper).__rateLimitPath + '\0' + userKey);
+		// Refund any registry pre-charge only after keyFn(ctx) succeeds (so a
+		// throwing custom key resolver keeps the pre-charge and stays bounded),
+		// and before consuming the inner bucket (so deleting an empty pre-charge
+		// bucket frees its _RATE_LIMIT_MAX slot first).
 		if (ctx !== null && typeof ctx === 'object') {
 			const pre = /** @type {any} */ (ctx)[_REG_PRECHARGED];
 			if (pre && !pre.refunded) {
@@ -141,12 +151,6 @@ const _liveRateLimit = function rateLimit(config, fn) {
 				}
 			}
 		}
-		const userKey = keyFn(ctx);
-		// Tenant-scope the bucket so a custom `key` resolver that returns a
-		// tenant-ambiguous value cannot let one tenant spend (or evade) another's
-		// limit. Null tenant -> unchanged. The default identity key is already
-		// per-user, so this is a fairness/consistency guard more than a leak fix.
-		const bucketKey = _tenantKey(ctx.tenantId, /** @type {any} */ (wrapper).__rateLimitPath + '\0' + userKey);
 		const result = _consumeRateLimitBucket(bucketKey, points, windowMs);
 		if (!result.ok) {
 			const err = new LiveError('RATE_LIMITED', 'Too many requests');
@@ -239,9 +243,9 @@ const _liveRateLimits = function rateLimits(config) {
 /**
  * Resolve the registry-level rate-limit rule for a given path, or null if none.
  * Returns null if the path is exempt OR no default/override is configured.
- * Caller is responsible for skipping when the handler has its own per-handler
- * rate-limit wrapper anywhere in its chain (`fn.__rateLimitedChain`, recorded
- * at registration).
+ * Caller (`_checkRegistryRateLimit`) bypasses this when `live.rateLimit(...)`
+ * is outermost (`fn.__isRateLimited`) and uses a pre-charge bucket when a
+ * per-handler limiter sits below another wrapper (`fn.__rateLimitedChain`).
  * @param {string} path
  * @returns {{ points: number, window: number } | null}
  */
@@ -259,7 +263,8 @@ export function _resolveRegistryRateLimit(path) {
  * outermost wrapper (`fn.__isRateLimited`) or `path` is exempt. When a
  * per-handler `live.rateLimit(...)` sits below another wrapper
  * (`fn.__rateLimitedChain` with `!fn.__isRateLimited`), pre-charges a separate
- * `__reg` bucket that the inner limiter refunds on entry, so calls refused or
+ * `@reg` bucket (using `@`, which is forbidden in both tenant ids and RPC
+ * paths) that the inner limiter refunds on entry, so calls refused or
  * short-circuited by an outer wrapper remain bounded while admitted calls are
  * charged once by the inner limiter. Returns `null` when admitted, or the
  * retry-after milliseconds when limited.
@@ -274,7 +279,7 @@ export function _checkRegistryRateLimit(fn, path, ctx) {
 	if (!rule) return null;
 	const userKey = _getIdentityKey(ctx);
 	if (fn.__rateLimitedChain) {
-		const regKey = _tenantKey(ctx.tenantId, '__reg\0' + path + '\0' + userKey);
+		const regKey = _tenantKey(ctx.tenantId, '@reg\0' + path + '\0' + userKey);
 		const result = _consumeRateLimitBucket(regKey, rule.points, rule.window);
 		if (!result.ok) return result.retryAfter ?? 0;
 		if (ctx !== null && typeof ctx === 'object') {

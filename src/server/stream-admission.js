@@ -47,6 +47,7 @@ export function _takeStreamAdmission(ctx, owner, args) {
 	const recorded = byOwner.get(owner);
 	if (recorded === undefined) return false;
 	byOwner.delete(owner);
+	if (byOwner.size === 0 && _admissions.delete(ctx)) _active--;
 	if (recorded.length !== args.length) return false;
 	for (let i = 0; i < args.length; i++) {
 		if (recorded[i] !== args[i]) return false;

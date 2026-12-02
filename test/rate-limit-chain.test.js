@@ -63,8 +63,8 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 			expect(await admin.call('admin/action')).toBe('ok');
 		}
 		await expect(admin.call('admin/action')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
-		// Empty __reg pre-charge bucket was removed on refund for the admitted admin.
-		expect([..._rateLimits.keys()].some(k => k.includes('__reg\0admin/action\0admin-1'))).toBe(false);
+		// Empty @reg pre-charge bucket was removed on refund for the admitted admin.
+		expect([..._rateLimits.keys()].some(k => k.includes('@reg\0admin/action\0admin-1'))).toBe(false);
 	});
 
 	it('caps concurrent async bursts rejected by live.scoped above live.rateLimit', async () => {
@@ -168,7 +168,7 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 		}
 	});
 
-	it('purges pre-charged __reg buckets for a forgotten tenant user', async () => {
+	it('purges pre-charged @reg buckets for a forgotten tenant user', async () => {
 		_setTenantResolver(u => u?.org ?? null);
 		live.rateLimits({ default: { points: 2, window: 60_000 } });
 		env.register('t', {
@@ -190,7 +190,117 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 		await expect(uB.call('t/act')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
 	});
 
-	it('clears stream admission tracking cleanly when a subscribe settles', () => {
+	it('isolates unscoped @reg pre-charge buckets from a tenant named __reg and keeps forget scoped', async () => {
+		_setTenantResolver(u => u?.org ?? null);
+		live.rateLimits({ default: { points: 2, window: 60_000 } });
+		env.register('iso', {
+			act: live.scoped(ctx => ctx.user?.org === '__reg', live.rateLimit({ points: 4, window: 60_000 }, async () => 'ok'))
+		});
+
+		const unscoped = env.connect({ id: 'u1', org: null });
+		const regTenant = env.connect({ id: 'u1', org: '__reg' });
+
+		// Unscoped user exhausts the default pre-charge bucket (2 refusals -> RATE_LIMITED).
+		await expect(unscoped.call('iso/act')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(unscoped.call('iso/act')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(unscoped.call('iso/act')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+
+		// Tenant '__reg' user 'u1' is completely unaffected and gets all 4 inner points.
+		for (let i = 0; i < 4; i++) expect(await regTenant.call('iso/act')).toBe('ok');
+		await expect(regTenant.call('iso/act')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+
+		// Forgetting tenant '__reg' must NOT erase unscoped user u1's pre-charge bucket.
+		await live.forget('u1', { tenantId: '__reg' });
+		await expect(unscoped.call('iso/act')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		expect(await regTenant.call('iso/act')).toBe('ok');
+	});
+
+	it('keeps pre-charge when a custom inner key resolver throws, and charges once when it succeeds', async () => {
+		live.rateLimits({ default: { points: 2, window: 60_000 } });
+		env.register('keyfn', {
+			act: live.scoped(
+				() => true,
+				live.rateLimit({ points: 4, window: 60_000, key: ctx => ctx.user.orgKey.trim() }, async () => 'ok')
+			)
+		});
+
+		// Missing orgKey makes keyFn throw -> pre-charge is NOT refunded, capped at 2.
+		const broken = env.connect({ id: 'u-broken' });
+		await expect(broken.call('keyfn/act')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+		await expect(broken.call('keyfn/act')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+		await expect(broken.call('keyfn/act')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+
+		// Valid orgKey refunds pre-charge and uses custom key bucket (4 calls).
+		const valid = env.connect({ id: 'u-valid', orgKey: ' org-1 ' });
+		for (let i = 0; i < 4; i++) expect(await valid.call('keyfn/act')).toBe('ok');
+		await expect(valid.call('keyfn/act')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+	});
+
+	it('handles live.idempotent cache hits, lock ctx clones, stacked inner limiters, binary RPC, and window rotation refunds', async () => {
+		live.rateLimits({ default: { points: 2, window: 60_000 } });
+		let runs = 0;
+		env.register('edge', {
+			idem: live.idempotent({ keyFrom: (_ctx, k) => k }, live.rateLimit({ points: 4, window: 60_000 }, async () => ++runs)),
+			lockClone: live.lock({ key: 'lk', maxExecutionMs: 5000 }, live.rateLimit({ points: 4, window: 60_000 }, async () => 'cloned')),
+			stacked: live.scoped(
+				() => true,
+				live.rateLimit({ points: 5, window: 60_000, key: () => 'k1' }, live.rateLimit({ points: 3, window: 60_000, key: () => 'k2' }, async () => 'stacked'))
+			),
+			bin: live.binary(live.scoped(ctx => ctx.user?.role === 'admin', live.rateLimit({ points: 4, window: 60_000 }, async (_ctx, buf) => buf.byteLength)))
+		});
+
+		// Idempotent: fresh calls reach inner limiter (4 allowed); replayed cache hits stay bounded by registry default (2).
+		const cIdem = env.connect({ id: 'u-idem' });
+		expect(await cIdem.call('edge/idem', 'k1')).toBe(1);
+		expect(await cIdem.call('edge/idem', 'k1')).toBe(1); // replay 1 -> charged to @reg
+		expect(await cIdem.call('edge/idem', 'k1')).toBe(1); // replay 2 -> charged to @reg
+		await expect(cIdem.call('edge/idem', 'k1')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+
+		// Lock with maxExecutionMs clones ctx via { ...ctx }; symbol refund still works so all 4 calls succeed.
+		const cLock = env.connect({ id: 'u-lock-clone' });
+		for (let i = 0; i < 4; i++) expect(await cLock.call('edge/lockClone')).toBe('cloned');
+		await expect(cLock.call('edge/lockClone')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+
+		// Stacked inner limiters refund @reg exactly once (no double decrement) and enforce inner limit 3.
+		const cStack = env.connect({ id: 'u-stack' });
+		for (let i = 0; i < 3; i++) expect(await cStack.call('edge/stacked')).toBe('stacked');
+		await expect(cStack.call('edge/stacked')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+
+		// Binary RPC (0x00) enforces registry pre-charge on refused live.scoped and refunds for admitted admin.
+		const bGuest = env.connect({ id: 'u-bguest', role: 'guest' });
+		await expect(bGuest.binary('edge/bin', new Uint8Array([1, 2]))).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(bGuest.binary('edge/bin', new Uint8Array([1, 2]))).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(bGuest.binary('edge/bin', new Uint8Array([1, 2]))).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		const bAdmin = env.connect({ id: 'u-badmin', role: 'admin' });
+		for (let i = 0; i < 4; i++) expect(await bAdmin.binary('edge/bin', new Uint8Array([1, 2, 3]))).toBe(3);
+		await expect(bAdmin.binary('edge/bin', new Uint8Array([1, 2, 3]))).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+	});
+
+	it('refunds a pre-charged slot cleanly across a single window rotation', async () => {
+		vi.useFakeTimers();
+		live.rateLimits({ default: { points: 2, window: 1000 } });
+		const resolvers = [];
+		env.register('rot', {
+			act: live.scoped(
+				() => new Promise(r => { resolvers.push(() => r(true)); }),
+				live.rateLimit({ points: 5, window: 1000 }, async () => 'ok')
+			)
+		});
+
+		const client = env.connect({ id: 'u-rot' });
+		const p1 = client.call('rot/act');
+		await vi.advanceTimersByTimeAsync(1100);
+		// Second call rotates windowStart += 1000 while p1 is still awaiting the predicate.
+		const p2 = client.call('rot/act');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(resolvers).toHaveLength(2);
+		resolvers[0]();
+		resolvers[1]();
+		await Promise.all([p1, p2]);
+		expect([..._rateLimits.keys()].some(k => k.includes('@reg\0rot/act\0u-rot'))).toBe(false);
+	});
+
+	it('clears stream admission tracking immediately once all admissions for ctx are taken', () => {
 		const ctx = {};
 		const owner = () => {};
 		const args = ['a'];

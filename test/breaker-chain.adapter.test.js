@@ -3,9 +3,9 @@
 // registration stamps the RPC path onto rate-limit and idempotency layers
 // inside a breaker, the route record reads the options of the live() function
 // it wraps, and a deprecation or volatile marker below it is found. The
-// registry default limiter skips a handler with a limiter anywhere in its
-// chain, so a call is charged once. Driven through the adapter's real test
-// server.
+// registry default limiter bypasses an outermost limiter and pre-charges an
+// inner limiter so calls rejected above it stay bounded while admitted calls
+// are charged once. Driven through the adapter's real test server.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
@@ -170,8 +170,7 @@ describe('the live.rateLimits registry default with a limiter inside the chain',
 		let scopedCalls = 0;
 		let schemaCalls = 0;
 		const rejectingSchema = { '~standard': { version: 1, vendor: 'test', validate: () => { schemaCalls++; return { issues: [{ message: 'bad' }] }; } } };
-		const open = circuit({ failureThreshold: 1 });
-		try { await open.guard(async () => { throw new Error('trip'); }); } catch {}
+		const open = { isOpen: () => true };
 
 		api.live.rateLimits({ default: { points: 2, window: 60000 } });
 		await start({
