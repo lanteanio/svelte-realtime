@@ -154,14 +154,14 @@ Create `src/hooks.ws.js`. This local-only demo accepts every connection with a f
 
 ```js
 // src/hooks.ws.js
-export { message, close, unsubscribe } from 'svelte-realtime/server';
-
+import { realtime } from 'svelte-realtime/server';
+export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 export function upgrade() {
   return { id: crypto.randomUUID() };
 }
 ```
 
-`message` routes RPC and streams; without it, requests time out. `unsubscribe` releases stream bookkeeping when a view leaves; without it, state lasts until disconnect. `close` releases connection state on disconnect; omitting it leaks that state.
+`init` arms strict wire-subscribe authorization at startup (`open` arms each connection); `message` routes RPC and streams; `unsubscribe` and `close` release stream and connection state; `shutdown` drains in-flight work.
 
 > **This file is required.** The Vite plugin will warn at startup if it finds live modules in `src/live/` but no `src/hooks.ws.js` (or `.ts`). Without it, WebSocket messages have nothing on the server side to route them, and all RPC calls will silently time out. TypeScript apps can [declare the connection user type once](docs/user-types.md) for all live handlers and guards.
 
@@ -1714,8 +1714,8 @@ Browser clients authenticate via cookies set during login. Native clients typica
 
 ```js
 // src/hooks.ws.js
-export { message, close, unsubscribe } from 'svelte-realtime/server';
-
+import { realtime } from 'svelte-realtime/server';
+export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 export function upgrade({ cookies, url }) {
   // Browser - cookie auth
   const session = cookies.session_id;
@@ -1747,8 +1747,8 @@ Fix it in three pieces:
 
 ```js
 // src/hooks.ws.js
-export { message, close, unsubscribe } from 'svelte-realtime/server';
-
+import { realtime } from 'svelte-realtime/server';
+export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 export function upgrade({ cookies }) {
   const session = validateSession(cookies.session_id);
   return session ? { id: session.userId, name: session.name } : false;
@@ -1926,7 +1926,8 @@ export const presence = live.stream('room:lobby', async (ctx) => {
 `onSubscribe` fires after `ws.subscribe(topic)` and the initial data fetch. `onUnsubscribe` fires in real time when a client unsubscribes from a topic (adapter 0.4.0+), and also when the WebSocket closes for any remaining topics. Export both hooks from your `hooks.ws.js`:
 
 ```js
-export { message, close, unsubscribe } from 'svelte-realtime/server';
+import { realtime } from 'svelte-realtime/server';
+export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 ```
 
 `onUnsubscribe` fires for both static and dynamic topics. For dynamic topics, the server tracks which stream produced each subscription and fires the correct hook. The `unsubscribe` hook fires as soon as the client drops a topic; `close` only fires for topics still active at disconnect time. There is no double-firing.
@@ -2242,11 +2243,11 @@ A few surfaces have no per-connection tenant, so the framework cannot scope them
 
 ### Wire-subscribe authorization (why a guessable prefix is still safe)
 
-A tenant-scoped wire topic is `@t/<tenantId>/<topic>`, and the tenant id is a plain slug - so the wire topic is guessable. That is safe because realtime authorizes subscriptions in the **stream RPC** (the guard, the tenant scoping, `enumerable` predicates - all run there, and only then is the socket subscribed), and it requires the adapter's **strict** wire policy. A client's raw WebSocket subscribe frame is honored only when the server already granted that exact topic **and** any application `subscribe` / `subscribeBatch` hook allows it. A permissive hybrid hook therefore cannot replace realtime's tenant or room grant. A client cannot subscribe directly to `@t/<otherTenant>/<topic>` (or a private room's data topic it never joined through a guarded RPC) and receive its fan-out - the raw frame is denied.
+A tenant-scoped wire topic is `@t/<tenantId>/<topic>`, and the tenant id is a plain slug - so the wire topic is guessable. That is safe because realtime authorizes subscriptions in the **stream RPC** (the guard, the tenant scoping, `enumerable` predicates - all run there, and only then is the socket subscribed), and it requires the adapter's **strict** wire policy. A client's raw WebSocket subscribe frame is honored only when the server already granted that exact topic **and** any application `subscribe` / `subscribeBatch` hook allows it. A permissive hybrid hook therefore cannot replace realtime's tenant or room grant. Once armed, a client cannot subscribe directly to `@t/<otherTenant>/<topic>` (or a private room's data topic it never joined through a guarded RPC) and receive its fan-out - the raw frame is denied.
 
-This is on by default and needs no configuration. realtime's own client never sends a raw subscribe frame for a stream topic (it attaches server-resolved topics without one), so there is no behavior change and no extra wire traffic. The same gate protects **room guards** and any per-topic authorization, not just tenancy.
+This is on by default when you export `realtime()` (or a room's `.hooks`) and needs no configuration. realtime's own client never sends a raw subscribe frame for a stream topic (it attaches server-resolved topics without one), so there is no behavior change and no extra wire traffic. The same gate protects **room guards** and any per-topic authorization, not just tenancy.
 
-Exporting `init` from `realtime()` (or a room's `.hooks`) fails startup closed if the installed `svelte-adapter-uws` cannot confirm strict support; without `init`, `open` (`pushHooks.open`), `subscribe`, `subscribeBatch`, the message hooks and `handleRpc` arm strict mode and record the socket, or close the connection with code `1011` and log `wire-subscribe.unavailable` once per platform owner or socket if strict cannot be confirmed on an unarmed socket. Upgrade the adapter, or opt out with `realtime({ authorizeWireSubscribe: false })` **only** if your hybrid app deliberately uses raw client-initiated adapter subscriptions and accepts responsibility for authorizing every one of them itself.
+Exporting `init` from `realtime()` (or a room's `.hooks`) arms strict mode at startup and fails startup closed if the installed `svelte-adapter-uws` cannot confirm strict support; exporting `open`, `subscribe`, or `subscribeBatch` arms strict mode before any RPC arrives. If an app omits `init`, `open`, and `subscribe` (wiring only `message`, `close`, `unsubscribe`, or manual `handleRpc`), nothing arms the gate until **the first frame a message hook handles on that worker** - a raw WebSocket subscribe frame accepted before that first message on a fresh worker is kept even after a later message arms the gate. On `open`, `subscribe`, `subscribeBatch`, the message hooks, and `handleRpc`, if strict mode cannot be confirmed on an unarmed socket, the connection is closed with code `1011` and `wire-subscribe.unavailable` is logged once per platform owner or socket. Upgrade the adapter, or opt out with `realtime({ authorizeWireSubscribe: false })` **only** if your hybrid app deliberately uses raw client-initiated adapter subscriptions and accepts responsibility for authorizing every one of them itself.
 
 ---
 
@@ -2289,14 +2290,13 @@ Resolution order per call (JSON RPCs, binary RPCs, upload starts, and binary smo
 Use the `beforeExecute` hook with the rate limit extension for global per-connection throttling. It runs for every call, binary smooth command frames included; those frames reach realtime without passing your message hook, so code you put in a hook of your own before realtime's never sees them - keep per-call gates in `beforeExecute`:
 
 ```js
-export { close, unsubscribe } from 'svelte-realtime/server';
-import { createMessage, LiveError } from 'svelte-realtime/server';
+import { realtime, createMessage, LiveError } from 'svelte-realtime/server';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createRateLimit } from 'svelte-adapter-uws-extensions/redis/ratelimit';
 
 const redis = createRedisClient();
 const limiter = createRateLimit(redis, { points: 30, interval: 10000 });
-
+export const { open, close, unsubscribe, init, shutdown } = realtime();
 export const message = createMessage({
   async beforeExecute(ws, rpcPath) {
     const { allowed, resetMs } = await limiter.consume(ws);
@@ -2624,7 +2624,7 @@ Opt-in instrumentation for RPC calls, stream subscriptions, and background work.
 
 ```js
 // src/hooks.ws.js
-import { live } from 'svelte-realtime/server';
+import { live, realtime } from 'svelte-realtime/server';
 import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 
 const metrics = createMetrics();
@@ -2635,7 +2635,7 @@ live.metrics({
   gauge:     ({ name, help, labelNames }) => metrics.gauge(name, help, labelNames)
 });
 
-export { message, close, unsubscribe } from 'svelte-realtime/server';
+export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 ```
 
 Mount the metrics endpoint on your uWS app (typically in `svelte.config.js` or wherever you build the app):
@@ -4844,18 +4844,18 @@ Combine live.stream with the Postgres NOTIFY bridge for zero-code reactivity. A 
 
 ```js
 // src/hooks.ws.js
-export { message, close, unsubscribe } from 'svelte-realtime/server';
+import { realtime } from 'svelte-realtime/server';
 import { createPgClient } from 'svelte-adapter-uws-extensions/postgres';
 import { createNotifyBridge } from 'svelte-adapter-uws-extensions/postgres/notify';
-
+export const { open, close, message, unsubscribe, init: realtimeInit, shutdown } = realtime();
 const pg = createPgClient({ connectionString: process.env.DATABASE_URL });
 const notify = createNotifyBridge(pg, {
   channel: 'table_changes',
   parse: (payload) => JSON.parse(payload)
 });
-
-export async function init({ platform }) {
-  await notify.activate(platform);
+export async function init(ctx) {
+  realtimeInit(ctx);
+  await notify.activate(ctx.platform);
 }
 ```
 <!-- doc-code: ambient names="live" -->
@@ -5044,9 +5044,9 @@ older registration out of order can never resurrect it later. A direct
 ### onError hook
 
 Both `handleRpc` and `createMessage` accept an `onError` callback for non-LiveError exceptions. `LiveError` throws are expected errors sent to the client; everything else is an unexpected failure. The callback is an application observer; the operational sink emits independently.
-<!-- doc-code: ambient names="createMessage" -->
+<!-- doc-code: ambient names="createMessage,realtime" -->
 ```js
-export { close, unsubscribe } from 'svelte-realtime/server';
+export const { open, close, unsubscribe, init, shutdown } = realtime();
 export const message = createMessage({
   onError(path, error, ctx) {
     sentry.captureException(error, {
@@ -5133,9 +5133,9 @@ For streams whose loader can fail, add `onError(err, ctx, topic)` to the stream 
 When you need to mix RPC with custom WebSocket messages, use `onUnhandled` or drop to `handleRpc` directly.
 
 **With createMessage:**
-<!-- doc-code: ambient names="createMessage" -->
+<!-- doc-code: ambient names="createMessage,realtime" -->
 ```js
-export { close, unsubscribe } from 'svelte-realtime/server';
+export const { open, close, unsubscribe, init, shutdown } = realtime();
 export const message = createMessage({
   onUnhandled(ws, data, platform) {
     // handle non-RPC messages (binary data, custom protocols, etc.)
@@ -5145,8 +5145,8 @@ export const message = createMessage({
 
 **With handleRpc:**
 ```js
-export { close, unsubscribe } from 'svelte-realtime/server';
-import { handleRpc } from 'svelte-realtime/server';
+import { realtime, handleRpc } from 'svelte-realtime/server';
+export const { open, close, unsubscribe, init, shutdown } = realtime();
 
 export function message(ws, { data, platform }) {
   if (handleRpc(ws, data, platform)) return;
@@ -5154,7 +5154,7 @@ export function message(ws, { data, platform }) {
 }
 ```
 
-**Progression:** `export { message, close, unsubscribe }` -> `createMessage({...})` -> manual `handleRpc`. Start simple, add options when needed, drop to full control only if you have to. Each of them, along with `open`, `subscribe` and `subscribeBatch`, arms strict wire-subscribe authorization and closes with `1011` if strict cannot be confirmed on an unarmed socket; export `init` and `open` from `realtime()` so it is armed before any client frame arrives.
+**Progression:** `realtime()` -> `createMessage({...})` -> manual `handleRpc`. Start simple with `export const { open, close, message, unsubscribe, init, shutdown } = realtime()`, swap `message` for `createMessage({...})` when needed, and drop to `handleRpc` only for custom protocols. Exporting `init` (or `open`) arms strict wire-subscribe authorization before any client frame arrives; without `init`, `open`, or `subscribe`, nothing arms the gate until the first frame a message hook handles on that worker (a raw subscribe accepted before that first message is kept), and any unarmed socket on an unconfirmable platform closes with `1011`.
 
 ---
 

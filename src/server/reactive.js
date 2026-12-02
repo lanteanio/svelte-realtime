@@ -332,9 +332,14 @@ export function _ensureWrap(platform, ws, failClosed = false) {
 	// original base. Resolve to the base prototype so the wrap is visible
 	// to all connections that share it. Test mocks pass plain objects whose
 	// proto is Object.prototype - in that case wrap the object itself.
+	if (_activatedPlatforms.has(platform)) return true;
 	const target = _resolveWrapTarget(platform);
-	if (_activatedPlatforms.has(target)) return true;
+	if (_activatedPlatforms.has(target)) {
+		_activatedPlatforms.add(platform);
+		return true;
+	}
 	_activatedPlatforms.add(target);
+	if (target !== platform) _activatedPlatforms.add(platform);
 	_wrapPlatformPublish(target);
 	return true;
 }
@@ -498,9 +503,14 @@ export function _armWireSubscribeStatus(platform, ws, failClosed = false) {
 		_closeWireSubscribeUnavailable(socket);
 		return 0;
 	}
+	if (_wireArmedVia.has(platform)) {
+		if (socket !== null) _wireArmedSockets.add(socket);
+		return 1;
+	}
 	const owner = _wireSubscribeOwner(platform);
 	const memoKey = owner || platform;
-	if (_wireArmedVia.has(memoKey)) {
+	if (memoKey !== platform && _wireArmedVia.has(memoKey)) {
+		_wireArmedVia.add(platform);
 		if (socket !== null) _wireArmedSockets.add(socket);
 		return 1;
 	}

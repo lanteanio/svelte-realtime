@@ -106,7 +106,9 @@ async function leaks(intruder) {
 	const text = 'leak-check-' + Math.random().toString(36).slice(2);
 	expect(await member.call('collab/board/add', ['secret', text])).toMatchObject({ ok: true });
 	await until(() => member.frames.some((f) => JSON.stringify(f).includes(text)), 'the member copy of the publish');
-	await sleep(50);
+	// Synchronize on intruder's own ordered connection instead of a fixed sleep:
+	// any publish dispatched to intruder before member's reply arrives before this ping reply.
+	expect(await intruder.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
 	return intruder.frames.some((f) => JSON.stringify(f).includes(text));
 }
 
@@ -137,6 +139,18 @@ describe('room .hooks wiring', () => {
 		expect(await intruder.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
 		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
 		expect(await leaks(intruder)).toBe(false);
+	});
+
+	it('without init, open, or subscribe, a raw subscribe accepted before the first message on a worker is kept after a later message arms the gate', async () => {
+		const { message, close, unsubscribe } = board.hooks;
+		await start({ message, close, unsubscribe });
+		const intruder = await connect({ id: 'mallory' });
+		// Before any message hook handles a frame on this worker, the gate is not yet armed.
+		expect(await intruder.wire('board:secret')).toMatchObject({ type: 'subscribed', topic: 'board:secret' });
+		// A later message arms the gate for future raw subscribes, while the prior subscription stays active.
+		expect(await intruder.call('collab/ping')).toMatchObject({ ok: true, data: 'pong' });
+		expect(await intruder.wire('board:other')).toMatchObject({ type: 'subscribe-denied', topic: 'board:other', reason: 'FORBIDDEN' });
+		expect(await leaks(intruder)).toBe(true);
 	});
 
 	it('still lets a member join through the guarded stream', async () => {

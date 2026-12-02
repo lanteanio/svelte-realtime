@@ -86,7 +86,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "183cb84ac831376d315128c39a1c8cbb8f27e952c5e1652110060c2ae216d1e8",
+			"fingerprint": "e417b3c5d3da9f464571d8fbe8ea893d944c31ecd0dc7f42d6955c963ec0a49b",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Manual setup > Step 3: Create the WebSocket hooks file",
@@ -852,7 +852,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "d96aa00cdf0c9dea22713ce5d35262de9db861226f6ea34ed1c9309894eac572",
+			"fingerprint": "944e9b68a910996ce97e524734bf85324486693fb969f177608e992535d63306",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Connection hooks > Cross-origin and native app usage",
@@ -872,7 +872,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "11d396d08f0e04649f1b91ead0aecb90f211d07bb0279b52cfd56c5399c2ed5c",
+			"fingerprint": "40853b2a46e88a6a14972a661fd67cf57ee15f6630af671db0c767929e08d4d1",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Connection hooks > Refreshing session cookies on connect (Cloudflare Tunnel and friends)",
@@ -962,7 +962,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "0f913fc39ebbdf767d7d741ee6c7f73eeca8dea066e014a39f052fadb372c0b0",
+			"fingerprint": "0323cea083fbf0bfa4be80c8942bfb210d86c1bda83fde648b5c1bb83d61771a",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Stream lifecycle hooks",
@@ -1152,7 +1152,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "237e29b4ce1d2380852656d349748092f06f4e711184c9fb88dd52213388c27a",
+			"fingerprint": "9b90eb27cfb329ad8e41647da21485de769237609460f20f41f818c2ef026f1f",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Rate limiting > Global rate limiting with Redis",
@@ -1302,7 +1302,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "a0d55c55551434fc2e622fb6c2557f3b72294f120f7a4572acd90074d8559643",
+			"fingerprint": "09ec7c79bc9921fd85f2925a43df997d0dfb64a994774e4a10550e20018ef613",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Prometheus metrics",
@@ -2251,7 +2251,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "45d2036a45b295225150d3a8bb24349631f828ef0389324222d99bfdc5a3b54e",
+			"fingerprint": "bf21d2ae5f0d85a676c58676e44fab5ba92ef0a555c2a54c1ee140dbb9015487",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Postgres NOTIFY",
@@ -2281,13 +2281,13 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "d12c40bf288fbea0eb0a252ec6e3cb14d0d7321b8122cb63b9a16a155b6135a1",
+			"fingerprint": "0ded8e5470f290bcdcc6f163a8acf76d7fc863c985497f5288a8f076473071c4",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Error reporting > onError hook",
 			"classification": "syntax",
 			"channel": "acorn",
-			"reason": "not runnable: ambient-identifiers createMessage"
+			"reason": "not runnable: ambient-identifiers createMessage,realtime"
 		},
 		{
 			"document": "README.md",
@@ -2330,17 +2330,17 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "f9d04e09d5a55497d97b509b19c07aef78aa1e54f8031984925be59266c95775",
+			"fingerprint": "9f0d7427d40a019d28caa373888ba60dc383799de13cb948075bc410202663d3",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Custom message handling",
 			"classification": "syntax",
 			"channel": "acorn",
-			"reason": "not runnable: ambient-identifiers createMessage"
+			"reason": "not runnable: ambient-identifiers createMessage,realtime"
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "7488ad3d0b9b173b5ac76a13a14107619ebca848cf40260a305bc7c49378f402",
+			"fingerprint": "2912254610f8da02294126894fd3aee12b92f0c0a94b975b76fff58fc706b6cb",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Custom message handling",
