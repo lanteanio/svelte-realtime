@@ -124,8 +124,7 @@ function _ctxTopic(tenantId, topic, surface) {
  * (including array-like objects `{ length, 0 }`, strings, null, undefined)
  * BEFORE anything is published so an array-like cannot bypass tenant topic
  * mapping and reach a native adapter loop untouched. Arrays are returned
- * directly with zero copy; other iterables materialize once into a stable
- * array.
+ * directly for single-pass snapshotting; other iterables materialize once.
  * @param {any} messages
  * @param {string} surface
  * @returns {any[]}
@@ -139,17 +138,35 @@ function _requireBatchArray(messages, surface) {
 }
 
 /**
- * Validate per-publish `jitterMs` option range.
- * @param {any} options
+ * Snapshot a batch's entries into plain objects for deferred collection inside
+ * `ctx.batch(fn)`, reading every array slot and entry property once so caller
+ * mutations or stateful getters cannot alter entries across awaits.
+ * @param {any[]} raw
  * @param {string} surface
+ * @returns {any[]}
  */
-function _validateJitter(options, surface) {
-	if (options && options.jitterMs !== undefined) {
-		const j = options.jitterMs;
-		if (typeof j !== 'number' || !Number.isFinite(j) || j < 0 || j > 60000) {
-			throw new LiveError('VALIDATION', `[svelte-realtime] ${surface} jitterMs must be a finite number of milliseconds in [0, 60000]`);
+function _snapshotCollectorEntries(raw, surface) {
+	const len = raw.length;
+	const snap = new Array(len);
+	for (let i = 0; i < len; i++) {
+		const m = raw[i];
+		if (m === null || typeof m !== 'object') {
+			throw new TypeError(surface + '() expects every batch entry to be an object');
 		}
+		const topic = m.topic;
+		if (typeof topic !== 'string') {
+			throw new TypeError(surface + '() expects every batch entry to have a string topic');
+		}
+		const event = m.event;
+		const data = m.data;
+		const rawOpts = m.options;
+		const opts = rawOpts !== null && typeof rawOpts === 'object' ? { ...rawOpts } : rawOpts;
+		const coalesceKey = m.coalesceKey;
+		snap[i] = coalesceKey !== undefined
+			? (opts !== undefined ? { topic, event, data, coalesceKey, options: opts } : { topic, event, data, coalesceKey })
+			: (opts !== undefined ? { topic, event, data, options: opts } : { topic, event, data });
 	}
+	return snap;
 }
 
 const _scopedHelperCache = new WeakMap();
@@ -399,8 +416,8 @@ export function _getCtxHelpers(platform) {
 		const _dispatchBatch = (messages, tenantId, surface, useWireBatch, batchOptions) => {
 			const raw = _requireBatchArray(messages, surface);
 			const len = raw.length;
-			if (pendingBatch !== null) _flushBatch();
 			if (len === 0) {
+				if (pendingBatch !== null) _flushBatch();
 				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched([], batchOptions);
 				if (platform.batch) return _callNativeBatch([]);
 				return;
@@ -417,71 +434,66 @@ export function _getCtxHelpers(platform) {
 				|| _declaredRedact.size > 0
 				|| _declaredRedactPattern.size > 0
 				|| _silentTopicWatch.size > 0;
-			if (!hasFeatures) {
-				if (tenantId === null) {
-					let needsSlow = false;
-					for (let i = 0; i < len; i++) {
-						const m = raw[i];
-						if (m && typeof m === 'object') {
-							const t = m.topic;
-							if (typeof t === 'string') {
-								const c0 = t.charCodeAt(0);
-								if (c0 === 95 && t.charCodeAt(1) === 95) _assertNotReservedTopic(t);
-								else if (c0 === 64 && t.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, t, surface);
-							}
-							const o = m.options;
-							if (o !== undefined) {
-								_validateJitter(o, surface);
-								if (o.volatile || o.jitterMs > 0) needsSlow = true;
-							}
-						}
-					}
-					if (!needsSlow) {
-						if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched(raw, batchOptions);
-						if (platform.batch) return _callNativeBatch(raw);
-						for (let i = 0; i < len; i++) {
-							const m = raw[i];
-							_deliverPlain(m.topic, m.event, m.data, m.options, false);
-						}
-						return;
-					}
-				} else {
-					let needsSlow = false;
-					const mapped = new Array(len);
-					for (let i = 0; i < len; i++) {
-						const m = raw[i];
-						if (m && typeof m === 'object') {
-							const wireTopic = _ctxTopic(tenantId, m.topic, surface);
-							const o = m.options;
-							if (o !== undefined) {
-								_validateJitter(o, surface);
-								if (o.volatile || o.jitterMs > 0) needsSlow = true;
-							}
-							mapped[i] = { ...m, topic: wireTopic };
-						} else {
-							mapped[i] = m;
-						}
-					}
-					if (!needsSlow) {
-						if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched(mapped, batchOptions);
-						if (platform.batch) return _callNativeBatch(mapped);
-						for (let i = 0; i < len; i++) {
-							const m = mapped[i];
-							_deliverPlain(m.topic, m.event, m.data, m.options, false);
-						}
-						return;
-					}
-				}
-			}
-			// Atomic validation pass: reject any forbidden topic or invalid jitterMs
-			// across the entire batch before publishing a single entry.
-			const wireTopics = new Array(len);
+			// Single-pass atomic snapshot & validation: read raw[i] and every entry
+			// field ONCE into fresh plain objects before anything publishes or
+			// flushes pendingBatch. Defeats getter/Proxy/array-mutation TOCTOU and
+			// rejects non-object entries, non-string topics, forbidden prefixes,
+			// and out-of-range jitterMs atomically.
+			const entries = new Array(len);
+			const logicals = hasFeatures && tenantId !== null ? new Array(len) : null;
+			let needsSlow = false;
 			for (let i = 0; i < len; i++) {
 				const m = raw[i];
-				if (m && typeof m === 'object') {
-					wireTopics[i] = _ctxTopic(tenantId, m.topic, surface);
-					if (m.options !== undefined) _validateJitter(m.options, surface);
+				if (m === null || typeof m !== 'object') {
+					throw new TypeError(surface + '() expects every batch entry to be an object');
 				}
+				const rawTopic = m.topic;
+				if (typeof rawTopic !== 'string') {
+					throw new TypeError(surface + '() expects every batch entry to have a string topic');
+				}
+				let wireTopic;
+				if (tenantId === null) {
+					const c0 = rawTopic.charCodeAt(0);
+					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic);
+					else if (c0 === 64 && rawTopic.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, rawTopic, surface);
+					wireTopic = rawTopic;
+				} else {
+					const c0 = rawTopic.charCodeAt(0);
+					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic);
+					wireTopic = _tenantTopic(tenantId, rawTopic);
+					if (logicals !== null) logicals[i] = rawTopic;
+				}
+				const event = m.event;
+				const data = m.data;
+				const rawOpts = m.options;
+				let opts = rawOpts;
+				if (rawOpts != null && typeof rawOpts === 'object') {
+					opts = { ...rawOpts };
+					const j = opts.jitterMs;
+					if (j !== undefined) {
+						if (typeof j !== 'number' || !Number.isFinite(j) || j < 0 || j > 60000) {
+							throw new LiveError('VALIDATION', `[svelte-realtime] ${surface} jitterMs must be a finite number of milliseconds in [0, 60000]`);
+						}
+						if (j > 0) needsSlow = true;
+					}
+					if (opts.volatile) needsSlow = true;
+				}
+				const coalesceKey = m.coalesceKey;
+				entries[i] = coalesceKey !== undefined
+					? (opts !== undefined ? { topic: wireTopic, event, data, coalesceKey, options: opts } : { topic: wireTopic, event, data, coalesceKey })
+					: (opts !== undefined ? { topic: wireTopic, event, data, options: opts } : { topic: wireTopic, event, data });
+			}
+			// Flush any prior microtask-queued ctx.publish calls only after the
+			// entire batch passes validation so a rejected batch has zero side effects.
+			if (pendingBatch !== null) _flushBatch();
+			if (!hasFeatures && !needsSlow) {
+				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched(entries, batchOptions);
+				if (platform.batch) return _callNativeBatch(entries);
+				for (let i = 0; i < len; i++) {
+					const e = entries[i];
+					_deliverPlain(e.topic, e.event, e.data, e.options, false);
+				}
+				return;
 			}
 			const hasNativeWire = useWireBatch && _hasBatched;
 			const hasNativeList = !hasNativeWire && typeof platform.batch === 'function';
@@ -497,6 +509,7 @@ export function _getCtxHelpers(platform) {
 			/** @type {any[] | null} */
 			let plainRun = null;
 			const flushPlain = () => {
+				if (pendingBatch !== null) _flushBatch();
 				if (!plainRun || plainRun.length === 0) return undefined;
 				const run = plainRun;
 				plainRun = null;
@@ -505,20 +518,11 @@ export function _getCtxHelpers(platform) {
 				return undefined;
 			};
 			for (let i = 0; i < len; i++) {
-				const m = raw[i];
-				if (!m || typeof m !== 'object') {
-					if (hasNative) {
-						if (!plainRun) plainRun = [];
-						plainRun.push(m);
-					} else {
-						_deliverPlain(m.topic, m.event, m.data, m.options, false);
-					}
-					continue;
-				}
-				const wireTopic = wireTopics[i];
-				const event = m.event;
-				const rawData = m.data;
-				let entryOptions = m.options;
+				const e = entries[i];
+				const wireTopic = e.topic;
+				const event = e.event;
+				const rawData = e.data;
+				let entryOptions = e.options;
 				if ((entryOptions && entryOptions.volatile) || (hasVol && _topicVolatile.has(wireTopic))) {
 					entryOptions = { ...(entryOptions || {}), seq: false };
 				}
@@ -576,25 +580,26 @@ export function _getCtxHelpers(platform) {
 					continue;
 				}
 				if (hasReplay) {
-					const logical = tenantId !== null ? m.topic : undefined;
+					const logical = logicals !== null ? logicals[i] : undefined;
 					let routed = false;
-					if (plainRun && plainRun.length > 0) {
+					const hasPending = (plainRun !== null && plainRun.length > 0) || (pendingBatch !== null && pendingBatch.length > 0);
+					if (hasPending) {
 						if (_wouldReplayPublish(platform, wireTopic, logical)) {
 							flushPlain();
 							routed = logical !== undefined
 								? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical)
-								: (typeof wireTopic === 'string' && wireTopic.charCodeAt(0) !== 64
+								: (wireTopic.charCodeAt(0) !== 64
 									? _maybeReplayPublishPlain(platform, wireTopic, event, wireData)
 									: _maybeReplayPublish(platform, wireTopic, event, wireData));
 						} else if (_IS_DEV && !(platform && /** @type {any} */ (platform).replay)) {
 							if (logical !== undefined) _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical);
-							else if (typeof wireTopic === 'string' && wireTopic.charCodeAt(0) !== 64) _maybeReplayPublishPlain(platform, wireTopic, event, wireData);
+							else if (wireTopic.charCodeAt(0) !== 64) _maybeReplayPublishPlain(platform, wireTopic, event, wireData);
 							else _maybeReplayPublish(platform, wireTopic, event, wireData);
 						}
 					} else {
 						routed = logical !== undefined
 							? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical)
-							: (typeof wireTopic === 'string' && wireTopic.charCodeAt(0) !== 64
+							: (wireTopic.charCodeAt(0) !== 64
 								? _maybeReplayPublishPlain(platform, wireTopic, event, wireData)
 								: _maybeReplayPublish(platform, wireTopic, event, wireData));
 					}
@@ -602,9 +607,9 @@ export function _getCtxHelpers(platform) {
 				}
 				if (hasNative) {
 					if (!plainRun) plainRun = [];
-					plainRun.push(wireTopic === m.topic && wireData === rawData && entryOptions === m.options
-						? m
-						: { ...m, topic: wireTopic, data: wireData, options: entryOptions });
+					if (wireData !== rawData) e.data = wireData;
+					if (entryOptions !== e.options) e.options = entryOptions;
+					plainRun.push(e);
 				} else {
 					_deliverPlain(wireTopic, event, wireData, entryOptions, false);
 				}
@@ -754,14 +759,14 @@ function _collectBatch(ctx, fn) {
 	};
 	ctx.publishBatched = (messages, options) => {
 		const raw = _requireBatchArray(messages, 'ctx.publishBatched');
-		const snap = raw.map((m) => (m && typeof m === 'object' ? { ...m } : m));
-		const optsSnap = options && typeof options === 'object' ? { ...options } : options;
+		const snap = _snapshotCollectorEntries(raw, 'ctx.publishBatched');
+		const optsSnap = options !== null && typeof options === 'object' ? { ...options } : options;
 		buffer.push({ kind: 2, args: [snap, optsSnap] });
 	};
 	ctx.batch = (arg) => {
 		if (typeof arg === 'function') return _collectBatch(ctx, arg);
 		const raw = _requireBatchArray(arg, 'ctx.batch');
-		const snap = raw.map((m) => (m && typeof m === 'object' ? { ...m } : m));
+		const snap = _snapshotCollectorEntries(raw, 'ctx.batch');
 		buffer.push({ kind: 1, args: [snap] });
 	};
 	const restore = () => {

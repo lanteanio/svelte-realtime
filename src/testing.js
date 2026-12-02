@@ -58,6 +58,26 @@ export function createTestContext(options) {
 		if (hasTraceContext) Object.defineProperty(contextPlatform, 'traceContext', { value: opts.traceContext ?? null, enumerable: true });
 	}
 	const traceContext = hasTraceContext ? (opts.traceContext ?? null) : (contextPlatform?.traceContext ?? null);
+	const _snapshotTestBatch = (messages, surface) => {
+		let raw;
+		if (Array.isArray(messages)) raw = messages;
+		else if (messages !== null && messages !== undefined && typeof messages !== 'string' && typeof messages[Symbol.iterator] === 'function') raw = Array.from(messages);
+		else throw new TypeError(surface + '() expects an array or iterable of message objects');
+		const out = new Array(raw.length);
+		for (let i = 0; i < raw.length; i++) {
+			const m = raw[i];
+			if (m === null || typeof m !== 'object') throw new TypeError(surface + '() expects every batch entry to be an object');
+			const topic = m.topic;
+			if (typeof topic !== 'string') throw new TypeError(surface + '() expects every batch entry to have a string topic');
+			const rawOpts = m.options;
+			const opts = rawOpts !== null && typeof rawOpts === 'object' ? { ...rawOpts } : rawOpts;
+			const coalesceKey = m.coalesceKey;
+			out[i] = coalesceKey !== undefined
+				? (opts !== undefined ? { topic, event: m.event, data: m.data, coalesceKey, options: opts } : { topic, event: m.event, data: m.data, coalesceKey })
+				: (opts !== undefined ? { topic, event: m.event, data: m.data, options: opts } : { topic, event: m.event, data: m.data });
+		}
+		return out;
+	};
 	const ctx = {
 		user: opts.user ?? null,
 		ws: opts.ws ?? null,
@@ -69,8 +89,9 @@ export function createTestContext(options) {
 		signal: () => true,
 		batch: /** @type {any} */ (() => {}),
 		publishBatched: (messages, options) => {
-			if (typeof contextPlatform?.publishBatched === 'function') contextPlatform.publishBatched(messages, options);
-			else ctx.batch(messages);
+			const snap = _snapshotTestBatch(messages, 'ctx.publishBatched');
+			if (typeof contextPlatform?.publishBatched === 'function') contextPlatform.publishBatched(snap, options);
+			else ctx.batch(snap);
 		},
 		shed: () => false,
 		connectionId,
@@ -83,11 +104,17 @@ export function createTestContext(options) {
 	// Mirror the production ctx.batch semantics so handler code under test
 	// behaves like it will in production: the list form publishes each message
 	// through ctx.publish (observable when a test overrides it); the collector
-	// form runs the fn with ctx.publish shadowed into a buffer, flushing on
-	// return/resolve and dropping everything on throw/reject.
+	// form runs the fn with ctx.publish / ctx.batch / ctx.publishBatched
+	// shadowed into a buffer, flushing on return/resolve and dropping everything
+	// on throw/reject.
 	ctx.batch = (arg) => {
+		if (arg === undefined) return;
 		if (typeof arg !== 'function') {
-			for (const m of arg || []) ctx.publish(m.topic, m.event, m.data, m.options);
+			const snap = _snapshotTestBatch(arg, 'ctx.batch');
+			for (let i = 0; i < snap.length; i++) {
+				const m = snap[i];
+				ctx.publish(m.topic, m.event, m.data, m.options);
+			}
 			return;
 		}
 		const realPublish = ctx.publish;
@@ -97,20 +124,13 @@ export function createTestContext(options) {
 		const buffer = [];
 		ctx.publish = (topic, event, data, o) => { buffer.push([0, [topic, event, data, o]]); return true; };
 		ctx.publishBatched = (messages, o) => {
-			const snap = Array.isArray(messages)
-				? messages.map((m) => (m && typeof m === 'object' ? { ...m } : m))
-				: (messages != null && typeof messages !== 'string' && typeof messages[Symbol.iterator] === 'function'
-					? Array.from(messages, (m) => (m && typeof m === 'object' ? { ...m } : m))
-					: messages);
-			buffer.push([2, [snap, o && typeof o === 'object' ? { ...o } : o]]);
+			const snap = _snapshotTestBatch(messages, 'ctx.publishBatched');
+			buffer.push([2, [snap, o !== null && typeof o === 'object' ? { ...o } : o]]);
 		};
 		ctx.batch = (inner) => {
+			if (inner === undefined) return;
 			if (typeof inner === 'function') return realBatch(inner);
-			const snap = Array.isArray(inner)
-				? inner.map((m) => (m && typeof m === 'object' ? { ...m } : m))
-				: (inner != null && typeof inner !== 'string' && typeof inner[Symbol.iterator] === 'function'
-					? Array.from(inner, (m) => (m && typeof m === 'object' ? { ...m } : m))
-					: inner);
+			const snap = _snapshotTestBatch(inner, 'ctx.batch');
 			buffer.push([1, [snap]]);
 		};
 		const restore = () => { ctx.publish = realPublish; ctx.batch = realBatch; ctx.publishBatched = realPublishBatched; };

@@ -584,6 +584,221 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 			ctx.publishBatched([{ topic: 't', event: 'e', data: 2 }], { compress: true });
 		});
 		expect(calls).toEqual([{ msgs: [{ topic: 't', event: 'e', data: 2 }], opts: { compress: true } }]);
+
+		// Parity: strings and array-likes are refused directly and eagerly inside ctx.batch(fn).
+		expect(() => ctx.batch('abc')).toThrow(TypeError);
+		expect(() => ctx.batch({ length: 1, 0: { topic: 't', event: 'e', data: 1 } })).toThrow(TypeError);
+		expect(() => ctx.publishBatched({ length: 1, 0: { topic: 't', event: 'e', data: 1 } })).toThrow(TypeError);
+		calls.length = 0;
+		expect(() => ctx.batch(() => {
+			ctx.publishBatched([{ topic: 'retracted', event: 'e', data: 1 }]);
+			ctx.publishBatched({ length: 1, 0: { topic: 't', event: 'e', data: 2 } });
+		})).toThrow(TypeError);
+		expect(calls).toEqual([]);
+	});
+
+	it('tenant-scoped ctx.batch(fn) collects and scopes ctx.publishBatched and ctx.batch(list) atomically', async () => {
+		_setTenantResolver((u) => u.org);
+		const { platform } = makeNativePlatform();
+		const ctx = _buildCtx({ id: 'u1', org: 'blue' }, null, platform, _getCtxHelpers(platform), null);
+
+		await expect(ctx.batch(async () => {
+			ctx.publish('a', 'e', 1);
+			ctx.publishBatched([{ topic: 'b', event: 'e', data: 2 }], { compress: true });
+			ctx.batch([{ topic: 'c', event: 'e', data: 3 }]);
+			await Promise.resolve();
+			throw new Error('rollback');
+		})).rejects.toThrow('rollback');
+		await Promise.resolve();
+		expect(platform.published).toEqual([]);
+
+		await ctx.batch(async () => {
+			ctx.publish('a', 'e', 1);
+			ctx.publishBatched([{ topic: 'b', event: 'e', data: 2 }], { compress: true });
+			ctx.batch([{ topic: 'c', event: 'e', data: 3 }]);
+			await Promise.resolve();
+		});
+		await Promise.resolve();
+		expect(platform.published.map((p) => p.topic)).toEqual(['@t/blue/a', '@t/blue/b', '@t/blue/c']);
 	});
 });
+
+describe('TOCTOU immunity, options:null, atomic entry validation, and edge cases', () => {
+	beforeEach(resetAll);
+	afterEach(resetAll);
+
+	it.each([
+		{ method: 'batch', withFeature: false },
+		{ method: 'publishBatched', withFeature: false },
+		{ method: 'batch', withFeature: true },
+		{ method: 'publishBatched', withFeature: true }
+	])('defeats getter TOCTOU on topic, options, jitterMs, array-mutating getters, and Proxy arrays ($method, features=$withFeature)', ({ method, withFeature }) => {
+		const id = ++seq;
+		if (withFeature) __register('batch/toctou-' + id, live.stream('unrelated-rep-' + id, async () => [], { replay: true }));
+		_setTenantResolver((u) => u?.org ?? null);
+		const { platform } = makeNativePlatform();
+		const unscoped = _buildCtx({ id: 'guest', org: null }, null, platform, _getCtxHelpers(platform), null);
+
+		// 1. Getter on m.topic returning safe on read 1 and @t/victim on read 2: only read once, published as 'safe'.
+		let topicReads = 0;
+		const trickEntry = {
+			get topic() { return ++topicReads === 1 ? 'safe-' + id : '@t/victim/secret'; },
+			event: 'e',
+			data: 1
+		};
+		unscoped[method]([trickEntry]);
+		expect(topicReads).toBe(1);
+		expect(platform.published.map((p) => p.topic)).toEqual(['safe-' + id]);
+
+		// 2. Getter on m.options returning undefined on read 1 and out-of-range jitterMs on read 2.
+		platform.published.length = 0;
+		let optReads = 0;
+		unscoped[method]([{
+			topic: 'safe-opt-' + id,
+			event: 'e',
+			data: 1,
+			get options() { return ++optReads === 1 ? undefined : { jitterMs: 999999 }; }
+		}]);
+		expect(optReads).toBe(1);
+		expect(platform.published[0].options).toBeUndefined();
+
+		// 3. Getter on o.jitterMs returning 0 on read 1 and 999999 on read 2.
+		platform.published.length = 0;
+		let jitterReads = 0;
+		unscoped[method]([{
+			topic: 'safe-jit-' + id,
+			event: 'e',
+			data: 1,
+			options: { get jitterMs() { return ++jitterReads === 1 ? 0 : 999999; } }
+		}]);
+		expect(jitterReads).toBe(1);
+		expect(platform.published[0].options).toEqual({ jitterMs: 0 });
+
+		// 4. Plain array mutated via push() inside a getter during Pass 1: pushed foreign element never published.
+		platform.published.length = 0;
+		const mutArr = [];
+		mutArr.push({
+			get topic() {
+				mutArr.push({ topic: '@t/victim/pushed', event: 'pwn', data: 2 });
+				return 'safe-push-' + id;
+			},
+			event: 'e',
+			data: 1
+		});
+		unscoped[method](mutArr);
+		expect(platform.published.map((p) => p.topic)).toEqual(['safe-push-' + id]);
+
+		// 5. Proxy wrapping an Array that swaps slot 0 to a foreign tenant on read 2.
+		platform.published.length = 0;
+		let proxyReads = 0;
+		const proxied = new Proxy([{ topic: 'safe-proxy-' + id, event: 'e', data: 1 }], {
+			get(target, prop, receiver) {
+				if (prop === '0') {
+					return ++proxyReads === 1 ? target[0] : { topic: '@t/victim/proxy', event: 'pwn', data: 2 };
+				}
+				return Reflect.get(target, prop, receiver);
+			}
+		});
+		unscoped[method](proxied);
+		expect(proxyReads).toBe(1);
+		expect(platform.published.map((p) => p.topic)).toEqual(['safe-proxy-' + id]);
+	});
+
+	it.each(['batch', 'publishBatched'])('accepts options: null on null-tenant and tenant-scoped fast paths (%s)', (method) => {
+		_setTenantResolver((u) => u?.org ?? null);
+		const { platform } = makeNativePlatform();
+		const unscoped = _buildCtx({ id: 'g', org: null }, null, platform, _getCtxHelpers(platform), null);
+		const scoped = _buildCtx({ id: 'u', org: 'acme' }, null, platform, _getCtxHelpers(platform), null);
+
+		unscoped[method]([{ topic: 'feed', event: 'e', data: 1, options: null }]);
+		scoped[method]([{ topic: 'feed', event: 'e', data: 2, options: null }]);
+		expect(platform.published.map((p) => ({ topic: p.topic, options: p.options }))).toEqual([
+			{ topic: 'feed', options: null },
+			{ topic: '@t/acme/feed', options: null }
+		]);
+	});
+
+	it.each(['batch', 'publishBatched'])('atomically rejects non-object entries and non-string topics without flushing pendingBatch (%s)', async (method) => {
+		const { platform } = makeNativePlatform({ nativeBatch: false, nativeWireBatch: true });
+		const helpers = _getCtxHelpers(platform);
+		const ctx = _buildCtx(null, null, platform, helpers, null);
+
+		// Queue a microtask-batched publish first; rejected batches must NOT flush it synchronously.
+		ctx.publish('prior-queued', 'e', 0);
+		expect(platform.published).toEqual([]);
+
+		expect(() => ctx[method]([{ topic: 'good', event: 'e', data: 1 }, null])).toThrow(TypeError);
+		expect(() => ctx[method]([42])).toThrow(TypeError);
+		expect(() => ctx[method]([{ topic: 123, event: 'e', data: 1 }])).toThrow(TypeError);
+		expect(() => ctx[method]([{ topic: { toString: () => '@t/b/secret' }, event: 'e', data: 1 }])).toThrow(TypeError);
+		// Direct helpers also refuse array-likes.
+		expect(() => helpers[method]({ length: 1, 0: { topic: '@t/b/x', event: 'e', data: 1 } })).toThrow(TypeError);
+		// Nothing flushed synchronously yet.
+		expect(platform.published).toEqual([]);
+		await Promise.resolve();
+		// Only the earlier legitimate ctx.publish flushed on the microtask.
+		expect(platform.published.map((p) => p.topic)).toEqual(['prior-queued']);
+	});
+
+	it('preserves exact order in mixed [plain, replay|coalesce, plain] ctx.batch(list) on a publishBatched-only platform', async () => {
+		const id = ++seq;
+		const repTopic = 'pb-only-rep-' + id;
+		const coalTopic = 'pb-only-coal-' + id;
+		__register('batch/pbo-rep-' + id, live.stream(repTopic, async () => [], { replay: true }));
+		__register('batch/pbo-coal-' + id, live.stream(coalTopic, async () => ({}), {
+			coalesceBy: (d) => d.k
+		}));
+		const { platform, order } = makeNativePlatform({ nativeBatch: false, nativeWireBatch: true });
+		attachReplayBuffer(platform, order);
+		platform.relayCoalesced = (t) => { order.push({ kind: 'relayCoalesced', topic: t }); return true; };
+
+		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+		ctx.batch([
+			{ topic: 'plain-1', event: 'e', data: 1 },
+			{ topic: repTopic, event: 'created', data: 2 },
+			{ topic: 'plain-2', event: 'e', data: 3 },
+			{ topic: coalTopic, event: 'tick', data: { k: 'a' } },
+			{ topic: 'plain-3', event: 'e', data: 4 }
+		]);
+		await Promise.resolve();
+		expect(order.map((e) => `${e.kind}:${e.topic}`)).toEqual([
+			'publishBatched:plain-1',
+			`replay:${repTopic}`,
+			`publish:${repTopic}`,
+			'publishBatched:plain-2',
+			`relayCoalesced:${coalTopic}`,
+			'publishBatched:plain-3'
+		]);
+	});
+
+	it.each(['batch', 'publishBatched'])('routes dynamic-factory replay topics and falls back when relayCoalesced returns false (%s)', (method) => {
+		const id = ++seq;
+		const prefix = `dyn-batch-rep-${id}:`;
+		const coalTopic = `coal-fb-${id}`;
+		__register('batch/dyn-rep-' + id, live.stream((ctx, roomId) => prefix + roomId, async () => [], { replay: true }));
+		__register('batch/coal-fb-' + id, live.stream(coalTopic, async () => ({}), {
+			coalesceBy: (d) => d.id,
+			transform: (d) => ({ id: d.id }),
+			piiRedact: { fields: { ssn: 'omit' } }
+		}));
+		_setTenantResolver((u) => u?.org ?? null);
+		const { platform } = makeNativePlatform();
+		const replay = attachReplayBuffer(platform);
+		platform.relayCoalesced = () => false;
+
+		const unscoped = _buildCtx({ id: 'g', org: null }, null, platform, _getCtxHelpers(platform), null);
+		const scoped = _buildCtx({ id: 'u', org: 'acme' }, null, platform, _getCtxHelpers(platform), null);
+
+		unscoped[method]([
+			{ topic: prefix + 'r1', event: 'created', data: { id: 1 } },
+			{ topic: coalTopic, event: 'set', data: { id: 9, wide: 'NO', ssn: 'SECRET' } }
+		]);
+		scoped[method]([
+			{ topic: prefix + 'r2', event: 'created', data: { id: 2 } }
+		]);
+		expect(replay.calls.map((c) => c.topic)).toEqual([prefix + 'r1', '@t/acme/' + prefix + 'r2']);
+		expect(platform.published.find((p) => p.topic === coalTopic)?.data).toEqual({ id: 9 });
+	});
+});
+
 

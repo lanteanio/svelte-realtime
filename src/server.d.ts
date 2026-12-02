@@ -367,7 +367,10 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `ctx.batch` / per-entry publish, dropping batch-level `compress` and
 	 * per-entry wire-batch `coalesceKey`.
 	 */
-	publishBatched: Platform['publishBatched'];
+	publishBatched(
+		messages: Iterable<Parameters<Platform['publishBatched']>[0][number]>,
+		options?: Parameters<Platform['publishBatched']>[1]
+	): ReturnType<Platform['publishBatched']>;
 	/**
 	 * Atomic publish collector: runs `fn`, buffers every `ctx.publish`,
 	 * `ctx.batch(list)`, and `ctx.publishBatched(list, options)` it makes
