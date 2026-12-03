@@ -946,19 +946,41 @@ function _smoothWireStates(rec, states) {
 	return out;
 }
 
+/** Sentinel returned by `_smoothWireFrame` when `wire.state.pack` threw. */
+const _SMOOTH_PACK_FAILED = Symbol('smooth.packFailed');
+
 /** Rebuild a frame payload with its state packed, for the frames that carry
- * one: an update's `data`, an ack's `state`. Every other event passes through. */
+ * one: an update's `data`, an ack's `state`. Every other event passes through.
+ * A throwing `pack` is reported and drops only that frame so the tick and
+ * other entities keep publishing. */
 function _smoothWireFrame(rec, event, data) {
 	const w = rec.cfg.wire;
 	if (w === undefined || w.state === undefined || data === null || typeof data !== 'object') return data;
-	if (event === 'update') return { ...data, data: w.state.pack(data.data) };
-	if (event === 'ack') return { ...data, state: w.state.pack(data.state) };
+	if (event === 'update') {
+		let packed;
+		try { packed = w.state.pack(data.data); }
+		catch (err) {
+			_smoothReportFailure(rec, err, false, 'pack');
+			return _SMOOTH_PACK_FAILED;
+		}
+		return { ...data, data: packed };
+	}
+	if (event === 'ack') {
+		let packed;
+		try { packed = w.state.pack(data.state); }
+		catch (err) {
+			_smoothReportFailure(rec, err, false, 'pack');
+			return _SMOOTH_PACK_FAILED;
+		}
+		return { ...data, state: packed };
+	}
 	return data;
 }
 
 function _smoothPublish(rec, event, data, excludeWs, received = false) {
 	const platform = rec.platform;
 	data = _smoothWireFrame(rec, event, data);
+	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	if (rec.codec && typeof platform.publishWire === 'function') {
 		platform.publishWire(rec.wireTopic, event, data, rec.codec, excludeWs !== undefined ? { excludeWs, seq: false } : UNSEQUENCED);
@@ -980,6 +1002,7 @@ function _smoothPublish(rec, event, data, excludeWs, received = false) {
 function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
 	const platform = rec.platform;
 	data = _smoothWireFrame(rec, event, data);
+	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	const canSendWire = Boolean(rec.codec && typeof platform.sendWire === 'function');
 	const hasForEach = typeof platform.forEachSubscriber === 'function';
@@ -1020,6 +1043,7 @@ function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
 function _smoothSendTo(rec, ws, event, data, received = false) {
 	const platform = rec.platform;
 	data = _smoothWireFrame(rec, event, data);
+	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	if (rec.codec && typeof platform.sendWire === 'function') {
 		platform.sendWire(ws, rec.wireTopic, event, data, rec.codec);
@@ -1039,14 +1063,13 @@ function _smoothPublishUpdates(rec, list) {
 	if (list.length === 0) return;
 	const platform = rec.platform;
 	if (rec.codec && list.length > 1 && typeof platform.publishWireBatch === 'function') {
-		const entries = new Array(list.length);
+		const entries = [];
 		for (let i = 0; i < list.length; i++) {
-			entries[i] = {
-				data: _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }),
-				excludeWs: list[i].excludeWs
-			};
+			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state });
+			if (frame === _SMOOTH_PACK_FAILED) continue;
+			entries.push({ data: frame, excludeWs: list[i].excludeWs });
 		}
-		if (platform.smooth && !_smoothOwnerValid(rec)) return;
+		if (entries.length === 0 || (platform.smooth && !_smoothOwnerValid(rec))) return;
 		platform.publishWireBatch(rec.wireTopic, 'update', entries, rec.codec, UNSEQUENCED);
 		return;
 	}
@@ -1064,11 +1087,13 @@ function _smoothSendUpdatesTo(rec, ws, list, received = false) {
 	if (list.length === 0) return;
 	const platform = rec.platform;
 	if (rec.codec && list.length > 1 && typeof platform.sendWireBatch === 'function') {
-		const entries = new Array(list.length);
+		const entries = [];
 		for (let i = 0; i < list.length; i++) {
-			entries[i] = { data: _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }) };
+			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state });
+			if (frame === _SMOOTH_PACK_FAILED) continue;
+			entries.push({ data: frame });
 		}
-		if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
+		if (entries.length === 0 || (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec)))) return;
 		platform.sendWireBatch(ws, rec.wireTopic, 'update', entries, rec.codec);
 		return;
 	}
@@ -1187,6 +1212,7 @@ function _smoothPublishCell(rec, cellKey, event, data, received = false) {
 	const cells = rec.cells;
 	const platform = rec.platform;
 	data = _smoothWireFrame(rec, event, data);
+	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	const topic = cells.prefix + cellKey;
 	if (cells.codec && typeof platform.publishWire === 'function') {
@@ -1198,6 +1224,24 @@ function _smoothPublishCell(rec, cellKey, event, data, received = false) {
 	} else if (typeof platform.publish === 'function') {
 		_platformPublish(platform, topic, event, data, { compress: false, seq: false });
 	}
+}
+
+/**
+ * Safely read an entity's cell position from `cells.position(state)`. A throw
+ * is reported and treated as no position (so the entity routes to the `all`
+ * cell and other entities keep publishing on the same tick).
+ * @param {any} rec @param {any} state
+ * @returns {{ x: number, y: number } | null}
+ */
+function _smoothCellPosition(rec, state) {
+	let p;
+	try {
+		p = rec.cells.position(state);
+	} catch (err) {
+		_smoothReportFailure(rec, err, false, 'position');
+		return null;
+	}
+	return p && typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y) ? p : null;
 }
 
 /**
@@ -1221,14 +1265,13 @@ function _smoothRelayCell(rec, cellKey, event, data) {
  * would otherwise keep a stale copy). A subscriber of BOTH cells resolves the
  * remove/update pair by its own per-cell bookkeeping (a remove only drops the
  * entity if it has not since been re-placed in another cell - client side).
+ * Returns the resolved finite position (or null) so the caller can drive
+ * own-entity follow without invoking `cells.position` a second time.
  */
 function _smoothCellUpdate(rec, key, state, t) {
 	const cells = rec.cells;
-	let cellKey = 'all';
-	const p = cells.position(state);
-	if (p && typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-		cellKey = _cellKeyAt(cells, p.x, p.y) ?? 'all';
-	}
+	const p = _smoothCellPosition(rec, state);
+	const cellKey = p !== null ? (_cellKeyAt(cells, p.x, p.y) ?? 'all') : 'all';
 	const prev = cells.entityCell.get(key);
 	if (prev !== undefined && prev !== cellKey) {
 		_smoothPublishCell(rec, prev, 'remove', { key });
@@ -1237,6 +1280,7 @@ function _smoothCellUpdate(rec, key, state, t) {
 	cells.entityCell.set(key, cellKey);
 	_smoothPublishCell(rec, cellKey, 'update', { key, data: state, t });
 	_smoothRelayCell(rec, cellKey, 'update', { key, data: state, t });
+	return p;
 }
 
 /** Publish an entity removal to its last-known cell and forget it. */
@@ -1302,9 +1346,9 @@ function _placeCellSubscriber(rec, identity, ws, valid) {
 	}
 	const own = rec.authority.get(identity);
 	if (own !== undefined) {
-		const p = cells.position(own.state);
+		const p = _smoothCellPosition(rec, own.state);
 		if (valid && !valid()) return false;
-		if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+		if (p !== null) {
 			return _updateCellSubs(rec, identity, ws, p.x, p.y);
 		}
 	}
@@ -1326,9 +1370,9 @@ function _placeCellSubscriber(rec, identity, ws, valid) {
 function _smoothCellFollow(rec, identity, ws, state, epoch) {
 	if (!ws || (epoch !== undefined && epoch !== rec.lastSeenEpoch)) return false;
 	const cells = rec.cells;
-	const p = cells.position(state);
+	const p = _smoothCellPosition(rec, state);
 	if (epoch !== undefined && epoch !== rec.lastSeenEpoch) return false;
-	if (!p || typeof p.x !== 'number' || typeof p.y !== 'number' || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+	if (p === null) return false;
 	let last = cells.lastPos.get(identity);
 	if (last === undefined) { last = { x: p.x, y: p.y }; cells.lastPos.set(identity, last); }
 	else { last.x = p.x; last.y = p.y; }
@@ -1414,8 +1458,8 @@ function _smoothCellSnapshot(rec, identity, catalog) {
 	if (center === undefined) {
 		for (let i = 0; i < full.length; i++) {
 			if (full[i].key !== identity) continue;
-			const p = cells.position(full[i].state);
-			if (p && typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) center = { x: p.x, y: p.y };
+			const p = _smoothCellPosition(rec, full[i].state);
+			if (p !== null) center = { x: p.x, y: p.y };
 			break;
 		}
 	}
@@ -1430,8 +1474,8 @@ function _smoothCellSnapshot(rec, identity, catalog) {
 			out.push(e); // the joiner's own entity: its reconciliation basis
 			continue;
 		}
-		const p = cells.position(e.state);
-		if (!p || typeof p.x !== 'number' || typeof p.y !== 'number' || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+		const p = _smoothCellPosition(rec, e.state);
+		if (p === null) {
 			out.push(e); // always-visible entity: everyone sees it (the `all` cell)
 			continue;
 		}
@@ -2164,15 +2208,12 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		// (unless it set an explicit reported center). No per-subscriber encode here,
 		// so a rising subscriber count never adds to the per-tick encode cost.
 		if (rec.cells) {
-			_smoothCellUpdate(rec, u.key, u.state, t);
+			const p = _smoothCellUpdate(rec, u.key, u.state, t);
 			const ws = rec.registry.get(u.key);
 			// Under 'own-entity' the entity always drives the block (a stored
 			// override is inert for an entity owner).
-			if (ws && (rec.cells.ownFirst || !rec.cells.centers.has(u.key))) {
-				const p = rec.cells.position(u.state);
-				if (p && typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-					_updateCellSubs(rec, u.key, ws, p.x, p.y);
-				}
+			if (p !== null && ws && (rec.cells.ownFirst || !rec.cells.centers.has(u.key))) {
+				_updateCellSubs(rec, u.key, ws, p.x, p.y);
 			}
 			continue;
 		}
@@ -2546,8 +2587,9 @@ function _smoothCommandsHeld(rec, key) {
  * @returns {boolean}
  */
 function _smoothInject(rec, key, cmd) {
+	if (rec.drainHolds === null) return rec.authority.inject(key, cmd);
 	if (rec.authority.get(key) === undefined) return false;
-	const hold = rec.drainHolds !== null ? rec.drainHolds.get(key) : undefined;
+	const hold = rec.drainHolds.get(key);
 	if (hold !== undefined) {
 		const active = hold.injectionsUntil > 0 && monotonicNow() < hold.injectionsUntil + rec.tickMs / 2;
 		if (active || (hold.stash !== null && hold.stash.length > 0)) {
@@ -2643,7 +2685,7 @@ function _smoothValidCommands(batch) {
  * development does it also print the thrown value, the value itself rather
  * than the wrapper, whose formatting would walk into the cause.
  * @param {any} rec @param {unknown} err @param {boolean} wrapped
- * @param {'command' | 'onMissing' | 'injection' | null} phase
+ * @param {'command' | 'onMissing' | 'injection' | 'position' | 'pack' | null} phase
  */
 function _smoothReportFailure(rec, err, wrapped, phase) {
 	const handler = _serverState.serverErrorHandler;
@@ -2661,7 +2703,9 @@ function _smoothReportFailure(rec, err, wrapped, phase) {
 	_smoothFailurePrints.set(rec.cfg, { at: now, unprinted: 0 });
 	const detail = (phase === 'command' ? ' (apply, client command)'
 		: phase === 'onMissing' ? ' (onMissing)'
-			: phase === 'injection' ? ' (apply, server-injected command)' : '')
+			: phase === 'injection' ? ' (apply, server-injected command)'
+				: phase === 'position' ? ' (interest.position)'
+					: phase === 'pack' ? ' (wire.state.pack)' : '')
 		+ (unprinted > 0 ? '; ' + unprinted + ' more since the previous line' : '');
 	try {
 		if (_IS_DEV) console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN, detail), wrapped ? /** @type {any} */ (err).cause : err);

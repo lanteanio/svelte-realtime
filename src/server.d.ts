@@ -4122,7 +4122,10 @@ export interface SmoothConfig {
 	 * independently at its own client edge. The client channel must declare
 	 * the SAME pairs (share the module, like `apply`); requires
 	 * svelte-adapter-uws >= 0.6.0-next.49 for the client-side unpack. Off by
-	 * default - the wire carries the raw values, byte-identical.
+	 * default - the wire carries the raw values, byte-identical. If `state.pack`
+	 * throws while publishing a tick update or acknowledgement, only that frame
+	 * is dropped, other entities keep publishing, and the failure is reported
+	 * through `onError` (or the rate-limited `REALTIME-ERR-SMOOTH-DRAIN` line).
 	 */
 	wire?: {
 		state?: { pack: (state: any) => any; unpack: (packed: any) => any };
@@ -4189,7 +4192,10 @@ export interface SmoothInterestConfig {
 	radius: number;
 	/**
 	 * Where an entity is, for culling. Return `null` to make it always-visible
-	 * (a flag, an objective). Required.
+	 * (a flag, an objective). Required. In cells mode, a throwing `position`
+	 * is caught and reported through `onError` (or `REALTIME-ERR-SMOOTH-DRAIN`),
+	 * treating the entity as unpositioned (`all` cell) while other entities keep
+	 * publishing.
 	 */
 	position: (state: any) => SmoothPoint | null;
 	/**

@@ -534,3 +534,147 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		expect(Object.getOwnPropertyNames(frozen).sort()).toEqual(['message', 'stack']);
 	});
 });
+
+describe('throwing publish-step callbacks inside the authoritative tick', () => {
+	const cellUpdates = (room, client, key) =>
+		client.json
+			.filter(f => typeof f.topic === 'string' && f.topic.startsWith('__smoothcell:' + room.name + '#') && f.event === 'update' && f.data.key === key)
+			.map(f => ({ topic: f.topic, data: f.data.data }));
+
+	it('contains a throwing cells-mode interest.position callback, falls back to the all cell, and keeps other entities publishing', async () => {
+		const errors = [];
+		onError((path, error) => errors.push({ path, error }));
+		const room = declare({
+			initial: { pos: { x: 0, y: 0 } },
+			apply: (state, cmd) => ({ ...state, ...cmd }),
+			interest: {
+				cells: true,
+				radius: 100,
+				cell: 100,
+				position: (state) => ({ x: state.pos.x, y: state.pos.y })
+			}
+		});
+		const failing = await room.join();
+		const healthy = await room.join();
+		tick(); // announce joins
+
+		// apply accepts client-shaped state with pos: null; position(state) then throws TypeError.
+		await room.command(failing, [{ id: 1, cmd: { pos: null } }]);
+		await room.command(healthy, [{ id: 1, cmd: { pos: { x: 10, y: 0 } } }]);
+		expect(() => tick()).not.toThrow();
+
+		// Both acks and healthy's cell update deliver on the same tick; failing falls back to 'all'.
+		await until(() => healthy.acks().length === 1, 'healthy ack');
+		expect(healthy.acks()[0]).toMatchObject({ id: 1, state: { pos: { x: 10, y: 0 } } });
+		await until(() => failing.acks().length === 1, 'failing ack');
+		await until(() => cellUpdates(room, failing, healthy.you).some(u => u.data.pos?.x === 10), 'healthy cell update');
+		await until(() => cellUpdates(room, healthy, failing.you).some(u => u.topic === '__smoothcell:' + room.name + '#all' && u.data.pos === null), 'failing fallback to all cell');
+		expect(room.record().cells.entityCell.get(failing.you)).toBe('all');
+		// Reported once per entity per tick (not doubled by own-entity follow).
+		expect(errors).toHaveLength(1);
+		expect(errors[0].path).toBe(room.name);
+		expect(errors[0].error).toBeInstanceOf(TypeError);
+
+		// A fresh joiner still syncs cleanly even while failing holds the bad state.
+		const newcomer = await room.join();
+		expect(newcomer.you).toBeTruthy();
+
+		// Without onError, prints the rate-limited registry line with (interest.position).
+		serverState.serverErrorHandler = null;
+		const printed = vi.spyOn(console, 'error').mockImplementation(() => {});
+		await room.command(failing, [{ id: 2, cmd: { pos: undefined } }]);
+		expect(() => tick()).not.toThrow();
+		expect(lines(printed)).toHaveLength(1);
+		expect(lines(printed)[0][0]).toContain('(interest.position)');
+	});
+
+	it.each([
+		['broadcast batch', {}],
+		['area of interest', { interest: { radius: 1000, position: s => s.pos ? { x: s.pos.x, y: s.pos.y } : null } }],
+		['cells mode', { interest: { cells: true, radius: 1000, cell: 200, position: s => s.pos ? { x: s.pos.x, y: s.pos.y } : null } }]
+	])('contains a throwing wire.state.pack callback in %s, drops only that frame, and keeps other entities publishing', async (mode, extra) => {
+		const errors = [];
+		onError((path, error) => errors.push({ path, error }));
+		const room = declare({
+			initial: { pos: { x: 0, y: 0 } },
+			apply: (state, cmd) => ({ ...state, ...cmd }),
+			wire: {
+				state: {
+					pack: (state) => [state.pos.x, state.pos.y],
+					unpack: (arr) => ({ pos: { x: arr[0], y: arr[1] } })
+				}
+			},
+			...extra
+		});
+		const failing = await room.join();
+		const healthy = await room.join();
+		const observer = await room.join();
+		tick(); // announce joins
+
+		// Both entities move on the same tick so broadcast/interest hit batched publishWireBatch/sendWireBatch.
+		await room.command(failing, [{ id: 1, cmd: { pos: null } }]);
+		await room.command(healthy, [{ id: 1, cmd: { pos: { x: 15, y: 2 } } }]);
+		expect(() => tick()).not.toThrow();
+
+		await until(() => healthy.acks().length === 1, 'healthy ack');
+		expect(healthy.acks()[0]).toMatchObject({ id: 1, state: [15, 2] });
+		if (mode === 'cells mode') {
+			await until(() => cellUpdates(room, observer, healthy.you).some(u => Array.isArray(u.data) && u.data[0] === 15), 'healthy cell update');
+		} else {
+			await until(() => room.updates(observer, healthy.you).some(u => Array.isArray(u) && u[0] === 15), 'healthy update');
+		}
+		await sleep(25);
+		// Failing entity's un-packable ack and update frames were dropped; error was reported.
+		expect(failing.acks()).toEqual([]);
+		expect(errors.length).toBeGreaterThanOrEqual(1);
+		expect(errors[0].path).toBe(room.name);
+		expect(errors[0].error).toBeInstanceOf(TypeError);
+
+		// Recovery: a subsequent valid command for the previously failing entity publishes normally.
+		await room.command(failing, [{ id: 2, cmd: { pos: { x: 25, y: 4 } } }]);
+		expect(() => tick()).not.toThrow();
+		await until(() => failing.acks().some(a => a.id === 2), 'recovered ack');
+		expect(failing.acks().find(a => a.id === 2).state).toEqual([25, 4]);
+	});
+
+	it('reports wire.state.pack via REALTIME-ERR-SMOOTH-DRAIN and survives a pack throw while publishing drain partial output', async () => {
+		const printed = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const room = declare({
+			initial: { pos: { x: 0, y: 0 } },
+			apply: (state, cmd) => {
+				if (cmd.boom) throw new RangeError('apply boom');
+				return { ...state, ...cmd };
+			},
+			wire: {
+				state: {
+					pack: (state) => [state.pos.x, state.pos.y],
+					unpack: (arr) => ({ pos: { x: arr[0], y: arr[1] } })
+				}
+			}
+		});
+		const badPack = await room.join();
+		const healthy = await room.join();
+		const badApply = await room.join();
+		tick();
+
+		// badPack commits state whose pack throws, healthy commits normally, badApply throws in drain.
+		await room.command(badPack, [{ id: 1, cmd: { pos: null } }]);
+		await room.command(healthy, [{ id: 1, cmd: { pos: { x: 8, y: 1 } } }]);
+		await room.command(badApply, [{ id: 1, cmd: { boom: true } }]);
+		expect(() => tick()).not.toThrow();
+		await until(() => healthy.acks().length === 1, 'healthy partial ack despite badPack throw');
+		expect(healthy.acks()[0]).toMatchObject({ id: 1, state: [8, 1] });
+		expect(lines(printed)).toHaveLength(1);
+		expect(lines(printed)[0][0]).toContain('(wire.state.pack)');
+
+		// With onError installed, both the publish-step pack throw and the drain SmoothDrainError report cleanly.
+		const errors = [];
+		onError((path, err) => errors.push({ path, err }));
+		mono += 60_000;
+		await room.command(badPack, [{ id: 2, cmd: { pos: undefined } }]);
+		await room.command(badApply, [{ id: 2, cmd: { boom: true } }]);
+		expect(() => tick()).not.toThrow();
+		expect(errors.some(e => e.err instanceof TypeError)).toBe(true);
+		expect(errors.some(e => e.err instanceof smooth.SmoothDrainError && e.err.cause instanceof RangeError)).toBe(true);
+	});
+});

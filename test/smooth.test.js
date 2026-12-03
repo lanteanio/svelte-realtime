@@ -1453,6 +1453,41 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		printed.mockRestore();
 	});
 
+	it('non-owner contains throwing wire.state.pack and cells position callbacks on relayed frames', async () => {
+		const printed = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const { name } = declareShape({
+			tickMs: 20,
+			interest: {
+				cells: true,
+				radius: 100,
+				cell: 100,
+				position: (s) => ({ x: s.pos.x, y: s.pos.y })
+			},
+			wire: {
+				state: {
+					pack: (s) => [s.pos.x, s.pos.y],
+					unpack: (a) => ({ pos: { x: a[0], y: a[1] } })
+				}
+			}
+		});
+		const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
+		const platform = clusterPlatform(sc);
+		const ws = mockWs({ id: 'u2' });
+		fire(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		await vi.advanceTimersByTimeAsync(1);
+		sc.emit.syncReply(WT, sc.calls.requestSync[0][3], { ack: 0, states: [{ key: 'u2', state: { pos: { x: 0, y: 0 } } }] });
+		await vi.advanceTimersByTimeAsync(1);
+
+		// Relayed cell update and ack with bad state must not throw out of cluster relay handlers.
+		expect(() => sc.emit.broadcast('__smoothcell:' + name + ':r1#0,0', 'update', { key: 'u2', data: { pos: null } }, undefined, 1, 'A')).not.toThrow();
+		expect(() => sc.emit.ack(WT, 'u2', { id: 1, state: { pos: null }, t: 10 })).not.toThrow();
+		// Healthy subsequent frames still deliver cleanly.
+		sc.emit.ack(WT, 'u2', { id: 2, state: { pos: { x: 10, y: 0 } }, t: 20 });
+		expect(platform.wireSent.filter(s => s.event === 'ack').map(s => s.data.id)).toEqual([2]);
+		expect(printed.mock.calls.some(c => String(c[0]).includes('REALTIME-ERR-SMOOTH-DRAIN'))).toBe(true);
+		printed.mockRestore();
+	});
+
 	it('owner enqueues a forwarded command (dropping already-acked ids) and relays its ack + update back', async () => {
 		const { name } = declareShape({ tickMs: 20 });
 		const sc = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
