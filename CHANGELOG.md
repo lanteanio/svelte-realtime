@@ -272,6 +272,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Smooth interest validates finite grid endpoints and bounds cell traversal before querying or changing subscriptions. Unsupported reported centers preserve the previous view, wide indexed queries use a bounded flat scan, and cells-mode configurations exceeding 4096 spatial cells including hysteresis fail with actionable guidance. Radius comparisons also remain correct when squaring very large or small distances would overflow or underflow.
 - The server export `publish` and `ctx.publish` now trigger matching `invalidateOn` loaders once after accepting a direct, projected or replay-routed publication. A rejected projection or redaction skips the reload.
 - A deferred declaration queued after a completed or empty registration pass wakes the next drain. Cron timers can load new declarations after a live-file edit even before the next RPC.
 - Pre-answer stream buffers accept up to 1,024 envelopes and 4 MiB of estimated payloads. On overflow the next successful answer triggers a cursor-free subscription. Previous data remains visible until the replacement snapshot lands.

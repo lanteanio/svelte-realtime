@@ -10,6 +10,7 @@ import { _subscribeTracked, releaseSubscription } from './membership.js';
 import { _getIdentityKey } from './identity.js';
 import { _resolveTenantTopic, _topicInTenant } from './tenant.js';
 import { createInterestState, targetDelayMs } from './interest.js';
+import { cellRange, MAX_CELL_BLOCK } from './spatial.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
 import { createRttTracker } from './rtt.js';
 import { createMonotonicClock } from './monoclock.js';
@@ -719,6 +720,7 @@ export function _smoothRecord(name, cfg, platform, rt) {
 					// so an override accepted while the connection was a spectator turns
 					// inert the moment it owns an entity (no report-time race to exploit).
 					ownFirst: cfg.interest.centerPolicy === 'own-entity',
+					range: { x: 0, y: 0, width: 0, height: 0 },
 					// A local subscriber's last-known own-entity position, maintained by
 					// the sync placement and the ack / relayed-update follow legs. The
 					// placement fallback for a node whose local authority holds no entity
@@ -1145,23 +1147,24 @@ function _smoothEnsureJoined(rec, key, ws, initial) {
 
 /** The cell key "cx,cy" for a position under the topic's cell size. */
 function _cellKeyAt(cells, x, y) {
-	return Math.floor(x / cells.size) + ',' + Math.floor(y / cells.size);
+	const cx = Math.floor(x / cells.size), cy = Math.floor(y / cells.size);
+	return Number.isSafeInteger(cx) && Number.isSafeInteger(cy) ? cx + ',' + cy : null;
 }
 
 /**
  * The set of cell keys covering the square block [center +- (radius + extra)].
  * `extra` widens the block for hysteresis: the keep-set uses a one-cell margin so
  * a subscriber hovering on a boundary does not thrash subscribe/unsubscribe.
- * @returns {Set<string>}
+ * Returns null outside the finite grid domain or the subscription-work bound.
+ * @returns {Set<string> | null}
  */
-function _cellBlock(cells, x, y, extra) {
+function _cellBlock(cells, x, y, extra, limit = MAX_CELL_BLOCK) {
 	const r = cells.radius + extra;
-	const s = cells.size;
-	const cx0 = Math.floor((x - r) / s), cx1 = Math.floor((x + r) / s);
-	const cy0 = Math.floor((y - r) / s), cy1 = Math.floor((y + r) / s);
+	if (!cellRange(x, y, r, cells.size, limit, cells.range)) return null;
+	const { x: cx0, y: cy0, width, height } = cells.range;
 	const out = new Set();
-	for (let cy = cy0; cy <= cy1; cy++) {
-		for (let cx = cx0; cx <= cx1; cx++) out.add(cx + ',' + cy);
+	for (let iy = 0; iy < height; iy++) {
+		for (let ix = 0; ix < width; ix++) out.add((cx0 + ix) + ',' + (cy0 + iy));
 	}
 	return out;
 }
@@ -1211,7 +1214,7 @@ function _smoothCellUpdate(rec, key, state, t) {
 	let cellKey = 'all';
 	const p = cells.position(state);
 	if (p && typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-		cellKey = _cellKeyAt(cells, p.x, p.y);
+		cellKey = _cellKeyAt(cells, p.x, p.y) ?? 'all';
 	}
 	const prev = cells.entityCell.get(key);
 	if (prev !== undefined && prev !== cellKey) {
@@ -1241,16 +1244,18 @@ function _smoothCellRemove(rec, key) {
  * count rising never adds to the per-tick ENCODE cost (that stays O(cells)).
  */
 function _updateCellSubs(rec, identity, ws, x, y) {
-	if (!ws) return;
+	if (!ws) return false;
 	const cells = rec.cells;
 	const platform = rec.platform;
-	if (typeof platform.subscribe !== 'function') return;
+	if (typeof platform.subscribe !== 'function') return false;
+	const want = _cellBlock(cells, x, y, 0);
+	const keep = _cellBlock(cells, x, y, cells.size); // one-cell hysteresis margin
+	// Validate both blocks before changing any subscriptions or retained state.
+	if (want === null || keep === null) return false;
+	want.add('all');
+	keep.add('all');
 	let cur = cells.subs.get(identity);
 	if (cur === undefined) { cur = new Set(); cells.subs.set(identity, cur); }
-	const want = _cellBlock(cells, x, y, 0);
-	want.add('all');
-	const keep = _cellBlock(cells, x, y, cells.size); // one-cell hysteresis margin
-	keep.add('all');
 	for (const ck of want) {
 		if (!cur.has(ck)) { platform.subscribe(ws, cells.prefix + ck); cur.add(ck); }
 	}
@@ -1261,6 +1266,7 @@ function _updateCellSubs(rec, identity, ws, x, y) {
 			cur.delete(ck);
 		}
 	}
+	return true;
 }
 
 /**
@@ -1277,24 +1283,21 @@ function _placeCellSubscriber(rec, identity, ws, valid) {
 	const cells = rec.cells;
 	const center = cells.centers.get(identity);
 	if (center !== undefined && !cells.ownFirst) {
-		_updateCellSubs(rec, identity, ws, center.x, center.y);
-		return true;
+		return _updateCellSubs(rec, identity, ws, center.x, center.y);
 	}
 	const own = rec.authority.get(identity);
 	if (own !== undefined) {
 		const p = cells.position(own.state);
 		if (valid && !valid()) return false;
 		if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-			_updateCellSubs(rec, identity, ws, p.x, p.y);
-			return true;
+			return _updateCellSubs(rec, identity, ws, p.x, p.y);
 		}
 	}
 	const last = cells.lastPos.get(identity);
 	if (last !== undefined) {
-		_updateCellSubs(rec, identity, ws, last.x, last.y);
-		return true;
+		return _updateCellSubs(rec, identity, ws, last.x, last.y);
 	}
-	if (center !== undefined) { _updateCellSubs(rec, identity, ws, center.x, center.y); return true; }
+	if (center !== undefined) return _updateCellSubs(rec, identity, ws, center.x, center.y);
 	return false;
 }
 
@@ -1311,6 +1314,7 @@ function _smoothCellFollow(rec, identity, ws, state, epoch) {
 	const p = cells.position(state);
 	if (epoch !== undefined && epoch !== rec.lastSeenEpoch) return false;
 	if (!p || typeof p.x !== 'number' || typeof p.y !== 'number' || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+	if (!cellRange(p.x, p.y, cells.radius + cells.size, cells.size, MAX_CELL_BLOCK, cells.range)) return false;
 	let last = cells.lastPos.get(identity);
 	if (last === undefined) { last = { x: p.x, y: p.y }; cells.lastPos.set(identity, last); }
 	else { last.x = p.x; last.y = p.y; }
@@ -1403,6 +1407,7 @@ function _smoothCellSnapshot(rec, identity, catalog) {
 	if (center === undefined && cells.ownFirst) center = override;
 	if (center === undefined) return full; // no center -> whole board (safe over-deliver)
 	const block = _cellBlock(cells, center.x, center.y, 0);
+	if (block === null) return full; // an unrepresentable own center keeps the same safety polarity
 	const out = [];
 	for (let i = 0; i < full.length; i++) {
 		const e = full[i];
@@ -1415,7 +1420,8 @@ function _smoothCellSnapshot(rec, identity, catalog) {
 			out.push(e); // always-visible entity: everyone sees it (the `all` cell)
 			continue;
 		}
-		if (block.has(_cellKeyAt(cells, p.x, p.y))) out.push(e);
+		const cellKey = _cellKeyAt(cells, p.x, p.y);
+		if (cellKey === null || block.has(cellKey)) out.push(e);
 	}
 	return out;
 }
@@ -2780,6 +2786,16 @@ function _validateInterest(it) {
 	if (it.cells !== undefined && typeof it.cells !== 'boolean') {
 		throw new Error('[svelte-realtime] live.smooth() interest.cells must be a boolean');
 	}
+	if (it.cells === true) {
+		const cell = it.cell ?? 256;
+		const reach = it.radius + cell;
+		// A translated interval can straddle one more cell than the interval
+		// centered at zero. Reserve that cell on both axes before accepting it.
+		const side = Math.ceil(2 * (reach / cell)) + 1;
+		if (!Number.isFinite(reach) || !Number.isSafeInteger(side) || side > MAX_CELL_BLOCK / side) {
+			throw new Error('[svelte-realtime] live.smooth() interest.cells radius and cell must fit a finite block of at most ' + MAX_CELL_BLOCK + ' cells including hysteresis; increase interest.cell or reduce interest.radius');
+		}
+	}
 	if (it.budget !== undefined) {
 		if (!(typeof it.budget === 'number' && Number.isInteger(it.budget) && it.budget >= 1)) {
 			throw new Error('[svelte-realtime] live.smooth() interest.budget must be an integer of at least 1');
@@ -3050,10 +3066,11 @@ function _smoothAoi(rec) {
 				// 'all' is never a block key, so always-visible entities stay out of
 				// the broadphase - a position-based shot cannot hit them (the same
 				// exclusion the per-client broadphase applies).
-				const block = _cellBlock(cells, x, y, cells.radius);
+				// Twice the view radius needs at most four times its cell work.
+				const block = _cellBlock(cells, x, y, cells.radius, 4 * MAX_CELL_BLOCK);
 				const out = [];
 				for (const [key, cellKey] of cells.entityCell) {
-					if (block.has(cellKey)) out.push(key);
+					if (cellKey !== 'all' && (block === null || block.has(cellKey))) out.push(key);
 				}
 				return out;
 			},
@@ -4087,8 +4104,7 @@ export const _smoothRegister = function smooth(config) {
 					if (rec.cells.centers.delete(key)) _placeCellSubscriber(rec, key, ctx.ws);
 					return;
 				}
-				rec.cells.centers.set(key, applied);
-				_updateCellSubs(rec, key, ctx.ws, applied.x, applied.y);
+				if (_updateCellSubs(rec, key, ctx.ws, applied.x, applied.y)) rec.cells.centers.set(key, applied);
 			}
 			return;
 		}

@@ -35,7 +35,7 @@
 // per-subscriber relevancy Set is the one deliberate per-tick allocation (a
 // stable snapshot the publish loop and a future lag-comp reader can both hold).
 
-import { createSpatialIndex, INDEX_CROSSOVER } from './spatial.js';
+import { createSpatialIndex, cellRange, withinRadius, INDEX_CROSSOVER } from './spatial.js';
 
 /**
  * Hysteresis margin as a fraction of the band-boundary radius it guards. An
@@ -167,6 +167,8 @@ export function createInterestState(interest) {
 	const radius = interest.radius;
 	const bands = normalizeBands(interest);
 	const index = createSpatialIndex(interest.cell !== undefined ? { cell: interest.cell } : undefined);
+	const cell = interest.cell !== undefined ? interest.cell : 256;
+	const centerRange = { x: 0, y: 0, width: 0, height: 0 };
 	// centerPolicy 'own-entity': the center precedence flips at every consumption
 	// site - a positioned own entity beats a reported override, so an override
 	// accepted while the connection was a spectator turns inert the moment it
@@ -263,14 +265,15 @@ export function createInterestState(interest) {
 	/**
 	 * Record a subscriber's reported area-of-interest center (the optional
 	 * `smooth-center` client frame). Overrides the own-entity default until
-	 * cleared. A non-finite report is ignored (the center stays whatever it was).
+	 * cleared. A report outside the exact finite grid domain is ignored (the
+	 * center stays whatever it was). Oversized queries use the bounded flat cull.
 	 * Returns whether the effective center CHANGED, so the caller can skip
 	 * forcing a relevancy pass for an identical re-report.
 	 * @param {string} identity @param {number} x @param {number} y
 	 * @returns {boolean}
 	 */
 	function reportCenter(identity, x, y) {
-		if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
+		if (cellRange(x, y, radius, cell, Infinity, centerRange)) {
 			// The stored override always tracks the latest report, so whenever the
 			// next pass runs it culls from the true position.
 			const c = centers.get(identity);
@@ -674,7 +677,7 @@ export function createInterestState(interest) {
 				}
 				const dx = p.x - center.x;
 				const dy = p.y - center.y;
-				if (dx * dx + dy * dy <= r2) out.push(entry);
+				if (withinRadius(dx, dy, radius, r2)) out.push(entry);
 			}
 			return out;
 		},
