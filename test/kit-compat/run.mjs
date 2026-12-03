@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium, expect as baseExpect } from '@playwright/test';
 import { waitForFixture } from './server-ready.mjs';
 import { matchKnown, RELOAD, SPLIT } from './known-failures.mjs';
+import { parseViteMajor } from './matrix.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const args = process.argv.slice(2);
@@ -42,7 +43,7 @@ for (const entry of knownFailures) {
 	assert.ok(typeof entry.signature === 'string' && entry.signature, 'A known adapter failure needs an error signature');
 }
 const probeSsr = args.includes('--ssr-optimize');
-assert.ok(!probeSsr || (kit === '2' && viteMajor === 'locked' && mode === 'dev' && !hmr), '--ssr-optimize requires the locked Kit 2 development fixture without --hmr');
+assert.ok(!probeSsr || (kit === '2' && viteMajor !== '5' && mode === 'dev' && !hmr), '--ssr-optimize requires Kit 2 in dev mode on Vite 6 or newer without --hmr');
 const driveCase = option('--drive-case', 'as-invoked');
 assert.ok(['as-invoked', 'lower'].includes(driveCase), '--drive-case must be lower');
 assert.ok(driveCase === 'as-invoked' || (process.platform === 'win32' && kit === '3'), '--drive-case requires Windows and Kit 3');
@@ -51,6 +52,9 @@ const fixture = path.resolve(option('--fixture', path.join(root, 'test', 'fixtur
 // while SvelteKit keeps the working directory as spelled.
 const workdir = driveCase === 'lower' ? fixture.replace(/^[A-Za-z]:/, drive => drive.toLowerCase()) : fixture;
 const requireFixture = createRequire(path.join(fixture, 'package.json'));
+const installedVite = requireFixture('vite/package.json').version;
+const installedViteMajor = parseViteMajor(installedVite);
+assert.ok(!probeSsr || installedViteMajor >= 6, '--ssr-optimize requires Vite 6 or newer; fixture installs Vite ' + installedVite);
 const { WebSocket } = requireFixture('ws');
 // npm scripts start Vite under the same spelling as the working directory.
 const vite = path.join(workdir, 'node_modules', 'vite', 'bin', 'vite.js');
@@ -72,7 +76,7 @@ assert.equal(await sourceHash(path.join(fixture, 'node_modules', 'svelte-realtim
 	'The fixture has a stale svelte-realtime copy. Run npm ci --install-links in ' + fixture);
 const report = {
 	ssrOptimize: probeSsr,
-	kit, vite: requireFixture('vite/package.json').version, mode, devtools, hmr, adapterMode, driveCase,
+	kit, vite: installedVite, mode, devtools, hmr, adapterMode, driveCase,
 	startedAt: new Date().toISOString(),
 	sourceHash: sourceDigest,
 	checks: []
@@ -334,13 +338,18 @@ async function runFixture() {
 				} while (Date.now() < deadline);
 				assert.fail('SSR optimizer did not reach the expected generation: ' + JSON.stringify(state));
 			}
-			async function render() {
+			async function render(expectedCount) {
 				const response = await fetch(origin + '/ssr-counter', { signal: AbortSignal.timeout(15000) });
 				const html = await response.text();
 				assert.equal(response.status, 200, html.slice(0, 1000));
-				assert.match(html, /data-ssr-count="0"/, 'The server-rendered stream did not contain the fixture count');
+				const match = /data-ssr-count="([^"]+)"/.exec(html);
+				assert.ok(match, 'The server-rendered stream did not contain the fixture count marker: ' + html.slice(0, 1000));
+				await sameState(Number(match[1]), expectedCount, 'The server-rendered stream count differs from the WebSocket count');
 			}
-			await render();
+			const first = await rpc('increment', [3]);
+			assert.equal(first.ok, true, JSON.stringify(first));
+			assert.equal(first.data, 3);
+			await render(3);
 			const before = await optimizerState(state => state.optimized.picocolors);
 			assert.ok(!before.optimized['picocolors/picocolors.js'], 'The late dependency was already optimized');
 			const trigger = await fetch(origin + '/ssr-counter/optimize', { signal: AbortSignal.timeout(15000) });
@@ -353,7 +362,10 @@ async function runFixture() {
 			};
 			assert.ok(before.optimized.picocolors.fileHash && after.optimized.picocolors.fileHash);
 			assert.notEqual(after.optimized.picocolors.fileHash, before.optimized.picocolors.fileHash, 'The existing SSR entry was not rebuilt');
-			await render();
+			const second = await freshRpc('increment', result => result.ok, [4]);
+			assert.equal(typeof second.data, 'number', JSON.stringify(second));
+			assert.ok(second.data >= 4, 'Expected post-optimization count >= 4, got ' + JSON.stringify(second));
+			await render(second.data);
 		});
 		await check('cron publishes from the current module after SSR optimization', async () => {
 			await connectSocket(origin);

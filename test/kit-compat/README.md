@@ -44,10 +44,14 @@ Each fixture installs this checkout as a packed copy, so repeat its
 whose installed copy differs from the checkout. All fixtures use
 svelte-adapter-uws 0.6.0-next.97 from the registry.
 
-The dedicated Kit 2 cold-optimization run renders a server route that calls a stream's
-`.load()` before and after the SSR optimizer discovers a late dependency. The
-report records the changed dependency URL hash and the rebuilt entry's file
-hash. A fresh WebSocket receives a scheduled event and verifies that the current live handler sees the same counter.
+The dedicated Kit 2 cold-optimization run (`--ssr-optimize`) requires Vite 6 or newer, because
+Vite 5's development SSR optimizer pre-bundles only its `include` list and does not discover late
+dependencies; both `matrix.mjs` and `run.mjs` gate it on the fixture's installed Vite major. It
+increments the counter over WebSocket before and after the SSR optimizer discovers a late
+dependency, and verifies that the server-rendered `/ssr-counter` route's `.load()` matches the
+live WebSocket count rather than the initial zero value. The report records the changed dependency
+URL hash and the rebuilt entry's file hash. A fresh WebSocket receives a scheduled event and
+verifies that the current live handler sees the same counter.
 The hooks-reload matrix starts its own Vite server so its first edit has a clean registry.
 The Vite 5 run checks the cron registry size and fresh scheduled ticks after adding and removing an unrelated live file. It also resolves the live handler, edits its shared state module,
 and checks that HTTP and WebSocket both return the same new instance ID.
@@ -97,9 +101,12 @@ cannot interleave with its eventual registration. Writes that time out before
 starting can be retried by saving again. Fix or restart a permanently stalled
 dev server; the timeout does not cancel module evaluation.
 
-Each run writes named pass/fail checks and captured server output to
-`test-results/kit-compat-<major>[-vite5]-<mode>.json`. Use `--report <path>` for a distinct
-output file. Failures return a nonzero exit code; assertions are never skipped.
+Each direct `run.mjs` invocation writes named pass/fail checks and captured server output to
+`test-results/kit-compat-<major>[-vite5]-<mode>[-no-devtools][-ssr-optimize].json`. Use
+`--report <path>` for a distinct output file. `matrix.mjs` writes one report per variant to
+`test-results/kit-compat-kit<major>[-vite5]-<mode>[-hmr|-no-devtools|-ssr-optimize|-adapter<mode>|-drive-case<case>].json`
+and summarizes them in `test-results/kit-compat-matrix.json`. Failures return a nonzero exit code;
+assertions are never skipped.
 The named checks let mutation runs distinguish an assertion failure from a
 startup or dependency failure.
 
