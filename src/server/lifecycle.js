@@ -193,6 +193,9 @@ export function _isRetiredLifecycleInit(platform, generation = 0) {
 			}
 			return false;
 		}
+		// If base is (or inherits from) the active live dev platform, it is NOT a
+		// rotated/retired reload (e.g. two realtime() calls sharing one platform).
+		if (_devPlatform !== null && _inProtoChain(base, _devPlatform)) return false;
 		if (generation > 0 && _activeGeneration > 0 && generation < _activeGeneration) {
 			if (!_retiredDevPlatforms.has(base)) _retiredDevPlatforms.set(base, null);
 			return true;
