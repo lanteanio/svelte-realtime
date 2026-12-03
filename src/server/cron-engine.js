@@ -72,6 +72,25 @@ let _cronClusterWarnFired = false;
  */
 let _cronPlatformWarnFired = false;
 
+/**
+ * Per-path ledger of the most recent scheduled slot evaluated for each cron
+ * job, surviving HMR reloads (`_clearCron({ preserveSlots: true })`) so a
+ * reload mid-minute or mid-second cannot fire the same job twice in one slot.
+ * Cleared by plain `_clearCron()` for test isolation.
+ * @type {Map<string, { slot: number, isSixField: boolean }>}
+ */
+const _cronLastSlots = new Map();
+
+function _pruneFutureCronSlots() {
+	if (_cronLastSlots.size === 0) return;
+	const now = wallEpoch();
+	const secSlot = Math.floor(now / 1000);
+	const minSlot = Math.floor(now / 60000);
+	for (const [k, v] of _cronLastSlots) {
+		if (v.slot > (v.isSixField ? secSlot : minSlot)) _cronLastSlots.delete(k);
+	}
+}
+
 /** @deprecated Use onError() instead. */
 export function onCronError(handler) {
 	state.serverErrorHandler = handler;
@@ -83,6 +102,7 @@ export function onCronError(handler) {
  * @param {Function} fn
  */
 export function __registerCron(path, fn) {
+	_pruneFutureCronSlots();
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'cron', path, loader: fn });
 		_ensureCronInterval();
@@ -91,10 +111,17 @@ export function __registerCron(path, fn) {
 	const parsed = /** @type {any} */ (fn).__cronParsed;
 	const topic = /** @type {any} */ (fn).__cronTopic;
 	if (!parsed || !topic) return;
-	cronRegistry.set(path, { schedule: parsed, fn, topic, lastSlot: -Infinity });
+	const isSixField = parsed.length === 6;
+	const existing = cronRegistry.get(path);
+	const prior = existing
+		? { slot: existing.lastSlot, isSixField: existing.schedule.length === 6 }
+		: _cronLastSlots.get(path);
+	const nowSlot = Math.floor(wallEpoch() / (isSixField ? 1000 : 60000));
+	const lastSlot = prior && prior.isSixField === isSixField && prior.slot <= nowSlot ? prior.slot : -Infinity;
+	cronRegistry.set(path, { schedule: parsed, fn, topic, lastSlot });
 	// 6-field schedule means seconds-precision firing is required.
 	// Upgrade the tick to 1 Hz once any such schedule registers.
-	if (parsed.length === 6) _upgradeCronTo1Hz();
+	if (isSixField) _upgradeCronTo1Hz();
 	_ensureCronInterval();
 }
 
@@ -321,7 +348,10 @@ export function _cronIntrospect() {
 	return { schedulerActive: _cronInterval !== null, running: _cronRunning.size, secondResolution: _cronAt1Hz };
 }
 
-export function _clearCron() {
+/**
+ * @param {{ preserveSlots?: boolean }} [options]
+ */
+export function _clearCron(options) {
 	_stopCronScheduler();
 	_cronStopped = false;
 	cronRegistry.clear();
@@ -329,6 +359,8 @@ export function _clearCron() {
 	_cronRunning.clear();
 	_cronPlatformWarnFired = false;
 	_cronClusterWarnFired = false;
+	if (!options?.preserveSlots) _cronLastSlots.clear();
+	else _pruneFutureCronSlots();
 }
 
 /**
@@ -428,6 +460,7 @@ export async function _tickCron(_at, epoch) {
 			const slot = Math.floor(evaluatedAt / (isSixField ? 1000 : 60000));
 			if (slot <= entry.lastSlot) continue;
 			entry.lastSlot = slot;
+			_cronLastSlots.set(path, { slot, isSixField });
 		} else if (!isSixField && _cronAt1Hz && second !== 0) continue;
 		// Followers consume observed slots too, so gaining leadership cannot
 		// repeat a minute that the previous leader already had a chance to run.

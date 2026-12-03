@@ -25,11 +25,15 @@ let _lazyGeneration = 0;
 let _activeQueue = null;
 
 /** Add a declaration even when a request drained the queue during an HMR import.
+ * Replaces any queued entry for the same `(type, path)` so a second registry
+ * evaluation before draining cannot register the same job or effect twice.
  * @param {(typeof _lazyQueue)[number]} entry
  */
 export function _queueLazy(entry) {
 	_lazyResolved = false;
-	_lazyQueue.push(entry);
+	const existing = _lazyQueue.findIndex(item => item.type === entry.type && item.path === entry.path);
+	if (existing >= 0) _lazyQueue[existing] = entry;
+	else _lazyQueue.push(entry);
 }
 
 /**

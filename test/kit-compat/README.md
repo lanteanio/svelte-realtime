@@ -51,10 +51,13 @@ increments the counter over WebSocket before and after the SSR optimizer discove
 dependency, and verifies that the server-rendered `/ssr-counter` route's `.load()` matches the
 live WebSocket count rather than the initial zero value. The report records the changed dependency
 URL hash and the rebuilt entry's file hash. A fresh WebSocket receives a scheduled event and
-verifies that the current live handler sees the same counter.
+verifies that the rebuilt live module instance changed and the current live handler sees the same counter.
 The hooks-reload matrix starts its own Vite server so its first edit has a clean registry.
-The Vite 5 run checks the cron registry size and fresh scheduled ticks after adding and removing an unrelated live file. It also resolves the live handler, edits its shared state module,
-and checks that HTTP and WebSocket both return the same new instance ID.
+The Vite 5 run adds and removes a live module that declares a cron job, checks that the cron
+registry grows and shrinks with it, verifies that existing jobs keep ticking and the removed job
+stops, resolves the live handler, edits its shared state module, and checks that HTTP and
+WebSocket both return the same new instance ID. The Kit 3 HMR runs also assert that neither
+scheduled cron slots nor `live.effect` watchers double-fire across reloads.
 
 The runner uses each fixture's own Vite binary and an OS-assigned port.
 Readiness requires the fixture's `/readiness.json` route to return the spawned

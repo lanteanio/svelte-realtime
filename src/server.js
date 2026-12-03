@@ -2878,11 +2878,23 @@ export function __registerEffect(path, fn) {
 	const sources = /** @type {any} */ (fn).__effectSources;
 	const debounce = /** @type {any} */ (fn).__effectDebounce || 0;
 	if (!sources) return;
-	effectRegistry.set(path, { id: path, sources, fn, debounce, timer: null, limits: /** @type {any} */ (fn).__effectLimits });
+	const prev = effectRegistry.get(path);
+	if (prev) {
+		if (prev.timer) clearTimer(prev.timer);
+		for (const src of prev.sources) {
+			const set = _effectBySource.get(src);
+			if (set) {
+				set.delete(prev);
+				if (set.size === 0) _effectBySource.delete(src);
+			}
+		}
+	}
+	const entry = { id: path, sources, fn, debounce, timer: null, limits: /** @type {any} */ (fn).__effectLimits };
+	effectRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _effectBySource.get(src);
 		if (!set) { set = new Set(); _effectBySource.set(src, set); }
-		set.add(effectRegistry.get(path));
+		set.add(entry);
 		_watchedTopics.add(src);
 	}
 	_maybeLateActivate();
@@ -2904,6 +2916,17 @@ export function __registerWebhookOut(path, fn) {
 	const sources = /** @type {any} */ (fn).__webhookOutSources;
 	const config = /** @type {any} */ (fn).__webhookOutConfig;
 	if (!sources || !config) return;
+	const prev = webhookOutRegistry.get(path);
+	if (prev) {
+		if (_webhookOutById.get(path) === prev) _webhookOutById.delete(path);
+		for (const src of prev.sources) {
+			const set = _webhookOutBySource.get(src);
+			if (set) {
+				set.delete(prev);
+				if (set.size === 0) _webhookOutBySource.delete(src);
+			}
+		}
+	}
 	// The registration path is the stable webhook id, carried on the entry so a
 	// dead-lettered event can be replayed by looking the webhook back up by id.
 	const entry = { id: path, sources, config };
@@ -3290,6 +3313,23 @@ live.aggregate = function aggregate(...args) { return _aggregateRegister(...args
  * @param {string} path
  * @param {Function} fn
  */
+function _removeAggregateRegistration(path) {
+	const prev = aggregateRegistry.get(path);
+	if (!prev) return;
+	_invalidateAggregateGeneration(prev);
+	prev._aggregateBlocked = true;
+	if (prev.timer) clearTimer(prev.timer);
+	_clearAggregateTimers(prev);
+	const prevTopic = prev.windowed ? prev.baseTopic : prev.topic;
+	if (prevTopic && _aggregateByTopic.get(prevTopic) === prev) _aggregateByTopic.delete(prevTopic);
+	const prevSet = _aggregateBySource.get(prev.source);
+	if (prevSet) {
+		prevSet.delete(prev);
+		if (prevSet.size === 0) _aggregateBySource.delete(prev.source);
+	}
+	aggregateRegistry.delete(path);
+}
+
 export function __registerAggregate(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'aggregate', path, loader: fn });
@@ -3308,6 +3348,7 @@ export function __registerAggregate(path, fn) {
 	const snapshot = /** @type {any} */ (fn).__aggregateSnapshot;
 	const debounce = /** @type {any} */ (fn).__aggregateDebounce || 0;
 	if (!source || !topic) return;
+	_removeAggregateRegistration(path);
 	const privacy = /** @type {any} */ (fn).__aggregatePrivacy || null;
 	const initial = _createAggregateState(reducers, forget);
 	const entry = {
@@ -3372,6 +3413,7 @@ function _registerWindowedAggregate(path, fn) {
 	const debounce = /** @type {any} */ (fn).__aggregateDebounce || 0;
 	const windowsSpec = /** @type {any} */ (fn).__aggregateWindows;
 	if (!source || !baseTopic || !windowsSpec) return;
+	_removeAggregateRegistration(path);
 	const privacy = /** @type {any} */ (fn).__aggregatePrivacy || null;
 
 	const _reducerEntries = Object.entries(reducers);
@@ -4665,6 +4707,44 @@ live.tenant = function tenant(id, config) {
  * @param {string} path
  * @param {Function} fn
  */
+function _removeDerivedRegistration(path) {
+	const prev = derivedRegistry.get(path);
+	if (!prev) return;
+	if (prev.dynamic) {
+		if (_dynamicDerivedByFn.get(prev.fn) === prev) _dynamicDerivedByFn.delete(prev.fn);
+		if (prev.instances) {
+			for (const inst of prev.instances.values()) {
+				inst.active = false;
+				inst.generation++;
+				inst.pending = false;
+				if (inst.timer) clearTimer(inst.timer);
+				inst.timer = null;
+				for (const src of inst.resolvedSources || []) {
+					const set = _derivedBySource.get(src);
+					if (set) {
+						set.delete(inst);
+						if (set.size === 0) _derivedBySource.delete(src);
+					}
+				}
+			}
+		}
+	} else {
+		prev.active = false;
+		prev.generation++;
+		prev.pending = false;
+		if (prev.timer) clearTimer(prev.timer);
+		prev.timer = null;
+		for (const src of prev.sources || []) {
+			const set = _derivedBySource.get(src);
+			if (set) {
+				set.delete(prev);
+				if (set.size === 0) _derivedBySource.delete(src);
+			}
+		}
+	}
+	derivedRegistry.delete(path);
+}
+
 export function __registerDerived(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'derived', path, loader: fn });
@@ -4674,6 +4754,7 @@ export function __registerDerived(path, fn) {
 	}
 
 	if (/** @type {any} */ (fn).__derivedDynamic) {
+		_removeDerivedRegistration(path);
 		const sourceFactory = /** @type {any} */ (fn).__derivedSourceFactory;
 		const debounce = /** @type {any} */ (fn).__derivedDebounce || 0;
 
@@ -4694,15 +4775,17 @@ export function __registerDerived(path, fn) {
 	const sources = /** @type {any} */ (fn).__derivedSources;
 	const debounce = /** @type {any} */ (fn).__derivedDebounce || 0;
 	if (!sources) return;
+	_removeDerivedRegistration(path);
 	// Static derived streams recompute globally without a subscriber ctx; skip
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	derivedRegistry.set(path, { sources, fn: computeFn, topic: path, debounce, timer: null, active: true, generation: 0, running: false, pending: false });
+	const entry = { sources, fn: computeFn, topic: path, debounce, timer: null, active: true, generation: 0, running: false, pending: false };
+	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);
 		if (!set) { set = new Set(); _derivedBySource.set(src, set); }
-		set.add(derivedRegistry.get(path));
+		set.add(entry);
 		_watchedTopics.add(src);
 	}
 	_maybeLateActivate();
@@ -4804,6 +4887,7 @@ export function _prepareHmr() {
 		cron: new Map(cronRegistry),
 		derived: new Map(derivedRegistry),
 		effects: new Map(effectRegistry),
+		webhooksOut: new Map(webhookOutRegistry),
 		aggregates: new Map(aggregateRegistry),
 		smooth: new Map(_smoothTopics),
 		flags: [..._flagWatchers.keys()],
@@ -4846,8 +4930,9 @@ export function _prepareHmr() {
 	for (const [, timer] of _debounces) clearTimer(timer);
 	_debounces.clear();
 
-	// Clear cron timers (but keep state.cronPlatform - it stays valid across HMR)
-	_clearCron();
+	// Clear cron timers (keep state.cronPlatform and slot ledger across HMR so a
+	// reload mid-slot cannot fire the same job a second time in the same slot).
+	_clearCron({ preserveSlots: true });
 
 	// Clear pending alarm timers (live.alarm); keeps the store/leader config like cron.
 	_resetAlarms();
@@ -4870,6 +4955,7 @@ export function _prepareHmr() {
 	guards.clear();
 	derivedRegistry.clear();
 	effectRegistry.clear();
+	webhookOutRegistry.clear();
 	aggregateRegistry.clear();
 	_smoothDropForReload();
 	// The document records (_crdtDecls) deliberately survive HMR (they hold
@@ -4880,6 +4966,8 @@ export function _prepareHmr() {
 	_crdtCurrentConfigs.clear();
 	_derivedBySource.clear();
 	_effectBySource.clear();
+	_webhookOutBySource.clear();
+	_webhookOutById.clear();
 	_aggregateBySource.clear();
 	_aggregateByTopic.clear();
 	_watchedTopics.clear();
@@ -4965,6 +5053,18 @@ export function _restoreHmr(snap) {
 		for (const src of v.sources) {
 			let set = _effectBySource.get(src);
 			if (!set) { set = new Set(); _effectBySource.set(src, set); }
+			set.add(v);
+			_watchedTopics.add(src);
+		}
+	}
+
+	// Restore outbound webhooks
+	for (const [k, v] of snap.webhooksOut || []) {
+		webhookOutRegistry.set(k, v);
+		_webhookOutById.set(k, v);
+		for (const src of v.sources) {
+			let set = _webhookOutBySource.get(src);
+			if (!set) { set = new Set(); _webhookOutBySource.set(src, set); }
 			set.add(v);
 			_watchedTopics.add(src);
 		}

@@ -51,7 +51,7 @@ export function _serverModuleGraph(server) {
  * @param {import('vite').ViteDevServer} server
  * @param {string} liveDir
  * @param {string} dir
- * @param {string} rel - Relative path of the changed file (for logging)
+ * @param {string | null} rel - Relative path of the changed file (for logging), or null for full SSR resets
  * @param {string} [file] - The changed live file, loaded before the reload counts
  * @returns {Promise<boolean>} Whether the new handlers were registered
  */
@@ -88,12 +88,12 @@ export async function _hmrReloadRegistry(server, liveDir, dir, rel, file) {
 		// failing every call into that module. The id is spelled the way the
 		// registry imports it, so Vite evaluates one module instance.
 		if (file && existsSync(file)) await _loadServerModule(server, file.split(sep).join(posix.sep));
-		console.log(`[svelte-realtime] Hot-reloaded: ${dir}/${rel}`);
+		if (rel !== null) console.log(`[svelte-realtime] Hot-reloaded: ${dir}/${rel}`);
 		return true;
 	} catch (e) {
 		// Re-import failed - restore old handlers so the server keeps working
 		serverMod._restoreHmr(snap);
-		console.error(`[svelte-realtime] HMR failed for ${dir}/${rel}:`, /** @type {Error} */ (e).message);
+		console.error(`[svelte-realtime] HMR failed for ${rel !== null ? `${dir}/${rel}` : dir}:`, /** @type {Error} */ (e).message);
 		console.error('[svelte-realtime] Previous handlers restored - fix the error and save again');
 		return false;
 	}

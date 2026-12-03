@@ -325,6 +325,7 @@ async function runFixture() {
 	});
 
 	if (probeSsr) {
+		let ssrClockBefore;
 		await check('Kit 2 renders stream.load across cold SSR dependency optimization', async () => {
 			const metadataFile = path.join(ssrCache, 'deps_ssr', '_metadata.json');
 			async function optimizerState(ready) {
@@ -346,6 +347,10 @@ async function runFixture() {
 				assert.ok(match, 'The server-rendered stream did not contain the fixture count marker: ' + html.slice(0, 1000));
 				await sameState(Number(match[1]), expectedCount, 'The server-rendered stream count differs from the WebSocket count');
 			}
+			const clockBefore = await rpc('clockState');
+			assert.equal(clockBefore.ok, true, JSON.stringify(clockBefore));
+			assert.equal(typeof clockBefore.data.instance, 'string');
+			ssrClockBefore = clockBefore.data.instance;
 			const first = await rpc('increment', [3]);
 			assert.equal(first.ok, true, JSON.stringify(first));
 			assert.equal(first.data, 3);
@@ -372,6 +377,8 @@ async function runFixture() {
 			const start = await rpc('clock', [], true);
 			assert.equal(start.ok, true, JSON.stringify(start));
 			assert.equal(typeof start.data.instance, 'string');
+			assert.notEqual(start.data.instance, ssrClockBefore, 'SSR optimization did not evaluate a new live module instance');
+			report.ssrClockInstances = { before: ssrClockBefore, after: start.data.instance };
 			const deadline = AbortSignal.timeout(10000);
 			let frame;
 			do {
@@ -614,24 +621,32 @@ async function runFixture() {
 		}
 		// Read a separate, unchanged live module after each edit. A callable RPC
 		// alone does not establish that its scheduled callback is still running.
-		async function scheduledTick() {
+		async function scheduledTick(expectedJobs = 2) {
 			const first = await freshRpc('scheduling/status', result => result.ok);
 			const next = await freshRpc('scheduling/status', result => result.ok &&
-				result.data.instance === first.data.instance && result.data.jobs === 2 && result.data.ticks > first.data.ticks);
+				result.data.instance === first.data.instance && result.data.jobs === expectedJobs && result.data.ticks > first.data.ticks);
 			return next.data;
 		}
-		if (viteMajor === '5') report.cronFileChanges = { before: await scheduledTick() };
+		if (viteMajor === '5') report.cronFileChanges = { before: await scheduledTick(2) };
 		await check('new live files share HTTP and WebSocket state', async () => {
 			await assert.rejects(readFile(addedFile), { code: 'ENOENT' });
 			ownsAddedFile = true;
 			const addedAt = Date.now();
-			await writeFile(addedFile, "import { live } from 'svelte-realtime/server';\nimport { state } from '../lib/server/state.js';\nexport const read = live(() => state.count);\n");
+			await writeFile(addedFile,
+				"import { live } from 'svelte-realtime/server';\n" +
+				"import { state } from '../lib/server/state.js';\n" +
+				"export const read = live(() => state.count);\n" +
+				"export const extraTick = live.cron('* * * * * *', 'compat:extra-clock', () => { globalThis.__kitCompatExtraCronTicks = (globalThis.__kitCompatExtraCronTicks || 0) + 1; });\n"
+			);
 			await waitForRpc('extra/read', result => result.ok === true);
 			const count = await sharedStores(addedAt);
 			await sameState((await rpc('extra/read')).data, count, 'the new live file reads another count');
 		});
 		if (viteMajor === '5') await check('existing cron jobs fire after adding a live file', async () => {
-			report.cronFileChanges.added = await scheduledTick();
+			const added = await scheduledTick(3);
+			const extraStarted = await freshRpc('scheduling/status', result => result.ok &&
+				result.data.jobs === 3 && result.data.extraTicks > report.cronFileChanges.before.extraTicks);
+			report.cronFileChanges.added = { ...added, extraTicks: extraStarted.data.extraTicks };
 		});
 		await check('removed live files unregister without splitting state', async () => {
 			const removedAt = Date.now();
@@ -640,7 +655,12 @@ async function runFixture() {
 			await sharedStores(removedAt);
 		});
 		if (viteMajor === '5') await check('existing cron jobs fire after removing a live file', async () => {
-			report.cronFileChanges.removed = await scheduledTick();
+			const removed = await scheduledTick(2);
+			const frozenExtraTicks = removed.extraTicks;
+			const later = await freshRpc('scheduling/status', result => result.ok &&
+				result.data.instance === removed.instance && result.data.jobs === 2 && result.data.ticks >= removed.ticks + 2);
+			assert.equal(later.data.extraTicks, frozenExtraTicks, 'The removed live module cron job kept ticking after removal');
+			report.cronFileChanges.removed = later.data;
 		});
 		// The adapter closes connections when it reloads the hooks, which can
 		// land after the reload a check waited for, so each call may reconnect.
@@ -725,6 +745,17 @@ async function runFixture() {
 			await freshRpc('connection', result => result.ok === true && result.data === 'compatibility-test-recreated');
 			await registryAnswers(liveLabel);
 			await sharedStores(recreatedAt);
+		});
+		if (kit === '3') await check('cron and effects do not double-fire after reloads', async () => {
+			const fired = await freshRpc('triggerEffect', result => result.ok === true);
+			await pause(150);
+			const audit = (await freshRpc('reloadAudit', result => result.ok === true && result.data.effectCalls > fired.data.before)).data;
+			report.reloadAudit = audit;
+			assert.equal(audit.effectCalls - fired.data.before, 1, 'live.effect fired more than once per publish after reloads: ' + JSON.stringify(audit));
+			assert.ok(audit.secSlotCount >= 1, '1-second cron never fired: ' + JSON.stringify(audit));
+			assert.ok(audit.minSlotCount >= 1, '1-minute cron never fired: ' + JSON.stringify(audit));
+			assert.equal(audit.maxSecSlot, 1, '1-second cron double-fired in one slot across reloads: ' + JSON.stringify(audit));
+			assert.equal(audit.maxMinSlot, 1, '1-minute cron double-fired in one slot across reloads: ' + JSON.stringify(audit));
 		});
 		if (viteMajor === '5') await check('Vite 5 honors the application server alias during dependency resolution', async () => {
 			const { resolveConfig } = requireFixture('vite');

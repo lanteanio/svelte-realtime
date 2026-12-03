@@ -7,7 +7,7 @@ import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
 import { _generateSsrStubs } from './codegen-ssr.js';
 import { _generateClientStubs } from './codegen-client.js';
-import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph } from './hmr.js';
+import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment } from './hmr.js';
 import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
 import { _injectDevtools } from './devtools-inject.js';
 import { _createRegistryQueue } from './registry-queue.js';
@@ -467,6 +467,27 @@ export default function svelteRealtime(options) {
 						console.error(`[svelte-realtime] Could not reload live handlers after ${event} of ${reported}:`, error);
 					});
 				});
+			}
+
+			// On Vite 6+ legacy ssrLoadModule servers (Kit 2), SSR dependency
+			// optimization invalidates the SSR graph via environments.ssr.hot.send
+			// ({ type: 'full-reload' }) without firing handleHotUpdate or
+			// import.meta.hot on the registry module. Rebind the registry so
+			// already-resolved RPC handlers and cron jobs do not stay pinned to
+			// pre-optimization module instances.
+			const ssrHot = !_serverEnvironment(server) ? server.environments?.ssr?.hot : null;
+			if (ssrHot && typeof ssrHot.send === 'function') {
+				const origSend = ssrHot.send.bind(ssrHot);
+				ssrHot.send = (...args) => {
+					const result = origSend(...args);
+					const payload = args[0];
+					if (payload && typeof payload === 'object' && payload.type === 'full-reload' && !registryStarting && existsSync(liveDir)) {
+						enqueueRegistry(async () => {
+							await _hmrReloadRegistry(server, liveDir, dir, null);
+						}).catch(reportRegistryFailure);
+					}
+					return result;
+				};
 			}
 		},
 

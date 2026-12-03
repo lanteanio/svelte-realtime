@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { live, realtime, __register, __registerGuard, __registerDerived, __registerEffect, __registerCron, setCronPlatform, __directCall, handleRpc, _activateDerived, _prepareHmr, _restoreHmr, _resetLifecycle } from '../src/server.js';
+import { live, realtime, __register, __registerGuard, __registerDerived, __registerEffect, __registerAggregate, __registerWebhookOut, __registerCron, setCronPlatform, _clearCron, __directCall, handleRpc, _activateDerived, _prepareHmr, _restoreHmr, _resetLifecycle } from '../src/server.js';
 import { _resolveAllLazy } from '../src/server/lazy.js';
-import { effectRegistry } from '../src/server/state.js';
+import { effectRegistry, _effectBySource, _derivedBySource, _aggregateBySource, _webhookOutBySource, cronRegistry } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -410,4 +410,109 @@ it.each(['direct', 'rpc', 'upload'])('an old deferred %s waiter drains the curre
 	if (kind === 'direct') expect(await call).toBe('sent');
 	else await expect.poll(() => platform.sent.find(entry => entry.data?.ok === true)?.data.data).toBe('sent');
 	await expect.poll(() => effects).toBe(1);
+});
+
+it('duplicate and mid-slot HMR cron registrations fire at most once per slot', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+	const platform = mockPlatform();
+	try {
+		setCronPlatform(platform);
+		let minRuns = 0;
+		let secRuns = 0;
+		const registerAll = () => {
+			__registerCron('reload/min', Object.assign(async () => live.cron('* * * * *', 'reload:min', () => { minRuns++; return minRuns; }), { __lazy: true }));
+			__registerCron('reload/sec', Object.assign(async () => live.cron('* * * * * *', 'reload:sec', () => { secRuns++; return secRuns; }), { __lazy: true }));
+		};
+		registerAll();
+		// Second evaluation before drain deduplicates the lazy queue.
+		registerAll();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(minRuns).toBe(1);
+		expect(secRuns).toBe(1);
+
+		// Re-registering without _prepareHmr in the same slot must not reset lastSlot.
+		registerAll();
+		await _resolveAllLazy();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(minRuns).toBe(1);
+		expect(secRuns).toBe(1);
+
+		// A full HMR reload mid-minute and mid-second must not re-fire the same slot.
+		_prepareHmr();
+		registerAll();
+		registerAll();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(minRuns).toBe(1);
+		expect(secRuns).toBe(1);
+
+		// Advancing to the next second fires the 6-field job once, not the 5-field job.
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(minRuns).toBe(1);
+		expect(secRuns).toBe(2);
+
+		// Advancing into the next minute fires the 5-field job once.
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(minRuns).toBe(2);
+
+		// Removing a cron module stops its job while surviving jobs keep firing.
+		_prepareHmr();
+		__registerCron('reload/sec', Object.assign(async () => live.cron('* * * * * *', 'reload:sec', () => { secRuns++; return secRuns; }), { __lazy: true }));
+		const secBefore = secRuns;
+		const minBefore = minRuns;
+		await vi.advanceTimersByTimeAsync(62000);
+		expect(cronRegistry.has('reload/min')).toBe(false);
+		expect(cronRegistry.has('reload/sec')).toBe(true);
+		expect(minRuns).toBe(minBefore);
+		expect(secRuns).toBeGreaterThan(secBefore);
+	} finally {
+		_prepareHmr();
+		_clearCron();
+		vi.useRealTimers();
+	}
+});
+
+it('re-registering effects, derived streams, aggregates, and outbound webhooks without _prepareHmr replaces previous source entries', async () => {
+	const platform = mockPlatform();
+	_activateDerived(platform);
+
+	let effectCalls = 0;
+	const registerEffect = () => __registerEffect('reload/eff', Object.assign(async () => live.effect(['reload:eff-src'], () => { effectCalls++; }), { __lazy: true }));
+	registerEffect();
+	registerEffect();
+	await _resolveAllLazy();
+	// Second registration after drain (simulating Vite runner re-evaluating the registry).
+	registerEffect();
+	await _resolveAllLazy();
+	expect(_effectBySource.get('reload:eff-src')?.size).toBe(1);
+	platform.publish('reload:eff-src', 'set', { n: 1 });
+	await expect.poll(() => effectCalls).toBe(1);
+	await new Promise(resolve => setTimeout(resolve, 20));
+	expect(effectCalls).toBe(1);
+
+	let derivedCalls = 0;
+	const registerDerived = () => __registerDerived('reload/der', live.derived(['reload:der-src'], () => { derivedCalls++; return derivedCalls; }));
+	registerDerived();
+	registerDerived();
+	expect(_derivedBySource.get('reload:der-src')?.size).toBe(1);
+	platform.publish('reload:der-src', 'set', { n: 1 });
+	await expect.poll(() => derivedCalls).toBe(1);
+	await new Promise(resolve => setTimeout(resolve, 20));
+	expect(derivedCalls).toBe(1);
+
+	const registerAgg = () => __registerAggregate('reload/agg', live.aggregate('reload:agg-src', { count: { init: () => 0, reduce: acc => acc + 1 } }, { topic: 'reload:agg-out' }));
+	registerAgg();
+	registerAgg();
+	expect(_aggregateBySource.get('reload:agg-src')?.size).toBe(1);
+	platform.publish('reload:agg-src', 'created', { id: 1 });
+	const aggPublishes = platform.published.filter(frame => frame.topic === 'reload:agg-out');
+	expect(aggPublishes).toHaveLength(1);
+	expect(aggPublishes[0].data).toEqual({ count: 1 });
+
+	const registerWebhook = () => __registerWebhookOut('reload/wh', live.webhooks.outbound(['reload:wh-src'], { url: 'https://example.invalid/hook', urlMode: 'off' }));
+	registerWebhook();
+	registerWebhook();
+	expect(_webhookOutBySource.get('reload:wh-src')?.size).toBe(1);
+	_prepareHmr();
+	expect(_webhookOutBySource.size).toBe(0);
 });

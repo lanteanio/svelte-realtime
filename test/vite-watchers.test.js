@@ -191,3 +191,38 @@ it('folds pre-listening edits into fresh startup registration and declarations',
 	expect(declarations).toContain('$live/added');
 	expect(plugin.load('\0live:__registry', { ssr: true })).toContain('chat/updated');
 });
+
+it('reloads the registry on legacy SSR full-reload events without affecting Kit 3 runnable environments', async () => {
+	const origSend = vi.fn();
+	const ssrHot = { send: origSend };
+	const { plugin, server, runtime, start } = fixture();
+	server.environments = { ssr: { hot: ssrHot } };
+	plugin.configureServer(server);
+	await start();
+	ssrHot.send({ type: 'custom', event: 'ignored' });
+	await flush();
+	expect(origSend).toHaveBeenCalledTimes(1);
+	expect(runtime._prepareHmr).not.toHaveBeenCalled();
+	ssrHot.send({ type: 'full-reload', path: '*' });
+	await expect.poll(() => runtime._prepareHmr.mock.calls.length).toBe(1);
+	expect(origSend).toHaveBeenCalledTimes(2);
+	expect(console.log).not.toHaveBeenCalled();
+
+	// Kit 3 runnable SSR environments handle vite:beforeFullReload via import.meta.hot directly.
+	const kit3Send = vi.fn();
+	const kit3 = fixture();
+	kit3.server.config = { plugins: [{ name: 'vite-plugin-sveltekit-setup', api: { options: { paths: {} } } }] };
+	kit3.server.environments = {
+		ssr: {
+			hot: { send: kit3Send },
+			moduleGraph: kit3.server.moduleGraph,
+			runner: { import: kit3.server.ssrLoadModule }
+		}
+	};
+	kit3.plugin.configureServer(kit3.server);
+	await kit3.start();
+	kit3.server.environments.ssr.hot.send({ type: 'full-reload', path: '*' });
+	await flush();
+	expect(kit3Send).toHaveBeenCalledTimes(1);
+	expect(kit3.runtime._prepareHmr).not.toHaveBeenCalled();
+});
