@@ -223,4 +223,47 @@ describe('smooth spatial placement through the declared handlers', () => {
 		await cellWork(() => vi.advanceTimersByTimeAsync(60));
 		expect(platform.published.filter(frame => frame.event === 'update').map(frame => [frame.topic.endsWith('#all'), frame.data.key])).toEqual([[true, 'owner']]);
 	});
+
+	it('retains out-of-range ownPos on a cluster non-owner so centerPolicy cannot be bypassed', async () => {
+		for (const policyMode of ['own-entity', 'custom']) {
+			const observed = [];
+			const centerPolicy = policyMode === 'own-entity'
+				? 'own-entity'
+				: (_ctx, _center, ownPos) => { observed.push(ownPos); return false; };
+			const { shape, topic, platform } = declare({ cells: true, centerPolicy });
+			let handlers = null;
+			platform.smooth = {
+				ownershipVersion: 1,
+				instanceId: 'edge',
+				onMessage(h) { handlers = h; },
+				async acquireOwner() { return null; },
+				async renewOwner() { return null; },
+				async releaseOwner() { return true; },
+				requestSync(t, _key, _from, corr) {
+					queueMicrotask(() => {
+						handlers.onSyncReply(t, corr, {
+							states: [{ key: 'player', state: { x: huge, y: 0 } }],
+							tick: 1
+						}, '1');
+					});
+				},
+				sendSyncReply() {},
+				relayCommand() {},
+				relayBroadcast() {},
+				relayAck() {},
+				relayLeave() {},
+				async readSnapshot() { return null; },
+				async writeSnapshot() {}
+			};
+			const player = { user: { id: 'player' }, ws: mockWs({ id: 'player' }), platform };
+			await cellWork(() => shape.__smoothSync(player));
+			expect(_smoothTopics.get(topic).cells.lastPos.get('player')).toEqual({ x: huge, y: 0 });
+			expect(player.ws.getTopics().filter(t => t.startsWith('__smoothcell:'))).toEqual([]);
+
+			await cellWork(() => shape.__smoothCenter(player, { x: 0, y: 0 }));
+			expect(_smoothTopics.get(topic).cells.centers.has('player')).toBe(false);
+			expect(player.ws.isSubscribed('__smoothcell:' + topic + '#0,0')).toBe(false);
+			if (policyMode === 'custom') expect(observed).toEqual([{ x: huge, y: 0 }]);
+		}
+	});
 });

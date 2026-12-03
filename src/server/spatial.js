@@ -189,9 +189,10 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 		if (r2 < MIN_NORMAL_SQUARE || !Number.isFinite(r2)) return cullDirect(cx, cy, radius, positions, n, alwaysVisible);
 		out.length = 0;
 		for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
-		for (let iy = 0; iy < range.height; iy++) {
-			for (let ix = 0; ix < range.width; ix++) {
-				const bucket = cells.get(packCell(range.x + ix, range.y + iy));
+		const { x: x0, y: y0, width, height } = range;
+		for (let iy = 0; iy < height; iy++) {
+			for (let ix = 0; ix < width; ix++) {
+				const bucket = cells.get(packCell(x0 + ix, y0 + iy));
 				if (!bucket) continue;
 				for (let bi = 0; bi < bucket.length; bi++) {
 					const i = bucket[bi];

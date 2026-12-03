@@ -1248,10 +1248,12 @@ function _updateCellSubs(rec, identity, ws, x, y) {
 	const cells = rec.cells;
 	const platform = rec.platform;
 	if (typeof platform.subscribe !== 'function') return false;
-	const want = _cellBlock(cells, x, y, 0);
+	// Evaluate the wider hysteresis block first so an out-of-range margin
+	// rejects in O(1) before allocating the inner block.
 	const keep = _cellBlock(cells, x, y, cells.size); // one-cell hysteresis margin
-	// Validate both blocks before changing any subscriptions or retained state.
-	if (want === null || keep === null) return false;
+	if (keep === null) return false;
+	const want = _cellBlock(cells, x, y, 0);
+	if (want === null) return false;
 	want.add('all');
 	keep.add('all');
 	let cur = cells.subs.get(identity);
@@ -1314,12 +1316,12 @@ function _smoothCellFollow(rec, identity, ws, state, epoch) {
 	const p = cells.position(state);
 	if (epoch !== undefined && epoch !== rec.lastSeenEpoch) return false;
 	if (!p || typeof p.x !== 'number' || typeof p.y !== 'number' || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
-	if (!cellRange(p.x, p.y, cells.radius + cells.size, cells.size, MAX_CELL_BLOCK, cells.range)) return false;
 	let last = cells.lastPos.get(identity);
 	if (last === undefined) { last = { x: p.x, y: p.y }; cells.lastPos.set(identity, last); }
 	else { last.x = p.x; last.y = p.y; }
 	// Under 'own-entity' the entity always drives the block (a stored override is
-	// inert for an entity owner); otherwise a reported center wins.
+	// inert for an entity owner); otherwise a reported center wins. _updateCellSubs
+	// validates the safe grid domain before mutating subscriptions.
 	if (cells.ownFirst || !cells.centers.has(identity)) _updateCellSubs(rec, identity, ws, p.x, p.y);
 	return true;
 }
