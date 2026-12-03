@@ -549,6 +549,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None needed. The shipped client binds only command handlers with the declared room arguments and sends its JSON sync before its first binary command, so it never meets these refusals; later frames are judged one by one.',
 		nextAction: 'Steady `handler`, `target` or `depth` refusals come from a client other than the shipped one sending crafted frames; the refusal already stops them, and connections that should not exist belong in the adapter upgrade or authentication hook. For `options`, pass a single stable options object (or use `createMessage`) per connection rather than switching options objects per frame. Fix a `platform` refusal in the `platform` callback given to `createMessage`.'
 	}),
+	'subscribe.hook-failed': Object.freeze({
+		cause: 'A `subscribe` or `subscribeBatch` hook passed to `createTestEnv({ hooks })` threw or rejected, or reading an entry from the `subscribeBatch` result threw.',
+		consequence: 'The test subscribe fails closed with INTERNAL_ERROR and the stream loader does not run.',
+		automaticRecovery: 'None. The test hook is invoked again on the next subscribe attempt.',
+		nextAction: 'Inspect the `hook`, `phase`, and `errorName` attributes and fix the throwing gate or return a boolean or string denial reason explicitly.'
+	}),
 	'upload.execution.failed': Object.freeze({
 		cause: 'A `live.upload` handler, its guard, `beforeExecute`, or a middleware throws something that is not a LiveError, including a middleware that returns without calling `next()` or a failure envelope.',
 		consequence: 'The upload fails. The client gets INTERNAL_ERROR with a generic message, queued chunk bytes are released, and the upload stream is aborted. The `onError` option, if set, receives the error.',

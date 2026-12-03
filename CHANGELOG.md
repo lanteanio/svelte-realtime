@@ -24,7 +24,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Affects:** Application test suites using `svelte-realtime/testing`.
   - **Action:** Pass the application's hook exports to exercise its subscription policy.
   - **Requires:** This version of the testing helpers.
-  - **Compatibility:** The option is additive. Existing calls keep the built-in tenant guard.
+  - **Compatibility:** The option is additive. Existing calls keep the built-in tenant guard, and the test socket's `ws.subscribe` now throws after `disconnect()` so an in-flight subscribe answers `CONNECTION_CLOSED` without running its loader.
   - **Detail:** [Added engineering detail](#added).
 - **Added: outbound webhook admission.** Applications can now limit first attempts to each webhook destination with a synchronous or asynchronous admission gate, see refusals recorded separately from delivery failures, and keep a refused event in a dead-letter store for replay when the destination has capacity to accept another request.
   - **Affects:** Applications configuring outbound webhooks.
@@ -237,7 +237,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Added
 
 - Handlers can call `ctx.publishBatched(messages, options)` (and `ctx.batch(messages)`) to publish arrays or iterables in the connection's tenant scope while honoring `replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog. Non-iterable and array-like inputs (such as `{ length: 1, 0: ... }`) are refused with `TypeError` before anything is published, entries needing replay/coalescing/jitter divert in order while contiguous plain entries share one native batch or wire batch (with zero per-entry object allocation on the null-tenant plain path), and `ctx.batch(fn)` collects `ctx.publish`, `ctx.batch(list)`, and `ctx.publishBatched(list, options)` atomically. On platforms without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` / per-entry delivery (dropping batch-level `compress` and per-entry wire-batch `coalesceKey`).
-- `createTestEnv({ hooks })` uses the application's exported batch or single subscribe hook for test stream admission. Passing an empty hook set exercises the production missing-tenant-hook error.
+- `createTestEnv({ hooks })` validates that `hooks` is an object (and any provided `subscribe`, `subscribeBatch`, or `unsubscribe` entry is a function), uses the adapter's subscription registry (`WS_SUBSCRIPTIONS`) so framework rollbacks preserve concurrent sibling admissions and raw `ws.subscribe` matches adapter behavior, emits `subscribe.hook-failed` when a gate throws, and runs `subscribeBatch` (precedence over `subscribe`) plus `unsubscribe` cleanup while ignoring `open`, `close`, `message`, `init`, `shutdown`, and `upgrade`. Passing an empty hook set exercises the production missing-tenant-hook error. For all callers (including without `{ hooks }`), the test socket's `ws.subscribe` now throws after `disconnect()`, so an in-flight subscribe answers `CONNECTION_CLOSED` and its loader no longer runs.
 
 - Outbound webhook delivery and dead-letter replay use the adapter's synchronous or asynchronous first-attempt admission gate. A refusal sends no request and records zero attempts. Operators can observe the `webhook.admission.denied` event and `svelte_realtime_webhook_admission_denied_total` counter.
 

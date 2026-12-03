@@ -1,6 +1,7 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { live, realtime } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { createTestEnv } from '../src/testing.js';
 import { trackedSubscribe } from 'svelte-adapter-uws/subscriptions';
 
@@ -9,11 +10,19 @@ const wire = '@t/acme/board';
 let env;
 let client;
 let sequence = 0;
+let diagnostics;
+let restoreSink;
+
+beforeEach(() => {
+	diagnostics = [];
+	restoreSink = setOperationalEventSink(record => diagnostics.push(record));
+});
 
 afterEach(() => {
 	client?.disconnect();
 	env?.cleanup();
 	_resetTenantResolver();
+	restoreSink();
 	vi.restoreAllMocks();
 });
 
@@ -126,4 +135,79 @@ it.each([true, false])('settles overlapping plugin memberships after the second 
 	if (!secondAllowed) expect(error.mock.calls).toEqual([
 		['[svelte-realtime] The test environment reported an unsubscribe hook failure during subscription cleanup.']
 	]);
+});
+
+it('rejects non-object hooks and non-function hook members at createTestEnv', () => {
+	for (const bad of [null, 'hooks', 42, [], () => {}]) {
+		expect(() => createTestEnv({ hooks: bad })).toThrow(/hooks must be an object/);
+	}
+	expect(() => createTestEnv({ hooks: { subscribe: true } })).toThrow(/hooks\.subscribe must be a function/);
+	expect(() => createTestEnv({ hooks: { subscribeBatch: 'nope' } })).toThrow(/hooks\.subscribeBatch must be a function/);
+	expect(() => createTestEnv({ hooks: { unsubscribe: 123 } })).toThrow(/hooks\.unsubscribe must be a function/);
+	expect(() => createTestEnv({ hooks: {} })).not.toThrow();
+});
+
+it('emits subscribe.hook-failed operational event when a gate throws or batch result read throws', async () => {
+	env = createTestEnv({ hooks: { subscribe: async () => { throw new TypeError('gate blew up'); } } });
+	expect(await env.platform.checkSubscribe({}, 'room')).toBe('INTERNAL_ERROR');
+	expect(diagnostics).toContainEqual(expect.objectContaining({
+		event: 'subscribe.hook-failed',
+		severity: 'error',
+		dataClass: 'operational',
+		attributes: { hook: 'subscribe', phase: 'invoke', errorName: 'TypeError' }
+	}));
+	env.cleanup();
+
+	diagnostics.length = 0;
+	env = createTestEnv({ hooks: { subscribeBatch: () => ({ get room() { throw new RangeError('bad getter'); } }) } });
+	expect(await env.platform.checkSubscribe({}, 'room')).toBe('INTERNAL_ERROR');
+	expect(diagnostics).toContainEqual(expect.objectContaining({
+		event: 'subscribe.hook-failed',
+		severity: 'error',
+		dataClass: 'operational',
+		attributes: { hook: 'subscribeBatch', phase: 'read-result', errorName: 'RangeError' }
+	}));
+});
+
+it('framework rollback of stream A does not cancel a sibling stream B awaiting the same topic', async () => {
+	const resolvers = [];
+	const hooks = realtime({ tenant, subscribe: () => new Promise(resolve => resolvers.push(resolve)) });
+	env = createTestEnv({ hooks });
+	const mod = 'test-rollback-' + ++sequence;
+	env.register(mod, {
+		failing: live.stream('board', () => { throw new Error('loader failed'); }, { merge: 'set' }),
+		sibling: live.stream('board', () => 'sibling-ok', { merge: 'set' })
+	});
+	client = env.connect({ organization: 'acme' });
+	const streamA = client.subscribe(mod + '/failing');
+	await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+	const streamB = client.subscribe(mod + '/sibling');
+	await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+	// Admit A first; its loader throws and rolls back A's membership without revoking B's epoch.
+	resolvers[0](true);
+	await vi.waitFor(() => expect(streamA.error?.code).toBe('INTERNAL_ERROR'));
+	// Now B's gate allows: B must be granted, NOT rejected with FORBIDDEN.
+	resolvers[1](true);
+	await streamB.waitFor(value => value === 'sibling-ok');
+	expect(streamB.error).toBeNull();
+	expect(env.platform.subscribers(wire)).toBe(1);
+});
+
+it('leaves raw ws.subscribe membership standing when a gate denies (matches adapter registry semantics)', async () => {
+	const release = vi.fn();
+	let seenWs = null;
+	const hooks = realtime({
+		tenant,
+		subscribe: (ws, _logical, ctx) => {
+			seenWs = ws;
+			ws.subscribe(ctx.wireTopic);
+			return false;
+		}
+	});
+	const { subscribe } = open({ ...hooks, unsubscribe: release });
+	const stream = subscribe();
+	await vi.waitFor(() => expect(stream.error?.code).toBe('FORBIDDEN'));
+	// Raw ws.subscribe bypassed the logical registry, so the denied gate leaves native membership standing and does not run unsubscribe.
+	expect(seenWs.isSubscribed(wire)).toBe(true);
+	expect(release).not.toHaveBeenCalled();
 });

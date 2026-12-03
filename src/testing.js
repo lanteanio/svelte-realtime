@@ -5,7 +5,34 @@ import { sanitizeRowData } from './shared/safe-assign.js';
 import { _noteTopicPublish } from './server/publish-helpers.js';
 import { _scopeSubscribe } from './server/subscribe-gate.js';
 import { trackedUnsubscribe } from './server/membership.js';
+import { emitOperationalEvent } from './shared/diagnostic.js';
 import { NEVER_ABORTED, _openRpcConnection } from './server/rpc-admission.js';
+
+const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
+const WS_PENDING_SUBSCRIBES = Symbol.for('adapter-uws.ws.pending-subscribes');
+const WS_PENDING_SUBSCRIBES_TOTAL = Symbol.for('adapter-uws.ws.pending-subscribes-total');
+const WS_PLATFORM = Symbol.for('adapter-uws.ws.platform');
+const WS_RELEASE_MEMBERSHIP = Symbol.for('adapter-uws.platform.release-membership');
+const REGISTRY_STATES = Symbol.for('adapter-uws.subscription-registry-states');
+const REGISTRY_UNACCOUNTED = 1;
+const REGISTRY_SETTLED = 2;
+
+function _registryStates() {
+	let states = /** @type {any} */ (globalThis)[REGISTRY_STATES];
+	if (!states) {
+		states = new WeakMap();
+		Object.defineProperty(globalThis, REGISTRY_STATES, {
+			value: states, writable: true, enumerable: true, configurable: true
+		});
+	}
+	return states;
+}
+
+function _defineSlot(target, key, value) {
+	Object.defineProperty(target, key, {
+		value, writable: true, enumerable: false, configurable: true
+	});
+}
 
 /**
  * Build a `ctx`-shaped object suitable for direct unit tests of guards,
@@ -387,9 +414,16 @@ function _seedRng(seed) {
 export function createTestEnv(options) {
 	const isDev = options?.dev ?? false;
 	const hooks = options?.hooks;
-	/** Hook-installed membership stays provisional until a subscribe completes. */
-	/** @type {WeakMap<object, Map<string, { count: number, confirmed: boolean, epoch: number }>>} */
-	const pendingSubscriptions = new WeakMap();
+	if (hooks !== undefined) {
+		if (hooks === null || typeof hooks !== 'object' || Array.isArray(hooks)) {
+			throw new Error('[svelte-realtime] createTestEnv: hooks must be an object when provided');
+		}
+		for (const name of ['subscribe', 'subscribeBatch', 'unsubscribe']) {
+			if (hooks[name] !== undefined && typeof hooks[name] !== 'function') {
+				throw new Error('[svelte-realtime] createTestEnv: hooks.' + name + ' must be a function when provided');
+			}
+		}
+	}
 
 	/** @type {Map<string, Set<any>>} Subscribed sockets, independent of local stream listeners. */
 	const topicSubscribers = new Map();
@@ -443,12 +477,16 @@ export function createTestEnv(options) {
 	/** @param {any} ws @param {string} topic */
 	async function checkSubscribe(ws, topic) {
 		if (hooks === undefined) return _scopeSubscribe(ws, topic);
+		let hookName = 'subscribe';
+		let phase = 'invoke';
 		try {
 			let decision;
 			if (hooks.subscribeBatch) {
+				hookName = 'subscribeBatch';
 				const result = await hooks.subscribeBatch(ws, [topic], { platform });
 				// The adapter normalizes all enumerable own entries and rejects
 				// the batch if reading any decision throws.
+				phase = 'read-result';
 				if (result && typeof result === 'object') {
 					for (const [wire, value] of Object.entries(result)) {
 						if (wire === topic) decision = value;
@@ -458,51 +496,120 @@ export function createTestEnv(options) {
 				decision = await hooks.subscribe?.(ws, topic, { platform });
 			}
 			return decision === false ? 'FORBIDDEN' : typeof decision === 'string' ? decision : null;
-		} catch {
+		} catch (err) {
+			try {
+				emitOperationalEvent({
+					source: 'svelte-realtime',
+					component: 'testing.subscribe',
+					event: 'subscribe.hook-failed',
+					severity: 'error',
+					dataClass: 'operational',
+					message: 'A test subscribe hook failed; the subscribe was denied INTERNAL_ERROR.',
+					attributes: {
+						hook: hookName,
+						phase,
+						errorName: err instanceof Error ? err.name : typeof err
+					}
+				});
+			} catch { /* Preserve the fail-closed INTERNAL_ERROR denial if the diagnostic sink fails. */ }
 			return 'INTERNAL_ERROR';
 		}
 	}
 
 	/** @param {any} ws @param {string} topic */
+	function runUnsubscribeCleanup(ws, topic) {
+		const reportCleanupError = () => console.error('[svelte-realtime] The test environment reported an unsubscribe hook failure during subscription cleanup.');
+		try {
+			const cleanup = hooks?.unsubscribe?.(ws, topic, { platform });
+			if (cleanup) Promise.resolve(cleanup).catch(reportCleanupError);
+		} catch { reportCleanupError(); }
+	}
+
+	/** @param {any} ud @param {string} topic */
+	function membershipUnconfirmed(ud, topic) {
+		if (!ud || ud[WS_PENDING_SUBSCRIBES_TOTAL] === 0) return false;
+		const entry = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+		return entry !== undefined && !entry.granted;
+	}
+
+	/** @param {any} ws @param {string} topic */
 	async function subscribeWithHooks(ws, topic) {
-		let pending = pendingSubscriptions.get(ws);
-		let entry = pending?.get(topic);
-		if (ws.isSubscribed?.(topic) && (!entry || entry.confirmed)) return null;
-		if (!pending) pendingSubscriptions.set(ws, pending = new Map());
-		if (!entry) pending.set(topic, entry = { count: 0, confirmed: false, epoch: 0 });
-		entry.count++;
-		const epoch = entry.epoch;
-		let denial = await checkSubscribe(ws, topic);
+		const ud = ws.getUserData?.();
+		const subs = ud?.[WS_SUBSCRIPTIONS];
+		if (!(subs instanceof Set) || _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
+		const held = subs.has(topic);
+		if (held && !membershipUnconfirmed(ud, topic)) return null;
+		let pending = ud[WS_PENDING_SUBSCRIBES];
+		if (!pending) pending = ud[WS_PENDING_SUBSCRIBES] = new Map();
+		let entry = pending.get(topic);
+		if (!entry) {
+			entry = { epoch: 0, inflight: 0, granted: held === true };
+			pending.set(topic, entry);
+		}
+		entry.inflight++;
+		ud[WS_PENDING_SUBSCRIBES_TOTAL] = (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 0) + 1;
+		const token = entry.epoch;
+		const denial = await checkSubscribe(ws, topic);
 		// The harness reuses its socket object on reconnect. A completion
 		// must never change the next connection's membership.
-		if (pendingSubscriptions.get(ws) !== pending) return 'CONNECTION_CLOSED';
-		if (denial === null && entry.epoch !== epoch && !entry.confirmed) denial = 'FORBIDDEN';
-		if (denial === null) {
-			try {
-				if (!ws.isSubscribed?.(topic)) ws.subscribe(topic);
-				entry.confirmed = true;
-			} catch { denial = 'CONNECTION_CLOSED'; }
-		}
-		if (--entry.count === 0) {
-			pending.delete(topic);
-			if (!entry.confirmed && ws.isSubscribed?.(topic)) {
-				// A plugin joined while its gate was pending. The last refusal
-				// releases that join, including the plugin's cleanup hook.
-				trackedUnsubscribe(ws, topic);
-				const reportCleanupError = () => console.error('[svelte-realtime] The test environment reported an unsubscribe hook failure during subscription cleanup.');
-				try {
-					const cleanup = hooks?.unsubscribe?.(ws, topic, { platform });
-					if (cleanup) Promise.resolve(cleanup).catch(reportCleanupError);
-				} catch { reportCleanupError(); }
+		if (ud[WS_SUBSCRIPTIONS] !== subs || _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
+		if (denial !== null) {
+			const cur = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+			if (cur) {
+				const granted = cur.granted === true;
+				const last = cur.inflight <= 1;
+				if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
+				ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+				if (subs.has(topic) && !granted && last) {
+					trackedUnsubscribe(ws, topic);
+					runUnsubscribeCleanup(ws, topic);
+				}
 			}
+			return denial;
 		}
-		return denial;
+		const heldAfter = subs.has(topic);
+		if (heldAfter) {
+			const cur = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+			if (!cur) return null;
+			if (cur.epoch === token) {
+				cur.granted = true;
+				if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
+				ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+				return null;
+			}
+			const granted = cur.granted === true;
+			const last = cur.inflight <= 1;
+			if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
+			ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+			if (granted) return null;
+			if (last) {
+				trackedUnsubscribe(ws, topic);
+				runUnsubscribeCleanup(ws, topic);
+			}
+			return 'FORBIDDEN';
+		}
+		const cur = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+		const survived = Boolean(cur) && cur.epoch === token;
+		if (cur) {
+			if (survived) cur.granted = true;
+			if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
+			ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+		}
+		if (!survived) return 'FORBIDDEN';
+		try { ws.subscribe(topic); } catch { return 'CONNECTION_CLOSED'; }
+		subs.add(topic);
+		return null;
 	}
 
 	/** @type {'legacy' | 'strict'} */
 	let wireSubscribeMode = 'legacy';
 	const platform = {
 		connections: 0,
+		[WS_RELEASE_MEMBERSHIP](ws, ud, topic) {
+			try { ws.unsubscribe(topic); } catch { return null; }
+			const subs = ud?.[WS_SUBSCRIPTIONS];
+			return subs instanceof Set ? subs.delete(topic) : false;
+		},
 		/**
 		 * @param {string} topic
 		 * @param {string} event
@@ -553,10 +660,31 @@ export function createTestEnv(options) {
 		},
 		async subscribe(ws, topic) {
 			if (hooks !== undefined) return subscribeWithHooks(ws, topic);
-			const denial = ws.isSubscribed?.(topic) ? null : _scopeSubscribe(ws, topic);
+			const ud = ws.getUserData?.();
+			const subs = ud?.[WS_SUBSCRIPTIONS];
+			const held = subs instanceof Set ? subs.has(topic) : Boolean(ws.isSubscribed?.(topic));
+			const denial = held ? null : _scopeSubscribe(ws, topic);
 			if (denial !== null) return denial;
 			try { ws.subscribe(topic); } catch { return 'CONNECTION_CLOSED'; }
+			if (subs instanceof Set && _registryStates().get(subs) !== REGISTRY_SETTLED) subs.add(topic);
 			return null;
+		},
+		unsubscribe(ws, topic) {
+			const ud = ws.getUserData?.();
+			const subs = ud?.[WS_SUBSCRIPTIONS];
+			if (!(subs instanceof Set) || _registryStates().get(subs) === REGISTRY_SETTLED) return false;
+			const pending = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+			let cancelledPending = false;
+			if (pending && pending.inflight > 0) {
+				pending.epoch++;
+				pending.granted = false;
+				cancelledPending = true;
+			}
+			if (!subs.has(topic)) return cancelledPending;
+			try { ws.unsubscribe(topic); } catch { return false; }
+			subs.delete(topic);
+			runUnsubscribeCleanup(ws, topic);
+			return true;
 		},
 		checkSubscribe,
 		topic(t) {
@@ -638,6 +766,15 @@ export function createTestEnv(options) {
 		// returned, as uWS and the adapter do. A test changes the connection's
 		// identity in place through `client.userData`.
 		const userData = _copyUpgradeData(upgradeData);
+		const initConnectionSlots = () => {
+			const subs = new Set();
+			_registryStates().set(subs, REGISTRY_UNACCOUNTED);
+			_defineSlot(userData, WS_SUBSCRIPTIONS, subs);
+			_defineSlot(userData, WS_PENDING_SUBSCRIBES, undefined);
+			_defineSlot(userData, WS_PENDING_SUBSCRIBES_TOTAL, 0);
+			_defineSlot(userData, WS_PLATFORM, platform);
+		};
+		initConnectionSlots();
 		const subscribedTopics = new Set();
 		/** @type {Map<string, { resolve: Function, reject: Function }>} */
 		const pendingCalls = new Map();
@@ -677,8 +814,6 @@ export function createTestEnv(options) {
 				return true;
 			},
 			unsubscribe: (topic) => {
-				const entry = pendingSubscriptions.get(ws)?.get(topic);
-				if (entry) { entry.epoch++; entry.confirmed = false; }
 				subscribedTopics.delete(topic);
 				const sockets = topicSubscribers.get(topic);
 				sockets?.delete(ws);
@@ -936,7 +1071,10 @@ export function createTestEnv(options) {
 
 		function disconnect() {
 			connected = false;
-			pendingSubscriptions.delete(ws);
+			const subs = userData[WS_SUBSCRIPTIONS];
+			if (subs instanceof Set) _registryStates().set(subs, REGISTRY_SETTLED);
+			userData[WS_PENDING_SUBSCRIBES] = undefined;
+			userData[WS_PENDING_SUBSCRIBES_TOTAL] = 0;
 			platform.connections--;
 			for (const [id, entry] of pendingCalls) {
 				entry.reject(new LiveError('DISCONNECTED', 'WebSocket connection lost'));
@@ -962,6 +1100,7 @@ export function createTestEnv(options) {
 
 		function reconnect() {
 			connected = true;
+			initConnectionSlots();
 			platform.connections++;
 			// A reconnect is a new socket: fresh admission state.
 			_openRpcConnection(userData, ws, true);
