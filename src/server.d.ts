@@ -3502,8 +3502,22 @@ export namespace live {
 	} | null): void;
 
 	/**
-	 * Wrap a stream initFn call with a circuit breaker.
+	 * Wrap a stream initFn or RPC handler with a circuit breaker.
 	 * When the breaker is open, returns the fallback value or throws SERVICE_UNAVAILABLE.
+	 *
+	 * When `live.validated(schema, handler)` is passed directly to `live.breaker`,
+	 * the schema runs before admission so invalid input rejects with `VALIDATION`
+	 * and its issues (including when a fallback is configured) without spending a
+	 * probe.
+	 *
+	 * Caller-caused `LiveError` refusals thrown by the wrapped function
+	 * (`VALIDATION`, `INVALID_REQUEST`, `NOT_FOUND`, `UNAUTHENTICATED`,
+	 * `FORBIDDEN`, `IDEMPOTENCY_KEY_REUSED`, `PAYLOAD_TOO_LARGE`,
+	 * `PROTOCOL_MISMATCH`, `CANCELLED`) do not count as dependency failures on a
+	 * `guard()` breaker: if `guard()` returns a release function, it is called to
+	 * return any probe slot without a verdict; otherwise a breaker reporting
+	 * `isHealthy === true` skips `failure()`, while probing breakers without a
+	 * release function and legacy `isOpen()` breakers keep recording `failure()`.
 	 *
 	 * An authorization predicate goes outside the breaker:
 	 * `live.scoped(predicate, live.breaker(options, fn))`, so a refused caller
@@ -3513,7 +3527,7 @@ export namespace live {
 	 * when a `live.scoped` layer is anywhere in the wrapper chain of `fn`.
 	 *
 	 * @param options - Circuit breaker instance and optional fallback
-	 * @param fn - The stream initFn to wrap
+	 * @param fn - The stream initFn or RPC handler to wrap
 	 *
 	 * @example
 	 * ```js
@@ -3525,7 +3539,7 @@ export namespace live {
 	 */
 	function breaker<T extends Function>(
 		options: {
-			breaker: ({ guard: () => void } | { isOpen: () => boolean }) & {
+			breaker: ({ guard: () => void | (() => void); readonly isHealthy?: boolean } | { isOpen: () => boolean }) & {
 				success?: () => void;
 				failure?: (error: any) => void;
 			};

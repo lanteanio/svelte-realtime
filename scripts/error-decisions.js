@@ -25,7 +25,7 @@ export const DYNAMIC_SITE_REASONS = Object.freeze({
 	'src/client/upload.js::cancel()::new RpcError': { count: 1, reason: 'CANCELLED carries the reason string the application passed to cancel(), or the literal \'upload cancelled\'' },
 	'src/hooks.js::decode()::new LiveError': { count: 1, reason: 'the SvelteKit transport decoder rebuilds an error that was serialized on the server, so code and message are whatever the original error carried' },
 	'src/hooks.js::decode()::new RpcError': { count: 1, reason: 'the SvelteKit transport decoder rebuilds an error that was serialized on the server, so code and message are whatever the original error carried' },
-	'src/server.js::validatedWrapper()::new LiveError': { count: 1, reason: 'VALIDATION carries the message the application\'s schema library produced for the failed input' },
+	'src/server.js::_validatedInput()::new LiveError': { count: 1, reason: 'VALIDATION carries the message the application\'s schema library produced for the failed input' },
 	'src/server/dispatch.js::__directCall()::new LiveError': { count: 1, reason: 'an invalidated direct-call result uses the failure code and message registered on its execution context; the default is UNAVAILABLE' },
 	'src/server/dispatch.js::_directCallChain()::new LiveError': { count: 1, reason: 'a server-side direct call rethrows the code and message of a middleware failure envelope, falling back to INTERNAL_ERROR' },
 	'src/server/dispatch.js::_executeBinaryRpcInner()::error reply': { count: 1, reason: 'answers a binary RPC with the code and message of the LiveError the handler threw' },

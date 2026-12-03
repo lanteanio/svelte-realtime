@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 
 let api, admission, server;
 const sockets = [];
@@ -193,5 +194,78 @@ describe('the live.rateLimits registry default with a limiter inside the chain',
 		expect(await request(client, 'refused/breaker')).toMatchObject({ ok: true, data: 'fb' });
 		expect(await request(client, 'refused/breaker')).toMatchObject({ ok: true, data: 'fb' });
 		expect(await request(client, 'refused/breaker')).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+	});
+});
+
+describe('live.breaker caller-refusal isolation over the real adapter', () => {
+	it('leaves a healthy breaker healthy after twenty VALIDATION and twenty NOT_FOUND replies while counting dependency faults', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 60000 });
+		const validate = vi.fn((value) => typeof value === 'string' && value.trim().length > 0
+			? { value: value.trim() }
+			: { issues: [{ message: 'Expected a non-empty string', path: ['id'] }] });
+		const schema = { '~standard': { validate } };
+		const guardSpy = vi.spyOn(cb, 'guard');
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+		try {
+			await start({
+				'items/find': api.live.breaker({ breaker: cb }, api.live.validated(schema, async (_ctx, id) => {
+					if (id === 'bad-body') throw new api.LiveError('VALIDATION', 'domain validation failed');
+					if (id === 'missing') throw new api.LiveError('NOT_FOUND', 'item not found');
+					if (id === 'boom') throw new Error('database connection lost');
+					if (id === 'internal') throw new api.LiveError('INTERNAL', 'downstream internal error');
+					return { id };
+				})),
+				'items/limited': api.live.breaker({ breaker: cb }, api.live.validated(schema, api.live.rateLimit({ points: 1, window: 60000 }, async (_ctx, id) => id))),
+				'items/limited2': api.live.breaker({ breaker: cb }, api.live.validated(schema, api.live.rateLimit({ points: 1, window: 60000 }, async (_ctx, id) => id)))
+			});
+			const client = await connect();
+
+			// Ten schema VALIDATION refusals (rejected before guard()) + ten handler VALIDATION refusals.
+			for (let i = 0; i < 10; i++) {
+				const res = await request(client, 'items/find', { args: [''] });
+				expect(res).toMatchObject({ ok: false, code: 'VALIDATION' });
+			}
+			expect(guardSpy).not.toHaveBeenCalled();
+
+			for (let i = 0; i < 10; i++) {
+				const res = await request(client, 'items/find', { args: ['bad-body'] });
+				expect(res).toMatchObject({ ok: false, code: 'VALIDATION' });
+			}
+			// Twenty NOT_FOUND refusals from the same client.
+			for (let i = 0; i < 20; i++) {
+				const res = await request(client, 'items/find', { args: ['missing'] });
+				expect(res).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+			}
+			expect(cb.state).toBe('healthy');
+			expect(cb.failures).toBe(0);
+
+			// Valid call transforms input once and succeeds.
+			expect(await request(client, 'items/find', { args: ['  item-42  '] })).toMatchObject({ ok: true, data: { id: 'item-42' } });
+			expect(cb.failures).toBe(0);
+
+			// Path stamping still traverses live.breaker -> live.validated -> live.rateLimit.
+			expect(await request(client, 'items/limited', { args: ['a'] })).toMatchObject({ ok: true, data: 'a' });
+			expect(await request(client, 'items/limited2', { args: ['b'] })).toMatchObject({ ok: true, data: 'b' });
+			expect(await request(client, 'items/limited', { args: ['c'] })).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+			// RATE_LIMITED inside the breaker is a shared-capacity limit, not a caller refusal.
+			cb.reset();
+
+			// A thrown non-LiveError and a LiveError INTERNAL both count as dependency failures.
+			expect(await request(client, 'items/find', { args: ['boom'] })).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+			expect(cb.failures).toBe(1);
+			expect(await request(client, 'items/find', { args: ['internal'] })).toMatchObject({ ok: false, code: 'INTERNAL' });
+			expect(cb.failures).toBe(2);
+			for (let i = 0; i < 3; i++) {
+				expect(await request(client, 'items/find', { args: ['internal'] })).toMatchObject({ ok: false, code: 'INTERNAL' });
+			}
+			expect(cb.state).toBe('broken');
+			expect(await request(client, 'items/find', { args: ['ok'] })).toMatchObject({ ok: false, code: 'SERVICE_UNAVAILABLE' });
+			// Directly wrapped invalid input still rejects with VALIDATION even while the breaker is open.
+			expect(await request(client, 'items/find', { args: [null] })).toMatchObject({ ok: false, code: 'VALIDATION' });
+		} finally {
+			warn.mockRestore();
+			cb.destroy();
+		}
 	});
 });

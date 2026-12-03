@@ -4,6 +4,29 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 
+/**
+ * Registered LiveError codes that indicate a caller-caused refusal rather than
+ * a dependency fault. Infrastructure faults (INTERNAL, SERVICE_UNAVAILABLE,
+ * TIMEOUT, etc.), shared-capacity limits (RATE_LIMITED, TOO_MANY_UPLOADS),
+ * custom codes, and non-LiveError throws remain breaker failures.
+ */
+const _CALLER_REFUSAL_CODES = new Set([
+	'VALIDATION',
+	'INVALID_REQUEST',
+	'NOT_FOUND',
+	'UNAUTHENTICATED',
+	'FORBIDDEN',
+	'IDEMPOTENCY_KEY_REUSED',
+	'PAYLOAD_TOO_LARGE',
+	'PROTOCOL_MISMATCH',
+	'CANCELLED'
+]);
+
+/** @param {unknown} err */
+function _isCallerRefusal(err) {
+	return err instanceof LiveError && _CALLER_REFUSAL_CODES.has(err.code);
+}
+
 // Seams: _copyStreamMeta (copies stream registration metadata onto a wrapper)
 // and _scopedLoaderChecks (the live.scoped layers of a wrapper chain) stay in
 // server.js, where several live.* families share them; breaker reaches them
@@ -65,10 +88,19 @@ export const _breakerRegister = function breaker(options, fn) {
 	// Select the stable breaker API once, outside the operation hot path.
 	/** @param {Function} target */
 	const makeWrapper = (target) => usesGuard ? async function breakerWrapper(ctx, ...args) {
-		try { cb.guard(); }
+		let release;
+		try { release = cb.guard(); }
 		catch (err) {
 			if (err?.name !== 'CircuitBrokenError') throw err;
 			return refused();
+		}
+		// Breakers whose guard() returns no release function cannot return a
+		// spent probe slot; snapshot whether admission happened while healthy
+		// so a caller refusal never counts against a healthy breaker or aborts
+		// another caller's later probe.
+		let admittedHealthy = false;
+		if (typeof release !== 'function') {
+			try { admittedHealthy = cb.isHealthy === true; } catch { admittedHealthy = false; }
 		}
 		openReported = false;
 		try {
@@ -76,6 +108,17 @@ export const _breakerRegister = function breaker(options, fn) {
 			if (cb.success) cb.success();
 			return result;
 		} catch (err) {
+			if (_isCallerRefusal(err)) {
+				if (typeof release === 'function') {
+					try { release(); } catch { /* neutral release must not mask the caller error */ }
+					throw err;
+				}
+				let healthy = admittedHealthy;
+				if (!healthy) {
+					try { healthy = cb.isHealthy === true; } catch { healthy = false; }
+				}
+				if (healthy) throw err;
+			}
 			if (cb.failure) cb.failure(err);
 			throw err;
 		}

@@ -2688,6 +2688,17 @@ installPush(live);
 
 installForget(live);
 
+/** @param {any} schema @param {any} input */
+function _validatedInput(schema, input) {
+	const result = _validate(schema, input);
+	if (!result.ok) {
+		const err = new LiveError('VALIDATION', result.message);
+		/** @type {any} */ (err).issues = result.issues;
+		throw err;
+	}
+	return result.data;
+}
+
 /**
  * Mark a function as RPC-callable with schema validation.
  * Validates args[0] against the schema before calling fn.
@@ -2700,18 +2711,13 @@ installForget(live);
  */
 live.validated = function validated(schema, fn) {
 	const wrapper = async function validatedWrapper(ctx, ...args) {
-		const input = args[0];
-		const result = _validate(schema, input);
-		if (!result.ok) {
-			const err = new LiveError('VALIDATION', result.message);
-			/** @type {any} */ (err).issues = result.issues;
-			throw err;
-		}
-		args[0] = result.data;
+		args[0] = _validatedInput(schema, args[0]);
 		return fn(ctx, ...args);
 	};
 	/** @type {any} */ (wrapper).__isLive = true;
-	/** @type {any} */ (wrapper).__isValidated = true;
+	// Only this function owns the validation step. A stream loader copies
+	// enumerable metadata from its input but must retain its own call boundary.
+	Object.defineProperty(wrapper, '__isValidated', { value: true });
 	/** @type {any} */ (wrapper).__schema = schema;
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	return wrapper;
@@ -4699,8 +4705,27 @@ installBreaker({ copyStreamMeta: _copyStreamMeta, scopedLoaderChecks: _scopedLoa
 
 // live.breaker wraps a stream initFn with a circuit breaker; the body lives in
 // src/server/breaker.js. This thin wrapper keeps live.breaker on the factory
-// while the registration body moved out.
-live.breaker = function breaker(options, fn) { return _breakerRegister(options, fn); };
+// while the registration body moved out. A live.validated layer directly inside
+// the breaker runs before breaker admission so malformed input never spends a
+// probe or receives a fallback.
+live.breaker = function breaker(options, fn) {
+	const input = /** @type {any} */ (fn);
+	if (input?.__isValidated !== true) return _breakerRegister(options, fn);
+	const guarded = live.breaker(options, input.__wrappedFn);
+	const schema = input.__schema;
+	const wrapper = function validatedBreaker(ctx, ...args) {
+		try {
+			args[0] = _validatedInput(schema, args[0]);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return guarded(ctx, ...args);
+	};
+	_copyStreamMeta(wrapper, fn);
+	/** @type {any} */ (wrapper).__isLive = true;
+	/** @type {any} */ (wrapper).__wrappedFn = guarded;
+	return wrapper;
+};
 
 /**
  * Declare a tenant and (optionally) its config, returning a server-side handle.

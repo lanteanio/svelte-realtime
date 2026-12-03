@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import ts from 'typescript';
 import { resolve } from 'node:path';
-import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
-import { live, __register, handleRpc, _prepareHmr } from '../src/server.js';
+import { createCircuitBreaker, CircuitBrokenError } from 'svelte-adapter-uws-extensions/breaker';
+import { live, LiveError, __register, handleRpc, _prepareHmr } from '../src/server.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -125,6 +125,197 @@ describe('circuit breaker integration', () => {
 		expect(cb.failure).not.toHaveBeenCalled();
 	});
 
+	it.each(['guard', 'isOpen'])('validates a directly wrapped input before %s and transforms it once', async (api) => {
+		const admission = vi.fn(() => false);
+		const cb = { [api]: admission, success: vi.fn(), failure: vi.fn() };
+		const validate = vi.fn(value => typeof value === 'string'
+			? { value: value.trim() }
+			: { issues: [{ message: 'Expected a string', path: ['name'] }] });
+		const schema = { '~standard': { validate } };
+		const operation = vi.fn((_ctx, name, suffix) => name + suffix);
+		const wrapped = live.breaker({ breaker: cb, fallback: 'fallback' }, live.validated(schema, operation));
+		const ctx = { user: { id: 'member' } };
+
+		await expect(wrapped(ctx, null, '!')).rejects.toMatchObject({
+			code: 'VALIDATION', issues: [{ message: 'Expected a string', path: ['name'] }]
+		});
+		expect(admission).not.toHaveBeenCalled();
+		expect(cb.success).not.toHaveBeenCalled();
+		expect(cb.failure).not.toHaveBeenCalled();
+		expect(operation).not.toHaveBeenCalled();
+
+		await expect(wrapped(ctx, '  Jane ', '!')).resolves.toBe('Jane!');
+		expect(validate).toHaveBeenCalledTimes(2);
+		expect(admission).toHaveBeenCalledOnce();
+		expect(operation).toHaveBeenCalledExactlyOnceWith(ctx, 'Jane', '!');
+		expect(cb.success).toHaveBeenCalledOnce();
+	});
+
+	it('rejects live.scoped nested below directly wrapped live.validated inside live.breaker', () => {
+		const schema = { '~standard': { validate: value => ({ value }) } };
+		const scoped = live.scoped(() => true, () => 'ok');
+		expect(() => live.breaker({ breaker: { isOpen: () => false } }, live.validated(schema, scoped)))
+			.toThrow(expect.objectContaining({ code: 'VALIDATION' }));
+	});
+
+	it('preserves admission order when a stream wrapper encloses the input schema', async () => {
+		const validate = vi.fn(() => ({ value: 'ready' }));
+		const loader = live.validated({ '~standard': { validate } }, vi.fn());
+		const stream = live.stream('breaker-admission-order', loader);
+		const wrapped = live.breaker({ breaker: { isOpen: () => true }, fallback: 'waiting' }, stream);
+
+		await expect(wrapped({}, undefined)).resolves.toBe('waiting');
+		expect(validate).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		'VALIDATION',
+		'INVALID_REQUEST',
+		'NOT_FOUND',
+		'UNAUTHENTICATED',
+		'FORBIDDEN',
+		'IDEMPOTENCY_KEY_REUSED',
+		'PAYLOAD_TOO_LARGE',
+		'PROTOCOL_MISMATCH',
+		'CANCELLED'
+	])('does not count caller refusal %s against a healthy guard() breaker', async (code) => {
+		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
+		cleanups.push(() => cb.destroy());
+		const success = vi.spyOn(cb, 'success');
+		const failure = vi.spyOn(cb, 'failure');
+		const wrapped = live.breaker({ breaker: cb }, async () => { throw new LiveError(code, 'caller refusal'); });
+
+		for (let i = 0; i < 5; i++) {
+			await expect(wrapped({})).rejects.toMatchObject({ code });
+		}
+		expect(cb.state).toBe('healthy');
+		expect(cb.failures).toBe(0);
+		expect(success).not.toHaveBeenCalled();
+		expect(failure).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['non-LiveError', () => new Error('socket reset')],
+		['INTERNAL', () => new LiveError('INTERNAL', 'upstream failed')],
+		['INTERNAL_ERROR', () => new LiveError('INTERNAL_ERROR', 'upstream failed')],
+		['SERVICE_UNAVAILABLE', () => new LiveError('SERVICE_UNAVAILABLE', 'downstream overloaded')],
+		['TIMEOUT', () => new LiveError('TIMEOUT', 'upstream timed out')],
+		['RATE_LIMITED', () => new LiveError('RATE_LIMITED', 'shared dependency limit')],
+		['TOO_MANY_UPLOADS', () => new LiveError('TOO_MANY_UPLOADS', 'shared upload limit')],
+		['IDEMPOTENCY_IN_PROGRESS', () => new LiveError('IDEMPOTENCY_IN_PROGRESS', 'unsettled')],
+		['custom dependency code', () => new LiveError('DB_UNREACHABLE', 'database unavailable')]
+	])('counts %s as a breaker failure', async (_label, makeError) => {
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+		cleanups.push(() => cb.destroy());
+		const wrapped = live.breaker({ breaker: cb }, async () => { throw makeError(); });
+
+		await expect(wrapped({})).rejects.toThrow();
+		expect(cb.failures).toBe(1);
+		expect(cb.state).toBe('broken');
+	});
+
+	it('returns the probing slot neutrally when guard() returns a release function', async () => {
+		let state = 'probing';
+		let slots = 1;
+		let generation = 1;
+		const releaseSpy = vi.fn();
+		const cb = {
+			get isHealthy() { return state === 'healthy'; },
+			guard() {
+				if (state === 'healthy') return () => {};
+				if (state === 'probing' && slots > 0) {
+					slots--;
+					const gen = generation;
+					let done = false;
+					return () => {
+						releaseSpy();
+						if (done) return;
+						done = true;
+						if (state === 'probing' && generation === gen) slots++;
+					};
+				}
+				throw new CircuitBrokenError();
+			},
+			success: vi.fn(() => { state = 'healthy'; generation++; slots = 0; }),
+			failure: vi.fn(() => { state = 'broken'; generation++; slots = 0; })
+		};
+
+		let failAsCaller = true;
+		const wrapped = live.breaker({ breaker: cb }, async () => {
+			if (failAsCaller) throw new LiveError('NOT_FOUND', 'missing row');
+			return 'recovered';
+		});
+
+		// Caller refusal during probing returns the probe slot without calling success() or failure().
+		await expect(wrapped({})).rejects.toMatchObject({ code: 'NOT_FOUND' });
+		expect(releaseSpy).toHaveBeenCalledOnce();
+		expect(cb.success).not.toHaveBeenCalled();
+		expect(cb.failure).not.toHaveBeenCalled();
+		expect(state).toBe('probing');
+		expect(slots).toBe(1);
+
+		// The very next caller gets the returned probe slot and closes the breaker on success.
+		failAsCaller = false;
+		await expect(wrapped({})).resolves.toBe('recovered');
+		expect(cb.success).toHaveBeenCalledOnce();
+		expect(state).toBe('healthy');
+	});
+
+	it('keeps the caller LiveError when a custom release function throws', async () => {
+		const cb = {
+			guard: () => () => { throw new Error('release bug'); },
+			success: vi.fn(),
+			failure: vi.fn()
+		};
+		const wrapped = live.breaker({ breaker: cb }, async () => { throw new LiveError('NOT_FOUND', 'no such item'); });
+		await expect(wrapped({})).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'no such item' });
+		expect(cb.failure).not.toHaveBeenCalled();
+	});
+
+	it('falls back to recording failure while probing when guard() returns no release function', async () => {
+		vi.useFakeTimers();
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 1000 });
+		cleanups.push(() => cb.destroy());
+		cb.failure(new Error('backend down'));
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(cb.state).toBe('probing');
+
+		const wrapped = live.breaker({ breaker: cb }, async () => { throw new LiveError('NOT_FOUND', 'missing'); });
+		await expect(wrapped({})).rejects.toMatchObject({ code: 'NOT_FOUND' });
+		// Re-broken (and reset timer re-armed) rather than wedged in probing with 0 slots.
+		expect(cb.state).toBe('broken');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(cb.state).toBe('probing');
+	});
+
+	it('skips failure on a void-returning guard() when admitted healthy even if another call opens the breaker meanwhile', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+		cleanups.push(() => cb.destroy());
+		const failure = vi.spyOn(cb, 'failure');
+		let finish;
+		const wrapped = live.breaker({ breaker: cb }, () => new Promise((_res, rej) => { finish = () => rej(new LiveError('NOT_FOUND', 'missing')); }));
+		const pending = wrapped({});
+		// Another call breaks the breaker while this healthy-admitted call is in flight.
+		cb.failure(new Error('unrelated outage'));
+		expect(cb.state).toBe('broken');
+		failure.mockClear();
+		finish();
+		await expect(pending).rejects.toMatchObject({ code: 'NOT_FOUND' });
+		expect(failure).not.toHaveBeenCalled();
+	});
+
+	it('keeps recording handler failures on a void-returning guard() without isHealthy and on legacy isOpen() breakers', async () => {
+		const bareGuard = { guard: vi.fn(), success: vi.fn(), failure: vi.fn() };
+		const legacy = { isOpen: vi.fn(() => false), success: vi.fn(), failure: vi.fn() };
+		const wrappedGuard = live.breaker({ breaker: bareGuard }, async () => { throw new LiveError('NOT_FOUND', 'missing'); });
+		const wrappedLegacy = live.breaker({ breaker: legacy }, async () => { throw new LiveError('NOT_FOUND', 'missing'); });
+
+		await expect(wrappedGuard({})).rejects.toMatchObject({ code: 'NOT_FOUND' });
+		await expect(wrappedLegacy({})).rejects.toMatchObject({ code: 'NOT_FOUND' });
+		expect(bareGuard.failure).toHaveBeenCalledOnce();
+		expect(legacy.failure).toHaveBeenCalledOnce();
+	});
+
 });
 
 it('types both supported breaker APIs and rejects unsupported shapes', () => {
@@ -135,6 +326,7 @@ import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 const handler = (_ctx: unknown, value: number) => value;
 live.breaker({ breaker: createCircuitBreaker() }, handler);
 live.breaker({ breaker: { guard() {}, success() {}, failure(_error: Error) {} } }, handler);
+live.breaker({ breaker: { guard: () => () => {}, isHealthy: true, success() {}, failure(_error: Error) {} } }, handler);
 live.breaker({ breaker: { isOpen: () => true }, fallback: 0 }, handler);
 // @ts-expect-error an empty object cannot enforce circuit admission
 live.breaker({ breaker: {} }, handler);
