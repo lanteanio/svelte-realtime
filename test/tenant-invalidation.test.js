@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { live, _resetInvalidationWatch } from '../src/server.js';
+import { live, publish, _resetInvalidationWatch } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { _topicInvalidationWatch } from '../src/server/state.js';
@@ -45,6 +45,9 @@ describe('stream invalidation tenant boundaries', () => {
 			await peers[1].call('feed/publishOther', 'aa');
 			await nextTurn();
 			expect(streams.map(stream => stream.value?.count)).toEqual([2, 2, 2]);
+			publish(topic, 'changed', {});
+			await nextTurn();
+			expect(streams.map(stream => stream.value?.count)).toEqual([3, 2, 2]);
 			peers[1].disconnect();
 			await nextTurn();
 			await peers[0].call('feed/publishOther', 'a');

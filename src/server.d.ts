@@ -1219,13 +1219,15 @@ export interface StreamOptions extends LiveOptions {
 	staleAfterMs?: number;
 
 	/**
-	 * Topic pattern(s) that invalidate this stream's cached load. When a
-	 * `ctx.publish` (or any broadcast) hits a matching topic, the loader is
+	 * Topic pattern(s) that invalidate this stream's cached load. When an
+	 * accepted `ctx.publish` or server `publish()` on this worker hits a
+	 * matching topic (even without source-topic subscribers), the loader is
 	 * re-run once under a current subscriber (skipping subscribers refused
 	 * with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding) and a
-	 * `refreshed` event is broadcast to every subscriber of the topic. A
-	 * single glob-style pattern, or an array of them. Because the broadcast
-	 * is shared, loader output must be identical across subscribers of the
+	 * `refreshed` event is broadcast to every subscriber of the topic. The
+	 * resulting `refreshed` event does not trigger another reload. A single
+	 * glob-style pattern, or an array of them. Because the broadcast is
+	 * shared, loader output must be identical across subscribers of the
 	 * topic and per-subscriber `pipe` transforms such as `pipe.filter` are
 	 * refused at declaration.
 	 */
@@ -5782,8 +5784,9 @@ export function getPlatform(): Platform | null;
  * Publish from outside a framework handler (e.g. a `+server.js` HTTP
  * handler). Routes through the composed platform so the publish reaches
  * every local subscriber, fires every reactive watcher, and relays to
- * other cluster instances when a bus is wired. Throws when called
- * before the platform has been captured.
+ * other cluster instances when a bus is wired. An accepted publication also
+ * triggers matching local `invalidateOn` loaders, including when the published
+ * topic has no subscribers. Throws before the platform has been captured.
  */
 export function publish(topic: string, event: string, data?: unknown, options?: unknown): void;
 

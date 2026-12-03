@@ -68,6 +68,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server and a Vite plugin from this release.
   - **Compatibility:** Breaking for factories without ctx and single-parameter non-ctx-named factories: returning ctx or resolving an `[object Object]`, `undefined`, or `NaN` topic segment without matching client input is refused with `INTERNAL_ERROR` in production too (reporting `REALTIME-ERR-TOPIC-FACTORY-CTX` once per declaration), and single-parameter exports with a renamed or destructured ctx parameter now generate a plain store rather than a callable factory (type error in TypeScript, runtime `TypeError` in JavaScript when called as `inbox()`).
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: stream refreshes after server publications.** An HTTP route or background job that publishes a change with the server's exported publish helper now refreshes streams watching the topic on that worker, including when the source topic itself has no subscribers and when several of the stream's patterns match the same change.
+  - **Affects:** Streams using `invalidateOn` with `ctx.publish` or the exported `publish`.
+  - **Action:** Use the same topic pattern for publications inside and outside live handlers.
+  - **Requires:** This server release.
+  - **Compatibility:** Existing subscriptions and publication return values are preserved.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: client dependency resolution in development.** A browser dependency that imports the bare package name can now be optimized with Vite, including when a project maps the public server entry to a test replacement, so a client test and its dependencies can use the same configured module.
   - **Affects:** Projects whose client dependency graph includes the bare `svelte-realtime` specifier, including jsdom tests with a server-entry alias.
   - **Action:** None.
@@ -259,6 +265,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The server export `publish` and `ctx.publish` now trigger matching `invalidateOn` loaders once after accepting a direct, projected or replay-routed publication. A rejected projection or redaction skips the reload.
 - A deferred declaration queued after a completed or empty registration pass wakes the next drain. Cron timers can load new declarations after a live-file edit even before the next RPC.
 - Pre-answer stream buffers accept up to 1,024 envelopes and 4 MiB of estimated payloads. On overflow the next successful answer triggers a cursor-free subscription. Previous data remains visible until the replacement snapshot lands.
 - The development bare-package alias resolves a public package entry during client dependency optimization and uses the private server re-export only in the SSR graph.

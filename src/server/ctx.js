@@ -217,6 +217,33 @@ export function installCtx(seams) {
 	_invalidationReload = seams.invalidationReload;
 }
 
+/**
+ * Trigger registered invalidation watchers for `topic`.
+ * @param {string} topic Resolved wire topic, including its tenant namespace.
+ */
+function _fireInvalidation(topic) {
+	for (const entry of _topicInvalidationWatch.values()) {
+		if (entry.prefix && !topic.startsWith(entry.prefix)) continue;
+		if (entry.prefixOnly) {
+			if (topic.length <= entry.prefix.length) continue;
+		} else if (!entry.regex.test(topic)) continue;
+		for (const watcher of entry.watchers) _invalidationReload(watcher);
+	}
+}
+
+/**
+ * Notify local stream loaders after an application publication was accepted.
+ * The adapter can return false when the source has no subscribers; a different
+ * stream can still watch that topic. A reload's own broadcast cannot trigger it.
+ * @param {string} topic Resolved wire topic, including its tenant namespace.
+ * @param {string} event
+ * @param {any} result Original publication return value.
+ */
+export function _afterPublish(topic, event, result) {
+	if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
+	return result;
+}
+
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
 let _throttleDeprecatedWarned = false;
 /** Dev-warn dedup: one-time "ctx.debounce is deprecated" warning. */
@@ -329,21 +356,22 @@ export function _getCtxHelpers(platform) {
 				const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
 				if (!_jittered && (logical !== undefined
 					? _maybeReplayPublishScoped(platform, topic, event, wireData, logical)
-					: _maybeReplayPublish(platform, topic, event, wireData))) return true;
-				if (_jittered || !_hasBatched) return platform.publish(topic, event, wireData, finalOptions);
+					: _maybeReplayPublish(platform, topic, event, wireData))) return _afterPublish(topic, event, true);
+				if (_jittered || !_hasBatched) return _afterPublish(topic, event, platform.publish(topic, event, wireData, finalOptions));
 				if (!pendingBatch) {
 					pendingBatch = [];
 					microtask(_flushBatch);
 				}
 				pendingBatch.push({ topic, event, data: wireData, options: finalOptions });
-				return true;
+				return _afterPublish(topic, event, true);
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if ((c.ws.size ?? c.ws.length) === 0) {
-				if (platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return true;
-				return logical !== undefined
+				if (platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
+				const res = logical !== undefined
 					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
 					: _plainPublish(topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
+				return _afterPublish(topic, event, res);
 			}
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 			let last = true;
@@ -351,16 +379,7 @@ export function _getCtxHelpers(platform) {
 				last = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
 			}
 			if (platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
-			return last;
-		};
-		const _fireInvalidation = (topic) => {
-			for (const entry of _topicInvalidationWatch.values()) {
-				if (entry.prefix && !topic.startsWith(entry.prefix)) continue;
-				if (entry.prefixOnly) {
-					if (topic.length <= entry.prefix.length) continue;
-				} else if (!entry.regex.test(topic)) continue;
-				for (const watcher of entry.watchers) _invalidationReload(watcher);
-			}
+			return _afterPublish(topic, event, last);
 		};
 		// Direct 4-arg function (no Function.prototype.bind wrapper) so the
 		// single-tenant / null-tenant hot path pays zero extra call overhead.
@@ -379,11 +398,12 @@ export function _getCtxHelpers(platform) {
 			}
 			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
 			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
-			if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
 			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
-				return _plainPublish(topic, event, data, finalOptions, first);
+				const res = _plainPublish(topic, event, data, finalOptions, first);
+				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
+				return res;
 			}
 			return _publishComplex(topic, event, data, finalOptions, c, undefined);
 		};
@@ -403,11 +423,12 @@ export function _getCtxHelpers(platform) {
 			}
 			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
 			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
-			if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
 			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
-				return _plainPublishScoped(topic, event, data, finalOptions, logical);
+				const res = _plainPublishScoped(topic, event, data, finalOptions, logical);
+				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
+				return res;
 			}
 			return _publishComplex(topic, event, data, finalOptions, c, logical);
 		};

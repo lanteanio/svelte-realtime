@@ -84,7 +84,7 @@ import { installPush, pushHooks, _resetPushRegistry, _pushRegistry, _wsToPushUse
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './server/rate-limit.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
-import { _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
+import { _afterPublish, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtDeclRegistrations, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
@@ -843,17 +843,13 @@ function _releaseReloadBindings(topic, ws, owners, partial = false) {
 	if (_topicInvalidationWatch.size === 0) return;
 	for (const owner of owners) {
 		const patterns = owner.fn.__streamInvalidateOn;
-		if (!patterns) continue;
+		if (!patterns || patterns.length === 0) continue;
 		const scope = _invalidationScope(topic);
-		let empty = false;
-		for (const p of patterns) {
-			const entry = _topicInvalidationWatch.get(_invalidationKey(scope, p));
-			const watcher = entry?.watchers.find(w => w.topic === topic && w.fn === owner.fn);
-			if (!watcher) continue;
-			_dropReloadBinding(watcher.bindings, ws, partial ? [owner] : null);
-			if (watcher.bindings.size === 0) empty = true;
-		}
-		if (empty) _unregisterInvalidationWatch(topic, owner.fn);
+		const entry = _topicInvalidationWatch.get(_invalidationKey(scope, patterns[0]));
+		const watcher = entry?.watchers.find(w => w.topic === topic && w.fn === owner.fn);
+		if (!watcher) continue;
+		_dropReloadBinding(watcher.bindings, ws, partial ? [owner] : null);
+		if (watcher.bindings.size === 0) _unregisterInvalidationWatch(topic, owner.fn);
 	}
 }
 
@@ -973,7 +969,8 @@ function _publishReload(fn, topic, platform, result) {
 /**
  * Register the invalidation watchers for a stream subscriber whose loader
  * succeeded. No-op when `fn.__streamInvalidateOn` is unset. One watcher per
- * (pattern, topic) pair; each further subscriber only adds a reload binding.
+ * stream and resolved topic is shared by all its patterns. This gives
+ * overlapping matches the same in-flight reload and each subscriber one binding.
  *
  * @param {string} topic
  * @param {any} fn
@@ -983,9 +980,10 @@ function _publishReload(fn, topic, platform, result) {
  */
 function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
 	const patterns = fn.__streamInvalidateOn;
-	if (!patterns) return;
+	if (!patterns || patterns.length === 0) return;
 	// Compile the trusted scope once; publishing keeps its existing matcher path.
 	const scope = _tenantTopic(ctx.tenantId, '');
+	let watcher;
 	for (const p of patterns) {
 		const key = _invalidationKey(scope, p);
 		let entry = _topicInvalidationWatch.get(key);
@@ -994,12 +992,12 @@ function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
 			entry = { regex, prefix, prefixOnly, watchers: [] };
 			_topicInvalidationWatch.set(key, entry);
 		}
-		let watcher = entry.watchers.find(w => w.topic === topic && w.fn === fn);
 		if (!watcher) {
-			watcher = { topic, fn, bindings: new Map(), reloading: false };
-			entry.watchers.push(watcher);
+			watcher = entry.watchers.find(w => w.topic === topic && w.fn === fn)
+				|| { topic, fn, bindings: new Map(), reloading: false };
+			_addReloadBinding(watcher.bindings, ctx, args, platform, fn);
 		}
-		_addReloadBinding(watcher.bindings, ctx, args, platform, fn);
+		if (!entry.watchers.includes(watcher)) entry.watchers.push(watcher);
 	}
 }
 
@@ -5541,7 +5539,8 @@ export function getPlatform() {
  * local subscriber, fires every reactive watcher (`live.effect`,
  * `live.derived`, `live.aggregate`), and relays to other cluster
  * instances when a bus is wired - identical semantics to a publish
- * inside an RPC, cron, or effect handler.
+ * inside an RPC, cron, or effect handler. An accepted publication also triggers
+ * matching local `invalidateOn` loaders, even if the source has no subscribers.
  *
  * Throws when the platform has not yet been captured (called before
  * the adapter's `init({ platform })` hook fires, or in a process where
@@ -5613,8 +5612,9 @@ export function publish(topic, event, data, options) {
 	// offline during it, would serve/resume stale. A jittered control event keeps
 	// the direct path (matching ctx.publish); a topic with no replay registration
 	// falls through to the bare publish untouched.
-	if (!(options && options.jitterMs > 0) && _maybeReplayPublish(platform, topic, event, data)) return true;
-	return _platformPublish(platform, topic, event, data, options);
+	const result = !(options && options.jitterMs > 0) && _maybeReplayPublish(platform, topic, event, data)
+		? true : _platformPublish(platform, topic, event, data, options);
+	return _afterPublish(topic, event, result);
 }
 
 // ---------------------------------------------------------------------------
