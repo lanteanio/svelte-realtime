@@ -208,7 +208,22 @@ describe('realtimeTransport() across module copies', () => {
 		});
 		expect(hasErrorBrand(cyclic, RPC_ERROR_BRAND)).toBe(false);
 
-		const wrapped = new Proxy(new LiveError('WRAPPED', 'ok'), {});
+		const throwingProto = new Proxy({}, {
+			getPrototypeOf() {
+				throw new Error('prototype unavailable');
+			}
+		});
+		expect(hasErrorBrand(throwingProto, RPC_ERROR_BRAND)).toBe(false);
+
+		let wrappedGetCalls = 0;
+		const wrapped = new Proxy(new LiveError('WRAPPED', 'ok'), {
+			get(target, prop, receiver) {
+				wrappedGetCalls++;
+				return Reflect.get(target, prop, receiver);
+			}
+		});
+		expect(hasErrorBrand(wrapped, LIVE_ERROR_BRAND)).toBe(true);
+		expect(wrappedGetCalls).toBe(0);
 		expect(transport.LiveError.encode(wrapped)).toEqual(['WRAPPED', 'ok', {}]);
 	});
 

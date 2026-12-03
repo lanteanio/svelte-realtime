@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRequire } from 'node:module';
 import { live, pipe, LiveError, _resetInvalidationWatch, _resetStaleWatch } from '../src/server.js';
-import { LIVE_ERROR_BRAND } from '../src/shared/error-brand.js';
 import { createTestEnv } from '../src/testing.js';
+
+const loadNative = createRequire(import.meta.url)('./helpers/native-import.cjs');
 
 describe('background reload isolation and refusal fallback', () => {
 	let env;
@@ -292,6 +294,8 @@ describe('background reload isolation and refusal fallback', () => {
 		});
 
 		it('skips UNAUTHENTICATED and cross-realm LIVE_ERROR_BRAND refusals, but stops when a scoped predicate throws a non-LiveError', async () => {
+			const { LiveError: OtherLiveError } = await loadNative(new URL('../src/server/live-error.js', import.meta.url).href);
+			expect(OtherLiveError).not.toBe(LiveError);
 			let mode = 'allow';
 			const errors = [];
 			const loads = [];
@@ -302,8 +306,7 @@ describe('background reload isolation and refusal fallback', () => {
 						throw new LiveError('UNAUTHENTICATED', 'Authentication required');
 					}
 					if (ctx.rerun && !ctx.user?.id && mode === 'branded') {
-						const crossRealm = Object.assign(new Error('denied'), { code: 'FORBIDDEN', [LIVE_ERROR_BRAND]: true });
-						throw crossRealm;
+						throw new OtherLiveError('FORBIDDEN', 'denied');
 					}
 					return { n: loads.length };
 				}, { merge: 'set', invalidateOn: 'brand:bump', onError: (err) => { errors.push(err.message); } }),
