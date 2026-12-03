@@ -3628,10 +3628,10 @@ function _slideFingerprint(value) {
 /**
  * Arm the slide timer for a sliding window. On fire: rotate the ring
  * (advance bucketIndex; init() the new current bucket), publish the
- * post-slide state, re-arm. The publish on every slide is what gives
- * subscribers a smooth-decaying view rather than waiting for the next
- * event after the eviction. A privacy window skips a slide that leaves its
- * value unchanged (no fresh noise over a value already released).
+ * post-slide state when eviction changed the combined value, and re-arm.
+ * Slides that leave the combined value unchanged skip publishing (avoiding
+ * idle churn on every window and preventing fresh noise draws over an
+ * unchanged value on privacy windows).
  *
  * @param {any} entry
  * @param {any} win
@@ -3642,28 +3642,45 @@ function _scheduleNextSlide(entry, win) {
 		try {
 			if (entry._aggregateBlocked || entry._requiresGenerationStore) return;
 			const generation = entry._generation;
-			// With keyed noise, remember the true value before the eviction: a
-			// slide that leaves it unchanged must not draw fresh noise over it.
-			const before = win.privacy ? _slideFingerprint(_computeWindowState(win, entry.reducers, entry._reducerEntries)) : null;
+			// Remember the combined value before the eviction so an idle slide
+			// or empty-bucket eviction skips publishing (and for privacy windows,
+			// avoids drawing fresh noise over an already-released value).
+			let before;
+			try {
+				before = _slideFingerprint(_computeWindowState(win, entry.reducers, entry._reducerEntries));
+			} catch (err) {
+				_warnAggregateWindowFailure(entry, err);
+				return;
+			}
+			if (generation !== entry._generation) return;
+			let initial;
+			try {
+				initial = _createAggregateState(entry.reducers, entry.forget);
+			} catch (err) {
+				_warnAggregateWindowFailure(entry, err, 'init');
+				return;
+			}
 			if (generation !== entry._generation) return;
 			// Advance the ring head and clear the new current bucket.
 			win.bucketIndex = (win.bucketIndex + 1) % win.bucketCount;
-			const initial = _createAggregateState(entry.reducers, entry.forget);
-			if (generation !== entry._generation) return;
 			win.buckets[win.bucketIndex] = initial;
 			// The evicted bucket's contributors leave the k-anonymity cohort too.
 			if (win.bucketCohorts) win.bucketCohorts[win.bucketIndex] = new Set();
-			// An eviction that changes nothing (an idle window, or an empty bucket
-			// falling out) keeps the current seed and publishes nothing: re-seeding
-			// would release the same true value under a fresh independent draw on
-			// every slide, and averaging those releases removes the noise. Subscribers
-			// already hold the value, and a pending debounced publish still lands.
-			// Eviction only shrinks the cohort, so skipping cannot hide a value the
-			// threshold would newly release.
-			if (before !== null) {
-				const after = _slideFingerprint(_computeWindowState(win, entry.reducers, entry._reducerEntries));
-				if (generation !== entry._generation || before === after) return;
+			// An eviction that changes nothing (an idle window, or a bucket whose
+			// removal leaves the combined value identical) keeps the current seed
+			// and publishes nothing. Subscribers already hold the value, pending
+			// debounced publishes still land, and privacy windows avoid releasing
+			// independent noise draws over the same value. Eviction only shrinks
+			// the cohort, so skipping cannot hide a value the threshold would newly
+			// release.
+			let afterState;
+			try {
+				afterState = _computeWindowState(win, entry.reducers, entry._reducerEntries);
+			} catch (err) {
+				_warnAggregateWindowFailure(entry, err);
+				return;
 			}
+			if (generation !== entry._generation || before === _slideFingerprint(afterState)) return;
 			// Refresh the noise seed on a slide that changes the value, from the
 			// exact wall-clock slide epoch (replicas sliding in the same epoch share
 			// it), so the noise offset does not stay constant across changing
@@ -3679,7 +3696,7 @@ function _scheduleNextSlide(entry, win) {
 				win.timer = null;
 			}
 			try {
-				_publishWindow(entry, win);
+				_publishWindow(entry, win, state.cronPlatform, afterState);
 			} catch (err) {
 				_warnAggregateWindowFailure(entry, err);
 			}

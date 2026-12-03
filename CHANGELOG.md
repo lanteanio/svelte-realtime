@@ -74,6 +74,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server and a Vite plugin from this release.
   - **Compatibility:** Breaking for factories without ctx and single-parameter non-ctx-named factories: returning ctx or resolving an `[object Object]`, `undefined`, or `NaN` topic segment without matching client input is refused with `INTERNAL_ERROR` in production too (reporting `REALTIME-ERR-TOPIC-FACTORY-CTX` once per declaration), and single-parameter exports with a renamed or destructured ctx parameter now generate a plain store rather than a callable factory (type error in TypeScript, runtime `TypeError` in JavaScript when called as `inbox()`).
   - **Detail:** [Changed engineering detail](#changed).
+- **Fixed: cluster bus fan-out and idle sliding-window churn for aggregates.** Aggregate outputs computed on every worker from relayed source events now deliver locally to that worker's subscribers and local watchers without re-relaying duplicate copies onto the cluster bus, and every sliding window skips publishing when a slide leaves its combined value unchanged.
+  - **Affects:** Multi-replica deployments using `live.aggregate()` (single-state or windowed) with a cluster bus, and all applications using sliding windows.
+  - **Action:** None; ensure every worker that serves an aggregate registers the same aggregate declaration so it folds the relayed source stream locally.
+  - **Requires:** The server from this release.
+  - **Compatibility:** Eliminates redundant per-replica bus envelopes and duplicate `set` frames on aggregate output topics; downstream `live.effect` and user publishes triggered from an aggregate output still relay onto the cluster bus.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: stream refreshes after server publications.** An HTTP route or background job that publishes a change with the server's exported publish helper now refreshes streams watching the topic on that worker, including when the source topic itself has no subscribers and when several of the stream's patterns match the same change.
   - **Affects:** Streams using `invalidateOn` with `ctx.publish` or the exported `publish`.
   - **Action:** Use the same topic pattern for publications inside and outside live handlers.
@@ -272,6 +278,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.aggregate()` outputs (single-state, windowed, boundary/slide timers, debounced timers and worker-local erasure resets) now deliver through the wrapped platform's local publish path instead of re-relaying onto the cluster bus from every replica, eliminating per-replica bus amplification and duplicate `set` frames while keeping downstream local watchers and user/effect bus relays intact. Sliding windows now also skip publishing on any slide that leaves the combined value unchanged, not only privacy-gated windows.
 - Smooth interest validates finite grid endpoints and bounds cell traversal before querying or changing subscriptions. Unsupported reported centers preserve the previous view, wide indexed queries use a bounded flat scan, and cells-mode configurations exceeding 4096 spatial cells including hysteresis fail with actionable guidance. Radius comparisons also remain correct when squaring very large or small distances would overflow or underflow.
 - The server export `publish` and `ctx.publish` now trigger matching `invalidateOn` loaders once after accepting a direct, projected or replay-routed publication. A rejected projection or redaction skips the reload.
 - A deferred declaration queued after a completed or empty registration pass wakes the next drain. Cron timers can load new declarations after a live-file edit even before the next RPC.

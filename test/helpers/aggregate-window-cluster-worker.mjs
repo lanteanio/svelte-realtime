@@ -1,0 +1,88 @@
+import { parentPort, workerData } from 'node:worker_threads';
+import {
+	live,
+	realtime,
+	combineSum,
+	__registerAggregate,
+	_activateDerived,
+	_resetAggregates,
+	setCronPlatform,
+	setBus
+} from '../../src/server.js';
+
+const { replicaId, slideMs, durationMs } = workerData;
+const localFrames = [];
+
+// Mock local uWS platform for this replica: records every local subscriber
+// broadcast (both local-origin and cluster-inbound).
+const platform = {
+	publish(topic, event, data, options) {
+		localFrames.push({ topic, event, data, options });
+		return true;
+	}
+};
+
+// Bus backed by the parent thread's pub/sub relay (mirrors Redis uws:pubsub):
+// activate(platform) captures the wrapped platform for inbound deliveries (which
+// carry { relay: false }), while wrap(surrogate) relays outbound publishes and
+// respects { relay: false }.
+let activePlatform = null;
+const bus = {
+	activate(plat) {
+		activePlatform = plat;
+	},
+	wrap(surrogate) {
+		return {
+			publish(topic, event, data, opts) {
+				if (opts && opts.relay === false) return surrogate.publish(topic, event, data, opts);
+				parentPort.postMessage({ type: 'bus', from: replicaId, topic, event, data });
+				return surrogate.publish(topic, event, data, opts);
+			}
+		};
+	}
+};
+
+const agg = live.aggregate('events:view', {
+	count: {
+		init: () => 0,
+		reduce: (acc, event, data) => event === 'view' ? acc + (data?.n ?? 1) : acc,
+		combine: combineSum
+	}
+}, {
+	topic: 'demos:topk',
+	forget: 'retain',
+	windows: {
+		lifetime: { type: 'lifetime' },
+		tumbling: { type: 'tumbling', durationMs: 60_000, anchor: 0 },
+		sliding: { type: 'sliding', durationMs, slideMs }
+	}
+});
+
+__registerAggregate('cluster/topk', agg);
+const hooks = realtime({ bus, authorizeWireSubscribe: false });
+hooks.init({ platform });
+bus.activate(platform);
+
+parentPort.on('message', msg => {
+	if (msg.type === 'relay') {
+		activePlatform?.publish(msg.topic, msg.event, msg.data, { relay: false });
+		return;
+	}
+	if (msg.type === 'publish') {
+		platform.publish(msg.topic, msg.event, msg.data);
+		parentPort.postMessage({ type: 'ack', id: msg.id });
+		return;
+	}
+	if (msg.type === 'snapshot') {
+		parentPort.postMessage({ type: 'snapshot', id: msg.id, frames: localFrames.slice() });
+		return;
+	}
+	if (msg.type === 'close') {
+		_resetAggregates();
+		setBus(null);
+		setCronPlatform(null);
+		parentPort.postMessage({ type: 'closed', id: msg.id });
+	}
+});
+
+parentPort.postMessage({ type: 'ready', replicaId });

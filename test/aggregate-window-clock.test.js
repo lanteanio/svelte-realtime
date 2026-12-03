@@ -104,7 +104,7 @@ describe('tumbling windows close on the exact clock', () => {
 		platform.published.length = 0;
 		await vi.advanceTimersByTimeAsync(2000);
 		expect(platform.published.filter(event => event.topic === 'restored:output:minute').map(event => event.data.count)).toEqual([2]);
-		expect(platform.published.filter(event => event.topic === 'restored:output:recent').map(event => event.data.count)).toEqual([2, 0]);
+		expect(platform.published.filter(event => event.topic === 'restored:output:recent').map(event => event.data.count)).toEqual([0]);
 		expect(await fn.__windowStreams.minute()).toEqual({ count: 0 });
 		expect(await fn.__windowStreams.recent()).toEqual({ count: 0 });
 		expect(await fn.__windowStreams.lifetime()).toEqual({ count: 2 });

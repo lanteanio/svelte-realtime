@@ -137,6 +137,53 @@ export function _warnAggregateWindowFailure(entry, err, what = 'publish') {
 }
 
 /**
+ * Publish options for worker-local aggregate output: unsequenced (`seq: false`,
+ * matching aggregate `set` snapshots) and non-relayed (`relay: false`) so both
+ * cluster buses and multi-worker IPC deliver strictly to this worker's local
+ * subscribers and local watchers.
+ */
+const LOCAL_UNSEQUENCED = Object.freeze({ seq: false, relay: false });
+
+/**
+ * One-shot local-only guard for aggregate output publications. Every replica
+ * folds the relayed source topic locally and runs its own window timers, so
+ * publishing aggregate outputs through the wrapped platform's local delivery
+ * seam delivers once to local subscribers and local reactive watchers without
+ * re-relaying duplicate copies across the cluster bus. Keyed by both the
+ * wrap target and topic so a synchronous downstream effect or user publish
+ * inside `fireWatchers` still relays normally.
+ * @type {any}
+ */
+let _localOnlyTarget = null;
+/** @type {string | null} */
+let _localOnlyTopic = null;
+
+/**
+ * Publish an aggregate output topic to local subscribers and local reactive
+ * watchers without re-relaying onto the cluster bus or sibling workers.
+ * Preserves post-wrap `platform.publish` wrappers/spies and falls back
+ * transparently on unwrapped mock platforms.
+ *
+ * @param {any} platform
+ * @param {string} topic
+ * @param {string} event
+ * @param {any} data
+ */
+function _publishAggregateOutput(platform, topic, event, data) {
+	if (!platform) return;
+	const prevTarget = _localOnlyTarget;
+	const prevTopic = _localOnlyTopic;
+	_localOnlyTarget = _resolveWrapTarget(platform);
+	_localOnlyTopic = topic;
+	try {
+		return _platformPublish(platform, topic, event, data, LOCAL_UNSEQUENCED);
+	} finally {
+		_localOnlyTarget = prevTarget;
+		_localOnlyTopic = prevTopic;
+	}
+}
+
+/**
  * Compute and publish a window's current state to its output topic. Defaults
  * to `state.cronPlatform` (the captured publish path used by cron and by
  * anything that runs outside an active connection), so boundary and slide
@@ -146,12 +193,13 @@ export function _warnAggregateWindowFailure(entry, err, what = 'publish') {
  * @param {any} entry
  * @param {any} win
  * @param {any} [platform]
+ * @param {any} [precomputed]
  */
-export function _publishWindow(entry, win, platform = state.cronPlatform) {
+export function _publishWindow(entry, win, platform = state.cronPlatform, precomputed) {
 	if (!platform || entry._aggregateBlocked || entry._requiresGenerationStore) return;
 	entry._aggregateUsed = true;
 	const generation = entry._generation;
-	const computed = _computeWindowState(win, entry.reducers, entry._reducerEntries);
+	const computed = precomputed !== undefined ? precomputed : _computeWindowState(win, entry.reducers, entry._reducerEntries);
 	// Privacy gate (k-anon suppress / keyed noise) then piiRedact, mirroring the
 	// event-fold publish in fireWatchers so the timer-driven boundary / slide
 	// publishes are gated identically.
@@ -160,7 +208,7 @@ export function _publishWindow(entry, win, platform = state.cronPlatform) {
 	if (!gated.publish) return; // below k: hold the last published value
 	const wire = _redactOrDrop(win.outputTopic, gated.value);
 	if (wire === REDACT_DROP || generation !== entry._generation) return;
-	_platformPublish(platform, win.outputTopic, 'set', wire, UNSEQUENCED);
+	_publishAggregateOutput(platform, win.outputTopic, 'set', wire);
 }
 
 /**
@@ -801,10 +849,10 @@ function _wrapPlatformPublish(platform) {
 							winRef.timer = setTimer(() => {
 								winRef.timer = null;
 								if (generation !== entry._generation) return;
-								_platformPublish(platform, winRef.outputTopic, 'set', computed, UNSEQUENCED);
+								_publishAggregateOutput(platform, winRef.outputTopic, 'set', computed);
 							}, winRef.debounce);
 						} else {
-							_platformPublish(platform, winRef.outputTopic, 'set', computed, UNSEQUENCED);
+							_publishAggregateOutput(platform, winRef.outputTopic, 'set', computed);
 						}
 					}
 					continue;
@@ -841,10 +889,10 @@ function _wrapPlatformPublish(platform) {
 					entry.timer = setTimer(() => {
 						entry.timer = null;
 						if (generation !== entry._generation) return;
-						_platformPublish(platform, entry.topic, 'set', computed, UNSEQUENCED);
+						_publishAggregateOutput(platform, entry.topic, 'set', computed);
 					}, entry.debounce);
 				} else {
-					_platformPublish(platform, entry.topic, 'set', computed, UNSEQUENCED);
+					_publishAggregateOutput(platform, entry.topic, 'set', computed);
 				}
 			}
 		}
@@ -911,6 +959,11 @@ function _wrapPlatformPublish(platform) {
 	// locally (with watchers) and relays to the cluster in one step.
 	// Without a bus, identical to the legacy local-only path.
 	platform.publish = function derivedPublish(topic, event, data, opts) {
+		if (_localOnlyTarget === platform && _localOnlyTopic === topic) {
+			_localOnlyTarget = null;
+			_localOnlyTopic = null;
+			return derivedPublishLocal(topic, event, data, opts);
+		}
 		_refreshBusCache();
 		if (_busPublish) return _busPublish(topic, event, data, opts);
 		return derivedPublishLocal(topic, event, data, opts);
@@ -1220,7 +1273,7 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 				const wire = _redactOrDrop(topic, clean);
 				if (wire === REDACT_DROP) throw new Error('Aggregate erasure reset was dropped by redaction');
 				if (entry._generation !== generation) throw new Error('Aggregate reset was superseded');
-				if (platform) _platformPublish(platform, topic, 'set', wire, UNSEQUENCED);
+				if (platform) _publishAggregateOutput(platform, topic, 'set', wire);
 				count++;
 				holders?.done.add(keyOf(entry, holder));
 				holders?.failed.delete(keyOf(entry, holder));

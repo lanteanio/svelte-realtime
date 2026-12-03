@@ -1,0 +1,380 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Worker } from 'node:worker_threads';
+import {
+	live,
+	combineSum,
+	combineMax,
+	__registerAggregate,
+	__registerEffect,
+	_activateDerived,
+	_prepareHmr,
+	_resetAggregates,
+	setBus,
+	setCronPlatform,
+	configureForget,
+	_resetForget
+} from '../src/server.js';
+import { state } from '../src/server/state.js';
+import { mockPlatform } from './helpers/mock-platform.js';
+
+function makeRecordingBus() {
+	const relays = [];
+	const bus = {
+		relays,
+		wrap(surrogate) {
+			return {
+				publish(topic, event, data, opts) {
+					relays.push({ topic, event, data });
+					return surrogate.publish(topic, event, data, opts);
+				}
+			};
+		}
+	};
+	return bus;
+}
+
+describe('aggregate cluster bus isolation and unchanged sliding-window suppression', () => {
+	beforeEach(() => {
+		_prepareHmr();
+		_resetAggregates();
+		_resetForget();
+		setBus(null);
+		setCronPlatform(null);
+		state.privacySecret = null;
+	});
+
+	afterEach(() => {
+		_prepareHmr();
+		_resetAggregates();
+		_resetForget();
+		setBus(null);
+		setCronPlatform(null);
+		state.privacySecret = null;
+		vi.useRealTimers();
+	});
+
+	it('publishes single-state, windowed, debounced, boundary, slide, and reset outputs locally without relaying onto the bus', async () => {
+		vi.useFakeTimers({ now: 0 });
+		const bus = makeRecordingBus();
+		setBus(bus);
+
+		const single = live.aggregate('src:events', {
+			total: { init: () => 0, reduce: (acc, e) => e === 'add' ? acc + 1 : acc }
+		}, { topic: 'out:single', forget: 'retain' });
+
+		const debounced = live.aggregate('src:events', {
+			total: { init: () => 0, reduce: (acc, e) => e === 'add' ? acc + 1 : acc }
+		}, { topic: 'out:debounced', debounce: 50, forget: 'retain' });
+
+		const windowed = live.aggregate('src:events', {
+			count: { init: () => 0, reduce: (acc, e) => e === 'add' ? acc + 1 : acc, combine: combineSum }
+		}, {
+			topic: 'out:win',
+			forget: 'retain',
+			windows: {
+				lifetime: { type: 'lifetime' },
+				tumbling: { type: 'tumbling', durationMs: 1000, anchor: 0 },
+				sliding: { type: 'sliding', durationMs: 1000, slideMs: 250 }
+			}
+		});
+
+		const chained = live.aggregate('out:win:lifetime', {
+			seen: { init: () => 0, reduce: (acc, _e, data) => data.count * 10 }
+		}, { topic: 'out:chained', forget: 'retain' });
+
+		const effectAlerts = [];
+		const fx = live.effect(['out:win:lifetime'], async (_event, data, plat) => {
+			effectAlerts.push(data.count);
+			plat.publish('alerts:high', 'notice', { count: data.count });
+		});
+
+		__registerAggregate('agg/single', single);
+		__registerAggregate('agg/debounced', debounced);
+		__registerAggregate('agg/windowed', windowed);
+		__registerAggregate('agg/chained', chained);
+		__registerEffect('fx/alerts', fx);
+
+		const platform = mockPlatform();
+		_activateDerived(platform);
+		setCronPlatform(platform);
+
+		// One source event fires all aggregates, chained aggregate, and downstream effect.
+		platform.publish('src:events', 'add', {});
+		await vi.advanceTimersByTimeAsync(1100);
+
+		const localTopics = new Set(platform.published.map(p => p.topic));
+		expect(localTopics.has('out:single')).toBe(true);
+		expect(localTopics.has('out:debounced')).toBe(true);
+		expect(localTopics.has('out:win:lifetime')).toBe(true);
+		expect(localTopics.has('out:win:tumbling')).toBe(true);
+		expect(localTopics.has('out:win:sliding')).toBe(true);
+		expect(localTopics.has('out:chained')).toBe(true);
+		expect(localTopics.has('alerts:high')).toBe(true);
+		expect(effectAlerts).toEqual([1]);
+
+		// Sliding window decayed to 0 after eviction.
+		const slidingVals = platform.published.filter(p => p.topic === 'out:win:sliding').map(p => p.data.count);
+		expect(slidingVals).toEqual([1, 0]);
+
+		// Bus ONLY carried the source event and the user effect's alert publish -
+		// ZERO envelopes for any aggregate output topic.
+		expect(bus.relays.map(r => r.topic)).toEqual(['src:events', 'alerts:high']);
+		// Aggregate outputs also pass { seq: false, relay: false } to the adapter
+		// so multi-worker IPC never echoes sibling worker copies either.
+		for (const frame of platform.published.filter(p => p.topic.startsWith('out:'))) {
+			expect(frame.options).toEqual({ seq: false, relay: false });
+		}
+	});
+
+	it('publishes worker-local erasure resets locally without relaying them onto the bus', async () => {
+		const bus = makeRecordingBus();
+		setBus(bus);
+
+		const store = {
+			namespace: 'ns-reset',
+			issueErasure: async () => ({ namespace: 'ns-reset', sequence: '1' }),
+			readGeneration: async () => ({ namespace: 'ns-reset', sequence: '0' }),
+			advanceGeneration: async (_t, tok) => tok
+		};
+		const { realtime } = await import('../src/server.js');
+		realtime({ aggregateGenerationStore: store });
+
+		const agg = live.aggregate('src:erase', {
+			count: { init: () => 0, reduce: acc => acc + 1 }
+		}, { topic: 'out:erase', forget: 'reset' });
+		__registerAggregate('agg/erase', agg);
+
+		const platform = mockPlatform();
+		_activateDerived(platform);
+		setCronPlatform(platform);
+		configureForget({ platform });
+		await agg();
+
+		platform.publish('src:erase', 'add', {});
+		await live.forget('u1', { aggregateErasure: { namespace: 'ns-reset', sequence: '1' } });
+
+		const localOut = platform.published.filter(p => p.topic === 'out:erase').map(p => p.data.count);
+		expect(localOut).toEqual([1, 0]);
+		expect(bus.relays.map(r => r.topic)).toEqual(['src:erase']);
+
+		_resetAggregates();
+		setBus(null);
+		realtime({ aggregateGenerationStore: null });
+	});
+
+	it('skips non-privacy sliding-window publishes on idle and unchanged slides, and preserves pending debounced output', () => {
+		vi.useFakeTimers({ now: 0 });
+		const fn = live.aggregate('events:slide', {
+			count: {
+				init: () => 0,
+				reduce: (acc, e, d) => e === 'add' ? acc + (d?.n ?? 1) : acc,
+				combine: combineSum
+			},
+			peak: {
+				init: () => 0,
+				reduce: (acc, e, d) => e === 'add' ? Math.max(acc, d?.v ?? 0) : acc,
+				combine: combineMax
+			}
+		}, {
+			topic: 'events:slide:agg',
+			forget: 'retain',
+			windows: {
+				w: { type: 'sliding', durationMs: 1000, slideMs: 250 },
+				deb: { type: 'sliding', durationMs: 1000, slideMs: 250, debounce: 100 }
+			}
+		});
+
+		__registerAggregate('agg/slide-quiet', fn);
+		const platform = mockPlatform();
+		_activateDerived(platform);
+		setCronPlatform(platform);
+
+		const wPubs = () => platform.published.filter(p => p.topic === 'events:slide:agg:w').map(p => p.data);
+		const debPubs = () => platform.published.filter(p => p.topic === 'events:slide:agg:deb').map(p => p.data);
+
+		// Idle for 10 slides -> zero publishes on either window.
+		vi.advanceTimersByTime(2500);
+		expect(wPubs()).toEqual([]);
+		expect(debPubs()).toEqual([]);
+
+		// Event at t=2700 (50ms before the next slide at t=2750):
+		// w publishes immediately; deb schedules a 100ms debounce for t=2800.
+		vi.advanceTimersByTime(200);
+		platform.publish('events:slide', 'add', { n: 1, v: 5 });
+		expect(wPubs()).toEqual([{ count: 1, peak: 5 }]);
+		expect(debPubs()).toEqual([]);
+
+		// Slide at t=2750 evicts an empty bucket -> combined value unchanged ->
+		// w does NOT republish, and deb's pending debounce timer is NOT cancelled.
+		vi.advanceTimersByTime(50);
+		expect(wPubs()).toEqual([{ count: 1, peak: 5 }]);
+		expect(debPubs()).toEqual([]);
+
+		// At t=2800, deb's pending debounced publish lands.
+		vi.advanceTimersByTime(50);
+		expect(debPubs()).toEqual([{ count: 1, peak: 5 }]);
+
+		// Two more unchanged slides (t=3000, t=3250) -> zero publishes.
+		vi.advanceTimersByTime(500);
+		expect(wPubs()).toEqual([{ count: 1, peak: 5 }]);
+		expect(debPubs()).toEqual([{ count: 1, peak: 5 }]);
+
+		// Fourth slide after the event (t=3500) evicts the bucket containing count=1 ->
+		// both windows publish the decayed { count: 0, peak: 0 } exactly once.
+		vi.advanceTimersByTime(250);
+		expect(wPubs()).toEqual([{ count: 1, peak: 5 }, { count: 0, peak: 0 }]);
+		expect(debPubs()).toEqual([{ count: 1, peak: 5 }, { count: 0, peak: 0 }]);
+
+		// Idle again for 10 slides -> zero further publishes.
+		vi.advanceTimersByTime(2500);
+		expect(wPubs()).toHaveLength(2);
+		expect(debPubs()).toHaveLength(2);
+	});
+
+	it('skips publishing when an evicted non-empty bucket leaves the combined max unchanged', () => {
+		vi.useFakeTimers({ now: 0 });
+		const fn = live.aggregate('events:max', {
+			peak: {
+				init: () => 0,
+				reduce: (acc, _e, d) => Math.max(acc, d.v),
+				combine: combineMax
+			}
+		}, {
+			topic: 'events:max:agg',
+			forget: 'retain',
+			windows: { w: { type: 'sliding', durationMs: 500, slideMs: 250 } }
+		});
+		__registerAggregate('agg/slide-max', fn);
+		const platform = mockPlatform();
+		_activateDerived(platform);
+		setCronPlatform(platform);
+
+		const pubs = () => platform.published.filter(p => p.topic === 'events:max:agg:w').map(p => p.data.peak);
+
+		platform.publish('events:max', 'set', { v: 10 }); // bucket 0: 10
+		vi.advanceTimersByTime(250); // rotate to bucket 1 (evicts empty bucket 1): peak still 10 -> no slide publish
+		expect(pubs()).toEqual([10]);
+
+		platform.publish('events:max', 'set', { v: 10 }); // bucket 1: 10
+		expect(pubs()).toEqual([10, 10]);
+
+		vi.advanceTimersByTime(250); // evicts bucket 0 (10), bucket 1 still holds 10 -> peak unchanged -> no slide publish
+		expect(pubs()).toEqual([10, 10]);
+
+		vi.advanceTimersByTime(250); // evicts bucket 1 (10) -> peak drops to 0 -> publishes 0
+		expect(pubs()).toEqual([10, 10, 0]);
+	});
+
+	it('handles unencodable reducer output and throwing combine/init safely on slide ticks', () => {
+		vi.useFakeTimers({ now: 0 });
+		let failCombine = false;
+		const fn = live.aggregate('events:edge', {
+			big: {
+				init: () => 0n,
+				reduce: (acc, _e, d) => acc + BigInt(d.n),
+				combine: (...parts) => {
+					if (failCombine) throw new Error('combine failure');
+					return parts.reduce((a, b) => a + b, 0n);
+				}
+			}
+		}, {
+			topic: 'events:edge:agg',
+			forget: 'retain',
+			windows: { w: { type: 'sliding', durationMs: 500, slideMs: 250 } }
+		});
+		__registerAggregate('agg/slide-edge', fn);
+		const platform = mockPlatform();
+		_activateDerived(platform);
+		setCronPlatform(platform);
+
+		// BigInt is unencodable by JSON.stringify -> _slideFingerprint yields a fresh Symbol -> publishes safely.
+		vi.advanceTimersByTime(250);
+		expect(platform.published.filter(p => p.topic === 'events:edge:agg:w')).toHaveLength(1);
+
+		// Throwing combine warns and keeps the timer armed for future ticks.
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		failCombine = true;
+		vi.advanceTimersByTime(250);
+		failCombine = false;
+		vi.advanceTimersByTime(250);
+		expect(platform.published.filter(p => p.topic === 'events:edge:agg:w')).toHaveLength(2);
+		warn.mockRestore();
+	});
+
+	it('produces one bus envelope per source event and zero aggregate bus envelopes across 3 independent replicas', async () => {
+		const workers = [];
+		const busEnvelopes = [];
+		let reqId = 0;
+		const pending = new Map();
+
+		function rpc(worker, payload) {
+			const id = ++reqId;
+			return new Promise(resolve => {
+				pending.set(id, resolve);
+				worker.postMessage({ ...payload, id });
+			});
+		}
+
+		try {
+			const ready = [];
+			for (let i = 0; i < 3; i++) {
+				const worker = new Worker(new URL('./helpers/aggregate-window-cluster-worker.mjs', import.meta.url), {
+					workerData: { replicaId: i, durationMs: 300, slideMs: 150 }
+				});
+				workers.push(worker);
+				ready.push(new Promise((resolve, reject) => {
+					worker.on('error', reject);
+					worker.on('message', msg => {
+						if (msg.type === 'ready') { resolve(); return; }
+						if (msg.type === 'bus') {
+							busEnvelopes.push(msg);
+							for (let j = 0; j < workers.length; j++) {
+								if (j !== msg.from) workers[j].postMessage({ type: 'relay', topic: msg.topic, event: msg.event, data: msg.data });
+							}
+							return;
+						}
+						if (msg.id && pending.has(msg.id)) {
+							const fn = pending.get(msg.id);
+							pending.delete(msg.id);
+							fn(msg);
+						}
+					});
+				}));
+			}
+			await Promise.all(ready);
+
+			// Idle period covering multiple 150ms slides -> ZERO bus envelopes and ZERO local frames.
+			await new Promise(r => setTimeout(r, 400));
+			expect(busEnvelopes).toEqual([]);
+			const idleSnapshots = await Promise.all(workers.map(w => rpc(w, { type: 'snapshot' })));
+			for (const snap of idleSnapshots) expect(snap.frames).toEqual([]);
+
+			// Replica 0 publishes ONE source event.
+			await rpc(workers[0], { type: 'publish', topic: 'events:view', event: 'view', data: { n: 2 } });
+
+			// Wait for the relayed source event to reach all 3 replicas AND for the sliding window to decay back to 0.
+			await vi.waitFor(async () => {
+				const snaps = await Promise.all(workers.map(w => rpc(w, { type: 'snapshot' })));
+				for (const snap of snaps) {
+					const sliding = snap.frames.filter(f => f.topic === 'demos:topk:sliding').map(f => f.data.count);
+					expect(sliding).toEqual([2, 0]);
+				}
+			}, { timeout: 5000 });
+
+			// Extra idle slides after decay must stay silent.
+			await new Promise(r => setTimeout(r, 350));
+
+			const finalSnapshots = await Promise.all(workers.map(w => rpc(w, { type: 'snapshot' })));
+			for (const snap of finalSnapshots) {
+				expect(snap.frames.filter(f => f.topic === 'demos:topk:lifetime').map(f => f.data.count)).toEqual([2]);
+				expect(snap.frames.filter(f => f.topic === 'demos:topk:tumbling').map(f => f.data.count)).toEqual([2]);
+				expect(snap.frames.filter(f => f.topic === 'demos:topk:sliding').map(f => f.data.count)).toEqual([2, 0]);
+			}
+
+			// Exactly ONE bus envelope total (the source event); ZERO aggregate window envelopes on the bus.
+			expect(busEnvelopes.map(e => e.topic)).toEqual(['events:view']);
+		} finally {
+			await Promise.all(workers.map(w => w.terminate()));
+		}
+	});
+});
