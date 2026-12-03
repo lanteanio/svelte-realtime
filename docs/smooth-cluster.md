@@ -32,6 +32,12 @@ one warning per coordinator:
   This needs an `instanceId` that no other process uses, including a later one
   after a restart. An owner ignores relayed broadcasts. Acknowledgements and
   sync replies are accepted as they arrive.
+- Realtime awaits an in-flight pre-v1 `releaseOwner(topic)` before calling
+  `acquireOwner(topic)` again on the same instance, and releases any grant it
+  cannot adopt (for example, a grant that arrives after a concurrent demotion,
+  clock fence, or hot reload). Coordinators should bound `releaseOwner(topic)`
+  with a command timeout; realtime caps its local wait at 30 s so an unsettled
+  release cannot fence a topic permanently.
 - Nothing fences a replaced owner. During a takeover, its late broadcasts can
   interleave with the new owner's until it learns it lost the lease.
 
@@ -68,10 +74,15 @@ epoch, or expiry permanently fences that tenure. Late replies cannot revive it
 or affect a subsequent acquisition.
 
 `releaseOwner(topic, epoch)` conditionally releases only the matching instance
-and epoch. Realtime relinquishes local ownership before invoking it. An old
-queued release must never delete a replacement's lease. A new acquisition clears
-old command queues and simulation history; clients rebind using the configured
-snapshot or their declared initial state.
+and epoch. Realtime relinquishes local ownership before invoking it, and also
+calls it to release a grant it never adopted (for example, an acquisition whose
+snapshot load or record was superseded, or whose tenure was demoted or
+clock-fenced before adoption). An old queued release must never delete a
+replacement's lease. Coordinators should bound `releaseOwner` calls with a
+command timeout; realtime caps local tracking of an in-flight release at 30 s
+so an unsettled promise cannot wedge a topic indefinitely. A new acquisition
+clears old command queues and simulation history; clients rebind using the
+configured snapshot or their declared initial state.
 
 ## Authoritative transport
 

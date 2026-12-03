@@ -118,6 +118,91 @@ it.each([false, true])('excludes the joining socket while its owner reply is in 
 	handlers.onBroadcast(wireTopic, 'update', { key: 'later', data: { x: 4, y: 0 } }, undefined, 3, 'owner', epoch);
 	await rpc(later, pingPath);
 	expect(updates(later).map(frame => frame.data.data.x)).toEqual([4]);
+	expect(_smoothTopics.get(topic).joiningSockets).toBeNull();
+});
+
+it.each([false, true])('excludes both concurrent same-identity joiners from their relayed announcement (pre-v1=%s)', async preV1 => {
+	let handlers;
+	const state = { x: 0, y: 0 };
+	const epoch = preV1 ? undefined : '1';
+	const pendingReplies = [];
+	server.platform.smooth = {
+		...(!preV1 && { ownershipVersion: 1 }), instanceId: 'edge',
+		acquireOwner: async () => preV1 ? false : null, renewOwner: async () => preV1 ? false : null, releaseOwner() {},
+		onMessage(next) { handlers = next; },
+		requestSync(wire, key, origin, corr) {
+			const reply = () => handlers.onSyncReply(wire, corr, { ack: 0, states: [{ key, state }] }, epoch);
+			if (key !== 'dup') { reply(); return; }
+			pendingReplies.push({ wire, key, reply });
+		}
+	};
+	const name = shape(state);
+	const earlier = await connect(), first = await connect(), second = await connect();
+	earlier.native.getUserData().id = 'earlier';
+	first.native.getUserData().id = 'dup';
+	second.native.getUserData().id = 'dup';
+	expect((await rpc(earlier, name + '/sync')).ok).toBe(true);
+	const syncFirst = rpc(first, name + '/sync');
+	const syncSecond = rpc(second, name + '/sync');
+	await until(() => pendingReplies.length === 2);
+	handlers.onBroadcast(wireTopic, 'update', { key: 'dup', data: state }, 'dup', 1, 'owner', epoch);
+	pendingReplies[0].reply();
+	pendingReplies[1].reply();
+	handlers.onBroadcast(wireTopic, 'update', { key: 'dup', data: { x: 2, y: 0 } }, 'dup', 2, 'owner', epoch);
+	expect((await syncFirst).ok).toBe(true);
+	expect((await syncSecond).ok).toBe(true);
+	await Promise.all([rpc(earlier, pingPath), rpc(first, pingPath), rpc(second, pingPath)]);
+	expect(updates(earlier).map(frame => frame.data.data.x)).toEqual([0, 2]);
+	expect(updates(first)).toEqual([]);
+	expect(updates(second)).toEqual([]);
+	expect(_smoothTopics.get(topic).joiningSockets).toBeNull();
+	handlers.onBroadcast(wireTopic, 'update', { key: 'dup', data: { x: 9, y: 0 } }, undefined, 3, 'owner', epoch);
+	await Promise.all([rpc(earlier, pingPath), rpc(first, pingPath), rpc(second, pingPath)]);
+	expect(updates(earlier).map(frame => frame.data.data.x)).toEqual([0, 2, 9]);
+	expect(updates(first).map(frame => frame.data.data.x)).toEqual([9]);
+	expect(updates(second).map(frame => frame.data.data.x)).toEqual([9]);
+});
+
+it('excludes both a committed socket and a fresh same-identity joiner after an owner change', async () => {
+	let handlers, releaseJoiner;
+	const state = { x: 0, y: 0 };
+	let ownerEpoch = '1';
+	server.platform.smooth = {
+		ownershipVersion: 1, instanceId: 'edge',
+		acquireOwner: async () => null, renewOwner: async () => null, releaseOwner() {},
+		onMessage(next) { handlers = next; },
+		requestSync(wire, key, origin, corr) {
+			const replyEpoch = ownerEpoch;
+			const reply = () => handlers.onSyncReply(wire, corr, { ack: 0, states: [{ key, state }] }, replyEpoch);
+			if (replyEpoch === '2' && key === 'same') { releaseJoiner = reply; return; }
+			reply();
+		}
+	};
+	const name = shape(state);
+	const earlier = await connect(), committed = await connect(), joiner = await connect();
+	earlier.native.getUserData().id = 'earlier';
+	committed.native.getUserData().id = 'same';
+	joiner.native.getUserData().id = 'same';
+	expect((await rpc(earlier, name + '/sync')).ok).toBe(true);
+	expect((await rpc(committed, name + '/sync')).ok).toBe(true);
+	const rec = _smoothTopics.get(topic);
+	expect(rec.registry.get('same')).toBe(committed.native);
+	ownerEpoch = '2';
+	const joinSync = rpc(joiner, name + '/sync');
+	await until(() => typeof releaseJoiner === 'function');
+	handlers.onBroadcast(wireTopic, 'update', { key: 'same', data: { x: 3, y: 0 } }, 'same', 1, 'owner-2', '2');
+	releaseJoiner();
+	expect((await joinSync).ok).toBe(true);
+	await Promise.all([rpc(earlier, pingPath), rpc(committed, pingPath), rpc(joiner, pingPath)]);
+	expect(updates(earlier).map(frame => frame.data.data.x)).toEqual([3]);
+	expect(updates(committed)).toEqual([]);
+	expect(updates(joiner)).toEqual([]);
+	expect(rec.registry.get('same')).toBe(joiner.native);
+	expect(rec.joiningSockets).toBeNull();
+	handlers.onBroadcast(wireTopic, 'update', { key: 'same', data: { x: 11, y: 0 } }, undefined, 2, 'owner-2', '2');
+	await Promise.all([rpc(earlier, pingPath), rpc(joiner, pingPath)]);
+	expect(updates(earlier).map(frame => frame.data.data.x)).toEqual([3, 11]);
+	expect(updates(joiner).map(frame => frame.data.data.x)).toEqual([11]);
 });
 
 describe('failed smooth sync against the installed adapter', () => {
@@ -315,8 +400,14 @@ describe('failed smooth sync against the installed adapter', () => {
 		expect((await rpc(refused, name + '/sync')).ok).toBe(false);
 		expect(refused.native.isSubscribed(wireTopic)).toBe(false);
 		expect(rec.registry.get('shared-pack')).toBe(accepted.native);
-		expect(rec.joiningSockets.size).toBe(0);
+		expect(rec.joiningSockets).toBeNull();
 		expect(relayLeave).toHaveBeenCalledTimes(1);
+		fail = false;
+		handlers.onBroadcast(wireTopic, 'update', { key: 'shared-pack', data: { x: 7, y: 0 } }, undefined, 1, 'owner', '1');
+		handlers.onBroadcast(wireTopic, 'update', { key: 'shared-pack', data: { x: 8, y: 0 } }, 'shared-pack', 2, 'owner', '1');
+		await Promise.all([rpc(accepted, pingPath), rpc(refused, pingPath)]);
+		expect(updates(accepted).map(frame => frame.data.data.x)).toEqual([7]);
+		expect(updates(refused)).toEqual([]);
 	});
 
 	it('packs each visible state once before accepting a single-instance sync', async () => {

@@ -531,7 +531,12 @@ export function _resetSmooth() {
 			}
 			rec.pendingSync.clear();
 		}
+		rec.joiningSockets = null;
 	}
+	for (const complete of [..._smoothActiveReleases]) complete();
+	_smoothActiveReleases.clear();
+	_smoothReleases = new WeakMap();
+	_smoothAcquisitions = new WeakMap();
 	_smoothTopics.clear();
 	_smoothSeqFloor = 0;
 	_refusedByReason.clear();
@@ -946,6 +951,42 @@ function _smoothPublish(rec, event, data, excludeWs, received = false) {
 		// Older platform: no per-subscriber walk, so no exclusion - the
 		// echoed frame is harmless because owners skip their own key.
 		_platformPublish(platform, rec.wireTopic, event, data, { compress: false, seq: false });
+	}
+}
+
+/**
+ * Deliver a relayed broadcast when an identity maps to two or more distinct live
+ * local sockets (for example, two sockets of one identity syncing together, or a
+ * committed socket plus a fresh joiner after an owner change). `publishWire`
+ * excludes only one socket, so this slow path fans out once per non-excluded
+ * local subscriber with the state already wire-packed once.
+ * @param {any} rec @param {string} event @param {any} data @param {Set<any>} excluded @param {any} [received]
+ */
+function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
+	const platform = rec.platform;
+	data = _smoothWireFrame(rec, event, data);
+	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
+	const canSendWire = Boolean(rec.codec && typeof platform.sendWire === 'function');
+	if (!canSendWire && typeof platform.send !== 'function') {
+		_platformPublish(platform, rec.wireTopic, event, data, { compress: false, seq: false });
+		return;
+	}
+	const delivered = new Set();
+	const sendIfEligible = (ws) => {
+		if (!ws || excluded.has(ws) || delivered.has(ws) || _smoothClosedWs.has(ws)) return;
+		if (typeof ws.isSubscribed === 'function') {
+			try { if (!ws.isSubscribed(rec.wireTopic)) return; } catch { return; }
+		}
+		delivered.add(ws);
+		if (canSendWire) platform.sendWire(ws, rec.wireTopic, event, data, rec.codec);
+		else platform.send(ws, rec.wireTopic, event, data, { compress: false });
+	};
+	for (const ws of rec.registry.values()) sendIfEligible(ws);
+	for (const ws of rec.syncJoins.keys()) sendIfEligible(ws);
+	if (rec.joiningSockets !== null) {
+		for (const list of rec.joiningSockets.values()) {
+			for (let i = 0; i < list.length; i++) sendIfEligible(list[i]);
+		}
 	}
 }
 
@@ -1761,9 +1802,15 @@ function _smoothRenew(rec, cluster) {
 	});
 }
 
+// Safety bound on awaiting a coordinator release promise so a custom coordinator
+// whose releaseOwner never settles cannot permanently fence a topic on this instance.
+const _SMOOTH_RELEASE_TIMEOUT_MS = 30000;
+/** @type {Set<() => void>} */
+const _smoothActiveReleases = new Set();
+
 // A clock fence or the last subscriber can also release a lease while a sync is
 // waiting. Keep each release in order, even when the coordinator answers slowly.
-const _smoothReleases = new WeakMap();
+let _smoothReleases = new WeakMap();
 function _smoothReleaseOwner(rec, cluster, epoch) {
 	let topics = _smoothReleases.get(cluster);
 	if (!topics) _smoothReleases.set(cluster, topics = new Map());
@@ -1777,15 +1824,32 @@ function _smoothReleaseOwner(rec, cluster, epoch) {
 	const pending = new Promise(resolve => { finish = resolve; });
 	const release = { epoch, pending, wait: null };
 	topics.set(topic, release);
+	let timer = null;
+	let done = false;
+	const complete = () => {
+		if (done) return;
+		done = true;
+		if (timer !== null) { clearTimer(timer); timer = null; }
+		_smoothActiveReleases.delete(complete);
+		if (topics.get(topic) === release) topics.delete(topic);
+		finish();
+	};
+	_smoothActiveReleases.add(complete);
 	async function run() {
 		try {
-			if (legacy && prior) await prior.pending;
-			if (legacy) await cluster.releaseOwner(topic);
-			else await cluster.releaseOwner(topic, epoch);
+			if (legacy && prior) {
+				await prior.pending;
+				if (done) return;
+			}
+			const call = legacy ? cluster.releaseOwner(topic) : cluster.releaseOwner(topic, epoch);
+			if (call && typeof call.then === 'function') {
+				timer = setTimer(complete, _SMOOTH_RELEASE_TIMEOUT_MS);
+				if (timer && typeof timer.unref === 'function') timer.unref();
+				await call;
+			}
 		} catch { /* on coordinator failure its TTL still bounds the lease */ }
 		finally {
-			if (topics.get(topic) === release) topics.delete(topic);
-			finish();
+			complete();
 		}
 	}
 	void run();
@@ -1805,7 +1869,7 @@ function _smoothWaitForOperation(operation) {
 // A hot reload can replace a record while its coordinator still holds an acquisition.
 // Serialize that wire topic through the release so a legacy compare-and-delete
 // cannot remove a lease that the same instance has already acquired again.
-const _smoothAcquisitions = new WeakMap();
+let _smoothAcquisitions = new WeakMap();
 function _smoothAcquire(rec, cluster) {
 	let topics = _smoothAcquisitions.get(cluster);
 	if (!topics) _smoothAcquisitions.set(cluster, topics = new Map());
@@ -2346,11 +2410,15 @@ function _smoothForget(rec) {
 		p.resolve(null);
 	}
 	rec.pendingSync.clear();
+	rec.joiningSockets = null;
 	if (rec.interest) rec.interest.reset();
 	if (rec.cells) { rec.cells.entityCell.clear(); rec.cells.subs.clear(); rec.cells.centers.clear(); rec.cells.lastPos.clear(); }
 	if (rec.lagComp !== null) rec.lagComp.reset();
 	const removed = _smoothTopics.get(rec.name) === rec && _smoothTopics.delete(rec.name);
 	const cluster = rec.platform && rec.platform.smooth;
+	// Keep `_smoothReleases` and `_smoothAcquisitions` intact across record removal:
+	// an in-flight release or retired acquisition must continue fencing any
+	// replacement record that joins the same wire topic before it settles.
 	if (removed && rec.owned && cluster && typeof cluster.releaseOwner === 'function') {
 		_smoothDemote(rec);
 		_smoothReleaseOwner(rec, cluster, rec.ownerEpoch);
@@ -2534,13 +2602,44 @@ function _ensureSmoothCluster(smooth) {
 				}
 			}
 			if (rec.owned) return;
-			let excludeWs = excludeIdentity !== undefined ? rec.registry.get(excludeIdentity) : undefined;
-			// A forwarded join already holds wire membership. Its owner can announce
-			// it before this socket has finished validating and installing the reply.
-			if (excludeIdentity !== undefined && excludeWs === undefined) {
-				excludeWs = rec.joiningSockets?.get(excludeIdentity)?.find(ws => !_smoothClosedWs.has(ws));
+			if (excludeIdentity === undefined) {
+				_smoothPublish(rec, event, data, undefined, accepted);
+				return;
 			}
-			_smoothPublish(rec, event, data, excludeWs, accepted);
+			const committedWs = rec.registry.get(excludeIdentity);
+			if (rec.joiningSockets === null) {
+				_smoothPublish(rec, event, data, committedWs, accepted);
+				return;
+			}
+			// A forwarded join already holds wire membership. Its owner can announce
+			// it before that socket has finished validating and installing the reply,
+			// and more than one socket of the same identity can be live at once.
+			const joining = rec.joiningSockets.get(excludeIdentity);
+			if (joining === undefined) {
+				_smoothPublish(rec, event, data, committedWs, accepted);
+				return;
+			}
+			let singleExclude = committedWs !== undefined && !_smoothClosedWs.has(committedWs) ? committedWs : undefined;
+			/** @type {Set<any> | null} */
+			let excluded = null;
+			for (let i = 0; i < joining.length; i++) {
+				const ws = joining[i];
+				if (_smoothClosedWs.has(ws)) continue;
+				if (singleExclude === undefined) {
+					singleExclude = ws;
+				} else if (ws !== singleExclude) {
+					if (excluded === null) {
+						excluded = new Set();
+						excluded.add(singleExclude);
+					}
+					excluded.add(ws);
+				}
+			}
+			if (excluded === null) {
+				_smoothPublish(rec, event, data, singleExclude, accepted);
+				return;
+			}
+			_smoothPublishExcluding(rec, event, data, excluded, accepted);
 		},
 		// The commanding client's instance: deliver the owner's ack to its socket.
 		onAck: (wireTopic, identity, payload, epoch) => {
@@ -3756,10 +3855,12 @@ export const _smoothRegister = function smooth(config) {
 				// local-empty basis - incoming broadcasts reconcile the client.
 				const corr = cluster.instanceId + ':' + (++_smoothCorrSeq);
 				remoteSync = true;
-				const joiningSockets = rec.joiningSockets ??= new Map();
-				joining = joiningSockets.get(key);
-				if (!joining) joiningSockets.set(key, joining = []);
-				joining.push(ctx.ws);
+				if (ctx.ws) {
+					const joiningSockets = rec.joiningSockets ??= new Map();
+					joining = joiningSockets.get(key);
+					if (!joining) joiningSockets.set(key, joining = []);
+					joining.push(ctx.ws);
+				}
 				const received = await _smoothRequestSync(rec, cluster, key, corr, ctx.ws);
 				const reply = received && received.payload;
 				const valid = () => !received || received.epoch === rec.lastSeenEpoch;
@@ -3841,8 +3942,12 @@ export const _smoothRegister = function smooth(config) {
 			// Keep the socket available for echo exclusion until sync has committed
 			// or failed, even if a broadcast shares the turn with the owner's reply.
 			if (joining) {
-				joining.splice(joining.indexOf(ctx.ws), 1);
-				if (joining.length === 0) rec.joiningSockets.delete(key);
+				const idx = joining.indexOf(ctx.ws);
+				if (idx !== -1) joining.splice(idx, 1);
+				if (joining.length === 0 && rec.joiningSockets !== null && rec.joiningSockets.get(key) === joining) {
+					rec.joiningSockets.delete(key);
+					if (rec.joiningSockets.size === 0) rec.joiningSockets = null;
+				}
 			}
 			rec.syncPending--;
 			if (join && --join.pending === 0) {
