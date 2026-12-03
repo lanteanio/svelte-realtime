@@ -11,7 +11,7 @@ import { _maybeReplayPublish } from './replay-routing.js';
 import { _redactOrDrop, REDACT_DROP, _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved } from './lazy.js';
+import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 
 /** @type {ReturnType<typeof setTimeout> | null} */
@@ -416,8 +416,9 @@ export async function _tickCron(_at, epoch) {
 	if (_isShuttingDown() || (epoch !== undefined && epoch !== _cronEpoch)) return;
 	if (!_isLazyResolved()) await _resolveAllLazy();
 	// Re-check after the (possibly awaited) lazy-resolve: a drain may have begun
-	// during that await on the very first uninitialized tick.
-	if (_isShuttingDown() || (epoch !== undefined && epoch !== _cronEpoch)) return;
+	// during that await on the very first uninitialized tick, or a stalled dev HMR
+	// reload may still be unfinished.
+	if (_isShuttingDown() || _isHmrReloading() || (epoch !== undefined && epoch !== _cronEpoch)) return;
 
 	// Cluster-mode leader gate. Default (no leader configured) is "every
 	// worker fires" - correct for single-process and dev. With a leader

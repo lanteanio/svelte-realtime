@@ -76,8 +76,12 @@ export async function _hmrReloadRegistry(server, liveDir, dir, rel, file) {
 	// repopulated or restored, so concurrent browser reconnects do not observe
 	// a transient empty registry and receive FORBIDDEN/NOT_FOUND.
 	const finishReload = typeof serverMod._beginHmrReload === 'function' ? serverMod._beginHmrReload() : null;
-	if (finishReload) server.httpServer?.once('close', finishReload);
+	let attachedClose = false;
 	try {
+		if (finishReload && typeof server.httpServer?.once === 'function') {
+			server.httpServer.once('close', finishReload);
+			attachedClose = true;
+		}
 		// Snapshot current state, then clear everything
 		let snap;
 		try {
@@ -105,8 +109,9 @@ export async function _hmrReloadRegistry(server, liveDir, dir, rel, file) {
 		}
 	} finally {
 		if (finishReload) {
-			server.httpServer?.off?.('close', finishReload);
-			finishReload();
+			try { finishReload(); } finally {
+				if (attachedClose) server.httpServer?.off?.('close', finishReload);
+			}
 		}
 	}
 }

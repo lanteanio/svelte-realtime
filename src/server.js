@@ -89,7 +89,7 @@ import { _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateS
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtDeclRegistrations, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
-export { _beginHmrReload };
+export { _beginHmrReload, _isHmrReloading };
 import { validateFunctionTimeout } from './shared/function-timeout.js';
 import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
@@ -1524,7 +1524,10 @@ async function _loadLazy(entry) {
  * @returns {Promise<Function | null>}
  */
 async function _resolveRegistryEntry(path) {
-	if (_isHmrReloading()) await _waitForHmrReload();
+	if (_isHmrReloading()) {
+		await _waitForHmrReload();
+		if (_isHmrReloading()) return null;
+	}
 	const entry = registry.get(path);
 	if (!entry) return null;
 	if (!/** @type {any} */ (entry).__lazy) return entry;

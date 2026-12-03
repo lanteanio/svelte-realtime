@@ -887,8 +887,8 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 		if (!fn) {
 			// Unregistered, client-controlled path (from the upload chunk-0 args
 			// header): fold to a bounded label, mirroring the RPC NOT_FOUND sites.
-			upload.recordOutcome('NOT_FOUND');
 			const reply = _unknownPathReply(ws, path);
+			upload.recordOutcome(reply.code === 'UNAVAILABLE' ? 'UNAVAILABLE' : 'NOT_FOUND');
 			upload.fail(reply.code, reply.error);
 			return;
 		}

@@ -1804,7 +1804,13 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		return { id, ok: false, code: 'INVALID_REQUEST', error: 'args must be an array' };
 	}
 
-	if (!_isLazyResolved()) await _resolveAllLazy();
+	if (!_isLazyResolved()) {
+		await _resolveAllLazy();
+		if (_isHmrReloading && _isHmrReloading()) {
+			_recordRpcMetrics('__unknown__', 'UNAVAILABLE', _metricsStart);
+			return { id, ok: false, code: 'UNAVAILABLE', error: 'Live handlers are reloading; retry' };
+		}
+	}
 	const registrationRevision = state.registrationRevision;
 
 	const args = rawArgs || [];
@@ -1819,6 +1825,10 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			return { id, ...resolved.failure };
 		}
 		fn = resolved.fn;
+	}
+	if (!fn && _isHmrReloading && _isHmrReloading()) {
+		_recordRpcMetrics('__unknown__', 'UNAVAILABLE', _metricsStart);
+		return { id, ok: false, code: 'UNAVAILABLE', error: 'Live handlers are reloading; retry' };
 	}
 	// An ingress call may run only the handlers its kind accepts. Checked on the
 	// function that would run, after every await above, before admission, the
@@ -2084,7 +2094,14 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 		return;
 	}
 
-	if (!_isLazyResolved()) await _resolveAllLazy();
+	if (!_isLazyResolved()) {
+		await _resolveAllLazy();
+		if (_isHmrReloading && _isHmrReloading()) {
+			_recordRpcMetrics('__unknown__', 'UNAVAILABLE', _metricsStart);
+			_respond(ws, platform, id, { ok: false, code: 'UNAVAILABLE', error: 'Live handlers are reloading; retry' }, requestId, path);
+			return;
+		}
+	}
 	const registrationRevision = state.registrationRevision;
 	let fn = registry.get(path);
 	if (fn === undefined || /** @type {any} */ (fn).__lazy) {
@@ -2389,7 +2406,12 @@ async function _runDirectCall(path, args, platform, options, execution) {
 		// UNAVAILABLE. __directCall counts this in-flight either way.
 		throw new LiveError('UNAVAILABLE', 'Server is shutting down');
 	}
-	if (!_isLazyResolved()) await _resolveAllLazy();
+	if (!_isLazyResolved()) {
+		await _resolveAllLazy();
+		if (_isHmrReloading && _isHmrReloading()) {
+			throw new LiveError('UNAVAILABLE', 'Live handlers are reloading; retry');
+		}
+	}
 	const registrationRevision = state.registrationRevision;
 	const fn = await _resolveRegistryEntry(path);
 	if (!fn) {

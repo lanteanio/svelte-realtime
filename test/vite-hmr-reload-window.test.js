@@ -13,6 +13,31 @@ function encodeRpc(payload) {
 	return new TextEncoder().encode(JSON.stringify(payload)).buffer;
 }
 
+function encodeBinaryRpc(rpc, id, payloadBytes) {
+	const header = new TextEncoder().encode(JSON.stringify({ rpc, id }));
+	const out = new Uint8Array(3 + header.length + payloadBytes.length);
+	out[0] = 0x00;
+	out[1] = (header.length >> 8) & 0xff;
+	out[2] = header.length & 0xff;
+	out.set(header, 3);
+	out.set(payloadBytes, 3 + header.length);
+	return out.buffer;
+}
+
+function encodeUploadStart(streamId, rpc, payloadBytes) {
+	const header = new TextEncoder().encode(JSON.stringify({ rpc, args: [] }));
+	const out = new Uint8Array(12 + header.length + payloadBytes.length);
+	const view = new DataView(out.buffer);
+	out[0] = 0x01;
+	out[1] = 1 | 2;
+	view.setUint32(2, streamId);
+	view.setUint32(6, 0);
+	view.setUint16(10, header.length);
+	out.set(header, 12);
+	out.set(payloadBytes, 12 + header.length);
+	return out.buffer;
+}
+
 async function sendRpc(runtime, ws, platform, payload) {
 	const before = platform.sent.length;
 	runtime.handleRpc(ws, encodeRpc(payload), platform);
@@ -132,7 +157,10 @@ it('holds concurrent stream subscribes, RPCs, and direct loads across the HMR re
 			if (round % 2 === 1) {
 				unlinkSync(extraFile);
 				server.watcher.emit('unlink', extraFile);
-				await expect.poll(() => paths().includes('extra/read'), { timeout: 10000 }).toBe(false);
+				await expect.poll(
+					() => !paths().includes('extra/read') && paths().includes('count/counter') && !runtime._isHmrReloading(),
+					{ timeout: 10000 }
+				).toBe(true);
 			}
 		}
 
@@ -188,3 +216,121 @@ it('holds concurrent stream subscribes, RPCs, and direct loads across the HMR re
 		rmSync(root, { recursive: true, force: true });
 	}
 }, 30000);
+
+it('unblocks with UNAVAILABLE across all dispatch surfaces when a reload stalls after populating the registry, and bails out alarm and cron ticks', async () => {
+	const runtime = await import('../src/server.js');
+	const { state } = await import('../src/server/state.js');
+	const { _pollAlarms } = await import('../src/server/alarm.js');
+	const platform = mockPlatform();
+	const ws = mockWs({ id: 'member-2' });
+	const errorMetrics = [];
+	const metricsRegistry = {
+		counter: ({ name }) => ({ inc: (labels) => { if (name === 'svelte_realtime_rpc_errors_total') errorMetrics.push(labels); } }),
+		histogram: () => ({ observe() {} }),
+		gauge: () => ({ inc() {}, dec() {}, set() {} })
+	};
+
+	const snap = runtime._prepareHmr();
+	try {
+		runtime.live.metrics(metricsRegistry);
+		let ranHandler = 0;
+		let ranBinary = 0;
+		let ranUpload = 0;
+		runtime.__register('stall/read', runtime.live(() => { ranHandler++; return 'ok'; }));
+		runtime.__register('stall/bin', runtime.live.binary((_ctx, bytes) => { ranBinary++; return bytes.byteLength; }));
+		runtime.__register('stall/up', runtime.live.upload(async (_ctx, stream) => {
+			ranUpload++;
+			for await (const _chunk of stream) { /* drain */ }
+			return 'uploaded';
+		}));
+
+		// Baseline: registered handlers work and unknown upload records NOT_FOUND.
+		const baseRes = await sendRpc(runtime, ws, platform, { rpc: 'stall/read', id: 'base-1', args: [] });
+		expect(baseRes).toMatchObject({ ok: true, data: 'ok' });
+
+		errorMetrics.length = 0;
+		const beforeUnknownUp = platform.sent.length;
+		runtime.handleRpc(ws, encodeUploadStart(10, 'stall/missing', new Uint8Array([1])), platform);
+		await expect.poll(() => platform.sent.slice(beforeUnknownUp).find(m => m.topic === '__upload'), { timeout: 5000 }).toBeDefined();
+		expect(errorMetrics.some(m => m?.code === 'NOT_FOUND')).toBe(true);
+
+		// Simulate a reload that has ALREADY populated registry (as happens after REGISTRY_PUBLIC_ID
+		// completes while the changed live file stalls past the hold bound).
+		const finishStalled = runtime._beginHmrReload(30);
+		const cronLeader = vi.fn(() => true);
+		const alarmDue = vi.fn(async () => []);
+		runtime.configureCron({ leader: cronLeader });
+		runtime.configureAlarm({
+			store: {
+				nextGeneration: async () => 1,
+				get: async () => null,
+				set: async () => {},
+				delete: async () => {},
+				due: alarmDue,
+				claim: async () => false,
+				complete: async () => {},
+				fail: async () => {},
+				getExecution: async () => null,
+				executions: async () => [],
+				requeue: async () => false
+			}
+		});
+		try {
+			errorMetrics.length = 0;
+			const callsBefore = ranHandler + ranBinary + ranUpload;
+
+			// Single JSON RPC against a POPULATED registry entry: must return UNAVAILABLE, never run handler.
+			const single = await sendRpc(runtime, ws, platform, { rpc: 'stall/read', id: 'st-single', args: [] });
+			expect(single).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+
+			// Batch RPC: every item returns UNAVAILABLE.
+			const beforeBatch = platform.sent.length;
+			runtime.handleRpc(ws, encodeRpc({ batch: [{ rpc: 'stall/read', id: 'st-b1', args: [] }] }), platform);
+			await expect.poll(() => platform.sent.slice(beforeBatch).find(m => m.event === '__batch'), { timeout: 5000 }).toBeDefined();
+			const batchReply = platform.sent.slice(beforeBatch).find(m => m.event === '__batch').data;
+			expect(batchReply.batch[0]).toMatchObject({ id: 'st-b1', ok: false, code: 'UNAVAILABLE' });
+
+			// Direct .load() (__directCall) against a POPULATED entry (same call shape as top-level self-call):
+			// unblocks with UNAVAILABLE instead of deadlocking.
+			await expect(runtime.__directCall('stall/read', [], platform, { user: { id: 'member-2' } }))
+				.rejects.toMatchObject({ code: 'UNAVAILABLE' });
+
+			// Binary RPC (0x00) against a POPULATED entry: returns UNAVAILABLE.
+			const beforeBin = platform.sent.length;
+			runtime.handleRpc(ws, encodeBinaryRpc('stall/bin', 'st-bin', new Uint8Array([1, 2, 3])), platform);
+			await expect.poll(() => platform.sent.slice(beforeBin).find(m => m.event === 'st-bin'), { timeout: 5000 }).toBeDefined();
+			expect(platform.sent.slice(beforeBin).find(m => m.event === 'st-bin').data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+
+			// Streaming upload (0x01) against a POPULATED entry: fails UNAVAILABLE AND records UNAVAILABLE metric (not NOT_FOUND).
+			errorMetrics.length = 0;
+			const beforeUp = platform.sent.length;
+			runtime.handleRpc(ws, encodeUploadStart(11, 'stall/up', new Uint8Array([4, 5])), platform);
+			await expect.poll(() => platform.sent.slice(beforeUp).find(m => m.topic === '__upload'), { timeout: 5000 }).toBeDefined();
+			const upReply = platform.sent.slice(beforeUp).find(m => m.topic === '__upload').data;
+			expect(upReply).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+			expect(errorMetrics.some(m => m?.code === 'UNAVAILABLE')).toBe(true);
+			expect(errorMetrics.some(m => m?.code === 'NOT_FOUND')).toBe(false);
+
+			// Cron tick bails out after the timed-out reload hold without calling cronLeader.
+			await runtime._tickCron();
+			expect(cronLeader).not.toHaveBeenCalled();
+
+			// Alarm poll bails out after the timed-out reload hold without querying store.due().
+			await _pollAlarms();
+			expect(alarmDue).not.toHaveBeenCalled();
+			expect(ranHandler + ranBinary + ranUpload).toBe(callsBefore);
+		} finally {
+			finishStalled();
+		}
+
+		// Once the reload settles, normal handler execution resumes immediately.
+		const resumed = await sendRpc(runtime, ws, platform, { rpc: 'stall/read', id: 'resumed-1', args: [] });
+		expect(resumed).toMatchObject({ ok: true, data: 'ok' });
+		expect(ranHandler).toBe(2);
+	} finally {
+		runtime.configureCron(null);
+		runtime._resetAlarms();
+		state.metricsInstruments = null;
+		runtime._restoreHmr(snap);
+	}
+}, 20000);

@@ -16,7 +16,7 @@ import { state, registry } from './state.js';
 import { _IS_DEV } from './env.js';
 import { wallEpoch, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
-import { _resolveAllLazy, _isLazyResolved } from './lazy.js';
+import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
 import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
@@ -586,7 +586,7 @@ async function _pollAlarmRows() {
 	// Resolve lazy stream modules so `registry.get(path).__streamOptions.alarm` is
 	// populated before we decide a row is stale (mirrors the cron tick).
 	if (!_isLazyResolved()) await _resolveAllLazy();
-	if (_isShuttingDown()) return;
+	if (_isShuttingDown() || _isHmrReloading()) return;
 
 	// Leader gate: exactly one instance sweeps the shared store. A throwing leader
 	// fails closed (skip this tick) - the next tick retries.
