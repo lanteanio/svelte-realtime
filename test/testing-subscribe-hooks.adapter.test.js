@@ -137,35 +137,46 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 	});
 
 	it.each([
-		['single allow', () => realtime({ tenant, subscribe: () => true })],
-		['single deny false', () => realtime({ tenant, subscribe: () => false })],
-		['single deny string', () => realtime({ tenant, subscribe: () => 'RATE_LIMITED' })],
-		['single throw', () => realtime({ tenant, subscribe: async () => { throw new Error('boom'); } })],
-		['batch precedence allow', () => realtime({ tenant, subscribe: () => false, subscribeBatch: () => ({}) })],
-		['batch own deny', () => realtime({ tenant, subscribeBatch: () => ({ board: false }) })],
-		['batch string deny', () => realtime({ tenant, subscribeBatch: () => ({ board: 'PLAN_REQUIRED' }) })],
-		['batch inherited entry ignored', () => realtime({ tenant, subscribeBatch: () => Object.create({ board: false }) })],
-		['batch unreadable getter throws', () => realtime({ tenant, subscribeBatch: () => ({ board: true, get extra() { throw new Error('getter'); } }) })],
-		['missing tenant subscribe export', () => {
+		['single allow', true, () => realtime({ tenant, subscribe: () => true }), { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
+		['single deny false', true, () => realtime({ tenant, subscribe: () => false }), { res: { ok: false, code: 'FORBIDDEN' }, subscribers: 0 }, false],
+		['single deny string', true, () => realtime({ tenant, subscribe: () => 'RATE_LIMITED' }), { res: { ok: false, code: 'RATE_LIMITED' }, subscribers: 0 }, false],
+		['single throw', true, () => realtime({ tenant, subscribe: async () => { throw new Error('boom'); } }), { res: { ok: false, code: 'INTERNAL_ERROR' }, subscribers: 0 }, true],
+		['batch precedence allow', true, () => realtime({ tenant, subscribe: () => false, subscribeBatch: () => ({}) }), { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
+		['batch own deny', true, () => realtime({ tenant, subscribeBatch: () => ({ board: false }) }), { res: { ok: false, code: 'FORBIDDEN' }, subscribers: 0 }, false],
+		['batch string deny', true, () => realtime({ tenant, subscribeBatch: () => ({ board: 'PLAN_REQUIRED' }) }), { res: { ok: false, code: 'PLAN_REQUIRED' }, subscribers: 0 }, false],
+		['raw batch inherited entry ignored', false, () => {
+			const base = realtime();
+			return { ...base, subscribe: undefined, subscribeBatch: () => Object.create({ board: false }) };
+		}, { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
+		['raw batch unreadable getter throws', false, () => {
+			const base = realtime();
+			return { ...base, subscribe: undefined, subscribeBatch: () => ({ board: true, get extra() { throw new Error('getter'); } }) };
+		}, { res: { ok: false, code: 'INTERNAL_ERROR' }, subscribers: 0 }, true],
+		['missing tenant subscribe export', true, () => {
 			const { subscribe: _s, subscribeBatch: _b, ...withoutSubscribe } = realtime({ tenant });
 			return withoutSubscribe;
-		}]
-	])('matches adapter decision for %s', async (_label, buildHooks) => {
+		}, { res: { ok: false, code: 'TENANT_GUARD_REQUIRED' }, subscribers: 0 }, false]
+	])('matches adapter decision for %s', async (_label, tenanted, buildHooks, expected, expectHookFailed) => {
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const targetTopic = tenanted ? wire : 'board';
 		const register = (add) => {
 			add('board', live.stream('board', () => 'snapshot', { merge: 'set' }));
 		};
 		const drive = async ({ connect, platform }) => {
-			const c = await connect({ organization: 'acme' });
+			const c = await connect(tenanted ? { organization: 'acme' } : { id: 'u1' });
 			const res = await c.startStream('board').result();
-			return { res, subscribers: platform.subscribers(wire) };
+			return { res, subscribers: platform.subscribers(targetTopic) };
 		};
 		const adapterOut = await runOnAdapter(buildHooks, register, drive);
+		diagnostics.length = 0;
 		const testEnvOut = await runOnTestEnv(buildHooks, register, drive);
+		expect(adapterOut).toEqual(expected);
 		expect(testEnvOut).toEqual(adapterOut);
+		const hookFailed = diagnostics.filter((record) => record.event === 'subscribe.hook-failed');
+		expect(hookFailed).toHaveLength(expectHookFailed ? 1 : 0);
 	});
 
-	it('matches adapter on sequence 1: framework rollback of stream A keeps sibling stream B admitted', async () => {
+	it('matches adapter when framework rollback of one stream keeps a sibling stream admitted', async () => {
 		const run = async (runner) => {
 			const resolvers = [];
 			const buildHooks = () => realtime({
@@ -197,7 +208,7 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		expect(testEnvOut).toEqual(adapterOut);
 	});
 
-	it('matches adapter on sequence 2: raw ws.subscribe vs trackedSubscribe when a gate denies', async () => {
+	it('matches adapter on raw ws.subscribe versus trackedSubscribe when a gate denies', async () => {
 		const runVariant = async (runner, useTracked) => {
 			let capturedWs = null;
 			let unsubscribeCalls = 0;
@@ -238,5 +249,99 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		const testEnvTracked = await runVariant(runOnTestEnv, true);
 		expect(adapterTracked).toEqual({ res: { ok: false, code: 'FORBIDDEN' }, nativeSubscribed: false, unsubscribeCalls: 1 });
 		expect(testEnvTracked).toEqual(adapterTracked);
+	});
+
+	it('matches adapter on platform.unsubscribe for held and in-flight subscriptions', async () => {
+		const run = async (runner) => {
+			let capturedWs = null;
+			let unsubscribeCalls = 0;
+			let pendingResolve = null;
+			let mode = 'immediate';
+			const buildHooks = () => {
+				const base = realtime({
+					tenant,
+					subscribe: (ws, _logical, ctx) => {
+						capturedWs = ws;
+						if (mode === 'immediate') return true;
+						if (mode === 'tracked-revoked') trackedSubscribe(ws, ctx.wireTopic);
+						return new Promise((resolve) => { pendingResolve = resolve; });
+					}
+				});
+				return { ...base, unsubscribe: () => { unsubscribeCalls++; } };
+			};
+			const register = (add) => {
+				add('board', live.stream('board', () => 'snapshot', { merge: 'set' }));
+			};
+			return runner(buildHooks, register, async ({ connect, platform }) => {
+				const c = await connect({ organization: 'acme' });
+				// 1. Revoke an admitted subscription, then repeat idempotently.
+				const admitted = await c.startStream('board').result();
+				const firstRevoke = platform.unsubscribe(capturedWs, wire);
+				const repeatRevoke = platform.unsubscribe(capturedWs, wire);
+				const afterHeld = {
+					admitted,
+					firstRevoke,
+					repeatRevoke,
+					subscribers: platform.subscribers(wire),
+					unsubscribeCalls
+				};
+
+				// 2. Revoke an in-flight subscribe before it resolves.
+				mode = 'pending';
+				pendingResolve = null;
+				unsubscribeCalls = 0;
+				const inFlight = c.startStream('board');
+				await until(() => pendingResolve !== null, 'in-flight gate');
+				const pendingRevoke = platform.unsubscribe(capturedWs, wire);
+				pendingResolve(true);
+				const inFlightRes = await inFlight.result();
+				const afterPending = {
+					pendingRevoke,
+					inFlightRes,
+					subscribers: platform.subscribers(wire),
+					unsubscribeCalls
+				};
+
+				// 3. Revoke an in-flight subscribe where a plugin already called trackedSubscribe.
+				mode = 'tracked-revoked';
+				pendingResolve = null;
+				unsubscribeCalls = 0;
+				const trackedPending = c.startStream('board');
+				await until(() => pendingResolve !== null, 'tracked in-flight gate');
+				const trackedRevoke = platform.unsubscribe(capturedWs, wire);
+				pendingResolve(true);
+				const trackedRes = await trackedPending.result();
+				const afterTracked = {
+					trackedRevoke,
+					trackedRes,
+					subscribers: platform.subscribers(wire),
+					unsubscribeCalls
+				};
+
+				return { afterHeld, afterPending, afterTracked };
+			});
+		};
+		const adapterOut = await run(runOnAdapter);
+		const testEnvOut = await run(runOnTestEnv);
+		expect(adapterOut.afterHeld).toEqual({
+			admitted: { ok: true, data: 'snapshot' },
+			firstRevoke: true,
+			repeatRevoke: false,
+			subscribers: 0,
+			unsubscribeCalls: 1
+		});
+		expect(adapterOut.afterPending).toEqual({
+			pendingRevoke: true,
+			inFlightRes: { ok: false, code: 'FORBIDDEN' },
+			subscribers: 0,
+			unsubscribeCalls: 0
+		});
+		expect(adapterOut.afterTracked).toEqual({
+			trackedRevoke: true,
+			trackedRes: { ok: false, code: 'FORBIDDEN' },
+			subscribers: 0,
+			unsubscribeCalls: 1
+		});
+		expect(testEnvOut).toEqual(adapterOut);
 	});
 });

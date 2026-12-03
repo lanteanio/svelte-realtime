@@ -414,17 +414,35 @@ function _seedRng(seed) {
 export function createTestEnv(options) {
 	const isDev = options?.dev ?? false;
 	const hooks = options?.hooks;
+	/** @type {Function | undefined} */
+	let subscribeHook;
+	/** @type {Function | undefined} */
+	let subscribeBatchHook;
+	/** @type {Function | undefined} */
+	let unsubscribeHook;
 	if (hooks !== undefined) {
 		if (hooks === null || typeof hooks !== 'object' || Array.isArray(hooks)) {
 			throw new Error('[svelte-realtime] createTestEnv: hooks must be an object when provided');
 		}
-		for (const name of ['subscribe', 'subscribeBatch', 'unsubscribe']) {
-			if (hooks[name] !== undefined && typeof hooks[name] !== 'function') {
-				throw new Error('[svelte-realtime] createTestEnv: hooks.' + name + ' must be a function when provided');
-			}
+		const rawSubscribe = hooks.subscribe;
+		if (rawSubscribe !== undefined && typeof rawSubscribe !== 'function') {
+			throw new Error('[svelte-realtime] createTestEnv: hooks.subscribe must be a function when provided');
 		}
+		subscribeHook = rawSubscribe;
+		const rawBatch = hooks.subscribeBatch;
+		if (rawBatch !== undefined && typeof rawBatch !== 'function') {
+			throw new Error('[svelte-realtime] createTestEnv: hooks.subscribeBatch must be a function when provided');
+		}
+		subscribeBatchHook = rawBatch;
+		const rawUnsubscribe = hooks.unsubscribe;
+		if (rawUnsubscribe !== undefined && typeof rawUnsubscribe !== 'function') {
+			throw new Error('[svelte-realtime] createTestEnv: hooks.unsubscribe must be a function when provided');
+		}
+		unsubscribeHook = rawUnsubscribe;
 	}
 
+	/** @type {WeakMap<object, any>} Per-socket slot carrier (userData when object, private carrier otherwise). */
+	const wsSlots = new WeakMap();
 	/** @type {Map<string, Set<any>>} Subscribed sockets, independent of local stream listeners. */
 	const topicSubscribers = new Map();
 	/** @type {Map<string, Set<(envelope: any) => void>>} Active callbacks, flattened outside the delivery path. */
@@ -481,9 +499,9 @@ export function createTestEnv(options) {
 		let phase = 'invoke';
 		try {
 			let decision;
-			if (hooks.subscribeBatch) {
+			if (subscribeBatchHook) {
 				hookName = 'subscribeBatch';
-				const result = await hooks.subscribeBatch(ws, [topic], { platform });
+				const result = await subscribeBatchHook.call(hooks, ws, [topic], { platform });
 				// The adapter normalizes all enumerable own entries and rejects
 				// the batch if reading any decision throws.
 				phase = 'read-result';
@@ -493,10 +511,12 @@ export function createTestEnv(options) {
 					}
 				}
 			} else {
-				decision = await hooks.subscribe?.(ws, topic, { platform });
+				decision = await subscribeHook?.call(hooks, ws, topic, { platform });
 			}
 			return decision === false ? 'FORBIDDEN' : typeof decision === 'string' ? decision : null;
 		} catch (err) {
+			let errorName = 'Error';
+			try { errorName = err instanceof Error ? String(err.name) : typeof err; } catch { /* keep fallback */ }
 			try {
 				emitOperationalEvent({
 					source: 'svelte-realtime',
@@ -508,7 +528,7 @@ export function createTestEnv(options) {
 					attributes: {
 						hook: hookName,
 						phase,
-						errorName: err instanceof Error ? err.name : typeof err
+						errorName
 					}
 				});
 			} catch { /* Preserve the fail-closed INTERNAL_ERROR denial if the diagnostic sink fails. */ }
@@ -520,80 +540,90 @@ export function createTestEnv(options) {
 	function runUnsubscribeCleanup(ws, topic) {
 		const reportCleanupError = () => console.error('[svelte-realtime] The test environment reported an unsubscribe hook failure during subscription cleanup.');
 		try {
-			const cleanup = hooks?.unsubscribe?.(ws, topic, { platform });
+			const cleanup = unsubscribeHook?.call(hooks, ws, topic, { platform });
 			if (cleanup) Promise.resolve(cleanup).catch(reportCleanupError);
 		} catch { reportCleanupError(); }
 	}
 
-	/** @param {any} ud @param {string} topic */
-	function membershipUnconfirmed(ud, topic) {
-		if (!ud || ud[WS_PENDING_SUBSCRIBES_TOTAL] === 0) return false;
-		const entry = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+	/** @param {any} carrier @param {string} topic */
+	function membershipUnconfirmed(carrier, topic) {
+		if (!carrier || carrier[WS_PENDING_SUBSCRIBES_TOTAL] === 0) return false;
+		const entry = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
 		return entry !== undefined && !entry.granted;
+	}
+
+	/** @param {any} ws @param {string} topic @param {Set<string>} subs */
+	function unwindTrackedMembership(ws, topic, subs) {
+		if (!trackedUnsubscribe(ws, topic)) {
+			try { ws.unsubscribe(topic); } catch { /* already closed */ }
+			subs.delete(topic);
+		}
+		runUnsubscribeCleanup(ws, topic);
 	}
 
 	/** @param {any} ws @param {string} topic */
 	async function subscribeWithHooks(ws, topic) {
-		const ud = ws.getUserData?.();
-		const subs = ud?.[WS_SUBSCRIPTIONS];
+		let ud;
+		try { ud = ws.getUserData?.(); } catch { return 'CONNECTION_CLOSED'; }
+		const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);
+		const subs = carrier?.[WS_SUBSCRIPTIONS];
 		if (!(subs instanceof Set) || _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
 		const held = subs.has(topic);
-		if (held && !membershipUnconfirmed(ud, topic)) return null;
-		let pending = ud[WS_PENDING_SUBSCRIBES];
-		if (!pending) pending = ud[WS_PENDING_SUBSCRIBES] = new Map();
+		if (held && !membershipUnconfirmed(carrier, topic)) return null;
+		let pending = carrier[WS_PENDING_SUBSCRIBES];
+		if (!pending) pending = carrier[WS_PENDING_SUBSCRIBES] = new Map();
 		let entry = pending.get(topic);
 		if (!entry) {
 			entry = { epoch: 0, inflight: 0, granted: held === true };
 			pending.set(topic, entry);
 		}
 		entry.inflight++;
-		ud[WS_PENDING_SUBSCRIBES_TOTAL] = (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 0) + 1;
+		carrier[WS_PENDING_SUBSCRIBES_TOTAL] = (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 0) + 1;
 		const token = entry.epoch;
 		const denial = await checkSubscribe(ws, topic);
 		// The harness reuses its socket object on reconnect. A completion
 		// must never change the next connection's membership.
-		if (ud[WS_SUBSCRIPTIONS] !== subs || _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
+		const liveCarrier = wsSlots.get(ws) ?? carrier;
+		if (liveCarrier[WS_SUBSCRIPTIONS] !== subs || _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
 		if (denial !== null) {
-			const cur = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+			const cur = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
 			if (cur) {
 				const granted = cur.granted === true;
 				const last = cur.inflight <= 1;
-				if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
-				ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+				if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
+				carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
 				if (subs.has(topic) && !granted && last) {
-					trackedUnsubscribe(ws, topic);
-					runUnsubscribeCleanup(ws, topic);
+					unwindTrackedMembership(ws, topic, subs);
 				}
 			}
 			return denial;
 		}
 		const heldAfter = subs.has(topic);
 		if (heldAfter) {
-			const cur = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+			const cur = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
 			if (!cur) return null;
 			if (cur.epoch === token) {
 				cur.granted = true;
-				if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
-				ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+				if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
+				carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
 				return null;
 			}
 			const granted = cur.granted === true;
 			const last = cur.inflight <= 1;
-			if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
-			ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+			if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
+			carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
 			if (granted) return null;
 			if (last) {
-				trackedUnsubscribe(ws, topic);
-				runUnsubscribeCleanup(ws, topic);
+				unwindTrackedMembership(ws, topic, subs);
 			}
 			return 'FORBIDDEN';
 		}
-		const cur = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+		const cur = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
 		const survived = Boolean(cur) && cur.epoch === token;
 		if (cur) {
 			if (survived) cur.granted = true;
-			if (--cur.inflight <= 0) ud[WS_PENDING_SUBSCRIBES].delete(topic);
-			ud[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (ud[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+			if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
+			carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
 		}
 		if (!survived) return 'FORBIDDEN';
 		try { ws.subscribe(topic); } catch { return 'CONNECTION_CLOSED'; }
@@ -607,7 +637,8 @@ export function createTestEnv(options) {
 		connections: 0,
 		[WS_RELEASE_MEMBERSHIP](ws, ud, topic) {
 			try { ws.unsubscribe(topic); } catch { return null; }
-			const subs = ud?.[WS_SUBSCRIPTIONS];
+			const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);
+			const subs = carrier?.[WS_SUBSCRIPTIONS];
 			return subs instanceof Set ? subs.delete(topic) : false;
 		},
 		/**
@@ -660,8 +691,11 @@ export function createTestEnv(options) {
 		},
 		async subscribe(ws, topic) {
 			if (hooks !== undefined) return subscribeWithHooks(ws, topic);
-			const ud = ws.getUserData?.();
-			const subs = ud?.[WS_SUBSCRIPTIONS];
+			let ud;
+			try { ud = ws.getUserData?.(); } catch { return 'CONNECTION_CLOSED'; }
+			const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);
+			const subs = carrier?.[WS_SUBSCRIPTIONS];
+			if (subs instanceof Set && _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
 			const held = subs instanceof Set ? subs.has(topic) : Boolean(ws.isSubscribed?.(topic));
 			const denial = held ? null : _scopeSubscribe(ws, topic);
 			if (denial !== null) return denial;
@@ -670,10 +704,12 @@ export function createTestEnv(options) {
 			return null;
 		},
 		unsubscribe(ws, topic) {
-			const ud = ws.getUserData?.();
-			const subs = ud?.[WS_SUBSCRIPTIONS];
+			let ud;
+			try { ud = ws.getUserData?.(); } catch { ud = undefined; }
+			const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);
+			const subs = carrier?.[WS_SUBSCRIPTIONS];
 			if (!(subs instanceof Set) || _registryStates().get(subs) === REGISTRY_SETTLED) return false;
-			const pending = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
+			const pending = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
 			let cancelledPending = false;
 			if (pending && pending.inflight > 0) {
 				pending.epoch++;
@@ -766,15 +802,6 @@ export function createTestEnv(options) {
 		// returned, as uWS and the adapter do. A test changes the connection's
 		// identity in place through `client.userData`.
 		const userData = _copyUpgradeData(upgradeData);
-		const initConnectionSlots = () => {
-			const subs = new Set();
-			_registryStates().set(subs, REGISTRY_UNACCOUNTED);
-			_defineSlot(userData, WS_SUBSCRIPTIONS, subs);
-			_defineSlot(userData, WS_PENDING_SUBSCRIBES, undefined);
-			_defineSlot(userData, WS_PENDING_SUBSCRIBES_TOTAL, 0);
-			_defineSlot(userData, WS_PLATFORM, platform);
-		};
-		initConnectionSlots();
 		const subscribedTopics = new Set();
 		/** @type {Map<string, { resolve: Function, reject: Function }>} */
 		const pendingCalls = new Map();
@@ -831,6 +858,20 @@ export function createTestEnv(options) {
 			_onSend: null,
 			_sendHandlers
 		};
+		const initConnectionSlots = () => {
+			const subs = new Set();
+			_registryStates().set(subs, REGISTRY_UNACCOUNTED);
+			// Non-object upgrade data (undefined, null, primitives) passes through
+			// untouched on ws.getUserData(), while membership slots live on a
+			// per-socket carrier so hooks and unsubscribe keep working.
+			const carrier = (userData !== null && typeof userData === 'object') ? userData : {};
+			_defineSlot(carrier, WS_SUBSCRIPTIONS, subs);
+			_defineSlot(carrier, WS_PENDING_SUBSCRIBES, undefined);
+			_defineSlot(carrier, WS_PENDING_SUBSCRIBES_TOTAL, 0);
+			_defineSlot(carrier, WS_PLATFORM, platform);
+			wsSlots.set(ws, carrier);
+		};
+		initConnectionSlots();
 		// A new socket starts with its own admission state, also when the test
 		// hands it an object an earlier, closed connection used.
 		_openRpcConnection(userData, ws, true);
@@ -1071,10 +1112,13 @@ export function createTestEnv(options) {
 
 		function disconnect() {
 			connected = false;
-			const subs = userData[WS_SUBSCRIPTIONS];
+			const carrier = wsSlots.get(ws);
+			const subs = carrier?.[WS_SUBSCRIPTIONS];
 			if (subs instanceof Set) _registryStates().set(subs, REGISTRY_SETTLED);
-			userData[WS_PENDING_SUBSCRIBES] = undefined;
-			userData[WS_PENDING_SUBSCRIBES_TOTAL] = 0;
+			if (carrier) {
+				carrier[WS_PENDING_SUBSCRIBES] = undefined;
+				carrier[WS_PENDING_SUBSCRIBES_TOTAL] = 0;
+			}
 			platform.connections--;
 			for (const [id, entry] of pendingCalls) {
 				entry.reject(new LiveError('DISCONNECTED', 'WebSocket connection lost'));
@@ -1087,7 +1131,7 @@ export function createTestEnv(options) {
 			}
 			_sendHandlers.clear();
 			ws._onSend = null;
-			close(ws, { platform, subscriptions: new Set(subscribedTopics) });
+			close(ws, { platform, subscriptions: new Set(subs instanceof Set ? subs : subscribedTopics) });
 			for (const topic of subscribedTopics) {
 				deactivateListeners(topic);
 				const sockets = topicSubscribers.get(topic);

@@ -211,3 +211,100 @@ it('leaves raw ws.subscribe membership standing when a gate denies (matches adap
 	expect(seenWs.isSubscribed(wire)).toBe(true);
 	expect(release).not.toHaveBeenCalled();
 });
+
+it('supports connect() with undefined, null, and primitive upgradeData without mutating userData', async () => {
+	for (const raw of [undefined, null, 'anon']) {
+		env = createTestEnv({ hooks: { subscribe: () => true } });
+		const mod = 'non-obj-' + ++sequence;
+		env.register(mod, {
+			feed: live.stream('feed', (ctx) => ({ user: ctx.user }), { merge: 'set' })
+		});
+		client = env.connect(raw);
+		expect(client.userData).toBe(raw);
+		const stream = client.subscribe(mod + '/feed');
+		await stream.waitFor(value => value !== undefined);
+		expect(stream.value).toEqual({ user: raw });
+		expect(env.platform.subscribers('feed')).toBe(1);
+		client.disconnect();
+		expect(env.platform.subscribers('feed')).toBe(0);
+		client.reconnect();
+		const resub = client.subscribe(mod + '/feed');
+		await resub.waitFor(value => value !== undefined);
+		expect(resub.value).toEqual({ user: raw });
+		client.disconnect();
+		client = null;
+		env.cleanup();
+		env = null;
+	}
+});
+
+it('snapshots hook functions once at createTestEnv construction and keeps emitting subscribe.hook-failed on throwing error.name', async () => {
+	let reads = 0;
+	const hooks = {
+		get subscribe() {
+			reads++;
+			if (reads > 1) return () => false;
+			return () => {
+				const err = new Error('boom');
+				Object.defineProperty(err, 'name', { get() { throw new Error('unreadable name'); } });
+				throw err;
+			};
+		}
+	};
+	env = createTestEnv({ hooks });
+	expect(reads).toBe(1);
+	expect(await env.platform.checkSubscribe({}, 'room')).toBe('INTERNAL_ERROR');
+	expect(reads).toBe(1);
+	expect(diagnostics).toContainEqual(expect.objectContaining({
+		event: 'subscribe.hook-failed',
+		severity: 'error',
+		dataClass: 'operational',
+		attributes: { hook: 'subscribe', phase: 'invoke', errorName: 'Error' }
+	}));
+});
+
+it('handles platform.unsubscribe on live, in-flight, throwing-getUserData, and settled sockets', async () => {
+	const release = vi.fn();
+	let seenWs = null;
+	let pendingResolve = null;
+	let holdGate = false;
+	const hooks = realtime({
+		tenant,
+		subscribe: (ws) => {
+			seenWs = ws;
+			if (!holdGate) return true;
+			return new Promise(resolve => { pendingResolve = resolve; });
+		}
+	});
+	const { subscribe } = open({ ...hooks, unsubscribe: release });
+
+	const first = subscribe();
+	await first.waitFor(value => value === 'loaded');
+	expect(env.platform.unsubscribe(seenWs, wire)).toBe(true);
+	expect(env.platform.unsubscribe(seenWs, wire)).toBe(false);
+	expect(release).toHaveBeenCalledTimes(1);
+
+	// Revoking an in-flight subscribe returns true, cancels admission, and does not invoke hooks.unsubscribe.
+	holdGate = true;
+	const second = subscribe();
+	await vi.waitFor(() => expect(pendingResolve).toBeTypeOf('function'));
+	expect(env.platform.unsubscribe(seenWs, wire)).toBe(true);
+	pendingResolve(true);
+	await vi.waitFor(() => expect(second.error?.code).toBe('FORBIDDEN'));
+	expect(release).toHaveBeenCalledTimes(1);
+
+	// Live socket whose getUserData throws still unsubscribes via its per-socket carrier.
+	holdGate = false;
+	const third = subscribe();
+	await third.waitFor(value => value === 'loaded');
+	const origGetUserData = seenWs.getUserData;
+	seenWs.getUserData = () => { throw new Error('session unavailable'); };
+	expect(env.platform.unsubscribe(seenWs, wire)).toBe(true);
+	expect(seenWs.isSubscribed(wire)).toBe(false);
+	seenWs.getUserData = origGetUserData;
+
+	// Disconnected/settled socket returns false on unsubscribe and CONNECTION_CLOSED on subscribe.
+	client.disconnect();
+	expect(env.platform.unsubscribe(seenWs, wire)).toBe(false);
+	expect(await env.platform.subscribe(seenWs, wire)).toBe('CONNECTION_CLOSED');
+});
