@@ -372,12 +372,15 @@ const _smoothPreV1Warned = new WeakSet();
 const _smoothPreV1Refused = new WeakMap();
 
 /**
- * The relay sequence a new record starts from. A pre-v1 receiver tells
- * tenures apart only by the owner instance, so this instance never relays a
- * sequence it already used for a topic: a pre-v1 tenure continues its
- * record's counter, and a forgotten record raises this floor for the next.
+ * The relay sequence a new record starts from. Neither v1 nor pre-v1 records
+ * ever reuse a sequence another record of this process already relayed for a
+ * topic: every tenure continues past this floor, and dropped or forgotten
+ * records raise it for the next.
  */
 let _smoothSeqFloor = 0;
+
+/** Sentinel resolving pending sync waiters dropped during a hot reload. */
+const _SMOOTH_SYNC_DROPPED = Symbol('smooth.syncDropped');
 
 /**
  * Default debounce for the owner's warm-handoff snapshot write (ms). At most
@@ -564,7 +567,7 @@ export function _smoothDropForReload() {
 		if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
 		for (const p of rec.pendingSync.values()) {
 			if (p.timer !== null) clearTimer(p.timer);
-			p.resolve(null);
+			p.resolve(_SMOOTH_SYNC_DROPPED);
 		}
 		rec.pendingSync.clear();
 		rec.joiningSockets = null;
@@ -579,33 +582,55 @@ export function _smoothDropForReload() {
 }
 
 /**
- * Put records back after a failed hot reload. Advance every restored record
- * (both v1 and pre-v1) past the sequence floor, reset any stale renewal flag
- * left behind while the record was out of the map, and positively reacquire
- * ownership before ticking for records that owned their topic before reload.
+ * Put records back after a failed hot reload. Prune sockets that closed while
+ * records were detached, drop empty cluster records instead of stranding them,
+ * advance every restored record (both v1 and pre-v1) past the sequence floor,
+ * reset any stale renewal flag left behind while the record was out of the
+ * map, and positively reacquire ownership before ticking for records that
+ * owned their topic before reload.
  * @param {Iterable<[string, any]>} entries
  */
 export function _smoothRestoreForReload(entries) {
 	const now = monotonicNow();
 	for (const [name, rec] of entries) {
+		const wasOwned = rec._reloadOwned === true;
+		rec._reloadOwned = false;
+		const cluster = rec.platform && rec.platform.smooth;
+		// Sockets that closed while this record was out of `_smoothTopics`
+		// missed `_drainSmoothOnClose`; prune them before restoring.
+		for (const [key, ws] of [...rec.registry]) {
+			if (!_smoothClosedWs.has(ws)) continue;
+			rec.registry.delete(key);
+			if (rec.syncRate) rec.syncRate.delete(key);
+			if (rec.interest) rec.interest.releaseSubscriber(key);
+			if (rec.cells) _releaseCellSubs(rec, key);
+			if (cluster && !wasOwned && typeof cluster.relayLeave === 'function') {
+				cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
+			}
+		}
+		if (cluster && rec.registry.size === 0 && rec.syncPending === 0) continue;
 		rec.timer = null;
 		rec.ownerRenewing = false;
 		rec.lastRenew = now - _SMOOTH_RENEW_MS;
 		rec.ownerGeneration++;
 		if (rec.eventSeq < _smoothSeqFloor) rec.eventSeq = _smoothSeqFloor;
 		_smoothTopics.set(name, rec);
-		const wasOwned = rec._reloadOwned === true;
-		rec._reloadOwned = false;
-		const cluster = rec.platform && rec.platform.smooth;
 		if (wasOwned && cluster && rec.registry.size > 0) {
 			_smoothAcquire(rec, cluster).then(ok => {
 				if (!ok || _smoothTopics.get(name) !== rec || !_smoothOwnerValid(rec)) return;
-				for (const [key, ws] of rec.registry) {
-					if (_smoothClosedWs.has(ws)) continue;
+				for (const [key, ws] of [...rec.registry]) {
+					if (_smoothClosedWs.has(ws)) {
+						rec.registry.delete(key);
+						if (rec.syncRate) rec.syncRate.delete(key);
+						if (rec.interest) rec.interest.releaseSubscriber(key);
+						if (rec.cells) _releaseCellSubs(rec, key);
+						continue;
+					}
 					if (rec.authority.get(key) === undefined) {
 						try {
 							_smoothEnsureJoined(rec, key, ws, _smoothSeed(rec, key, false));
 							if (rec.pendingSnapshot !== null) rec.pendingSnapshot.delete(key);
+							if (rec.cells && ws) _placeCellSubscriber(rec, key, ws, () => _smoothOwnerValid(rec));
 						} catch { /* keep restoring remaining live subscribers */ }
 					}
 				}
@@ -4289,6 +4314,9 @@ export const _smoothRegister = function smooth(config) {
 				if (rec.authority.size === 0 && rec.timer === null) _smoothForget(rec);
 				throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
 			}
+			if (_smoothTopics.get(name) !== rec) {
+				throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
+			}
 			if (!_smoothSyncAdmit(rec, key)) {
 				throw new LiveError(
 					'RATE_LIMITED',
@@ -4314,6 +4342,9 @@ export const _smoothRegister = function smooth(config) {
 				if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
 					if (rec.authority.size === 0 && rec.registry.size === 0 && rec.timer === null) _smoothForget(rec);
 					throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
+				}
+				if (_smoothTopics.get(name) !== rec) {
+					throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 				}
 				if (owned) {
 					// This instance ticks the topic: ensure the entity against the real
@@ -4350,6 +4381,7 @@ export const _smoothRegister = function smooth(config) {
 					joining.push(ctx.ws);
 				}
 				const received = await _smoothRequestSync(rec, cluster, key, corr, ctx.ws);
+				if (received === _SMOOTH_SYNC_DROPPED) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 				const reply = received && received.payload;
 				const valid = () => _smoothTopics.get(name) === rec && (!received || received.epoch === rec.lastSeenEpoch);
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');

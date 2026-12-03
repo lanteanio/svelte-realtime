@@ -4963,14 +4963,6 @@ export function _prepareHmr() {
 		_clearAggregateTimers(e);
 	}
 
-	// Cancel armed smooth ticks. The records themselves travel in the
-	// snapshot: a re-import registers fresh smooth exports whose first
-	// sync/command rebuilds records against the edited apply/config, while a
-	// failed re-import restores these and the next enqueue re-arms them.
-	for (const rec of _smoothTopics.values()) {
-		if (rec.timer !== null) clearTimer(rec.timer);
-	}
-
 	// Clear orphaned throttle/debounce timers to prevent stale platform.publish refs
 	for (const [, entry] of _throttles) clearTimer(entry.timer);
 	_throttles.clear();

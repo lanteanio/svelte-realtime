@@ -503,6 +503,8 @@ describe('a coordinator without ownershipVersion', () => {
 		const before = relayedSeqs().length;
 		expect(before).toBeGreaterThan(first);
 		_restoreHmr(snapshot);
+		await settle();
+		expect(_smoothTopics.get(topic).owned).toBe(true);
 		await rpc('command', [[{ id: 3, cmd: { dx: 2 } }]]); fire();
 		const seqs = relayedSeqs();
 		expect(seqs.length).toBeGreaterThan(before);
@@ -1078,7 +1080,7 @@ describe('hot reload ownership, sequence floor, and pending sync cleanup', () =>
 		expect(record.owned).toBe(false);
 	});
 
-	it.each(['v1', 'pre-v1'])('releases an owned failed-reload record when restoring a non-owner and stays non-owner when reacquisition fails (%s)', async version => {
+	it.each(['v1', 'pre-v1'])('releases an owned failed-reload record when restoring a non-owner (%s)', async version => {
 		const legacy = version === 'pre-v1';
 		if (legacy) {
 			delete platform.smooth.ownershipVersion;
@@ -1153,5 +1155,135 @@ describe('hot reload ownership, sequence floor, and pending sync cleanup', () =>
 		await rpc('command', [[{ id: 1, cmd: { dx: 2 } }]]);
 		expect(platform.smooth.relayBroadcast).not.toHaveBeenCalled();
 		expect(platform.smooth.relayCommand).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects a parked pending sync with UNAVAILABLE across a synchronous _prepareHmr/_restoreHmr without committing an empty basis', async () => {
+		grant = null;
+		declare();
+		const joiningWs = mockWs({ id: 'joiner' });
+		ws = joiningWs;
+		const pending = rpc('sync');
+		for (let i = 0; i < 50 && !platform.smooth.requestSync.mock.calls.length; i++) await settle();
+		expect(timers.size).toBe(1);
+
+		// Synchronous prepare + restore (same turn as vite:beforeFullReload rollback).
+		const snapshot = _prepareHmr();
+		_restoreHmr(snapshot);
+
+		const reply = await pending;
+		expect(reply.ok).toBe(false);
+		expect(reply.code).toBe('UNAVAILABLE');
+		expect(joiningWs.isSubscribed(wire())).toBe(false);
+		expect(_smoothTopics.has(topic)).toBe(false);
+	});
+
+	it('fails a sync awaiting _smoothAcquire immediately when _prepareHmr drops its record without parking a 2s requestSync', async () => {
+		let resolveAcquire;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveAcquire = resolve; }));
+		declare();
+		const openWs = mockWs({ id: 'open-client' });
+		ws = openWs;
+		const pending = rpc('sync');
+		await settle();
+		expect(resolveAcquire).toBeTypeOf('function');
+
+		_prepareHmr();
+		resolveAcquire({ epoch: '1', leaseMs: 100 });
+		const reply = await pending;
+		expect(reply.ok).toBe(false);
+		expect(reply.code).toBe('UNAVAILABLE');
+		expect(platform.smooth.requestSync).not.toHaveBeenCalled();
+		expect(timers.size).toBe(0);
+		expect(openWs.isSubscribed(wire())).toBe(false);
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '1']]);
+	});
+
+	it('prunes closed sockets on restore and does not strand empty cluster records or leases', async () => {
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const snapshot = _prepareHmr();
+		// Socket closes while the record is out of _smoothTopics.
+		close(ws, { platform });
+		platform.smooth.acquireOwner.mockClear();
+		_restoreHmr(snapshot);
+		await settle();
+		expect(_smoothTopics.has(topic)).toBe(false);
+		expect(platform.smooth.acquireOwner).not.toHaveBeenCalled();
+
+		// Also verify a socket closing while restore reacquisition is in flight releases the lease cleanly.
+		ws = mockWs({ id: 'live-then-closed' });
+		declare();
+		grant = { epoch: '2', leaseMs: 100 };
+		expect((await rpc('sync')).ok).toBe(true);
+		const snap2 = _prepareHmr();
+		let finishAcquire;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishAcquire = resolve; }));
+		_restoreHmr(snap2);
+		await settle();
+		expect(finishAcquire).toBeTypeOf('function');
+		close(ws, { platform });
+		finishAcquire({ epoch: '3', leaseMs: 100 });
+		await settle();
+		expect(_smoothTopics.has(topic)).toBe(false);
+		expect(platform.smooth.releaseOwner.mock.calls).toContainEqual([wire(), '3']);
+	});
+
+	it.each(['fulfill', 'reject'])('ignores an old in-flight renewal that settles after _restoreHmr (%s)', async outcome => {
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		let resolveRenew, rejectRenew;
+		platform.smooth.renewOwner.mockImplementationOnce(() => new Promise((res, rej) => { resolveRenew = res; rejectRenew = rej; }));
+		fire();
+		await settle();
+		expect(record.ownerRenewing).toBe(true);
+
+		const snapshot = _prepareHmr();
+		grant = { epoch: '2', leaseMs: 100 };
+		_restoreHmr(snapshot);
+		await settle();
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('2');
+
+		// Old renewal settles AFTER restore and positive reacquisition: must not demote or wedge the restored owner.
+		if (outcome === 'fulfill') resolveRenew(null);
+		else rejectRenew(new Error('late renewal failure'));
+		await settle();
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('2');
+		expect(record.ownerRenewing).toBe(false);
+	});
+
+	it('suppresses relayLeave for a dropped pending sync when a restored live record holds the same identity', async () => {
+		grant = null;
+		platform.smooth.relayLeave = vi.fn();
+		declare();
+		ws = mockWs({ id: 'same-user' });
+		await answerSync(rpc('sync'), '1');
+
+		// Prepare a reload and park a sync on the failed replacement record for the same identity.
+		const snapshot = _prepareHmr();
+		declare();
+		ws = mockWs({ id: 'same-user' });
+		const droppedSync = rpc('sync');
+		for (let i = 0; i < 50 && platform.smooth.requestSync.mock.calls.length < 2; i++) await settle();
+
+		// Roll back synchronously: drops the replacement's pending sync and restores the live owner/subscriber record.
+		_restoreHmr(snapshot);
+
+		const droppedReply = await droppedSync;
+		expect(droppedReply.ok).toBe(false);
+		expect(droppedReply.code).toBe('UNAVAILABLE');
+		expect(platform.smooth.relayLeave).not.toHaveBeenCalled();
+
+		// By contrast, dropping a pending sync with no live holder for that identity still notifies the owner.
+		ws = mockWs({ id: 'other-user' });
+		const soloSync = rpc('sync');
+		for (let i = 0; i < 50 && platform.smooth.requestSync.mock.calls.length < 3; i++) await settle();
+		_prepareHmr();
+		const soloReply = await soloSync;
+		expect(soloReply.ok).toBe(false);
+		expect(soloReply.code).toBe('UNAVAILABLE');
+		expect(platform.smooth.relayLeave).toHaveBeenCalledWith(wire(), 'other-user', 'owner');
 	});
 });
