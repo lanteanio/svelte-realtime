@@ -327,6 +327,56 @@ it('clears unsettled release fences on _resetSmooth for a reused coordinator', a
 	expect(_smoothTopics.get(topic).owned).toBe(true);
 });
 
+it('contains a late rejection after the release safety deadline and cancels chained legacy releases on _resetSmooth', async () => {
+	const coordinator = platform.smooth;
+	delete coordinator.ownershipVersion;
+	coordinator.acquireOwner.mockResolvedValue(true);
+	let rejectRelease;
+	coordinator.releaseOwner.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRelease = reject; }));
+	declare();
+	expect((await rpc('sync')).ok).toBe(true);
+	close(ws, { platform });
+	await settle();
+	const releaseDeadline = [...timers].find(([, timer]) => timer.at === 30000);
+	expect(releaseDeadline).toBeDefined();
+	timers.delete(releaseDeadline[0]);
+	mono = releaseDeadline[1].at;
+	releaseDeadline[1].fn();
+	await settle();
+	const unhandled = vi.fn();
+	process.on('unhandledRejection', unhandled);
+	try {
+		rejectRelease(new Error('late coordinator timeout'));
+		await settle();
+		await settle();
+		expect(unhandled).not.toHaveBeenCalled();
+	} finally {
+		process.off('unhandledRejection', unhandled);
+	}
+
+	// Chained legacy release: _resetSmooth cancels the queued second releaseOwner call and leaves no timers.
+	const finishes = [];
+	coordinator.releaseOwner.mockImplementation(() => new Promise(resolve => finishes.push(resolve)));
+	ws = mockWs({ id: 'chained' });
+	expect((await rpc('sync')).ok).toBe(true);
+	let resolveAcquire;
+	coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveAcquire = resolve; }));
+	const stale = rpc('sync');
+	await settle();
+	platform.clockFence = { fenced: () => true };
+	fire();
+	await settle();
+	expect(finishes).toHaveLength(1);
+	platform.clockFence = { fenced: () => false };
+	resolveAcquire(true);
+	await answerSync(stale);
+	const releaseCallsBeforeReset = coordinator.releaseOwner.mock.calls.length;
+	_resetSmooth();
+	await settle();
+	expect(timers.size).toBe(0);
+	expect(coordinator.releaseOwner).toHaveBeenCalledTimes(releaseCallsBeforeReset);
+});
+
 it('fences a stalled owner before draining queued commands or accepting relays', async () => {
 	declare(); expect((await rpc('sync')).ok).toBe(true);
 	await rpc('command', [[{ id: 1, cmd: { dx: 2 } }]]);

@@ -205,6 +205,65 @@ it('excludes both a committed socket and a fresh same-identity joiner after an o
 	expect(updates(joiner).map(frame => frame.data.data.x)).toEqual([11]);
 });
 
+it('delivers multi-exclude broadcasts to superseded tabs of other identities, packs state once, and fences mid-fanout epoch changes', async () => {
+	let handlers;
+	let packCalls = 0;
+	const state = { x: 0, y: 0 };
+	const pendingReplies = [];
+	server.platform.smooth = {
+		ownershipVersion: 1, instanceId: 'edge',
+		acquireOwner: async () => null, renewOwner: async () => null, releaseOwner() {},
+		onMessage(next) { handlers = next; },
+		requestSync(wire, key, origin, corr) {
+			const reply = () => handlers.onSyncReply(wire, corr, { ack: 0, states: [{ key, state }] }, '1');
+			if (key !== 'dup') { reply(); return; }
+			pendingReplies.push(reply);
+		}
+	};
+	const name = shape(state, { wire: { state: { pack(s) { packCalls++; return s; }, unpack: s => s } } });
+	const otherOld = await connect(), otherNew = await connect();
+	otherOld.native.getUserData().id = 'other';
+	otherNew.native.getUserData().id = 'other';
+	expect((await rpc(otherOld, name + '/sync')).ok).toBe(true);
+	expect((await rpc(otherNew, name + '/sync')).ok).toBe(true);
+	expect(_smoothTopics.get(topic).registry.get('other')).toBe(otherNew.native);
+
+	const dup1 = await connect(), dup2 = await connect();
+	dup1.native.getUserData().id = 'dup';
+	dup2.native.getUserData().id = 'dup';
+	const sync1 = rpc(dup1, name + '/sync');
+	const sync2 = rpc(dup2, name + '/sync');
+	await until(() => pendingReplies.length === 2);
+
+	packCalls = 0;
+	handlers.onBroadcast(wireTopic, 'update', { key: 'dup', data: { x: 5, y: 0 } }, 'dup', 1, 'owner', '1');
+	expect(packCalls).toBe(1);
+	await Promise.all([rpc(otherOld, pingPath), rpc(otherNew, pingPath), rpc(dup1, pingPath), rpc(dup2, pingPath)]);
+	expect(updates(otherOld).map(frame => frame.data.data.x)).toEqual([5]);
+	expect(updates(otherNew).map(frame => frame.data.data.x)).toEqual([5]);
+	expect(updates(dup1)).toEqual([]);
+	expect(updates(dup2)).toEqual([]);
+
+	// A re-entrant epoch advance during fan-out stops remaining recipients from seeing the stale frame.
+	const origSendWire = server.platform.sendWire.bind(server.platform);
+	let deliveredOnStale = 0;
+	server.platform.sendWire = (ws, t, ev, d, codec, opts) => {
+		if (t === wireTopic && ev === 'update' && d?.data?.x === 6) {
+			deliveredOnStale++;
+			handlers.onBroadcast(wireTopic, 'event', { type: 'takeover' }, undefined, 0, 'owner-2', '2');
+		}
+		return origSendWire(ws, t, ev, d, codec, opts);
+	};
+	try {
+		handlers.onBroadcast(wireTopic, 'update', { key: 'dup', data: { x: 6, y: 0 } }, 'dup', 2, 'owner', '1');
+	} finally {
+		server.platform.sendWire = origSendWire;
+	}
+	expect(deliveredOnStale).toBe(1);
+	pendingReplies.forEach(reply => reply());
+	await Promise.all([sync1, sync2]);
+});
+
 describe('failed smooth sync against the installed adapter', () => {
 	for (const asyncSubscribe of [false, true]) {
 		it(`rolls back initial failure, excludes the refused peer, and permits retry (async subscribe: ${asyncSubscribe})`, async () => {

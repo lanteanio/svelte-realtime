@@ -967,20 +967,32 @@ function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
 	data = _smoothWireFrame(rec, event, data);
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	const canSendWire = Boolean(rec.codec && typeof platform.sendWire === 'function');
-	if (!canSendWire && typeof platform.send !== 'function') {
+	const hasForEach = typeof platform.forEachSubscriber === 'function';
+	const canFanOut = canSendWire || ((hasForEach || typeof platform.publishWire === 'function') && typeof platform.send === 'function');
+	if (!canFanOut) {
+		// Older platform without per-subscriber wire fan-out: match _smoothPublish fallback.
 		_platformPublish(platform, rec.wireTopic, event, data, { compress: false, seq: false });
 		return;
 	}
 	const delivered = new Set();
+	let fenced = false;
 	const sendIfEligible = (ws) => {
-		if (!ws || excluded.has(ws) || delivered.has(ws) || _smoothClosedWs.has(ws)) return;
-		if (typeof ws.isSubscribed === 'function') {
+		if (fenced || !ws || excluded.has(ws) || delivered.has(ws) || _smoothClosedWs.has(ws)) return;
+		if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) {
+			fenced = true;
+			return;
+		}
+		if (!hasForEach && typeof ws.isSubscribed === 'function') {
 			try { if (!ws.isSubscribed(rec.wireTopic)) return; } catch { return; }
 		}
 		delivered.add(ws);
 		if (canSendWire) platform.sendWire(ws, rec.wireTopic, event, data, rec.codec);
 		else platform.send(ws, rec.wireTopic, event, data, { compress: false });
 	};
+	if (hasForEach) {
+		platform.forEachSubscriber(rec.wireTopic, sendIfEligible);
+		return;
+	}
 	for (const ws of rec.registry.values()) sendIfEligible(ws);
 	for (const ws of rec.syncJoins.keys()) sendIfEligible(ws);
 	if (rec.joiningSockets !== null) {
@@ -1843,8 +1855,10 @@ function _smoothReleaseOwner(rec, cluster, epoch) {
 			}
 			const call = legacy ? cluster.releaseOwner(topic) : cluster.releaseOwner(topic, epoch);
 			if (call && typeof call.then === 'function') {
-				timer = setTimer(complete, _SMOOTH_RELEASE_TIMEOUT_MS);
-				if (timer && typeof timer.unref === 'function') timer.unref();
+				if (!done) {
+					timer = setTimer(complete, _SMOOTH_RELEASE_TIMEOUT_MS);
+					if (timer && typeof timer.unref === 'function') timer.unref();
+				}
 				await call;
 			}
 		} catch { /* on coordinator failure its TTL still bounds the lease */ }
