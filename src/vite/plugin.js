@@ -149,16 +149,16 @@ export default function svelteRealtime(options) {
 			const ssr = config.environments?.ssr?.resolve ?? config.ssr;
 			const allExternal = ssr?.external === true || (
 				Array.isArray(ssr?.external)
-				&& ssr.external.includes(true)
+				&& ssr.external.some((entry) => /** @type {unknown} */ (entry) === true)
 				&& !ssr.external.includes('svelte-realtime/server')
 				&& !ssr.external.includes('svelte-realtime')
 			);
 			const noExternal = ssr?.noExternal;
 			if (isDev && !config.isPreview && allExternal && noExternal && !(Array.isArray(noExternal) && noExternal.length === 0)) {
 				const warnSsrConflict = () => {
-					config.logger.warnOnce('[svelte-realtime] Vite ssr.external is true and ssr.noExternal matches svelte-realtime. The development server can load a separate live registry and report missing live functions. Set ssr.external to an array containing \'svelte-realtime/server\' (this always works even when another plugin or environments.ssr.resolve sets noExternal), or remove the matching noExternal rule.');
+					config.logger?.warnOnce?.('[svelte-realtime] Vite ssr.external is true and ssr.noExternal matches svelte-realtime. The development server can load a separate live registry and report missing live functions. Set ssr.external to an array containing \'svelte-realtime/server\' (this always works even when another plugin or environments.ssr.resolve sets noExternal), or remove the matching noExternal rule.');
 				};
-				if (noExternal === true || (Array.isArray(noExternal) && noExternal.includes(true))) {
+				if (noExternal === true || (Array.isArray(noExternal) && noExternal.some((entry) => /** @type {unknown} */ (entry) === true))) {
 					warnSsrConflict();
 					return;
 				}

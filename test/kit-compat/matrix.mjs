@@ -83,6 +83,7 @@ for (const [kit, vite] of onlyKit ? [[onlyKit, 'locked']] : [['2', 'locked'], ['
 				'existing cron jobs fire after removing a live file',
 				'a generated store refetches after overflow before its first answer',
 				'Vite 5 honors the application server alias during dependency resolution',
+				'Vite 5 resolves SSR externalization conflict warnings for true, string list, and RegExp',
 				'Vite 5 invalidates shared state after resolving a live handler'
 			);
 			if (variant.mode === 'production') expected.push('production build');

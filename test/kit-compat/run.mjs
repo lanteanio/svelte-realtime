@@ -729,6 +729,47 @@ async function runFixture() {
 			assert.equal(await realpath(subpath), await realpath(mock));
 			assert.equal(await resolveClient('svelte-realtime', importer), subpath);
 		});
+		if (viteMajor === '5') await check('Vite 5 resolves SSR externalization conflict warnings for true, string list, and RegExp', async () => {
+			const { resolveConfig } = requireFixture('vite');
+			const { default: realtimePlugin } = await import(pathToFileURL(requireFixture.resolve('svelte-realtime/vite')).href);
+			const svelteLike = () => ({
+				name: 'mock-vite-plugin-svelte',
+				config: () => ({ ssr: { external: [], noExternal: ['svelte'] } })
+			});
+			const makeLogger = () => {
+				const warned = [];
+				return {
+					warned,
+					info() {}, warn() {}, error() {}, clearScreen() {},
+					warnOnce(message) { warned.push(message); },
+					hasErrorLogged: () => false, hasWarned: false
+				};
+			};
+			for (const [label, noExternal, shouldWarn] of [
+				['true', true, true],
+				['string list matching', ['svelte-realtime'], true],
+				['string list unrelated', ['unrelated-pkg'], false],
+				['RegExp matching', /^svelte-realtime$/, true],
+				['RegExp unrelated', /^unrelated-pkg$/, false]
+			]) {
+				const customLogger = makeLogger();
+				const resolved = await resolveConfig({
+					root: fixture, configFile: false, customLogger,
+					ssr: { external: true, noExternal },
+					plugins: [realtimePlugin({ typedImports: false, devtools: false }), svelteLike()]
+				}, 'serve');
+				assert.deepEqual(resolved.ssr.external, [true], 'Vite 5 merged external for ' + label);
+				assert.equal(customLogger.warned.length, shouldWarn ? 1 : 0, 'Vite 5 warning count for ' + label);
+				if (shouldWarn) assert.match(customLogger.warned[0], /Set ssr\.external to an array containing 'svelte-realtime\/server'/);
+			}
+			const clearLogger = makeLogger();
+			await resolveConfig({
+				root: fixture, configFile: false, customLogger: clearLogger,
+				ssr: { external: ['svelte-realtime/server'], noExternal: true },
+				plugins: [realtimePlugin({ typedImports: false, devtools: false }), svelteLike()]
+			}, 'serve');
+			assert.equal(clearLogger.warned.length, 0, 'Explicit ssr.external array should suppress the warning');
+		});
 		if (viteMajor === '5') await check('Vite 5 invalidates shared state after resolving a live handler', async () => {
 			async function httpInstance() {
 				const response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
