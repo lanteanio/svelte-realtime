@@ -206,10 +206,12 @@ preEnabled = false;
 assert.equal(whenPreGetter.current, undefined, 'when(getter).current updates when detached getter flips false');
 preEnabled = true;
 assert.equal(Socket.sockets.length, 0, 'detached when/map reads must not open a socket');
-const moduleState = new State(stream);
+const reactivity = await import('svelte/reactivity');
+const hasCreateSubscriber = typeof reactivity.createSubscriber === 'function';
+const moduleState = hasCreateSubscriber ? new State(stream) : null;
 const observers = Object.fromEntries(Object.entries(stores).map(([name, store]) => [name, watch(() => store.current)]));
 const classObserver = watch(state => state.value, () => new State(stream));
-const moduleClassObserver = watch(() => moduleState.value);
+const moduleClassObserver = moduleState ? watch(() => moduleState.value) : null;
 const chainedObserver = watch(() => chainedMapped.current);
 const whenStoreObserver = watch(() => whenPreStore.current);
 const whenGetterObserver = watch(() => whenPreGetter.current);
@@ -244,7 +246,7 @@ ws.receive({ topic: '__rpc', event: request.id, data: { ok: true, data: [{ id: 2
 await tick();
 assert.deepEqual(observers.stream.values.at(-1), [{ id: 2, value: 3 }]);
 assert.deepEqual(classObserver.values.at(-1), [{ id: 2, value: 3 }]);
-assert.deepEqual(moduleClassObserver.values.at(-1), [{ id: 2, value: 3 }]);
+if (moduleClassObserver) assert.deepEqual(moduleClassObserver.values.at(-1), [{ id: 2, value: 3 }]);
 assert.deepEqual(observers.mapped.values.at(-1), [3]);
 assert.deepEqual(chainedObserver.values.at(-1), [30]);
 assert.deepEqual(observers.combined.values.at(-1), { rows: [3], pending: 0 });
@@ -278,7 +280,7 @@ ws.receive({ topic: '__realtime', event: 'degraded', data: { mitigation: { retry
 ws.receive({ topic: 'derived:open', event: 'changed', data: { value: 1 } });
 await tick();
 assert.deepEqual(observers.stream.values.at(-1), [{ id: 2, value: 3 }, { id: 3, value: 4 }]);
-assert.deepEqual(moduleClassObserver.values.at(-1), [{ id: 2, value: 3 }, { id: 3, value: 4 }]);
+if (moduleClassObserver) assert.deepEqual(moduleClassObserver.values.at(-1), [{ id: 2, value: 3 }, { id: 3, value: 4 }]);
 assert.deepEqual(observers.mapped.values.at(-1), [3, 4]);
 assert.deepEqual(chainedObserver.values.at(-1), [30, 40]);
 assert.equal(observers.uploading.values.at(-1), true);
@@ -287,7 +289,7 @@ assert.equal(observers.degradation.values.at(-1).mitigation.retryAfterMs, 2000);
 assert.equal(observers.events.values.at(-1).data.value, 1);
 assert.equal(client.degradation.current.mitigation.retryAfterMs, 2000);
 assert.equal(events.current.data.value, 1);
-moduleClassObserver.stop();
+moduleClassObserver?.stop();
 chainedObserver.stop();
 whenStoreObserver.stop();
 whenGetterObserver.stop();
@@ -398,8 +400,7 @@ for (const kind of ['store', 'function']) {
 	assert.equal(gated.current, 5, 'detached when(' + kind + ').current recovers when condition turns true');
 }
 const namespaces = [(await import('./rooms-client.js')).room];
-const reactivity = await import('svelte/reactivity');
-if (typeof reactivity.createSubscriber === 'function') namespaces.push((await import('./multiplayer-client.js')).multi);
+if (hasCreateSubscriber) namespaces.push((await import('./multiplayer-client.js')).multi);
 else console.log('multiplayer store effects require Svelte 5.7');
 for (const namespace of namespaces) {
 	for (const member of ['data', 'presence', 'cursors', 'owner', 'reactions']) {
@@ -631,7 +632,28 @@ it('keeps pending.current aligned with $pending when the delay timer fires early
 		delayTimer.fn();
 		expect(seen).toEqual([false, true]);
 		expect(stream.pending.current).toBe(true);
+		// Calling the unsubscriber twice must not corrupt _pendingSubCount.
 		stopPending();
+		stopPending();
+		// A throwing subscriber must roll back _pendingSubCount and clean up timers.
+		expect(() => stream.pending.subscribe(() => { throw new Error('pending boom'); })).toThrow('pending boom');
+		// Re-subscribing after double-unsub and throw still stays consistent on early timer fire.
+		mono = 0;
+		const stream2 = __stream('pending/recheck', { merge: 'set', pendingDelay: 100 });
+		const stop2 = stream2.subscribe(() => {});
+		const u1 = stream2.pending.subscribe(() => {});
+		u1();
+		u1();
+		const seen2 = [];
+		const u2 = stream2.pending.subscribe(v => seen2.push(v));
+		const delayTimer2 = scheduled.findLast(t => !t.cleared && t.ms === 100);
+		expect(delayTimer2).toBeDefined();
+		mono = 99.5;
+		delayTimer2.fn();
+		expect(seen2).toEqual([false, true]);
+		expect(stream2.pending.current).toBe(true);
+		u2();
+		stop2();
 		stopStream();
 	} finally {
 		resetRuntimeEnv();
@@ -640,12 +662,192 @@ it('keeps pending.current aligned with $pending when the delay timer fires early
 	}
 });
 
+it('keeps when() version synchronized with combine(), avoids wire churn on package condition stores, and handles throws and duplicate unsubscribes', async () => {
+	const { __stream, combine, uploading } = await import('../src/client.js');
+	const { writable } = await import('svelte/store');
+	const prevWindow = globalThis.window;
+	const prevWebSocket = globalThis.WebSocket;
+	const sockets = [];
+	globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' }, addEventListener() {}, removeEventListener() {} };
+	globalThis.WebSocket = class {
+		constructor() {
+			this.readyState = 0;
+			this.sent = [];
+			sockets.push(this);
+		}
+		send(d) { this.sent.push(JSON.parse(d)); }
+		close() { this.readyState = 3; }
+	};
+	try {
+		// 1. Detached when(packageOwnedStore).current must not trigger wire subscriptions.
+		const condStream = __stream('current/when-cond', { merge: 'set' });
+		const dataStream = __stream('current/when-data', { merge: 'set' });
+		condStream.hydrate(true);
+		dataStream.hydrate('ok');
+		const gatedByStream = dataStream.when(condStream);
+		expect(gatedByStream.current).toBe('ok');
+		condStream.hydrate(false);
+		expect(gatedByStream.current).toBeUndefined();
+		expect(sockets.length).toBe(0);
+
+		// 2. combine(stream.when(toggle), ...) detached flipping, peek-before-delivery, and reentrant hydrate.
+		const src = __stream('current/when-combine', { merge: 'set' });
+		src.hydrate(1);
+		const toggle = writable(true);
+		const gated = src.when(toggle);
+		const comb = combine(gated, uploading, v => v);
+		expect(comb.current).toBe(1);
+		toggle.set(false);
+		expect(comb.current).toBeUndefined();
+		toggle.set(true);
+		expect(comb.current).toBe(1);
+
+		const combSeen = [];
+		let peekedDuringUpdate;
+		const stopPeek = src.subscribe(v => {
+			if (v === 2) peekedDuringUpdate = comb.current;
+		});
+		const stopComb = comb.subscribe(v => combSeen.push(v));
+		src.hydrate(2);
+		expect(peekedDuringUpdate).toBe(1);
+		expect(comb.current).toBe(2);
+		expect(gated.current).toBe(2);
+		expect(combSeen).toEqual([1, 2]);
+		stopPeek();
+
+		// Reentrant hydrate while delivering an update.
+		const reentrantSeen = [];
+		const src2 = __stream('current/when-reentrant', { merge: 'set' });
+		src2.hydrate(1);
+		const gated2 = src2.when(writable(true));
+		const comb2 = combine(gated2, uploading, v => v);
+		let triggered = false;
+		const stopTrigger = src2.subscribe(v => {
+			if (v === 2 && !triggered) {
+				triggered = true;
+				src2.hydrate(3);
+			}
+		});
+		const stopComb2 = comb2.subscribe(v => reentrantSeen.push(v));
+		src2.hydrate(2);
+		expect(comb2.current).toBe(3);
+		expect(gated2.current).toBe(3);
+		expect(reentrantSeen.at(-1)).toBe(3);
+		stopTrigger();
+		stopComb2();
+		stopComb();
+
+		// 3. Throw rollback in condition() and fn(), plus duplicate fn & idempotent unsubscribe.
+		const src3 = __stream('current/when-resilient', { merge: 'set' });
+		src3.hydrate(42);
+		let shouldThrow = true;
+		const gated3 = src3.when(() => {
+			if (shouldThrow) throw new Error('cond boom');
+			return true;
+		});
+		expect(() => gated3.subscribe(() => {})).toThrow('cond boom');
+		shouldThrow = false;
+		expect(gated3.current).toBe(42);
+		const seen3 = [];
+		const u3 = gated3.subscribe(v => seen3.push(v));
+		expect(seen3).toEqual([42]);
+		// Duplicate fn reference and idempotent unsubscribe must preserve remaining subscriber.
+		const sharedCalls = [];
+		const sharedFn = v => sharedCalls.push(v);
+		const dup1 = gated3.subscribe(sharedFn);
+		const dup2 = gated3.subscribe(sharedFn);
+		dup1();
+		dup1(); // idempotent second call
+		src3.hydrate(99);
+		expect(sharedCalls).toEqual([42, 42, 99]);
+		expect(seen3).toEqual([42, 99]);
+		dup2();
+		u3();
+		u3(); // idempotent second call
+		// Throwing subscriber rolls back subCount cleanly.
+		expect(() => gated3.subscribe(() => { throw new Error('fn boom'); })).toThrow('fn boom');
+		src3.hydrate(100);
+		expect(gated3.current).toBe(100);
+	} finally {
+		if (prevWindow === undefined) delete globalThis.window;
+		else globalThis.window = prevWindow;
+		if (prevWebSocket === undefined) delete globalThis.WebSocket;
+		else globalThis.WebSocket = prevWebSocket;
+	}
+});
+
+it('keeps pending.current synchronized inside a Svelte 5 effect when the delay timer fires early', async () => {
+	const dir = mkdtempSync(resolve('test/__current_rune__'));
+	try {
+		writeFileSync(resolve(dir, 'run.js'), `
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { compileModule } from 'svelte/compiler';
+globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' }, addEventListener() {}, removeEventListener() {} };
+globalThis.WebSocket = class {
+	static CONNECTING = 0;
+	static OPEN = 1;
+	static CLOSING = 2;
+	static CLOSED = 3;
+	constructor() {
+		this.readyState = 0;
+		queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.(); } });
+	}
+	send() {}
+	close(code = 1000) { this.readyState = 3; queueMicrotask(() => this.onclose?.({ code, reason: '' })); }
+};
+const { setRuntimeEnv, resetRuntimeEnv } = await import('../../src/client-runtime.js');
+const { __stream } = await import('../../src/client.js');
+const adapter = await import('svelte-adapter-uws/client');
+let mono = 0;
+const scheduled = [];
+setRuntimeEnv({
+	clock: { monotonic: () => mono, now: () => Math.floor(mono), wallEpoch: () => Math.floor(mono) },
+	timers: {
+		set(fn, ms, ...args) { const handle = { fn: () => fn(...args), ms, cleared: false }; scheduled.push(handle); return handle; },
+		clear(handle) { if (handle) handle.cleared = true; }
+	}
+});
+const compiled = compileModule('export function watchPending(stream, cb) { return $effect.root(() => { $effect.pre(() => { cb(stream.pending.current); }); }); }', { filename: 'pending.svelte.js', generate: 'client' }).js.code;
+writeFileSync(${JSON.stringify(resolve(dir, 'pending.js'))}, compiled);
+const { watchPending } = await import('./pending.js');
+const stream = __stream('current/pending-effect', { merge: 'set', pendingDelay: 100, resumeGraceMs: 0 });
+const stopStream = stream.subscribe(() => {});
+const seen = [];
+const stopEffect = watchPending(stream, v => seen.push(v));
+await new Promise(r => setTimeout(r, 10));
+assert.deepEqual(seen, [false]);
+assert.equal(stream.pending.current, false);
+const delayTimer = scheduled.find(t => !t.cleared && t.ms === 100);
+assert.ok(delayTimer, 'expected pendingDelay timer');
+mono = 99.5;
+delayTimer.fn();
+await new Promise(r => setTimeout(r, 10));
+assert.deepEqual(seen, [false, true]);
+assert.equal(stream.pending.current, true);
+stopEffect();
+stopStream();
+stream.detach();
+adapter.connect().close();
+await new Promise(r => setTimeout(r, 0));
+resetRuntimeEnv();
+console.log('pending effect verified');
+`);
+		const result = spawnSync(process.execPath, ['--conditions=browser', resolve(dir, 'run.js')], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+		expect(result.error, result.stdout + result.stderr).toBeUndefined();
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+		expect(result.stdout).toContain('pending effect verified');
+	} finally {
+		if (dirname(dir) !== resolve('test') || !basename(dir).startsWith('__current_rune__')) throw new Error('Invalid test directory');
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it('suppresses redundant initial microtask notification when value and version are unchanged', async () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		writeFileSync(resolve(dir, 'run.js'), `
 import assert from 'node:assert/strict';
-import * as stores from 'svelte/store';
 const { _withCurrent } = await import('../../src/client/current.js');
 let val = { n: 1 };
 let ver = 1;
@@ -659,9 +861,6 @@ const backing = {
 };
 const store = _withCurrent(backing, () => val, () => ver);
 let runs = 0;
-const origFromStore = stores.fromStore;
-assert.equal(typeof origFromStore, 'function');
-const wrapped = store;
 // Subscribe through fromStore's underlying store via a real Svelte effect root.
 const { compileModule } = await import('svelte/compiler');
 const compiled = compileModule('export function run(s, cb) { return $effect.root(() => { $effect.pre(() => { cb(s.current); }); }); }', { filename: 'dup.svelte.js', generate: 'client' }).js.code;
@@ -669,7 +868,7 @@ const { writeFileSync } = await import('node:fs');
 writeFileSync(${JSON.stringify(resolve(dir, 'dup.js'))}, compiled);
 const { run } = await import('./dup.js');
 const seen = [];
-const stop = run(wrapped, v => { runs++; seen.push(v); });
+const stop = run(store, v => { runs++; seen.push(v); });
 await new Promise(r => setTimeout(r, 10));
 assert.equal(runs, 1, 'unchanged deferred initial delivery must not re-run the effect');
 assert.deepEqual(seen, [{ n: 1 }]);

@@ -219,6 +219,12 @@ export const counter = live.stream('count', () => {
 \tlet incrementing = $state(false);
 \tlet mutationError = $state('');
 
+\t// Keep the stream subscribed across the error branch so the component stays
+\t// in its error state instead of dropping to zero subscribers and reconnecting.
+\t$effect(() => {
+\t\tvoid counter.current;
+\t});
+
 \tasync function increaseCount() {
 \t\tif (incrementing || counter.status.current !== 'connected') return;
 \t\tincrementing = true;

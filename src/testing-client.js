@@ -5,8 +5,9 @@ import { _createStreamAtSchemaVersion } from './client.js';
  * Test/demo affordance: subscribe to a stream at a chosen client-side
  * `schemaVersion`, exercising the server's registered `migrate` chain
  * end-to-end on the wire. Returns a parallel Svelte store, separate
- * from the production store, that you can `$`-prefix in templates or
- * read with `subscribe(...)` like any other store.
+ * from the production store, that exposes `.current` for Svelte 5
+ * runes and implements Svelte's `Readable` contract (`subscribe(...)`
+ * and `$` auto-subscriptions).
  *
  * **Use cases:**
  *

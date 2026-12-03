@@ -769,9 +769,30 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}, Math.ceil(remaining));
 			return () => clearTimer(timer);
 		}, false);
+		let unsubscribed = false;
+		let initial = true;
+		let initialValue = false;
+		let unsub;
 		_pendingSubCount++;
-		const unsub = _pendingStore.subscribe(fn);
+		try {
+			unsub = _pendingStore.subscribe(v => {
+				if (initial) {
+					initialValue = v;
+					return;
+				}
+				fn(v);
+			});
+			initial = false;
+			fn(initialValue);
+		} catch (err) {
+			unsubscribed = true;
+			unsub?.();
+			if (--_pendingSubCount === 0) _pending = false;
+			throw err;
+		}
 		return () => {
+			if (unsubscribed) return;
+			unsubscribed = true;
 			unsub();
 			if (--_pendingSubCount === 0) _pending = false;
 		};
@@ -3600,11 +3621,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			const isStore = Boolean(condition && typeof condition === 'object' && typeof condition.subscribe === 'function');
 			const isFn = typeof condition === 'function';
 			let currentVal = (!isStore && !isFn && condition) ? currentValue : undefined;
-			let version = 0;
-			/** @type {Set<(v: any) => void>} */
+			let valVersion = -1;
+			let staleVersion = -2;
+			/** @type {Set<{ fn: (v: any) => void }>} */
 			const subs = new Set();
 			let subCount = 0;
 			let active = false;
+			let activating = false;
 			/** @type {(() => void) | null} */
 			let conditionUnsub = null;
 
@@ -3615,24 +3638,36 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 
 			function activate() {
-				if (innerUnsub) return;
+				if (innerUnsub || activating) return;
+				activating = true;
 				active = true;
-				innerUnsub = self.subscribe((v) => {
-					currentVal = v;
-					version++;
-					for (const s of subs) s(currentVal);
-				});
+				try {
+					const unsub = self.subscribe((v) => {
+						currentVal = v;
+						valVersion = Object.is(v, currentValue) ? currentVersion : staleVersion--;
+						for (const entry of subs) entry.fn(currentVal);
+					});
+					if (!active) unsub();
+					else innerUnsub = unsub;
+				} catch (err) {
+					active = false;
+					valVersion = -1;
+					throw err;
+				} finally {
+					activating = false;
+				}
 			}
 
 			function deactivate(keepValue = false) {
-				if (!innerUnsub && currentVal === undefined) return;
+				if (!innerUnsub && currentVal === undefined && valVersion === -1) return;
 				active = false;
-				innerUnsub?.();
+				const unsub = innerUnsub;
 				innerUnsub = null;
+				valVersion = -1;
+				unsub?.();
 				if (keepValue) return;
 				currentVal = undefined;
-				version++;
-				for (const s of subs) s(currentVal);
+				for (const entry of subs) entry.fn(currentVal);
 			}
 
 			function handleCondition(value) {
@@ -3645,34 +3680,51 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 			return _withCurrent({
 				subscribe(fn) {
-					if (subCount++ === 0) {
-						if (isStore) {
-							conditionUnsub = condition.subscribe((v) => handleCondition(v));
-						} else if (isFn) {
-							// Poll the getter on subscribe. For true reactivity with
-							// Svelte 5 $state, users should wrap in $derived or pass a store.
-							handleCondition(condition());
-						} else if (condition) {
-							activate();
+					const entry = { fn };
+					let unsubscribed = false;
+					const started = subCount === 0;
+					subCount++;
+					try {
+						if (started) {
+							if (isStore) {
+								conditionUnsub = condition.subscribe((v) => handleCondition(v));
+							} else if (isFn) {
+								// Poll the getter on subscribe. For true reactivity with
+								// Svelte 5 $state, users should wrap in $derived or pass a store.
+								handleCondition(condition());
+							} else if (condition) {
+								activate();
+							}
 						}
-					}
-					subs.add(fn);
-					fn(currentVal);
-
-					return () => {
-						subs.delete(fn);
+						subs.add(entry);
+						fn(currentVal);
+					} catch (err) {
+						unsubscribed = true;
+						subs.delete(entry);
 						if (--subCount === 0) {
 							deactivate(true);
-							if (conditionUnsub) {
-								conditionUnsub();
-								conditionUnsub = null;
-							}
+							const cUnsub = conditionUnsub;
+							conditionUnsub = null;
+							cUnsub?.();
+						}
+						throw err;
+					}
+
+					return () => {
+						if (unsubscribed) return;
+						unsubscribed = true;
+						subs.delete(entry);
+						if (--subCount === 0) {
+							deactivate(true);
+							const cUnsub = conditionUnsub;
+							conditionUnsub = null;
+							cUnsub?.();
 						}
 					};
 				}
 			},
 			() => subCount > 0 ? currentVal : (readCondition() ? currentValue : undefined),
-			() => subCount > 0 ? (active ? currentVersion : -1) : (readCondition() ? currentVersion : -1)
+			() => subCount > 0 ? (active ? valVersion : -1) : (readCondition() ? currentVersion : -1)
 			);
 		}
 	}, () => currentValue, () => currentVersion);
