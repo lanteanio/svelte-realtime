@@ -25,6 +25,11 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 	writeFileSync(file, source('before'));
 	writeFileSync(join(root, 'src/hooks.ws.js'), "export { message, close, unsubscribe, __directCall as call, __register as register } from 'svelte-realtime/server';");
 	writeFileSync(join(root, 'src/bare.js'), "export { __register as register } from 'svelte-realtime';");
+	const ssrDep = join(root, 'node_modules/ssr-bare-consumer');
+	mkdirSync(ssrDep, { recursive: true });
+	writeFileSync(join(ssrDep, 'package.json'), JSON.stringify({ name: 'ssr-bare-consumer', type: 'module', exports: './index.js' }));
+	writeFileSync(join(ssrDep, 'index.js'), "export { __register as register, __directCall as call } from 'svelte-realtime';");
+	writeFileSync(join(root, 'src/from-ssr-dep.js'), "export { register, call } from 'ssr-bare-consumer';");
 	// External Node imports bypass Vite's transforms. Probe the actual SSR
 	// module load, where Vite makes its externalization decision.
 	writeFileSync(join(root, 'src/rune.js'), "import * as multiplayer from 'svelte-realtime/multiplayer'; export const transformed = multiplayer.transformedByFixture;");
@@ -32,7 +37,7 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 		name: 'fixture-rune-transform',
 		enforce: 'pre',
 		transform(_code, id, options) {
-			if (options?.ssr && id.replaceAll('\\', '/').endsWith('/src/client-multiplayer.svelte.js')) {
+			if (options?.ssr && id.split('?')[0].replaceAll('\\', '/').endsWith('/src/client-multiplayer.svelte.js')) {
 				return 'export const transformedByFixture = true;';
 			}
 		}
@@ -42,12 +47,18 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 		const plugin = realtime({ typedImports: false, devtools: false });
 		server = await createServer({ root, configFile: false, logLevel: 'silent',
 			server: { host: '127.0.0.1', port: 0, watch: null, fs: { allow: [root, packageRoot] } },
-			optimizeDeps: { noDiscovery: true }, ssr: { noExternal: ['svelte-realtime'] }, plugins: [runeProbe, plugin] });
+			optimizeDeps: { noDiscovery: true },
+			ssr: { noExternal: ['svelte-realtime', 'ssr-bare-consumer'], optimizeDeps: { noDiscovery: false, include: ['ssr-bare-consumer'] } },
+			plugins: [runeProbe, plugin] });
 		await server.listen();
 		const hooks = await server.ssrLoadModule('/src/hooks.ws.js');
 		const bare = await server.ssrLoadModule('/src/bare.js');
+		const fromDep = await server.ssrLoadModule('/src/from-ssr-dep.js');
+		expect(server.environments.ssr.depsOptimizer?.metadata?.optimized?.['ssr-bare-consumer']).toBeTruthy();
 		expect(bare.register).toBe(hooks.register);
+		expect(fromDep.register).toBe(hooks.register);
 		expect(await hooks.call('count/before', [], { user: { id: 'test' } })).toBe('before');
+		expect(await fromDep.call('count/before', [], { user: { id: 'test' } })).toBe('before');
 		// Node application code and Vite-loaded hooks must see the same
 		// registered handlers, including after an importer stays cached.
 		// Bypass Vitest's transformer for the linked layout, as application Node code does.

@@ -48,14 +48,19 @@ The dedicated Kit 2 cold-optimization run (`--ssr-optimize`) requires Vite 6 or 
 Vite 5's development SSR optimizer pre-bundles only its `include` list and does not discover late
 dependencies; both `matrix.mjs` and `run.mjs` gate it on the fixture's installed Vite major. It
 increments the counter over WebSocket before and after the SSR optimizer discovers a late
-dependency, and verifies that the server-rendered `/ssr-counter` route's `.load()` matches the
-live WebSocket count rather than the initial zero value. The report records the changed dependency
-URL hash and the rebuilt entry's file hash. A fresh WebSocket receives a scheduled event and
-verifies that the rebuilt live module instance changed and the current live handler sees the same counter.
+dependency, and verifies that both the server-rendered `/ssr-counter` route's `.load()` and a
+bare `svelte-realtime` import match the live WebSocket count rather than the initial zero value.
+The report records the changed dependency URL hash and the rebuilt entry's file hash. A fresh
+WebSocket receives a scheduled event and verifies that the rebuilt live module instance changed
+and the current live handler sees the same counter. It also verifies that the client optimizer
+pre-bundles bare `svelte-realtime` from an installed copy on Vite 6+ and that an SSR-optimized
+dependency importing bare `svelte-realtime` shares the live server registry.
 The hooks-reload matrix starts its own Vite server so its first edit has a clean registry.
 The Vite 5 run adds and removes a live module that declares a cron job, checks that the cron
 registry grows and shrinks with it, verifies that existing jobs keep ticking and the removed job
-stops, resolves the live handler, edits its shared state module, and checks that HTTP and
+stops, verifies that Vite 5 honors an application `svelte-realtime/server` alias for bare
+`svelte-realtime` imports during dependency resolution, checks Vite 5 SSR externalization conflict
+warnings, resolves the live handler, edits its shared state module, and checks that HTTP and
 WebSocket both return the same new instance ID. The Kit 3 HMR runs also assert that neither
 scheduled cron slots nor `live.effect` watchers double-fire across reloads.
 

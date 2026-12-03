@@ -107,13 +107,22 @@ describe('dev server registry exposure', () => {
 		}
 	}, 30000);
 
-	it('prebundles the bare package directly and from an installed dependency', async () => {
+	it.each(['installed', 'linked'])('prebundles the %s bare package directly and from an installed dependency', async layout => {
 		setup();
+		const packageRoot = resolve(import.meta.dirname, '..');
+		const installed = resolve(testRoot, 'node_modules/svelte-realtime');
 		const dependency = resolve(testRoot, 'node_modules/client-consumer');
 		mkdirSync(dependency, { recursive: true });
 		writeFileSync(resolve(dependency, 'package.json'), JSON.stringify({ name: 'client-consumer', type: 'module', exports: './index.js' }));
 		writeFileSync(resolve(dependency, 'index.js'), "export { live } from 'svelte-realtime';");
-		symlinkSync(resolve(import.meta.dirname, '..'), resolve(testRoot, 'node_modules/svelte-realtime'), 'junction');
+		if (layout === 'linked') {
+			symlinkSync(packageRoot, installed, 'junction');
+		} else {
+			mkdirSync(installed, { recursive: true });
+			cpSync(resolve(packageRoot, 'package.json'), resolve(installed, 'package.json'));
+			cpSync(resolve(packageRoot, 'src'), resolve(installed, 'src'), { recursive: true });
+			symlinkSync(resolve(packageRoot, 'node_modules'), resolve(installed, 'node_modules'), 'junction');
+		}
 		const config = await resolveConfig({
 			root: testRoot, configFile: false, logLevel: 'silent',
 			plugins: [svelteRealtime({ emitTypes: false, devtools: false })],

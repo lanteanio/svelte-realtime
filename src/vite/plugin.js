@@ -197,7 +197,7 @@ export default function svelteRealtime(options) {
 			}
 		},
 
-		configEnvironment(name, config) {
+		configEnvironment(name, config, env) {
 			if (name !== 'ssr') return;
 			// Vite 8 passes a context with the bundler version; Vite 6 passes none.
 			const key = this?.meta?.rolldownVersion || config.build?.rolldownOptions ? 'rolldownOptions' : 'rollupOptions';
@@ -208,7 +208,14 @@ export default function svelteRealtime(options) {
 			_externalizeRealtime(output);
 			// Vite 6 can share build options between environments. Return a new
 			// object so the SSR external list cannot leak into the client build.
-			return { build: { [key]: output } };
+			// In dev, also exclude the bare and server entries from SSR dep
+			// optimization so SSR-optimized dependencies keep importing the single
+			// external Node runtime instead of failing on the virtual SERVER_ID or
+			// bundling a split server copy.
+			return {
+				build: { [key]: output },
+				...(env?.command === 'serve' ? { optimizeDeps: { exclude: ['svelte-realtime', 'svelte-realtime/server'] } } : {})
+			};
 		},
 
 		resolveId(id, importer, resolveOptions) {
@@ -348,8 +355,11 @@ export default function svelteRealtime(options) {
 				if (config.ssr.external !== true) {
 					config.ssr.external = [...new Set([...(config.ssr.external ?? []), 'svelte-realtime/server'])];
 				}
-				// Use a real package entry during dependency optimization. SSR alone
-				// needs the private re-export so Node and Vite share the same registry.
+				config.ssr.optimizeDeps ??= {};
+				config.ssr.optimizeDeps.exclude = [...new Set([...(config.ssr.optimizeDeps.exclude ?? []), 'svelte-realtime', 'svelte-realtime/server'])];
+				// Use a real package entry during dependency optimization and scanning.
+				// Runtime SSR alone needs the private re-export so Node and Vite share
+				// the same registry without failing inside esbuild/rolldown dep scans.
 				config.resolve ??= {};
 				const aliases = config.resolve.alias ?? [];
 				config.resolve.alias = [
@@ -357,7 +367,7 @@ export default function svelteRealtime(options) {
 					{
 						find: /^svelte-realtime$/, replacement: 'svelte-realtime/server',
 						customResolver(id, importer, options) {
-							if (serverGraph(this, options)) return SERVER_ID;
+							if (serverGraph(this, options) && !options?.scan) return SERVER_ID;
 							// Re-enter Vite 5's alias plugin so application subpath aliases also apply.
 							return this.resolve(id, importer, { ...options, skipSelf: false });
 						}

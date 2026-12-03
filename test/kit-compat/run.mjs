@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile, readdir, writeFile, mkdir, rename, unlink, rm, realpath } from 'node:fs/promises';
+import { readFile, readdir, writeFile, mkdir, rename, unlink, rm, realpath, cp, mkdtemp, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -346,6 +347,9 @@ async function runFixture() {
 				const match = /data-ssr-count="([^"]+)"/.exec(html);
 				assert.ok(match, 'The server-rendered stream did not contain the fixture count marker: ' + html.slice(0, 1000));
 				await sameState(Number(match[1]), expectedCount, 'The server-rendered stream count differs from the WebSocket count');
+				const bareMatch = /data-ssr-bare-count="([^"]+)"/.exec(html);
+				assert.ok(bareMatch, 'The server-rendered stream did not contain the bare-import count marker: ' + html.slice(0, 1000));
+				await sameState(Number(bareMatch[1]), expectedCount, 'The bare svelte-realtime SSR import count differs from the WebSocket count');
 			}
 			const clockBefore = await rpc('clockState');
 			assert.equal(clockBefore.ok, true, JSON.stringify(clockBefore));
@@ -390,6 +394,67 @@ async function runFixture() {
 			assert.equal(frame.data.instance, start.data.instance);
 			assert.equal(current.data.instance, frame.data.instance, 'The scheduled publication and the live RPC used different modules');
 			assert.ok(current.data.ticks >= frame.data.ticks);
+		});
+		await check('Vite 6+ optimizes bare svelte-realtime for client and SSR-optimized dependencies from an installed copy', async () => {
+			const { resolveConfig, optimizeDeps, createServer: createViteServer } = requireFixture('vite');
+			const { default: realtimePlugin } = await import(pathToFileURL(requireFixture.resolve('svelte-realtime/vite')).href);
+			const tempRoot = await mkdtemp(path.join(tmpdir(), 'kit-compat-bare-opt-'));
+			const linkedPeers = [];
+			try {
+				await mkdir(path.join(tempRoot, 'src', 'live'), { recursive: true });
+				await writeFile(path.join(tempRoot, 'package.json'), JSON.stringify({ name: 'kit-compat-bare-opt', type: 'module' }));
+				await writeFile(path.join(tempRoot, 'src', 'live', 'counter.js'), "// realtime-allow-public\nimport { live } from 'svelte-realtime';\nexport const read = live.public(() => 'from-bare-live');\n");
+				await writeFile(path.join(tempRoot, 'src', 'hooks.ws.js'), "export { message, close, unsubscribe, __register as register, __directCall as call } from 'svelte-realtime/server';\n");
+				await writeFile(path.join(tempRoot, 'src', 'from-ssr-dep.js'), "export { register, call } from 'ssr-bare-consumer';\n");
+				const installedRealtime = path.join(tempRoot, 'node_modules', 'svelte-realtime');
+				await cp(path.join(fixture, 'node_modules', 'svelte-realtime'), installedRealtime, { recursive: true });
+				for (const peer of ['svelte-adapter-uws', 'svelte', 'yjs', 'lib0']) {
+					const srcPeer = path.join(fixture, 'node_modules', peer);
+					const dstPeer = path.join(tempRoot, 'node_modules', peer);
+					try { await symlink(srcPeer, dstPeer, 'junction'); linkedPeers.push(dstPeer); } catch {}
+				}
+				const clientDep = path.join(tempRoot, 'node_modules', 'client-consumer');
+				await mkdir(clientDep, { recursive: true });
+				await writeFile(path.join(clientDep, 'package.json'), JSON.stringify({ name: 'client-consumer', type: 'module', exports: './index.js' }));
+				await writeFile(path.join(clientDep, 'index.js'), "export { live } from 'svelte-realtime';\n");
+				const ssrDep = path.join(tempRoot, 'node_modules', 'ssr-bare-consumer');
+				await mkdir(ssrDep, { recursive: true });
+				await writeFile(path.join(ssrDep, 'package.json'), JSON.stringify({ name: 'ssr-bare-consumer', type: 'module', exports: './index.js' }));
+				await writeFile(path.join(ssrDep, 'index.js'), "export { __register as register, __directCall as call } from 'svelte-realtime';\n");
+				// 1. Client optimizer against an installed copy of svelte-realtime.
+				const clientConfig = await resolveConfig({
+					root: tempRoot, configFile: false, logLevel: 'silent',
+					plugins: [realtimePlugin({ typedImports: false, devtools: false })],
+					optimizeDeps: { noDiscovery: true, include: ['svelte-realtime', 'client-consumer'], exclude: ['svelte-realtime/client'] }
+				}, 'serve');
+				const optimized = await optimizeDeps(clientConfig, true, true);
+				for (const name of ['svelte-realtime', 'client-consumer']) {
+					assert.ok(optimized.optimized[name]?.file, 'Expected client optimizer output for ' + name);
+					await readFile(optimized.optimized[name].file);
+				}
+				// 2. SSR-optimized dependency importing bare svelte-realtime shares the live server registry.
+				const devServer = await createViteServer({
+					root: tempRoot, configFile: false, logLevel: 'silent',
+					server: { host: '127.0.0.1', port: 0, watch: null },
+					optimizeDeps: { noDiscovery: true },
+					ssr: { noExternal: ['svelte-realtime', 'ssr-bare-consumer'], optimizeDeps: { noDiscovery: false, include: ['ssr-bare-consumer'] } },
+					plugins: [realtimePlugin({ typedImports: false, devtools: false })]
+				});
+				try {
+					await devServer.listen();
+					const hooksMod = await devServer.ssrLoadModule('/src/hooks.ws.js');
+					const ssrDepMod = await devServer.ssrLoadModule('/src/from-ssr-dep.js');
+					assert.ok(devServer.environments?.ssr?.depsOptimizer?.metadata?.optimized?.['ssr-bare-consumer'],
+						'Expected ssr-bare-consumer to be pre-bundled by the SSR optimizer');
+					assert.equal(ssrDepMod.register, hooksMod.register, 'SSR-optimized dependency must share the live server runtime');
+					assert.equal(await ssrDepMod.call('counter/read', [], { user: { id: 'test' } }), 'from-bare-live');
+				} finally {
+					await devServer.close();
+				}
+			} finally {
+				for (const link of linkedPeers) await unlink(link).catch(() => {});
+				await rm(tempRoot, { recursive: true, force: true });
+			}
 		});
 		return;
 	}
