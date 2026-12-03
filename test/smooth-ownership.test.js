@@ -963,3 +963,19 @@ it('revokes custom projectile capabilities across an awaiting ownership change',
 	expect(_smoothTopics.get(topic).authority.get('player').queue).toEqual([]);
 	expect(frames().some(frame => frame.data.type === 'old-projectile')).toBe(false);
 });
+
+it('forgets callback failure holds when a new tenure replaces the authority', async () => {
+	vi.spyOn(console, 'error').mockImplementation(() => {});
+	declare(); await rpc('sync');
+	await rpc('command', [[{ id: 1, cmd: null }]]);
+	fire(); // apply reads command.dx and throws; the player's commands are held
+	const rec = _smoothTopics.get(topic);
+	expect(rec.drainHolds.has('player')).toBe(true);
+	mono += 3000; fire(mono); await settle();
+	expect(rec.owned).toBe(false);
+	grant = { epoch: '2', leaseMs: 100 };
+	expect((await rpc('sync')).ok).toBe(true);
+	expect(rec.ownerEpoch).toBe('2');
+	expect(rec.drainHolds).toBeNull();
+	vi.restoreAllMocks();
+});

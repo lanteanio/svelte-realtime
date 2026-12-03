@@ -172,3 +172,23 @@ it.skipIf(!native || (!budgetRuntime && !installedHasBudget))('keeps trusted ser
 	expect(acks().map(ack => ack.id)).toEqual([1, 2, 3]);
 	expect(acks().map(ack => ack.state.x)).toEqual([1, 302, 303]);
 }, 30000);
+
+it.skipIf(!native)('keeps an owner alive and acknowledging after a relayed command makes apply throw', async () => {
+	const pairState = await pair(false);
+	const [ownerUrl, edgeUrl] = pairState;
+	const local = await join(ownerUrl);
+	const remote = await join(edgeUrl);
+	const command = (client, id, cmd) => client.ws.send(JSON.stringify({ rpc: 'idle/shape/__smooth/command', args: ['room', [{ id, cmd }]] }));
+	const acked = (client, id) => client.messages.find(message => message.topic === '__smooth:idle:room' && message.event === 'ack' && message.data.id === id);
+	// The instance helper's apply reads command.dx, so a null command throws on the owner.
+	command(remote, 1, null);
+	await until(() => (pairState.workers[0].stderrText || '').includes('REALTIME-ERR-SMOOTH-DRAIN'), 'the contained failure on the owner');
+	// Past the one-tick hold of the failing entity.
+	await sleep(50);
+	command(local, 1, { dx: 3 });
+	expect((await until(() => acked(local, 1), 'owner acknowledgement after the failure')).data.state).toEqual({ x: 3, y: 0 });
+	command(remote, 2, { dx: 5 });
+	expect((await until(() => acked(remote, 2), 'relayed acknowledgement after the hold')).data.state).toEqual({ x: 5, y: 0 });
+	expect(acked(remote, 1)).toBeUndefined();
+	for (const worker of workers) expect(worker.exitCode).toBeNull();
+}, 30000);

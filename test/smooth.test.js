@@ -95,6 +95,7 @@ function fakeRuntime() {
 			calls.drains++;
 			calls.lastDrainAt = Date.now();
 			const result = drainQueue.length > 0 ? drainQueue.shift() : { updates: [], acks: [], events: [], idle: true };
+			if (Object.hasOwn(result, 'throws')) throw result.throws;
 			// The real authority advances each entity's state during the drain, so a
 			// post-drain catalog() reflects this tick's updates. Mirror that here so the
 			// interest relevancy pass (which reads catalog() after drain) sees the moved
@@ -134,6 +135,12 @@ function fakeRuntime() {
 		},
 		mod: {
 			SMOOTH_TOPIC_PREFIX: '__smooth:',
+			SmoothDrainError: class SmoothDrainError extends Error {
+				constructor(cause, partial) {
+					super('drain failed', { cause });
+					Object.defineProperty(this, 'partial', { value: partial });
+				}
+			},
 			createSmoothAuthority: () => authority,
 			createSmoothWireCodec: () => ({
 				capability: 'smooth.protocol:1',
@@ -856,6 +863,19 @@ describe('live.smooth commands and the authoritative tick', () => {
 		await call(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/command', ['r1', []]);
 		expect(rt.calls.enqueue).toHaveLength(0);
 	});
+
+	it('drops malformed command entries before ensuring or queueing anything', async () => {
+		const { name } = declareShape();
+		const platform = wirePlatform();
+		const ws = mockWs({ id: 'u1' });
+		const command = args => call(ws, platform, name + '/shape/__smooth/command', ['r1', args]);
+		await command([null, 7, [], { cmd: {} }, { id: -1, cmd: {} }, { id: 1.5, cmd: {} }, { id: '2', cmd: {} }]);
+		expect(rt.calls.ensure).toHaveLength(0);
+		expect(rt.calls.enqueue).toHaveLength(0);
+		const kept = { id: 3, cmd: { dx: 1 } };
+		await command([{ id: 2, cmd: null }, null, kept]);
+		expect(rt.calls.enqueue).toEqual([{ key: 'u1', batch: [{ id: 2, cmd: null }, kept] }]);
+	});
 });
 
 describe('live.smooth socket close during in-flight handlers', () => {
@@ -1334,6 +1354,21 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		expect(rt.calls.enqueue).toHaveLength(0); // a non-owner does not tick locally
 	});
 
+	it('forwards only well-formed command entries to the owner', async () => {
+		const { name } = declareShape();
+		const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
+		const platform = clusterPlatform(sc);
+		fire(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		await vi.advanceTimersByTimeAsync(1);
+		sc.emit.syncReply(WT, sc.calls.requestSync[0][3], { ack: 0, states: [] });
+		await vi.advanceTimersByTimeAsync(1);
+		const command = args => call(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/command', ['r1', args]);
+		await command([null, { id: -1, cmd: {} }, { id: 2, cmd: null }, { cmd: {} }, { id: '3', cmd: {} }]);
+		expect(sc.calls.relayCommand).toEqual([[WT, 'u2', 'B', [{ id: 2, cmd: null }]]]);
+		await command([null, 7, { id: 1.5, cmd: {} }]);
+		expect(sc.calls.relayCommand).toHaveLength(1);
+	});
+
 	it('owner tick relays each broadcast with a monotonic per-topic seq; the local-author ack stays local', async () => {
 		const { name } = declareShape({ tickMs: 20 });
 		const sc = scriptedSmoothCluster({ owner: true });
@@ -1360,6 +1395,62 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		// The owner's own client ack is delivered locally, never relayed.
 		expect(sc.calls.relayAck).toHaveLength(0);
 		expect(platform.wireSent.filter((s) => s.event === 'ack')).toHaveLength(1);
+	});
+
+	it('owner discards forwarded commands for an entity held after its callback threw', async () => {
+		const printed = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const { name } = declareShape({ tickMs: 20 });
+		const sc = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
+		const platform = clusterPlatform(sc);
+		await call(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		const enqueued = () => rt.calls.enqueue.filter((e) => e.key === 'u2').length;
+		sc.emit.command(WT, 'u2', 'B', [{ id: 1, cmd: null }]);
+		expect(enqueued()).toBe(1);
+		// What the authority keeps queued after apply threw on that command.
+		rt.entities.get('u2').queue = [{ id: 1, cmd: null }];
+		rt.queueDrain({ throws: new TypeError('apply failed') });
+		await vi.advanceTimersByTimeAsync(20);
+		expect(rt.entities.get('u2').queue).toEqual([]);
+		sc.emit.command(WT, 'u2', 'B', [{ id: 2, cmd: { dx: 1 } }]);
+		expect(enqueued()).toBe(1);
+		await vi.advanceTimersByTimeAsync(20); // the first hold lasts one tick
+		sc.emit.command(WT, 'u2', 'B', [{ id: 3, cmd: { dx: 1 } }]);
+		expect(enqueued()).toBe(2);
+		expect(printed.mock.calls.filter((c) => String(c[0]).includes('REALTIME-ERR-SMOOTH-DRAIN'))).toHaveLength(1);
+		printed.mockRestore();
+	});
+
+	it('owner relays the committed output of a failed drain to the other instances', async () => {
+		const printed = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const { name } = declareShape({ tickMs: 20 });
+		const sc = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
+		const platform = clusterPlatform(sc);
+		await call(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		sc.emit.command(WT, 'u2', 'B', [{ id: 5, cmd: { dx: 9 } }]);
+		const surrogate = rt.entities.get('u2').ws;
+		const partial = {
+			updates: [{ key: 'u2', state: { x: 9, y: 0 }, ws: surrogate, commanded: true }],
+			acks: [{ key: 'u2', ws: surrogate, id: 5, state: { x: 9, y: 0 } }],
+			events: [],
+			idle: false
+		};
+		sc.calls.relayBroadcast.length = 0;
+		rt.queueDrain({ throws: new rt.mod.SmoothDrainError(new TypeError('apply failed'), partial) });
+		await vi.advanceTimersByTimeAsync(20);
+		expect(sc.calls.relayAck).toHaveLength(1);
+		expect(sc.calls.relayAck[0][1]).toBe('u2');
+		expect(sc.calls.relayAck[0][3]).toMatchObject({ id: 5, state: { x: 9, y: 0 } });
+		// The same tick also announces u1's join; count u2's committed update only.
+		const updates = () => sc.calls.relayBroadcast.filter((c) => c[1] === 'update' && c[2].key === 'u2');
+		expect(updates()).toHaveLength(1);
+		expect(updates()[0][2]).toEqual({ key: 'u2', data: { x: 9, y: 0 } });
+		// The remote author is excluded on its own instance, as for a completed drain.
+		expect(updates()[0][3]).toBe('u2');
+		// The next tick delivers nothing again.
+		await vi.advanceTimersByTimeAsync(20);
+		expect(sc.calls.relayAck).toHaveLength(1);
+		expect(updates()).toHaveLength(1);
+		printed.mockRestore();
 	});
 
 	it('owner enqueues a forwarded command (dropping already-acked ids) and relays its ack + update back', async () => {

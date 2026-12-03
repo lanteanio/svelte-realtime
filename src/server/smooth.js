@@ -19,6 +19,7 @@ import { _validPathRe } from './validate.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
+import { state as _serverState } from './state.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); smooth registration reaches it through this, set at
@@ -491,6 +492,10 @@ export function _purgeSmoothUser(tenantId, identity) {
 	for (const [name, rec] of _smoothTopics) {
 		if (!_topicInTenant(tenantId, name)) continue;
 		if (rec.pendingJoins?.delete(identity)) count++;
+		if (rec.drainHolds && rec.drainHolds.delete(identity)) {
+			count++;
+			if (rec.drainHolds.size === 0) rec.drainHolds = null;
+		}
 		const ws = rec.registry.get(identity);
 		if (ws !== undefined) {
 			// Delete the RTT tracker FIRST (a measured-latency fingerprint):
@@ -541,6 +546,7 @@ export function _resetSmooth() {
 	_smoothTopics.clear();
 	_smoothSeqFloor = 0;
 	_refusedByReason.clear();
+	_smoothFailurePrints = new WeakMap();
 }
 
 /**
@@ -597,11 +603,14 @@ export function _smoothRecord(name, cfg, platform, rt) {
 	let rec = _smoothTopics.get(name);
 	if (rec === undefined) {
 		if (cfg.maxCommandsPerTick !== undefined) _requireSmoothBudget(rt);
+		const applySeen = { ctx: null, command: undefined, hasCommand: false };
 		rec = {
 			name,
 			wireTopic: rt.SMOOTH_TOPIC_PREFIX + name,
+			// The context and command the authority last passed to apply (see _smoothFailedEntity).
+			applySeen,
 			authority: rt.createSmoothAuthority({
-				apply: cfg.apply,
+				apply: _smoothRecordingApply(cfg.apply, applySeen),
 				onMissing: cfg.onMissing,
 				queueCap: cfg.queueCap,
 				maxCommandsPerTick: cfg.maxCommandsPerTick
@@ -627,6 +636,10 @@ export function _smoothRecord(name, cfg, platform, rt) {
 			tickDue: 0,
 			ticking: false,
 			overrunBursts: 0,
+			// Entities held off after a callback threw inside their drain
+			// (key -> { streak, at, commandsUntil, coastUntil, injectionsUntil, stash });
+			// null until the first failure.
+			drainHolds: null,
 			// Cluster bookkeeping (unused on the single-instance path). `cfg` is
 			// stashed so the module-level relay handlers can resolve a topic's
 			// initial-state factory; `registry` maps a local subscriber's identity
@@ -1945,7 +1958,11 @@ function _smoothAcquire(rec, cluster) {
 				// A reacquisition starts with no queued commands or state from the old
 				// tenure. Reconnecting clients rebind from the persisted snapshot.
 				if (rec.ownerEpoch !== null) {
-					rec.authority = rec.runtime.createSmoothAuthority({ apply: rec.cfg.apply, onMissing: rec.cfg.onMissing,
+					rec.applySeen.ctx = null;
+					rec.applySeen.command = undefined;
+					rec.applySeen.hasCommand = false;
+					rec.drainHolds = null;
+					rec.authority = rec.runtime.createSmoothAuthority({ apply: _smoothRecordingApply(rec.cfg.apply, rec.applySeen), onMissing: rec.cfg.onMissing,
 						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
 					rec.surrogates.clear();
 					if (rec.lagComp !== null) rec.lagComp.reset();
@@ -2017,7 +2034,28 @@ function _smoothTick(rec) {
 	// Drain first, publish after: `apply` is pure state -> state, so nothing
 	// can publish mid-drain, and subscribers observe each tick atomically -
 	// every update and acknowledgement below reflects the same drained state.
-	const { updates, acks, events = [], idle } = rec.authority.drain();
+	const stashed = rec.drainHolds !== null && _smoothPrepareHolds(rec);
+	rec.applySeen.command = undefined;
+	rec.applySeen.hasCommand = false;
+	let drained;
+	try {
+		drained = rec.authority.drain();
+	} catch (err) {
+		_smoothTickFailed(rec, cluster, epoch, err);
+		return;
+	}
+	if (stashed && drained.idle) drained = { ...drained, idle: false };
+	_smoothPublishTick(rec, cluster, epoch, drained);
+}
+
+/**
+ * Publish one drain result: the tick's updates, acknowledgements and events,
+ * then the snapshot write and the rearm decision.
+ * @param {any} rec @param {any} cluster @param {any} epoch
+ * @param {{ updates: any[], acks: any[], events?: any[], idle: boolean }} drained
+ */
+function _smoothPublishTick(rec, cluster, epoch, drained) {
+	const { updates, acks, events = [], idle } = drained;
 	if (cluster && !_smoothOwnerValid(rec, epoch)) return;
 	const t = wallEpoch();
 	// Server world hook (the ticking instance only - a cluster non-owner
@@ -2306,6 +2344,333 @@ function _smoothTick(rec) {
 	}
 }
 
+// --- Callback failures inside the tick -------------------------------------
+// `apply`, `onMissing` and injected commands are application code running on
+// a timer, and `apply` / `onMissing` read client-sent commands. A throw must
+// not leave the tick: it would end a single process, and cost a cluster worker
+// its restart budget. The authority throws SmoothDrainError with the output it
+// committed before the failure in `partial`; the tick publishes shallow copies
+// of that output exactly like a successful drain and then reports. The
+// authority keeps the failed work for a retry, but a pure callback throws
+// again on the same input, so the tick discards it: the entity's queued
+// commands, its onMissing step, or the failing server injection (keeping the
+// entity's other pending and new server injections in a bounded stash to apply
+// after its backoff). Each kind holds only that kind of work off for the
+// entity, one tick at first and doubling with each further failure, so one
+// entity cannot fail on every tick and a failing client command cannot make an
+// entity immune to server injections.
+
+/** Longest hold after repeated callback failures of one entity. */
+const _SMOOTH_FAILURE_HOLD_MAX_MS = 30000;
+/** A failure this long after the previous one starts the backoff over. */
+const _SMOOTH_FAILURE_RESET_MS = 60000;
+/** Shortest time between two printed failure lines of one declaration. */
+const _SMOOTH_FAILURE_PRINT_MS = 60000;
+/** Matches the adapter authority's default per-entity queue cap. */
+const _SMOOTH_DEFAULT_QUEUE_CAP = 1024;
+/** Per declaration: when its last failure line printed, and how many failures went unprinted since. */
+let _smoothFailurePrints = new WeakMap();
+
+/**
+ * The application's `apply`, recording the context object and command the
+ * authority passes. The authority updates that context object's `key` at the
+ * start of every entity in `drain()`, so after a failed drain it names the
+ * entity whose callback threw, and `command` names the exact command `apply`
+ * was running when it threw.
+ * @param {Function} apply @param {{ ctx: any, command: any, hasCommand: boolean }} seen
+ */
+function _smoothRecordingApply(apply, seen) {
+	return (state, command, ctx) => {
+		seen.ctx = ctx;
+		seen.command = command;
+		seen.hasCommand = true;
+		return apply(state, command, ctx);
+	};
+}
+
+/**
+ * Contain a drain that threw: deliver its committed output once, evict the
+ * failed work, then report. Nothing here drains again.
+ * @param {any} rec @param {any} cluster @param {any} epoch @param {unknown} err
+ */
+function _smoothTickFailed(rec, cluster, epoch, err) {
+	let partial = null;
+	try {
+		const DrainError = rec.runtime && rec.runtime.SmoothDrainError;
+		if (typeof DrainError === 'function' && err instanceof DrainError) partial = /** @type {any} */ (err).partial ?? null;
+	} catch { /* a value that cannot be classified carries no committed output */ }
+	// Publish from shallow copies so join announcements or world.set mutations
+	// during publish never alter `err.partial` before `onError` inspects it.
+	const drained = {
+		updates: partial !== null && Array.isArray(partial.updates) ? partial.updates.slice() : [],
+		acks: partial !== null && Array.isArray(partial.acks) ? partial.acks.map(a => a && typeof a === 'object' ? { ...a } : a) : [],
+		events: partial !== null && Array.isArray(partial.events) ? partial.events.slice() : [],
+		// The drain did not finish: keep ticking.
+		idle: false
+	};
+	// Read the authority before publishing: the world hook and the ghost
+	// cleanup below may change it.
+	const failed = _smoothFailedEntity(rec, drained);
+	if (failed !== null) _smoothEvictFailed(rec, failed.key, failed.phase);
+	try {
+		_smoothPublishTick(rec, cluster, epoch, drained);
+	} finally {
+		_smoothReportFailure(rec, err, partial !== null, failed === null ? null : failed.phase);
+	}
+}
+
+/**
+ * The entity whose callback threw, and which of its work failed. The context
+ * the authority passed to `apply` names the entity it was working on. When
+ * `apply` has not run yet (only `onMissing` could have thrown) or when the
+ * recorded key no longer holds uncommitted work, fall through to walking
+ * `authority.catalog()` for the first entity still holding work that produced
+ * no output.
+ * @param {any} rec
+ * @param {{ updates: any[], acks: any[] }} drained
+ * @returns {{ key: string, phase: 'command' | 'onMissing' | 'injection' } | null}
+ */
+function _smoothFailedEntity(rec, drained) {
+	const touched = new Set();
+	for (let i = 0; i < drained.updates.length; i++) touched.add(drained.updates[i].key);
+	for (let i = 0; i < drained.acks.length; i++) touched.add(drained.acks[i].key);
+	const seen = rec.applySeen.ctx;
+	if (seen !== null) {
+		const key = seen.key;
+		const phase = typeof key === 'string' ? _smoothFailedPhase(rec, key, touched) : null;
+		if (phase !== null) return { key, phase };
+	}
+	for (const { key } of rec.authority.catalog()) {
+		const phase = _smoothFailedPhase(rec, key, touched);
+		if (phase !== null) return { key, phase };
+	}
+	return null;
+}
+
+/**
+ * Which work of `key` the failed drain left behind: queued commands that
+ * produced no acknowledgement, an onMissing step that produced no update, or
+ * kept server injections (those fail after the entity's own commands were
+ * committed and reported).
+ * @param {any} rec @param {string} key @param {Set<string>} touched
+ * @returns {'command' | 'onMissing' | 'injection' | null}
+ */
+function _smoothFailedPhase(rec, key, touched) {
+	const e = rec.authority.get(key);
+	if (e === undefined) return null;
+	const queued = Array.isArray(e.queue) && e.queue.length > 0;
+	if (queued && !touched.has(key)) return 'command';
+	if (!queued && typeof rec.cfg.onMissing === 'function' && e.active === true && !touched.has(key)) return 'onMissing';
+	if (Array.isArray(e.serverQueue) && e.serverQueue.length > 0) return 'injection';
+	return null;
+}
+
+/**
+ * Discard the failed work and start or extend that phase's backoff hold.
+ * For a client command, discard all queued commands; the owner reconciles
+ * through its next acknowledgement. For onMissing, hold coasting for the
+ * backoff while commands still apply. For a server injection, drop only the
+ * failing entry when identified and stash remaining pending injections until
+ * the backoff passes.
+ * @param {any} rec @param {string} key @param {'command' | 'onMissing' | 'injection'} phase
+ */
+function _smoothEvictFailed(rec, key, phase) {
+	const e = rec.authority.get(key);
+	if (e === undefined) return;
+	const now = monotonicNow();
+	let holds = rec.drainHolds;
+	if (holds === null) holds = rec.drainHolds = new Map();
+	else {
+		const halfTick = rec.tickMs / 2;
+		for (const [k, h] of holds) {
+			if (h.stash === null
+				&& now >= h.commandsUntil
+				&& (h.coastUntil === 0 || now >= h.coastUntil + halfTick)
+				&& (h.injectionsUntil === 0 || now >= h.injectionsUntil + halfTick)
+				&& now - h.at >= _SMOOTH_FAILURE_RESET_MS) {
+				holds.delete(k);
+			}
+		}
+	}
+	let hold = holds.get(key);
+	if (hold === undefined) holds.set(key, hold = { streak: 0, at: now, commandsUntil: 0, coastUntil: 0, injectionsUntil: 0, stash: null });
+	else if (now - hold.at >= _SMOOTH_FAILURE_RESET_MS) hold.streak = 0;
+	if (hold.streak < 30) hold.streak++;
+	hold.at = now;
+	const holdMs = Math.min(_SMOOTH_FAILURE_HOLD_MAX_MS, rec.tickMs * 2 ** (hold.streak - 1));
+	if (phase === 'command') {
+		e.queue.length = 0;
+		hold.commandsUntil = now + holdMs;
+	} else if (phase === 'onMissing') {
+		// A failed onMissing step leaves nothing queued; the coasting hold below
+		// keeps the entity from running it again until the backoff passes.
+		hold.coastUntil = now + holdMs;
+	} else {
+		let remaining = null;
+		if (Array.isArray(e.serverQueue)) {
+			const idx = rec.applySeen.hasCommand
+				? e.serverQueue.findIndex(c => Object.is(c.cmd, rec.applySeen.command))
+				: -1;
+			if (idx >= 0) {
+				e.serverQueue.splice(idx, 1);
+				if (e.serverQueue.length > 0) remaining = e.serverQueue.map(c => c.cmd);
+			}
+			e.serverQueue.length = 0;
+		}
+		hold.injectionsUntil = now + holdMs;
+		if (remaining !== null) {
+			const cap = rec.cfg.queueCap ?? _SMOOTH_DEFAULT_QUEUE_CAP;
+			const merged = hold.stash !== null ? remaining.concat(hold.stash) : remaining;
+			if (merged.length > cap) merged.splice(0, merged.length - cap);
+			hold.stash = merged;
+		}
+	}
+}
+
+/**
+ * True while new client commands for `key` are discarded after one of its
+ * commands made `apply` throw.
+ * @param {any} rec @param {string} key
+ */
+function _smoothCommandsHeld(rec, key) {
+	const hold = rec.drainHolds.get(key);
+	return hold !== undefined && hold.commandsUntil > 0 && monotonicNow() < hold.commandsUntil;
+}
+
+/**
+ * Enqueue a server-initiated command for `key` (`world.applyTo` / shoot
+ * `applyTo`). While the entity is in an injection backoff hold (or still has
+ * stashed injections waiting to flush in order), append to its bounded stash
+ * so valid server commands wait out the backoff instead of running every tick.
+ * @param {any} rec @param {string} key @param {any} cmd
+ * @returns {boolean}
+ */
+function _smoothInject(rec, key, cmd) {
+	if (rec.authority.get(key) === undefined) return false;
+	const hold = rec.drainHolds !== null ? rec.drainHolds.get(key) : undefined;
+	if (hold !== undefined) {
+		const active = hold.injectionsUntil > 0 && monotonicNow() < hold.injectionsUntil + rec.tickMs / 2;
+		if (active || (hold.stash !== null && hold.stash.length > 0)) {
+			const cap = rec.cfg.queueCap ?? _SMOOTH_DEFAULT_QUEUE_CAP;
+			if (hold.stash === null) hold.stash = [];
+			if (hold.stash.length >= cap) hold.stash.shift();
+			hold.stash.push(cmd);
+			return true;
+		}
+	}
+	return rec.authority.inject(key, cmd);
+}
+
+/** Drop any stashed server injections when an entity leaves the authority. */
+function _smoothDropStash(rec, key) {
+	const hold = rec.drainHolds !== null ? rec.drainHolds.get(key) : undefined;
+	if (hold !== undefined) hold.stash = null;
+}
+
+/**
+ * Before a drain: suppress coasting for entities under an active onMissing
+ * hold, re-inject stashed server commands once their injection backoff ends,
+ * and forget expired holds. Returns true while at least one entity still has
+ * stashed injections waiting so the room keeps ticking until they flush.
+ * @param {any} rec
+ * @returns {boolean}
+ */
+function _smoothPrepareHolds(rec) {
+	const holds = rec.drainHolds;
+	const now = monotonicNow();
+	const halfTick = rec.tickMs / 2;
+	let hasStashed = false;
+	for (const [key, hold] of holds) {
+		const coastHeld = hold.coastUntil > 0 && now < hold.coastUntil + halfTick;
+		if (coastHeld) {
+			const e = rec.authority.get(key);
+			if (e !== undefined) e.active = false;
+		} else if (hold.coastUntil > 0) {
+			hold.coastUntil = 0;
+		}
+		const injectHeld = hold.injectionsUntil > 0 && now < hold.injectionsUntil + halfTick;
+		if (hold.stash !== null) {
+			if (rec.authority.get(key) === undefined) {
+				hold.stash = null;
+			} else if (injectHeld) {
+				if (hold.stash.length > 0) hasStashed = true;
+				else hold.stash = null;
+			} else {
+				const stash = hold.stash;
+				hold.stash = null;
+				hold.injectionsUntil = 0;
+				for (let i = 0; i < stash.length; i++) rec.authority.inject(key, stash[i]);
+			}
+		} else if (!injectHeld && hold.injectionsUntil > 0) {
+			hold.injectionsUntil = 0;
+		}
+		if (!coastHeld && !injectHeld && hold.stash === null
+			&& now >= hold.commandsUntil
+			&& now - hold.at >= _SMOOTH_FAILURE_RESET_MS) {
+			holds.delete(key);
+		}
+	}
+	if (holds.size === 0) rec.drainHolds = null;
+	return hasStashed;
+}
+
+/**
+ * A command entry a client may send: an object with a non-negative integer
+ * id. What `cmd` holds is the application's to validate inside `apply`.
+ * @param {any} c
+ */
+function _smoothCommandEntry(c) {
+	return c !== null && typeof c === 'object' && Number.isInteger(c.id) && c.id >= 0;
+}
+
+/**
+ * The batch itself when every entry is well formed, else the well-formed
+ * entries, so a malformed one is neither forwarded nor queued.
+ * @param {any[]} batch
+ */
+function _smoothValidCommands(batch) {
+	for (let i = 0; i < batch.length; i++) {
+		if (!_smoothCommandEntry(batch[i])) return batch.filter(_smoothCommandEntry);
+	}
+	return batch;
+}
+
+/**
+ * Report a contained failure. With a server error handler installed, it gets
+ * every failure and nothing prints. Without one, the registry line prints at
+ * most once a minute per declaration, counting the failures in between. The
+ * line names no topic or entity key (both can name a user). Only in
+ * development does it also print the thrown value, the value itself rather
+ * than the wrapper, whose formatting would walk into the cause.
+ * @param {any} rec @param {unknown} err @param {boolean} wrapped
+ * @param {'command' | 'onMissing' | 'injection' | null} phase
+ */
+function _smoothReportFailure(rec, err, wrapped, phase) {
+	const handler = _serverState.serverErrorHandler;
+	if (typeof handler === 'function') {
+		try { handler(rec.name, err); } catch { /* observer-only */ }
+		return;
+	}
+	const now = monotonicNow();
+	const last = _smoothFailurePrints.get(rec.cfg);
+	if (last !== undefined && now - last.at < _SMOOTH_FAILURE_PRINT_MS) {
+		last.unprinted++;
+		return;
+	}
+	const unprinted = last === undefined ? 0 : last.unprinted;
+	_smoothFailurePrints.set(rec.cfg, { at: now, unprinted: 0 });
+	const detail = (phase === 'command' ? ' (apply, client command)'
+		: phase === 'onMissing' ? ' (onMissing)'
+			: phase === 'injection' ? ' (apply, server-injected command)' : '')
+		+ (unprinted > 0 ? '; ' + unprinted + ' more since the previous line' : '');
+	try {
+		if (_IS_DEV) console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN, detail), wrapped ? /** @type {any} */ (err).cause : err);
+		else console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN, detail));
+	} catch {
+		try { console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN, detail)); } catch { /* nothing left to report through */ }
+	}
+}
+
 /**
  * Close-path drain: remove every smooth entity owned by a closing socket,
  * broadcast its departure, and drop topic records that emptied out.
@@ -2367,6 +2732,7 @@ export function _drainSmoothOnClose(ws) {
 		}
 		const removed = rec.authority.removeWs(ws);
 		for (let i = 0; i < removed.length; i++) {
+			_smoothDropStash(rec, removed[i]);
 			// A departed identity's re-sync allowance goes with it.
 			if (rec.syncRate) rec.syncRate.delete(removed[i]);
 			// Interest topics carry an identity -> socket map and per-subscriber band
@@ -2459,6 +2825,7 @@ function _smoothForget(rec) {
  * @param {any} rec @param {string} key
  */
 function _smoothRelayRemove(rec, key) {
+	_smoothDropStash(rec, key);
 	if (rec.lagComp !== null) rec.lagComp.remove(key);
 	// Cells mode: the removal goes to the entity's last-known cell topic, locally
 	// and (owner) relayed to the other instances inside _smoothCellRemove. No
@@ -2521,6 +2888,7 @@ function _ensureSmoothCluster(smooth) {
 		onCommand: (wireTopic, identity, originInstance, batch) => {
 			const rec = _smoothRecByWire(wireTopic);
 			if (!rec || !_smoothOwnerValid(rec) || !Array.isArray(batch) || batch.length === 0) return;
+			if (rec.drainHolds !== null && _smoothCommandsHeld(rec, identity)) return;
 			const surrogate = _smoothSurrogate(rec, originInstance, identity);
 			let existing = rec.authority.get(identity);
 			if (existing === undefined) {
@@ -2533,7 +2901,7 @@ function _ensureSmoothCluster(smooth) {
 				return;
 			}
 			const lastAcked = existing ? existing.lastAckedId : 0;
-			const fresh = batch.filter((c) => c && typeof c.id === 'number' && c.id > lastAcked);
+			const fresh = batch.filter((c) => _smoothCommandEntry(c) && c.id > lastAcked);
 			if (fresh.length === 0) return;
 			if (_smoothOwnerValid(rec) && rec.authority.enqueue(identity, fresh)) _armSmoothTick(rec);
 		},
@@ -3181,7 +3549,7 @@ function _smoothWorld(rec) {
 		 */
 		applyTo(key, cmd) {
 			if (typeof key !== 'string') return false;
-			if (rec.authority.inject(key, cmd)) {
+			if (_smoothInject(rec, key, cmd)) {
 				armed = true;
 				return true;
 			}
@@ -3376,7 +3744,7 @@ async function _smoothResolveCustomShot(rec, name, shooterKey, shooterEntity, pl
 		state: shooterEntity.state,
 		applyTo(key, cmd) {
 			if (!active || !valid() || typeof key !== 'string') return false;
-			if (!rec.authority.inject(key, cmd)) return false;
+			if (!_smoothInject(rec, key, cmd)) return false;
 			armed = true;
 			return true;
 		},
@@ -3528,7 +3896,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
 		platform: ctxPlatform,
 		applyTo(victimKey, victimCmd) {
 			if (!valid() || typeof victimKey !== 'string') return false;
-			if (rec.authority.inject(victimKey, victimCmd)) {
+			if (_smoothInject(rec, victimKey, victimCmd)) {
 				armed = true;
 				return true;
 			}
@@ -4024,16 +4392,18 @@ export const _smoothRegister = function smooth(config) {
 			const unpacked = [];
 			for (let i = 0; i < batch.length; i++) {
 				const c = batch[i];
-				if (c === null || typeof c !== 'object' || typeof c.id !== 'number') continue;
+				if (!_smoothCommandEntry(c)) continue;
 				try {
 					unpacked.push({ id: c.id, cmd: wireCmd.unpack(c.cmd) });
 				} catch {
 					/* malformed packed command: drop the entry */
 				}
 			}
-			if (unpacked.length === 0) return;
 			batch = unpacked;
+		} else {
+			batch = _smoothValidCommands(batch);
 		}
+		if (batch.length === 0) return;
 		const name = resolveName(ctx, roomArgs);
 		const rt = await _loadSmoothRuntime();
 		// Liveness re-check after the awaits: a command from a socket whose
@@ -4051,6 +4421,8 @@ export const _smoothRegister = function smooth(config) {
 			}
 			return;
 		}
+		// After a callback failure the entity's commands are held off a while.
+		if (rec.drainHolds !== null && _smoothCommandsHeld(rec, key)) return;
 		const existing = rec.authority.get(key);
 		if (existing === undefined) {
 			_smoothEnsureJoined(rec, key, ctx.ws, _smoothSeed(rec, key));

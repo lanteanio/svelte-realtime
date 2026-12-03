@@ -3994,6 +3994,15 @@ export interface SmoothConfig {
 	 * per command (replay-suppressed on the client, author-excluded on the
 	 * broadcast), delivered to `view.onEvent` with a shared
 	 * `<commandId>:<ordinal>` correlation key.
+	 *
+	 * `command` is whatever the client sent: return `state` unchanged for a
+	 * command you cannot use. A throw on the server is contained by the tick:
+	 * output committed before it is delivered once, the entity's queued
+	 * commands are all discarded and its new commands are discarded for a
+	 * backoff (one tick, doubling up to 30 s), and the error goes to `onError`
+	 * (topic name, SmoothDrainError). A throwing `applyTo` command is dropped
+	 * while the entity's other pending and new `applyTo` commands wait out the
+	 * same backoff and then apply, without holding client commands or coasting.
 	 */
 	apply: (
 		state: any,
@@ -4016,7 +4025,12 @@ export interface SmoothConfig {
 	/**
 	 * Per-tick continuation for entities with no queued commands - the hook
 	 * for genuinely simulated entities that keep moving between inputs.
-	 * Omitted, an idle entity holds position and costs nothing.
+	 * Omitted, an idle entity holds position and costs nothing. `lastCommand`
+	 * is the client's last applied command, so validate its shape like
+	 * `apply`'s `command`. If `onMissing` throws, the error is contained like a
+	 * throwing `apply` and the entity does not coast for a backoff (one tick,
+	 * doubling up to 30 s) while its commands still apply; after that, its next
+	 * command or `world.set` wakes it.
 	 */
 	onMissing?: (state: any, lastCommand: any) => any;
 	/** Authoritative tick interval in milliseconds. @default 50 */
@@ -5634,8 +5648,13 @@ export function _clearCron(options?: { preserveSlots?: boolean }): void;
 export function _tickCron(): Promise<void>;
 
 /**
- * Set a global error handler for server-side errors (cron, effects, derived).
- * Without this, errors are logged in dev and silently swallowed in production.
+ * Set a global error handler for server-side errors (cron, effects, derived,
+ * and `live.smooth()` callbacks that throw inside the tick, which pass the
+ * topic name and the adapter's SmoothDrainError, whose `cause` is the thrown
+ * value; the tick has already delivered its `partial` output). Without this,
+ * errors are logged in dev and silently swallowed in production, except a
+ * smooth callback failure, which prints a line at most once a minute per
+ * declaration.
  *
  * @param handler - Receives the path and the thrown error
  *
@@ -5897,7 +5916,8 @@ export interface RealtimeConfig {
 	 */
 	upgrade?: (...args: any[]) => any;
 	/**
-	 * Optional error handler for cron / effect / derived failures.
+	 * Optional error handler for cron / effect / derived failures and
+	 * `live.smooth()` callbacks that throw inside the tick.
 	 * Equivalent to calling `onError(handler)`.
 	 */
 	onError?: (path: string, error: unknown) => void;

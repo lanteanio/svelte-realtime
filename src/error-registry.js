@@ -32,6 +32,7 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	SMOOTH_CUSTOM_SHOT_CONFIG: 'REALTIME-ERR-SMOOTH-CUSTOM-SHOT-CONFIG',
 	DEPLOYMENT_CAPABILITY: 'REALTIME-ERR-DEPLOYMENT-CAPABILITY',
 	SMOOTH_LEASE_ANSWER: 'REALTIME-ERR-SMOOTH-LEASE-ANSWER',
+	SMOOTH_DRAIN: 'REALTIME-ERR-SMOOTH-DRAIN',
 	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX',
 	NESTED_STREAM_LOADER: 'REALTIME-ERR-NESTED-STREAM-LOADER',
 	SCOPED_BELOW_WRAPPER: 'REALTIME-ERR-SCOPED-BELOW-WRAPPER'
@@ -103,6 +104,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server/smooth.js']),
 		anchor: 'realtime-err-smooth-lease-answer',
 		help: 'docs/errors.md#realtime-err-smooth-lease-answer'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.SMOOTH_DRAIN,
+		code: null,
+		event: 'smooth.tick.callback-failed',
+		messagePrefix: '[svelte-realtime] live.smooth() callback threw during the authoritative tick',
+		cause: 'The `apply` or `onMissing` function of a `live.smooth` declaration threw while the tick applied queued work: a client command (`apply` receives whatever a client sends, so a malformed command is the usual trigger), the entity\'s `onMissing` step (which also receives the client\'s `lastCommand`), or a command queued with `applyTo`. The parenthesis names which one; in development the value printed after the line is exactly what the callback threw.',
+		consequence: 'The tick continues and the process keeps running. Output the tick committed before the failure is delivered once: other entities\' updates, acknowledgements and events, and the failing entity\'s own commands applied before a failing `applyTo` command. The failed work is discarded. After a failing client command, all of the entity\'s queued commands are discarded, valid ones included, and its new commands are discarded for one tick, doubling with each further failure of the same entity within a minute, up to 30 seconds. After a failing `onMissing`, the entity does not coast for the same backoff while its commands still apply. After a failing `applyTo` command, the failing command is dropped while the entity\'s other pending and new `applyTo` commands wait out the same backoff and then apply, without holding client commands or coasting. The line prints only when no `onError` handler is installed, at most once a minute per declaration, counting the failures it did not print; the thrown value is printed in development only.',
+		automaticRecovery: 'The owner of the failing entity reconciles to the authoritative state through the acknowledgement of its next applied command; a client whose unacknowledged commands overflow its window resyncs. An entity whose `onMissing` threw coasts again after its next command or `world.set` once its backoff ends. Pending `applyTo` commands for the entity apply once its injection backoff ends. Entities the failed drain had not reached apply on the next tick.',
+		nextAction: 'Fix the callback using the thrown value (printed in development, or passed to `onError`). In `apply` and `onMissing` (which receives the client\'s `lastCommand`), validate the command shape and return the state unchanged for values you cannot use instead of throwing, since clients can send any value. Install `onError` to receive every failure with the topic name and the SmoothDrainError, whose `cause` is the thrown value; its `partial` output was already delivered.',
+		sources: Object.freeze(['src/server/smooth.js']),
+		anchor: 'realtime-err-smooth-drain',
+		help: 'docs/errors.md#realtime-err-smooth-drain'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.INVALID_USER_ID,
