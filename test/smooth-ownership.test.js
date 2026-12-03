@@ -979,3 +979,179 @@ it('forgets callback failure holds when a new tenure replaces the authority', as
 	expect(rec.drainHolds).toBeNull();
 	vi.restoreAllMocks();
 });
+
+describe('hot reload ownership, sequence floor, and pending sync cleanup', () => {
+	const wire = () => '__smooth:' + topic;
+	const relayedSeqs = () => platform.smooth.relayBroadcast.mock.calls.map(call => call[4]);
+
+	it('continues the v1 relay sequence floor across a successful reload even when the coordinator returns the same epoch', async () => {
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		await rpc('command', [[{ id: 1, cmd: { dx: 2 } }]]); fire();
+		const before = relayedSeqs().length;
+		expect(before).toBeGreaterThan(0);
+		_prepareHmr();
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '1']]);
+		declare();
+		// Even if a coordinator returns epoch '1' again, sequence numbers must not restart at 0.
+		expect((await rpc('sync')).ok).toBe(true);
+		await rpc('command', [[{ id: 2, cmd: { dx: 2 } }]]); fire();
+		const seqs = relayedSeqs();
+		expect(seqs.length).toBeGreaterThan(before);
+		for (let i = 1; i < seqs.length; i++) expect(seqs[i]).toBeGreaterThan(seqs[i - 1]);
+	});
+
+	it('continues the v1 relay sequence floor when a failed reload restores its records after an owned replacement', async () => {
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		await rpc('command', [[{ id: 1, cmd: { dx: 2 } }]]); fire();
+		const first = relayedSeqs().length;
+		const snapshot = _prepareHmr();
+		declare();
+		grant = { epoch: '2', leaseMs: 100 };
+		expect((await rpc('sync')).ok).toBe(true);
+		await rpc('command', [[{ id: 2, cmd: { dx: 2 } }]]); fire();
+		const before = relayedSeqs().length;
+		expect(before).toBeGreaterThan(first);
+		grant = { epoch: '3', leaseMs: 100 };
+		_restoreHmr(snapshot);
+		// Failed-reload record's lease was released on rollback.
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '1'], [wire(), '2']]);
+		await settle();
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('3');
+		await rpc('command', [[{ id: 3, cmd: { dx: 2 } }]]); fire();
+		const seqs = relayedSeqs();
+		expect(seqs.length).toBeGreaterThan(before);
+		for (let i = 1; i < seqs.length; i++) expect(seqs[i]).toBeGreaterThan(seqs[i - 1]);
+	});
+
+	it.each(['v1', 'pre-v1'])('resets an in-flight renewal across _prepareHmr/_restoreHmr and requires positive reacquisition before ticking (%s)', async version => {
+		const legacy = version === 'pre-v1';
+		if (legacy) {
+			delete platform.smooth.ownershipVersion;
+			platform.smooth.acquireOwner.mockResolvedValue(true);
+			platform.smooth.renewOwner.mockResolvedValue(true);
+		}
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		let finishOldRenew;
+		platform.smooth.renewOwner.mockImplementationOnce(() => new Promise(resolve => { finishOldRenew = resolve; }));
+		fire(); // starts renewal in flight
+		await settle();
+		expect(record.ownerRenewing).toBe(true);
+		expect(finishOldRenew).toBeTypeOf('function');
+
+		const snapshot = _prepareHmr();
+		// Old renewal settles while the record is out of the live map.
+		finishOldRenew(legacy ? true : { epoch: '1', leaseMs: 100 });
+		await settle();
+
+		// Hold the reacquisition grant so we verify the restored record does not tick before positive reacquisition.
+		let finishReacquire;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishReacquire = resolve; }));
+		_restoreHmr(snapshot);
+		expect(record.owned).toBe(false);
+		expect(record.ownerRenewing).toBe(false);
+		expect(timers.size).toBe(0);
+		await settle();
+		expect(finishReacquire).toBeTypeOf('function');
+
+		// Grant reacquisition: record resumes ownership and renews on its normal cadence.
+		grant = { epoch: '2', leaseMs: 100 };
+		finishReacquire(legacy ? true : grant);
+		await settle();
+		expect(record.owned).toBe(true);
+		expect(record.ownerRenewing).toBe(false);
+		expect(timers.size).toBe(1);
+
+		const renewsBefore = platform.smooth.renewOwner.mock.calls.length;
+		fire();
+		await settle();
+		expect(platform.smooth.renewOwner.mock.calls.length).toBe(renewsBefore + 1);
+		// A later negative renewal demotes cleanly (proving pre-v1 is not stuck unfenced).
+		platform.smooth.renewOwner.mockResolvedValueOnce(legacy ? false : null);
+		mono += 5000;
+		fire(mono);
+		await settle();
+		expect(record.owned).toBe(false);
+	});
+
+	it.each(['v1', 'pre-v1'])('releases an owned failed-reload record when restoring a non-owner and stays non-owner when reacquisition fails (%s)', async version => {
+		const legacy = version === 'pre-v1';
+		if (legacy) {
+			delete platform.smooth.ownershipVersion;
+			platform.smooth.acquireOwner.mockResolvedValue(false);
+		} else {
+			grant = null;
+		}
+		declare();
+		await answerSync(rpc('sync'), '1');
+		const nonOwner = _smoothTopics.get(topic);
+		expect(nonOwner.owned).toBe(false);
+
+		const snapshot = _prepareHmr();
+		// During the failed reload, the replacement acquires ownership.
+		declare();
+		if (legacy) platform.smooth.acquireOwner.mockResolvedValue(true);
+		else grant = { epoch: '2', leaseMs: 100 };
+		ws = mockWs({ id: 'replacement' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+
+		_restoreHmr(snapshot);
+		await settle();
+		expect(_smoothTopics.get(topic)).toBe(nonOwner);
+		expect(nonOwner.owned).toBe(false);
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([legacy ? [wire()] : [wire(), '2']]);
+		expect(timers.size).toBe(0);
+	});
+
+	it('settles a failed-reload record pending sync immediately on _restoreHmr without waiting for the sync timeout', async () => {
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const snapshot = _prepareHmr();
+
+		// During the failed reload, a non-owner sync parks on pendingSync (2000 ms timeout).
+		declare();
+		grant = null;
+		const joiningWs = mockWs({ id: 'joiner' });
+		ws = joiningWs;
+		const pending = rpc('sync');
+		for (let i = 0; i < 50 && !platform.smooth.requestSync.mock.calls.length; i++) await settle();
+		expect(platform.smooth.requestSync).toHaveBeenCalledTimes(1);
+		expect(timers.size).toBe(1);
+
+		// Rollback drops the failed-reload record and settles its pending sync immediately.
+		grant = { epoch: '2', leaseMs: 100 };
+		_restoreHmr(snapshot);
+		const reply = await pending;
+		expect(reply.ok).toBe(false);
+		expect(reply.code).toBe('UNAVAILABLE');
+		expect(joiningWs.isSubscribed(wire())).toBe(false);
+	});
+
+	it.each(['v1', 'pre-v1'])('does not tick or relay unfenced when a restored owner fails positive reacquisition (%s)', async version => {
+		const legacy = version === 'pre-v1';
+		if (legacy) {
+			delete platform.smooth.ownershipVersion;
+			platform.smooth.acquireOwner.mockResolvedValue(true);
+		}
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		const snapshot = _prepareHmr();
+		// Another worker holds the lease by the time the failed reload rolls back.
+		if (legacy) platform.smooth.acquireOwner.mockResolvedValue(false);
+		else grant = null;
+		_restoreHmr(snapshot);
+		await settle();
+		expect(record.owned).toBe(false);
+		expect(timers.size).toBe(0);
+		platform.smooth.relayBroadcast.mockClear();
+		await rpc('command', [[{ id: 1, cmd: { dx: 2 } }]]);
+		expect(platform.smooth.relayBroadcast).not.toHaveBeenCalled();
+		expect(platform.smooth.relayCommand).toHaveBeenCalledTimes(1);
+	});
+});

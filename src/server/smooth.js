@@ -550,28 +550,70 @@ export function _resetSmooth() {
 }
 
 /**
- * Drop every record for a hot reload. The next record for a topic must not
- * relay a sequence an earlier one already used, so the floor is raised first.
+ * Drop every record for a hot reload: cancel armed ticks, raise the sequence
+ * floor so later records (on both v1 and pre-v1) never reuse a relayed
+ * sequence, settle pending sync waiters immediately, and demote and release
+ * leases of owned records it drops.
  */
 export function _smoothDropForReload() {
-	for (const rec of _smoothTopics.values()) {
-		if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
-	}
+	const dropped = [..._smoothTopics.values()];
 	_smoothTopics.clear();
+	for (let i = 0; i < dropped.length; i++) {
+		const rec = dropped[i];
+		if (rec.timer !== null) { clearTimer(rec.timer); rec.timer = null; }
+		if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
+		for (const p of rec.pendingSync.values()) {
+			if (p.timer !== null) clearTimer(p.timer);
+			p.resolve(null);
+		}
+		rec.pendingSync.clear();
+		rec.joiningSockets = null;
+		const cluster = rec.platform && rec.platform.smooth;
+		if (rec.owned && cluster) {
+			rec._reloadOwned = true;
+			const epoch = rec.ownerEpoch;
+			_smoothDemote(rec);
+			if (typeof cluster.releaseOwner === 'function') _smoothReleaseOwner(rec, cluster, epoch);
+		}
+	}
 }
 
 /**
- * Put records back after a failed hot reload. A record the failed reload
- * created may have relayed past a restored one, so a restored record on the
- * pre-v1 path continues from the floor.
+ * Put records back after a failed hot reload. Advance every restored record
+ * (both v1 and pre-v1) past the sequence floor, reset any stale renewal flag
+ * left behind while the record was out of the map, and positively reacquire
+ * ownership before ticking for records that owned their topic before reload.
  * @param {Iterable<[string, any]>} entries
  */
 export function _smoothRestoreForReload(entries) {
+	const now = monotonicNow();
 	for (const [name, rec] of entries) {
 		rec.timer = null;
-		const cluster = rec.platform && rec.platform.smooth;
-		if (rec.eventSeq < _smoothSeqFloor && !(cluster && cluster.ownershipVersion === 1)) rec.eventSeq = _smoothSeqFloor;
+		rec.ownerRenewing = false;
+		rec.lastRenew = now - _SMOOTH_RENEW_MS;
+		rec.ownerGeneration++;
+		if (rec.eventSeq < _smoothSeqFloor) rec.eventSeq = _smoothSeqFloor;
 		_smoothTopics.set(name, rec);
+		const wasOwned = rec._reloadOwned === true;
+		rec._reloadOwned = false;
+		const cluster = rec.platform && rec.platform.smooth;
+		if (wasOwned && cluster && rec.registry.size > 0) {
+			_smoothAcquire(rec, cluster).then(ok => {
+				if (!ok || _smoothTopics.get(name) !== rec || !_smoothOwnerValid(rec)) return;
+				for (const [key, ws] of rec.registry) {
+					if (_smoothClosedWs.has(ws)) continue;
+					if (rec.authority.get(key) === undefined) {
+						try {
+							_smoothEnsureJoined(rec, key, ws, _smoothSeed(rec, key, false));
+							if (rec.pendingSnapshot !== null) rec.pendingSnapshot.delete(key);
+						} catch { /* keep restoring remaining live subscribers */ }
+					}
+				}
+				if (!_smoothOwnerValid(rec)) return;
+				if (rec.authority.size > 0) _armSmoothTick(rec);
+				else _smoothForget(rec);
+			}, () => {});
+		}
 	}
 }
 
@@ -2015,9 +2057,10 @@ function _smoothAcquire(rec, cluster) {
 				}
 				_smoothClearSnapshotState(rec);
 				rec.ownerEpoch = grant.epoch;
-				// A v1 receiver resets its watermark on the new epoch. A pre-v1 one sees
-				// only this instance again, so the counter has to continue.
-				if (cluster.ownershipVersion === 1) rec.eventSeq = 0;
+				// Keep eventSeq at or above the process sequence floor on v1 as well as
+				// pre-v1 so a reload or reacquisition never reuses sequences receivers
+				// already accepted under an epoch.
+				if (rec.eventSeq < _smoothSeqFloor) rec.eventSeq = _smoothSeqFloor;
 			}
 			rec.ownerDeadline = started + grant.leaseMs;
 			rec.ownerRenewMs = Math.min(_SMOOTH_RENEW_MS, grant.leaseMs / 3);
@@ -4308,7 +4351,7 @@ export const _smoothRegister = function smooth(config) {
 				}
 				const received = await _smoothRequestSync(rec, cluster, key, corr, ctx.ws);
 				const reply = received && received.payload;
-				const valid = () => !received || received.epoch === rec.lastSeenEpoch;
+				const valid = () => _smoothTopics.get(name) === rec && (!received || received.epoch === rec.lastSeenEpoch);
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
 				if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
 					if (rec.authority.size === 0 && rec.registry.size === 0 && rec.timer === null) _smoothForget(rec);
@@ -4413,9 +4456,17 @@ export const _smoothRegister = function smooth(config) {
 			}
 			const cluster = rec.platform && rec.platform.smooth;
 			if (remoteSync && !rec.owned && cluster && !rec.registry.has(key) && !_smoothClosedWs.has(ctx.ws)) {
-				let stillJoining = false;
-				for (const pending of rec.pendingSync.values()) {
-					if (pending.identity === key) { stillJoining = true; break; }
+				const liveRec = _smoothTopics.get(name);
+				let stillJoining = liveRec !== undefined && liveRec !== rec && liveRec.registry.has(key);
+				if (!stillJoining) {
+					for (const pending of rec.pendingSync.values()) {
+						if (pending.identity === key) { stillJoining = true; break; }
+					}
+				}
+				if (!stillJoining && liveRec !== undefined && liveRec !== rec) {
+					for (const pending of liveRec.pendingSync.values()) {
+						if (pending.identity === key) { stillJoining = true; break; }
+					}
 				}
 				if (!stillJoining && typeof cluster.relayLeave === 'function') cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
 			}
