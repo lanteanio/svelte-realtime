@@ -4,13 +4,12 @@ import {
 	realtime,
 	combineSum,
 	__registerAggregate,
-	_activateDerived,
 	_resetAggregates,
 	setCronPlatform,
 	setBus
 } from '../../src/server.js';
 
-const { replicaId, slideMs, durationMs } = workerData;
+const { replicaId, slideMs, durationMs, tumblingAnchor } = workerData;
 const localFrames = [];
 
 // Mock local uWS platform for this replica: records every local subscriber
@@ -53,7 +52,7 @@ const agg = live.aggregate('events:view', {
 	forget: 'retain',
 	windows: {
 		lifetime: { type: 'lifetime' },
-		tumbling: { type: 'tumbling', durationMs: 60_000, anchor: 0 },
+		tumbling: { type: 'tumbling', durationMs: 3_600_000, anchor: tumblingAnchor },
 		sliding: { type: 'sliding', durationMs, slideMs }
 	}
 });

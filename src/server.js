@@ -3680,7 +3680,9 @@ function _scheduleNextSlide(entry, win) {
 				_warnAggregateWindowFailure(entry, err);
 				return;
 			}
-			if (generation !== entry._generation || before === _slideFingerprint(afterState)) return;
+			if (generation !== entry._generation) return;
+			const afterFingerprint = _slideFingerprint(afterState);
+			if (generation !== entry._generation || before === afterFingerprint) return;
 			// Refresh the noise seed on a slide that changes the value, from the
 			// exact wall-clock slide epoch (replicas sliding in the same epoch share
 			// it), so the noise offset does not stay constant across changing

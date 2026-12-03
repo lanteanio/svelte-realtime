@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Worker } from 'node:worker_threads';
 import {
 	live,
+	realtime,
 	combineSum,
 	combineMax,
 	__registerAggregate,
@@ -16,6 +17,7 @@ import {
 } from '../src/server.js';
 import { state } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
+import { createTestEnv } from '../src/testing.js';
 
 function makeRecordingBus() {
 	const relays = [];
@@ -50,6 +52,7 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 		setBus(null);
 		setCronPlatform(null);
 		state.privacySecret = null;
+		realtime({ aggregateGenerationStore: null });
 		vi.useRealTimers();
 	});
 
@@ -136,30 +139,96 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 			readGeneration: async () => ({ namespace: 'ns-reset', sequence: '0' }),
 			advanceGeneration: async (_t, tok) => tok
 		};
-		const { realtime } = await import('../src/server.js');
 		realtime({ aggregateGenerationStore: store });
+		try {
+			const agg = live.aggregate('src:erase', {
+				count: { init: () => 0, reduce: acc => acc + 1 }
+			}, { topic: 'out:erase', forget: 'reset' });
+			__registerAggregate('agg/erase', agg);
 
-		const agg = live.aggregate('src:erase', {
-			count: { init: () => 0, reduce: acc => acc + 1 }
-		}, { topic: 'out:erase', forget: 'reset' });
-		__registerAggregate('agg/erase', agg);
+			const platform = mockPlatform();
+			_activateDerived(platform);
+			setCronPlatform(platform);
+			configureForget({ platform });
+			await agg();
 
-		const platform = mockPlatform();
-		_activateDerived(platform);
-		setCronPlatform(platform);
-		configureForget({ platform });
-		await agg();
+			platform.publish('src:erase', 'add', {});
+			await live.forget('u1', { aggregateErasure: { namespace: 'ns-reset', sequence: '1' } });
 
-		platform.publish('src:erase', 'add', {});
-		await live.forget('u1', { aggregateErasure: { namespace: 'ns-reset', sequence: '1' } });
+			const localOut = platform.published.filter(p => p.topic === 'out:erase').map(p => p.data.count);
+			expect(localOut).toEqual([1, 0]);
+			expect(bus.relays.map(r => r.topic)).toEqual(['src:erase']);
+		} finally {
+			_resetAggregates();
+			setBus(null);
+			realtime({ aggregateGenerationStore: null });
+		}
+	});
 
-		const localOut = platform.published.filter(p => p.topic === 'out:erase').map(p => p.data.count);
-		expect(localOut).toEqual([1, 0]);
-		expect(bus.relays.map(r => r.topic)).toEqual(['src:erase']);
+	it('relays synchronous downstream derived publishes and preserves Object.create facades, post-wrap spies, and unwrapped mocks', async () => {
+		const bus = makeRecordingBus();
+		setBus(bus);
 
-		_resetAggregates();
-		setBus(null);
-		realtime({ aggregateGenerationStore: null });
+		const env = createTestEnv();
+		try {
+			const basePlatform = env.platform;
+			_activateDerived(basePlatform);
+			const spyCalls = [];
+			const origPublish = basePlatform.publish.bind(basePlatform);
+			basePlatform.publish = (topic, event, data, opts) => {
+				spyCalls.push({ topic, event, opts });
+				return origPublish(topic, event, data, opts);
+			};
+			const facade = Object.create(basePlatform);
+
+			let derivedRuns = 0;
+			const agg = live.aggregate('src:sync-down', {
+				count: { init: () => 0, reduce: acc => acc + 1 }
+			}, { topic: 'out:sync-down', forget: 'retain' });
+			const derived = live.derived(['out:sync-down'], () => {
+				derivedRuns++;
+				if (derivedRuns > 1) {
+					// Synchronous publish before any await must still relay onto the bus.
+					facade.publish('user:sync-relay', 'ping', { run: derivedRuns });
+				}
+				return derivedRuns;
+			});
+			env.register('stats', { agg, syncDown: derived });
+
+			const client = env.connect();
+			const sub = client.subscribe('stats/syncDown');
+			await sub.waitFor(v => v === 1);
+
+			facade.publish('src:sync-down', 'add', {});
+			await sub.waitFor(v => v === 2);
+
+			// Post-wrap spy observed the aggregate publish with { seq: false, relay: false }.
+			const aggSpy = spyCalls.filter(c => c.topic === 'out:sync-down');
+			expect(aggSpy).toHaveLength(1);
+			expect(aggSpy[0].opts).toEqual({ seq: false, relay: false });
+
+			// Bus carried the source event, the synchronous downstream user publish, and the derived output -
+			// NOT the aggregate output.
+			expect(bus.relays.map(r => r.topic)).toEqual(['src:sync-down', 'user:sync-relay', 'stats/syncDown']);
+
+			// Unwrapped mock platform fallback still delivers with { seq: false, relay: false }.
+			const unwrapped = mockPlatform();
+			setCronPlatform(unwrapped);
+			vi.useFakeTimers({ now: 0 });
+			const standalone = live.aggregate('src:unwrapped', {
+				count: { init: () => 0, reduce: acc => acc + 1 }
+			}, {
+				topic: 'out:unwrapped',
+				forget: 'retain',
+				windows: { w: { type: 'tumbling', durationMs: 1000, anchor: 0 } }
+			});
+			__registerAggregate('agg/unwrapped', standalone);
+			vi.advanceTimersByTime(1000);
+			expect(unwrapped.published.filter(p => p.topic === 'out:unwrapped:w').map(p => p.options))
+				.toEqual([{ seq: false, relay: false }]);
+		} finally {
+			env.cleanup();
+		}
 	});
 
 	it('skips non-privacy sliding-window publishes on idle and unchanged slides, and preserves pending debounced output', () => {
@@ -231,6 +300,86 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 		expect(debPubs()).toHaveLength(2);
 	});
 
+	it('cancels a pending debounce timer when a changing slide supersedes it', () => {
+		vi.useFakeTimers({ now: 0 });
+		const fn = live.aggregate('events:deb-cancel', {
+			count: {
+				init: () => 0,
+				reduce: (acc, _e, d) => acc + (d?.n ?? 1),
+				combine: combineSum
+			}
+		}, {
+			topic: 'events:deb-cancel:agg',
+			forget: 'retain',
+			windows: { deb: { type: 'sliding', durationMs: 500, slideMs: 250, debounce: 100 } }
+		});
+		__registerAggregate('agg/deb-cancel', fn);
+
+		const platform = mockPlatform();
+		_activateDerived(platform);
+		setCronPlatform(platform);
+
+		// Populate bucket 0 with 5 at t=0, wait for debounced publish at t=100.
+		platform.publish('events:deb-cancel', 'add', { n: 5 });
+		vi.advanceTimersByTime(100);
+		expect(platform.published.filter(p => p.topic === 'events:deb-cancel:agg:deb').map(p => p.data.count)).toEqual([5]);
+
+		// Advance to t=450 (bucket 1 active, 50ms before bucket 0 is evicted at t=500).
+		// Publish +1 (schedules debounce for t=550, after the changing slide at t=500).
+		vi.advanceTimersByTime(350);
+		platform.publish('events:deb-cancel', 'add', { n: 1 });
+		// At t=500 bucket 0 (5) is evicted: combined value changes 6 -> 1, slide publishes 1 and cancels the t=550 debounce.
+		vi.advanceTimersByTime(50);
+		expect(platform.published.filter(p => p.topic === 'events:deb-cancel:agg:deb').map(p => p.data.count)).toEqual([5, 1]);
+		// Passing t=550 must NOT fire a duplicate debounced publish.
+		vi.advanceTimersByTime(100);
+		expect(platform.published.filter(p => p.topic === 'events:deb-cancel:agg:deb').map(p => p.data.count)).toEqual([5, 1]);
+	});
+
+	it('evicts k-anonymity cohorts on unchanged slides even when the combined value stays identical', async () => {
+		vi.useFakeTimers({ now: 0 });
+		const priv = live.aggregate('events:priv-shrink', {
+			peak: {
+				init: () => 0,
+				reduce: (acc, _e, d) => Math.max(acc, d?.v ?? 0),
+				combine: combineMax
+			}
+		}, {
+			topic: 'events:priv-shrink:agg',
+			forget: 'retain',
+			privacy: { k: 2, strategy: 'suppress', contributor: d => d?.actor },
+			windows: {
+				w: {
+					type: 'sliding',
+					durationMs: 500,
+					slideMs: 250
+				}
+			}
+		});
+		__registerAggregate('agg/priv-shrink', priv);
+
+		const platform = mockPlatform();
+		_activateDerived(platform);
+		setCronPlatform(platform);
+
+		// Bucket 0 gets alice (v=10), rotate to bucket 1, bucket 1 gets bob (v=10).
+		// Now cohort = {alice, bob} (size 2 >= k=2), peak=10 -> publishes 10 once.
+		platform.publish('events:priv-shrink', 'set', { actor: 'alice', v: 10 });
+		vi.advanceTimersByTime(250);
+		platform.publish('events:priv-shrink', 'set', { actor: 'bob', v: 10 });
+		expect(platform.published.filter(p => p.topic === 'events:priv-shrink:agg:w').map(p => p.data.peak)).toEqual([10]);
+		// Next slide evicts bucket 0 (alice, v=10): combined peak is still 10 (unchanged -> no publish),
+		// AND alice must leave the cohort so only {bob} (size 1 < k=2) remains.
+		vi.advanceTimersByTime(250);
+		expect(platform.published.filter(p => p.topic === 'events:priv-shrink:agg:w')).toHaveLength(1);
+		// A further event from bob alone stays below k=2 (suppressed), proving alice left the cohort.
+		platform.publish('events:priv-shrink', 'set', { actor: 'bob', v: 20 });
+		expect(platform.published.filter(p => p.topic === 'events:priv-shrink:agg:w')).toHaveLength(1);
+		// Adding carol reaches k=2 ({bob, carol}) and releases peak=20.
+		platform.publish('events:priv-shrink', 'set', { actor: 'carol', v: 15 });
+		expect(platform.published.filter(p => p.topic === 'events:priv-shrink:agg:w').map(p => p.data.peak)).toEqual([10, 20]);
+	});
+
 	it('skips publishing when an evicted non-empty bucket leaves the combined max unchanged', () => {
 		vi.useFakeTimers({ now: 0 });
 		const fn = live.aggregate('events:max', {
@@ -268,9 +417,13 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 	it('handles unencodable reducer output and throwing combine/init safely on slide ticks', () => {
 		vi.useFakeTimers({ now: 0 });
 		let failCombine = false;
+		let failInit = false;
 		const fn = live.aggregate('events:edge', {
 			big: {
-				init: () => 0n,
+				init: () => {
+					if (failInit) throw new Error('init failure');
+					return 0n;
+				},
 				reduce: (acc, _e, d) => acc + BigInt(d.n),
 				combine: (...parts) => {
 					if (failCombine) throw new Error('combine failure');
@@ -291,14 +444,26 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 		vi.advanceTimersByTime(250);
 		expect(platform.published.filter(p => p.topic === 'events:edge:agg:w')).toHaveLength(1);
 
-		// Throwing combine warns and keeps the timer armed for future ticks.
-		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		failCombine = true;
-		vi.advanceTimersByTime(250);
-		failCombine = false;
-		vi.advanceTimersByTime(250);
-		expect(platform.published.filter(p => p.topic === 'events:edge:agg:w')).toHaveLength(2);
-		warn.mockRestore();
+		// Throwing combine and throwing init log errors, keep bucket state intact, and leave the timer armed.
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			failCombine = true;
+			vi.advanceTimersByTime(250);
+			expect(errSpy).toHaveBeenCalledTimes(1);
+			expect(String(errSpy.mock.calls[0][0])).toContain('window publish failed');
+
+			failCombine = false;
+			failInit = true;
+			vi.advanceTimersByTime(250);
+			expect(errSpy).toHaveBeenCalledTimes(2);
+			expect(String(errSpy.mock.calls[1][0])).toContain('init() threw');
+
+			failInit = false;
+			vi.advanceTimersByTime(250);
+			expect(platform.published.filter(p => p.topic === 'events:edge:agg:w')).toHaveLength(2);
+		} finally {
+			errSpy.mockRestore();
+		}
 	});
 
 	it('produces one bus envelope per source event and zero aggregate bus envelopes across 3 independent replicas', async () => {
@@ -316,10 +481,11 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 		}
 
 		try {
+			const tumblingAnchor = Date.now();
 			const ready = [];
 			for (let i = 0; i < 3; i++) {
 				const worker = new Worker(new URL('./helpers/aggregate-window-cluster-worker.mjs', import.meta.url), {
-					workerData: { replicaId: i, durationMs: 300, slideMs: 150 }
+					workerData: { replicaId: i, durationMs: 300, slideMs: 150, tumblingAnchor }
 				});
 				workers.push(worker);
 				ready.push(new Promise((resolve, reject) => {
