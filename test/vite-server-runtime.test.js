@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { cpSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { createServer } from 'vite';
 import realtime from '../src/vite.js';
@@ -62,7 +62,8 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 		// Node application code and Vite-loaded hooks must see the same
 		// registered handlers, including after an importer stays cached.
 		// Bypass Vitest's transformer for the linked layout, as application Node code does.
-		const native = createRequire(import.meta.url)(join(installed, 'src/server.js'));
+		const nativeImport = createRequire(import.meta.url)('./helpers/native-import.cjs');
+		const native = await nativeImport(pathToFileURL(join(installed, 'src/server.js')).href);
 		expect(await native.__directCall('count/before', [], { user: { id: 'test' } })).toBe('before');
 		expect((await server.ssrLoadModule('/src/rune.js')).transformed).toBe(true);
 		writeFileSync(file, source('after'));

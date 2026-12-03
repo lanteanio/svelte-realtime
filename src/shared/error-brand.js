@@ -10,11 +10,27 @@ export const RPC_ERROR_BRAND = /* @__PURE__ */ Symbol.for('svelte-realtime.rpc-e
 export const LIVE_ERROR_BRAND = /* @__PURE__ */ Symbol.for('svelte-realtime.live-error');
 
 /**
- * Whether `value` carries `brand`, from any copy of its class.
+ * Whether `value` inherits `brand` from an own prototype descriptor, from any
+ * copy of its class. Walking prototype descriptors avoids invoking property
+ * getters or Proxy `get` traps on arbitrary objects.
  * @param {unknown} value
  * @param {symbol} brand
  * @returns {boolean}
  */
 export function hasErrorBrand(value, brand) {
-	return value !== null && typeof value === 'object' && /** @type {any} */ (value)[brand] === true;
+	if (value === null || typeof value !== 'object') return false;
+	try {
+		let proto = Object.getPrototypeOf(value);
+		for (let depth = 0; proto !== null && depth < 64; depth++) {
+			const desc = Object.getOwnPropertyDescriptor(proto, brand);
+			if (desc) {
+				if (typeof desc.get === 'function') return desc.get.call(value) === true;
+				return desc.value === true;
+			}
+			proto = Object.getPrototypeOf(proto);
+		}
+	} catch {
+		return false;
+	}
+	return false;
 }

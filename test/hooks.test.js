@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 import { realtimeTransport } from '../src/hooks.js';
 import { LiveError } from '../src/server.js';
 import { RpcError } from '../src/client.js';
+import { hasErrorBrand, LIVE_ERROR_BRAND, RPC_ERROR_BRAND } from '../src/shared/error-brand.js';
 
 describe('realtimeTransport()', () => {
 	it('returns an object with RpcError and LiveError entries', () => {
@@ -135,12 +135,13 @@ describe('realtimeTransport() across module copies', () => {
 	// Vite development runs svelte-realtime/server in Node while the shared
 	// hooks module runs in the SSR graph, so an error from a live function
 	// comes from a different evaluation of its class, and of the brand
-	// module, than the one hooks imported. Node's own loader gives the test
-	// that separate evaluation.
-	const nativeImport = (path) => createRequire(import.meta.url)(fileURLToPath(new URL(path, import.meta.url)));
+	// module, than the one hooks imported. Node's own ESM loader gives the
+	// test that separate evaluation across all supported Node 22.x releases.
+	const loadNative = createRequire(import.meta.url)('./helpers/native-import.cjs');
+	const nativeImport = (path) => loadNative(new URL(path, import.meta.url).href);
 
-	it('encodes a LiveError created by another evaluation of its module', () => {
-		const { LiveError: OtherLiveError } = nativeImport('../src/server/live-error.js');
+	it('encodes a LiveError created by another evaluation of its module', async () => {
+		const { LiveError: OtherLiveError } = await nativeImport('../src/server/live-error.js');
 		expect(OtherLiveError).not.toBe(LiveError);
 		const transport = realtimeTransport();
 		const error = new OtherLiveError('NOT_FOUND', 'Missing', { params: { id: 7 } });
@@ -148,8 +149,8 @@ describe('realtimeTransport() across module copies', () => {
 		expect(transport.RpcError.encode(error)).toBe(false);
 	});
 
-	it('encodes an RpcError created by another evaluation of its module', () => {
-		const { RpcError: OtherRpcError } = nativeImport('../src/client/rpc-error.js');
+	it('encodes an RpcError created by another evaluation of its module', async () => {
+		const { RpcError: OtherRpcError } = await nativeImport('../src/client/rpc-error.js');
 		expect(OtherRpcError).not.toBe(RpcError);
 		const transport = realtimeTransport();
 		const error = new OtherRpcError('FORBIDDEN', 'Denied');
@@ -164,6 +165,51 @@ describe('realtimeTransport() across module copies', () => {
 		expect(transport.LiveError.encode(new Gone('GONE', 'Removed'))).toEqual(['GONE', 'Removed', {}]);
 		expect(transport.LiveError.encode({ code: 'GONE', message: 'Removed', name: 'LiveError' })).toBe(false);
 		expect(transport.RpcError.encode(Object.create(Error.prototype))).toBe(false);
+	});
+
+	it('ignores catch-all Proxies, own brand symbols, prototypes, and hostile proxies without invoking get traps', () => {
+		const transport = realtimeTransport();
+		let getCalls = 0;
+		const catchAll = new Proxy({ code: 'FAKE', message: 'fake' }, {
+			get() {
+				getCalls++;
+				return true;
+			}
+		});
+		expect(transport.RpcError.encode(catchAll)).toBe(false);
+		expect(transport.LiveError.encode(catchAll)).toBe(false);
+		expect(hasErrorBrand(catchAll, RPC_ERROR_BRAND)).toBe(false);
+		expect(hasErrorBrand(catchAll, LIVE_ERROR_BRAND)).toBe(false);
+		expect(getCalls).toBe(0);
+
+		const throwingProxy = new Proxy({}, {
+			get() {
+				throw new Error('must not invoke get');
+			}
+		});
+		expect(transport.RpcError.encode(throwingProxy)).toBe(false);
+		expect(transport.LiveError.encode(throwingProxy)).toBe(false);
+
+		const ownBranded = { [RPC_ERROR_BRAND]: true, [LIVE_ERROR_BRAND]: true, code: 'OWN', message: 'own' };
+		expect(transport.RpcError.encode(ownBranded)).toBe(false);
+		expect(transport.LiveError.encode(ownBranded)).toBe(false);
+		expect(hasErrorBrand(RpcError.prototype, RPC_ERROR_BRAND)).toBe(false);
+		expect(hasErrorBrand(LiveError.prototype, LIVE_ERROR_BRAND)).toBe(false);
+		expect(hasErrorBrand(Object.create(null), RPC_ERROR_BRAND)).toBe(false);
+
+		const { proxy: revoked, revoke } = Proxy.revocable({}, {});
+		revoke();
+		expect(hasErrorBrand(revoked, RPC_ERROR_BRAND)).toBe(false);
+
+		const cyclic = new Proxy({}, {
+			getPrototypeOf() {
+				return cyclic;
+			}
+		});
+		expect(hasErrorBrand(cyclic, RPC_ERROR_BRAND)).toBe(false);
+
+		const wrapped = new Proxy(new LiveError('WRAPPED', 'ok'), {});
+		expect(transport.LiveError.encode(wrapped)).toEqual(['WRAPPED', 'ok', {}]);
 	});
 
 	it.each([['LiveError', LiveError], ['RpcError', RpcError]])('keeps the %s brand off own and enumerable keys', (_name, Ctor) => {

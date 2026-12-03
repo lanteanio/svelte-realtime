@@ -160,6 +160,7 @@
     "markdown-it": "^15.0.0",
     "parse5": "^8.0.0",
     "publint": "^0.3.22",
+    "rolldown": "^1.2.12",
     "semver": "^7.8.5",
     "svelte-adapter-uws-extensions": "^0.6.0-next.65",
     "typescript": "^6.0.3",
