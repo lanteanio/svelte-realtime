@@ -15,6 +15,16 @@ import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEP, DEVTOOLS_DE
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
 
+let _loadVite = () => import('vite');
+
+/**
+ * Test seam for simulating Vite resolution failures during configResolved.
+ * @param {(() => Promise<any>) | null} loader
+ */
+export function _setViteLoaderForTest(loader) {
+	_loadVite = loader ?? (() => import('vite'));
+}
+
 /**
  * Vite plugin for svelte-realtime.
  * Resolves `$live/` imports to virtual modules with auto-generated client stubs.
@@ -134,16 +144,31 @@ export default function svelteRealtime(options) {
 				_codeCache.clear();
 				_warnedExports.clear();
 
-			// Vite 6+ resolves SSR options per environment. Vite 5 keeps them on ssr.
+			// Vite 6+ resolves SSR options per environment. Vite 5 keeps them on ssr,
+			// and merging ssr.external: true with a plugin's ssr.external: [] yields [true].
 			const ssr = config.environments?.ssr?.resolve ?? config.ssr;
-			if (isDev && !config.isPreview && ssr?.external === true && ssr.noExternal) {
-				const noExternal = ssr.noExternal;
-				return import('vite').then(({ createFilter }) => {
+			const allExternal = ssr?.external === true || (
+				Array.isArray(ssr?.external)
+				&& ssr.external.includes(true)
+				&& !ssr.external.includes('svelte-realtime/server')
+				&& !ssr.external.includes('svelte-realtime')
+			);
+			const noExternal = ssr?.noExternal;
+			if (isDev && !config.isPreview && allExternal && noExternal && !(Array.isArray(noExternal) && noExternal.length === 0)) {
+				const warnSsrConflict = () => {
+					config.logger.warnOnce('[svelte-realtime] Vite ssr.external is true and ssr.noExternal matches svelte-realtime. The development server can load a separate live registry and report missing live functions. Set ssr.external to an array containing \'svelte-realtime/server\' (this always works even when another plugin or environments.ssr.resolve sets noExternal), or remove the matching noExternal rule.');
+				};
+				if (noExternal === true || (Array.isArray(noExternal) && noExternal.includes(true))) {
+					warnSsrConflict();
+					return;
+				}
+				return Promise.resolve().then(() => _loadVite()).then((vite) => {
+					if (typeof vite?.createFilter !== 'function') return;
 					// Vite tests noExternal against the package name, even for a subpath.
-					if (noExternal === true || !createFilter(undefined, structuredClone(noExternal), { resolve: false })('svelte-realtime')) {
-						config.logger.warnOnce('[svelte-realtime] Vite ssr.external is true and ssr.noExternal matches svelte-realtime. The development server can load a separate live registry and report missing live functions. Remove the matching noExternal rule or use an ssr.external array containing svelte-realtime/server.');
+					if (!vite.createFilter(undefined, structuredClone(noExternal), { resolve: false })('svelte-realtime')) {
+						warnSsrConflict();
 					}
-				});
+				}).catch(() => {});
 			}
 		},
 

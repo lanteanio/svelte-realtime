@@ -255,6 +255,7 @@ const anchor = (kind, key) => kind === 'diagnostic' ? kind + '-' + encodeURIComp
 const RESOLVABLE_INIT = new Set(['Literal', 'TemplateLiteral', 'ConditionalExpression', 'LogicalExpression', 'BinaryExpression', 'Identifier']);
 
 const FAILURE_METHODS = new Set(['warn', 'error']);
+const LOGGER_FAILURE_METHODS = new Set(['warn', 'warnOnce', 'error']);
 const GLOBAL_OBJECTS = new Set(['globalThis', 'window', 'self', 'global']);
 // `x.warn` and `x['warn']` both name the method.
 const memberName = node => node?.type !== 'MemberExpression' ? undefined
@@ -274,16 +275,27 @@ function consoleObject(node, parents, unit) {
 	}
 	return memberName(node) === 'console' && node.object.type === 'Identifier' && GLOBAL_OBJECTS.has(node.object.name);
 }
-// `console.warn`, `console.error.bind(console)` and the qualified spellings.
+// A Vite-style `*.logger` property (for example `config.logger`) or a local name
+// bound to one.
+function loggerObject(node, parents, unit) {
+	if (memberName(node) === 'logger') return true;
+	if (node?.type === 'Identifier') {
+		return unit.loggerObjects.get(bindingTarget(node.name, parents))?.has(node.name) === true;
+	}
+	return false;
+}
+// `console.warn`, `console.error.bind(console)`, `config.logger.warnOnce`, and the qualified spellings.
 function printerOf(node, parents, unit) {
 	const target = node?.type === 'CallExpression' && memberName(node.callee) === 'bind' ? node.callee.object : node;
 	const name = memberName(target);
-	return FAILURE_METHODS.has(name) && consoleObject(target.object, parents, unit) ? name : undefined;
+	if (FAILURE_METHODS.has(name) && consoleObject(target.object, parents, unit)) return 'console.' + name;
+	if (LOGGER_FAILURE_METHODS.has(name) && loggerObject(target.object, parents, unit)) return 'logger.' + name;
+	return undefined;
 }
 /**
- * The console failure method a call prints through, if any. Aliases resolve
- * through the callee's lexical binding to the declaration or parameter that
- * bound the printer, never by name alone. What this cannot see: a printer
+ * The console or logger failure method a call prints through, if any. Aliases
+ * resolve through the callee's lexical binding to the declaration or parameter
+ * that bound the printer, never by name alone. What this cannot see: a printer
  * stored on an object property (`obj.log = console.error`), one passed as an
  * argument to a parameter with no default, one imported from another module,
  * and a printer chosen at runtime (`console[level]`).
@@ -293,15 +305,17 @@ function consoleMethod(node, unit, parents) {
 	const callee = node.callee;
 	const name = memberName(callee);
 	if (FAILURE_METHODS.has(name) && consoleObject(callee.object, parents, unit)) return 'console.' + name;
+	if (LOGGER_FAILURE_METHODS.has(name) && loggerObject(callee.object, parents, unit)) return 'logger.' + name;
 	if (callee?.type === 'Identifier') {
 		const method = unit.consolePrinters.get(bindingTarget(callee.name, parents))?.get(callee.name);
-		if (method) return 'console.' + method;
+		if (method) return method;
 	}
 	return undefined;
 }
 function recordConsoleAliases(unit) {
 	unit.consolePrinters = new Map();
 	unit.consoleObjects = new Map();
+	unit.loggerObjects = new Map();
 	const add = (map, target, name, value) => {
 		if (!target) return;
 		if (!map.has(target)) map.set(target, new Map());
@@ -313,12 +327,16 @@ function recordConsoleAliases(unit) {
 				const method = printerOf(init, parents, unit);
 				if (method) add(unit.consolePrinters, target, id.name, method);
 				else if (consoleObject(init, parents, unit)) add(unit.consoleObjects, target, id.name, true);
+				else if (loggerObject(init, parents, unit)) add(unit.loggerObjects, target, id.name, true);
 			}
-			if (id?.type === 'ObjectPattern' && consoleObject(init, parents, unit)) {
+			if (id?.type === 'ObjectPattern' && (consoleObject(init, parents, unit) || loggerObject(init, parents, unit))) {
+				const isLogger = loggerObject(init, parents, unit);
+				const allowed = isLogger ? LOGGER_FAILURE_METHODS : FAILURE_METHODS;
+				const prefix = isLogger ? 'logger.' : 'console.';
 				for (const property of id.properties) {
 					const key = property.type === 'Property' ? (property.computed ? memberName({ type: 'MemberExpression', computed: true, property: property.key }) : property.key.name) : undefined;
 					const value = property.value?.type === 'AssignmentPattern' ? property.value.left : property.value;
-					if (FAILURE_METHODS.has(key) && value?.type === 'Identifier') add(unit.consolePrinters, target, value.name, key);
+					if (allowed.has(key) && value?.type === 'Identifier') add(unit.consolePrinters, target, value.name, prefix + key);
 				}
 			}
 		};

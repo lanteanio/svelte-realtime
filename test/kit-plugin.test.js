@@ -1,10 +1,12 @@
-import { mergeConfig } from 'vite';
+import { mergeConfig, resolveConfig } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import realtime from '../src/vite.js';
+import { _setViteLoaderForTest } from '../src/vite/plugin.js';
 
 let root;
 afterEach(() => { if (root) { rmSync(root, { recursive: true, force: true }); root = undefined; } });
@@ -152,6 +154,93 @@ describe('development server runtime configuration', () => {
 		const build = {};
 		p.config(build, { command: 'build' });
 		expect(build).toEqual({});
+	});
+	it('skips the advisory SSR check instead of failing dev startup when vite cannot be imported', async () => {
+		const p = plugin();
+		const logger = { warnOnce: vi.fn() };
+		_setViteLoaderForTest(() => Promise.reject(new Error('ERR_MODULE_NOT_FOUND')));
+		try {
+			await expect(p.configResolved({ root, command: 'serve', build: {}, ssr: { external: true, noExternal: ['svelte-realtime'] }, logger })).resolves.toBeUndefined();
+			expect(logger.warnOnce).not.toHaveBeenCalled();
+			// noExternal: true requires no filter import and still warns synchronously.
+			expect(p.configResolved({ root, command: 'serve', build: {}, ssr: { external: true, noExternal: true }, logger })).toBeUndefined();
+			expect(logger.warnOnce).toHaveBeenCalledOnce();
+		} finally {
+			_setViteLoaderForTest(null);
+		}
+	});
+	it('warns on Vite 5 merged ssr.external: [true] unless svelte-realtime/server is explicitly externalized', async () => {
+		const p = plugin();
+		const logger = { warnOnce: vi.fn() };
+		await p.configResolved({ root, command: 'serve', build: {}, ssr: { external: [true], noExternal: ['svelte-realtime'] }, logger });
+		expect(logger.warnOnce).toHaveBeenCalledOnce();
+		expect(logger.warnOnce.mock.calls[0][0]).toMatch(/Set ssr\.external to an array containing 'svelte-realtime\/server'/);
+		logger.warnOnce.mockClear();
+		await p.configResolved({ root, command: 'serve', build: {}, ssr: { external: [true, 'svelte-realtime/server'], noExternal: ['svelte-realtime'] }, logger });
+		expect(logger.warnOnce).not.toHaveBeenCalled();
+	});
+	it('resolves real Vite 6+ and Vite 5 configs for true, string list, and RegExp noExternal rules', async () => {
+		const packageRoot = fileURLToPath(new URL('../', import.meta.url));
+		const vite5Path = join(packageRoot, 'test/fixtures/kit2-vite5/node_modules/vite/dist/node/index.js');
+		const engines = [{ label: 'vite6+', resolve: resolveConfig }];
+		if (existsSync(vite5Path)) {
+			const vite5 = await import(pathToFileURL(vite5Path).href);
+			engines.push({ label: 'vite5', resolve: vite5.resolveConfig });
+		}
+		const cases = [
+			['true', true, true],
+			['string list matching', ['svelte-realtime'], true],
+			['string list unrelated', ['unrelated-pkg'], false],
+			['RegExp matching', /^svelte-realtime$/, true],
+			['RegExp unrelated', /^unrelated-pkg$/, false]
+		];
+		const mockLogger = () => ({
+			info: vi.fn(),
+			warn: vi.fn(),
+			warnOnce: vi.fn(),
+			error: vi.fn(),
+			clearScreen: vi.fn(),
+			hasErrorLogged: () => false,
+			hasWarned: false
+		});
+		const svelteLike = () => ({
+			name: 'mock-vite-plugin-svelte',
+			config: () => ({ ssr: { external: [], noExternal: ['svelte'] } })
+		});
+		root = mkdtempSync(join(tmpdir(), 'realtime-kit-resolve-'));
+		mkdirSync(join(root, 'src/live'), { recursive: true });
+		writeFileSync(join(root, 'src/live/count.js'), "import { live } from 'svelte-realtime/server';\nexport const count = live(() => 1);\n");
+		for (const engine of engines) {
+			for (const [label, noExternal, shouldWarn] of cases) {
+				const customLogger = mockLogger();
+				const resolved = await engine.resolve({
+					root,
+					configFile: false,
+					customLogger,
+					ssr: { external: true, noExternal },
+					plugins: [realtime({ typedImports: false, devtools: false }), svelteLike()]
+				}, 'serve');
+				if (engine.label === 'vite5') {
+					expect(resolved.ssr.external, `${engine.label} ${label} merged external`).toEqual([true]);
+				} else {
+					expect((resolved.environments?.ssr?.resolve ?? resolved.ssr).external, `${engine.label} ${label} external`).toBe(true);
+				}
+				expect(customLogger.warnOnce, `${engine.label} ${label}`).toHaveBeenCalledTimes(shouldWarn ? 1 : 0);
+				if (shouldWarn) {
+					expect(customLogger.warnOnce.mock.calls[0][0]).toMatch(/Set ssr\.external to an array containing 'svelte-realtime\/server'/);
+				}
+			}
+			// Explicit array form always suppresses the warning even with noExternal: true.
+			const clearLogger = mockLogger();
+			await engine.resolve({
+				root,
+				configFile: false,
+				customLogger: clearLogger,
+				ssr: { external: ['svelte-realtime/server'], noExternal: true },
+				plugins: [realtime({ typedImports: false, devtools: false }), svelteLike()]
+			}, 'serve');
+			expect(clearLogger.warnOnce, `${engine.label} array remedy`).not.toHaveBeenCalled();
+		}
 	});
 });
 

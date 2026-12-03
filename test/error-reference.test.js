@@ -224,6 +224,18 @@ describe('guidance gate', () => {
 		}
 	});
 
+	it('treats Vite logger warnings and errors as gated console lines', () => {
+		for (const source of [
+			"export function configResolved(config) { config.logger.warnOnce('[svelte-realtime] logger failure'); }",
+			"export function configResolved(config) { const logger = config.logger; logger.warn('[svelte-realtime] logger failure'); }",
+			"export function configResolved(config) { const { error: say } = config.logger; say('[svelte-realtime] logger failure'); }"
+		]) {
+			expect(validateDecisions(withExtra(source)), source).toEqual([
+				'console line "src/example.js::[svelte-realtime] logger failure" is neither printed through the error registry nor given a CONSOLE_REASONS entry in scripts/error-decisions.js'
+			]);
+		}
+	});
+
 	it('refuses a registry entry that nothing emits, ignoring keys named only in comments', () => {
 		const entry = REALTIME_ERROR_REGISTRY.find((item) => item.id === REALTIME_ERROR_IDS.DOC_PERSIST);
 		expect(validateErrorRegistry([{ ...entry, sources: ['src/server/room.js'] }])).toEqual([
