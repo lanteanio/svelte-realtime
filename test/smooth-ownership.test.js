@@ -1525,6 +1525,52 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		expect((await answerSync(midSync, '2')).ok).toBe(true);
 	});
 
+	it('demotes and releases exactly once when a clock fence trips mid-acquire on a continuing owner, including on a one-shot fence read', async () => {
+		installHeldEpochCoordinator(100, { ignoreRelease: true });
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('1');
+
+		// Case A: continuing acquire resolves same epoch '1' after a one-shot fence trips mid-acquire.
+		// Must demote record.owned and call releaseOwner(wire, '1') exactly once (no duplicate release, no split-brain).
+		let finishCont;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishCont = resolve; }));
+		ws = mockWs({ id: 'peer-cont' });
+		const contSync = rpc('sync');
+		await settle();
+		let calls = 0;
+		platform.clockFence = { fenced: () => ++calls === 1 };
+		finishCont({ epoch: '1', leaseMs: 100 });
+		await settle();
+		expect(record.owned).toBe(false);
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '1']]);
+		expect((await answerSync(contSync, '2')).ok).toBe(true);
+
+		// Case B: re-acquire epoch '3', then continuing acquire resolves a new epoch '4' after fence trips mid-acquire:
+		// must demote and release BOTH old '3' and unused '4', each exactly once.
+		platform.clockFence = { fenced: () => false };
+		platform.smooth.acquireOwner.mockResolvedValueOnce({ epoch: '3', leaseMs: 100 });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('3');
+		platform.smooth.releaseOwner.mockClear();
+		platform.smooth.requestSync.mockClear();
+
+		let finishReplace;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishReplace = resolve; }));
+		ws = mockWs({ id: 'peer-replace' });
+		const replaceSync = rpc('sync');
+		await settle();
+		platform.clockFence = { fenced: () => true };
+		finishReplace({ epoch: '4', leaseMs: 100 });
+		await settle();
+		expect(record.owned).toBe(false);
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '3'], [wire(), '4']]);
+		expect((await answerSync(replaceSync, '4')).ok).toBe(true);
+	});
+
 	it('passes null for a non-owner record even when lastSeenEpoch is set from another owner', async () => {
 		grant = null;
 		declare();

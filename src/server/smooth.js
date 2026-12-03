@@ -2042,16 +2042,21 @@ function _smoothAcquire(rec, cluster) {
 			if (releaseAtStart && (!(await _smoothWaitForOperation(releaseAtStart)) || _smoothReleases.get(cluster)?.has(rec.wireTopic))) return false;
 		}
 		if (_smoothTopics.get(rec.name) !== rec) return false;
-		let heldEpoch = null;
-		if (legacy) {
-			if (_smoothClockFenced(rec)) {
-				if (rec.owned) _smoothOwnerValid(rec);
-				return false;
+		if (_smoothClockFenced(rec)) {
+			if (rec.owned) {
+				const epoch = rec.ownerEpoch;
+				_smoothDemote(rec);
+				_smoothReleaseOwner(rec, rec.platform.smooth, epoch);
 			}
-		} else {
-			heldEpoch = _smoothOwnerValid(rec) ? rec.ownerEpoch : null;
+			return false;
+		}
+		let heldEpoch = null;
+		if (!legacy) {
+			if (rec.owned) {
+				if (monotonicNow() < rec.ownerDeadline) heldEpoch = rec.ownerEpoch;
+				else _smoothDemote(rec);
+			}
 			if (_smoothTopics.get(rec.name) !== rec) return false;
-			if (_smoothClockFenced(rec)) return false;
 			releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
 		}
 		const started = monotonicNow();
@@ -2075,7 +2080,12 @@ function _smoothAcquire(rec, cluster) {
 			}
 			if (_smoothTopics.get(rec.name) !== rec || rec.ownerGeneration !== generation) return false;
 			if (_smoothClockFenced(rec)) {
-				if (rec.owned) _smoothOwnerValid(rec);
+				if (rec.owned) {
+					const epoch = rec.ownerEpoch;
+					_smoothDemote(rec);
+					const finallyReleasesSame = _smoothEpoch(grant?.epoch) && rec.platform.smooth === cluster && (legacy || grant.epoch === epoch);
+					if (!finallyReleasesSame) _smoothReleaseOwner(rec, rec.platform.smooth, epoch);
+				}
 				return false;
 			}
 			if (rec.owned && monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
@@ -2130,7 +2140,7 @@ function _smoothAcquire(rec, cluster) {
 				try { await _smoothLoadSnapshot(rec, cluster); } finally { rec.ownerLoading = false; }
 			}
 			if (rec.ownerGeneration !== generation || _smoothTopics.get(rec.name) !== rec) return false;
-			if (_smoothClockFenced(rec) || monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
+			if ((!continuing && rec.cfg.snapshot && _smoothClockFenced(rec)) || monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
 			rec.owned = true;
 			adopted = true;
 			return true;
