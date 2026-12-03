@@ -1320,7 +1320,7 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		};
 	}
 
-	it('passes null on initial sync and the live epoch on a continuing sync without resetting authority or extending the lease', async () => {
+	it('passes null on initial sync and the live epoch on a continuing sync without resetting authority, extending the lease, or triggering immediate renewal', async () => {
 		const backend = installHeldEpochCoordinator(100);
 		declare();
 		expect((await rpc('sync')).ok).toBe(true);
@@ -1332,9 +1332,11 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		await settle();
 		expect(record.authority.get('player')?.state).toEqual({ x: 7, y: 0 });
 		const deadlineAfterTick = record.ownerDeadline;
+		const renewCallsAfterFirstTick = platform.smooth.renewOwner.mock.calls.length;
 		expect(backend.getActive()?.expiresAt).toBe(deadlineAfterTick);
 
-		// Second subscriber syncs later while tenure '1' is still valid: sends heldEpoch='1', keeps authority and does not extend the lease.
+		// Second subscriber syncs later while tenure '1' is still valid: sends heldEpoch='1', keeps authority,
+		// preserves deadline and renewal cadence, and does not force an immediate renew on the next tick.
 		mono = 25;
 		ws = mockWs({ id: 'peer' });
 		expect((await rpc('sync')).ok).toBe(true);
@@ -1343,14 +1345,106 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		expect(record.authority.get('player')?.state).toEqual({ x: 7, y: 0 });
 		expect(backend.getActive()?.expiresAt).toBe(deadlineAfterTick);
 		expect(record.ownerDeadline).toBe(deadlineAfterTick);
+		fire(30);
+		await settle();
+		expect(platform.smooth.renewOwner).toHaveBeenCalledTimes(renewCallsAfterFirstTick);
 	});
 
-	it('passes null for a kept demoted record and adopts a strictly greater epoch while the backend lease is still live', async () => {
+	it('preserves a concurrently renewed tenure when an earlier non-extending continuing acquire settles late', async () => {
 		installHeldEpochCoordinator(100);
 		declare();
 		expect((await rpc('sync')).ok).toBe(true);
 		const record = _smoothTopics.get(topic);
 		expect(record.ownerEpoch).toBe('1');
+		expect(record.ownerDeadline).toBe(100);
+
+		// Case A: continuing acquire starts at t=60 with remaining leaseMs=40, concurrent renewal extends to t=165,
+		// and the earlier acquire reply resolves at t=101 (past started + 40, but before renewed 165).
+		let finishAcquire;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishAcquire = resolve; }));
+		mono = 60;
+		ws = mockWs({ id: 'peer-a' });
+		const pendingA = rpc('sync');
+		await settle();
+		expect(finishAcquire).toBeTypeOf('function');
+
+		// Tick at t=65 renews the lease to 165.
+		fire(65);
+		await settle();
+		expect(record.ownerDeadline).toBe(165);
+
+		// Stale non-extending reply arrives at t=101: must NOT demote, release, or regress deadline.
+		mono = 101;
+		finishAcquire({ epoch: '1', leaseMs: 40 });
+		expect((await pendingA).ok).toBe(true);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('1');
+		expect(record.ownerDeadline).toBe(165);
+		expect(platform.smooth.releaseOwner).not.toHaveBeenCalled();
+
+		// Case B: reply arrives at t=120 (< 165) with shorter remaining leaseMs=20: must NOT regress deadline backwards.
+		let finishAcquireB;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishAcquireB = resolve; }));
+		mono = 110;
+		ws = mockWs({ id: 'peer-b' });
+		const pendingB = rpc('sync');
+		await settle();
+		mono = 120;
+		finishAcquireB({ epoch: '1', leaseMs: 20 });
+		expect((await pendingB).ok).toBe(true);
+		expect(record.owned).toBe(true);
+		expect(record.ownerDeadline).toBe(165);
+	});
+
+	it('resets authority and adopts a greater epoch if the coordinator replaces a continuing tenure', async () => {
+		installHeldEpochCoordinator(100);
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		await rpc('command', [[{ id: 1, cmd: { dx: 9 } }]]);
+		fire(10);
+		await settle();
+		expect(record.authority.get('player')?.state).toEqual({ x: 9, y: 0 });
+
+		// Coordinator returns a fresh greater epoch despite heldEpoch='1' (e.g. backend evicted/restarted).
+		platform.smooth.acquireOwner.mockResolvedValueOnce({ epoch: '2', leaseMs: 100 });
+		ws = mockWs({ id: 'peer' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls[1]).toEqual([wire(), '1']);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('2');
+		expect(record.authority.get('player')).toBeUndefined();
+		expect(record.authority.get('peer')?.state).toEqual({ x: 0, y: 0 });
+	});
+
+	it('demotes and releases when local ownerDeadline elapses mid-acquire on a continuing sync', async () => {
+		installHeldEpochCoordinator(100);
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+
+		let finishAcquire;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishAcquire = resolve; }));
+		mono = 60;
+		ws = mockWs({ id: 'peer' });
+		const pending = rpc('sync');
+		await settle();
+
+		// Local deadline (100) elapses with no renewal before the continuing reply returns.
+		mono = 105;
+		finishAcquire({ epoch: '1', leaseMs: 40 });
+		expect((await answerSync(pending, '2')).ok).toBe(true);
+		expect(record.owned).toBe(false);
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '1']]);
+	});
+
+	it('passes null for a kept demoted record and adopts a strictly greater epoch with fresh authority while the backend lease is still live', async () => {
+		installHeldEpochCoordinator(100);
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		expect(record.ownerEpoch).toBe('1');
+		await rpc('command', [[{ id: 1, cmd: { dx: 6 } }]]);
 
 		// Simulate a transient renewal failure that demotes locally while the backend lease stays live.
 		platform.smooth.renewOwner.mockRejectedValueOnce(new Error('transient timeout'));
@@ -1358,21 +1452,27 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		await settle();
 		expect(record.owned).toBe(false);
 		expect(record.registry.has('player')).toBe(true);
+		expect(record.authority.get('player')?.state).toEqual({ x: 6, y: 0 });
 
-		// Re-syncing passes heldEpoch=null so the coordinator atomically replaces the leftover lease with epoch '2'.
+		// Re-syncing passes heldEpoch=null so the coordinator atomically replaces the leftover lease with epoch '2' and fresh state.
 		expect((await rpc('sync')).ok).toBe(true);
 		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null]]);
 		expect(record.owned).toBe(true);
 		expect(record.ownerEpoch).toBe('2');
+		expect(record.authority.get('player')?.state).toEqual({ x: 0, y: 0 });
 	});
 
-	it('passes null when the local lease deadline has elapsed and adopts the replacement epoch on the same sync', async () => {
+	it('passes null when the local lease deadline has elapsed and adopts the replacement epoch with fresh authority on the same sync', async () => {
 		const backend = installHeldEpochCoordinator(100);
 		declare();
 		expect((await rpc('sync')).ok).toBe(true);
 		const record = _smoothTopics.get(topic);
 		expect(record.ownerEpoch).toBe('1');
 		expect(record.ownerDeadline).toBe(100);
+		await rpc('command', [[{ id: 1, cmd: { dx: 4 } }]]);
+		fire(10);
+		await settle();
+		expect(record.authority.get('player')?.state).toEqual({ x: 4, y: 0 });
 
 		// Backend lease outlives the local deadline (e.g. clock skew or long GC pause).
 		backend.setBackendExpiry(500);
@@ -1382,30 +1482,113 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		expect(record.owned).toBe(true);
 		expect(record.ownerEpoch).toBe('2');
 		expect(record.ownerDeadline).toBe(220);
+		expect(record.authority.get('player')?.state).toEqual({ x: 0, y: 0 });
 	});
 
-	it('releases and passes null when the clock fence has tripped before acquisition', async () => {
+	it('releases held tenure and does not acquire or adopt while clock-fenced at entry or mid-acquire', async () => {
 		installHeldEpochCoordinator(100, { ignoreRelease: true });
 		declare();
 		expect((await rpc('sync')).ok).toBe(true);
 		const record = _smoothTopics.get(topic);
 		expect(record.ownerEpoch).toBe('1');
 
-		// Clock fence trips; an acquire attempt demotes and releases '1' and sends heldEpoch=null.
-		// Because the clock fence is still active on sync commit, __smoothSync fences the fresh grant too.
+		// Clock fence trips before sync: demotes and releases '1' without calling acquireOwner or minting a new epoch.
 		platform.clockFence = { fenced: () => true };
-		const fencedReply = await rpc('sync');
-		expect(fencedReply.ok).toBe(false);
-		expect(fencedReply.code).toBe('UNAVAILABLE');
-		expect(platform.smooth.acquireOwner.mock.calls[1]).toEqual([wire(), null]);
-		expect(platform.smooth.releaseOwner.mock.calls).toContainEqual([wire(), '1']);
+		const fencedSync = rpc('sync');
+		await settle();
+		expect(record.owned).toBe(false);
+		expect(platform.smooth.acquireOwner).toHaveBeenCalledTimes(1);
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '1']]);
+		expect((await answerSync(fencedSync, '1')).ok).toBe(true);
 
-		// Once unfenced, the next sync acquires cleanly with heldEpoch=null and a higher epoch.
+		// Once unfenced, the next sync calls acquireOwner(wire, null) and cleanly adopts epoch '2'.
 		platform.clockFence = { fenced: () => false };
 		expect((await rpc('sync')).ok).toBe(true);
-		expect(platform.smooth.acquireOwner.mock.calls[2]).toEqual([wire(), null]);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null]]);
 		expect(record.owned).toBe(true);
-		expect(record.ownerEpoch).toBe('3');
+		expect(record.ownerEpoch).toBe('2');
+
+		// Clock fence trips mid-acquire on a fresh non-owner sync without any tick firing:
+		// must NOT adopt, must NOT bump lastSeenEpoch, and must release the unused grant.
+		record.owned = false;
+		let finishMid;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishMid = resolve; }));
+		const midSync = rpc('sync');
+		await settle();
+		expect(finishMid).toBeTypeOf('function');
+		platform.clockFence = { fenced: () => true };
+		finishMid({ epoch: '3', leaseMs: 100 });
+		await settle();
+		expect(record.owned).toBe(false);
+		expect(record.lastSeenEpoch).toBe('2');
+		expect(platform.smooth.releaseOwner.mock.calls).toEqual([[wire(), '1'], [wire(), '3']]);
+		expect((await answerSync(midSync, '2')).ok).toBe(true);
+	});
+
+	it('passes null for a non-owner record even when lastSeenEpoch is set from another owner', async () => {
+		grant = null;
+		declare();
+		const first = rpc('sync');
+		expect((await answerSync(first, '5')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		expect(record.owned).toBe(false);
+		expect(record.lastSeenEpoch).toBe('5');
+
+		platform.smooth.requestSync.mockClear();
+		ws = mockWs({ id: 'peer' });
+		const second = rpc('sync');
+		expect((await answerSync(second, '5')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null]]);
+	});
+
+	it('coalesces concurrent syncs onto one acquireOwner call on initial, continuing, and expired-at-entry acquisitions', async () => {
+		const backend = installHeldEpochCoordinator(100);
+		declare();
+
+		// Initial concurrent syncs: one acquireOwner(wire, null).
+		let finishInit;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishInit = resolve; }));
+		ws = mockWs({ id: 'p1' });
+		const s1 = rpc('sync');
+		ws = mockWs({ id: 'p2' });
+		const s2 = rpc('sync');
+		await settle();
+		expect(platform.smooth.acquireOwner).toHaveBeenCalledTimes(1);
+		expect(platform.smooth.acquireOwner.mock.calls[0]).toEqual([wire(), null]);
+		finishInit({ epoch: '1', leaseMs: 100 });
+		expect((await s1).ok).toBe(true);
+		expect((await s2).ok).toBe(true);
+
+		// Continuing concurrent syncs: one acquireOwner(wire, '1').
+		let finishCont;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishCont = resolve; }));
+		ws = mockWs({ id: 'p3' });
+		const s3 = rpc('sync');
+		ws = mockWs({ id: 'p4' });
+		const s4 = rpc('sync');
+		await settle();
+		expect(platform.smooth.acquireOwner).toHaveBeenCalledTimes(2);
+		expect(platform.smooth.acquireOwner.mock.calls[1]).toEqual([wire(), '1']);
+		finishCont({ epoch: '1', leaseMs: 100 });
+		expect((await s3).ok).toBe(true);
+		expect((await s4).ok).toBe(true);
+
+		// Expired-at-entry concurrent syncs: one acquireOwner(wire, null).
+		backend.setBackendExpiry(500);
+		mono = 120;
+		let finishExp;
+		platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { finishExp = resolve; }));
+		ws = mockWs({ id: 'p5' });
+		const s5 = rpc('sync');
+		ws = mockWs({ id: 'p6' });
+		const s6 = rpc('sync');
+		await settle();
+		expect(platform.smooth.acquireOwner).toHaveBeenCalledTimes(3);
+		expect(platform.smooth.acquireOwner.mock.calls[2]).toEqual([wire(), null]);
+		finishExp({ epoch: '2', leaseMs: 100 });
+		expect((await s5).ok).toBe(true);
+		expect((await s6).ok).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('2');
 	});
 
 	it('passes null when a forgotten record is recreated within the backend lease TTL', async () => {

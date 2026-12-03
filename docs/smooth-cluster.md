@@ -50,25 +50,30 @@ The Redis coordinator in `svelte-adapter-uws-extensions` up to
 lease or `null` when another instance owns it. Failures never create an isolated
 local owner. `epoch` is a positive canonical decimal string without leading
 zeros. It is never converted to a JavaScript number: compare its length, then
-its characters. Realtime passes the currently valid local `epoch` when
-confirming an active tenure and `null` whenever the record does not hold one (a
-fresh or forgotten record, local expiry, demotion, clock fence, or hot reload).
-The backend keeps the existing epoch only when `heldEpoch` equals this
-instance's live lease epoch, and otherwise atomically mints a strictly greater
-epoch for every new tenure of a logical topic, including a reacquisition by the
-same instance that replaces a leftover lease. A continuing acquisition reports
-the live lease's remaining guaranteed `leaseMs` without extending it; only
-`renewOwner` extends a tenure. The epoch counter must survive lease expiry,
-release, snapshot expiry, process restart, and backend recovery. A renewed
-existing tenure keeps its epoch. Coordinators that omit the `heldEpoch`
-parameter remain compatible with the single-argument call, though they cannot
-distinguish a continued tenure from a local reset while the backend lease is
-still live.
+its characters. Realtime always passes both arguments on `ownershipVersion: 1`
+coordinators: the currently valid local `epoch` when confirming an active
+tenure, and `null` whenever the record does not hold one (a fresh or forgotten
+record, local expiry, demotion, or hot reload). A clock-fenced worker releases
+any held tenure and does not acquire or adopt a lease while fenced. The backend
+keeps the existing epoch only when `heldEpoch` equals this instance's live lease
+epoch, and otherwise atomically mints a strictly greater epoch for every new
+tenure of a logical topic, including a reacquisition by the same instance that
+replaces a leftover lease. A continuing acquisition reports the live lease's
+remaining guaranteed `leaseMs` without extending it; only `renewOwner` extends a
+tenure. The epoch counter must survive lease expiry, release, snapshot expiry,
+process restart, and backend recovery. A renewed existing tenure keeps its
+epoch. Older v1 coordinators that ignore the second argument stay compatible,
+though they cannot distinguish a continued tenure from a local reset while the
+backend lease is still live; pre-v1 coordinators keep the single-argument call.
 
 `leaseMs` is a positive safe integer duration guaranteed by the coordinator.
-Realtime sets its local deadline to the monotonic time immediately before the
-call plus `leaseMs`; waiting for the backend or a snapshot consumes this budget.
-An already-expired reply is unusable. The backend must not grant another tenure
+For a new tenure, realtime sets its local deadline to the monotonic time
+immediately before the call plus `leaseMs`; waiting for the backend or a
+snapshot consumes this budget, and an already-expired reply is unusable. For a
+continuing acquisition of a still-valid local tenure, realtime keeps its
+existing deadline and renewal cadence unless the reply strictly advances the
+deadline, so a non-extending reply or concurrent renewal cannot regress the
+lease or trigger extra renewals. The backend must not grant another tenure
 before this guaranteed duration has elapsed, except after an explicit conditional
 release. Its lease clock must not expire earlier than the caller's monotonic
 duration clock. A backend failover must preserve both this guarantee and the

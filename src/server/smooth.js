@@ -1818,14 +1818,16 @@ function _smoothDemote(rec) {
 	if (rec.registry.size === 0 && rec.syncPending === 0 && _smoothTopics.get(rec.name) === rec) _smoothForget(rec);
 }
 
+function _smoothClockFenced(rec) {
+	const fence = rec.platform.clockFence;
+	try { return Boolean(fence && typeof fence.fenced === 'function' && fence.fenced() === true); } catch { /* duration lease still bounds this tenure */ return false; }
+}
+
 // Deadline checks use elapsed monotonic time, including every awaited operation.
 // A late renewal cannot revive a tenure once any path has fenced it.
 function _smoothOwnerValid(rec, epoch = rec.ownerEpoch) {
 	if (!rec.owned || rec.ownerEpoch !== epoch) return false;
-	const fence = rec.platform.clockFence;
-	let fenced = false;
-	try { fenced = fence && typeof fence.fenced === 'function' && fence.fenced() === true; } catch { /* duration lease still bounds this tenure */ }
-	if (fenced) {
+	if (_smoothClockFenced(rec)) {
 		_smoothDemote(rec);
 		_smoothReleaseOwner(rec, rec.platform.smooth, epoch);
 		return false;
@@ -1835,9 +1837,12 @@ function _smoothOwnerValid(rec, epoch = rec.ownerEpoch) {
 	return false;
 }
 
+function _smoothLeaseShape(grant) {
+	return grant && _smoothEpoch(grant.epoch) && Number.isSafeInteger(grant.leaseMs) && grant.leaseMs > 0;
+}
+
 function _smoothLease(grant, started) {
-	return grant && _smoothEpoch(grant.epoch) && Number.isSafeInteger(grant.leaseMs) && grant.leaseMs > 0
-		&& started + grant.leaseMs > monotonicNow();
+	return _smoothLeaseShape(grant) && started + grant.leaseMs > monotonicNow();
 }
 
 function _smoothAcceptEpoch(rec, epoch, owner) {
@@ -2031,14 +2036,24 @@ function _smoothAcquire(rec, cluster) {
 		// Register the shared promise before a coordinator callback can reenter.
 		await Promise.resolve();
 		const legacy = cluster.ownershipVersion !== 1;
-		let releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
-		if (legacy && releaseAtStart) {
-			if (!(await _smoothWaitForOperation(releaseAtStart)) || _smoothReleases.get(cluster)?.has(rec.wireTopic)) return false;
+		let releaseAtStart;
+		if (legacy) {
+			releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
+			if (releaseAtStart && (!(await _smoothWaitForOperation(releaseAtStart)) || _smoothReleases.get(cluster)?.has(rec.wireTopic))) return false;
 		}
 		if (_smoothTopics.get(rec.name) !== rec) return false;
-		const heldEpoch = !legacy && _smoothOwnerValid(rec) ? rec.ownerEpoch : null;
-		if (_smoothTopics.get(rec.name) !== rec) return false;
-		if (!legacy) releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
+		let heldEpoch = null;
+		if (legacy) {
+			if (_smoothClockFenced(rec)) {
+				if (rec.owned) _smoothOwnerValid(rec);
+				return false;
+			}
+		} else {
+			heldEpoch = _smoothOwnerValid(rec) ? rec.ownerEpoch : null;
+			if (_smoothTopics.get(rec.name) !== rec) return false;
+			if (_smoothClockFenced(rec)) return false;
+			releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
+		}
 		const started = monotonicNow();
 		let generation = rec.ownerGeneration;
 		let grant;
@@ -2059,16 +2074,24 @@ function _smoothAcquire(rec, cluster) {
 						|| (concurrentRelease && _smoothCompareEpoch(grant.epoch, concurrentRelease.epoch) <= 0)) return false;
 			}
 			if (_smoothTopics.get(rec.name) !== rec || rec.ownerGeneration !== generation) return false;
+			if (_smoothClockFenced(rec)) {
+				if (rec.owned) _smoothOwnerValid(rec);
+				return false;
+			}
 			if (rec.owned && monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
-			if (!_smoothLease(grant, started) || _smoothCompareEpoch(grant.epoch, rec.lastSeenEpoch) < 0
+			const continuing = rec.owned && Boolean(grant) && grant.epoch === rec.ownerEpoch;
+			if (!(continuing ? _smoothLeaseShape(grant) : _smoothLease(grant, started))
+				|| _smoothCompareEpoch(grant.epoch, rec.lastSeenEpoch) < 0
 				|| (!rec.owned && rec.ownerEpoch !== null && _smoothCompareEpoch(grant.epoch, rec.ownerEpoch) <= 0)) {
 				_smoothDemote(rec);
 				return false;
 			}
-			if (rec.ownerEpoch !== grant.epoch || !rec.owned) {
+			if (!continuing) {
 				rec.owned = false;
 				generation = ++rec.ownerGeneration;
 				rec.ownerRenewing = false;
+				rec.pendingWire.clear();
+				rec.pendingJoins.clear();
 				// A reacquisition starts with no queued commands or state from the old
 				// tenure. Reconnecting clients rebind from the persisted snapshot.
 				if (rec.ownerEpoch !== null) {
@@ -2089,19 +2112,25 @@ function _smoothAcquire(rec, cluster) {
 				// pre-v1 so a reload or reacquisition never reuses sequences receivers
 				// already accepted under an epoch.
 				if (rec.eventSeq < _smoothSeqFloor) rec.eventSeq = _smoothSeqFloor;
+				rec.ownerDeadline = started + grant.leaseMs;
+				rec.ownerRenewMs = Math.min(_SMOOTH_RENEW_MS, grant.leaseMs / 3);
+				rec.lastRenew = started - _SMOOTH_RENEW_MS;
+			} else {
+				const nextDeadline = started + grant.leaseMs;
+				if (nextDeadline > rec.ownerDeadline) {
+					rec.ownerDeadline = nextDeadline;
+					rec.ownerRenewMs = Math.min(_SMOOTH_RENEW_MS, grant.leaseMs / 3);
+				}
 			}
-			rec.ownerDeadline = started + grant.leaseMs;
-			rec.ownerRenewMs = Math.min(_SMOOTH_RENEW_MS, grant.leaseMs / 3);
-			rec.lastRenew = started - _SMOOTH_RENEW_MS;
 			if (!_smoothAcceptEpoch(rec, grant.epoch, cluster.instanceId)) { _smoothDemote(rec); return false; }
-			if (rec.cfg.snapshot) {
+			if (!continuing && rec.cfg.snapshot) {
 				// A new tenure is granted but not owned until its snapshot loads. A
 				// pre-v1 relay arriving meanwhile comes from an owner it replaced.
 				rec.ownerLoading = true;
 				try { await _smoothLoadSnapshot(rec, cluster); } finally { rec.ownerLoading = false; }
 			}
 			if (rec.ownerGeneration !== generation || _smoothTopics.get(rec.name) !== rec) return false;
-			if (monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
+			if (_smoothClockFenced(rec) || monotonicNow() >= rec.ownerDeadline) { _smoothDemote(rec); return false; }
 			rec.owned = true;
 			adopted = true;
 			return true;

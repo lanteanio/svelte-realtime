@@ -13,9 +13,11 @@ declare const coordinator: SmoothCluster;
 declare const handlers: SmoothClusterHandlers;
 const lease: SmoothOwnershipLease = { epoch: '9007199254740993', leaseMs: 10000 };
 coordinator.acquireOwner('__smooth:room');
+coordinator.acquireOwner('__smooth:room', undefined);
 coordinator.acquireOwner('__smooth:room', lease.epoch);
 coordinator.acquireOwner('__smooth:room', null);
 const singleArgAcquire: SmoothCluster['acquireOwner'] = async (_topic: string) => lease;
+const heldEpochAcquire: SmoothCluster['acquireOwner'] = async (_topic: string, _heldEpoch?: SmoothOwnershipLease['epoch'] | null) => lease;
 coordinator.renewOwner('__smooth:room', lease.epoch);
 coordinator.relayBroadcast('__smooth:room', 'event', {}, undefined, 0, lease.epoch);
 handlers.onBroadcast('__smooth:room', 'event', {}, undefined, 0, 'owner', lease.epoch);
@@ -29,7 +31,7 @@ coordinator.renewOwner('__smooth:room');
 handlers.onAck('__smooth:room', 'user', { id: 1, state: {}, t: 0 });
 // @ts-expect-error boolean acquisition has no fenced lease
 const unfenced: SmoothCluster['acquireOwner'] = async () => true;
-void numericEpoch; void unfenced; void singleArgAcquire;
+void numericEpoch; void unfenced; void singleArgAcquire; void heldEpochAcquire;
 
 const publicError = new LiveError('LIMIT', 'Limit reached', { params: { count: 3 }, details: ['retry', null] });
 const receivedError = new RpcError('LIMIT', 'Limit reached', { params: { count: 3 } });
