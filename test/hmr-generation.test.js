@@ -1,12 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { live, realtime, __register, __registerGuard, __registerDerived, __registerEffect, __registerAggregate, __registerWebhookOut, __registerCron, setCronPlatform, _clearCron, __directCall, handleRpc, _activateDerived, _prepareHmr, _restoreHmr, _resetLifecycle } from '../src/server.js';
 import { _resolveAllLazy } from '../src/server/lazy.js';
-import { effectRegistry, _effectBySource, _derivedBySource, _aggregateBySource, _webhookOutBySource, cronRegistry } from '../src/server/state.js';
+import { effectRegistry, _effectBySource, _derivedBySource, _aggregateBySource, _webhookOutBySource, _watchedTopics, cronRegistry } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
-afterEach(() => _prepareHmr());
+afterEach(() => { _prepareHmr(); _clearCron(); });
 const context = { user: { id: 'test' } };
 function delayed() {
 	let finish;
@@ -513,6 +513,10 @@ it('re-registering effects, derived streams, aggregates, and outbound webhooks w
 	registerWebhook();
 	registerWebhook();
 	expect(_webhookOutBySource.get('reload:wh-src')?.size).toBe(1);
+	// Re-registering with a different source prunes the abandoned source from _watchedTopics.
+	__registerEffect('reload/eff', live.effect(['reload:eff-src-2'], () => {}));
+	expect(_watchedTopics.has('reload:eff-src')).toBe(false);
+	expect(_watchedTopics.has('reload:eff-src-2')).toBe(true);
 	_prepareHmr();
 	expect(_webhookOutBySource.size).toBe(0);
 });

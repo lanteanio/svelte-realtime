@@ -192,20 +192,28 @@ it('folds pre-listening edits into fresh startup registration and declarations',
 	expect(plugin.load('\0live:__registry', { ssr: true })).toContain('chat/updated');
 });
 
-it('reloads the registry on legacy SSR full-reload events without affecting Kit 3 runnable environments', async () => {
+it('reloads the registry only on graph-wide legacy SSR full-reload events without affecting Kit 3 runnable environments', async () => {
 	const origSend = vi.fn();
 	const ssrHot = { send: origSend };
 	const { plugin, server, runtime, start } = fixture();
 	server.environments = { ssr: { hot: ssrHot } };
 	plugin.configureServer(server);
+	// Calling configureServer a second time must not double-wrap ssrHot.send.
+	plugin.configureServer(server);
 	await start();
 	ssrHot.send({ type: 'custom', event: 'ignored' });
+	// Per-file SSR HMR and public-asset edits carry triggeredBy and must not wipe the live registry.
+	ssrHot.send({ type: 'full-reload', triggeredBy: join(liveDir, 'chat.js') });
+	ssrHot.send({ type: 'full-reload', path: '*', triggeredBy: join(root, 'src', 'routes', '+page.svelte') });
 	await flush();
-	expect(origSend).toHaveBeenCalledTimes(1);
+	expect(origSend).toHaveBeenCalledTimes(3);
 	expect(runtime._prepareHmr).not.toHaveBeenCalled();
+	// Graph-wide SSR resets (e.g. deps optimizer reload) omit triggeredBy and rebind the registry once.
 	ssrHot.send({ type: 'full-reload', path: '*' });
 	await expect.poll(() => runtime._prepareHmr.mock.calls.length).toBe(1);
-	expect(origSend).toHaveBeenCalledTimes(2);
+	ssrHot.send({ type: 'full-reload' });
+	await expect.poll(() => runtime._prepareHmr.mock.calls.length).toBe(2);
+	expect(origSend).toHaveBeenCalledTimes(5);
 	expect(console.log).not.toHaveBeenCalled();
 
 	// Kit 3 runnable SSR environments handle vite:beforeFullReload via import.meta.hot directly.

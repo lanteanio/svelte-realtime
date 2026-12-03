@@ -752,9 +752,9 @@ async function runFixture() {
 			const audit = (await freshRpc('reloadAudit', result => result.ok === true && result.data.effectCalls > fired.data.before)).data;
 			report.reloadAudit = audit;
 			assert.equal(audit.effectCalls - fired.data.before, 1, 'live.effect fired more than once per publish after reloads: ' + JSON.stringify(audit));
-			assert.ok(audit.secSlotCount >= 1, '1-second cron never fired: ' + JSON.stringify(audit));
+			assert.ok(audit.secSlotCount >= 1, '2-second cron never fired: ' + JSON.stringify(audit));
 			assert.ok(audit.minSlotCount >= 1, '1-minute cron never fired: ' + JSON.stringify(audit));
-			assert.equal(audit.maxSecSlot, 1, '1-second cron double-fired in one slot across reloads: ' + JSON.stringify(audit));
+			assert.equal(audit.maxSecSlot, 1, '2-second cron double-fired in one slot across reloads: ' + JSON.stringify(audit));
 			assert.equal(audit.maxMinSlot, 1, '1-minute cron double-fired in one slot across reloads: ' + JSON.stringify(audit));
 		});
 		if (viteMajor === '5') await check('Vite 5 honors the application server alias during dependency resolution', async () => {

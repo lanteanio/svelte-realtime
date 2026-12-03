@@ -17,6 +17,9 @@ import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js'
 
 let _loadVite = () => import('vite');
 
+/** @type {WeakSet<object>} */
+const _wrappedSsrHot = new WeakSet();
+
 /**
  * Test seam for simulating Vite resolution failures during configResolved.
  * @param {(() => Promise<any>) | null} loader
@@ -469,19 +472,22 @@ export default function svelteRealtime(options) {
 				});
 			}
 
-			// On Vite 6+ legacy ssrLoadModule servers (Kit 2), SSR dependency
-			// optimization invalidates the SSR graph via environments.ssr.hot.send
-			// ({ type: 'full-reload' }) without firing handleHotUpdate or
-			// import.meta.hot on the registry module. Rebind the registry so
-			// already-resolved RPC handlers and cron jobs do not stay pinned to
-			// pre-optimization module instances.
+			// On Vite 6+ legacy ssrLoadModule servers (Kit 2), graph-wide SSR
+			// resets (such as SSR dependency optimization or tsconfig changes)
+			// invalidate the SSR graph via environments.ssr.hot.send({ type:
+			// 'full-reload', path: '*' }) without a `triggeredBy` file and without
+			// firing handleHotUpdate or import.meta.hot on the registry module.
+			// Rebind the registry only for graph-wide resets (per-file SSR HMR
+			// payloads carry `triggeredBy` and are handled separately).
 			const ssrHot = !_serverEnvironment(server) ? server.environments?.ssr?.hot : null;
-			if (ssrHot && typeof ssrHot.send === 'function') {
+			if (ssrHot && typeof ssrHot.send === 'function' && !_wrappedSsrHot.has(ssrHot)) {
+				_wrappedSsrHot.add(ssrHot);
 				const origSend = ssrHot.send.bind(ssrHot);
+				/** @param {...any} args */
 				ssrHot.send = (...args) => {
 					const result = origSend(...args);
 					const payload = args[0];
-					if (payload && typeof payload === 'object' && payload.type === 'full-reload' && !registryStarting && existsSync(liveDir)) {
+					if (payload && typeof payload === 'object' && payload.type === 'full-reload' && !payload.triggeredBy && !registryStarting && existsSync(liveDir)) {
 						enqueueRegistry(async () => {
 							await _hmrReloadRegistry(server, liveDir, dir, null);
 						}).catch(reportRegistryFailure);

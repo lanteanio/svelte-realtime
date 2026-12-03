@@ -81,13 +81,16 @@ let _cronPlatformWarnFired = false;
  */
 const _cronLastSlots = new Map();
 
-function _pruneFutureCronSlots() {
+function _pruneCronSlots() {
 	if (_cronLastSlots.size === 0) return;
 	const now = wallEpoch();
 	const secSlot = Math.floor(now / 1000);
 	const minSlot = Math.floor(now / 60000);
 	for (const [k, v] of _cronLastSlots) {
-		if (v.slot > (v.isSixField ? secSlot : minSlot)) _cronLastSlots.delete(k);
+		const currentSlot = v.isSixField ? secSlot : minSlot;
+		if (v.slot > currentSlot || (v.slot < currentSlot && !cronRegistry.has(k))) {
+			_cronLastSlots.delete(k);
+		}
 	}
 }
 
@@ -102,7 +105,7 @@ export function onCronError(handler) {
  * @param {Function} fn
  */
 export function __registerCron(path, fn) {
-	_pruneFutureCronSlots();
+	_pruneCronSlots();
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'cron', path, loader: fn });
 		_ensureCronInterval();
@@ -123,6 +126,24 @@ export function __registerCron(path, fn) {
 	// Upgrade the tick to 1 Hz once any such schedule registers.
 	if (isSixField) _upgradeCronTo1Hz();
 	_ensureCronInterval();
+}
+
+/**
+ * Restore a snapshotted cron entry during HMR rollback, reconciling its
+ * lastSlot against `_cronLastSlots` and re-enabling 1 Hz ticking if needed.
+ * @param {string} path
+ * @param {{ schedule: any[], fn: Function, topic: string, lastSlot: number }} entry
+ */
+export function _restoreCronEntry(path, entry) {
+	_pruneCronSlots();
+	const isSixField = entry.schedule.length === 6;
+	const prior = _cronLastSlots.get(path);
+	const nowSlot = Math.floor(wallEpoch() / (isSixField ? 1000 : 60000));
+	if (prior && prior.isSixField === isSixField && prior.slot <= nowSlot && prior.slot > entry.lastSlot) {
+		entry.lastSlot = prior.slot;
+	}
+	cronRegistry.set(path, entry);
+	if (isSixField) _upgradeCronTo1Hz();
 }
 
 /**
@@ -360,7 +381,7 @@ export function _clearCron(options) {
 	_cronPlatformWarnFired = false;
 	_cronClusterWarnFired = false;
 	if (!options?.preserveSlots) _cronLastSlots.clear();
-	else _pruneFutureCronSlots();
+	else _pruneCronSlots();
 }
 
 /**

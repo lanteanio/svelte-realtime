@@ -4,8 +4,11 @@ import { token } from '../lib/server/environment.js';
 
 const cronSlots = (globalThis.__kitCompatCronSlots ??= { sec: Object.create(null), min: Object.create(null) });
 let scheduledTicks = 0;
-export const scheduled = live.cron('* * * * * *', 'compat:clock', () => {
-	scheduledTicks++;
+export const scheduled = live.cron('* * * * * *', 'compat:clock', () => { scheduledTicks++; });
+// Use a 2-second 6-field schedule for slot collision auditing so a legitimate
+// tick finishing a few ms past a second boundary cannot collide with the next
+// scheduled tick, while any same-slot reload double-fire still records count 2.
+export const biSecondScheduled = live.cron('*/2 * * * * *', 'compat:audit-clock', () => {
 	const slot = String(Math.floor(Date.now() / 1000));
 	cronSlots.sec[slot] = (cronSlots.sec[slot] || 0) + 1;
 });

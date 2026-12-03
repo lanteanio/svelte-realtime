@@ -5624,7 +5624,7 @@ export function _activateDerived(platform: Platform): void;
  * Clear all cron timers and registry entries.
  * Called during HMR to prevent orphan intervals.
  */
-export function _clearCron(): void;
+export function _clearCron(options?: { preserveSlots?: boolean }): void;
 
 /**
  * Run all matching cron jobs for the current minute. Exported for testing.

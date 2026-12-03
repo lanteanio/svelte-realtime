@@ -90,7 +90,7 @@ import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtO
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve } from './server/lazy.js';
 import { validateFunctionTimeout } from './shared/function-timeout.js';
-import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler } from './server/cron-engine.js';
+import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
 export { setOperationalEventSink, emitOperationalEvent } from './shared/diagnostic.js';
 export { sourceGap } from './server/source-gap.js';
@@ -2869,6 +2869,12 @@ live.effect = function effect(...args) { return _effectRegister(...args); };
  * @param {string} path
  * @param {Function} fn
  */
+function _pruneWatchedTopic(src) {
+	if (!_derivedBySource.has(src) && !_effectBySource.has(src) && !_webhookOutBySource.has(src) && !_aggregateBySource.has(src)) {
+		_watchedTopics.delete(src);
+	}
+}
+
 export function __registerEffect(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'effect', path, loader: fn });
@@ -2881,11 +2887,15 @@ export function __registerEffect(path, fn) {
 	const prev = effectRegistry.get(path);
 	if (prev) {
 		if (prev.timer) clearTimer(prev.timer);
+		prev.timer = null;
 		for (const src of prev.sources) {
 			const set = _effectBySource.get(src);
 			if (set) {
 				set.delete(prev);
-				if (set.size === 0) _effectBySource.delete(src);
+				if (set.size === 0) {
+					_effectBySource.delete(src);
+					_pruneWatchedTopic(src);
+				}
 			}
 		}
 	}
@@ -2923,7 +2933,10 @@ export function __registerWebhookOut(path, fn) {
 			const set = _webhookOutBySource.get(src);
 			if (set) {
 				set.delete(prev);
-				if (set.size === 0) _webhookOutBySource.delete(src);
+				if (set.size === 0) {
+					_webhookOutBySource.delete(src);
+					_pruneWatchedTopic(src);
+				}
 			}
 		}
 	}
@@ -3319,13 +3332,17 @@ function _removeAggregateRegistration(path) {
 	_invalidateAggregateGeneration(prev);
 	prev._aggregateBlocked = true;
 	if (prev.timer) clearTimer(prev.timer);
+	prev.timer = null;
 	_clearAggregateTimers(prev);
 	const prevTopic = prev.windowed ? prev.baseTopic : prev.topic;
 	if (prevTopic && _aggregateByTopic.get(prevTopic) === prev) _aggregateByTopic.delete(prevTopic);
 	const prevSet = _aggregateBySource.get(prev.source);
 	if (prevSet) {
 		prevSet.delete(prev);
-		if (prevSet.size === 0) _aggregateBySource.delete(prev.source);
+		if (prevSet.size === 0) {
+			_aggregateBySource.delete(prev.source);
+			_pruneWatchedTopic(prev.source);
+		}
 	}
 	aggregateRegistry.delete(path);
 }
@@ -4723,7 +4740,10 @@ function _removeDerivedRegistration(path) {
 					const set = _derivedBySource.get(src);
 					if (set) {
 						set.delete(inst);
-						if (set.size === 0) _derivedBySource.delete(src);
+						if (set.size === 0) {
+							_derivedBySource.delete(src);
+							_pruneWatchedTopic(src);
+						}
 					}
 				}
 			}
@@ -4738,7 +4758,10 @@ function _removeDerivedRegistration(path) {
 			const set = _derivedBySource.get(src);
 			if (set) {
 				set.delete(prev);
-				if (set.size === 0) _derivedBySource.delete(src);
+				if (set.size === 0) {
+					_derivedBySource.delete(src);
+					_pruneWatchedTopic(src);
+				}
 			}
 		}
 	}
@@ -5013,7 +5036,7 @@ export function _restoreHmr(snap) {
 	for (const [k, v] of snap.guards) guards.set(k, v);
 
 	// Restore cron
-	for (const [k, v] of snap.cron) cronRegistry.set(k, v);
+	for (const [k, v] of snap.cron) _restoreCronEntry(k, v);
 	if (snap.hadCron && (cronRegistry.size > 0 || _lazyQueue.some(entry => entry.type === 'cron'))) _ensureCronInterval();
 
 	// Restore derived (rebuild source maps from entries)
