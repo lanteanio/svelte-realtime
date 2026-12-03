@@ -113,7 +113,14 @@ function adaptExtensionsRegistry(metrics) {
 function useCronMinuteBoundary(onTestFinished) {
 	vi.useFakeTimers({ now: Date.UTC(2026, 0, 1, 0, 0, 59, 990) });
 	installFakeRuntimeClock();
-	onTestFinished(() => { releaseRuntimeClock(); vi.useRealTimers(); });
+	onTestFinished(() => { _clearCron(); releaseRuntimeClock(); vi.useRealTimers(); });
+}
+
+// Pin fake timers mid-minute so manual _tickCron() tests never arm real timers or race a boundary.
+function useCronFakeClock(onTestFinished, now = Date.UTC(2026, 0, 1, 0, 0, 30, 0)) {
+	vi.useFakeTimers({ now });
+	installFakeRuntimeClock();
+	onTestFinished(() => { _clearCron(); releaseRuntimeClock(); vi.useRealTimers(); });
 }
 
 describe('live()', () => {
@@ -2668,7 +2675,8 @@ describe('live.cron()', () => {
 			}
 		});
 
-		it('single-flight: a long-running job does not run concurrently with itself', async () => {
+		it('single-flight: a long-running job does not run concurrently with itself', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let starts = 0;
@@ -2679,23 +2687,21 @@ describe('live.cron()', () => {
 				await releasePromise;
 			}));
 
-			await _tickCron();
-			await new Promise((r) => setTimeout(r, 5));
-			// Second tick fires while the first invocation is still pending.
-			await _tickCron();
-			await new Promise((r) => setTimeout(r, 5));
+			await vi.advanceTimersByTimeAsync(20);
+			// Second minute boundary fires while the first invocation is still pending.
+			await vi.advanceTimersByTimeAsync(60_000);
 
 			expect(starts).toBe(1);
 			release();
-			await new Promise((r) => setTimeout(r, 10));
-			// Third tick AFTER release: the job is no longer in flight; the next
+			await vi.advanceTimersByTimeAsync(10);
+			// Next minute boundary AFTER release: the job is no longer in flight; the next
 			// tick can run it again.
-			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(60_000);
 			expect(starts).toBe(2);
 		});
 
-		it('single-flight: skipped firings do not call the function body', async () => {
+		it('single-flight: skipped firings do not call the function body', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let release;
@@ -2706,16 +2712,14 @@ describe('live.cron()', () => {
 				await releasePromise;
 			}));
 
-			await _tickCron();
-			await new Promise((r) => setTimeout(r, 5));
-			await _tickCron();
-			await _tickCron();
-			await _tickCron();
-			await new Promise((r) => setTimeout(r, 5));
+			await vi.advanceTimersByTimeAsync(20);
+			await vi.advanceTimersByTimeAsync(60_000);
+			await vi.advanceTimersByTimeAsync(60_000);
+			await vi.advanceTimersByTimeAsync(60_000);
 			expect(calls).toBe(1);
 
 			release();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(10);
 		});
 	});
 
@@ -2724,7 +2728,8 @@ describe('live.cron()', () => {
 			_clearCron();
 		});
 
-		it('passes ctx with publish to cron function', async () => {
+		it('passes ctx with publish to cron function', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let receivedCtx = null;
@@ -2732,7 +2737,7 @@ describe('live.cron()', () => {
 				receivedCtx = ctx;
 			});
 			__registerCron('test/ctx-cron', fn);
-			await _tickCron();
+			await vi.advanceTimersByTimeAsync(20);
 			expect(receivedCtx).not.toBeNull();
 			expect(typeof receivedCtx.publish).toBe('function');
 			expect(typeof receivedCtx.throttle).toBe('function');
@@ -2741,22 +2746,23 @@ describe('live.cron()', () => {
 			expect(receivedCtx.platform).toBe(platform);
 		});
 
-		it('auto-publishes return value as set event', async () => {
+		it('auto-publishes return value as set event', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const fn = live.cron('* * * * *', 'auto-topic', async () => {
 				return { count: 42 };
 			});
 			__registerCron('test/auto-publish', fn);
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			const pub = platform.published.find(p => p.topic === 'auto-topic');
 			expect(pub).toBeDefined();
 			expect(pub.event).toBe('set');
 			expect(pub.data).toEqual({ count: 42 });
 		});
 
-		it('skips auto-publish when function returns undefined', async () => {
+		it('skips auto-publish when function returns undefined', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const fn = live.cron('* * * * *', 'skip-topic', async (ctx) => {
@@ -2764,15 +2770,15 @@ describe('live.cron()', () => {
 				// return undefined -> no auto-publish
 			});
 			__registerCron('test/skip-publish', fn);
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			const pubs = platform.published.filter(p => p.topic === 'skip-topic');
 			expect(pubs).toHaveLength(1);
 			expect(pubs[0].event).toBe('deleted');
 			expect(pubs[0].data).toEqual({ id: 1 });
 		});
 
-		it('ctx.publish works for crud-style events', async () => {
+		it('ctx.publish works for crud-style events', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const fn = live.cron('* * * * *', 'boards', async (ctx) => {
@@ -2780,23 +2786,22 @@ describe('live.cron()', () => {
 				ctx.publish('boards', 'deleted', { board_id: 'b' });
 			});
 			__registerCron('test/crud-cron', fn);
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			const pubs = platform.published.filter(p => p.topic === 'boards');
 			expect(pubs).toHaveLength(2);
 			expect(pubs[0]).toEqual({ topic: 'boards', event: 'deleted', data: { board_id: 'a' }, options: undefined });
 			expect(pubs[1]).toEqual({ topic: 'boards', event: 'deleted', data: { board_id: 'b' }, options: undefined });
 		});
 
-		it('backwards compatible - no-arg cron still works', async () => {
+		it('backwards compatible - no-arg cron still works', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const fn = live.cron('* * * * *', 'compat-topic', async () => {
 				return 'hello';
 			});
 			__registerCron('test/compat', fn);
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			const pub = platform.published.find(p => p.topic === 'compat-topic');
 			expect(pub).toBeDefined();
 			expect(pub.event).toBe('set');
@@ -2810,83 +2815,86 @@ describe('live.cron()', () => {
 			resetRuntimeEnv();
 		});
 
-		it('reads UTC date parts when the effective timezone is pinned to UTC', async () => {
+		it('reads UTC date parts when the effective timezone is pinned to UTC', async ({ onTestFinished }) => {
+			// Fixed epoch-ms: 2026-01-15T23:30:00Z. Clock pinned, tz pinned to UTC.
+			const ref = Date.UTC(2026, 0, 15, 23, 30, 0);
+			useCronFakeClock(onTestFinished, ref);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			// sec 0, min 30, hour 23. The reference instant below is 23:30:00 UTC.
+			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'UTC' });
 			__registerCron('tz/utc', live.cron('0 30 23 * * *', 'utc-marker', async () => { runs++; }));
 
-			// Fixed epoch-ms: 2026-01-15T23:30:00Z. Clock pinned, tz pinned to UTC.
-			const ref = Date.UTC(2026, 0, 15, 23, 30, 0);
-			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'UTC' });
-
 			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(0);
 			expect(runs).toBe(1);
 		});
 
-		it('does not fire when the pinned timezone shifts the hour out of the match', async () => {
+		it('does not fire when the pinned timezone shifts the hour out of the match', async ({ onTestFinished }) => {
+			// 2026-01-15T23:30:00Z is 2026-01-16T08:30 in Asia/Tokyo (UTC+9, no
+			// DST), so the local hour is 8, not 23 - the schedule must not match.
+			const ref = Date.UTC(2026, 0, 15, 23, 30, 0);
+			useCronFakeClock(onTestFinished, ref);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			// Same schedule, hour 23.
+			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'Asia/Tokyo' });
 			__registerCron('tz/tokyo', live.cron('0 30 23 * * *', 'tokyo-marker', async () => { runs++; }));
 
-			// 2026-01-15T23:30:00Z is 2026-01-16T08:30 in Asia/Tokyo (UTC+9, no
-			// DST), so the local hour is 8, not 23 - the schedule must not match.
-			const ref = Date.UTC(2026, 0, 15, 23, 30, 0);
-			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'Asia/Tokyo' });
-
 			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(0);
 			expect(runs).toBe(0);
 
 			// And the SAME instant fires under a zone where the local hour is 23.
 			let utcRuns = 0;
 			_clearCron();
-			__registerCron('tz/utc-same-instant', live.cron('0 30 23 * * *', 'utc-marker-2', async () => { utcRuns++; }));
 			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'UTC' });
+			__registerCron('tz/utc-same-instant', live.cron('0 30 23 * * *', 'utc-marker-2', async () => { utcRuns++; }));
 			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(0);
 			expect(utcRuns).toBe(1);
 		});
 
-		it('matches the weekday in the pinned timezone', async () => {
-			const platform = mockPlatform();
-			setCronPlatform(platform);
+		it('matches the weekday in the pinned timezone', async ({ onTestFinished }) => {
 			// 2026-01-15 is a Thursday (weekday 4) in UTC. Same instant late in
 			// the UTC day rolls to Friday (weekday 5) in a far-east zone.
 			const ref = Date.UTC(2026, 0, 15, 23, 30, 0);
+			useCronFakeClock(onTestFinished, ref);
+			const platform = mockPlatform();
+			setCronPlatform(platform);
 
 			let thuRuns = 0;
-			__registerCron('tz/thursday', live.cron('0 30 23 * * 4', 'thu-marker', async () => { thuRuns++; }));
 			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'UTC' });
+			__registerCron('tz/thursday', live.cron('0 30 23 * * 4', 'thu-marker', async () => { thuRuns++; }));
 			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(0);
 			expect(thuRuns).toBe(1);
 
 			// In Asia/Tokyo the same instant is Friday 08:30; a Thursday-only
 			// schedule must not fire (and the hour no longer matches either).
 			let tokyoRuns = 0;
 			_clearCron();
-			__registerCron('tz/thursday-tokyo', live.cron('0 30 8 * * 4', 'thu-tokyo', async () => { tokyoRuns++; }));
 			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'Asia/Tokyo' });
+			__registerCron('tz/thursday-tokyo', live.cron('0 30 8 * * 4', 'thu-tokyo', async () => { tokyoRuns++; }));
 			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(0);
 			expect(tokyoRuns).toBe(0); // Friday in Tokyo, schedule asks for Thursday
 
 			// Friday in Tokyo fires a Friday-targeted schedule at the local hour.
 			let friRuns = 0;
 			_clearCron();
-			__registerCron('tz/friday-tokyo', live.cron('0 30 8 * * 5', 'fri-tokyo', async () => { friRuns++; }));
 			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref }, tz: 'Asia/Tokyo' });
+			__registerCron('tz/friday-tokyo', live.cron('0 30 8 * * 5', 'fri-tokyo', async () => { friRuns++; }));
 			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(0);
 			expect(friRuns).toBe(1);
 		});
 
-		it('default (no pinned timezone) matches the host system zone', async () => {
+		it('default (no pinned timezone) matches the host system zone', async ({ onTestFinished }) => {
+			const ref = Date.UTC(2026, 5, 15, 12, 34, 56);
+			useCronFakeClock(onTestFinished, ref);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
@@ -2895,7 +2903,6 @@ describe('live.cron()', () => {
 			// behavior production has always had. Derive the local parts of a
 			// fixed instant via Intl in the system zone and build a 6-field
 			// schedule that targets exactly those parts.
-			const ref = Date.UTC(2026, 5, 15, 12, 34, 56);
 			const sysFmt = new Intl.DateTimeFormat('en-US', {
 				hour: 'numeric', minute: 'numeric', second: 'numeric',
 				day: 'numeric', month: 'numeric', hour12: false
@@ -2904,12 +2911,12 @@ describe('live.cron()', () => {
 			const part = (k) => Number(parts.find((p) => p.type === k)?.value);
 			let h = part('hour'); if (h === 24) h = 0;
 			const schedule = `${part('second')} ${part('minute')} ${h} ${part('day')} ${part('month')} *`;
-			__registerCron('tz/system-default', live.cron(schedule, 'sys-marker', async () => { runs++; }));
-
 			// Pin only the clock; leave tz unset so effectiveTimeZone() is undefined.
 			setRuntimeEnv({ clock: { now: () => ref, monotonic: () => ref } });
+			__registerCron('tz/system-default', live.cron(schedule, 'sys-marker', async () => { runs++; }));
+
 			await _tickCron();
-			await new Promise((r) => setTimeout(r, 10));
+			await vi.advanceTimersByTimeAsync(0);
 			expect(runs).toBe(1);
 		});
 	});
@@ -2926,10 +2933,14 @@ describe('live.cron()', () => {
 			// missing-platform path. setCronPlatform(null) is the public
 			// reset.
 			setCronPlatform(null);
+			vi.useFakeTimers({ now: Date.UTC(2026, 0, 1, 0, 0, 30, 0) });
+			installFakeRuntimeClock();
 		});
 
 		afterEach(() => {
 			_clearCron();
+			releaseRuntimeClock();
+			vi.useRealTimers();
 			vi.restoreAllMocks();
 		});
 
@@ -2945,7 +2956,7 @@ describe('live.cron()', () => {
 			await _tickCron();
 			// Async job invocation is fire-and-forget inside _tickCron, so
 			// give the microtask queue a chance to drain before counting.
-			await new Promise(r => setTimeout(r, 30));
+			await vi.advanceTimersByTimeAsync(30);
 			const platformWarnings = warnSpy.mock.calls.filter(args =>
 				typeof args[0] === 'string' && args[0].includes('Cron registered but no platform captured')
 			);
@@ -2956,7 +2967,7 @@ describe('live.cron()', () => {
 			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			__registerCron('test/init-hint', live.cron('* * * * *', 'init-hint-topic', async () => {}));
 			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			const msg = warnSpy.mock.calls.find(args =>
 				typeof args[0] === 'string' && args[0].includes('Cron registered but no platform captured')
 			)?.[0];
@@ -2970,14 +2981,14 @@ describe('live.cron()', () => {
 			const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 			__registerCron('test/round-1', live.cron('* * * * *', 't1', async () => {}));
 			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(warnSpy.mock.calls.filter(args =>
 				typeof args[0] === 'string' && args[0].includes('no platform captured')
 			).length).toBe(1);
 			_clearCron();
 			__registerCron('test/round-2', live.cron('* * * * *', 't2', async () => {}));
 			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			// Fresh round, so warn-once is re-armed and we should see another single line.
 			expect(warnSpy.mock.calls.filter(args =>
 				typeof args[0] === 'string' && args[0].includes('no platform captured')
@@ -2993,19 +3004,19 @@ describe('live.cron()', () => {
 
 			// No platform: warns once.
 			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(countWarns()).toBe(1);
 
 			// Same tick, no platform still: deduped, count unchanged.
 			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(countWarns()).toBe(1);
 
 			// Capture a platform (re-arms the flag as a side effect, but
 			// that does not fire a warning because platform is set).
 			setCronPlatform(mockPlatform());
 			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(countWarns()).toBe(1);
 
 			// Drop platform via the public setter (defensive future case --
@@ -3013,7 +3024,7 @@ describe('live.cron()', () => {
 			// re-armed flag means the user gets a fresh single warning).
 			setCronPlatform(null);
 			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(countWarns()).toBe(2);
 		});
 	});
@@ -3028,67 +3039,65 @@ describe('live.cron()', () => {
 			configureCron({ leader: null });
 		});
 
-		it('default (no leader) fires every job on every worker', async () => {
+		it('default (no leader) fires every job on every worker', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			__registerCron('test/no-leader', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(1);
 		});
 
-		it('leader returning false skips the entire tick (no jobs fire)', async () => {
+		it('leader returning false skips the entire tick (no jobs fire)', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			configureCron({ leader: () => false });
 			__registerCron('test/follower', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(0);
 		});
 
-		it('leader returning true fires jobs as normal', async () => {
+		it('leader returning true fires jobs as normal', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			configureCron({ leader: () => true });
 			__registerCron('test/leader', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(1);
 		});
 
-		it('leader is consulted on every tick (mid-process leadership change)', async () => {
+		it('leader is consulted on every tick (mid-process leadership change)', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			let amLeader = false;
 			configureCron({ leader: () => amLeader });
 			__registerCron('test/flip', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(0);
 			amLeader = true;
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(60_000);
 			expect(runs).toBe(1);
 			amLeader = false;
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(60_000);
 			expect(runs).toBe(1);
 		});
 
-		it('throwing leader is fail-closed (no fires + error logged)', async () => {
+		it('throwing leader is fail-closed (no fires + error logged)', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			configureCron({ leader: () => { throw new Error('redis down'); } });
 			__registerCron('test/throwing-leader', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(0);
 			expect(errSpy.mock.calls.some(args =>
 				typeof args[0] === 'string' && args[0].includes('configureCron leader function threw')
@@ -3096,15 +3105,15 @@ describe('live.cron()', () => {
 			errSpy.mockRestore();
 		});
 
-		it('non-boolean falsy return is treated as "not leader"', async () => {
+		it('non-boolean falsy return is treated as "not leader"', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			// e.g. a leader that returns undefined while initializing
 			configureCron({ leader: () => undefined });
 			__registerCron('test/undef-leader', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(0);
 		});
 
@@ -3120,15 +3129,15 @@ describe('live.cron()', () => {
 			expect(runs).toBe(1);
 		});
 
-		it('configureCron(null) clears the gate', async () => {
+		it('configureCron(null) clears the gate', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			let runs = 0;
 			configureCron({ leader: () => false });
 			configureCron(null);
 			__registerCron('test/null-config', live.cron('* * * * *', 't', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 			expect(runs).toBe(1);
 		});
 
@@ -3176,15 +3185,15 @@ describe('live.cron()', () => {
 			};
 		};
 
-		it('cron fire publishes through bus.wrap(platform) when a bus is configured', async () => {
+		it('cron fire publishes through bus.wrap(platform) when a bus is configured', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const bus = makeMockBus();
 			configureCron({ leader: () => true, bus });
 
 			__registerCron('test/bus', live.cron('* * * * *', 't:bus', async () => ({ count: 5 })));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 
 			// The auto-publish (return value) routed through bus.wrap, so
 			// the bus saw the relay AND the underlying platform saw the
@@ -3194,7 +3203,8 @@ describe('live.cron()', () => {
 			expect(platform.published.find(p => p.topic === 't:bus')).toBeDefined();
 		});
 
-		it('cron handler ctx.publish routes through the wrapped platform', async () => {
+		it('cron handler ctx.publish routes through the wrapped platform', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const bus = makeMockBus();
@@ -3204,8 +3214,7 @@ describe('live.cron()', () => {
 				ctx.publish('t:bus-ctx', 'tick', { ms: 123 });
 				// Returning undefined skips auto-publish.
 			}));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 
 			// ctx.publish flowed through bus.wrap, so the bus recorded
 			// the cluster-relay envelope.
@@ -3216,21 +3225,22 @@ describe('live.cron()', () => {
 			expect(platform.published.find(p => p.event === 'tick')).toBeDefined();
 		});
 
-		it('without a bus, cron publishes go to platform directly (no wrap)', async () => {
+		it('without a bus, cron publishes go to platform directly (no wrap)', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			configureCron({ leader: () => true });
 
 			__registerCron('test/no-bus', live.cron('* * * * *', 't:no-bus', async () => ({ ok: true })));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 
 			// No bus -> no bus-recorded publishes. Platform got the publish
 			// directly.
 			expect(platform.published.find(p => p.topic === 't:no-bus')).toBeDefined();
 		});
 
-		it('configureCron({ bus: null }) clears the bus (reverts to direct platform)', async () => {
+		it('configureCron({ bus: null }) clears the bus (reverts to direct platform)', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const bus = makeMockBus();
@@ -3238,14 +3248,14 @@ describe('live.cron()', () => {
 			configureCron({ bus: null });
 
 			__registerCron('test/bus-cleared', live.cron('* * * * *', 't:bus-cleared', async () => ({ x: 1 })));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 
 			expect(bus.wrappedPublishes.length).toBe(0);
 			expect(platform.published.find(p => p.topic === 't:bus-cleared')).toBeDefined();
 		});
 
-		it('configureCron(null) clears both leader and bus', async () => {
+		it('configureCron(null) clears both leader and bus', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const bus = makeMockBus();
@@ -3254,8 +3264,7 @@ describe('live.cron()', () => {
 
 			let runs = 0;
 			__registerCron('test/clear-all', live.cron('* * * * *', 't:clear-all', async () => { runs++; }));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 
 			// Leader cleared -> back to "every worker fires" -> ran.
 			expect(runs).toBe(1);
@@ -3331,7 +3340,8 @@ describe('live.cron()', () => {
 				.toThrow('bus must expose a .wrap(platform) method or be null');
 		});
 
-		it('accepts configureCron({ bus }) with no leader (every worker fires + relays)', async () => {
+		it('accepts configureCron({ bus }) with no leader (every worker fires + relays)', async ({ onTestFinished }) => {
+			useCronMinuteBoundary(onTestFinished);
 			const platform = mockPlatform();
 			setCronPlatform(platform);
 			const bus = makeMockBus();
@@ -3339,8 +3349,7 @@ describe('live.cron()', () => {
 			configureCron({ bus });
 
 			__registerCron('test/bus-only', live.cron('* * * * *', 't:bus-only', async () => ({ y: 2 })));
-			await _tickCron();
-			await new Promise(r => setTimeout(r, 20));
+			await vi.advanceTimersByTimeAsync(20);
 
 			expect(bus.wrappedPublishes.length).toBe(1);
 			expect(bus.wrappedPublishes[0]).toMatchObject({ topic: 't:bus-only', event: 'set' });
@@ -3354,7 +3363,8 @@ describe('ctx.hlc (hybrid logical clock forwarding)', () => {
 		resetRuntimeEnv();
 	});
 
-	it('forwards platform.hlc when the adapter platform projects one', async () => {
+	it('forwards platform.hlc when the adapter platform projects one', async ({ onTestFinished }) => {
+		useCronMinuteBoundary(onTestFinished);
 		const platform = mockPlatform();
 		// A platform that projects its own hlc - the ctx must use it verbatim.
 		const stamp = { wall: 1717, logical: 4, nodeId: 'worker-7' };
@@ -3363,8 +3373,7 @@ describe('ctx.hlc (hybrid logical clock forwarding)', () => {
 
 		let captured = null;
 		__registerCron('hlc/forward', live.cron('* * * * *', 'hlc-fwd', async (ctx) => { captured = ctx; }));
-		await _tickCron();
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.advanceTimersByTimeAsync(20);
 
 		expect(captured).not.toBeNull();
 		expect(typeof captured.hlc).toBe('function');
@@ -3372,20 +3381,21 @@ describe('ctx.hlc (hybrid logical clock forwarding)', () => {
 		expect(captured.hlc()).toEqual(stamp);
 	});
 
-	it('falls back to a runtime-backed local hlc when the platform has none', async () => {
+	it('falls back to a runtime-backed local hlc when the platform has none', async ({ onTestFinished }) => {
+		// Pin the runtime clock so the fallback wall component is deterministic.
+		let clock = 9000;
+		useCronFakeClock(onTestFinished, clock);
 		// mockPlatform projects no hlc, so the ctx must supply the fallback.
 		const platform = mockPlatform();
 		expect(platform.hlc).toBeUndefined();
 		setCronPlatform(platform);
 
-		// Pin the runtime clock so the fallback wall component is deterministic.
-		let clock = 9000;
 		setRuntimeEnv({ clock: { now: () => clock, monotonic: () => clock } });
 
 		let captured = null;
 		__registerCron('hlc/fallback', live.cron('* * * * *', 'hlc-fb', async (ctx) => { captured = ctx; }));
 		await _tickCron();
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.advanceTimersByTimeAsync(10);
 
 		expect(captured).not.toBeNull();
 		expect(typeof captured.hlc).toBe('function');
@@ -3781,7 +3791,8 @@ describe('realtime() factory', () => {
 		expect(relayed.data).toEqual({ id: 42 });
 	});
 
-	it('end-to-end: cron tick on the leader relays through the bus', async () => {
+	it('end-to-end: cron tick on the leader relays through the bus', async ({ onTestFinished }) => {
+		useCronMinuteBoundary(onTestFinished);
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus, leader: () => true });
 
@@ -3789,8 +3800,7 @@ describe('realtime() factory', () => {
 		hooks.init({ platform });
 
 		__registerCron('test/e2e-cron', live.cron('* * * * *', 'cron-e2e-topic', async () => ({ tick: 1 })));
-		await _tickCron();
-		await new Promise((r) => setTimeout(r, 20));
+		await vi.advanceTimersByTimeAsync(20);
 
 		const relayed = bus.relays.find((r) => r.topic === 'cron-e2e-topic');
 		expect(relayed).toBeDefined();
@@ -4000,7 +4010,8 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		expect(relays.length).toBe(1);
 	});
 
-	it('pure-cron path (no _activateDerived) still relays exactly once', async () => {
+	it('pure-cron path (no _activateDerived) still relays exactly once', async ({ onTestFinished }) => {
+		useCronMinuteBoundary(onTestFinished);
 		// `setCronPlatform(platform)` calls `_ensureWrap` internally, so
 		// the cron tick's `_cronPlatform.publish` is `derivedPublish` and
 		// the single relay site handles cluster routing.
@@ -4010,8 +4021,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		configureCron({ leader: () => true, bus });
 
 		__registerCron('pure/cron', live.cron('* * * * *', 'pure-cron-topic', async () => ({ y: 7 })));
-		await _tickCron();
-		await new Promise((r) => setTimeout(r, 20));
+		await vi.advanceTimersByTimeAsync(20);
 
 		const relays = bus.relays.filter((r) => r.topic === 'pure-cron-topic');
 		expect(relays.length).toBe(1);
@@ -10070,7 +10080,8 @@ describe('live.metrics() <-> svelte-adapter-uws-extensions/prometheus', () => {
 		expect(output).toContain('code="UNAUTHORIZED"');
 	});
 
-	it('records cron counter via the shim when a cron job runs', async () => {
+	it('records cron counter via the shim when a cron job runs', async ({ onTestFinished }) => {
+		useCronMinuteBoundary(onTestFinished);
 		_clearCron();
 		const metrics = createMetrics();
 		live.metrics(adaptExtensionsRegistry(metrics));
@@ -10079,15 +10090,12 @@ describe('live.metrics() <-> svelte-adapter-uws-extensions/prometheus', () => {
 		setCronPlatform(platform);
 		const cronFn = live.cron('* * * * *', 'integ-cron-topic', async () => ({ ok: true }));
 		__registerCron('integ/cron-job', cronFn);
-		await _tickCron();
-		await new Promise((r) => setTimeout(r, 20));
+		await vi.advanceTimersByTimeAsync(20);
 
 		const output = metrics.serialize();
 		expect(output).toContain('# TYPE svelte_realtime_cron_total counter');
 		expect(output).toContain('path="integ/cron-job"');
 		expect(output).toContain('status="ok"');
-
-		_clearCron();
 	});
 });
 
@@ -10505,8 +10513,12 @@ describe('cron field validation', () => {
 	});
 
 	it('accepts valid cron expressions', () => {
-		expect(() => __registerCron('cron/valid', live.cron('*/5 0-12 1,15 1-6 0', 'ok', async () => {})))
-			.not.toThrow();
+		try {
+			expect(() => __registerCron('cron/valid', live.cron('*/5 0-12 1,15 1-6 0', 'ok', async () => {})))
+				.not.toThrow();
+		} finally {
+			_clearCron();
+		}
 	});
 });
 
@@ -12654,7 +12666,8 @@ describe('auto-replay routing', () => {
 		expect(platform.published.length).toBeGreaterThan(0);
 	});
 
-	it('cron auto-publish to a replay-eligible topic also auto-routes', async () => {
+	it('cron auto-publish to a replay-eligible topic also auto-routes', async ({ onTestFinished }) => {
+		useCronMinuteBoundary(onTestFinished);
 		_clearCron();
 		const platform = mockPlatform();
 		platform.replay = fakeReplay();
@@ -12665,9 +12678,8 @@ describe('auto-replay routing', () => {
 		const cronFn = live.cron('* * * * *', 'cron-auto/topic', async () => ({ value: 42 }));
 		__registerCron('cron-auto/cron', cronFn);
 
-		// Tick the cron; the captured platform is wired and the topic is registered.
-		await _tickCron(new Date(Date.UTC(2026, 0, 1, 0, 0, 0)));
-		await new Promise((r) => setTimeout(r, 10));
+		// Cross the forced minute boundary; the captured platform is wired and the topic is registered.
+		await vi.advanceTimersByTimeAsync(20);
 
 		expect(platform.replay.calls).toEqual([
 			{ topic: 'cron-auto/topic', event: 'set', data: { value: 42 } }
@@ -12678,7 +12690,8 @@ describe('auto-replay routing', () => {
 		]);
 	});
 
-	it('cron auto-publish to a NON-replay-eligible topic uses bare platform.publish', async () => {
+	it('cron auto-publish to a NON-replay-eligible topic uses bare platform.publish', async ({ onTestFinished }) => {
+		useCronMinuteBoundary(onTestFinished);
 		_clearCron();
 		const platform = mockPlatform();
 		platform.replay = fakeReplay();
@@ -12687,8 +12700,7 @@ describe('auto-replay routing', () => {
 		const cronFn = live.cron('* * * * *', 'cron-bare/topic', async () => ({ value: 1 }));
 		__registerCron('cron-bare/cron', cronFn);
 
-		await _tickCron(new Date(Date.UTC(2026, 0, 1, 0, 0, 0)));
-		await new Promise((r) => setTimeout(r, 10));
+		await vi.advanceTimersByTimeAsync(20);
 
 		expect(platform.replay.calls).toEqual([]);
 		expect(platform.published.length).toBe(1);
