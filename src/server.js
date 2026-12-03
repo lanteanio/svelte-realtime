@@ -88,7 +88,8 @@ import { _afterPublish, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from 
 import { _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtDeclRegistrations, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve } from './server/lazy.js';
+import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
+export { _beginHmrReload };
 import { validateFunctionTimeout } from './shared/function-timeout.js';
 import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
@@ -127,7 +128,7 @@ import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
 import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
-installDispatch({ isLazyResolved: _isLazyResolved, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyInitTransform });
+installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyInitTransform });
 export { _resetUploadAutoDiscovery };
 export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning };
 export { _crdtLoadError, _setCrdtRuntime, _resetCrdt };
@@ -1523,6 +1524,7 @@ async function _loadLazy(entry) {
  * @returns {Promise<Function | null>}
  */
 async function _resolveRegistryEntry(path) {
+	if (_isHmrReloading()) await _waitForHmrReload();
 	const entry = registry.get(path);
 	if (!entry) return null;
 	if (!/** @type {any} */ (entry).__lazy) return entry;

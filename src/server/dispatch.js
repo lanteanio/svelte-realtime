@@ -171,9 +171,10 @@ function _withFailureRequestId(result, requestId) {
 
 // Seam: stateful staying machinery (subscription bookkeeping, registry/guard/lazy
 // resolvers, middleware, shared validators), injected once by server.js at init.
-let _isLazyResolved, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _hasMiddleware, _validate, _callTopicFn, _applyInitTransform;
+let _isLazyResolved, _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _hasMiddleware, _validate, _callTopicFn, _applyInitTransform;
 export function installDispatch(seams) {
 	_isLazyResolved = seams.isLazyResolved;
+	_isHmrReloading = seams.isHmrReloading;
 	_trackStreamSub = seams.trackStreamSub;
 	_rollbackStreamSubscribe = seams.rollbackStreamSubscribe;
 	_streamReleaseGeneration = seams.streamReleaseGeneration;
@@ -655,6 +656,9 @@ export async function _runGuard(guardFn, ctx) {
  * @returns {{ ok: false, code: string, error: string }}
  */
 export function _unknownPathReply(ws, path) {
+	if (_isHmrReloading && _isHmrReloading()) {
+		return { ok: false, code: 'UNAVAILABLE', error: 'Live handlers are reloading; retry' };
+	}
 	if (_IS_DEV) {
 		console.warn(formatDiagnostic({
 			source: 'svelte-realtime',
@@ -1827,8 +1831,9 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		// Fold the unregistered (client-controlled) path to a bounded label - an
 		// unauthenticated caller must not be able to allocate a metric series per
 		// distinct unknown path. See metrics.js for the length backstop.
-		_recordRpcMetrics('__unknown__', 'NOT_FOUND', _metricsStart);
-		return { id, ..._unknownPathReply(ws, path) };
+		const reply = _unknownPathReply(ws, path);
+		_recordRpcMetrics('__unknown__', reply.code === 'UNAVAILABLE' ? 'UNAVAILABLE' : 'NOT_FOUND', _metricsStart);
+		return { id, ...reply };
 	}
 
 	// Occupancy admission: a call that cannot start waits in the bounded queue
@@ -2098,8 +2103,9 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 		// Fold the unregistered (client-controlled) path to a bounded label - an
 		// unauthenticated caller must not be able to allocate a metric series per
 		// distinct unknown path. See metrics.js for the length backstop.
-		_recordRpcMetrics('__unknown__', 'NOT_FOUND', _metricsStart);
-		_respond(ws, platform, id, _unknownPathReply(ws, path), requestId, path);
+		const reply = _unknownPathReply(ws, path);
+		_recordRpcMetrics('__unknown__', reply.code === 'UNAVAILABLE' ? 'UNAVAILABLE' : 'NOT_FOUND', _metricsStart);
+		_respond(ws, platform, id, reply, requestId, path);
 		return;
 	}
 
@@ -2387,6 +2393,9 @@ async function _runDirectCall(path, args, platform, options, execution) {
 	const registrationRevision = state.registrationRevision;
 	const fn = await _resolveRegistryEntry(path);
 	if (!fn) {
+		if (_isHmrReloading && _isHmrReloading()) {
+			throw new LiveError('UNAVAILABLE', 'Live handlers are reloading; retry');
+		}
 		throw new LiveError('NOT_FOUND', `Live function '${path}' not found`);
 	}
 

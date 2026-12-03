@@ -1,6 +1,7 @@
 // @ts-check
 import { _lazyQueue } from './state.js';
 import { _validSegmentRe } from './validate.js';
+import { setTimer, clearTimer } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
@@ -24,6 +25,62 @@ let _lazyGeneration = 0;
 /** @type {{ queue: any[], index: number, promise: Promise<any> | null } | null} */
 let _activeQueue = null;
 
+/** Default safety bound on holding incoming calls while a dev HMR reload awaits Vite. */
+const _HMR_RELOAD_HOLD_MS = 10000;
+/** @type {{ promise: Promise<void>, resolve: () => void, timer: any, timedOut: boolean, done: boolean } | null} */
+let _hmrReload = null;
+
+/**
+ * Mark an asynchronous development HMR reload in progress. Incoming RPCs,
+ * direct loads, uploads, and scheduled ticks await the reload barrier before
+ * inspecting the cleared registry so they observe the reloaded (or restored)
+ * handlers rather than a transient empty registry.
+ * @param {number} [timeoutMs]
+ * @returns {() => void}
+ */
+export function _beginHmrReload(timeoutMs = _HMR_RELOAD_HOLD_MS) {
+	_lazyResolved = false;
+	/** @type {() => void} */
+	let resolve;
+	const promise = new Promise(r => { resolve = r; });
+	const entry = { promise, resolve: /** @type {() => void} */ (resolve), timer: null, timedOut: false, done: false };
+	if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+		entry.timer = setTimer(() => {
+			if (entry.done) return;
+			entry.timedOut = true;
+			entry.timer = null;
+			entry.resolve();
+		}, timeoutMs);
+		if (entry.timer && typeof entry.timer.unref === 'function') entry.timer.unref();
+	}
+	const previous = _hmrReload;
+	_hmrReload = entry;
+	if (previous && !previous.done) {
+		if (previous.timer !== null) { clearTimer(previous.timer); previous.timer = null; }
+		previous.resolve();
+	}
+	return function finishHmrReload() {
+		if (entry.done) return;
+		entry.done = true;
+		if (entry.timer !== null) { clearTimer(entry.timer); entry.timer = null; }
+		if (_hmrReload === entry) _hmrReload = null;
+		entry.resolve();
+	};
+}
+
+/** True while an asynchronous development HMR reload has not yet committed or rolled back. */
+export function _isHmrReloading() { return _hmrReload !== null; }
+
+/** Wait for any active development HMR reload to settle (or hit its safety bound). */
+export async function _waitForHmrReload() {
+	while (_hmrReload !== null) {
+		const current = _hmrReload;
+		if (current.timedOut) return;
+		await current.promise;
+		if (_hmrReload === current && current.timedOut) return;
+	}
+}
+
 /** Add a declaration even when a request drained the queue during an HMR import.
  * Replaces any queued entry for the same `(type, path)` so a second registry
  * evaluation before draining cannot register the same job or effect twice.
@@ -41,10 +98,14 @@ export function _queueLazy(entry) {
  * Concurrent callers await one drain. A later registration starts a new drain.
  */
 export async function _resolveAllLazy() {
+	if (_hmrReload !== null) {
+		await _waitForHmrReload();
+		if (_hmrReload !== null) return;
+	}
 	if (_lazyResolved) return;
 	if (_lazyInitPromise) {
 		await _lazyInitPromise;
-		if (!_lazyResolved) return _resolveAllLazy();
+		if (!_isLazyResolved()) return _resolveAllLazy();
 		return;
 	}
 	if (_lazyQueue.length === 0) { _lazyResolved = true; return; }
@@ -132,7 +193,7 @@ export async function _resolveAllLazy() {
 	});
 	_lazyInitPromise = loading;
 	await loading;
-	if (!_lazyResolved) return _resolveAllLazy();
+	if (!_isLazyResolved()) return _resolveAllLazy();
 }
 
 /** @type {(() => void) | null} Hook run once the lazy queue has fully drained. */
@@ -147,7 +208,7 @@ export function _setAfterLazyResolve(fn) {
 }
 
 /** Live read of the lazy-resolved flag - the staying RPC / cron paths gate on it. */
-export function _isLazyResolved() { return _lazyResolved; }
+export function _isLazyResolved() { return _lazyResolved && _hmrReload === null; }
 
 /** Capture queued declarations and the uncommitted tail of an active drain. */
 export function _snapshotLazyQueue() {
