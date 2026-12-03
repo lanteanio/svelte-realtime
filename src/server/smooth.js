@@ -2031,22 +2031,25 @@ function _smoothAcquire(rec, cluster) {
 		// Register the shared promise before a coordinator callback can reenter.
 		await Promise.resolve();
 		const legacy = cluster.ownershipVersion !== 1;
-		const releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
+		let releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
 		if (legacy && releaseAtStart) {
 			if (!(await _smoothWaitForOperation(releaseAtStart)) || _smoothReleases.get(cluster)?.has(rec.wireTopic)) return false;
 		}
 		if (_smoothTopics.get(rec.name) !== rec) return false;
+		const heldEpoch = !legacy && _smoothOwnerValid(rec) ? rec.ownerEpoch : null;
+		if (_smoothTopics.get(rec.name) !== rec) return false;
+		if (!legacy) releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
 		const started = monotonicNow();
 		let generation = rec.ownerGeneration;
 		let grant;
-		if (cluster.ownershipVersion !== 1) {
+		if (legacy) {
 			try { grant = await _smoothPreV1Grant(rec, cluster, 'acquireOwner', null); } catch (err) {
 				// A refused answer ends a tenure as a false one does.
 				if (_smoothTopics.get(rec.name) === rec && rec.ownerGeneration === generation) _smoothDemote(rec);
 				throw err;
 			}
 		} else {
-			try { grant = await cluster.acquireOwner(rec.wireTopic); } catch { grant = null; }
+			try { grant = await cluster.acquireOwner(rec.wireTopic, heldEpoch); } catch { grant = null; }
 		}
 		let adopted = false;
 		try {

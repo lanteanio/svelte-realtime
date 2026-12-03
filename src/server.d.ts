@@ -3961,7 +3961,7 @@ export interface SmoothClusterHandlers {
 export interface SmoothCluster {
 	readonly ownershipVersion: 1;
 	readonly instanceId: string;
-	acquireOwner(topic: string): Promise<SmoothOwnershipLease | null>;
+	acquireOwner(topic: string, heldEpoch?: SmoothOwnershipEpoch | null): Promise<SmoothOwnershipLease | null>;
 	renewOwner(topic: string, epoch: SmoothOwnershipEpoch): Promise<SmoothOwnershipLease | null>;
 	releaseOwner(topic: string, epoch: SmoothOwnershipEpoch): void | Promise<unknown>;
 	onMessage(handlers: SmoothClusterHandlers): void;

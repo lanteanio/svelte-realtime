@@ -46,14 +46,24 @@ The Redis coordinator in `svelte-adapter-uws-extensions` up to
 
 ## Lease and epoch
 
-`acquireOwner(topic)` resolves to `{ epoch, leaseMs }` for a live lease or `null`
-when another instance owns it. Failures never create an isolated local owner.
-`epoch` is a positive canonical decimal string without leading zeros. It is never
-converted to a JavaScript number: compare its length, then its characters. The
-backend atomically mints a strictly greater epoch for every new tenure of a
-logical topic, including a reacquisition by the same instance. The epoch counter
-must survive lease expiry, release, snapshot expiry, process restart, and backend
-recovery. A renewed existing tenure keeps its epoch.
+`acquireOwner(topic, heldEpoch)` resolves to `{ epoch, leaseMs }` for a live
+lease or `null` when another instance owns it. Failures never create an isolated
+local owner. `epoch` is a positive canonical decimal string without leading
+zeros. It is never converted to a JavaScript number: compare its length, then
+its characters. Realtime passes the currently valid local `epoch` when
+confirming an active tenure and `null` whenever the record does not hold one (a
+fresh or forgotten record, local expiry, demotion, clock fence, or hot reload).
+The backend keeps the existing epoch only when `heldEpoch` equals this
+instance's live lease epoch, and otherwise atomically mints a strictly greater
+epoch for every new tenure of a logical topic, including a reacquisition by the
+same instance that replaces a leftover lease. A continuing acquisition reports
+the live lease's remaining guaranteed `leaseMs` without extending it; only
+`renewOwner` extends a tenure. The epoch counter must survive lease expiry,
+release, snapshot expiry, process restart, and backend recovery. A renewed
+existing tenure keeps its epoch. Coordinators that omit the `heldEpoch`
+parameter remain compatible with the single-argument call, though they cannot
+distinguish a continued tenure from a local reset while the backend lease is
+still live.
 
 `leaseMs` is a positive safe integer duration guaranteed by the coordinator.
 Realtime sets its local deadline to the monotonic time immediately before the

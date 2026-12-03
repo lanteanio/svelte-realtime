@@ -1287,3 +1287,191 @@ describe('hot reload ownership, sequence floor, and pending sync cleanup', () =>
 		expect(platform.smooth.relayLeave).toHaveBeenCalledWith(wire(), 'other-user', 'owner');
 	});
 });
+
+describe('heldEpoch on v1 acquireOwner', () => {
+	const wire = () => '__smooth:' + topic;
+
+	function installHeldEpochCoordinator(ttlMs = 100, { ignoreRelease = false } = {}) {
+		let nextEpoch = 0;
+		/** @type {{ owner: string, epoch: string, expiresAt: number } | null} */
+		let active = null;
+		platform.smooth.acquireOwner = vi.fn(async (_wireTopic, heldEpoch) => {
+			if (active && active.expiresAt > mono) {
+				if (active.owner !== 'owner') return null;
+				if (heldEpoch != null && heldEpoch === active.epoch) {
+					return { epoch: active.epoch, leaseMs: active.expiresAt - mono };
+				}
+			}
+			const epoch = String(++nextEpoch);
+			active = { owner: 'owner', epoch, expiresAt: mono + ttlMs };
+			return { epoch, leaseMs: ttlMs };
+		});
+		platform.smooth.renewOwner = vi.fn(async (_wireTopic, epoch) => {
+			if (!active || active.expiresAt <= mono || active.owner !== 'owner' || active.epoch !== epoch) return null;
+			active.expiresAt = mono + ttlMs;
+			return { epoch, leaseMs: ttlMs };
+		});
+		platform.smooth.releaseOwner = vi.fn((_wireTopic, epoch) => {
+			if (!ignoreRelease && active && active.owner === 'owner' && active.epoch === epoch) active = null;
+		});
+		return {
+			getActive: () => active,
+			setBackendExpiry: (at) => { if (active) active.expiresAt = at; }
+		};
+	}
+
+	it('passes null on initial sync and the live epoch on a continuing sync without resetting authority or extending the lease', async () => {
+		const backend = installHeldEpochCoordinator(100);
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null]]);
+		const record = _smoothTopics.get(topic);
+		expect(record.ownerEpoch).toBe('1');
+		await rpc('command', [[{ id: 1, cmd: { dx: 7 } }]]);
+		fire(10);
+		await settle();
+		expect(record.authority.get('player')?.state).toEqual({ x: 7, y: 0 });
+		const deadlineAfterTick = record.ownerDeadline;
+		expect(backend.getActive()?.expiresAt).toBe(deadlineAfterTick);
+
+		// Second subscriber syncs later while tenure '1' is still valid: sends heldEpoch='1', keeps authority and does not extend the lease.
+		mono = 25;
+		ws = mockWs({ id: 'peer' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), '1']]);
+		expect(record.ownerEpoch).toBe('1');
+		expect(record.authority.get('player')?.state).toEqual({ x: 7, y: 0 });
+		expect(backend.getActive()?.expiresAt).toBe(deadlineAfterTick);
+		expect(record.ownerDeadline).toBe(deadlineAfterTick);
+	});
+
+	it('passes null for a kept demoted record and adopts a strictly greater epoch while the backend lease is still live', async () => {
+		installHeldEpochCoordinator(100);
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		expect(record.ownerEpoch).toBe('1');
+
+		// Simulate a transient renewal failure that demotes locally while the backend lease stays live.
+		platform.smooth.renewOwner.mockRejectedValueOnce(new Error('transient timeout'));
+		fire(10);
+		await settle();
+		expect(record.owned).toBe(false);
+		expect(record.registry.has('player')).toBe(true);
+
+		// Re-syncing passes heldEpoch=null so the coordinator atomically replaces the leftover lease with epoch '2'.
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null]]);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('2');
+	});
+
+	it('passes null when the local lease deadline has elapsed and adopts the replacement epoch on the same sync', async () => {
+		const backend = installHeldEpochCoordinator(100);
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		expect(record.ownerEpoch).toBe('1');
+		expect(record.ownerDeadline).toBe(100);
+
+		// Backend lease outlives the local deadline (e.g. clock skew or long GC pause).
+		backend.setBackendExpiry(500);
+		mono = 120;
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null]]);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('2');
+		expect(record.ownerDeadline).toBe(220);
+	});
+
+	it('releases and passes null when the clock fence has tripped before acquisition', async () => {
+		installHeldEpochCoordinator(100, { ignoreRelease: true });
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		expect(record.ownerEpoch).toBe('1');
+
+		// Clock fence trips; an acquire attempt demotes and releases '1' and sends heldEpoch=null.
+		// Because the clock fence is still active on sync commit, __smoothSync fences the fresh grant too.
+		platform.clockFence = { fenced: () => true };
+		const fencedReply = await rpc('sync');
+		expect(fencedReply.ok).toBe(false);
+		expect(fencedReply.code).toBe('UNAVAILABLE');
+		expect(platform.smooth.acquireOwner.mock.calls[1]).toEqual([wire(), null]);
+		expect(platform.smooth.releaseOwner.mock.calls).toContainEqual([wire(), '1']);
+
+		// Once unfenced, the next sync acquires cleanly with heldEpoch=null and a higher epoch.
+		platform.clockFence = { fenced: () => false };
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls[2]).toEqual([wire(), null]);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('3');
+	});
+
+	it('passes null when a forgotten record is recreated within the backend lease TTL', async () => {
+		installHeldEpochCoordinator(100, { ignoreRelease: true });
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('1');
+
+		// Last subscriber leaves and forgets the record, while releaseOwner was lost on the wire.
+		close(ws, { platform });
+		await settle();
+		expect(_smoothTopics.has(topic)).toBe(false);
+
+		// A fresh subscriber recreates the record inside the old lease TTL and receives epoch '2'.
+		ws = mockWs({ id: 'returning-player' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null]]);
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('2');
+	});
+
+	it('passes null after a hot reload or failed-reload restore and receives a greater epoch', async () => {
+		installHeldEpochCoordinator(100, { ignoreRelease: true });
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('1');
+
+		// Successful reload: old record dropped, fresh record syncs with heldEpoch=null and gets epoch '2'.
+		const snap1 = _prepareHmr();
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null]]);
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('2');
+
+		// Failed-reload restore: restored record reacquires with heldEpoch=null and gets epoch '3'.
+		_restoreHmr(snap1);
+		await settle();
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire(), null], [wire(), null], [wire(), null]]);
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('3');
+	});
+
+	it('keeps the single-argument acquireOwner(topic) call on pre-v1 coordinators', async () => {
+		delete platform.smooth.ownershipVersion;
+		platform.smooth.acquireOwner = vi.fn(async () => true);
+		platform.smooth.renewOwner = vi.fn(async () => true);
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		ws = mockWs({ id: 'peer' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(platform.smooth.acquireOwner.mock.calls).toEqual([[wire()], [wire()]]);
+	});
+
+	it('stays compatible with a v1 coordinator that ignores heldEpoch', async () => {
+		const seen = [];
+		platform.smooth.acquireOwner = vi.fn(async function (wireTopic) {
+			seen.push(arguments.length);
+			return { epoch: '1', leaseMs: 100 };
+		});
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		ws = mockWs({ id: 'peer' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('1');
+		expect(seen).toEqual([2, 2]);
+	});
+});
