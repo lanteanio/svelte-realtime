@@ -256,7 +256,7 @@ function _orphanSubscribe(id, ticket, heldTopic, parked, timeout) {
 	if (clientState.socketUp) arm();
 }
 import { derived, writable } from 'svelte/store';
-import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion } from './current.js';
+import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _canPeek, _localValue } from './current.js';
 // Namespace import keeps foreign-store conversion optional on Svelte 4;
 // its missing fromStore export does not prevent ordinary store use.
 import * as _svelteStore from 'svelte/store';
@@ -742,25 +742,50 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	const _phaseStore = writable(/** @type {'initialized' | 'attaching' | 'attached' | 'detached' | 'failed'} */ ('initialized'));
 
 	let _attachStarted = 0;
+	let _pending = false;
+	let _pendingSubCount = 0;
 	// Only observed indicators allocate a timer; health remains immediate.
 	/** @type {import('svelte/store').Readable<boolean> | undefined} */
 	let _pendingStore;
 	function _subscribePending(fn) {
 		_pendingStore ??= derived(_phaseStore, (phase, set) => {
-			if (phase !== 'attaching' || typeof window === 'undefined') { set(false); return; }
+			if (phase !== 'attaching' || typeof window === 'undefined') {
+				_pending = false;
+				set(false);
+				return;
+			}
 			const remaining = pendingDelay - (monotonicNow() - _attachStarted);
-			if (remaining <= 0) { set(true); return; }
+			if (remaining <= 0) {
+				_pending = true;
+				set(true);
+				return;
+			}
+			_pending = false;
 			set(false);
-			const timer = setTimer(() => set(true), remaining);
+			const timer = setTimer(() => {
+				if (_phase !== 'attaching') return;
+				_pending = true;
+				set(true);
+			}, Math.ceil(remaining));
 			return () => clearTimer(timer);
 		}, false);
-		return _pendingStore.subscribe(fn);
+		_pendingSubCount++;
+		const unsub = _pendingStore.subscribe(fn);
+		return () => {
+			unsub();
+			if (--_pendingSubCount === 0) _pending = false;
+		};
 	}
 
 	function _setPhase(/** @type {'initialized' | 'attaching' | 'attached' | 'detached' | 'failed'} */ p) {
 		if (_phase === p) return;
 		_phase = p;
-		if (p === 'attaching') _attachStarted = monotonicNow();
+		if (p === 'attaching') {
+			_attachStarted = monotonicNow();
+			_pending = pendingDelay === 0 && typeof window !== 'undefined';
+		} else {
+			_pending = false;
+		}
 		_phaseStore.set(p);
 	}
 
@@ -2791,7 +2816,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		__streamArgs: dynamicArgs,
 		error: _withCurrent({ subscribe: _errorStore.subscribe }, () => _error),
 		status: _withCurrent({ subscribe: _statusStore.subscribe }, () => _status),
-		pending: _withCurrent({ subscribe: _subscribePending }, () => _phase === 'attaching' && typeof window !== 'undefined' && monotonicNow() - _attachStarted >= pendingDelay),
+		pending: _withCurrent(
+			{ subscribe: _subscribePending },
+			() => _pendingSubCount > 0
+				? _pending
+				: (_phase === 'attaching' && typeof window !== 'undefined' && monotonicNow() - _attachStarted >= pendingDelay)
+		),
 		phase: _withCurrent({ subscribe: _phaseStore.subscribe }, () => _phase),
 
 		/**
@@ -3566,7 +3596,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		when(condition) {
 			const self = this;
 			let innerUnsub = null;
-			let currentVal = condition === true ? currentValue : undefined;
+			// Determine condition type
+			const isStore = Boolean(condition && typeof condition === 'object' && typeof condition.subscribe === 'function');
+			const isFn = typeof condition === 'function';
+			let currentVal = (!isStore && !isFn && condition) ? currentValue : undefined;
 			let version = 0;
 			/** @type {Set<(v: any) => void>} */
 			const subs = new Set();
@@ -3574,6 +3607,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			let active = false;
 			/** @type {(() => void) | null} */
 			let conditionUnsub = null;
+
+			function readCondition() {
+				if (isStore) return Boolean(_canPeek(condition) ? _peekCurrent(condition) : _localValue(condition));
+				if (isFn) return Boolean(condition());
+				return Boolean(condition);
+			}
 
 			function activate() {
 				if (innerUnsub) return;
@@ -3604,10 +3643,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 			}
 
-			// Determine condition type
-			const isStore = condition && typeof condition === 'object' && typeof condition.subscribe === 'function';
-			const isFn = typeof condition === 'function';
-
 			return _withCurrent({
 				subscribe(fn) {
 					if (subCount++ === 0) {
@@ -3635,7 +3670,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 					};
 				}
-			}, () => condition === true ? currentValue : currentVal, () => condition === true ? currentVersion : version);
+			},
+			() => subCount > 0 ? currentVal : (readCondition() ? currentValue : undefined),
+			() => subCount > 0 ? (active ? currentVersion : -1) : (readCondition() ? currentVersion : -1)
+			);
 		}
 	}, () => currentValue, () => currentVersion);
 }

@@ -46,8 +46,8 @@ import { _createStreamAtSchemaVersion } from './client.js';
  *   const counterAsV1 = subscribeAt(counter, { schemaVersion: 1 });
  * </script>
  *
- * <div>Live (v2):                {JSON.stringify($counter)}</div>
- * <div>What a v1 client would see: {JSON.stringify($counterAsV1)}</div>
+ * <div>Live (v2):                {JSON.stringify(counter.current)}</div>
+ * <div>What a v1 client would see: {JSON.stringify(counterAsV1.current)}</div>
  * ```
  *
  * @example
@@ -65,7 +65,7 @@ import { _createStreamAtSchemaVersion } from './client.js';
  *   calling a dynamic-stream factory). Throws if you pass a regular
  *   writable / readable that doesn't carry the stamped metadata.
  * @param {{ schemaVersion: number }} options
- * @returns {import('svelte/store').Readable<T>}
+ * @returns {import('./client.js').CurrentReadable<T>}
  */
 export function subscribeAt(stream, options) {
 	if (!stream || (typeof stream !== 'object' && typeof stream !== 'function')) {

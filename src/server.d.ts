@@ -3071,7 +3071,7 @@ export namespace live {
 	 *
 	 * // Client-side: subscribe to whichever windows you care about
 	 * import { trending } from '$live/topk';
-	 * $: rows = $trending.last10min?.top ?? [];
+	 * const rows = $derived(trending.current?.last10min?.top ?? []);
 	 * ```
 	 */
 	function aggregate(

@@ -216,13 +216,11 @@ export const counter = live.stream('count', () => {
 			`<script lang="ts">
 \timport { increment, counter } from '$live/counter';
 
-\tconst counterStatus = counter.status;
-\tconst counterError = counter.error;
 \tlet incrementing = $state(false);
 \tlet mutationError = $state('');
 
 \tasync function increaseCount() {
-\t\tif (incrementing || $counterStatus !== 'connected') return;
+\t\tif (incrementing || counter.status.current !== 'connected') return;
 \t\tincrementing = true;
 \t\tmutationError = '';
 \t\ttry {
@@ -238,22 +236,22 @@ export const counter = live.stream('count', () => {
 <h1>svelte-realtime</h1>
 
 <p role="status" aria-live="polite" aria-atomic="true">
-\t{#if $counterError || $counterStatus === 'error'}
-\t\tCounter unavailable: {$counterError?.message ?? 'Connection failed.'}
-\t{:else if $counterStatus === 'reconnecting'}
-\t\tReconnecting... {#if $counter !== undefined}Last count: {$counter}.{/if}
-\t{:else if $counter === undefined || $counterStatus === 'loading'}
+\t{#if counter.error.current || counter.status.current === 'error'}
+\t\tCounter unavailable: {counter.error.current?.message ?? 'Connection failed.'}
+\t{:else if counter.status.current === 'reconnecting'}
+\t\tReconnecting... {#if counter.current !== undefined}Last count: {counter.current}.{/if}
+\t{:else if counter.current === undefined || counter.status.current === 'loading'}
 \t\tConnecting...
 \t{:else}
-\t\tCount: {$counter}{#if incrementing}. Updating...{/if}
+\t\tCount: {counter.current}{#if incrementing}. Updating...{/if}
 \t\t{#if mutationError} Could not increase count: {mutationError} Try Increase count by one again.{/if}
 \t{/if}
 </p>
 
-<button onclick={increaseCount} disabled={$counterStatus !== 'connected'} aria-disabled={incrementing || $counterStatus !== 'connected'}>
+<button onclick={increaseCount} disabled={counter.status.current !== 'connected'} aria-disabled={incrementing || counter.status.current !== 'connected'}>
 \tIncrease count by one
 </button>
-{#if $counterError || $counterStatus === 'error'}
+{#if counter.error.current || counter.status.current === 'error'}
 \t<button onclick={() => window.location.reload()}>Retry connection</button>
 {/if}
 `

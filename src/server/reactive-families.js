@@ -84,7 +84,7 @@ let _derivedIdCounter = 0;
  * <script>
  *   import { maintenance } from '$live/flags';
  * </script>
- * {#if $maintenance}<Banner />{/if}
+ * {#if maintenance.current}<Banner />{/if}
  * ```
  */
 export const _flagRegister = function flag(topic, initialValue, options) {

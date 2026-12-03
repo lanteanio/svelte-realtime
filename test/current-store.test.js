@@ -178,29 +178,95 @@ assert.equal(combinations, 1, 'plain reads do not repeat user combinations');
 assert.equal(stream.rune(), stream, 'rune is the same handle');
 assert.equal(mapped.rune(), mapped);
 assert.equal(client.createReactiveStream(stream), stream);
+assert.equal(client.status.current, 'disconnected');
+assert.equal(client.failure.current, null);
 assert.equal(client.quiescent.current, true);
 assert.equal(client.health.current, 'healthy');
+assert.equal(client.degradation.current.active, false);
+assert.equal(client.pendingMutations.current, 0);
 assert.equal(client.uploading.current, false);
+assert.equal(client.empty.current, undefined);
+assert.equal(stream.error.current, null);
+assert.equal(stream.status.current, 'loading');
+assert.equal(stream.pending.current, false);
+assert.equal(stream.phase.current, 'initialized');
+assert.equal(events.current, null);
+const chainedMapped = mapped.map(n => n * 10);
+assert.deepEqual(chainedMapped.current, [20]);
+const preToggle = writable(true);
+const preFalseToggle = writable(false);
+let preEnabled = true;
+const whenPreStore = stream.when(preToggle);
+const whenPreFalseStore = stream.when(preFalseToggle);
+const whenPreGetter = stream.when(() => preEnabled);
+assert.deepEqual(whenPreStore.current, [{ id: 1, value: 2 }], 'when(writable(true)).current is truthful before subscribe');
+assert.equal(whenPreFalseStore.current, undefined, 'when(writable(false)).current is undefined before subscribe');
+assert.deepEqual(whenPreGetter.current, [{ id: 1, value: 2 }], 'when(getter).current is truthful before subscribe');
+preEnabled = false;
+assert.equal(whenPreGetter.current, undefined, 'when(getter).current updates when detached getter flips false');
+preEnabled = true;
+assert.equal(Socket.sockets.length, 0, 'detached when/map reads must not open a socket');
+const moduleState = new State(stream);
 const observers = Object.fromEntries(Object.entries(stores).map(([name, store]) => [name, watch(() => store.current)]));
 const classObserver = watch(state => state.value, () => new State(stream));
+const moduleClassObserver = watch(() => moduleState.value);
+const chainedObserver = watch(() => chainedMapped.current);
+const whenStoreObserver = watch(() => whenPreStore.current);
+const whenGetterObserver = watch(() => whenPreGetter.current);
+const delayedStream = client.__stream('current/delayed', { merge: 'set', pendingDelay: 25 });
+ownedStreams.push(delayedStream);
+const delayedPendingObserver = watch(() => delayedStream.pending.current);
+const delayedStreamObserver = watch(() => delayedStream.current);
+const { subscribeAt } = await import('../../src/testing-client.js');
+const v1Stream = subscribeAt(stream, { schemaVersion: 1 });
+ownedStreams.push(v1Stream);
+assert.equal(v1Stream.current, undefined, 'subscribeAt plain read returns undefined before attach');
+const v1Observer = watch(() => v1Stream.current);
 await tick(); await tick();
 assert.equal(Socket.sockets.length, 1);
 const ws = Socket.sockets[0];
-const request = ws.sent.find(frame => frame.rpc === 'current/rows');
+const sentRequests = ws.sent.flatMap(frame => Array.isArray(frame.batch) ? frame.batch : [frame]);
+const request = sentRequests.find(frame => frame.rpc === 'current/rows' && frame.schemaVersion === undefined);
 assert.ok(request, 'effect attaches the real stream');
+const v1Request = sentRequests.find(frame => frame.rpc === 'current/rows' && frame.schemaVersion === 1);
+assert.ok(v1Request, 'subscribeAt effect attaches with schemaVersion');
+const delayedRequest = sentRequests.find(frame => frame.rpc === 'current/delayed');
+assert.ok(delayedRequest, 'delayed stream attaches');
+assert.equal(delayedStream.pending.current, false, 'nonzero pendingDelay starts false');
+await new Promise(resolve => setTimeout(resolve, 40));
+assert.ok(delayedPendingObserver.values.includes(true), 'nonzero pendingDelay reacts true after delay');
+assert.equal(delayedStream.pending.current, true);
+ws.receive({ topic: '__rpc', event: delayedRequest.id, data: { ok: true, data: 'ready', topic: 'current-delayed', merge: 'set' } });
+ws.receive({ topic: '__rpc', event: v1Request.id, data: { ok: true, data: [{ id: 9, value: 99 }], topic: 'current-rows', merge: 'crud' } });
 assert.ok(observers.pending.values.includes(true), 'pending reacts before the answer');
 assert.ok(observers.quiescent.values.includes(false), 'quiescence reacts while attaching');
 ws.receive({ topic: '__rpc', event: request.id, data: { ok: true, data: [{ id: 2, value: 3 }], topic: 'current-rows', merge: 'crud' } });
 await tick();
 assert.deepEqual(observers.stream.values.at(-1), [{ id: 2, value: 3 }]);
 assert.deepEqual(classObserver.values.at(-1), [{ id: 2, value: 3 }]);
+assert.deepEqual(moduleClassObserver.values.at(-1), [{ id: 2, value: 3 }]);
 assert.deepEqual(observers.mapped.values.at(-1), [3]);
+assert.deepEqual(chainedObserver.values.at(-1), [30]);
 assert.deepEqual(observers.combined.values.at(-1), { rows: [3], pending: 0 });
 assert.deepEqual(observers.conditional.values.at(-1), [{ id: 2, value: 3 }]);
+assert.deepEqual(whenStoreObserver.values.at(-1), [{ id: 2, value: 3 }]);
+assert.deepEqual(whenGetterObserver.values.at(-1), [{ id: 2, value: 3 }]);
+assert.deepEqual(v1Observer.values.at(-1), [{ id: 9, value: 99 }]);
+assert.equal(delayedPendingObserver.values.at(-1), false);
+assert.equal(delayedStream.pending.current, false);
+preToggle.set(false);
+await tick();
+assert.equal(whenStoreObserver.values.at(-1), undefined, 'when(store) clears inside effect when store becomes false');
+preToggle.set(true);
+await tick();
+assert.deepEqual(whenStoreObserver.values.at(-1), [{ id: 2, value: 3 }], 'when(store) re-activates inside effect when store becomes true');
 assert.equal(observers.phase.values.at(-1), 'attached');
 assert.equal(observers.streamStatus.values.at(-1), 'connected');
 assert.equal(observers.quiescent.values.at(-1), true);
 assert.equal(observers.status.values.at(-1), 'open');
+assert.equal(stream.phase.current, 'attached');
+assert.equal(stream.status.current, 'connected');
+assert.equal(client.status.current, 'open');
 const framesBefore = ws.sent.length;
 for (let i = 0; i < 10; i++) for (const store of Object.values(stores)) void store.current;
 await tick();
@@ -212,11 +278,22 @@ ws.receive({ topic: '__realtime', event: 'degraded', data: { mitigation: { retry
 ws.receive({ topic: 'derived:open', event: 'changed', data: { value: 1 } });
 await tick();
 assert.deepEqual(observers.stream.values.at(-1), [{ id: 2, value: 3 }, { id: 3, value: 4 }]);
+assert.deepEqual(moduleClassObserver.values.at(-1), [{ id: 2, value: 3 }, { id: 3, value: 4 }]);
 assert.deepEqual(observers.mapped.values.at(-1), [3, 4]);
+assert.deepEqual(chainedObserver.values.at(-1), [30, 40]);
 assert.equal(observers.uploading.values.at(-1), true);
 assert.equal(observers.health.values.at(-1), 'degraded');
 assert.equal(observers.degradation.values.at(-1).mitigation.retryAfterMs, 2000);
 assert.equal(observers.events.values.at(-1).data.value, 1);
+assert.equal(client.degradation.current.mitigation.retryAfterMs, 2000);
+assert.equal(events.current.data.value, 1);
+moduleClassObserver.stop();
+chainedObserver.stop();
+whenStoreObserver.stop();
+whenGetterObserver.stop();
+delayedPendingObserver.stop();
+delayedStreamObserver.stop();
+v1Observer.stop();
 const foreign = writable(1);
 foreign.current = 1;
 const wrapped = client.createReactiveStream(foreign);
@@ -298,20 +375,27 @@ assert.equal(never.current, undefined);
 await tick();
 assert.equal(ws.sent.length, beforeConditionalRead, 'conditional snapshot reads do not attach');
 for (const kind of ['store', 'function']) {
+	peekSource.hydrate(4);
 	let enabled = true;
 	const toggle = writable(true);
-	const gated = stream.when(kind === 'store' ? toggle : () => enabled);
+	const gated = peekSource.when(kind === 'store' ? toggle : () => enabled);
+	assert.equal(gated.current, 4, 'when(' + kind + ').current reflects current value before first subscribe');
 	const stop = gated.subscribe(() => {});
-	const last = gated.current;
+	assert.equal(gated.current, 4);
 	stop();
-	assert.equal(gated.current, last, 'a detached conditional store keeps its last snapshot');
+	peekSource.hydrate(5);
+	assert.equal(gated.current, 5, 'detached when(' + kind + ').current tracks parent snapshot updates');
 	enabled = false;
 	toggle.set(false);
+	assert.equal(gated.current, undefined, 'detached when(' + kind + ').current clears when condition turns false');
 	const disabledValues = [];
 	const stopDisabled = gated.subscribe(value => disabledValues.push(value));
 	assert.equal(disabledValues.at(-1), undefined, 'a later false condition clears the retained snapshot');
 	assert.equal(gated.current, undefined);
 	stopDisabled();
+	enabled = true;
+	toggle.set(true);
+	assert.equal(gated.current, 5, 'detached when(' + kind + ').current recovers when condition turns true');
 }
 const namespaces = [(await import('./rooms-client.js')).room];
 const reactivity = await import('svelte/reactivity');
@@ -324,7 +408,7 @@ for (const namespace of namespaces) {
 		ownedStreams.push(child);
 		assert.ok('current' in child, member + ' has current');
 		const before = ws.sent.length;
-		void child.current;
+		assert.equal(child.current, undefined, member + ' cold read returns undefined');
 		await tick();
 		assert.equal(ws.sent.length, before, member + ' cold read sends nothing');
 		const observer = watch(() => child.current);
@@ -335,6 +419,7 @@ for (const namespace of namespaces) {
 		ws.receive({ topic: '__rpc', event: request.id, data: { ok: true, data: value, topic: child.__streamPath, merge: child.__streamOptions.merge || 'crud' } });
 		await tick();
 		assert.deepEqual(observer.values.at(-1), value);
+		assert.deepEqual(child.current, value, member + ' outside-effect read matches latest value');
 		const next = member === 'owner' ? { key: 'two', reason: 'join' } : [{ id: 2, key: 'two' }];
 		child.hydrate(next);
 		await tick();
@@ -342,7 +427,7 @@ for (const namespace of namespaces) {
 		observer.stop();
 		await tick(); await tick();
 		const stopped = ws.sent.length;
-		void child.current;
+		assert.deepEqual(child.current, next, member + ' keeps latest value after detach');
 		await tick();
 		assert.equal(ws.sent.length, stopped, member + ' stays detached');
 	}
@@ -352,6 +437,7 @@ ws.readyState = Socket.CLOSED;
 ws.onclose({ code: 1006, reason: '' });
 await tick();
 assert.equal(observers.failure.values.at(-1).code, 1006);
+assert.equal(client.failure.current.code, 1006);
 const queued = client.__rpc('current/edit')();
 queued.catch(() => {});
 await tick();
@@ -361,8 +447,10 @@ assert.equal(client.pendingMutations.current, 1);
 adapter.connect().close();
 await tick();
 assert.equal(observers.error.values.at(-1).code, 'CONNECTION_CLOSED');
+assert.equal(stream.error.current.code, 'CONNECTION_CLOSED');
 assert.equal(observers.status.values.at(-1), 'failed');
 assert.equal(observers.phase.values.at(-1), 'failed');
+assert.equal(stream.phase.current, 'failed');
 for (const observer of Object.values(observers)) observer.stop();
 classObserver.stop();
 await tick(); await tick();
@@ -391,6 +479,7 @@ it('types current as readonly on every public store result', () => {
 	const source = `
 import { __stream, combine, createReactiveStream, onDerived, status, failure, health, degradation,
  quiescent, pendingMutations, uploading, empty, type CurrentReadable, type StreamStore } from '../src/client.js';
+import { subscribeAt } from '../src/testing-client.js';
 declare const stream: StreamStore<{ id: number }[]>;
 const value: { id: number }[] = stream.current;
 const mapped: number[] = stream.map(row => row.id).current;
@@ -410,16 +499,20 @@ const noValue: undefined = empty.current;
 const topic = onDerived(value => value, status).current;
 const alias: typeof stream = stream.rune();
 const readable: CurrentReadable<number[]> = stream.map(row => row.id);
+const migrated: CurrentReadable<{ id: number }[]> = subscribeAt(stream, { schemaVersion: 1 });
+const migratedValue: { id: number }[] = migrated.current;
 const primitive = createReactiveStream(stream).current;
 // @ts-expect-error current is readonly
 stream.current = [];
+// @ts-expect-error subscribeAt current is readonly
+migrated.current = [];
 // @ts-expect-error indicator current is readonly
 uploading.current = false;
 // @ts-expect-error mapped values keep their element type
 const invalid: string[] = stream.map(row => row.id).current;
 void value; void mapped; void count; void conditional; void healthValue; void active; void pending; void error;
 void uploadingValue; void quiet; void statusValue; void streamStatus; void phase; void failureValue; void noValue;
-void topic; void alias; void readable; void primitive; void invalid; void __stream;
+void topic; void alias; void readable; void migratedValue; void primitive; void invalid; void __stream;
 `;
 	const options = { noEmit: true, strict: true, skipLibCheck: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler };
 	const host = ts.createCompilerHost(options);
@@ -506,4 +599,109 @@ console.log('SSR current values passed');
 		if (dirname(dir) !== resolve('test') || !basename(dir).startsWith('__current_rune__')) throw new Error('Invalid test directory');
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it('keeps pending.current aligned with $pending when the delay timer fires early against monotonicNow', async () => {
+	const { setRuntimeEnv, resetRuntimeEnv } = await import('../src/client-runtime.js');
+	const { __stream } = await import('../src/client.js');
+	const prevWindow = globalThis.window;
+	let mono = 0;
+	const scheduled = [];
+	globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' }, addEventListener() {}, removeEventListener() {} };
+	setRuntimeEnv({
+		clock: { monotonic: () => mono, now: () => Math.floor(mono), wallEpoch: () => Math.floor(mono) },
+		timers: {
+			set(fn, ms, ...args) { const handle = { fn: () => fn(...args), ms, cleared: false }; scheduled.push(handle); return handle; },
+			clear(handle) { if (handle) handle.cleared = true; }
+		}
+	});
+	try {
+		const stream = __stream('pending/early-timer', { merge: 'set', pendingDelay: 100 });
+		// Enter attaching at t = 0.0
+		const stopStream = stream.subscribe(() => {});
+		mono = 0.4;
+		const seen = [];
+		const stopPending = stream.pending.subscribe(v => seen.push(v));
+		expect(seen).toEqual([false]);
+		expect(stream.pending.current).toBe(false);
+		const delayTimer = scheduled.find(t => !t.cleared && t.ms === 100);
+		expect(delayTimer).toBeDefined();
+		// Timer fires 0.5 ms early relative to monotonicNow() (99.5 < 100).
+		mono = 99.5;
+		delayTimer.fn();
+		expect(seen).toEqual([false, true]);
+		expect(stream.pending.current).toBe(true);
+		stopPending();
+		stopStream();
+	} finally {
+		resetRuntimeEnv();
+		if (prevWindow === undefined) delete globalThis.window;
+		else globalThis.window = prevWindow;
+	}
+});
+
+it('suppresses redundant initial microtask notification when value and version are unchanged', async () => {
+	const dir = mkdtempSync(resolve('test/__current_rune__'));
+	try {
+		writeFileSync(resolve(dir, 'run.js'), `
+import assert from 'node:assert/strict';
+import * as stores from 'svelte/store';
+const { _withCurrent } = await import('../../src/client/current.js');
+let val = { n: 1 };
+let ver = 1;
+let notify;
+const backing = {
+	subscribe(fn) {
+		notify = fn;
+		fn(val);
+		return () => { notify = null; };
+	}
+};
+const store = _withCurrent(backing, () => val, () => ver);
+let runs = 0;
+const origFromStore = stores.fromStore;
+assert.equal(typeof origFromStore, 'function');
+const wrapped = store;
+// Subscribe through fromStore's underlying store via a real Svelte effect root.
+const { compileModule } = await import('svelte/compiler');
+const compiled = compileModule('export function run(s, cb) { return $effect.root(() => { $effect.pre(() => { cb(s.current); }); }); }', { filename: 'dup.svelte.js', generate: 'client' }).js.code;
+const { writeFileSync } = await import('node:fs');
+writeFileSync(${JSON.stringify(resolve(dir, 'dup.js'))}, compiled);
+const { run } = await import('./dup.js');
+const seen = [];
+const stop = run(wrapped, v => { runs++; seen.push(v); });
+await new Promise(r => setTimeout(r, 10));
+assert.equal(runs, 1, 'unchanged deferred initial delivery must not re-run the effect');
+assert.deepEqual(seen, [{ n: 1 }]);
+val = { n: 2 };
+ver = 2;
+notify(val);
+await new Promise(r => setTimeout(r, 10));
+assert.equal(runs, 2);
+assert.deepEqual(seen.at(-1), { n: 2 });
+stop();
+console.log('duplicate initial guard verified');
+`);
+		const result = spawnSync(process.execPath, ['--conditions=browser', resolve(dir, 'run.js')], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+		expect(result.error, result.stdout + result.stderr).toBeUndefined();
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+		expect(result.stdout).toContain('duplicate initial guard verified');
+	} finally {
+		if (dirname(dir) !== resolve('test') || !basename(dir).startsWith('__current_rune__')) throw new Error('Invalid test directory');
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it('scaffolds the Svelte 5 example template using .current without $store prefixes', async () => {
+	const { compile } = await import('svelte/compiler');
+	const cli = readFileSync(resolve('src/cli.js'), 'utf8');
+	const match = cli.match(/join\(dest, 'src', 'routes', '\+page\.svelte'\),\s*(`[\s\S]*?`)/);
+	expect(match).not.toBeNull();
+	const source = new Function(`return ${match[1]}`)();
+	expect(source).toContain('counter.current');
+	expect(source).toContain('counter.status.current');
+	expect(source).toContain('counter.error.current');
+	expect(source).not.toMatch(/\$counter\b|\$counterStatus\b|\$counterError\b|\brune\s*\(|\bfromStore\b/);
+	const compiled = compile(source, { filename: 'example/+page.svelte', generate: 'client', dev: true });
+	expect(compiled.warnings.filter(w => w.code.startsWith('a11y'))).toEqual([]);
 });

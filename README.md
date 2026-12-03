@@ -559,7 +559,7 @@ Reactive stores from `svelte-realtime/client` render connection state without ap
 | `health` | `'healthy' \| 'degraded'` | System-wide health, sourced from `degraded` / `recovered` events on the `__realtime` topic. Stays `'healthy'` until something publishes - typically the extensions package's pub/sub bus circuit breaker |
 | `degradation` | `CurrentReadable<{ active, mitigation, recovery }>` | The server-pushed degradation detail. `mitigation` carries the precomputed client action (`bannerCopy`, `retryAfterMs`, unavailable `streams` / `rpcs`) a degradation policy attached, so you render a notice + schedule a retry with zero per-failure code. Additive companion to `health` |
 
-`failure` and `quiescent` are pure additions; apps that don't use them pay nothing. `health` lazily subscribes to `__realtime` only on first read; never reading it = no subscription.
+`failure` and `quiescent` are pure additions; apps that don't use them pay nothing. `health` lazily subscribes to `__realtime` only while observed; plain `.current` reads do not subscribe.
 
 When the extensions pub/sub bus is wired with a degradation policy (`createDegradationPolicy`), a `degraded` event carries a precomputed client mitigation. Read it off the `degradation` store to render a banner and hold off retries with zero per-failure app code:
 

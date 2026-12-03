@@ -35,15 +35,21 @@ beforeAll(async () => {
 				if (id === '\0/counter-entry.js') return "import { mount } from 'svelte'; import Page from 'virtual:counter-page'; mount(Page, { target: document.querySelector('main') });";
 				if (id === '\0virtual:counter-page') return component.js.code;
 				if (id === '\0$live/counter') return `
-import { writable, get } from 'svelte/store';
+import { writable, get, fromStore } from 'svelte/store';
 const recovered = sessionStorage.getItem('counter-recovered') === 'yes';
 const value = writable(recovered ? 4 : undefined);
-const status = writable(recovered ? 'connected' : 'loading');
-const error = writable(null);
-export const counter = { subscribe: value.subscribe, status, error };
+const statusStore = writable(recovered ? 'connected' : 'loading');
+const errorStore = writable(null);
+const withCurrent = (store) => {
+	const reader = fromStore(store);
+	return { subscribe: store.subscribe, get current() { return reader.current; } };
+};
+const status = withCurrent(statusStore);
+const error = withCurrent(errorStore);
+export const counter = Object.assign(withCurrent(value), { status, error });
 window.counterHarness = {
 	incrementCalls: 0,
-	set(next, state, failure = null) { value.set(next); status.set(state); error.set(failure); },
+	set(next, state, failure = null) { value.set(next); statusStore.set(state); errorStore.set(failure); },
 	failIncrement: false,
 	holdIncrement: false,
 	finishIncrement: null,

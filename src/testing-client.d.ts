@@ -1,11 +1,12 @@
 import type { Readable } from 'svelte/store';
+import type { CurrentReadable } from './client.js';
 
 /**
  * Test/demo affordance: subscribe to a stream at a chosen client-side
  * `schemaVersion`, exercising the server's registered `migrate` chain
  * end-to-end on the wire. Returns a parallel Svelte store, separate
- * from the production store, that you can `$`-prefix in templates or
- * read with `subscribe(...)` like any other store.
+ * from the production store, that exposes `.current` (and keeps the
+ * `$store` / `subscribe(...)` contract).
  *
  * **Use cases:**
  *
@@ -41,11 +42,11 @@ import type { Readable } from 'svelte/store';
  *   const counterAsV1 = subscribeAt(counter, { schemaVersion: 1 });
  * </script>
  *
- * <div>Live (v2):                {JSON.stringify($counter)}</div>
- * <div>What a v1 client would see: {JSON.stringify($counterAsV1)}</div>
+ * <div>Live (v2):                {JSON.stringify(counter.current)}</div>
+ * <div>What a v1 client would see: {JSON.stringify(counterAsV1.current)}</div>
  * ```
  */
 export function subscribeAt<T = unknown>(
 	stream: Readable<T> | ((...args: any[]) => Readable<T>),
 	options: { schemaVersion: number }
-): Readable<T>;
+): CurrentReadable<T>;
