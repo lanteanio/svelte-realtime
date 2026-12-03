@@ -18,6 +18,7 @@
 export const ALARM_STORE_MIN_EXTENSIONS_VERSION = '0.6.0-next.65';
 
 export const REALTIME_ERROR_IDS = Object.freeze({
+	AGGREGATE_GENERATION_STORE: 'REALTIME-ERR-AGGREGATE-GENERATION-STORE',
 	ALARM_STORE_CONTRACT: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
 	BREAKER_AROUND_SCOPED: 'REALTIME-ERR-BREAKER-AROUND-SCOPED',
 	INVALID_USER_ID: 'REALTIME-ERR-INVALID-USER-ID',
@@ -50,6 +51,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server/deployment-error.js']),
 		anchor: 'realtime-err-deployment-capability',
 		help: 'docs/errors.md#realtime-err-deployment-capability'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE,
+		code: null,
+		event: 'aggregate.generation.store-required',
+		messagePrefix: '[svelte-realtime] Clustered reset aggregates require a shared aggregateGenerationStore.',
+		cause: 'A reset aggregate was registered with multiple adapter workers, an explicit cluster bus, a leader gate or a cluster coordinator.',
+		consequence: 'The reset aggregate cannot serve or publish using a worker-local generation in this deployment.',
+		automaticRecovery: 'Configure the shared store before aggregate use and retry startup.',
+		nextAction: 'Configure realtime({ aggregateGenerationStore: store }) on every worker and share the store namespace and backing data. Follow the [aggregate generation guide](aggregate-generations.md).',
+		sources: Object.freeze(['src/server/aggregate-generation.js']),
+		anchor: 'realtime-err-aggregate-generation-store',
+		help: 'docs/errors.md#realtime-err-aggregate-generation-store'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.ALARM_STORE_CONTRACT,

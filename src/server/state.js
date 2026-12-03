@@ -424,6 +424,15 @@ export const state = {
 	bus: null,
 
 	/**
+	 * Process-wide cron election gate. A configured gate runs each tick only on
+	 * the elected worker. The default lets each worker run its own schedule.
+	 * @type {(() => boolean) | null}
+	 */
+	cronLeader: null,
+	/** Alarm recovery and firing consult this optional election gate. @type {(() => boolean) | null} */
+	alarmLeader: null,
+
+	/**
 	 * Mirror of `state.bus` for the cron tick: the bus setter writes both in
 	 * lockstep so the cron path reads the canonical bus directly. Always equal
 	 * to `state.bus`. Treat as read-only.

@@ -10,6 +10,7 @@
 // `live.idempotent({ store })` / `live.lock({ lock })`. A wired store also enables a
 // leader-gated recovery poll that re-fires alarms an instance left behind on restart.
 
+import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { REALTIME_ERROR_IDS, ALARM_STORE_MIN_EXTENSIONS_VERSION, realtimeErrorMessage } from '../error-registry.js';
 import { state, registry } from './state.js';
 import { _IS_DEV } from './env.js';
@@ -106,14 +107,6 @@ function _rejectAlarmStore(detail, attributes) {
 }
 
 /**
- * Optional leader gate (default null = every instance fires its own in-memory
- * alarms, correct for single-instance). With a durable store + a leader, only the
- * elected instance fires. Mirrors `configureCron({ leader })`.
- * @type {(() => boolean) | null}
- */
-let _alarmLeader = null;
-
-/**
  * Configure the alarm subsystem. `store` plugs a durable cluster store into the
  * seam; `leader` gates firing to one instance; `pollMs` sets the recovery-poll
  * cadence. All optional; `null` clears store + leader and resets the cadence.
@@ -128,7 +121,7 @@ let _alarmLeader = null;
  * @param {{ store?: { nextGeneration: Function, get: Function, set: Function, delete: Function, claim: Function, complete: Function, fail: Function, getExecution: Function, executions: Function, requeue: Function, due?: Function } | null, leader?: (() => boolean) | null, pollMs?: number } | null} config
  */
 export function configureAlarm(config) {
-	if (config === null) { _alarmStore = null; _alarmLeader = null; _alarmPollMs = 15000; _clearAlarmPoll(); return; }
+	if (config === null) { _alarmStore = null; state.alarmLeader = null; _alarmPollMs = 15000; _clearAlarmPoll(); _refreshAggregateTopology(); return; }
 	if (typeof config !== 'object') {
 		throw new Error('[svelte-realtime] configureAlarm: config must be an object or null');
 	}
@@ -191,10 +184,14 @@ export function configureAlarm(config) {
 		if (leader !== null && typeof leader !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: leader must be a function or null');
 		}
+		if (typeof leader === 'function') _requireClusterGenerationStore();
 	}
 	if (pollMs !== undefined) _alarmPollMs = pollMs;
 	if (store !== undefined) _alarmStore = store;
-	if (leader !== undefined) _alarmLeader = leader;
+	if (leader !== undefined) {
+		state.alarmLeader = leader;
+		_refreshAggregateTopology();
+	}
 	// (Re)start or stop the recovery poll to match the current store. A store with
 	// `due` polls; anything else does not (and a store without `due` warns once).
 	_clearAlarmPoll();
@@ -413,9 +410,10 @@ async function _fireClaim(wireTopic, entry) {
 		entry.timer = _schedule(wireTopic, entry, _EARLY_WAKE_MAX_DELAY_MS);
 		return;
 	}
-	if (_alarmLeader !== null && !entry.store) {
+	const leader = state.alarmLeader;
+	if (leader !== null && !entry.store) {
 		let isLeader;
-		try { isLeader = _alarmLeader(); }
+		try { isLeader = leader(); }
 		catch { isLeader = false; }
 		if (!isLeader) {
 			_pending.delete(wireTopic);
@@ -592,9 +590,10 @@ async function _pollAlarmRows() {
 
 	// Leader gate: exactly one instance sweeps the shared store. A throwing leader
 	// fails closed (skip this tick) - the next tick retries.
-	if (_alarmLeader !== null) {
+	const leader = state.alarmLeader;
+	if (leader !== null) {
 		let isLeader;
-		try { isLeader = _alarmLeader(); }
+		try { isLeader = leader(); }
 		catch (err) {
 			if (_IS_DEV) console.error('[svelte-realtime] configureAlarm leader threw; skipping alarm poll:', err);
 			return;

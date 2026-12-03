@@ -1,4 +1,5 @@
 // @ts-check
+import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { state } from './state.js';
 
 /**
@@ -14,9 +15,11 @@ export function _setBus(bus) {
 	if (bus !== null && (typeof bus !== 'object' || typeof bus.wrap !== 'function')) {
 		throw new Error('[svelte-realtime] setBus: bus must expose a .wrap(platform) method or be null');
 	}
+	if (bus) _requireClusterGenerationStore();
 	state.bus = bus;
 	state.cronBus = bus;
 	state.busEpoch++;
+	_refreshAggregateTopology();
 }
 
 /** Read the process-wide bus (or null when no cluster intent is wired). */

@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Worker } from 'node:worker_threads';
-import { live, realtime, __register, handleRpc, __directCall, __registerAggregate, _activateDerived, _resetAggregates, configureForget, _resetForget, setCronPlatform, _prepareHmr, _restoreHmr } from '../src/server.js';
+import { live, realtime, __register, handleRpc, __directCall, __registerAggregate, _activateDerived, _resetAggregates, setBus, configureCron, configureAlarm, configureForget, _resetForget, setCronPlatform, _prepareHmr, _restoreHmr } from '../src/server.js';
 import { aggregateRegistry, registry, state } from '../src/server/state.js';
-import { _purgeAggregateCohorts } from '../src/server/reactive.js';
+import { _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
+import { _ensureWrap, _purgeAggregateCohorts } from '../src/server/reactive.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -39,6 +40,151 @@ function setup(options = {}, reducers = fields) {
 }
 beforeEach(() => { _resetAggregates(); _resetForget(); realtime({ privacySecret: 'generation-test-secret', aggregateGenerationStore: null }); });
 afterEach(() => { _resetAggregates(); _resetForget(); registry.delete('generation/output'); realtime({ aggregateGenerationStore: null }); state.cronPlatform = null; state.privacySecret = null; vi.useRealTimers(); });
+
+describe('aggregate generation topology', () => {
+	const required = /aggregateGenerationStore.*REALTIME-ERR-AGGREGATE-GENERATION-STORE/;
+	const bus = { wrap: platform => platform };
+	function register(options = {}) {
+		const fn = live.aggregate('source', fields, { topic: 'output', forget: 'reset', ...options });
+		__registerAggregate('aggregate/generation', fn);
+		return fn;
+	}
+	afterEach(() => {
+		_resetAggregates();
+		configureCron(null);
+		configureAlarm(null);
+		_activateDerived(mockPlatform());
+		vi.unstubAllEnvs();
+		vi.restoreAllMocks();
+	});
+	it.each([
+		['setBus', () => setBus(bus)],
+		['realtime bus', () => realtime({ bus })],
+		['cron bus', () => configureCron({ bus })],
+		['realtime leader', () => realtime({ leader: () => true })],
+		['alarm leader', () => configureAlarm({ leader: () => true })]
+	])('refuses %s with an existing reset aggregate and allows the shared configuration', async (_name, install) => {
+		register();
+		_activateDerived(mockPlatform());
+		expect(install).toThrow(required);
+		realtime({ aggregateGenerationStore: memoryStore() });
+		install();
+		expect(() => _activateDerived(mockPlatform())).not.toThrow();
+	});
+	it.each([
+		['smooth', { acquireOwner() {} }],
+		['crdt', { relayUpdate() {} }],
+		['topicBroadcast', { broadcast() {} }]
+	])('blocks existing and later aggregate loads and output on the %s coordinator', async (name, coordinator) => {
+		const platform = mockPlatform();
+		platform[name] = coordinator;
+		const fn = register();
+		expect(() => realtime().init({ platform })).toThrow(required);
+		platform.publish('source', 'add', {});
+		expect(platform.published.some(item => item.topic === 'output')).toBe(false);
+		await expect(fn()).rejects.toThrow(required);
+		const windows = register({ windows: { lifetime: { type: 'lifetime' } } });
+		await expect(windows.__windowStreams.lifetime()).rejects.toThrow(required);
+		realtime({ aggregateGenerationStore: memoryStore() });
+		await expect(windows.__windowStreams.lifetime()).resolves.toEqual({ count: 0 });
+	});
+	it('permits retained aggregates with cluster intent, and local reset generations with stand-alone helpers', async () => {
+		setBus(bus);
+		await expect(register({ forget: 'retain' })()).resolves.toEqual({ count: 0 });
+		setBus(null);
+		const platform = Object.assign(mockPlatform(), { processId: 'replica-1', requestTopic() {}, crdt: undefined, smooth: undefined, topicBroadcast: undefined });
+		const fn = register();
+		expect(() => _activateDerived(platform)).not.toThrow();
+		await expect(fn()).resolves.toEqual({ count: 0 });
+	});
+	it('warns once in production only when a reset aggregate starts without a shared store', async () => {
+		vi.stubEnv('NODE_ENV', 'production');
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		_activateDerived(mockPlatform());
+		expect(warn).not.toHaveBeenCalled();
+		const fn = register();
+		_activateDerived(mockPlatform());
+		await fn();
+		_activateDerived(mockPlatform());
+		expect(warn.mock.calls.filter(([line]) => String(line).includes('docs/aggregate-generations.md'))).toHaveLength(1);
+	});
+	it('detects an explicit coordinator on a new request facade sharing an already wrapped adapter prototype', async () => {
+		const base = mockPlatform();
+		const fn = register();
+		_ensureWrap(Object.create(base));
+		const next = Object.assign(Object.create(base), { crdt: { relayUpdate() {} } });
+		_ensureWrap(next);
+		next.publish('source', 'add', {});
+		expect(base.published.some(item => item.topic === 'output')).toBe(false);
+		await expect(fn()).rejects.toThrow(required);
+	});
+	it('keeps the existing reset quarantine when topology changes inside a reducer initializer', async () => {
+		const local = mockPlatform(), cluster = Object.assign(mockPlatform(), { crdt: { relayUpdate() {} } });
+		let interrupt = false;
+		const reduce = vi.fn(value => value + 1);
+		const init = () => {
+			if (interrupt) {
+				interrupt = false;
+				try { _activateDerived(cluster); } catch {}
+				_activateDerived(local);
+				local.publish('source', 'add', {});
+			}
+			return 0;
+		};
+		const fn = live.aggregate('source', { count: { init, reduce } }, { topic: 'output', forget: 'reset' });
+		__registerAggregate('aggregate/generation', fn);
+		_activateDerived(local);
+		interrupt = true;
+		await expect(live.forget('person')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(reduce).not.toHaveBeenCalled();
+	});
+	it('keeps lazy registrations closed before hydration and while a request facade lacks the installed coordinator', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const snapshot = vi.fn(async () => ({ count: 4 }));
+		const fn = live.aggregate('source', fields, { topic: 'output', forget: 'reset', snapshot });
+		const platform = Object.assign(mockPlatform(), { crdt: { relayUpdate() {} } });
+		_activateDerived(platform);
+		_resetLazy();
+		__registerAggregate('aggregate/lazy-generation', Object.assign(() => Promise.resolve(fn), { __lazy: true }));
+		try {
+			await _resolveAllLazy();
+			expect(log.mock.calls.some(args => args.some(value => required.test(String(value))))).toBe(true);
+			setCronPlatform(mockPlatform());
+			await expect(fn()).rejects.toThrow(required);
+			await expect(live.forget('person')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+			expect(snapshot).not.toHaveBeenCalled();
+			realtime({ aggregateGenerationStore: memoryStore() });
+			await expect(fn()).resolves.toEqual({ count: 4 });
+			expect(snapshot).toHaveBeenCalledOnce();
+		} finally { registry.delete('aggregate/lazy-generation'); _resetLazy(); }
+	});
+	it('checks restored registrations against the cluster configuration selected while the registry was absent', async () => {
+		const snapshot = deferred();
+		const read = vi.fn().mockReturnValueOnce(snapshot.promise).mockResolvedValue({ count: 2 });
+		const fn = register({ snapshot: read });
+		const previous = _prepareHmr();
+		setBus(bus);
+		_restoreHmr(previous);
+		snapshot.resolve({ count: 99 });
+		await expect(fn()).rejects.toThrow(required);
+		expect(read).toHaveBeenCalledTimes(1);
+		realtime({ aggregateGenerationStore: memoryStore() });
+		await expect(fn()).resolves.toEqual({ count: 2 });
+	});
+	it('uses native worker topology and permits eager imports before the shared store is configured', async () => {
+		const worker = new Worker(new URL('./helpers/aggregate-generation-worker.mjs', import.meta.url), { workerData: { totalWorkers: 2, inspectTopology: true } });
+		try {
+			const result = await new Promise((resolve, reject) => {
+				worker.once('message', resolve);
+				worker.once('error', reject);
+				worker.once('exit', code => reject(new Error('Worker exited before reporting topology: ' + code)));
+			});
+			expect(result.error).toMatch(required);
+			expect(result.eagerBusError).toBeUndefined();
+			expect(result.value).toEqual({ count: 0 });
+		} finally { await worker.terminate(); }
+	});
+});
 
 describe('aggregate reset generations', () => {
 	it('shares a durable generation between independent workers and a newly joined worker', async () => {

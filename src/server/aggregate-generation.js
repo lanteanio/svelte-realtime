@@ -1,5 +1,7 @@
 // @ts-check
-import { aggregateRegistry, _aggregateByTopic } from './state.js';
+import { workerData } from 'node:worker_threads';
+import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { state, aggregateRegistry, _aggregateByTopic } from './state.js';
 import { LiveError } from './live-error.js';
 
 const MAX_SEQUENCE = (1n << 128n) - 1n;
@@ -7,6 +9,75 @@ const MAX_SEQUENCE = (1n << 128n) - 1n;
 let configured = null;
 /** @type {any} */
 let original = null;
+
+const multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
+let clusterCoordinator = false;
+const inspectedPlatforms = new WeakSet();
+let localWarningIssued = false;
+
+function clustered() {
+	return multiWorker || clusterCoordinator || !!state.bus || !!state.cronLeader || !!state.alarmLeader;
+}
+
+export function _missingAggregateGenerationStore() {
+	return new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE));
+}
+
+function warnLocalGeneration() {
+	if (localWarningIssued || process.env.NODE_ENV !== 'production') return;
+	localWarningIssued = true;
+	console.warn('[svelte-realtime] Reset aggregates use worker-local generations. Configure aggregateGenerationStore before deploying multiple workers or replicas. See: docs/aggregate-generations.md');
+}
+
+function hasResetAggregate() {
+	for (const entry of aggregateRegistry.values()) if (entry.forget === 'reset') return true;
+	return false;
+}
+
+/** Refuse a running aggregate's transition before installing cluster configuration.
+ * During startup, imports and topology may precede the store. Hold these entries closed. */
+export function _requireClusterGenerationStore() {
+	if (configured) return;
+	for (const entry of aggregateRegistry.values()) {
+		if (entry.forget === 'reset' && (state.activateDerivedCalled || entry._aggregateUsed)) throw _missingAggregateGenerationStore();
+	}
+}
+
+/** Update only at deployment boundaries. Pending snapshots are fenced before later loads or folds. */
+export function _refreshAggregateTopology() {
+	if (configured) return;
+	const required = clustered();
+	for (const entry of aggregateRegistry.values()) {
+		if (entry.forget !== 'reset' || !!entry._requiresGenerationStore === required) continue;
+		_invalidateAggregateGeneration(entry);
+		entry._hydrationPromise = null;
+		entry._requiresGenerationStore = required;
+		if (!required && !entry._aggregateBlocked) entry._startHydration?.();
+	}
+}
+
+/** A request facade can reveal a coordinator. Only a new startup can replace it.
+ * @param {any} platform @param {boolean} [startup] */
+export function _captureAggregateCoordinator(platform, startup = false) {
+	if (!platform || !startup && (clusterCoordinator || inspectedPlatforms.has(platform))) return;
+	inspectedPlatforms.add(platform);
+	const installed = typeof platform?.smooth?.acquireOwner === 'function' ||
+		typeof platform?.crdt?.relayUpdate === 'function' || typeof platform?.topicBroadcast?.broadcast === 'function';
+	if (installed === clusterCoordinator || !installed && !startup) return;
+	clusterCoordinator = installed;
+	_refreshAggregateTopology();
+}
+
+/** HMR can restore a local registration after cluster configuration changed. @param {any} entry */
+export function _recheckAggregateGenerationOnRestore(entry) {
+	return entry.forget === 'reset' && (configured || clustered() || entry._requiresGenerationStore || entry._persistedGeneration);
+}
+
+export function _assertAggregateGenerationConfiguration() {
+	if (configured || !hasResetAggregate()) return;
+	if (clustered()) throw _missingAggregateGenerationStore();
+	warnLocalGeneration();
+}
 
 /** Invalidate pending hydrations and wake their loaders. @param {any} entry */
 export function _invalidateAggregateGeneration(entry) {
@@ -26,6 +97,7 @@ export function _invalidateAggregatePublication(entry) {
 /** @param {any} value */
 export function _configureAggregateGeneration(value) {
 	if (value === original) return;
+	if (value === null && clustered() && hasResetAggregate()) throw _missingAggregateGenerationStore();
 	if ([...aggregateRegistry.values()].some(entry => entry._aggregateUsed)) throw new Error('Configure aggregateGenerationStore before using registered aggregates');
 	if (value === null) { configured = null; original = null; }
 	else {
@@ -77,11 +149,15 @@ function assign(entry, generation, persisted = true) {
 /** Start the durable read before snapshots or publications can run. @param {any} entry */
 export function _bootstrapAggregateGeneration(entry) {
 	if (!entry._generationChanged) _invalidateAggregateGeneration(entry);
+	entry._requiresGenerationStore = !configured && entry.forget === 'reset' && clustered();
 	entry._aggregateBlocked = false;
 	entry._persistedGeneration = null;
 	entry._noiseGeneration = '';
 	if (entry.windowStates) for (const holder of entry.windowStates.values()) holder._noiseGeneration = '';
-	if (!configured || entry.forget !== 'reset') return;
+	if (!configured || entry.forget !== 'reset') {
+		if (entry.forget === 'reset' && !entry._requiresGenerationStore && state.activateDerivedCalled) warnLocalGeneration();
+		return;
+	}
 	entry._aggregateBlocked = true;
 	const store = configured;
 	const epoch = entry._generation;
@@ -104,8 +180,11 @@ export function _bootstrapAggregateGeneration(entry) {
 
 /** @param {any} entry */
 export async function _awaitAggregateGeneration(entry) {
+	if (entry._requiresGenerationStore) throw _missingAggregateGenerationStore();
+	if (!configured && entry.forget === 'reset') warnLocalGeneration();
 	entry._aggregateUsed = true;
 	for (;;) {
+		if (entry._requiresGenerationStore) throw _missingAggregateGenerationStore();
 		const epoch = entry._generation;
 		const boundary = entry._generationChanged;
 		const changed = boundary.promise;
@@ -120,7 +199,7 @@ export async function _awaitAggregateGeneration(entry) {
 		if (epoch !== entry._generation || boundary !== entry._generationChanged) continue;
 		if (entry._hydrationPromise) await Promise.race([entry._hydrationPromise, changed]);
 		if (!current(entry)) throw new Error('Aggregate registration changed');
-		if (epoch === entry._generation && boundary === entry._generationChanged && !entry._aggregateBlocked) return;
+		if (epoch === entry._generation && boundary === entry._generationChanged && !entry._aggregateBlocked && !entry._requiresGenerationStore) return;
 	}
 }
 

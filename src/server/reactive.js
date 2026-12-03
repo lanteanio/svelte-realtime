@@ -12,7 +12,7 @@ import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveTenantTopic, _stripTenantTopic, _isTenancyEnabled } from './tenant.js';
 import { _redactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
-import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration } from './aggregate-generation.js';
+import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { _isRetiredLifecyclePlatform } from './lifecycle.js';
@@ -148,7 +148,7 @@ export function _warnAggregateWindowFailure(entry, err, what = 'publish') {
  * @param {any} [platform]
  */
 export function _publishWindow(entry, win, platform = state.cronPlatform) {
-	if (!platform || entry._aggregateBlocked) return;
+	if (!platform || entry._aggregateBlocked || entry._requiresGenerationStore) return;
 	entry._aggregateUsed = true;
 	const generation = entry._generation;
 	const computed = _computeWindowState(win, entry.reducers, entry._reducerEntries);
@@ -334,6 +334,7 @@ export function _ensureWrap(platform, ws, failClosed = false) {
 	// proto is Object.prototype - in that case wrap the object itself.
 	if (_activatedPlatforms.has(platform)) return true;
 	const target = _resolveWrapTarget(platform);
+	_captureAggregateCoordinator(platform);
 	if (_activatedPlatforms.has(target)) {
 		_activatedPlatforms.add(platform);
 		return true;
@@ -733,7 +734,7 @@ function _wrapPlatformPublish(platform) {
 		const aggregateEntries = _aggregateBySource.get(topic);
 		if (aggregateEntries) {
 			for (const entry of aggregateEntries) {
-				if (entry._aggregateBlocked) continue;
+				if (entry._aggregateBlocked || entry._requiresGenerationStore) continue;
 				entry._aggregateUsed = true;
 				const generation = entry._generation;
 				const boundary = entry._generationChanged;
@@ -1154,6 +1155,12 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 	// Quarantine every aggregate before invoking application initializers or
 	// publishers: reentrant source events must not repopulate an erased holder.
 	for (const entry of entries) {
+		if (entry._requiresGenerationStore) {
+			failures.push(_missingAggregateGenerationStore());
+			for (const holder of pendingHolders(entry)) holders?.failed.add(keyOf(entry, holder));
+			entries.delete(entry);
+			continue;
+		}
 		entry._aggregateUsed = true;
 		quarantined.push([entry, entry._aggregateBlocked]);
 		entry._aggregateBlocked = true;

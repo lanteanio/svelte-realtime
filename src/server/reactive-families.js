@@ -417,7 +417,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 					if (generation !== entry._generation) continue;
 					// With privacy, serve the last gated window value (see aggregateInit).
 					const value = winState.privacy ? winState._lastWire : _computeWindowState(winState, reducers, entry._reducerEntries);
-					if (generation === entry._generation && !entry._aggregateBlocked) {
+					if (generation === entry._generation && !entry._aggregateBlocked && !entry._requiresGenerationStore) {
 						_fenceAggregateLoad(ctx, entry, topic, generation);
 						return value;
 					}
@@ -448,7 +448,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 				const generation = entry._generation;
 				// With privacy, serve the last gated value, never live below-k state.
 				const value = entry.privacy ? entry._lastWire : _computeAggregateState(entry.state, reducers, entry._reducerEntries);
-				if (generation === entry._generation && !entry._aggregateBlocked) {
+				if (generation === entry._generation && !entry._aggregateBlocked && !entry._requiresGenerationStore) {
 					_fenceAggregateLoad(ctx, entry, topic, generation);
 					return value;
 				}
@@ -475,6 +475,6 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 
 /** @param {any} ctx @param {any} entry @param {string} topic @param {number} generation */
 function _fenceAggregateLoad(ctx, entry, topic, generation) {
-	_setResponseFence(ctx, () => entry._generation === generation && !entry._aggregateBlocked && _aggregateByTopic.get(topic) === entry,
+	_setResponseFence(ctx, () => entry._generation === generation && !entry._aggregateBlocked && !entry._requiresGenerationStore && _aggregateByTopic.get(topic) === entry,
 		{ code: 'UNAVAILABLE', error: 'Aggregate state changed while preparing the response. Retry the request.' });
 }

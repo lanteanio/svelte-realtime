@@ -70,7 +70,7 @@ import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConf
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
 import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveRedactor, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
-import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration } from './server/aggregate-generation.js';
+import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner, _maybeReplayPublish } from './server/replay-routing.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
@@ -3382,6 +3382,7 @@ export function __registerAggregate(path, fn) {
 
 	_bootstrapAggregateGeneration(entry);
 	entry._startHydration = () => {
+		if (entry._requiresGenerationStore) return;
 		if (snapshot) {
 			const generation = entry._generation;
 			entry._hydrationPromise = (async () => {
@@ -3525,6 +3526,7 @@ function _registerWindowedAggregate(path, fn) {
 	// adopted windows by adding a single `lifetime` slot.
 	_bootstrapAggregateGeneration(entry);
 	entry._startHydration = () => {
+		if (entry._requiresGenerationStore) return;
 		const hydrationTasks = [];
 		const generation = entry._generation;
 		for (const [wn, win] of windowStates) {
@@ -3638,7 +3640,7 @@ function _scheduleNextSlide(entry, win) {
 	win.slideTimer = setTimer(() => {
 		win.slideTimer = null;
 		try {
-			if (entry._aggregateBlocked) return;
+			if (entry._aggregateBlocked || entry._requiresGenerationStore) return;
 			const generation = entry._generation;
 			// With keyed noise, remember the true value before the eviction: a
 			// slide that leaves it unchanged must not draw fresh noise over it.
@@ -4835,12 +4837,17 @@ export function _activateDerived(platform) {
 	_ensureWrap(platform);
 	// Eagerly-registered aggregates are checked now; lazily-registered ones (what
 	// the Vite codegen emits) are checked again when the lazy queue drains.
+	_captureAggregateCoordinator(platform, true);
+	_assertAggregateGenerationConfiguration();
 	_assertPrivacySecretConfigured();
 }
 
 // Re-run the config assertion once the lazy queue has drained, so a
 // codegen-registered aggregate cannot slip past the init-time check.
-_setAfterLazyResolve(_assertPrivacySecretConfigured);
+_setAfterLazyResolve(() => {
+	_assertAggregateGenerationConfiguration();
+	_assertPrivacySecretConfigured();
+});
 
 /**
  * Fail at INIT, not at the first noise draw. A `perturb` aggregate would throw
@@ -5095,7 +5102,7 @@ export function _restoreHmr(snap) {
 	for (const [k, v] of snap.aggregates) {
 		// A durable generation may have advanced while the registration was
 		// absent. Re-register to read it before restoring snapshots or output.
-		if (v._persistedGeneration) { __registerAggregate(k, v._declaration); continue; }
+		if (_recheckAggregateGenerationOnRestore(v)) { __registerAggregate(k, v._declaration); continue; }
 		v.timer = null;
 		if (!v._persistedGeneration) v._aggregateBlocked = false;
 		aggregateRegistry.set(k, v);

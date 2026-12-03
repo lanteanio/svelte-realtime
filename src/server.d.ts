@@ -3128,8 +3128,8 @@ export namespace live {
 			 * value until k contributors return.
 			 * 'reset' resets the entire aggregate across all users, tenants, windows
 			 * and buckets, cancels pending output/hydration and publishes a clean
-			 * initial value. A reset is worker-local and keeps the privacy noise key,
-			 * since no replica-consistent generation exists to re-key it.
+			 * initial value. A reset advances the privacy noise generation. Clustered
+			 * workers must share an aggregateGenerationStore and erasure token.
 			 * init() must return non-personal serializable state (no functions or shared memory).
 			 * Missing policy or failed reset reports FORGET_INCOMPLETE.
 			 * Erasure acts on the calling worker's aggregates only; run live.forget
@@ -5998,8 +5998,9 @@ export interface RealtimeConfig {
 	 */
 	privacySecret?: string;
 	/**
-	 * Persist reset generations for aggregates with forget: 'reset'. Default null
-	 * keeps generations worker-local. Configure before the first aggregate load,
+	 * Persist reset generations for aggregates with forget: 'reset'. Required with multiple
+	 * adapter workers, an explicit cluster bus, a leader gate or a cluster coordinator.
+	 * With unknown topology, production warns once when using worker-local generations. Configure before the first aggregate load,
 	 * source fold, snapshot settlement or timer publication; imports may register
 	 * aggregates first. Failed bootstrap/reset blocks aggregate loads and output.
 	 */

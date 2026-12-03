@@ -10,6 +10,7 @@ import { _ensureWrap } from './reactive.js';
 import { _maybeReplayPublish } from './replay-routing.js';
 import { _redactOrDrop, REDACT_DROP, _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
+import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 
@@ -34,23 +35,6 @@ let _cronAt1Hz = false;
  * @type {Set<string>}
  */
 const _cronRunning = new Set();
-
-/**
- * Process-wide leader gate for cron. When set, every tick consults
- * `_cronLeader()` before invoking any registered job; if it returns
- * falsy, the tick exits without firing. `null` means "no gate" - every
- * worker fires every job (the single-process default; correct behavior
- * for non-clustered deployments and dev).
- *
- * Configured via `configureCron({ leader })`. The canonical
- * cluster-mode implementation lives in
- * `svelte-adapter-uws-extensions/redis/leader` (Redis-lease-based
- * elect-and-renew); svelte-realtime stays cluster-agnostic here so it
- * does not pull in a Redis dependency.
- *
- * @type {(() => boolean) | null}
- */
-let _cronLeader = null;
 
 /**
  * One-shot flag for the "configureCron leader without bus" warning.
@@ -257,7 +241,7 @@ export function setCronPlatform(platform) {
  */
 export function configureCron(config) {
 	if (config === null) {
-		_cronLeader = null;
+		state.cronLeader = null;
 		_setBus(null);
 		return;
 	}
@@ -269,12 +253,14 @@ export function configureCron(config) {
 	}
 	if (config.leader !== undefined) {
 		if (config.leader === null) {
-			_cronLeader = null;
+			state.cronLeader = null;
 		} else if (typeof config.leader !== 'function') {
 			throw new Error('[svelte-realtime] configureCron: leader must be a function or null');
 		} else {
-			_cronLeader = config.leader;
+			_requireClusterGenerationStore();
+			state.cronLeader = config.leader;
 		}
+		_refreshAggregateTopology();
 	}
 	if (config.bus !== undefined) {
 		// Routes through `_setBus` so the canonical `state.bus` (consulted by
@@ -292,7 +278,7 @@ export function configureCron(config) {
 	// leader worker only - subscribers on non-leader instances see
 	// nothing. The user typically wants both wired together. Warn once
 	// per process so the same hot-reload cycle doesn't spam.
-	if (_IS_DEV && _cronLeader !== null && state.cronBus === null && !_cronClusterWarnFired) {
+	if (_IS_DEV && state.cronLeader !== null && state.cronBus === null && !_cronClusterWarnFired) {
 		console.warn(
 			"[svelte-realtime] configureCron({ leader }) was set without a `bus`. " +
 			"Leader-only cron ticks publish on the elected worker only - " +
@@ -352,7 +338,7 @@ function _upgradeCronTo1Hz() {
  * single-flight set, and the platform-missing warn-once flag so the
  * next registration round starts fresh.
  *
- * `state.cronPlatform` and `_cronLeader` are intentionally NOT cleared: both
+ * `state.cronPlatform` and `state.cronLeader` are intentionally NOT cleared: both
  * are user-provided refs captured once per process lifetime (typically
  * from the adapter's `init` hook), and clearing them would force every
  * HMR cycle to re-acquire them. Tests that need to swap a leader can
@@ -442,10 +428,11 @@ export async function _tickCron(_at, epoch) {
 	// implementation maintains the lease in the background and exposes
 	// the "am I leader right now" state as a cached boolean read.
 	let isLeader = true;
-	if (_cronLeader !== null) {
+	const leader = state.cronLeader;
+	if (leader !== null) {
 		let leaderFailed = false;
 		try {
-			isLeader = _cronLeader();
+			isLeader = leader();
 		} catch (err) {
 			isLeader = false;
 			leaderFailed = true;
@@ -602,5 +589,5 @@ export async function _tickCron(_at, epoch) {
 
 // Accessors for the staying reactive leader gate (installReactive) and the HMR
 // snapshot (_prepareHmr) - both stay in server.js and read these through here.
-export function _getCronLeader() { return _cronLeader; }
+export function _getCronLeader() { return state.cronLeader; }
 export function _cronTimerActive() { return _cronInterval !== null; }

@@ -1,5 +1,5 @@
-import { parentPort } from 'node:worker_threads';
-import { realtime, live, __registerAggregate, _activateDerived, _resetAggregates, configureForget } from '../../src/server.js';
+import { parentPort, workerData } from 'node:worker_threads';
+import { realtime, live, setBus, __registerAggregate, _activateDerived, _resetAggregates, configureForget } from '../../src/server.js';
 
 let nextId = 0;
 const pending = new Map();
@@ -16,14 +16,25 @@ const store = {
 	readGeneration: topic => storeCall('readGeneration', [topic]),
 	advanceGeneration: (topic, token) => storeCall('advanceGeneration', [topic, token])
 };
-realtime({ privacySecret: 'generation-test-secret', aggregateGenerationStore: store });
+if (!workerData?.inspectTopology) realtime({ privacySecret: 'generation-test-secret', aggregateGenerationStore: store });
 const aggregate = live.aggregate('source', { count: { init: () => 0, reduce: value => value + 1 } }, {
-	topic: 'output', forget: 'reset', privacy: { strategy: 'perturb', epsilon: 1, sensitivity: 1 }
+	topic: 'output', forget: 'reset', ...(workerData?.inspectTopology ? {} : { privacy: { strategy: 'perturb', epsilon: 1, sensitivity: 1 } })
 });
 __registerAggregate('worker/aggregate', aggregate);
 let last;
 const platform = { publish(topic, _event, value) { if (topic === 'output') last = value; return true; } };
-_activateDerived(platform); configureForget({ platform });
+if (workerData?.inspectTopology) {
+	let error, eagerBusError;
+	try { setBus({ wrap: value => value }); } catch (reason) { eagerBusError = reason.message; }
+	setBus(null);
+	try { _activateDerived(platform); } catch (reason) { error = reason.message; }
+	realtime({ aggregateGenerationStore: { ...store, readGeneration: async () => ({ namespace: store.namespace, sequence: '0' }) } });
+	_activateDerived(platform);
+	parentPort.postMessage({ error, eagerBusError, value: await aggregate() });
+} else {
+	_activateDerived(platform);
+	configureForget({ platform });
+}
 parentPort.on('message', async message => {
 	if (message.storeResult) {
 		const { id, value, error } = message.storeResult, waiter = pending.get(id);
