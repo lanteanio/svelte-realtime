@@ -452,6 +452,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Security
 
+- Document mount IDs use an unsigned 32-bit domain for sync and close. Existing per-document and per-connection quotas count pending distinct mounts until admission settles and release the records on socket close.
 - Normalized upgrade IDs using the reserved `anon`, `__guest_` or `__auth_` key names are escaped before use as Realtime identity keys. Other upgrade IDs keep their current keys. Room state, smooth state and default identity rate-limit erasure use the same mapping.
 - Predicate-based room enumeration bounds each worker's live delta queue, retained bytes, and concurrent authorization work. Slow decisions abort, incomplete snapshots report `UNAVAILABLE`, and a skipped delta requests a fresh snapshot of the affected lobby without closing other streams.
 - Workers limit exact dynamic replay topics and exact dynamic redaction topics to 10,000 names each. Existing names keep their policy through reconnects. A subscribe that needs a new exact name at capacity fails with `OVERLOADED`. Static and equivalent declaration patterns continue to work at capacity.
