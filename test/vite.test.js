@@ -818,9 +818,15 @@ describe('hooks.ws.js detection', () => {
 	it.each([
 		"import { realtime } from 'svelte-realtime/server'; export const { init, message, close, unsubscribe } = realtime();",
 		"import { realtime as liveHooks } from 'svelte-realtime/server'; const hooks = liveHooks(); export const { open: hookOpen, message, close, unsubscribe } = hooks; export { hookOpen as open };",
-		"import { pushHooks } from 'svelte-realtime/server'; export const open = pushHooks.open; export { message, close, unsubscribe } from 'svelte-realtime/server';"
+		"import { pushHooks } from 'svelte-realtime/server'; export const open = pushHooks.open; export { message, close, unsubscribe } from 'svelte-realtime/server';",
+		"import { board } from './live/collab.js'; export const { open, close, message, unsubscribe, init, shutdown } = board.hooks;",
+		"import { live, realtime } from 'svelte-realtime/server'; const hooks = realtime(); const registry = { hooks: { open() {}, close() {} } }; export const { message, unsubscribe, shutdown } = hooks; export function init(ctx) { live.configurePush({ remoteRegistry: registry }); return hooks.init(ctx); } export const open = registry.hooks.open; export const close = registry.hooks.close;",
+		"import { realtime as liveHooks } from 'svelte-realtime/server'; const hooks = liveHooks(); export const init = async ctx => hooks.init(ctx); export const { message, close, unsubscribe } = hooks;"
 	])('accepts a known Realtime arming hook', source => {
-		setup({ 'counter.js': 'export const counter = live.stream("count", () => 0);' });
+		setup({
+			'counter.js': 'export const counter = live.stream("count", () => 0);',
+			'collab.js': "import { live } from 'svelte-realtime/server'; export const board = live.room({ topic: 'board', init: () => [] });"
+		});
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.mjs'), source);
 		expect(captureWarns(() => createPlugin().buildStart()).filter(warning => warning.includes('hooks.ws'))).toEqual([]);
 	});
@@ -830,9 +836,14 @@ describe('hooks.ws.js detection', () => {
 		"export { message, close, unsubscribe } from 'svelte-realtime/server'; export type { init } from './types';",
 		"export function init() {} export function message() {} export function close() {} export function unsubscribe() {}",
 		"export { arm as subscribe, handler as message, closed as close, left as 'unsubscribe' } from './handlers';",
-		"export * from './handlers';"
+		"export * from './handlers';",
+		"import { board } from './live/other.js'; export const { init, message, close, unsubscribe } = board.hooks;",
+		"import { realtime } from 'svelte-realtime/server'; const hooks = realtime(); export function init(ctx) { if (ctx) return hooks.init(ctx); } export const { message, close, unsubscribe } = hooks;"
 	])('warns when an arming hook is absent or unverified', source => {
-		setup({ 'counter.js': 'export const counter = live.stream("count", () => 0);' });
+		setup({
+			'counter.js': 'export const counter = live.stream("count", () => 0);',
+			'other.js': 'export const board = makeHooks();'
+		});
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.ts'), source);
 		const warnings = captureWarns(() => createPlugin().buildStart()).filter(warning => warning.includes('hooks.ws'));
 		expect(warnings).toHaveLength(1);
@@ -880,6 +891,8 @@ describe('hooks.ws.js detection', () => {
 		expect(template).not.toBeNull();
 		const hook = new Function('renderScaffoldAuthWarningStatement', `return ${template[1]}`)(renderScaffoldAuthWarningStatement);
 		expect(hook).toContain('export const { init, open, message, close, unsubscribe, shutdown } = realtime();');
+		const missing = captureWarns(() => createPlugin().buildStart()).find(warning => warning.includes('hooks.ws'));
+		expect(missing).toContain('export const { init, open, message, close, unsubscribe, shutdown } = realtime();');
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.ts'), hook);
 		const warns = captureWarns(() => createPlugin().buildStart());
 		expect(warns.some(w => w.includes('hooks.ws'))).toBe(false);

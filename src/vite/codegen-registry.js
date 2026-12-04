@@ -631,11 +631,11 @@ export function _checkHooksFile(root, liveDir, dir) {
 	try { source = readFileSync(found, 'utf-8'); } catch { return; }
 
 	const arming = { verified: false, parsed: false };
-	const exports = _runtimeExports(source, found, arming);
+	const exports = _runtimeExports(source, found, arming, files);
 	if (!arming.parsed) return;
 	const name = 'src/hooks.ws' + (found.match(/\.(?:js|ts|mjs)$/)?.[0] || '.js');
 	const armWarning = arming.verified ? '' :
-		`  Cannot verify that the exported hooks arm strict wire-subscribe authorization before clients connect.\n` +
+		`  Cannot verify that the exported hooks arm strict wire-subscribe authorization.\n` +
 		`  Export init from realtime() to arm strict wire-subscribe authorization, or call its init from your existing init.\n`;
 	if (exports === null) {
 		if (armWarning) console.warn(`[svelte-realtime] ${name} re-exports its hooks.\n${armWarning}  See: https://svti.me/hooks`);
