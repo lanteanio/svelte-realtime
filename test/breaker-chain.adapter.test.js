@@ -29,14 +29,15 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-/** @param {Record<string, any>} modules */
-async function start(modules) {
+/** @param {Record<string, any>} modules @param {string[]} [identities] */
+async function start(modules, identities = []) {
 	for (const [path, fn] of Object.entries(modules)) api.__register(path, fn);
 	const hooks = api.realtime();
+	let opened = 0;
 	server = await createTestServer({ handler: {
 		...hooks,
 		open(ws, ctx) {
-			Object.assign(ws.getUserData(), { id: 'alice' });
+			Object.assign(ws.getUserData(), { id: identities[opened++] ?? 'alice' });
 			return hooks.open?.(ws, ctx);
 		}
 	} });
@@ -218,7 +219,7 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 				})),
 				'items/limited': api.live.breaker({ breaker: cb }, api.live.validated(schema, api.live.rateLimit({ points: 1, window: 60000 }, async (_ctx, id) => id))),
 				'items/limited2': api.live.breaker({ breaker: cb }, api.live.validated(schema, api.live.rateLimit({ points: 1, window: 60000 }, async (_ctx, id) => id)))
-			});
+			}, ['alice', 'bob']);
 			const client = await connect();
 
 			// Ten schema VALIDATION refusals (rejected before guard()) + ten handler VALIDATION refusals.
@@ -247,10 +248,10 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 			// Path stamping still traverses live.breaker -> live.validated -> live.rateLimit.
 			expect(await request(client, 'items/limited', { args: ['a'] })).toMatchObject({ ok: true, data: 'a' });
 			expect(await request(client, 'items/limited2', { args: ['b'] })).toMatchObject({ ok: true, data: 'b' });
-			expect(await request(client, 'items/limited', { args: ['c'] })).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
-			// RATE_LIMITED inside the breaker is a shared-capacity limit, not a caller refusal.
-			expect(cb.failures).toBe(1);
-			cb.reset();
+			expect(await request(client, 'items/limited', { args: ['c'] })).toMatchObject({ ok: false, code: 'RATE_LIMITED', retryAfter: expect.any(Number) });
+			expect(cb.failures).toBe(0);
+			expect(cb.state).toBe('healthy');
+			expect(await request(await connect(), 'items/limited', { args: ['d'] })).toMatchObject({ ok: true, data: 'd' });
 
 			// A thrown non-LiveError and a LiveError INTERNAL both count as dependency failures.
 			expect(await request(client, 'items/find', { args: ['boom'] })).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
@@ -268,6 +269,51 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 			warn.mockRestore();
 			cb.destroy();
 		}
+	});
+
+	it('keeps a guard breaker healthy when a caller disconnects during normal work', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
+		const success = vi.spyOn(cb, 'success');
+		const failure = vi.spyOn(cb, 'failure');
+		let started = false;
+		let cancellation;
+		try {
+			await start({
+				'items/wait': api.live.breaker({ breaker: cb }, api.live(async (ctx, wait) => {
+					if (!wait) return 'available';
+					const signal = ctx.abortSignal;
+					return new Promise((_resolve, reject) => {
+						signal.addEventListener('abort', () => {
+							cancellation = signal.reason;
+							reject(cancellation);
+						}, { once: true });
+						started = true;
+					});
+				}))
+			}, ['alice', 'bob']);
+			const client = await connect();
+			client.ws.send(JSON.stringify({ rpc: 'items/wait', id: 'close-in-flight', args: [true] }));
+			await vi.waitFor(() => expect(started).toBe(true));
+			client.ws.close();
+			await vi.waitFor(() => expect(cancellation).toMatchObject({ code: 'CONNECTION_CLOSED' }));
+			await vi.waitFor(() => expect(admission._rpcAdmissionSnapshot().routes['items/wait'].active).toBe(0));
+			expect(success).not.toHaveBeenCalled();
+			expect(failure).not.toHaveBeenCalled();
+			expect(cb.state).toBe('healthy');
+			expect(await request(await connect(), 'items/wait')).toMatchObject({ ok: true, data: 'available' });
+		} finally { cb.destroy(); }
+	});
+
+	it('still records a shared quota refusal through a guard breaker', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
+		try {
+			await start({
+				'items/shared': api.live.breaker({ breaker: cb }, api.live.rateLimit({ points: 1, window: 60000, key: () => 'shared' }, async () => 'ok'))
+			}, ['alice', 'bob']);
+			expect(await request(await connect(), 'items/shared')).toMatchObject({ ok: true, data: 'ok' });
+			expect(await request(await connect(), 'items/shared')).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+			expect(cb.failures).toBe(1);
+		} finally { cb.destroy(); }
 	});
 
 	it('preserves in-place live route options and live.volatile markers on directly validated breaker handlers', async () => {

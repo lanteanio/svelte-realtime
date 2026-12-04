@@ -9,7 +9,7 @@ import { randomU32 } from '../shared/runtime.js';
 
 /** @type {WeakMap<object, string>} Stable guest ID per connection for anonymous users */
 const _guestIds = new WeakMap();
-const _anonymousKey = 'anon';
+export const _SHARED_ANONYMOUS_KEY = 'anon';
 const _guestPrefix = '__guest_';
 const _authenticatedEscape = '__auth_';
 let _guestIdCounter = 0;
@@ -162,7 +162,7 @@ export function _isIdentityValue(id) {
  * @param {string} id
  */
 export function _authenticatedIdentityKey(id) {
-	if (id === _anonymousKey || id.startsWith(_guestPrefix) || id.startsWith(_authenticatedEscape)) {
+	if (id === _SHARED_ANONYMOUS_KEY || id.startsWith(_guestPrefix) || id.startsWith(_authenticatedEscape)) {
 		return _authenticatedEscape + id;
 	}
 	return id;
@@ -180,7 +180,7 @@ export function _authenticatedIdentityKey(id) {
 export function _getIdentityKey(ctx) {
 	const authed = _getAuthenticatedId(ctx);
 	if (authed !== null) return _authenticatedIdentityKey(authed);
-	if (!ctx.ws) return _anonymousKey;
+	if (!ctx.ws) return _SHARED_ANONYMOUS_KEY;
 	let guestId = _guestIds.get(ctx.ws);
 	if (!guestId) {
 		// Salted per process (64 random bits, so a fleet cannot collide). The

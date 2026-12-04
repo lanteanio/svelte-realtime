@@ -3534,11 +3534,14 @@ export namespace live {
 	 * Caller-caused `LiveError` refusals thrown by the wrapped function
 	 * (`VALIDATION`, `INVALID_REQUEST`, `NOT_FOUND`, `UNAUTHENTICATED`,
 	 * `FORBIDDEN`, `IDEMPOTENCY_KEY_REUSED`, `PAYLOAD_TOO_LARGE`,
-	 * `PROTOCOL_MISMATCH`, `CANCELLED`) do not count as dependency failures on a
-	 * `guard()` breaker: if `guard()` returns a release function, it is called to
-	 * return any probe slot without a verdict; otherwise a breaker reporting
-	 * `isHealthy === true` skips `failure()`, while probing breakers without a
-	 * release function and legacy `isOpen()` breakers keep recording `failure()`.
+	 * `PROTOCOL_MISMATCH`, `CANCELLED`, `CONNECTION_CLOSED`) and refusals from
+	 * the default identity bucket in `live.rateLimit` are neutral on a
+	 * `guard()` breaker. Shared or custom rate-limit keys, bucket capacity
+	 * failures, and application-thrown `RATE_LIMITED` still count as failures.
+	 * A returned release function returns the probe slot without a verdict.
+	 * Without release, the breaker skips `failure()` if it reports
+	 * `isHealthy === true` at admission or when the refusal settles. Otherwise
+	 * it records a failure, as does a legacy `isOpen()` breaker.
 	 *
 	 * An authorization predicate goes outside the breaker:
 	 * `live.scoped(predicate, live.breaker(options, fn))`, so a refused caller

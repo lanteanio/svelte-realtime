@@ -4,12 +4,12 @@ import { LIVE_ERROR_BRAND, hasErrorBrand } from '../shared/error-brand.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
+import { _isIdentityQuotaRefusal } from './rate-limit.js';
 
 /**
  * Registered LiveError codes that indicate a caller-caused refusal rather than
- * a dependency fault. Infrastructure faults (INTERNAL, SERVICE_UNAVAILABLE,
- * TIMEOUT, etc.), shared-capacity limits (RATE_LIMITED, TOO_MANY_UPLOADS),
- * custom codes, and non-LiveError throws remain breaker failures.
+ * a dependency fault. RATE_LIMITED additionally requires the identity
+ * limiter's provenance. Shared limits and infrastructure faults still count.
  */
 const _CALLER_REFUSAL_CODES = new Set([
 	'VALIDATION',
@@ -20,13 +20,16 @@ const _CALLER_REFUSAL_CODES = new Set([
 	'IDEMPOTENCY_KEY_REUSED',
 	'PAYLOAD_TOO_LARGE',
 	'PROTOCOL_MISMATCH',
-	'CANCELLED'
+	'CANCELLED',
+	'CONNECTION_CLOSED'
 ]);
 
 /** @param {unknown} err */
 function _isCallerRefusal(err) {
-	return (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
-		&& _CALLER_REFUSAL_CODES.has(/** @type {any} */ (err).code);
+	if (!(err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))) return false;
+	const refusal = /** @type {LiveError} */ (err);
+	const { code } = refusal;
+	return _CALLER_REFUSAL_CODES.has(code) || (code === 'RATE_LIMITED' && _isIdentityQuotaRefusal(refusal));
 }
 
 // Seams: _copyStreamMeta (copies stream registration metadata onto a wrapper)

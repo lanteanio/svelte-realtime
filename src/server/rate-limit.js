@@ -2,7 +2,7 @@
 import { now as runtimeNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _assertRpcWrapperTarget } from './stream-declaration.js';
-import { _getIdentityKey } from './identity.js';
+import { _getIdentityKey, _SHARED_ANONYMOUS_KEY } from './identity.js';
 import { _tenantKey } from './tenant.js';
 import { _rateLimits } from './state.js';
 
@@ -21,6 +21,16 @@ const _RATE_LIMIT_MAX = 5000;
  * charged solely by the inner limiter.
  */
 const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
+
+// Only this limiter can identify which refusals came from a default
+// identity bucket. Capacity and application errors use the same public code.
+/** @type {WeakSet<LiveError>} */
+const _identityQuotaRefusals = new WeakSet();
+
+/** @param {LiveError} error */
+export function _isIdentityQuotaRefusal(error) {
+	return _identityQuotaRefusals.has(error);
+}
 
 /**
  * Sliding-window rate-limit bucket consume. Mutates the shared `_rateLimits` map.
@@ -125,8 +135,8 @@ export function _purgeRateLimitUser(tenantId, userId) {
  */
 const _liveRateLimit = function rateLimit(config, fn) {
 	_assertRpcWrapperTarget('live.rateLimit()', fn);
-	const { points, window: windowMs } = config;
-	const keyFn = config.key || ((ctx) => _getIdentityKey(ctx));
+	const { points, window: windowMs, key } = config;
+	const keyFn = key || _getIdentityKey;
 
 	const wrapper = async function rateLimitedWrapper(ctx, ...args) {
 		const userKey = keyFn(ctx);
@@ -157,6 +167,8 @@ const _liveRateLimit = function rateLimit(config, fn) {
 		if (!result.ok) {
 			const err = new LiveError('RATE_LIMITED', 'Too many requests');
 			/** @type {any} */ (err).retryAfter = result.retryAfter;
+			// A call without an identity or socket shares the anonymous key.
+			if (!key && (ctx.ws || userKey !== _SHARED_ANONYMOUS_KEY)) _identityQuotaRefusals.add(err);
 			throw err;
 		}
 		return fn(ctx, ...args);

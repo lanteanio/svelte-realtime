@@ -5,6 +5,7 @@ import { createCircuitBreaker, CircuitBrokenError } from 'svelte-adapter-uws-ext
 import { live, LiveError, __register, handleRpc, _prepareHmr } from '../src/server.js';
 import { LIVE_ERROR_BRAND } from '../src/shared/error-brand.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
+import { _rateLimits } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 
@@ -224,7 +225,8 @@ describe('circuit breaker integration', () => {
 		'IDEMPOTENCY_KEY_REUSED',
 		'PAYLOAD_TOO_LARGE',
 		'PROTOCOL_MISMATCH',
-		'CANCELLED'
+		'CANCELLED',
+		'CONNECTION_CLOSED'
 	])('does not count caller refusal %s against a healthy guard() breaker', async (code) => {
 		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
 		cleanups.push(() => cb.destroy());
@@ -259,6 +261,30 @@ describe('circuit breaker integration', () => {
 		await expect(wrapped({})).rejects.toThrow();
 		expect(cb.failures).toBe(1);
 		expect(cb.state).toBe('broken');
+	});
+
+	it('records rate-limit bucket saturation even for the default identity key', async () => {
+		const cb = breaker();
+		const wrapped = live.breaker({ breaker: cb }, live.rateLimit({ points: 1, window: 60000 }, async () => 'ok'));
+		const windowStart = Date.now();
+		for (let i = 0; i < 5000; i++) _rateLimits.set('breaker-capacity:' + i, { prev: 0, curr: 1, windowStart, windowMs: 60000 });
+		try {
+			await expect(wrapped({ user: { id: 'alice' } })).rejects.toMatchObject({
+				code: 'RATE_LIMITED',
+				message: 'Too many concurrent rate-limit identities'
+			});
+			expect(cb.failures).toBe(1);
+		} finally {
+			for (let i = 0; i < 5000; i++) _rateLimits.delete('breaker-capacity:' + i);
+		}
+	});
+
+	it('records a refusal from the shared anonymous default bucket without a caller identity or socket', async () => {
+		const cb = breaker();
+		const wrapped = live.breaker({ breaker: cb }, live.rateLimit({ points: 1, window: 60000 }, async () => 'ok'));
+		await expect(wrapped({})).resolves.toBe('ok');
+		await expect(wrapped({})).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		expect(cb.failures).toBe(1);
 	});
 
 	it('returns the probing slot neutrally when guard() returns a release function', async () => {
