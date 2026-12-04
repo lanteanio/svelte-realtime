@@ -703,6 +703,7 @@ export function _smoothRecord(name, cfg, platform, rt) {
 			tickDue: 0,
 			ticking: false,
 			overrunBursts: 0,
+			tickHealth: null,
 			// Entities held off after a callback threw inside their drain
 			// (key -> { streak, at, commandsUntil, coastUntil, injectionsUntil, stash });
 			// null until the first failure.
@@ -1175,6 +1176,46 @@ const SMOOTH_MAX_TICK_DEBT_MS = 2000;
 const SMOOTH_MAX_TICK_DEBT_TICKS = 120;
 /** Owed ticks run back to back before the loop yields to other work. */
 const SMOOTH_TICKS_PER_CALLBACK = 8;
+/** Minimum duration of an achieved-rate sample. */
+const SMOOTH_RATE_SAMPLE_MS = 1000;
+const SMOOTH_METRIC_LABELS = Object.freeze({});
+
+function _observeSmoothTick(rec, startedAt, lagMs) {
+	const late = lagMs >= rec.tickMs;
+	const health = rec.tickHealth;
+	if (health !== null) {
+		health.lagMs = Math.max(0, lagMs);
+		if (lagMs > health.peakLagMs) health.peakLagMs = lagMs;
+		if (late) health.lateTicks++;
+		health.windowStart ??= startedAt - rec.tickMs;
+		health.windowTicks++;
+		const elapsed = startedAt - health.windowStart;
+		if (elapsed >= SMOOTH_RATE_SAMPLE_MS) {
+			health.achievedHz = 1000 * health.windowTicks / elapsed;
+			health.windowStart = startedAt;
+			health.windowTicks = 0;
+		}
+	}
+	if (late) {
+		try { _serverState.metricsInstruments?.smoothLateTicks?.inc(); } catch { /* Metrics cannot interrupt simulation. */ }
+	}
+}
+
+function _observeSmoothDrop(rec, count, backoff = false) {
+	const droppedTicks = Math.min(Number.MAX_SAFE_INTEGER, count);
+	const health = rec.tickHealth;
+	if (health !== null) {
+		health.droppedTicks = Math.min(Number.MAX_SAFE_INTEGER, health.droppedTicks + droppedTicks);
+		if (backoff) health.overrunBackoffs++;
+	}
+	const metrics = _serverState.metricsInstruments;
+	if (metrics) {
+		try {
+			metrics.smoothDroppedDebt?.observe(SMOOTH_METRIC_LABELS, droppedTicks);
+			if (backoff) metrics.smoothOverrunBackoffs?.inc();
+		} catch { /* Metrics cannot interrupt simulation. */ }
+	}
+}
 
 function _armSmoothTick(rec) {
 	if (rec.timer !== null) return;
@@ -1182,7 +1223,14 @@ function _armSmoothTick(rec) {
 	// Continuing ticks advance the deadline, not the callback's finish time.
 	// A demand-armed wake starts fresh instead of replaying an idle interval,
 	// and forgets a burst that lost ground before the room went idle.
-	if (!rec.ticking) rec.overrunBursts = 0;
+	if (!rec.ticking) {
+		rec.overrunBursts = 0;
+		if (rec.tickHealth !== null) {
+			rec.tickHealth.windowStart = now;
+			rec.tickHealth.windowTicks = 0;
+			rec.tickHealth.achievedHz = null;
+		}
+	}
 	rec.tickDue = rec.ticking ? rec.tickDue + rec.tickMs : now + rec.tickMs;
 	rec.timer = setTimer(() => _runSmoothTicks(rec), Math.max(0, Math.ceil(rec.tickDue - now)));
 }
@@ -1190,14 +1238,15 @@ function _armSmoothTick(rec) {
 function _runSmoothTicks(rec) {
 	rec.ticking = true;
 	const maxDebt = Math.min(SMOOTH_MAX_TICK_DEBT_MS, SMOOTH_MAX_TICK_DEBT_TICKS * rec.tickMs);
-	const debtAtStart = monotonicNow() - rec.tickDue;
+	let now = monotonicNow();
+	const debtAtStart = now - rec.tickDue;
 	try {
 		for (let count = 1; ; count++) {
 			rec.timer = null;
-			_smoothTick(rec);
+			const authoritative = _smoothTick(rec, now);
 			// The tick owns rearming: idle, removal, and lost ownership stop here.
 			if (rec.timer === null) return;
-			const now = monotonicNow();
+			now = monotonicNow();
 			if (now < rec.tickDue) {
 				// Caught up: any earlier overrun was a hitch.
 				rec.overrunBursts = 0;
@@ -1206,7 +1255,12 @@ function _runSmoothTicks(rec) {
 			// Owed ticks run until the debt is paid. Debt beyond the bound is
 			// dropped, so a long stall cannot turn into an unbounded burst of
 			// catch-up work; a room that keeps overrunning drops it all below.
-			if (now - rec.tickDue > maxDebt) rec.tickDue = now - maxDebt;
+			const debt = now - rec.tickDue;
+			if (authoritative && rec.tickHealth !== null && debt > rec.tickHealth.peakLagMs) rec.tickHealth.peakLagMs = debt;
+			if (debt > maxDebt) {
+				if (authoritative) _observeSmoothDrop(rec, Math.ceil((debt - maxDebt) / rec.tickMs));
+				rec.tickDue = now - maxDebt;
+			}
 			if (count === SMOOTH_TICKS_PER_CALLBACK) {
 				// A burst that ends owing more than it started lost ground. One
 				// such burst is a hitch (a GC pause, a slow tick) and keeps its
@@ -1215,6 +1269,7 @@ function _runSmoothTicks(rec) {
 				// back forever. A burst that gains ground clears the count.
 				if (now - rec.tickDue > debtAtStart) {
 					if (++rec.overrunBursts >= 2) {
+						if (authoritative) _observeSmoothDrop(rec, Math.floor((now - rec.tickDue) / rec.tickMs) + 1, true);
 						clearTimer(rec.timer);
 						rec.timer = null;
 						rec.tickDue = now;
@@ -1814,6 +1869,11 @@ function _smoothDemote(rec) {
 	rec.ownerRenewing = false;
 	rec.pendingWire.clear();
 	rec.pendingJoins.clear();
+	if (rec.tickHealth !== null) {
+		rec.tickHealth.windowStart = null;
+		rec.tickHealth.windowTicks = 0;
+		rec.tickHealth.achievedHz = null;
+	}
 	_smoothClearSnapshotState(rec);
 	if (rec.registry.size === 0 && rec.syncPending === 0 && _smoothTopics.get(rec.name) === rec) _smoothForget(rec);
 }
@@ -2164,7 +2224,7 @@ function _smoothAcquire(rec, cluster) {
 	return pending;
 }
 
-function _smoothTick(rec) {
+function _smoothTick(rec, startedAt) {
 	// Cluster owner: this instance ticks the topic's authority for clients across
 	// the cluster. Local subscribers get the broadcast directly; remote ones get
 	// it relayed (and their acks routed back). When falsy, the single-instance
@@ -2181,10 +2241,12 @@ function _smoothTick(rec) {
 	if (cluster && !_smoothOwnerValid(rec)) {
 		rec.pendingJoins.clear();
 		_smoothCullTick(rec);
-		return;
+		return false;
 	}
 	const epoch = rec.ownerEpoch;
 	if (cluster) _smoothRenew(rec, cluster);
+	const lagMs = startedAt - rec.tickDue;
+	if (rec.tickHealth !== null || lagMs >= rec.tickMs) _observeSmoothTick(rec, startedAt, lagMs);
 	// Drain first, publish after: `apply` is pure state -> state, so nothing
 	// can publish mid-drain, and subscribers observe each tick atomically -
 	// every update and acknowledgement below reflects the same drained state.
@@ -2196,10 +2258,11 @@ function _smoothTick(rec) {
 		drained = rec.authority.drain();
 	} catch (err) {
 		_smoothTickFailed(rec, cluster, epoch, err);
-		return;
+		return true;
 	}
 	if (stashed && drained.idle) drained = { ...drained, idle: false };
 	_smoothPublishTick(rec, cluster, epoch, drained);
+	return true;
 }
 
 /**
@@ -3636,6 +3699,10 @@ function _smoothAoi(rec) {
  * @param {any} rec
  */
 function _smoothWorld(rec) {
+	const health = rec.tickHealth ??= {
+		lagMs: 0, peakLagMs: 0, lateTicks: 0, droppedTicks: 0, overrunBackoffs: 0,
+		achievedHz: null, windowStart: null, windowTicks: 0
+	};
 	// One sentinel per record: the `ws` slot for server entities. The authority
 	// compares ws by reference, so re-ensuring a server key never resets it; no
 	// close path ever matches the sentinel, so a server entity lives until
@@ -3674,6 +3741,10 @@ function _smoothWorld(rec) {
 		 * room's server-side state (a bullet world, a match clock) apart. */
 		get topic() {
 			return rec.name;
+		},
+		tickHealth() {
+			const { lagMs, peakLagMs, lateTicks, droppedTicks, overrunBackoffs, achievedHz } = health;
+			return { lagMs, peakLagMs, lateTicks, droppedTicks, overrunBackoffs, achievedHz };
 		},
 		/** The entity's authoritative state, or undefined. A read-only value:
 		 * assigning into it does not (and must not) reach the authority - use set. */

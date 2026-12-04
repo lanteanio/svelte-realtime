@@ -1395,7 +1395,7 @@ export interface MetricsRegistry {
 		inc(labels?: Record<string, string | number>): void;
 	};
 	histogram(opts: { name: string; help: string; labelNames?: string[]; buckets?: number[] }): {
-		observe(labels: Record<string, string | number>, valueSeconds: number): void;
+		observe(labels: Record<string, string | number>, value: number): void;
 	};
 	gauge(opts: { name: string; help: string; labelNames?: string[] }): {
 		inc(): void;
@@ -4166,6 +4166,8 @@ export interface SmoothWorld {
 	 * server-side state (a bullet world, a match clock) apart.
 	 */
 	readonly topic: string;
+	/** Read the local authority's tick health snapshot while this room runs. */
+	tickHealth(): SmoothTickHealth;
 	/** The entity's authoritative state, or undefined. Treat as read-only - use `set` to change it. */
 	get(key: string): any;
 	/** Every entity's `{ key, state }` - the post-drain snapshot of this tick. */
@@ -4194,6 +4196,22 @@ export interface SmoothWorld {
 	ensure(key: string, initialState?: any): any;
 	/** Remove an entity with the full departure broadcast. False for an unknown key. */
 	remove(key: string): boolean;
+}
+
+/** Local tick observations for the lifetime of an authoritative smooth room record. */
+export interface SmoothTickHealth {
+	/** Monotonic time past the deadline when the current tick started. */
+	readonly lagMs: number;
+	/** Largest lag sampled before running a tick or discarding debt. */
+	readonly peakLagMs: number;
+	/** Authoritative ticks that started at least one period late. */
+	readonly lateTicks: number;
+	/** Tick deadlines discarded by the debt cap or overrun backoff, capped at Number.MAX_SAFE_INTEGER. */
+	readonly droppedTicks: number;
+	/** Number of times the scheduler skipped ahead and waited a full period. */
+	readonly overrunBackoffs: number;
+	/** Ticks per second in the latest completed active sample, or null until one second has been observed. */
+	readonly achievedHz: number | null;
 }
 
 /** A 2D point in the topic's own position units. */

@@ -1,18 +1,22 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import * as runtime from 'svelte-adapter-uws/plugins/smooth';
+import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
 import { _smoothTopics } from '../src/server/smooth.js';
+import { state } from '../src/server/state.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 
 let mono, wallOffset, timers, stamps, workMs, hitchMs, keepAlive, platform, ws, path;
+let healthSnapshots;
 let sequence = 0;
 beforeEach(() => {
 	mono = 0;
 	wallOffset = 100000;
 	timers = new Map();
 	stamps = [];
+	healthSnapshots = null;
 	workMs = 0;
 	hitchMs = 0;
 	keepAlive = true;
@@ -39,6 +43,7 @@ function declare(tickMs) {
 		apply: (state, command) => ({ ...state, x: state.x + command.dx }),
 		onTick(world, t) {
 			stamps.push(t);
+			if (healthSnapshots !== null) healthSnapshots.push(world.tickHealth());
 			mono += workMs + hitchMs;
 			hitchMs = 0;
 			return keepAlive;
@@ -50,6 +55,7 @@ function declare(tickMs) {
 afterEach(() => {
 	_resetSmooth();
 	_setSmoothRuntime(null);
+	state.metricsInstruments = null;
 	resetRuntimeEnv();
 });
 
@@ -74,6 +80,69 @@ function fire(late = 0) {
 	mono = timer.at + late;
 	timer.fn();
 }
+
+function installMetrics() {
+	const registry = createMetrics();
+	live.metrics({
+		counter: ({ name, help, labelNames }) => registry.counter(name, help, labelNames),
+		histogram: ({ name, help, labelNames, buckets }) => registry.histogram(name, help, { labelNames, buckets }),
+		gauge: ({ name, help, labelNames }) => registry.gauge(name, help, labelNames)
+	});
+	return registry;
+}
+
+it('reports capped tick debt and observes the achieved rate recovering after a stall', async () => {
+	const metrics = installMetrics();
+	healthSnapshots = [];
+	await rpc('sync');
+	fire(5000);
+	while (next()[1].at <= 5020) fire();
+	expect(healthSnapshots.at(-1)).toMatchObject({
+		lagMs: 0, peakLagMs: 5000, lateTicks: 101, droppedTicks: 149, overrunBackoffs: 0
+	});
+	expect(healthSnapshots.at(-1).achievedHz).toBeCloseTo(1000 / 5020);
+	expect(healthSnapshots[0]).toMatchObject({ lagMs: 5000, droppedTicks: 0 });
+	while (next()[1].at <= 7020) fire();
+	expect(healthSnapshots.at(-1)).toMatchObject({ achievedHz: 50, droppedTicks: 149 });
+	const exposition = await metrics.serialize();
+	expect(exposition).toContain('svelte_realtime_smooth_tick_dropped_debt_ticks_sum 149');
+	expect(exposition).toContain('svelte_realtime_smooth_ticks_late_total 101');
+	const smoothSeries = exposition.split('\n').filter(line => line.startsWith('svelte_realtime_smooth_'));
+	expect(smoothSeries.every(line => !line.includes(path))).toBe(true);
+});
+
+it('reports backoff as a separate event and does not count idle time as tick debt', async () => {
+	const metrics = installMetrics();
+	healthSnapshots = [];
+	await rpc('sync');
+	workMs = 25;
+	fire();
+	fire();
+	workMs = 0;
+	keepAlive = false;
+	fire();
+	expect(healthSnapshots.at(-1)).toMatchObject({ lagMs: 0, peakLagMs: 80, droppedTicks: 5, overrunBackoffs: 1 });
+	mono += 10000;
+	keepAlive = true;
+	await rpc('command', [[{ id: 1, cmd: { dx: 1 } }]]);
+	fire();
+	expect(healthSnapshots.at(-1)).toMatchObject({
+		lagMs: 0, peakLagMs: 80, droppedTicks: 5, overrunBackoffs: 1, achievedHz: null
+	});
+	const exposition = await metrics.serialize();
+	expect(exposition).toContain('svelte_realtime_smooth_tick_dropped_debt_ticks_sum 5');
+	expect(exposition).toContain('svelte_realtime_smooth_tick_overrun_backoffs_total 1');
+});
+
+it('keeps discarded tick counts finite even for very short periods', async () => {
+	const metrics = installMetrics();
+	healthSnapshots = [];
+	declare(1e-320);
+	await rpc('sync');
+	fire(1000);
+	expect(healthSnapshots.at(-1).droppedTicks).toBe(Number.MAX_SAFE_INTEGER);
+	expect(await metrics.serialize()).toContain(`svelte_realtime_smooth_tick_dropped_debt_ticks_sum ${Number.MAX_SAFE_INTEGER}`);
+});
 
 it('subtracts callback work from the next delay and keeps long-running cadence', async () => {
 	await rpc('sync');

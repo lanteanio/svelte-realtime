@@ -178,7 +178,7 @@ export const DURATION_BUCKETS_SECONDS = Object.freeze([
  *
  * The registry is any object exposing:
  *   counter({ name, help, labelNames }) -> { inc(labels?) }
- *   histogram({ name, help, labelNames, buckets }) -> { observe(labels, valueSeconds) }
+ *   histogram({ name, help, labelNames, buckets }) -> { observe(labels, value) }
  *   gauge({ name, help, labelNames }) -> { inc(), dec(), set?(labels, value) }
  * Durations are seconds; `buckets` carries the fractional-second bounds the
  * registry must honour (a registry adapter that drops them measures nothing).
@@ -231,6 +231,9 @@ const _liveMetrics = function metrics(registry, options = {}) {
 		assertions: registry.counter({ name: 'svelte_realtime_assertion_violations_total', help: 'Production-assertion violations by category', labelNames: ['category'] }),
 		webhookAdmissionDenied: registry.counter({ name: 'svelte_realtime_webhook_admission_denied_total', help: 'Outbound webhook deliveries refused before their first attempt' }),
 		deadLetterFailures: registry.counter({ name: 'svelte_realtime_webhook_dead_letter_failures_total', help: 'Failed webhook deliveries the dead-letter store could not persist' }),
+		smoothLateTicks: registry.counter({ name: 'svelte_realtime_smooth_ticks_late_total', help: 'Authoritative smooth ticks at least one period late' }),
+		smoothDroppedDebt: registry.histogram({ name: 'svelte_realtime_smooth_tick_dropped_debt_ticks', help: 'Authoritative tick deadlines discarded in a smooth debt drop', buckets: [1, 8, 32, 120, 512, 2048] }),
+		smoothOverrunBackoffs: registry.counter({ name: 'svelte_realtime_smooth_tick_overrun_backoffs_total', help: 'Authoritative smooth timer bursts that discarded debt and backed off' }),
 		..._registerBackgroundMetrics(registry)
 	};
 	state.metricsInstruments.lockWaiters.set?.(state.lockWaiterCount);
