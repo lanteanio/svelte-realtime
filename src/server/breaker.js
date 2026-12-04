@@ -1,5 +1,6 @@
 // @ts-check
 import { LiveError } from './live-error.js';
+import { LIVE_ERROR_BRAND, hasErrorBrand } from '../shared/error-brand.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
@@ -24,7 +25,8 @@ const _CALLER_REFUSAL_CODES = new Set([
 
 /** @param {unknown} err */
 function _isCallerRefusal(err) {
-	return err instanceof LiveError && _CALLER_REFUSAL_CODES.has(err.code);
+	return (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
+		&& _CALLER_REFUSAL_CODES.has(/** @type {any} */ (err).code);
 }
 
 // Seams: _copyStreamMeta (copies stream registration metadata onto a wrapper)

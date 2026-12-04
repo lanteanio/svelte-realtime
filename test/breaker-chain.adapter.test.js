@@ -249,6 +249,7 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 			expect(await request(client, 'items/limited2', { args: ['b'] })).toMatchObject({ ok: true, data: 'b' });
 			expect(await request(client, 'items/limited', { args: ['c'] })).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
 			// RATE_LIMITED inside the breaker is a shared-capacity limit, not a caller refusal.
+			expect(cb.failures).toBe(1);
 			cb.reset();
 
 			// A thrown non-LiveError and a LiveError INTERNAL both count as dependency failures.
@@ -266,6 +267,33 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 		} finally {
 			warn.mockRestore();
 			cb.destroy();
+		}
+	});
+
+	it('preserves in-place live route options and live.volatile markers on directly validated breaker handlers', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const schema = { '~standard': { validate: (v) => ({ value: v }) } };
+		const ran = [];
+		const waitForAbort = async (ctx) => new Promise((resolve) => {
+			const timer = setTimeout(() => resolve('still running'), 3000);
+			ctx.abortSignal.addEventListener('abort', () => { clearTimeout(timer); resolve('aborted'); }, { once: true });
+		});
+
+		try {
+			await start({
+				'val/route': api.live.breaker({ breaker: closed }, api.live(api.live.validated(schema, waitForAbort), { timeout: 200, perRouteConcurrent: 3 })),
+				'val/volatile': api.live.breaker({ breaker: closed }, api.live.volatile(api.live.validated(schema, async (_ctx, v) => { ran.push(v); })))
+			});
+			expect(admission._rpcAdmissionSnapshot().routes['val/route']).toMatchObject({ cap: 3 });
+			const client = await connect();
+			expect(await request(client, 'val/route', { args: ['x'] })).toMatchObject({ ok: true, data: 'aborted' });
+
+			client.ws.send(JSON.stringify({ rpc: 'val/volatile', args: ['ping'] }));
+			await vi.waitFor(() => expect(ran).toEqual(['ping']));
+			const unmarked = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('rpc.volatile.unmarked'));
+			expect(unmarked).toEqual([]);
+		} finally {
+			warn.mockRestore();
 		}
 	});
 });

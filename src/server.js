@@ -2721,7 +2721,7 @@ live.validated = function validated(schema, fn) {
 	// Only this function owns the validation step. A stream loader copies
 	// enumerable metadata from its input but must retain its own call boundary.
 	Object.defineProperty(wrapper, '__isValidated', { value: true });
-	/** @type {any} */ (wrapper).__schema = schema;
+	Object.defineProperty(wrapper, '__schema', { value: schema });
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	return wrapper;
 };
@@ -4725,6 +4725,12 @@ live.breaker = function breaker(options, fn) {
 		return guarded(ctx, ...args);
 	};
 	_copyStreamMeta(wrapper, fn);
+	// Forward in-place route and volatile markers stamped directly on the
+	// validated wrapper (e.g. live(live.validated(...), { timeout, perRouteConcurrent })
+	// or live.volatile(live.validated(...))) because fn is detached from __wrappedFn.
+	if (input.__perRouteConcurrent !== undefined) /** @type {any} */ (wrapper).__perRouteConcurrent = input.__perRouteConcurrent;
+	if (input.__rpcTimeout !== undefined) /** @type {any} */ (wrapper).__rpcTimeout = input.__rpcTimeout;
+	if (input.__volatileRpc) /** @type {any} */ (wrapper).__volatileRpc = true;
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__wrappedFn = guarded;
 	return wrapper;

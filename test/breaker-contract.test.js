@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { resolve } from 'node:path';
 import { createCircuitBreaker, CircuitBrokenError } from 'svelte-adapter-uws-extensions/breaker';
 import { live, LiveError, __register, handleRpc, _prepareHmr } from '../src/server.js';
+import { LIVE_ERROR_BRAND } from '../src/shared/error-brand.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -151,6 +152,52 @@ describe('circuit breaker integration', () => {
 		expect(cb.success).toHaveBeenCalledOnce();
 	});
 
+	it.each(['guard', 'isOpen'])('rejects invalid input with VALIDATION before an open %s breaker returns its fallback', async (api) => {
+		cleanups.push(setOperationalEventSink(() => {}));
+		const admission = api === 'guard'
+			? vi.fn(() => { throw new CircuitBrokenError(); })
+			: vi.fn(() => true);
+		const cb = { [api]: admission, success: vi.fn(), failure: vi.fn() };
+		const schema = {
+			'~standard': {
+				validate: value => typeof value === 'string' && value.length > 0
+					? { value }
+					: { issues: [{ message: 'Required string', path: ['value'] }] }
+			}
+		};
+		const operation = vi.fn(() => 'never');
+		const wrapped = live.breaker({ breaker: cb, fallback: 'degraded' }, live.validated(schema, operation));
+
+		await expect(wrapped({}, '')).rejects.toMatchObject({
+			code: 'VALIDATION', issues: [{ message: 'Required string', path: ['value'] }]
+		});
+		expect(admission).not.toHaveBeenCalled();
+		expect(operation).not.toHaveBeenCalled();
+
+		await expect(wrapped({}, 'valid')).resolves.toBe('degraded');
+		expect(admission).toHaveBeenCalledOnce();
+		expect(operation).not.toHaveBeenCalled();
+	});
+
+	it('validates stacked live.validated layers directly inside live.breaker before admission and transforms once', async () => {
+		const guard = vi.fn();
+		const cb = { guard, success: vi.fn(), failure: vi.fn() };
+		const outer = { '~standard': { validate: vi.fn(v => typeof v === 'string' ? { value: v.trim() } : { issues: [{ message: 'Must be string', path: [] }] }) } };
+		const inner = { '~standard': { validate: vi.fn(v => v.length >= 3 ? { value: v.toUpperCase() } : { issues: [{ message: 'Too short', path: [] }] }) } };
+		const operation = vi.fn((_ctx, val) => val + '!');
+		const wrapped = live.breaker({ breaker: cb, fallback: 'fb' }, live.validated(outer, live.validated(inner, operation)));
+
+		await expect(wrapped({}, 42)).rejects.toMatchObject({ code: 'VALIDATION', issues: [{ message: 'Must be string', path: [] }] });
+		await expect(wrapped({}, ' a ')).rejects.toMatchObject({ code: 'VALIDATION', issues: [{ message: 'Too short', path: [] }] });
+		expect(guard).not.toHaveBeenCalled();
+		expect(operation).not.toHaveBeenCalled();
+
+		await expect(wrapped({}, '  abc  ')).resolves.toBe('ABC!');
+		expect(guard).toHaveBeenCalledOnce();
+		expect(operation).toHaveBeenCalledExactlyOnceWith({}, 'ABC');
+		expect(cb.success).toHaveBeenCalledOnce();
+	});
+
 	it('rejects live.scoped nested below directly wrapped live.validated inside live.breaker', () => {
 		const schema = { '~standard': { validate: value => ({ value }) } };
 		const scoped = live.scoped(() => true, () => 'ok');
@@ -288,20 +335,88 @@ describe('circuit breaker integration', () => {
 		expect(cb.state).toBe('probing');
 	});
 
-	it('skips failure on a void-returning guard() when admitted healthy even if another call opens the breaker meanwhile', async () => {
-		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+	it('skips failure on a void-returning guard() when admitted healthy even if another call transitions the breaker to probing', async () => {
+		vi.useFakeTimers();
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 1000 });
 		cleanups.push(() => cb.destroy());
 		const failure = vi.spyOn(cb, 'failure');
-		let finish;
-		const wrapped = live.breaker({ breaker: cb }, () => new Promise((_res, rej) => { finish = () => rej(new LiveError('NOT_FOUND', 'missing')); }));
-		const pending = wrapped({});
-		// Another call breaks the breaker while this healthy-admitted call is in flight.
+		let finishHealthyCall;
+		let finishProbe;
+		const wrapped = live.breaker({ breaker: cb }, (_ctx, role) => new Promise((res, rej) => {
+			if (role === 'healthy') finishHealthyCall = () => rej(new LiveError('NOT_FOUND', 'missing'));
+			else finishProbe = () => res('probe-ok');
+		}));
+
+		// Call A is admitted while healthy (no probe slot held).
+		const healthyCall = wrapped({}, 'healthy');
+		// Another call breaks the breaker and time advances to probing; Call B takes the probe slot.
 		cb.failure(new Error('unrelated outage'));
-		expect(cb.state).toBe('broken');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(cb.state).toBe('probing');
+		const probeCall = wrapped({}, 'probe');
 		failure.mockClear();
-		finish();
-		await expect(pending).rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+		// Call A finishes with NOT_FOUND: must NOT call failure() or abort Call B's probe.
+		finishHealthyCall();
+		await expect(healthyCall).rejects.toMatchObject({ code: 'NOT_FOUND' });
 		expect(failure).not.toHaveBeenCalled();
+		expect(cb.state).toBe('probing');
+
+		// Call B succeeds and closes the circuit cleanly.
+		finishProbe();
+		await expect(probeCall).resolves.toBe('probe-ok');
+		expect(cb.state).toBe('healthy');
+	});
+
+	it('skips failure on a void-returning guard() when a concurrent probe closes the breaker before a second probe throws a caller refusal', async () => {
+		vi.useFakeTimers();
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 1000, probeConcurrency: 2 });
+		cleanups.push(() => cb.destroy());
+		cb.failure(new Error('backend down'));
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(cb.state).toBe('probing');
+
+		const failure = vi.spyOn(cb, 'failure');
+		let finishA, finishB;
+		const wrapped = live.breaker({ breaker: cb }, (_ctx, which) => new Promise((res, rej) => {
+			if (which === 'a') finishA = () => res('recovered');
+			else finishB = () => rej(new LiveError('NOT_FOUND', 'missing'));
+		}));
+		const probeA = wrapped({}, 'a');
+		const probeB = wrapped({}, 'b');
+
+		finishA();
+		await expect(probeA).resolves.toBe('recovered');
+		expect(cb.state).toBe('healthy');
+
+		finishB();
+		await expect(probeB).rejects.toMatchObject({ code: 'NOT_FOUND' });
+		expect(failure).not.toHaveBeenCalled();
+		expect(cb.state).toBe('healthy');
+	});
+
+	it('falls back to failure without masking the caller LiveError when isHealthy getter throws, and recognizes branded LiveErrors', async () => {
+		const throwingHealthy = {
+			guard: vi.fn(),
+			get isHealthy() { throw new Error('getter failed'); },
+			success: vi.fn(),
+			failure: vi.fn()
+		};
+		const wrappedThrowing = live.breaker({ breaker: throwingHealthy }, async () => { throw new LiveError('NOT_FOUND', 'gone'); });
+		await expect(wrappedThrowing({})).rejects.toMatchObject({ code: 'NOT_FOUND', message: 'gone' });
+		expect(throwingHealthy.failure).toHaveBeenCalledOnce();
+
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+		cleanups.push(() => cb.destroy());
+		class DualLiveError extends Error {
+			constructor(code, message) { super(message); this.code = code; }
+		}
+		DualLiveError.prototype[LIVE_ERROR_BRAND] = true;
+		const branded = new DualLiveError('NOT_FOUND', 'cross-realm not found');
+		const wrappedBranded = live.breaker({ breaker: cb }, async () => { throw branded; });
+		await expect(wrappedBranded({})).rejects.toBe(branded);
+		expect(cb.failures).toBe(0);
+		expect(cb.state).toBe('healthy');
 	});
 
 	it('keeps recording handler failures on a void-returning guard() without isHealthy and on legacy isOpen() breakers', async () => {
