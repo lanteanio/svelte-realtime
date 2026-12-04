@@ -194,10 +194,10 @@ Message patterns show the literal text the runtime prints. `<name>` stands for a
 - Runtime code: [`VALIDATION`](#live-error-validation)
 - Event: `stream.declaration.rpc-wrapper-order`
 - Message prefix: `[svelte-realtime] RPC wrappers must go inside stream loaders`
-- Cause: A completed realtime declaration was passed to an RPC wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock`. The wrapper acts on the handler body and the stream declaration owns subscribe-time behavior.
+- Cause: A completed realtime declaration was passed to `live.binary`, `live.upload`, a room action, or an RPC body wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock`. These entry points expect a handler body. The stream declaration owns subscribe-time behavior.
 - Consequence: The declaration or build stops before the wrapped export can be registered.
 - Automatic recovery: Correct the wrapper order and reload the module.
-- Next action: Wrap the loader inside the stream declaration. Use the stream args option for subscribe-time validation, live.scoped() or live.gate() for subscribe checks, and the room guard for room-wide authorization.
+- Next action: Pass a regular handler to binary, upload, or room actions. Apply loader wrappers inside stream declarations. Use the stream args option for subscribe-time validation, live.scoped() or live.gate() for subscribe checks, and the room guard for room-wide authorization.
 - Runtime help: `docs/errors.md#realtime-err-stream-rpc-wrapper-order`
 - Runtime sources: [`src/server/stream-declaration.js`](../src/server/stream-declaration.js), [`src/vite/extract-options.js`](../src/vite/extract-options.js)
 

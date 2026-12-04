@@ -39,7 +39,9 @@ Apply it to the loader inside the stream, as in
 `live.stream(topic, live.rateLimit(config, loadFeed))`. For a channel, use
 `live.scoped` for authorization, `live.gate` for activation, and the adapter's
 subscribe policy for rate limits. Vite also refuses the unsupported order in
-inline exports it can resolve.
+inline exports it can resolve. Pass an ordinary handler to `live.binary()`,
+`live.upload()`, and room or multiplayer actions. These entry points use the
+same diagnostic when they receive a completed stream.
 
 A gated callback registered as a plain RPC is refused with
 [`REALTIME-ERR-GATE-REQUIRES-STREAM`](errors.md#realtime-err-gate-requires-stream).

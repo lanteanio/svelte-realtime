@@ -2236,6 +2236,7 @@ live.channel = function channel(topic, options) {
  * @returns {Function}
  */
 live.binary = function binary(fn, options) {
+	_assertRpcWrapperTarget('live.binary()', fn);
 	validateFunctionTimeout(options?.timeout);
 	_markRoute(fn, { timeout: options?.timeout, perRouteConcurrent: options?.perRouteConcurrent }, 'live.binary');
 	/** @type {any} */ (fn).__isLive = true;
@@ -2264,6 +2265,7 @@ live.binary = function binary(fn, options) {
  * @returns {Function}
  */
 live.upload = function upload(fn, options) {
+	_assertRpcWrapperTarget('live.upload()', fn);
 	validateFunctionTimeout(options?.timeout);
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__isUpload = true;

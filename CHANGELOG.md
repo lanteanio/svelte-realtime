@@ -360,6 +360,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.binary()`, `live.upload()` and room actions reject completed stream declarations with `REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`. The Vite plugin also refuses inline declarations it can resolve.
 - `live.forget` refuses to start an erasure on a detected cluster unless the caller explicitly requests a worker-scoped run. Applications with durable erasure delivery can pass `scope: 'worker'` in their worker handlers and track each worker's result.
 - The dead-letter admin page prepares a legacy durable index once before listing when the store exposes `ready()`. Concurrent requests share preparation. Durable stores can also prepare during application startup.
 - Stream reconnects resume from a sequence and its replay generation. If the buffer was reset, lost events, or cannot verify the cursor, Realtime reloads its snapshot. A shared flag reloads the latest stored value from its buffer.

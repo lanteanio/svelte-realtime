@@ -7,6 +7,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { live, LiveError, guard, pipe } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { handleRpc } from '../src/server/dispatch.js';
+import { state } from '../src/server/state.js';
 
 const textEncoder = new TextEncoder();
 const settle = (ms = 20) => new Promise((r) => setTimeout(r, ms));
@@ -75,21 +76,21 @@ describe('plain RPC frames to stream paths', () => {
 	for (const path of guardedPaths) {
 		it(`${path}: a plain call is refused and the loader never runs`, async () => {
 			const c = env.connect(mallory);
-			await expect(c.call(path)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+			await expect(c.call(path)).rejects.toMatchObject({ code: 'FORBIDDEN' });
 			expect(loads).toBe(0);
 		});
 	}
 
 	it('a plain call skips no args schema: refused before validation or loading', async () => {
 		const c = env.connect(alice);
-		await expect(c.call('vault/byArgs', 'not-a-number')).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(c.call('vault/byArgs', 'not-a-number')).rejects.toMatchObject({ code: 'FORBIDDEN' });
 		expect(loads).toBe(0);
 	});
 
 	for (const path of ['vault/chan', 'vault/derivedView', 'vault/agg', 'vault/flag', 'vault/room/__data', 'vault/room/__presence']) {
 		it(`${path}: a plain call is refused`, async () => {
 			const c = env.connect(mallory);
-			await expect(c.call(path, 'r1')).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+			await expect(c.call(path, 'r1')).rejects.toMatchObject({ code: 'FORBIDDEN' });
 			expect(loads).toBe(0);
 		});
 	}
@@ -104,7 +105,7 @@ describe('plain RPC frames to stream paths', () => {
 		const batch = reply(conn, '__batch');
 		expect(batch).toBeDefined();
 		const [a, b] = batch.batch;
-		expect(a).toMatchObject({ id: 'a', ok: false, code: 'INVALID_REQUEST' });
+		expect(a).toMatchObject({ id: 'a', ok: false, code: 'FORBIDDEN' });
 		expect(a.data).toBeUndefined();
 		expect(b).toMatchObject({ id: 'b', ok: true, data: 'pong' });
 		expect(loads).toBe(0);
@@ -301,4 +302,42 @@ describe('RPC wrappers in stream declarations', () => {
 			expect(calls).toBe(1);
 		});
 	}
+});
+
+describe('binary, upload, and room action declarations', () => {
+	function room(action) {
+		return live.room({ topic: () => 'declaration:room', init: async () => [], topicArgs: 0, actions: { save: action } });
+	}
+
+	it.each([
+		['live.binary()', (handler) => live.binary(handler)],
+		['live.upload()', (handler) => live.upload(handler)],
+		['live.room() action "save"', room],
+		['live.room() action "save"', (handler) => live.multiplayer({ topic: () => 'declaration:multiplayer', topicArgs: 0, actions: { save: handler } })]
+	])('%s refuses a completed stream before changing its metadata', (where, declare) => {
+		const feed = pipe(live.gate(() => true, live.stream('declaration:feed', async () => [])));
+		const uploadEndpoints = state.uploadEndpoints;
+		expect(() => declare(feed)).toThrow(expect.objectContaining({
+			code: 'VALIDATION',
+			message: expect.stringContaining('[REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER]')
+		}));
+		expect(() => declare(feed)).toThrow(where);
+		expect(feed.__isBinary).toBeUndefined();
+		expect(feed.__isUpload).toBeUndefined();
+		expect(state.uploadEndpoints).toBe(uploadEndpoints);
+	});
+
+	it('keeps ordinary callbacks and permits a stream member that is a regular handler', () => {
+		const uploadEndpoints = state.uploadEndpoints;
+		try {
+			const binary = (_ctx, buffer) => buffer.byteLength;
+			const upload = async (_ctx, label) => label;
+			const feed = live.stream('declaration:source', async () => []);
+			expect(live.binary(binary, { maxSize: 1024 })).toBe(binary);
+			expect(binary.__isBinary).toBe(true);
+			expect(live.upload(upload, { maxSize: 1024 })).toBe(upload);
+			expect(upload.__isUpload).toBe(true);
+			expect(room(feed.load).__actions.save).toBeTypeOf('function');
+		} finally { state.uploadEndpoints = uploadEndpoints; }
+	});
 });

@@ -148,6 +148,47 @@ describe('codegen for wrapped streams', () => {
 		expect(() => _generateTypeDeclarations(liveDir, 'src/live')).toThrow(error);
 	});
 
+	it.each([
+		['live.binary()', "live.binary(live.stream('feed', async () => []), { maxSize: 1024 })"],
+		['live.upload()', "live.public(live.upload(pipe(live.channel('feed'))))"],
+		['live.room() action', "live.room({ topic: () => 'room', topicArgs: 0, init: async () => [], actions: { save: (live.derived(['source'], async () => []) as any) } })"],
+		['live.multiplayer() action', "live.multiplayer({ topic: () => 'room', topicArgs: 0, actions: { save: live.gate(() => true, live.channel('feed')) } })"]
+	])('refuses inline %s targets for client, SSR, and declaration codegen', (name, expression) => {
+		setup({ 'bad.ts': header + 'export const feed = ' + expression + ';\n' });
+		const error = '[REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER]';
+		const plugin = createPlugin();
+		for (const ssr of [false, true]) {
+			const load = () => plugin.load('\0live:bad', { ssr });
+			expect(load).toThrow(error);
+			expect(load).toThrow(name);
+		}
+		expect(() => _generateTypeDeclarations(liveDir, 'src/live')).toThrow(error);
+	});
+
+	it('keeps typed callbacks and does not treat callback bodies or properties as completed handlers', () => {
+		const input = header + [
+			"type Named<T, U> = { name: T; size: U };",
+			"export const binary = live.binary(async (ctx: unknown, bytes: ArrayBuffer): Promise<Named<string, number>> => ({name: 'payload', size: bytes.byteLength}));",
+			"export const upload = live.upload(async (ctx: unknown, label: string) => label);",
+			"export const room = live.room({ topic: () => 'room', topicArgs: 0, init: async () => [], actions: {",
+			"  save: async (ctx: unknown, title: string) => live.stream('nested', async () => title).load,",
+			"  get: live.stream('property', async () => []).load",
+			"} });"
+		].join('\n');
+		setup({ 'typed-handlers.ts': input });
+		const plugin = createPlugin();
+		const out = code(plugin.load('\0live:typed-handlers', { ssr: false }));
+		expect(out).toContain('export const binary = __binaryRpc("typed-handlers/binary")');
+		expect(out).toContain('export const upload = __upload("typed-handlers/upload")');
+		expect(out).toContain('save: __rpc("typed-handlers/room/__action/save")');
+		expect(out).toContain('get: __rpc("typed-handlers/room/__action/get")');
+		expect(code(plugin.load('\0live:typed-handlers', { ssr: true }))).toContain('export { _room as room }');
+		const declarations = _generateTypeDeclarations(liveDir, 'src/live');
+		expect(declarations).toContain('export const binary:');
+		expect(declarations).toContain('export const upload:');
+		expect(declarations).toContain('export const room:');
+	});
+
 	it('emits a stream stub when an RPC wrapper protects its loader', () => {
 		setup({
 			'feeds.js': header +

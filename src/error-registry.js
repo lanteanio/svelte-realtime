@@ -190,10 +190,10 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		code: 'VALIDATION',
 		event: 'stream.declaration.rpc-wrapper-order',
 		messagePrefix: '[svelte-realtime] RPC wrappers must go inside stream loaders',
-		cause: 'A completed realtime declaration was passed to an RPC wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock`. The wrapper acts on the handler body and the stream declaration owns subscribe-time behavior.',
+		cause: 'A completed realtime declaration was passed to `live.binary`, `live.upload`, a room action, or an RPC body wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock`. These entry points expect a handler body. The stream declaration owns subscribe-time behavior.',
 		consequence: 'The declaration or build stops before the wrapped export can be registered.',
 		automaticRecovery: 'Correct the wrapper order and reload the module.',
-		nextAction: 'Wrap the loader inside the stream declaration. Use the stream args option for subscribe-time validation, live.scoped() or live.gate() for subscribe checks, and the room guard for room-wide authorization.',
+		nextAction: 'Pass a regular handler to binary, upload, or room actions. Apply loader wrappers inside stream declarations. Use the stream args option for subscribe-time validation, live.scoped() or live.gate() for subscribe checks, and the room guard for room-wide authorization.',
 		sources: Object.freeze(['src/server/stream-declaration.js', 'src/vite/extract-options.js']),
 		anchor: 'realtime-err-stream-rpc-wrapper-order',
 		help: 'docs/errors.md#realtime-err-stream-rpc-wrapper-order'

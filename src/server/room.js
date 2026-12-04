@@ -17,6 +17,7 @@ import { _registerEnumGate, _filterEnumSnapshot } from './rooms-gate.js';
 import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
 import { _withReplayTopic } from './replay-routing.js';
 import { _bindAlarmCtx } from './alarm.js';
+import { _assertRpcWrapperTarget } from './stream-declaration.js';
 
 // Reserve optional surfaces too, so enabling one cannot change an action's meaning.
 const _NAMESPACE_MEMBERS = new Set(['data', 'presence', 'cursors', 'owner', 'rooms']);
@@ -87,6 +88,10 @@ export const _roomRegister = function room(config) {
 				);
 			}
 		}
+	}
+	const actionEntries = actions ? Object.entries(actions) : [];
+	for (const [action, fn] of actionEntries) {
+		if (_validSegmentRe.test(action)) _assertRpcWrapperTarget('live.room() action ' + JSON.stringify(action), fn);
 	}
 
 	if (alarmCfg !== undefined) {
@@ -880,7 +885,7 @@ export const _roomRegister = function room(config) {
 	// Room-scoped actions
 	if (actions) {
 		/** @type {any} */ (roomExport).__actions = {};
-		for (const [name, fn] of Object.entries(actions)) {
+		for (const [name, fn] of actionEntries) {
 			if (!_validSegmentRe.test(name)) {
 				if (_IS_DEV) {
 					console.warn(`[svelte-realtime] Room action '${name}' contains invalid characters (only a-z, A-Z, 0-9, _ allowed) - skipped\n  See: https://svti.me/rooms`);

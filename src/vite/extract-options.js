@@ -1,5 +1,7 @@
 // @ts-check
+import { parse } from '@babel/parser';
 import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _rememberScan, _locate } from './scanner.js';
+import { _validSegmentReVite } from './patterns.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
 import { validateFunctionTimeout } from '../shared/function-timeout.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
@@ -1523,6 +1525,90 @@ function _applyCuts(s, cuts) {
 	return out + s.slice(last);
 }
 
+const _HANDLER_FIRST = new Set(['live', 'pipe', 'public', 'volatile', 'deprecate']);
+const _HANDLER_SECOND = new Set(['gate', 'scoped', 'breaker', ..._RPC_WRAPPER_KINDS]);
+const _COMPLETED_DECLARATIONS = new Set(['stream', 'channel', 'derived', 'aggregate', 'flag', 'room', 'multiplayer', 'doc', 'map', 'array', 'smooth']);
+const _TRANSPARENT_SYNTAX = new Set(['ParenthesizedExpression', 'TSAsExpression', 'TSTypeAssertion', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSInstantiationExpression']);
+
+/** @param {any} node */
+function _unwrapTypedExpression(node) {
+	while (node && _TRANSPARENT_SYNTAX.has(node.type)) node = node.expression;
+	return node;
+}
+
+/** @param {any} call @returns {string | null} */
+function _inlineLiveCallName(call) {
+	if (call?.type !== 'CallExpression') return null;
+	const callee = _unwrapTypedExpression(call.callee);
+	if (callee?.type === 'Identifier' && (callee.name === 'live' || callee.name === 'pipe')) return callee.name;
+	if (callee?.type !== 'MemberExpression' || callee.computed || callee.object?.type !== 'Identifier' || callee.object.name !== 'live') return null;
+	return callee.property?.type === 'Identifier' ? callee.property.name : null;
+}
+
+/** @param {any} expression */
+function _unwrapInlineHandler(expression) {
+	let call = _unwrapTypedExpression(expression);
+	for (;;) {
+		const name = _inlineLiveCallName(call);
+		if (name === null) return call;
+		if (_HANDLER_FIRST.has(name)) call = _unwrapTypedExpression(call.arguments[0]);
+		else if (_HANDLER_SECOND.has(name)) call = _unwrapTypedExpression(call.arguments[1]);
+		else return call;
+	}
+}
+
+/**
+ * Read known own properties of an inline object. A value after a spread
+ * or computed key is still conclusive; such a member can hide earlier keys.
+ * @param {any} expression
+ * @returns {Map<string, any>}
+ */
+function _inlineObjectProperties(expression) {
+	const properties = new Map();
+	const object = _unwrapTypedExpression(expression);
+	if (object?.type !== 'ObjectExpression') return properties;
+	for (const member of object.properties) {
+		const key = member.key;
+		const name = key?.type === 'StringLiteral' ? key.value : !member.computed && key?.type === 'Identifier' ? key.name : null;
+		if (name === null) properties.clear();
+		else if (name !== '__proto__' || member.computed || member.type !== 'ObjectProperty' || member.shorthand) properties.set(name, member.value);
+	}
+	return properties;
+}
+
+/** @param {string} source */
+function _assertInlineHandlerTargets(source) {
+	// Most live modules have none of these declarations. Parse only the
+	// ones that may need object members or typed callback boundaries.
+	if (!/\blive\s*\.\s*(?:binary|upload|room|multiplayer)\b/.test(source)) return;
+	let body;
+	try { body = parse(source, { sourceType: 'module', attachComment: false, plugins: ['typescript', 'decorators-legacy'] }).program.body; }
+	catch { return; } // The compiler or runtime owns syntax it cannot inspect.
+	/** @param {any} node @param {string} where */
+	const assertTarget = (node, where) => {
+		const target = _inlineLiveCallName(_unwrapInlineHandler(node));
+		if (target !== null && _COMPLETED_DECLARATIONS.has(target)) {
+			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + ')'));
+		}
+	};
+	for (const statement of body) {
+		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
+		for (const { id, init } of statement.declaration.declarations) {
+			if (id.type !== 'Identifier') continue;
+			const call = _unwrapInlineHandler(init);
+			const kind = _inlineLiveCallName(call);
+			if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + id.name);
+			else if (kind === 'room' || kind === 'multiplayer') {
+				const config = _inlineObjectProperties(call.arguments[0]);
+				for (const [name, action] of _inlineObjectProperties(config.get('actions'))) {
+					if (!_validSegmentReVite.test(name)) continue;
+					assertTarget(action, 'live.' + kind + '() action ' + JSON.stringify(name) + ', export ' + id.name);
+				}
+			}
+		}
+	}
+}
+
 // - Live source ---------------------------------------------------------------
 
 const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
@@ -1543,6 +1629,7 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  * @returns {{ scan: string, text: string, publicMarked: boolean }}
  */
 export function _liveSource(source, file) {
+	_assertInlineHandlerTargets(source);
 	const hidden = _hideNonCodeExports(source, file);
 	const { cuts, publicMarked } = _streamWrapperCuts(hidden);
 	const scan = _applyCuts(hidden, cuts);
