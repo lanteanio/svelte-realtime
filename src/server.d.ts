@@ -6219,10 +6219,10 @@ export interface DeadLetterStore {
 	list(filter?: { topic?: string; limit?: number }): DeadLetterRecord[] | Promise<DeadLetterRecord[]>;
 	/**
 	 * Optional, idempotent preparation for indexed continuation and topic
-	 * counts. The admin handler awaits one successful call per configured
-	 * store instance before its first page, sharing the work across requests.
+	 * counts. The admin handler awaits preparation before its first page,
+	 * sharing the work across requests for that store instance.
 	 * An application may also await it at startup to prepare legacy data.
-	 * Preparation errors propagate and the next valid admin read may retry.
+	 * Store read or preparation failures let the next valid admin read retry.
 	 */
 	ready?(): void | Promise<void>;
 	/**

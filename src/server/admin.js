@@ -211,17 +211,22 @@ export function _createAdminHandler(adminConfig) {
 					}
 				}
 				if (query.has('after')) filter.after = /** @type {string} */ (query.get('after'));
-				await _preparePages(store);
-				let page;
+				const preparation = _preparePages(store);
+				await preparation;
+				let page, count;
 				try {
 					page = await store.page(filter);
+					count = await store.count({ topic });
 				} catch (err) {
 					// A store marks an argument it refuses with this code. A TypeError
 					// without it (a failed fetch in a driver) is the store's own failure.
-					if (/** @type {any} */ (err)?.code === 'INVALID_REQUEST') return _json({ error: 'bad request', message: /** @type {any} */ (err).message }, 400);
+					if (!page && /** @type {any} */ (err)?.code === 'INVALID_REQUEST') return _json({ error: 'bad request', message: /** @type {any} */ (err).message }, 400);
+					// An older writer can make a prepared index incomplete. Recheck
+					// on the next authorized read without clearing newer preparation.
+					if (preparation && _pagePreparation.get(store) === preparation) _pagePreparation.delete(store);
 					throw err;
 				}
-				return _listing({ enabled: true, topic, count: await store.count({ topic }), next: page.next }, page.records);
+				return _listing({ enabled: true, topic, count, next: page.next }, page.records);
 			}
 			const lim = parseInt(url.searchParams.get('limit') || '', 10);
 			const limit = Number.isInteger(lim) && lim > 0 ? lim : 100;

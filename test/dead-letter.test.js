@@ -544,6 +544,29 @@ describe('admin /dlq commands', () => {
 		expect([attempts, pages]).toEqual([2, 1]);
 	});
 
+	it.each(['page', 'count'])('renews preparation when a prepared store later fails to %s', async (operation) => {
+		const inner = createDeadLetterStore();
+		let prepared = false;
+		let preparations = 0;
+		const check = name => {
+			if (operation === name && !prepared) throw new Error('page index requires preparation');
+		};
+		configureWebhooks({ deadLetter: {
+			...inner,
+			ready() { prepared = true; preparations++; },
+			page(filter) { check('page'); return inner.page(filter); },
+			count(filter) { check('count'); return inner.count(filter); }
+		} });
+		const request = () => new Request('http://x/__realtime/dlq/orders');
+		const admin = adminFor(() => true);
+		expect((await admin(request())).status).toBe(200);
+		prepared = false;
+		await expect(admin(request())).rejects.toThrow('page index requires preparation');
+		const answers = await Promise.all([admin(request()), admin(request())]);
+		expect(answers.map(answer => answer.status)).toEqual([200, 200]);
+		expect(preparations).toBe(2);
+	});
+
 	it('GET /dlq/<topic> holds the page ceilings for a store that would accept more', async () => {
 		const inner = createDeadLetterStore();
 		inner.add({ webhookId: 'w', topic: 'orders', event: 'e', data: 1, attempts: 3, error: 'x', failedAt: 1 });
