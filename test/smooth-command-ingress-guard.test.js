@@ -79,106 +79,74 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		return { id, applied, syncPath, cmdPath };
 	}
 
-	async function sendJsonRpc(ws, platform, path, args = [], opts) {
+	async function sendJsonRpc(ws, platform, path, args = [], hook = api.message) {
 		const id = 'r' + ++serial;
-		api.handleRpc(ws, toArrayBuffer({ rpc: path, id, args }), platform, opts);
+		hook(ws, { data: toArrayBuffer({ rpc: path, id, args }), platform });
 		await vi.waitFor(() => expect(platform.sent.find((f) => f.event === id)).toBeDefined());
 		return platform.sent.find((f) => f.event === id).data;
 	}
 
-	it('refuses binary commands with reason options when a connection is served under more than one options object', async () => {
-		const adminSeen = [];
-		const userSeen = [];
-		const adminOpts = {
-			beforeExecute(_ws, path) {
-				adminSeen.push(path);
-				if (path === 'admin/x') throw new api.LiveError('FORBIDDEN', 'admin only');
-			}
-		};
-		const userOpts = {
-			beforeExecute(_ws, path) { userSeen.push(path); }
-		};
-		api.__register('admin/x', api.live(() => 'secret'), 'admin');
-		const shape = registerSmooth({ dynamic: true });
+	it('keeps the fixed message policy for binary commands alongside unrelated JSON work', async () => {
+		const configuredCalls = [];
+		const otherCalls = [];
+		const hook = api.createMessage({ beforeExecute: (_ws, path) => { configuredCalls.push(path); } });
+		const other = api.createMessage({ beforeExecute: (_ws, path) => { otherCalls.push(path); } });
+		const hooks = api.realtime({ message: hook });
+		const shape = registerSmooth();
+		api.__register('status/check', api.live(() => 'ok'));
 		const platform = mockPlatform();
-		const ws = mockWs({ id: 'u1' });
-
-		// Connection sees userOpts on sync, then adminOpts on admin/x (even though refused).
-		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		expect(await sendJsonRpc(ws, platform, 'admin/x', [], adminOpts)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
-
-		// Binary command must be refused with reason 'options' and run nothing.
-		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 99 } }], platform);
-		await new Promise((r) => setTimeout(r, 20));
-		expect(shape.applied).toEqual([]);
-		expect(adminSeen).toEqual(['admin/x']);
-		expect(userSeen).toEqual([shape.syncPath]);
-		expect(refusals('options')).toHaveLength(1);
-		expect(refusals('options')[0].attributes).toMatchObject({ reason: 'options', refused: 1 });
-
-		// A separate connection served under one stable options object still runs binary commands.
-		const ws2 = mockWs({ id: 'u2' });
-		expect(await sendJsonRpc(ws2, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		ingressRoute(ws2, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 5 } }], platform);
-		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 5 }]));
-		expect(userSeen).toEqual([shape.syncPath, shape.syncPath, shape.cmdPath]);
+		const ws = mockWs({ id: 'alice' });
+		hooks.open(ws, { platform });
+		expect(await sendJsonRpc(ws, platform, 'status/check', [], other)).toMatchObject({ ok: true, data: 'ok' });
+		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], hooks.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 1 } }], platform);
+		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 1 }]));
+		expect(configuredCalls).toEqual([shape.syncPath, shape.cmdPath]);
+		expect(otherCalls).toEqual(['status/check']);
 	});
 
-	it('refuses binary commands when a connection is served under two distinct createMessage transforms', async () => {
-		const shape = registerSmooth({ dynamic: true });
+	it('keeps a standalone createMessage hook on JSON until the server declares it at open', async () => {
+		const shape = registerSmooth();
+		const hook = api.createMessage({ beforeExecute() {} });
 		const platform = mockPlatform();
-		const ws = mockWs({ id: 'u1' });
-		const h1 = api.createMessage({ platform: (p) => p });
-		const h2 = api.createMessage({ platform: (p) => Object.create(p) });
+		const legacy = mockWs({ id: 'legacy' });
+		api.realtime().open(legacy, { platform });
+		const legacyReply = await sendJsonRpc(legacy, platform, shape.syncPath, ['r1'], hook);
+		expect(legacyReply.ok).toBe(true);
+		expect(legacyReply.data).not.toHaveProperty('commandIngress');
 
-		h1(ws, { data: toArrayBuffer({ rpc: shape.syncPath, id: 's1', args: ['r1'] }), platform });
-		await vi.waitFor(() => expect(platform.sent.find((f) => f.event === 's1')).toBeDefined());
-		h2(ws, { data: toArrayBuffer({ rpc: shape.syncPath, id: 's2', args: ['r1'] }), platform });
-		await vi.waitFor(() => expect(platform.sent.find((f) => f.event === 's2')).toBeDefined());
-
-		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 7 } }], platform);
-		await new Promise((r) => setTimeout(r, 20));
-		expect(shape.applied).toEqual([]);
-		expect(refusals('options')).toHaveLength(1);
+		const configured = mockWs({ id: 'configured' });
+		const hooks = api.realtime({ message: hook });
+		hooks.open(configured, { platform });
+		expect(await sendJsonRpc(configured, platform, shape.syncPath, ['r1'], hooks.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 	});
 
-	it('invalidates recorded lanes on dev hooks reload so binary frames cannot run under stale hook options', async () => {
+	it('retires old binary policy after hook reload and binds the replacement on reconnect', async () => {
 		const oldSeen = [];
 		const newSeen = [];
-		const oldOpts = { beforeExecute(_ws, path) { oldSeen.push(path); } };
-		const newOpts = { beforeExecute(_ws, path) { newSeen.push(path); } };
-		const shape = registerSmooth({ dynamic: true });
+		const old = api.realtime({ message: api.createMessage({ beforeExecute: (_ws, path) => { oldSeen.push(path); } }) });
+		const replacement = api.realtime({ message: api.createMessage({ beforeExecute: (_ws, path) => { newSeen.push(path); } }) });
+		const shape = registerSmooth();
+		const first = mockPlatform();
+		first.processId = 'running-dev-server';
+		globalThis.__uws_dev_platform = first;
+		const oldSocket = mockWs({ id: 'alice' });
+		old.open(oldSocket, { platform: first });
+		expect(await sendJsonRpc(oldSocket, first, shape.syncPath, ['r1'], old.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 
-		const platform1 = mockPlatform();
-		platform1.processId = 'dev-proc-1';
-		globalThis.__uws_dev_platform = platform1;
-		lifecycle._activateLifecyclePlatform(platform1);
-
-		const ws = mockWs({ id: 'u1' });
-		expect(await sendJsonRpc(ws, platform1, shape.syncPath, ['r1'], oldOpts)).toMatchObject({ ok: true });
-		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 2 } }], platform1);
-		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 2 }]));
-		expect(oldSeen).toEqual([shape.syncPath, shape.cmdPath]);
-
-		// Simulate a Vite dev hooks reload installing a replacement platform.
-		const platform2 = mockPlatform();
-		platform2.processId = 'dev-proc-1';
-		globalThis.__uws_dev_platform = platform2;
-		lifecycle._activateLifecyclePlatform(platform2);
-
-		// Before any JSON frame goes through the new hook, binary frames are refused ('connection'), never oldOpts.
-		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 2, cmd: { dx: 100 } }], platform2);
-		await new Promise((r) => setTimeout(r, 20));
-		expect(shape.applied).toEqual([{ dx: 2 }]);
-		expect(oldSeen).toEqual([shape.syncPath, shape.cmdPath]);
+		const next = mockPlatform();
+		next.processId = first.processId;
+		globalThis.__uws_dev_platform = next;
+		ingressRoute(oldSocket, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 1 } }], first);
 		expect(refusals('connection')).toHaveLength(1);
+		expect(oldSeen).toEqual([shape.syncPath]);
 
-		// Once a JSON frame runs under the new hook, the lane re-establishes cleanly (not 'options' ambiguous).
-		expect(await sendJsonRpc(ws, platform2, shape.syncPath, ['r1'], newOpts)).toMatchObject({ ok: true });
-		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 3, cmd: { dx: 3 } }], platform2);
-		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 2 }, { dx: 3 }]));
+		const fresh = mockWs({ id: 'alice' });
+		replacement.open(fresh, { platform: next });
+		expect(await sendJsonRpc(fresh, next, shape.syncPath, ['r1'], replacement.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+		ingressRoute(fresh, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 2 } }], next);
+		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 2 }]));
 		expect(newSeen).toEqual([shape.syncPath, shape.cmdPath]);
-		expect(refusals('options')).toEqual([]);
 	});
 
 	it('validates bind target room length against handler topic arity for dynamic and static smooth exports', async () => {
@@ -187,7 +155,8 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'u1' });
 
-		expect(await sendJsonRpc(ws, platform, dyn.syncPath, ['r1'])).toMatchObject({ ok: true });
+		api.realtime({ message: api.message }).open(ws, { platform });
+		expect(await sendJsonRpc(ws, platform, dyn.syncPath, ['r1'])).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 		expect(await sendJsonRpc(ws, platform, stat.syncPath, [])).toMatchObject({ ok: true });
 
 		// Dynamic (arity 1): extra room arg attempting to spoof batch is refused with 'target'.
@@ -223,7 +192,8 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		expect(refusals('connection')).toHaveLength(1);
 		expect(refusals('connection')[0].attributes.refused).toBe(1);
 
-		// Establish lane, then trigger 100 'handler' refusals and 50 'target' refusals in the same minute.
+		// Open the fixed lane before testing refusal accounting.
+		api.realtime({ message: api.message }).open(ws, { platform });
 		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'])).toMatchObject({ ok: true });
 		for (let i = 0; i < 100; i++) ingressRoute(ws, { path: 'probe/plain', room: [] }, [], platform);
 		for (let i = 0; i < 50; i++) ingressRoute(ws, { path: shape.cmdPath, room: ['r1', 'extra'] }, [], platform);
@@ -240,56 +210,6 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		await vi.waitFor(() => expect(refusals('target')).toHaveLength(2));
 		expect(refusals('handler')[1].attributes.refused).toBe(100);
 		expect(refusals('target')[1].attributes.refused).toBe(50);
-	});
-
-	it('handles dev hooks reload without init: allows single-options client, blocks multi-options bypass, and ignores stale platforms', async () => {
-		const userSeen = [];
-		const adminSeen = [];
-		const userOpts = { beforeExecute(_ws, path) { userSeen.push(path); } };
-		const adminOpts = {
-			beforeExecute(_ws, path) {
-				adminSeen.push(path);
-				if (path === 'admin/x') throw new api.LiveError('FORBIDDEN', 'admin only');
-			}
-		};
-		api.__register('admin/x', api.live(() => 'secret'), 'admin');
-		const shape = registerSmooth({ dynamic: true });
-
-		// First dev hooks instance (never calls init; _devPlatform activates lazily).
-		const base1 = mockPlatform();
-		base1.processId = 'dev-no-init-1';
-		globalThis.__uws_dev_platform = base1;
-		const p1 = Object.create(base1);
-
-		const wsSingle = mockWs({ id: 'single' });
-		const wsMulti = mockWs({ id: 'multi' });
-		expect(await sendJsonRpc(wsSingle, p1, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		expect(await sendJsonRpc(wsMulti, p1, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-
-		// Simulate dev hooks reload without init: __uws_dev_platform swaps to base2 (same processId).
-		const base2 = mockPlatform();
-		base2.processId = 'dev-no-init-1';
-		globalThis.__uws_dev_platform = base2;
-		const p2 = Object.create(base2);
-
-		// Post-reload JSON sync on p2 must establish a fresh lane at the post-reload epoch so
-		// subsequent binary frames succeed under userOpts (no false 'connection' refusal).
-		expect(await sendJsonRpc(wsSingle, p2, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		// A late stale JSON frame arriving on retired p1 must be ignored and must not taint wsSingle.
-		api.handleRpc(wsSingle, toArrayBuffer({ rpc: 'admin/x', id: 'stale1', args: [] }), p1, adminOpts);
-		ingressRoute(wsSingle, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 12 } }], p2);
-		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 12 }]));
-		expect(refusals('connection')).toEqual([]);
-		expect(refusals('options')).toEqual([]);
-
-		// Post-reload multi-options sequence on wsMulti must mark ambiguous (not overwrite epoch)
-		// and refuse binary frames with 'options'.
-		expect(await sendJsonRpc(wsMulti, p2, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		expect(await sendJsonRpc(wsMulti, p2, 'admin/x', [], adminOpts)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
-		ingressRoute(wsMulti, { path: shape.cmdPath, room: ['r1'] }, [{ id: 2, cmd: { dx: 999 } }], p2);
-		await new Promise((r) => setTimeout(r, 20));
-		expect(shape.applied).toEqual([{ dx: 12 }]);
-		expect(refusals('options')).toHaveLength(1);
 	});
 
 	it('invalidates lanes on dev hooks reload even when createMessage({ platform }) returns a plain wrapper without prototype or processId', async () => {
@@ -313,6 +233,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		const p1 = Object.create(base1);
 
 		const ws = mockWs({ id: 'u1' });
+		api.realtime({ message: oldHook }).open(ws, { platform: p1 });
 		oldHook(ws, { data: toArrayBuffer({ rpc: shape.syncPath, id: 'st1', args: ['r1'] }), platform: p1 });
 		await vi.waitFor(() => expect(base1.sent.find((f) => f.event === 'st1')).toBeDefined());
 		expect(oldSeen).toEqual([shape.syncPath]);
@@ -355,39 +276,10 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		api.realtime({ authorizeWireSubscribe: true });
 	});
 
-	it('refuses binary commands in reverse and alternating multi-options order', async () => {
-		const userOpts = { beforeExecute() {} };
-		const adminOpts = {
-			beforeExecute(_ws, path) {
-				if (path === 'admin/x') throw new api.LiveError('FORBIDDEN', 'admin only');
-			}
-		};
-		api.__register('admin/x', api.live(() => 'secret'), 'admin');
-		const shape = registerSmooth({ dynamic: true });
-		const platform = mockPlatform();
-
-		// Reverse: adminOpts (refused) -> userOpts -> binary must refuse with 'options'.
-		const wsRev = mockWs({ id: 'rev' });
-		expect(await sendJsonRpc(wsRev, platform, 'admin/x', [], adminOpts)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
-		expect(await sendJsonRpc(wsRev, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		ingressRoute(wsRev, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 1 } }], platform);
-
-		// Alternating: userOpts -> adminOpts -> userOpts -> binary must still stay ambiguous.
-		const wsAlt = mockWs({ id: 'alt' });
-		expect(await sendJsonRpc(wsAlt, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		expect(await sendJsonRpc(wsAlt, platform, 'admin/x', [], adminOpts)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
-		expect(await sendJsonRpc(wsAlt, platform, shape.syncPath, ['r1'], userOpts)).toMatchObject({ ok: true });
-		ingressRoute(wsAlt, { path: shape.cmdPath, room: ['r1'] }, [{ id: 2, cmd: { dx: 2 } }], platform);
-
-		await new Promise((r) => setTimeout(r, 20));
-		expect(shape.applied).toEqual([]);
-		expect(refusals('options')).toHaveLength(1);
-	});
-
 	it('rejects invalid room arity before guard and beforeExecute, and accepts omitted room for 0-arg topic functions', async () => {
 		const guardCalls = [];
 		const beforeCalls = [];
-		const opts = { beforeExecute(_ws, path) { beforeCalls.push(path); } };
+		const hook = api.createMessage({ beforeExecute(_ws, path) { beforeCalls.push(path); } });
 		const shape = registerSmooth({ dynamic: true });
 		api.__registerGuard(shape.id, () => { guardCalls.push('guard'); });
 
@@ -404,8 +296,9 @@ describe('binary smooth command ingress security and diagnostics', () => {
 
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'u1' });
-		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], opts)).toMatchObject({ ok: true });
-		expect(await sendJsonRpc(ws, platform, 'z0/shape/__smooth/sync', [], opts)).toMatchObject({ ok: true });
+		api.realtime({ message: hook }).open(ws, { platform });
+		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], hook)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+		expect(await sendJsonRpc(ws, platform, 'z0/shape/__smooth/sync', [], hook)).toMatchObject({ ok: true });
 		guardCalls.length = 0;
 		beforeCalls.length = 0;
 

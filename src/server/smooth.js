@@ -14,7 +14,7 @@ import { cellRange, MAX_CELL_BLOCK } from './spatial.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
 import { createRttTracker } from './rtt.js';
 import { createMonotonicClock } from './monoclock.js';
-import { _executeIngressRpc } from './dispatch.js';
+import { _executeIngressRpc, _registerSmoothSyncHandler } from './dispatch.js';
 import { _validPathRe } from './validate.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
@@ -4619,6 +4619,7 @@ export const _smoothRegister = function smooth(config) {
 		}
 	});
 
+	_registerSmoothSyncHandler(smoothExport.__smoothSync);
 	smoothExport.__smoothCommand = live.volatile(async (ctx, ...args) => {
 		const roomArgs = args.slice(0, argCount);
 		if (guard) await guard(ctx, ...roomArgs);

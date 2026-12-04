@@ -136,6 +136,8 @@ export const shape = live.smooth({ topic: (ctx, id) => 'shape:' + id, apply, ini
 		expect(code).toContain('_sync: __rpc("board/shape/__smooth/sync")');
 		expect(code).toContain('_center: __rpc("board/shape/__smooth/center")');
 		expect(code).toContain('_shoot: __rpc("board/shape/__smooth/shoot")');
+		expect(code).toContain('const { binaryCommands, ...opts }');
+		expect(code).toContain('binaryCommands === true && { ingress:');
 		// The area-of-interest center wires the per-topic RPC into SmoothEntity's
 		// third argument (the report fn), bound to the room args.
 		expect(code).toContain('new SmoothEntity(channel, status, (center) => shape._center.fireAndForget(...roomArgs, center))');

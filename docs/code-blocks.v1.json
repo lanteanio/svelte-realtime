@@ -1841,7 +1841,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "823ae1f39d9ea03191f49e8455438f68140463c902e9e016cdcdf976b0361299",
+			"fingerprint": "5d0305e231a1ef06b28e5ff94c00ced9453a8001e42cd0c85bd16e3e1e89d540",
 			"occurrence": 1,
 			"language": "svelte",
 			"section": "Multiplayer > The roster view",

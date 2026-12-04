@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import {
-	live, message, createMessage, handleRpc, close, getIdentityKey, __register, _setSmoothRuntime, _resetSmooth,
+	live, message, createMessage, handleRpc, realtime, close, getIdentityKey, __register, _setSmoothRuntime, _resetSmooth,
 	LiveError, setOperationalEventSink
 } from '../src/server.js';
 import { configureRpc } from '../src/server/rpc-admission.js';
@@ -50,6 +50,7 @@ afterEach(async () => {
 	_resetSmooth();
 	_setSmoothRuntime(null);
 	live.rateLimits(null);
+	live.configurePush(null);
 	configureRpc(null);
 	resetRuntimeEnv();
 	vi.restoreAllMocks();
@@ -61,11 +62,18 @@ const refusals = () => events.filter((e) => e.event === REFUSED);
  * Start a real adapter test server. `hook` is a message hook, or 'handleRpc'
  * for a hook that hands JSON frames to handleRpc itself with the server platform.
  */
-async function start(hook = message, extra = {}) {
-	const handler = { close, ...extra };
-	handler.message = hook === 'handleRpc'
+async function start(hook = message, extra = {}, configured = true) {
+	const messageHook = hook === 'handleRpc'
 		? (ws, ctx) => { if (!ctx.isBinary && ctx.msg === undefined) handleRpc(ws, ctx.data, server.platform); }
 		: hook;
+	const hooks = configured ? realtime({ message: messageHook }) : realtime();
+	const handler = {
+		...hooks, ...extra,
+		open(ws, ctx) {
+			hooks.open(ws, ctx);
+			return extra.open?.(ws, ctx);
+		}
+	};
 	server = await createTestServer({ handler });
 	_setSmoothRuntime(smooth);
 }
@@ -133,6 +141,7 @@ it.each([
 	['guest', {}, undefined]
 ])('uses the same entity key in the guard and close hook for a %s connection', async (_label, user, expected) => {
 	let guardKey, closeKey;
+	live.configurePush({ identify: () => null });
 	await start(message, {
 		upgrade: () => ({ ...user }),
 		close: (ws, ctx) => {
@@ -220,21 +229,20 @@ describe('the binary command route runs only smooth command handlers', () => {
 		expect(refusals()[0].attributes.reason).toBe(reason);
 	});
 
-	it('refuses a command from a socket that no message hook has served yet', async () => {
-		await start();
+	it('keeps the ordinary default JSON hook on JSON until the server explicitly enables binary', async () => {
+		await start(message, {}, false);
 		const shape = declare();
 		const c = await connect();
+		const reply = await c.rpc(shape.sync, ['r1']);
+		expect(reply.ok).toBe(true);
+		expect(reply.data).not.toHaveProperty('commandIngress');
 		await c.bind(1, { path: shape.command, room: ['r1'] });
-		c.command(1, [{ id: 1, cmd: { dx: 5 } }]);
+		c.command(1, [{ id: 1, cmd: { dx: 1 } }]);
 		await until(() => refusals().length === 1, 'the refusal');
-		// Once a JSON frame of this socket went through the hook, the same
-		// binding runs commands.
-		await c.rpc(shape.sync, ['r1']);
-		c.command(1, [{ id: 2, cmd: { dx: 1 } }]);
-		await until(() => shape.applied.length === 1, 'the command after the sync');
-		await sleep(60);
-		expect(shape.applied).toEqual([{ dx: 1 }]);
-		expect(refusals()[0].attributes).toMatchObject({ reason: 'connection', refused: 1 });
+		c.fire(shape.command, ['r1', [{ id: 2, cmd: { dx: 2 } }]]);
+		await until(() => shape.applied.length === 1, 'the JSON command');
+		expect(shape.applied).toEqual([{ dx: 2 }]);
+		expect(refusals()[0].attributes).toMatchObject({ reason: 'options', refused: 1 });
 	});
 
 	it('refuses a command at exactly the nesting depth the JSON lane refuses', async () => {
@@ -295,9 +303,10 @@ describe('the binary command route runs only smooth command handlers', () => {
 		const shape = declare();
 		const c = await connect();
 		await c.bind(1, { path: shape.command, room: ['r1'] });
-		// First refusal is reason 'connection' (before any message hook frame).
-		c.command(1, [{ id: 1, cmd: { dx: 1 } }]);
-		await until(() => refusals().some((r) => r.attributes.reason === 'connection'), 'connection refusal');
+		await c.bind(3, { path: shape.command, room: [] });
+		// Initial target refusal and later handler refusals have independent counters.
+		c.command(3, []);
+		await until(() => refusals().some((r) => r.attributes.reason === 'target'), 'target refusal');
 
 		// Establish the connection lane, then send a burst of 'handler' refusals within the same minute.
 		await c.rpc(shape.sync, ['r1']);
@@ -506,6 +515,7 @@ describe('a binary command runs the chain of a JSON fire-and-forget frame', () =
 		const ran = [];
 		await start(createMessage({
 			beforeExecute(ws, path) {
+				if (path.endsWith('/__smooth/sync')) return;
 				seen.add(path);
 				throw new LiveError('FORBIDDEN', 'refused');
 			}
@@ -518,6 +528,7 @@ describe('a binary command runs the chain of a JSON fire-and-forget frame', () =
 		__register('probe/up', live.upload(async () => { ran.push('up'); }));
 		const shape = declare();
 		const c = await connect();
+		expect(await c.rpc(shape.sync, ['r1'])).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 		c.ws.send(JSON.stringify({ rpc: 'probe/call', id: 'c1', args: [] }));
 		c.fire('probe/fire');
 		c.ws.send(JSON.stringify({ batch: [{ rpc: 'probe/batched', id: 'b1', args: [] }] }));
@@ -548,9 +559,9 @@ describe('a binary command runs the chain of a JSON fire-and-forget frame', () =
 });
 
 describe('a correct client keeps its binary commands', () => {
-	it.each(['message', 'createMessage', 'handleRpc'])('applies binary commands after the JSON sync with the %s hook', async (kind) => {
+	it.each(['message', 'createMessage'])('applies binary commands after the JSON sync with the %s hook', async (kind) => {
 		const transform = (p) => { const t = Object.create(p); t.lane = 'transformed'; return t; };
-		await start(kind === 'message' ? message : kind === 'createMessage' ? createMessage({ platform: transform, onError() {} }) : 'handleRpc');
+		await start(kind === 'message' ? message : createMessage({ platform: transform, onError() {} }));
 		const platforms = [];
 		const shape = declare({ guard: (ctx) => { platforms.push(ctx.platform); } });
 		const c = await connect();
@@ -560,14 +571,25 @@ describe('a correct client keeps its binary commands', () => {
 		c.command(1, [{ id: 2, cmd: { dx: 2 } }, { id: 3, cmd: { dx: 3 } }]);
 		await until(() => shape.applied.length === 3, 'the commands');
 		await until(() => c.json.some((m) => m.event === 'ack' && m.data?.id === 3 && m.data?.state?.x === 6), 'the acknowledgement');
-		expect(reply.ok).toBe(true);
+		expect(reply).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 		expect(refusals()).toEqual([]);
 		expect(platforms).toHaveLength(3);
 		// ctx.platform is a per-call view over the platform the call ran with.
 		const base = platforms.map((p) => Object.getPrototypeOf(p));
 		if (kind === 'createMessage') expect(platforms.every((p) => p.lane === 'transformed')).toBe(true);
 		else expect(base[1]).toBe(base[0]);
-		if (kind === 'handleRpc') expect(base[1]).toBe(server.platform);
+	});
+
+	it('keeps ordinary JSON sync and command calls available to a manual message hook', async () => {
+		await start('handleRpc');
+		const shape = declare();
+		const c = await connect({ ingress: false });
+		const reply = await c.rpc(shape.sync, ['r1']);
+		expect(reply).toMatchObject({ ok: true });
+		expect(reply.data).not.toHaveProperty('commandIngress');
+		c.fire(shape.command, ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+		await until(() => shape.applied.length === 1, 'the JSON command');
+		expect(shape.applied).toEqual([{ dx: 1 }]);
 	});
 
 	it('keeps the shipped clients on the binary lane without a refusal, across a reconnect', async () => {

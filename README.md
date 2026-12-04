@@ -2287,7 +2287,7 @@ Resolution order per call (JSON RPCs, binary RPCs, upload starts, and binary smo
 
 ### Global rate limiting with Redis
 
-Use the `beforeExecute` hook with the rate limit extension for global per-connection throttling. It runs for every call, binary smooth command frames included; those frames reach realtime without passing your message hook, so code you put in a hook of your own before realtime's never sees them - keep per-call gates in `beforeExecute` and pass one stable options object per connection (a hand-written hook that switches options objects per frame causes binary smooth commands on that connection to be refused):
+Use the `beforeExecute` hook with the rate limit extension for global per-connection throttling. The JSON example below works with a standalone `createMessage` hook. To share its policy with binary smooth commands, pass the hook as `realtime({ message: createMessage(options) })` and export both `open` and `message` from that call. Generated smooth views use JSON by default. For the fixed hook configuration, pass `binaryCommands: true` to `smooth(...)`. Custom hooks using `handleRpc` use JSON. See [the smooth upgrade notes](docs/0.6-upgrade.md#collaborative-state).
 
 ```js
 import { realtime, createMessage, LiveError } from 'svelte-realtime/server';
@@ -3874,7 +3874,7 @@ To show a room without entering it - a lobby preview, a moderator's view - use `
 <script>
   import { board } from '$live/collab';
 
-  let { data, boardId } = $props();    // data.userId from the SvelteKit load
+  let { data, boardId } = $props();    // data.identityKey from the SvelteKit load
   board.identify(() => data.identityKey);   // names self for me and self-exclusion
 
   // Follows boardId: navigating to another board leaves this one and joins the next.

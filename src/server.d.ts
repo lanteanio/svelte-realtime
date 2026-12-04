@@ -1273,12 +1273,9 @@ export interface HandleRpcOptions {
 	 * Optional async hook that runs after the guard but before the live function.
 	 * Throw `LiveError` to reject the call.
 	 * Use for rate limiting, logging, metrics.
-	 * Binary smooth command frames of a connection run with the options its
-	 * message hook passed here, as long as every frame of that connection used
-	 * the same options object and platform transform (by identity); if a hook
-	 * passes different options objects per frame on the same connection, binary
-	 * smooth commands for that connection are refused (`options`) rather than
-	 * guessing which options apply.
+	 * These options apply to RPCs routed through `handleRpc()`. To share the
+	 * policy with binary smooth commands, configure the message hook through
+	 * `realtime({ message: createMessage(options) })` and export its `open` hook.
 	 */
 	beforeExecute?(ws: WebSocket<RegisteredUser>, rpcPath: string, args: any[]): Promise<void> | void;
 
@@ -1312,8 +1309,9 @@ export interface CreateMessageOptions {
 	/**
 	 * Transform the platform before passing to `handleRpc`.
 	 * Use for wrapping with Redis pub/sub bus.
-	 * Also runs on every binary smooth command frame for the connection; if the
-	 * transform throws, that frame is refused without running any handler
+	 * Also runs on binary smooth commands when this hook is configured in
+	 * `realtime({ message: createMessage(options) })` and its `open` hook is
+	 * exported. If the transform throws, that frame is refused without running any handler
 	 * (`smooth.command.frame-refused` with reason `platform`).
 	 *
 	 * @example
@@ -5950,6 +5948,13 @@ export interface RealtimeDeliveryAuthorizationOptions {
  * Configuration accepted by `realtime()`.
  */
 export interface RealtimeConfig {
+	/**
+	 * Fixed message hook for the returned hooks. Use `createMessage(options)`
+	 * here to share those options and the platform transform with binary smooth
+	 * commands. Export `open` and `message` from this same call. Hand-written
+	 * message hooks support JSON RPC only for smooth commands.
+	 */
+	message?: RealtimeHooks['message'];
 	/**
 	 * Per-recipient delivery policy, re-run for every outbound message on
 	 * every worker: stream frames, derived output, stream snapshots, replay,

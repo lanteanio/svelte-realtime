@@ -340,7 +340,7 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			const name = match[1];
 			handledNames.add(name);
 			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				exports.push(`  export const ${name}: { status: import('svelte-realtime/client').CurrentReadable<string>, smooth: (...args: any[]) => import('svelte-realtime/smooth').SmoothEntity, [member: string]: any };`);
+				exports.push(`  export const ${name}: { status: import('svelte-realtime/client').CurrentReadable<string>, smooth: (...args: [...any[], options: { binaryCommands?: boolean; [option: string]: any }]) => import('svelte-realtime/smooth').SmoothEntity, [member: string]: any };`);
 			}
 		}
 

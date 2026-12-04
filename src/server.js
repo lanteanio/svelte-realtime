@@ -129,7 +129,7 @@ export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterSto
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
-import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes } from './server/dispatch.js';
+import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyInitTransform });
 export { _resetUploadAutoDiscovery };
@@ -5756,12 +5756,16 @@ export function publish(topic, event, data, options) {
  *   privacySecret?: string,
  *   aggregateGenerationStore?: import('./server.d.ts').AggregateGenerationStore | null,
  *   authorizeDelivery?: (ctx: any, delivery: any) => unknown,
+ *   message?: typeof message,
  *   deliveryAuthorizationOptions?: { maxPendingBytes?: number, timeoutMs?: number },
  *   rpc?: { perConnectionConcurrent?: number, perConnectionQueue?: number, perRouteConcurrent?: number, globalConcurrent?: number, maxQueue?: number, timeout?: number },
  * }} [config]
  */
 export function realtime(config) {
 	const cfg = config || {};
+	const configuredMessage = cfg.message;
+	const messageHook = configuredMessage === undefined ? message : configuredMessage;
+	if (typeof messageHook !== 'function') throw new TypeError('[svelte-realtime] realtime({ message }) requires a message hook function');
 	const { bus, leader, upgrade: upgradeFn, onError, tenant, admin, webhooks, protocolVersion, maskNotFound, authorizeWireSubscribe, privacySecret, aggregateGenerationStore, authorizeDelivery, deliveryAuthorizationOptions, rpc, subscribe: appSubscribe, subscribeBatch: appSubscribeBatch } = cfg;
 	// The subscribe hooks scope every subscribed topic to the connection's tenant
 	// before the application's own gate sees it. Validated here, at startup.
@@ -5850,10 +5854,16 @@ export function realtime(config) {
 	}
 
 	const lifecycleGen = _IS_DEV ? _beginLifecycleGeneration() : 0;
+	/** @param {any} ws @param {any} ctx */
+	function open(ws, ctx) {
+		const result = pushHooks.open(ws, ctx);
+		_bindIngressRpcPolicy(ws, ctx?.platform, configuredMessage);
+		return result;
+	}
 	const hooks = {
-		open: pushHooks.open,
+		open,
 		close: pushHooks.close,
-		message,
+		message: messageHook,
 		subscribe: subscribeHooks.subscribe,
 		subscribeBatch: subscribeHooks.subscribeBatch,
 		unsubscribe,
@@ -5914,8 +5924,8 @@ export function realtime(config) {
 		// message refuse to serve a connection the policy cannot be installed for;
 		// unsubscribe and close still run their cleanup after closing it.
 		const policy = deliveryPolicy;
-		hooks.open = (ws, ctx) => { if (guardDeliveryAuthorization(ws, ctx?.platform, policy, true)) return pushHooks.open(ws, ctx); };
-		hooks.message = (ws, ctx) => { if (guardDeliveryAuthorization(ws, ctx?.platform, policy, false)) return message(ws, ctx); };
+		hooks.open = (ws, ctx) => { if (guardDeliveryAuthorization(ws, ctx?.platform, policy, true)) return open(ws, ctx); };
+		hooks.message = (ws, ctx) => { if (guardDeliveryAuthorization(ws, ctx?.platform, policy, false)) return messageHook(ws, ctx); };
 		hooks.unsubscribe = (ws, topic, ctx) => { guardDeliveryAuthorization(ws, ctx?.platform, policy, false); return unsubscribe(ws, topic, ctx); };
 		hooks.close = (ws, ctx) => { guardDeliveryAuthorization(ws, ctx?.platform, policy, false); return pushHooks.close(ws, ctx); };
 	}

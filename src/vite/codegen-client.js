@@ -179,7 +179,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			smLines.push(`  _shoot: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/shoot')}),`);
 			smLines.push(`  status: status,`);
 			smLines.push(`  smooth(...args) {`);
-			smLines.push(`    const opts = args.length > 0 ? args[args.length - 1] : undefined;`);
+			smLines.push(`    const { binaryCommands, ...opts } = args[args.length - 1] ?? {};`);
 			smLines.push(`    const roomArgs = args.slice(0, -1);`);
 			smLines.push(`    const channel = createSmoothChannel({ ...opts, transport: {`);
 			smLines.push(`      sendCommand: (batch) => ${name}._command.fireAndForget(...roomArgs, batch),`);
@@ -189,7 +189,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			// The channel binds it (kind `smooth.command:1`) and transmits each flush
 			// batch as a `0x03` frame once negotiated, falling back to `sendCommand`
 			// (the JSON volatile RPC) whenever the binding is not live.
-			smLines.push(`      ingress: { path: ${JSON.stringify(modulePath + '/' + name + '/__smooth/command')}, room: roomArgs }`);
+			smLines.push(`      ...(binaryCommands === true && { ingress: { path: ${JSON.stringify(modulePath + '/' + name + '/__smooth/command')}, room: roomArgs } })`);
 			smLines.push(`    } });`);
 			// The area-of-interest center report rides its own volatile RPC, not the
 			// channel transport: it is a server-side culling hint, orthogonal to the
