@@ -1,0 +1,138 @@
+// @ts-check
+import { readFile } from 'fs/promises';
+import { _offlineUsage } from './offline-usage.js';
+
+/** The identifier the client modules read to know whether the queue is built in. */
+export const OFFLINE_FLAG = '__SVELTE_REALTIME_OFFLINE__';
+
+const FLAG_DECLARATION = "const _OFFLINE_BUILD = typeof " + OFFLINE_FLAG +
+	" === 'undefined' || " + OFFLINE_FLAG + " !== false;";
+const GUARD = '_OFFLINE_BUILD';
+const GUARD_RE = new RegExp('(?<![\\w$.])' + GUARD + '(?![\\w$])', 'g');
+// The value padded to the identifier's length keeps every line and column,
+// so the module's source map stays valid without a new one.
+const FLAG_VALUES = { true: 'true'.padEnd(GUARD.length, ' '), false: 'false'.padEnd(GUARD.length, ' ') };
+
+/**
+ * The client modules that read the flag, by file name below src/client/.
+ * The optimizer plugin loads only these, so a dependency pre-bundle does not
+ * read every file twice.
+ */
+export const OFFLINE_FLAG_FILES = ['connection.js', 'misc.js', 'rpc.js'];
+const FLAG_FILE_FILTER = new RegExp('[\\\\/]client[\\\\/](?:' + OFFLINE_FLAG_FILES.map((name) => name.replace('.', '\\.')).join('|') + ')$');
+
+/**
+ * Write whether the queue is built in into a module that reads the flag, or
+ * return null when it does not read it.
+ * @param {string} code
+ * @param {boolean} included
+ * @returns {string | null}
+ */
+export function _writeOfflineFlag(code, included) {
+	if (!code.includes(FLAG_DECLARATION)) return null;
+	// Inlining at each branch also works without esbuild's minifier, as used
+	// by the Vite 5-7 dependency optimizer.
+	return code.replace(FLAG_DECLARATION, ' '.repeat(FLAG_DECLARATION.length))
+		.replace(GUARD_RE, FLAG_VALUES[included ? 'true' : 'false']);
+}
+
+/**
+ * Tell the dependency optimizer that the client leaves the queue out. Vite
+ * runs plugin transforms on the pre-bundled client as well, so this is about
+ * the bundle itself and its cache. Each optimizer hashes its plugin names,
+ * so changing the queue decision also changes the pre-bundle's cache key
+ * and browser URL.
+
+ * @param {Record<string, any>} config The user config passed to the config hook
+ * @param {boolean} rolldown
+ */
+export function _leaveOfflineOutOfOptimizer(config, rolldown) {
+	config.optimizeDeps ??= {};
+	const optimizeDeps = config.optimizeDeps;
+	if (rolldown) {
+		// Vite 8 reads rollupOptions only while rolldownOptions is unset, and an
+		// esbuildOptions.define only while the rolldown define is unset, so both
+		// carry over into what is set here.
+		const options = optimizeDeps.rolldownOptions ?? optimizeDeps.rollupOptions ?? {};
+		const transform = options.transform ?? {};
+		const define = transform.define ?? optimizeDeps.esbuildOptions?.define;
+		const plugins = options.plugins === undefined ? [] : [options.plugins];
+		optimizeDeps.rolldownOptions = {
+			...options,
+			...(define === undefined ? {} : { transform: { ...transform, define } }),
+			plugins: [...plugins, {
+				name: 'svelte-realtime:offline-left-out',
+				transform(/** @type {string} */ code, /** @type {string} */ id) {
+					if (FLAG_FILE_FILTER.test(id)) return _writeOfflineFlag(code, false);
+				}
+			}]
+		};
+		return;
+	}
+	const options = optimizeDeps.esbuildOptions ?? {};
+	optimizeDeps.esbuildOptions = {
+		...options,
+		plugins: [...(options.plugins ?? []), {
+			name: 'svelte-realtime:offline-left-out',
+			/** @param {any} build */
+			setup(build) {
+				build.onLoad({ filter: FLAG_FILE_FILTER }, async (/** @type {{ path: string }} */ args) => {
+					const code = await readFile(args.path, 'utf8');
+					const replaced = _writeOfflineFlag(code, false);
+					return replaced === null ? undefined : { contents: replaced, loader: 'js' };
+				});
+			}
+		}]
+	};
+}
+
+/**
+ * Whether the config belongs to Vitest's own Vite server. Child processes
+ * inherit VITEST, so the variable alone would also match a `vite build` a
+ * test starts.
+ * @param {any} plugins The config's plugins option
+ * @returns {boolean}
+ */
+export function _isVitest(plugins) {
+	if (!process.env.VITEST) return false;
+	/** @type {any[]} */
+	const pending = [plugins];
+	while (pending.length > 0) {
+		const plugin = pending.pop();
+		if (Array.isArray(plugin)) pending.push(...plugin);
+		else if (plugin && typeof plugin.name === 'string' && (plugin.name === 'vitest' || plugin.name.startsWith('vitest:'))) return true;
+	}
+	return false;
+}
+
+/**
+ * @typedef {{
+ *   leftOut: boolean,
+ *   reason: 'scan' | 'option' | null,
+ *   scanned: boolean,
+ *   sourceFiles: string[],
+ *   dependents: boolean,
+ *   dependentFolders: string[],
+ *   watchFiles: string[]
+ * }} OfflineDecision
+ */
+
+/**
+ * Whether the client leaves the offline queue out. `vite preview` builds
+ * nothing and Vitest runs keep the queue, as does a watch build that keeps
+ * one configuration for every rebuild, which could not take the queue back
+ * in. Otherwise `realtime({ offline })` decides, then the scan of the
+ * project. A custom build entry outside src/ cannot be inferred by the scan.
+ * @param {{ option: boolean | undefined, command: string, isPreview: boolean, watch: boolean, vitest: boolean, root: string, outsideSource?: boolean }} input
+ * @returns {OfflineDecision}
+ */
+export function _offlineDecision({ option, command, isPreview, watch, vitest, root, outsideSource }) {
+	/** @type {OfflineDecision} */
+	const keep = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [] };
+	if (isPreview || vitest) return keep;
+	if (option === true) return keep;
+	if (option === false) return { ...keep, leftOut: true, reason: 'option' };
+	if (command === 'build' && (watch || outsideSource)) return keep;
+	const usage = _offlineUsage(root);
+	return { leftOut: usage.sourceFiles.length === 0 && !usage.dependents, reason: 'scan', scanned: true, ...usage };
+}

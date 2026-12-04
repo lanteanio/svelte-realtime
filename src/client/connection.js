@@ -7,6 +7,11 @@ import { now, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, pending, pendingUploads, _IS_DEV, _connectionLost } from './internal-state.js';
 import { _closeOfflineQueue } from './offline.js';
 
+// The plugin inlines this guard before bundling so dependency prebundles
+// and production builds agree. Direct imports keep the default queue.
+// @ts-ignore defined by the build or absent from an untransformed client
+const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __SVELTE_REALTIME_OFFLINE__ !== false;
+
 /**
  * Current connection object. The module status follows explicit adapter
  * replacements; all realtime consumers follow this binding without creating
@@ -483,7 +488,7 @@ function _settleClosedForGood() {
 	if (pendingUploads.size > 0) {
 		for (const handle of [...pendingUploads.values()]) handle._settle(false, _connectionClosedError());
 	}
-	_closeOfflineQueue(_connectionClosedError);
+	if (_OFFLINE_BUILD) _closeOfflineQueue(_connectionClosedError);
 }
 
 /**

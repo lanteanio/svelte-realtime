@@ -1,0 +1,632 @@
+// The Vite plugin leaves the client offline queue out when nothing in the
+// project can configure it. These tests pin what counts as offline
+// configuration, which packages are read, when the queue is left out, how the
+// flag reaches the client modules in development and builds, and how a
+// running dev server follows the project in both directions.
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite';
+import realtime from '../src/vite.js';
+import { _projectUsesOffline, _realtimeDependents, _scannedSourcePath, _sourceUsesOffline } from '../src/vite/offline-usage.js';
+import { OFFLINE_FLAG, OFFLINE_FLAG_FILES, _writeOfflineFlag } from '../src/vite/offline-flag.js';
+
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const FLAG_FALSE = 'false'.padEnd('_OFFLINE_BUILD'.length, ' ');
+const FLAG_TRUE = 'true'.padEnd('_OFFLINE_BUILD'.length, ' ');
+
+// Vitest's own server keeps the queue; these tests drive the plugin as a
+// plain Vite run would, so they clear the variable Vitest sets.
+const vitest = process.env.VITEST;
+beforeAll(() => { delete process.env.VITEST; });
+afterAll(() => { process.env.VITEST = vitest; });
+
+const roots = [];
+afterEach(() => {
+	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+	vi.restoreAllMocks();
+});
+
+/** Write files below `root`, relative paths as keys. */
+function write(root, files) {
+	for (const [path, content] of Object.entries(files)) {
+		mkdirSync(dirname(join(root, path)), { recursive: true });
+		writeFileSync(join(root, path), content);
+	}
+	return root;
+}
+
+/** A temporary folder removed after the test. */
+function folder() {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), 'realtime-offline-')));
+	roots.push(root);
+	return root;
+}
+
+const appManifest = (dependencies = {}) => JSON.stringify({ name: 'app', devDependencies: { 'svelte-realtime': '*', ...dependencies } });
+
+/** An app with a manifest and a lockfile. */
+function project(files, dependencies = {}) {
+	return write(folder(), { 'package-lock.json': '{}', 'package.json': appManifest(dependencies), ...files });
+}
+
+const manifest = (name, dependencies = {}, field = 'dependencies') => JSON.stringify({ name, [field]: dependencies });
+const OFFLINE_SETUP = 'export const options = { offline: { queue: true } };';
+
+describe('offline configuration in source', () => {
+	it.each([
+		['an offline key', 'src/routes/+layout.svelte', "<script>configure({ url: '/ws', offline: { queue: true } });</script>"],
+		['a shorthand property', 'src/lib/rt.js', 'const offline = { queue: true };\nconfigure({ url, offline });'],
+		['a shorthand property first', 'src/lib/rt.js', 'configure({\n\toffline,\n\turl\n});'],
+		['a shorthand property before a comment', 'src/lib/rt.js', "configure({ url: '/ws', offline // survives reloads\n});"],
+		['member assignment', 'src/lib/rt.ts', 'const options: any = {};\noptions.offline = { queue: true };'],
+		['a quoted key', 'src/lib/rt.js', "configure({ 'offline': { queue: true } });"],
+		['a bracketed key', 'src/lib/rt.js', "options['offline'] = { queue: true };"],
+		['an exported binding', 'src/lib/rt.js', 'export const offline = { queue: true };'],
+		['an export list', 'src/lib/rt.js', 'const settings = {};\nexport { settings as offline };'],
+		['a JSON key', 'src/lib/realtime.json', '{ "offline": { "queue": true } }']
+	])('counts %s', (_name, path, source) => {
+		expect(_sourceUsesOffline(path, source)).toBe(true);
+		expect(_projectUsesOffline(project({ [path]: source }))).toBe(true);
+	});
+
+	it.each([
+		['an offline event name', 'src/routes/+layout.svelte', "<script>window.addEventListener('offline', () => {});</script>"],
+		['a CSS class in a component style', 'src/routes/+page.svelte', '<p class="offline">Offline</p>\n<style>.offline { color: red; }</style>'],
+		['a plain parameter', 'src/lib/status.js', 'export function label(online, offline) { return offline; }'],
+		['an optional type member', 'src/lib/types.ts', 'export interface Status { offline?: boolean }'],
+		['a declaration file', 'src/app.d.ts', 'interface X { offline: boolean }'],
+		['prose', 'src/lib/notes.js', '// works offline too\nexport const note = "You are offline.";'],
+		['a file in a dot folder', 'src/lib/.cache/rt.js', OFFLINE_SETUP],
+		['a dot file', 'src/lib/.rt.js', OFFLINE_SETUP],
+		['a file with another extension', 'src/lib/rt.md', 'offline: { queue: true }']
+	])('ignores %s', (_name, path, source) => {
+		expect(_projectUsesOffline(project({ [path]: source }))).toBe(false);
+	});
+
+	it.each([
+		"import { configure as setup } from 'svelte-realtime/client'; setup(config);",
+		"import { configure } from 'svelte-realtime/client'; configure({ ...options });",
+		"import { configure } from 'svelte-realtime/client'; configure({ [key]: true });",
+		"import * as rt from 'svelte-realtime/client'; register(rt.configure);",
+		"import * as rt from 'svelte-realtime/client'; rt.configure(options);",
+		"export { configure } from 'svelte-realtime/client';",
+		"const realtime = await import('svelte-realtime/client');",
+		"import { configure } from 'svelte-realtime/client'; configure(",
+	])('keeps the queue when configuration cannot be established: %s', (source) => {
+		expect(_projectUsesOffline(project({ 'src/lib/rt.ts': source }))).toBe(true);
+	});
+
+	it('keeps configuration referenced from Svelte markup or a second script', () => {
+		const imported = "import { configure as setup } from 'svelte-realtime/client';";
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>' + imported + '</script><button onclick={() => setup(options)}>Start</button>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script module>' + imported + '</script><script>setup(options);</script>')).toBe(true);
+	});
+
+	it('can exclude the queue when an alias only receives statically known options', () => {
+		const source = "import { configure as setup } from 'svelte-realtime/client'; setup({ url, timeout: 500 });";
+		expect(_projectUsesOffline(project({ 'src/lib/rt.ts': source }))).toBe(false);
+	});
+
+	it.each(['<script type="module" src="./bootstrap.js"></script>', '<script type="module">start();</script>'])('keeps the queue for an HTML entry outside the scanned source', (html) => {
+		expect(_projectUsesOffline(project({ 'index.html': html }))).toBe(true);
+	});
+
+	it('can exclude the queue when the HTML entry is under src', () => {
+		expect(_projectUsesOffline(project({ 'index.html': '<script type="module" src="/src/main.js"></script>', 'src/main.js': 'export {};' }))).toBe(false);
+	});
+
+	it('keeps the queue when a required dependency cannot be read', () => {
+		const { p } = configured(project({}, { uninstalled: '*' }), {}, { command: 'build' });
+		expect(written(p)).toBe('kept');
+	});
+
+	it('reads the same paths the dev server watches', () => {
+		expect(_scannedSourcePath('routes/+layout.svelte')).toBe(true);
+		expect(_scannedSourcePath('lib/rt.mts')).toBe(true);
+		for (const path of ['lib/.rt.js', '.cache/rt.js', 'lib/node_modules/x/rt.js', 'app.d.ts', 'lib/types.d.mts', 'lib/rt.md', '../rt.js']) {
+			expect(_scannedSourcePath(path), path).toBe(false);
+		}
+	});
+
+	it('follows a linked folder inside src/', () => {
+		const root = project({ 'src/routes/+page.svelte': '<h1>App</h1>', 'shared/realtime.js': OFFLINE_SETUP });
+		symlinkSync(join(root, 'shared'), join(root, 'src/shared'), 'junction');
+		expect(_projectUsesOffline(root)).toBe(true);
+	});
+});
+
+describe('packages that can configure the queue for the app', () => {
+	it('counts a dependency that uses svelte-realtime and ignores one that does not', () => {
+		const dependent = project({
+			'node_modules/@acme/realtime-setup/package.json': manifest('@acme/realtime-setup', { 'svelte-realtime': '*' }, 'peerDependencies'),
+			'node_modules/@acme/realtime-setup/index.js': OFFLINE_SETUP
+		}, { '@acme/realtime-setup': '*' });
+		expect(_projectUsesOffline(dependent)).toBe(true);
+		const unrelated = project({
+			'node_modules/pwa-kit/package.json': manifest('pwa-kit'),
+			'node_modules/pwa-kit/index.js': 'export const options = { offline: true };'
+		}, { 'pwa-kit': '*' });
+		expect(_projectUsesOffline(unrelated)).toBe(false);
+	});
+
+	it('ignores an installed package the app does not depend on', () => {
+		const root = project({
+			'node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }),
+			'node_modules/setup/index.js': OFFLINE_SETUP
+		});
+		expect(_realtimeDependents(root)).toEqual([]);
+		expect(_projectUsesOffline(root)).toBe(false);
+	});
+
+	it('follows dependencies of dependencies, resolved the way Node resolves them', () => {
+		const root = project({
+			'node_modules/ui/package.json': manifest('ui', { setup: '*' }),
+			'node_modules/ui/node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }),
+			'node_modules/ui/node_modules/setup/index.js': OFFLINE_SETUP,
+			// A hoisted copy of another version that ui does not resolve.
+			'node_modules/setup/package.json': manifest('setup'),
+			'node_modules/setup/index.js': ''
+		}, { ui: '*' });
+		expect(_realtimeDependents(root)).toEqual([join(root, 'node_modules/ui/node_modules/setup')]);
+		expect(_projectUsesOffline(root)).toBe(true);
+	});
+
+	it('reads packages from a parent folder, as Node does', () => {
+		const outer = folder();
+		write(outer, {
+			'node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }),
+			'node_modules/setup/index.js': OFFLINE_SETUP,
+			'apps/web/package.json': JSON.stringify({ name: 'web', dependencies: { setup: '*' } })
+		});
+		expect(_projectUsesOffline(join(outer, 'apps/web'))).toBe(true);
+	});
+
+	it('reads the dependencies of the package that holds a Vite root below it', () => {
+		const root = project({
+			'node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }),
+			'node_modules/setup/index.js': OFFLINE_SETUP,
+			'web/index.html': '<!doctype html>'
+		}, { setup: '*' });
+		expect(_projectUsesOffline(join(root, 'web'))).toBe(true);
+	});
+
+	it('follows pnpm links to their real folders and the copies next to them', () => {
+		const root = project({
+			'node_modules/.pnpm/ui@1.0.0/node_modules/ui/package.json': manifest('ui', { setup: '*' }),
+			'node_modules/.pnpm/setup@1.0.0/node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }),
+			'node_modules/.pnpm/setup@1.0.0/node_modules/setup/dist/index.js': OFFLINE_SETUP
+		}, { ui: '*' });
+		const store = join(root, 'node_modules/.pnpm');
+		symlinkSync(join(store, 'ui@1.0.0/node_modules/ui'), join(root, 'node_modules/ui'), 'junction');
+		symlinkSync(join(store, 'setup@1.0.0/node_modules/setup'), join(store, 'ui@1.0.0/node_modules/setup'), 'junction');
+		expect(_realtimeDependents(root)).toEqual([join(store, 'setup@1.0.0/node_modules/setup')]);
+		expect(_projectUsesOffline(root)).toBe(true);
+	});
+
+	it('keeps the queue under Yarn Plug\'n\'Play, whose dependencies it cannot read', () => {
+		const workspace = folder();
+		write(workspace, { 'yarn.lock': '', '.pnp.cjs': '', 'apps/web/package.json': appManifest(), 'apps/web/src/routes/+page.svelte': '<h1>App</h1>' });
+		expect(_projectUsesOffline(join(workspace, 'apps/web'))).toBe(true);
+		expect(_projectUsesOffline(project({ 'src/routes/+page.svelte': '<h1>App</h1>' }))).toBe(false);
+	});
+
+	it('never reads the app itself or a workspace that holds it, whatever its build output contains', () => {
+		const workspace = folder();
+		const built = "function configure(c) { if (c.offline) queue(c.offline); }\nexport { configure };";
+		write(workspace, {
+			'package.json': JSON.stringify({ name: 'workspace', workspaces: ['apps/*', 'packages/*'], dependencies: { 'svelte-realtime': '*' } }),
+			'package-lock.json': '{}',
+			'apps/web/package.json': JSON.stringify({ name: 'web', devDependencies: { 'svelte-realtime': '*', ui: '*', workspace: '*' } }),
+			'apps/web/src/routes/+page.svelte': '<h1>App</h1>',
+			'apps/web/build/client/app.js': built,
+			// A sibling app the web app does not depend on, built locally.
+			'apps/admin/package.json': JSON.stringify({ name: 'admin', dependencies: { 'svelte-realtime': '*' } }),
+			'apps/admin/build/client/app.js': built,
+			// A workspace package that depends back on the app and links into it.
+			'packages/ui/package.json': JSON.stringify({ name: 'ui', dependencies: { 'svelte-realtime': '*', web: '*' } }),
+			'packages/ui/index.js': 'export const label = "ui";'
+		});
+		mkdirSync(join(workspace, 'node_modules'));
+		for (const [name, target] of [['web', 'apps/web'], ['admin', 'apps/admin'], ['ui', 'packages/ui'], ['workspace', '.']]) {
+			symlinkSync(join(workspace, target), join(workspace, 'node_modules', name), 'junction');
+		}
+		symlinkSync(join(workspace, 'apps/web'), join(workspace, 'packages/ui/demo'), 'junction');
+		const app = join(workspace, 'apps/web');
+		expect(_realtimeDependents(app)).toEqual([join(workspace, 'packages/ui')]);
+		expect(_projectUsesOffline(app)).toBe(false);
+	});
+});
+
+/** A plugin configured the way Vite configures it for `env`. */
+function configured(root, options, env, context = {}) {
+	const p = realtime({ typedImports: false, devtools: false, ...options });
+	const config = { root, ...env.config };
+	p.config.call(context, config, { command: env.command, mode: env.mode ?? 'development', isPreview: env.isPreview });
+	p.configResolved({ root, command: env.command, build: config.build ?? {}, logger: { info() {} } });
+	return { p, config };
+}
+
+const CLIENT = { environment: { config: { consumer: 'client' } } };
+const SERVER = { environment: { config: { consumer: 'server' } } };
+const DECLARATION = "const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __SVELTE_REALTIME_OFFLINE__ !== false;";
+const GUARD = DECLARATION + '\nreturn _OFFLINE_BUILD;';
+const MISC = '/app/node_modules/svelte-realtime/src/client/misc.js';
+/** What the plugin writes into a client module for the flag. */
+const written = (p, context = CLIENT, options = {}) => p.transform.call(context, GUARD, MISC, options).code.includes(FLAG_FALSE) ? 'left out' : 'kept';
+
+describe('when the client leaves the queue out', () => {
+	const unused = { 'src/routes/+page.svelte': "<script>import { configure } from 'svelte-realtime/client'; configure({ url: '/ws' });</script>" };
+	const used = { 'src/hooks.client.js': "import { configure } from 'svelte-realtime/client';\nconfigure({ offline: { queue: true } });" };
+
+	it.each([
+		['vite build', { command: 'build', mode: 'production' }],
+		['vite dev', { command: 'serve' }],
+		['vite dev --mode test', { command: 'serve', mode: 'test' }]
+	])('leaves it out for %s when nothing configures offline', (_name, env) => {
+		const { p, config } = configured(project(unused), {}, env);
+		expect(written(p)).toBe('left out');
+		expect(config.define).toBeUndefined();
+	});
+
+	it.each([
+		['the source configures offline', used, {}, { command: 'build' }],
+		['realtime({ offline: true })', unused, { offline: true }, { command: 'build' }],
+		['vite preview', unused, {}, { command: 'serve', isPreview: true }],
+		['vite build --watch', unused, {}, { command: 'build', config: { build: { watch: {} } } }],
+		['a custom build entry outside src', unused, {}, { command: 'build', config: { build: { rollupOptions: { input: 'external.js' } } } }]
+	])('keeps it when %s', (_name, files, options, env) => {
+		expect(written(configured(project(files), options, env).p)).toBe('kept');
+	});
+
+	it('keeps it for Vitest\'s own server, but not for a Vite run that inherited its variable', () => {
+		process.env.VITEST = 'true';
+		try {
+			for (const options of [{}, { offline: false }]) {
+				const env = { command: 'serve', config: { plugins: [[{ name: 'vitest' }], { name: 'vitest:project' }] } };
+				expect(written(configured(project(unused), options, env).p)).toBe('kept');
+			}
+			expect(written(configured(project(unused), {}, { command: 'build', config: { plugins: [{ name: 'app' }] } }).p)).toBe('left out');
+		} finally {
+			delete process.env.VITEST;
+		}
+	});
+
+	it('leaves it out for realtime({ offline: false }) even when the source mentions offline, watch builds included', () => {
+		for (const env of [{ command: 'build' }, { command: 'serve' }, { command: 'build', config: { build: { watch: {} } } }]) {
+			expect(written(configured(project(used), { offline: false }, env).p)).toBe('left out');
+		}
+	});
+
+	it('leaves the decision to the plugin when the app defines the flag itself', () => {
+		for (const value of ['false', false, 'true', '!1']) {
+			const define = { define: { [OFFLINE_FLAG]: value } };
+			expect(written(configured(project(used), {}, { command: 'build', config: define }).p), String(value)).toBe('kept');
+			expect(written(configured(project(unused), {}, { command: 'build', config: define }).p), String(value)).toBe('left out');
+		}
+	});
+
+	it('rejects an offline option that is not a boolean', () => {
+		expect(() => realtime({ offline: 'auto' })).toThrow(/realtime\(\{ offline \}\): must be true, false or omitted/);
+	});
+});
+
+describe('how the flag reaches the client modules', () => {
+	it('writes the decision into client modules and keeps the queue on the server, keeping every line and column', () => {
+		const code = '// header\n' + GUARD + '\n';
+		const leftOut = configured(project({}), {}, { command: 'serve' }).p;
+		const kept = configured(project({ 'src/rt.js': OFFLINE_SETUP }), {}, { command: 'serve' }).p;
+		for (const [p, context, options, value] of [
+			[leftOut, CLIENT, {}, FLAG_FALSE],
+			[leftOut, SERVER, {}, FLAG_TRUE],
+			[leftOut, {}, { ssr: true }, FLAG_TRUE],
+			[kept, CLIENT, {}, FLAG_TRUE]
+		]) {
+			const replaced = p.transform.call(context, code, '/repo/src/client/misc.js', options);
+			expect(replaced.map).toBeNull();
+			expect(replaced.code).toBe(code.replace(DECLARATION, ' '.repeat(DECLARATION.length)).replace('_OFFLINE_BUILD', value));
+			expect(replaced.code.split('\n').map((line) => line.length)).toEqual(code.split('\n').map((line) => line.length));
+			expect(new Function(replaced.code)()).toBe(value === FLAG_TRUE);
+		}
+		expect(leftOut.transform.call(CLIENT, 'export const x = 1;', '/repo/src/lib/x.js', {})).toBeNull();
+	});
+
+	it('inlines only the package guard and keeps identifier boundaries', () => {
+		expect(_writeOfflineFlag('const a = 1;', false)).toBeNull();
+		expect(_writeOfflineFlag('a(_OFFLINE_BUILD)', false)).toBeNull();
+		const expressions = 'a(_OFFLINE_BUILD, object._OFFLINE_BUILD, _OFFLINE_BUILDX, $_OFFLINE_BUILD);';
+		const result = _writeOfflineFlag(DECLARATION + '\n' + expressions, false);
+		expect(result).toBe(' '.repeat(DECLARATION.length) + '\n' + expressions.replace('_OFFLINE_BUILD', FLAG_FALSE));
+	});
+
+	it('names exactly the client modules that read the flag', () => {
+		const readers = readdirSync(join(repo, 'src/client')).filter((name) => readFileSync(join(repo, 'src/client', name), 'utf8').includes(OFFLINE_FLAG));
+		expect(readers.sort()).toEqual([...OFFLINE_FLAG_FILES].sort());
+	});
+
+	it('gives rolldown a transform and preserves application options', () => {
+		const rolldown = { meta: { rolldownVersion: '1.0.0' } };
+		const own = { name: 'app' };
+		const cases = [
+			[{ rolldownOptions: { platform: 'browser', plugins: [own], transform: { target: 'es2022', define: { APP: '1' } } } }, { platform: 'browser', transform: { target: 'es2022', define: { APP: '1' } } }, [own]],
+			[{ rollupOptions: { platform: 'browser' } }, { platform: 'browser' }, []],
+			[{ esbuildOptions: { define: { LEGACY: '1' } } }, { transform: { define: { LEGACY: '1' } } }, []],
+			[{ esbuildOptions: { define: { LEGACY: '1' } }, rolldownOptions: { transform: { define: { APP: '1' } } } }, { transform: { define: { APP: '1' } } }, []]
+		];
+		for (const [optimizeDeps, expected, existingPlugins] of cases) {
+			const { config } = configured(project({}), {}, { command: 'serve', config: { optimizeDeps } }, rolldown);
+			const { plugins, ...rest } = config.optimizeDeps.rolldownOptions;
+			expect(rest).toEqual(expected);
+			expect(plugins.slice(0, -1).flat()).toEqual(existingPlugins);
+			const plugin = plugins.at(-1);
+			expect(plugin.name).toBe('svelte-realtime:offline-left-out');
+			expect(plugin.transform(GUARD, MISC)).toContain(FLAG_FALSE);
+			expect(plugin.transform(GUARD, '/app/src/client/other.js')).toBeUndefined();
+		}
+	});
+
+	it('gives the esbuild optimizer a plugin that replaces the flag in the client modules', async () => {
+		const own = { name: 'app', setup() {} };
+		const { config } = configured(project({}), {}, { command: 'serve', config: { optimizeDeps: { esbuildOptions: { target: 'es2022', plugins: [own] } } } });
+		const { plugins, ...rest } = config.optimizeDeps.esbuildOptions;
+		expect(rest).toEqual({ target: 'es2022' });
+		expect(plugins[0]).toBe(own);
+		expect(plugins[1].name).toBe('svelte-realtime:offline-left-out');
+		/** @type {Array<{ filter: RegExp, load: Function }>} */
+		const loaders = [];
+		plugins[1].setup({ onLoad: ({ filter }, load) => loaders.push({ filter, load }) });
+		expect(loaders).toHaveLength(1);
+		const [{ filter, load }] = loaders;
+		for (const name of OFFLINE_FLAG_FILES) {
+			const path = join(repo, 'src/client', name);
+			expect(filter.test(path), name).toBe(true);
+			const result = await load({ path });
+			expect(result.loader).toBe('js');
+			expect(result.contents).not.toContain(OFFLINE_FLAG);
+			expect(result.contents).toContain(FLAG_FALSE);
+			expect(result.contents.length).toBe(readFileSync(path, 'utf8').length);
+		}
+		expect(filter.test(join(repo, 'src/client/offline.js'))).toBe(false);
+		expect(filter.test(join(repo, 'src/client.js'))).toBe(false);
+	});
+
+	it('leaves the optimizer alone for builds and when the queue stays', () => {
+		for (const [files, env] of [[{}, { command: 'build' }], [{ 'src/rt.js': OFFLINE_SETUP }, { command: 'serve' }]]) {
+			const { config } = configured(project(files), {}, env, { meta: { rolldownVersion: '1.0.0' } });
+			expect(config.optimizeDeps).toBeUndefined();
+		}
+	});
+});
+
+describe('a dev server following the project', () => {
+	/**
+	 * A dev server whose plugin scanned `files`, with a watcher the test
+	 * drives. A restart replaces the watcher, as Vite's does.
+	 */
+	function serve(files, { spelled, dependencies = {}, ready = false } = {}) {
+		const root = project(files, dependencies);
+		const p = realtime({ typedImports: false, devtools: false });
+		p.config({ root: spelled?.(root) ?? root }, { command: 'serve', mode: 'development' });
+		p.configResolved({ root, command: 'serve', build: {}, logger: { info() {} } });
+		const watcher = Object.assign(new EventEmitter(), { add: vi.fn(), _readyEmitted: ready });
+		const info = vi.fn();
+		const server = { httpServer: null, watcher, middlewares: { use() {} }, config: { base: '/', logger: { info } } };
+		server.restart = vi.fn(async () => { server.watcher = new EventEmitter(); });
+		p.configureServer(server);
+		const emit = (event, path) => watcher.emit(event, join(root, path));
+		return { root, server, watcher, info, emit };
+	}
+	const restarted = (server, times) => vi.waitFor(() => expect(server.restart).toHaveBeenCalledTimes(times));
+	const settle = () => new Promise((done) => setTimeout(done, 100));
+
+	it('restarts once when a file under src/ starts configuring the queue, naming it', async () => {
+		const { root, server, info, emit } = serve({ 'src/routes/+page.svelte': '<h1>App</h1>' });
+		write(root, {
+			'src/lib/notes.js': 'export const note = "You are offline.";',
+			'other/rt.js': OFFLINE_SETUP,
+			'src/lib/.rt.js': OFFLINE_SETUP,
+			'src/lib/.cache/rt.js': OFFLINE_SETUP
+		});
+		emit('change', 'src/lib/notes.js');
+		emit('add', 'other/rt.js');
+		emit('add', 'src/lib/.rt.js');
+		emit('add', 'src/lib/.cache/rt.js');
+		write(root, { 'src/hooks.client.js': 'configure({ offline: { queue: true } });' });
+		emit('add', 'src/hooks.client.js');
+		emit('change', 'src/hooks.client.js');
+		await restarted(server, 1);
+		expect(info).toHaveBeenCalledTimes(1);
+		expect(info).toHaveBeenCalledWith('[svelte-realtime] src/hooks.client.js configures the offline queue; restarting the dev server to include it.');
+	});
+
+	it('restarts when the last file that configured the queue stops, and not before', async () => {
+		/** Apply one change, let the server read it, and require that it did not restart. */
+		const step = async ({ server }, change) => {
+			change();
+			await settle();
+			expect(server.restart).not.toHaveBeenCalled();
+		};
+		const first = serve({ 'src/a.js': OFFLINE_SETUP, 'src/lib/b/setup.js': OFFLINE_SETUP });
+		await step(first, () => {
+			write(first.root, { 'src/a.js': 'const options = await (await fetch("/settings")).json();\nconfigure(options);' });
+			first.emit('change', 'src/a.js');
+		});
+		rmSync(join(first.root, 'src/lib/b'), { recursive: true });
+		first.emit('unlinkDir', 'src/lib/b');
+		await restarted(first.server, 1);
+		expect(first.info).toHaveBeenCalledTimes(1);
+		expect(first.info).toHaveBeenCalledWith('[svelte-realtime] src/lib/b changed and no file under src/ configures the offline queue any more; restarting the dev server to leave it out.');
+		const second = serve({ 'src/a.js': OFFLINE_SETUP, 'src/b.js': OFFLINE_SETUP });
+		await step(second, () => { rmSync(join(second.root, 'src/a.js')); second.emit('unlink', 'src/a.js'); });
+		await step(second, () => { write(second.root, { 'src/c.js': OFFLINE_SETUP }); second.emit('add', 'src/c.js'); });
+		await step(second, () => { rmSync(join(second.root, 'src/b.js')); second.emit('unlink', 'src/b.js'); });
+		write(second.root, { 'src/c.js': 'export {};' });
+		second.emit('change', 'src/c.js');
+		await restarted(second.server, 1);
+		expect(second.info).toHaveBeenCalledTimes(1);
+		expect(second.info.mock.calls[0][0]).toContain('src/c.js changed');
+	});
+
+	it('scans again once the watcher is ready, catching changes made before it looked', async () => {
+		const late = serve({ 'src/routes/+page.svelte': '<h1>App</h1>' });
+		write(late.root, { 'src/hooks.client.js': OFFLINE_SETUP });
+		await settle();
+		expect(late.server.restart).not.toHaveBeenCalled();
+		late.watcher.emit('ready');
+		await restarted(late.server, 1);
+		expect(late.info).toHaveBeenCalledWith('[svelte-realtime] Files changed while the dev server started; restarting it to include the offline queue.');
+		// A watcher that was ready before the plugin saw it is scanned at once.
+		const root = project({ 'src/a.js': OFFLINE_SETUP });
+		const p = realtime({ typedImports: false, devtools: false });
+		p.config({ root }, { command: 'serve', mode: 'development' });
+		p.configResolved({ root, command: 'serve', build: {}, logger: { info() {} } });
+		rmSync(join(root, 'src/a.js'));
+		const server = { httpServer: null, watcher: Object.assign(new EventEmitter(), { _readyEmitted: true }), middlewares: { use() {} }, config: { base: '/', logger: { info() {} } } };
+		server.restart = vi.fn(async () => { server.watcher = new EventEmitter(); });
+		p.configureServer(server);
+		await restarted(server, 1);
+		// An unchanged project does not restart.
+		const quiet = serve({ 'src/a.js': OFFLINE_SETUP }, { ready: true });
+		await settle();
+		expect(quiet.server.restart).not.toHaveBeenCalled();
+	});
+
+	it('follows the dependencies: the manifest, the workspace lockfile and a linked package', async () => {
+		const setup = { 'node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }), 'node_modules/setup/index.js': OFFLINE_SETUP };
+		const removed = serve(setup, { dependencies: { setup: '*' } });
+		write(removed.root, { 'src/a.js': OFFLINE_SETUP });
+		removed.emit('add', 'src/a.js');
+		rmSync(join(removed.root, 'src/a.js'));
+		removed.emit('unlink', 'src/a.js');
+		await settle();
+		expect(removed.server.restart).not.toHaveBeenCalled();
+		write(removed.root, { 'package.json': appManifest() });
+		removed.emit('change', 'package.json');
+		await restarted(removed.server, 1);
+		expect(removed.info).toHaveBeenCalledWith('[svelte-realtime] The dependencies no longer configure the offline queue; restarting the dev server to leave it out.');
+
+		// A workspace lockfile above the root is added to the watcher.
+		const workspace = folder();
+		write(workspace, { 'pnpm-lock.yaml': '', 'packages/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }), 'packages/setup/index.js': 'export {};', 'apps/web/package.json': appManifest({ setup: '*' }) });
+		mkdirSync(join(workspace, 'apps/web/node_modules'));
+		symlinkSync(join(workspace, 'packages/setup'), join(workspace, 'apps/web/node_modules/setup'), 'junction');
+		const app = join(workspace, 'apps/web');
+		const p = realtime({ typedImports: false, devtools: false });
+		p.config({ root: app }, { command: 'serve', mode: 'development' });
+		p.configResolved({ root: app, command: 'serve', build: {}, logger: { info() {} } });
+		const watcher = Object.assign(new EventEmitter(), { add: vi.fn() });
+		const server = { httpServer: null, watcher, middlewares: { use() {} }, config: { base: '/', logger: { info() {} } } };
+		server.restart = vi.fn(async () => { server.watcher = new EventEmitter(); });
+		p.configureServer(server);
+		expect(watcher.add).toHaveBeenCalledWith(join(workspace, 'pnpm-lock.yaml'));
+		// Editing the linked package to configure the queue restarts the server.
+		write(workspace, { 'packages/setup/index.js': OFFLINE_SETUP });
+		watcher.emit('change', join(workspace, 'packages/setup/index.js'));
+		await restarted(server, 1);
+	});
+
+	it('does not restart while a dependency keeps the queue', async () => {
+		const { root, server, emit } = serve({ 'node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }), 'node_modules/setup/index.js': OFFLINE_SETUP }, { dependencies: { setup: '*' } });
+		write(root, { 'src/a.js': OFFLINE_SETUP });
+		emit('add', 'src/a.js');
+		write(root, { 'src/a.js': '' });
+		emit('change', 'src/a.js');
+		rmSync(join(root, 'src/a.js'));
+		emit('unlink', 'src/a.js');
+		await new Promise((done) => setTimeout(done, 200));
+		expect(server.restart).not.toHaveBeenCalled();
+	});
+
+	it('reads a file again while a write leaves it empty', async () => {
+		const { root, server, emit } = serve({});
+		write(root, { 'src/a.js': '' });
+		emit('change', 'src/a.js');
+		setTimeout(() => write(root, { 'src/a.js': OFFLINE_SETUP }), 30);
+		await restarted(server, 1);
+	});
+
+	it('follows a project opened through a link, whichever spelling the watcher reports', async () => {
+		const linkParent = folder();
+		for (const reportLinked of [false, true]) {
+			const link = join(linkParent, 'linked-' + reportLinked);
+			const { root, server, watcher, emit } = serve({}, { spelled: (real) => { symlinkSync(real, link, 'junction'); return link; } });
+			write(root, { 'src/a.js': OFFLINE_SETUP });
+			if (reportLinked) watcher.emit('add', join(link, 'src/a.js'));
+			else emit('add', 'src/a.js');
+			await restarted(server, 1);
+		}
+	});
+
+	it('keeps the running server and tries again when Vite cannot restart it', async () => {
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const { root, server, watcher, emit } = serve({});
+		// Vite logs a failed restart and keeps the running server and watcher.
+		server.restart.mockImplementationOnce(async () => {});
+		write(root, { 'src/a.js': OFFLINE_SETUP });
+		emit('add', 'src/a.js');
+		await restarted(server, 1);
+		await vi.waitFor(() => expect(error).toHaveBeenCalledWith('[svelte-realtime] Could not restart the dev server after an offline queue change:', 'Vite kept the running server; see its error above.'));
+		expect(server.watcher).toBe(watcher);
+		emit('change', 'src/a.js');
+		await restarted(server, 2);
+		// A restart that rejects is handled the same way.
+		const rejected = serve({});
+		rejected.server.restart.mockRejectedValueOnce(new Error('port in use'));
+		write(rejected.root, { 'src/a.js': OFFLINE_SETUP });
+		rejected.emit('add', 'src/a.js');
+		await vi.waitFor(() => expect(error).toHaveBeenCalledWith('[svelte-realtime] Could not restart the dev server after an offline queue change:', expect.any(Error)));
+		rejected.emit('change', 'src/a.js');
+		await restarted(rejected.server, 2);
+	});
+
+	it('does not follow the project when the app chose either way', async () => {
+		for (const offline of [true, false]) {
+			const root = project({});
+			const p = realtime({ typedImports: false, devtools: false, offline });
+			p.config({ root }, { command: 'serve', mode: 'development' });
+			p.configResolved({ root, command: 'serve', build: {}, logger: { info() {} } });
+			const watcher = new EventEmitter();
+			const server = { httpServer: null, watcher, middlewares: { use() {} }, config: { base: '/', logger: { info() {} } }, restart: vi.fn() };
+			p.configureServer(server);
+			write(root, { 'src/hooks.client.js': 'configure({ offline: { queue: true } });' });
+			watcher.emit('change', join(root, 'src/hooks.client.js'));
+			watcher.emit('ready');
+			await new Promise((done) => setTimeout(done, 50));
+			expect(server.restart).not.toHaveBeenCalled();
+		}
+	});
+
+	it('serves the client without the queue, then with it after a real restart', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const root = project({ 'src/routes/+page.svelte': '<h1>App</h1>', 'src/hooks.client.js': 'export {};', 'index.html': '<!doctype html>' });
+		let starts = 0;
+		const server = await createServer({
+			root,
+			configFile: false,
+			logLevel: 'silent',
+			server: { middlewareMode: true, watch: { usePolling: true, interval: 25 } },
+			optimizeDeps: { noDiscovery: true, include: [] },
+			plugins: [realtime({ typedImports: false, devtools: false }), { name: 'starts', configureServer() { starts++; } }]
+		});
+		const misc = join(repo, 'src/client/misc.js');
+		const source = readFileSync(misc, 'utf8');
+		// The plugin as the server currently runs it, for the client environment.
+		const transformed = () => {
+			const plugin = server.config.plugins.find((candidate) => candidate.name === 'svelte-realtime');
+			return plugin.transform.call({ environment: server.environments.client }, source, misc, {}).code;
+		};
+		try {
+			expect(transformed()).toContain(FLAG_FALSE);
+			// Wait until Vite has registered this file with its real watcher.
+			await vi.waitFor(() => expect(Object.values(server.watcher.getWatched()).some((files) => files.includes('hooks.client.js'))).toBe(true), { timeout: 5000, interval: 25 });
+			write(root, { 'src/hooks.client.js': "import { configure } from 'svelte-realtime/client';\nconfigure({ offline: { queue: true } });" });
+			await vi.waitFor(() => expect(starts).toBe(2), { timeout: 15000, interval: 50 });
+			expect(transformed()).toContain(FLAG_TRUE);
+		} finally {
+			await server.close();
+		}
+	}, 30000);
+});

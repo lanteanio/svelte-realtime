@@ -8,6 +8,11 @@ import { _conn, _closedForGoodNow, _connectionClosedError } from './connection.j
 import { _ensureHealthSubscription } from './health.js';
 import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _setRetryAt, _onOfflineReset } from './offline.js';
 
+// The plugin inlines this guard before bundling so dependency prebundles
+// and production builds agree. Direct imports keep the default queue.
+// @ts-ignore defined by the build or absent from an untransformed client
+const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __SVELTE_REALTIME_OFFLINE__ !== false;
+
 /**
  * @typedef {{ path: string, args: any[], queuedAt: number, resolve: Function, reject: Function, idempotencyKey?: string, timeout?: number, seq?: number, expiresAt?: number, retryAt?: number, idempotencyBackoff?: number, idempotencyHeld?: number, idempotencyLastTry?: boolean, restored?: boolean }} OfflineEntry
  */
@@ -108,7 +113,7 @@ function _cancelRedrain() {
 	clearTimer(_redrain.handle);
 	_redrain = null;
 }
-_onOfflineReset(_cancelRedrain);
+if (_OFFLINE_BUILD) _onOfflineReset(_cancelRedrain);
 
 /** @type {boolean} */
 let _configListenerAttached = false;
@@ -181,10 +186,13 @@ export function configure(config) {
 			throw new Error('[svelte-realtime] configure({ rpc.maxPending }): must be a non-negative integer (0 disables the cap)');
 		}
 	}
-	const previousScope = _offlineScope();
+	if (config.offline && !_OFFLINE_BUILD) {
+		throw new Error('[svelte-realtime] configure({ offline }): this client was built without the offline queue, because the Vite plugin found no offline configuration in src/ or in a dependency that uses svelte-realtime, or realtime({ offline: false }) is set. Set realtime({ offline: true }) in vite.config to keep it.');
+	}
+	const previousScope = _OFFLINE_BUILD ? _offlineScope() : null;
 	clientState.config = config;
 
-	if (config.offline) {
+	if (_OFFLINE_BUILD && config.offline) {
 		const cr = config.offline.conflictResolution;
 		if (cr !== undefined && !_CONFLICT_RESOLUTIONS.has(cr)) {
 			throw new Error("[svelte-realtime] configure({ offline.conflictResolution }): must be 'lww', 'server-win', or 'custom'");
@@ -242,7 +250,7 @@ export function configure(config) {
 			if (s === 'open') {
 				clientState.isOffline = false;
 				_callConnectionHook('onConnect');
-				_drainOfflineQueue();
+				if (_OFFLINE_BUILD) _drainOfflineQueue();
 			}
 			if (s === 'disconnected' || s === 'failed') {
 				clientState.isOffline = true;
@@ -251,7 +259,7 @@ export function configure(config) {
 			}
 		});
 	}
-	if (previousScope !== _offlineScope() && (_replayingScope || previousScope.configuredStore)) void _drainOfflineQueue();
+	if (_OFFLINE_BUILD && previousScope !== _offlineScope() && (_replayingScope || previousScope.configuredStore)) void _drainOfflineQueue();
 }
 
 /** Call an app observer without interrupting the connection status store. */

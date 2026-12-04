@@ -27,7 +27,7 @@ function _newScope(store = null, persistKey = 'default', persist = undefined) {
 		unreadableRows: 0, failedWrites: 0, failedErasure: false, retentionMs: DEFAULT_RETENTION_MS, erased: false
 	};
 }
-let _scope = _newScope();
+let _scope = /* @__PURE__ */ _newScope();
 /** Entry ownership stays private when a replay callback receives an entry copy. */
 const _entryScopes = new WeakMap();
 // Stored work from a closed session waits for a later page load.
@@ -126,8 +126,18 @@ function _callSubscriber(fn, v) {
 	}
 }
 
-const _pendingStore = _consumerStore(0);
-const _uploadingStore = _consumerStore(false);
+const _pendingStore = /* @__PURE__ */ _consumerStore(0);
+const _uploadingStore = /* @__PURE__ */ _consumerStore(false);
+
+/**
+ * The read-only public face of a consumer store. Taking the store as an
+ * argument keeps the top-level calls below free of property reads, so a
+ * bundler drops them when the app never imports the store.
+ * @param {ReturnType<typeof _consumerStore>} store
+ */
+function _readonlyStore(store) {
+	return _withCurrent({ subscribe: store.subscribe }, () => _localValue(store));
+}
 
 /**
  * Live count of queued offline mutations waiting to be sent: enqueue, drops
@@ -136,14 +146,14 @@ const _uploadingStore = _consumerStore(false);
  * consumer surface for "N pending edits" indicators.
  * @type {{ subscribe: (run: (n: number) => void, invalidate?: () => void) => () => void }}
  */
-export const pendingMutations = _withCurrent({ subscribe: _pendingStore.subscribe }, () => _localValue(_pendingStore));
+export const pendingMutations = /* @__PURE__ */ _readonlyStore(_pendingStore);
 
 /**
  * True while a reconnect drain is replaying the queue - the UI backpressure
  * signal ("pause local writes while the upload pipe is busy").
  * @type {{ subscribe: (run: (v: boolean) => void, invalidate?: () => void) => () => void }}
  */
-export const uploading = _withCurrent({ subscribe: _uploadingStore.subscribe }, () => _localValue(_uploadingStore));
+export const uploading = /* @__PURE__ */ _readonlyStore(_uploadingStore);
 
 /** @internal Recompute the pending count from the live queue. */
 export function _bumpPending() {

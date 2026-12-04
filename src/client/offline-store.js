@@ -48,13 +48,13 @@ function _checkpointDue(value, at, occupied) {
 }
 
 const STORAGE_TIMEOUT_MS = 5000;
-const _storeHealth = new WeakMap();
+const _storeHealth = /* @__PURE__ */ new WeakMap();
 export function _offlineStoreHealth(store) { return _storeHealth.get(store); }
 export function _markOfflineRowsErased(store, keys) {
 	const health = _storeHealth.get(store);
 	if (health) for (const key of keys) health.unreadable.delete(key);
 }
-const _storageWarned = new Set();
+const _storageWarned = /* @__PURE__ */ new Set();
 function _warnStorage(err, operation) {
 	if (_IS_DEV && !_storageWarned.has(operation)) {
 		_storageWarned.add(operation);

@@ -6,6 +6,11 @@ import { _conn, ensureListener, ensureDisconnectListener, _getTimeout, _connecti
 import { clientState, RpcError, _connectionLost, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _isDev, _IS_DEV, _textEncoder, _getBinaryFrame, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
 import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped } from './offline.js';
 
+// The plugin inlines this guard before bundling so dependency prebundles
+// and production builds agree. Direct imports keep the default queue.
+// @ts-ignore defined by the build or absent from an untransformed client
+const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __SVELTE_REALTIME_OFFLINE__ !== false;
+
 /**
  * Dev-only: warn once per RPC path when the microtask dedup map
  * collapses two or more identical calls into one wire request. Surfaces
@@ -557,7 +562,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 	}
 
 	// Offline queue: if disconnected and queue is enabled, defer the call
-	if (clientState.isOffline && clientState.config.offline?.queue && !clientState.batchCollector) {
+	if (_OFFLINE_BUILD && clientState.isOffline && clientState.config.offline?.queue && !clientState.batchCollector) {
 		// Durable queues expose JSON values to hooks and persistence adapters.
 		if (serialized !== undefined) args = JSON.parse(serialized);
 		const maxQueue = _queueLimit(clientState.config.offline);

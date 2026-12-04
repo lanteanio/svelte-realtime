@@ -51,6 +51,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release for the built-in store; a durable store needs a release that implements `page`.
   - **Compatibility:** Additive; `page` is optional on `DeadLetterStore`, and `list()` and replay read as before.
   - **Detail:** [Added engineering detail](#added).
+- **Changed: offline queue bundled when needed.** The Vite plugin leaves queueing and replay out of browser development and production bundles when it can scan the application and its dependencies and establish that offline options are absent, reducing the browser download while preserving the runtime configuration API.
+  - **Affects:** Browser bundles using the Vite plugin.
+  - **Action:** Keep using `configure({ offline })`. For options injected by build plugins or custom entry points, set `realtime({ offline: true })` in Vite.
+  - **Requires:** The Vite plugin from this release.
+  - **Compatibility:** Direct imports keep the queue. An explicit `offline: false` Vite setting rejects an attempt to configure it.
+  - **Detail:** [Changed engineering detail](#changed).
 - **Changed: shared generations for clustered reset aggregates.** Applications that reset aggregates now receive a startup error when the runtime recognizes a cluster without a shared generation store, and a production warning when they use local generations in a deployment whose worker topology cannot be detected.
   - **Affects:** Applications using `live.aggregate(..., { forget: 'reset' })`.
   - **Action:** Configure the same `aggregateGenerationStore` on every worker before using reset aggregates.
@@ -340,6 +346,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- The Vite plugin uses the same offline queue decision for production browser builds and the Vite dependency optimizer. Vite 5 to 7 inline the queue guards before esbuild, and Vite 8 does the same before Rolldown. SSR, untransformed direct imports, and development watch builds retain support by default. See [offline configuration](README.md#offline-queue).
 - Reset aggregates require a shared generation store with multiple adapter workers, an installed cluster bus, a leader gate or a cluster coordinator. [Deployment guidance](docs/aggregate-generations.md).
 - `GET /__realtime/dlq/<topic>` reads through `store.page()` when the store has it: `?limit=` (1 to 1000, default 100), `?maxBytes=` (1 to 67108864, default 1 MiB) and `?after=<next>` select one page, and the answer adds `next` (`null` on the last page, and on the answer of a deployment without a dead-letter store). The route refuses a limit or byte budget that is out of range or not a plain integer with 400, and answers 400 with the store's message for a cursor the store refuses (`code: 'INVALID_REQUEST'`). A store without `page` keeps the `list()` answer: its first `limit` records, a limit that cannot be read taken as 100, and no `next`. Paged records come in descending `(failedAt, id)` order, which differs from the earlier newest-capture-first order only for a backdated capture. A record that cannot be serialized (a BigInt, a cycle) is listed with `data: null` and `unserializable: true` on either path; it used to fail the whole request.
 

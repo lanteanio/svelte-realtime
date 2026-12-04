@@ -1,6 +1,6 @@
 // @ts-check
-import { existsSync, readFileSync, statSync } from 'fs';
-import { resolve, relative, sep } from 'path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
+import { isAbsolute, resolve, relative, sep } from 'path';
 import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID } from './constants.js';
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
@@ -14,6 +14,8 @@ import { _createRegistryQueue } from './registry-queue.js';
 import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEP, DEVTOOLS_DEPS } from './optimize-deps.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
+import { _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
+import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineDecision, _writeOfflineFlag } from './offline-flag.js';
 
 let _loadVite = () => import('vite');
 
@@ -52,6 +54,15 @@ export default function svelteRealtime(options) {
 	let typedImports = options?.typedImports !== false;
 	/** @type {boolean} */
 	let devtools = options?.devtools !== false;
+	const offlineOption = options?.offline;
+	if (offlineOption !== undefined && typeof offlineOption !== 'boolean') {
+		throw new Error('[svelte-realtime] realtime({ offline }): must be true, false or omitted');
+	}
+	// Decided in config(): whether the client leaves the offline queue out,
+	// and what the decision rests on.
+	/** @type {import('./offline-flag.js').OfflineDecision} */
+	let offline = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [] };
+	let offlineReported = false;
 	/** @type {boolean} */
 	let isDev = false;
 	/** @type {{ major: number, minor: number, version: string } | null} */
@@ -117,6 +128,144 @@ export default function svelteRealtime(options) {
 	const reportRegistryFailure = (error) => {
 		console.error('[svelte-realtime] Registry reload failed:', error instanceof Error ? error.message : String(error));
 	};
+	/**
+	 * Follow what can configure the offline queue while the dev server runs,
+	 * and restart the server when whether anything does changes, so it keeps
+	 * serving the client the next build makes. Files under src/ are followed
+	 * one change at a time. A change to the app's manifest, its workspace
+	 * lockfile or a file inside a package that uses svelte-realtime scans the
+	 * project again, and so does the watcher becoming ready, which covers
+	 * changes made between the scan and the watcher's first look, such as
+	 * during a restart. The watcher reports paths under Vite's root, which can
+	 * differ from the spelled root through a junction or link, so both
+	 * spellings count. Events apply in order; a file read empty while a write
+	 * is under way is read again.
+	 * @param {any} server
+	 */
+	const watchOfflineSource = (server) => {
+		const started = offline;
+		const projectRoot = configRoot || root;
+		const spelled = resolve(projectRoot, 'src');
+		let real = spelled;
+		try { real = realpathSync(spelled); } catch { /* src/ may not exist yet */ }
+		const sourceDirs = [...new Set([spelled, resolve(root, 'src'), real])];
+		/** @param {string} path */
+		const key = (path) => (process.platform === 'win32' ? path.toLowerCase() : path);
+		const matching = new Set(started.sourceFiles.map(key));
+		let dependents = started.dependents;
+		let dependentFolders = started.dependentFolders;
+		let watchPaths = started.watchFiles;
+		let watchFiles = new Set(watchPaths.map(key));
+		const keeps = () => matching.size > 0 || dependents;
+		const decided = keeps();
+		let restarting = false;
+		/** @type {Promise<void>} */
+		let applied = Promise.resolve();
+		/**
+		 * @param {string} folder
+		 * @param {string} path
+		 */
+		const within = (folder, path) => {
+			const inside = relative(folder, path);
+			return inside === '' || (!inside.startsWith('..') && !isAbsolute(inside));
+		};
+		// Vite watches the project root; a workspace lockfile above it is added.
+		const watch = () => { for (const path of [...watchPaths, ...dependentFolders]) server.watcher.add?.(path); };
+		const rescan = () => {
+			const usage = _offlineUsage(projectRoot);
+			matching.clear();
+			for (const file of usage.sourceFiles) matching.add(key(file));
+			dependents = usage.dependents;
+			dependentFolders = usage.dependentFolders;
+			watchPaths = usage.watchFiles;
+			watchFiles = new Set(watchPaths.map(key));
+			watch();
+		};
+		watch();
+		/**
+		 * Restart when the project no longer matches what the server was
+		 * started with. Vite reports a restart it could not complete by
+		 * logging it and keeping the running server, watcher included; that
+		 * server keeps its decision, and the next change tries again.
+		 * @param {(keeps: boolean) => string} message
+		 */
+		const restartIfChanged = async (message) => {
+			if (restarting || keeps() === decided) return;
+			restarting = true;
+			server.config.logger.info('[svelte-realtime] ' + message(keeps()));
+			const watcher = server.watcher;
+			/** @type {unknown} */
+			let failure = null;
+			try { await server.restart(); } catch (error) { failure = error; }
+			if (failure === null && server.watcher !== watcher) return;
+			restarting = false;
+			// A failed restart can have run config() on this same plugin again.
+			offline = started;
+			console.error('[svelte-realtime] Could not restart the dev server after an offline queue change:', failure ?? 'Vite kept the running server; see its error above.');
+		};
+		/**
+		 * The path below src/, with forward slashes, or null outside it.
+		 * @param {string} reported
+		 */
+		const below = (reported) => {
+			const file = resolve(root, reported);
+			for (const directory of sourceDirs) {
+				const inside = relative(directory, file);
+				if (inside && !inside.startsWith('..') && !isAbsolute(inside)) return inside.split(sep).join('/');
+			}
+			return null;
+		};
+		/**
+		 * @param {string} event
+		 * @param {string} reported
+		 */
+		const apply = async (event, reported) => {
+			const inside = below(reported);
+			if (inside === null) {
+				const file = resolve(root, reported);
+				let realFile = file;
+				try { realFile = realpathSync(file); } catch { /* removed */ }
+				if (!watchFiles.has(key(file)) && !watchFiles.has(key(realFile)) && !dependentFolders.some((folder) => within(folder, realFile))) return;
+				rescan();
+				return restartIfChanged((keeps) => keeps
+					? 'The dependencies now configure the offline queue; restarting the dev server to include it.'
+					: 'The dependencies no longer configure the offline queue; restarting the dev server to leave it out.');
+			}
+			if (event === 'unlinkDir') {
+				const prefix = key(inside) + '/';
+				for (const file of [...matching]) if (file.startsWith(prefix)) matching.delete(file);
+			} else {
+				if (!_scannedSourcePath(inside)) return;
+				const file = resolve(root, reported);
+				const source = event === 'unlink' ? undefined : await _readChangedSource(file);
+				if (source !== undefined && _sourceUsesOffline(file, source)) matching.add(key(inside));
+				else if (source !== undefined || event === 'unlink') matching.delete(key(inside));
+				else matching.add(key(inside));
+			}
+			return restartIfChanged((keeps) => keeps
+				? 'src/' + inside + ' configures the offline queue; restarting the dev server to include it.'
+				: 'src/' + inside + ' changed and no file under src/ configures the offline queue any more; restarting the dev server to leave it out.');
+		};
+		/**
+		 * @param {string} reported
+		 * @param {() => Promise<void> | void} step
+		 */
+		const enqueue = (reported, step) => {
+			applied = applied.then(step).catch((error) => {
+				console.error('[svelte-realtime] Could not read ' + reported + ' to check its offline queue configuration:', error);
+			});
+		};
+		for (const event of ['add', 'change', 'unlink', 'unlinkDir']) {
+			server.watcher.on(event, (/** @type {string} */ reported) => enqueue(reported, () => apply(event, reported)));
+		}
+		const ready = () => enqueue(projectRoot, () => {
+			rescan();
+			return restartIfChanged((keeps) => 'Files changed while the dev server started; restarting it to ' + (keeps ? 'include' : 'leave out') + ' the offline queue.');
+		});
+		// Vite creates its watcher before this hook runs, so it may be ready.
+		if (server.watcher._readyEmitted === true) ready();
+		else server.watcher.once?.('ready', ready);
+	};
 
 	return {
 		name: 'svelte-realtime',
@@ -146,6 +295,13 @@ export default function svelteRealtime(options) {
 			_fileCache.clear();
 				_codeCache.clear();
 				_warnedExports.clear();
+			// Vite resolves the configuration once per environment; say it once.
+			if (offline.leftOut && !isSsr && !offlineReported) {
+				offlineReported = true;
+				config.logger?.info('[svelte-realtime] Offline queue left out of the client: ' + (offline.reason === 'scan'
+					? 'no file under src/ or in a dependency that uses svelte-realtime configures it.'
+					: 'realtime({ offline: false }).'));
+			}
 
 			// Vite 6+ resolves SSR options per environment. Vite 5 keeps them on ssr,
 			// and merging ssr.external: true with a plugin's ssr.external: [] yields [true].
@@ -308,6 +464,15 @@ export default function svelteRealtime(options) {
 		},
 
 		transform(code, id, options) {
+			// The client modules that read the offline flag get its value here,
+			// in development and builds alike, wherever they are served from:
+			// the app's own copy, a linked checkout, a dependency left out of
+			// pre-bundling, or the pre-bundle itself. The server graph keeps the
+			// queue, as the production server does, which loads svelte-realtime
+			// from node_modules. Writing the value either way leaves nothing for
+			// a define or a global to decide.
+			const replaced = _writeOfflineFlag(code, serverGraph(this, options) || !offline.leftOut);
+			if (replaced !== null) return { code: replaced, map: null };
 			// Co-locate the live registry with the WebSocket hooks module in
 			// dev. svelte-adapter-uws loads src/hooks.ws.* via ssrLoadModule and
 			// binds its `message` handler to whatever `svelte-realtime/server`
@@ -343,10 +508,35 @@ export default function svelteRealtime(options) {
 			return { code: `import '${REGISTRY_PUBLIC_ID}';\n` + code, map: null };
 		},
 
-		config(config, { command }) {
+		config(config, { command, isPreview }) {
 			// The root SvelteKit and svelte-adapter-uws use: the configured one
 			// or the working directory, as the user spelled it.
 			configRoot = config.root ? resolve(config.root) : process.cwd();
+			// Leave the queue out only when the project scan establishes no
+			// offline configuration, and apply the same browser decision to
+			// the development optimizer and production bundler.
+			const buildInput = config.build?.rolldownOptions?.input ?? config.build?.rollupOptions?.input;
+			const inputs = typeof buildInput === 'string' ? [buildInput] : Object.values(buildInput ?? {});
+			const sourceRoot = resolve(configRoot, 'src');
+			const outsideSource = inputs.some((entry) => {
+				const inside = relative(sourceRoot, resolve(configRoot, entry));
+				return !inside || inside === '..' || inside.startsWith('..' + sep) || isAbsolute(inside);
+			});
+			offlineReported = false;
+			offline = _offlineDecision({
+				option: offlineOption,
+				command,
+				isPreview: !!isPreview,
+				watch: !!config.build?.watch,
+				outsideSource,
+				vitest: _isVitest(config.plugins),
+				root: configRoot
+			});
+			if (offline.leftOut && command === 'serve') {
+				// Vite 8 passes a context with the bundler version; older Vite none.
+				// @ts-ignore the config hook's context
+				_leaveOfflineOutOfOptimizer(config, !!this?.meta?.rolldownVersion);
+			}
 			if (command === 'serve') {
 				// Keep the server's mutable registry on one Node instance. SSR
 				// optimization can change the version query of unbundled package
@@ -463,6 +653,12 @@ export default function svelteRealtime(options) {
 				held.then(() => { if (startup === held) startup = null; });
 				return loading;
 			});
+
+			// The scan decided from the files under src/, so the server follows
+			// them: when the files that configure the queue go from none to some,
+			// or back, it restarts and decides again, keeping development on the
+			// choice the next build will make.
+			if (offline.scanned) watchOfflineSource(server);
 
 			// Watch for new or deleted files in src/live/ - these don't trigger
 			// handleHotUpdate since they're not in the module graph yet (add) or

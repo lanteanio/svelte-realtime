@@ -10,13 +10,16 @@ import { brotliCompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, sep } from 'node:path';
 
+import { _writeOfflineFlag } from '../src/vite/offline-flag.js';
+
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = '\0size-entry';
 
 /**
  * @param {string} code Entry source; `#/` stands for this package's src/
+ * @param {boolean} [offlineLeftOut]
  */
-async function measure(code) {
+async function measure(code, offlineLeftOut = false) {
 	const source = code.replaceAll('#/', join(root, 'src').split(sep).join('/') + '/');
 	const bundle = await rolldown({
 		input: ENTRY,
@@ -26,6 +29,7 @@ async function measure(code) {
 		resolve: { conditionNames: ['browser', 'import', 'default'] },
 		transform: { define: { 'import.meta.env.PROD': 'true', 'import.meta.env.DEV': 'false', 'import.meta.env.SSR': 'false', 'import.meta.env.MODE': '"production"' } },
 		plugins: [
+			...(offlineLeftOut ? [{ name: 'offline-left-out', transform: (code) => _writeOfflineFlag(code, false) }] : []),
 			{ name: 'size-entry', resolveId: (id) => (id === ENTRY ? id : null), load: (id) => (id === ENTRY ? source : null) },
 			{
 				name: 'compile-runes',
@@ -41,17 +45,32 @@ async function measure(code) {
 		const chunks = output.filter((item) => item.type === 'chunk');
 		const entry = chunks.find((chunk) => chunk.isEntry);
 		const bytes = Buffer.from(entry.code);
-		const modules = [...new Set(chunks.flatMap((chunk) => Object.keys(chunk.modules)))]
+		const modules = [...new Set(chunks.flatMap((chunk) => Object.entries(chunk.modules).filter(([, module]) => module.renderedLength > 0).map(([id]) => id)))]
 			.filter((id) => id !== ENTRY)
 			.map((id) => relative(root, id).split(sep).join('/'))
 			.sort();
-		return { raw: bytes.length, brotli: brotliCompressSync(bytes).length, modules, lazyChunks: chunks.length - 1 };
+		return { raw: bytes.length, brotli: brotliCompressSync(bytes).length, modules, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')) };
 	} finally {
 		await bundle.close();
 	}
 }
 
 describe('browser bundle budgets', () => {
+	it('removes offline queue and storage from a general client with offline left out', async () => {
+		const source = "import { configure, empty, onSignal, __rpc, __stream } from '#/client.js'; console.log(configure, empty, onSignal, __rpc, __stream);";
+		const kept = await measure(source);
+		const leftOut = await measure(source, true);
+		for (const module of ['src/client/offline.js', 'src/client/offline-store.js']) {
+			expect(kept.modules).toContain(module);
+			expect(leftOut.modules).not.toContain(module);
+		}
+		expect(kept.hasReplay).toBe(true);
+		expect(leftOut.hasReplay).toBe(false);
+		expect(leftOut.lazyChunks).toBe(0);
+		expect(leftOut.brotli).toBeLessThan(21500);
+		expect(kept.brotli - leftOut.brotli).toBeGreaterThan(6500);
+	});
+
 	it('keeps the shared transport hook free of the client and server entries', async () => {
 		const result = await measure("import { realtimeTransport } from '#/hooks.js'; console.log(realtimeTransport);");
 		expect(result.modules).toEqual([

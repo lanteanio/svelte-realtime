@@ -1472,7 +1472,7 @@ Declare client budgets with `live(fn, { timeout })`; per-call overrides win over
 
 ## Offline queue
 
-Queue RPC calls when the WebSocket is disconnected and replay them on reconnect.
+Queue RPC calls when the WebSocket is disconnected and replay them on reconnect. The Vite plugin includes the queue when it sees offline configuration or cannot resolve the options it scans under `src/` and in dependencies that use this package. Otherwise, browser development and production bundles leave it out. Use `realtime({ offline: true })` in `vite.config.js` to guarantee inclusion for options injected by custom entry points or build plugins, or `realtime({ offline: false })` to leave it out explicitly. Enable queuing at runtime with `configure({ offline })`:
 
 ```js
 import { configure } from 'svelte-realtime/client';

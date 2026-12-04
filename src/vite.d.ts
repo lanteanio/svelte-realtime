@@ -22,6 +22,19 @@ export interface SvelteRealtimeOptions {
 	 */
 	devtools?: boolean;
 
+	/**
+	 * Whether the browser client includes the offline queue behind
+	 * `configure({ offline })`. Vite leaves it out of its browser builds
+	 * when the files under `src/` and relevant dependencies can be scanned
+	 * and show no offline configuration. It keeps the queue when it detects
+	 * offline options or cannot establish that they are absent. Set `true`
+	 * to include it for custom entry points or generated configuration, or
+	 * `false` to leave it out explicitly. Vitest keeps it for tests.
+	 * `vite build --watch` keeps it unless this is `false`.
+	 * @default undefined
+	 */
+	offline?: boolean;
+
 	/** Client settings shared by generated live.doc(), live.map(), and live.array() channels. */
 	crdt?: {
 		/**
