@@ -219,7 +219,10 @@ describe('declared coalescing', () => {
     await expect(publisher.call('prices/write', 'quotes', { id: 'asset', price: 1 })).resolves.toBe(true);
 
     const relayCoalesced = vi.fn(() => true);
-    const wrap = vi.fn(platform => ({ ...platform, relayCoalesced }));
+    const wrap = vi.fn(platform => {
+      env.platform.publish('bus-startup', 'set', null);
+      return { ...platform, relayCoalesced };
+    });
     wrap.mockImplementationOnce(() => { throw new Error('simulated wrap failure'); });
     setBus({ wrap });
     expect(wrap).not.toHaveBeenCalled();

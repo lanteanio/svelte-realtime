@@ -677,6 +677,7 @@ function _wrapPlatformPublish(platform) {
 	// from user code go through `derivedPublish` below, which routes via
 	// this cache when a bus is configured.
 	let _cachedBusEpoch = -1;
+	let _wrappingBus = false;
 	/** @type {((topic: string, event: string, data: any, opts?: any) => any) | null} */
 	let _busPublish = null;
 	/** @type {((batch: any) => any) | null} */
@@ -684,13 +685,13 @@ function _wrapPlatformPublish(platform) {
 	/** @type {((topic: string, event: string, data: any, coalesceKey?: any) => any) | null} */
 	let _busRelayCoalesced = null;
 	function _refreshBusCache() {
+		if (_wrappingBus) return;
 		const epoch = state.busEpoch;
-		if (_cachedBusEpoch === epoch) return;
 		const bus = _getBus();
+		_busPublish = null;
+		_busPublishBatched = null;
+		_busRelayCoalesced = null;
 		if (!bus) {
-			_busPublish = null;
-			_busPublishBatched = null;
-			_busRelayCoalesced = null;
 			_cachedBusEpoch = epoch;
 			return;
 		}
@@ -704,16 +705,24 @@ function _wrapPlatformPublish(platform) {
 		surrogate.publish = derivedPublishLocal;
 		if (originalPublishBatched) surrogate.publishBatched = derivedPublishBatchedLocal;
 		surrogate.relayCoalesced = originalRelayCoalesced || undefined;
-		const wrapped = bus.wrap(surrogate);
-		_busPublish = typeof wrapped.publish === 'function' ? wrapped.publish.bind(wrapped) : null;
-		_busPublishBatched = typeof /** @type {any} */ (wrapped).publishBatched === 'function'
-			? /** @type {any} */ (wrapped).publishBatched.bind(wrapped)
-			: null;
-		const wrappedRelay = /** @type {any} */ (wrapped).relayCoalesced;
-		_busRelayCoalesced = typeof wrappedRelay === 'function' && wrappedRelay !== originalRelayCoalesced
-			? wrappedRelay.bind(wrapped)
-			: null;
-		_cachedBusEpoch = epoch;
+		_wrappingBus = true;
+		try {
+			const wrapped = bus.wrap(surrogate);
+			const publish = typeof wrapped.publish === 'function' ? wrapped.publish.bind(wrapped) : null;
+			const batched = typeof /** @type {any} */ (wrapped).publishBatched === 'function'
+				? /** @type {any} */ (wrapped).publishBatched.bind(wrapped)
+				: null;
+			const wrappedRelay = /** @type {any} */ (wrapped).relayCoalesced;
+			const relay = typeof wrappedRelay === 'function' && wrappedRelay !== originalRelayCoalesced
+				? wrappedRelay.bind(wrapped)
+				: null;
+			_busPublish = publish;
+			_busPublishBatched = batched;
+			_busRelayCoalesced = relay;
+			_cachedBusEpoch = epoch;
+		} finally {
+			_wrappingBus = false;
+		}
 	}
 
 	let _publishDepth = 0;
@@ -980,7 +989,7 @@ function _wrapPlatformPublish(platform) {
 			_localOnlyTopic = null;
 			return derivedPublishLocal(topic, event, data, opts);
 		}
-		_refreshBusCache();
+		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 		if (_busPublish) return _busPublish(topic, event, data, opts);
 		return derivedPublishLocal(topic, event, data, opts);
 	};
@@ -993,7 +1002,7 @@ function _wrapPlatformPublish(platform) {
 		// publishes from the batched path - they only fire from the unbatched
 		// platform.publish path that some test mocks happen to use.
 		/** @type {any} */ (platform).publishBatched = function derivedPublishBatched(batch, opts) {
-			_refreshBusCache();
+			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busPublishBatched) return _busPublishBatched(batch, opts);
 			return derivedPublishBatchedLocal(batch, opts);
 		};
@@ -1006,7 +1015,7 @@ function _wrapPlatformPublish(platform) {
 	/** @type {any} */
 	let _replacedRelay = undefined;
 	function derivedRelayCoalesced(topic, event, data, coalesceKey) {
-		_refreshBusCache();
+		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 		if (_busRelayCoalesced) {
 			const accepted = _busRelayCoalesced(topic, event, data, coalesceKey);
 			if (accepted !== false) return accepted;
