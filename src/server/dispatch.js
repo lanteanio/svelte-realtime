@@ -1337,9 +1337,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const redact = /** @type {any} */ (fn).__streamPiiRedact;
 	const settleReplay = replayOpts && typeof topic === 'string' && (dynamic || ctx.tenantId) &&
 		!(/** @type {any} */ (fn).__implicitReplay)
-		? _reserveReplayTopic(topic, Boolean(platform.replay)) : null;
+		? _reserveReplayTopic(topic, Boolean(platform.replay), ctx) : null;
 	const settleRedact = settleReplay !== false && dynamic && redact && typeof topic === 'string'
-		? _reserveRedactTopic(topic, redact, /** @type {any} */ (fn).__streamOnError || null) : null;
+		? _reserveRedactTopic(topic, redact, /** @type {any} */ (fn).__streamOnError || null, ctx) : null;
 	if (settleReplay === false || settleRedact === false) {
 		if (settleReplay) settleReplay(false);
 		return { id, ok: false, code: 'OVERLOADED', error: 'Resolved stream topic limit reached' };

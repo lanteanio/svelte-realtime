@@ -73,6 +73,7 @@ import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner, _maybeReplayPublish } from './server/replay-routing.js';
+import { _configureTopicMetadata } from './server/topic-reservations.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
 export { PRESSURE_REASONS } from './server/admission.js';
@@ -5760,6 +5761,7 @@ export function publish(topic, event, data, options) {
  *   message?: typeof message,
  *   deliveryAuthorizationOptions?: { maxPendingBytes?: number, timeoutMs?: number },
  *   rpc?: { perConnectionConcurrent?: number, perConnectionQueue?: number, perRouteConcurrent?: number, globalConcurrent?: number, maxQueue?: number, timeout?: number },
+ *   topicMetadata?: import('./server.d.ts').TopicMetadataOptions,
  * }} [config]
  */
 export function realtime(config) {
@@ -5775,6 +5777,7 @@ export function realtime(config) {
 	// RPC admission limits for this worker. Validated here, so a bad value
 	// fails at startup; omitted keys keep their defaults.
 	if (rpc !== undefined) configureRpc(rpc);
+	if (cfg.topicMetadata !== undefined) _configureTopicMetadata(cfg.topicMetadata);
 
 	// Per-recipient delivery authorization (opt-in). Validated here and installed
 	// at the first capture point: init fails without the adapter capability, and

@@ -5,7 +5,7 @@ import { _IS_DEV } from './env.js';
 import { _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _stripAnyTenantTopic } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
-import { createTopicReservations, EXACT_TOPIC_LIMIT } from './topic-reservations.js';
+import { createTopicReservations } from './topic-reservations.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
@@ -47,7 +47,7 @@ export function _platformPublish(platform, topic, event, data, options) {
  */
 export const REDACT_DROP = Symbol('svti.redact.drop');
 
-const _redactReservations = createTopicReservations(EXACT_TOPIC_LIMIT);
+const _redactReservations = createTopicReservations();
 const _REDACT_PATTERN_CACHE_LIMIT = 1000;
 /** @type {Map<string, { redact: Function, onError: Function | null }>} */
 const _redactPatternCache = new Map();
@@ -69,8 +69,9 @@ export function _declareRedactPattern(pattern, entry) {
  * @param {string} topic
  * @param {Function} redact
  * @param {Function | null} onError
+ * @param {import('./topic-reservations.js').TopicCaller} caller
  */
-export function _reserveRedactTopic(topic, redact, onError) {
+export function _reserveRedactTopic(topic, redact, onError, caller) {
 	if (_declaredRedactPattern.size !== 0) {
 		const logical = _stripAnyTenantTopic(topic);
 		if (!_declaredRedact.has(topic) && !_declaredRedact.has(logical)) {
@@ -78,7 +79,7 @@ export function _reserveRedactTopic(topic, redact, onError) {
 			if (pattern?.redact === redact && pattern.onError === onError) return null;
 		}
 	}
-	const settle = _redactReservations.reserve(topic);
+	const settle = _redactReservations.reserve(topic, caller);
 	if (settle === false) return false;
 	return (/** @type {boolean} */ admitted) => {
 		settle(admitted);

@@ -185,6 +185,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Existing schedules and handler signatures continue to work.
   - **Detail:** [Fixed engineering detail](#fixed).
+- **Fixed: exact-topic admission shares.** Dynamic replay and redaction have configurable limits for each worker, tenant, and principal. Previously admitted topics retain their replay and redaction metadata between connections.
+  - **Affects:** Applications using dynamic replay or redaction topics without declaration-time coverage.
+  - **Action:** Prefer static or pattern coverage, or set `realtime({ topicMetadata })` for the expected number of distinct names.
+  - **Requires:** A server from this release.
+  - **Compatibility:** New exact names can receive `OVERLOADED`. Anonymous callers in a tenant share one principal limit.
+  - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: waiting for a stream snapshot.** A browser stream now limits the live frames it keeps while its subscription is loading and asks for a fresh snapshot if that limit is exceeded, so a slow initial load or reconnect can recover the current server state with bounded buffering.
   - **Affects:** Streams receiving live events before their initial load or resume completes.
   - **Action:** None.
@@ -389,6 +395,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Exact replay and redaction reservations have worker, tenant, and principal limits configured through `realtime({ topicMetadata })`. Failed pending admissions release their capacity. Admitted names retain their exact routing until worker restart. Static declarations and equivalent topic patterns use no exact slots.
 - `createTestEnv().connect()` gives accepted anonymous connections adapter-shaped user data with a `remoteAddress`. Tests now check an actual identity field for authentication, as deployed guards do.
 - Document and smooth declarations refuse duplicate literal topics. Document declarations also refuse identical topic resolver source, which shares a replica authority. Both families refuse overlaps with locally known literal topics and locally held state. Topic function ranges must be disjoint across workers and deployments, because routing and persistence still use the resolved name.
 - `live.lock()` rejects any resolved key containing a NUL character with `VALIDATION` before tenant scoping or lock acquisition. The check covers static keys and callbacks and applies in both scoped and unscoped calls.

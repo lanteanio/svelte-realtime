@@ -2,11 +2,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 
-vi.mock('../src/server/topic-reservations.js', async (original) => ({
-	...await original(), EXACT_TOPIC_LIMIT: 2
-}));
-
-let api, server, nextCall;
+const reader = { id: 'reader', namespace: 'archive' };
+let api, server, nextCall, nextUser;
 const sockets = [];
 
 beforeEach(async () => {
@@ -28,14 +25,15 @@ function redact(data) {
 	return { id: data.id };
 }
 
-async function start(subscribe) {
+async function start(subscribe, topicMetadata = { maxTopics: 4, maxTopicsPerTenant: 3, maxTopicsPerPrincipal: 2 }, tenant) {
 	server = await createTestServer({ handler: api.realtime({
-		upgrade: () => ({ id: 'reader', namespace: 'archive' }), subscribe
+		upgrade: () => nextUser, subscribe, topicMetadata, tenant
 	}) });
 	server.platform.replay = createReplay({ size: 5 });
 }
 
-async function connect() {
+async function connect(user = reader) {
+	nextUser = user;
 	const ws = new WebSocket(server.wsUrl);
 	const frames = [];
 	sockets.push(ws);
@@ -146,4 +144,37 @@ it('bounds opaque redaction without a replay declaration and releases a rejected
 	expect(await subscribe(client, 'archive/privateReplay', ['three'])).toMatchObject({ ok: false, code: 'OVERLOADED' });
 	expect(await subscribe(client, 'archive/replay', ['four'])).toMatchObject({ ok: true });
 	expect(await subscribe(client, 'archive/replay', ['five'])).toMatchObject({ ok: true });
+});
+
+it.each([{ replay: true }, { piiRedact: redact }])('partitions new exact names across authenticated users and tenants (%o)', async (options) => {
+	api.__register('archive/opaque', api.live.stream(topicFor, empty, options));
+	await start(undefined, { maxTopics: 4, maxTopicsPerTenant: 2, maxTopicsPerPrincipal: 1 }, (user) => user.tenant);
+	const alice = { ...reader, id: 'alice', tenant: 'alpha' };
+	const first = await connect(alice);
+	expect(await subscribe(first, 'archive/opaque', ['planning'])).toMatchObject({ ok: true });
+	await disconnect(first);
+
+	const reconnected = await connect(alice);
+	expect(await subscribe(reconnected, 'archive/opaque', ['planning'])).toMatchObject({ ok: true });
+	expect(await subscribe(reconnected, 'archive/opaque', ['meeting'])).toMatchObject({ ok: false, code: 'OVERLOADED' });
+	const second = await connect({ ...alice, id: 'bob' });
+	expect(await subscribe(second, 'archive/opaque', ['meeting'])).toMatchObject({ ok: true });
+	const third = await connect({ ...alice, id: 'charlie' });
+	expect(await subscribe(third, 'archive/opaque', ['review'])).toMatchObject({ ok: false, code: 'OVERLOADED' });
+	const otherTenant = await connect({ ...alice, tenant: 'beta' });
+	expect(await subscribe(otherTenant, 'archive/opaque', ['review'])).toMatchObject({ ok: true });
+});
+
+it('shares an anonymous allowance across connections within the unscoped group', async () => {
+	api.__register('archive/opaque', api.live.stream(topicFor, empty, { piiRedact: redact }));
+	await start(undefined, { maxTopics: 4, maxTopicsPerTenant: 2, maxTopicsPerPrincipal: 1 }, (user) => user.tenant);
+	const guest = { namespace: 'archive', tenant: null };
+	const first = await connect(guest);
+	expect(await subscribe(first, 'archive/opaque', ['planning'])).toMatchObject({ ok: true });
+	await disconnect(first);
+	const second = await connect(guest);
+	expect(await subscribe(second, 'archive/opaque', ['planning'])).toMatchObject({ ok: true });
+	expect(await subscribe(second, 'archive/opaque', ['meeting'])).toMatchObject({ ok: false, code: 'OVERLOADED' });
+	const signedIn = await connect({ ...guest, id: 'reader' });
+	expect(await subscribe(signedIn, 'archive/opaque', ['meeting'])).toMatchObject({ ok: true });
 });

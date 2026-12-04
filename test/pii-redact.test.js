@@ -307,9 +307,7 @@ describe('piiRedact - declaration-time coverage (zero-subscriber + out-of-band)'
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'pii/dyn', id: 'd', args: ['1'], stream: true }), platform);
 		await flush();
-		expect(_declaredRedact.has('dyn:1')).toBe(false);
 		close(ws, { platform });
-		expect(_topicRedact.has('dyn:1')).toBe(false);   // subscribe-time entry gone
 		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
 		ctx.publish('dyn:1', 'set', { ssn: '111-22-3333', name: 'Ann' });
 		const pub = platform.published.find((p) => p.topic === 'dyn:1');

@@ -3,7 +3,7 @@ import { _IS_DEV } from './env.js';
 import { _noteTopicPublish } from './publish-helpers.js';
 import { _declaredStreamTopic } from './state.js';
 import { _stripAnyTenantTopic } from './tenant.js';
-import { createTopicReservations, EXACT_TOPIC_LIMIT } from './topic-reservations.js';
+import { createTopicReservations } from './topic-reservations.js';
 
 /**
  * Topics declared with `live.stream(..., { replay: true })`. Populated at
@@ -21,7 +21,8 @@ import { createTopicReservations, EXACT_TOPIC_LIMIT } from './topic-reservations
 const _replayEligibleTopics = new Set();
 // Bounded wire registrations for resolved dynamic topics without a static or pattern match.
 const _replayWireTopics = new Set();
-const _replayReservations = createTopicReservations(EXACT_TOPIC_LIMIT);
+const _replayReservations = createTopicReservations();
+const _DEV_UNBUFFERED_TOPIC_LIMIT = 10_000;
 // Dev-only logical topic tracker for missing-extension warnings when subscribed without platform.replay.
 const _replayUnbufferedTopics = new Set();
 /** Fast-path flag: false while no static topic, wire topic, or pattern is registered. */
@@ -110,22 +111,23 @@ export function _declareReplayTopic(topic, implicit) {
  *
  * @param {string} topic
  * @param {boolean} [hasReplay=true]
+ * @param {import('./topic-reservations.js').TopicCaller} [caller]
  */
-export function _reserveReplayTopic(topic, hasReplay = true) {
+export function _reserveReplayTopic(topic, hasReplay = true, caller) {
 	if (typeof topic !== 'string' || topic.length === 0) return null;
 	const logical = _stripAnyTenantTopic(topic);
 	if (_replayEligibleTopics.has(logical)) return null;
 	if (!hasReplay) {
 		if (!_IS_DEV) return null;
 		return (/** @type {boolean} */ admitted) => {
-			if (!admitted || _replayUnbufferedTopics.size >= EXACT_TOPIC_LIMIT) return;
+			if (!admitted || _replayUnbufferedTopics.size >= _DEV_UNBUFFERED_TOPIC_LIMIT) return;
 			_replayUnbufferedTopics.add(logical);
 			if (logical.charCodeAt(0) !== 64) _hasPlainSlow = true;
 			_hasAnyReplay = true;
 		};
 	}
 	if (_replayReservations.retained(topic) || _matchesReplayPattern(logical)) return null;
-	const settle = _replayReservations.reserve(topic);
+	const settle = _replayReservations.reserve(topic, caller);
 	if (settle === false) return false;
 	return (/** @type {boolean} */ admitted) => {
 		settle(admitted);
@@ -400,7 +402,7 @@ export function _maybeReplayPublishScoped(platform, topic, event, data, logical)
 }
 
 function _warnMissingReplay(topic, logical) {
-	if (_replayMissingWarned.size < EXACT_TOPIC_LIMIT && !_replayMissingWarned.has(logical)) {
+	if (_replayMissingWarned.size < _DEV_UNBUFFERED_TOPIC_LIMIT && !_replayMissingWarned.has(logical)) {
 		_replayMissingWarned.add(logical);
 		console.warn(
 			"[svelte-realtime] live.stream('" + topic + "', ..., { replay: true }) is declared but " +

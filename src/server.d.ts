@@ -5942,6 +5942,15 @@ export interface RealtimeDeliveryAuthorizationOptions {
 /**
  * Configuration accepted by `realtime()`.
  */
+export interface TopicMetadataOptions {
+	/** Exact names in each replay or redaction registry per worker. Default 10,000. */
+	maxTopics?: number;
+	/** Exact names per tenant, including the unscoped group when a resolver is enabled. Default one tenth of `maxTopics`, with a minimum of 2. */
+	maxTopicsPerTenant?: number;
+	/** Exact names per authenticated ID within a tenant. Anonymous callers share one principal. Default one tenth of `maxTopicsPerTenant`, with a minimum of 1. */
+	maxTopicsPerPrincipal?: number;
+}
+
 export interface RealtimeConfig {
 	/**
 	 * Fixed message hook for the returned hooks. Use `createMessage(options)`
@@ -5978,6 +5987,13 @@ export interface RealtimeConfig {
 	 * {@link RpcAdmissionOptions}.
 	 */
 	rpc?: RpcAdmissionOptions;
+	/**
+	 * Admission limits for exact dynamic replay and redaction metadata. Limits are
+	 * independent per registry and must increase from principal to tenant to worker.
+	 * A full share refuses subscriptions requiring a new exact name with `OVERLOADED`.
+	 * Admitted metadata stays available between disconnect and reconnect.
+	 */
+	topicMetadata?: TopicMetadataOptions;
 	/**
 	 * Cluster bus. Pass `createPubSubBus(redis)` or any object exposing
 	 * `wrap(platform)` to enable cluster fan-out. Omit (or pass `null`)
