@@ -3396,7 +3396,7 @@ When the predicate returns false, the server responds with a graceful no-op (no 
 
 ## Pipes
 
-Composable server-side stream transforms. Apply filter, sort, limit, and join operations to both initial data and live events.
+Composable server-side stream transforms for initial data. Fixed-source `live.derived()` also applies context-free pipes to shared recomputes, and rejects pipes that need a subscriber context. Use the stream's `transform` option for live publish projection. When using the Vite plugin, inline the wrapped stream declaration in its exported initializer so the plugin can generate its subscription stub.
 
 ```js
 // src/live/notifications.js

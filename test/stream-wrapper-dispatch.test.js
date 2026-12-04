@@ -313,44 +313,59 @@ describe('stream route options through live.breaker', () => {
 		env.cleanup();
 	});
 
-	it('recomputes static live.derived through live.breaker(pipe(..., pipe.filter)) without tripping the breaker and honors open fallback', async () => {
+	it('keeps context-free pipes and the breaker on a gated derived recompute for each subscriber', async () => {
 		let open = false;
 		let failures = 0;
 		let runs = 0;
+		let value = 1;
 		const cb = {
 			isOpen: () => open,
 			failure: () => { failures++; }
 		};
 		const derived = api.live.breaker(
 			{ breaker: cb, fallback: [{ id: 'fb', owner: 'alice' }] },
-			api.pipe(
+			api.live.gate(() => true, api.pipe(
 				api.live.derived(['brk-pipe-src'], async () => {
 					runs++;
-					return [{ id: 'a' + runs, owner: 'alice' }, { id: 'b' + runs, owner: 'bob' }];
+					return [{ id: 'a' + value }, { id: 'b' + value }];
 				}),
-				api.pipe.filter((ctx, item) => item.owner === ctx.user.id)
-			)
+				api.pipe.limit(1)
+			))
 		);
 
 		const env = testing.createTestEnv();
 		env.register('brk', { derived });
-		const client = env.connect({ id: 'alice' });
-		const sub = client.subscribe('brk/derived');
-		await sub.waitFor((v) => Array.isArray(v) && v.length === 1 && v[0].id === 'a1');
-		expect(failures).toBe(0);
+		try {
+			const readers = ['alice', 'bob'].map(id => env.connect({ id }).subscribe('brk/derived'));
+			async function expectRows(expected) {
+				for (const reader of readers) {
+					await reader.waitFor(v => Array.isArray(v) && v.some(item => item.id === expected));
+					expect(reader.value.map(item => item.id)).toEqual([expected]);
+				}
+			}
+			await expectRows('a1');
+			expect(runs).toBe(2);
+			value = 2;
+			env.platform.publish('brk-pipe-src', 'updated', {});
+			await expectRows('a2');
+			expect(runs).toBe(3);
+			open = true;
+			env.platform.publish('brk-pipe-src', 'updated', {});
+			await expectRows('fb');
+			expect(runs).toBe(3);
+			expect(failures).toBe(0);
+		} finally { env.cleanup(); }
+	});
 
-		// Source update triggers background recompute without ctx; pipe.filter must not crash or trip cb.failure.
-		env.platform.publish('brk-pipe-src', 'updated', {});
-		await vi.waitFor(() => expect(runs).toBe(2));
-		await sub.waitFor((v) => Array.isArray(v) && v.some((item) => item.id === 'a2'));
-		expect(failures).toBe(0);
-
-		// When the breaker opens, background recompute publishes fallback without calling compute.
-		open = true;
-		env.platform.publish('brk-pipe-src', 'updated', {});
-		await sub.waitFor((v) => Array.isArray(v) && v.length === 1 && v[0].id === 'fb');
-		expect(runs).toBe(2);
-		expect(failures).toBe(0);
-		env.cleanup();
+	it('refuses a subscriber-dependent pipe on a fixed-source derived declaration or loader', () => {
+		const filter = api.pipe.filter((ctx, item) => item.group === ctx.user.group);
+		const load = () => [];
+		const declarations = [
+			() => api.pipe(api.live.derived(['rows'], load), filter),
+			() => api.live.derived(['rows'], api.pipe(load, filter))
+		];
+		for (const declare of declarations) {
+			expect(declare).toThrow(expect.objectContaining({ code: 'VALIDATION', message: expect.stringContaining('context-free pipe transforms') }));
+		}
 	});
 });

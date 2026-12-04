@@ -309,6 +309,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** The unsupported order throws on module load or in Vite when it can read the inline declaration.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: wrapped shared derived recomputes.** Fixed-source derived streams keep context-free pipe transforms and circuit breakers during recomputation, including when a gate sits below the breaker, and refuse pipes that need a subscriber context because a shared recompute has no individual recipient.
+  - **Affects:** Applications wrapping fixed-source `live.derived()` streams or their loaders.
+  - **Action:** Use context-free transforms for the shared value and a stream's admission options for subscriber authorization.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Subscriber-dependent pipes on fixed-source derived streams now throw `VALIDATION`.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -339,6 +346,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Fixed-source derived recomputation preserves context-free pipes and breaker layers in their declared order and refuses per-subscriber pipes at declaration.
 - RPC body wrappers validate stream declaration order at construction, and Vite rejects the same unsupported order in inline exports.
 - External change-source gap recovery reads the adapter's validated notice flag before clearing stream cursors. The data listener stays attached during the reload, and a notice that supersedes a pending snapshot prevents that snapshot from being displayed.
 - Room membership and cursor publishers apply the adapter's reconnect-grace decision. The client exposes `revoked` on its current connection and resets it when a replacement connects.

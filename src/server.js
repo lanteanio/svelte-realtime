@@ -2851,7 +2851,10 @@ installReactiveFamilies({
 live.flag = function flag(...args) { return _flagRegister(...args); };
 
 // live.derived: registration body in src/server/reactive-families.js.
-live.derived = function derived(...args) { return _derivedRegister(...args); };
+live.derived = function derived(sources, fn, options) {
+	if (typeof sources !== 'function') _assertSharedDerivedPipe(_hasPerSubscriberPipe(fn));
+	return _derivedRegister(sources, fn, options);
+};
 
 /** @type {boolean} Whether any dynamic derived streams have been registered */
 let _hasDynamicDerived = false;
@@ -4058,11 +4061,8 @@ function _nestedStreamError(primitive = 'live.stream()') {
 }
 
 /**
- * Unwrap subscriber-only wrapper frames (`live.scoped`, `live.gate`, `pipe`,
- * and `live.derived`'s subscribe wrapper) so a static `live.derived()`
- * background recompute (which has no subscriber ctx) calls the underlying
- * compute function directly while subscribe-time admission remains gated by
- * `__streamFilter` and any `live.breaker` layer keeps guarding recomputes.
+ * Static derived recomputation keeps computation wrappers and skips
+ * subscription admission, which has already run for every recipient.
  *
  * @param {Function} fn
  * @param {Set<any>} [seen]
@@ -4071,15 +4071,16 @@ function _nestedStreamError(primitive = 'live.stream()') {
 function _unwrapStaticDerivedCompute(fn, seen = new Set()) {
 	let cur = /** @type {any} */ (fn);
 	while (typeof cur === 'function' && !seen.has(cur) && typeof cur.__wrappedFn === 'function') {
-		if (cur.__isScoped === true || cur.__isGated === true || cur.__isPiped === true || cur.__isDerivedWrapper === true) {
+		const rewrap = cur.__isDerivedWrapper ? null : cur.__breakerRewrap || cur.__pipeRewrap;
+		if (typeof rewrap === 'function') {
+			seen.add(cur);
+			const inner = _unwrapStaticDerivedCompute(cur.__wrappedFn, seen);
+			return inner === cur.__wrappedFn ? cur : rewrap(inner);
+		}
+		if (cur.__isScoped === true || cur.__isGated === true || cur.__isDerivedWrapper === true) {
 			seen.add(cur);
 			cur = cur.__wrappedFn;
 			continue;
-		}
-		if (typeof cur.__breakerRewrap === 'function') {
-			seen.add(cur);
-			const inner = _unwrapStaticDerivedCompute(cur.__wrappedFn, seen);
-			return inner === cur.__wrappedFn ? cur : cur.__breakerRewrap(inner);
 		}
 		break;
 	}
@@ -4115,6 +4116,12 @@ function _hasPerSubscriberPipe(fn) {
 		if (f.__hasPerSubscriberPipe === true) return true;
 	}
 	return false;
+}
+
+function _assertSharedDerivedPipe(perSubscriber) {
+	if (perSubscriber) {
+		throw new LiveError('VALIDATION', '[svelte-realtime] fixed-source live.derived() requires context-free pipe transforms. Its recomputed value is shared by every subscriber.');
+	}
 }
 
 /**
@@ -4489,14 +4496,15 @@ function _fnReadsViewerCtx(fn) {
  */
 export function pipe(stream, ...transforms) {
 	const hasPerSubscriberTransform = transforms.some(_transformInitTakesCtx);
+	if (/** @type {any} */ (stream)?.__derivedSources) _assertSharedDerivedPipe(hasPerSubscriberTransform);
 	if (hasPerSubscriberTransform && stream && (/** @type {any} */ (stream).__streamStaleAfterMs || /** @type {any} */ (stream).__streamInvalidateOn)) {
 		throw new LiveError(
 			'VALIDATION',
 			'[svelte-realtime] pipe(): cannot combine a per-subscriber transform (such as pipe.filter) with staleAfterMs or invalidateOn; background reloads broadcast one refreshed event to every subscriber of the topic. Scope the topic per viewer and filter inside the loader, or use the stream transform option instead.'
 		);
 	}
-	const wrapper = async function pipedWrapper(ctx, ...args) {
-		let data = await stream(ctx, ...args);
+	const wrap = (target) => async function pipedWrapper(ctx, ...args) {
+		let data = await target(ctx, ...args);
 
 		// Handle paginated responses
 		let isPaginated = false;
@@ -4520,8 +4528,10 @@ export function pipe(stream, ...transforms) {
 		return data;
 	};
 
+	const wrapper = wrap(stream);
 	_copyStreamMeta(wrapper, stream);
 	/** @type {any} */ (wrapper).__isPiped = true;
+	/** @type {any} */ (wrapper).__pipeRewrap = wrap;
 	/** @type {any} */ (wrapper).__wrappedFn = stream;
 	if (hasPerSubscriberTransform) /** @type {any} */ (wrapper).__hasPerSubscriberPipe = true;
 	if (stream && /** @type {any} */ (stream).__isAggregate && /** @type {any} */ (stream).__windowStreams) {
