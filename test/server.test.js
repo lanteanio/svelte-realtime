@@ -4326,22 +4326,20 @@ describe('replay stream response', () => {
 		expect(response.data.seq).toBe(42);
 	});
 
-	it('sends replay events when client provides seq and replay is available', async () => {
+	it('sends replay events when the replay buffer verifies the sequence and epoch', async () => {
 		const ws = mockWs();
 		const platform = mockPlatform();
 		const missedEvents = [
 			{ seq: 4, event: 'created', data: { id: 2, name: 'New' } },
 			{ seq: 5, event: 'updated', data: { id: 2, name: 'Newer' } }
 		];
-		platform.replay = {
-			seq: async () => 5,
-			since: async (topic, seq) => seq < 5 ? missedEvents : null
-		};
+		const read = vi.fn(async () => ({ events: missedEvents, seq: 5, epoch: 11, complete: true }));
+		platform.replay = { read };
 
 		const streamFn = live.stream('replay-events', async (ctx) => [{ id: 1 }], { merge: 'crud', key: 'id', replay: true });
 		__register('rp/events', streamFn);
 
-		const data = toArrayBuffer({ rpc: 'rp/events', id: 'rp2', args: [], stream: true, seq: 3 });
+		const data = toArrayBuffer({ rpc: 'rp/events', id: 'rp2', args: [], stream: true, seq: 3, epoch: 11 });
 		handleRpc(ws, data, platform);
 
 		await new Promise((r) => setTimeout(r, 10));
@@ -4351,6 +4349,8 @@ describe('replay stream response', () => {
 		expect(response.data.replay).toBe(true);
 		expect(response.data.data).toBe(missedEvents);
 		expect(response.data.seq).toBe(5);
+		expect(response.data.epoch).toBe(11);
+		expect(read).toHaveBeenCalledExactlyOnceWith('replay-events', 3, 11);
 	});
 });
 
@@ -7559,7 +7559,7 @@ describe('live.flag()', () => {
 
 		expect(platform.sent[0].data.ok).toBe(true);
 		expect(platform.sent[0].data.replay).toBe(true);
-		expect(platform.sent[0].data.data).toBe(buffered);
+		expect(platform.sent[0].data.data).toEqual(buffered);
 		expect(platform.sent[0].data.seq).toBe(7);
 		expect(platform.sent[0].data.merge).toBe('set');
 	});
@@ -12325,10 +12325,7 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 		const ws = mockWs();
 		const platform = mockPlatform();
 		const missed = [{ seq: 4, event: 'created', data: { id: 2 } }, { seq: 5, event: 'updated', data: { id: 2 } }];
-		platform.replay = {
-			seq: async () => 5,
-			since: async (topic, sinceSeq) => sinceSeq < 5 ? missed : null
-		};
+		platform.replay = { read: async () => ({ events: missed, seq: 5, epoch: 12, complete: true }) };
 		const fromSeqCalls = [];
 		const stream = live.stream('tt/replay-wins', async () => [{ id: 1 }], {
 			merge: 'crud', key: 'id', replay: true,
@@ -12336,7 +12333,7 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 		});
 		__register('tt/replay-wins', stream);
 
-		handleRpc(ws, toArrayBuffer({ rpc: 'tt/replay-wins', id: 't1', args: [], stream: true, seq: 3 }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'tt/replay-wins', id: 't1', args: [], stream: true, seq: 3, epoch: 12 }), platform);
 		await new Promise((r) => setTimeout(r, 10));
 
 		const response = platform.sent[0].data;
@@ -12400,25 +12397,25 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 	});
 
 	it.each([
-		['set', 'replays the newest set across a hole', 9, [{ seq: 9, event: 'set', data: 'c' }], true],
-		['set', 'answers from the loader when the newest set is behind the current sequence', 10, [{ seq: 9, event: 'set', data: 'c' }], false],
-		['set', 'answers from the loader when the sets are out of order', 8, [{ seq: 9, event: 'set', data: 'c' }, { seq: 8, event: 'set', data: 'b' }], false],
-		['latest', 'answers from the loader for a hole even when its newest event reaches the current sequence', 9, [{ seq: 9, event: 'push', data: 'c' }], false]
-	])('a %s stream %s', async (merge, _, current, missed, replayed) => {
+		['set', 'answers from the loader for a hole', 9, [{ seq: 9, event: 'set', data: 'c' }]],
+		['set', 'answers from the loader when the newest set is behind the current sequence', 10, [{ seq: 9, event: 'set', data: 'c' }]],
+		['set', 'answers from the loader when the sets are out of order', 8, [{ seq: 9, event: 'set', data: 'c' }, { seq: 8, event: 'set', data: 'b' }]],
+		['latest', 'answers from the loader for a hole even when its newest event reaches the current sequence', 9, [{ seq: 9, event: 'push', data: 'c' }]]
+	])('a %s stream %s', async (merge, _, current, missed) => {
 		const ws = mockWs();
 		const platform = mockPlatform();
-		platform.replay = { seq: async () => current, since: async () => missed };
+		platform.replay = { read: async () => ({ events: missed, seq: current, epoch: 12, complete: true }) };
 		const path = 'tt/' + merge + '-resume';
 		const stream = live.stream(path, async () => 'loader', { merge, replay: true });
 		__register(path, stream);
 
-		handleRpc(ws, toArrayBuffer({ rpc: path, id: 't2v', args: [], stream: true, seq: 5 }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: path, id: 't2v', args: [], stream: true, seq: 5, epoch: 12 }), platform);
 		await new Promise((r) => setTimeout(r, 10));
 
 		const response = platform.sent[0].data;
-		expect(response.replay).toBe(replayed);
-		expect(response.data).toEqual(replayed ? missed : 'loader');
-		expect(response.seq).toBe(replayed ? 9 : current);
+		expect(response.replay).toBe(false);
+		expect(response.data).toBe('loader');
+		expect(response.seq).toBe(current);
 	});
 
 	it('tier 2: without a replay buffer, delta.fromSeq fills the gap', async () => {
