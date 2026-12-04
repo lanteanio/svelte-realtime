@@ -7091,7 +7091,7 @@ describe('expectGuardRejects()', () => {
 
 	it('accepts a custom expected code', async () => {
 		const _guard = guard((ctx) => {
-			if (!ctx.user) throw new LiveError('UNAUTHENTICATED');
+			if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
 		});
 		const action = live(async () => 'ok');
 		env.register('egr_unauth', { _guard, action });
