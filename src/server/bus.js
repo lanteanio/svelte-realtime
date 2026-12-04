@@ -3,12 +3,19 @@ import { _requireClusterGenerationStore, _refreshAggregateTopology } from './agg
 import { state } from './state.js';
 
 /**
- * WeakRef-backed sync hooks so wrapped platforms update `platform.relayCoalesced`
- * when the process-wide bus is installed, swapped, or cleared without retaining
- * closed platform instances.
- * @type {Set<{ ref: WeakRef<object>, sync: () => void }>}
+ * WeakRef + ephemeron WeakMap sync hooks so wrapped platforms update
+ * `platform.relayCoalesced` when the process-wide bus is installed, swapped,
+ * or cleared without retaining closed platform instances. Keeping the sync
+ * closure in a WeakMap keyed by `platform` ensures the closure's capture of
+ * `platform` does not defeat the WeakRef.
+ * @type {Set<WeakRef<object>>}
  */
-const _busRelaySyncers = new Set();
+const _busRelayPlatforms = new Set();
+/** @type {WeakMap<object, () => void>} */
+const _busRelaySyncByPlatform = new WeakMap();
+const _busRelayFinalizer = typeof FinalizationRegistry === 'function'
+	? new FinalizationRegistry((ref) => { _busRelayPlatforms.delete(ref); })
+	: null;
 
 /**
  * Register a wrapped platform's `relayCoalesced` sync callback.
@@ -17,16 +24,23 @@ const _busRelaySyncers = new Set();
  */
 export function _registerBusRelaySync(platform, sync) {
 	if (typeof WeakRef !== 'function') return;
-	_busRelaySyncers.add({ ref: new WeakRef(platform), sync });
+	if (!_busRelaySyncByPlatform.has(platform)) {
+		const ref = new WeakRef(platform);
+		_busRelayPlatforms.add(ref);
+		if (_busRelayFinalizer) _busRelayFinalizer.register(platform, ref);
+	}
+	_busRelaySyncByPlatform.set(platform, sync);
 }
 
 function _notifyBusRelaySyncers() {
-	for (const entry of _busRelaySyncers) {
-		if (entry.ref.deref() === undefined) {
-			_busRelaySyncers.delete(entry);
+	for (const ref of _busRelayPlatforms) {
+		const platform = ref.deref();
+		if (platform === undefined) {
+			_busRelayPlatforms.delete(ref);
 			continue;
 		}
-		entry.sync();
+		const sync = _busRelaySyncByPlatform.get(platform);
+		if (sync) sync();
 	}
 }
 
