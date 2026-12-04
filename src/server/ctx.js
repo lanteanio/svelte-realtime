@@ -366,6 +366,7 @@ export function _getCtxHelpers(platform) {
 				return _afterPublish(topic, event, true);
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
+			if (pendingBatch !== null) _flushBatch();
 			if ((c.ws.size ?? c.ws.length) === 0) {
 				if (platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
 				const res = logical !== undefined
@@ -376,7 +377,8 @@ export function _getCtxHelpers(platform) {
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 			let last = true;
 			for (const ws of c.ws) {
-				last = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
+				const res = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
+				if (res !== undefined) last = res;
 			}
 			if (platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
 			return _afterPublish(topic, event, last);

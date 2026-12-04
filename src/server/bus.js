@@ -3,6 +3,34 @@ import { _requireClusterGenerationStore, _refreshAggregateTopology } from './agg
 import { state } from './state.js';
 
 /**
+ * WeakRef-backed sync hooks so wrapped platforms update `platform.relayCoalesced`
+ * when the process-wide bus is installed, swapped, or cleared without retaining
+ * closed platform instances.
+ * @type {Set<{ ref: WeakRef<object>, sync: () => void }>}
+ */
+const _busRelaySyncers = new Set();
+
+/**
+ * Register a wrapped platform's `relayCoalesced` sync callback.
+ * @param {object} platform
+ * @param {() => void} sync
+ */
+export function _registerBusRelaySync(platform, sync) {
+	if (typeof WeakRef !== 'function') return;
+	_busRelaySyncers.add({ ref: new WeakRef(platform), sync });
+}
+
+function _notifyBusRelaySyncers() {
+	for (const entry of _busRelaySyncers) {
+		if (entry.ref.deref() === undefined) {
+			_busRelaySyncers.delete(entry);
+			continue;
+		}
+		entry.sync();
+	}
+}
+
+/**
  * Write the process-wide bus. Validated like `configureCron({ bus })`
  * - must expose `.wrap(platform)` or be `null`. Mirrored into the
  * legacy `state.cronBus` alias so the existing cron tick keeps reading the
@@ -20,6 +48,7 @@ export function _setBus(bus) {
 	state.cronBus = bus;
 	state.busEpoch++;
 	_refreshAggregateTopology();
+	_notifyBusRelaySyncers();
 }
 
 /** Read the process-wide bus (or null when no cluster intent is wired). */

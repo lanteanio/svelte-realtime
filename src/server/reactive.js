@@ -3,7 +3,7 @@ import { serialize, deserialize } from 'node:v8';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
-import { _getBus } from './bus.js';
+import { _getBus, _registerBusRelaySync } from './bus.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
@@ -660,6 +660,12 @@ function _wrapPlatformPublish(platform) {
 	const originalPublishBatched = typeof /** @type {any} */ (platform).publishBatched === 'function'
 		? /** @type {any} */ (platform).publishBatched.bind(platform)
 		: null;
+	const originalRelayCoalescedRaw = typeof /** @type {any} */ (platform).relayCoalesced === 'function'
+		? /** @type {any} */ (platform).relayCoalesced
+		: null;
+	const originalRelayCoalesced = originalRelayCoalescedRaw
+		? originalRelayCoalescedRaw.bind(platform)
+		: null;
 
 	// Memoized bus-wrapped surrogate. Recomputed when the process-wide
 	// bus changes (detected via `state.busEpoch`). The surrogate's `publish`
@@ -675,6 +681,8 @@ function _wrapPlatformPublish(platform) {
 	let _busPublish = null;
 	/** @type {((batch: any) => any) | null} */
 	let _busPublishBatched = null;
+	/** @type {((topic: string, event: string, data: any, coalesceKey?: any) => any) | null} */
+	let _busRelayCoalesced = null;
 	function _refreshBusCache() {
 		if (_cachedBusEpoch === state.busEpoch) return;
 		_cachedBusEpoch = state.busEpoch;
@@ -682,6 +690,7 @@ function _wrapPlatformPublish(platform) {
 		if (!bus) {
 			_busPublish = null;
 			_busPublishBatched = null;
+			_busRelayCoalesced = null;
 			return;
 		}
 		// Surrogate holds derivedPublishLocal as its publish so inbound
@@ -693,10 +702,15 @@ function _wrapPlatformPublish(platform) {
 		const surrogate = Object.create(platform);
 		surrogate.publish = derivedPublishLocal;
 		if (originalPublishBatched) surrogate.publishBatched = derivedPublishBatchedLocal;
+		surrogate.relayCoalesced = originalRelayCoalesced || undefined;
 		const wrapped = bus.wrap(surrogate);
 		_busPublish = typeof wrapped.publish === 'function' ? wrapped.publish.bind(wrapped) : null;
 		_busPublishBatched = typeof /** @type {any} */ (wrapped).publishBatched === 'function'
 			? /** @type {any} */ (wrapped).publishBatched.bind(wrapped)
+			: null;
+		const wrappedRelay = /** @type {any} */ (wrapped).relayCoalesced;
+		_busRelayCoalesced = typeof wrappedRelay === 'function' && wrappedRelay !== originalRelayCoalesced
+			? wrappedRelay.bind(wrapped)
 			: null;
 	}
 
@@ -982,6 +996,34 @@ function _wrapPlatformPublish(platform) {
 			return derivedPublishBatchedLocal(batch, opts);
 		};
 	}
+
+	// Route platform.relayCoalesced through the active cluster bus when that
+	// bus implements relayCoalesced (e.g. Redis pub/sub). Without a bus, leave
+	// platform.relayCoalesced untouched so single-process / worker-cluster
+	// platforms keep their native method and zero-bus platforms stay falsy.
+	/** @type {any} */
+	let _replacedRelay = undefined;
+	function derivedRelayCoalesced(topic, event, data, coalesceKey) {
+		_refreshBusCache();
+		if (_busRelayCoalesced) return _busRelayCoalesced(topic, event, data, coalesceKey);
+		return originalRelayCoalesced ? originalRelayCoalesced(topic, event, data, coalesceKey) : false;
+	}
+	function syncRelayCoalesced() {
+		_refreshBusCache();
+		const current = /** @type {any} */ (platform).relayCoalesced;
+		if (_busRelayCoalesced) {
+			if (current === undefined || current === originalRelayCoalescedRaw) {
+				_replacedRelay = current;
+				/** @type {any} */ (platform).relayCoalesced = derivedRelayCoalesced;
+			}
+		} else if (current === derivedRelayCoalesced) {
+			if (_replacedRelay !== undefined) /** @type {any} */ (platform).relayCoalesced = _replacedRelay;
+			else delete /** @type {any} */ (platform).relayCoalesced;
+			_replacedRelay = undefined;
+		}
+	}
+	if (_getBus()) syncRelayCoalesced();
+	_registerBusRelaySync(platform, syncRelayCoalesced);
 }
 
 /**

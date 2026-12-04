@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { live, _resetCoalesceRegistry, _resetTransformRegistry, _resetRedactRegistry, _prepareHmr, _restoreHmr, unsubscribe } from '../src/server.js';
+import { live, setBus, _activateDerived, _resetCoalesceRegistry, _resetTransformRegistry, _resetRedactRegistry, _prepareHmr, _restoreHmr, unsubscribe } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 
 let env;
 beforeEach(() => { _resetCoalesceRegistry(); _resetTransformRegistry(); _resetRedactRegistry(); });
-afterEach(() => { env?.cleanup(); _resetCoalesceRegistry(); _resetTransformRegistry(); _resetRedactRegistry(); _resetTenantResolver(); });
+afterEach(() => { setBus(null); env?.cleanup(); _resetCoalesceRegistry(); _resetTransformRegistry(); _resetRedactRegistry(); _resetTenantResolver(); });
 function setup(topic, options = {}) {
   env = createTestEnv();
   env.platform.relayCoalesced = vi.fn(() => true);
@@ -183,5 +183,31 @@ describe('declared coalescing', () => {
     _restoreHmr(snapshot);
     await publisher.call('prices/write', 'quotes', { id: 'asset', price: 8 });
     expect(env.platform.relayCoalesced).toHaveBeenCalledExactlyOnceWith('quotes', 'set', { price: 8 }, 'asset');
+  });
+
+  it('installs and clears relayCoalesced on a wrapped platform without native relayCoalesced when setBus toggles', async () => {
+    const { publisher } = setup('quotes');
+    delete env.platform.relayCoalesced;
+    _activateDerived(env.platform);
+    expect(env.platform.relayCoalesced).toBeUndefined();
+
+    const relayed = [];
+    setBus({
+      wrap(surrogate) {
+        return {
+          ...surrogate,
+          relayCoalesced(topic, event, data, coalesceKey) {
+            relayed.push({ topic, event, data, coalesceKey });
+            return true;
+          }
+        };
+      }
+    });
+    expect(typeof env.platform.relayCoalesced).toBe('function');
+    await expect(publisher.call('prices/write', 'quotes', { id: 'asset', price: 11 })).resolves.toBe(true);
+    expect(relayed).toEqual([{ topic: 'quotes', event: 'set', data: { price: 11 }, coalesceKey: 'asset' }]);
+
+    setBus(null);
+    expect(env.platform.relayCoalesced).toBeUndefined();
   });
 });

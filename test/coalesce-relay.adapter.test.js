@@ -3,6 +3,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import {
 	live,
 	realtime,
+	setBus,
 	__register,
 	_prepareHmr,
 	_resetCoalesceRegistry,
@@ -26,6 +27,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 	const timers = [];
 
 	afterEach(async () => {
+		setBus(null);
 		for (const t of timers.splice(0)) clearTimeout(t);
 		for (const ws of sockets.splice(0)) {
 			if (ws.readyState !== WebSocket.CLOSED) ws.close();
@@ -167,7 +169,8 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 			clientA.frames.length = 0;
 			clientB.frames.length = 0;
 
-			await rpcCall(clientA, writeRoute, [{ symbol: 'AAPL', price: 215, ssn: '123-45-6789' }]);
+			const reply = await rpcCall(clientA, writeRoute, [{ symbol: 'AAPL', price: 215, ssn: '123-45-6789' }]);
+			if (method === 'publish') expect(reply.data).toBe(true);
 
 			await waitFor(() => clientA.frames.some((f) => f.topic === topic), 'client A frame');
 			await waitFor(() => clientB.frames.some((f) => f.topic === topic), 'client B frame');
@@ -582,4 +585,135 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 			expect(relaySpyA).toHaveBeenCalledWith(coalTopic, 'set', { mark: 3200 }, 'eth');
 		}
 	);
+
+	it.each([false, true])(
+		'forwards platform.relayCoalesced through realtime({ bus }) with and without local subscribers (multiWorker=%s)',
+		async (multiWorker) => {
+			const id = ++seq;
+			const topic = `bus-quotes-${id}`;
+			const streamRoute = `bus/stream-${id}`;
+			const writeRoute = `bus/write-${id}`;
+
+			const busRelayed = [];
+			const ipcForwarded = [];
+			const remotePod = await createTestServer({
+				handler: {
+					open(ws, { platform }) {
+						platform.subscribe(ws, topic);
+					}
+				}
+			});
+			servers.push(remotePod);
+
+			const bus = {
+				wrap(surrogate) {
+					return {
+						...surrogate,
+						publish(t, ev, data, opts) {
+							return surrogate.publish(t, ev, data, opts);
+						},
+						relayCoalesced(t, ev, data, coalesceKey) {
+							busRelayed.push({ topic: t, event: ev, data, coalesceKey });
+							const key = coalesceKey == null ? '' : '' + coalesceKey;
+							const frame = { kind: 'coalesced', topic: t, event: ev, key, json: JSON.stringify(data ?? null) };
+							timers.push(setTimeout(() => remotePod.platform.__relayReceive(frame), 0));
+							return true;
+						}
+					};
+				}
+			};
+
+			const hooks = realtime({ bus });
+			const podA = await createTestServer({
+				...(multiWorker ? { __onPublish: (frame) => ipcForwarded.push(frame) } : {}),
+				handler: hooks
+			});
+			servers.push(podA);
+
+			__register(streamRoute, live.public(live.stream(topic, () => null, {
+				merge: 'set',
+				coalesceBy: (d) => d.symbol,
+				transform: (d) => ({ price: d.price })
+			})));
+			__register(writeRoute, live.public(live((ctx, item) => ctx.publish(topic, 'set', item))));
+
+			const publisherA = await openSocket(podA.wsUrl);
+			const clientRemote = await openSocket(remotePod.wsUrl);
+			await waitFor(() => remotePod.platform.subscribers(topic) === 1, 'remote pod subscriber');
+
+			// 1. Zero local subscribers on pod A: relays coalesced over the bus to remote pod.
+			const zeroReply = await rpcCall(publisherA, writeRoute, [{ symbol: 'SOL', price: 150 }]);
+			expect(zeroReply.data).toBe(true);
+			await waitFor(() => clientRemote.frames.some((f) => f.topic === topic && f.data.price === 150), 'remote zero-local');
+
+			// 2. Local subscriber joins pod A: local gets sendCoalesced once, remote gets bus relay once,
+			//    and multi-worker IPC is not double-invoked while the bus owns relayCoalesced.
+			const clientA = await openSocket(podA.wsUrl);
+			await rpcCall(clientA, streamRoute, [], true);
+			clientA.frames.length = 0;
+
+			const localReply = await rpcCall(publisherA, writeRoute, [{ symbol: 'SOL', price: 155 }]);
+			expect(localReply.data).toBe(true);
+			await waitFor(() => clientA.frames.some((f) => f.topic === topic && f.data.price === 155), 'pod A local');
+			await waitFor(() => clientRemote.frames.some((f) => f.topic === topic && f.data.price === 155), 'remote with-local');
+			await new Promise((r) => setTimeout(r, 30));
+
+			expect(clientA.frames.filter((f) => f.topic === topic)).toEqual([
+				{ topic, event: 'set', data: { price: 155 } }
+			]);
+			expect(clientRemote.frames.filter((f) => f.topic === topic).map((f) => f.data)).toEqual([
+				{ price: 150 },
+				{ price: 155 }
+			]);
+			expect(busRelayed).toEqual([
+				{ topic, event: 'set', data: { price: 150 }, coalesceKey: 'SOL' },
+				{ topic, event: 'set', data: { price: 155 }, coalesceKey: 'SOL' }
+			]);
+			expect(ipcForwarded.filter((f) => f.kind === 'coalesced')).toEqual([]);
+
+			// 3. Clearing the bus restores native platform.relayCoalesced behavior.
+			setBus(null);
+			await rpcCall(publisherA, writeRoute, [{ symbol: 'SOL', price: 160 }]);
+			await waitFor(() => clientA.frames.some((f) => f.topic === topic && f.data.price === 160), 'pod A after setBus(null)');
+			await new Promise((r) => setTimeout(r, 30));
+			expect(busRelayed).toHaveLength(2);
+			if (multiWorker) {
+				expect(ipcForwarded.filter((f) => f.kind === 'coalesced')).toHaveLength(1);
+			}
+		}
+	);
+
+	it('flushes microtask-queued plain publishes before a subsequent coalesced ctx.publish', async () => {
+		const id = ++seq;
+		const plainTopic = `seq-plain-${id}`;
+		const coalTopic = `seq-coal-${id}`;
+		const plainRoute = `order/plain-${id}`;
+		const coalRoute = `order/coal-${id}`;
+		const writeRoute = `order/write-${id}`;
+
+		const server = await createTestServer({ handler: realtime() });
+		servers.push(server);
+
+		__register(plainRoute, live.public(live.stream(plainTopic, () => null, { merge: 'set' })));
+		__register(coalRoute, live.public(live.stream(coalTopic, () => null, {
+			merge: 'set',
+			coalesceBy: (d) => d.k
+		})));
+		__register(writeRoute, live.public(live((ctx) => {
+			ctx.publish(plainTopic, 'step', { step: 1 });
+			return ctx.publish(coalTopic, 'step', { k: 'a', step: 2 });
+		})));
+
+		const client = await openSocket(server.wsUrl);
+		await rpcCall(client, plainRoute, [], true);
+		await rpcCall(client, coalRoute, [], true);
+		client.frames.length = 0;
+
+		const reply = await rpcCall(client, writeRoute);
+		expect(reply.data).toBe(true);
+		await waitFor(() => client.frames.filter((f) => f.event === 'step').length === 2, 'ordered plain then coalesced');
+
+		const steps = client.frames.filter((f) => f.event === 'step').map((f) => f.data.step);
+		expect(steps).toEqual([1, 2]);
+	});
 });
