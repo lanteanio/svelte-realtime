@@ -5800,7 +5800,7 @@ export function enableSignals(ws: WebSocket<RegisteredUser>, options?: { idField
  * reserved key namespaces are escaped. Treat the returned key as opaque.
  * Pass the socket synchronously in a WebSocket close hook.
  */
-export function getIdentityKey(connection: Pick<LiveContext<unknown>, 'user' | 'ws'> | Pick<WebSocket<unknown>, 'getUserData'>): string;
+export function getIdentityKey(connection: Pick<LiveContext<unknown>, 'user' | 'ws'> | { user: unknown; ws: null } | Pick<WebSocket<unknown>, 'getUserData'>): string;
 
 /**
  * Handle a real-time topic unsubscribe event. Fires onUnsubscribe lifecycle

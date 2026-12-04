@@ -42,6 +42,17 @@ function registerPush(userId, data = {}) {
 }
 
 describe('live.forget - input validation', () => {
+	it('refuses durable erasure when the store cannot address an escaped identity', async () => {
+		const purgeUser = vi.fn();
+		const onForget = vi.fn();
+		configureForget({ store: { purgeUser }, jobs: true });
+		registerPush('anon');
+		await expect(live.forget('anon', { tenantId: null, onForget })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(_pushRegistry.has('anon')).toBe(true);
+		expect(purgeUser).not.toHaveBeenCalled();
+		expect(onForget).not.toHaveBeenCalled();
+	});
+
 	it('rejects a missing / empty / non-string userId', async () => {
 		await expect(live.forget()).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		await expect(live.forget('')).rejects.toMatchObject({ code: 'INVALID_REQUEST' });

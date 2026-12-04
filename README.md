@@ -3843,7 +3843,7 @@ export const board = live.multiplayer({
 - `typing` / `selections` / `locks` / `reactions` and their send methods, when the matching field surfaces are declared (see [Field surfaces](#field-surfaces-typing-selections-locks-reactions)).
 - `here()` - the send methods bound to the room the view names now, for a cleanup that undoes what its effect did (below).
 
-Name the current user once with `board.identify(() => data.userId)` - the same identity you already supply for presence, available from the SvelteKit page load. The getter keeps the key current when it comes from props, and keeps Svelte from warning that a prop is read only once; a plain key (`board.identify(userId)`) works too. Calling `identify(...)` after `board.room(...)` still lights up `me` and self-exclusion. If you never call it the surface degrades gracefully: `others` is the full deduped roster and `me` reads `null`, never a crash.
+Name the current user once with `board.identify(() => data.identityKey)`. For a signed-in user, pass the trusted upgrade user to `getIdentityKey({ user, ws: null })` in the server load and return that key. The getter keeps the key current when it comes from props; a plain key works too. `ctx.transferOwner(to)` takes the target's key from the room roster. Calling `identify(...)` after `board.room(...)` still enables `me` and self-exclusion. With no identity, `others` is the full deduped roster and `me` reads `null`.
 
 `board.room(...)` joins the room. The view holds the export's data stream, which is where membership comes from: the local user appears in everyone else's `others`, can hold the owner role, and the room's `init` and `onJoin` run for it as they do for `board.data(...)` (a component that renders both shares one subscription). How long it stays joined follows where you create it:
 
@@ -3875,7 +3875,7 @@ To show a room without entering it - a lobby preview, a moderator's view - use `
   import { board } from '$live/collab';
 
   let { data, boardId } = $props();    // data.userId from the SvelteKit load
-  board.identify(() => data.userId);   // names self; me + self-exclusion light up
+  board.identify(() => data.identityKey);   // names self for me and self-exclusion
 
   // Follows boardId: navigating to another board leaves this one and joins the next.
   const room = board.room(() => boardId);

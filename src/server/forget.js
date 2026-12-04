@@ -616,6 +616,9 @@ const _liveForget = async function forget(userId, opts) {
 		catch { throw new LiveError('INVALID_REQUEST', 'live.forget: hashKey must be a string or Uint8Array containing at least 32 bytes, or null'); }
 	}
 	if (!workerScoped && _hasClusterSignal(_forgetPlatform)) throw _clusterErasureUnavailable();
+	if (_forgetStore && _authenticatedIdentityKey(userId) !== userId) {
+		throw new LiveError('FORGET_INCOMPLETE', 'live.forget: the durable store cannot erase a reserved identity key');
+	}
 	const aggregateErasure = _readAggregateErasure(o.aggregateErasure);
 	// Capture before any purge or await; a concurrent key rotation cannot change
 	// the audit identifier of an erasure that has already started.
@@ -1208,6 +1211,8 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 		if (sharedSignal?.aborted) throw stopReason();
 		let successions = null;
 		try {
+			// An older job can also resume after this identity mapping changed.
+			if (_authenticatedIdentityKey(userId) !== userId) throw new Error('The durable store cannot erase a reserved identity key');
 			// A purge that commits after its timeout still announces the owner
 			// changes it made: a retry finds those rooms already handed over and
 			// reports nothing for them, so this is their only announcement.
