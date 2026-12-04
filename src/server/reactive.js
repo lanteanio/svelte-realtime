@@ -684,13 +684,14 @@ function _wrapPlatformPublish(platform) {
 	/** @type {((topic: string, event: string, data: any, coalesceKey?: any) => any) | null} */
 	let _busRelayCoalesced = null;
 	function _refreshBusCache() {
-		if (_cachedBusEpoch === state.busEpoch) return;
-		_cachedBusEpoch = state.busEpoch;
+		const epoch = state.busEpoch;
+		if (_cachedBusEpoch === epoch) return;
 		const bus = _getBus();
 		if (!bus) {
 			_busPublish = null;
 			_busPublishBatched = null;
 			_busRelayCoalesced = null;
+			_cachedBusEpoch = epoch;
 			return;
 		}
 		// Surrogate holds derivedPublishLocal as its publish so inbound
@@ -712,6 +713,7 @@ function _wrapPlatformPublish(platform) {
 		_busRelayCoalesced = typeof wrappedRelay === 'function' && wrappedRelay !== originalRelayCoalesced
 			? wrappedRelay.bind(wrapped)
 			: null;
+		_cachedBusEpoch = epoch;
 	}
 
 	let _publishDepth = 0;
@@ -1005,13 +1007,15 @@ function _wrapPlatformPublish(platform) {
 	let _replacedRelay = undefined;
 	function derivedRelayCoalesced(topic, event, data, coalesceKey) {
 		_refreshBusCache();
-		if (_busRelayCoalesced) return _busRelayCoalesced(topic, event, data, coalesceKey);
+		if (_busRelayCoalesced) {
+			const accepted = _busRelayCoalesced(topic, event, data, coalesceKey);
+			if (accepted !== false) return accepted;
+		}
 		return originalRelayCoalesced ? originalRelayCoalesced(topic, event, data, coalesceKey) : false;
 	}
 	function syncRelayCoalesced() {
-		_refreshBusCache();
 		const current = /** @type {any} */ (platform).relayCoalesced;
-		if (_busRelayCoalesced) {
+		if (_getBus()) {
 			if (current === undefined || current === originalRelayCoalescedRaw) {
 				_replacedRelay = current;
 				/** @type {any} */ (platform).relayCoalesced = derivedRelayCoalesced;

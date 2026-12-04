@@ -596,6 +596,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 
 			const busRelayed = [];
 			const ipcForwarded = [];
+			let busAccepts = true;
 			const remotePod = await createTestServer({
 				handler: {
 					open(ws, { platform }) {
@@ -614,6 +615,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 						},
 						relayCoalesced(t, ev, data, coalesceKey) {
 							busRelayed.push({ topic: t, event: ev, data, coalesceKey });
+							if (!busAccepts) return false;
 							const key = coalesceKey == null ? '' : '' + coalesceKey;
 							const frame = { kind: 'coalesced', topic: t, event: ev, key, json: JSON.stringify(data ?? null) };
 							timers.push(setTimeout(() => remotePod.platform.__relayReceive(frame), 0));
@@ -625,7 +627,10 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 
 			const hooks = realtime({ bus });
 			const podA = await createTestServer({
-				...(multiWorker ? { __onPublish: (frame) => ipcForwarded.push(frame) } : {}),
+				...(multiWorker ? { __onPublish(frame) {
+					ipcForwarded.push(frame);
+					timers.push(setTimeout(() => remotePod.platform.__relayReceive(frame), 0));
+				} } : {}),
 				handler: hooks
 			});
 			servers.push(podA);
@@ -635,7 +640,10 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 				coalesceBy: (d) => d.symbol,
 				transform: (d) => ({ price: d.price })
 			})));
-			__register(writeRoute, live.public(live((ctx, item) => ctx.publish(topic, 'set', item))));
+			__register(writeRoute, live.public(live((ctx, item, mode) => {
+				if (mode === 'batch-local') return ctx.batch([{ topic, event: 'set', data: item, options: { relay: false } }]);
+				return ctx.publish(topic, 'set', item, mode === 'local' ? { relay: false } : undefined);
+			})));
 
 			const publisherA = await openSocket(podA.wsUrl);
 			const clientRemote = await openSocket(remotePod.wsUrl);
@@ -671,14 +679,29 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 			]);
 			expect(ipcForwarded.filter((f) => f.kind === 'coalesced')).toEqual([]);
 
-			// 3. Clearing the bus restores native platform.relayCoalesced behavior.
+			await rpcCall(publisherA, writeRoute, [{ symbol: 'SOL', price: 156 }, 'local']);
+			await waitFor(() => clientA.frames.some(f => f.topic === topic && f.data.price === 156), 'single local-only event');
+			await rpcCall(publisherA, writeRoute, [{ symbol: 'SOL', price: 157 }, 'batch-local']);
+			await waitFor(() => clientA.frames.some(f => f.topic === topic && f.data.price === 157), 'batched local-only event');
+			expect(busRelayed).toHaveLength(2);
+			expect(ipcForwarded.filter(f => f.kind === 'coalesced')).toHaveLength(0);
+
+			if (multiWorker) {
+				busAccepts = false;
+				await rpcCall(publisherA, writeRoute, [{ symbol: 'SOL', price: 158 }]);
+				await waitFor(() => clientRemote.frames.some(f => f.topic === topic && f.data.price === 158), 'native relay after bus refusal');
+				expect(busRelayed).toHaveLength(3);
+				expect(ipcForwarded.filter(f => f.kind === 'coalesced')).toHaveLength(1);
+				expect(clientA.frames.filter(f => f.topic === topic && f.data.price === 158)).toHaveLength(1);
+			}
+
 			setBus(null);
 			await rpcCall(publisherA, writeRoute, [{ symbol: 'SOL', price: 160 }]);
 			await waitFor(() => clientA.frames.some((f) => f.topic === topic && f.data.price === 160), 'pod A after setBus(null)');
 			await new Promise((r) => setTimeout(r, 30));
-			expect(busRelayed).toHaveLength(2);
+			expect(busRelayed).toHaveLength(multiWorker ? 3 : 2);
 			if (multiWorker) {
-				expect(ipcForwarded.filter((f) => f.kind === 'coalesced')).toHaveLength(1);
+				expect(ipcForwarded.filter((f) => f.kind === 'coalesced')).toHaveLength(2);
 			}
 		}
 	);

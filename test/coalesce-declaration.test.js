@@ -210,4 +210,22 @@ describe('declared coalescing', () => {
     setBus(null);
     expect(env.platform.relayCoalesced).toBeUndefined();
   });
+
+  it('resolves a new bus lazily and retries a failed wrap on the next publish', async () => {
+    const { publisher } = setup('quotes');
+    _activateDerived(env.platform);
+    const earlierRelay = vi.fn(() => true);
+    setBus({ wrap: platform => ({ ...platform, relayCoalesced: earlierRelay }) });
+    await expect(publisher.call('prices/write', 'quotes', { id: 'asset', price: 1 })).resolves.toBe(true);
+
+    const relayCoalesced = vi.fn(() => true);
+    const wrap = vi.fn(platform => ({ ...platform, relayCoalesced }));
+    wrap.mockImplementationOnce(() => { throw new Error('simulated wrap failure'); });
+    setBus({ wrap });
+    expect(wrap).not.toHaveBeenCalled();
+    await expect(publisher.call('prices/write', 'quotes', { id: 'asset', price: 2 })).rejects.toThrow();
+    await expect(publisher.call('prices/write', 'quotes', { id: 'asset', price: 3 })).resolves.toBe(true);
+    expect(earlierRelay).toHaveBeenCalledOnce();
+    expect(relayCoalesced).toHaveBeenCalledExactlyOnceWith('quotes', 'set', { price: 3 }, 'asset');
+  });
 });

@@ -367,8 +367,9 @@ export function _getCtxHelpers(platform) {
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if (pendingBatch !== null) _flushBatch();
+			const shouldRelay = finalOptions?.relay !== false;
 			if ((c.ws.size ?? c.ws.length) === 0) {
-				if (platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
+				if (shouldRelay && platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
 				const res = logical !== undefined
 					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
 					: _plainPublish(topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
@@ -380,7 +381,7 @@ export function _getCtxHelpers(platform) {
 				const res = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
 				if (res !== undefined) last = res;
 			}
-			if (platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
+			if (shouldRelay && platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
 			return _afterPublish(topic, event, last);
 		};
 		// Direct 4-arg function (no Function.prototype.bind wrapper) so the
@@ -586,14 +587,15 @@ export function _getCtxHelpers(platform) {
 				const jittered = !!(entryOptions && entryOptions.jitterMs > 0);
 				if (c) {
 					flushPlain();
+					const shouldRelay = entryOptions?.relay !== false;
 					if ((c.ws.size ?? c.ws.length) === 0) {
-						if (platform.relayCoalesced && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) continue;
+						if (shouldRelay && platform.relayCoalesced && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) continue;
 					} else {
 						const fullKey = wireTopic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 						for (const ws of c.ws) {
 							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: wireData });
 						}
-						if (platform.relayCoalesced) platform.relayCoalesced(wireTopic, event, wireData, coalesceKey);
+						if (shouldRelay && platform.relayCoalesced) platform.relayCoalesced(wireTopic, event, wireData, coalesceKey);
 						continue;
 					}
 				}
