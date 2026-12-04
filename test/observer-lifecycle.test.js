@@ -26,11 +26,12 @@ describe('aggregate and derived observer lifecycle', () => {
 		}, { topic: 'stats:single', ...hooks }) });
 		const stream = peer.subscribe('stats/single');
 		await stream.waitFor(() => true);
-		expect(hooks.onSubscribe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ user: { id: 'observer' } }), 'stats:single');
+		const observer = expect.objectContaining({ user: expect.objectContaining({ id: 'observer' }) });
+		expect(hooks.onSubscribe).toHaveBeenCalledExactlyOnceWith(observer, 'stats:single');
 		expect(hooks.onUnsubscribe).not.toHaveBeenCalled();
 		peer.disconnect();
 		await flush();
-		expect(hooks.onUnsubscribe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ user: { id: 'observer' } }), 'stats:single', 0);
+		expect(hooks.onUnsubscribe).toHaveBeenCalledExactlyOnceWith(observer, 'stats:single', 0);
 	});
 
 	it('fires per-window hooks on the resolved output topic', async () => {

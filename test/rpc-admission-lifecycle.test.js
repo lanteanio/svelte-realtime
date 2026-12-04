@@ -501,7 +501,7 @@ describe('createTestEnv sockets', () => {
 			expect(seen[1]).toBe(second.userData);
 			expect(seen[0]).not.toBe(seen[1]);
 			expect(seen[0]).not.toBe(user);
-			expect(seen[1]).toEqual(user);
+			expect(seen[1]).toEqual({ ...user, remoteAddress: '127.0.0.1' });
 		} finally { first.disconnect(); second.disconnect(); env.cleanup(); }
 	});
 });
