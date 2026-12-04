@@ -153,7 +153,7 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 			await agg();
 
 			platform.publish('src:erase', 'add', {});
-			await live.forget('u1', { aggregateErasure: { namespace: 'ns-reset', sequence: '1' } });
+			await live.forget('u1', { scope: 'worker', aggregateErasure: { namespace: 'ns-reset', sequence: '1' } });
 
 			const localOut = platform.published.filter(p => p.topic === 'out:erase').map(p => p.data.count);
 			expect(localOut).toEqual([1, 0]);

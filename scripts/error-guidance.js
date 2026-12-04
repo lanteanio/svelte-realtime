@@ -59,6 +59,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. An abandoned job never runs again.',
 		nextAction: 'Nothing, if giving the erasure up was intended. To erase the user after all, call `live.forget` again; it records a new job.'
 	}),
+	FORGET_CLUSTER_UNAVAILABLE: Object.freeze({
+		cause: 'A new erasure ran with a bus, cluster coordinator, leader or adapter worker topology present. The default `live.forget` call cannot confirm that every worker will apply it.',
+		consequence: 'The call rejects before erasing data or invoking `onForget`. If topology changed while recording a job, Realtime attempts to abandon the refused job.',
+		automaticRecovery: 'None.',
+		nextAction: 'Record erasure intent durably and reconcile completion on every worker. Invoke `live.forget(userId, { scope: "worker", ... })` from the worker handler. See docs/erasure-jobs.md.'
+	}),
 	FORGET_INCOMPLETE: Object.freeze({
 		cause: '`live.forget(userId)` tried every erasure surface, but at least one in-memory or named-document cleanup failed. With a job store, a run also ends with it when another run took its job over after this process stalled past its lease; that run finishes the shared steps.',
 		consequence: '`live.forget` rejects with a FORGET_INCOMPLETE LiveError, a `forget.incomplete` event names the failed surfaces, and `onForget` does not run. The surfaces that succeeded stay erased.',

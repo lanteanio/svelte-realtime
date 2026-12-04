@@ -2715,6 +2715,12 @@ export namespace live {
 	 * is required: omission rejects with `INVALID_REQUEST`, and an explicit
 	 * `null` selects the untenanted scope.
 	 *
+	 * On a detected cluster, the default call rejects with
+	 * `FORGET_CLUSTER_UNAVAILABLE` before erasing. Applications that
+	 * durably record erasures and reconcile each worker's outcome can call
+	 * with `scope: 'worker'` from their worker handler. The result covers this
+	 * worker's in-memory steps and this call's shared steps.
+	 *
 	 * `cascade` defaults to `true` (the standard purge surface). The object
 	 * form extends the cascade: `cascade: { crdt: ['doc-topic', ...] }` drops
 	 * the named CRDT documents' loaded server replicas whole (a forgotten
@@ -2750,6 +2756,8 @@ export namespace live {
 		userId: string,
 		opts?: {
 			tenantId?: string | null;
+			/** Run this worker's steps as part of an application-managed durable erasure. */
+			scope?: 'worker';
 			cascade?: boolean | { crdt?: string[] };
 			/** Required with aggregateGenerationStore: reuse one issued token on every worker and retry. */
 			aggregateErasure?: AggregateErasureToken;

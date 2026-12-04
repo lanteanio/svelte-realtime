@@ -5,7 +5,7 @@
 // descriptor-completeness guard, and the constant-shape result.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { live, configureForget, pushHooks, _resetForget, _resetPushRegistry } from '../src/server.js';
+import { live, configureForget, createForgetJobStore, setBus, realtime, pushHooks, _resetForget, _resetPushRegistry } from '../src/server.js';
 import { _pushRegistry, _wsToPushUserId } from '../src/server/push.js';
 import { _presenceRef, _rateLimits, state } from '../src/server/state.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
@@ -57,6 +57,74 @@ describe('live.forget - input validation', () => {
 		await expect(live.forget('u1', { tenantId: 'bad tenant!' })).rejects.toBeTruthy();
 		await expect(live.forget('u1', 5)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		await expect(live.forget('u1', { onForget: 'no' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+	});
+});
+
+describe('live.forget - cluster preflight', () => {
+	const bus = { wrap: platform => platform };
+	afterEach(() => {
+		setBus(null);
+		realtime({ aggregateGenerationStore: null });
+	});
+
+	it.each([
+		['configured bus', () => setBus(bus)],
+		['explicit forget platform coordinator', () => configureForget({ platform: { crdt: { relayUpdate() {} } } })]
+	])('refuses before job recording or erasure with a %s', async (_label, configure) => {
+		const jobs = createForgetJobStore();
+		const begin = vi.spyOn(jobs, 'begin');
+		const purgeUser = vi.fn(async () => 1);
+		const onForget = vi.fn();
+		configureForget({ jobs, store: { purgeUser } });
+		registerPush('u1');
+		configure();
+
+		await expect(live.forget('u1', { tenantId: null, onForget })).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE' });
+		expect(begin).not.toHaveBeenCalled();
+		expect(purgeUser).not.toHaveBeenCalled();
+		expect(onForget).not.toHaveBeenCalled();
+		expect(_pushRegistry.has('u1')).toBe(true);
+	});
+
+	it('runs one worker with explicit scope and a generation token from the configured store', async () => {
+		const token = { namespace: 'erasures', sequence: '1' };
+		const store = {
+			namespace: token.namespace,
+			issueErasure: async () => token,
+			readGeneration: async () => ({ ...token, sequence: '0' }),
+			advanceGeneration: async (_topic, erasure) => erasure
+		};
+		realtime({ aggregateGenerationStore: store, bus });
+		registerPush('u1');
+		const aggregateErasure = await store.issueErasure();
+		await expect(live.forget('u1', { aggregateErasure })).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE' });
+		await expect(live.forget('u1', { scope: 'worker' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		expect(_pushRegistry.has('u1')).toBe(true);
+		await expect(live.forget('u1', { scope: 'worker', aggregateErasure })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
+		expect(_pushRegistry.has('u1')).toBe(false);
+	});
+
+	it('abandons a job if a cluster signal arrives while its intent is being recorded', async () => {
+		const jobs = createForgetJobStore();
+		const purgeUser = vi.fn(async () => 1);
+		const onForget = vi.fn();
+		let id;
+		let releaseBegin;
+		const gate = new Promise(resolve => { releaseBegin = resolve; });
+		configureForget({
+			store: { purgeUser },
+			jobs: { ...jobs, async begin(intent) { jobs.begin(intent); id = intent.id; await gate; } }
+		});
+		registerPush('u1');
+		const erasure = live.forget('u1', { tenantId: null, onForget });
+		await vi.waitFor(() => expect(id).toBeDefined());
+		setBus(bus);
+		releaseBegin();
+		await expect(erasure).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE', job: id });
+		await vi.waitFor(() => expect(jobs.get({ id })?.status).toBe('abandoned'));
+		expect(purgeUser).not.toHaveBeenCalled();
+		expect(onForget).not.toHaveBeenCalled();
+		expect(_pushRegistry.has('u1')).toBe(true);
 	});
 });
 

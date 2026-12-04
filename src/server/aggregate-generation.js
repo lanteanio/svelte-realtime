@@ -19,6 +19,17 @@ function clustered() {
 	return multiWorker || clusterCoordinator || !!state.bus || !!state.cronLeader || !!state.alarmLeader;
 }
 
+/** @param {any} platform */
+function hasCoordinator(platform) {
+	return typeof platform?.smooth?.acquireOwner === 'function' ||
+		typeof platform?.crdt?.relayUpdate === 'function' || typeof platform?.topicBroadcast?.broadcast === 'function';
+}
+
+/** Cluster configuration signals do not describe the active worker roster. @param {any} platform */
+export function _hasClusterSignal(platform) {
+	return clustered() || hasCoordinator(platform) || hasCoordinator(state.derivedPlatform) || hasCoordinator(state.cronPlatform);
+}
+
 export function _missingAggregateGenerationStore() {
 	return new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE));
 }
@@ -61,8 +72,7 @@ export function _refreshAggregateTopology() {
 export function _captureAggregateCoordinator(platform, startup = false) {
 	if (!platform || !startup && (clusterCoordinator || inspectedPlatforms.has(platform))) return;
 	inspectedPlatforms.add(platform);
-	const installed = typeof platform?.smooth?.acquireOwner === 'function' ||
-		typeof platform?.crdt?.relayUpdate === 'function' || typeof platform?.topicBroadcast?.broadcast === 'function';
+	const installed = hasCoordinator(platform);
 	if (installed === clusterCoordinator || !installed && !startup) return;
 	clusterCoordinator = installed;
 	_refreshAggregateTopology();

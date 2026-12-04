@@ -219,7 +219,7 @@ describe('aggregate generation topology', () => {
 			expect(log.mock.calls.some(args => args.some(value => required.test(String(value))))).toBe(true);
 			setCronPlatform(mockPlatform());
 			await expect(fn()).rejects.toThrow(required);
-			await expect(live.forget('person')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+			await expect(live.forget('person', { scope: 'worker' })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
 			expect(snapshot).not.toHaveBeenCalled();
 			realtime({ aggregateGenerationStore: memoryStore() });
 			await expect(fn()).resolves.toEqual({ count: 4 });

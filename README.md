@@ -462,7 +462,7 @@ These shapes have exact-topic coverage after a local subscription resolves them.
 
 ### Right to erasure (`live.forget`)
 
-`live.forget(userId, opts)` purges every trace of a user across the framework's in-memory state and any wired durable store, scoped to one tenant - the erasure side of GDPR Article 17. It is a SERVER action (not reachable from the wire), so your app owns the "may this user be erased" check at the call site, typically inside an admin RPC after your own authorization. With a tenant resolver (`realtime({ tenant })`), a `configureForget` store or an enabled webhook dead-letter store, `tenantId` is required: omission rejects with `INVALID_REQUEST` before any purge, and `tenantId: null` erases the untenanted scope on purpose. Without these configured surfaces the option stays optional.
+`live.forget(userId, opts)` erases the user's framework state on the calling worker and in wired durable stores. Call it from trusted server code after your authorization check. With a tenant resolver, a `configureForget` store, or an enabled webhook dead-letter store, supply `tenantId`. Use `tenantId: null` for untenanted state. When Realtime detects a cluster, the default call rejects with `FORGET_CLUSTER_UNAVAILABLE` before erasure. Applications that [record and reconcile erasure across workers](docs/erasure-jobs.md#shared-steps-and-in-memory-steps) call with `scope: 'worker'` from their worker handlers.
 
 ```js
 import { live, PRESSURE_REASONS } from 'svelte-realtime/server';

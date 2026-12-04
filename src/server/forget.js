@@ -31,7 +31,7 @@ import { _purgeRateLimitUser } from './rate-limit.js';
 import { _purgeIdempotencyUser } from './idempotency.js';
 import { _purgeSmoothUser } from './smooth.js';
 import { _purgeAggregateCohorts } from './reactive.js';
-import { _readAggregateErasure } from './aggregate-generation.js';
+import { _hasClusterSignal, _readAggregateErasure } from './aggregate-generation.js';
 import { _purgeCrdtDocs } from './crdt.js';
 import { _ownerEmit } from './room-owner.js';
 import { state } from './state.js';
@@ -554,6 +554,10 @@ function _withJob(err, jobId) {
 	return err;
 }
 
+function _clusterErasureUnavailable() {
+	return new LiveError('FORGET_CLUSTER_UNAVAILABLE', 'live.forget: cluster-wide erasure cannot be confirmed. Use a durable application erasure log and run live.forget with scope: "worker" on every worker');
+}
+
 const _liveForget = async function forget(userId, opts) {
 	if (typeof userId !== 'string' || userId.length === 0) {
 		throw new LiveError('INVALID_REQUEST', 'live.forget(userId) requires a non-empty userId string');
@@ -566,6 +570,11 @@ const _liveForget = async function forget(userId, opts) {
 	if (typeof o !== 'object') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget(userId, opts): opts must be an object');
 	}
+	const scope = o.scope;
+	if (scope !== undefined && scope !== 'worker') {
+		throw new LiveError('INVALID_REQUEST', 'live.forget: scope must be "worker" when supplied');
+	}
+	const workerScoped = scope === 'worker';
 	// tenantId is server-trusted: the app passes it from its own context
 	// (ctx.tenantId or its own logic), NEVER straight off the wire. Validated to
 	// the delimiter-safe charset so it cannot smuggle a `\0` into a scan match.
@@ -596,7 +605,6 @@ const _liveForget = async function forget(userId, opts) {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade must be a boolean or an object ({ crdt?: string[] })');
 	}
 	const cascade = checkedCascade.value;
-	const aggregateErasure = _readAggregateErasure(o.aggregateErasure);
 	const onForget = o.onForget;
 	if (onForget !== undefined && typeof onForget !== 'function') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: onForget must be a function');
@@ -606,6 +614,8 @@ const _liveForget = async function forget(userId, opts) {
 		try { hashKey = _readHashKey(o.hashKey); }
 		catch { throw new LiveError('INVALID_REQUEST', 'live.forget: hashKey must be a string or Uint8Array containing at least 32 bytes, or null'); }
 	}
+	if (!workerScoped && _hasClusterSignal(_forgetPlatform)) throw _clusterErasureUnavailable();
+	const aggregateErasure = _readAggregateErasure(o.aggregateErasure);
 	// Capture before any purge or await; a concurrent key rotation cannot change
 	// the audit identifier of an erasure that has already started.
 	const jobs = _forgetJobs;
@@ -617,7 +627,7 @@ const _liveForget = async function forget(userId, opts) {
 	const job = jobs === null ? null : {
 		id: randomUuid(), runId: randomUuid(), attempts: 1, claimed: false, shared, local: _localSteps(cascade, shared)
 	};
-	return _runErasure(jobs, job, { userId, userIdHash, tenantId, cascade, aggregateErasure }, onForget);
+	return _runErasure(jobs, job, { userId, userIdHash, tenantId, cascade, aggregateErasure, workerScoped }, onForget);
 };
 
 /**
@@ -629,7 +639,7 @@ const _liveForget = async function forget(userId, opts) {
  * In-memory steps left open stay with this process, which retries them itself.
  * @param {any} jobs
  * @param {{ id: string, runId: string, attempts: number, claimed: boolean, shared: string[], local: string[] } | null} job
- * @param {{ userId: string, userIdHash: string | null, tenantId: string | null, cascade: any, aggregateErasure?: any }} run
+ * @param {{ userId: string, userIdHash: string | null, tenantId: string | null, cascade: any, aggregateErasure?: any, workerScoped?: boolean }} run
  * @param {Function | undefined} onForget
  * @returns {Promise<ForgetResult>}
  */
@@ -665,6 +675,11 @@ async function _runErasure(jobs, job, run, onForget) {
 				// A rejection can still hide a committed record (a lost reply).
 				_refuse(jobs, job.id, job.runId);
 				throw _withJob(new LiveError('FORGET_JOB_FAILED', 'live.forget: the erasure job could not be recorded; nothing was erased'), jobId);
+			}
+			// A bus or coordinator may have become visible while recording the job.
+			if (run.workerScoped === false && _hasClusterSignal(_forgetPlatform)) {
+				_refuse(jobs, job.id, job.runId);
+				throw _withJob(_clusterErasureUnavailable(), jobId);
 			}
 		}
 		if (job !== null) stopRenewing = _keepLease(jobs, job.id, job.runId, controller, lease);
