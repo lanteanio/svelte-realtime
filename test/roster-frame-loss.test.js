@@ -61,7 +61,7 @@ async function loadRoomRune() {
 	writeFileSync(resolve(probeDir, 'color.js'), readFileSync(SHIPPED_COLOR_PATH, 'utf8'));
 	const source = readFileSync(SHIPPED_RUNE_PATH, 'utf8')
 		.replace(/(['"])\.\/shared\/color\.js\1/g, "'./color.js'")
-		.replace(/(['"])\.\/client\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client.js')).href));
+		.replace(/(['"])\.\/client\/rpc-error\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client/rpc-error.js')).href));
 	const { js } = compileModule(source, { filename: 'client-multiplayer.svelte.js', generate: 'client' });
 	const out = resolve(probeDir, 'client-multiplayer.js');
 	writeFileSync(out, js.code

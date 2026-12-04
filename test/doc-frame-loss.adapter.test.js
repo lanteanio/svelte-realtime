@@ -30,7 +30,8 @@ const runeProbeRoot = resolve(import.meta.dirname, '__doc_frame_loss_rune__');
 async function loadDocRunes() {
 	mkdirSync(runeProbeRoot, { recursive: true });
 	const probeDir = mkdtempSync(resolve(runeProbeRoot, 'probe-'));
-	writeFileSync(resolve(probeDir, 'client.js'), 'export function _setCrdtDegraded() {}\n');
+	mkdirSync(resolve(probeDir, 'client'));
+	writeFileSync(resolve(probeDir, 'client', 'health.js'), 'export function _setCrdtDegraded() {}\n');
 	const { js } = compileModule(readFileSync(SHIPPED_RUNE_PATH, 'utf8'), { filename: 'client-doc.svelte.js', generate: 'client' });
 	const out = resolve(probeDir, 'client-doc.js');
 	writeFileSync(out, js.code.replace("'svelte/reactivity'", JSON.stringify(pathToFileURL(CLIENT_REACTIVITY).href)));

@@ -5,6 +5,7 @@
 // package; svelte-adapter-uws keeps budgets for its own client.
 import { describe, it, expect } from 'vitest';
 import { rolldown } from 'rolldown';
+import { compileModule } from 'svelte/compiler';
 import { brotliCompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, sep } from 'node:path';
@@ -24,7 +25,15 @@ async function measure(code) {
 		external: [/^svelte($|\/)/, /^svelte-adapter-uws($|\/)/],
 		resolve: { conditionNames: ['browser', 'import', 'default'] },
 		transform: { define: { 'import.meta.env.PROD': 'true', 'import.meta.env.DEV': 'false', 'import.meta.env.SSR': 'false', 'import.meta.env.MODE': '"production"' } },
-		plugins: [{ name: 'size-entry', resolveId: (id) => (id === ENTRY ? id : null), load: (id) => (id === ENTRY ? source : null) }],
+		plugins: [
+			{ name: 'size-entry', resolveId: (id) => (id === ENTRY ? id : null), load: (id) => (id === ENTRY ? source : null) },
+			{
+				name: 'compile-runes',
+				transform(source, id) {
+					if (id.endsWith('.svelte.js')) return compileModule(source, { filename: id, generate: 'client', dev: false }).js;
+				}
+			}
+		],
 		logLevel: 'silent'
 	});
 	try {
@@ -32,7 +41,7 @@ async function measure(code) {
 		const chunks = output.filter((item) => item.type === 'chunk');
 		const entry = chunks.find((chunk) => chunk.isEntry);
 		const bytes = Buffer.from(entry.code);
-		const modules = Object.keys(entry.modules)
+		const modules = [...new Set(chunks.flatMap((chunk) => Object.keys(chunk.modules)))]
 			.filter((id) => id !== ENTRY)
 			.map((id) => relative(root, id).split(sep).join('/'))
 			.sort();
@@ -53,5 +62,30 @@ describe('browser bundle budgets', () => {
 			'src/shared/error-metadata.js'
 		]);
 		expect(result.brotli).toBeLessThan(1400);
+	});
+
+	it('keeps the compiled multiplayer entry on its own runtime and shared error class', async () => {
+		const result = await measure("import { MultiplayerRoom } from '#/client-multiplayer.svelte.js'; console.log(MultiplayerRoom);");
+		expect(result.modules).toEqual([
+			'src/client-multiplayer.svelte.js',
+			'src/client/rpc-error.js',
+			'src/shared/color.js',
+			'src/shared/error-brand.js',
+			'src/shared/error-metadata.js'
+		]);
+		expect(result.lazyChunks).toBe(0);
+		expect(result.brotli).toBeLessThan(5500);
+	});
+
+	it.each([
+		['doc', '_acquireDoc'],
+		['smooth', 'SmoothEntity']
+	])('keeps the compiled %s entry connected to shared health without loading the general client', async (entry, name) => {
+		const path = 'client-' + entry + '.svelte.js';
+		const result = await measure('import { ' + name + ' } from "#/' + path + '"; console.log(' + name + ');');
+		expect(result.modules).toContain('src/' + path);
+		expect(result.modules).toContain('src/client/health.js');
+		expect(result.modules).not.toContain('src/client.js');
+		expect(result.modules).not.toContain('src/client/misc.js');
 	});
 });

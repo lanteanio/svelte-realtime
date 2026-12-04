@@ -56,8 +56,8 @@ let probeCounter = 0;
 async function loadSmoothEntity() {
 	mkdirSync(runeProbeRoot, { recursive: true });
 	const probeDir = mkdtempSync(resolve(runeProbeRoot, 'probe-'));
-	writeFileSync(resolve(probeDir, 'client.js'), 'export function _setSmoothDegraded() {}\n');
-	mkdirSync(resolve(probeDir, 'client'), { recursive: true });
+	mkdirSync(resolve(probeDir, 'client'));
+	writeFileSync(resolve(probeDir, 'client', 'health.js'), 'export function _setSmoothDegraded() {}\n');
 	writeFileSync(resolve(probeDir, 'client', 'devtools-instrument.js'), 'export function _devtoolsSmoothRegister() { return () => {}; }\n');
 	const { js } = compileModule(readFileSync(SHIPPED_RUNE_PATH, 'utf8'), { filename: 'client-smooth.svelte.js', generate: 'client' });
 	const out = resolve(probeDir, 'client-smooth.js');

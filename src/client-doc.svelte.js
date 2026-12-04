@@ -24,7 +24,7 @@
  */
 
 import { SvelteMap } from 'svelte/reactivity';
-import { _setCrdtDegraded } from './client.js';
+import { _setCrdtDegraded } from './client/health.js';
 
 /**
  * Build a rune holder outside the reaction that asked for it. A `$state`

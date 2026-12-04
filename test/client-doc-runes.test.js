@@ -55,7 +55,8 @@ async function loadRunes(generate = 'client') {
 	mkdirSync(runeProbeRoot, { recursive: true });
 	const probeDir = mkdtempSync(resolve(runeProbeRoot, 'probe-'));
 	runeProbeDirs.push(probeDir);
-	writeFileSync(resolve(probeDir, 'client.js'), 'export function _setCrdtDegraded() {}\n');
+	mkdirSync(resolve(probeDir, 'client'));
+	writeFileSync(resolve(probeDir, 'client', 'health.js'), 'export function _setCrdtDegraded() {}\n');
 	if (!existsSync(CLIENT_REACTIVITY)) throw new Error('probe rig: svelte client reactivity entry not found at ' + CLIENT_REACTIVITY);
 	const clientReactivityHref = JSON.stringify(pathToFileURL(CLIENT_REACTIVITY).href);
 	const compile = (name, source) => {

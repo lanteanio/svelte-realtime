@@ -1,5 +1,5 @@
 // @ts-check
-import { _setSmoothDegraded } from './client.js';
+import { _setSmoothDegraded } from './client/health.js';
 import { _devtoolsSmoothRegister } from './client/devtools-instrument.js';
 
 /**

@@ -2,7 +2,7 @@
 import { untrack } from 'svelte';
 import { createSubscriber } from 'svelte/reactivity';
 import { colorForKey } from './shared/color.js';
-import { RpcError } from './client.js';
+import { RpcError } from './client/rpc-error.js';
 
 // One-shot dev warnings, keyed by message so each DISTINCT diagnostic surfaces
 // once (the "bind a doc" hint and the "upgrade the adapter" hint are different

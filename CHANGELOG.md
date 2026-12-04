@@ -274,6 +274,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Unscoped connections using ordinary topic names and scoped tenants using any topic name keep their existing behavior; an unscoped connection resolving a `@t/`-prefixed name is refused with `INVALID_REQUEST`.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: smaller browser bundles for rune subpaths.** Applications that load `svelte-realtime/multiplayer`, `svelte-realtime/doc`, or `svelte-realtime/smooth` on their own ship less JavaScript because each subpath imports its required helper directly, and a standalone multiplayer entry ships only the room runtime, color helper, and RPC error support.
+  - **Affects:** Svelte 5 applications using multiplayer, document, or smooth client views.
+  - **Action:** Upgrade the client dependency.
+  - **Requires:** The client runtime from this release.
+  - **Compatibility:** Multiplayer errors use the public `RpcError` class, and document and smooth views continue reporting through shared health.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -303,6 +310,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The multiplayer client imports `RpcError` from its defining module, keeping general client setup, health, and offline queue code out of the standalone multiplayer bundle. Document and smooth clients import their degradation helpers from the shared health module.
 - Stream and derived declarations fold their loader's gate chain into subscribe admission. Room and multiplayer data streams do the same for `init`. Registration rejects gated RPCs with `REALTIME-ERR-GATE-REQUIRES-STREAM`. See [gate and wrapper order](docs/stream-gates.md).
 - Coalesced stream publishes (`coalesceBy`) use the configured cluster bus for remote delivery, with native adapter relay available when the bus declines. `relay: false` keeps single and batched publishes local. `ctx.publish()` preserves its boolean result and flushes any pending microtask batch before coalesced delivery.
 - Manual optimistic rollback (`stream.optimistic()` and `src/client/manual-rollback.js`) now checks actual local creates (`hasLocalCreate`) before treating a server `updated` as a create, prunes local non-create edits on server-evicted rows so evicted rows never reappear on rollback, extends server-preserving rollback to `presence` and `cursor` streams (applying per-publisher ordering marks once on the server baseline), tracks and rolls back whole-list `refreshed` and `presence`/`cursor` `set` optimistic edits while preserving subsequent server events, indexes tracked keyed edits in O(1), folds finalized edits into uncapped baselines, and clears the tracker once all live rollback handles are finalized so future server events return to the single-merge fast path.

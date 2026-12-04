@@ -1,7 +1,7 @@
 // Runtime tests for the SmoothEntity rune's onEvent fan-out. SmoothEntity is a
 // Svelte 5 rune class, so it is compiled with compileModule and imported - the
 // same probe harness multiplayer.test.js uses. Its imports (the shared health
-// flag from `./client.js` and the smooth devtools registrar from
+// flag from `./client/health.js` and the smooth devtools registrar from
 // `./client/devtools-instrument.js`) are repointed to local stubs so the probe
 // does not drag in the whole browser client. The adapter channel is mocked: it
 // exposes the
@@ -19,7 +19,7 @@ const runeProbeRoot = resolve(import.meta.dirname, '__smooth_rune__');
 const runeProbeDirs = [];
 let runeProbeCounter = 0;
 
-/** Compile the shipped SmoothEntity rune with its ./client.js import stubbed,
+/** Compile the shipped SmoothEntity rune with its health import stubbed,
  * import it, and return the class. */
 async function loadSmoothEntity() {
 	mkdirSync(runeProbeRoot, { recursive: true });
@@ -27,11 +27,11 @@ async function loadSmoothEntity() {
 	runeProbeDirs.push(probeDir);
 
 	// Stub the imports so the probe does not pull in the browser connection module
-	// or the devtools instrument: the shared degraded-health flag (`./client.js`)
+	// or the devtools instrument: the shared degraded-health flag (`./client/health.js`)
 	// and the smooth devtools registrar (`./client/devtools-instrument.js`), the
 	// latter a no-op that returns a no-op unregister.
-	writeFileSync(resolve(probeDir, 'client.js'), 'export function _setSmoothDegraded(v) { (globalThis.__degradedCalls ??= []).push(v); }\n');
-	mkdirSync(resolve(probeDir, 'client'), { recursive: true });
+	mkdirSync(resolve(probeDir, 'client'));
+	writeFileSync(resolve(probeDir, 'client', 'health.js'), 'export function _setSmoothDegraded(v) { (globalThis.__degradedCalls ??= []).push(v); }\n');
 	writeFileSync(resolve(probeDir, 'client', 'devtools-instrument.js'), 'export function _devtoolsSmoothRegister() { return () => {}; }\n');
 
 	const source = readFileSync(SHIPPED_RUNE_PATH, 'utf8');

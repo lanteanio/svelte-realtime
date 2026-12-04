@@ -2457,7 +2457,7 @@ async function loadShippedRuneModule() {
 
 	const runeSource = readFileSync(SHIPPED_RUNE_PATH, 'utf8')
 		.replace(/(['"])\.\/shared\/color\.js\1/g, "'./color.js'")
-		.replace(/(['"])\.\/client\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client.js')).href));
+		.replace(/(['"])\.\/client\/rpc-error\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client/rpc-error.js')).href));
 
 	const { js } = compileModule(runeSource, {
 		filename: 'client-multiplayer.svelte.js',
@@ -2809,9 +2809,9 @@ async function loadShippedDocModule() {
 	const probeDir = mkdtempSync(resolve(runeProbeRoot, 'docprobe-'));
 	runeProbeDirs.push(probeDir);
 	// Stub the one realtime-internal import so the doc module compiles standalone.
-	writeFileSync(resolve(probeDir, 'client.js'), 'export function _setCrdtDegraded() {}\n');
-	const docSource = readFileSync(SHIPPED_DOC_PATH, 'utf8')
-		.replace(/(['"])\.\/client\.js\1/g, "'./client.js'");
+	mkdirSync(resolve(probeDir, 'client'));
+	writeFileSync(resolve(probeDir, 'client', 'health.js'), 'export function _setCrdtDegraded() {}\n');
+	const docSource = readFileSync(SHIPPED_DOC_PATH, 'utf8');
 	const { js } = compileModule(docSource, {
 		filename: 'client-doc.svelte.js',
 		generate: 'client'
@@ -3482,7 +3482,10 @@ describe('MultiplayerRoom roster aggregation', () => {
 		expect(sent).toEqual([]);
 		deps.status.set('failed');
 		expect(await Promise.all(outcomes)).toEqual(held.map(() => 'CONNECTION_CLOSED'));
-		await expect(r.acquireLock('later')).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+		const { RpcError } = await import(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client.js')).href);
+		const error = await r.acquireLock('later').catch(error => error);
+		expect(error).toMatchObject({ code: 'CONNECTION_CLOSED' });
+		expect(Object.getPrototypeOf(error)).toBe(RpcError.prototype);
 		expect(r.setSelection({ start: 2, end: 4 })).toBeUndefined();
 		expect(r.react('heart')).toBeUndefined();
 		deps.status.set('connecting');
