@@ -109,8 +109,11 @@ realtime({
 ```
 
 `maxPendingBytes` defaults to the adapter's `websocket.maxBackpressure` and is
-counted together with the transport's unflushed bytes; past it a frame is
-dropped, or the connection closed when `closeOnBackpressureLimit` is set.
+counted together with the transport's unflushed bytes. Each held application
+text frame is charged twice its encoded size, and each held control or binary
+frame is charged its encoded size. Each entry also costs 128 bytes. Past the
+bound, a frame is dropped, or the connection closes when
+`closeOnBackpressureLimit` is set.
 `timeoutMs` (1 to 2147483647, default 5000) bounds each pending decision. The
 adapter rejects unknown option keys.
 
