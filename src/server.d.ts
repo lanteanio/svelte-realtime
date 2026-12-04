@@ -870,8 +870,9 @@ export interface StreamOptions extends LiveOptions {
 
 	/**
 	 * Enable replay on reconnection. A cursor resumes only when the buffer's
-	 * checked read covers every missed event in the same generation. If the
-	 * buffer was reset, trimmed, or does not provide checked reads, the loader
+	 * checked read covers every missed event in the same generation. Live frames
+	 * without generation proof still update the view and require a snapshot on
+	 * the next resume. If the buffer was reset, trimmed, or lacks checked reads, the loader
 	 * supplies a fresh snapshot.
 	 * @default false
 	 */

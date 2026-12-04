@@ -405,7 +405,7 @@ Events: `update` (add/update by key), `remove` (remove by key), `set` (replace a
 | `rowVersion` | - | `crud` only: a monotonic row field; a write not newer than the held row is dropped (see [crud](#crud-default)) |
 | `prepend` | `false` | Prepend new items instead of appending (`crud` mode) |
 | `max` | `50` / `0` | Max items to keep. Defaults to 50 for `latest`, 0 (unlimited) for `crud`. Oldest items are dropped when exceeded |
-| `replay` | `false` | Enable seq-based replay for gap-free reconnection |
+| `replay` | `false` | Resume from checked replay when the client has a verified cursor |
 | `args` | - | Standard Schema (Zod / ArkType / Valibot) for stream arguments. Validated before topic resolution - prevents topic injection via malformed dynamic-topic args |
 | `transform` | - | `(data) => projection` applied to initial-load data (per item for arrays) and to publishes on workers that have registered the topic transform through a local subscription. On a worker with no local subscription, project the outgoing payload in the publishing code before relay or replay. |
 | `piiRedact` | - | Uniform PII / sensitive-field redaction on this stream's wire egress (initial load + live + replay + reloads). `true` strips the default sensitive-key set; `{ fields: { email: 'mask', ssn: 'omit', userId: 'hash' }, hashSalt }` applies per-field modes; or `(data) => projection`. Fail-closed; redacts before the replay buffer. See [Redacting PII on the wire](#redacting-pii-on-the-wire) |
@@ -4636,7 +4636,7 @@ How it works:
 - On reconnect, the client sends its last known `version`
 - If versions match: server responds with `{ unchanged: true }` (nearly zero bytes)
 - If versions differ: server calls `diff(sinceVersion)` and sends only the changes
-- If `diff` returns `null`, the server tries sequence recovery when possible, then calls the loader if it still needs a snapshot.
+- A sequence resume against an active replay buffer checks that buffer first and calls the loader if it cannot recover. For other resumes, if `diff` returns `null`, the server tries `delta.fromSeq` when available before calling the loader.
 
 ### Sequence-based reconnect with `delta.fromSeq`
 <a id="three-tier-reconnect-with-deltafromseq"></a>
@@ -4661,11 +4661,11 @@ export const auditFeed = live.stream(
 // Single worker: publish each new row with its durable sequence. ctx.publish(`audit:${orgId}`, 'created', row, { seq: row.seq });
 ```
 
-Resolution order on reconnect-with-seq: a stream with a replay buffer resumes from it (bounded, fast) or from the loader; a stream without one calls `delta.fromSeq(clientSeq, ctx, ...args)` (this hook) and falls back to a full rehydrate via the loader (always safe). The replay buffer answers only when it returns every event after the client's `seq` without a hole; a buffer trimmed past it, or one whose sequence restarted behind it, answers with the loader. A `merge: 'set'` stream, `live.flag` included, needs only the newest event, reaching the current sequence: each one replaces the whole value. The hook returns the missed events oldest first as `{ event, data, seq }` envelopes, the shape a live publish delivers; returning `[]` signals "nothing missed" (client no-op). The answer is applied as given, without the replay buffer's continuity check. Use the same positive safe integer from the durable event log for each row and its live publish. The client retains its sequence cursor between incremental answers. If a single-worker adapter supplies its own counter, the next `fromSeq` request can start at a different position in the log. On a multi-worker adapter, an ordered source must distribute each numbered event to every worker. Once the ordered source delivers the event to a worker, pass `{ seq: row.seq, relay: false }` to that worker's local adapter publish. The origin must still fan the event out through the ordered source. A loader reply for a stream without an active replay buffer carries no sequence number, so it replaces the data and preserves the retained sequence. An empty `fromSeq` answer also preserves it. See the [adapter's publish options](https://github.com/lanteanio/svelte-adapter-uws#platformpublishtopic-event-data-options).
+Resolution order on reconnect-with-seq: a stream with a replay buffer resumes from it (bounded, fast) or from the loader; a stream without one calls `delta.fromSeq(clientSeq, ctx, ...args)` (this hook) and falls back to a full rehydrate via the loader (always safe). Checked replay requires every event after the client's sequence in the same generation. A trimmed or reset buffer triggers a snapshot, including for `merge: 'set'` streams. A shared `live.flag` can recover directly from its latest buffered full value. The hook returns the missed events oldest first as `{ event, data, seq }` envelopes, the shape a live publish delivers; returning `[]` signals "nothing missed" (client no-op). The answer is applied as given, without the replay buffer's continuity check. Use the same positive safe integer from the durable event log for each row and its live publish. The client retains its sequence cursor between incremental answers. If a single-worker adapter supplies its own counter, the next `fromSeq` request can start at a different position in the log. On a multi-worker adapter, an ordered source must distribute each numbered event to every worker. Once the ordered source delivers the event to a worker, pass `{ seq: row.seq, relay: false }` to that worker's local adapter publish. The origin must still fan the event out through the ordered source. A loader reply for a stream without an active replay buffer carries no sequence number, so it replaces the data and preserves the retained sequence. An empty `fromSeq` answer also preserves it. See the [adapter's publish options](https://github.com/lanteanio/svelte-adapter-uws#platformpublishtopic-event-data-options).
 
 ### Replay
 
-Enable seq-based replay for gap-free stream reconnection. When a client reconnects, it sends its last known sequence number. If the server has the missed events buffered, it sends only those instead of a full refetch.
+A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. Realtime still applies live frames as they arrive. When a numbered live frame has no confirmed replay generation, the next subscribe loads a full snapshot so delayed frames cannot establish the resume position.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const feed = live.stream('feed', async (ctx) => {
@@ -4673,7 +4673,7 @@ export const feed = live.stream('feed', async (ctx) => {
 }, { merge: 'latest', max: 50, replay: true });
 ```
 
-Replay requires the replay extension from `svelte-adapter-uws-extensions`. When replay is not available or the gap is too large, the client falls back to a full refetch automatically.
+Use the adapter's in-memory replay plugin or a durable backend implementing atomic `replay.read(topic, seq, epoch)`. A backend without that method, such as the extensions `0.6.0-next.65` stores, or a client without a paired cursor gets a full snapshot. A first read on an empty durable topic can create a generation record before any events exist.
 
 With adapter 0.4.0+, the replay end marker sends `{ reqId }` (replay complete) or `{ reqId, truncated: true }` (cache miss). When truncated, the client automatically resets its sequence number and triggers a full refetch. The same happens when a clustered server proves it lost relayed frames for a topic and sends a `gap` marker: every mounted stream on that topic drops its sequence number and reloads in full on its own, after a random delay inside the window the marker carries, and markers that arrive before that reload goes out share it.
 

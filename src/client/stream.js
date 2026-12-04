@@ -930,6 +930,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _lastSeq = null;
 	/** @type {number | undefined} Generation paired with the replay sequence */
 	let _lastReplayEpoch;
+	// A numbered live frame without a replay generation can update the view
+	// but cannot advance a checked cursor or be trusted as its replay baseline.
+	let _replayNeedsSnapshot = false;
 
 	/**
 	 * Per-key, per-field publisher marks for presence field updates, so a field
@@ -1588,22 +1591,26 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @param {{ event: string, data: any, seq?: number }} envelope
 	 * @param {boolean} [frame] - merge into the pending browser display
 	 * @param {any} [manual] - the rollback state for an immediate local edit
+	 * @param {boolean} [checkedReplay] - entry from the accepted subscribe answer
 	 * @returns {boolean | null} null when neither the value nor queue changed;
 	 *   true if currentValue was replaced with a fresh
 	 *   reference (caller can skip the defensive `.slice()` before
 	 *   publish). False when queue display may have changed - recompute
 	 *   the display via `_recomputeDisplay()` instead.
 	 */
-	function _applyMerge(envelope, frame = false, manual = null) {
-		// Monotonic resume cursor: `_lastSeq` is what a resubscribe sends as
-		// `request.seq` for gap-fill, so it must only ADVANCE. A multi-node
-		// cluster can deliver two concurrently-published events with inverted
-		// seqs (seq is minted atomically but the fan-out order is PUBLISH
-		// arrival order); applying them in arrival order is fine - the merge is
-		// key-based - but letting the cursor regress would re-deliver the gap
-		// on the next reconnect. A fresh session starts from null, and a full
-		// rehydrate response reassigns the cursor authoritatively elsewhere.
-		if (envelope.seq !== undefined && (_lastSeq === null || envelope.seq > _lastSeq)) _lastSeq = envelope.seq;
+	function _applyMerge(envelope, frame = false, manual = null, checkedReplay = false) {
+		if (envelope.seq !== undefined) {
+			if (_lastReplayEpoch !== undefined) {
+				// The adapter sends a replay generation on the subscribe reply, but
+				// live frames only carry the sequence. Even the next expected number
+				// can belong to an older generation. A fresh snapshot will replace
+				// this live view on resume.
+				if (!checkedReplay) _replayNeedsSnapshot = true;
+			} else if (_lastSeq === null || envelope.seq > _lastSeq) {
+				// An application fromSeq cursor keeps its own monotonic numbering.
+				_lastSeq = envelope.seq;
+			}
+		}
 		if (manual || _manualRollbacks) {
 			const corrected = _trackManualMerge(envelope, manual, frame);
 			if (corrected === null) return null;
@@ -2317,11 +2324,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_dropResumeCursors();
 		}
 		const request = { rpc: path, id, args: dynamicArgs || [], stream: true, attach: true };
-		if (_lastSeq !== null) {
-			request.seq = _lastSeq;
-			if (_lastReplayEpoch !== undefined) request.epoch = _lastReplayEpoch;
+		const snapshotFromLive = _replayNeedsSnapshot;
+		if (!snapshotFromLive) {
+			if (_lastSeq !== null) {
+				request.seq = _lastSeq;
+				if (_lastReplayEpoch !== undefined) request.epoch = _lastReplayEpoch;
+			}
+			if (_lastVersion !== undefined) request.version = _lastVersion;
 		}
-		if (_lastVersion !== undefined) request.version = _lastVersion;
+		const resumeTopic = request.epoch !== undefined ? topic : null;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {SubscribeTicket} */
 		const ticket = { request, state: 'queued', topic: null };
@@ -2392,7 +2403,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// stream subscribes again without a cursor and takes the full
 				// snapshot. A `delta.fromSeq` answer carries the application's own
 				// numbering and is applied as given.
-				if (bufferWeight < 0 || (response.replay === true && response.fromSeq !== true && !_replayContinues(response, ticket.request))) {
+				const replayAnswer = response.replay === true && response.fromSeq !== true;
+				const replayTopicChanged = resumeTopic !== null && response.topic !== resumeTopic;
+				if (bufferWeight < 0 || (replayAnswer && (replayTopicChanged || !_replayContinues(response, ticket.request)))) {
 					retryFullSubscribe();
 					return;
 				}
@@ -2413,20 +2426,26 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_resnapshotOwed && _gapTimer !== null) return;
 				if (bufferWeight < 0) { retryFullSubscribe(); return; }
 
-				// Incremental answers can only advance the sequence. A loader that
-				// supplies a sequence sets a new baseline, which can be lower after
-				// a buffer loses history. An unnumbered answer keeps the cursor.
-				if (response.seq !== undefined && (response.replay !== true || _lastSeq === null || response.seq > _lastSeq)) {
+				// A loader snapshot or a flag seeded without a resume cursor can
+				// establish a lower baseline after a reset. Incremental replies
+				// only advance the held sequence.
+				const replacesCursor = response.replay !== true || ticket.request.seq === undefined;
+				if (response.seq !== undefined && (replacesCursor || _lastSeq === null || response.seq > _lastSeq)) {
 					_lastSeq = response.seq;
 					_lastReplayEpoch = Number.isSafeInteger(response.epoch) ? response.epoch : undefined;
-				} else if (response.replay === false && _lastReplayEpoch !== undefined) {
+					_replayNeedsSnapshot = false;
+				} else if ((response.replay === false || _replayNeedsSnapshot) && _lastReplayEpoch !== undefined) {
 					// The loader could not establish a new replay head.
 					_lastSeq = null;
 					_lastReplayEpoch = undefined;
+					_replayNeedsSnapshot = false;
 				}
 
-				// Track version for delta sync
-				if (response.version !== undefined) _lastVersion = response.version;
+				// A full reply after tentative live events replaces its version
+				// baseline too. Do not retain an older version when none is returned.
+				if (response.version !== undefined || snapshotFromLive) {
+					_lastVersion = response.version;
+				}
 
 				// Install server-provided options BEFORE applying diffs/replay,
 				// so _applyMerge uses the correct merge strategy and key field.
@@ -2473,7 +2492,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 				} else if (response.replay === true && Array.isArray(response.data)) {
 					for (const evt of response.data) {
-						_applyMerge(evt);
+						_applyMerge(evt, false, null, replayAnswer);
 					}
 				} else if (response.channel && currentValue !== undefined) {
 					// Channels have no loader and answer with an empty placeholder,
@@ -2529,9 +2548,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					return;
 				}
 
-				// A loader can read the replay counter after taking its snapshot, so
-				// buffered live events may still be needed below that counter. For
-				// latest, skip a sequence explicitly included in the buffer replay.
+				// The loader's head is sampled before its snapshot. The early attach
+				// can also buffer live events during that read. For latest, skip a
+				// sequence explicitly included in the buffer replay.
 				// For set, the newest replay entry replaces every earlier value.
 				// Application fromSeq answers carry no buffer coverage guarantee.
 				if (buffer.length > 0) {
@@ -2665,6 +2684,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _dropResumeCursors() {
 		_lastSeq = null;
 		_lastReplayEpoch = undefined;
+		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
 		_cursor = null;
 		_hasMore = false;
@@ -2708,6 +2728,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_resnapshotOwed = false;
 		_lastSeq = null;
 		_lastReplayEpoch = undefined;
+		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
 		_schemaVersion = initialSchemaVersion;
 		_cursor = null;

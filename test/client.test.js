@@ -4291,6 +4291,36 @@ describe('__stream() reconnect cursor time-check', () => {
 		unsub();
 	});
 
+	it('loads a fresh snapshot when the resolved replay topic changes', async () => {
+		configure({ resumeMaxCursorAgeMs: 60000 });
+		const store = __stream('moved/data', { merge: 'crud', key: 'id' });
+		const values = [];
+		const unsub = store.subscribe((v) => values.push(v));
+
+		await flush();
+		const initial = sendQueuedFn.mock.calls[0][0];
+		simulateRpcResponse(initial.id, { ok: true, data: [{ id: 'previous' }], topic: 'previous', merge: 'crud', key: 'id', seq: 0, epoch: 81 });
+		simulateStatus('disconnected');
+		simulateStatus('open');
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		const resume = sendQueuedFn.mock.calls.at(-1)[0];
+		expect(resume).toMatchObject({ seq: 0, epoch: 81 });
+
+		// The replay buffer can use the same vacant generation for two topics.
+		simulateRpcResponse(resume.id, {
+			ok: true, data: [{ event: 'created', data: { id: 'current' }, seq: 1 }],
+			topic: 'current', merge: 'crud', key: 'id', seq: 1, epoch: 81, replay: true
+		});
+		await flush();
+		const snapshot = sendQueuedFn.mock.calls.at(-1)[0];
+		expect(snapshot.id).not.toBe(resume.id);
+		expect(snapshot.seq).toBeUndefined();
+		expect(snapshot.epoch).toBeUndefined();
+		simulateRpcResponse(snapshot.id, { ok: true, data: [{ id: 'current' }], topic: 'current', merge: 'crud', key: 'id', seq: 1, epoch: 81 });
+		expect(values.at(-1)).toEqual([{ id: 'current' }]);
+		unsub();
+	});
+
 	it('requests a snapshot when a numbered replay cannot cover the full range', async () => {
 		configure({ resumeMaxCursorAgeMs: 60000 });
 
@@ -11673,10 +11703,10 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		});
 	});
 
-	it('a resubscribe applies frames a jitter window still holds back before it asks to resume', async () => {
+	it('a resubscribe drains the jittered display but requests a snapshot for unverified frames', async () => {
 		await withHeldFrames(async (mod, frames, runtime) => {
 			const timers = holdLongTimers(runtime);
-			const s = await open(mod.__stream, 'fq/jitter', { merge: 'crud', key: 'id' }, { topic: 'fq-jitter', key: 'id', data: [{ id: 1 }], seq: 10, epoch: 81 });
+			const s = await open(mod.__stream, 'fq/jitter', { merge: 'crud', key: 'id' }, { topic: 'fq-jitter', key: 'id', data: [{ id: 1 }], seq: 10, epoch: 81, version: 3 });
 			simulateTopicMessage('fq-jitter', { event: 'created', data: { id: 2 }, seq: 11, j: 60000 });
 			simulateTopicMessage('fq-jitter', { event: 'created', data: { id: 3, v: 'held' }, seq: 12 });
 			expect(timers.count).toBe(1);
@@ -11685,12 +11715,13 @@ describe('__stream() received frames waiting for an animation frame', () => {
 			await sleep(250);
 			expect(timers.count).toBe(0);
 			const resume = requestFor('fq/jitter');
-			expect(resume.seq).toBe(12);
-			// The answer carries nothing new, as a buffer with nothing after the cursor
-			// or a channel answers: the held frames must already be in the value.
-			simulateRpcResponse(resume.id, { ok: true, data: [], replay: true, topic: 'fq-jitter', merge: 'crud', key: 'id', seq: 12, epoch: 81 });
-			frames.run();
+			expect(resume.seq).toBeUndefined();
+			expect(resume.epoch).toBeUndefined();
+			expect(resume.version).toBeUndefined();
 			expect(s.last()).toEqual([{ id: 1 }, { id: 2 }, { id: 3, v: 'held' }]);
+			simulateRpcResponse(resume.id, { ok: true, data: [{ id: 2 }, { id: 3, v: 'current' }], topic: 'fq-jitter', merge: 'crud', key: 'id', seq: 12, epoch: 81 });
+			frames.run();
+			expect(s.last()).toEqual([{ id: 2 }, { id: 3, v: 'current' }]);
 			s.unsub();
 		});
 	});

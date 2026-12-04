@@ -72,14 +72,13 @@ function declare(size) {
 	return d;
 }
 
-/** Mount the stream, publish `frames` changes to row 1 live, and take the client offline. */
+/** Start with a snapshot that confirms the buffer head, then take the client offline. */
 async function loadedThenOffline(d, frames = 1) {
-	const store = __stream(d.path, { merge: 'crud', key: 'id' });
-	const off = store.subscribe(() => {});
-	await until(() => Array.isArray(get(store)), 'the snapshot');
 	d.write('created', { id: 1 });
 	for (let v = 1; v < frames; v++) d.write('updated', { id: 1, v });
-	await until(() => get(store).length === 1 && (get(store)[0].v || 0) === frames - 1, 'the live frames');
+	const store = __stream(d.path, { merge: 'crud', key: 'id' });
+	const off = store.subscribe(() => {});
+	await until(() => Array.isArray(get(store)) && get(store).length === 1 && (get(store)[0].v || 0) === frames - 1, 'the numbered snapshot');
 	simulateOffline();
 	await sleep(20);
 	return { store, off };
@@ -148,6 +147,39 @@ describe('stream resume against a replay buffer that cannot fill the gap', () =>
 		expect(loads).toBe(0);
 		off();
 	});
+});
+
+it('applies live frames immediately and resumes with a fresh loader snapshot', async () => {
+	const topic = 'resume-live-' + ++n;
+	const path = 'resumelive' + n + '/items';
+	let rows = [{ id: 1 }];
+	let loads = 0;
+	__register(path, live.public(live.stream(topic, async () => {
+		loads++;
+		return rows;
+	}, { merge: 'crud', key: 'id', replay: true })));
+	server.platform.replay = createReplay({ size: 10 });
+	const store = __stream(path, { merge: 'crud', key: 'id' });
+	const off = store.subscribe(() => {});
+	try {
+		await until(() => get(store)?.length === 1, 'the snapshot');
+		rows = [{ id: 1 }, { id: 2 }];
+		server.platform.replay.publish(server.platform, topic, 'created', { id: 2 });
+		await until(() => get(store).length === 2, 'the live update');
+		expect(loads).toBe(1);
+
+		simulateOffline();
+		await sleep(20);
+		rows = [{ id: 2 }, { id: 3 }];
+		server.platform.replay.publish(server.platform, topic, 'deleted', { id: 1 });
+		server.platform.replay.publish(server.platform, topic, 'created', { id: 3 });
+		resumeOnline();
+		await until(() => get(store).some((row) => row.id === 3), 'the replacement snapshot');
+		expect(ids(get(store))).toEqual(['2', '3']);
+		expect(loads).toBe(2);
+	} finally {
+		off();
+	}
 });
 
 describe('a stream whose events each replace the whole value', () => {
