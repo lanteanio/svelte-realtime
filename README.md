@@ -412,7 +412,7 @@ Events: `update` (add/update by key), `remove` (remove by key), `set` (replace a
 | `coalesceBy` | - | `(data) => key` extractor. Publishes fan out via per-socket `sendCoalesced`; the latest value for each `(topic, key)` pair wins. For high-frequency latest-value streams (prices, cursors, presence). Static topics and pure, context-independent literal-prefix factories with single-segment string arguments keep relaying coalesced (through a platform with `relayCoalesced`, such as multi-worker clusters or the Redis pub/sub bus) when this instance has no local subscribers; without it the publish goes out plainly. A factory can run again on publish to verify that the matched topic is one it actually returns; keep topic factories free of side effects. The key reads original data; `transform` projects the relayed payload. Context-dependent factory topics require a local subscription to resolve metadata. Cannot combine with `volatile` |
 | `volatile` | `false` | Mark messages fire-and-forget. Disables seq stamping for this topic so reconnects with `lastSeenSeq` won't try to backfill. Wire-level drop-on-backpressure is the adapter's default. For typing indicators, telemetry pings, cursors |
 | `staleAfterMs` | - | Per-topic staleness watchdog. If no events arrive for N ms, the loader re-runs and the result broadcasts as a `refreshed` event. Useful for streams whose source can quietly stop emitting. See [Stream lifecycle hooks](#stream-lifecycle-hooks) |
-| `invalidateOn` | - | String or array of glob-style topic patterns (e.g. `'todos:*'`). Patterns match logical topics within the stream's tenant; unscoped publishes invalidate only unscoped streams. When `ctx.publish` or the server export `publish` accepts a matching publication, the stream's loader reruns and the result broadcasts as a `refreshed` event. See [Stream lifecycle hooks](#stream-lifecycle-hooks) |
+| `invalidateOn` | - | String or array of glob-style topic patterns (e.g. `'todos:*'`). An accepted application publication reloads matching streams with subscribers on the publishing worker. Patterns match within the stream's tenant; unscoped publications invalidate only unscoped streams. See [Topic-driven invalidation](#topic-driven-invalidation) for supported publishers. |
 | `onError` | - | `(err, ctx, topic)` per-stream observer. Fires on loader throws (subscribe / stale-reload / `.load()` SSR). Errors thrown inside are silently swallowed |
 | `classOfService` | - | Names a class registered via `live.admission()`. New subscribes are shed under matching pressure. See [Load shedding](#load-shedding) |
 | `onSubscribe` | - | Callback `(ctx, topic)` fired when a client subscribes |
@@ -1979,7 +1979,7 @@ onError: (err, ctx, topic) => {
 
 ### Topic-driven invalidation
 
-For mutations whose effects don't fit the merge-strategy model cleanly (bulk operations, server-side recomputation, cascading writes), declare an `invalidateOn` pattern to rerun the loader when a handler calls `ctx.publish` or an HTTP route calls `publish` from `svelte-realtime/server`:
+For changes such as bulk operations or server-side recomputation, declare an `invalidateOn` pattern to reload live streams after a matching application publication:
 <!-- doc-code: ambient names="live" -->
 ```js
 export const todos = live.stream('todos', loadTodos, {
@@ -1993,7 +1993,7 @@ ctx.publish('todos:bulk-imported', 'created', { count: 42 });
 //    as a 'refreshed' event, and every subscriber gets the new state.
 ```
 
-`invalidateOn` accepts a single string or an array of strings. `*` is a wildcard that matches any sequence of one or more characters; other regex specials are escaped. A publication matching several patterns triggers one reload on the publishing worker, even when nobody subscribes to the source topic. A projection or redactor that drops the publication skips the reload.
+`invalidateOn` accepts a single string or an array of strings. `*` matches one or more characters, and other regex specials are escaped. Accepted calls to `ctx.publish`, members of `ctx.batch` or `ctx.publishBatched`, exported `publish`, inbound webhooks, and cron return-value publications trigger matching reloads after projection or redaction. Matching several patterns triggers one reload on the publishing worker, even when the source topic has no subscribers. Raw adapter publishes, incoming cluster relay events, and the deferred `ctx.publishThrottled` and `ctx.publishDebounced` helpers bypass invalidation.
 
 The reload reuses the staleness machinery: it runs under a current subscriber's `ctx` + args (skipping subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN`), applies any configured init `transform`, and publishes a `refreshed` event to the stream's own topic. The client merges `refreshed` as a full-state replacement.
 

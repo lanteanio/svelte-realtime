@@ -4,7 +4,7 @@ import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
 import { NEVER_ABORTED, _openCallSignal } from './rpc-admission.js';
@@ -239,9 +239,23 @@ function _fireInvalidation(topic) {
  * @param {string} event
  * @param {any} result Original publication return value.
  */
-export function _afterPublish(topic, event, result) {
+function _afterPublish(topic, event, result) {
 	if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 	return result;
+}
+
+/**
+ * Deliver an application publication after any projection and redaction.
+ * @param {any} platform
+ * @param {string} topic
+ * @param {string} event
+ * @param {any} data
+ * @param {any} [options]
+ */
+export function _publishApplicationEvent(platform, topic, event, data, options) {
+	const result = !(options && options.jitterMs > 0) && _maybeReplayPublish(platform, topic, event, data)
+		? true : _platformPublish(platform, topic, event, data, options);
+	return _afterPublish(topic, event, result);
 }
 
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
@@ -537,9 +551,9 @@ export function _getCtxHelpers(platform) {
 				if (!plainRun || plainRun.length === 0) return undefined;
 				const run = plainRun;
 				plainRun = null;
-				if (hasNativeWire) return /** @type {any} */ (platform).publishBatched(run, batchOptions);
-				if (hasNativeList) return _callNativeBatch(run);
-				return undefined;
+				const result = hasNativeWire ? /** @type {any} */ (platform).publishBatched(run, batchOptions) : _callNativeBatch(run);
+				if (hasInval) for (const { topic, event } of run) _afterPublish(topic, event, undefined);
+				return result;
 			};
 			for (let i = 0; i < len; i++) {
 				const e = entries[i];
@@ -552,7 +566,6 @@ export function _getCtxHelpers(platform) {
 				}
 				if (hasStale) _resetStaleTimer(wireTopic);
 				if (hasSilent) _observeSilentTopicPublish(wireTopic);
-				if (hasInval && event !== 'refreshed') _fireInvalidation(wireTopic);
 				const c = hasCoalesce ? (_topicCoalesce.get(wireTopic) || (platform.relayCoalesced ? _resolveCoalesce(wireTopic) : null)) : null;
 				let coalesceKey;
 				if (c) {
@@ -589,19 +602,24 @@ export function _getCtxHelpers(platform) {
 					flushPlain();
 					const shouldRelay = entryOptions?.relay !== false;
 					if ((c.ws.size ?? c.ws.length) === 0) {
-						if (shouldRelay && platform.relayCoalesced && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) continue;
+						if (shouldRelay && platform.relayCoalesced && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) {
+							if (hasInval) _afterPublish(wireTopic, event, undefined);
+							continue;
+						}
 					} else {
 						const fullKey = wireTopic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 						for (const ws of c.ws) {
 							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: wireData });
 						}
 						if (shouldRelay && platform.relayCoalesced) platform.relayCoalesced(wireTopic, event, wireData, coalesceKey);
+						if (hasInval) _afterPublish(wireTopic, event, undefined);
 						continue;
 					}
 				}
 				if (jittered) {
 					flushPlain();
 					_deliverPlain(wireTopic, event, wireData, entryOptions, true);
+					if (hasInval) _afterPublish(wireTopic, event, undefined);
 					continue;
 				}
 				if (hasReplay) {
@@ -628,7 +646,10 @@ export function _getCtxHelpers(platform) {
 								? _maybeReplayPublishPlain(platform, wireTopic, event, wireData)
 								: _maybeReplayPublish(platform, wireTopic, event, wireData));
 					}
-					if (routed) continue;
+					if (routed) {
+						if (hasInval) _afterPublish(wireTopic, event, undefined);
+						continue;
+					}
 				}
 				if (hasNative) {
 					if (!plainRun) plainRun = [];
@@ -637,6 +658,7 @@ export function _getCtxHelpers(platform) {
 					plainRun.push(e);
 				} else {
 					_deliverPlain(wireTopic, event, wireData, entryOptions, false);
+					if (hasInval) _afterPublish(wireTopic, event, undefined);
 				}
 			}
 			return flushPlain();

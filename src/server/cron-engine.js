@@ -5,10 +5,9 @@ import { _IS_DEV } from './env.js';
 import { now as runtimeNow, wallEpoch, effectiveTimeZone, setTimer, clearTimer } from '../shared/runtime.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _cronDateParts, _cronFieldMatch } from './cron.js';
-import { _getCtxHelpers, _buildCtx, _markWorkOrigin } from './ctx.js';
+import { _getCtxHelpers, _buildCtx, _markWorkOrigin, _publishApplicationEvent } from './ctx.js';
 import { _ensureWrap } from './reactive.js';
-import { _maybeReplayPublish } from './replay-routing.js';
-import { _redactOrDrop, REDACT_DROP, _platformPublish, UNSEQUENCED } from './publish-helpers.js';
+import { _redactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
@@ -544,13 +543,7 @@ export async function _tickCron(_at, epoch) {
 					// topics with no redactor; fail-closed drop on a redactor throw.
 					const wire = _redactOrDrop(entry.topic, result);
 					if (wire !== REDACT_DROP) {
-						// Same auto-replay routing as ctx.publish: cron-published
-						// events to a replay-eligible topic flow through
-						// `platform.replay.publish` so the buffer captures them
-						// and reconnecting clients can replay missed ticks.
-						if (!_maybeReplayPublish(cronPub, entry.topic, 'set', wire)) {
-							_platformPublish(cronPub, entry.topic, 'set', wire, UNSEQUENCED);
-						}
+						_publishApplicationEvent(cronPub, entry.topic, 'set', wire, UNSEQUENCED);
 					}
 				}
 				if (state.metricsInstruments) state.metricsInstruments.cronCount.inc({ path, status: 'ok' });

@@ -4,7 +4,8 @@ import { connect } from 'svelte-adapter-uws/client';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import { __rpc, __stream } from '../src/client.js';
-import { __register, _prepareHmr, _resetInvalidationWatch, _resetLifecycle, live, publish, realtime } from '../src/server.js';
+import { __register, __registerCron, _prepareHmr, _resetInvalidationWatch, _resetLifecycle, _tickCron, live, publish, realtime } from '../src/server.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 
 let server;
 let connection;
@@ -18,6 +19,7 @@ afterEach(async () => {
 	connection = null;
 	_prepareHmr();
 	_resetInvalidationWatch();
+	resetRuntimeEnv();
 });
 
 async function start() {
@@ -99,4 +101,97 @@ it('notifies once for accepted replay publications and skips projection and reda
 	await expect.poll(() => get(feed)).toBe(3);
 	expect(loads).toBe(3);
 	expect(server.platform.replay.since('projected:control', 0).map(entry => entry.data)).toEqual([7, 9]);
+});
+
+it('refreshes after an accepted webhook publication to a subscribed control topic', async () => {
+	await start();
+	server.platform.replay = createReplay({ size: 8 });
+	let loads = 0;
+	const drops = [];
+	__register('webhook/feed', live.public(live.stream('webhook:feed', () => ++loads,
+		{ merge: 'set', invalidateOn: ['webhook:control', 'webhook:*'] })));
+	__register('webhook/control', live.public(live.stream('webhook:control', () => 0, {
+		merge: 'set',
+		replay: true,
+		transform(value) {
+			if (value < 0) throw new Error('Rejected webhook projection');
+			return value * 2;
+		},
+		onError(error) { drops.push(error.message); }
+	})));
+	const webhook = live.webhook('webhook:control', {
+		verify: ({ body }) => JSON.parse(body),
+		transform: (data) => ({ event: 'set', data })
+	});
+	const feed = subscribe('webhook/feed');
+	const control = subscribe('webhook/control');
+	await expect.poll(() => get(feed)).toBe(1);
+	await expect.poll(() => get(control)).toBe(0);
+
+	const handle = value => webhook.handle({ body: JSON.stringify(value), headers: {}, platform: server.platform });
+	await expect(handle(-1)).resolves.toMatchObject({ status: 200 });
+	expect(drops).toEqual(['Rejected webhook projection']);
+	expect(loads).toBe(1);
+	expect(server.platform.replay.since('webhook:control', 0)).toEqual([]);
+	await expect(handle(4)).resolves.toMatchObject({ status: 200 });
+	await expect.poll(() => get(control)).toBe(8);
+	await expect.poll(() => get(feed)).toBe(2);
+	expect(server.platform.replay.since('webhook:control', 0).map(entry => entry.data)).toEqual([8]);
+	expect(loads).toBe(2);
+});
+
+it('refreshes after a cron return publication without a control-topic subscriber', async () => {
+	let wall = 1_700_000_010_000;
+	setRuntimeEnv({ clock: { wallEpoch: () => wall } });
+	await start();
+	server.platform.replay = createReplay({ size: 8 });
+	let loads = 0;
+	let version = 0;
+	__register('cron/feed', live.public(live.stream('cron:feed', () => ({ version, loads: ++loads }),
+		{ merge: 'set', invalidateOn: ['cron:control', 'cron:*'] })));
+	__register('cron/control', live.public(live.stream('cron:control', () => null, {
+		replay: true,
+		piiRedact: { fields: { internal: 'omit' } }
+	})));
+	__registerCron('cron/publish', live.cron('* * * * *', 'cron:control', () => ({ version, internal: 'worker-only' })));
+	const feed = subscribe('cron/feed');
+	await expect.poll(() => get(feed)).toEqual({ version: 0, loads: 1 });
+
+	version = 1;
+	wall += 60_000;
+	await _tickCron();
+	await expect.poll(() => server.platform.replay.since('cron:control', 0).map(entry => entry.data)).toEqual([{ version: 1 }]);
+	await expect.poll(() => get(feed)).toEqual({ version: 1, loads: 2 });
+	expect(loads).toBe(2);
+});
+
+it.each(['batch', 'publishBatched'])('refreshes only after accepted %s members', async method => {
+	await start();
+	let loads = 0;
+	const dropped = [];
+	__register('batch/feed', live.public(live.stream('batch:feed', () => ++loads,
+		{ merge: 'set', invalidateOn: ['batch:control', 'batch:*'] })));
+	__register('batch/control', live.public(live.stream('batch:control', () => 0, {
+		merge: 'set',
+		transform(value) {
+			if (value < 0) throw new Error('Rejected batch member');
+			return value * 2;
+		},
+		onError(error) { dropped.push(error.message); }
+	})));
+	__register('batch/send', live.public(live((ctx, data) => {
+		ctx[method]([{ topic: 'batch:control', event: 'set', data }]);
+	})));
+	const feed = subscribe('batch/feed');
+	const control = subscribe('batch/control');
+	await expect.poll(() => get(feed)).toBe(1);
+	await expect.poll(() => get(control)).toBe(0);
+
+	await __rpc('batch/send')(-1);
+	expect(dropped).toEqual(['Rejected batch member']);
+	expect(loads).toBe(1);
+	await __rpc('batch/send')(6);
+	await expect.poll(() => get(control)).toBe(12);
+	await expect.poll(() => get(feed)).toBe(2);
+	expect(loads).toBe(2);
 });

@@ -1224,9 +1224,12 @@ export interface StreamOptions extends LiveOptions {
 
 	/**
 	 * Topic pattern(s) that invalidate this stream's cached load. When an
-	 * accepted `ctx.publish` or server `publish()` on this worker hits a
-	 * matching topic (even without source-topic subscribers), the loader is
-	 * re-run once under a current subscriber (skipping subscribers refused
+	 * accepted application publish on this worker hits a matching topic, the
+	 * loader reloads even without source-topic subscribers. Supported publishers
+	 * are `ctx.publish`, `ctx.batch`, `ctx.publishBatched`, server `publish()`,
+	 * inbound webhook publications, and cron return values. Deferred publish
+	 * helpers, raw adapter publishes, and incoming bus events bypass invalidation.
+	 * Each reload runs once under a current subscriber (skipping subscribers refused
 	 * with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding) and a
 	 * `refreshed` event is broadcast to every subscriber of the topic. The
 	 * resulting `refreshed` event does not trigger another reload. A single
@@ -5894,6 +5897,7 @@ export function getPlatform(): Platform | null;
  * other cluster instances when a bus is wired. An accepted publication also
  * triggers matching local `invalidateOn` loaders, including when the published
  * topic has no subscribers. Throws before the platform has been captured.
+ * Uses the supplied wire topic and leaves `staleAfterMs` timers alone.
  */
 export function publish(topic: string, event: string, data?: unknown, options?: unknown): void;
 

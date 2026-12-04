@@ -72,7 +72,7 @@ import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, 
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner, _maybeReplayPublish } from './server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner } from './server/replay-routing.js';
 import { _configureTopicMetadata } from './server/topic-reservations.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
@@ -87,7 +87,7 @@ import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _
 import { _assertRpcWrapperTarget, _hasNestedStream } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
-import { _afterPublish, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
+import { _publishApplicationEvent, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
@@ -5629,9 +5629,10 @@ export function getPlatform() {
  * framework-owned composed platform, so the same publish reaches every
  * local subscriber, fires every reactive watcher (`live.effect`,
  * `live.derived`, `live.aggregate`), and relays to other cluster
- * instances when a bus is wired - identical semantics to a publish
- * inside an RPC, cron, or effect handler. An accepted publication also triggers
+ * instances when a bus is wired. An accepted publication also triggers
  * matching local `invalidateOn` loaders, even if the source has no subscribers.
+ * The exported helper uses the supplied wire topic and does not reset
+ * `staleAfterMs` timers. Use `ctx.publish` for handler-scoped publication.
  *
  * Throws when the platform has not yet been captured (called before
  * the adapter's `init({ platform })` hook fires, or in a process where
@@ -5695,17 +5696,7 @@ export function publish(topic, event, data, options) {
 		if (redacted === REDACT_DROP) return false;
 		data = redacted;
 	}
-	// Route replay-eligible topics through the replay buffer, exactly like
-	// ctx.publish and cron auto-publish. Without this, an out-of-band publish()
-	// (SSR route, webhook, script) and a live.flag().set() - which calls this
-	// export - would broadcast live but never write the shared buffer or carry an
-	// authoritative seq, so a replica that booted after the write, or a subscriber
-	// offline during it, would serve/resume stale. A jittered control event keeps
-	// the direct path (matching ctx.publish); a topic with no replay registration
-	// falls through to the bare publish untouched.
-	const result = !(options && options.jitterMs > 0) && _maybeReplayPublish(platform, topic, event, data)
-		? true : _platformPublish(platform, topic, event, data, options);
-	return _afterPublish(topic, event, result);
+	return _publishApplicationEvent(platform, topic, event, data, options);
 }
 
 // ---------------------------------------------------------------------------

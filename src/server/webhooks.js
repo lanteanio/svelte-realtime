@@ -4,8 +4,8 @@ import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 
 import { _redactUrl, _replayWebhookOut } from './webhook-out.js';
 import { state, _webhookOutById, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern } from './state.js';
 import { createDeadLetterStore } from './dead-letter.js';
-import { _platformPublish, _redactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
-import { _maybeReplayPublish } from './replay-routing.js';
+import { _redactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
+import { _publishApplicationEvent } from './ctx.js';
 import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _validateLaneLimit } from './work-lane.js';
@@ -43,9 +43,7 @@ async function _handleInboundWebhook(req, config, topic) {
 			if (redacted === REDACT_DROP) return { status: 200, body: 'OK' };
 			data = redacted;
 		}
-		if (!_maybeReplayPublish(req.platform, topic, mapped.event, data)) {
-			_platformPublish(req.platform, topic, mapped.event, data, UNSEQUENCED);
-		}
+		_publishApplicationEvent(req.platform, topic, mapped.event, data, UNSEQUENCED);
 	}
 	return { status: 200, body: 'OK' };
 }
