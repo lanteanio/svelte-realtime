@@ -13,7 +13,7 @@ import {
 	live, realtime, __register, __registerDerived, __directCall, _prepareHmr,
 	_resetCrdt, _resetSmooth, _setSmoothRuntime, _resetLifecycle
 } from '../src/server.js';
-import { _resetTenantResolver } from '../src/server/tenant.js';
+import { _resetTenantResolver, _resolveTenantTopic } from '../src/server/tenant.js';
 import { _smoothTopics } from '../src/server/smooth.js';
 import { _derivedBySource, _presenceRef } from '../src/server/state.js';
 
@@ -410,4 +410,74 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		expect(_derivedBySource.has('@t/A/@t/B/orders')).toBe(true);
 		expect(_derivedBySource.has('@t/B/orders')).toBe(false);
 	});
+});
+
+it('rejects a reserved marker and non-string before an unscoped topic can be routed', () => {
+	expect(() => _resolveTenantTopic(null, '@t/')).toThrow('Reserved topic prefix');
+	expect(() => _resolveTenantTopic(null, 42)).toThrow('Topic function must return a string');
+});
+
+it.each([
+	{ tenant: null, logicalName: 'weekly', wireName: 'weekly' },
+	{ tenant: 'research', logicalName: '@t/archive/weekly', wireName: '@t/research/@t/archive/weekly' }
+])('routes ordinary document and smooth operations for tenant $tenant', async ({ tenant, logicalName, wireName }) => {
+	const loaded = [];
+	const stored = [];
+	const centers = [];
+	const doc = live.doc({
+		topic: (_ctx, arg) => arg,
+		topicArgs: 1,
+		guard: () => ({ read: true, write: true }),
+		persist: {
+			load(name) { loaded.push(name); return null; },
+			store(name) { stored.push(name); }
+		},
+		persistOnEmpty: true
+	});
+	const world = live.smooth({
+		topic: (_ctx, arg) => arg,
+		topicArgs: 1,
+		tickMs: 16,
+		initial: { x: 0, y: 0 },
+		guard: () => true,
+		interest: {
+			radius: 100,
+			position: state => state,
+			centerPolicy(_ctx, center) { centers.push(center); return true; }
+		},
+		apply(state, cmd) { return { ...state, x: state.x + cmd.x }; }
+	});
+	for (const [path, fn] of Object.entries({
+		'ordinary/doc/sync': doc.__docSync,
+		'ordinary/doc/update': doc.__docUpdate,
+		'ordinary/doc/close': doc.__docClose,
+		'ordinary/world/sync': world.__smoothSync,
+		'ordinary/world/command': world.__smoothCommand,
+		'ordinary/world/center': world.__smoothCenter
+	})) __register(path, live.public(fn), 'ordinary');
+	await startServer();
+	const client = await connect({ id: 'editor', tid: tenant });
+	const mountId = 1;
+
+	const joined = await client.rpc('ordinary/doc/sync', [logicalName, [], mountId]);
+	expect(joined).toMatchObject({ ok: true, data: { topic: wireName } });
+	expect(loaded).toEqual([wireName]);
+
+	const note = new Y.Doc();
+	note.getMap('body').set('summary', 'Planning notes');
+	expect(await client.rpc('ordinary/doc/update', [
+		logicalName, Array.from(Y.encodeStateAsUpdate(note)), mountId
+	])).toMatchObject({ ok: true });
+	note.destroy();
+	expect(await client.rpc('ordinary/doc/close', [logicalName, mountId])).toMatchObject({ ok: true });
+	await until(() => stored.includes(wireName), 'namespaced document persisted');
+	expect(stored).toEqual([wireName]);
+
+	const synced = await client.rpc('ordinary/world/sync', [logicalName]);
+	expect(synced).toMatchObject({ ok: true, data: { topic: wireName, you: 'editor' } });
+	expect(await client.rpc('ordinary/world/center', [logicalName, { x: 3, y: 4 }])).toMatchObject({ ok: true });
+	expect(centers).toEqual([{ x: 3, y: 4 }]);
+	expect(await client.rpc('ordinary/world/command', [logicalName, [{ id: 1, cmd: { x: 1 } }]]))
+		.toMatchObject({ ok: true });
+	await until(() => _smoothTopics.get(wireName)?.authority.get('editor')?.state?.x === 1, 'namespaced command applied');
 });

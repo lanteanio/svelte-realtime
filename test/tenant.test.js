@@ -353,8 +353,8 @@ describe('live.tenant: dynamic derived watches its own tenant sources', () => {
 		const b = ctxFor(p, { org: 'b' });
 		const topicA = /** @type {any} */ (fn).__streamTopic(a, 'shared');
 		const topicB = /** @type {any} */ (fn).__streamTopic(b, 'shared');
-		/** @type {any} */ (fn).__onSubscribe(a, _tenantTopic('a', topicA));
-		/** @type {any} */ (fn).__onSubscribe(b, _tenantTopic('b', topicB));
+		/** @type {any} */ (fn).__onSubscribe(a, _tenantTopic('a', topicA), ['shared']);
+		/** @type {any} */ (fn).__onSubscribe(b, _tenantTopic('b', topicB), ['shared']);
 		// Each tenant watches its OWN wire source; the un-prefixed (cross-tenant)
 		// source is never registered, so one tenant's write cannot recompute another's.
 		expect(_derivedBySource.has('@t/a/orders:shared')).toBe(true);
