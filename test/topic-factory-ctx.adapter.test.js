@@ -159,13 +159,13 @@ describe('a resolved topic with an interpolated undefined or NaN segment', () =>
 		const destrReports = events.filter((e) => e.event === 'rpc.execution.non-live-error' && e.attributes?.path === 'room/destr');
 		expect(destrReports).toHaveLength(1);
 		expect(JSON.stringify(destrReports[0])).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
-		expect(JSON.stringify(destrReports[0])).toContain('"undefined" segment');
+		expect(destrReports[0].attributes.error.message).toContain('"undefined" segment');
 
 		expect(await client.subscribe('board/num', [42])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(await client.subscribe('board/num', ['99'])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		const numReports = events.filter((e) => e.event === 'rpc.execution.non-live-error' && e.attributes?.path === 'board/num');
 		expect(numReports).toHaveLength(1);
 		expect(JSON.stringify(numReports[0])).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
-		expect(JSON.stringify(numReports[0])).toContain('"NaN" segment');
+		expect(numReports[0].attributes.error.message).toContain('"NaN" segment');
 	});
 });
