@@ -56,23 +56,24 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 		vi.useRealTimers();
 	});
 
-	it('publishes single-state, windowed, debounced, boundary, slide, and reset outputs locally without relaying onto the bus', async () => {
+	it('keeps opted-in single-state, windowed, debounced, boundary, and slide outputs local', async () => {
 		vi.useFakeTimers({ now: 0 });
 		const bus = makeRecordingBus();
 		setBus(bus);
 
 		const single = live.aggregate('src:events', {
 			total: { init: () => 0, reduce: (acc, e) => e === 'add' ? acc + 1 : acc }
-		}, { topic: 'out:single', forget: 'retain' });
+		}, { topic: 'out:single', forget: 'retain', relayOutput: false });
 
 		const debounced = live.aggregate('src:events', {
 			total: { init: () => 0, reduce: (acc, e) => e === 'add' ? acc + 1 : acc }
-		}, { topic: 'out:debounced', debounce: 50, forget: 'retain' });
+		}, { topic: 'out:debounced', debounce: 50, forget: 'retain', relayOutput: false });
 
 		const windowed = live.aggregate('src:events', {
 			count: { init: () => 0, reduce: (acc, e) => e === 'add' ? acc + 1 : acc, combine: combineSum }
 		}, {
 			topic: 'out:win',
+			relayOutput: false,
 			forget: 'retain',
 			windows: {
 				lifetime: { type: 'lifetime' },
@@ -83,7 +84,7 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 
 		const chained = live.aggregate('out:win:lifetime', {
 			seen: { init: () => 0, reduce: (acc, _e, data) => data.count * 10 }
-		}, { topic: 'out:chained', forget: 'retain' });
+		}, { topic: 'out:chained', forget: 'retain', relayOutput: false });
 
 		const effectAlerts = [];
 		const fx = live.effect(['out:win:lifetime'], async (_event, data, plat) => {
@@ -129,7 +130,7 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 		}
 	});
 
-	it('publishes worker-local erasure resets locally without relaying them onto the bus', async () => {
+	it('keeps a worker erasure reset local when normal updates relay', async () => {
 		const bus = makeRecordingBus();
 		setBus(bus);
 
@@ -157,7 +158,8 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 
 			const localOut = platform.published.filter(p => p.topic === 'out:erase').map(p => p.data.count);
 			expect(localOut).toEqual([1, 0]);
-			expect(bus.relays.map(r => r.topic)).toEqual(['src:erase']);
+			expect(bus.relays.map(r => r.topic)).toEqual(['src:erase', 'out:erase']);
+			expect(bus.relays.at(-1).data).toEqual({ count: 1 });
 		} finally {
 			_resetAggregates();
 			setBus(null);
@@ -184,7 +186,7 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 			let derivedRuns = 0;
 			const agg = live.aggregate('src:sync-down', {
 				count: { init: () => 0, reduce: acc => acc + 1 }
-			}, { topic: 'out:sync-down', forget: 'retain' });
+			}, { topic: 'out:sync-down', forget: 'retain', relayOutput: false });
 			const derived = live.derived(['out:sync-down'], () => {
 				derivedRuns++;
 				if (derivedRuns > 1) {
@@ -219,6 +221,7 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 				count: { init: () => 0, reduce: acc => acc + 1 }
 			}, {
 				topic: 'out:unwrapped',
+				relayOutput: false,
 				forget: 'retain',
 				windows: { w: { type: 'tumbling', durationMs: 1000, anchor: 0 } }
 			});
@@ -481,7 +484,7 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 		}
 
 		try {
-			const tumblingAnchor = Date.now();
+			const tumblingAnchor = 1_700_000_000_000;
 			const ready = [];
 			for (let i = 0; i < 3; i++) {
 				const worker = new Worker(new URL('./helpers/aggregate-window-cluster-worker.mjs', import.meta.url), {
@@ -510,27 +513,17 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 			await Promise.all(ready);
 
 			// Idle period covering multiple 150ms slides -> ZERO bus envelopes and ZERO local frames.
-			await new Promise(r => setTimeout(r, 400));
+			const idleSnapshots = await Promise.all(workers.map(w => rpc(w, { type: 'advance', ms: 400 })));
 			expect(busEnvelopes).toEqual([]);
-			const idleSnapshots = await Promise.all(workers.map(w => rpc(w, { type: 'snapshot' })));
 			for (const snap of idleSnapshots) expect(snap.frames).toEqual([]);
 
 			// Replica 0 publishes ONE source event.
 			await rpc(workers[0], { type: 'publish', topic: 'events:view', event: 'view', data: { n: 2 } });
 
-			// Wait for the relayed source event to reach all 3 replicas AND for the sliding window to decay back to 0.
-			await vi.waitFor(async () => {
-				const snaps = await Promise.all(workers.map(w => rpc(w, { type: 'snapshot' })));
-				for (const snap of snaps) {
-					const sliding = snap.frames.filter(f => f.topic === 'demos:topk:sliding').map(f => f.data.count);
-					expect(sliding).toEqual([2, 0]);
-				}
-			}, { timeout: 5000 });
-
-			// Extra idle slides after decay must stay silent.
-			await new Promise(r => setTimeout(r, 350));
-
-			const finalSnapshots = await Promise.all(workers.map(w => rpc(w, { type: 'snapshot' })));
+			// The parent forwarded the source event before the sender's ack. The
+			// advance command reaches each worker after its source event, and
+			// covers both the expiry and several additional idle slides.
+			const finalSnapshots = await Promise.all(workers.map(w => rpc(w, { type: 'advance', ms: 750 })));
 			for (const snap of finalSnapshots) {
 				expect(snap.frames.filter(f => f.topic === 'demos:topk:lifetime').map(f => f.data.count)).toEqual([2]);
 				expect(snap.frames.filter(f => f.topic === 'demos:topk:tumbling').map(f => f.data.count)).toEqual([2]);

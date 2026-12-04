@@ -624,6 +624,7 @@ function _copyStreamMeta(target, source) {
 		if (source.__aggregateWindows !== undefined) target.__aggregateWindows = source.__aggregateWindows;
 		if (source.__aggregateWindowKeys !== undefined) target.__aggregateWindowKeys = source.__aggregateWindowKeys;
 		if (source.__aggregatePrivacy !== undefined) target.__aggregatePrivacy = source.__aggregatePrivacy;
+		if (source.__aggregateRelayOutput !== undefined) target.__aggregateRelayOutput = source.__aggregateRelayOutput;
 	}
 	if (source.__isAggregateWindow) {
 		target.__isAggregateWindow = true;
@@ -3392,6 +3393,7 @@ export function __registerAggregate(path, fn) {
 	const initial = _createAggregateState(reducers, forget);
 	const entry = {
 		source, reducers, topic, state: initial, snapshot, debounce, timer: null, forget, _generation: 0, _declaration: fn,
+		relayOutput: /** @type {any} */ (fn).__aggregateRelayOutput !== false,
 		_reducerEntries: Object.entries(reducers), _hydrationPromise: null,
 		// k-anon / DP privacy state. `cohort` counts distinct contributors (only
 		// when a contributor extractor is configured); `_lastWire` holds the last
@@ -3469,6 +3471,7 @@ function _registerWindowedAggregate(path, fn) {
 		_hydrationPromise: null,
 		windowed: true,
 		forget, _generation: 0, _declaration: fn,
+		relayOutput: /** @type {any} */ (fn).__aggregateRelayOutput !== false,
 		// The event fold checks for a passed boundary only when a window tumbles.
 		_tumbling: Object.values(windowsSpec).some((spec) => spec.type === 'tumbling'),
 		privacy

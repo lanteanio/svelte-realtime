@@ -3351,7 +3351,7 @@ Sliding windows are not snapshot-restorable - their bucket boundaries are tied t
 
 #### Cluster mode
 
-Today's aggregate runs on every worker, fed by the source topic via the adapter's cluster bus. Each worker publishes its computed aggregate outputs to its local subscribers and local watchers only, without re-relaying them onto the cluster bus, so every subscriber receives one update per change instead of one copy per replica. State converges across workers as long as the source topic fans out to every worker (the default with `createPubSubBus`/`createShardedBus` from `svelte-adapter-uws-extensions`). For sharded source topics where each worker sees a partition rather than the full firehose, per-worker state diverges and per-window publishes will be inconsistent across instances. A `configureAggregate({ leader })` hook may land later (symmetric to `configureCron({ leader })`); for now, prefer fanout-to-every-worker source topics for windowed aggregates.
+Ordinary aggregate outputs relay by default, including to workers that follow only the output. Use `relayOutput: false` only when every serving worker folds the same ordered source events from equivalent starting state. Those workers publish only to local subscribers and watchers. Slides that leave the combined value unchanged publish nothing. See [aggregate cluster delivery](docs/0.6-upgrade.md#aggregate-cluster-delivery) for snapshot and rollout requirements.
 
 #### Capacity bound
 

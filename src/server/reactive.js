@@ -145,13 +145,9 @@ export function _warnAggregateWindowFailure(entry, err, what = 'publish') {
 const LOCAL_UNSEQUENCED = Object.freeze({ seq: false, relay: false });
 
 /**
- * One-shot local-only guard for aggregate output publications. Every replica
- * folds the relayed source topic locally and runs its own window timers, so
- * publishing aggregate outputs through the wrapped platform's local delivery
- * seam delivers once to local subscribers and local reactive watchers without
- * re-relaying duplicate copies across the cluster bus. Keyed by both the
- * wrap target and topic so a synchronous downstream effect or user publish
- * inside `fireWatchers` still relays normally.
+ * One-shot guard for an aggregate that explicitly publishes its output
+ * locally. Keyed by both the wrap target and topic so a synchronous downstream
+ * effect or user publish inside `fireWatchers` still relays normally.
  * @type {any}
  */
 let _localOnlyTarget = null;
@@ -159,18 +155,24 @@ let _localOnlyTarget = null;
 let _localOnlyTopic = null;
 
 /**
- * Publish an aggregate output topic to local subscribers and local reactive
- * watchers without re-relaying onto the cluster bus or sibling workers.
- * Preserves post-wrap `platform.publish` wrappers/spies and falls back
- * transparently on unwrapped mock platforms.
+ * Ordinary output uses the configured bus or native worker relay. Bypass
+ * those only when the declaration requires every serving worker to fold
+ * the same source, and keep local watchers on that path.
  *
  * @param {any} platform
+ * @param {any} entry
  * @param {string} topic
  * @param {string} event
  * @param {any} data
  */
-function _publishAggregateOutput(platform, topic, event, data) {
+function _publishAggregateOutput(platform, entry, topic, event, data) {
 	if (!platform) return;
+	if (entry.relayOutput === false) return _publishLocalAggregateOutput(platform, topic, event, data);
+	return _platformPublish(platform, topic, event, data, UNSEQUENCED);
+}
+
+/** @param {any} platform @param {string} topic @param {string} event @param {any} data */
+function _publishLocalAggregateOutput(platform, topic, event, data) {
 	const prevTarget = _localOnlyTarget;
 	const prevTopic = _localOnlyTopic;
 	_localOnlyTarget = _resolveWrapTarget(platform);
@@ -208,7 +210,7 @@ export function _publishWindow(entry, win, platform = state.cronPlatform, precom
 	if (!gated.publish) return; // below k: hold the last published value
 	const wire = _redactOrDrop(win.outputTopic, gated.value);
 	if (wire === REDACT_DROP || generation !== entry._generation) return;
-	_publishAggregateOutput(platform, win.outputTopic, 'set', wire);
+	_publishAggregateOutput(platform, entry, win.outputTopic, 'set', wire);
 }
 
 /**
@@ -874,10 +876,10 @@ function _wrapPlatformPublish(platform) {
 							winRef.timer = setTimer(() => {
 								winRef.timer = null;
 								if (generation !== entry._generation) return;
-								_publishAggregateOutput(platform, winRef.outputTopic, 'set', computed);
+								_publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed);
 							}, winRef.debounce);
 						} else {
-							_publishAggregateOutput(platform, winRef.outputTopic, 'set', computed);
+							_publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed);
 						}
 					}
 					continue;
@@ -914,10 +916,10 @@ function _wrapPlatformPublish(platform) {
 					entry.timer = setTimer(() => {
 						entry.timer = null;
 						if (generation !== entry._generation) return;
-						_publishAggregateOutput(platform, entry.topic, 'set', computed);
+						_publishAggregateOutput(platform, entry, entry.topic, 'set', computed);
 					}, entry.debounce);
 				} else {
-					_publishAggregateOutput(platform, entry.topic, 'set', computed);
+					_publishAggregateOutput(platform, entry, entry.topic, 'set', computed);
 				}
 			}
 		}
@@ -1324,11 +1326,12 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 				holder._lastWire = clean;
 				const topic = holder.outputTopic || entry.topic;
 				// A reset emits the clean initial value even below k, so clients
-				// discard the previously held value containing erased input.
+				// discard the previously held value containing erased input. Only
+				// this worker's reset has completed, so do not replace peer output.
 				const wire = _redactOrDrop(topic, clean);
 				if (wire === REDACT_DROP) throw new Error('Aggregate erasure reset was dropped by redaction');
 				if (entry._generation !== generation) throw new Error('Aggregate reset was superseded');
-				if (platform) _publishAggregateOutput(platform, topic, 'set', wire);
+				if (platform) _publishLocalAggregateOutput(platform, topic, 'set', wire);
 				count++;
 				holders?.done.add(keyOf(entry, holder));
 				holders?.failed.delete(keyOf(entry, holder));

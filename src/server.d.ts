@@ -3115,6 +3115,12 @@ export namespace live {
 			 * Per-window override available via `WindowSpec.debounce`.
 			 */
 			debounce?: number;
+			/**
+			 * Relay computed output through the configured bus or native worker relay
+			 * (default true). Set false only if every serving worker folds the same
+			 * complete source history and publishes its own local result.
+			 */
+			relayOutput?: boolean;
 			/** Called after a client successfully attaches to an aggregate output. */
 			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
 			/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */

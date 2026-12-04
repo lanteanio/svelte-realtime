@@ -330,24 +330,23 @@ export const _effectRegister = function effect(sources, fn, options) {
  *   on each publish; built-in helpers `combineSum`, `combineCounts`,
  *   `combineMax`, `combineMin`, `combineMerge` cover the common shapes.
  *
- * **Cluster mode (important).** Today's aggregate runs on every worker
- * fed by the source topic via the adapter's cluster bus. State converges
- * across workers as long as the source topic fans out to every worker
- * (the default). Sharded source topics (where each worker sees a
- * partition rather than the full firehose) will produce divergent
- * per-worker state and inconsistent per-window publishes. For sharded
- * sources, layer a leader gate later (symmetric to `configureCron({
- * leader })`) - not yet shipped.
+ * Output relays by default so workers that do not fold the source can deliver
+ * it. Set `relayOutput: false` only when every serving worker folds the same
+ * source history and can deliver its own aggregate output.
  *
  * @param {string} source - Topic to watch for events
  * @param {Record<string, { init?: () => any, reduce?: (acc: any, event: string, data: any) => any, compute?: (state: any) => any, combine?: (...buckets: any[]) => any }>} reducers
- * @param {{ topic: string, snapshot?: () => Promise<any>, snapshots?: Record<string, () => Promise<any>>, debounce?: number, windows?: Record<string, any>, forget?: 'reset' | 'retain' }} options
+ * @param {{ topic: string, snapshot?: () => Promise<any>, snapshots?: Record<string, () => Promise<any>>, debounce?: number, relayOutput?: boolean, windows?: Record<string, any>, forget?: 'reset' | 'retain' }} options
  * @returns {Function}
  */
 export const _aggregateRegister = function aggregate(source, reducers, options) {
 	const topic = options.topic;
 	const debounce = options?.debounce || 0;
 	const windowsSpec = options?.windows || null;
+	if (options.relayOutput !== undefined && typeof options.relayOutput !== 'boolean') {
+		throw new TypeError('[svelte-realtime] live.aggregate: relayOutput must be a boolean');
+	}
+	const relayOutput = options.relayOutput !== false;
 	// k-anonymity + aggregate-noise config; validated + normalized here so a
 	// bad shape throws at declaration, not on the first publish. null when absent.
 	const privacy = _normalizeAggregatePrivacy(options?.privacy, topic);
@@ -385,6 +384,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 		/** @type {any} */ (root).__aggregateWindows = windowsSpec;
 		/** @type {any} */ (root).__aggregateWindowKeys = windowKeys;
 		/** @type {any} */ (root).__aggregatePrivacy = privacy;
+		/** @type {any} */ (root).__aggregateRelayOutput = relayOutput;
 
 		// Build per-window stream functions. Each is registered separately
 		// via the Vite plugin's per-window registry lines and exposed on
@@ -459,6 +459,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	/** @type {any} */ (initFn).__aggregateSnapshot = options?.snapshot || null;
 	/** @type {any} */ (initFn).__aggregateDebounce = debounce;
 	/** @type {any} */ (initFn).__aggregatePrivacy = privacy;
+	/** @type {any} */ (initFn).__aggregateRelayOutput = relayOutput;
 	/** @type {any} */ (initFn).__onSubscribeSuccess = options?.onSubscribe;
 	/** @type {any} */ (initFn).__onUnsubscribePublic = options?.onUnsubscribe;
 	return initFn;

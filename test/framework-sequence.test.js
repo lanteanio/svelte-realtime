@@ -149,12 +149,12 @@ describe('framework-owned publishes declare no sequence', () => {
 			setCronPlatform(platform);
 			platform.publish('seq:src', 'add', {}, { seq: false });
 			await vi.advanceTimersByTimeAsync(debounce);
-			expect(optionsFor(platform, 'seq:agg')).toEqual([{ seq: false, relay: false }]);
-			expect(optionsFor(platform, 'seq:win:m')).toEqual([{ seq: false, relay: false }]);
+			expect(optionsFor(platform, 'seq:agg')).toEqual([{ seq: false }]);
+			expect(optionsFor(platform, 'seq:win:m')).toEqual([{ seq: false }]);
 			// The window boundary publishes from its own timer.
 			await vi.advanceTimersByTimeAsync(60_000);
 			expect(optionsFor(platform, 'seq:win:m').length).toBeGreaterThan(1);
-			expect(optionsFor(platform, 'seq:win:m').every(o => o?.seq === false && o?.relay === false)).toBe(true);
+			expect(optionsFor(platform, 'seq:win:m').every(o => o?.seq === false && o?.relay === undefined)).toBe(true);
 		});
 	}
 
@@ -169,7 +169,7 @@ describe('framework-owned publishes declare no sequence', () => {
 			platform.publish('seq:people', 'added', { id: 'alice' }, { seq: false });
 			await live.forget('alice', { tenantId: null });
 			expect(platform.published.filter(p => p.topic === 'seq:erase').map(p => [p.data, p.options]))
-				.toEqual([[{ users: { alice: true } }, { seq: false, relay: false }], [{ users: {} }, { seq: false, relay: false }]]);
+				.toEqual([[{ users: { alice: true } }, { seq: false }], [{ users: {} }, { seq: false, relay: false }]]);
 		} finally {
 			_resetForget();
 		}

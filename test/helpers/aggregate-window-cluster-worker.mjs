@@ -1,4 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
+import { createScheduler, createSeededRng } from 'svelte-adapter-uws/sim';
+import { setRuntimeEnv } from '../../src/shared/runtime.js';
 import {
 	live,
 	realtime,
@@ -11,6 +13,9 @@ import {
 
 const { replicaId, slideMs, durationMs, tumblingAnchor } = workerData;
 const localFrames = [];
+const scheduler = createScheduler({ startEpoch: tumblingAnchor });
+const runtime = scheduler.buildEnv(createSeededRng('aggregate-replica-' + replicaId));
+setRuntimeEnv(runtime);
 
 // Mock local uWS platform for this replica: records every local subscriber
 // broadcast (both local-origin and cluster-inbound).
@@ -49,6 +54,7 @@ const agg = live.aggregate('events:view', {
 	}
 }, {
 	topic: 'demos:topk',
+	relayOutput: false,
 	forget: 'retain',
 	windows: {
 		lifetime: { type: 'lifetime' },
@@ -62,7 +68,7 @@ const hooks = realtime({ bus, authorizeWireSubscribe: false });
 hooks.init({ platform });
 bus.activate(platform);
 
-parentPort.on('message', msg => {
+parentPort.on('message', async msg => {
 	if (msg.type === 'relay') {
 		activePlatform?.publish(msg.topic, msg.event, msg.data, { relay: false });
 		return;
@@ -73,6 +79,13 @@ parentPort.on('message', msg => {
 		return;
 	}
 	if (msg.type === 'snapshot') {
+		parentPort.postMessage({ type: 'snapshot', id: msg.id, frames: localFrames.slice() });
+		return;
+	}
+	if (msg.type === 'advance') {
+		// A refed checkpoint drives the otherwise unrefed window timers.
+		runtime.timers.set(() => {}, msg.ms);
+		await scheduler.run();
 		parentPort.postMessage({ type: 'snapshot', id: msg.id, frames: localFrames.slice() });
 		return;
 	}
