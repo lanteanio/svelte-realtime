@@ -10,7 +10,7 @@ import { _resolveTenantTopic, _stripTenantTopic } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
-import { DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from '../shared/doc-refusal.js';
+import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from '../shared/doc-refusal.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); crdt registration reaches it through this, set at init.
@@ -456,7 +456,6 @@ function _mergeAndFanOut(rec, topic, bytes, persisting = false) {
 }
 
 const NEVER_ABORTED = new AbortController().signal;
-const DEFAULT_MAX_UPDATE_BYTES = 262144;
 const DEFAULT_MAX_DOCUMENT_BYTES = 1048576;
 
 /** @param {string} code @param {number} [limit] @param {number} [actual] */
@@ -534,7 +533,7 @@ export function _crdtRegister(kind, config) {
 	}
 	const requiresDocumentBudget = config.maxUpdateBytes !== undefined || config.maxDocumentBytes !== undefined;
 	const maxDocumentBytes = config.maxDocumentBytes ?? DEFAULT_MAX_DOCUMENT_BYTES;
-	const maxUpdateBytes = config.maxUpdateBytes ?? Math.min(DEFAULT_MAX_UPDATE_BYTES, maxDocumentBytes);
+	const maxUpdateBytes = config.maxUpdateBytes ?? Math.min(DEFAULT_DOC_UPDATE_BYTES, maxDocumentBytes);
 	const guard = config.guard;
 	const argCount = config.topicArgs !== undefined
 		? config.topicArgs
@@ -909,10 +908,13 @@ export function _crdtRegister(kind, config) {
 					_crdtSync.requestSync(rec.key, name, sv === null ? [] : Array.from(sv));
 				}
 			}
+			const frameBytes = ctx.platform?.maxPayloadLength;
 			// Direct callers return the exchange; finally releases their temporary reference.
 			return {
 				topic: name,
 				access,
+				maxUpdateBytes: rec.maxUpdateBytes,
+				maxFrameBytes: Number.isSafeInteger(frameBytes) && frameBytes > 0 ? frameBytes : DEFAULT_DOC_FRAME_BYTES,
 				t: wallEpoch(),
 				diff: diff === null ? [] : Array.from(diff),
 				sv: sv === null ? [] : Array.from(sv)

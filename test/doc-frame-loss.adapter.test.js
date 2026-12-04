@@ -54,6 +54,7 @@ async function until(check, what) {
 /** A document update frame on its way to the reader: binary, or the JSON fallback. */
 const isDocFrame = (event) => typeof event.data !== 'string' || (frameTopic(event) || '').startsWith('__crdt:');
 
+const testFrameBytes = 1024;
 let server, conn, runes;
 let docSeq = 0;
 const writers = [];
@@ -62,7 +63,7 @@ const views = [];
 beforeAll(async () => {
 	_resetCrdt();
 	runes = await loadDocRunes();
-	server = await createTestServer({ handler: realtime() });
+	server = await createTestServer({ handler: realtime(), maxPayloadLength: testFrameBytes });
 	conn = connect({ url: server.wsUrl });
 });
 
@@ -100,18 +101,23 @@ async function mount(base, reconcileIntervalMs) {
 	const call = __rpc(base + '/__doc/sync');
 	let answered = 0;
 	const sync = (sv, mountId) => call(sv, mountId).finally(() => { answered++; });
-	const update = __rpc(base + '/__doc/update');
+	const updatePath = base + '/__doc/update';
+	const update = __rpc(updatePath);
 	const close = __rpc(base + '/__doc/close');
-	const view = runes._acquireDoc(base, 'map', (bindMount) => {
+	const view = runes._acquireDoc(base, 'map', (bindMount, sendUpdate) => {
 		let mountId;
 		return createCrdtChannel({
 			reconcileIntervalMs,
 			transport: {
-				sendUpdate: (bytes) => update.send(bytes, mountId),
+				sendUpdate: (bytes) => sendUpdate(updatePath, [], bytes, mountId, (...args) => {
+					// Keep the test local if a regression hands us an oversized send.
+					expect(Buffer.byteLength(JSON.stringify({ rpc: updatePath, args }))).toBeLessThanOrEqual(testFrameBytes);
+					update.send(...args);
+				}),
 				sync: async (sv, id) => {
 					mountId = id;
 					const reply = await sync(sv, id);
-					bindMount(reply?.topic, id);
+					bindMount(reply?.topic, id, reply);
 					return reply;
 				},
 				close: (id) => close.send(id)
@@ -173,13 +179,60 @@ function loseNext(synced) {
 }
 
 describe('document authority byte budgets', () => {
-	it('preserves accepted edits, discards refused optimistic edits, and does not reconnect', async () => {
+	it.each(['online', 'offline'])('recovers locally from a default-declaration %s edit over the negotiated frame limit', async (mode) => {
+		let snapshot = null;
+		const base = declare({ guard: () => true, persist: {
+			load: () => snapshot,
+			store: (_topic, bytes) => { snapshot = bytes; }
+		} });
+		const { view, synced } = await mount(base, 0);
+		const sync = __rpc(base + '/__doc/sync');
+		const updatePath = base + '/__doc/update';
+		view.set('accepted', 'first');
+		const baseline = await sync([], 2);
+		expect(baseline).toMatchObject({ maxUpdateBytes: 262144, maxFrameBytes: testFrameBytes });
+
+		const editCount = () => lossy.link.sent.filter(frame => frame.rpc === updatePath).length;
+		const accepted = editCount();
+		const sockets = lossy.link.sockets.length;
+		const offline = mode === 'offline';
+		if (offline) conn.simulateOffline();
+		view.set('draft', 'é'.repeat(220));
+		view.set('dependent', 'second edit');
+		expect(editCount()).toBe(accepted);
+		if (offline) {
+			await until(() => snapshot !== null, 'the accepted document to persist after disconnect');
+			conn.resumeOnline();
+		}
+
+		await until(() => view.lastRefusal?.code === 'UPDATE_TOO_LARGE' && view.synced, 'replacement after local frame refusal');
+		expect(view.lastRefusal).toMatchObject({
+			message: expect.stringContaining('WebSocket frame byte limit'),
+			params: { limit: testFrameBytes, actual: expect.any(Number) }
+		});
+		expect(view.lastRefusal.params.actual).toBeGreaterThan(testFrameBytes);
+		expect(view.toJSON()).toEqual({ accepted: 'first' });
+		expect(editCount()).toBe(accepted);
+		expect(lossy.link.sockets.length).toBe(sockets + (offline ? 1 : 0));
+		expect(synced()).toBe(offline ? 3 : 2);
+		view.set('later', true);
+		expect(editCount()).toBe(accepted + 1);
+		const final = await sync([], 2);
+		const doc = new Y.Doc();
+		try {
+			Y.applyUpdate(doc, Uint8Array.from(final.diff));
+			expect(doc.getMap('root').toJSON()).toEqual({ accepted: 'first', later: true });
+		} finally { doc.destroy(); }
+	});
+
+	it.skipIf(replica.features?.documentBudget === true)('refuses configurable budgets on an older authority', async () => {
+		const base = declare({ maxUpdateBytes: 128, maxDocumentBytes: 256 });
+		await expect(__rpc(base + '/__doc/sync')([], 1)).rejects.toMatchObject({ code: 'INTERNAL' });
+	});
+
+	it.runIf(replica.features?.documentBudget === true)('discards optimistic edits refused by the update or retained-state budget', async () => {
 		const base = declare({ maxUpdateBytes: 128, maxDocumentBytes: 128 });
 		const sync = __rpc(base + '/__doc/sync');
-		if (replica.features?.documentBudget !== true) {
-			await expect(sync([], 1)).rejects.toMatchObject({ code: 'INTERNAL' });
-			return;
-		}
 		const { view, synced } = await mount(base, 0);
 		const committed = 'a'.repeat(65);
 		view.set('committed', committed);
@@ -208,7 +261,7 @@ describe('document authority byte budgets', () => {
 		expect(view.toJSON()).toEqual({ committed, later: 1 });
 	});
 
-	it('loads trusted snapshots against the document ceiling instead of the update ceiling', async () => {
+	it.runIf(replica.features?.documentBudget === true)('loads trusted snapshots against the document ceiling instead of the update ceiling', async () => {
 		const doc = new Y.Doc();
 		doc.getMap('root').set('persisted', 'p'.repeat(85));
 		const snapshot = Y.encodeStateAsUpdate(doc);
@@ -220,10 +273,6 @@ describe('document authority byte budgets', () => {
 		const persist = { load: async () => snapshot, store };
 		const admissible = declare({ maxUpdateBytes: 32, maxDocumentBytes: 256, persist });
 		const refused = declare({ maxUpdateBytes: 32, maxDocumentBytes: 64, persist });
-		if (replica.features?.documentBudget !== true) {
-			await expect(__rpc(admissible + '/__doc/sync')([], 3)).rejects.toMatchObject({ code: 'INTERNAL' });
-			return;
-		}
 		const { view } = await mount(admissible, 0);
 		expect(view.get('persisted')).toBe('p'.repeat(85));
 		await expect(__rpc(refused + '/__doc/sync')([], 3)).rejects.toMatchObject({

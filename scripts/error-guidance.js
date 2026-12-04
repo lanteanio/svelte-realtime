@@ -294,10 +294,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Inspect the raw reply frame in the browser network panel and check the server version. Make sure every error reply includes a code, by throwing a LiveError in handlers.'
 	}),
 	UPDATE_TOO_LARGE: Object.freeze({
-		cause: 'A client document update exceeds the declaration maxUpdateBytes.',
-		consequence: 'The server refuses the update before allocating a byte copy or mutating the document. RPC callers receive UPDATE_TOO_LARGE.',
+		cause: 'An update exceeds the document update budget or its encoded RPC exceeds the adapter WebSocket payload limit.',
+		consequence: 'The client refuses updates beyond either limit before sending. The server independently checks the update byte budget before copying or applying bytes.',
 		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
-		nextAction: 'Send a smaller transaction or raise maxUpdateBytes when the expected edits justify the extra capacity.'
+		nextAction: 'Send a smaller transaction. When larger edits are intentional, configure the applicable update or WebSocket payload limit.'
 	}),
 	VALIDATION: Object.freeze({
 		cause: 'Arguments fail a `live.validated` or stream-args schema, or a server API is misused: invalid `live.push` or `live.notify` targets or options, alarm, tenant, `ctx.publish` jitter, `ctx.compensate` or `live.breaker` configuration.',

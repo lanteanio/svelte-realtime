@@ -226,6 +226,7 @@ describe('live.doc sync', () => {
 		const res = await call(ws, platform, name + '/board/__doc/sync', ['r1', [0]]);
 		expect(res.ok).toBe(true);
 		expect(res.data.topic).toBe(topic('r1'));
+		expect(res.data).toMatchObject({ maxUpdateBytes: 262144, maxFrameBytes: 1048576 });
 		expect(typeof res.data.t).toBe('number');
 		expect(res.data.access).toEqual({ read: true, write: true, comment: true });
 		expect(res.data.diff).toEqual([1, 2, 3]);
@@ -392,6 +393,25 @@ describe('live.doc update path', () => {
 		expect(pub.event).toBe('crdt');
 		expect(pub.data).toEqual({ op: 'update', bytes: [5, 6, 7] });
 		expect(pub.options.excludeWs).toBe(ws);
+	});
+
+	it('refuses an update above the default server budget before reading or copying its bytes', async () => {
+		const { name, board, topic } = declareBoard();
+		const ws = mockWs({ id: 'editor' });
+		const platform = wirePlatform();
+		await call(ws, platform, name + '/board/__doc/sync', ['r1', [], 1]);
+
+		const bytes = new Array(262145);
+		const readByte = vi.fn(() => 0);
+		Object.defineProperty(bytes, 0, { get: readByte });
+		await expect(board.__docUpdate({ ws, platform }, 'r1', bytes, 1)).rejects.toMatchObject({
+			code: 'UPDATE_TOO_LARGE', params: { limit: 262144, actual: 262145 }
+		});
+		expect(readByte).not.toHaveBeenCalled();
+		expect(rt.calls.apply).toHaveLength(0);
+		expect(platform.wirePublished).toHaveLength(0);
+		expect(platform.sent.some(packet => packet.event === 'document-refusal' &&
+			packet.data.topic === topic('r1') && packet.data.mountId === 1)).toBe(true);
 	});
 
 	it('checks the raw update length before handing an array to the authority', async () => {
@@ -1180,8 +1200,8 @@ describe('live.doc vite integration', () => {
 		expect(code).toContain('map(...args)');
 		expect(code).toContain('array(...args)');
 		// updates ride the reliable no-reply send, never the volatile drop tier
-		expect(code).toContain('_update.send(...args, bytes, mountId)');
-		expect(code).toContain('bindMount(reply?.topic, id)');
+		expect(code).toContain('roomArgs, bytes, mountId, board._update.send)');
+		expect(code).toContain('bindMount(reply?.topic, id, reply)');
 		expect(code).not.toContain('_update.fireAndForget');
 	});
 

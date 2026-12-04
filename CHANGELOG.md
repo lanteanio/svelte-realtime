@@ -342,7 +342,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Subscriber-dependent pipes on fixed-source derived streams now throw `VALIDATION`.
   - **Detail:** [Fixed engineering detail](#fixed).
 
-- **Fixed: collaborative document byte limits.** Document declarations can set separate ceilings for incoming client updates and retained document state, and an optimistic replica reloads the accepted state after a size refusal, leaving other subscribers on their existing replicas and preserving the typed reason for the application.
+- **Fixed: collaborative document byte limits.** The client checks each update against the document budget and the encoded WebSocket payload limit before sending, including pending edits on reconnect, so the affected replica can reload accepted state on the same connection and expose the typed refusal in `lastRefusal`.
   - **Affects:** Applications using `live.doc()`, `live.map()`, and `live.array()`.
   - **Action:** Set `maxUpdateBytes` and `maxDocumentBytes` when the defaults need adjustment and use `lastRefusal` to show a rejected edit.
   - **Requires:** An adapter CRDT authority with `features.documentBudget` to enforce retained state and configure either limit.

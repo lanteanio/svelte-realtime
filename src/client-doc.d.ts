@@ -32,7 +32,7 @@ declare class DocView {
 	readonly access: DocAccess | null;
 	/** True when the guard granted read but not write (disable inputs up front). */
 	readonly readOnly: boolean;
-	/** The most recent edit refused by the document authority, if any. */
+	/** The most recent edit refused locally or by the document authority, if any. */
 	readonly lastRefusal: DocRefusal | null;
 	/** Re-run the sync exchange now (also runs on every reconnect). */
 	resync(): void;
@@ -121,7 +121,10 @@ export class DocHandle extends DocView {
 export function _acquireDoc(
 	cacheKey: string,
 	kind: 'doc' | 'map' | 'array',
-	makeChannel: (bindMount: (topic: string, mountId: number) => void) => unknown,
+	makeChannel: (
+		bindMount: (topic: string, mountId: number, limits?: { maxUpdateBytes?: number; maxFrameBytes?: number }) => void,
+		sendUpdate: (path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void
+	) => unknown,
 	status?: Readable<string>
 ): DocHandle | DocMap | DocList;
 

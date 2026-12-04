@@ -27,9 +27,47 @@ import { SvelteMap } from 'svelte/reactivity';
 import { on } from 'svelte-adapter-uws/client';
 import { _setCrdtDegraded } from './client/health.js';
 import { microtask } from './client-runtime.js';
-import { DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from './shared/doc-refusal.js';
+import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from './shared/doc-refusal.js';
 
-/** @typedef {(topic: string, mountId: number) => void} BindDocMount */
+/** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number }} DocSendLimits */
+/** @typedef {{ code: 'UPDATE_TOO_LARGE' | 'DOCUMENT_TOO_LARGE' | 'MALFORMED_UPDATE', message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
+/** @typedef {(topic: string, mountId: number, limits?: DocSendLimits) => void} BindDocMount */
+/** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
+const frameEncoder = new TextEncoder();
+
+/**
+ * Check the same JSON envelope that the adapter sends. The header includes
+ * UTF-8 room arguments and the empty byte array's brackets. Only inspect the
+ * individual decimal widths when a worst-case byte count can exceed the cap.
+ * @param {string} path
+ * @param {any[]} roomArgs
+ * @param {number[]} bytes
+ * @param {number} mountId
+ * @param {DocSendLimits | undefined} limits
+ * @returns {DocRefusal | null}
+ */
+function _docUpdateRefusal(path, roomArgs, bytes, mountId, limits) {
+	const updateBudget = limits?.maxUpdateBytes;
+	const maxUpdateBytes = typeof updateBudget === 'number' && Number.isSafeInteger(updateBudget) && updateBudget > 0 ? updateBudget : DEFAULT_DOC_UPDATE_BYTES;
+	if (bytes.length > maxUpdateBytes) {
+		return {
+			code: 'UPDATE_TOO_LARGE', message: 'Document update exceeds its byte limit',
+			params: { limit: maxUpdateBytes, actual: bytes.length }
+		};
+	}
+	const frameBudget = limits?.maxFrameBytes;
+	const maxFrameBytes = typeof frameBudget === 'number' && Number.isSafeInteger(frameBudget) && frameBudget > 0 ? frameBudget : DEFAULT_DOC_FRAME_BYTES;
+	const header = frameEncoder.encode(JSON.stringify({ rpc: path, args: [...roomArgs, [], mountId] })).byteLength;
+	const separators = Math.max(0, bytes.length - 1);
+	if (header + separators + bytes.length * 3 <= maxFrameBytes) return null;
+	let actual = header + separators;
+	for (const byte of bytes) actual += byte < 10 ? 1 : byte < 100 ? 2 : 3;
+	if (actual <= maxFrameBytes) return null;
+	return {
+		code: 'UPDATE_TOO_LARGE', message: 'Document update exceeds the WebSocket frame byte limit',
+		params: { limit: maxFrameBytes, actual }
+	};
+}
 
 /**
  * Build a rune holder outside the reaction that asked for it. A `$state`
@@ -78,7 +116,7 @@ class SharedDoc {
 	/** @type {{ read: boolean, write: boolean, comment: boolean } | null} */
 	access = $state(null);
 	status = $state('idle');
-	/** @type {import('./client-doc.js').DocRefusal | null} */
+	/** @type {DocRefusal | null} */
 	lastRefusal = $state(null);
 	/** @type {Map<string, { kind: 'map' | 'array' | 'text', name: string, facet: any, holder: any, off: () => void }>} */
 	#containers = new Map();
@@ -86,9 +124,9 @@ class SharedDoc {
 	#unsubs = [];
 	#healthFlagged = false;
 	#destroyed = false;
-	/** @type {(bindMount: BindDocMount) => any} */
+	/** @type {(bindMount: BindDocMount, sendUpdate: SendDocUpdate) => any} */
 	#makeChannel;
-	/** @type {{topic: string, id: number} | null} */
+	/** @type {{ topic: string, id: number, limits?: DocSendLimits } | null} */
 	#mount = null;
 	/** @type {(() => void) | null} */
 	#offRefusal = null;
@@ -96,7 +134,7 @@ class SharedDoc {
 	#resetQueued = false;
 
 	/**
-	 * @param {(bindMount: BindDocMount) => any} makeChannel
+	 * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate) => any} makeChannel
 	 * @param {import('svelte/store').Readable<string> | undefined} status
 	 */
 	constructor(makeChannel, status) {
@@ -109,10 +147,18 @@ class SharedDoc {
 
 	#startChannel() {
 		const generation = ++this.#generation;
-		this.channel = this.#makeChannel((topic, id) => {
+		this.channel = this.#makeChannel((topic, id, limits) => {
 			if (this.#destroyed || generation !== this.#generation || typeof topic !== 'string') return;
-			this.#mount = { topic, id };
+			this.#mount = { topic, id, limits: { maxUpdateBytes: limits?.maxUpdateBytes, maxFrameBytes: limits?.maxFrameBytes } };
 			this.#listenForRefusal();
+		}, (path, roomArgs, bytes, id, send) => {
+			if (this.#destroyed || this.#resetQueued || generation !== this.#generation) return;
+			const refusal = _docUpdateRefusal(path, roomArgs, bytes, id, this.#mount?.limits);
+			if (refusal !== null) {
+				this.#queueRefusal(refusal, generation);
+				return;
+			}
+			send(...roomArgs, bytes, id);
 		});
 		this.channel.onState(({ synced, degraded, access }) => {
 			if (this.#destroyed || generation !== this.#generation) return;
@@ -134,17 +180,22 @@ class SharedDoc {
 			if (initial || this.#destroyed || this.#resetQueued || event?.event !== DOC_REFUSAL_EVENT ||
 				!this.#mount || refusal?.topic !== this.#mount.topic || refusal.mountId !== this.#mount.id ||
 				!isDocRefusal(refusal.code) || typeof refusal.message !== 'string') return;
-			this.#resetQueued = true;
-			const generation = this.#generation;
-			microtask(() => {
-				this.#resetQueued = false;
-				if (this.#destroyed || this.#generation !== generation ||
-					this.#mount?.topic !== refusal.topic || this.#mount?.id !== refusal.mountId) return;
-				this.lastRefusal = { code: refusal.code, message: refusal.message, params: refusal.params };
-				this.#resetReplica();
-			});
+			this.#queueRefusal(refusal, this.#generation);
 		});
 		initial = false;
+	}
+
+	/** @param {DocRefusal} refusal @param {number} generation */
+	#queueRefusal(refusal, generation) {
+		this.#resetQueued = true;
+		const mount = this.#mount;
+		microtask(() => {
+			this.#resetQueued = false;
+			if (this.#destroyed || this.#generation !== generation || (mount !== null &&
+				(this.#mount?.topic !== mount.topic || this.#mount?.id !== mount.id))) return;
+			this.lastRefusal = { code: refusal.code, message: refusal.message, params: refusal.params };
+			this.#resetReplica();
+		});
 	}
 
 	#resetReplica() {
@@ -565,7 +616,7 @@ export function _resetDocCache() {
  *
  * @param {string} cacheKey - export path + serialized room args
  * @param {'doc' | 'map' | 'array'} kind
- * @param {(bindMount: BindDocMount) => any} makeChannel
+ * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate) => any} makeChannel
  * @param {import('svelte/store').Readable<string>} [status]
  * @internal
  */

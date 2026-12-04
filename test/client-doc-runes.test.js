@@ -304,4 +304,47 @@ describe('document runes: reactions that build what they read', () => {
 		stop();
 		handle.destroy();
 	});
+	it('checks the exact encoded size, drops the refused generation, and accepts a fresh one', async () => {
+		const { doc } = await loadRunes();
+		const path = 'board/chat/__doc/update';
+		const args = ['Résumé 🧪', 4];
+		const update = [0, 5, 10, 99, 100, 255];
+		const id = 77;
+		const limit = Buffer.byteLength(JSON.stringify({ rpc: path, args: [...args, update, id] }));
+		const channels = [];
+		const sent = [];
+		const transport = (...frame) => sent.push(frame);
+		const handle = doc._acquireDoc('test-encoded-budget', 'doc', (bind, send) => {
+			channels.push({ bind, send });
+			return fakeChannel();
+		});
+		try {
+			const first = channels[0];
+			first.bind('board:chat', id, { maxUpdateBytes: 16, maxFrameBytes: limit });
+			first.send(path, args, update, id, transport);
+			first.send(path, args, [...update, 0], id, transport);
+			first.send(path, args, [1], id, transport);
+			expect(sent).toEqual([[...args, update, id]]);
+
+			await flush();
+			expect(handle.lastRefusal).toEqual({
+				code: 'UPDATE_TOO_LARGE', message: expect.stringContaining('WebSocket'),
+				params: { limit, actual: limit + 2 }
+			});
+			expect(channels).toHaveLength(2);
+			first.send(path, args, [1], id, transport);
+			const next = channels[1];
+			next.bind('board:chat', id + 1, { maxUpdateBytes: 2, maxFrameBytes: limit });
+			next.send(path, args, [1, 2], id + 1, transport);
+			next.send(path, args, [1, 2, 3], id + 1, transport);
+			expect(sent).toEqual([[...args, update, id], [...args, [1, 2], id + 1]]);
+
+			await flush();
+			expect(handle.lastRefusal).toEqual({
+				code: 'UPDATE_TOO_LARGE', message: 'Document update exceeds its byte limit',
+				params: { limit: 2, actual: 3 }
+			});
+		} finally { handle.destroy(); }
+	});
+
 });

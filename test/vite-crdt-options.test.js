@@ -30,7 +30,7 @@ function channels(instance) {
 	});
 	return new Function('__rpc', 'status', '_acquireDoc', 'createCrdtChannel',
 		executable + '\nreturn [document.doc(7), dictionary.map(7), list.array(7)];')(
-		rpc, {}, (_key, _kind, create) => create(() => {}), (options) => options);
+		rpc, {}, (_key, _kind, create) => create(() => {}, (_path, args, bytes, id, send) => send(...args, bytes, id)), (options) => options);
 }
 
 describe('document reconcile configuration', () => {

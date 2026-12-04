@@ -839,10 +839,10 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 <a id="live-error-update-too-large"></a>
 ### `UPDATE_TOO_LARGE`
 
-- Cause: A client document update exceeds the declaration maxUpdateBytes.
-- Consequence: The server refuses the update before allocating a byte copy or mutating the document. RPC callers receive UPDATE_TOO_LARGE.
+- Cause: An update exceeds the document update budget or its encoded RPC exceeds the adapter WebSocket payload limit.
+- Consequence: The client refuses updates beyond either limit before sending. The server independently checks the update byte budget before copying or applying bytes.
 - Automatic recovery: The mounted writer discards the refused replica and reloads accepted state.
-- Next action: Send a smaller transaction or raise maxUpdateBytes when the expected edits justify the extra capacity.
+- Next action: Send a smaller transaction. When larger edits are intentional, configure the applicable update or WebSocket payload limit.
 - Message patterns: <code>Document update exceeds its byte limit</code>
 - Owning sources: [src/server/crdt.js](../src/server/crdt.js)
 
