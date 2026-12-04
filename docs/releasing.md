@@ -86,8 +86,11 @@ frozen source commit without becoming the artifact's source identity.
 Before tagging, require clean candidate checkouts, reconciled migration notes,
 changelogs, declarations and generated files, plus each repository's complete
 required verification lanes. Run this package's `npm run verify:release` and
-qualify the exact sibling heads together through the extensions-owned packed
-consumer. From a sibling extensions checkout with dependencies installed, run
+qualify the siblings together through the extensions-owned packed consumer.
+For a v2 adapter, use the retained tarballs described in
+[Coordinated publication and promotion](#coordinated-publication-and-promotion).
+For a v1 adapter, run the source-driven gate from a sibling extensions checkout
+with dependencies installed using
 `npm run gate:cross-repo -- --quick --require-clean --strict`. All discovered input
 checkouts must be clean; skipped required evidence fails. For isolated worktrees,
 add `--repo <absolute-path>` for each selected checkout. The default command without
@@ -121,13 +124,19 @@ There is no token fallback and no manual-dispatch publication path.
 The `verify` job has only `contents: read`. It installs locked root and fixture
 dependencies, Chromium, and checks Docker before `npm run verify:release` runs
 the unit, simulation, DevTools, scaffold, browser, chaos, lifecycle, smooth-stack
-and smoke checks. The source identity check also refuses a release whose
-scaffolder still installs another svelte-realtime version than the one being
-published. `prepublishOnly` refuses a version other than the svelte-realtime
-release the installed adapter's compatibility manifest declares, then runs the
-full check chain, and source identity is checked again afterward so test or
-lifecycle mutations cannot enter the pack. The job packs one
-retained tarball and exports its SHA-256 digest separately from the artifact.
+and smoke checks. `prepublishOnly` checks the installed adapter contract
+and runs the full check chain. The packaged v1 manifest still binds
+the exact Realtime release and peer floors. With a v2 manifest, Realtime
+checks its own version and dependency floors against the adapter's series and
+runtime facts. Source identity is checked again after verification, before
+packing one retained tarball and exporting its SHA-256 digest separately
+from the artifact.
+
+The current tag workflow still requires the scaffolder to install the release
+version. The v2 onboarding tuple tracks the latest qualified, published
+combination. Before using the tag workflow for a new v2 tuple, connect its
+verify job to the frozen joint artifacts and qualification records described
+below, and replace the scaffolder version check with that artifact evidence.
 
 The protected `publish` job alone has `id-token: write`. It installs no project
 dependencies, runs no repository scripts, compares the downloaded tarball with
@@ -270,21 +279,40 @@ matching commit cannot be recorded; investigate the publication instead.
 
 ## Coordinated publication and promotion
 
+For an adapter with a v2 compatibility manifest, follow the adapter's release
+procedure in dependency order. Freeze and pack the adapter, extensions and
+Realtime once each. Record every retained file, version and full Git commit in
+the shared `candidates.json` using the adapter's
+`scripts/train-candidates.js record` command. Run the exact tarballs together
+through the extensions-owned consumer, including clustered smooth against the
+packed extensions and demo. Retain the joint qualification report and verify
+it with the adapter's `scripts/train-candidates.js verify-qualification`
+command using that manifest and report. This checks all three tarball hashes
+and requires every reported scenario to pass with no skips. A changed
+candidate invalidates its evidence and requires a new downstream freeze.
+
 Publish immutable candidate versions in dependency order: adapter, extensions,
 then realtime. Each repository uses its own protected trusted-publisher
 identity and retains the verified tarball. Quarantine publication changes the
 `candidate` pointer, so append its observed old/new routing event alongside
 that version's immutable published row. Do not route any package to `next` or
 `latest` until every candidate exists and the complete exact-version consumer
-passes. Then record each actual pointer move immediately, and restore or clear
+passes. For v2, publish the retained files from the joint qualification and
+compare their hashes with actual npm registry metadata. The adapter's dev-side
+`docs/train-records.json` records the resulting train pairing and references the
+qualification reports once that evidence exists. Use that record to update
+the published tuple in `docs/documentation.v1.json`, the scaffolder pins and
+their generated documentation. Record each actual pointer move immediately
+and restore or clear
 the quarantine pointer to its captured prior value with a separate observation.
 
 Stable promotion requires evidence before a release version is selected:
 
 - All required static, unit, simulation, browser, real-runtime and packed
   consumer checks pass at the frozen heads on the supported platform floors.
-- The canonical compatibility row names the exact qualified package tuple,
-  native-addon spec and protocol revision exercised by the consumer.
+- The candidate manifest and qualification reports identify the exact tuple
+  and bind the archived bytes. The adapter compatibility manifest defines
+  the native-addon spec, protocol revision and supported release series.
 - The documented wire contract is frozen, with no pending incompatible change;
   mixed-version and rollback behavior passes the ecosystem
   [coordinated protocol runbook](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/operations/v1/coordinated-release.md).

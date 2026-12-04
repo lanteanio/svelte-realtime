@@ -7,6 +7,7 @@ import {
 	ADAPTER_FLOORS,
 	EXPECTED_HEADERS,
 	MANIFEST_PATH,
+	MANIFEST_V2_PATH,
 	UPGRADE_GUIDE,
 	aheadRequirements,
 	applyStatements,
@@ -32,10 +33,24 @@ import {
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-const manifestText = read(MANIFEST_PATH);
-const { rows, current } = loadManifest();
-const pkg = JSON.parse(read('package.json'));
-const adapter = JSON.parse(read('node_modules/svelte-adapter-uws/package.json'));
+// Keep the published v1 case runnable after the installed adapter moves to v2.
+const manifestText = read('test/fixtures/compatibility.v1.csv');
+const rows = parseManifest(manifestText);
+const current = currentRow(rows);
+const actualPackage = JSON.parse(read('package.json'));
+const pkg = {
+	...actualPackage,
+	version: current.realtime_version,
+	peerDependencies: { ...actualPackage.peerDependencies, 'svelte-adapter-uws': '^' + current.realtime_adapter_floor },
+	devDependencies: { ...actualPackage.devDependencies, 'svelte-adapter-uws-extensions': '^' + current.extensions_version }
+};
+const adapter = {
+	version: current.adapter_version,
+	engines: { node: current.node },
+	publishConfig: { tag: current.dist_tag },
+	optionalDependencies: { 'uWebSockets.js': current.uwebsockets }
+};
+const adapterPackagePath = 'node_modules/svelte-adapter-uws/package.json';
 const readme = read('README.md');
 const upgrade = read(UPGRADE_GUIDE);
 const firstRun = read('docs/first-run.md');
@@ -57,9 +72,12 @@ function withFixture(run) {
 		mkdirSync(join(directory, 'docs'), { recursive: true });
 		// Every top-level docs page, because documented adapter requirements are read from all of them.
 		const docs = readdirSync(join(root, 'docs')).filter((name) => name.endsWith('.md')).map((name) => 'docs/' + name);
-		for (const file of ['package.json', 'README.md', 'MIGRATION.md', ...docs, MANIFEST_PATH, 'node_modules/svelte-adapter-uws/package.json']) {
+		for (const file of ['README.md', 'MIGRATION.md', 'docs/documentation.v1.json', ...docs]) {
 			copyFileSync(new URL('../' + file, import.meta.url), join(directory, file));
 		}
+		writeFileSync(join(directory, 'package.json'), JSON.stringify(pkg));
+		writeFileSync(join(directory, MANIFEST_PATH), manifestText);
+		writeFileSync(join(directory, adapterPackagePath), JSON.stringify(adapter));
 		return run(directory, (file) => readFileSync(join(directory, file), 'utf8'), (file, text) => writeFileSync(join(directory, file), text));
 	} finally {
 		const target = resolve(directory);
@@ -364,7 +382,7 @@ describe('check-compatibility entry point', () => {
 	it('names the missing adapter manifest instead of failing with ENOENT', () => {
 		withFixture((directory) => {
 			rmSync(join(directory, MANIFEST_PATH));
-			expect(() => checkCompatibility(directory)).toThrow(/compatibility manifest is missing at node_modules\/svelte-adapter-uws\/docs\/compatibility\.v1\.csv\. Run npm ci/);
+			expect(() => checkCompatibility(directory)).toThrow(/compatibility manifest is missing\. Run npm ci/);
 		});
 	});
 
@@ -459,6 +477,75 @@ describe('check-compatibility entry point', () => {
 			expect(get('README.md')).toContain('`' + newer + '` ([docs/feature.md](./docs/feature.md))');
 			expect(() => checkCompatibility(directory)).not.toThrow();
 			expect(() => checkCompatibility(directory, { release: true })).toThrow(new RegExp('Documented features need svelte-adapter-uws [^\\n]*' + newer.replaceAll('.', '\\.') + ', beyond the manifest tuple ' + current.adapter_version.replaceAll('.', '\\.')));
+		});
+	});
+});
+
+describe('adapter v2 follower compatibility', () => {
+	function installV2(put) {
+		const version = '0.6.0-next.98';
+		const kits = ['2.70.4', '3.4.1'];
+		const header = ['schema_version', 'owner', 'current', 'channel', 'dist_tag', 'adapter_version', 'provenance', 'adapter', 'realtime', 'extensions', 'node', 'uwebsockets', 'train', 'wire_protocol', 'procedure', 'sveltekit'];
+		const v2 = rows.map((row) => row.current === 'true'
+			? { ...row, schema_version: '2', adapter_version: version, sveltekit: kits.join(' ') }
+			: { ...row, schema_version: '2' });
+		put(MANIFEST_V2_PATH, [header.join(','), ...v2.map((row) => header.map((field) => row[field]).join(','))].join('\n') + '\n');
+		const kit = '^2.0.0 || ^3.0.0';
+		const svelte = '^4.0.0 || ^5.0.0';
+		const v2Adapter = {
+			...adapter,
+			version,
+			peerDependencies: { '@sveltejs/kit': kit, svelte },
+			installTuple: {
+				schemaVersion: 2,
+				wireProtocol: 1,
+				requires: { node: current.node, '@sveltejs/kit': kit, svelte },
+				tested: { '@sveltejs/kit': kits }
+			}
+		};
+		put(adapterPackagePath, JSON.stringify(v2Adapter));
+		return v2Adapter;
+	}
+
+	it('picks v2 adapter facts and keeps the published onboarding tuple', () => {
+		withFixture((directory, get, put) => {
+			const v2Adapter = installV2(put);
+			expect(loadManifest(directory).current.adapter_version).toBe(v2Adapter.version);
+			rmSync(join(directory, MANIFEST_PATH));
+			expect(checkCompatibility(directory, { write: true }).written).toEqual([]);
+			expect(get('README.md')).toContain('npm install svelte-adapter-uws@' + current.adapter_version + ' svelte-realtime@' + current.realtime_version);
+		});
+	});
+
+	it('admits a new follower version and local floors without an adapter announcement', () => {
+		withFixture((directory, _get, put) => {
+			const v2Adapter = installV2(put);
+			const candidate = {
+				...pkg,
+				version: '0.6.0-next.93',
+				peerDependencies: { ...pkg.peerDependencies, 'svelte-adapter-uws': '^' + v2Adapter.version },
+				devDependencies: { ...pkg.devDependencies, 'svelte-adapter-uws-extensions': '^0.6.0-next.66' }
+			};
+			put('package.json', JSON.stringify(candidate));
+			expect(checkCompatibility(directory, { release: true }).current.adapter_version).toBe(v2Adapter.version);
+			for (const [invalid, detail] of [
+				[{ ...candidate, version: '0.6.0' }, 'outside the manifest realtime series'],
+				[{ ...candidate, peerDependencies: { 'svelte-adapter-uws': '^0.6.0-next.99' } }, 'must be a caret floor in 0.6.0-next that admits'],
+				[{ ...candidate, devDependencies: { 'svelte-adapter-uws-extensions': '^0.5.99' } }, 'Extensions development floor']
+			]) {
+				put('package.json', JSON.stringify(invalid));
+				expect(() => checkCompatibility(directory, { release: true })).toThrow(detail);
+			}
+		});
+	});
+
+	it('fails closed on invalid v2 facts even when v1 is installed too', () => {
+		withFixture((directory, get, put) => {
+			const v2Adapter = installV2(put);
+			put(adapterPackagePath, JSON.stringify({ ...v2Adapter, installTuple: { ...v2Adapter.installTuple, wireProtocol: 2 } }));
+			expect(() => checkCompatibility(directory)).toThrow('installTuple schema or wireProtocol differs');
+			put(MANIFEST_V2_PATH, get(MANIFEST_V2_PATH).replace('wire_protocol', 'realtime_version'));
+			expect(() => checkCompatibility(directory)).toThrow(/missing wire_protocol; unexpected realtime_version/);
 		});
 	});
 });

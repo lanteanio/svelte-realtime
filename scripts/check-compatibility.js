@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Generate and validate the documented ecosystem tuple from the compatibility
 // manifest the installed svelte-adapter-uws ships. The README table, install
-// commands and quick start pin are bounded generated blocks; the package
-// floors, Node engine, scaffolder tuple, first-run transcript and the prose
-// that restates manifest facts must agree with the manifest's current row.
+// commands and quick start pin are bounded generated blocks. The scaffolder,
+// first-run transcript and upgrade guide follow the published tuple. The
+// package floors and Node engine follow the installed adapter manifest.
 //
 // The row rules mirror the adapter's own scripts/check-compatibility.js. The
 // adapter additionally pins each published baseline row to a digest of its
@@ -11,10 +11,9 @@
 // manifest has already passed it.
 //
 // --write rewrites only the bounded README blocks and the restated facts.
-// --release additionally requires this package's version to be the realtime
-// release the manifest declares; during development the version may run
-// ahead of the published adapter, so the normal check only requires it to
-// stay inside the declared series.
+// The v1 manifest includes an exact published tuple. The v2 manifest describes
+// the adapter release and the supported series; the published onboarding tuple
+// stays pinned while the next three packages are qualified.
 import { isScriptEntry } from './script-entry.js';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -30,6 +29,8 @@ import {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export const MANIFEST_PATH = 'node_modules/svelte-adapter-uws/docs/compatibility.v1.csv';
+export const MANIFEST_V2_PATH = 'node_modules/svelte-adapter-uws/docs/compatibility.v2.csv';
+export const MANIFEST_PATHS = [MANIFEST_V2_PATH, MANIFEST_PATH];
 const ADAPTER_PACKAGE_PATH = 'node_modules/svelte-adapter-uws/package.json';
 export const EXPECTED_HEADERS = [
 	'schema_version', 'owner', 'current', 'channel', 'dist_tag', 'adapter_version', 'provenance',
@@ -38,6 +39,8 @@ export const EXPECTED_HEADERS = [
 	'sveltekit', 'realtime_adapter_floor', 'extensions_adapter_floor'
 ];
 const TRAIN_FACT_FIELDS = ['realtime_version', 'extensions_version', 'realtime_head', 'extensions_head', 'wire_protocol', 'procedure', 'sveltekit'];
+const ADAPTER_FACT_FIELDS = ['wire_protocol', 'procedure', 'sveltekit'];
+const V2_HEADERS = [...EXPECTED_HEADERS.slice(0, 13), ...ADAPTER_FACT_FIELDS];
 // The lowest exact adapter release each sibling train declares as its peer.
 // Every tagged row carries both; the untagged legacy row carries neither.
 const ADAPTER_FLOOR_FIELDS = ['realtime_adapter_floor', 'extensions_adapter_floor'];
@@ -88,20 +91,21 @@ export function nodeRequirement(range) {
 }
 
 /** Split the manifest exactly as the adapter does: trimmed lines, plain commas. */
-export function parseManifest(text) {
+export function parseManifest(text, schemaVersion = 1) {
 	if (text.trim() === '') throw new Error('Compatibility manifest is empty');
 	const lines = text.trim().split(/\r?\n/);
 	const headers = lines.shift()?.split(',') || [];
-	if (headers.length !== EXPECTED_HEADERS.length || headers.some((header, index) => header !== EXPECTED_HEADERS[index])) {
+	const expected = schemaVersion === 2 ? V2_HEADERS : EXPECTED_HEADERS;
+	if (headers.length !== expected.length || headers.some((header, index) => header !== expected[index])) {
 		const duplicates = headers.filter((header, index) => headers.indexOf(header) !== index);
-		const missing = EXPECTED_HEADERS.filter((header) => !headers.includes(header));
-		const unexpected = headers.filter((header) => !EXPECTED_HEADERS.includes(header));
+		const missing = expected.filter((header) => !headers.includes(header));
+		const unexpected = headers.filter((header) => !expected.includes(header));
 		const detail = [
 			duplicates.length && 'duplicate ' + [...new Set(duplicates)].join(', '),
 			missing.length && 'missing ' + missing.join(', '),
 			unexpected.length && 'unexpected ' + unexpected.join(', ')
 		].filter(Boolean).join('; ') || 'columns out of order';
-		throw new Error('Compatibility manifest header must be exactly ' + EXPECTED_HEADERS.join(',') + ' (' + detail + ')');
+		throw new Error('Compatibility manifest header must be exactly ' + expected.join(',') + ' (' + detail + ')');
 	}
 	return lines.map((line, index) => {
 		const values = line.split(',');
@@ -120,8 +124,10 @@ function matchesSeries(version, series) {
 }
 
 /** The adapter's manifest rules that do not need the adapter repository's own files. */
-export function validateRows(rows) {
+export function validateRows(rows, schemaVersion = 1) {
 	const errors = [];
+	const v2 = schemaVersion === 2;
+	const facts = v2 ? ADAPTER_FACT_FIELDS : TRAIN_FACT_FIELDS;
 	const channels = [...CHANNEL_TAGS.keys()];
 	if (rows.length !== channels.length) errors.push('channels must be exactly legacy, stable, prerelease');
 	const currentRows = rows.filter((row) => row.current === 'true');
@@ -132,7 +138,7 @@ export function validateRows(rows) {
 		for (const [field, value] of Object.entries(row)) {
 			if (typeof value !== 'string' || UNPRINTABLE.test(value)) errors.push(label + ': ' + field + ' must be a single printable line');
 		}
-		if (row.schema_version !== '1') errors.push(label + ': unsupported schema_version');
+		if (row.schema_version !== String(schemaVersion)) errors.push(label + ': unsupported schema_version');
 		if (row.owner !== 'svelte-adapter-uws') errors.push(label + ': owner must be svelte-adapter-uws');
 		if (row.current !== 'true' && row.current !== 'false') errors.push(label + ': current must be true or false');
 		if (row.channel !== channels[index]) errors.push('channels must be ordered legacy, stable, prerelease');
@@ -144,11 +150,11 @@ export function validateRows(rows) {
 		if (!row.dist_tag) {
 			if (row.node || row.uwebsockets || row.adapter_version || row.provenance || ADAPTER_FLOOR_FIELDS.some((field) => row[field])) errors.push(label + ': untagged legacy channel must not claim release or runtime facts');
 		} else {
-			if (!row.adapter_version || !matchesSeries(row.adapter_version, row.adapter)) errors.push(label + ': adapter release identity is outside its series');
+			if (semver.valid(row.adapter_version) !== row.adapter_version || !matchesSeries(row.adapter_version, row.adapter)) errors.push(label + ': adapter release identity is outside its series');
 			if (!validNodeRange(row.node)) errors.push(label + ': node must be a canonical single-line npm semver range');
 			if (!UWS_SPEC.test(row.uwebsockets)) errors.push(label + ': uWebSockets.js must be an exact tagged GitHub source');
 			if (row.current === 'false' && row.provenance !== 'npm:svelte-adapter-uws@' + row.adapter_version) errors.push(label + ': published baseline provenance is not pinned');
-			for (const field of ADAPTER_FLOOR_FIELDS) {
+			for (const field of v2 ? [] : ADAPTER_FLOOR_FIELDS) {
 				const floor = row[field];
 				if (semver.valid(floor) !== floor || !matchesSeries(floor, row.adapter)) errors.push(label + ': ' + field + ' must be an exact adapter release inside the series ' + row.adapter);
 				else if (semver.valid(row.adapter_version) === row.adapter_version && semver.gt(floor, row.adapter_version)) errors.push(label + ': ' + field + ' ' + floor + ' is above the row\'s adapter release ' + row.adapter_version);
@@ -156,14 +162,16 @@ export function validateRows(rows) {
 		}
 		if (!TRAIN.test(row.train)) errors.push(label + ': train must be a major.minor release train');
 		else if (!(row.adapter.startsWith(row.train + '.') || row.adapter === row.train + '.x')) errors.push(label + ': train ' + row.train + ' does not prefix the adapter series ' + row.adapter);
-		const present = TRAIN_FACT_FIELDS.filter((field) => row[field]);
-		if (present.length !== 0 && present.length !== TRAIN_FACT_FIELDS.length) errors.push(label + ': train release facts form one unit and must be all present or all empty');
-		if (row.current === 'true' && present.length !== TRAIN_FACT_FIELDS.length) errors.push(label + ': current row must record every train release fact');
-		if (present.length === TRAIN_FACT_FIELDS.length) {
-			for (const [field, series] of [['realtime_version', row.realtime], ['extensions_version', row.extensions]]) {
-				if (!matchesSeries(row[field], series)) errors.push(label + ': ' + field + ' release identity is outside its series');
+		const present = facts.filter((field) => row[field]);
+		if (present.length !== 0 && present.length !== facts.length) errors.push(label + ': train release facts form one unit and must be all present or all empty');
+		if (row.current === 'true' && present.length !== facts.length) errors.push(label + ': current row must record every train release fact');
+		if (present.length === facts.length) {
+			if (!v2) {
+				for (const [field, series] of [['realtime_version', row.realtime], ['extensions_version', row.extensions]]) {
+					if (!matchesSeries(row[field], series)) errors.push(label + ': ' + field + ' release identity is outside its series');
+				}
+				for (const field of ['realtime_head', 'extensions_head']) if (!GIT_HEAD.test(row[field])) errors.push(label + ': ' + field + ' must be a full lowercase git head');
 			}
-			for (const field of ['realtime_head', 'extensions_head']) if (!GIT_HEAD.test(row[field])) errors.push(label + ': ' + field + ' must be a full lowercase git head');
 			if (!WIRE_PROTOCOL.test(row.wire_protocol)) errors.push(label + ': wire_protocol must be a positive integer revision');
 			if (row.procedure.split(' ').some((token) => !PROCEDURE_ANCHOR.test(token))) errors.push(label + ': procedure must be space-separated docs/releasing.md anchors');
 			const kits = row.sveltekit.split(' ');
@@ -187,8 +195,8 @@ export function validateRows(rows) {
 	return errors;
 }
 
-export function currentRow(rows) {
-	const errors = validateRows(rows);
+export function currentRow(rows, schemaVersion = 1) {
+	const errors = validateRows(rows, schemaVersion);
 	if (errors.length) throw new Error('Compatibility manifest is invalid:\n' + errors.join('\n'));
 	return rows.find((row) => row.current === 'true');
 }
@@ -212,6 +220,22 @@ export function validatePackage(pkg, current, { release = false } = {}) {
 	const errors = [];
 	if (pkg.engines?.node !== current.node) errors.push('package.json engines.node ' + JSON.stringify(pkg.engines?.node) + ' differs from the manifest Node prerequisite ' + current.node);
 	const peer = pkg.peerDependencies?.['svelte-adapter-uws'];
+	if (current.schema_version === '2') {
+		const floor = typeof peer === 'string' && peer.startsWith('^') ? peer.slice(1) : '';
+		const extensions = pkg.devDependencies?.['svelte-adapter-uws-extensions'];
+		const extensionsFloor = typeof extensions === 'string' && extensions.startsWith('^') ? extensions.slice(1) : '';
+		if (semver.valid(floor) !== floor || !matchesSeries(floor, current.adapter) || !semver.satisfies(current.adapter_version, peer)) {
+			errors.push('Adapter peer ' + JSON.stringify(peer) + ' must be a caret floor in ' + current.adapter + ' that admits ' + current.adapter_version);
+		}
+		if (semver.valid(extensionsFloor) !== extensionsFloor || !matchesSeries(extensionsFloor, current.extensions)) {
+			errors.push('Extensions development floor ' + JSON.stringify(extensions) + ' must be a caret floor in ' + current.extensions);
+		}
+		const inSeries = release ? matchesSeries : inRealtimeSeries;
+		if (semver.valid(pkg.version) !== pkg.version || !inSeries(pkg.version, current.realtime)) {
+			errors.push('package version ' + pkg.version + ' is outside the manifest realtime series ' + current.realtime);
+		}
+		return errors;
+	}
 	// The row records the floor of the realtime release it pairs with, the
 	// lowest version of that release's peer range. A checkout at another
 	// version is not that release; during development the peer follows the
@@ -236,6 +260,15 @@ export function validateInstalledAdapter(adapter, current) {
 	if (adapter.optionalDependencies?.['uWebSockets.js'] !== current.uwebsockets) errors.push('Installed adapter native pin differs from the manifest uwebsockets value');
 	if (adapter.engines?.node !== current.node) errors.push('Installed adapter engines.node ' + JSON.stringify(adapter.engines?.node) + ' differs from the manifest Node prerequisite ' + current.node);
 	if (adapter.publishConfig?.tag !== current.dist_tag) errors.push('Installed adapter publishConfig.tag ' + JSON.stringify(adapter.publishConfig?.tag) + ' differs from the manifest dist tag ' + current.dist_tag);
+	if (current.schema_version === '2') {
+		const tuple = adapter.installTuple;
+		if (tuple?.schemaVersion !== 2 || !Number.isSafeInteger(tuple.wireProtocol) || String(tuple.wireProtocol) !== current.wire_protocol) errors.push('Installed adapter installTuple schema or wireProtocol differs from the v2 manifest');
+		for (const [name, range] of [['node', current.node], ['@sveltejs/kit', adapter.peerDependencies?.['@sveltejs/kit']], ['svelte', adapter.peerDependencies?.svelte]]) {
+			if (!validNodeRange(range) || tuple?.requires?.[name] !== range) errors.push('Installed adapter installTuple.requires.' + name + ' differs from its declared range');
+		}
+		const kits = tuple?.tested?.['@sveltejs/kit'];
+		if (!Array.isArray(kits) || JSON.stringify(kits) !== JSON.stringify(current.sveltekit.split(' '))) errors.push('Installed adapter tested SvelteKit versions differ from the v2 manifest');
+	}
 	return errors;
 }
 
@@ -316,8 +349,7 @@ function rowVersions(row) {
 }
 
 /** Body of the README compatibility block: the table and the install commands. */
-export function renderCompatibility(rows, ahead = []) {
-	const current = currentRow(rows);
+export function renderCompatibility(rows, ahead = [], current = currentRow(rows)) {
 	const lines = [
 		'| `svelte-adapter-uws` | `svelte-realtime` | `svelte-adapter-uws-extensions` | Notes |',
 		'| --- | --- | --- | --- |',
@@ -343,8 +375,8 @@ export function renderCompatibility(rows, ahead = []) {
 }
 
 /** Body of the Quick start block: the scaffolder command pinned to the current tuple. */
-export function renderCli(rows) {
-	const version = currentRow(rows).realtime_version;
+export function renderCli(rows, current = currentRow(rows)) {
+	const version = current.realtime_version;
 	return [
 		'```bash',
 		'npx svelte-realtime@' + version + ' my-app --template example',
@@ -374,8 +406,8 @@ export function blockBounds(text, name) {
 	return { inner: first + start.length, end: last, outerEnd: last + end.length, first };
 }
 
-export function renderReadme(readme, rows, ahead = []) {
-	const bodies = { 'compatibility-cli': renderCli(rows), compatibility: renderCompatibility(rows, ahead) };
+export function renderReadme(readme, rows, ahead = [], current = currentRow(rows)) {
+	const bodies = { 'compatibility-cli': renderCli(rows, current), compatibility: renderCompatibility(rows, ahead, current) };
 	for (const name of BLOCKS) {
 		const { inner, end } = blockBounds(readme, name);
 		readme = readme.slice(0, inner) + '\n' + bodies[name] + readme.slice(end);
@@ -437,34 +469,63 @@ export function requirementDocuments(directory, readme) {
 
 /** Read and validate the installed adapter's manifest. */
 export function loadManifest(directory = root) {
-	const path = resolve(directory, MANIFEST_PATH);
-	if (!existsSync(path)) {
-		throw new Error('The svelte-adapter-uws compatibility manifest is missing at ' + MANIFEST_PATH + '. Run npm ci so the locked adapter is installed; an adapter release without docs/compatibility.v1.csv cannot back the documented tuple.');
+	const path = MANIFEST_PATHS.find((candidate) => existsSync(resolve(directory, candidate)));
+	if (!path) {
+		throw new Error('The svelte-adapter-uws compatibility manifest is missing. Run npm ci to install the locked adapter with docs/compatibility.v1.csv or docs/compatibility.v2.csv.');
 	}
-	const rows = parseManifest(readFileSync(path, 'utf8'));
-	return { rows, current: currentRow(rows) };
+	const schemaVersion = path === MANIFEST_V2_PATH ? 2 : 1;
+	const rows = parseManifest(readText(directory, path), schemaVersion);
+	return { rows, current: currentRow(rows, schemaVersion) };
+}
+
+function publishedRows(directory, rows) {
+	const { publishedInstall } = JSON.parse(readText(directory, 'docs/documentation.v1.json'));
+	const fields = ['dist_tag', 'adapter_version', 'realtime_version', 'extensions_version', 'realtime_adapter_floor', 'node', 'uwebsockets'];
+	if (!publishedInstall || Object.keys(publishedInstall).length !== fields.length || !fields.every((field) => typeof publishedInstall[field] === 'string')) {
+		throw new Error('The documented published install tuple has invalid fields');
+	}
+	const published = rows.find((row) => row.dist_tag === publishedInstall?.dist_tag);
+	if (!published) throw new Error('The documented published install tuple has no matching compatibility channel');
+	for (const [version, series] of [['adapter_version', 'adapter'], ['realtime_version', 'realtime'], ['extensions_version', 'extensions'], ['realtime_adapter_floor', 'adapter']]) {
+		const value = publishedInstall[version];
+		if (semver.valid(value) !== value || !matchesSeries(value, published[series])) {
+			throw new Error('The documented published install tuple ' + version + ' is outside the compatibility series ' + published[series]);
+		}
+	}
+	if (!validNodeRange(publishedInstall.node) || !UWS_SPEC.test(publishedInstall.uwebsockets) || !semver.satisfies(publishedInstall.adapter_version, '^' + publishedInstall.realtime_adapter_floor)) {
+		throw new Error('The documented published install tuple has invalid runtime or adapter floor facts');
+	}
+	return rows.map((row) => row === published
+		? { ...row, ...publishedInstall, current: 'true' }
+		: { ...row, current: 'false' });
 }
 
 export function checkCompatibility(directory = root, { write = false, release = false } = {}) {
-	const { rows, current } = loadManifest(directory);
+	const { rows: installedRows, current } = loadManifest(directory);
+	const rows = current.schema_version === '2' ? publishedRows(directory, installedRows) : installedRows;
+	const published = rows.find((row) => row.current === 'true');
 	const pkg = JSON.parse(readFileSync(resolve(directory, 'package.json'), 'utf8'));
 	const adapter = JSON.parse(readFileSync(resolve(directory, ADAPTER_PACKAGE_PATH), 'utf8'));
 	const errors = [
 		...validatePackage(pkg, current, { release }),
 		...validateInstalledAdapter(adapter, current),
-		...validateScaffold(current),
-		...validateFirstRun(readText(directory, 'docs/first-run.md'), current)
+		...validateScaffold(published),
+		...validateFirstRun(readText(directory, 'docs/first-run.md'), published)
 	];
 	const readme = readText(directory, 'README.md');
-	const ahead = aheadRequirements(requirementDocuments(directory, readme), current);
-	if (release && ahead.length) errors.push('Documented features need svelte-adapter-uws ' + ahead.map(({ version }) => version).join(', ') + ', beyond the manifest tuple ' + current.adapter_version);
+	const documents = requirementDocuments(directory, readme);
+	const ahead = aheadRequirements(documents, published);
+	if (release) {
+		const releaseAhead = published === current ? ahead : aheadRequirements(documents, current);
+		if (releaseAhead.length) errors.push('Documented features need svelte-adapter-uws ' + releaseAhead.map(({ version }) => version).join(', ') + ', beyond the manifest tuple ' + current.adapter_version);
+	}
 	// Render every file before writing any, so a missing marker or statement
 	// leaves the tree untouched instead of half rewritten.
 	const stale = [];
 	for (const file of ['README.md', UPGRADE_GUIDE]) {
 		const source = file === 'README.md' ? readme : readText(directory, file);
-		let expected = file === 'README.md' ? renderReadme(source, rows, ahead) : source;
-		expected = applyStatements(file, expected, current, rows);
+		let expected = file === 'README.md' ? renderReadme(source, rows, ahead, published) : source;
+		expected = applyStatements(file, expected, published, rows);
 		if (file === 'README.md') errors.push(...validateUnboundedPins(expected));
 		if (expected !== source) stale.push({ file, expected });
 	}
@@ -478,7 +539,7 @@ if (isScriptEntry(import.meta.url)) {
 	try {
 		const release = process.argv.includes('--release');
 		const { current } = checkCompatibility(root, { write: process.argv.includes('--write'), release });
-		console.log('check-compatibility: README, scaffolder, first-run, restated floors and package floors match svelte-adapter-uws ' + current.adapter_version + ' manifest' + (release ? '; release version matches' : ''));
+		console.log('check-compatibility: published onboarding tuple and local package requirements verified with svelte-adapter-uws ' + current.adapter_version + ' manifest' + (release ? ' for release' : ''));
 	} catch (error) {
 		console.error(error.message);
 		process.exitCode = 1;

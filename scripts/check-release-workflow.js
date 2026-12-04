@@ -59,11 +59,11 @@ const PACK_RUN = [
 // here could overwrite the tarball after the comparison and before the publish.
 const DIGEST_RUN = [
 	"$ErrorActionPreference = 'Stop'",
-	"$expected = '${{ needs.verify.outputs.sha256 }}'",
+	'$expected = $env:RELEASE_SHA256',
 	"if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'the verify job produced no usable digest' }",
-	"$filename = '${{ needs.verify.outputs.filename }}'",
+	'$filename = $env:RELEASE_FILENAME',
 	"if ($filename -notmatch '^[a-z0-9._-]+\\.tgz$') { throw 'refusing an unsafe artifact name' }",
-	"$tarball = 'release-artifacts/' + $filename",
+	"$tarball = './release-artifacts/' + $filename",
 	"if (-not (Test-Path -LiteralPath $tarball -PathType Leaf)) { throw 'downloaded tarball is missing' }",
 	'$actual = (Get-FileHash -LiteralPath $tarball -Algorithm SHA256).Hash.ToLowerInvariant()',
 	"if ($actual -ne $expected) { throw 'downloaded tarball is not the verified artifact' }",
@@ -75,9 +75,8 @@ const DIGEST_RUN = [
 // makes its refusal advisory, `env:` (NODE_OPTIONS, npm_config_registry)
 // preloads code into an exact-matched command, and `shell:` replaces the
 // interpreter with an arbitrary command template - none of which touch a name,
-// an order, or a body. Only `Pack retained artifact` may carry `id`/`shell`,
-// and only `Refuse to publish anything but the verified bytes` may carry
-// `shell` - both need pwsh, and neither may acquire anything else.
+// an order, or a body. The artifact steps pin their shells and the
+// publication steps accept only the two named values from the verify job.
 const VERIFY_STEPS = [
 	{ name: 'Check out immutable tag', uses: CHECKOUT, with: { ref: '${{ github.sha }}', 'fetch-depth': 0, 'persist-credentials': false } },
 	{ name: 'Set up pinned Node and npm registry', uses: SETUP_NODE, with: { 'node-version': '24.13.1', 'registry-url': 'https://registry.npmjs.org' } },
@@ -106,8 +105,16 @@ const PUBLISH_STEPS = [
 	{ name: 'Set up pinned Node and npm registry', uses: SETUP_NODE, with: { 'node-version': '24.13.1', 'registry-url': 'https://registry.npmjs.org' } },
 	{ name: 'Install OIDC-capable npm', run: 'npm install --global npm@11.8.0' },
 	{ name: 'Download the retained publication artifact', uses: DOWNLOAD_ARTIFACT, with: { name: ARTIFACT_NAME, path: 'release-artifacts' } },
-	{ name: 'Refuse to publish anything but the verified bytes', shell: 'pwsh', run: DIGEST_RUN },
-	{ name: 'Publish exact tarball to quarantine with trusted OIDC', run: 'npm publish "release-artifacts/${{ needs.verify.outputs.filename }}" --tag candidate --provenance --ignore-scripts' }
+	{
+		name: 'Refuse to publish anything but the verified bytes', shell: 'pwsh',
+		env: { RELEASE_SHA256: '${{ needs.verify.outputs.sha256 }}', RELEASE_FILENAME: '${{ needs.verify.outputs.filename }}' },
+		run: DIGEST_RUN
+	},
+	{
+		name: 'Publish exact tarball to quarantine with trusted OIDC', shell: 'pwsh',
+		env: { RELEASE_FILENAME: '${{ needs.verify.outputs.filename }}' },
+		run: 'npm publish "./release-artifacts/$env:RELEASE_FILENAME" --tag candidate --provenance --ignore-scripts'
+	}
 ];
 
 // The closed inventory of package scripts, pinned to their exact bodies.

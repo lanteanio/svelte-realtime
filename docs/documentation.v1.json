@@ -1,7 +1,19 @@
 {
   "schemaVersion": 1,
   "owner": "svelte-realtime",
-  "compatibilitySource": "node_modules/svelte-adapter-uws/docs/compatibility.v1.csv",
+  "compatibilitySources": [
+    "node_modules/svelte-adapter-uws/docs/compatibility.v2.csv",
+    "node_modules/svelte-adapter-uws/docs/compatibility.v1.csv"
+  ],
+  "publishedInstall": {
+    "dist_tag": "next",
+    "adapter_version": "0.6.0-next.97",
+    "realtime_version": "0.6.0-next.92",
+    "extensions_version": "0.6.0-next.65",
+    "realtime_adapter_floor": "0.6.0-next.97",
+    "node": ">=22.0.0",
+    "uwebsockets": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz"
+  },
   "entryBudgetLines": 60,
   "readmeMaxLines": 5595,
   "paths": [

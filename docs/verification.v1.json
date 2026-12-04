@@ -742,11 +742,11 @@
       "step": "Refuse to publish anything but the verified bytes",
       "commands": [
         "$ErrorActionPreference = 'Stop'",
-        "$expected = '${{ needs.verify.outputs.sha256 }}'",
+        "$expected = $env:RELEASE_SHA256",
         "if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'the verify job produced no usable digest' }",
-        "$filename = '${{ needs.verify.outputs.filename }}'",
+        "$filename = $env:RELEASE_FILENAME",
         "if ($filename -notmatch '^[a-z0-9._-]+\\.tgz$') { throw 'refusing an unsafe artifact name' }",
-        "$tarball = 'release-artifacts/' + $filename",
+        "$tarball = './release-artifacts/' + $filename",
         "if (-not (Test-Path -LiteralPath $tarball -PathType Leaf)) { throw 'downloaded tarball is missing' }",
         "$actual = (Get-FileHash -LiteralPath $tarball -Algorithm SHA256).Hash.ToLowerInvariant()",
         "if ($actual -ne $expected) { throw 'downloaded tarball is not the verified artifact' }",
@@ -759,7 +759,7 @@
       "job": "publish",
       "step": "Publish exact tarball to quarantine with trusted OIDC",
       "commands": [
-        "npm publish \"release-artifacts/${{ needs.verify.outputs.filename }}\" --tag candidate --provenance --ignore-scripts"
+        "npm publish \"./release-artifacts/$env:RELEASE_FILENAME\" --tag candidate --provenance --ignore-scripts"
       ]
     },
     {

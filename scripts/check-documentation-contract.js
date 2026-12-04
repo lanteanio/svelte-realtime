@@ -9,7 +9,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { anchorsOf, headingsOf } from './check-links.js';
 import { readReadmeBaselines, resizeReadmeManifest, validateGrowthRecords, validateReadmeGrowth } from './readme-ratchet.js';
-import { MANIFEST_PATH } from './check-compatibility.js';
+import { MANIFEST_PATHS } from './check-compatibility.js';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const PATHS_START = '<!-- documentation-paths:start -->';
 export const PATHS_END = '<!-- documentation-paths:end -->';
@@ -55,10 +55,10 @@ function fields(value, expected) {
 }
 export function validateManifest(manifest, pkg) {
 	const failures = [];
-	if (!fields(manifest, ['schemaVersion', 'owner', 'compatibilitySource', 'entryBudgetLines', 'readmeMaxLines', 'paths', ...(Object.hasOwn(manifest ?? {}, 'readmeGrowth') ? ['readmeGrowth'] : [])])) return ['manifest fields differ from schema'];
+	if (!fields(manifest, ['schemaVersion', 'owner', 'compatibilitySources', 'publishedInstall', 'entryBudgetLines', 'readmeMaxLines', 'paths', ...(Object.hasOwn(manifest ?? {}, 'readmeGrowth') ? ['readmeGrowth'] : [])])) return ['manifest fields differ from schema'];
 	failures.push(...validateGrowthRecords(manifest));
 	if (manifest.schemaVersion !== 1 || manifest.owner !== pkg.name) failures.push('manifest version or package owner is invalid');
-	if (manifest.compatibilitySource !== MANIFEST_PATH) failures.push('compatibility must use the packaged adapter manifest');
+	if (JSON.stringify(manifest.compatibilitySources) !== JSON.stringify(MANIFEST_PATHS)) failures.push('compatibility must use the packaged adapter manifests in version order');
 	if (!Number.isInteger(manifest.entryBudgetLines) || manifest.entryBudgetLines < 30 || manifest.entryBudgetLines > 120) failures.push('entryBudgetLines must be between 30 and 120');
 	if (!Number.isInteger(manifest.readmeMaxLines) || manifest.readmeMaxLines < 1) failures.push('readmeMaxLines must be positive');
 	if (!Array.isArray(manifest.paths) || manifest.paths.length !== keys.length) return [...failures, 'exactly eight ordered paths are required'];
