@@ -87,6 +87,7 @@ import { _assertRpcWrapperTarget, _hasNestedStream } from './server/stream-decla
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _afterPublish, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
+import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtDeclRegistrations, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
@@ -5315,6 +5316,7 @@ export function unsubscribe(ws, topic, { platform }) {
 }
 
 function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant) {
+	_releaseEnumVisibility(ws, topic);
 	forgetDeliverySubscription(ws, topic);
 	_forgetGuardedTopic(ws, topic);
 	const topicMap = _wsStreamOwners.get(ws);
@@ -5388,6 +5390,7 @@ const _firedUnsubscribes = new WeakMap();
  */
 export function close(ws, ctx) {
 	const { platform, subscriptions } = ctx;
+	_closeEnumVisibility(ws);
 	forgetDeliverySubscription(ws);
 	_forgetGuardedTopic(ws);
 	if (state.metricsInstruments) _rpcClosedSockets.add(ws);

@@ -3758,7 +3758,9 @@ export interface RoomConfig {
 	 * wire: not its existence, not its count, not its meta. Visibility is
 	 * live: an answer that changes later grants ('created') or revokes
 	 * ('deleted') the room on that subscriber's lobby in place. A throw or
-	 * rejection denies (fail closed). Keep it cheap - it runs per room on each
+	 * rejection denies (fail closed). An async predicate receives a deadline
+	 * through its abortSignal and should pass it to cancellable work.
+	 * Keep it cheap - it runs per room on each
 	 * snapshot and per subscriber on each delta; per-caller filtering across
 	 * multiple instances or workers additionally requires the cluster pub/sub
 	 * bus (the standard cluster wiring). @default false

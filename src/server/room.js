@@ -13,7 +13,7 @@ import { _clusterRoomsAcquire, _clusterRoomsRelease, _clusterRoomsList, _stableE
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './history-compensation.js';
 import { _getIdentityKey } from './identity.js';
 import { _tenantTopic, _resolveTenantTopic, _tenantKey, _stripTenantTopic, _TENANT_TOPIC_NS } from './tenant.js';
-import { _registerEnumGate, _seedEnumVisibility } from './rooms-gate.js';
+import { _registerEnumGate, _filterEnumSnapshot } from './rooms-gate.js';
 import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
 import { _withReplayTopic } from './replay-routing.js';
 import { _bindAlarmCtx } from './alarm.js';
@@ -706,40 +706,26 @@ export const _roomRegister = function room(config) {
 	// (the shared roster), else the local registry - the live deltas, which ride
 	// the publish bus cluster-wide for free, take over from there.
 	if (isEnumerable) {
-		const _roomsSnapshot = async (ctx) => {
+		const _roomsSnapshot = async (ctx, seed) => {
 			// Read only the requesting connection's tenant partition / roster key, so
 			// a lobby viewer enumerates its own tenant's rooms and never another's.
-			let list = null;
-			if (_clusterRedis(ctx)) {
-				list = await _clusterRoomsList(ctx.platform, _tenantKey(ctx.tenantId, enumId));
-			}
-			if (!list) list = Array.from(_roomsIndexFor(ctx.tenantId).values(), (e) => ({ ...e }));
-			if (!listPredicate) return list;
-			// Per-caller visibility: the predicate runs with the REQUESTING
-			// connection's ctx against each room, on the local and the cluster
-			// snapshot alike, so a denied room never appears in this caller's
-			// lobby - not its existence, not its count, not its meta. A throw
-			// denies that one room (fail closed) without aborting the rest.
-			const visible = [];
-			for (const room of list) {
-				let ok = false;
-				try {
-					const r = listPredicate(ctx, room);
-					ok = (r && typeof r.then === 'function') ? !!(await r) : !!r;
-				} catch {
-					ok = false;
+			const readRooms = async () => {
+				if (_clusterRedis(ctx)) {
+					const list = await _clusterRoomsList(ctx.platform, _tenantKey(ctx.tenantId, enumId));
+					if (list) return list;
 				}
-				if (ok) visible.push(room);
-			}
-			// Seed the connection's shown set with what this snapshot revealed,
-			// so the delta gate can later revoke exactly these rooms and no
-			// others. `.load()` / `.list()` run with no socket and skip it.
-			if (ctx.ws) _seedEnumVisibility(ctx.ws, _tenantTopic(ctx.tenantId, enumTopic), visible.map((r) => r.topic));
-			return visible;
+				const local = _roomsIndexFor(ctx.tenantId);
+				return listPredicate ? local : Array.from(local.values(), (e) => ({ ...e }));
+			};
+			if (!listPredicate) return readRooms();
+			// The same bounded authorization pool serves live deltas and both
+			// snapshot paths. An incomplete snapshot fails instead of replacing
+			// the caller's lobby with a partially authorized list.
+			return _filterEnumSnapshot(ctx, readRooms, listPredicate, _tenantTopic(ctx.tenantId, enumTopic), seed);
 		};
 		const roomsStream = live.stream(
 			enumTopic,
-			_roomsSnapshot,
+			(ctx) => _roomsSnapshot(ctx, true),
 			{ merge: 'crud', key: 'topic' }
 		);
 		if (listPredicate) {
@@ -754,7 +740,7 @@ export const _roomRegister = function room(config) {
 			};
 		}
 		/** @type {any} */ (roomExport).__roomsStream = roomsStream;
-		/** @type {any} */ (roomExport).__roomsSync = live(_roomsSnapshot);
+		/** @type {any} */ (roomExport).__roomsSync = live((ctx) => _roomsSnapshot(ctx, false));
 		// Re-bind the enumeration identity to the export's stable module path so
 		// every replica agrees on the pub/sub topic and the Redis roster key.
 		// Called from the registration path (production codegen, the test harness,

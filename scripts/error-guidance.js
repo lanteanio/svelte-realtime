@@ -276,8 +276,8 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Sign the user in and reconnect so the connection carries an identity with `id`, `user_id` or `userId`. Check the guard and the auth wiring in the upgrade hook.'
 	}),
 	UNAVAILABLE: Object.freeze({
-		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, or a development reload changes the live handlers or their guards during a call.',
-		consequence: 'The call gets an error reply (RpcError on the client), or a server-side direct call throws a LiveError unless a `fallback` is configured. A smooth sync does not return an expired owner basis. A call crossing a development reload does not execute a stale handler or return a stale result.',
+		cause: 'The server is draining for graceful shutdown, a smooth owner lease expires while preparing a sync reply, a development reload changes the live handlers or their guards during a call, or a room enumeration snapshot exceeds its work, size, or authorization deadline.',
+		consequence: 'The call gets an error reply (RpcError on the client), or a server-side direct call throws a LiveError unless a `fallback` is configured. A smooth sync does not return an expired owner basis. A call crossing a development reload does not execute a stale handler or return a stale result. A room snapshot is refused before it can return a partially authorized list.',
 		automaticRecovery: 'None for the rejected call. The client reconnects in the normal way once a draining server closes the socket; a smooth view retries its sync. A call refused during a development reload can be made again after the reload settles.',
 		nextAction: 'Retry against a healthy instance. For repeated smooth sync expiry, check coordinator latency and slow application callbacks. Pass a `fallback` for direct calls so pages render degraded during deploys. Retry a development call after its reload settles; use idempotent operations when a completed call lost its result.'
 	}),
