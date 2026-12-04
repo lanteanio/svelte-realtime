@@ -327,17 +327,37 @@ describe('binary, upload, and room action declarations', () => {
 		expect(state.uploadEndpoints).toBe(uploadEndpoints);
 	});
 
-	it('keeps ordinary callbacks and permits a stream member that is a regular handler', () => {
+	it.each([
+		['live.stream() loader', handler => live.stream('declaration:stream', handler)],
+		['live.derived() loader', handler => live.derived(['declaration:source'], handler)],
+		['live.room() loader', handler => live.room({ topic: 'declaration:room', init: handler })]
+	])('%s requires a regular loader instead of a binary or upload endpoint', (where, declare) => {
+		const uploadEndpoints = state.uploadEndpoints;
+		try {
+			const binary = live.binary(async () => []);
+			const upload = live.upload(async () => []);
+			for (const handler of [binary, upload]) {
+				expect(() => declare(handler)).toThrow(expect.objectContaining({
+					code: 'VALIDATION',
+					message: expect.stringContaining(where)
+				}));
+				expect(handler.__isStream).toBeUndefined();
+			}
+		} finally { state.uploadEndpoints = uploadEndpoints; }
+	});
+
+	it('keeps ordinary callbacks and permits a plain handler shared with a stream', () => {
 		const uploadEndpoints = state.uploadEndpoints;
 		try {
 			const binary = (_ctx, buffer) => buffer.byteLength;
 			const upload = async (_ctx, label) => label;
-			const feed = live.stream('declaration:source', async () => []);
+			const shared = async () => [];
+			live.stream('declaration:source', shared);
 			expect(live.binary(binary, { maxSize: 1024 })).toBe(binary);
 			expect(binary.__isBinary).toBe(true);
 			expect(live.upload(upload, { maxSize: 1024 })).toBe(upload);
 			expect(upload.__isUpload).toBe(true);
-			expect(room(feed.load).__actions.save).toBeTypeOf('function');
+			expect(room(shared).__actions.save).toBeTypeOf('function');
 		} finally { state.uploadEndpoints = uploadEndpoints; }
 	});
 });

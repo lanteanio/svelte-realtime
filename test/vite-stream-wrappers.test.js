@@ -151,6 +151,8 @@ describe('codegen for wrapped streams', () => {
 	it.each([
 		['live.binary()', "live.binary(live.stream('feed', async () => []), { maxSize: 1024 })"],
 		['live.upload()', "live.public(live.upload(pipe(live.channel('feed'))))"],
+		['live.stream() loader', "live.stream('feed', live.binary(async () => []))"],
+		['live.derived() loader', "live.derived(['source'], live.upload(async () => []))"],
 		['live.room() action', "live.room({ topic: () => 'room', topicArgs: 0, init: async () => [], actions: { save: (live.derived(['source'], async () => []) as any) } })"],
 		['live.multiplayer() action', "live.multiplayer({ topic: () => 'room', topicArgs: 0, actions: { save: live.gate(() => true, live.channel('feed')) } })"]
 	])('refuses inline %s targets for client, SSR, and declaration codegen', (name, expression) => {

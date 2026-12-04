@@ -41,7 +41,9 @@ Apply it to the loader inside the stream, as in
 subscribe policy for rate limits. Vite also refuses the unsupported order in
 inline exports it can resolve. Pass an ordinary handler to `live.binary()`,
 `live.upload()`, and room or multiplayer actions. These entry points use the
-same diagnostic when they receive a completed stream.
+same diagnostic when they receive a completed stream. Binary and upload
+endpoints also cannot serve as stream loaders. Share an ordinary function
+between the two declarations when both transports need the same logic.
 
 A gated callback registered as a plain RPC is refused with
 [`REALTIME-ERR-GATE-REQUIRES-STREAM`](errors.md#realtime-err-gate-requires-stream).

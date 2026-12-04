@@ -927,7 +927,8 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			if (upload.phase === 'settled') return;
 			// Keep pending caps active while authorization is unresolved. Handler
 			// type and configured limits become visible only after access succeeds.
-			if (!/** @type {any} */ (fn).__isUpload) throw new LiveError('INVALID_REQUEST', 'Not an upload endpoint');
+			const endpoint = /** @type {any} */ (fn);
+			if (endpoint.__isStream || !endpoint.__isUpload) throw new LiveError('INVALID_REQUEST', 'Not an upload endpoint');
 			const uploadOptions = /** @type {any} */ (fn).__uploadOptions;
 			if (upload.bytesReceived > uploadOptions.maxSize) throw new LiveError(
 				realtimeErrorCode(REALTIME_ERROR_IDS.UPLOAD_MAX_SIZE),

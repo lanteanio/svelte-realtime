@@ -1591,6 +1591,13 @@ function _assertInlineHandlerTargets(source) {
 			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + ')'));
 		}
 	};
+	/** @param {any} node @param {string} where */
+	const assertLoaderTransport = (node, where) => {
+		const transport = _inlineLiveCallName(_unwrapInlineHandler(node));
+		if (transport === 'binary' || transport === 'upload') {
+			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + ')'));
+		}
+	};
 	for (const statement of body) {
 		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
 		for (const { id, init } of statement.declaration.declarations) {
@@ -1598,8 +1605,10 @@ function _assertInlineHandlerTargets(source) {
 			const call = _unwrapInlineHandler(init);
 			const kind = _inlineLiveCallName(call);
 			if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + id.name);
+			else if (kind === 'stream' || kind === 'derived') assertLoaderTransport(call.arguments[1], 'live.' + kind + '() loader, export ' + id.name);
 			else if (kind === 'room' || kind === 'multiplayer') {
 				const config = _inlineObjectProperties(call.arguments[0]);
+				assertLoaderTransport(config.get('init'), 'live.' + kind + '() loader, export ' + id.name);
 				for (const [name, action] of _inlineObjectProperties(config.get('actions'))) {
 					if (!_validSegmentReVite.test(name)) continue;
 					assertTarget(action, 'live.' + kind + '() action ' + JSON.stringify(name) + ', export ' + id.name);

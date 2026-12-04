@@ -32,8 +32,18 @@ export function _hasNestedStream(fn) {
 /** @param {string} wrapper @param {any} fn */
 export function _assertRpcWrapperTarget(wrapper, fn) {
 	if (!_hasNestedStream(fn)) return;
+	_throwRpcWrapperOrder(wrapper);
+}
+
+/** @param {string} declaration @param {any} loader */
+export function _assertStreamLoaderTransport(declaration, loader) {
+	if (loader?.__isBinary === true || loader?.__isUpload === true) _throwRpcWrapperOrder(declaration);
+}
+
+/** @param {string} declaration */
+function _throwRpcWrapperOrder(declaration) {
 	throw new LiveError(
 		realtimeErrorCode(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER),
-		realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + wrapper + ')')
+		realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + declaration + ')')
 	);
 }

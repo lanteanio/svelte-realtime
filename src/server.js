@@ -84,7 +84,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './server/rate-limit.js';
-import { _assertRpcWrapperTarget, _hasNestedStream } from './server/stream-declaration.js';
+import { _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishApplicationEvent, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
@@ -2016,6 +2016,7 @@ live.stream = function stream(topic, initFn, options) {
 	/** @type {Array<{ owner: Function, predicate: Function }>} */
 	let scopedLoaderChecks = [];
 	if (_hasNestedStream(initFn)) throw _nestedStreamError('live.stream()');
+	_assertStreamLoaderTransport('live.stream() loader', initFn);
 	if (typeof initFn === 'function') {
 		const loader = initFn;
 		scopedLoaderChecks = _leadingScopedLoaderChecks(loader, 'live.stream()');

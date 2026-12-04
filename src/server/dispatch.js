@@ -2107,7 +2107,8 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 			if (guardFn) await _runGuard(guardFn, ctx);
 
 			// Endpoint type and limits are private until the guard permits access.
-			if (!/** @type {any} */ (fn).__isBinary) throw new LiveError('INVALID_REQUEST', 'Not a binary endpoint');
+			const endpoint = /** @type {any} */ (fn);
+			if (endpoint.__isStream || !endpoint.__isBinary) throw new LiveError('INVALID_REQUEST', 'Not a binary endpoint');
 			const maxBinarySize = /** @type {any} */ (fn).__maxBinarySize || 10485760;
 			if (payload.byteLength > maxBinarySize) throw new LiveError('PAYLOAD_TOO_LARGE', 'Binary payload exceeds size limit');
 
