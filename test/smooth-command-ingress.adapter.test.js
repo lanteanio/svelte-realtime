@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import {
-	live, message, createMessage, handleRpc, close, __register, _setSmoothRuntime, _resetSmooth,
+	live, message, createMessage, handleRpc, close, getIdentityKey, __register, _setSmoothRuntime, _resetSmooth,
 	LiveError, setOperationalEventSink
 } from '../src/server.js';
 import { configureRpc } from '../src/server/rpc-admission.js';
@@ -127,6 +127,30 @@ async function connect({ ingress = true } = {}) {
 		}
 	};
 }
+
+it.each([
+	['signed-in', { id: '', user_id: 0 }, '0'],
+	['guest', {}, undefined]
+])('uses the same entity key in the guard and close hook for a %s connection', async (_label, user, expected) => {
+	let guardKey, closeKey;
+	await start(message, {
+		upgrade: () => ({ ...user }),
+		close: (ws, ctx) => {
+			closeKey = getIdentityKey(ws);
+			close(ws, ctx);
+		}
+	});
+	const shape = declare({ guard(ctx) { guardKey = getIdentityKey(ctx); } });
+	const c = await connect({ ingress: false });
+	const reply = await c.rpc(shape.sync, ['r1']);
+	expect(reply.ok).toBe(true);
+	expect(reply.data.you).toEqual(expect.any(String));
+	expect(reply.data.you).toBe(guardKey);
+	expect(reply.data.states).toEqual([{ key: guardKey, state: { x: 0 } }]);
+	if (expected !== undefined) expect(guardKey).toBe(expected);
+	c.ws.close();
+	expect(await until(() => closeKey, 'the close hook identity')).toBe(guardKey);
+});
 
 describe('the binary command route runs only smooth command handlers', () => {
 	it('does not run a plain RPC bound by the three-frame sequence', async () => {

@@ -14,6 +14,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
+- **Added: connection identity key.** Application code can now use the same normalized user key or per-socket guest key that identifies an entity in `live.smooth()`, so a guard, stream filter, RPC handler and WebSocket close hook can look up the same entry in a player-state map.
+  - **Affects:** Applications that keep state per player.
+  - **Action:** Import `getIdentityKey` from `svelte-realtime/server` and pass the handler context or socket.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Additive.
+  - **Detail:** [Added engineering detail](#added).
 - **Added: tenant-scoped wire batches.** A server handler can now publish a group of events to its connection's logical topics with the adapter's wire batching and optional compression, while honoring every stream declaration (replay, transform, redaction, invalidation, staleness, volatility, and coalescing), atomic collection inside `ctx.batch(fn)`, and strict array/iterable input checks.
   - **Affects:** Server handlers that publish several events together.
   - **Action:** Call `ctx.publishBatched(messages, options)` with logical topic names.
@@ -266,6 +272,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- `getIdentityKey(ctxOrSocket)` reads the normalized upgrade ID or the connection's guest key using the same identity resolver as `live.smooth()`.
 - Handlers can call `ctx.publishBatched(messages, options)` (and `ctx.batch(messages)`) to publish arrays or iterables in the connection's tenant scope while honoring `replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog. Non-iterable and array-like inputs (such as `{ length: 1, 0: ... }`) are refused with `TypeError` before anything is published, entries needing replay/coalescing/jitter divert in order while contiguous plain entries share one native batch or wire batch (with zero per-entry object allocation on the null-tenant plain path), and `ctx.batch(fn)` collects `ctx.publish`, `ctx.batch(list)`, and `ctx.publishBatched(list, options)` atomically. On platforms without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` / per-entry delivery (dropping batch-level `compress` and per-entry wire-batch `coalesceKey`).
 - `createTestEnv({ hooks })` validates that `hooks` is an object (and any provided `subscribe`, `subscribeBatch`, or `unsubscribe` entry is a function), uses the adapter's subscription registry (`WS_SUBSCRIPTIONS`) so framework rollbacks preserve concurrent sibling admissions and raw `ws.subscribe` matches adapter behavior, emits `subscribe.hook-failed` when a gate throws, and runs `subscribeBatch` (precedence over `subscribe`) plus `unsubscribe` cleanup while ignoring `open`, `close`, `message`, `init`, `shutdown`, and `upgrade`. Passing an empty hook set exercises the production missing-tenant-hook error. For all callers (including without `{ hooks }`), the test socket's `ws.subscribe` now throws after `disconnect()`, so an in-flight subscribe answers `CONNECTION_CLOSED` and its loader no longer runs.
 

@@ -8,7 +8,7 @@ declare module 'svelte-realtime/server' {
 }
 `;
 const consumer = `
-import { live, guard, type LiveContext, type UploadContext, type RegisteredUser,
+import { live, guard, getIdentityKey, type LiveContext, type UploadContext, type RegisteredUser,
   type StreamOptions, type HandleRpcOptions, type CreateMessageOptions, pipe, realtime } from 'svelte-realtime/server';
 import { live as rootLive } from 'svelte-realtime';
 import { upgradeResponse } from 'svelte-adapter-uws/upgrade-response';
@@ -31,6 +31,13 @@ type UpgradeMatches = Assert<Equal<Awaited<ReturnType<typeof upgrade>>, Register
 type ContextMatches = Assert<Equal<LiveContext['user'], User>>;
 type SocketMatches = Assert<Equal<ReturnType<LiveContext['ws']['getUserData']>, User>>;
 type UploadMatches = Assert<Equal<UploadContext['user'], User>>;
+declare const identityContext: LiveContext;
+const contextKey = getIdentityKey(identityContext);
+const socketKey = getIdentityKey(identityContext.ws);
+type ContextIdentityKey = Assert<Equal<typeof contextKey, string>>;
+type SocketIdentityKey = Assert<Equal<typeof socketKey, string>>;
+// @ts-expect-error a raw upgrade user is neither a context nor a socket
+getIdentityKey(identityContext.user);
 const check = <T extends LiveContext>(ctx: T & (0 extends (1 & T['user']) ? never : unknown)) => {
   const role: User['role'] = ctx.user.role;
   // @ts-expect-error unknown user properties must not become any

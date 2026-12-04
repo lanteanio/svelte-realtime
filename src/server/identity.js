@@ -183,3 +183,16 @@ export function _getIdentityKey(ctx) {
 	}
 	return guestId;
 }
+
+/**
+ * Read the identity used to key smooth entities. A WebSocket supplies its
+ * upgrade user data directly, including during the synchronous close hook.
+ * @param {{ user: unknown, ws: object } | { getUserData(): unknown }} connection
+ * @returns {string}
+ */
+export function getIdentityKey(connection) {
+	if ('getUserData' in connection) {
+		return _getIdentityKey({ user: connection.getUserData(), ws: connection });
+	}
+	return _getIdentityKey(connection);
+}

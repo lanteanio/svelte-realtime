@@ -244,7 +244,7 @@ The `ctx` object passed to every server function contains:
 
 | Field | Description |
 |---|---|
-| `ctx.user` | Whatever `upgrade()` returned (your user data) |
+| `ctx.user` | Your `upgrade()` data, with adapter-injected properties such as `__subscriptions` and `remoteAddress` that the adapter strips before broadcasting to other clients |
 | `ctx.ws` | The raw WebSocket connection |
 | `ctx.platform` | The adapter platform API, scoped so `platform.requestId` matches this operation |
 | `ctx.publish` | Publish an event in tenant scope, honoring every stream declaration (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog). Rejects `__`-prefixed topics with `LiveError('INVALID_TOPIC')` (use `ctx.platform.publish()` directly for system channels) |
@@ -257,10 +257,9 @@ The `ctx` object passed to every server function contains:
 | `ctx.signal` | `(userId, event, data)` - point-to-point message (upload handlers use `ctx.abortSignal` for cancellation; their legacy `ctx.signal` is a deprecated cancellation alias - see [Streaming uploads](#streaming-uploads)) |
 | `ctx.batch` / `ctx.publishBatched` | `ctx.batch(messages)` publishes a list; `ctx.publishBatched(messages, { compress: true })` requests native wire batching. Both accept arrays/iterables of logical topics in tenant scope, honor all stream declarations (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`), and refuse non-iterables with `TypeError`. |
 
-For stable runtime IDs, exact emitted prefixes, causes, and recovery guidance, see
-the generated [runtime error reference](./docs/errors.md).
+For stable runtime IDs, exact emitted prefixes, causes, and recovery guidance, see the generated [runtime error reference](./docs/errors.md).
 
-Note: `ctx.user` may contain adapter-injected properties (`__subscriptions`, `remoteAddress`) in addition to whatever your `upgrade()` function returned. These are stripped automatically by the adapter before broadcasting to other clients.
+For per-player state, import `getIdentityKey` from `svelte-realtime/server`. `getIdentityKey(ctx)` works in guards, stream filters and RPC handlers, and `getIdentityKey(ws)` works synchronously in a close hook. Both return the key `live.smooth()` uses for the entity, either the normalized upgrade ID (`id`, `user_id` or `userId`) or an opaque guest key that lasts for the socket's lifetime. Include the tenant in application maps shared across tenants and use guards to authorize access.
 
 ---
 
@@ -5446,6 +5445,7 @@ Import from `svelte-realtime/server`.
 | `getPlatform()` | Read the framework-owned composed platform after `init` has captured it |
 | `publish(topic, event, data, options?)` | Top-level publish helper (routes through the composed platform; relays via bus when wired) |
 | `pipe(stream, ...transforms)` | Composable stream transforms |
+| `getIdentityKey(ctx)` / `getIdentityKey(ws)` | Read the smooth entity key for a connection |
 | `close` | Ready-made close hook (fires onUnsubscribe for remaining topics) |
 | `unsubscribe` | Ready-made unsubscribe hook (fires onUnsubscribe in real time) |
 | `setCronPlatform(platform)` | Capture platform for cron jobs (call from `init({ platform })`) |

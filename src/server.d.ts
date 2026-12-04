@@ -5746,6 +5746,14 @@ export function onCronError(handler: (path: string, error: unknown) => void): vo
 export function enableSignals(ws: WebSocket<RegisteredUser>, options?: { idField?: string }): void;
 
 /**
+ * Read the same string key that `live.smooth()` uses for this connection.
+ * A signed-in user shares a key across connections with the same upgrade ID.
+ * A guest receives an opaque key scoped to the lifetime of its socket.
+ * Pass the socket synchronously in a WebSocket close hook.
+ */
+export function getIdentityKey(connection: Pick<LiveContext<unknown>, 'user' | 'ws'> | Pick<WebSocket<unknown>, 'getUserData'>): string;
+
+/**
  * Handle a real-time topic unsubscribe event. Fires onUnsubscribe lifecycle
  * hooks for the stream function that owns the topic.
  *
