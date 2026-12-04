@@ -360,6 +360,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Stream reconnects resume from a sequence and its replay generation. If the buffer was reset, lost events, or cannot verify the cursor, Realtime reloads its snapshot. A shared flag reloads the latest stored value from its buffer.
 - Document declarations forward their byte limits to the adapter CRDT authority. Number-array updates are length-checked before copying. The originating mount receives the typed refusal and resets its replica. Cluster updates and persisted snapshots use the trusted document limit.
 - Browser bundles can tree-shake the health and degradation stores independently of protocol notices and stream quiescence. Protocol opt-in and health continue to share one system subscription, including jittered notices.
 - Fixed-source derived recomputation preserves context-free pipes and breaker layers in their declared order and refuses per-subscriber pipes at declaration.

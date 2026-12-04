@@ -88,7 +88,11 @@ function attachReplayBuffer(platform, order = []) {
 			return target.publish(wireTopic, event, data, { seq: next });
 		},
 		seq: async (wireTopic) => seqs.get(wireTopic) || 0,
-		since: async (wireTopic, afterSeq) => (buffers.get(wireTopic) || []).filter((e) => e.seq > afterSeq)
+		async read(wireTopic, afterSeq, epoch) {
+			const seq = seqs.get(wireTopic) || 0;
+			const events = (buffers.get(wireTopic) || []).filter((e) => e.seq > afterSeq);
+			return { seq, epoch: 1, events, complete: epoch === 1 && afterSeq <= seq };
+		}
 	};
 	return { buffers, seqs, calls };
 }
@@ -202,7 +206,7 @@ describe('ctx.batch(list) and ctx.publishBatched honor all stream declarations',
 
 		// Resume from seq 1: both the ctx.batch(list) (seq 2) and ctx.publishBatched (seq 3) events replay.
 		const reader = mockWs({ id: 'reader', org: tenant });
-		handleRpc(reader, toArrayBuffer({ rpc: streamRoute, id: 'r1', args: [], stream: true, seq: 1 }), platform);
+		handleRpc(reader, toArrayBuffer({ rpc: streamRoute, id: 'r1', args: [], stream: true, seq: 1, epoch: 1 }), platform);
 		await vi.waitFor(() => expect(platform.sent.find((f) => f.event === 'r1' && f.data?.attach !== true)).toBeDefined());
 		const reply = platform.sent.find((f) => f.event === 'r1' && f.data?.attach !== true).data;
 		expect(reply).toMatchObject({

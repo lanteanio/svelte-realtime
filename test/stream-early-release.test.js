@@ -1627,8 +1627,12 @@ describe('attach-window replay inclusion', () => {
   let replayRead = false;
   const topic = 'inclusion:' + merge;
   env.platform.replay = {
-   since: async () => { replayRead = true; await gate.promise; return replayed; },
-   seq: async () => resuming ? headSeq : 1
+   async read(_topic, _seq, epoch) {
+    if (!resuming) return { seq: 1, epoch: 81, complete: false, events: [] };
+    replayRead = true;
+    await gate.promise;
+    return { seq: headSeq, epoch: 81, complete: epoch === 81 && replayed.length === headSeq - 1, events: replayed };
+   }
   };
   env.register('inclusion', { feed: live.stream(topic, async () => merge === 'set' ? { owner: 'initial' } : [], { merge, replay: true, max: 50 }) });
   const stream = __stream('inclusion/feed', { merge, max: 50 });
@@ -1638,7 +1642,7 @@ describe('attach-window replay inclusion', () => {
   resuming = true;
   off = stream.subscribe(() => {});
   await ticks();
-  expect(subscribeFrames().at(-1).seq).toBe(1);
+  expect(subscribeFrames().at(-1)).toMatchObject({ seq: 1, epoch: 81 });
   await deliverToServer(1, 'attach'); await deliverToClient();
   await until(() => replayRead);
   for (const envelope of buffered) emit(topic, envelope);
@@ -1673,13 +1677,13 @@ describe('attach-window replay inclusion', () => {
   expect(result).toEqual({ owner: 'carol' });
  });
 
- it('does not let a live set from the hole a set replay skipped overwrite the replayed value', async () => {
+ it('loads a fresh snapshot after a trimmed set replay and keeps live frames', async () => {
   // The buffer kept only the newest set; the older one also arrived live
   // while the resume read the buffer.
   const old = { event: 'set', data: { owner: 'bob' }, seq: 2 };
   const latest = { event: 'set', data: { owner: 'carol' }, seq: 3 };
   const { result, response } = await resumeReplay('set', [latest], [old, latest], 3);
-  expect(response.replay).toBe(true);
+  expect(response.replay).toBe(false);
   expect(response.seq).toBe(3);
   expect(result).toEqual({ owner: 'carol' });
  });

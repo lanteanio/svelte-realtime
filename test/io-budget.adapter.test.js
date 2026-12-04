@@ -276,7 +276,7 @@ it('native reconnect replays only mutations after the held cursor', async () => 
 	__register('budget/save', live.public(live((ctx, value) => { ctx.publish('budget:resume', 'set', value); return value; })));
 	server.platform.replay = createReplay({ size: 20 });
 	const peer = await openPeer();
-	await rpc(peer, 'budget/resume', [], true);
+	const { epoch } = await rpc(peer, 'budget/resume', [], true);
 	for (let value = 1; value <= 6; value++) await rpc(peer, 'budget/save', [value]);
 	await until(() => peer.frames.filter(frame => frame.topic === 'budget:resume').length === 6, 'held mutations');
 	const cursor = peer.frames.filter(frame => frame.topic === 'budget:resume').at(-1).seq;
@@ -284,10 +284,37 @@ it('native reconnect replays only mutations after the held cursor', async () => 
 	peer.socket.close();
 	await until(() => peer.socket.readyState === WebSocket.CLOSED, 'disconnect');
 	const fresh = await openPeer();
-	const held = await rpc(fresh, 'budget/resume', [], true, { seq: cursor });
-	expect(held).toMatchObject({ replay: true, seq: 6, data: [] });
-	const missed = await rpc(fresh, 'budget/resume', [], true, { seq: 3 });
+	const held = await rpc(fresh, 'budget/resume', [], true, { seq: cursor, epoch });
+	expect(held).toMatchObject({ replay: true, seq: 6, epoch, data: [] });
+	const missed = await rpc(fresh, 'budget/resume', [], true, { seq: 3, epoch });
 	expect(missed.replay).toBe(true);
 	expect(missed.data.map(entry => [entry.seq, entry.data])).toEqual([[4, 4], [5, 5], [6, 6]]);
 	expect(loads).toBe(1);
+});
+
+it.each(['reset generation', 'trimmed history', 'legacy cursor'])('loads the current state on reconnect after %s', async reason => {
+	await start();
+	const topic = 'budget:recover';
+	const replay = createReplay({ size: 2 });
+	server.platform.replay = replay;
+	let current = [{ id: 'initial' }];
+	let loads = 0;
+	__register('budget/recover', live.public(live.stream(topic, () => { loads++; return current; }, { replay: true })));
+	const peer = await openPeer();
+	replay.publish(server.platform, topic, 'created', { id: 'before' });
+	const held = await rpc(peer, 'budget/recover', [], true);
+	expect(held).toMatchObject({ seq: 1, epoch: expect.any(Number) });
+
+	if (reason === 'reset generation') replay.clearTopic(topic);
+	for (const id of ['one', 'two', 'three']) replay.publish(server.platform, topic, 'created', { id });
+	current = [{ id: 'current' }];
+	const fresh = await openPeer();
+	const cursor = reason === 'legacy cursor' ? { seq: 3 } : { seq: held.seq, epoch: held.epoch };
+	const recovered = await rpc(fresh, 'budget/recover', [], true, cursor);
+	expect(recovered).toMatchObject({ replay: false, data: current, seq: reason === 'reset generation' ? 3 : 4 });
+	expect(recovered.epoch === held.epoch).toBe(reason !== 'reset generation');
+	expect(loads).toBe(2);
+	const empty = await rpc(fresh, 'budget/recover', [], true, { seq: recovered.seq, epoch: recovered.epoch });
+	expect(empty).toMatchObject({ replay: true, data: [], seq: recovered.seq, epoch: recovered.epoch });
+	expect(loads).toBe(2);
 });

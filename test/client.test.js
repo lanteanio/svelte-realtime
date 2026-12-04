@@ -4262,9 +4262,7 @@ describe('__stream() reconnect cursor time-check', () => {
 		unsub();
 	});
 
-	it('applies a replay whose sequence is ahead of its last event', async () => {
-		// An older server reads the sequence after the events: one published in
-		// between is not in the answer and reaches the client live.
+	it('reloads when an older server replies with a replay without an epoch', async () => {
 		configure({ resumeMaxCursorAgeMs: 60000 });
 
 		const store = __stream('ahead/data', { merge: 'crud', key: 'id' });
@@ -4282,19 +4280,18 @@ describe('__stream() reconnect cursor time-check', () => {
 		expect(sent2.seq).toBe(10);
 
 		simulateRpcResponse(sent2.id, { ok: true, data: [{ seq: 11, event: 'created', data: { id: 2 } }], topic: 'ahead-topic', merge: 'crud', key: 'id', seq: 12, replay: true });
-		simulateTopicMessage('ahead-topic', { event: 'created', data: { id: 3 }, seq: 12 });
 		await flush();
-		expect(sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0].id).toBe(sent2.id);
-		expect(values[values.length - 1]).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+		const recovery = sendQueuedFn.mock.calls.at(-1)[0];
+		expect(recovery.id).not.toBe(sent2.id);
+		expect(recovery.seq).toBeUndefined();
+		expect(recovery.epoch).toBeUndefined();
+		simulateRpcResponse(recovery.id, { ok: true, data: [{ id: 1 }, { id: 2 }, { id: 3 }], topic: 'ahead-topic', merge: 'crud', key: 'id', seq: 12 });
+		expect(values.at(-1)).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
 
 		unsub();
 	});
 
-	it('applies a replay with an event that carries no sequence between numbered ones', async () => {
-		// A buffer entry with `seq: null` was published without a number; it
-		// is not a hole in the numbered run. Only an older server sends such a
-		// reply: a current one answers from the loader when an entry has no
-		// number.
+	it('requests a snapshot when a numbered replay cannot cover the full range', async () => {
 		configure({ resumeMaxCursorAgeMs: 60000 });
 
 		const store = __stream('nullseq/data', { merge: 'crud', key: 'id' });
@@ -4303,7 +4300,7 @@ describe('__stream() reconnect cursor time-check', () => {
 
 		await flush();
 		const sent1 = sendQueuedFn.mock.calls[0][0];
-		simulateRpcResponse(sent1.id, { ok: true, data: [{ id: 1 }], topic: 'nullseq-topic', merge: 'crud', key: 'id', seq: 10 });
+		simulateRpcResponse(sent1.id, { ok: true, data: [{ id: 1 }], topic: 'nullseq-topic', merge: 'crud', key: 'id', seq: 10, epoch: 81 });
 
 		simulateStatus('disconnected');
 		simulateStatus('open');
@@ -4312,19 +4309,17 @@ describe('__stream() reconnect cursor time-check', () => {
 		expect(sent2.seq).toBe(10);
 
 		simulateRpcResponse(sent2.id, {
-			ok: true, topic: 'nullseq-topic', merge: 'crud', key: 'id', seq: 12, replay: true,
+			ok: true, topic: 'nullseq-topic', merge: 'crud', key: 'id', seq: 12, epoch: 81, replay: true,
 			data: [{ seq: 11, event: 'created', data: { id: 2 } }, { seq: null, event: 'created', data: { id: 3 } }, { seq: 12, event: 'created', data: { id: 4 } }]
 		});
 		await flush();
-		expect(sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0].id).toBe(sent2.id);
-		expect(values[values.length - 1]).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+		expect(sendQueuedFn.mock.calls.at(-1)[0].id).not.toBe(sent2.id);
+		expect(values.at(-1)).toEqual([{ id: 1 }]);
 
 		unsub();
 	});
 
-	it('applies a set replay whose newest value follows a hole', async () => {
-		// Each event of a set stream replaces the whole value, so the sets the
-		// buffer no longer holds do not show.
+	it('accepts a contiguous set replay in the held generation', async () => {
 		configure({ resumeMaxCursorAgeMs: 60000 });
 
 		const store = __stream('sethole/state', { merge: 'set' });
@@ -4333,15 +4328,16 @@ describe('__stream() reconnect cursor time-check', () => {
 
 		await flush();
 		const sent1 = sendQueuedFn.mock.calls[0][0];
-		simulateRpcResponse(sent1.id, { ok: true, data: 'a', topic: 'sethole-topic', merge: 'set', seq: 10 });
+		simulateRpcResponse(sent1.id, { ok: true, data: 'a', topic: 'sethole-topic', merge: 'set', seq: 10, epoch: 81 });
 
 		simulateStatus('disconnected');
 		simulateStatus('open');
 		await new Promise((r) => setTimeout(r, 250));
 		const sent2 = sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0];
 		expect(sent2.seq).toBe(10);
+		expect(sent2.epoch).toBe(81);
 
-		simulateRpcResponse(sent2.id, { ok: true, data: [{ seq: 13, event: 'set', data: 'd' }], topic: 'sethole-topic', merge: 'set', seq: 13, replay: true });
+		simulateRpcResponse(sent2.id, { ok: true, data: [{ seq: 11, event: 'set', data: 'b' }, { seq: 12, event: 'set', data: 'd' }], topic: 'sethole-topic', merge: 'set', seq: 12, epoch: 81, replay: true });
 		await flush();
 		expect(sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0].id).toBe(sent2.id);
 		expect(values[values.length - 1]).toBe('d');
@@ -4350,8 +4346,6 @@ describe('__stream() reconnect cursor time-check', () => {
 	});
 
 	it('discards a latest replay with a hole even when it reaches the answer sequence', async () => {
-		// Only a set stream skips a hole; a latest stream would lose the
-		// events in it.
 		configure({ resumeMaxCursorAgeMs: 60000 });
 
 		const store = __stream('latesthole/feed', { merge: 'latest', max: 10 });
@@ -11682,7 +11676,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 	it('a resubscribe applies frames a jitter window still holds back before it asks to resume', async () => {
 		await withHeldFrames(async (mod, frames, runtime) => {
 			const timers = holdLongTimers(runtime);
-			const s = await open(mod.__stream, 'fq/jitter', { merge: 'crud', key: 'id' }, { topic: 'fq-jitter', key: 'id', data: [{ id: 1 }], seq: 10 });
+			const s = await open(mod.__stream, 'fq/jitter', { merge: 'crud', key: 'id' }, { topic: 'fq-jitter', key: 'id', data: [{ id: 1 }], seq: 10, epoch: 81 });
 			simulateTopicMessage('fq-jitter', { event: 'created', data: { id: 2 }, seq: 11, j: 60000 });
 			simulateTopicMessage('fq-jitter', { event: 'created', data: { id: 3, v: 'held' }, seq: 12 });
 			expect(timers.count).toBe(1);
@@ -11694,7 +11688,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 			expect(resume.seq).toBe(12);
 			// The answer carries nothing new, as a buffer with nothing after the cursor
 			// or a channel answers: the held frames must already be in the value.
-			simulateRpcResponse(resume.id, { ok: true, data: [], replay: true, topic: 'fq-jitter', merge: 'crud', key: 'id', seq: 12 });
+			simulateRpcResponse(resume.id, { ok: true, data: [], replay: true, topic: 'fq-jitter', merge: 'crud', key: 'id', seq: 12, epoch: 81 });
 			frames.run();
 			expect(s.last()).toEqual([{ id: 1 }, { id: 2 }, { id: 3, v: 'held' }]);
 			s.unsub();

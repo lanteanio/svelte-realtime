@@ -132,10 +132,10 @@ describe('live.scoped around a stream', () => {
 	it('refuses a replay-buffer resume before the buffer is read', async () => {
 		const reads = [];
 		const replay = {
-			seq: async (topic) => { reads.push(['seq', topic]); return 2; },
-			since: async (topic, after) => {
-				reads.push(['since', topic, after]);
-				return [{ seq: 1, event: 'created', data: { secret: 'S-replay-1' } }, { seq: 2, event: 'created', data: { secret: 'S-replay-2' } }];
+			read: async (topic, after, epoch) => {
+				reads.push([topic, after, epoch]);
+				const events = [{ seq: 1, event: 'created', data: { secret: 'S-replay-1' } }, { seq: 2, event: 'created', data: { secret: 'S-replay-2' } }];
+				return { seq: 2, epoch: 1, complete: epoch === 1, events };
 			},
 			publish: () => {}
 		};
@@ -155,7 +155,7 @@ describe('live.scoped around a stream', () => {
 
 		// The same resume from an allowed connection is served from the buffer.
 		const allowed = await connect(admin);
-		expect(await subscribeStream(allowed, 'm/vault', { seq: 0 })).toMatchObject({ ok: true, replay: true, seq: 2 });
+		expect(await subscribeStream(allowed, 'm/vault', { seq: 0, epoch: 1 })).toMatchObject({ ok: true, replay: true, seq: 2 });
 	});
 
 	it('refuses a delta resume before version or diff run', async () => {
@@ -338,8 +338,11 @@ describe('live.scoped inside other stream wrappers', () => {
 describe('live.scoped around a stream loader', () => {
 	const replay = () => ({
 		reads: [],
-		async seq(topic) { this.reads.push(['seq', topic]); return 1; },
-		async since(topic) { this.reads.push(['since', topic]); return [{ seq: 1, event: 'created', data: { secret: 'S-inner-replay' } }]; },
+		async read(topic, after, epoch) {
+			this.reads.push([topic, after, epoch]);
+			const events = [{ seq: 1, event: 'created', data: { secret: 'S-inner-replay' } }];
+			return { seq: 1, epoch: 1, complete: epoch === 1, events };
+		},
 		publish() {}
 	});
 
@@ -353,7 +356,7 @@ describe('live.scoped around a stream loader', () => {
 		expect(buffer.reads).toEqual([]);
 		expect(loads).toBe(0);
 		expect(subscribed).not.toContain('inner-vault');
-		expect(await subscribeStream(await connect(admin), 'm/inner-vault', { seq: 0 })).toMatchObject({ ok: true, replay: true });
+		expect(await subscribeStream(await connect(admin), 'm/inner-vault', { seq: 0, epoch: 1 })).toMatchObject({ ok: true, replay: true });
 	});
 
 	it('refuses delta and fromSeq resumes before their hooks run', async () => {
@@ -576,10 +579,10 @@ describe('live.scoped below another wrapper in a live.stream loader', () => {
 			let loads = 0;
 			const run = async () => { loads++; return [{ id: 1, secret: 'S-load' }]; };
 			const replay = {
-				async seq() { reads.push('seq'); return 2; },
-				async since() {
-					reads.push('since');
-					return [{ seq: 1, event: 'created', data: { id: 1, secret: 'S-replay' } }, { seq: 2, event: 'created', data: { id: 2, secret: 'S-replay' } }];
+				async read(topic, after, epoch) {
+					reads.push([topic, after, epoch]);
+					const events = [{ seq: 1, event: 'created', data: { id: 1, secret: 'S-replay' } }, { seq: 2, event: 'created', data: { id: 2, secret: 'S-replay' } }];
+					return { seq: 2, epoch: 1, complete: epoch === 1, events };
 				},
 				publish() {}
 			};
@@ -613,7 +616,7 @@ describe('live.scoped below another wrapper in a live.stream loader', () => {
 			expect(await deliveredAfterPublish(client, versioned, 'S-live-versioned')).toBe(false);
 
 			const allowed = await connect(admin);
-			expect(await subscribeStream(allowed, 'm/buffered', { seq: 0 })).toMatchObject({ ok: true, replay: true, seq: 2 });
+			expect(await subscribeStream(allowed, 'm/buffered', { seq: 0, epoch: 1 })).toMatchObject({ ok: true, replay: true, seq: 2 });
 			expect(await subscribeStream(allowed, 'm/versioned')).toMatchObject({ ok: true, data: [{ id: 1, secret: 'S-load' }] });
 			expect(loads).toBe(1);
 		});

@@ -110,22 +110,28 @@ describe('stream resume against a replay buffer that cannot fill the gap', () =>
 		off();
 	});
 
-	it('a buffer that lost its history answers from the loader and the cursor follows the new buffer', async () => {
+	it.each([false, true])('a restarted buffer reloads and adopts the new cursor (caught up: %s)', async caughtUp => {
 		const d = declare(10);
 		const { store, off } = await loadedThenOffline(d, 3);
 		d.write('created', { id: 2 });
 		d.write('created', { id: 3 });
-		// The buffer restarts: its sequence is behind the client's cursor at 3.
 		server.platform.replay = createReplay({ size: 10 });
 		d.write('deleted', { id: 1 });
+		if (caughtUp) {
+			// Even when this buffer reaches and passes the held seq of 3,
+			// the earlier deletion belongs to the new generation.
+			d.write('updated', { id: 2, v: 1 });
+			d.write('created', { id: 4 });
+			d.write('updated', { id: 4, v: 1 });
+		}
 		resumeOnline();
 		await until(() => !get(store).some((r) => r.id === 1), 'the resume');
 		await sleep(30);
-		expect(ids(get(store))).toEqual(['2', '3']);
+		expect(ids(get(store))).toEqual(caughtUp ? ['2:1', '3', '4:1'] : ['2', '3']);
 		expect(d.bridged).toBe(0);
 		d.write('created', { id: 5 });
 		await until(() => get(store).some((r) => r.id === 5), 'the next live frame');
-		expect(ids(get(store))).toEqual(['2', '3', '5']);
+		expect(ids(get(store))).toEqual(caughtUp ? ['2:1', '3', '4:1', '5'] : ['2', '3', '5']);
 		off();
 	});
 
@@ -169,13 +175,17 @@ describe('a stream whose events each replace the whole value', () => {
 		off();
 	});
 
-	it('a set stream resumes from the newest value the buffer holds, whatever came before it', async () => {
+	it('a set stream reloads from its source when the buffer is trimmed', async () => {
 		const topic = 'resume-set-' + ++n;
 		const path = 'resumeset' + n + '/state';
 		let loads = 0;
-		__register(path, live.public(live.stream(topic, async () => { loads++; return { v: 'loader' }; }, { merge: 'set', replay: true })));
+		let current = { v: 0 };
+		__register(path, live.public(live.stream(topic, async () => { loads++; return current; }, { merge: 'set', replay: true })));
 		server.platform.replay = createReplay({ size: 1 });
-		const set = (value) => server.platform.replay.publish(server.platform, topic, 'set', value);
+		const set = (value) => {
+			current = value;
+			server.platform.replay.publish(server.platform, topic, 'set', value);
+		};
 		const store = __stream(path, { merge: 'set' });
 		const off = store.subscribe(() => {});
 		await until(() => get(store) !== undefined, 'the snapshot');
@@ -187,7 +197,7 @@ describe('a stream whose events each replace the whole value', () => {
 		set({ v: 3 });
 		resumeOnline();
 		await until(() => get(store).v === 3, 'the resume');
-		expect(loads).toBe(1);
+		expect(loads).toBe(2);
 		off();
 	});
 });

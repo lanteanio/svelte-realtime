@@ -869,8 +869,10 @@ export interface StreamOptions extends LiveOptions {
 	max?: number;
 
 	/**
-	 * Enable seq-based replay for gap-free reconnection.
-	 * Requires the replay extension from svelte-adapter-uws-extensions.
+	 * Enable replay on reconnection. A cursor resumes only when the buffer's
+	 * checked read covers every missed event in the same generation. If the
+	 * buffer was reset, trimmed, or does not provide checked reads, the loader
+	 * supplies a fresh snapshot.
 	 * @default false
 	 */
 	replay?: boolean | { size?: number };

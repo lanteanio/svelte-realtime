@@ -5,6 +5,7 @@
 // `platform.replay.publish`, since a live frame carries a seq either way.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import { live, realtime, handleRpc, close, __register, publish } from '../src/server.js';
 import { state } from '../src/server/state.js';
 import { _confirmedReplayPublish, _registeredReplayTopicCount, _registerReplayTopic, _resetReplayRouting } from '../src/server/replay-routing.js';
@@ -83,20 +84,7 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		}));
 
 		const platform = mockPlatform();
-		const buffers = new Map();
-		const seqs = new Map();
-		platform.replay = {
-			publish(target, wireTopic, event, data) {
-				const next = (seqs.get(wireTopic) || 0) + 1;
-				seqs.set(wireTopic, next);
-				const list = buffers.get(wireTopic) || [];
-				list.push({ seq: next, event, data });
-				buffers.set(wireTopic, list);
-				return target.publish(wireTopic, event, data, { seq: next });
-			},
-			seq: async (wireTopic) => seqs.get(wireTopic) || 0,
-			since: async (wireTopic, afterSeq) => (buffers.get(wireTopic) || []).filter((entry) => entry.seq > afterSeq)
-		};
+		platform.replay = createReplay();
 		state.cronPlatform = platform;
 		realtime({ tenant: (user) => user.org });
 
@@ -115,7 +103,8 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 
 		// A resuming 'acme' client starting from seq 1 gets ONLY 'acme' seq 2 from the replay buffer.
 		const acmeReader = mockWs({ id: 'reader', org: 'acme' });
-		handleRpc(acmeReader, toArrayBuffer({ rpc: streamRoute, id: 'res1', args: [], stream: true, seq: 1 }), platform);
+		const epoch = platform.replay.currentEpoch('@t/acme/' + topic);
+		handleRpc(acmeReader, toArrayBuffer({ rpc: streamRoute, id: 'res1', args: [], stream: true, seq: 1, epoch }), platform);
 		await vi.waitFor(() => expect(platform.sent.find((f) => f.event === 'res1' && f.data?.attach !== true)).toBeDefined());
 		const resumeReply = platform.sent.find((f) => f.event === 'res1' && f.data?.attach !== true).data;
 		expect(resumeReply).toMatchObject({

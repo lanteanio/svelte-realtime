@@ -337,29 +337,17 @@ const _PRE_ANSWER_MAX = 1024;
 
 /**
  * Does a replay answer from the buffer continue a resume from `cursor`? Its
- * entries must run on from the cursor without a hole, and its sequence must
- * not be behind the cursor. A buffer trimmed past the cursor answers with a
- * later suffix, and one whose sequence restarted behind it with nothing;
- * applying either would leave the view on a stale base. Each event of a `set`
- * stream replaces the whole value, so there the entries only have to come
- * after the cursor and in order: the last one is the value. The answer's
- * sequence may be ahead of its last entry: an older server reads it after the
- * entries, and what was published in between reaches the client live.
+ * entries must run on from the cursor without a hole in the same generation,
+ * all the way to the returned sequence. A cold flag can seed its full value
+ * without a cursor.
  * @param {any} response
- * @param {unknown} cursor the `seq` the subscribe resumed from
- * @param {string} merge
+ * @param {{seq?: number, epoch?: number}} request
  */
-function _replayContinues(response, cursor, merge) {
-	if (typeof cursor !== 'number') return true;
-	if (!Array.isArray(response.data)) return false;
-	const whole = merge === 'set';
-	let last = cursor;
-	for (const evt of response.data) {
-		if (evt == null || evt.seq == null) continue;
-		if (whole ? !(evt.seq > last) : evt.seq !== last + 1) return false;
-		last = evt.seq;
-	}
-	return typeof response.seq !== 'number' || response.seq >= cursor;
+function _replayContinues(response, { seq, epoch }) {
+	if (seq === undefined) return true;
+	if (!Number.isSafeInteger(epoch) || response.epoch !== epoch || !Array.isArray(response.data)) return false;
+	if (!Number.isSafeInteger(response.seq) || response.seq - seq !== response.data.length) return false;
+	return response.data.every((entry, index) => entry?.seq === seq + index + 1);
 }
 
 /**
@@ -940,6 +928,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @type {number | null} Last known sequence number for replay */
 	let _lastSeq = null;
+	/** @type {number | undefined} Generation paired with the replay sequence */
+	let _lastReplayEpoch;
 
 	/**
 	 * Per-key, per-field publisher marks for presence field updates, so a field
@@ -2034,7 +2024,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @param {any} data */
 	function _finishReplay(data) {
 		if (data.truncated !== true) return;
-		_lastSeq = null;
+		_dropResumeCursors();
 		if (topicUnsub) { topicUnsub(); topicUnsub = null; }
 		_jitter.clear();
 		initialLoaded = false;
@@ -2321,7 +2311,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_dropResumeCursors();
 		}
 		const request = { rpc: path, id, args: dynamicArgs || [], stream: true, attach: true };
-		if (_lastSeq !== null) request.seq = _lastSeq;
+		if (_lastSeq !== null) {
+			request.seq = _lastSeq;
+			if (_lastReplayEpoch !== undefined) request.epoch = _lastReplayEpoch;
+		}
 		if (_lastVersion !== undefined) request.version = _lastVersion;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {SubscribeTicket} */
@@ -2391,7 +2384,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// stream subscribes again without a cursor and takes the full
 				// snapshot. A `delta.fromSeq` answer carries the application's own
 				// numbering and is applied as given.
-				if (bufferWeight < 0 || (response.replay === true && response.fromSeq !== true && !_replayContinues(response, ticket.request.seq, response.merge || merge))) {
+				if (bufferWeight < 0 || (response.replay === true && response.fromSeq !== true && !_replayContinues(response, ticket.request))) {
 					retryFullSubscribe();
 					return;
 				}
@@ -2415,7 +2408,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// Incremental answers can only advance the sequence. A loader that
 				// supplies a sequence sets a new baseline, which can be lower after
 				// a buffer loses history. An unnumbered answer keeps the cursor.
-				if (response.seq !== undefined && (response.replay !== true || _lastSeq === null || response.seq > _lastSeq)) _lastSeq = response.seq;
+				if (response.seq !== undefined && (response.replay !== true || _lastSeq === null || response.seq > _lastSeq)) {
+					_lastSeq = response.seq;
+					_lastReplayEpoch = Number.isSafeInteger(response.epoch) ? response.epoch : undefined;
+				} else if (response.replay === false && _lastReplayEpoch !== undefined) {
+					// The loader could not establish a new replay head.
+					_lastSeq = null;
+					_lastReplayEpoch = undefined;
+				}
 
 				// Track version for delta sync
 				if (response.version !== undefined) _lastVersion = response.version;
@@ -2656,6 +2656,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _dropResumeCursors() {
 		_lastSeq = null;
+		_lastReplayEpoch = undefined;
 		_lastVersion = undefined;
 		_cursor = null;
 		_hasMore = false;
@@ -2698,6 +2699,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_reconnectAttempts = 0;
 		_resnapshotOwed = false;
 		_lastSeq = null;
+		_lastReplayEpoch = undefined;
 		_lastVersion = undefined;
 		_schemaVersion = initialSchemaVersion;
 		_cursor = null;

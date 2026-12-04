@@ -1144,31 +1144,25 @@ function _settleClaimBarriers(ws, topic, fn) {
 }
 
 /**
- * The sequence a replay read brings a resuming stream up to, or null when it
- * cannot fill the gap. The entries must run on from the client's cursor with
- * no hole and reach at least the sequence read before them. A buffer trimmed
- * past the cursor returns a later suffix; a buffer that lost its history (a
- * restart, an eviction) returns nothing while its sequence is behind the
- * cursor. Both answer with the loader instead, which replaces the view. Each
- * event of a `set` stream replaces the whole value, so there a hole does not
- * matter: entries after the cursor, in order, whose last one reaches the
- * current sequence carry the value (a `live.flag` buffer keeps one entry).
- * @param {unknown} missed
- * @param {number} clientSeq
- * @param {unknown} currentSeq
- * @param {string | undefined} merge
- * @returns {number | null}
+ * Validate the head that a replay backend read beside its events.
+ * @param {any} read
+ * @returns {read is import('svelte-adapter-uws/plugins/replay').ReplayRead}
  */
-function _replayFilledTo(missed, clientSeq, currentSeq, merge) {
-	if (!Array.isArray(missed) || typeof currentSeq !== 'number' || !Number.isSafeInteger(clientSeq) || currentSeq < clientSeq) return null;
-	const whole = merge === 'set';
-	let last = clientSeq;
-	for (const entry of missed) {
-		if (entry === null || typeof entry !== 'object' || !Number.isSafeInteger(entry.seq)) return null;
-		if (whole ? entry.seq <= last : entry.seq !== last + 1) return null;
-		last = entry.seq;
-	}
-	return last >= currentSeq ? last : null;
+function _hasReplayHead(read) {
+	return read != null && Number.isSafeInteger(read.seq) && read.seq >= 0 && Number.isSafeInteger(read.epoch);
+}
+
+/**
+ * Replay backends can also serve caller-numbered timelines. Realtime publishes
+ * auto-numbered events, so each checked result must cover every sequence.
+ * @param {import('svelte-adapter-uws/plugins/replay').ReplayRead} read
+ * @param {number} seq
+ * @param {unknown} epoch
+ */
+function _continuesReplay(read, seq, epoch) {
+	if (read.complete !== true || read.epoch !== epoch || !Array.isArray(read.events)) return false;
+	if (!Number.isSafeInteger(seq) || seq < 0 || read.seq - seq !== read.events.length) return false;
+	return read.events.every((entry, index) => entry?.seq === seq + index + 1);
 }
 
 /**
@@ -1188,7 +1182,7 @@ function _replayFilledTo(missed, clientSeq, currentSeq, merge) {
  * @param {Function} fn
  * @param {any} ctx
  * @param {any[]} args
- * @param {{ id: string, seq?: number, schemaVersion?: number, version?: any, attach?: boolean }} msg
+ * @param {{ id: string, seq?: number, epoch?: number, schemaVersion?: number, version?: any, attach?: boolean }} msg
  * @param {{ topic: any, claimTopic?: any, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
  * @returns {Promise<any>}
  */
@@ -1208,7 +1202,7 @@ async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef
 
 async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision) {
 	_assertRegistrationRevision(registrationRevision);
-	const { id, seq: clientSeq, schemaVersion: clientSchemaVersion } = msg;
+	const { id, seq: clientSeq, epoch: clientEpoch, schemaVersion: clientSchemaVersion } = msg;
 
 	// Validate args BEFORE topic resolution - prevents topic injection
 	// via malformed dynamic-topic args (e.g. `audit:${orgId}` with
@@ -1565,7 +1559,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// can read only that topic's changes.
 	const deltaOpts = /** @type {any} */ (fn).__delta;
 	const clientVersion = msg.version;
-	if (deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
+	const replay = replayOpts ? platform.replay : undefined;
+	const resumesFromBuffer = !!(replay && typeof clientSeq === 'number');
+	if (!resumesFromBuffer && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
 		try {
 			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
@@ -1591,43 +1587,54 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// Replay (bounded recent buffer). A stream with a buffer resumes from it
 	// or from its loader: a gap the buffer cannot cover goes to the loader,
 	// never to `delta.fromSeq`, whose events are numbered by the application.
-	const resumesFromBuffer = !!(replayOpts && typeof clientSeq === 'number' && platform.replay);
-	if (resumesFromBuffer) {
+	const sharedFlag = /** @type {any} */ (fn).__isFlag;
+	const replayReply = (data, cursor, incremental) => {
+		armReloads();
+		return { id, ok: true, data, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, ...cursor, replay: incremental };
+	};
+	let head;
+	if (replay && typeof replay.read === 'function') {
 		try {
-			// The current sequence is read first: everything published up to it
-			// has to come back from the buffer for the replay to fill the gap.
-			const currentSeq = await platform.replay.seq(topic);
+			// Read before the loader so a publish during the load cannot move the
+			// returned cursor beyond the snapshot. An out-of-range cursor requests
+			// just the head when there is no incremental read or flag to seed.
+			const checkedResume = resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
+			let read = await replay.read(topic, checkedResume ? clientSeq : sharedFlag ? 0 : Number.MAX_SAFE_INTEGER, checkedResume ? clientEpoch : undefined);
 			_assertRegistrationRevision(registrationRevision);
-			const missed = await platform.replay.since(topic, clientSeq);
-			_assertRegistrationRevision(registrationRevision);
-			const filledTo = _replayFilledTo(missed, clientSeq, currentSeq, streamOpts.merge);
-			if (filledTo !== null) {
-				armReloads();
-				return { id, ok: true, data: missed, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, seq: filledTo, replay: true };
+			if (_hasReplayHead(read)) {
+				head = { seq: read.seq, epoch: read.epoch };
+				if (checkedResume && _continuesReplay(read, clientSeq, clientEpoch)) return replayReply(read.events, head, true);
+			}
+			// A flag's last set is the shared source of truth. If its cursor is
+			// incomplete, read that full value to replace the client's state.
+			if (sharedFlag) {
+				if (checkedResume) {
+					read = await replay.read(topic, 0);
+					_assertRegistrationRevision(registrationRevision);
+				}
+				if (_hasReplayHead(read)) {
+					head = { seq: read.seq, epoch: read.epoch };
+					const newest = Array.isArray(read.events) ? read.events.at(-1) : null;
+					if (newest?.event === 'set' && newest.seq === read.seq) {
+						return replayReply(resumesFromBuffer ? newest.data : [newest], head, !resumesFromBuffer);
+					}
+				}
 			}
 		} catch {}
-	}
-
-	// Flag fresh-subscribe seeding (cluster-latest on cold connect). A
-	// fresh subscribe omits `seq`, so the seq-gated block above is skipped
-	// and the loader would otherwise return this replica's locally-cached
-	// value. For a flag backed by shared replay, read the whole buffer
-	// (size:1 => one `set` envelope) and serve it through the same
-	// `replay: true` array response the seq-gated block uses, so a fresh
-	// connect to a replica that never set the flag locally still gets the
-	// cluster-latest value. Gated strictly on `__isFlag` so non-flag replay
-	// streams (crud/latest, whose loaders intentionally hit the DB on a
-	// fresh subscribe) keep loader-only fresh-subscribe behavior. Empty
-	// buffer (no `.set()` anywhere yet) falls through to the loader.
-	if (replayOpts && platform.replay && typeof clientSeq === 'undefined' && /** @type {any} */ (fn).__isFlag) {
+	} else if (replay) {
 		try {
-			const missed = await platform.replay.since(topic, 0);
+			// A legacy backend can supply the live sequence for a snapshot.
+			// Flags can still take a full value from the shared buffer.
+			const seq = await replay.seq(topic);
 			_assertRegistrationRevision(registrationRevision);
-			if (Array.isArray(missed) && missed.length > 0) {
-				const currentSeq = await platform.replay.seq(topic);
-			_assertRegistrationRevision(registrationRevision);
-				armReloads();
-				return { id, ok: true, data: missed, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, seq: currentSeq, replay: true };
+			head = { seq };
+			if (sharedFlag) {
+				const events = await replay.since(topic, 0);
+				_assertRegistrationRevision(registrationRevision);
+				const newest = events?.at(-1);
+				if (newest?.event === 'set' && newest.seq === seq) {
+					return replayReply(resumesFromBuffer ? newest.data : [newest], head, !resumesFromBuffer);
+				}
 			}
 		} catch {}
 	}
@@ -1724,16 +1731,13 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const response = {
 		id, ok: true, data: resultData, topic, merge: streamOpts.merge,
 		key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max,
-		hasMore: undefined, cursor: undefined, seq: undefined,
+		hasMore: undefined, cursor: undefined, seq: head?.seq, epoch: head?.epoch,
 		version: undefined, schemaVersion: undefined, replay: undefined
 	};
 
 	if (isPaginated) {
 		response.hasMore = result.hasMore;
 		if (result.cursor !== undefined) response.cursor = result.cursor;
-	}
-	if (replayOpts && platform.replay) {
-		try { response.seq = await platform.replay.seq(topic); } catch {}
 	}
 	if (typeof clientSeq === 'number') response.replay = false;
 	if (deltaOpts && deltaOpts.version) {
