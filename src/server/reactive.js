@@ -9,7 +9,7 @@ import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
-import { _resolveTenant, _resolveTenantTopic, _stripTenantTopic, _isTenancyEnabled } from './tenant.js';
+import { _resolveTenant, _resolveTenantTopic, _isTenancyEnabled } from './tenant.js';
 import { _redactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
@@ -1468,8 +1468,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 	// registration paths via `_maybeLateActivate`.
 	_maybeLateActivate();
 
-	const topicArgs = /** @type {any} */ (fn).__derivedTopicArgs;
-	const args = subscribeArgs || (topicArgs && topicArgs.get(_stripTenantTopic(tenantId, resolvedTopic)));
+	const args = subscribeArgs;
 	if (!args) return;
 
 	const resolvedSources = preResolvedSources !== undefined
@@ -1549,11 +1548,6 @@ export function _deactivateDynamicDerived(fn, resolvedTopic, ctx) {
 	}
 
 	entry.instances.delete(resolvedTopic);
-	const topicArgs = /** @type {any} */ (fn).__derivedTopicArgs;
-	// topicArgs is keyed by the un-prefixed topic the topicFn produced; strip the
-	// tenant from the wire resolvedTopic so the matching entry is removed (parity
-	// with the single-tenant cleanup). Null tenant -> no-op strip.
-	if (topicArgs) topicArgs.delete(_stripTenantTopic(instance.tenantId, resolvedTopic));
 }
 
 /**

@@ -18,6 +18,7 @@ import { live, unsubscribe } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { handleRpc } from '../src/server/dispatch.js';
 import { inFlightCount } from '../src/server/lifecycle.js';
+import { _beginRoomClaims, _finishRoomClaims, _ownerClaimAwait, _ownerClaimResolve, _presenceClaimAwait, _presenceClaimResolve } from '../src/server/room-owner.js';
 
 const textEncoder = new TextEncoder();
 const settle = (ms = 30) => new Promise((r) => setTimeout(r, ms));
@@ -296,6 +297,21 @@ describe('live.room claim barriers - a denied data subscribe settles the barrier
 			return null;
 		};
 	}
+
+	it('keeps the claims of a concurrent admission when a sibling attempt is refused', async () => {
+		const ws = {};
+		const topic = 'tbl:72';
+		const refused = _beginRoomClaims(ws, topic, true, true);
+		const joining = _beginRoomClaims(ws, topic, true, true);
+		const owner = _ownerClaimAwait(ws, topic);
+		const presence = _presenceClaimAwait(ws, topic);
+		_finishRoomClaims(ws, refused, false);
+		_ownerClaimResolve(ws, topic, { key: 'alice', reason: 'claimed' });
+		_presenceClaimResolve(ws, topic, { key: 'alice', data: { name: 'Alice' } });
+		_finishRoomClaims(ws, joining, true);
+		await expect(owner).resolves.toEqual({ key: 'alice', reason: 'claimed' });
+		await expect(presence).resolves.toEqual({ key: 'alice', data: { name: 'Alice' } });
+	});
 
 	it('presence room: a denied data subscribe still returns the batch (denial + empty roster), not a hang', async () => {
 		denyDataTopic('tbl:70');

@@ -605,8 +605,6 @@ function _copyStreamMeta(target, source) {
 		target.__derivedDynamic = source.__derivedDynamic;
 		target.__derivedSourceFactory = source.__derivedSourceFactory;
 		target.__derivedScopeKey = source.__derivedScopeKey;
-		target.__derivedTopicArgs = source.__derivedTopicArgs;
-		target.__derivedTopicPure = source.__derivedTopicPure;
 	}
 	if (source.__derivedSources) target.__derivedSources = source.__derivedSources;
 	if (source.__isGated) {
@@ -2033,7 +2031,6 @@ live.stream = function stream(topic, initFn, options) {
 		delete w.__idempotencyPath;
 		delete w.__isScoped;
 		delete w.__scopedPredicate;
-		delete w.__lazy;
 		w.__wrappedFn = loader;
 	}
 	if (replay) {
@@ -4872,7 +4869,7 @@ export function __registerDerived(path, fn) {
 		const debounce = /** @type {any} */ (fn).__derivedDebounce || 0;
 
 		_configureDynamicDerived(fn, path);
-		const topicFn = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
+		const topicFn = /** @type {any} */ (fn).__streamTopic;
 
 		const entry = {
 			sources: null, sourceFactory, fn, topic: topicFn,

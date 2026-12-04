@@ -1947,8 +1947,8 @@ export namespace live {
 	/**
 	 * Mark a function as a stream provider with a static topic.
 	 *
-	 * Passing another stream or aggregate as `initFn` throws
-	 * `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration; pass the underlying
+	 * Passing a realtime declaration or lazy wrapper as `initFn` throws
+	 * `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration. Pass the underlying
 	 * loader function directly and compose access checks with `live.scoped()` or
 	 * the `access` option.
 	 *
@@ -2262,7 +2262,8 @@ export namespace live {
 	 *      (`live.scoped`, `live.validated`, `live.lock`, `live.breaker`,
 	 *      `live.idempotent`) -> calls refused or short-circuited before reaching
 	 *      it count against `overrides` / `default`; calls that reach it refund
-	 *      the pre-charge and are charged once by the inner limiter.
+	 *      the pre-charge before the inner check. The inner limiter charges
+	 *      calls it admits. A refusal at the inner check uses neither bucket.
 	 *   4. Path is in `overrides` -> override rule applies.
 	 *   5. `default` is set -> default rule applies.
 	 *   6. Otherwise -> no rate limit.
@@ -3198,6 +3199,8 @@ export namespace live {
 	 *
 	 * Static form: pass an array of topic names to watch.
 	 * Dynamic form: pass a function that receives runtime args and returns topic names.
+	 * Supply the underlying compute function. A realtime declaration or lazy
+	 * wrapper throws `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration.
 	 *
 	 * @param sources - Topic names to watch, or a factory function that receives runtime args
 	 * @param fn - Async function that computes the derived value
@@ -3252,6 +3255,8 @@ export namespace live {
 
 	/**
 	 * Create a collaborative room that bundles data stream, presence, cursors, and scoped RPC.
+	 * Supply the underlying loader as `init`. A realtime declaration or lazy
+	 * wrapper throws `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration.
 	 *
 	 * @param config - Room configuration
 	 *
@@ -3278,6 +3283,8 @@ export namespace live {
 	 * `move` / `reportViewport` cursor methods on the client. The cursor
 	 * methods publish a keyed update to the room's cursor sub-topic, so the
 	 * `cursors` stream reflects every connected client's position.
+	 * Supply the underlying loader as `init`. A realtime declaration or lazy
+	 * wrapper throws `REALTIME-ERR-NESTED-STREAM-LOADER` at declaration.
 	 *
 	 * @example
 	 * ```js
@@ -3671,14 +3678,20 @@ export namespace live {
 	 * `live.room({ init })`, or `live.multiplayer({ init })`, the predicate is a
 	 * subscribe-time access check, run after any stream `access` or room `guard`.
 	 * On `live.room` / `live.multiplayer`, a scoped `init` gates the room's data
-	 * stream only; use the room's `guard` option to gate sub-streams (`:presence`,
-	 * `:cursors`, `:owner`, `:reactions`, `:rooms`) and actions as well.
+	 * stream. Use the room's `guard` option to check sub-streams (`:presence`,
+	 * `:cursors`, `:owner`, `:reactions`, `:rooms`), actions and cursor sends.
 	 * It runs once per subscribe with the stream args, before the socket joins
 	 * the topic, so a refused subscribe gets no subscription, attach frame,
 	 * derived activation, or data (no loader result, channel, replay, delta or
 	 * `fromSeq` answer). A throwing predicate refuses too; a `LiveError` keeps
-	 * its code. Nested layers check from the outermost in. A background reload
-	 * checks it again and publishes nothing it refuses.
+	 * its code. Nested layers check from the outermost in. A predicate called
+	 * from inside a loader body only runs when the loader runs. Put it on the
+	 * declaration or in `access` to cover channel, replay, delta and `fromSeq`.
+	 * Loader-based refreshes check it under the refresh's context. Fixed-source
+	 * derived recomputes share one value and skip scoped admission predicates.
+	 * Dynamic derived recomputes check the selected subscriber's context, then
+	 * publish the result to the topic. Use `authorizeDelivery` for current
+	 * access checks on each recipient.
 	 *
 	 * Composes with `live.validated`, `live.rateLimit`, `live.idempotent`, and
 	 * `live.lock` in declared order. On a plain RPC each layer runs in place;

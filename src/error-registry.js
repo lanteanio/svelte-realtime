@@ -150,7 +150,7 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		id: REALTIME_ERROR_IDS.NESTED_STREAM_LOADER,
 		code: 'VALIDATION',
 		event: 'stream.declaration.nested-stream',
-		messagePrefix: '[svelte-realtime] live.stream() cannot wrap another stream as its loader',
+		messagePrefix: '[svelte-realtime] A realtime declaration cannot be used as a loader',
 		cause: 'The loader passed to `live.stream(topic, initFn, options)` (or another stream-registering primitive such as `live.derived()` or `live.room()`) is itself a stream or wraps one in its wrapper chain (for example `live.stream`, `live.channel`, `live.derived`, `live.flag`, or `live.aggregate`). Nesting one stream as another stream\'s loader would discard or conflict with the inner stream\'s topic, access filter, replay buffer, and lifecycle hooks.',
 		consequence: 'The declaration throws when the module loads and no stream is registered.',
 		automaticRecovery: 'None; the declaration has to change.',

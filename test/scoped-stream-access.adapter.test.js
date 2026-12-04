@@ -99,6 +99,13 @@ async function deliveredAfterPublish(client, topic, secret) {
 }
 
 describe('live.scoped around a channel', () => {
+	it('uses the path masking contract for a plain call to a channel', async () => {
+		await start({ 'workspace/feed': api.live.scoped(isAdmin, api.live.channel('workspace:feed')) });
+		const client = await connect(guest);
+		expect(await request(client, 'workspace/feed')).toMatchObject({ ok: false, code: 'FORBIDDEN', error: 'Access denied' });
+		expect(subscribed).toEqual([]);
+	});
+
 	it('refuses the subscribe, leaves the socket off the topic and delivers nothing', async () => {
 		let calls = 0;
 		await start({ 'admin/alerts': api.live.scoped((ctx) => { calls++; return isAdmin(ctx); }, api.live.channel('admin:alerts')) });
@@ -249,7 +256,7 @@ describe('live.scoped around a stream', () => {
 		const calls = [];
 		await start({
 			'm/report': api.live.scoped((ctx) => { calls.push(ctx.rerun); return allow && isAdmin(ctx); }, api.live.stream('report', async () => { loads++; return [{ id: 1, n: loads }]; }, {
-				staleAfterMs: 40,
+				invalidateOn: 'report:source',
 				delta: { version: async () => 7, diff: async () => null }
 			}))
 		});
@@ -257,21 +264,15 @@ describe('live.scoped around a stream', () => {
 		// The unchanged answer returns before the loader, so the subscribe's own
 		// check is the only one this ctx sees until a reload runs.
 		expect(await subscribeStream(client, 'm/report', { version: 7 })).toMatchObject({ ok: true, unchanged: true });
+		api.publish('report:source', 'updated', {});
 		await vi.waitFor(() => expect(client.frames.some((f) => f.topic === 'report' && f.event === 'refreshed')).toBe(true));
-		expect(calls[0]).toBe(null);
-		expect(calls.filter((kind) => kind === null)).toHaveLength(1);
-		expect(calls.filter((kind) => kind === 'staleAfterMs').length).toBeGreaterThan(0);
-		expect(loads).toBeGreaterThan(0);
+		expect(calls).toEqual([null, 'invalidateOn']);
+		expect(loads).toBe(1);
 
 		allow = false;
-		const checksBefore = calls.length;
-		const loadsBefore = loads;
-		await vi.waitFor(() => expect(calls.length).toBeGreaterThan(checksBefore + 1));
-		expect(calls.slice(checksBefore).every((kind) => kind === 'staleAfterMs')).toBe(true);
-		expect(loads).toBeLessThanOrEqual(loadsBefore + 1);
-		const settled = loads;
-		await vi.waitFor(() => expect(calls.length).toBeGreaterThan(checksBefore + 3));
-		expect(loads).toBe(settled);
+		api.publish('report:source', 'updated', {});
+		await vi.waitFor(() => expect(calls).toEqual([null, 'invalidateOn', 'invalidateOn']));
+		expect(loads).toBe(1);
 	});
 });
 
@@ -543,6 +544,8 @@ describe('live.scoped below another wrapper in a live.stream loader', () => {
 		['live.validated', (inner) => api.live.validated(permissive, inner)],
 		['live.idempotent', (inner) => api.live.idempotent({}, inner)],
 		['live.lock', (inner) => api.live.lock('scoped-lock', inner)],
+		['live.gate', (inner) => api.live.gate(() => true, inner)],
+		['pipe', (inner) => api.pipe(inner, { transformInit: (data) => data })],
 		['leading live.scoped then live.validated then inner live.scoped', (inner) => api.live.scoped(() => true, api.live.validated(permissive, inner))],
 		['a cyclic wrapper chain with non-scoped outer layer', (inner) => {
 			const outer = async (...args) => inner(...args);
@@ -897,23 +900,26 @@ describe('live.scoped outside live.breaker', () => {
 			'm/report': api.live.stream('breaker-report', api.live.scoped((ctx) => {
 				if (ctx.rerun) reruns.push(ctx.rerun);
 				return allow && isAdmin(ctx);
-			}, api.live.breaker({ breaker: cb, fallback: [{ id: 0, secret: 'S-fallback' }] }, async () => [{ id: 1 }])), { staleAfterMs: 40 })
+			}, api.live.breaker({ breaker: cb, fallback: [{ id: 0, secret: 'S-fallback' }] }, async () => [{ id: 1 }])), { invalidateOn: 'breaker-report:source' })
 		});
 		const client = await connect(admin);
 		expect(await subscribeStream(client, 'm/report')).toMatchObject({ ok: true, data: [{ id: 1 }] });
+		api.publish('breaker-report:source', 'updated', {});
 		await vi.waitFor(() => expect(client.frames.some((f) => f.topic === 'breaker-report' && f.event === 'refreshed')).toBe(true));
 
 		allow = false;
-		let seen = reruns.length;
-		await vi.waitFor(() => expect(reruns.length).toBeGreaterThan(seen + 3));
+		api.publish('breaker-report:source', 'updated', {});
+		await vi.waitFor(() => expect(reruns).toEqual(['invalidateOn', 'invalidateOn']));
+		// A later RPC reply waits for the refused reload's microtasks to finish.
+		expect(await subscribeStream(client, 'open/lobby')).toMatchObject({ ok: true });
 		expect(cb.state).toBe('healthy');
 		expect(cb.failures).toBe(0);
 
 		cb.failure(new Error('backend down'));
 		cb.failure(new Error('backend down'));
 		expect(cb.state).toBe('broken');
-		seen = reruns.length;
-		await vi.waitFor(() => expect(reruns.length).toBeGreaterThan(seen + 3));
+		api.publish('breaker-report:source', 'updated', {});
+		await vi.waitFor(() => expect(reruns).toEqual(['invalidateOn', 'invalidateOn', 'invalidateOn']));
 		expect(JSON.stringify(client.frames)).not.toContain('S-fallback');
 	});
 
@@ -987,6 +993,8 @@ describe('nested stream as a live.stream loader', () => {
 	}
 
 	it('enforces composed access checks through live.scoped around a stream on the real adapter', async () => {
+		expect(() => api.live.stream('t2-nested', api.live.scoped(a2, api.live.stream('t1-nested', loader, { access: a1 }))))
+			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
 		const order = [];
 		await start({
 			'm/composed': api.live.scoped(
@@ -1200,12 +1208,14 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 		expect(() => api.live.derived(['src'], api.live.validated(permissive, api.live.scoped(isAdmin, fn))))
 			.toThrow(/REALTIME-ERR-SCOPED-BELOW-WRAPPER/);
 		expect(() => api.live.derived(['src'], api.live.stream('inner-d', fn)))
-			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
+			.toThrow(/A realtime declaration cannot be used as a loader \(live\.derived\(\)\).*REALTIME-ERR-NESTED-STREAM-LOADER/);
 		expect(() => api.live.derived(['src'], api.live.room({ topic: () => 'r-in-d', init: fn })))
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
 		expect(() => api.live.room({ topic: () => 'r', init: api.live.rateLimit({ points: 5, window: 60000 }, api.live.scoped(isAdmin, fn)) }))
 			.toThrow(/REALTIME-ERR-SCOPED-BELOW-WRAPPER/);
 		expect(() => api.live.room({ topic: () => 'r', init: api.live.stream('inner-r', fn) }))
+			.toThrow(/A realtime declaration cannot be used as a loader \(live\.room\(\)\).*REALTIME-ERR-NESTED-STREAM-LOADER/);
+		expect(() => api.live.multiplayer({ topic: () => 'r', init: api.live.stream('inner-mp', fn) }))
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
 		expect(() => api.live.room({ topic: () => 'r', init: api.live.room({ topic: () => 'r-in-r', init: fn }) }))
 			.toThrow(/REALTIME-ERR-NESTED-STREAM-LOADER/);
@@ -1262,18 +1272,75 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 
 		const innerReply = await subscribeStream(allowed, 'm/inner-dyn-rev', { args: ['vip'] });
 		expect(innerReply).toMatchObject({ ok: true, data: { key: 'vip', v: 100 } });
+		dynVal = 11;
+		innerDynVal = 101;
+		server.platform.publish('outer-d:vip', 'updated', {});
+		server.platform.publish('inner-d:vip', 'updated', {});
+		await vi.waitFor(() => {
+			expect(allowed.frames).toContainEqual(expect.objectContaining({ topic: outerReply.topic, data: { key: 'vip', v: 11 } }));
+			expect(allowed.frames).toContainEqual(expect.objectContaining({ topic: innerReply.topic, data: { key: 'vip', v: 101 } }));
+		});
 
 		// Revoke access before source publishes: neither outer nor inner dynamic derived publishes revoked data.
 		allowAdmin = false;
 		allowInner = false;
 		dynVal = 999;
 		innerDynVal = 999;
-		expect((await subscribeStream(allowed, 'open/lobby')).ok).toBe(true);
-		server.platform.publish('outer-d:vip', 'updated', {});
-		server.platform.publish('inner-d:vip', 'updated', {});
-		await new Promise((r) => setTimeout(r, 40));
+		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			server.platform.publish('outer-d:vip', 'updated', {});
+			server.platform.publish('inner-d:vip', 'updated', {});
+			await vi.waitFor(() => {
+				const messages = errors.mock.calls.map(([message]) => String(message));
+				for (const topic of [outerReply.topic, innerReply.topic]) {
+					expect(messages.some((message) => message.includes('reactive.derived.failed') && message.includes(topic))).toBe(true);
+				}
+			});
+		} finally {
+			errors.mockRestore();
+		}
 		expect(allowed.frames.some((f) => f.topic === outerReply.topic && f.data?.v === 999)).toBe(false);
 		expect(allowed.frames.some((f) => f.topic === innerReply.topic && f.data?.v === 999)).toBe(false);
+	});
+
+	it('uses room guard for supplemental subscriptions, actions and cursor sends', async () => {
+		const make = (name, guard) => api.live.multiplayer({
+			topic: () => name,
+			topicArgs: 0,
+			init: api.live.scoped(isAdmin, async () => []),
+			guard,
+			cursors: true,
+			actions: { inspect: async () => 'ok' }
+		});
+		const open = make('open-board');
+		const guarded = make('guarded-board', (ctx) => {
+			if (!isAdmin(ctx)) throw new api.LiveError('FORBIDDEN', 'Membership required');
+		});
+		await start({
+			'r/open/__data': open.__dataStream,
+			'r/open/__cursors': open.__cursorStream,
+			'r/open/inspect': open.__actions.inspect,
+			'r/open/__cursor/move': open.__cursorMove,
+			'r/private/__cursors': guarded.__cursorStream,
+			'r/private/inspect': guarded.__actions.inspect,
+			'r/private/__cursor/move': guarded.__cursorMove
+		});
+		const observer = await connect(admin);
+		const viewer = await connect(guest);
+		expect(await subscribeStream(viewer, 'r/open/__data')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await subscribeStream(viewer, 'r/open/__cursors')).toMatchObject({ ok: true });
+		expect(await request(viewer, 'r/open/inspect')).toMatchObject({ ok: true, data: 'ok' });
+		expect(await subscribeStream(observer, 'r/open/__cursors')).toMatchObject({ ok: true });
+		expect(await request(viewer, 'r/open/__cursor/move', { args: [{ x: 7 }] })).toMatchObject({ ok: true });
+		await vi.waitFor(() => expect(observer.frames).toContainEqual(expect.objectContaining({ topic: 'open-board:cursors', event: 'update' })));
+
+		expect(await subscribeStream(viewer, 'r/private/__cursors')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await request(viewer, 'r/private/inspect')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await request(viewer, 'r/private/__cursor/move', { args: [{ x: 8 }] })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await subscribeStream(observer, 'r/private/__cursors')).toMatchObject({ ok: true });
+		expect(await request(observer, 'r/private/__cursor/move', { args: [{ x: 9 }] })).toMatchObject({ ok: true });
+		await vi.waitFor(() => expect(observer.frames).toContainEqual(expect.objectContaining({ topic: 'guarded-board:cursors', event: 'update' })));
+		expect(observer.frames.filter((frame) => frame.topic === 'guarded-board:cursors' && frame.event === 'update')).toHaveLength(1);
 	});
 
 	it('leaves presence, owner, and rooms enumeration untouched when live.room({ init: live.scoped(...) }) refuses, and gates flag replay and nested windowed aggregates', async () => {
@@ -1334,6 +1401,7 @@ describe('live.scoped folded into live.derived, live.room, live.multiplayer, liv
 		expect(await subscribeStream(observer, 'r/full/__rooms')).toMatchObject({ ok: true, data: [] });
 		const refused = await connect(guest);
 		expect(await subscribeStream(refused, 'r/full/__data', { args: ['r1'], attach: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(subscribed).not.toContain('full-room:r1');
 		// Presence, owner, and rooms enumeration remain empty after the refused join.
 		expect(await subscribeStream(observer, 'r/full/__presence', { args: ['r1'] })).toMatchObject({ ok: true, data: [] });
 		expect(await subscribeStream(observer, 'r/full/__owner', { args: ['r1'] })).toMatchObject({ ok: true, data: { key: null, reason: null } });
@@ -1416,7 +1484,7 @@ describe('pre-filter subscribe ordering: authorization before live.gate and pure
 		expect(predCalls).toBe(1);
 	});
 
-	it('does not write dynamic live.derived __derivedTopicArgs during dispatch so refused subscribes cannot pollute or break active recomputes', async () => {
+	it('uses admitted stream arguments for dynamic recompute without keeping a separate topic history', async () => {
 		let val = 1;
 		const derived = api.live.derived(
 			(roomId) => ['pure-src:' + roomId],
@@ -1429,29 +1497,18 @@ describe('pre-filter subscribe ordering: authorization before live.gate and pure
 		const allowed = await connect(admin);
 		const okReply = await subscribeStream(allowed, 'm/pure-dyn', { args: ['vip'] });
 		expect(okReply).toMatchObject({ ok: true, data: { roomId: 'vip', val: 1 } });
-		expect(derived.__derivedTopicArgs.size).toBe(0);
+		expect(derived).not.toHaveProperty('__derivedTopicArgs');
 
-		// Refused subscribes with distinct args leave __derivedTopicArgs untouched.
 		const refused = await connect(guest);
-		for (let i = 0; i < 20; i++) {
-			expect(await subscribeStream(refused, 'm/pure-dyn', { args: ['probe-' + i] }))
-				.toMatchObject({ ok: false, code: 'FORBIDDEN' });
-		}
-		expect(derived.__derivedTopicArgs.size).toBe(0);
+		expect(await subscribeStream(refused, 'm/pure-dyn', { args: ['planning'] })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
 
-		// Even subscribes that pass the filter and are refused later by the adapter subscribe hook
-		// do not write __derivedTopicArgs, and the active subscriber still recomputes cleanly.
 		const origSub = server.platform.subscribe;
 		server.platform.subscribe = function (ws, topic) {
 			if (ws.getUserData()?.blockAdapter) return 'FORBIDDEN';
 			return origSub.apply(this, arguments);
 		};
 		const adapterRefused = await connect({ id: 'alice-2', role: 'admin', blockAdapter: true });
-		for (let i = 0; i < 20; i++) {
-			expect(await subscribeStream(adapterRefused, 'm/pure-dyn', { args: ['hook-denied-' + i] }))
-				.toMatchObject({ ok: false, code: 'FORBIDDEN' });
-		}
-		expect(derived.__derivedTopicArgs.size).toBe(0);
+		expect(await subscribeStream(adapterRefused, 'm/pure-dyn', { args: ['meeting'] })).toMatchObject({ ok: false, code: 'FORBIDDEN' });
 
 		val = 2;
 		server.platform.publish('pure-src:vip', 'updated', { id: 1 });
@@ -1525,7 +1582,7 @@ describe('pre-filter subscribe ordering: authorization before live.gate and pure
 		}
 	});
 
-	it('keeps __derivedTopicArgs empty for wrapped dynamic derived streams and .load(), and cleans up gated admissions on the same ctx', async () => {
+	it('recomputes wrapped dynamic streams, supports .load(), and cleans up gated admissions on the same ctx', async () => {
 		let val = 1;
 		const scopedDyn = api.live.scoped(
 			(ctx) => isAdmin(ctx),
@@ -1553,8 +1610,8 @@ describe('pre-filter subscribe ordering: authorization before live.gate and pure
 		expect(r1).toMatchObject({ ok: true, data: { id: 'x1', val: 1 } });
 		expect(r2).toMatchObject({ ok: true, data: { id: 'x2', val: 1 } });
 		expect(await api.__directCall('m/scoped-dyn-pure', ['x3'], server.platform, { user: admin })).toEqual({ id: 'x3', val: 1 });
-		expect(scopedDyn.__derivedTopicArgs.size).toBe(0);
-		expect(gatedDyn.__derivedTopicArgs.size).toBe(0);
+		expect(scopedDyn).not.toHaveProperty('__derivedTopicArgs');
+		expect(gatedDyn).not.toHaveProperty('__derivedTopicArgs');
 
 		val = 2;
 		server.platform.publish('wrap-src:x1', 'updated', {});

@@ -76,7 +76,8 @@ const _OWNER_TTL_SEC = 3600;
 //
 // Determinism preserved: a plain resolved Promise, no clock/RNG/timer. Keyed in
 // a WeakMap by the socket so a disconnect drops any unconsumed barrier for free.
-/** @type {WeakMap<any, Map<string, { promise: Promise<any>, resolve: (v: any) => void, expected: boolean, settled: boolean }>>} */
+/** @typedef {{ promise: Promise<any>, resolve: (v: any) => void, pending: number, admitted: boolean, settled: boolean }} ClaimSlot */
+/** @type {WeakMap<any, Map<string, ClaimSlot>>} */
 const _ownerClaimByWs = new WeakMap();
 
 // Per-socket pre-topic admission gates opened synchronously by a room's
@@ -133,39 +134,49 @@ export function _claimGateEnd(ws, gate) {
 // the same topic (a validated wire topic contains no `\0`).
 const _PRESENCE_CLAIM_NS = '\0presence';
 
-function _ownerClaimSlot(ws, key, create) {
+function _claimBeginKey(ws, key) {
 	if (!ws) return undefined;
 	let m = _ownerClaimByWs.get(ws);
-	if (!m) {
-		if (!create) return undefined;
-		m = new Map();
-		_ownerClaimByWs.set(ws, m);
-	}
+	if (!m) { m = new Map(); _ownerClaimByWs.set(ws, m); }
 	let slot = m.get(key);
-	if (!slot && create) {
+	if (!slot) {
 		/** @type {(v: any) => void} */
 		let resolve = () => {};
 		const promise = new Promise((r) => { resolve = r; });
-		slot = { promise, resolve, expected: false, settled: false };
+		slot = { promise, resolve, pending: 0, admitted: false, settled: false };
 		m.set(key, slot);
 	}
+	slot.pending++;
 	return slot;
 }
 
-function _claimBeginKey(ws, key) {
-	const slot = _ownerClaimSlot(ws, key, true);
-	if (slot) slot.expected = true;
-}
-
-function _claimResolveKey(ws, key, value) {
-	// A real resolution (a value) may create the slot the paired loader will
-	// read; the dispatch settle (null) only closes a slot that still exists,
-	// so a settle running after the loader consumed and deleted the slot does
-	// not recreate one that then lives until the membership drains.
-	const slot = _ownerClaimSlot(ws, key, value != null);
+/** @param {ClaimSlot | undefined} slot @param {any} value */
+function _settleClaimSlot(slot, value) {
 	if (slot && !slot.settled) {
 		slot.settled = true;
 		slot.resolve(value ?? null);
+	}
+}
+
+function _claimResolveKey(ws, key, value) {
+	_settleClaimSlot(_ownerClaimByWs.get(ws)?.get(key), value);
+}
+
+/** @param {any} ws @param {string} key @param {ClaimSlot} slot */
+function _removeClaimSlot(ws, key, slot) {
+	const m = _ownerClaimByWs.get(ws);
+	if (m?.get(key) !== slot) return;
+	m.delete(key);
+	if (m.size === 0) _ownerClaimByWs.delete(ws);
+}
+
+/** @param {any} ws @param {string} key @param {ClaimSlot | undefined} slot @param {boolean} admitted */
+function _finishClaimKey(ws, key, slot, admitted) {
+	if (!slot) return;
+	slot.admitted ||= admitted;
+	if (--slot.pending === 0) {
+		_settleClaimSlot(slot, null);
+		if (!slot.admitted) _removeClaimSlot(ws, key, slot);
 	}
 }
 
@@ -175,31 +186,39 @@ async function _claimAwaitKey(ws, key) {
 		if (!gates || gates.size === 0) break;
 		await Promise.all([...gates].map((g) => g.promise));
 	}
-	const slot = _ownerClaimSlot(ws, key, false);
-	if (!slot || !slot.expected) return undefined;
+	const slot = _ownerClaimByWs.get(ws)?.get(key);
+	if (!slot) return undefined;
 	const value = await slot.promise;
-	const m = _ownerClaimByWs.get(ws);
-	if (m) { m.delete(key); if (m.size === 0) _ownerClaimByWs.delete(ws); }
+	_removeClaimSlot(ws, key, slot);
 	return value && value.key != null ? value : undefined;
 }
 
 /**
- * Open the claim barrier for a socket's owner-room data-stream subscribe. Called
- * at dispatch topic-resolution, before the paired `:owner` loader's shared-store
- * read completes, so `expected` is set when that loader checks; a loader that
- * checks earlier serves the store as read (the barrier is soft). Idempotent.
+ * Reserve this data subscription's owner/presence claim slots. A concurrent
+ * attempt for the same socket and room shares the slots until it settles.
  * @param {any} ws
  * @param {string} topic wire data topic
+ * @param {boolean} owner
+ * @param {boolean} presence
  */
-export function _ownerClaimBegin(ws, topic) {
-	_claimBeginKey(ws, topic);
+export function _beginRoomClaims(ws, topic, owner, presence) {
+	return {
+		topic,
+		owner: owner ? _claimBeginKey(ws, topic) : undefined,
+		presence: presence ? _presenceClaimBegin(ws, topic) : undefined
+	};
+}
+
+/** @param {any} ws @param {ReturnType<typeof _beginRoomClaims>} claims @param {boolean} admitted */
+export function _finishRoomClaims(ws, { topic, owner, presence }, admitted) {
+	_finishClaimKey(ws, topic, owner, admitted);
+	_finishClaimKey(ws, topic + _PRESENCE_CLAIM_NS, presence, admitted);
 }
 
 /**
  * Resolve the barrier with the claimed owner (first write wins). The data-join
- * calls this with `{ key, reason }` after `_ownerOnJoin`; dispatch calls it with
- * `null` after the subscribe hook as a settle, so an early-return/throw path
- * never leaves the `:owner` loader waiting.
+ * calls this with `{ key, reason }` after `_ownerOnJoin`. A late resolution
+ * only applies when the subscription still has a claim slot to receive it.
  * @param {any} ws
  * @param {string} topic wire data topic
  * @param {{ key: string, reason: string } | null} value
@@ -222,16 +241,12 @@ export async function _ownerClaimAwait(ws, topic) {
 }
 
 /**
- * Open the presence self-delivery barrier for a socket's presence-room
- * data-stream subscribe. Called at dispatch topic-resolution, before the
- * paired `:presence` loader's shared-roster read completes, so `expected` is
- * set when that loader checks; a loader that checks earlier serves the roster
- * as read (the barrier is soft). Idempotent.
+ * Reserve the presence self-delivery barrier for a data-stream subscribe.
  * @param {any} ws
  * @param {string} topic wire data topic
  */
 export function _presenceClaimBegin(ws, topic) {
-	_claimBeginKey(ws, topic + _PRESENCE_CLAIM_NS);
+	return _claimBeginKey(ws, topic + _PRESENCE_CLAIM_NS);
 }
 
 /**

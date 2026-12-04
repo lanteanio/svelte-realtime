@@ -30,7 +30,7 @@ import { _reserveReplayTopic } from './replay-routing.js';
 import { _reserveRedactTopic } from './publish-helpers.js';
 import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
-import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve, _claimGateBegin, _claimGateEnd } from './room-owner.js';
+import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
@@ -671,14 +671,15 @@ export function _unknownPathReply(ws, path) {
 		}));
 	}
 	if (state.maskNotFound) {
-		const user = typeof ws?.getUserData === 'function' ? ws.getUserData() : null;
-		// Authenticated-identity semantics (not user-non-null): anonymous
-		// adapter-shaped userData (`{ remoteAddress }`) must classify as
-		// UNAUTHENTICATED, same as the guard paths.
-		const code = _getAuthenticatedId({ user }) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
-		return { ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
+		return _maskedPathReply(typeof ws?.getUserData === 'function' ? ws.getUserData() : null);
 	}
 	return { ok: false, code: 'NOT_FOUND', error: 'Not found' };
+}
+
+/** @param {unknown} user */
+function _maskedPathReply(user) {
+	const code = _getAuthenticatedId({ user }) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';
+	return { ok: false, code, error: code === 'UNAUTHENTICATED' ? 'Authentication required' : 'Access denied' };
 }
 
 /**
@@ -1129,19 +1130,12 @@ async function _rejectOversizedBatch(ws, platform, options, started) {
 	}
 }
 
-// Settle both per-socket claim barriers a stream subscribe opened (the owner
-// barrier and the presence self-delivery barrier), keyed by the wire topic.
-// Called on EVERY exit of _executeStreamRpc after the barriers are opened - the
-// happy path AND every early return (a guard/shed rejection, a subscribe denial
-// or throw). Idempotent: a no-op once the paired data-join resolved the real
-// owner/roster entry, otherwise a null resolution so the paired :owner/:presence
-// loader in this batch reads the shared store instead of awaiting a claim that
-// never comes. An unresolved barrier hangs the whole batch (its Promise.all
-// never settles) and leaks the in-flight counter, blocking a graceful shutdown.
-function _settleClaimBarriers(ws, topic, fn) {
-	if (typeof topic !== 'string') return;
-	if (/** @type {any} */ (fn).__hasOwner) _ownerClaimResolve(ws, topic, null);
-	if (/** @type {any} */ (fn).__hasPresence) _presenceClaimResolve(ws, topic, null);
+/** @param {any} ws @param {{ roomClaims?: ReturnType<typeof _beginRoomClaims> }} subscribedRef */
+function _settleClaimBarriers(ws, subscribedRef, admitted = false) {
+	const claims = subscribedRef.roomClaims;
+	if (!claims) return;
+	subscribedRef.roomClaims = undefined;
+	_finishRoomClaims(ws, claims, admitted);
 }
 
 /**
@@ -1173,10 +1167,9 @@ function _continuesReplay(read, seq, epoch) {
  *
  * Mutates `subscribedRef.topic` on successful subscribe so the caller's
  * catch block can roll the subscription back if a later step throws, and
- * `subscribedRef.claimTopic` while a claim barrier is open so the caller's
- * catch can settle it if a throw escapes before the happy-path settle. May
- * itself throw inside `fn(ctx, ...streamArgs)`; that bubbles up to the
- * caller's catch.
+ * `subscribedRef.roomClaims` while a claim barrier is open. The finally
+ * block releases reservations on any early return or exception. Loader
+ * exceptions also bubble up to the caller's catch for membership rollback.
  *
  * @param {any} ws
  * @param {import('svelte-adapter-uws').Platform} platform
@@ -1184,7 +1177,7 @@ function _continuesReplay(read, seq, epoch) {
  * @param {any} ctx
  * @param {any[]} args
  * @param {{ id: string, seq?: number, epoch?: number, schemaVersion?: number, version?: any, attach?: boolean }} msg
- * @param {{ topic: any, claimTopic?: any, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
+ * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
  * @returns {Promise<any>}
  */
 async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision) {
@@ -1192,6 +1185,7 @@ async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef
 	try {
 		result = await _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision);
 	} finally {
+		_settleClaimBarriers(ws, subscribedRef);
 		// A scoped stream's access filter records its admission for the loader;
 		// answers that never call the loader leave it, so drop it here.
 		_endStreamAdmissions(ctx);
@@ -1252,10 +1246,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			_assertRegistrationRevision(registrationRevision);
 		}
 
-		// Dynamic derived streams expose a pure topic resolver (`__derivedTopicPure`)
-		// because dispatch passes `streamArgs` directly to `__onSubscribe`, so
-		// refused subscribes never write or evict entries in `__derivedTopicArgs`.
-		rawTopic = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
+		rawTopic = /** @type {any} */ (fn).__streamTopic;
 		topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, streamArgs) : rawTopic;
 		// The reserved-prefix guard runs on the LOGICAL topic (an app cannot subscribe
 		// to a `__` system channel) before the tenant prefix is applied.
@@ -1285,13 +1276,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		// claim barriers now that authorization and topic resolution succeeded, then
 		// release the pre-topic gate so paired `:owner` and `:presence` loaders in
 		// the same batch immediately observe these barriers.
-		if (typeof topic === 'string' && /** @type {any} */ (fn).__hasOwner) _ownerClaimBegin(ws, topic);
-		if (typeof topic === 'string' && /** @type {any} */ (fn).__hasPresence) _presenceClaimBegin(ws, topic);
-		// Record the topic whose barriers we just opened so the caller's catch settles
-		// them if a throw escapes before the happy-path settle below - cleared at
-		// the happy-path settle so a later loader throw never re-settles a consumed
-		// barrier. Set only when a barrier actually opened.
-		if (typeof topic === 'string' && needsClaimBarrier) subscribedRef.claimTopic = topic;
+		if (typeof topic === 'string' && needsClaimBarrier) {
+			subscribedRef.roomClaims = _beginRoomClaims(ws, topic, /** @type {any} */ (fn).__hasOwner, /** @type {any} */ (fn).__hasPresence);
+		}
 		if (_claimGate) { _claimGateEnd(ws, _claimGate); _claimGate = null; }
 	} finally {
 		if (_claimGate) _claimGateEnd(ws, _claimGate);
@@ -1320,11 +1307,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	if (classOfService && state.admissionConfig) {
 		try {
 			if (_shouldShed(platform, classOfService)) {
-				_settleClaimBarriers(ws, topic, fn);
 				return { id, ok: false, code: 'OVERLOADED', error: `Stream class '${classOfService}' shed under pressure` };
 			}
 		} catch (err) {
-			_settleClaimBarriers(ws, topic, fn);
 			return { id, ok: false, code: 'INVALID_REQUEST', error: /** @type {Error} */ (err).message };
 		}
 	}
@@ -1346,7 +1331,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// `ws.subscribe` and only the in-realtime gates (`__streamFilter`,
 	// `live.room({ guard })`) remain the stream-RPC access checks.
 	if (subscribedRef.cancelled) {
-		_settleClaimBarriers(ws, topic, fn);
 		return { id, ok: false, code: 'INVALID_REQUEST', error: 'Call already answered' };
 	}
 	// Access already passed. Reserve capacity before the async adapter check,
@@ -1360,7 +1344,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		? _reserveRedactTopic(topic, redact, /** @type {any} */ (fn).__streamOnError || null) : null;
 	if (settleReplay === false || settleRedact === false) {
 		if (settleReplay) settleReplay(false);
-		_settleClaimBarriers(ws, topic, fn);
 		return { id, ok: false, code: 'OVERLOADED', error: 'Resolved stream topic limit reached' };
 	}
 	// Attribute the topic before the adapter can deliver on it: a frame
@@ -1409,7 +1392,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	} catch {
 		if (_guard) _cancelGuardedSubscribe(ws, topic, _guard);
 		endDeliveryAdmission(ws, topic, msg.rpc, streamArgs, false, _admission);
-		_settleClaimBarriers(ws, topic, fn);
 		return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
 	} finally {
 		settleReplay?.(keepTopicMetadata);
@@ -1424,11 +1406,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		_assertRegistrationRevision(registrationRevision);
 	}
 	if (_subscribeDenial === 'CONNECTION_CLOSED') {
-		_settleClaimBarriers(ws, topic, fn);
 		return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
 	}
 	if (_subscribeDenial) {
-		_settleClaimBarriers(ws, topic, fn);
 		return { id, ok: false, code: _subscribeDenial, error: _subscribeDenial === 'UNAUTHENTICATED' ? 'Authentication required' : _subscribeDenial === TENANT_GUARD_REQUIRED ? TENANT_GUARD_CLIENT_MESSAGE : 'Access denied' };
 	}
 	if (subscribedRef.cancelled) {
@@ -1497,11 +1477,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// otherwise a null resolution so the paired :owner / :presence loader (a
 	// reconnect, an eviction-cap early return, or a hook that threw) reads the
 	// shared store instead of waiting on a claim that will never come.
-	_settleClaimBarriers(ws, topic, fn);
-	// Barrier settled on the happy path: the caller's catch must not re-settle it
-	// (a later loader throw would otherwise recreate a slot the paired loader has
-	// already consumed).
-	subscribedRef.claimTopic = null;
+	_settleClaimBarriers(ws, subscribedRef, true);
 	subscribedRef.validate?.();
 
 	if (/** @type {any} */ (fn).__isDerived && !state.activateDerivedCalled && !state.warnedActivateDerived) {
@@ -1852,8 +1828,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		return { id, ..._contextFailure(path, requestId, err, options) };
 	}
 	_startCall(ctx, conn, route.ticks === 0 ? -1 : arrived + route.ticks);
-	/** @type {{ topic: any, claimTopic: any, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} */
-	const _subscribedRef = { topic: null, claimTopic: null };
+	/** @type {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} */
+	const _subscribedRef = { topic: null };
 	// Only a middleware can answer while the chain still runs; the chain's
 	// subscribe bookkeeping is then released when it ends, not here.
 	const _hooks = _hasMiddleware() ? {
@@ -1863,7 +1839,6 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		cancel() { _subscribedRef.cancelled = true; detached = true; },
 		settled() {
 			if (_subscribedRef.topic) _rollbackStreamSubscribe(ws, _subscribedRef.topic, fn, ctx, _subscribedRef.isActive);
-			if (_subscribedRef.claimTopic) _settleClaimBarriers(ws, _subscribedRef.claimTopic, fn);
 			_releaseRpc(route, conn, _endCall(ctx));
 		}
 	} : undefined;
@@ -1880,6 +1855,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		// the guard so the endpoint kind stays private until access is granted.
 		const isStreamEntry = /** @type {any} */ (fn).__isStream;
 		if (isStreamEntry && !isStream) {
+			if (state.maskNotFound) return { id, ..._maskedPathReply(ctx.user) };
 			throw new LiveError('INVALID_REQUEST', 'Streams must be subscribed, not called');
 		}
 
@@ -1912,7 +1888,6 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			if (_result.ok === false) {
 				// A middleware refused a subscribe the chain completed.
 				_rollbackStreamSubscribe(ws, _subscribedRef.topic, fn, ctx, _subscribedRef.isActive);
-				if (_subscribedRef.claimTopic) _settleClaimBarriers(ws, _subscribedRef.claimTopic, fn);
 			} else {
 				_subscribedRef.validate?.();
 			}
@@ -1955,7 +1930,6 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			track.rollbackStream = () => {
 				track.rollbackStream = undefined;
 				_rollbackStreamSubscribe(ws, _subscribedRef.topic, fn, ctx, _subscribedRef.isActive);
-				if (_subscribedRef.claimTopic) _settleClaimBarriers(ws, _subscribedRef.claimTopic, fn);
 			};
 		}
 		return _result;
@@ -1964,14 +1938,6 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		// own subscribe when it ends.
 		if (!_subscribedRef.cancelled) {
 			if (_subscribedRef.topic) _rollbackStreamSubscribe(ws, _subscribedRef.topic, fn, ctx, _subscribedRef.isActive);
-			// A throw that escaped after the claim barriers opened but before the
-			// happy-path settle (an internal bookkeeping failure, dynamic derived
-			// source validation throw, or registration revision bump) would leave a
-			// paired :owner/:presence loader in this batch - and any later lone
-			// sub-stream subscribe on this socket - awaiting a claim that never
-			// resolves. Settle to null here (cleared on the happy path, so this only
-			// fires on that pre-settle throw window).
-			if (_subscribedRef.claimTopic) _settleClaimBarriers(ws, _subscribedRef.claimTopic, fn);
 		}
 		_recordRpcMetrics(path, err instanceof LiveError ? err.code : 'INTERNAL_ERROR', _metricsStart, ws);
 		if (err instanceof LiveError) {
@@ -2483,7 +2449,7 @@ async function _runDirectCall(path, args, platform, options, execution) {
 			// ReferenceError instead of failing closed.) Resolution errors are
 			// swallowed - a best-effort label for onError.
 			try {
-				const rawTopic = /** @type {any} */ (fn).__derivedTopicPure || /** @type {any} */ (fn).__streamTopic;
+				const rawTopic = /** @type {any} */ (fn).__streamTopic;
 				topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, args, false) : rawTopic;
 			} catch {}
 			try {

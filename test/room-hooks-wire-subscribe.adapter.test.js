@@ -234,6 +234,37 @@ describe('room presence on adapter close', () => {
 	});
 });
 
+it('releases the claim slots for a refused room join and admits a later authorized retry', async () => {
+	const { _claimSlotCountForTests } = await import('../src/server/room-owner.js');
+	const room = api.live.room({
+		topic: () => 'board:planning', init: async () => [],
+		owner: true, presence: (ctx) => ({ name: ctx.user.id })
+	});
+	api.__register('planning/room/__data', room.__dataStream);
+	api.__register('planning/room/__owner', room.__ownerStream);
+	api.__register('planning/room/__presence', room.__presenceStream);
+	let allow = false;
+	let nativeSocket;
+	const hooks = api.realtime({
+		subscribe(ws, topic) {
+			nativeSocket = ws;
+			return topic !== 'board:planning' || allow;
+		}
+	});
+	await start(hooks);
+	const client = await connect({ id: 'alice' });
+	const stream = (name) => client.call('planning/room/__' + name, [], { stream: true });
+	expect(await stream('data')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+	expect(nativeSocket).toBeDefined();
+	expect(_claimSlotCountForTests(nativeSocket)).toBe(0);
+
+	allow = true;
+	expect(await stream('data')).toMatchObject({ ok: true });
+	expect(await stream('owner')).toMatchObject({ ok: true, data: { key: 'alice', reason: 'claimed' } });
+	expect(await stream('presence')).toMatchObject({ ok: true, data: [{ key: 'alice', data: { name: 'alice' } }] });
+	expect(_claimSlotCountForTests(nativeSocket)).toBe(0);
+});
+
 describe('an RPC hook that calls handleRpc itself', () => {
 	it('arms the gate on the first RPC, so a raw subscribe to the room topic is denied', async () => {
 		await start({

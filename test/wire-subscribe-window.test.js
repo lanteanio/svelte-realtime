@@ -3,74 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const enc = new TextEncoder();
 const rpcFrame = (path, id = 'c1', args = []) => enc.encode(JSON.stringify({ rpc: path, id, args })).buffer;
 
-/**
- * Minimal adapter simulator matching svelte-adapter-uws subscribe policy:
- * strict mode starts off until `platform.authorizeWireSubscribe('strict')` is
- * called; raw subscribe frames accepted before strict mode is armed remain
- * subscribed even after a later message frame arms the gate.
- */
-function createWirePolicyHarness() {
-	let strict = false;
-	const subs = new Map();
-	const published = [];
-
-	const basePlatform = {
-		authorizeWireSubscribe(mode) {
-			if (mode === 'strict') {
-				strict = true;
-				return 'strict';
-			}
-			return strict ? 'strict' : 'off';
-		},
-		publish(topic, event, data) {
-			published.push({ topic, event, data });
-			for (const [ws, topics] of subs) {
-				if (topics.has(topic)) ws.received.push({ topic, event, data });
-			}
-			return true;
-		},
-		send(ws, topic, event, data) {
-			ws.received.push({ topic, event, data });
-			return true;
-		}
-	};
-
-	function createSocket(user) {
-		const topics = new Set();
-		const ws = {
-			received: [],
-			closed: null,
-			getUserData: () => user,
-			subscribe: (t) => { topics.add(t); return true; },
-			unsubscribe: (t) => { topics.delete(t); return true; },
-			getTopics: () => [...topics],
-			end(code, reason) { ws.closed = { code, reason }; },
-			close() { ws.closed = { code: 1000, reason: '' }; }
-		};
-		subs.set(ws, topics);
-		return ws;
-	}
-
-	function rawSubscribe(ws, topic, hook) {
-		const connPlatform = Object.create(basePlatform);
-		if (strict) return { type: 'subscribe-denied', topic, reason: 'FORBIDDEN' };
-		if (hook) {
-			const res = hook(ws, topic, { platform: connPlatform });
-			if (res === false || typeof res === 'string') {
-				return { type: 'subscribe-denied', topic, reason: typeof res === 'string' ? res : 'FORBIDDEN' };
-			}
-		}
-		subs.get(ws).add(topic);
-		return { type: 'subscribed', topic };
-	}
-
-	return {
-		basePlatform,
-		createSocket,
-		rawSubscribe,
-		isStrict: () => strict,
-		published
-	};
+function createArmingFixture() {
+	const platform = { authorizeWireSubscribe: vi.fn(() => 'strict'), publish: vi.fn(), send: vi.fn() };
+	const ws = { getUserData: () => ({ id: 'alice' }), end: vi.fn() };
+	return { platform, ws };
 }
 
 describe('wire-subscribe arming window and armed-frame fast path', () => {
@@ -82,43 +18,26 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 		api.__register('collab/ping', api.live(async () => 'pong'), 'collab');
 	});
 
-	it('without init, open, or subscribe, a raw subscribe before the first message on a worker is accepted and kept after arming', async () => {
-		const harness = createWirePolicyHarness();
-		const board = api.live.room({
-			topic: (ctx, id) => 'board:' + id,
-			topicArgs: 1,
-			init: async () => []
-		});
+	it('arms strict mode before answering the first RPC when only message is exported', async () => {
+		const { platform, ws } = createArmingFixture();
+		const board = api.live.room({ topic: (ctx, id) => 'board:' + id, topicArgs: 1, init: async () => [] });
 		const { message } = board.hooks;
-		const intruder = harness.createSocket({ id: 'mallory' });
-		const member = harness.createSocket({ id: 'alice' });
-
-		// No init/open/subscribe wired: worker starts unarmed and accepts a raw subscribe.
-		expect(harness.isStrict()).toBe(false);
-		expect(harness.rawSubscribe(intruder, 'board:secret')).toEqual({ type: 'subscribed', topic: 'board:secret' });
-
-		// A later message frame on that worker arms strict mode.
-		message(member, { data: rpcFrame('collab/ping'), platform: Object.create(harness.basePlatform) });
-		await Promise.resolve();
-		expect(harness.isStrict()).toBe(true);
-
-		// Future raw subscribes are now denied, while the pre-arming subscription stays active.
-		expect(harness.rawSubscribe(intruder, 'board:other')).toEqual({ type: 'subscribe-denied', topic: 'board:other', reason: 'FORBIDDEN' });
-		harness.basePlatform.publish('board:secret', 'created', { text: 'kept-after-arming' });
-		expect(intruder.received).toContainEqual({ topic: 'board:secret', event: 'created', data: { text: 'kept-after-arming' } });
+		message(ws, { data: rpcFrame('collab/ping'), platform: Object.create(platform) });
+		await vi.waitFor(() => expect(platform.send).toHaveBeenCalled());
+		expect(platform.authorizeWireSubscribe).toHaveBeenCalledExactlyOnceWith('strict');
+		expect(platform.authorizeWireSubscribe.mock.invocationCallOrder[0]).toBeLessThan(platform.send.mock.invocationCallOrder[0]);
+		expect(platform.send.mock.calls[0].slice(0, 4)).toEqual([ws, '__rpc', 'c1', expect.objectContaining({ ok: true, data: 'pong' })]);
 	});
 
-	it('with init or open exported from realtime() or board.hooks, strict mode is armed before any raw subscribe arrives', () => {
-		const hInit = createWirePolicyHarness();
+	it('arms strict mode in either init or open', () => {
+		const init = createArmingFixture();
 		const board = api.live.room({ topic: (ctx, id) => 'board:' + id, topicArgs: 1, init: async () => [] });
-		board.hooks.init({ platform: hInit.basePlatform });
-		const ws1 = hInit.createSocket({ id: 'mallory' });
-		expect(hInit.rawSubscribe(ws1, 'board:secret')).toEqual({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		board.hooks.init({ platform: init.platform });
+		expect(init.platform.authorizeWireSubscribe).toHaveBeenCalledExactlyOnceWith('strict');
 
-		const hOpen = createWirePolicyHarness();
-		const ws2 = hOpen.createSocket({ id: 'mallory' });
-		board.hooks.open(ws2, { platform: Object.create(hOpen.basePlatform) });
-		expect(hOpen.rawSubscribe(ws2, 'board:secret')).toEqual({ type: 'subscribe-denied', topic: 'board:secret', reason: 'FORBIDDEN' });
+		const open = createArmingFixture();
+		board.hooks.open(open.ws, { platform: Object.create(open.platform) });
+		expect(open.platform.authorizeWireSubscribe).toHaveBeenCalledExactlyOnceWith('strict');
 	});
 
 	it('skips prototype-chain walks on armed sockets and plain armed platforms across subsequent message frames', () => {

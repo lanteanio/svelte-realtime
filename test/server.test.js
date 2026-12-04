@@ -5670,7 +5670,7 @@ describe('dynamic live.derived()', () => {
 		expect(typeof fn.__streamTopic).toBe('function');
 		const resolved = fn.__streamTopic({}, 'org_123');
 		expect(typeof resolved).toBe('string');
-		expect(fn.__derivedTopicArgs.get(resolved)).toEqual(['org_123']);
+		expect(fn.__streamTopic({}, 'org_456')).not.toBe(resolved);
 	});
 
 	it('different args produce different topics', () => {
@@ -5732,7 +5732,7 @@ describe('dynamic derived activation', () => {
 		const resolvedTopic = fn.__streamTopic({}, 'org_42');
 
 		// Activate the instance (simulates __onSubscribe hook)
-		fn.__onSubscribe({}, resolvedTopic);
+		fn.__onSubscribe({}, resolvedTopic, ['org_42']);
 
 		// Publish on the resolved source
 		platform.publish('members:org_42', 'created', { id: 1 });
@@ -5765,8 +5765,8 @@ describe('dynamic derived activation', () => {
 		const resolvedTopic = fn.__streamTopic({}, 'org_shared');
 
 		// Two subscribers activate for the same topic
-		fn.__onSubscribe({}, resolvedTopic);
-		fn.__onSubscribe({}, resolvedTopic);
+		fn.__onSubscribe({}, resolvedTopic, ['org_shared']);
+		fn.__onSubscribe({}, resolvedTopic, ['org_shared']);
 
 		// First unsubscribe should not clean up (refCount > 0)
 		fn.__onUnsubscribe({}, resolvedTopic);
@@ -5809,8 +5809,8 @@ describe('dynamic derived activation', () => {
 		const topicA = fn.__streamTopic({}, 'A');
 		const topicB = fn.__streamTopic({}, 'B');
 
-		fn.__onSubscribe({}, topicA);
-		fn.__onSubscribe({}, topicB);
+		fn.__onSubscribe({}, topicA, ['A']);
+		fn.__onSubscribe({}, topicB, ['B']);
 
 		// Publishing to org A's source should only recompute A
 		platform.publish('events:A', 'created', {});
@@ -5839,7 +5839,7 @@ describe('dynamic derived activation', () => {
 		_activateDerived(platform);
 
 		const topic = fn.__streamTopic({}, 'org_debounce');
-		fn.__onSubscribe({}, topic);
+		fn.__onSubscribe({}, topic, ['org_debounce']);
 
 		// Rapid-fire 5 publishes
 		callCount = 0;
@@ -5866,7 +5866,7 @@ describe('dynamic derived activation', () => {
 		_activateDerived(platform);
 
 		const topic = fn.__streamTopic({}, 'org_cleanup');
-		fn.__onSubscribe({}, topic);
+		fn.__onSubscribe({}, topic, ['org_cleanup']);
 
 		// Source topic should trigger recomputation
 		platform.publish('cleanup_src:org_cleanup', 'updated', {});
@@ -5925,7 +5925,7 @@ describe('derived recomputation receives subscriber user data', () => {
 
 		const fakeUser = { id: 'user_1', organization_id: 'org_99' };
 		const resolvedTopic = fn.__streamTopic({ user: fakeUser }, 'org_99');
-		fn.__onSubscribe({ user: fakeUser }, resolvedTopic);
+		fn.__onSubscribe({ user: fakeUser }, resolvedTopic, ['org_99']);
 
 		platform.publish('user_src:org_99', 'updated', {});
 		await new Promise(r => setTimeout(r, 30));
@@ -5949,7 +5949,7 @@ describe('derived recomputation receives subscriber user data', () => {
 		_activateDerived(platform);
 
 		const resolvedTopic = fn.__streamTopic({}, 'org_77');
-		fn.__onSubscribe({}, resolvedTopic);
+		fn.__onSubscribe({}, resolvedTopic, ['org_77']);
 
 		platform.publish('nulluser_src:org_77', 'updated', {});
 		await new Promise(r => setTimeout(r, 30));
@@ -7707,7 +7707,7 @@ describe('derived stream handleRpc response', () => {
 
 		const resolved = derivedFn.__streamTopic({}, 'org_99');
 		expect(resolved).toContain('test/dynamicTopic');
-		expect(derivedFn.__derivedTopicArgs.get(resolved)).toEqual(['org_99']);
+		expect(derivedFn.__streamTopic({}, 'org_100')).not.toBe(resolved);
 		expect(resolved).not.toContain('__derived');
 	});
 
