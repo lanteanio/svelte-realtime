@@ -185,7 +185,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Existing schedules and handler signatures continue to work.
   - **Detail:** [Fixed engineering detail](#fixed).
-- **Fixed: exact-topic admission shares.** Dynamic replay and redaction have configurable limits for each worker, tenant, and principal. Previously admitted topics retain their replay and redaction metadata between connections.
+- **Fixed: exact-topic admission shares.** Configurable limits for each worker, tenant, and principal keep a single caller from filling the dynamic replay or redaction registry, while failed subscriptions return their reservations and previously admitted topics retain their metadata so the publisher can replay and redact between connections.
   - **Affects:** Applications using dynamic replay or redaction topics without declaration-time coverage.
   - **Action:** Prefer static or pattern coverage, or set `realtime({ topicMetadata })` for the expected number of distinct names.
   - **Requires:** A server from this release.
