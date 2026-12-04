@@ -68,7 +68,10 @@ async function loadRunes(generate = 'client') {
 		// keeps its own reactivity entry: that is what SSR really loads.
 		if (source.includes(specifier) && hits !== 1) throw new Error('probe rig: expected one svelte/reactivity import in ' + name + ', found ' + hits);
 		const out = resolve(probeDir, name.replace('.svelte.js', '.js'));
-		writeFileSync(out, generate === 'client' ? js.code.replace(specifier, clientReactivityHref) : js.code);
+		const code = js.code
+			.replace("'./client-runtime.js'", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/client-runtime.js')).href))
+			.replace("'./shared/doc-refusal.js'", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/shared/doc-refusal.js')).href));
+		writeFileSync(out, generate === 'client' ? code.replace(specifier, clientReactivityHref) : code);
 		return out;
 	};
 	const docOut = compile('client-doc.svelte.js', readFileSync(SHIPPED_RUNE_PATH, 'utf8'));

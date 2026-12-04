@@ -146,7 +146,11 @@ export async function runCrdtConvergence(config = {}) {
 			if (index === updates.length - 1 && fault === 'drop-update') { faulted++; trace.push({ index, outcome: 'dropped' }); continue; }
 			const corrupt = index === updates.length - 1 && fault === 'corrupt-update';
 			if (corrupt) faulted++;
-			await call(peers[update.actor], paths[1], [corrupt ? [255] : Array.from(update.bytes)]);
+			try {
+				await call(peers[update.actor], paths[1], [corrupt ? [255] : Array.from(update.bytes)]);
+			} catch (error) {
+				if (!corrupt || error.code !== 'MALFORMED_UPDATE') throw error;
+			}
 			requests++;
 			trace.push({ index, outcome: corrupt ? 'corrupted' : 'sent' });
 		}
@@ -209,6 +213,8 @@ async function call(peer, path, args) {
 	const id = 'oracle-' + peer.calls++;
 	peer.socket.send(JSON.stringify({ rpc: path, id, args }));
 	const reply = await until(() => peer.frames.find(frame => frame.topic === '__rpc' && frame.event === id), 'document RPC');
-	if (!reply.data.ok) throw new Error('CRDT oracle RPC refused: ' + reply.data.code);
+	if (!reply.data.ok) {
+		throw Object.assign(new Error('CRDT oracle RPC refused: ' + reply.data.code), { code: reply.data.code });
+	}
 	return reply.data.data;
 }

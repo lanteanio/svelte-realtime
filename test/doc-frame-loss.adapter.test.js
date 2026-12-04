@@ -19,6 +19,7 @@ const lossy = installLossyWebSocket();
 const { createTestServer } = await import('svelte-adapter-uws/testing');
 const { connect } = await import('svelte-adapter-uws/client');
 const { createCrdtChannel } = await import('svelte-adapter-uws/plugins/crdt/channel');
+const replica = await import('svelte-adapter-uws/plugins/crdt/replica');
 const { live, realtime, __register, _prepareHmr, _resetCrdt } = await import('../src/server.js');
 const { __rpc, status } = await import('../src/client.js');
 
@@ -34,7 +35,10 @@ async function loadDocRunes() {
 	writeFileSync(resolve(probeDir, 'client', 'health.js'), 'export function _setCrdtDegraded() {}\n');
 	const { js } = compileModule(readFileSync(SHIPPED_RUNE_PATH, 'utf8'), { filename: 'client-doc.svelte.js', generate: 'client' });
 	const out = resolve(probeDir, 'client-doc.js');
-	writeFileSync(out, js.code.replace("'svelte/reactivity'", JSON.stringify(pathToFileURL(CLIENT_REACTIVITY).href)));
+	writeFileSync(out, js.code
+		.replace("'svelte/reactivity'", JSON.stringify(pathToFileURL(CLIENT_REACTIVITY).href))
+		.replace("'./client-runtime.js'", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/client-runtime.js')).href))
+		.replace("'./shared/doc-refusal.js'", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/shared/doc-refusal.js')).href)));
 	return import(pathToFileURL(out).href);
 }
 
@@ -78,9 +82,9 @@ afterAll(async () => {
 });
 
 /** Register a fresh document and return its RPC base path. */
-function declare() {
+function declare(options = {}) {
 	const n = ++docSeq;
-	const board = live.doc({ topic: 'frame-loss-' + n });
+	const board = live.doc({ topic: 'frame-loss-' + n, ...options });
 	const name = 'lossdoc' + n;
 	__register(name + '/board/__doc/sync', board.__docSync, name);
 	__register(name + '/board/__doc/update', board.__docUpdate, name);
@@ -98,14 +102,22 @@ async function mount(base, reconcileIntervalMs) {
 	const sync = (sv, mountId) => call(sv, mountId).finally(() => { answered++; });
 	const update = __rpc(base + '/__doc/update');
 	const close = __rpc(base + '/__doc/close');
-	const view = runes._acquireDoc(base, 'map', () => createCrdtChannel({
-		reconcileIntervalMs,
-		transport: {
-			sendUpdate: (bytes) => update.send(bytes),
-			sync: (sv, mountId) => sync(sv, mountId),
-			close: (mountId) => close.send(mountId)
-		}
-	}), status);
+	const view = runes._acquireDoc(base, 'map', (bindMount) => {
+		let mountId;
+		return createCrdtChannel({
+			reconcileIntervalMs,
+			transport: {
+				sendUpdate: (bytes) => update.send(bytes, mountId),
+				sync: async (sv, id) => {
+					mountId = id;
+					const reply = await sync(sv, id);
+					bindMount(reply?.topic, id);
+					return reply;
+				},
+				close: (id) => close.send(id)
+			}
+		});
+	}, status);
 	views.push(view);
 	await until(() => view.synced, 'the reader to sync');
 	return { view, synced: () => answered };
@@ -159,6 +171,66 @@ function loseNext(synced) {
 	};
 	return () => at;
 }
+
+describe('document authority byte budgets', () => {
+	it('preserves accepted edits, discards refused optimistic edits, and does not reconnect', async () => {
+		const base = declare({ maxUpdateBytes: 128, maxDocumentBytes: 128 });
+		const sync = __rpc(base + '/__doc/sync');
+		if (replica.features?.documentBudget !== true) {
+			await expect(sync([], 1)).rejects.toMatchObject({ code: 'INTERNAL' });
+			return;
+		}
+		const { view, synced } = await mount(base, 0);
+		const committed = 'a'.repeat(65);
+		view.set('committed', committed);
+		// The RPC on the same connection follows the accepted edit on the wire.
+		const baseline = await sync([], 2);
+		const readback = new Y.Doc();
+		try {
+			Y.applyUpdate(readback, Uint8Array.from(baseline.diff));
+			expect(readback.getMap('root').get('committed')).toBe(committed);
+		} finally { readback.destroy(); }
+
+		view.set('oversize-update', 'b'.repeat(190));
+		expect(view.has('oversize-update')).toBe(true);
+		await until(() => view.lastRefusal?.code === 'UPDATE_TOO_LARGE' && view.synced, 'replacement after update refusal');
+		expect(view.lastRefusal.params.limit).toBe(128);
+		expect(view.toJSON()).toEqual({ committed });
+
+		view.set('oversize-document', 'c'.repeat(63));
+		await until(() => view.lastRefusal?.code === 'DOCUMENT_TOO_LARGE' && view.synced, 'replacement after document refusal');
+		expect(view.lastRefusal.params.limit).toBe(128);
+		expect(view.toJSON()).toEqual({ committed });
+
+		view.set('later', 1);
+		await sleep(35);
+		expect(synced()).toBe(3);
+		expect(view.toJSON()).toEqual({ committed, later: 1 });
+	});
+
+	it('loads trusted snapshots against the document ceiling instead of the update ceiling', async () => {
+		const doc = new Y.Doc();
+		doc.getMap('root').set('persisted', 'p'.repeat(85));
+		const snapshot = Y.encodeStateAsUpdate(doc);
+		doc.destroy();
+		expect(snapshot.byteLength).toBeGreaterThan(32);
+		expect(snapshot.byteLength).toBeLessThan(256);
+
+		const store = async () => { throw new Error('Rejected snapshots must never be written'); };
+		const persist = { load: async () => snapshot, store };
+		const admissible = declare({ maxUpdateBytes: 32, maxDocumentBytes: 256, persist });
+		const refused = declare({ maxUpdateBytes: 32, maxDocumentBytes: 64, persist });
+		if (replica.features?.documentBudget !== true) {
+			await expect(__rpc(admissible + '/__doc/sync')([], 3)).rejects.toMatchObject({ code: 'INTERNAL' });
+			return;
+		}
+		const { view } = await mount(admissible, 0);
+		expect(view.get('persisted')).toBe('p'.repeat(85));
+		await expect(__rpc(refused + '/__doc/sync')([], 3)).rejects.toMatchObject({
+			code: 'DOCUMENT_TOO_LARGE', params: { limit: 64, actual: snapshot.byteLength }
+		});
+	});
+});
 
 describe('document frames lost, repeated or reordered on the way to a reader', () => {
 	it('a lost update that a later one depends on is fetched by the state-vector exchange', async () => {

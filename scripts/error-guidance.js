@@ -35,6 +35,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The adapter reconnects, streams subscribe again with backoff, and unsent calls keep waiting. Offline-queue replays stay queued. Other RPCs and uploads are not retried.',
 		nextAction: 'Retry calls that are safe to repeat, ideally with an idempotency key, or enable the offline queue. Start uploads again from the beginning. Check the network or proxy if this happens often.'
 	}),
+	DOCUMENT_TOO_LARGE: Object.freeze({
+		cause: 'A CRDT update would grow retained or pending state beyond maxDocumentBytes, or a persisted snapshot exceeds that document limit.',
+		consequence: 'The authority refuses the bytes and leaves accepted state intact. RPC callers receive DOCUMENT_TOO_LARGE. A mounted writer receives the refusal in lastRefusal.',
+		automaticRecovery: 'The mounted writer reloads accepted state with a fresh local replica. A persisted snapshot must fit before a new mount can sync.',
+		nextAction: 'Reduce the document size or set a suitable maxDocumentBytes for the declaration. Check the persisted snapshot when a cold load fails.'
+	}),
 	FLOW_BACKPRESSURE: Object.freeze({
 		cause: 'An upload chunk arrives larger than the receive credit the server granted, so the client sent more than the flow-control window allows.',
 		consequence: 'The server aborts the upload and answers FLOW_BACKPRESSURE; the handler\'s iterator and signal abort with the same code, so the upload does not complete.',
@@ -191,6 +197,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None for refused calls or uploads; a refused call is not retried. A shed stream subscribes again only after the next reconnect while it still has subscribers. An effect or webhook takes new publishes again as soon as its queue has room.',
 		nextAction: 'For a refused call, retry after a short backoff only if the call is safe to repeat, and read `svelte_realtime_rpc_inflight`, `svelte_realtime_rpc_queued` and `svelte_realtime_rpc_overloaded_total` to find the route that holds the permits; fix its slow dependency or bound it with `perRouteConcurrent` before raising a limit. Investigate the pressure source (`platform.pressure.reason`) or upload volume, and check the admission class rules. For an effect or webhook, find why its calls are slow, then raise `maxConcurrent` or `maxQueued` only if the work can keep up.'
 	}),
+	MALFORMED_UPDATE: Object.freeze({
+		cause: 'The CRDT authority could not decode a document update or persisted snapshot.',
+		consequence: 'The authority keeps accepted state and refuses the bytes. RPC callers receive MALFORMED_UPDATE.',
+		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
+		nextAction: 'Check the document producer or restore a valid snapshot when a cold load fails.'
+	}),
 	PAYLOAD_TOO_LARGE: Object.freeze({
 		cause: 'Binary RPC headers or upload arguments exceed 65535 bytes or leave no room in the frame, a binary payload exceeds `live.binary` `maxSize` (default 10 MiB), or upload bytes exceed `maxSize` or the pending-phase cap.',
 		consequence: 'Client-side checks reject with an RpcError and nothing is sent. Server-side checks abort the call or upload before the handler completes and reply with PAYLOAD_TOO_LARGE.',
@@ -274,6 +286,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		consequence: 'The pending call rejects with an UNKNOWN RpcError using the reply\'s `error` text, or the message `Unknown error` or `Upload failed`. Only the reply\'s `params` and `details` are carried onto the error, plus `issues` on a single RPC; other reply fields are not.',
 		automaticRecovery: 'None.',
 		nextAction: 'Inspect the raw reply frame in the browser network panel and check the server version. Make sure every error reply includes a code, by throwing a LiveError in handlers.'
+	}),
+	UPDATE_TOO_LARGE: Object.freeze({
+		cause: 'A client document update exceeds the declaration maxUpdateBytes.',
+		consequence: 'The server refuses the update before allocating a byte copy or mutating the document. RPC callers receive UPDATE_TOO_LARGE.',
+		automaticRecovery: 'The mounted writer discards the refused replica and reloads accepted state.',
+		nextAction: 'Send a smaller transaction or raise maxUpdateBytes when the expected edits justify the extra capacity.'
 	}),
 	VALIDATION: Object.freeze({
 		cause: 'Arguments fail a `live.validated` or stream-args schema, or a server API is misused: invalid `live.push` or `live.notify` targets or options, alarm, tenant, `ctx.publish` jitter, `ctx.compensate` or `live.breaker` configuration.',

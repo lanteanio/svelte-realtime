@@ -13,6 +13,13 @@ export interface DocAccess {
 	comment: boolean;
 }
 
+/** A refused edit discarded when the client reloaded its replica. */
+export interface DocRefusal {
+	readonly code: 'UPDATE_TOO_LARGE' | 'DOCUMENT_TOO_LARGE' | 'MALFORMED_UPDATE';
+	readonly message: string;
+	readonly params?: { readonly limit?: number; readonly actual?: number };
+}
+
 /** Lifecycle surface every document view exposes. */
 declare class DocView {
 	/** Connection status of the underlying realtime connection. */
@@ -25,6 +32,8 @@ declare class DocView {
 	readonly access: DocAccess | null;
 	/** True when the guard granted read but not write (disable inputs up front). */
 	readonly readOnly: boolean;
+	/** The most recent edit refused by the document authority, if any. */
+	readonly lastRefusal: DocRefusal | null;
 	/** Re-run the sync exchange now (also runs on every reconnect). */
 	resync(): void;
 	/**
@@ -112,7 +121,7 @@ export class DocHandle extends DocView {
 export function _acquireDoc(
 	cacheKey: string,
 	kind: 'doc' | 'map' | 'array',
-	makeChannel: () => unknown,
+	makeChannel: (bindMount: (topic: string, mountId: number) => void) => unknown,
 	status?: Readable<string>
 ): DocHandle | DocMap | DocList;
 

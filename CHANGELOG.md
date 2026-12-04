@@ -316,6 +316,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Subscriber-dependent pipes on fixed-source derived streams now throw `VALIDATION`.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: collaborative document byte limits.** Document declarations can set separate ceilings for incoming client updates and retained document state, and an optimistic replica reloads the accepted state after a size refusal, leaving other subscribers on their existing replicas and preserving the typed reason for the application.
+  - **Affects:** Applications using `live.doc()`, `live.map()`, and `live.array()`.
+  - **Action:** Set `maxUpdateBytes` and `maxDocumentBytes` when the defaults need adjustment and use `lastRefusal` to show a rejected edit.
+  - **Requires:** An adapter CRDT authority with `features.documentBudget` to enforce retained state and configure either limit.
+  - **Compatibility:** The client update cap defaults to 256 KiB or the smaller configured document limit. Older authorities still accept default document declarations, and existing mounts keep their API.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -346,6 +353,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Document declarations forward their byte limits to the adapter CRDT authority. Number-array updates are length-checked before copying. The originating mount receives the typed refusal and resets its replica. Cluster updates and persisted snapshots use the trusted document limit.
 - Fixed-source derived recomputation preserves context-free pipes and breaker layers in their declared order and refuses per-subscriber pipes at declaration.
 - RPC body wrappers validate stream declaration order at construction, and Vite rejects the same unsupported order in inline exports.
 - External change-source gap recovery reads the adapter's validated notice flag before clearing stream cursors. The data listener stays attached during the reload, and a notice that supersedes a pending snapshot prevents that snapshot from being displayed.

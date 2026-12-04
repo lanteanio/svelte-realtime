@@ -4489,6 +4489,10 @@ export interface SmoothExport {
 export interface DocConfig {
 	/** Topic name, or a function computing it from context and room args. */
 	topic: string | ((ctx: LiveContext, ...args: any[]) => string);
+	/** Max bytes in one client update. Positive safe integer. Defaults to min(256 KiB, maxDocumentBytes). */
+	maxUpdateBytes?: number;
+	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB. */
+	maxDocumentBytes?: number;
 	/**
 	 * Per-connection per-document access. Return a boolean (widened to all
 	 * three rights) or a `{read, write, comment}` record; a missing right is

@@ -281,7 +281,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		// Inert empty replica views for SSR: empty containers, no-op writes,
 		// shared lifecycle fields. The client factory replaces everything on
 		// hydration; markup renders the document at its empty starting state.
-		lines.push(`const __ssrDocBase = () => ({ readOnly: false, synced: false, degraded: false, access: null, status: 'connecting', resync: () => {}, destroy: () => {} });`);
+		lines.push(`const __ssrDocBase = () => ({ readOnly: false, synced: false, degraded: false, access: null, lastRefusal: null, status: 'connecting', resync: () => {}, destroy: () => {} });`);
 		lines.push(`const __ssrDocMap = () => ({ ...__ssrDocBase(), get: () => undefined, has: () => false, size: 0, keys: () => [][Symbol.iterator](), values: () => [][Symbol.iterator](), entries: () => [][Symbol.iterator](), toJSON: () => ({}), set: () => {}, delete: () => {}, clear: () => {} });`);
 		lines.push(`const __ssrDocArray = () => ({ ...__ssrDocBase(), at: () => undefined, length: 0, toArray: () => [], toJSON: () => [], push: () => {}, insert: () => {}, delete: () => {} });`);
 		lines.push(`const __ssrDocText = () => ({ ...__ssrDocBase(), toString: () => '', value: '', length: 0, insert: () => {}, delete: () => {} });`);

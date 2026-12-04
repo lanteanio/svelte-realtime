@@ -193,6 +193,9 @@ describe('live.doc config validation', () => {
 		expect(() => live.doc({ topic: 't', persist: 5 })).toThrow('persist');
 		expect(() => live.doc({ topic: 't', debounceWait: -1 })).toThrow('debounceWait');
 		expect(() => live.doc({ topic: 't', snapshotEvery: 'lots' })).toThrow('snapshotEvery');
+		expect(() => live.doc({ topic: 't', maxUpdateBytes: 0 })).toThrow('maxUpdateBytes');
+		expect(() => live.doc({ topic: 't', maxDocumentBytes: 1 })).toThrow('maxDocumentBytes');
+		expect(() => live.doc({ topic: 't', maxUpdateBytes: Number.MAX_SAFE_INTEGER + 1 })).toThrow('maxUpdateBytes');
 	});
 
 	it('marks the export with its kind for the codegen surfaces', () => {
@@ -389,6 +392,23 @@ describe('live.doc update path', () => {
 		expect(pub.event).toBe('crdt');
 		expect(pub.data).toEqual({ op: 'update', bytes: [5, 6, 7] });
 		expect(pub.options.excludeWs).toBe(ws);
+	});
+
+	it('checks the raw update length before handing an array to the authority', async () => {
+		rt.mod.documentBudget = true;
+		rt.authority.admitUpdate = vi.fn();
+		const createAuthority = vi.spyOn(rt.mod, 'createCrdtAuthority');
+		const { name } = declareBoard({ maxUpdateBytes: 3, maxDocumentBytes: 12 });
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+		await call(ws, platform, name + '/board/__doc/sync', ['r1', []]);
+		expect(createAuthority).toHaveBeenCalledWith(expect.objectContaining({ maxUpdateBytes: 3, maxDocumentBytes: 12 }));
+
+		expect(await call(ws, platform, name + '/board/__doc/update', ['r1', [1, 2, 3, 4]]))
+			.toMatchObject({ ok: false, code: 'UPDATE_TOO_LARGE', params: { limit: 3, actual: 4 } });
+		expect(rt.authority.admitUpdate).not.toHaveBeenCalled();
+		expect(rt.calls.apply).toHaveLength(0);
+		expect(platform.wirePublished).toHaveLength(0);
 	});
 
 	it('drops an update from a connection that never synced', async () => {
@@ -1151,7 +1171,8 @@ describe('live.doc vite integration', () => {
 		expect(code).toContain('map(...args)');
 		expect(code).toContain('array(...args)');
 		// updates ride the reliable no-reply send, never the volatile drop tier
-		expect(code).toContain('_update.send(...args, bytes)');
+		expect(code).toContain('_update.send(...args, bytes, mountId)');
+		expect(code).toContain('bindMount(reply?.topic, id)');
 		expect(code).not.toContain('_update.fireAndForget');
 	});
 

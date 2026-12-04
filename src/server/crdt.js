@@ -10,6 +10,7 @@ import { _resolveTenantTopic } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
+import { DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from '../shared/doc-refusal.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); crdt registration reaches it through this, set at init.
@@ -18,7 +19,7 @@ export function installCrdt(seams) {
 	_callTopicFn = seams.callTopicFn;
 }
 
-/** @type {{ createCrdtAuthority: Function, normalizeCrdtAccess: Function, createCrdtWireCodec: Function, CRDT_TOPIC_PREFIX: string } | null} */
+/** @type {{ createCrdtAuthority: Function, normalizeCrdtAccess: Function, createCrdtWireCodec: Function, CRDT_TOPIC_PREFIX: string, documentBudget?: boolean, CrdtAuthorityError?: typeof Error } | null} */
 let _crdtRuntime = null;
 /** @type {Promise<any> | null} */
 let _crdtRuntimePromise = null;
@@ -44,7 +45,9 @@ function _loadCrdtRuntime() {
 					createCrdtAuthority: replica.createCrdtAuthority,
 					normalizeCrdtAccess: replica.normalizeCrdtAccess,
 					createCrdtWireCodec: codec.createCrdtWireCodec,
-					CRDT_TOPIC_PREFIX: codec.CRDT_TOPIC_PREFIX
+					CRDT_TOPIC_PREFIX: codec.CRDT_TOPIC_PREFIX,
+					documentBudget: replica.features?.documentBudget === true,
+					CrdtAuthorityError: replica.CrdtAuthorityError
 				};
 				if (_crdtRuntimePromise !== p) {
 					return _crdtRuntime !== null ? _crdtRuntime : mod;
@@ -393,7 +396,7 @@ function _ensureCrdtCluster(crdt) {
 		onUpdate: (declKey, topic, bytes) => {
 			const rec = _crdtDecls.get(declKey);
 			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
-			const out = rec.authority.applyUpdate(topic, bytes);
+			const out = rec.authority.applyUpdate(topic, bytes, { source: 'cluster' });
 			if (out) _publishUpdate(rec, topic, out, undefined);
 		},
 		onSyncRequest: (declKey, topic, sv, fromInstance) => {
@@ -419,12 +422,19 @@ function _ensureCrdtCluster(crdt) {
  * the local subscribers; an encoding since the prior state vector that did not
  * change means the merge was a no-op.
  * @param {any} rec @param {string} topic @param {Uint8Array | number[]} bytes
+ * @param {boolean} [persisting] Reject a refused persisted snapshot instead of replacing it.
  * @returns {Uint8Array | null} the added update, or null when nothing was added
  */
-function _mergeAndFanOut(rec, topic, bytes) {
+function _mergeAndFanOut(rec, topic, bytes, persisting = false) {
 	const sv = rec.authority.stateVector(topic);
 	const before = rec.authority.diff(topic, sv);
-	if (!rec.authority.applyUpdate(topic, bytes)) return null;
+	if (rec.documentBudget) {
+		const admitted = rec.authority.admitUpdate(topic, bytes, { source: 'cluster' });
+		if (!admitted.ok && persisting) {
+			throw _docRefusalError(admitted.code, admitted.limit, admitted.actual);
+		}
+		if (!admitted.applied) return null;
+	} else if (!rec.authority.applyUpdate(topic, bytes, { source: 'cluster' })) return null;
 	const after = rec.authority.diff(topic, sv);
 	if (after === null || (before !== null && _sameBytes(before, after))) return null;
 	_publishUpdate(rec, topic, after, undefined);
@@ -432,6 +442,45 @@ function _mergeAndFanOut(rec, topic, bytes) {
 }
 
 const NEVER_ABORTED = new AbortController().signal;
+const DEFAULT_MAX_UPDATE_BYTES = 262144;
+const DEFAULT_MAX_DOCUMENT_BYTES = 1048576;
+
+/** @param {string} code @param {number} [limit] @param {number} [actual] */
+function _docRefusalError(code, limit, actual) {
+	const metadata = limit !== undefined || actual !== undefined ? {
+		params: {
+			...(limit === undefined ? {} : { limit }),
+			...(actual === undefined ? {} : { actual })
+		}
+	} : undefined;
+	if (code === 'UPDATE_TOO_LARGE') {
+		return new LiveError('UPDATE_TOO_LARGE', 'Document update exceeds its byte limit', metadata);
+	}
+	if (code === 'DOCUMENT_TOO_LARGE') {
+		return new LiveError('DOCUMENT_TOO_LARGE', 'Document exceeds its retained byte limit', metadata);
+	}
+	if (code === 'MALFORMED_UPDATE') return new LiveError('MALFORMED_UPDATE', 'Document update is malformed');
+	return new LiveError('UNAVAILABLE', 'Document is unavailable');
+}
+
+/**
+ * Reliable one-way updates have no RPC reply. Notify the originating mount
+ * out of band so it can discard the refused replica. RPC callers still
+ * receive the same typed error through normal dispatch.
+ * @param {any} ctx @param {any} rec @param {string} name
+ * @param {unknown} mountId @param {LiveError} error
+ */
+function _refuseDocUpdate(ctx, rec, name, mountId, error) {
+	if (typeof mountId === 'number' && (mountId >>> 0) === mountId &&
+		_crdtWsDocs.get(ctx.ws)?.get(rec.key + '\u0000' + name)?.mounts.has(mountId)) {
+		try {
+			ctx.platform.send(ctx.ws, DOC_REFUSAL_TOPIC, DOC_REFUSAL_EVENT, {
+				topic: name, mountId, code: error.code, message: error.message, params: /** @type {any} */ (error).params
+			});
+		} catch { /* an unavailable connection still gets the typed RPC refusal */ }
+	}
+	throw error;
+}
 
 /**
  * Normalize a client mount identifier to the unsigned 32-bit integer domain
@@ -464,6 +513,14 @@ export function _crdtRegister(kind, config) {
 			throw new Error('[svelte-realtime] ' + label + ' ' + knob + ' must be a non-negative number');
 		}
 	}
+	for (const [knob, minimum] of [['maxUpdateBytes', 1], ['maxDocumentBytes', 2]]) {
+		if (config[knob] !== undefined && (!Number.isSafeInteger(config[knob]) || config[knob] < minimum)) {
+			throw new TypeError('[svelte-realtime] ' + label + ' ' + knob + ' must be a safe integer >= ' + minimum);
+		}
+	}
+	const requiresDocumentBudget = config.maxUpdateBytes !== undefined || config.maxDocumentBytes !== undefined;
+	const maxDocumentBytes = config.maxDocumentBytes ?? DEFAULT_MAX_DOCUMENT_BYTES;
+	const maxUpdateBytes = config.maxUpdateBytes ?? Math.min(DEFAULT_MAX_UPDATE_BYTES, maxDocumentBytes);
 	const guard = config.guard;
 	const argCount = config.topicArgs !== undefined
 		? config.topicArgs
@@ -508,6 +565,12 @@ export function _crdtRegister(kind, config) {
 
 	/** Attach (or re-attach after HMR) the declaration's live record. */
 	function _record(rt) {
+		if (requiresDocumentBudget && !rt.documentBudget) {
+			throw reportDeploymentFault('crdt-document-budget', new LiveError(
+				'INTERNAL',
+				label + ' byte limits require an adapter CRDT authority with features.documentBudget'
+			));
+		}
 		let rec = _crdtDecls.get(declKey);
 		if (rec === undefined) {
 			rec = {
@@ -517,6 +580,8 @@ export function _crdtRegister(kind, config) {
 				prefix: rt.CRDT_TOPIC_PREFIX,
 				platform: null,
 				current: cfg,
+				maxUpdateBytes,
+				documentBudget: rt.documentBudget === true,
 				accessByWs: new WeakMap(),
 				// Topics whose persist lease this instance newly took and whose
 				// stored snapshot it has not merged into a successful write yet.
@@ -583,7 +648,7 @@ export function _crdtRegister(kind, config) {
 								}
 								if (signal.aborted) return false;
 								if (stored && stored.length > 0 && rec.authority.has(topic)) {
-									const added = _mergeAndFanOut(rec, topic, stored);
+									const added = _mergeAndFanOut(rec, topic, stored, true);
 									if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(rec.key, topic, Array.from(added));
 								}
 							}
@@ -604,6 +669,7 @@ export function _crdtRegister(kind, config) {
 				snapshotEvery: cfg.snapshotEvery,
 				persistOnEmpty: cfg.persistOnEmpty,
 				gc: cfg.gc,
+				...(rec.documentBudget ? { maxDocumentBytes, maxUpdateBytes } : {}),
 				onError: (err, info) => {
 					const handler = rec.current.onError;
 					if (typeof handler === 'function') {
@@ -716,6 +782,10 @@ export function _crdtRegister(kind, config) {
 					await rec.authority.acquire(name);
 					acquired = true;
 				} catch (err) {
+					if (rt.CrdtAuthorityError && err instanceof rt.CrdtAuthorityError) {
+						const refusal = /** @type {any} */ (err);
+						if (isDocRefusal(refusal.code)) throw _docRefusalError(refusal.code, refusal.limit, refusal.actual);
+					}
 					throw new Error('Document load failed', { cause: err });
 				}
 			}
@@ -845,6 +915,7 @@ export function _crdtRegister(kind, config) {
 	docExport.__docUpdate = live.volatile(async (ctx, ...args) => {
 		const roomArgs = args.slice(0, argCount);
 		const bytes = args[argCount];
+		const mountId = args[argCount + 1];
 		if (!Array.isArray(bytes) || bytes.length === 0) return;
 		if (!ctx.ws || _crdtClosedWs.has(ctx.ws)) return;
 		const rec = _crdtDecls.get(declKey);
@@ -897,8 +968,21 @@ export function _crdtRegister(kind, config) {
 		}
 		// Apply + fan-out is one synchronous unit from here (no awaits): an
 		// update arriving in the next task sees this one's applied state.
-		const out = rec.authority.applyUpdate(name, bytes);
-		if (out === null) return; // unloaded or malformed: drop, sync reconciles
+		if (bytes.length > rec.maxUpdateBytes) {
+			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
+		}
+		let out;
+		if (rec.documentBudget) {
+			const admitted = rec.authority.admitUpdate(name, bytes, { source: 'client' });
+			if (!admitted.ok && isDocRefusal(admitted.code)) {
+				_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError(admitted.code, admitted.limit, admitted.actual));
+			}
+			if (!admitted.applied) return;
+			out = admitted.bytes;
+		} else {
+			out = rec.authority.applyUpdate(name, bytes);
+			if (out === null) return; // A legacy authority cannot classify its refusal.
+		}
 		rec.platform = ctx.platform;
 		_publishUpdate(rec, name, out, ctx.ws);
 		// Clustered: relay the applied bytes so every other instance's replica

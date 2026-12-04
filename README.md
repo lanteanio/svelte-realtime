@@ -4252,7 +4252,7 @@ States pack at every client delivery - tick updates, acknowledgements, the sync 
 
 ## Shared documents
 
-`live.doc()` / `live.map()` / `live.array()` are the merge primitives for state several people edit at once - a kanban board, a shared form, a todo list, collaborative text. A `live.stream` publish replaces; a document write **merges**: every client holds a local replica, every local edit applies immediately (no pending state, no rollback), and concurrent edits from any number of peers converge to the same value on every replica without a server round trip deciding a winner.
+`live.doc()` / `live.map()` / `live.array()` merge edits for collaborative state such as boards, forms, and text. Local edits apply immediately to a replica, and concurrent accepted edits converge. Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB and the document limit) and `maxDocumentBytes` (safe integer of at least two bytes, defaults to 1 MiB) to set per-declaration limits. Custom limits require an adapter authority with `features.documentBudget` and take effect when the authority is created. The update limit applies to client writes. The document limit applies to retained and pending state and to snapshots loaded from persistence or other workers. An edit refused as `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, or `MALFORMED_UPDATE` is available on the view's `lastRefusal`, and the affected client replica reloads accepted state.
 
 The server declares a document like any other live export:
 

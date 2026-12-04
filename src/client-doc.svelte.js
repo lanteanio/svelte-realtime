@@ -24,7 +24,12 @@
  */
 
 import { SvelteMap } from 'svelte/reactivity';
+import { on } from 'svelte-adapter-uws/client';
 import { _setCrdtDegraded } from './client/health.js';
+import { microtask } from './client-runtime.js';
+import { DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from './shared/doc-refusal.js';
+
+/** @typedef {(topic: string, mountId: number) => void} BindDocMount */
 
 /**
  * Build a rune holder outside the reaction that asked for it. A `$state`
@@ -73,20 +78,44 @@ class SharedDoc {
 	/** @type {{ read: boolean, write: boolean, comment: boolean } | null} */
 	access = $state(null);
 	status = $state('idle');
-	/** @type {Map<string, { facet: any, holder: any, off: () => void }>} */
+	/** @type {import('./client-doc.js').DocRefusal | null} */
+	lastRefusal = $state(null);
+	/** @type {Map<string, { kind: 'map' | 'array' | 'text', name: string, facet: any, holder: any, off: () => void }>} */
 	#containers = new Map();
 	/** @type {Array<() => void>} */
 	#unsubs = [];
 	#healthFlagged = false;
 	#destroyed = false;
+	/** @type {(bindMount: BindDocMount) => any} */
+	#makeChannel;
+	/** @type {{topic: string, id: number} | null} */
+	#mount = null;
+	/** @type {(() => void) | null} */
+	#offRefusal = null;
+	#generation = 0;
+	#resetQueued = false;
 
 	/**
-	 * @param {any} channel
+	 * @param {(bindMount: BindDocMount) => any} makeChannel
 	 * @param {import('svelte/store').Readable<string> | undefined} status
 	 */
-	constructor(channel, status) {
-		this.channel = channel;
-		channel.onState(({ synced, degraded, access }) => {
+	constructor(makeChannel, status) {
+		this.#makeChannel = makeChannel;
+		this.#startChannel();
+		if (status && typeof status.subscribe === 'function') {
+			this.#unsubs.push(status.subscribe((s) => { this.status = s; }));
+		}
+	}
+
+	#startChannel() {
+		const generation = ++this.#generation;
+		this.channel = this.#makeChannel((topic, id) => {
+			if (this.#destroyed || generation !== this.#generation || typeof topic !== 'string') return;
+			this.#mount = { topic, id };
+			this.#listenForRefusal();
+		});
+		this.channel.onState(({ synced, degraded, access }) => {
+			if (this.#destroyed || generation !== this.#generation) return;
 			this.synced = synced;
 			this.access = access;
 			this.degraded = degraded;
@@ -95,8 +124,37 @@ class SharedDoc {
 				_setCrdtDegraded(degraded);
 			}
 		});
-		if (status && typeof status.subscribe === 'function') {
-			this.#unsubs.push(status.subscribe((s) => { this.status = s; }));
+	}
+
+	#listenForRefusal() {
+		if (this.#offRefusal) return;
+		let initial = true;
+		this.#offRefusal = on(DOC_REFUSAL_TOPIC).subscribe(event => {
+			const refusal = event?.data;
+			if (initial || this.#destroyed || this.#resetQueued || event?.event !== DOC_REFUSAL_EVENT ||
+				!this.#mount || refusal?.topic !== this.#mount.topic || refusal.mountId !== this.#mount.id ||
+				!isDocRefusal(refusal.code) || typeof refusal.message !== 'string') return;
+			this.#resetQueued = true;
+			const generation = this.#generation;
+			microtask(() => {
+				this.#resetQueued = false;
+				if (this.#destroyed || this.#generation !== generation ||
+					this.#mount?.topic !== refusal.topic || this.#mount?.id !== refusal.mountId) return;
+				this.lastRefusal = { code: refusal.code, message: refusal.message, params: refusal.params };
+				this.#resetReplica();
+			});
+		});
+		initial = false;
+	}
+
+	#resetReplica() {
+		this.#generation++;
+		this.#mount = null;
+		for (const entry of this.#containers.values()) entry.off();
+		this.channel.destroy();
+		this.#startChannel();
+		for (const [key, entry] of this.#containers) {
+			this.#containers.set(key, this.#mirror(entry.kind, entry.name, entry.holder));
 		}
 	}
 
@@ -112,27 +170,41 @@ class SharedDoc {
 		const key = kind + '\u0000' + name;
 		let entry = this.#containers.get(key);
 		if (entry) return entry;
+		entry = this.#mirror(kind, name);
+		this.#containers.set(key, entry);
+		return entry;
+	}
+
+	/** @param {'map' | 'array' | 'text'} kind @param {string} name @param {any} [mirror] */
+	#mirror(kind, name, mirror) {
+		const facet = this.channel[kind](name);
 		if (kind === 'map') {
-			const facet = this.channel.map(name);
-			const holder = _createOutsideReaction(() => {
+			const holder = mirror ?? _createOutsideReaction(() => {
 				const h = new MapMirror();
 				for (const [k, v] of Object.entries(facet.toJSON())) h.value.set(k, v);
 				return h;
 			});
+			if (mirror) {
+				holder.value.clear();
+				for (const [k, v] of Object.entries(facet.toJSON())) holder.value.set(k, v);
+			}
 			const off = facet.onChange((changedKeys) => {
 				for (const k of changedKeys) {
 					if (facet.has(k)) holder.value.set(k, facet.get(k));
 					else holder.value.delete(k);
 				}
 			});
-			entry = { facet, holder, off };
+			return { kind, name, facet, holder, off };
 		} else if (kind === 'array') {
-			const facet = this.channel.array(name);
-			const holder = _createOutsideReaction(() => {
+			const holder = mirror ?? _createOutsideReaction(() => {
 				const h = new ListMirror();
 				h.value.push(...facet.toArray());
 				return h;
 			});
+			if (mirror) {
+				holder.value.length = 0;
+				for (const item of facet.toArray()) holder.value.push(item);
+			}
 			const off = facet.onChange((delta) => {
 				const arr = holder.value;
 				let i = 0;
@@ -146,26 +218,26 @@ class SharedDoc {
 					}
 				}
 			});
-			entry = { facet, holder, off };
+			return { kind, name, facet, holder, off };
 		} else {
-			const facet = this.channel.text(name);
-			const holder = _createOutsideReaction(() => {
+			const holder = mirror ?? _createOutsideReaction(() => {
 				const h = new TextMirror();
 				h.value = facet.toString();
 				return h;
 			});
+			if (mirror) holder.value = facet.toString();
 			const off = facet.onChange(() => {
 				holder.value = facet.toString();
 			});
-			entry = { facet, holder, off };
+			return { kind, name, facet, holder, off };
 		}
-		this.#containers.set(key, entry);
-		return entry;
 	}
 
 	destroy() {
 		if (this.#destroyed) return;
 		this.#destroyed = true;
+		this.#offRefusal?.();
+		this.#offRefusal = null;
 		for (const off of this.#unsubs) off();
 		this.#unsubs = [];
 		for (const entry of this.#containers.values()) {
@@ -234,6 +306,11 @@ class DocView {
 	/** True when the guard granted read but not write (disable inputs up front). */
 	get readOnly() {
 		return this._shared.access !== null && !this._shared.access.write;
+	}
+
+	/** The most recent edit refused by the document authority. */
+	get lastRefusal() {
+		return this._shared.lastRefusal;
 	}
 
 	/** Re-run the sync exchange now (also runs on every reconnect). */
@@ -488,18 +565,17 @@ export function _resetDocCache() {
  *
  * @param {string} cacheKey - export path + serialized room args
  * @param {'doc' | 'map' | 'array'} kind
- * @param {() => any} makeChannel
+ * @param {(bindMount: BindDocMount) => any} makeChannel
  * @param {import('svelte/store').Readable<string>} [status]
  * @internal
  */
 export function _acquireDoc(cacheKey, kind, makeChannel, status) {
 	let entry = _docCache.get(cacheKey);
 	if (!entry) {
-		const channel = makeChannel();
 		// The shared document's own rune fields (synced, degraded, access,
 		// status) get the same treatment: the first mount may well happen
 		// inside an effect.
-		const shared = _createOutsideReaction(() => new SharedDoc(channel, status));
+		const shared = _createOutsideReaction(() => new SharedDoc(makeChannel, status));
 		entry = { shared, refs: 0 };
 		_docCache.set(cacheKey, entry);
 	}
