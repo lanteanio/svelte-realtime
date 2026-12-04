@@ -148,6 +148,10 @@ describe('connection closed for good (real adapter client)', () => {
 
 	it.each([
 		[4403, 'session_revoked', { code: 4403, reason: 'session_revoked' }],
+		[4403, 'user_banned', { code: 4403, reason: 'user_banned' }],
+		[4403, 'tenant_suspended', { code: 4403, reason: 'tenant_suspended' }],
+		[4403, 'replaced', { code: 4403, reason: 'replaced' }],
+		[4403, 'policy', { code: 4403, reason: 'policy' }],
 		[4403, 'Session expired', null],
 		[4401, 'session_revoked', null]
 	])('follows revocation for close %s with reason %s', async (code, reason, expected) => {
@@ -168,6 +172,15 @@ describe('connection closed for good (real adapter client)', () => {
 			expect(values.at(-1)).toBeNull();
 			expect(client.revoked.current).toBeNull();
 		} finally { off(); }
+	});
+
+	it('uses the lead leave code for an explicit client departure', async () => {
+		const ws = await openWithRpc();
+		const close = vi.spyOn(ws, 'close');
+		adapter.connect().close({ leave: true });
+		expect(close).toHaveBeenCalledExactlyOnceWith(4410);
+		expect(client.status.current).toBe('failed');
+		expect(client.revoked.current).toBeNull();
 	});
 
 	it('reads a terminal revocation which arrived before the first realtime consumer', async () => {
