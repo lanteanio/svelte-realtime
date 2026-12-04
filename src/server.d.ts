@@ -4092,7 +4092,11 @@ export interface SmoothConfig {
 	 * acknowledgement and always broadcasts to the owner too. @default true
 	 */
 	noEcho?: boolean;
-	/** Per-entity command queue bound (an integer of at least 1). @default 1024 */
+	/**
+	 * Per-entity command queue bound (an integer of at least 1). Also caps
+	 * the waiting server injections during `applyTo` backoff. At capacity, a
+	 * new entry evicts the oldest waiting entry. @default 1024
+	 */
 	queueCap?: number;
 	/**
 	 * Optional positive integer limit on client commands applied per entity per
