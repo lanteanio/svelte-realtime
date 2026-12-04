@@ -1,7 +1,7 @@
 import type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 export type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 import type { Readable } from 'svelte/store';
-import type { WSEvent } from 'svelte-adapter-uws/client';
+import type { ConnectionRevocation, WSEvent } from 'svelte-adapter-uws/client';
 
 /** A store with a cached value, reactive when read in a Svelte 5 reaction. */
 export interface CurrentReadable<T> extends Readable<T> {
@@ -1142,6 +1142,9 @@ export type FailureClass = 'TERMINAL' | 'EXHAUSTED' | 'THROTTLE' | 'RETRY' | 'AU
  * ```
  */
 export const failure: CurrentReadable<Failure | null>;
+
+/** The bound connection's latest revocation, with the adapter's code and reason. */
+export const revoked: CurrentReadable<ConnectionRevocation | null>;
 
 /**
  * Reactive store holding the connection status: the adapter's status store,

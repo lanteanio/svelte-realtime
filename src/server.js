@@ -5396,9 +5396,10 @@ const _firedUnsubscribes = new WeakMap();
  * ```
  *
  * @param {any} ws
- * @param {{ platform: import('svelte-adapter-uws').Platform }} ctx
+ * @param {{ platform: import('svelte-adapter-uws').Platform, subscriptions?: Set<string> | string[], code?: number, leave?: boolean }} ctx
  */
-export function close(ws, { platform, subscriptions }) {
+export function close(ws, ctx) {
+	const { platform, subscriptions } = ctx;
 	forgetDeliverySubscription(ws);
 	_forgetGuardedTopic(ws);
 	if (state.metricsInstruments) _rpcClosedSockets.add(ws);
@@ -5419,7 +5420,7 @@ export function close(ws, { platform, subscriptions }) {
 	// handlers settle.
 	_closeRpcConnection(user, ws);
 
-	_closeCursorPublishers(ws, platform);
+	_closeCursorPublishers(ws, platform, ctx);
 	// Mark the socket closed before any drain below runs: an in-flight smooth
 	// sync/command handler awoken after this call re-checks the mark and bails
 	// instead of re-creating an entity the drains can never clean up again.

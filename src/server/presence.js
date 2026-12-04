@@ -6,11 +6,17 @@ import { _ownerPurge, _ownerEmit } from './room-owner.js';
 import { _maybeReplayPublish, _confirmedReplayPublish, _registerReplayTopic } from './replay-routing.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { safeAssign } from '../shared/safe-assign.js';
+import * as adapterConnection from 'svelte-adapter-uws/connection';
 
 // Cursor-only publishers have their own lifetime. A reserved control topic keeps
 // their counters separate from data membership while sharing the bounded ref map.
 const _cursorPublishers = new WeakMap();
 const _cursorClosedWs = new WeakSet();
+const _immediatePresenceClose = new WeakSet();
+const _holdCloseCodes = new Set([1000, 1001, 1005, 1006, 1011, 1012, 1014]);
+const _adapterMayHold = /** @type {{ mayHoldAfterClose?: (ctx: { code?: number, leave?: boolean }) => boolean }} */ (
+	/** @type {unknown} */ (adapterConnection)
+).mayHoldAfterClose;
 const _CURSOR_CONTROL_PREFIX = '\0cursors:';
 const _cursorControlTopic = topic => _CURSOR_CONTROL_PREFIX + topic;
 
@@ -60,11 +66,13 @@ export function _retireCursorPublisher(refKey, ref, platform) {
 	});
 }
 
-function _releaseCursorPublisher(platform, topic, ref) {
+function _releaseCursorPublisher(platform, topic, ref, hold = true) {
 	const key = ref.cursorKey, refKey = _cursorControlTopic(topic) + '\0' + key;
 	if (key == null || ref.erasure || ref.leaving || _presenceRef.get(refKey) !== ref) return;
 	if (--ref.count > 0) return;
-	ref.timer = setTimer(() => _retireCursorPublisher(refKey, ref, platform).catch(() => {}), 5000);
+	const release = () => _retireCursorPublisher(refKey, ref, platform).catch(() => {});
+	if (hold) ref.timer = setTimer(release, 5000);
+	else release();
 }
 
 /** Track the first cursor-only publish; subsequent samples stay synchronous. */
@@ -104,14 +112,20 @@ function _trackCursorPublisherSlow(ctx, topic, key) {
 	return ref.joining ? ref.joining.then(() => !ref.gone && slots.get(topic) === ref && !_cursorClosedWs.has(ws)) : true;
 }
 
-/** Drain cursor publishers even when the socket never subscribed to a stream. */
-export function _closeCursorPublishers(ws, platform) {
+/** Record close semantics before any room membership callback starts to drain. */
+export function _closeCursorPublishers(ws, platform, ctx) {
+	const hold = _adapterMayHold ? _adapterMayHold(ctx) : ctx?.leave !== true && _holdCloseCodes.has(ctx?.code);
+	if (!hold) _immediatePresenceClose.add(ws);
 	_cursorClosedWs.add(ws);
 	const slots = _cursorPublishers.get(ws);
 	if (!slots) return;
 	_cursorPublishers.delete(ws);
-	for (const [topic, ref] of slots) _releaseCursorPublisher(platform, topic, ref);
+	for (const [topic, ref] of slots) _releaseCursorPublisher(platform, topic, ref, hold);
 	slots.clear();
+}
+
+export function _isImmediatePresenceClose(ws) {
+	return _immediatePresenceClose.has(ws);
 }
 
 /**

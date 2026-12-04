@@ -8,7 +8,7 @@ import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _validSegmentRe } from './validate.js';
 import { _IS_DEV } from './env.js';
 import { state, _presenceRef } from './state.js';
-import { _clusterPresenceAcquire, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceList, _presenceRosterEntry, _retirePresenceRef } from './presence.js';
+import { _clusterPresenceAcquire, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceList, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
 import { _clusterRoomsAcquire, _clusterRoomsRelease, _clusterRoomsList, _stableEnumId, _ENUM_TOPIC_PREFIX } from './rooms-cluster.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './history-compensation.js';
 import { _getIdentityKey } from './identity.js';
@@ -612,10 +612,9 @@ export const _roomRegister = function room(config) {
 				return Promise.all(pending).then(() => clusterLast ? _removeCursorIfDeparted(ctx.platform, topic, userId, ctx._publishWire) : undefined);
 			};
 
-			// On rollback (failed stream init), skip grace and release
-			// immediately. Cluster release decides whether this was the LAST
-			// subscriber across the cluster - only then do we publish 'leave'.
-			if (ctx.ws && _isRollingBack(ctx.ws, topic)) {
+			// Rollback and terminal connections release the local reference at once.
+			// Publish the roster leave only after the final cluster reference goes.
+			if (ctx.ws && (_isImmediatePresenceClose(ctx.ws) || _isRollingBack(ctx.ws, topic))) {
 				if (ref.timer) clearTimer(ref.timer);
 				_retirePresenceRef(refKey, ref, releaseIdentity);
 				return;

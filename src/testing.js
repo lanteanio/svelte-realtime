@@ -1131,7 +1131,7 @@ export function createTestEnv(options) {
 			}
 			_sendHandlers.clear();
 			ws._onSend = null;
-			close(ws, { platform, subscriptions: new Set(subs instanceof Set ? subs : subscribedTopics) });
+			close(ws, { platform, code: 1000, subscriptions: new Set(subs instanceof Set ? subs : subscribedTopics) });
 			for (const topic of subscribedTopics) {
 				deactivateListeners(topic);
 				const sockets = topicSubscribers.get(topic);

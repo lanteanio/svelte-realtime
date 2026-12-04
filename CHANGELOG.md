@@ -281,6 +281,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Multiplayer errors use the public `RpcError` class, and document and smooth views continue reporting through shared health.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: intentional departure releases room state immediately.** The server releases a socket's final presence, owner, and cursor references on an intentional leave or terminal close, while reconnect-eligible closes preserve the existing five-second hold, and the browser client exposes the adapter's revocation store on the current connection.
+  - **Affects:** Applications using room presence, ownership, cursor publishers or client revocation.
+  - **Action:** Use `close({ leave: true })` for an intentional departure and read `revoked` to display a revocation result.
+  - **Requires:** A client and server from this release with `svelte-adapter-uws@0.6.0-next.97` or later.
+  - **Compatibility:** Close hooks that omit the close code release immediately. Unsubscribe still uses the reconnect grace window.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -310,6 +317,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Room membership and cursor publishers apply the adapter's reconnect-grace decision. The client exposes `revoked` on its current connection and resets it when a replacement connects.
 - The multiplayer client imports `RpcError` from its defining module, keeping general client setup, health, and offline queue code out of the standalone multiplayer bundle. Document and smooth clients import their degradation helpers from the shared health module.
 - Stream and derived declarations fold their loader's gate chain into subscribe admission. Room and multiplayer data streams do the same for `init`. Registration rejects gated RPCs with `REALTIME-ERR-GATE-REQUIRES-STREAM`. See [gate and wrapper order](docs/stream-gates.md).
 - Coalesced stream publishes (`coalesceBy`) use the configured cluster bus for remote delivery, with native adapter relay available when the bus declines. `relay: false` keeps single and batched publishes local. `ctx.publish()` preserves its boolean result and flushes any pending microtask batch before coalesced delivery.

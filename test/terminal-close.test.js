@@ -146,6 +146,43 @@ describe('connection closed for good (real adapter client)', () => {
 		await expect(client.__rpc('chat/send')('again')).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
 	});
 
+	it.each([
+		[4403, 'session_revoked', { code: 4403, reason: 'session_revoked' }],
+		[4403, 'Session expired', null],
+		[4401, 'session_revoked', null]
+	])('follows revocation for close %s with reason %s', async (code, reason, expected) => {
+		expect(client.revoked.current).toBeNull();
+		expect(sockets()).toHaveLength(0);
+		const ws = await openWithRpc();
+		const prior = adapter.connect();
+		const values = [];
+		const off = client.revoked.subscribe(value => values.push(value));
+		try {
+			ws.serverClose(code, reason);
+			expect(values.at(-1)).toEqual(expected);
+			expect(client.revoked.current).toEqual(expected);
+			expect(adapter.connect()).toBe(prior);
+			prior.close();
+			expect(adapter.connect()).not.toBe(prior);
+			await tick();
+			expect(values.at(-1)).toBeNull();
+			expect(client.revoked.current).toBeNull();
+		} finally { off(); }
+	});
+
+	it('reads a terminal revocation which arrived before the first realtime consumer', async () => {
+		const connection = adapter.connect();
+		await tick();
+		sockets()[0].serverClose(4403, 'user_banned');
+		const values = [];
+		const off = client.revoked.subscribe(value => values.push(value));
+		try {
+			expect(values).toEqual([{ code: 4403, reason: 'user_banned' }]);
+			expect(sockets()).toHaveLength(1);
+			expect(adapter.connect()).toBe(connection);
+		} finally { off(); }
+	});
+
 	it('the drop that uses up the last reconnect attempt ends the client after rejecting with DISCONNECTED', async () => {
 		// Options only apply to the connection that creates the singleton.
 		adapter.connect({ maxReconnectAttempts: 0 });

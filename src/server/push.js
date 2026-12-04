@@ -350,7 +350,7 @@ export const pushHooks = {
 	 * one-arg signature keeps working.
 	 *
 	 * @param {any} ws
-	 * @param {{ platform: any, subscriptions?: any } | undefined} [ctx]
+	 * @param {{ platform: any, subscriptions?: any, code?: number, leave?: boolean } | undefined} [ctx]
 	 */
 	close(ws, ctx) {
 		if (ctx) {

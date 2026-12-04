@@ -2,7 +2,7 @@
 import { derived, readable } from 'svelte/store';
 import { _withCurrent, _localValue } from './current.js';
 import { __devtools, _devtoolsConnectionStatus, _devtoolsConnectionFailure } from './devtools-instrument.js';
-import { connect as _connect, status as _adapterStatus } from 'svelte-adapter-uws/client';
+import { connect as _connect, status as _adapterStatus, revoked as _adapterRevoked } from 'svelte-adapter-uws/client';
 import { now, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, pending, pendingUploads, _IS_DEV, _connectionLost } from './internal-state.js';
 import { _closeOfflineQueue } from './offline.js';
@@ -63,6 +63,11 @@ const _following = {
 	status: { subscribe: _followBinding((connection, fn) => connection.status.subscribe(fn)) },
 	// A connection from an adapter without a failure store reports none.
 	failure: { subscribe: _followBinding((connection, fn) => connection.failure ? connection.failure.subscribe(fn) : () => {}) },
+	revoked: { subscribe: _followBinding((connection, fn) => {
+		if (connection.revoked) return connection.revoked.subscribe(fn);
+		fn(null);
+		return () => {};
+	}) },
 	denials: { subscribe: _followBinding((connection, fn) => connection.denials.subscribe(fn)) },
 	on: (topic) => ({ subscribe: _followBinding((connection, fn) => connection.on(topic).subscribe(fn)) }),
 	onRequest: (handler) => _followBinding((connection) => connection.onRequest(handler))(() => {}),
@@ -322,6 +327,7 @@ export function ensureDisconnectListener() {
 	// adapter. Reading that closed status must not call explicit connect().
 	_bound = initialStatus === 'failed' ? {
 		status: readable('failed'), failure: readable(null), denials: readable(null),
+		get revoked() { return _adapterRevoked; },
 		on: () => readable(null), onRequest: () => () => {},
 		send: () => false, sendQueued: () => false
 	} : _connect();
@@ -562,6 +568,16 @@ export const failure = _withCurrent({
 		return _conn().failure.subscribe(fn);
 	}
 }, () => _bound?.failure ? _localValue(_bound.failure) : null);
+
+/**
+ * The revocation reported by the bound connection, or null until one arrives.
+ * @type {import('svelte/store').Readable<import('svelte-adapter-uws/client').ConnectionRevocation | null>}
+ */
+export const revoked = _withCurrent({
+	subscribe(fn) {
+		return _conn().revoked.subscribe(fn);
+	}
+}, () => _bound?.revoked ? _localValue(_bound.revoked) : null);
 
 /**
  * The adapter's `onDerived`, with its topic stores on the bound connection

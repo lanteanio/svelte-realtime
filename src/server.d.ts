@@ -1800,7 +1800,7 @@ export const pushHooks: {
 	 * removes a registry entry if this exact ws is still the registered one
 	 * (handles fast device-swap / resume sequences correctly).
 	 */
-	close(ws: WebSocket<RegisteredUser>, ctx?: { platform: any; subscriptions?: Set<string> | string[] }): void;
+	close(ws: WebSocket<RegisteredUser>, ctx?: { platform: any; subscriptions?: Set<string> | string[]; code?: number; leave?: boolean }): void;
 };
 
 /**
@@ -5790,7 +5790,7 @@ export function unsubscribe(
  */
 export function close(
 	ws: WebSocket<RegisteredUser>,
-	ctx: { platform: Platform; subscriptions?: Set<string> | string[] }
+	ctx: { platform: Platform; subscriptions?: Set<string> | string[]; code?: number; leave?: boolean }
 ): void;
 
 // ---------------------------------------------------------------------------
@@ -6309,7 +6309,7 @@ export interface ShutdownDrainResult {
  */
 export interface RealtimeHooks {
 	open(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform }): void;
-	close(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform; subscriptions?: Set<string> | string[] }): void;
+	close(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform; subscriptions?: Set<string> | string[]; code?: number; leave?: boolean }): void;
 	message(ws: WebSocket<RegisteredUser>, ctx: { data: ArrayBuffer; platform: Platform }): void;
 	/**
 	 * Subscribe hook to export from `hooks.ws`. Refuses a topic of another

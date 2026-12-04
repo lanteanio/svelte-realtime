@@ -166,6 +166,74 @@ describe('room .hooks wiring', () => {
 	});
 });
 
+describe('room presence on adapter close', () => {
+	it.each([
+		{ closeCode: 4410, hold: false },
+		{ closeCode: 4403, hold: false },
+		{ closeCode: 1000, hold: true },
+		{ closeCode: 1006, hold: true },
+		{ closeCode: 1000, hold: false, omitCode: true }
+	])('releases or holds each identity at the close boundary ($closeCode, hold=$hold, omit=$omitCode)', async ({ closeCode, hold, omitCode }) => {
+		const hooks = api.realtime();
+		const socketsById = new Map();
+		const closeContexts = [];
+		const onLeave = vi.fn();
+		const room = api.live.room({ topic: () => 'room-close', init: async () => [], presence: ctx => ({ name: ctx.user.id }), owner: true, onLeave });
+		const pointers = api.live.multiplayer({ topic: () => 'cursor-close', cursors: true });
+		api.__register('close/room/__data', room.__dataStream);
+		api.__register('close/room/__presence', room.__presenceStream);
+		api.__register('close/room/__owner', room.__ownerStream);
+		api.__register('close/pointer/__cursors', pointers.__cursorStream);
+		api.__register('close/pointer/__cursor/move', pointers.__cursorMove);
+		await start({
+			...hooks,
+			open(ws, ctx) { socketsById.set(ws.getUserData().id, ws); return hooks.open(ws, ctx); },
+			close(ws, ctx) {
+				closeContexts.push({ code: ctx.code, leave: ctx.leave });
+				return hooks.close(ws, omitCode ? { platform: ctx.platform, subscriptions: ctx.subscriptions } : ctx);
+			}
+		});
+		const alice = await connect({ id: 'alice' });
+		const bob = await connect({ id: 'bob' });
+		const attach = (client, path) => client.call(path, [], { stream: true });
+		expect(await attach(alice, 'close/room/__data')).toMatchObject({ ok: true });
+		expect(await attach(bob, 'close/room/__data')).toMatchObject({ ok: true });
+		expect(await attach(bob, 'close/room/__owner')).toMatchObject({ ok: true, data: { key: 'alice' } });
+		expect(await attach(bob, 'close/room/__presence')).toMatchObject({ ok: true });
+		expect(await attach(bob, 'close/pointer/__cursors')).toMatchObject({ ok: true });
+		expect(await alice.call('close/pointer/__cursor/move', [{ x: 7 }])).toMatchObject({ ok: true });
+		await until(() => bob.frames.some(f => f.topic === 'cursor-close:cursors' && f.event === 'update'), 'the cursor sample');
+		bob.frames.length = 0;
+
+		if (closeCode === 4410) alice.socket.close(4410);
+		else if (closeCode === 1006) socketsById.get('alice').close();
+		else socketsById.get('alice').end(closeCode, closeCode === 4403 ? 'session_revoked' : '');
+		await alice.closed;
+		await until(() => closeContexts.length === 1, 'the close hook');
+		expect(closeContexts[0]).toEqual({ code: closeCode, leave: closeCode === 4410 });
+		const changes = () => bob.frames.filter(f =>
+			(f.topic === 'room-close:presence' && (f.event === 'leave' || f.event === 'join')) ||
+			(f.topic === 'room-close:owner' && f.event === 'set') ||
+			(f.topic === 'cursor-close:cursors' && f.event === 'remove'));
+		if (hold) {
+			const rejoined = await connect({ id: 'alice' });
+			expect(await attach(rejoined, 'close/room/__data')).toMatchObject({ ok: true });
+			expect(await rejoined.call('close/pointer/__cursor/move', [{ x: 8 }])).toMatchObject({ ok: true });
+			expect(await bob.call('collab/ping')).toMatchObject({ ok: true });
+			expect(changes()).toEqual([]);
+			expect(onLeave).not.toHaveBeenCalled();
+		} else {
+			await until(() => changes().length >= 3, 'immediate presence, owner and cursor changes');
+			expect(changes()).toEqual(expect.arrayContaining([
+				expect.objectContaining({ topic: 'room-close:presence', event: 'leave', data: { key: 'alice' } }),
+				expect.objectContaining({ topic: 'room-close:owner', event: 'set', data: expect.objectContaining({ key: 'bob' }) }),
+				expect.objectContaining({ topic: 'cursor-close:cursors', event: 'remove', data: { key: 'alice' } })
+			]));
+			expect(onLeave).toHaveBeenCalledOnce();
+		}
+	});
+});
+
 describe('an RPC hook that calls handleRpc itself', () => {
 	it('arms the gate on the first RPC, so a raw subscribe to the room topic is denied', async () => {
 		await start({
