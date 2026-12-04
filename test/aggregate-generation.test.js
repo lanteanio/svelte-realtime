@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Worker } from 'node:worker_threads';
+import { fork } from 'node:child_process';
 import { live, realtime, __register, handleRpc, __directCall, __registerAggregate, _activateDerived, _resetAggregates, setBus, configureCron, configureAlarm, configureForget, _resetForget, setCronPlatform, _prepareHmr, _restoreHmr } from '../src/server.js';
 import { aggregateRegistry, registry, state } from '../src/server/state.js';
 import { _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
@@ -27,6 +27,74 @@ function memoryStore(namespace = 'aggregate-test') {
 			if (value > (values.get(topic) || 0n)) values.set(topic, value);
 			return token(values.get(topic));
 		})
+	};
+}
+
+function generationHelper(store, args = []) {
+	const child = fork(new URL('./helpers/aggregate-generation-worker.mjs', import.meta.url), args, {
+		execArgv: [], serialization: 'advanced'
+	});
+	const ready = deferred();
+	const pending = new Map();
+	let nextId = 0;
+	let failure;
+	const deadline = setTimeout(() => {
+		fail(new Error(`Aggregate generation helper ${child.pid} timed out`));
+		child.kill('SIGKILL');
+	}, 4000);
+	function fail(error) {
+		failure ??= error;
+		ready.resolve();
+		for (const waiter of pending.values()) waiter.reject(failure);
+		pending.clear();
+	}
+	const exited = new Promise(resolve => {
+		child.once('error', error => {
+			fail(error);
+			if (child.pid === undefined) resolve(false);
+		});
+		child.once('exit', (code, signal) => {
+			clearTimeout(deadline);
+			fail(new Error(`Aggregate generation helper ${child.pid} exited with ${signal ? `signal ${signal}` : `code ${code}`}`));
+			resolve(code === 0);
+		});
+	});
+	function send(message) {
+		if (child.connected) child.send(message, error => { if (error && child.connected) fail(error); });
+	}
+	child.on('message', async message => {
+		if (message.ready) { ready.resolve(); return; }
+		if (message.store) {
+			const { id, method, args } = message.store;
+			try { send({ storeResult: { id, value: await store[method](...args) } }); }
+			catch { send({ storeResult: { id, error: 'Store unavailable' } }); }
+			return;
+		}
+		const waiter = pending.get(message.id);
+		if (!waiter) return;
+		pending.delete(message.id);
+		if (message.error) waiter.reject(new Error(message.error));
+		else waiter.resolve(message.value);
+	});
+	return {
+		child,
+		async call(operation, token) {
+			await ready.promise;
+			if (failure) throw failure;
+			const id = ++nextId;
+			return new Promise((resolve, reject) => {
+				pending.set(id, { resolve, reject });
+				send({ id, operation, token });
+			});
+		},
+		async close() {
+			clearTimeout(deadline);
+			if (child.connected) child.disconnect();
+			const forceExit = setTimeout(() => child.kill('SIGKILL'), 1500);
+			try {
+				if (!await exited) throw failure;
+			} finally { clearTimeout(forceExit); }
+		}
 	};
 }
 const fields = { count: { init: () => 0, reduce: value => value + 1, combine: (...parts) => parts.reduce((a, b) => a + b, 0) } };
@@ -172,17 +240,13 @@ describe('aggregate generation topology', () => {
 		await expect(fn()).resolves.toEqual({ count: 2 });
 	});
 	it('uses native worker topology and permits eager imports before the shared store is configured', async () => {
-		const worker = new Worker(new URL('./helpers/aggregate-generation-worker.mjs', import.meta.url), { workerData: { totalWorkers: 2, inspectTopology: true } });
+		const worker = generationHelper(null, ['topology']);
 		try {
-			const result = await new Promise((resolve, reject) => {
-				worker.once('message', resolve);
-				worker.once('error', reject);
-				worker.once('exit', code => reject(new Error('Worker exited before reporting topology: ' + code)));
-			});
+			const result = await worker.call('topology');
 			expect(result.error).toMatch(required);
 			expect(result.eagerBusError).toBeUndefined();
 			expect(result.value).toEqual({ count: 0 });
-		} finally { await worker.terminate(); }
+		} finally { await worker.close(); }
 	});
 });
 
@@ -190,22 +254,9 @@ describe('aggregate reset generations', () => {
 	it('shares a durable generation between independent workers and a newly joined worker', async () => {
 		const store = memoryStore(), workers = [];
 		function start() {
-			const worker = new Worker(new URL('./helpers/aggregate-generation-worker.mjs', import.meta.url));
-			workers.push(worker); const pending = new Map(); let nextId = 0;
-			worker.on('error', error => { for (const waiter of pending.values()) waiter.reject(error); pending.clear(); });
-			worker.on('message', async message => {
-				if (message.store) {
-					const { id, method, args } = message.store;
-					try { worker.postMessage({ storeResult: { id, value: await store[method](...args) } }); }
-					catch { worker.postMessage({ storeResult: { id, error: 'Store unavailable' } }); }
-				} else {
-					const waiter = pending.get(message.id); pending.delete(message.id);
-					if (message.error) waiter.reject(new Error(message.error)); else waiter.resolve(message.value);
-				}
-			});
-			return (operation, token) => new Promise((resolve, reject) => {
-				const id = ++nextId; pending.set(id, { resolve, reject }); worker.postMessage({ id, operation, token });
-			});
+			const worker = generationHelper(store);
+			workers.push(worker);
+			return worker.call;
 		}
 		try {
 			const first = start(), second = start(); await Promise.all([first('ready'), second('ready')]);
@@ -216,7 +267,26 @@ describe('aggregate reset generations', () => {
 			const joined = start(); await joined('ready'); expect(await joined('add')).toEqual(values[0]);
 			await Promise.all([first('erase', shared), second('erase', shared)]);
 			expect(await first('add')).toEqual(await second('add'));
-		} finally { await Promise.all(workers.map(worker => worker.terminate())); }
+		} finally { await Promise.all(workers.map(worker => worker.close())); }
+	});
+	it('reports a helper exit to every pending call and keeps running', async () => {
+		const store = memoryStore(), reading = deferred(), stalled = deferred();
+		store.readGeneration.mockImplementation(() => { reading.resolve(); return stalled.promise; });
+		const worker = generationHelper(store);
+		const calls = [worker.call('ready'), worker.call('ready')];
+		const results = Promise.allSettled(calls);
+		try {
+			await Promise.race([reading.promise, calls[0]]);
+			worker.child.kill();
+			for (const result of await results) {
+				expect(result.status).toBe('rejected');
+				expect(result.reason.message).toMatch(/Aggregate generation helper .+ exited with (signal|code) /);
+			}
+			await expect(worker.call('ready')).rejects.toThrow('Aggregate generation helper');
+		} finally {
+			stalled.resolve({ namespace: store.namespace, sequence: '0' });
+			await worker.close().catch(() => {});
+		}
 	});
 	it('changes the worker-local noise after resetting an aggregate', async () => {
 		const env = setup(); env.add(); const before = env.output().at(-1);
