@@ -5783,6 +5783,8 @@ export function enableSignals(ws: WebSocket<RegisteredUser>, options?: { idField
  * Read the same string key that `live.smooth()` uses for this connection.
  * A signed-in user shares a key across connections with the same upgrade ID.
  * A guest receives an opaque key scoped to the lifetime of its socket.
+ * Socketless anonymous calls share a key. Upgrade IDs in the framework's
+ * reserved key namespaces are escaped. Treat the returned key as opaque.
  * Pass the socket synchronously in a WebSocket close hook.
  */
 export function getIdentityKey(connection: Pick<LiveContext<unknown>, 'user' | 'ws'> | Pick<WebSocket<unknown>, 'getUserData'>): string;

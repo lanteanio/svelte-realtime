@@ -32,6 +32,7 @@ import { _purgeIdempotencyUser } from './idempotency.js';
 import { _purgeSmoothUser } from './smooth.js';
 import { _purgeAggregateCohorts } from './reactive.js';
 import { _hasClusterSignal, _readAggregateErasure } from './aggregate-generation.js';
+import { _authenticatedIdentityKey } from './identity.js';
 import { _purgeCrdtDocs } from './crdt.js';
 import { _ownerEmit } from './room-owner.js';
 import { state } from './state.js';
@@ -370,15 +371,15 @@ function _hashUserId(userId, key) {
  */
 const _descriptors = [
 	{ name: 'push', run: (t, u) => _purgePushUser(t, u) },
-	{ name: 'presence', run: (t, u) => _purgePresenceUser(_forgetPlatform, t, u, null) },
-	{ name: 'rateLimit', run: (t, u) => _purgeRateLimitUser(t, u) },
+	{ name: 'presence', run: (t, u) => _purgePresenceUser(_forgetPlatform, t, _authenticatedIdentityKey(u), null) },
+	{ name: 'rateLimit', run: (t, u) => _purgeRateLimitUser(t, _authenticatedIdentityKey(u)) },
 	{ name: 'idempotency', run: (t, u) => _purgeIdempotencyUser(_tenantKey(t, u)) },
 	// Smooth/game state: the subscriber registry (identity -> ws, whose RTT
 	// tracker - a measured-latency fingerprint - rides the same entry),
 	// cross-instance surrogates, interest state (reported center = a literal
 	// user location, LOD memory, send cadence), and the lag-comp movement
 	// ring when the entity key is the identity.
-	{ name: 'smooth', run: (t, u) => _purgeSmoothUser(t, u) },
+	{ name: 'smooth', run: (t, u) => _purgeSmoothUser(t, _authenticatedIdentityKey(u)) },
 	// The webhook dead-letter queue retains full event payloads on delivery
 	// exhaustion. Purge rides the store's own purgeUser (the in-memory store
 	// stamps a capture-time userId via its forgetUserId extractor; the durable

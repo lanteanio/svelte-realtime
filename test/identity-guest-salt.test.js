@@ -49,4 +49,17 @@ describe('guest identity salt', () => {
 		expect(identity._getIdentityKey({ ws })).toBe(key);
 		expect(identity._getIdentityKey({ ws, user: { id: 'alice' } })).toBe('alice');
 	});
+
+	it('keeps normalized authenticated keys, socket guests, and socketless anonymous keys distinct', async () => {
+		const { identity } = await freshProcess(7);
+		const anonymous = identity._getIdentityKey({ ws: null });
+		const guest = identity._getIdentityKey({ ws: {} });
+		const ids = [anonymous, guest, '__auth_' + anonymous, '__auth_' + guest, 'alice'];
+		const keys = ids.map(id => identity.getIdentityKey({ user: { id }, ws: {} }));
+		expect(new Set([anonymous, guest, ...keys]).size).toBe(ids.length + 2);
+		expect(identity._getIdentityKey({ ws: null, user: null })).toBe(anonymous);
+		for (const [index, id] of ids.entries()) {
+			expect(identity.getIdentityKey({ getUserData: () => ({ id }) })).toBe(keys[index]);
+		}
+	});
 });

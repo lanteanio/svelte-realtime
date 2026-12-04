@@ -259,7 +259,7 @@ The `ctx` object passed to every server function contains:
 
 For stable runtime IDs, exact emitted prefixes, causes, and recovery guidance, see the generated [runtime error reference](./docs/errors.md).
 
-For per-player state, import `getIdentityKey` from `svelte-realtime/server`. `getIdentityKey(ctx)` works in guards, stream filters and RPC handlers, and `getIdentityKey(ws)` works synchronously in a close hook. Both return the key `live.smooth()` uses for the entity, either the normalized upgrade ID (`id`, `user_id` or `userId`) or an opaque guest key that lasts for the socket's lifetime. Include the tenant in application maps shared across tenants and use guards to authorize access.
+For per-player state, import `getIdentityKey` from `svelte-realtime/server`. `getIdentityKey(ctx)` works in guards, stream filters and RPC handlers, and `getIdentityKey(ws)` works synchronously in a close hook. Both return the opaque key `live.smooth()` uses for the entity. Signed-in connections share a key from the normalized upgrade ID (`id`, `user_id` or `userId`), with reserved names escaped. A guest key lasts for its socket's lifetime. Socketless anonymous calls share one key, so pass a user when those calls need distinct identities. Include the tenant in application maps shared across tenants and use guards to authorize access.
 
 ---
 

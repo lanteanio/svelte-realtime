@@ -9,6 +9,9 @@ import { randomU32 } from '../shared/runtime.js';
 
 /** @type {WeakMap<object, string>} Stable guest ID per connection for anonymous users */
 const _guestIds = new WeakMap();
+const _anonymousKey = 'anon';
+const _guestPrefix = '__guest_';
+const _authenticatedEscape = '__auth_';
 let _guestIdCounter = 0;
 /** @type {string | null} Per-process salt for guest ids, drawn on first use */
 let _guestSalt = null;
@@ -155,6 +158,16 @@ export function _isIdentityValue(id) {
 	return _scalarId(id) !== null;
 }
 
+/** Escape a normalized authenticated ID out of the framework key namespaces.
+ * @param {string} id
+ */
+export function _authenticatedIdentityKey(id) {
+	if (id === _anonymousKey || id.startsWith(_guestPrefix) || id.startsWith(_authenticatedEscape)) {
+		return _authenticatedEscape + id;
+	}
+	return id;
+}
+
 /**
  * Get a stable identity key for a connection. Uses the authenticated id when
  * present (see `_getAuthenticatedId`), otherwise assigns a unique guest ID that
@@ -166,8 +179,8 @@ export function _isIdentityValue(id) {
  */
 export function _getIdentityKey(ctx) {
 	const authed = _getAuthenticatedId(ctx);
-	if (authed !== null) return authed;
-	if (!ctx.ws) return 'anon';
+	if (authed !== null) return _authenticatedIdentityKey(authed);
+	if (!ctx.ws) return _anonymousKey;
 	let guestId = _guestIds.get(ctx.ws);
 	if (!guestId) {
 		// Salted per process (64 random bits, so a fleet cannot collide). The
@@ -178,7 +191,7 @@ export function _getIdentityKey(ctx) {
 		// simulation stays deterministic. It is visible to room members in
 		// each other's guest keys and carries nothing but process identity.
 		if (_guestSalt === null) _guestSalt = randomU32().toString(36) + randomU32().toString(36);
-		guestId = '__guest_' + _guestSalt + '_' + (++_guestIdCounter).toString(36);
+		guestId = _guestPrefix + _guestSalt + '_' + (++_guestIdCounter).toString(36);
 		_guestIds.set(ctx.ws, guestId);
 	}
 	return guestId;
