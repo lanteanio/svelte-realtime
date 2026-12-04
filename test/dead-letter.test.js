@@ -496,6 +496,54 @@ describe('admin /dlq commands', () => {
 		await expect(admin(new Request('http://x/__realtime/dlq/orders'))).rejects.toThrow('store unavailable');
 	});
 
+	it('shares successful store preparation before the first page or topic count', async () => {
+		const inner = createDeadLetterStore();
+		const calls = [];
+		const initialized = Promise.withResolvers();
+		const started = Promise.withResolvers();
+		configureWebhooks({ deadLetter: {
+			...inner,
+			ready() {
+				calls.push('prepare');
+				started.resolve();
+				return initialized.promise;
+			},
+			page(filter) { calls.push('page'); return inner.page(filter); },
+			count(filter) { calls.push('count'); return inner.count(filter); }
+		} });
+		const request = () => new Request('http://x/__realtime/dlq/orders');
+		const admin = adminFor(() => true);
+		expect((await adminFor(() => false)(request())).status).toBe(403);
+		expect((await admin(new Request(request().url + '?limit=0'))).status).toBe(400);
+		expect(calls).toEqual([]);
+		const first = admin(request());
+		const parallel = adminFor(() => true)(request());
+		await started.promise;
+		expect(calls).toEqual(['prepare']);
+		initialized.resolve();
+		expect((await Promise.all([first, parallel, admin(request())])).map(answer => answer.status)).toEqual([200, 200, 200]);
+		expect(calls.filter(call => call === 'prepare')).toHaveLength(1);
+		expect(calls.filter(call => call === 'page')).toHaveLength(3);
+		expect(calls.filter(call => call === 'count')).toHaveLength(3);
+	});
+
+	it('retries a failed index preparation on the next authorized read', async () => {
+		const inner = createDeadLetterStore();
+		let attempts = 0;
+		let pages = 0;
+		configureWebhooks({ deadLetter: {
+			...inner,
+			ready() { if (++attempts === 1) throw new Error('index unavailable'); },
+			page(filter) { pages++; return inner.page(filter); }
+		} });
+		const request = () => new Request('http://x/__realtime/dlq/orders');
+		const admin = adminFor(() => true);
+		await expect(admin(request())).rejects.toThrow('index unavailable');
+		expect(pages).toBe(0);
+		expect((await admin(request())).status).toBe(200);
+		expect([attempts, pages]).toEqual([2, 1]);
+	});
+
 	it('GET /dlq/<topic> holds the page ceilings for a store that would accept more', async () => {
 		const inner = createDeadLetterStore();
 		inner.add({ webhookId: 'w', topic: 'orders', event: 'e', data: 1, attempts: 3, error: 'x', failedAt: 1 });

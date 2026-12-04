@@ -6195,6 +6195,14 @@ export interface DeadLetterStore {
 	count(filter?: { topic?: string }): number | Promise<number>;
 	list(filter?: { topic?: string; limit?: number }): DeadLetterRecord[] | Promise<DeadLetterRecord[]>;
 	/**
+	 * Optional, idempotent preparation for indexed continuation and topic
+	 * counts. The admin handler awaits one successful call per configured
+	 * store instance before its first page, sharing the work across requests.
+	 * An application may also await it at startup to prepare legacy data.
+	 * Preparation errors propagate and the next valid admin read may retry.
+	 */
+	ready?(): void | Promise<void>;
+	/**
 	 * Optional indexed continuation. Examines at most `limit` candidate records
 	 * and returns at most `maxBytes` of payload (or one larger record), including
 	 * when filtering by topic. Missing or expired candidates count against

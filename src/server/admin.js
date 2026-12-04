@@ -25,6 +25,23 @@ import { monotonicNow } from '../shared/runtime.js';
 // (defense-in-depth - the endpoint is already auth-gated and typically same-origin).
 const _JSON_HEADERS = { 'content-type': 'application/json', 'cache-control': 'no-store' };
 
+/** @type {WeakMap<import('../server.js').DeadLetterStore, Promise<void>>} */
+const _pagePreparation = new WeakMap();
+
+/** @param {import('../server.js').DeadLetterStore} store */
+function _preparePages(store) {
+	if (typeof store.ready !== 'function') return;
+	let pending = _pagePreparation.get(store);
+	if (!pending) {
+		pending = Promise.resolve().then(() => store.ready()).catch(error => {
+			_pagePreparation.delete(store);
+			throw error;
+		});
+		_pagePreparation.set(store, pending);
+	}
+	return pending;
+}
+
 /** @param {any} body @param {number} status */
 function _json(body, status) {
 	return new Response(JSON.stringify(body), { status, headers: _JSON_HEADERS });
@@ -194,6 +211,7 @@ export function _createAdminHandler(adminConfig) {
 					}
 				}
 				if (query.has('after')) filter.after = /** @type {string} */ (query.get('after'));
+				await _preparePages(store);
 				let page;
 				try {
 					page = await store.page(filter);
