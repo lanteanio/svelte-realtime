@@ -288,6 +288,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Close hooks that omit the close code release immediately. Unsubscribe still uses the reconnect grace window.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: external source-gap recovery.** Mounted streams using an adapter that validates external source-gap notices now reload only when the adapter recognizes the notice, preserve ordinary data delivery for other events of that name, and discard an in-flight snapshot when a later validated notice supersedes it.
+  - **Affects:** Applications using `sourceGap()` from an external event bridge.
+  - **Action:** Use an adapter client that exposes `features.sourceGap` on every browser build that needs source-gap recovery.
+  - **Requires:** The client runtime from this release and an adapter client with `features.sourceGap`.
+  - **Compatibility:** Older adapter clients process unmarked events through the ordinary topic event path. Relay-gap recovery remains available.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -317,6 +324,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- External change-source gap recovery reads the adapter's validated notice flag before clearing stream cursors. The data listener stays attached during the reload, and a notice that supersedes a pending snapshot prevents that snapshot from being displayed.
 - Room membership and cursor publishers apply the adapter's reconnect-grace decision. The client exposes `revoked` on its current connection and resets it when a replacement connects.
 - The multiplayer client imports `RpcError` from its defining module, keeping general client setup, health, and offline queue code out of the standalone multiplayer bundle. Document and smooth clients import their degradation helpers from the shared health module.
 - Stream and derived declarations fold their loader's gate chain into subscribe admission. Room and multiplayer data streams do the same for `init`. Registration rejects gated RPCs with `REALTIME-ERR-GATE-REQUIRES-STREAM`. See [gate and wrapper order](docs/stream-gates.md).

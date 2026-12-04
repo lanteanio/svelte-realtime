@@ -1,7 +1,6 @@
 // @ts-check
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
-import { SOURCE_GAP_EVENT } from '../shared/source-gap.js';
 // Server-managed subscription marking. Older adapters (before the wire-subscribe
 // authorization surface) lack it; degrade to a no-op, which leaves the prior
 // behavior exactly (the client sends its redundant subscribe frame, and no gate
@@ -10,6 +9,9 @@ const setTopicManaged = typeof _adapterClient.setTopicManaged === 'function'
 	? _adapterClient.setTopicManaged
 	: () => {};
 const _hasManagedMarking = typeof _adapterClient.setTopicManaged === 'function';
+// The adapter validates the raw notice before dropping wire metadata.
+// Older clients cannot identify a complete source-gap notice.
+const _marksSourceGaps = 'features' in _adapterClient && /** @type {any} */ (_adapterClient).features?.sourceGap === true;
 const _NO_OPTIMISTIC_KEY = Symbol('no optimistic key');
 
 // The adapter sends the wire unsubscribe when its final local subscription
@@ -2112,7 +2114,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (discardedEnvelope?.has(envelope)) { _lastEnvelope = null; return; }
 			discardedEnvelope = null;
 			_lastEnvelope = envelope;
-			if (envelope.event === SOURCE_GAP_EVENT) { _onGapMarker(envelope); return; }
+			if (_marksSourceGaps && envelope.sourceGap === true) { _onGapMarker(envelope); return; }
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
 			else _jitter.dispatch(envelope);
@@ -2141,7 +2143,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// A subscribe sent since (a reconnect, a resume) already asked for the
 			// full snapshot; while the socket is down the reconnect will.
 			if (!_resnapshotOwed || subCount === 0 || !clientState.socketUp || _closedForGoodNow()) return;
-			if (topicUnsub) { topicUnsub(); topicUnsub = null; }
+			// A later source notice can invalidate this in-flight snapshot.
+			// Keep the topic listener attached while its answer is pending.
 			_jitter.clear();
 			initialLoaded = false;
 			fetching = false;
@@ -2184,7 +2187,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @param {string | null} nextTopic
 	 */
 	function _bindTopic(nextTopic) {
-		if (topic && topic !== nextTopic) _unregisterTopicErrorSetter(topic, _setError);
+		if (topic && topic !== nextTopic) {
+			_unregisterTopicErrorSetter(topic, _setError);
+			if (topicUnsub) { topicUnsub(); topicUnsub = null; }
+			resetBuffer();
+		}
 		topic = nextTopic || null;
 		if (!topic) { _stopGapListener(); return; }
 		// The server subscribes this connection to `topic` itself (the stream
@@ -2371,6 +2378,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// Without early attach the adapter can replay its current frame on
 				// this listener's installation, including an oversized frame.
 				_subscribeLive();
+				_attachInstalledListener = false;
+				_attachAcquiredRef = false;
+				// A gap received after this request started can invalidate its
+				// answer before the jittered replacement has been sent.
+				if (_resnapshotOwed && _gapTimer !== null) return;
 				// A buffer replay that cannot fill the gap is not applied: the
 				// stream subscribes again without a cursor and takes the full
 				// snapshot. A `delta.fromSeq` answer carries the application's own
@@ -2390,11 +2402,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_statusStore.set('connected');
 				// Status and phase observers run synchronously. An observer may
 				// have delivered more frames while this answer was settling.
+				if (_resnapshotOwed && _gapTimer !== null) return;
 				if (bufferWeight < 0) { retryFullSubscribe(); return; }
 				_setPhase('attached');
+				if (_resnapshotOwed && _gapTimer !== null) return;
 				if (bufferWeight < 0) { retryFullSubscribe(); return; }
-				_attachInstalledListener = false;
-				_attachAcquiredRef = false;
 
 				// Incremental answers can only advance the sequence. A loader that
 				// supplies a sequence sets a new baseline, which can be lower after

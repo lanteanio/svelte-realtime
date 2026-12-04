@@ -4609,7 +4609,7 @@ sourceGap(platform, topic, {
 });
 ```
 
-`source` identifies the bridge and `reason` is an optional diagnostic string; the client does not use either to reconstruct events. `jitterMs` is an optional de-herd window. The helper publishes the reserved `__realtime.gap` event on the subscribed data topic with `seq: false`, so default relay behavior fans it out across workers without claiming a sequence authority. Resolve patterns to their concrete topics before calling, check the boolean result, and retry a refused signal: an egress refusal delivers nothing. Mounted streams discard their resume cursors and reload authoritative state without a `seq` cursor; the reserved event is never merged into application data. Signals before that reload coalesce, while a later signal triggers another reload. A fresh subscription already loads current state. This signal repairs subscribers after a known source gap; it does not make the external event stream durable or identify the lost events.
+`source` identifies the bridge and `reason` is an optional diagnostic string. `jitterMs` spreads the reloads over a time window. The helper publishes `__realtime.gap` on the subscribed data topic with `seq: false`, so the default relay fans it out across workers. Resolve patterns to concrete topics and retry the signal when the helper returns false. Mounted streams using an adapter client with `features.sourceGap` reload authoritative state without a resume cursor on a validated notice. Notices received before the reload request coalesce, and a later notice supersedes an in-flight snapshot. Older clients process unmarked messages as ordinary topic events. Fresh subscriptions load current state through the normal snapshot path.
 
 ### Delta sync
 

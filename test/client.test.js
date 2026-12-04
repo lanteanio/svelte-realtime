@@ -123,6 +123,7 @@ beforeEach(async () => {
 
 	const adapterMock = {
 		connect: connectFn,
+		features: { sourceGap: true },
 		setTopicManaged: () => {},
 		on: (topic) => ({
 			subscribe: (fn) => {
@@ -11742,7 +11743,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		await withHeldFrames(async (mod, frames) => {
 			const s = await open(mod.__stream, 'fq/gap', { merge: 'crud', key: 'id' }, { topic: 'fq-gap', key: 'id', data: [{ id: 1 }], seq: 10 });
 			simulateTopicMessage('fq-gap', { event: 'created', data: { id: 2 }, seq: 11 });
-			simulateTopicMessage('fq-gap', { event: '__realtime.gap', data: { source: 'test' } });
+			simulateTopicMessage('fq-gap', { event: '__realtime.gap', data: { source: 'test' }, sourceGap: true });
 			await sleep(20);
 			const refetch = requestFor('fq/gap');
 			expect(refetch.seq).toBeUndefined();

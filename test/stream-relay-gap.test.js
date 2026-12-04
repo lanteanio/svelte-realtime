@@ -106,6 +106,10 @@ const gap = (ws, j) => ws.receive(j === undefined
 	? { topic: '__replay:items', event: 'gap', data: { lost: 3 } }
 	: { topic: '__replay:items', event: 'gap', data: { lost: 3 }, j });
 
+const sourceGap = (ws, j) => ws.receive({
+	topic: 'items', event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, j
+});
+
 describe('relay gap markers', () => {
 	it('re-snapshot the topic without an application handler and converge on the server state', async () => {
 		const { ws, off, value } = await loadedStream();
@@ -128,15 +132,54 @@ describe('relay gap markers', () => {
 		off();
 	});
 
-	it('reloads authoritative state for an external change-source gap marker', async () => {
-		const { ws, off } = await loadedStream();
-		runtime.setRuntimeEnv({ rng: { float: () => 0 } });
-		ws.receive({ topic: 'items', event: '__realtime.gap', data: { source: 'postgres-notify', reason: 'reconnect' }, j: 1000 });
-		await tick();
-		const resumed = subscribes(ws, 'items/list');
-		expect(resumed).toHaveLength(2);
-		expect(resumed[1].seq).toBeUndefined();
-		off();
+	it('reloads only when the adapter recognizes the external change-source notice', async () => {
+		const { ws, off, value } = await loadedStream();
+		try {
+			runtime.setRuntimeEnv({ rng: { float: () => 0 } });
+			sourceGap(ws, 1000);
+			await tick();
+			const resumed = subscribes(ws, 'items/list');
+			if (adapter.features?.sourceGap === true) {
+				expect(resumed).toHaveLength(2);
+				expect(resumed[1].seq).toBeUndefined();
+				answer(ws, resumed[1], { ok: true, data: [{ id: 2 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
+				expect(value()).toEqual([{ id: 2 }]);
+			} else {
+				expect(resumed).toHaveLength(1);
+				ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8 });
+				expect(value()).toEqual([{ id: 1 }, { id: 2 }]);
+			}
+		} finally { off(); }
+	});
+
+	it('coalesces source notices and discards a snapshot superseded during its jitter window', async () => {
+		const { ws, off, value } = await loadedStream();
+		try {
+			runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			sourceGap(ws, 1000);
+			await vi.advanceTimersByTimeAsync(200);
+			sourceGap(ws, 1000);
+			await vi.advanceTimersByTimeAsync(300);
+			const sent = subscribes(ws, 'items/list');
+			if (adapter.features?.sourceGap !== true) {
+				expect(sent).toHaveLength(1);
+				return;
+			}
+			expect(sent).toHaveLength(2);
+			expect(sent[1].seq).toBeUndefined();
+			sourceGap(ws, 1000);
+			answer(ws, sent[1], { ok: true, data: [{ id: 2 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
+			expect(value()).toEqual([{ id: 1 }]);
+			await vi.advanceTimersByTimeAsync(499);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
+			await vi.advanceTimersByTimeAsync(1);
+			const resumed = subscribes(ws, 'items/list');
+			expect(resumed).toHaveLength(3);
+			expect(resumed[2].seq).toBeUndefined();
+			answer(ws, resumed[2], { ok: true, data: [{ id: 3 }], topic: 'items', merge: 'crud', key: 'id', seq: 11 });
+			expect(value()).toEqual([{ id: 3 }]);
+		} finally { off(); }
 	});
 
 	it('a marker that arrives after the re-snapshot was requested gets its own', async () => {
