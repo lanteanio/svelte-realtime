@@ -7,7 +7,7 @@ import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScope
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
-import { NEVER_ABORTED, _openCallSignal } from './rpc-admission.js';
+import { NEVER_ABORTED, _OPENED_RPC_SIGNAL, _openCallSignal } from './rpc-admission.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
@@ -1003,6 +1003,10 @@ export class LiveCallContext {
 		// subscriber's behalf carries 'invalidateOn', 'staleAfterMs' or 'derived'
 		// here, so middleware can tell it apart from the call it serves.
 		this.rerun = null;
+	}
+
+	get [_OPENED_RPC_SIGNAL]() {
+		return this.#signal;
 	}
 
 	/**

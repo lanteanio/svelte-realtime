@@ -4,12 +4,13 @@ import { LIVE_ERROR_BRAND, hasErrorBrand } from '../shared/error-brand.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
-import { _isIdentityQuotaRefusal } from './rate-limit.js';
+import { _isQuotaRefusal } from './rate-limit.js';
+import { _isRpcDisconnect } from './rpc-admission.js';
 
 /**
  * Registered LiveError codes that indicate a caller-caused refusal rather than
- * a dependency fault. RATE_LIMITED additionally requires the identity
- * limiter's provenance. Shared limits and infrastructure faults still count.
+ * a dependency fault. Disconnects and rate-limit bucket refusals require
+ * framework provenance. Infrastructure faults still count.
  */
 const _CALLER_REFUSAL_CODES = new Set([
 	'VALIDATION',
@@ -20,8 +21,7 @@ const _CALLER_REFUSAL_CODES = new Set([
 	'IDEMPOTENCY_KEY_REUSED',
 	'PAYLOAD_TOO_LARGE',
 	'PROTOCOL_MISMATCH',
-	'CANCELLED',
-	'CONNECTION_CLOSED'
+	'CANCELLED'
 ]);
 
 /** @param {unknown} err */
@@ -29,7 +29,7 @@ function _isCallerRefusal(err) {
 	if (!(err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))) return false;
 	const refusal = /** @type {LiveError} */ (err);
 	const { code } = refusal;
-	return _CALLER_REFUSAL_CODES.has(code) || (code === 'RATE_LIMITED' && _isIdentityQuotaRefusal(refusal));
+	return _CALLER_REFUSAL_CODES.has(code) || (code === 'RATE_LIMITED' && _isQuotaRefusal(refusal));
 }
 
 // Seams: _copyStreamMeta (copies stream registration metadata onto a wrapper)
@@ -113,7 +113,7 @@ export const _breakerRegister = function breaker(options, fn) {
 			if (cb.success) cb.success();
 			return result;
 		} catch (err) {
-			if (_isCallerRefusal(err)) {
+			if (_isCallerRefusal(err) || _isRpcDisconnect(ctx)) {
 				if (typeof release === 'function') {
 					try { release(); } catch { /* neutral release must not mask the caller error */ }
 					throw err;

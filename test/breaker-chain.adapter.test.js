@@ -7,6 +7,7 @@
 // inner limiter so calls rejected above it stay bounded while admitted calls
 // are charged once. Driven through the adapter's real test server.
 
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
@@ -271,31 +272,35 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 		}
 	});
 
-	it('keeps a guard breaker healthy when a caller disconnects during normal work', async () => {
+	it.each(['direct', 'wrapped', 'under a lock'])('keeps a guard breaker healthy for a caller disconnect (%s)', async (delivery) => {
 		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
 		const success = vi.spyOn(cb, 'success');
 		const failure = vi.spyOn(cb, 'failure');
 		let started = false;
 		let cancellation;
 		try {
-			await start({
-				'items/wait': api.live.breaker({ breaker: cb }, api.live(async (ctx, wait) => {
-					if (!wait) return 'available';
-					const signal = ctx.abortSignal;
-					return new Promise((_resolve, reject) => {
-						signal.addEventListener('abort', () => {
-							cancellation = signal.reason;
-							reject(cancellation);
-						}, { once: true });
-						started = true;
-					});
-				}))
-			}, ['alice', 'bob']);
+			const guarded = api.live.breaker({ breaker: cb }, api.live(async (ctx, wait) => {
+				if (!wait) return 'available';
+				started = true;
+				try {
+					await delay(60_000, undefined, { signal: ctx.abortSignal, ref: false });
+				} catch (error) {
+					cancellation = error;
+					throw delivery === 'direct' ? ctx.abortSignal.reason : error;
+				}
+			}));
+			const endpoint = delivery === 'under a lock'
+				? api.live.lock({ key: 'items', maxExecutionMs: 60_000 }, guarded)
+				: guarded;
+			await start({ 'items/wait': endpoint }, ['alice', 'bob']);
 			const client = await connect();
 			client.ws.send(JSON.stringify({ rpc: 'items/wait', id: 'close-in-flight', args: [true] }));
 			await vi.waitFor(() => expect(started).toBe(true));
 			client.ws.close();
-			await vi.waitFor(() => expect(cancellation).toMatchObject({ code: 'CONNECTION_CLOSED' }));
+			await vi.waitFor(() => expect(cancellation).toMatchObject({
+				code: 'ABORT_ERR',
+				cause: { code: 'CONNECTION_CLOSED' }
+			}));
 			await vi.waitFor(() => expect(admission._rpcAdmissionSnapshot().routes['items/wait'].active).toBe(0));
 			expect(success).not.toHaveBeenCalled();
 			expect(failure).not.toHaveBeenCalled();
@@ -304,7 +309,43 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 		} finally { cb.destroy(); }
 	});
 
-	it('still records a shared quota refusal through a guard breaker', async () => {
+	it('records a Node timer abort when the running call reaches its deadline', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
+		const failure = vi.spyOn(cb, 'failure');
+		try {
+			await start({
+				'items/deadline': api.live.breaker({ breaker: cb }, api.live(async ctx => {
+					await delay(60_000, undefined, { signal: ctx.abortSignal, ref: false });
+				}, { timeout: 50 }))
+			});
+			await request(await connect(), 'items/deadline');
+			expect(failure).toHaveBeenCalledWith(expect.objectContaining({
+				code: 'ABORT_ERR',
+				cause: expect.objectContaining({ code: 'TIMEOUT' })
+			}));
+			expect(cb.failures).toBe(1);
+		} finally { cb.destroy(); }
+	});
+
+	it('keeps an explicit caller-key quota neutral and serves a different caller', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
+		const handle = vi.fn(async () => 'ok');
+		try {
+			await start({
+				'items/by-user': api.live.breaker({ breaker: cb },
+					api.live.rateLimit({ points: 1, window: 60000, key: ctx => ctx.user.id }, handle))
+			}, ['alice', 'bob']);
+			const alice = await connect();
+			const bob = await connect();
+			expect(await request(alice, 'items/by-user')).toMatchObject({ ok: true, data: 'ok' });
+			expect(await request(alice, 'items/by-user')).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+			expect(cb.failures).toBe(0);
+			expect(handle).toHaveBeenCalledTimes(1);
+			expect(await request(bob, 'items/by-user')).toMatchObject({ ok: true, data: 'ok' });
+		} finally { cb.destroy(); }
+	});
+
+	it('keeps a shared configured bucket refusal neutral through a guard breaker', async () => {
 		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
 		try {
 			await start({
@@ -312,7 +353,7 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 			}, ['alice', 'bob']);
 			expect(await request(await connect(), 'items/shared')).toMatchObject({ ok: true, data: 'ok' });
 			expect(await request(await connect(), 'items/shared')).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
-			expect(cb.failures).toBe(1);
+			expect(cb.failures).toBe(0);
 		} finally { cb.destroy(); }
 	});
 

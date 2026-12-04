@@ -225,8 +225,7 @@ describe('circuit breaker integration', () => {
 		'IDEMPOTENCY_KEY_REUSED',
 		'PAYLOAD_TOO_LARGE',
 		'PROTOCOL_MISMATCH',
-		'CANCELLED',
-		'CONNECTION_CLOSED'
+		'CANCELLED'
 	])('does not count caller refusal %s against a healthy guard() breaker', async (code) => {
 		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
 		cleanups.push(() => cb.destroy());
@@ -249,6 +248,8 @@ describe('circuit breaker integration', () => {
 		['INTERNAL_ERROR', () => new LiveError('INTERNAL_ERROR', 'upstream failed')],
 		['SERVICE_UNAVAILABLE', () => new LiveError('SERVICE_UNAVAILABLE', 'downstream overloaded')],
 		['TIMEOUT', () => new LiveError('TIMEOUT', 'upstream timed out')],
+		['upstream CONNECTION_CLOSED', () => new LiveError('CONNECTION_CLOSED', 'upstream closed')],
+		['unrelated AbortError', () => new DOMException('upstream cancelled', 'AbortError')],
 		['RATE_LIMITED', () => new LiveError('RATE_LIMITED', 'shared dependency limit')],
 		['TOO_MANY_UPLOADS', () => new LiveError('TOO_MANY_UPLOADS', 'shared upload limit')],
 		['IDEMPOTENCY_IN_PROGRESS', () => new LiveError('IDEMPOTENCY_IN_PROGRESS', 'unsettled')],
@@ -279,12 +280,12 @@ describe('circuit breaker integration', () => {
 		}
 	});
 
-	it('records a refusal from the shared anonymous default bucket without a caller identity or socket', async () => {
+	it('keeps a configured anonymous bucket refusal neutral even without a socket', async () => {
 		const cb = breaker();
 		const wrapped = live.breaker({ breaker: cb }, live.rateLimit({ points: 1, window: 60000 }, async () => 'ok'));
 		await expect(wrapped({})).resolves.toBe('ok');
 		await expect(wrapped({})).rejects.toMatchObject({ code: 'RATE_LIMITED' });
-		expect(cb.failures).toBe(1);
+		expect(cb.failures).toBe(0);
 	});
 
 	it('returns the probing slot neutrally when guard() returns a release function', async () => {

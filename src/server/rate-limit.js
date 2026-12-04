@@ -2,7 +2,7 @@
 import { now as runtimeNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _assertRpcWrapperTarget } from './stream-declaration.js';
-import { _getIdentityKey, _SHARED_ANONYMOUS_KEY } from './identity.js';
+import { _getIdentityKey } from './identity.js';
 import { _tenantKey } from './tenant.js';
 import { _rateLimits } from './state.js';
 
@@ -22,14 +22,14 @@ const _RATE_LIMIT_MAX = 5000;
  */
 const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
 
-// Only this limiter can identify which refusals came from a default
-// identity bucket. Capacity and application errors use the same public code.
+// An exhausted configured bucket refuses before the protected handler runs.
+// Bucket-table capacity and application errors have the same public code.
 /** @type {WeakSet<LiveError>} */
-const _identityQuotaRefusals = new WeakSet();
+const _quotaRefusals = new WeakSet();
 
 /** @param {LiveError} error */
-export function _isIdentityQuotaRefusal(error) {
-	return _identityQuotaRefusals.has(error);
+export function _isQuotaRefusal(error) {
+	return _quotaRefusals.has(error);
 }
 
 /**
@@ -167,8 +167,7 @@ const _liveRateLimit = function rateLimit(config, fn) {
 		if (!result.ok) {
 			const err = new LiveError('RATE_LIMITED', 'Too many requests');
 			/** @type {any} */ (err).retryAfter = result.retryAfter;
-			// A call without an identity or socket shares the anonymous key.
-			if (!key && (ctx.ws || userKey !== _SHARED_ANONYMOUS_KEY)) _identityQuotaRefusals.add(err);
+			_quotaRefusals.add(err);
 			throw err;
 		}
 		return fn(ctx, ...args);

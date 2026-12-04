@@ -189,6 +189,10 @@ const _CLOSED_COUNT = Infinity;
  * @type {WeakMap<object, RpcConn>}
  */
 const _socketConnections = new WeakMap();
+// A context can expose an existing signal without triggering lazy admission.
+export const _OPENED_RPC_SIGNAL = Symbol('svelte-realtime.openedRpcSignal');
+/** @type {WeakSet<AbortSignal>} */
+const _disconnectedCallSignals = new WeakSet();
 let _active = 0;
 /** Signals created and not yet retired or fired, for tests and introspection. */
 let _openSignals = 0;
@@ -403,6 +407,23 @@ export function _releaseRpc(route, conn, opened) {
 	if (_queue.length !== 0) _drain();
 }
 
+/** @param {AbortController} ctrl */
+function _abortForDisconnect(ctrl) {
+	if (ctrl.signal.aborted) return;
+	_disconnectedCallSignals.add(ctrl.signal);
+	ctrl.abort(new LiveError('CONNECTION_CLOSED', 'The connection closed'));
+}
+
+/**
+ * A dependency can reject with any error shape when a caller disconnects.
+ * Inspect the existing signal so a caught error cannot create an abort.
+ * Only admission marks signals that fired on socket close.
+ * @param {any} ctx
+ */
+export function _isRpcDisconnect(ctx) {
+	return _disconnectedCallSignals.has(ctx?.[_OPENED_RPC_SIGNAL]);
+}
+
 /**
  * A handler read `ctx.abortSignal` for the first time: create its
  * controller and register it for its deadline and its connection's close.
@@ -414,7 +435,7 @@ export function _releaseRpc(route, conn, opened) {
 export function _openCallSignal(ctx, conn, deadline) {
 	const ctrl = new AbortController();
 	if (conn.closed) {
-		ctrl.abort(new LiveError('CONNECTION_CLOSED', 'The connection closed'));
+		_abortForDisconnect(ctrl);
 	} else if (deadline !== -1 && deadline <= rpcTick) {
 		ctrl.abort(new LiveError('TIMEOUT', 'The call passed its deadline'));
 	} else {
@@ -493,7 +514,7 @@ export function _closeRpcConnection(user, ws) {
 	if (calls !== null) {
 		for (const call of calls.values()) {
 			_openSignals--;
-			call.ctrl.abort(new LiveError('CONNECTION_CLOSED', 'The connection closed'));
+			_abortForDisconnect(call.ctrl);
 		}
 	}
 	if (_queue.length !== 0) _drain();
