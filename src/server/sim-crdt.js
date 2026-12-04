@@ -7,7 +7,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import { live, realtime, __register, _resetLifecycle } from '../server.js';
 import { registry } from './state.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
-import { _crdtDecls, _crdtDeclRegistrations } from './crdt.js';
+import { _crdtCurrentConfigs, _crdtDecls } from './crdt.js';
 
 let running = false;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -91,10 +91,12 @@ export async function runCrdtConvergence(config = {}) {
 	const topic = 'crdt-oracle:' + sha256(seed).slice(0, 16);
 	const paths = ['sync', 'update', 'close'].map(name => 'crdt-oracle/' + name);
 	const saved = paths.map(path => registry.get(path));
+	const key = 'topic:' + topic;
 	const peers = [], updates = [], model = [], trace = [];
-	let server, executed = 0, requests = 0, faulted = 0;
+	let server, registeredConfig, executed = 0, requests = 0, faulted = 0;
 	try {
 		const declaration = live.doc({ topic, guard: () => true, persistOnEmpty: false });
+		registeredConfig = _crdtCurrentConfigs.get(key);
 		for (const [index, handler] of [declaration.__docSync, declaration.__docUpdate, declaration.__docClose].entries()) __register(paths[index], live.public(handler));
 		_resetLifecycle();
 		server = await createTestServer({
@@ -198,14 +200,19 @@ export async function runCrdtConvergence(config = {}) {
 	} finally {
 		for (const peer of peers) { peer.socket.close(); peer.doc.destroy(); }
 		try { await server?.close(); } finally {
-			const key = 'topic:' + topic;
-			_crdtDecls.get(key)?.authority?.destroy();
-			_crdtDecls.delete(key);
-			_crdtDeclRegistrations.delete(key);
-			for (let index = 0; index < paths.length; index++) {
-				if (saved[index]) registry.set(paths[index], saved[index]); else registry.delete(paths[index]);
+			try {
+				if (registeredConfig && _crdtCurrentConfigs.get(key) === registeredConfig) {
+					const registeredDoc = _crdtDecls.get(key);
+					_crdtCurrentConfigs.delete(key);
+					_crdtDecls.delete(key);
+					registeredDoc?.authority?.destroy();
+				}
+			} finally {
+				for (let index = 0; index < paths.length; index++) {
+					if (saved[index]) registry.set(paths[index], saved[index]); else registry.delete(paths[index]);
+				}
+				running = false;
 			}
-			running = false;
 		}
 	}
 }
