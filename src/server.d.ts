@@ -5075,13 +5075,9 @@ export function __directCall(
  * @example
  * ```js
  * // src/hooks.ws.js (adapter next.15+)
- * import { setCronPlatform } from 'svelte-realtime/server';
- *
- * export { upgrade, open, close, message, unsubscribe } from 'svelte-realtime/server';
- *
- * export function init({ platform }: { platform: Platform }) {
- *     setCronPlatform(platform);
- * }
+ * import { realtime } from 'svelte-realtime/server';
+ * export const { init, open, close, message, unsubscribe, shutdown } = realtime();
+ * export function upgrade() { return {}; }
  * ```
  */
 export function setCronPlatform(platform: Platform): void;

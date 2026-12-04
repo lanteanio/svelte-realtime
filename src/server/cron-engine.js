@@ -159,13 +159,9 @@ export function _restoreCronEntry(path, entry) {
  * @example
  * ```js
  * // src/hooks.ws.js (adapter next.15+)
- * import { setCronPlatform } from 'svelte-realtime/server';
- *
- * export { upgrade, open, close, message, unsubscribe } from 'svelte-realtime/server';
- *
- * export function init({ platform }) {
- *     setCronPlatform(platform);
- * }
+ * import { realtime } from 'svelte-realtime/server';
+ * export const { init, open, close, message, unsubscribe, shutdown } = realtime();
+ * export function upgrade() { return {}; }
  * ```
  */
 export function setCronPlatform(platform) {

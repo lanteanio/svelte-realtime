@@ -630,22 +630,30 @@ export function _checkHooksFile(root, liveDir, dir) {
 	let source;
 	try { source = readFileSync(found, 'utf-8'); } catch { return; }
 
-	const exports = _runtimeExports(source, found);
-	if (exports === null) return;
+	const arming = { verified: false, parsed: false };
+	const exports = _runtimeExports(source, found, arming);
+	if (!arming.parsed) return;
 	const name = 'src/hooks.ws' + (found.match(/\.(?:js|ts|mjs)$/)?.[0] || '.js');
+	const armWarning = arming.verified ? '' :
+		`  Cannot verify that the exported hooks arm strict wire-subscribe authorization before clients connect.\n` +
+		`  Export init from realtime() to arm strict wire-subscribe authorization, or call its init from your existing init.\n`;
+	if (exports === null) {
+		if (armWarning) console.warn(`[svelte-realtime] ${name} re-exports its hooks.\n${armWarning}  See: https://svti.me/hooks`);
+		return;
+	}
 	if (!exports.has('message')) {
-		const needed = ['message', 'close', 'unsubscribe'].filter(handler => !exports.has(handler));
+		const needed = ['init', 'open', 'message', 'close', 'unsubscribe'].filter(handler => !exports.has(handler));
 		console.warn(
 			`[svelte-realtime] ${name} exists but does not export a \`message\` handler - ` +
 			`WebSocket RPC calls from ${dir}/ will go unhandled.\n` +
-			`  Add: export { ${needed.join(', ')} } from 'svelte-realtime/server';\n` +
+			`  Import realtime from 'svelte-realtime/server' as a named import.\n` +
+			`  Add: export const { ${needed.join(', ')} } = realtime();\n` +
+			armWarning +
 			`  See: https://svti.me/hooks`
 		);
 		return;
 	}
 	const missing = ['unsubscribe', 'close'].filter(handler => !exports.has(handler));
-	const armWarning = ['init', 'open', 'subscribe'].some(handler => exports.has(handler)) ? '' :
-		`  Export init from realtime() to arm strict wire-subscribe authorization before clients connect.\n`;
 	if (missing.length) {
 		const consequences = missing.map(handler => handler === 'unsubscribe'
 			? 'Without unsubscribe, stream bookkeeping stays until the socket closes.'
@@ -658,6 +666,6 @@ export function _checkHooksFile(root, liveDir, dir) {
 			`  See: https://svti.me/hooks`
 		);
 	} else if (armWarning) {
-		console.warn(`[svelte-realtime] ${name} exports message without init, open or subscribe.\n${armWarning}  See: https://svti.me/hooks`);
+		console.warn(`[svelte-realtime] ${name} exports message without a verified Realtime arming hook.\n${armWarning}  See: https://svti.me/hooks`);
 	}
 }

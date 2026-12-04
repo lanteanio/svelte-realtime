@@ -783,12 +783,12 @@ describe('hooks.ws.js detection', () => {
 		return warns;
 	}
 
-	it('suggests only the missing message export when cleanup already exists', () => {
+	it('suggests arming and message without duplicating existing cleanup exports', () => {
 		setup({ 'counter.js': 'export const counter = live.stream("count", () => 0);' });
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.js'), "export { close, unsubscribe } from 'svelte-realtime/server';");
 		const warnings = captureWarns(() => createPlugin().buildStart()).filter(warning => warning.includes('hooks.ws'));
 		expect(warnings).toHaveLength(1);
-		expect(warnings[0]).toContain("Add: export { message } from 'svelte-realtime/server';");
+		expect(warnings[0]).toContain('Add: export const { init, open, message } = realtime();');
 	});
 
 	it('warns once about both cleanup handlers when only message is exported', () => {
@@ -814,12 +814,10 @@ describe('hooks.ws.js detection', () => {
 	});
 
 	it.each([
-		"export const { init, message, close, unsubscribe } = realtime();",
-		"export const { open, message, close, unsubscribe } = realtime();",
-		"export { arm as subscribe, handler as message, closed as close, left as 'unsubscribe' } from './handlers';",
-		"export function init() {} export function message() {} export function close() {} export function unsubscribe() {}",
-		"export * from './handlers';"
-	])('accepts complete or statically unknown cleanup exports', source => {
+		"import { realtime } from 'svelte-realtime/server'; export const { init, message, close, unsubscribe } = realtime();",
+		"import { realtime as liveHooks } from 'svelte-realtime/server'; const hooks = liveHooks(); export const { open: hookOpen, message, close, unsubscribe } = hooks; export { hookOpen as open };",
+		"import { pushHooks } from 'svelte-realtime/server'; export const open = pushHooks.open; export { message, close, unsubscribe } from 'svelte-realtime/server';"
+	])('accepts a known Realtime arming hook', source => {
 		setup({ 'counter.js': 'export const counter = live.stream("count", () => 0);' });
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.mjs'), source);
 		expect(captureWarns(() => createPlugin().buildStart()).filter(warning => warning.includes('hooks.ws'))).toEqual([]);
@@ -827,12 +825,16 @@ describe('hooks.ws.js detection', () => {
 
 	it.each([
 		"export { message, close, unsubscribe } from 'svelte-realtime/server';",
-		"export { message, close, unsubscribe } from 'svelte-realtime/server'; export type { init } from './types';"
-	])('warns when message and cleanup are exported without an arming hook', source => {
+		"export { message, close, unsubscribe } from 'svelte-realtime/server'; export type { init } from './types';",
+		"export function init() {} export function message() {} export function close() {} export function unsubscribe() {}",
+		"export { arm as subscribe, handler as message, closed as close, left as 'unsubscribe' } from './handlers';",
+		"export * from './handlers';"
+	])('warns when an arming hook is absent or unverified', source => {
 		setup({ 'counter.js': 'export const counter = live.stream("count", () => 0);' });
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.ts'), source);
 		const warnings = captureWarns(() => createPlugin().buildStart()).filter(warning => warning.includes('hooks.ws'));
 		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain('Cannot verify that the exported hooks arm strict wire-subscribe authorization');
 		expect(warnings[0]).toContain('Export init from realtime() to arm strict wire-subscribe authorization');
 	});
 
@@ -849,6 +851,7 @@ describe('hooks.ws.js detection', () => {
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.ts'), source);
 		const warns = captureWarns(() => createPlugin().buildStart());
 		expect(warns.some(w => w.includes('does not export'))).toBe(true);
+		expect(warns.some(w => w.includes('} = realtime();'))).toBe(true);
 	});
 
 	it.each([
