@@ -131,6 +131,20 @@ export function _tenantTopic(tenantId, topic) {
 }
 
 /**
+ * Validate a logical topic without constructing its tenant wire name.
+ * @param {string | null | undefined} tenantId
+ * @param {string} topic
+ */
+export function _assertLogicalTenantTopic(tenantId, topic) {
+	if (typeof topic !== 'string') {
+		throw new LiveError('INVALID_REQUEST', 'Topic function must return a string, got ' + typeof topic);
+	}
+	if (!tenantId && topic.startsWith(_TENANT_TOPIC_NS)) {
+		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+	}
+}
+
+/**
  * Resolve a client-influenced logical topic into its wire topic for `tenantId`.
  * Scoped connections wrap the whole logical name under `@t/<tenantId>/`; an
  * unscoped (null-tenant) connection refuses `@t/`-prefixed names with
@@ -141,14 +155,8 @@ export function _tenantTopic(tenantId, topic) {
  * @returns {string}
  */
 export function _resolveTenantTopic(tenantId, topic) {
-	if (typeof topic !== 'string') {
-		throw new LiveError('INVALID_REQUEST', 'Topic function must return a string, got ' + typeof topic);
-	}
-	if (tenantId) return _TENANT_TOPIC_NS + tenantId + '/' + topic;
-	if (topic.startsWith(_TENANT_TOPIC_NS)) {
-		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
-	}
-	return topic;
+	_assertLogicalTenantTopic(tenantId, topic);
+	return _tenantTopic(tenantId, topic);
 }
 
 /**

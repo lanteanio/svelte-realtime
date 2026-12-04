@@ -1,4 +1,4 @@
-// Real-socket tenant namespace boundary checks: an unscoped (null-tenant)
+﻿// Real-socket tenant namespace boundary checks: an unscoped (null-tenant)
 // connection must never enter another tenant's `@t/<tenant>/` namespace through
 // a pass-through topic function on live.doc, live.smooth, live.room,
 // live.multiplayer, live.channel, or dynamic live.derived, while ordinary names
@@ -298,14 +298,14 @@ describe('tenant namespace boundary on null-tenant connections', () => {
 		expect(actionRuns).toEqual([]);
 
 		// Direct .load() (__directCall) refuses both string and non-string array '@t/' names.
-		const directEvent = { locals: { user: { id: 'b1' } }, platform: server.platform };
-		await expect(__directCall('ns/mp/__presence', ['@t/B/room1'], directEvent))
+		const directOptions = { user: { id: 'b1' } };
+		await expect(__directCall('ns/mp/__presence', ['@t/B/room1'], server.platform, directOptions))
 			.rejects.toMatchObject({ code: 'INVALID_REQUEST', message: 'Reserved topic prefix' });
-		await expect(__directCall('ns/mp/__presence', [['@t/B/room1']], directEvent))
+		await expect(__directCall('ns/mp/__presence', [['@t/B/room1']], server.platform, directOptions))
 			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
-		await expect(__directCall('ns/mp/__owner', ['@t/B/room1'], directEvent))
+		await expect(__directCall('ns/mp/__owner', ['@t/B/room1'], server.platform, directOptions))
 			.rejects.toMatchObject({ code: 'INVALID_REQUEST', message: 'Reserved topic prefix' });
-		await expect(__directCall('ns/mp/__owner', [['@t/B/room1']], directEvent))
+		await expect(__directCall('ns/mp/__owner', [['@t/B/room1']], server.platform, directOptions))
 			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 
 		// Multiplayer sends with colliding identity refuse '@t/B/room1' and never mutate roster or deliver frames.
@@ -480,4 +480,71 @@ it.each([
 	expect(await client.rpc('ordinary/world/command', [logicalName, [{ id: 1, cmd: { x: 1 } }]]))
 		.toMatchObject({ ok: true });
 	await until(() => _smoothTopics.get(wireName)?.authority.get('editor')?.state?.x === 1, 'namespaced command applied');
+});
+
+it.each([
+	{ tenant: null, logicalName: 'weekly', wireName: 'weekly' },
+	{ tenant: 'research', logicalName: '@t/archive/weekly', wireName: '@t/research/@t/archive/weekly' }
+])('routes ordinary multiplayer cursor, viewport, presence and reaction updates for tenant $tenant', async ({ tenant, logicalName, wireName }) => {
+	const room = live.multiplayer({
+		topic: (_ctx, name) => name,
+		topicArgs: 1,
+		init: async () => [],
+		presence: () => ({}),
+		cursors: true,
+		typing: true,
+		locks: ['title'],
+		reactions: true
+	});
+	const open = live.multiplayer({
+		topic: (_ctx, name) => 'open:' + name,
+		topicArgs: 1,
+		init: async () => [],
+		cursors: true
+	});
+	for (const [path, fn] of Object.entries({
+		'ordinary/room/data': room.__dataStream,
+		'ordinary/room/cursors': room.__cursorStream,
+		'ordinary/room/presence': room.__presenceStream,
+		'ordinary/room/reactions': room.__reactionStream,
+		'ordinary/room/move': room.__cursorMove,
+		'ordinary/room/viewport': room.__cursorReportViewport,
+		'ordinary/room/fields': room.__presenceUpdate,
+		'ordinary/room/react': room.__reactionEmit,
+		'ordinary/open/cursors': open.__cursorStream,
+		'ordinary/open/move': open.__cursorMove
+	})) __register(path, live.public(fn), 'ordinary');
+	await startServer();
+	const sender = await connect({ id: 'editor', tid: tenant });
+	const peer = await connect({ id: 'viewer', tid: tenant });
+
+	expect(await sender.rpc('ordinary/room/data', [logicalName], { stream: true })).toMatchObject({ ok: true });
+	for (const [stream, suffix] of Object.entries({ cursors: ':cursors', presence: ':presence', reactions: ':reactions' })) {
+		expect(await peer.rpc('ordinary/room/' + stream, [logicalName], { stream: true }))
+			.toMatchObject({ ok: true, topic: wireName + suffix });
+	}
+
+	const receive = async (suffix, event, field, value, topic = wireName) => {
+		await until(() => peer.frames.some(frame => frame.topic === topic + suffix && frame.event === event &&
+			frame.data?.key === 'editor' && frame.data[field] === value), event + ' on ' + topic + suffix);
+	};
+	sender.fire('ordinary/room/move', [logicalName, { x: 7, y: 9 }]);
+	await receive(':cursors', 'update', 'x', 7);
+	sender.fire('ordinary/room/viewport', [logicalName, { width: 100, height: 80 }]);
+	await receive(':cursors', 'update', 'viewport', true);
+	sender.fire('ordinary/room/fields', [logicalName, { typing: true }]);
+	await receive(':presence', 'update', 'typing', true);
+	const member = _presenceRef.get(wireName + '\0editor');
+	expect(member?.data).toEqual({});
+	sender.fire('ordinary/room/fields', [logicalName, { 'lock:title': true }]);
+	await receive(':presence', 'update', 'lock:title', true);
+	expect(member?.data).toMatchObject({ 'lock:title': true });
+	sender.fire('ordinary/room/react', [logicalName, 'wave']);
+	await receive(':reactions', 'reaction', 'token', 'wave');
+
+	const openWireName = tenant ? '@t/' + tenant + '/open:' + logicalName : 'open:' + logicalName;
+	expect(await peer.rpc('ordinary/open/cursors', [logicalName], { stream: true }))
+		.toMatchObject({ ok: true, topic: openWireName + ':cursors' });
+	sender.fire('ordinary/open/move', [logicalName, { x: 3, y: 5 }]);
+	await receive(':cursors', 'update', 'x', 3, openWireName);
 });

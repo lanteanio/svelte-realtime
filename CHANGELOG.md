@@ -301,10 +301,10 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Connection hooks (`open`, `subscribe`, `subscribeBatch`, `message`, `createMessage`, `handleRpc`) now fail closed with WebSocket code `1011` and log `wire-subscribe.unavailable` once per unconfirmable platform owner or socket when strict mode cannot be confirmed on an unarmed socket; sockets armed in `open` or `subscribe` pass custom `handleRpc` seams without closing; `board.hooks` now carries `init`, `open`, `subscribe`, `subscribeBatch` and `shutdown` as one frozen object shared by every room.
   - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: tenant namespace isolation across documents and rooms.** An unscoped (null-tenant) connection can no longer reach another tenant's `@t/` topic through a pass-through topic factory on `live.doc`, `live.smooth`, `live.room`, `live.multiplayer` or dynamic `live.derived`, matching the refusal already enforced on streams and `ctx.publish`.
-  - **Affects:** Multi-tenant applications that admit unscoped (null-tenant) connections to a `live.doc`, `live.smooth`, `live.room`, `live.multiplayer` or dynamic `live.derived` export whose topic or source factory starts with a client argument.
+  - **Affects:** Applications using a client-influenced topic or source factory on `live.doc`, `live.smooth`, `live.room`, `live.multiplayer` or dynamic `live.derived`, including applications without a tenant resolver.
   - **Action:** None.
   - **Requires:** A server from this release.
-  - **Compatibility:** Unscoped connections using ordinary topic names and scoped tenants using any topic name keep their existing behavior; an unscoped connection resolving a `@t/`-prefixed name is refused with `INVALID_REQUEST`.
+  - **Compatibility:** Unscoped connections can continue to use ordinary topics. An unscoped connection resolving a `@t/` name gets `INVALID_REQUEST`, including on a server with no tenant resolver. Scoped logical topics can contain `@t/` because the enclosing scope qualifies the whole name. Dynamic derived sources must be strings and cannot start with `__` in any scope.
   - **Detail:** [Fixed engineering detail](#fixed).
 
 - **Fixed: smaller browser bundles for rune subpaths.** Applications that load `svelte-realtime/multiplayer`, `svelte-realtime/doc`, or `svelte-realtime/smooth` on their own ship less JavaScript because each subpath imports its required helper directly, and a standalone multiplayer entry ships only the room runtime, color helper, and RPC error support.

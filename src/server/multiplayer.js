@@ -4,7 +4,7 @@ import { live } from '../server.js';
 import { _getIdentityKey } from './identity.js';
 import { _clusterPresenceMerge, _trackCursorPublisher } from './presence.js';
 import { _presenceRef } from './state.js';
-import { _resolveTenantTopic } from './tenant.js';
+import { _assertLogicalTenantTopic, _tenantTopic } from './tenant.js';
 import { _IS_DEV } from './env.js';
 import { randomU32 } from '../shared/runtime.js';
 import { safeAssign } from '../shared/safe-assign.js';
@@ -284,12 +284,13 @@ export const _multiplayerRegister = function multiplayer(config) {
 	/** @type {any} */ (roomExport).__cursorMove = live.volatile(async (ctx, ...args) => {
 		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		const wireTopic = _resolveTenantTopic(ctx.tenantId ?? null, topic);
+		const tenantId = ctx.tenantId ?? null;
+		_assertLogicalTenantTopic(tenantId, topic);
 		const key = _getIdentityKey(ctx);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
 		if (_isMember === null && config.cursors) {
-			const tracked = _trackCursorPublisher(ctx, wireTopic, key);
+			const tracked = _trackCursorPublisher(ctx, _tenantTopic(tenantId, topic), key);
 			if (tracked !== true && !(await tracked)) return;
 		}
 		_publishCursor(ctx, topic, key, args, {});
@@ -297,12 +298,13 @@ export const _multiplayerRegister = function multiplayer(config) {
 	/** @type {any} */ (roomExport).__cursorReportViewport = live.volatile(async (ctx, ...args) => {
 		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		const wireTopic = _resolveTenantTopic(ctx.tenantId ?? null, topic);
+		const tenantId = ctx.tenantId ?? null;
+		_assertLogicalTenantTopic(tenantId, topic);
 		const key = _getIdentityKey(ctx);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
 		if (_isMember === null && config.cursors) {
-			const tracked = _trackCursorPublisher(ctx, wireTopic, key);
+			const tracked = _trackCursorPublisher(ctx, _tenantTopic(tenantId, topic), key);
 			if (tracked !== true && !(await tracked)) return;
 		}
 		_publishCursor(ctx, topic, key, args, { viewport: true });
@@ -359,7 +361,8 @@ export const _multiplayerRegister = function multiplayer(config) {
 	/** @type {any} */ (roomExport).__presenceUpdate = live.volatile(async (ctx, ...args) => {
 		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		const dataTopic = _resolveTenantTopic(ctx.tenantId, topic);
+		const tenantId = ctx.tenantId;
+		_assertLogicalTenantTopic(tenantId, topic);
 		const key = _getIdentityKey(ctx);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
@@ -432,9 +435,9 @@ export const _multiplayerRegister = function multiplayer(config) {
 		// too. The ordering token is taken at publish, after the merge, so the
 		// frames of one connection still go out in the order their merges landed.
 		if (persist) {
-			// The roster store is keyed by the WIRE data topic (the data-stream's
-			// onSubscribe acquired it tenant-prefixed); `dataTopic` above already
-			// applies the tenant prefix and rejects `@t/` on null-tenant sockets.
+			// The roster uses the data stream's wire topic. Ephemeral fields
+			// never need that key.
+			const dataTopic = _tenantTopic(tenantId, topic);
 			const refKey = dataTopic + '\0' + key;
 			const member = _presenceRef.get(refKey);
 			if (!member || member.gone) return;
@@ -480,7 +483,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 	/** @type {any} */ (roomExport).__reactionEmit = live.volatile(async (ctx, ...args) => {
 		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		_resolveTenantTopic(ctx.tenantId, topic);
+		_assertLogicalTenantTopic(ctx.tenantId, topic);
 		const key = _getIdentityKey(ctx);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
