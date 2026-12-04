@@ -501,12 +501,15 @@ describe('__stream() optimistic', () => {
 		it.each([
 			['crud', [{ id: 'a' }], 'created', { id: 'b' }, { id: 'c' }, [{ id: 'a' }, { id: 'c' }]],
 			['latest', ['old', 'a'], 'push', 'b', 'c', ['a', 'c']],
-			['set', 'a', 'set', 'b', 'c', 'c']
+			['set', 'a', 'set', 'b', 'c', 'c'],
+			['presence', [{ key: 'u1', name: 'A' }], 'join', { key: 'me', name: 'Me' }, { key: 'u2', name: 'B' }, [{ key: 'u1', name: 'A' }, { key: 'u2', name: 'B' }]],
+			['cursor', [{ key: 'c1', x: 1 }], 'update', { key: 'me', x: 2 }, { key: 'c2', x: 3 }, [{ key: 'c1', x: 1 }, { key: 'c2', x: 3 }]]
 		])('retains accepted %s events after manual rollback (' + (browser ? 'animation frame' : 'Node') + ')', async (merge, initial, event, local, accepted, expected) => {
 			async function run(mod, frame) {
 				const topic = 'manual-' + merge;
 				const stream = mod.__stream('manual/' + merge, { merge, key: 'id', max: 2 });
-				const off = stream.subscribe(() => {});
+				const seen = [];
+				const off = stream.subscribe(v => seen.push(v));
 				try {
 					await flush();
 					const request = sendQueuedFn.mock.calls.at(-1)[0];
@@ -516,8 +519,11 @@ describe('__stream() optimistic', () => {
 					frame();
 					rollback();
 					expect(stream.current).toEqual(expected);
+					expect(seen.at(-1)).toEqual(expected);
+					const countAfterRollback = seen.length;
 					rollback();
 					expect(stream.current).toEqual(expected);
+					expect(seen.length).toBe(countAfterRollback);
 				} finally { off(); }
 			}
 			if (browser) await withAnimationFrames(run);
@@ -527,7 +533,8 @@ describe('__stream() optimistic', () => {
 
 	it.each([true, false])('keeps duplicate latest samples when overlapping rollbacks settle (earliest first %s)', async earliestFirst => {
 		const stream = __stream('manual/overlap', { merge: 'latest', max: 3 }).hydrate(['a', 'b']);
-		const off = stream.subscribe(() => {});
+		const seen = [];
+		const off = stream.subscribe(v => seen.push(v));
 		try {
 			await flush();
 			const request = sendQueuedFn.mock.calls.at(-1)[0];
@@ -537,16 +544,20 @@ describe('__stream() optimistic', () => {
 			const second = stream.optimistic('push', 'x');
 			simulateTopicMessage('overlap', { event: 'push', data: 'x', seq: 2 });
 			expect(stream.current).toEqual(['c', 'x', 'x']);
+			expect(seen.at(-1)).toEqual(['c', 'x', 'x']);
 			if (earliestFirst) {
 				first();
 				expect(stream.current).toEqual(['c', 'x', 'x']);
+				expect(seen.at(-1)).toEqual(['c', 'x', 'x']);
 				second();
 			} else {
 				second();
 				expect(stream.current).toEqual(['x', 'c', 'x']);
+				expect(seen.at(-1)).toEqual(['x', 'c', 'x']);
 				first();
 			}
 			expect(stream.current).toEqual(['b', 'c', 'x']);
+			expect(seen.at(-1)).toEqual(['b', 'c', 'x']);
 		} finally { off(); }
 	});
 
@@ -606,7 +617,8 @@ describe('__stream() optimistic', () => {
 
 	it.each([false, true])('discards evicted wire samples with two rollback handles (release latest first %s)', async releaseLatest => {
 		const stream = __stream('manual/retention', { merge: 'latest', max: 2 });
-		const off = stream.subscribe(() => {});
+		const seen = [];
+		const off = stream.subscribe(v => seen.push(v));
 		try {
 			await flush();
 			const sent = sendQueuedFn.mock.calls.at(-1)[0];
@@ -623,6 +635,7 @@ describe('__stream() optimistic', () => {
 			second();
 			expect(reads).toBe(before);
 			expect(stream.current).toEqual([254, 255]);
+			expect(seen.at(-1)).toEqual([254, 255]);
 		} finally { off(); }
 	});
 
@@ -706,6 +719,191 @@ describe('__stream() optimistic', () => {
 				expect(stream.current.map(row => row.id)).toEqual(['a', 'first', 'c']);
 			} finally { off(); }
 		});
+	});
+
+	it.each([false, true])('does not re-insert a server-evicted crud row when a server updated arrives during a local delete (prepend %s)', async prepend => {
+		const stream = __stream('manual/evicted-update', { merge: 'crud', key: 'id', max: 2, prepend });
+		const seen = [];
+		const off = stream.subscribe(v => seen.push(v));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'evicted-update', merge: 'crud', data: [{ id: 'a', v: 1 }, { id: 'b', v: 1 }] });
+			const kept = prepend ? 'a' : 'b';
+			const evicted = prepend ? 'b' : 'a';
+			const rb = stream.optimistic('deleted', { id: kept });
+			simulateTopicMessage('evicted-update', { event: 'created', data: { id: 'c', v: 1 }, seq: 1 });
+			simulateTopicMessage('evicted-update', { event: 'updated', data: { id: evicted, v: 2 }, seq: 2 });
+			rb();
+			const expected = prepend ? [{ id: 'c', v: 1 }, { id: 'a', v: 1 }] : [{ id: 'b', v: 1 }, { id: 'c', v: 1 }];
+			expect(stream.current).toEqual(expected);
+			expect(seen.at(-1)).toEqual(expected);
+		} finally { off(); }
+	});
+
+	it.each([false, true])('does not revive a server-evicted crud row via a surviving local update after another rollback (prepend %s)', async prepend => {
+		const stream = __stream('manual/evicted-local-update', { merge: 'crud', key: 'id', max: 2, prepend });
+		const seen = [];
+		const off = stream.subscribe(v => seen.push(v));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'evicted-local-update', merge: 'crud', data: [{ id: 'a', v: 1 }, { id: 'b', v: 1 }] });
+			const evicted = prepend ? 'b' : 'a';
+			const kept = prepend ? 'a' : 'b';
+			stream.optimistic('updated', { id: evicted, v: 2 });
+			simulateTopicMessage('evicted-local-update', { event: 'created', data: { id: 'c', v: 1 }, seq: 1 });
+			const rb2 = stream.optimistic('created', { id: 'd', v: 1 });
+			simulateTopicMessage('evicted-local-update', { event: 'deleted', data: { id: 'c' }, seq: 2 });
+			rb2();
+			expect(stream.current).toEqual([{ id: kept, v: 1 }]);
+			expect(seen.at(-1)).toEqual([{ id: kept, v: 1 }]);
+		} finally { off(); }
+	});
+
+	it('preserves ordered presence updates and keeps server peers across presence optimistic rollbacks', async () => {
+		const stream = __stream('manual/presence-ordered', { merge: 'presence' });
+		const seen = [];
+		const off = stream.subscribe(v => seen.push(v));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'presence-ordered', merge: 'presence', data: [{ key: 'u1', name: 'Alice' }] });
+			const rbJoin = stream.optimistic('join', { key: 'me', name: 'Me' });
+			const rbTyping = stream.optimistic('update', { key: 'u1', draft: true });
+			simulateTopicMessage('presence-ordered', { event: 'join', data: { key: 'u2', name: 'Bob' }, seq: 1 });
+			// Ordered field delta for u2 (seq 2 accepted, stale seq 1 rejected even while rollback tracker is active).
+			simulateTopicMessage('presence-ordered', { event: 'update', data: { key: 'u2', typing: true, _p: 'pub1', _n: 2 }, seq: 2 });
+			simulateTopicMessage('presence-ordered', { event: 'update', data: { key: 'u2', typing: false, _p: 'pub1', _n: 1 }, seq: 3 });
+
+			rbJoin();
+			expect(stream.current).toEqual([
+				{ key: 'u1', name: 'Alice', draft: true },
+				{ key: 'u2', name: 'Bob', typing: true }
+			]);
+			expect(seen.at(-1)).toEqual(stream.current);
+
+			rbTyping();
+			expect(stream.current).toEqual([
+				{ key: 'u1', name: 'Alice' },
+				{ key: 'u2', name: 'Bob', typing: true }
+			]);
+			expect(seen.at(-1)).toEqual(stream.current);
+		} finally { off(); }
+	});
+
+	it('preserves ordered cursor samples and keeps sibling cursors across cursor optimistic rollbacks', async () => {
+		const stream = __stream('manual/cursor-ordered', { merge: 'cursor' });
+		const seen = [];
+		const off = stream.subscribe(v => seen.push(v));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic: 'cursor-ordered', merge: 'cursor', data: [{ key: 'c1', x: 1, y: 1 }] });
+			const rbRemove = stream.optimistic('remove', { key: 'c1' });
+			const rbMe = stream.optimistic('update', { key: 'me', x: 10, y: 20 });
+			simulateTopicMessage('cursor-ordered', { event: 'update', data: { key: 'c2', x: 5, y: 6, _p: 'p2', _n: 3 }, seq: 1 });
+			simulateTopicMessage('cursor-ordered', { event: 'update', data: { key: 'c2', x: 0, y: 0, _p: 'p2', _n: 2 }, seq: 2 });
+
+			rbMe();
+			expect(stream.current).toEqual([{ key: 'c2', x: 5, y: 6, _p: 'p2', _n: 3 }]);
+			expect(seen.at(-1)).toEqual(stream.current);
+
+			rbRemove();
+			expect(stream.current).toEqual([
+				{ key: 'c1', x: 1, y: 1 },
+				{ key: 'c2', x: 5, y: 6, _p: 'p2', _n: 3 }
+			]);
+			expect(seen.at(-1)).toEqual(stream.current);
+		} finally { off(); }
+	});
+
+	it.each([
+		['crud', [{ id: 'a' }], 'refreshed', [{ id: 'x' }], 'created', { id: 'b' }, [{ id: 'a' }, { id: 'b' }]],
+		['latest', ['a'], 'refreshed', ['x'], 'push', 'b', ['a', 'b']],
+		['presence', [{ key: 'u1' }], 'set', [{ key: 'x' }], 'join', { key: 'u2' }, [{ key: 'u1' }, { key: 'u2' }]],
+		['cursor', [{ key: 'c1', x: 1 }], 'set', [{ key: 'x', x: 9 }], 'update', { key: 'c2', x: 2 }, [{ key: 'c1', x: 1 }, { key: 'c2', x: 2 }]]
+	])('tracks and rolls back whole-list optimistic %s/%s while keeping later server events', async (merge, initial, localEvent, localRows, serverEvent, serverData, expected) => {
+		const topic = 'whole-' + merge + '-' + localEvent;
+		const stream = __stream('manual/' + topic, { merge, key: 'id' });
+		const seen = [];
+		const off = stream.subscribe(v => seen.push(v));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic, merge, data: initial, seq: 1 });
+			const rb = stream.optimistic(localEvent, localRows);
+			expect(stream.current).toEqual(localRows);
+			expect(seen.at(-1)).toEqual(localRows);
+
+			simulateTopicMessage(topic, { event: serverEvent, data: serverData, seq: 2 });
+			rb();
+			expect(stream.current).toEqual(expected);
+			expect(seen.at(-1)).toEqual(expected);
+
+			// Server whole-list replacement supersedes a local whole-list optimistic edit.
+			const rb2 = stream.optimistic(localEvent, localRows);
+			simulateTopicMessage(topic, { event: localEvent, data: initial, seq: 3 });
+			const countBefore = seen.length;
+			rb2();
+			expect(stream.current).toEqual(initial);
+			expect(seen.length).toBe(countBefore);
+		} finally { off(); }
+	});
+
+	it('returns to the single-merge fast path after an unconfirmed optimistic create handle is finalized', async () => {
+		const originalFR = globalThis.FinalizationRegistry;
+		const registered = [];
+		globalThis.FinalizationRegistry = class StubFinalizationRegistry {
+			constructor(cb) { this.cb = cb; }
+			register(_target, heldValue, token) { registered.push({ cb: this.cb, heldValue, token, active: true }); }
+			unregister(token) { for (const r of registered) if (r.token === token) r.active = false; }
+		};
+		try {
+			const stream = __stream('manual/finalized-fast-path', { merge: 'crud', key: 'id' });
+			const seen = [];
+			const off = stream.subscribe(v => seen.push(v));
+			try {
+				await flush();
+				const sent = sendQueuedFn.mock.calls.at(-1)[0];
+				simulateRpcResponse(sent.id, { ok: true, topic: 'finalized-fast-path', merge: 'crud', data: [{ id: 'a' }] });
+
+				// Measure baseline envelope.data reads on the untracked single-merge fast path.
+				const countReads = (row, seq) => {
+					let reads = 0;
+					simulateTopicMessage('finalized-fast-path', {
+						event: 'created',
+						get data() { reads++; return row; },
+						seq
+					});
+					return reads;
+				};
+				const baselineReads = countReads({ id: 'base-1' }, 1);
+
+				// Create with a temporary id whose handle is dropped and never confirmed by the server.
+				stream.optimistic('created', { id: 'temp-1' });
+				expect(stream.current).toEqual([{ id: 'a' }, { id: 'base-1' }, { id: 'temp-1' }]);
+				expect(registered.length).toBeGreaterThan(0);
+
+				// While the handle is live, the tracked path reads the envelope for both base and display.
+				const trackedReads = countReads({ id: 'during-1' }, 2);
+				expect(trackedReads).toBeGreaterThan(baselineReads);
+
+				// Simulate garbage collection of the dropped rollback handle.
+				for (const entry of registered) if (entry.active) entry.cb(entry.heldValue);
+				await Promise.resolve();
+
+				// Future server events return to the exact single-merge fast path.
+				const afterFinalizeReads = countReads({ id: 'server-1' }, 3);
+				expect(afterFinalizeReads).toBe(baselineReads);
+				expect(stream.current).toEqual([
+					{ id: 'a' }, { id: 'base-1' }, { id: 'temp-1' }, { id: 'during-1' }, { id: 'server-1' }
+				]);
+				expect(seen.at(-1)).toEqual(stream.current);
+			} finally { off(); }
+		} finally {
+			globalThis.FinalizationRegistry = originalFR;
+		}
 	});
 
 	it('optimistic created immediately adds item to store', async () => {

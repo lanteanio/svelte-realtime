@@ -1481,37 +1481,71 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		let rollback = _manualRollbacks;
 		let corrected;
 		let stale = false;
+		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
+		const keyField = keyed ? mergeKeyField(merge, key) : key;
 		if (manual) {
 			if (manual.cancelled || manual.snapshot !== _manualSnapshot) return null;
 			if (!rollback) {
 				const queued = _optimisticQueue.length > 0;
-				rollback = createManualRollbacks(queued ? _serverValue : currentValue, queued ? _serverIndex : _index, key, prepend, merge, max);
+				const created = createManualRollbacks(
+					queued ? _serverValue : currentValue,
+					queued ? _serverIndex : _index,
+					keyField, prepend, merge, max,
+					{
+						rowVersion,
+						onEmpty: () => { if (_manualRollbacks === created) _manualRollbacks = null; }
+					}
+				);
+				rollback = created;
 				_manualRollbacks = rollback;
 			}
-			const change = { event: envelope.event, data: merge === 'crud' ? sanitizeRowData(envelope.data) : envelope.data };
-			const rowKey = merge === 'crud' ? envelope.data?.[key] : undefined;
+			const isWhole = envelope.event === 'refreshed' || ((merge === 'presence' || merge === 'cursor') && envelope.event === 'set');
+			const sanitized = keyed ? sanitizeRowData(envelope.data) : envelope.data;
+			const data = isWhole ? _prepareRows(sanitized) : sanitized;
+			const change = { event: envelope.event, data };
+			const rowKey = keyed && !isWhole ? data?.[keyField] : undefined;
 			manual.owner = rollback;
-			manual.entry = rollback.add(change, rowKey, manual, (_serverIndex ?? _index).has(rowKey));
+			manual.entry = rollback.add(change, rowKey, manual, rowKey !== undefined && (_serverIndex ?? _index).has(rowKey));
+			if (!rollback.active) { rollback.clear(); _manualRollbacks = null; }
 		} else if (rollback) {
-			if (envelope.event === 'refreshed' || merge === 'set') {
+			if (envelope.event === 'refreshed' || merge === 'set' || ((merge === 'presence' || merge === 'cursor') && envelope.event === 'set')) {
 				rollback.clear();
 				_manualRollbacks = null;
-			}
-			else {
-				const rowKey = merge === 'crud' ? envelope.data?.[key] : undefined;
+			} else {
+				const rowKey = keyed ? envelope.data?.[keyField] : undefined;
 				const base = rollback.base;
-				// A server update can confirm a row introduced by a local create.
-				const confirmed = rowKey !== undefined && envelope.event === 'updated' &&
-					!base.index.has(rowKey) && (_serverIndex ?? _index).has(rowKey);
+				// A server update can confirm a row introduced by a local create,
+				// but must not re-insert a server row the bounded window evicted.
+				const confirmed = merge === 'crud' && rowKey !== undefined && envelope.event === 'updated' &&
+					!base.index.has(rowKey) && rollback.hasLocalCreate(rowKey);
 				const change = confirmed ? { event: 'created', data: envelope.data } : envelope;
-				const first = rowKey !== undefined ? base.value?.[0]?.[key] : undefined;
-				const last = rowKey !== undefined ? base.value?.at?.(-1)?.[key] : undefined;
+				const first = rowKey !== undefined ? base.value?.[0]?.[keyField] : undefined;
+				const last = rowKey !== undefined ? base.value?.at?.(-1)?.[keyField] : undefined;
 				const result = _applyMergeFn(base.value, base.index, change);
 				base.value = result.value;
-				const keyedWrite = rowKey !== undefined && (change.event === 'created' || change.event === 'updated' || change.event === 'deleted');
-				if (result.modified && keyedWrite) rollback.row(change.event, rowKey, last, prepend ? last : first);
-				if (merge === 'latest') rollback.append(1);
-				else if (keyedWrite && result.modified && rollback.confirm(rowKey)) {
+				const keyedWrite = rowKey !== undefined && (
+					(merge === 'crud' && (change.event === 'created' || change.event === 'updated' || change.event === 'deleted')) ||
+					(merge === 'presence' && (change.event === 'join' || change.event === 'update' || change.event === 'leave')) ||
+					(merge === 'cursor' && (change.event === 'update' || change.event === 'remove'))
+				);
+				const isInsertLike = change.event === 'created' || change.event === 'join' ||
+					(merge === 'presence' && change.event === 'update') ||
+					(merge === 'cursor' && change.event === 'update');
+				const evictedCandidate = prepend ? last : first;
+				const wasEvicted = result.modified && keyedWrite && isInsertLike &&
+					evictedCandidate !== undefined && evictedCandidate !== rowKey && !base.index.has(evictedCandidate);
+				if (result.modified && keyedWrite) rollback.row(change.event, rowKey, last, wasEvicted ? evictedCandidate : undefined);
+				if (merge === 'latest') {
+					rollback.append(1);
+				} else if (merge === 'presence' || merge === 'cursor') {
+					if (!result.modified) stale = true;
+					else {
+						if (keyedWrite) rollback.confirm(rowKey);
+						// Presence and cursor consume per-publisher ordering marks once on
+						// base; rebuild the visible display here instead of merging twice.
+						corrected = rollback.display();
+					}
+				} else if (keyedWrite && result.modified && rollback.confirm(rowKey)) {
 					const visibleIndex = (_serverIndex ?? _index).get(rowKey);
 					const visible = _serverIndex ? _serverValue : frame ? _frameValue : currentValue;
 					const visibleRow = visibleIndex === undefined ? undefined : visible[visibleIndex];
@@ -1521,8 +1555,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						(rowVersion && visibleRow && isStaleRow(rowVersion, envelope.data, visibleRow, envelope.event === 'deleted'))) {
 						corrected = rollback.display();
 					}
-				} else if (merge === 'crud' && !result.modified) stale = true;
-				if (!rollback.active) { rollback.clear(); _manualRollbacks = null; }
+				} else if (merge === 'crud' && !result.modified) {
+					stale = true;
+				}
+				if (!stale && !corrected && wasEvicted && (_serverIndex ?? _index).has(evictedCandidate)) {
+					corrected = rollback.display();
+				}
+				if (!rollback.active || !rollback.hasLive) { rollback.clear(); _manualRollbacks = null; }
 			}
 		}
 		return stale ? null : corrected;
@@ -3027,17 +3066,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		optimistic(event, data) {
 			_drainReceivedFrames();
 			_devtoolsStreamEvent(path, event, data);
-			// Presence and cursor have their own per-publisher ordering state.
-			if (merge === 'presence' || merge === 'cursor') {
-				const snapshot = Array.isArray(currentValue) ? currentValue.slice() : currentValue;
-				_applyNow({ event, data });
-				return () => {
-					_drainReceivedFrames();
-					currentValue = snapshot;
-					_rebuildIndex();
-					store.set(currentValue);
-				};
-			}
 			const manual = { snapshot: _manualSnapshot, cancelled: false, owner: null, entry: null };
 			_applyNow({ event, data }, manual);
 			return () => {
@@ -3052,7 +3080,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				manual.owner = null;
 				manual.entry = null;
 				if (!model) return;
-				if (!owner.active) { owner.clear(); _manualRollbacks = null; }
+				if (!owner.active || !owner.hasLive) { owner.clear(); _manualRollbacks = null; }
 				if (_optimisticQueue.length > 0) {
 					_serverValue = model.value;
 					_serverIndex = model.index;
@@ -3235,6 +3263,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								else {
 									manual.reindex();
 									if (entry.optimisticKey !== _NO_OPTIMISTIC_KEY) manual.confirm(entry.optimisticKey);
+									if (!manual.active || !manual.hasLive) { manual.clear(); _manualRollbacks = null; }
 								}
 							} catch { /* A change that does not apply to the server baseline is omitted. */ }
 						}
@@ -3338,10 +3367,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								base.value = _appendPage(base.value, base.index, page, accepted);
 								if (accepted) { page = accepted; checked = true; }
 								if (merge === 'latest' && !prepend) manual.append(response.data.length);
-								else if (merge === 'crud') {
+								else if (merge === 'crud' || merge === 'presence' || merge === 'cursor') {
+									const k = mergeKeyField(merge, key);
 									manual.reindex();
-									for (const row of page) manual.confirm(row[key]);
-									if (!manual.active) { manual.clear(); _manualRollbacks = null; }
+									for (const row of page) manual.confirm(row[k]);
+									if (!manual.active || !manual.hasLive) { manual.clear(); _manualRollbacks = null; }
 								}
 							} else _replaceManualSnapshot();
 						}
