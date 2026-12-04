@@ -1247,7 +1247,7 @@ Apply changes to a stream store instantly, then roll back if the server call fai
 </script>
 ```
 
-`optimistic(event, data)` returns a function that removes that local change when called, keeping server updates that have arrived since across all merge modes. Calling the same rollback again has no effect.
+`optimistic(event, data)` returns a function that removes that local change when called, keeping server updates, accepted pages, and successful `mutate()` changes that arrived since. A later authoritative list replacement supersedes earlier manual edits. Calling the same rollback again has no effect.
 
 | Merge | Events | Behavior |
 |---|---|---|

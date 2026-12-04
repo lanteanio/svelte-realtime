@@ -2,7 +2,8 @@
 import { microtask } from '../client-runtime.js';
 
 /** @typedef {{event: string, data: any}} Change */
-/** @typedef {{change: Change | null, key: any, arrival: number, position: number, start: number, fixed: boolean, whole: boolean, seeded: boolean}} Entry */
+/** @typedef {{rows: Map<any, any>, order: Map<any, number>}} KeyedSnapshot */
+/** @typedef {{change: Change | null, key: any, arrival: number, position: number, fixed: boolean, whole: boolean, seeded: boolean, snapshot?: KeyedSnapshot}} Entry */
 /** @typedef {{onEmpty?: () => void, rowVersion?: string | null}} ManualRollbackOptions */
 
 /**
@@ -27,13 +28,12 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 	const edits = new Set();
 	/** @type {Map<any, Set<Entry>>} */
 	const byKey = new Map();
+	/** @type {Set<KeyedSnapshot>} */
+	const wholeSnapshots = new Set();
 	const positions = new Map(index);
-	/** @type {Map<any, number>} */
-	const rowArrival = new Map();
-	let first = 0, last = index.size, arrivals = 0, liveCount = 0, wholeCount = 0;
+	let first = 0, last = index.size, arrivals = 0, liveCount = 0, wholeCount = 0, fixedCount = 0;
 	const position = () => prepend ? --first : ++last;
 	let scheduled = false;
-	let hasFixed = false;
 
 	/** @param {Entry} entry */
 	function indexAdd(entry) {
@@ -55,7 +55,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		if (!edits.has(entry) || entry.fixed) return false;
 		entry.fixed = true;
 		liveCount--;
-		hasFixed = true;
+		fixedCount++;
 		if (!scheduled) {
 			scheduled = true;
 			microtask(() => { scheduled = false; compact(); });
@@ -71,9 +71,12 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 	function remove(entry) {
 		if (!entry || !edits.delete(entry)) return false;
 		finalizers?.unregister(entry);
-		if (!entry.fixed) liveCount--;
-		if (entry.whole) wholeCount--;
-		else if (keyed) indexDelete(entry);
+		if (entry.fixed) fixedCount--;
+		else liveCount--;
+		if (entry.whole) {
+			wholeCount--;
+			if (entry.snapshot) wholeSnapshots.delete(entry.snapshot);
+		} else if (keyed) indexDelete(entry);
 		entry.change = null;
 		return true;
 	}
@@ -86,66 +89,90 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		let created = false;
 		for (const entry of set) {
 			const ev = entry.change?.event;
-			if (ev === 'created' || ev === 'join' || (merge === 'cursor' && ev === 'update') ||
-				(merge === 'presence' && ev === 'update' && entry.seeded)) {
-				created = true;
-			} else if (ev === 'deleted' || ev === 'leave' || ev === 'remove') {
-				created = false;
-			}
+			if (createsRow(entry)) created = true;
+			else if (isRemoval(ev)) created = false;
 		}
 		return created;
 	}
 
+	/** @param {Entry} entry */
+	function createsRow(entry) {
+		const ev = entry.change?.event;
+		return ev === 'created' || ev === 'join' ||
+			(ev === 'update' && (merge === 'cursor' || (merge === 'presence' && entry.seeded)));
+	}
+
 	/**
-	 * Fold one permanently committed keyed edit into an uncapped base window.
+	 * Fold one permanently committed create into an uncapped CRUD window.
 	 * Keeps `base.value` in `positions` order and `base.index` aligned.
 	 * @param {Entry} entry
 	 */
-	function foldKeyedIntoBase(entry) {
+	function foldCreateIntoBase(entry) {
 		const change = entry.change;
 		if (!change) return;
 		if (!Array.isArray(base.value)) { base.value = []; base.index.clear(); }
-		const ev = change.event;
-		const idx = base.index.get(entry.key);
-		if (ev === 'deleted' || ev === 'leave' || ev === 'remove') {
-			if (idx !== undefined) {
-				base.value.splice(idx, 1);
-				base.index.delete(entry.key);
-				positions.delete(entry.key);
-				for (let i = idx; i < base.value.length; i++) base.index.set(base.value[i][keyField], i);
-			}
-			return;
-		}
-		if (idx !== undefined) {
-			base.value[idx] = (merge === 'presence' && ev === 'update')
-				? { ...base.value[idx], ...change.data }
-				: change.data;
-			return;
-		}
-		if (ev === 'created' || ev === 'join' || (merge === 'cursor' && ev === 'update') ||
-			(merge === 'presence' && ev === 'update' && entry.seeded)) {
-			positions.set(entry.key, entry.position);
-			let at = base.value.length;
-			while (at > 0 && (positions.get(base.value[at - 1]?.[keyField]) ?? 0) > entry.position) at--;
-			base.value.splice(at, 0, change.data);
-			for (let i = at; i < base.value.length; i++) base.index.set(base.value[i][keyField], i);
-		}
+		positions.set(entry.key, entry.position);
+		let at = base.value.length;
+		while (at > 0 && (positions.get(base.value[at - 1]?.[keyField]) ?? 0) > entry.position) at--;
+		base.value.splice(at, 0, change.data);
+		for (let i = at; i < base.value.length; i++) base.index.set(base.value[i][keyField], i);
 	}
 
 	function clear() {
 		for (const entry of [...edits]) remove(entry);
 		byKey.clear();
 		positions.clear();
-		rowArrival.clear();
 		base.value = undefined;
 		base.index.clear();
-		hasFixed = false;
+	}
+
+	/**
+	 * Swap-delete within the snapshot's order, just as a keyed stream does.
+	 * @param {KeyedSnapshot} snapshot
+	 * @param {any} key
+	 */
+	function removeRow(snapshot, key) {
+		if (!snapshot.rows.delete(key)) return;
+		const rank = /** @type {number} */ (snapshot.order.get(key));
+		snapshot.order.delete(key);
+		let lastKey;
+		let lastRank = rank;
+		for (const [other, at] of snapshot.order) {
+			if (at > lastRank) { lastRank = at; lastKey = other; }
+		}
+		if (lastKey !== undefined) snapshot.order.set(lastKey, rank);
+	}
+
+	/** @param {any} key */
+	function evictRow(key) {
+		positions.delete(key);
+		for (const snapshot of wholeSnapshots) {
+			snapshot.rows.delete(key);
+			snapshot.order.delete(key);
+		}
+		if (!hasLocalCreate(key)) {
+			const set = byKey.get(key);
+			if (set) for (const entry of set) remove(entry);
+		}
+	}
+
+	/** @param {any} key @param {any} data @param {boolean} mayInsert @param {number} [rank] @param {any} [fields] */
+	function updateWholeRows(key, data, mayInsert, rank, fields) {
+		for (const snapshot of wholeSnapshots) {
+			if (snapshot.rows.has(key)) {
+				snapshot.rows.set(key, fields ? { ...snapshot.rows.get(key), ...fields } : data);
+			} else if (mayInsert) {
+				rank ??= position();
+				snapshot.rows.set(key, fields ?? data);
+				snapshot.order.set(key, rank);
+			}
+		}
 	}
 
 	// Once a handle is discarded, its effect is fixed. When no live handle
-	// remains at all, clear the tracker so future server events take the
-	// single-merge fast path. Otherwise keep only the newest fixed effect per
-	// key (folding into base on uncapped streams) and bound fixed rows to max.
+	// remains, clear the tracker so server events take the single-merge path.
+	// Within each run of fixed edits, combine consecutive writes to a key.
+	// Live edits to that key and whole-list replacements split those runs.
 	function compact() {
 		if (!edits.size) return 0;
 		if (liveCount === 0) {
@@ -156,58 +183,81 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		const fixed = new Map();
 		const liveKeys = new Set();
 		const samples = [];
+		let hasRemoval = false;
 		/** @type {Entry | null} */
 		let lastFixedWhole = null;
 		for (const entry of edits) {
-			if (!entry.fixed) {
-				if (!entry.whole) liveKeys.add(entry.key);
+			if (entry.whole) {
+				fixed.clear();
+				if (entry.fixed) {
+					if (lastFixedWhole) remove(lastFixedWhole);
+					lastFixedWhole = entry;
+				}
 				continue;
 			}
-			if (entry.whole) {
-				if (lastFixedWhole) remove(lastFixedWhole);
-				lastFixedWhole = entry;
+			if (!entry.fixed) {
+				liveKeys.add(entry.key);
+				if (keyed && isRemoval(entry.change?.event)) {
+					hasRemoval = true;
+					fixed.clear();
+				} else fixed.delete(entry.key);
 				continue;
 			}
 			if (merge === 'latest') { samples.push(entry); continue; }
 			const prior = fixed.get(entry.key);
+			// A swap-delete can move another key. Keep edits on opposite
+			// sides of it in their original order.
+			if (keyed && isRemoval(entry.change?.event)) {
+				hasRemoval = true;
+				fixed.clear();
+			}
 			if (prior) {
-				if (merge === 'presence' && entry.change?.event === 'update') {
-					if (!liveKeys.has(entry.key) && (prior.change?.event === 'update' || prior.change?.event === 'join')) {
-						entry.change = { event: prior.change.event, data: { ...prior.change.data, ...entry.change.data } };
-						if (prior.seeded) entry.seeded = true;
-						remove(prior);
-						fixed.set(entry.key, entry);
-					}
+				if (merge === 'crud' && prior.change?.event === 'created' && entry.change?.event === 'updated') {
+					prior.change = { event: 'created', data: entry.change.data };
+					remove(entry);
 					continue;
+				} else if (merge === 'presence' && entry.change?.event === 'update') {
+					if (prior.change?.event === 'update' || prior.change?.event === 'join') {
+						prior.change = { event: prior.change.event, data: { ...prior.change.data, ...entry.change.data } };
+						remove(entry);
+						continue;
+					} else if (prior.change?.event === 'leave') {
+						// Keep the leave before a seed so the old row and
+						// its position cannot survive the new presence.
+						fixed.set(entry.key, entry);
+						continue;
+					}
 				}
 				remove(prior);
 			}
 			fixed.set(entry.key, entry);
 		}
-		if (keyed) {
-			for (const entry of fixed.values()) {
-				if (!edits.has(entry) || liveKeys.has(entry.key)) continue;
-				if (max === 0 && wholeCount === 0 && !hasRowVersion) {
-					const keyEntries = byKey.get(entry.key);
-					if (keyEntries) {
-						for (const item of [...keyEntries]) {
-							foldKeyedIntoBase(item);
-							remove(item);
-						}
-					}
+		if (keyed && wholeCount === 0) {
+			const localRows = new Set();
+			for (const entry of edits) {
+				if (!entry.fixed || liveKeys.has(entry.key) || base.index.has(entry.key)) continue;
+				const ev = entry.change?.event;
+				if (merge === 'crud' && max === 0 && !hasRemoval && !hasRowVersion && ev === 'created') {
+					foldCreateIntoBase(entry);
+					remove(entry);
 					continue;
 				}
-				if (base.index.has(entry.key)) continue;
-				const ev = entry.change?.event;
-				const isRemove = ev === 'deleted' || ev === 'leave' || ev === 'remove';
+				const isRemove = isRemoval(ev);
 				const isMissingUpdate = (merge === 'crud' && ev === 'updated') ||
 					(merge === 'presence' && ev === 'update' && !entry.seeded);
-				if (isRemove || isMissingUpdate) remove(entry);
-				else samples.push(entry);
+				if (isRemove || isMissingUpdate) {
+					if (!localRows.has(entry.key)) remove(entry);
+					else if (isRemove) localRows.delete(entry.key);
+				} else {
+					localRows.add(entry.key);
+					samples.push(entry);
+				}
 			}
 			samples.sort((a, b) => prepend ? b.position - a.position : a.position - b.position);
 		}
-		if (max > 0) for (let i = 0; i < samples.length - max; i++) remove(samples[i]);
+		if (max > 0 && wholeCount === 0 && !hasRemoval) {
+			for (let i = 0; i < samples.length - max; i++) remove(samples[i]);
+		}
 		if (!edits.size) {
 			clear();
 			onEmpty?.();
@@ -220,6 +270,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		get active() { return edits.size > 0; },
 		get size() { return edits.size; },
 		get hasLive() { return liveCount > 0; },
+		get hasWhole() { return wholeCount > 0; },
 		hasLocalCreate,
 		/** @param {Change} change @param {any} key @param {object} handle @param {boolean} present */
 		add(change, key, handle, present) {
@@ -238,7 +289,22 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 					last += count;
 					rank = last - 1;
 				}
-				const entry = { change, key: undefined, arrival: arrivals, position: rank, start, fixed: false, whole: true, seeded: false };
+				/** @type {Entry} */
+				const entry = { change, key: undefined, arrival: arrivals, position: rank, fixed: false, whole: true, seeded: false };
+				if (keyed) {
+					const snapshot = { rows: new Map(), order: new Map() };
+					if (Array.isArray(change.data)) {
+						for (const row of change.data) {
+							const k = row?.[keyField];
+							if (k !== undefined) {
+								snapshot.rows.set(k, row);
+								snapshot.order.set(k, start++);
+							}
+						}
+					}
+					entry.snapshot = snapshot;
+					wholeSnapshots.add(snapshot);
+				}
 				edits.add(entry);
 				liveCount++;
 				wholeCount++;
@@ -262,7 +328,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			}
 			if (rank === undefined || !present) rank = position();
 			const seeded = merge === 'presence' && change.event === 'update' && !present;
-			const entry = { change, key, arrival: arrivals, position: rank, start: rank, fixed: false, whole: false, seeded };
+			const entry = { change, key, arrival: arrivals, position: rank, fixed: false, whole: false, seeded };
 			edits.add(entry);
 			liveCount++;
 			if (keyed) indexAdd(entry);
@@ -270,45 +336,68 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			return entry;
 		},
 		/** Keep the accepted rows' positions through insertion, eviction and swap-delete. */
-		row(event, key, formerLast, evicted) {
+		row(event, key, formerLast, evicted, data, fields) {
 			arrivals++;
-			const isRemove = event === 'deleted' || event === 'leave' || event === 'remove';
-			if (isRemove && positions.has(key)) {
-				if (formerLast !== key && formerLast !== undefined && base.index.has(formerLast)) {
+			const isRemove = isRemoval(event);
+			if (isRemove) {
+				if (positions.has(key) && formerLast !== key && formerLast !== undefined && base.index.has(formerLast)) {
 					positions.set(formerLast, positions.get(key));
 				}
 				positions.delete(key);
-				if (wholeCount > 0) rowArrival.delete(key);
-			} else if (base.index.has(key)) {
-				if (!positions.has(key)) positions.set(key, position());
-				if (wholeCount > 0) rowArrival.set(key, arrivals);
+				for (const snapshot of wholeSnapshots) removeRow(snapshot, key);
+			} else {
+				const idx = base.index.get(key);
+				let rank;
+				if (idx !== undefined && !positions.has(key)) {
+					rank = position();
+					positions.set(key, rank);
+				}
+				if (wholeSnapshots.size > 0) {
+					updateWholeRows(key, idx === undefined ? data : base.value[idx], event !== 'updated', rank, fields);
+				}
 			}
 			if (evicted !== undefined && !base.index.has(evicted)) {
-				positions.delete(evicted);
-				if (wholeCount > 0) rowArrival.delete(evicted);
-				// Evicted server rows must not reappear through a surviving local update or delete.
-				if (!hasLocalCreate(evicted)) {
-					const set = byKey.get(evicted);
-					if (set) for (const entry of [...set]) remove(entry);
-				}
+				evictRow(evicted);
 			}
 		},
-		/** A paged or user-supplied array may add and remove several rows at once. */
-		reindex() {
+		/**
+		 * A page or successful mutator can change several keys at once.
+		 * @param {any} [prior] The base window before a user-supplied mutation.
+		 * @param {any[] | null} [page] The accepted rows of a page.
+		 */
+		reindex(prior, page = null) {
 			arrivals++;
-			for (const key of [...positions.keys()]) {
-				if (!base.index.has(key)) {
-					positions.delete(key);
-					if (wholeCount > 0) rowArrival.delete(key);
-				}
-			}
+			for (const key of positions.keys()) if (!base.index.has(key)) evictRow(key);
 			const rows = base.value;
 			if (!Array.isArray(rows)) return;
+			const inserted = wholeSnapshots.size > 0 ? new Map() : null;
 			for (let i = 0; i < rows.length; i++) {
 				const key = rows[prepend ? rows.length - 1 - i : i]?.[keyField];
 				if (key !== undefined && !positions.has(key)) {
-					positions.set(key, position());
-					if (wholeCount > 0) rowArrival.set(key, arrivals);
+					const rank = position();
+					positions.set(key, rank);
+					inserted?.set(key, rank);
+				}
+			}
+			// A user mutator may reorder rows. Assign their ranks in base order
+			// so materializing the surviving local edits keeps that order.
+			const ranks = rows.map(row => positions.get(row[keyField]));
+			if (ranks.some((rank, index) => index > 0 && rank < ranks[index - 1])) {
+				ranks.sort((a, b) => a - b);
+				for (let i = 0; i < rows.length; i++) positions.set(rows[i][keyField], ranks[i]);
+			}
+			if (!inserted) return;
+			if (page) {
+				for (const row of page) {
+					const key = row[keyField];
+					const i = base.index.get(key);
+					if (i !== undefined) updateWholeRows(key, rows[i], true, inserted.get(key));
+				}
+			} else {
+				const previous = new Map((Array.isArray(prior) ? prior : []).map(row => [row?.[keyField], row]));
+				for (const row of rows) {
+					const key = row[keyField];
+					if (row !== previous.get(key)) updateWholeRows(key, row, true, inserted.get(key));
 				}
 			}
 		},
@@ -333,7 +422,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		/** Remove an edit. Call `display()` before `compact()` if a rollback still needs the view. */
 		remove(entry) {
 			const removed = remove(entry);
-			if (removed && hasFixed && liveCount > 0) compact();
+			if (removed && fixedCount > 0 && liveCount > 0) compact();
 			return removed;
 		},
 		/** Test seam and post-display compaction hook. */
@@ -362,36 +451,22 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 				while (pos < server.length) visible.push(server[pos++]);
 				model.value = max > 0 ? visible.slice(-max) : visible;
 			} else if (keyed) {
-				const baseRows = new Map((model.value ?? []).map(row => [row[keyField], row]));
-				let rows = new Map(baseRows);
+				let rows = new Map((model.value ?? []).map(row => [row[keyField], row]));
 				let order = new Map(positions);
 				for (const entry of edits) {
 					const change = entry.change;
 					if (!change) continue;
-					if (entry.whole) {
-						rows = new Map();
-						order = new Map();
-						let rank = entry.start;
-						if (Array.isArray(change.data)) {
-							for (const row of change.data) {
-								const k = row?.[keyField];
-								if (k !== undefined) { rows.set(k, row); order.set(k, rank++); }
-							}
-						}
-						for (const [k, row] of baseRows) {
-							if ((rowArrival.get(k) ?? 0) > entry.arrival) {
-								rows.set(k, row);
-								order.set(k, positions.get(k) ?? rank++);
-							}
-						}
+					if (entry.snapshot) {
+						rows = new Map(entry.snapshot.rows);
+						order = new Map(entry.snapshot.order);
 						continue;
 					}
 					const ev = change.event;
-					if (ev === 'deleted' || ev === 'leave' || ev === 'remove') {
-						rows.delete(entry.key);
+					if (isRemoval(ev)) {
+						removeRow({ rows, order }, entry.key);
 					} else if (ev === 'created' || ev === 'join' || (merge === 'cursor' && ev === 'update')) {
+						if (!rows.has(entry.key)) order.set(entry.key, entry.position);
 						rows.set(entry.key, change.data);
-						order.set(entry.key, entry.position);
 					} else if (merge === 'presence' && ev === 'update') {
 						if (rows.has(entry.key)) {
 							rows.set(entry.key, { ...rows.get(entry.key), ...change.data });
@@ -401,7 +476,6 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 						}
 					} else if (ev === 'updated' && rows.has(entry.key)) {
 						rows.set(entry.key, change.data);
-						order.set(entry.key, entry.position);
 					}
 				}
 				let visible = Array.from(rows.values()).sort((a, b) => (order.get(a[keyField]) ?? 0) - (order.get(b[keyField]) ?? 0));
@@ -415,4 +489,9 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			return model;
 		}
 	};
+}
+
+/** @param {string | undefined} event */
+function isRemoval(event) {
+	return event === 'deleted' || event === 'leave' || event === 'remove';
 }

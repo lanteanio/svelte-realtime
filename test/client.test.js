@@ -684,6 +684,61 @@ describe('__stream() optimistic', () => {
 		expect(stream.current).toEqual([{ id: 'a' }, { id: 'c' }]);
 	});
 
+	it('admits a successful ordered presence change once and keeps it through rollback', async () => {
+		const stream = __stream('manual/settle-presence', { merge: 'presence' }).hydrate([{ key: 'a' }]);
+		const seen = [];
+		const off = stream.subscribe(value => seen.push(value));
+		try {
+			const rollback = stream.optimistic('join', { key: 'local' });
+			await stream.mutate(() => Promise.resolve(), {
+				event: 'update',
+				data: { key: 'a', online: true, _p: 'publisher', _n: 7 }
+			});
+			rollback();
+			expect(seen.at(-1)).toEqual([{ key: 'a', online: true }]);
+		} finally { off(); }
+	});
+
+	it('keeps cursor publisher order when a successful mutate graduates against the baseline', async () => {
+		const base = { key: 'a', x: 5, _p: 'publisher', _n: 5 };
+		const stream = __stream('manual/settle-cursor', { merge: 'cursor' }).hydrate([base]);
+		const seen = [];
+		const off = stream.subscribe(value => seen.push(value));
+		try {
+			const local = { key: 'a', x: 10, _p: 'local', _n: 2 };
+			const rollback = stream.optimistic('update', local);
+			// This is superseded by the authoritative sample, so it does not
+			// confirm the independent optimistic update.
+			await stream.mutate(() => Promise.resolve(), {
+				event: 'update',
+				data: { key: 'a', x: 3, _p: 'publisher', _n: 3 }
+			});
+			expect(seen.at(-1)).toEqual([local]);
+			rollback();
+			expect(seen.at(-1)).toEqual([base]);
+		} finally { off(); }
+	});
+
+	it.each([
+		['crud', 'refreshed', 'created', [{ id: 'a' }], { id: 'local' }, [{ id: 'result' }]],
+		['presence', 'set', 'join', [{ key: 'a' }], { key: 'local' }, [{ key: 'result' }]],
+		['cursor', 'set', 'update', [{ key: 'a' }], { key: 'local' }, [{ key: 'result' }]],
+		['latest', 'refreshed', 'push', ['a'], 'local', ['result']]
+	])('supersedes earlier manual edits on a successful queued %s snapshot', async (merge, event, edit, initial, local, result) => {
+		const stream = __stream('manual/settle-snapshot-' + merge, { merge }).hydrate(initial);
+		const seen = [];
+		const off = stream.subscribe(value => seen.push(value));
+		try {
+			const rollback = stream.optimistic(edit, local);
+			await stream.mutate(() => Promise.resolve(), { event, data: result });
+			expect(seen.at(-1)).toEqual(result);
+			const count = seen.length;
+			rollback();
+			expect(seen.length).toBe(count);
+			expect(seen.at(-1)).toEqual(result);
+		} finally { off(); }
+	});
+
 	it.each(['hydrate', 'loader'])('lets a %s snapshot supersede an immediate manual edit before the next browser frame', async kind => {
 		await withAnimationFrames(async (mod, frame) => {
 			const stream = mod.__stream('manual/queued-snapshot', { merge: 'crud', key: 'id' });
@@ -848,6 +903,51 @@ describe('__stream() optimistic', () => {
 			rb2();
 			expect(stream.current).toEqual(initial);
 			expect(seen.length).toBe(countBefore);
+		} finally { off(); }
+	});
+
+	it('keeps whole-list order and server removals through an independent rollback', async () => {
+		const topic = 'whole-crud-reconcile';
+		const stream = __stream('manual/' + topic, { merge: 'crud' });
+		const seen = [];
+		const off = stream.subscribe(value => seen.push(value));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			const initial = [{ id: 'a' }, { id: 'b' }, { id: 'hidden' }];
+			simulateRpcResponse(sent.id, { ok: true, topic, merge: 'crud', data: initial });
+			const refresh = stream.optimistic('refreshed', [{ id: 'b' }, { id: 'a' }, { id: 'drop' }]);
+			const update = stream.optimistic('updated', { id: 'a', draft: true });
+			const extra = stream.optimistic('created', { id: 'extra' });
+			simulateTopicMessage(topic, { event: 'updated', data: { id: 'hidden', v: 2 }, seq: 1 });
+			simulateTopicMessage(topic, { event: 'deleted', data: { id: 'drop' }, seq: 2 });
+			extra();
+			expect(seen.at(-1)).toEqual([{ id: 'b' }, { id: 'a', draft: true }]);
+			update();
+			expect(seen.at(-1)).toEqual([{ id: 'b' }, { id: 'a' }]);
+			refresh();
+			expect(seen.at(-1)).toEqual([{ id: 'a' }, { id: 'b' }, { id: 'hidden', v: 2 }]);
+		} finally { off(); }
+	});
+
+	it('updates only accepted presence fields in an optimistic roster and keeps a later leave', async () => {
+		const topic = 'whole-presence-reconcile';
+		const stream = __stream('manual/' + topic, { merge: 'presence', max: 3, prepend: true });
+		const seen = [];
+		const off = stream.subscribe(value => seen.push(value));
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, topic, merge: 'presence', data: [{ key: 'a', name: 'Server' }] });
+			const set = stream.optimistic('set', [{ key: 'drop' }, { key: 'a', name: 'Local' }]);
+			const extra = stream.optimistic('join', { key: 'extra' });
+			simulateTopicMessage(topic, { event: 'update', data: { key: 'a', typing: true, _p: 'p', _n: 2 }, seq: 1 });
+			simulateTopicMessage(topic, { event: 'update', data: { key: 'a', typing: false, idle: true, _p: 'p', _n: 1 }, seq: 2 });
+			simulateTopicMessage(topic, { event: 'leave', data: { key: 'drop' }, seq: 3 });
+			extra();
+			expect(seen.at(-1)).toEqual([{ key: 'a', name: 'Local', typing: true, idle: true }]);
+			set();
+			expect(seen.at(-1)).toEqual([{ key: 'a', name: 'Server', typing: true, idle: true }]);
 		} finally { off(); }
 	});
 
@@ -4664,6 +4764,31 @@ describe('__stream() pagination', () => {
 		expect(ctx.last()[1]).toEqual({ id: 't1', name: 'ServerCopy' });
 
 		ctx.unsub();
+	});
+
+	it('rebuilds the visible window after a page evicts a row with an outstanding edit', async () => {
+		const ctx = await setupPaginated('pag/manual-evict', 'pag-manual-evict', [{ id: 'a' }, { id: 'b' }], { max: 2 });
+		try {
+			const deleted = ctx.store.optimistic('deleted', { id: 'b' });
+			const updated = ctx.store.optimistic('updated', { id: 'a', draft: true });
+			await loadPage(ctx.store, [{ id: 'c' }]);
+			expect(ctx.last()).toEqual([{ id: 'c' }]);
+			updated();
+			expect(ctx.last()).toEqual([{ id: 'c' }]);
+			deleted();
+			expect(ctx.last()).toEqual([{ id: 'b' }, { id: 'c' }]);
+		} finally { ctx.unsub(); }
+	});
+
+	it('rebuilds a reordered successful mutator while retaining a separate optimistic row', async () => {
+		const ctx = await setupPaginated('pag/mutate-reorder', 'pag-mutate-reorder', [{ id: 'a' }, { id: 'b' }]);
+		try {
+			const created = ctx.store.optimistic('created', { id: 'c' });
+			await ctx.store.mutate(async () => {}, ([first, second, ...rest]) => [second, first, ...rest]);
+			expect(ctx.last()).toEqual([{ id: 'b' }, { id: 'a' }, { id: 'c' }]);
+			created();
+			expect(ctx.last()).toEqual([{ id: 'b' }, { id: 'a' }]);
+		} finally { ctx.unsub(); }
 	});
 
 	it('loadMore during an in-flight mutate applies the page to server state (survives queue drain)', async () => {

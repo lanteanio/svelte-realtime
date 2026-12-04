@@ -76,6 +76,70 @@ describe('createManualRollbacks compaction and invariants', () => {
 		expect(tracker.display().value.map(r => r.id)).toEqual(['f5', 'f6']);
 	});
 
+	it('keeps a finalized create when a later finalized update replaces its data', () => {
+		const tracker = makeCrud([{ id: 'a' }], { max: 2 });
+		const live = tracker.add({ event: 'created', data: { id: 'live' } }, 'live', {}, false);
+		const create = tracker.add({ event: 'created', data: { id: 'new', price: 1 } }, 'new', {}, false);
+		const update = tracker.add({ event: 'updated', data: { id: 'new', price: 2 } }, 'new', {}, true);
+		tracker.finalize(create);
+		tracker.finalize(update);
+
+		expect(tracker.compact()).toBe(2);
+		tracker.remove(live);
+		expect(tracker.display().value).toEqual([{ id: 'a' }, { id: 'new', price: 2 }]);
+	});
+
+	it('keeps intervening swap-delete order during compaction', () => {
+		const tracker = makeCrud([{ id: 'a' }, { id: 'b' }]);
+		const create = tracker.add({ event: 'created', data: { id: 'new', price: 1 } }, 'new', {}, false);
+		const del = tracker.add({ event: 'deleted', data: { id: 'a' } }, 'a', {}, true);
+		const update = tracker.add({ event: 'updated', data: { id: 'new', price: 2 } }, 'new', {}, true);
+		const live = tracker.add({ event: 'created', data: { id: 'live' } }, 'live', {}, false);
+		for (const entry of [create, del, update]) tracker.finalize(entry);
+
+		tracker.compact();
+		tracker.remove(live);
+		expect(tracker.display().value).toEqual([{ id: 'new', price: 2 }, { id: 'b' }]);
+	});
+
+	it('retains the fixed operations on either side of a live whole-list edit', () => {
+		const tracker = makeCrud([{ id: 'first' }], { max: 2 });
+		const create = tracker.add({ event: 'created', data: { id: 'new', price: 1 } }, 'new', {}, false);
+		const refresh = tracker.add({ event: 'refreshed', data: [{ id: 'new', price: 2 }] }, undefined, {}, false);
+		const update = tracker.add({ event: 'updated', data: { id: 'new', price: 3 } }, 'new', {}, true);
+		tracker.finalize(create);
+		tracker.finalize(update);
+
+		expect(tracker.compact()).toBe(3);
+		tracker.remove(refresh);
+		expect(tracker.display().value).toEqual([{ id: 'first' }, { id: 'new', price: 3 }]);
+	});
+
+	it('keeps a presence seed after the same peer permanently leaves', () => {
+		const tracker = createManualRollbacks([{ key: 'a', name: 'Old' }, { key: 'b' }], new Map([['a', 0], ['b', 1]]), 'key', false, 'presence', 2);
+		const live = tracker.add({ event: 'join', data: { key: 'live' } }, 'live', {}, false);
+		const leave = tracker.add({ event: 'leave', data: { key: 'a' } }, 'a', {}, true);
+		const update = tracker.add({ event: 'update', data: { key: 'a', typing: true } }, 'a', {}, false);
+		tracker.finalize(leave);
+		tracker.finalize(update);
+
+		expect(tracker.compact()).toBe(3);
+		tracker.remove(live);
+		expect(tracker.display().value).toEqual([{ key: 'b' }, { key: 'a', typing: true }]);
+	});
+
+	it('keeps finalized overwrites out of the server baseline', () => {
+		const tracker = makeCrud([{ id: 'a', price: 1 }]);
+		const live = tracker.add({ event: 'created', data: { id: 'live' } }, 'live', {}, false);
+		const update = tracker.add({ event: 'updated', data: { id: 'a', price: 2 } }, 'a', {}, true);
+		tracker.finalize(update);
+
+		expect(tracker.compact()).toBe(2);
+		expect(tracker.base.value).toEqual([{ id: 'a', price: 1 }]);
+		tracker.remove(live);
+		expect(tracker.display().value).toEqual([{ id: 'a', price: 2 }]);
+	});
+
 	it('drops redundant finalized deletes and duplicate fixed writes per key during compact', () => {
 		const tracker = makeCrud([{ id: 'a', v: 1 }], { max: 2 });
 		const live = tracker.add({ event: 'created', data: { id: 'live' } }, 'live', {}, false);
