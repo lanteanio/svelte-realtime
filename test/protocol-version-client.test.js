@@ -1,11 +1,11 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // Mock the adapter client like degradation-client.test.js: capture the `__realtime`
 // subscriber so the test can deliver a `protocol-stale` frame; the connection has
 // no flow-control input.
-const H = vi.hoisted(() => ({ cb: null, statusSubs: [], status: 'disconnected', sent: [] }));
+const H = vi.hoisted(() => ({ cb: null, notices: 0, statusSubs: [], status: 'disconnected', sent: [] }));
 vi.mock('svelte-adapter-uws/client', () => {
-	const on = (topic) => ({ subscribe: (fn) => { if (topic === '__realtime') H.cb = fn; return () => { H.cb = null; }; } });
+	const on = (topic) => ({ subscribe: (fn) => { if (topic === '__realtime') { H.cb = fn; H.notices++; } return () => { H.cb = null; }; } });
 	// Every status subscriber hears every change, in subscription order, as the
 	// adapter's store delivers them.
 	const status = {
@@ -20,8 +20,9 @@ vi.mock('svelte-adapter-uws/client', () => {
 });
 
 import { status as adapterStatus } from 'svelte-adapter-uws/client';
-import { health, _resetHealth, _ensureHealthSubscription } from '../src/client/health.js';
+import { health, degradation, _resetHealth, _ensureHealthSubscription } from '../src/client/health.js';
 import { configure } from '../src/client/misc.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../src/client-runtime.js';
 
 const deliver = (env) => { if (H.cb) H.cb(env); };
 const setStatus = (s) => {
@@ -30,7 +31,8 @@ const setStatus = (s) => {
 };
 
 describe('protocol-compat signal: client health', () => {
-	beforeEach(() => { _resetHealth(); H.cb = null; H.sent.length = 0; });
+	beforeEach(() => { _resetHealth(); H.cb = null; H.notices = 0; H.sent.length = 0; });
+	afterEach(() => { _resetHealth(); resetRuntimeEnv(); });
 
 	it('flips health to outdated on a protocol-stale event', () => {
 		let h;
@@ -140,5 +142,36 @@ describe('protocol-compat signal: client health', () => {
 	it('configure rejects a non-integer protocolVersion (symmetric with realtime() on the server)', () => {
 		expect(() => configure({ protocolVersion: 1.5 })).toThrow(/integer/);
 		expect(() => configure({ protocolVersion: null })).toThrow(/integer/);
+	});
+
+	it('shares one subscription and preserves notices received before the stores are read', () => {
+		configure({ protocolVersion: 3 });
+		deliver({ event: 'degraded', data: { mitigation: { bannerCopy: 'paused', messageKey: 'invalid key' } } });
+		expect(health.current).toBe('degraded');
+		expect(degradation.current).toEqual({ active: true, mitigation: { bannerCopy: 'paused' }, recovery: null });
+		deliver({ event: 'protocol-mismatch', data: { reason: 'too-new', client: 3, server: { current: 2, minimum: 1 } } });
+		deliver({ event: 'protocol-stale', data: { server: 4, client: 3 } });
+		const values = [];
+		const stopHealth = health.subscribe((value) => values.push(value));
+		const stopDegradation = degradation.subscribe(() => {});
+		expect(values).toEqual(['incompatible']);
+		expect(H.notices).toBe(1);
+		stopHealth();
+		stopDegradation();
+	});
+
+	it('preserves jitter and wire order when protocol opt-in precedes health observation', () => {
+		let release;
+		setRuntimeEnv({ rng: { float: () => 0.5 }, timers: { set: (run) => { release = run; return 1; }, clear: () => {} } }, { force: true });
+		configure({ protocolVersion: 1 });
+		deliver({ event: 'degraded', j: 1000, data: { mitigation: { bannerCopy: 'paused' } } });
+		deliver({ event: 'protocol-stale', data: { client: 1, server: 2 } });
+		const values = [];
+		const stop = health.subscribe((value) => values.push(value));
+		expect(values).toEqual(['healthy']);
+		release();
+		expect(values).toEqual(['healthy', 'degraded', 'outdated']);
+		expect(H.notices).toBe(1);
+		stop();
 	});
 });

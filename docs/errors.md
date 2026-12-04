@@ -1784,7 +1784,7 @@ Plain `console.warn` and `console.error` lines, outside the structured event for
 ### <code>console-5e254e166f880a5e</code>
 
 - Message pattern: <code>[svelte-realtime] this client is running an outdated bundle (protocol v&lt;c&gt;) against a newer server (protocol v&lt;s&gt;). Reload to get the latest client.\n  See: https://svti.me/protocol-stale</code>
-- [src/client/health.js](../src/client/health.js): outside the decision (browser client, printing into devtools for the developer of the page)
+- [src/client/protocol-notices.js](../src/client/protocol-notices.js): outside the decision (browser client, printing into devtools for the developer of the page)
 
 <a id="diagnostic-console-5e63cba1b3b038ff"></a>
 ### <code>console-5e63cba1b3b038ff</code>
@@ -2067,7 +2067,7 @@ Plain `console.warn` and `console.error` lines, outside the structured event for
 ### <code>console-c103b05d25f07852</code>
 
 - Message pattern: <code>[svelte-realtime] this connection is protocol-incompatible (reason=&lt;reason&gt;, client=&lt;client&gt;, server=&lt;minimum&gt;..&lt;current&gt;). Reload or restore a compatible release tuple.\n  See: https://svti.me/protocol-stale</code>
-- [src/client/health.js](../src/client/health.js): outside the decision (browser client, printing into devtools for the developer of the page)
+- [src/client/protocol-notices.js](../src/client/protocol-notices.js): outside the decision (browser client, printing into devtools for the developer of the page)
 
 <a id="diagnostic-console-c1b45fc35b52aa8e"></a>
 ### <code>console-c1b45fc35b52aa8e</code>

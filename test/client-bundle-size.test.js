@@ -10,6 +10,9 @@ import { brotliCompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative, sep } from 'node:path';
 
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { _writeOfflineFlag } from '../src/vite/offline-flag.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -69,6 +72,33 @@ describe('browser bundle budgets', () => {
 		expect(leftOut.lazyChunks).toBe(0);
 		expect(leftOut.brotli).toBeLessThan(21500);
 		expect(kept.brotli - leftOut.brotli).toBeGreaterThan(6500);
+	});
+
+	it('keeps generated RPCs and protocol opt-in without stream or health stores', async () => {
+		const folder = mkdtempSync(join(tmpdir(), 'realtime-generated-rpc-'));
+		try {
+			const path = join(folder, 'rpc.live.js');
+			writeFileSync(path, 'export const ping = live.public(() => 1);');
+			const code = _generateClientStubs(path, 'probe/rpc', 'src/live').replaceAll('svelte-realtime/client', '#/client.js');
+			const result = await measure(code + "\nimport { configure } from '#/client.js'; configure({ protocolVersion: 1 });");
+			expect(result.modules).toContain('src/client/rpc.js');
+			expect(result.modules).toContain('src/client/protocol-notices.js');
+			expect(result.modules).not.toContain('src/client/health.js');
+			expect(result.modules).not.toContain('src/client/quiescence.js');
+			expect(result.modules).not.toContain('src/client/stream.js');
+			expect(result.lazyChunks).toBe(0);
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	});
+
+	it('keeps stream jitter and quiescence tracking without system health stores', async () => {
+		const result = await measure("import { __stream } from '#/client.js'; export const stream = __stream('todos');");
+		expect(result.modules).toContain('src/client/stream.js');
+		expect(result.modules).toContain('src/client/jitter-dispatch.js');
+		expect(result.modules).toContain('src/client/quiescence.js');
+		expect(result.modules).not.toContain('src/client/health.js');
+		expect(result.modules).not.toContain('src/client/protocol-notices.js');
 	});
 
 	it('keeps the shared transport hook free of the client and server entries', async () => {

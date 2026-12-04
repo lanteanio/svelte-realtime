@@ -361,6 +361,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - Document declarations forward their byte limits to the adapter CRDT authority. Number-array updates are length-checked before copying. The originating mount receives the typed refusal and resets its replica. Cluster updates and persisted snapshots use the trusted document limit.
+- Browser bundles can tree-shake the health and degradation stores independently of protocol notices and stream quiescence. Protocol opt-in and health continue to share one system subscription, including jittered notices.
 - Fixed-source derived recomputation preserves context-free pipes and breaker layers in their declared order and refuses per-subscriber pipes at declaration.
 - RPC body wrappers validate stream declaration order at construction, and Vite rejects the same unsupported order in inline exports.
 - External change-source gap recovery reads the adapter's validated notice flag before clearing stream cursors. The data listener stays attached during the reload, and a notice that supersedes a pending snapshot prevents that snapshot from being displayed.

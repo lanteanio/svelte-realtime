@@ -5,7 +5,7 @@ import { now, setTimer, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from './internal-state.js';
 import { _sendRpc } from './rpc.js';
 import { _conn, _closedForGoodNow, _connectionClosedError } from './connection.js';
-import { _ensureHealthSubscription } from './health.js';
+import { _ensureProtocolNotices } from './protocol-notices.js';
 import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _setRetryAt, _onOfflineReset } from './offline.js';
 
 // The plugin inlines this guard before bundling so dependency prebundles
@@ -232,12 +232,12 @@ export function configure(config) {
 	// Protocol-compat signal opt-in: ensure the __realtime listener is active so a
 	// server `protocol-stale` notice is observed (health -> 'outdated' + dev warn)
 	// even if the app never reads the `health` store directly. Idempotent. MUST run
-	// AFTER the url/auth `_connect(connectArgs)` above: _ensureHealthSubscription
+	// AFTER the url/auth `_connect(connectArgs)` above: _ensureProtocolNotices
 	// binds the connection, creating it if none exists yet, and whichever call
 	// creates it fixes the endpoint - so creating the listener's connection before
 	// the configured one would pin the default same-origin URL and make the
 	// adapter ignore url/auth.
-	if (config.protocolVersion !== undefined) _ensureHealthSubscription();
+	if (config.protocolVersion !== undefined) _ensureProtocolNotices();
 
 	if (!_configListenerAttached) {
 		// Binding the connection attaches its own status listener first, so the

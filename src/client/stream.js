@@ -1,18 +1,22 @@
 // @ts-check
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
-// Server-managed subscription marking. Older adapters (before the wire-subscribe
-// authorization surface) lack it; degrade to a no-op, which leaves the prior
-// behavior exactly (the client sends its redundant subscribe frame, and no gate
-// is armed to reject it). Guarded once at module load.
-const setTopicManaged = typeof _adapterClient.setTopicManaged === 'function'
-	? _adapterClient.setTopicManaged
-	: () => {};
-const _hasManagedMarking = typeof _adapterClient.setTopicManaged === 'function';
-// The adapter validates the raw notice before dropping wire metadata.
-// Older clients cannot identify a complete source-gap notice.
-const _marksSourceGaps = 'features' in _adapterClient && /** @type {any} */ (_adapterClient).features?.sourceGap === true;
-const _NO_OPTIMISTIC_KEY = Symbol('no optimistic key');
+// Older adapters lack server-managed subscription marking and source-gap
+// validation. Check once for stream consumers so an RPC-only entry has
+// no dependency on either capability.
+function _getTopicMarker() {
+	const mark = _adapterClient.setTopicManaged;
+	return typeof mark === 'function' ? mark : undefined;
+}
+
+function _getSourceGapCapability() {
+	return 'features' in _adapterClient && /** @type {any} */ (_adapterClient).features?.sourceGap === true;
+}
+
+const setTopicManaged = /* @__PURE__ */ _getTopicMarker();
+const _hasManagedMarking = setTopicManaged !== undefined;
+const _marksSourceGaps = /* @__PURE__ */ _getSourceGapCapability();
+const _NO_OPTIMISTIC_KEY = /* @__PURE__ */ Symbol('no optimistic key');
 
 // The adapter sends the wire unsubscribe when its final local subscription
 // is released, including managed topics. Keep an adapter ref while a stream
@@ -47,7 +51,7 @@ let _waitingTimer = null;
 function _managedRefAcquire(t) {
 	const held = _managedTopicRefs.get(t);
 	if (held) { held.count++; return; }
-	setTopicManaged(t);
+	setTopicManaged?.(t);
 	const release = _conn().on(t).subscribe(() => {});
 	_managedTopicRefs.set(t, { count: 1, listeners: 0, release });
 }
@@ -271,7 +275,7 @@ import { createManualRollbacks } from './manual-rollback.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { clientState, RpcError, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
-import { _addInFlight, _removeInFlight } from './health.js';
+import { _addInFlight, _removeInFlight } from './quiescence.js';
 import { _conn, _closedForGoodNow, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
 import { _maybeHintPublishRate } from './rpc.js';
 
@@ -2201,7 +2205,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// resubscribe-batch skips it. Under wire-subscribe authorization that
 		// is what keeps a legitimate reconnect from racing the server's
 		// re-subscribe. Must precede _subscribeLive().
-		setTopicManaged(topic);
+		setTopicManaged?.(topic);
 		// Hold an adapter ref across listener replacement and pending requests.
 		// A topic switch transfers that ownership to the new wire topic.
 		if (_hasManagedMarking && _managedHeldTopic !== topic) {
