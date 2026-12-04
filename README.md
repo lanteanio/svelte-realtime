@@ -2375,7 +2375,7 @@ export const settleInvoice = live.lock(
 );
 ```
 
-Concurrent callers wait in FIFO order for the holder's result. A `null` / `undefined` / empty key bypasses the lock (the handler runs unguarded for that call). Custom lock implementations need a single method: `withLock(key, fn, opts?) -> Promise<result>`.
+Concurrent callers wait in FIFO order for the holder's result. A `null` / `undefined` / empty key bypasses the lock (the handler runs unguarded for that call). A resolved key containing a NUL character is refused with `VALIDATION` before acquisition in both tenant-scoped and unscoped calls. Custom lock implementations need a single method: `withLock(key, fn, opts?) -> Promise<result>`.
 
 The default in-process lock allows 1000 queued callers per key. Further callers receive `LOCK_QUEUE_FULL` without running the handler. Set `maxWaitersPerKey` to a non-negative integer to adjust capacity; zero rejects any contention. Custom lock capacity belongs on that instance, so combining `lock` with `maxWaitersPerKey` is rejected. For multi-instance deployments, pass `lock: createDistributedLock(redis)` from the extensions package - any object exposing the `withLock(key, fn, opts?)` contract works.
 

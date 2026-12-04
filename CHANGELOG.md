@@ -329,6 +329,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** The client update cap defaults to 256 KiB or the smaller configured document limit. Older authorities still accept default document declarations, and existing mounts keep their API.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: lock key validation.** Calls to `live.lock()` now receive a validation error when a fixed key or a key function supplies a NUL character, so the separator reserved for tenant lock names stays separate from application keys and the handler runs only after a valid key is acquired or the lock is bypassed.
+  - **Affects:** Applications using `live.lock()` with built-in or custom locks.
+  - **Action:** Use a NUL-free key when naming a lock.
+  - **Requires:** A server from this release.
+  - **Compatibility:** NUL keys now fail with `VALIDATION` in scoped and unscoped calls. Valid keys and key bypasses keep their behavior.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -360,6 +367,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.lock()` rejects any resolved key containing a NUL character with `VALIDATION` before tenant scoping or lock acquisition. The check covers static keys and callbacks and applies in both scoped and unscoped calls.
 - `live.binary()`, `live.upload()` and room actions reject completed stream declarations with `REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`. The Vite plugin also refuses inline declarations it can resolve.
 - `live.forget` refuses to start an erasure on a detected cluster unless the caller explicitly requests a worker-scoped run. Applications with durable erasure delivery can pass `scope: 'worker'` in their worker handlers and track each worker's result.
 - The dead-letter admin page prepares a legacy durable index once before listing when the store exposes `ready()`. Concurrent requests share preparation. Durable stores can also prepare during application startup.

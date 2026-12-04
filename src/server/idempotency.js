@@ -945,7 +945,8 @@ const _liveIdempotent = function idempotent(config, fn) {
  * The key is derived per-call: pass a string for a static lock, or a
  * function `(ctx, ...args) => string | null | undefined` to derive it
  * from the caller's context. A null / undefined key bypasses the lock
- * (the handler runs unguarded for that call).
+ * (the handler runs unguarded for that call). A key containing NUL
+ * rejects with `VALIDATION` before the lock is acquired.
  *
  * Default lock is in-process, with at most 1000 queued callers per key.
  * For multi-instance deployments, pass `lock: createDistributedLock(...)`
@@ -1053,6 +1054,9 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		if (rawKey == null || rawKey === '') return fn(ctx, ...args);
 		if (typeof rawKey !== 'string') {
 			throw new Error('[svelte-realtime] live.lock: key resolver must return a string (or null/undefined to bypass)');
+		}
+		if (rawKey.includes('\0')) {
+			throw new LiveError('VALIDATION', '[svelte-realtime] live.lock: key must not contain NUL');
 		}
 		// Tenant-scope the lock key so two tenants whose resolvers return the same
 		// string (e.g. 'leaderboard') hold INDEPENDENT locks - the framework owns

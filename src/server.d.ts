@@ -2500,7 +2500,8 @@ export namespace live {
 	 * The key is derived per-call: pass a string for a static lock, or a
 	 * function `(ctx, ...args) => string | null | undefined` to derive it
 	 * from the caller's context. A null / undefined key bypasses the lock
-	 * (the handler runs unguarded for that call).
+	 * (the handler runs unguarded for that call). A key containing NUL
+	 * rejects with `VALIDATION` before the lock is acquired.
 	 *
 	 * Default lock is in-process. For multi-instance deployments, pass
 	 * `lock: createDistributedLock(redis)` from

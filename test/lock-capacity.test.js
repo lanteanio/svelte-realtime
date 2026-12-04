@@ -12,6 +12,33 @@ beforeEach(() => { _resetLock(); state.metricsInstruments = null; });
 afterEach(() => { _resetLock(); env?.cleanup(); env = null; state.metricsInstruments = null; _resetTenantResolver(); vi.useRealTimers(); releaseRuntimeClock(); });
 const fakeTime = () => { vi.useFakeTimers(); installFakeRuntimeClock(); };
 
+describe('lock key validation', () => {
+  it.each([null, 'workshop'])('rejects a resolved NUL before acquisition in scope %s', async tenant => {
+    _setTenantResolver(user => user.tenant);
+    const lock = { withLock: vi.fn(async (_key, fn) => fn()) };
+    const handler = vi.fn(async (_ctx, key) => key);
+    env = createTestEnv();
+    env.register('locks', { run: live.lock({ key: (_ctx, key) => key, lock }, handler) });
+    const connection = env.connect({ id: 'editor', tenant });
+
+    await expect(connection.call('locks/run', 'invoice\0note')).rejects.toMatchObject({ code: 'VALIDATION' });
+    expect(lock.withLock).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+
+    await expect(connection.call('locks/run', 'invoice:note')).resolves.toBe('invoice:note');
+    expect(lock.withLock).toHaveBeenCalledOnce();
+    await expect(connection.call('locks/run', null)).resolves.toBe(null);
+    expect(lock.withLock).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a static NUL key with the default lock', async () => {
+    const handler = vi.fn();
+    const run = live.lock('invoice\0note', handler);
+    await expect(run({})).rejects.toMatchObject({ code: 'VALIDATION' });
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
+
 describe('bounded lock queues', () => {
   it('admits 1000 waiting calls by default and rejects overflow without running it', async () => {
     const gate = deferred();
