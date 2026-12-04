@@ -232,11 +232,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server from this release.
   - **Compatibility:** Memberships admitted through the `realtime()` hooks stay reusable by later streams on the same socket; memberships admitted outside them are refused and removed.
   - **Detail:** [Fixed engineering detail](#fixed).
-- **Fixed: tenant-scoped CRDT erasure cascades.** Calling `live.forget()` with `tenantId` and `cascade.crdt` now qualifies each bare document name with that tenant's topic prefix before dropping loaded server replicas and refuses names that already carry the reserved tenant prefix, so right-to-erasure drops the tenant's own replicas instead of missing them or evicting another scope.
+- **Fixed: tenant-scoped CRDT erasure cascades.** With `tenantId` specified, `live.forget()` prepends that tenant to the full logical document name, including names that start with `@t/`, and existing pending jobs preserve those logical names when they resume the durable store step in the same scope.
   - **Affects:** Multi-tenant applications using `live.forget()` with `cascade: { crdt }`.
-  - **Action:** Pass bare document topic names in `cascade.crdt` alongside `tenantId`.
+  - **Action:** Pass the original logical names in `cascade.crdt` alongside `tenantId`. Use the tenant-qualified key when deleting a tenant document from persistence.
   - **Requires:** A server from this release.
-  - **Compatibility:** Names already starting with `@t/` are now refused with `INVALID_REQUEST`; bare names drop only the named tenant's loaded replicas.
+  - **Compatibility:** Stored scoped jobs retain their logical names and resume. Unscoped jobs with `@t/` names report `INVALID_REQUEST` and stay listed.
   - **Detail:** [Fixed engineering detail](#fixed).
 - **Fixed: anonymous idempotency key isolation.** Client-supplied envelope `idempotencyKey` values now reject ASCII control characters (`0x00`-`0x1F` and `0x7F`) with `INVALID_REQUEST`, anonymous callers use a separate colon-prefixed key segment distinct from authenticated user hashes and safe for PostgreSQL `TEXT` stores, and unstamped idempotent wrappers always carry an `rpc:` namespace so unscoped calls can never collide with tenanted slots.
   - **Affects:** Applications exposing `live.idempotent` RPCs reachable by both anonymous and authenticated callers.

@@ -21,7 +21,7 @@ import { _IS_DEV } from './env.js';
 import { wallEpoch, monotonicNow, randomUuid, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _enterInFlight, _exitInFlight } from './lifecycle.js';
-import { _validTenantId, _tenantKey, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './tenant.js';
+import { _validTenantId, _tenantKey, _resolveTenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './tenant.js';
 import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
 import { LiveError } from './live-error.js';
 import { createHash, createHmac, createSecretKey } from 'node:crypto';
@@ -511,13 +511,14 @@ function _reportJobUnrecorded(job, outcome) {
 
 /**
  * Validate and snapshot a cascade option: a boolean, or a plain object whose
- * optional `crdt` is a dense array of non-empty bare document names (without
- * the internal `@t/` tenant prefix). Snapshotting once prevents post-call
- * mutation or repeated getter evaluation across async steps and retries.
+ * optional `crdt` is a dense array of non-empty logical document names.
+ * The `@t/` prefix is reserved in the untenanted scope. Snapshotting once
+ * prevents post-call mutation or repeated getter evaluation during retries.
  * @param {unknown} cascade
+ * @param {string | null} tenantId
  * @returns {{ problem: 'crdt' | 'crdt-prefix' | 'shape' | null, value: boolean | { crdt?: string[], [k: string]: any } }}
  */
-function _validateCascade(cascade) {
+function _validateCascade(cascade, tenantId) {
 	if (typeof cascade === 'boolean') return { problem: null, value: cascade };
 	if (cascade === null || typeof cascade !== 'object' || Array.isArray(cascade)) {
 		return { problem: 'shape', value: false };
@@ -533,7 +534,7 @@ function _validateCascade(cascade) {
 			if (!(i in crdt)) return { problem: 'crdt', value: false };
 			const name = crdt[i];
 			if (typeof name !== 'string' || name.length === 0) return { problem: 'crdt', value: false };
-			if (name.startsWith(_TENANT_TOPIC_NS)) hasPrefix = true;
+			if (tenantId === null && name.startsWith(_TENANT_TOPIC_NS)) hasPrefix = true;
 			names.push(name);
 		}
 		if (hasPrefix) return { problem: 'crdt-prefix', value: false };
@@ -595,12 +596,12 @@ const _liveForget = async function forget(userId, opts) {
 	// the whole-document drop is the only true erasure; only the app knows
 	// which documents the user contributed to). The value is also threaded to
 	// every descriptor and the durable store unchanged.
-	const checkedCascade = _validateCascade(o.cascade === undefined ? true : o.cascade);
+	const checkedCascade = _validateCascade(o.cascade === undefined ? true : o.cascade, tenantId);
 	if (checkedCascade.problem === 'crdt') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt must be an array of non-empty document topic names');
 	}
 	if (checkedCascade.problem === 'crdt-prefix') {
-		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt names must be bare document names without the @t/ tenant prefix');
+		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt names cannot start with @t/ in the untenanted scope');
 	}
 	if (checkedCascade.problem === 'shape') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade must be a boolean or an object ({ crdt?: string[] })');
@@ -1191,7 +1192,7 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 		stopIfCancelled();
 		let dropped = 0;
 		try {
-			const scopedDocs = tenantId ? crdtDocs.map((name) => _tenantTopic(tenantId, name)) : crdtDocs;
+			const scopedDocs = crdtDocs.map((name) => _resolveTenantTopic(tenantId, name));
 			dropped = _purgeCrdtDocs(scopedDocs, holders?.get('crdtDocs'));
 			doneSurfaces.push('crdtDocs');
 		} catch {
@@ -1564,9 +1565,8 @@ export async function resumeForgetJobs(opts = {}) {
 				throw _invalidJobRequest('resumeForgetJobs: the stored job has no valid user id');
 			}
 			const scope = tenantId == null ? null : _validTenantId(tenantId);
-			// The stored cascade is replayed only in a shape live.forget accepts,
-			// so a damaged record cannot run a different erasure than requested.
-			const checkedStored = _validateCascade(cascade ?? true);
+			// Apply the same scope rules to old jobs as to new erasures.
+			const checkedStored = _validateCascade(cascade ?? true, scope);
 			if (checkedStored.problem !== null) {
 				throw _invalidJobRequest('resumeForgetJobs: the stored job has an invalid cascade');
 			}

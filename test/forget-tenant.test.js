@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { live, realtime, configureForget, configureWebhooks, resumeForgetJobs, pushHooks, __register, handleRpc, _resetForget, _resetPushRegistry, _resetCrdt, _prepareHmr } from '../src/server.js';
+import { live, realtime, configureForget, configureWebhooks, createForgetJobStore, resumeForgetJobs, pushHooks, __register, handleRpc, _resetForget, _resetPushRegistry, _resetCrdt, _prepareHmr } from '../src/server.js';
 import { _pushRegistry } from '../src/server/push.js';
 import { _crdtDecls } from '../src/server/crdt.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
@@ -126,7 +126,7 @@ describe('forget cascade.crdt under tenancy', () => {
 		expect(loaded.has('@t/globex/notes:42')).toBe(true);
 	});
 
-	it('refuses @t/-prefixed names in cascade.crdt before touching any surface', async () => {
+	it('requires a tenant for cascade.crdt names with a reserved prefix', async () => {
 		realtime({ tenant: (u) => u?.orgId ?? null });
 		const dropped = [];
 		_crdtDecls.set('decl-prefix', {
@@ -134,19 +134,21 @@ describe('forget cascade.crdt under tenancy', () => {
 			authority: { drop(name) { dropped.push(name); return true; } }
 		});
 
-		await expect(live.forget('alice', { tenantId: 'acme', cascade: { crdt: ['@t/globex/notes:42'] } }))
-			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
-		await expect(live.forget('alice', { tenantId: null, cascade: { crdt: ['@t/acme/notes:42'] } }))
+		await expect(live.forget('alice', { tenantId: null, cascade: { crdt: ['@t/archived/notes:42'] } }))
 			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		expect(dropped).toEqual([]);
 	});
 
-	it('drops a real live.doc tenant replica so a subsequent sync no longer returns forgotten content', async () => {
+	it('drops a scoped live.doc replica under its full persist key', async () => {
 		realtime({ tenant: (u) => u?.orgId ?? null });
+		const logicalName = '@t/archived/notes:42';
+		const load = vi.fn(() => null);
+		const store = vi.fn();
 		const doc = live.doc({
-			topic: (_ctx, id) => 'notes:' + id,
+			topic: (_ctx, name) => name,
 			topicArgs: 1,
 			guard: () => ({ read: true, write: true }),
+			persist: { load, store },
 			persistOnEmpty: false
 		});
 		__register('ft/doc/__doc/sync', live.public(doc.__docSync), 'ft');
@@ -168,33 +170,37 @@ describe('forget cascade.crdt under tenancy', () => {
 		const acmeWs = mockWs({ id: 'alice', orgId: 'acme' });
 		const globexWs = mockWs({ id: 'bob', orgId: 'globex' });
 
-		expect((await call(acmeWs, 'ft/doc/__doc/sync', ['42', [], 1])).ok).toBe(true);
-		expect((await call(globexWs, 'ft/doc/__doc/sync', ['42', [], 1])).ok).toBe(true);
+		expect((await call(acmeWs, 'ft/doc/__doc/sync', [logicalName, [], 1])).ok).toBe(true);
+		expect((await call(globexWs, 'ft/doc/__doc/sync', [logicalName, [], 1])).ok).toBe(true);
+		expect(load.mock.calls.map(([key]) => key)).toEqual([
+			'@t/acme/' + logicalName, '@t/globex/' + logicalName
+		]);
 
 		const acmeWrite = new Y.Doc();
 		acmeWrite.getMap('body').set('secret', 'alice-pii');
-		expect((await call(acmeWs, 'ft/doc/__doc/update', ['42', Array.from(Y.encodeStateAsUpdate(acmeWrite))])).ok).toBe(true);
+		expect((await call(acmeWs, 'ft/doc/__doc/update', [logicalName, Array.from(Y.encodeStateAsUpdate(acmeWrite))])).ok).toBe(true);
 		acmeWrite.destroy();
 
 		const globexWrite = new Y.Doc();
 		globexWrite.getMap('body').set('secret', 'bob-data');
-		expect((await call(globexWs, 'ft/doc/__doc/update', ['42', Array.from(Y.encodeStateAsUpdate(globexWrite))])).ok).toBe(true);
+		expect((await call(globexWs, 'ft/doc/__doc/update', [logicalName, Array.from(Y.encodeStateAsUpdate(globexWrite))])).ok).toBe(true);
 		globexWrite.destroy();
 
-		const res = await live.forget('alice', { tenantId: 'acme', cascade: { crdt: ['notes:42'] } });
+		const res = await live.forget('alice', { tenantId: 'acme', cascade: { crdt: [logicalName] } });
 		expect(res.ok).toBe(true);
 		expect(res.surfaces.crdtDocs).toBe(1);
+		expect(store).not.toHaveBeenCalled();
 
 		// A fresh acme sync sees no forgotten content; globex keeps its replica intact.
 		const acmeWs2 = mockWs({ id: 'carol', orgId: 'acme' });
-		const acmeAfter = await call(acmeWs2, 'ft/doc/__doc/sync', ['42', [], 1]);
+		const acmeAfter = await call(acmeWs2, 'ft/doc/__doc/sync', [logicalName, [], 1]);
 		expect(acmeAfter.ok).toBe(true);
 		const acmeDoc = new Y.Doc();
 		Y.applyUpdate(acmeDoc, Uint8Array.from(acmeAfter.data.diff));
 		expect(acmeDoc.getMap('body').toJSON()).toEqual({});
 		acmeDoc.destroy();
 
-		const globexAfter = await call(globexWs, 'ft/doc/__doc/sync', ['42', [], 2]);
+		const globexAfter = await call(globexWs, 'ft/doc/__doc/sync', [logicalName, [], 2]);
 		expect(globexAfter.ok).toBe(true);
 		const globexDoc = new Y.Doc();
 		Y.applyUpdate(globexDoc, Uint8Array.from(globexAfter.data.diff));
@@ -214,7 +220,7 @@ describe('forget cascade.crdt under tenancy', () => {
 			.rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 	});
 
-	it('snapshots cascade.crdt up front so post-call mutation cannot smuggle @t/ names or corrupt retries', async () => {
+	it('snapshots cascade.crdt up front before the caller can change its names', async () => {
 		realtime({ tenant: (u) => u?.orgId ?? null });
 		const dropped = [];
 		_crdtDecls.set('decl-snap', {
@@ -224,7 +230,7 @@ describe('forget cascade.crdt under tenancy', () => {
 		const crdt = ['notes:42'];
 		const pending = live.forget('alice', { tenantId: null, cascade: { crdt } });
 		// Mutate the caller's array immediately after calling live.forget, before async steps finish.
-		crdt[0] = '@t/globex/notes:42';
+		crdt[0] = 'notes:replacement';
 		const res = await pending;
 		expect(res.ok).toBe(true);
 		expect(dropped).toEqual(['notes:42']);
@@ -248,6 +254,37 @@ describe('forget cascade.crdt under tenancy', () => {
 		expect(mergePending.has('@t/acme/notes:42')).toBe(false);
 		expect(mergePending.has('@t/globex/notes:42')).toBe(true);
 		expect(purgeUser).toHaveBeenCalledWith('acme', 'alice', { crdt: ['notes:42'] });
+	});
+
+
+	it.each([
+		{ tenantId: 'acme', status: 'completed' },
+		{ tenantId: null, status: 'failed' }
+	])('handles a stored cascade with a literal prefix for tenant $tenantId', async ({ tenantId, status }) => {
+		const jobs = createForgetJobStore();
+		const purgeUser = vi.fn(async () => 1);
+		configureForget({ jobs, store: { purgeUser } });
+		const cascade = { crdt: ['@t/archived/notes:42'] };
+		jobs.begin({
+			id: 'old-job', runId: 'previous-run', leaseMs: 0,
+			tenantId, userId: 'alice', userIdHash: 'old-hash', cascade, shared: ['durable']
+		});
+		expect(jobs.get({ id: 'old-job' })?.status).toBe('pending');
+
+		const resumed = await resumeForgetJobs({ id: 'old-job' });
+		expect(resumed.results).toEqual([{
+			id: 'old-job', steps: 'shared', status,
+			...(status === 'failed' ? { code: 'INVALID_REQUEST' } : {})
+		}]);
+		expect(jobs.get({ id: 'old-job' })?.status).toBe(status);
+		if (tenantId === null) {
+			expect(purgeUser).not.toHaveBeenCalled();
+			expect(jobs.get({ id: 'old-job' })?.error?.code).toBe('INVALID_REQUEST');
+		} else {
+			expect(purgeUser).toHaveBeenCalledExactlyOnceWith(tenantId, 'alice', cascade, {
+				signal: expect.any(AbortSignal)
+			});
+		}
 	});
 
 	it('retries only failed tenanted CRDT docs under resumeForgetJobs without double-prefixing or re-dropping succeeded docs', async () => {
@@ -276,7 +313,7 @@ describe('forget cascade.crdt under tenancy', () => {
 		expect(calls).toEqual(['@t/acme/notes:a', '@t/acme/notes:b']);
 
 		// Even if caller mutates crdt before retry, local job keeps its snapshot.
-		crdt[0] = '@t/globex/notes:evil';
+		crdt[0] = 'notes:replacement';
 		const resumed = await resumeForgetJobs({ id: err.job });
 		expect(resumed.completed).toBe(1);
 		// Retry drops ONLY the failed doc '@t/acme/notes:a' (no double prefix, no re-drop of notes:b).
