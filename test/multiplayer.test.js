@@ -2808,7 +2808,7 @@ async function loadShippedDocModule() {
 	mkdirSync(runeProbeRoot, { recursive: true });
 	const probeDir = mkdtempSync(resolve(runeProbeRoot, 'docprobe-'));
 	runeProbeDirs.push(probeDir);
-	// Stub the one realtime-internal import so the doc module compiles standalone.
+	// Stub connection health; resolve the other imports from the shipped module.
 	mkdirSync(resolve(probeDir, 'client'));
 	writeFileSync(resolve(probeDir, 'client', 'health.js'), 'export function _setCrdtDegraded() {}\n');
 	const docSource = readFileSync(SHIPPED_DOC_PATH, 'utf8');
@@ -2817,7 +2817,11 @@ async function loadShippedDocModule() {
 		generate: 'client'
 	});
 	const docOut = resolve(probeDir, 'client-doc.js');
-	writeFileSync(docOut, js.code);
+	const sourceDir = resolve(SHIPPED_DOC_PATH, '..');
+	const code = js.code
+		.replace("'./client-runtime.js'", JSON.stringify(pathToFileURL(resolve(sourceDir, 'client-runtime.js')).href))
+		.replace("'./shared/doc-refusal.js'", JSON.stringify(pathToFileURL(resolve(sourceDir, 'shared/doc-refusal.js')).href));
+	writeFileSync(docOut, code);
 	const mod = await import(pathToFileURL(docOut).href + '?t=' + ++runeProbeCounter);
 	DocText = mod.DocText;
 }
