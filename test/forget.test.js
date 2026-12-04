@@ -104,7 +104,7 @@ describe('live.forget - cluster preflight', () => {
 		expect(_pushRegistry.has('u1')).toBe(false);
 	});
 
-	it('abandons a job if a cluster signal arrives while its intent is being recorded', async () => {
+	it('checks cluster scope before admitting each erasure job', async () => {
 		const jobs = createForgetJobStore();
 		const purgeUser = vi.fn(async () => 1);
 		const onForget = vi.fn();
@@ -116,15 +116,17 @@ describe('live.forget - cluster preflight', () => {
 			jobs: { ...jobs, async begin(intent) { jobs.begin(intent); id = intent.id; await gate; } }
 		});
 		registerPush('u1');
+		registerPush('u2');
 		const erasure = live.forget('u1', { tenantId: null, onForget });
 		await vi.waitFor(() => expect(id).toBeDefined());
 		setBus(bus);
+		await expect(live.forget('u2', { tenantId: null })).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE' });
 		releaseBegin();
-		await expect(erasure).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE', job: id });
-		await vi.waitFor(() => expect(jobs.get({ id })?.status).toBe('abandoned'));
-		expect(purgeUser).not.toHaveBeenCalled();
-		expect(onForget).not.toHaveBeenCalled();
-		expect(_pushRegistry.has('u1')).toBe(true);
+		await expect(erasure).resolves.toMatchObject({ ok: true, job: id });
+		expect(purgeUser).toHaveBeenCalledTimes(1);
+		expect(onForget).toHaveBeenCalledTimes(1);
+		expect(_pushRegistry.has('u1')).toBe(false);
+		expect(_pushRegistry.has('u2')).toBe(true);
 	});
 });
 

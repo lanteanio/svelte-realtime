@@ -627,7 +627,7 @@ const _liveForget = async function forget(userId, opts) {
 	const job = jobs === null ? null : {
 		id: randomUuid(), runId: randomUuid(), attempts: 1, claimed: false, shared, local: _localSteps(cascade, shared)
 	};
-	return _runErasure(jobs, job, { userId, userIdHash, tenantId, cascade, aggregateErasure, workerScoped }, onForget);
+	return _runErasure(jobs, job, { userId, userIdHash, tenantId, cascade, aggregateErasure }, onForget);
 };
 
 /**
@@ -639,7 +639,7 @@ const _liveForget = async function forget(userId, opts) {
  * In-memory steps left open stay with this process, which retries them itself.
  * @param {any} jobs
  * @param {{ id: string, runId: string, attempts: number, claimed: boolean, shared: string[], local: string[] } | null} job
- * @param {{ userId: string, userIdHash: string | null, tenantId: string | null, cascade: any, aggregateErasure?: any, workerScoped?: boolean }} run
+ * @param {{ userId: string, userIdHash: string | null, tenantId: string | null, cascade: any, aggregateErasure?: any }} run
  * @param {Function | undefined} onForget
  * @returns {Promise<ForgetResult>}
  */
@@ -675,11 +675,6 @@ async function _runErasure(jobs, job, run, onForget) {
 				// A rejection can still hide a committed record (a lost reply).
 				_refuse(jobs, job.id, job.runId);
 				throw _withJob(new LiveError('FORGET_JOB_FAILED', 'live.forget: the erasure job could not be recorded; nothing was erased'), jobId);
-			}
-			// A bus or coordinator may have become visible while recording the job.
-			if (run.workerScoped === false && _hasClusterSignal(_forgetPlatform)) {
-				_refuse(jobs, job.id, job.runId);
-				throw _withJob(_clusterErasureUnavailable(), jobId);
 			}
 		}
 		if (job !== null) stopRenewing = _keepLease(jobs, job.id, job.runId, controller, lease);
