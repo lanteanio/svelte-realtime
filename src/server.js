@@ -83,6 +83,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './server/rate-limit.js';
+import { _assertRpcWrapperTarget, _hasNestedStream } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _afterPublish, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
@@ -2717,6 +2718,7 @@ function _validatedInput(schema, input) {
  * @returns {Function}
  */
 live.validated = function validated(schema, fn) {
+	_assertRpcWrapperTarget('live.validated()', fn);
 	const wrapper = async function validatedWrapper(ctx, ...args) {
 		args[0] = _validatedInput(schema, args[0]);
 		return fn(ctx, ...args);
@@ -4039,33 +4041,6 @@ function _leadingScopedLoaderChecks(fn, primitive = 'live.stream()') {
 }
 
 /**
- * Report whether `fn` is itself a stream/realtime primitive (including
- * object-shaped primitives such as `live.room`, `live.multiplayer`, `live.doc`,
- * `live.smooth`, and lazy registry wrappers) or wraps one along its
- * `__wrappedFn` chain. Passing a stream or realtime primitive as another
- * stream's loader would overwrite or drop its access filter and lifecycle hooks.
- *
- * @param {any} fn
- * @returns {boolean}
- */
-function _hasNestedStream(fn) {
-	const seen = new Set();
-	for (let f = /** @type {any} */ (fn); (typeof f === 'function' || (typeof f === 'object' && f !== null)) && !seen.has(f); f = f.__wrappedFn) {
-		seen.add(f);
-		if (
-			f.__isStream === true ||
-			f.__isAggregate === true ||
-			f.__isRoom === true ||
-			f.__isMultiplayer === true ||
-			f.__isDoc === true ||
-			f.__isSmooth === true ||
-			f.__lazy === true
-		) return true;
-	}
-	return false;
-}
-
-/**
  * Build the registered declaration error for nesting a stream as another
  * stream primitive's loader.
  *
@@ -4760,6 +4735,7 @@ installBreaker({ copyStreamMeta: _copyStreamMeta, scopedLoaderChecks: _scopedLoa
 live.breaker = function breaker(options, fn) {
 	const input = /** @type {any} */ (fn);
 	if (input?.__isValidated !== true) return _breakerRegister(options, fn);
+	_assertRpcWrapperTarget('live.breaker()', input);
 	const guarded = live.breaker(options, input.__wrappedFn);
 	const schema = input.__schema;
 	const wrapper = function validatedBreaker(ctx, ...args) {

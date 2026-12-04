@@ -33,6 +33,14 @@ An aggregate gate applies to each of its generated window streams.
 | `live.public`, `live.volatile`, `live.deprecate` | Mark the same handler. Repeated public and volatile markers are idempotent and the outermost deprecation supplies the warning. Existing gates retain their order. |
 | Module `guard` | Runs before stream authorization. Compose guards with `guard(...parts)` to run the parts in order. |
 
+A completed stream passed to an RPC body wrapper throws
+[`REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`](errors.md#realtime-err-stream-rpc-wrapper-order).
+Apply it to the loader inside the stream, as in
+`live.stream(topic, live.rateLimit(config, loadFeed))`. For a channel, use
+`live.scoped` for authorization, `live.gate` for activation, and the adapter's
+subscribe policy for rate limits. Vite also refuses the unsupported order in
+inline exports it can resolve.
+
 A gated callback registered as a plain RPC is refused with
 [`REALTIME-ERR-GATE-REQUIRES-STREAM`](errors.md#realtime-err-gate-requires-stream).
 Use `live.scoped` to authorize an RPC.

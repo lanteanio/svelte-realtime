@@ -243,3 +243,62 @@ describe('plain RPC frames to stream paths', () => {
 		expect(again.error).toMatchObject({ code: 'RATE_LIMITED' });
 	});
 });
+
+describe('RPC wrappers in stream declarations', () => {
+	let env;
+	const schema = { '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value }) } };
+	const loader = async () => [{ id: 1 }];
+	const wrappers = [
+		['validated', (fn) => live.validated(schema, fn)],
+		['rateLimit', (fn) => live.rateLimit({ points: 2, window: 60000 }, fn)],
+		['idempotent', (fn) => live.idempotent({}, fn)],
+		['lock', (fn) => live.lock('stream-loader', fn)]
+	];
+	const streams = [
+		['stream', () => live.stream('wrap:stream', loader)],
+		['channel', () => live.channel('wrap:channel')],
+		['derived', () => live.derived(['wrap:source'], loader)],
+		['flag', () => live.flag('wrap:flag', false)],
+		['windowed aggregate', () => live.aggregate('wrap:source', {
+			count: { init: () => 0, reduce: (value) => value + 1 }
+		}, { topic: 'wrap:aggregate', windows: { all: { type: 'lifetime' } } })],
+		['room', () => live.room({ topic: () => 'wrap:room', init: loader })],
+		['room data stream', () => live.room({ topic: () => 'wrap:room-data', init: loader }).__dataStream],
+		['gated and piped stream', () => pipe(live.gate(() => true, live.stream('wrap:gated', loader)))]
+	];
+
+	beforeEach(() => { env = createTestEnv(); });
+	afterEach(() => { env.cleanup(); });
+
+	for (const [wrapperName, wrap] of wrappers) {
+		it.each(streams)(wrapperName + ' refuses a completed %s during declaration', (_, stream) => {
+			const completed = stream();
+			expect(() => wrap(completed)).toThrow(LiveError);
+			expect(() => wrap(completed)).toThrow(expect.objectContaining({
+				code: 'VALIDATION',
+				message: expect.stringContaining('live.' + wrapperName + '()')
+			}));
+			expect(() => wrap(completed)).toThrow('[REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER]');
+		});
+
+		it(wrapperName + ' accepts a loader and preserves stream admission', async () => {
+			let calls = 0;
+			const feed = live.gate(() => true, live.stream('wrap:valid', wrap(async () => {
+				calls++;
+				return [{ id: 1 }];
+			}), { access: (ctx) => ctx.user?.role === 'member' }));
+			env.register('wrappers', { feed });
+
+			const denied = env.connect({ id: 'guest', role: 'guest' }).subscribe('wrappers/feed');
+			await settle();
+			expect(denied.error).toMatchObject({ code: 'FORBIDDEN' });
+			expect(calls).toBe(0);
+
+			const member = env.connect({ id: 'member', role: 'member' }).subscribe('wrappers/feed');
+			await settle();
+			expect(member.error).toBeNull();
+			expect(member.value).toEqual([{ id: 1 }]);
+			expect(calls).toBe(1);
+		});
+	}
+});

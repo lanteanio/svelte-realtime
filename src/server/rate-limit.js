@@ -1,6 +1,7 @@
 // @ts-check
 import { now as runtimeNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
+import { _assertRpcWrapperTarget } from './stream-declaration.js';
 import { _getIdentityKey } from './identity.js';
 import { _tenantKey } from './tenant.js';
 import { _rateLimits } from './state.js';
@@ -123,6 +124,7 @@ export function _purgeRateLimitUser(tenantId, userId) {
  * @returns {Function}
  */
 const _liveRateLimit = function rateLimit(config, fn) {
+	_assertRpcWrapperTarget('live.rateLimit()', fn);
 	const { points, window: windowMs } = config;
 	const keyFn = config.key || ((ctx) => _getIdentityKey(ctx));
 

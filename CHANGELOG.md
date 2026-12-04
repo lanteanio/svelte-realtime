@@ -295,6 +295,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Older adapter clients process unmarked events through the ordinary topic event path. Relay-gap recovery remains available.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: RPC wrappers keep stream declarations intact.** A completed stream, channel, derived view, or other realtime declaration passed to a body wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock` now raises a typed declaration error naming the wrapper so it can be moved inside the stream loader.
+  - **Affects:** Applications using RPC wrappers with stream declarations.
+  - **Action:** Apply the wrapper to the loader inside the stream declaration and use stream options for subscribe-time checks.
+  - **Requires:** A server and Vite plugin from this release.
+  - **Compatibility:** The unsupported order throws on module load or in Vite when it can read the inline declaration.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -324,6 +331,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- RPC body wrappers validate stream declaration order at construction, and Vite rejects the same unsupported order in inline exports.
 - External change-source gap recovery reads the adapter's validated notice flag before clearing stream cursors. The data listener stays attached during the reload, and a notice that supersedes a pending snapshot prevents that snapshot from being displayed.
 - Room membership and cursor publishers apply the adapter's reconnect-grace decision. The client exposes `revoked` on its current connection and resets it when a replacement connects.
 - The multiplayer client imports `RpcError` from its defining module, keeping general client setup, health, and offline queue code out of the standalone multiplayer bundle. Document and smooth clients import their degradation helpers from the shared health module.

@@ -2,6 +2,7 @@
 import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _rememberScan, _locate } from './scanner.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
 import { validateFunctionTimeout } from '../shared/function-timeout.js';
+import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 
 /**
  * Read a declaration's client budget without evaluating server code.
@@ -1417,9 +1418,11 @@ export function _extractBraceContent(str) {
 // Codegen reads declarations as `export const name = live.<stream kind>(...)`,
 // so a wrapped stream is read as the stream it wraps.
 
-const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker)|(pipe))\s*\(/g;
+const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/g;
 const _STREAM_KIND_RE = /live\.(stream|channel|derived|aggregate|flag)\s*\(/y;
-const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker)|(pipe))\s*\(/y;
+const _STREAM_NAMESPACE_RE = /live\.(?:room|multiplayer|doc|map|array|smooth)\s*\(/y;
+const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/y;
+const _RPC_WRAPPER_KINDS = new Set(['validated', 'rateLimit', 'idempotent', 'lock']);
 
 /**
  * The ranges to blank so each wrapped stream declaration
@@ -1432,13 +1435,7 @@ function _streamWrapperCuts(scan) {
 	/** @type {Array<[number, number]>} */
 	const all = [];
 	let publicMarked = false;
-	if (
-		!scan.includes('live.public') &&
-		!scan.includes('live.gate') &&
-		!scan.includes('live.scoped') &&
-		!scan.includes('live.breaker') &&
-		!scan.includes('pipe')
-	) {
+	if (!scan.includes('live.') && !scan.includes('pipe')) {
 		return { cuts: all, publicMarked };
 	}
 	_WRAPPER_EXPORT_RE.lastIndex = 0;
@@ -1485,6 +1482,23 @@ function _streamWrapperCuts(scan) {
 		}
 		_STREAM_KIND_RE.lastIndex = pos;
 		const kind = _STREAM_KIND_RE.exec(scan);
+		const rpcWrapper = wrappers.findLast((name) => _RPC_WRAPPER_KINDS.has(name));
+		_STREAM_NAMESPACE_RE.lastIndex = pos;
+		if (rpcWrapper) {
+			const declaration = kind || _STREAM_NAMESPACE_RE.exec(scan);
+			if (declaration) {
+				let close = _expressionEnd(scan, pos + declaration[0].length);
+				while (scan[close] === ',') close = _expressionEnd(scan, close + 1);
+				// A property read or another call after the declaration can yield a handler.
+				if (scan[close] === ')' && _skipBlank(scan, close + 1) === cuts.at(-1)?.[0]) {
+					throw new Error(realtimeErrorMessage(
+						REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
+						' (live.' + rpcWrapper + '(), export ' + m[1] + ')'
+					));
+				}
+			}
+			continue;
+		}
 		if (!kind) continue;
 		if (wrappers.includes('public')) publicMarked = true;
 		all.push(...cuts);

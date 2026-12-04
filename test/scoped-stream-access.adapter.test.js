@@ -954,18 +954,12 @@ describe('nested stream as a live.stream loader', () => {
 		['a live.map export object', () => api.live.map({ topic: 'map-' + nextId++ })],
 		['a live.array export object', () => api.live.array({ topic: 'arr-' + nextId++ })],
 		['a live.smooth export object', () => api.live.smooth({ topic: 'sm-' + nextId++, initial: () => ({}), apply: (s) => s })],
-		['live.validated around a live.room object', () => api.live.validated(permissive, api.live.room({ topic: () => 'rv-' + nextId++, init: loader }))],
-		['live.rateLimit around a live.room object', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.room({ topic: () => 'rrl-' + nextId++, init: loader }))],
 		['pipe around a live.room object', () => api.pipe(api.live.room({ topic: () => 'rp-' + nextId++, init: loader }))],
 		['live.breaker around a live.room object', () => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.room({ topic: () => 'rb-' + nextId++, init: loader }))],
 		['a __lazy registry wrapper', () => Object.assign(async () => api.live.stream('lazy-' + nextId++, loader), { __lazy: true })],
 		['live.scoped around a stream', () => api.live.scoped(a1, api.live.stream('t1-scoped', loader))],
 		['pipe around a stream', () => api.pipe(api.live.stream('t1-pipe', loader, { access: a1 }))],
 		['live.gate around a stream', () => api.live.gate(() => true, api.live.stream('t1-gate', loader, { access: a1 }))],
-		['live.validated around a stream', () => api.live.validated(permissive, api.live.stream('t1-val', loader, { access: a1 }))],
-		['live.rateLimit around a stream', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.stream('t1-rl', loader, { access: a1 }))],
-		['live.idempotent around a stream', () => api.live.idempotent({}, api.live.stream('t1-idem', loader, { access: a1 }))],
-		['live.lock around a stream', () => api.live.lock('l1', api.live.stream('t1-lock', loader, { access: a1 }))],
 		['live.breaker around a stream', () => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.stream('t1-brk', loader, { access: a1 }))],
 		['a cyclic wrapper chain ending in a stream', () => {
 			const inner = api.live.stream('t1-cycle', loader, { access: a1 });

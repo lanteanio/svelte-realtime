@@ -36,7 +36,8 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX',
 	NESTED_STREAM_LOADER: 'REALTIME-ERR-NESTED-STREAM-LOADER',
 	GATE_REQUIRES_STREAM: 'REALTIME-ERR-GATE-REQUIRES-STREAM',
-	SCOPED_BELOW_WRAPPER: 'REALTIME-ERR-SCOPED-BELOW-WRAPPER'
+	SCOPED_BELOW_WRAPPER: 'REALTIME-ERR-SCOPED-BELOW-WRAPPER',
+	STREAM_RPC_WRAPPER_ORDER: 'REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER'
 });
 
 /** @type {ReadonlyArray<Readonly<RealtimeErrorDefinition>>} */
@@ -183,6 +184,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server.js', 'src/server/reactive-families.js', 'src/server/room.js']),
 		anchor: 'realtime-err-scoped-below-wrapper',
 		help: 'docs/errors.md#realtime-err-scoped-below-wrapper'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
+		code: 'VALIDATION',
+		event: 'stream.declaration.rpc-wrapper-order',
+		messagePrefix: '[svelte-realtime] RPC wrappers must go inside stream loaders',
+		cause: 'A completed realtime declaration was passed to an RPC wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock`. The wrapper acts on the handler body and the stream declaration owns subscribe-time behavior.',
+		consequence: 'The declaration or build stops before the wrapped export can be registered.',
+		automaticRecovery: 'Correct the wrapper order and reload the module.',
+		nextAction: 'Wrap the loader inside the stream declaration. Use the stream args option for subscribe-time validation, live.scoped() or live.gate() for subscribe checks, and the room guard for room-wide authorization.',
+		sources: Object.freeze(['src/server/stream-declaration.js', 'src/vite/extract-options.js']),
+		anchor: 'realtime-err-stream-rpc-wrapper-order',
+		help: 'docs/errors.md#realtime-err-stream-rpc-wrapper-order'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.LIVE_RESOLVE,

@@ -3,6 +3,7 @@ import { now as runtimeNow, monotonicNow, setTimer, clearTimer } from '../shared
 import { assert } from '../shared/assert.js';
 import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
+import { _assertRpcWrapperTarget } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
@@ -783,6 +784,7 @@ function _assertConfigShape(helperName, cfg, allowed, hints) {
  * @returns {Function}
  */
 const _liveIdempotent = function idempotent(config, fn) {
+	_assertRpcWrapperTarget('live.idempotent()', fn);
 	if (typeof fn !== 'function') {
 		throw new Error('[svelte-realtime] live.idempotent(config, fn) requires a handler function');
 	}
@@ -988,6 +990,7 @@ const _liveIdempotent = function idempotent(config, fn) {
  * @returns {Function}
  */
 const _liveLock = function lock(keyOrConfig, fn) {
+	_assertRpcWrapperTarget('live.lock()', fn);
 	if (typeof fn !== 'function') {
 		throw new Error('[svelte-realtime] live.lock(keyOrConfig, fn) requires a handler function');
 	}

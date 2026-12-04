@@ -135,6 +135,30 @@ describe('codegen for wrapped streams', () => {
 		expect(line('typed')).toContain('Item');
 	});
 
+
+	it.each([
+		['rateLimit', '{ points: 1, window: 1000 }', "live.stream('feed', async () => [])"],
+		['validated', 'schema', "live.channel('feed')"],
+		['idempotent', '{}', "live.derived(['source'], async () => [])"],
+		['lock', "'key'", "pipe(live.gate(() => true, live.stream('feed', async () => [])))"]
+	])('rejects inline %s around a completed stream before generating a stub', (name, config, stream) => {
+		setup({ 'bad.js': header + 'export const feed = live.public(live.' + name + '(' + config + ', ' + stream + '));\n' });
+		const error = '[REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER]';
+		expect(() => createPlugin().load('\0live:bad', { ssr: false })).toThrow(error);
+		expect(() => _generateTypeDeclarations(liveDir, 'src/live')).toThrow(error);
+	});
+
+	it('emits a stream stub when an RPC wrapper protects its loader', () => {
+		setup({
+			'feeds.js': header +
+				"export const feed = live.gate(() => true, live.stream('feed', live.rateLimit({ points: 1, window: 1000 }, async () => [])));\n" +
+				"export const onDemand = live.lock('read', live.stream('other', async () => []).load);\n"
+		});
+		const out = code(createPlugin().load('\0live:feeds', { ssr: false }));
+		expect(out).toContain('export const feed = __stream("feeds/feed", {"merge":"crud","key":"id"})');
+		expect(out).toContain('export const onDemand = __rpc("feeds/onDemand")');
+	});
+
 	it('a live.public RPC stays an RPC', () => {
 		setup({ 'rpc.js': `import { live } from 'svelte-realtime/server';\nexport const now = live.public(() => Date.now());\nexport const later = live.public(live.rateLimit({ points: 1, window: 1000 }, async () => 1));\n` });
 		const out = code(createPlugin().load('\0live:rpc', { ssr: false }));
