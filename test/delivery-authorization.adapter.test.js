@@ -9,7 +9,7 @@ const NATIVE = typeof probe.platform.authorizeDelivery === 'function';
 await probe.close();
 
 const REFUSED = 1013;
-let api, server;
+let api, server, publisher;
 const clients = [];
 /** Authoritative state the policy reads on every delivery. */
 let assigned;
@@ -26,6 +26,8 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	for (const client of clients.splice(0)) client.close();
+	await publisher?.close();
+	publisher = null;
 	await server?.close();
 	server = null;
 	vi.restoreAllMocks();
@@ -79,10 +81,20 @@ const grant = (user, eventId) => { if (!assigned.has(user)) assigned.set(user, n
 const revoke = (user) => assigned.delete(user);
 const has = (client, nonce) => client.frames.some((frame) => JSON.stringify(frame).includes(nonce));
 /** @param {any} client @param {string} eventId */
-async function subscribe(client, eventId) {
+async function subscribeResponse(client, eventId) {
 	const id = 's-' + eventId + '-' + clients.length;
 	client.ws.send(JSON.stringify({ rpc: 'scan/log', id, args: [eventId], stream: true }));
-	await vi.waitFor(() => expect(client.frames.some((frame) => frame.topic === '__rpc' && frame.event === id && frame.data?.ok === true)).toBe(true));
+	return await vi.waitFor(() => {
+		const reply = client.frames.find((frame) => frame.topic === '__rpc' && frame.event === id && frame.data?.attach !== true);
+		expect(reply).toBeDefined();
+		return reply.data;
+	});
+}
+
+/** @param {any} client @param {string} eventId */
+async function subscribe(client, eventId) {
+	const response = await subscribeResponse(client, eventId);
+	expect(response, JSON.stringify(response)).toMatchObject({ ok: true });
 }
 
 describe('delivery authorization on any adapter', () => {
@@ -152,6 +164,95 @@ describe.skipIf(!NATIVE)('delivery authorization on the adapter policy (requires
 		await vi.waitFor(() => expect(has(control, 'after')).toBe(true));
 		await vi.waitFor(() => expect(victim.closeCode).toBe(REFUSED));
 		expect(has(victim, 'after')).toBe(false);
+	});
+
+	it.each([
+		{ change: 'assignment removal', committed: { eventId: null } },
+		{ change: 'role demotion', committed: { role: 'viewer' } },
+		{ change: 'session revocation', committed: { revoked: true } }
+	])('checks relayed delivery and reconnect after $change', async ({ committed }) => {
+		const eventId = 'event';
+		const topic = 'scans:' + eventId;
+		const revokedSession = 'scanner-session';
+		const controlSession = 'control-session';
+		const sessions = new Map([
+			[revokedSession, { id: 'scanner', role: 'scanner', eventId, revoked: false }],
+			[controlSession, { id: 'control', role: 'scanner', eventId, revoked: false }]
+		]);
+		const findSession = async (sessionId) => sessions.get(sessionId);
+		const mayReadScans = async (ctx, event) => {
+			const session = await findSession(ctx.user.sessionId);
+			return session?.revoked === false && session.role === 'scanner' && session.eventId === event;
+		};
+		api.__register('scan/log', api.live.stream(
+			(_ctx, event) => 'scans:' + event,
+			async (_ctx, event) => [{ id: 'seed-' + event }],
+			{ access: mayReadScans }
+		));
+		const hooks = api.realtime({
+			async authorizeDelivery(ctx, delivery) {
+				return delivery.rpc === 'scan/log' && await mayReadScans(ctx, delivery.args[0]);
+			}
+		});
+		server = await createTestServer({ handler: {
+			...hooks,
+			async upgrade(req) {
+				const sessionId = new URL(req.url, 'http://localhost').searchParams.get('session');
+				const session = await findSession(sessionId);
+				return session && !session.revoked ? { id: session.id, sessionId } : false;
+			}
+		} });
+		const receiver = server.platform;
+		// Forward ordinary adapter publishes to a separate native listener.
+		publisher = await createTestServer({ __onPublish: (frame) => queueMicrotask(() => receiver.__relayReceive(frame)) });
+		function connect(sessionId) {
+			const url = new URL(server.wsUrl);
+			url.searchParams.set('session', sessionId);
+			const ws = new WebSocket(url);
+			clients.push(ws);
+			const client = { ws, frames: [], opened: false, closeCode: null };
+			ws.addEventListener('open', () => { client.opened = true; });
+			ws.addEventListener('message', ({ data }) => client.frames.push(JSON.parse(data)));
+			ws.addEventListener('close', ({ code }) => { client.closeCode = code; });
+			return client;
+		}
+		function publish(id) { publisher.platform.publish(topic, 'created', { id }); }
+		function received(client, id) {
+			return client.frames.some((frame) => frame.topic === topic && frame.event === 'created' && frame.data?.id === id);
+		}
+
+		const scanner = connect(revokedSession);
+		const control = connect(controlSession);
+		await vi.waitFor(() => expect(scanner.opened && control.opened).toBe(true));
+		await subscribe(scanner, eventId);
+		await subscribe(control, eventId);
+		publish('before-commit');
+		await vi.waitFor(() => {
+			expect(received(scanner, 'before-commit')).toBe(true);
+			expect(received(control, 'before-commit')).toBe(true);
+		});
+
+		sessions.set(revokedSession, { ...sessions.get(revokedSession), ...committed });
+		publish('after-commit');
+		await vi.waitFor(() => {
+			expect(scanner.closeCode).toBe(REFUSED);
+			expect(received(control, 'after-commit')).toBe(true);
+		});
+		expect(received(scanner, 'after-commit')).toBe(false);
+
+		const reconnect = connect(revokedSession);
+		if (committed.revoked) {
+			await vi.waitFor(() => expect(reconnect.closeCode).toBe(1006));
+			expect(reconnect.opened).toBe(false);
+		} else {
+			await vi.waitFor(() => expect(reconnect.opened).toBe(true));
+			expect(await subscribeResponse(reconnect, eventId)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		}
+		publish('after-reconnect');
+		await vi.waitFor(() => expect(received(control, 'after-reconnect')).toBe(true));
+		expect(has(reconnect, 'seed-' + eventId)).toBe(false);
+		expect(received(reconnect, 'after-reconnect')).toBe(false);
+		expect(control.closeCode).toBeNull();
 	});
 
 	it('checks the initial stream snapshot against current access', async () => {
