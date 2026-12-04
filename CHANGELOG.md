@@ -382,6 +382,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `createTestEnv().connect()` gives accepted anonymous connections adapter-shaped user data with a `remoteAddress`. Tests now check an actual identity field for authentication, as deployed guards do.
 - Document and smooth declarations refuse duplicate literal topics. Document declarations also refuse identical topic resolver source, which shares a replica authority. Both families refuse overlaps with locally known literal topics and locally held state. Topic function ranges must be disjoint across workers and deployments, because routing and persistence still use the resolved name.
 - `live.lock()` rejects any resolved key containing a NUL character with `VALIDATION` before tenant scoping or lock acquisition. The check covers static keys and callbacks and applies in both scoped and unscoped calls.
 - `live.binary()`, `live.upload()` and room actions reject completed stream declarations with `REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`. The Vite plugin also refuses inline declarations it can resolve.

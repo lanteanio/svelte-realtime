@@ -5383,7 +5383,7 @@ Responses must be JSON-serializable (wire responses always are); an unknown ref 
 
 ### Asserting guard rejections
 
-`expectGuardRejects(promise, expectedCode?)` is a small ergonomic wrapper for the common "this call should be denied" pattern. It awaits the promise, asserts it rejected with a `LiveError` of the expected code (default `'FORBIDDEN'`), and returns the error so further assertions can run on it.
+`expectGuardRejects(promise, expectedCode?)` awaits a call, asserts it rejected with a `LiveError` of the expected code (default `'FORBIDDEN'`), and returns the error. An accepted anonymous connection from `env.connect()` or `env.connect(null)` has user data with a loopback `remoteAddress`, like the adapter. Check the user or session ID to decide whether it is authenticated.
 
 ```js
 import { createTestEnv, expectGuardRejects } from 'svelte-realtime/testing';

@@ -136,6 +136,28 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		vi.restoreAllMocks();
 	});
 
+	it.each([undefined, null, 0, ''])('gives accepted anonymous connections adapter-shaped user data for %s', async (upgradeData) => {
+		const register = add => {
+			add('identity', live.stream('identity', ctx => ({
+				kind: typeof ctx.user,
+				hasRemoteAddress: typeof ctx.user?.remoteAddress === 'string',
+				userId: ctx.user?.id ?? null
+			}), { merge: 'set' }));
+			add('members', live.stream('members', () => 'member', { access: ctx => Boolean(ctx.user?.id) }));
+		};
+		const drive = async ({ connect }) => {
+			const client = await connect(upgradeData);
+			return [await client.startStream('identity').result(), await client.startStream('members').result()];
+		};
+		const buildHooks = () => realtime();
+		const native = await runOnAdapter(buildHooks, register, drive);
+		expect(await runOnTestEnv(buildHooks, register, drive)).toEqual(native);
+		expect(native).toEqual([
+			{ ok: true, data: { kind: 'object', hasRemoteAddress: true, userId: null } },
+			{ ok: false, code: 'UNAUTHENTICATED' }
+		]);
+	});
+
 	it.each([
 		['single allow', true, () => realtime({ tenant, subscribe: () => true }), { res: { ok: true, data: 'snapshot' }, subscribers: 1 }, false],
 		['single deny false', true, () => realtime({ tenant, subscribe: () => false }), { res: { ok: false, code: 'FORBIDDEN' }, subscribers: 0 }, false],

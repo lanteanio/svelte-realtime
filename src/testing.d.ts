@@ -140,7 +140,7 @@ export interface TestEnv {
 	 * Create a fake connected user.
 	 * @param userData - User data (like what upgrade() returns)
 	 */
-	connect(userData: RegisteredUser): TestClient;
+	connect(userData?: RegisteredUser | null): TestClient;
 
 	/**
 	 * Advance fake timers (cron uses real timers; use vi.advanceTimersByTime instead).

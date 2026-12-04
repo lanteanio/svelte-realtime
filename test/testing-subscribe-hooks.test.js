@@ -212,7 +212,8 @@ it('leaves raw ws.subscribe membership standing when a gate denies (matches adap
 	expect(release).not.toHaveBeenCalled();
 });
 
-it('supports connect() with undefined, null, and primitive upgradeData without mutating userData', async () => {
+it('normalizes missing and primitive data on accepted test connections', async () => {
+	const anonymous = { remoteAddress: '127.0.0.1' };
 	for (const raw of [undefined, null, 'anon']) {
 		env = createTestEnv({ hooks: { subscribe: () => true } });
 		const mod = 'non-obj-' + ++sequence;
@@ -220,17 +221,17 @@ it('supports connect() with undefined, null, and primitive upgradeData without m
 			feed: live.stream('feed', (ctx) => ({ user: ctx.user }), { merge: 'set' })
 		});
 		client = env.connect(raw);
-		expect(client.userData).toBe(raw);
+		expect(client.userData).toEqual(anonymous);
 		const stream = client.subscribe(mod + '/feed');
 		await stream.waitFor(value => value !== undefined);
-		expect(stream.value).toEqual({ user: raw });
+		expect(stream.value).toEqual({ user: anonymous });
 		expect(env.platform.subscribers('feed')).toBe(1);
 		client.disconnect();
 		expect(env.platform.subscribers('feed')).toBe(0);
 		client.reconnect();
 		const resub = client.subscribe(mod + '/feed');
 		await resub.waitFor(value => value !== undefined);
-		expect(resub.value).toEqual({ user: raw });
+		expect(resub.value).toEqual({ user: anonymous });
 		client.disconnect();
 		client = null;
 		env.cleanup();

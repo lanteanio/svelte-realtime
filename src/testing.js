@@ -441,7 +441,7 @@ export function createTestEnv(options) {
 		unsubscribeHook = rawUnsubscribe;
 	}
 
-	/** @type {WeakMap<object, any>} Per-socket slot carrier (userData when object, private carrier otherwise). */
+	/** @type {WeakMap<object, any>} Per-socket carrier with normalized user data. */
 	const wsSlots = new WeakMap();
 	/** @type {Map<string, Set<any>>} Subscribed sockets, independent of local stream listeners. */
 	const topicSubscribers = new Map();
@@ -861,15 +861,11 @@ export function createTestEnv(options) {
 		const initConnectionSlots = () => {
 			const subs = new Set();
 			_registryStates().set(subs, REGISTRY_UNACCOUNTED);
-			// Non-object upgrade data (undefined, null, primitives) passes through
-			// untouched on ws.getUserData(), while membership slots live on a
-			// per-socket carrier so hooks and unsubscribe keep working.
-			const carrier = (userData !== null && typeof userData === 'object') ? userData : {};
-			_defineSlot(carrier, WS_SUBSCRIPTIONS, subs);
-			_defineSlot(carrier, WS_PENDING_SUBSCRIBES, undefined);
-			_defineSlot(carrier, WS_PENDING_SUBSCRIBES_TOTAL, 0);
-			_defineSlot(carrier, WS_PLATFORM, platform);
-			wsSlots.set(ws, carrier);
+			_defineSlot(userData, WS_SUBSCRIPTIONS, subs);
+			_defineSlot(userData, WS_PENDING_SUBSCRIBES, undefined);
+			_defineSlot(userData, WS_PENDING_SUBSCRIBES_TOTAL, 0);
+			_defineSlot(userData, WS_PLATFORM, platform);
+			wsSlots.set(ws, userData);
 		};
 		initConnectionSlots();
 		// A new socket starts with its own admission state, also when the test
@@ -1243,15 +1239,11 @@ export function createTestEnv(options) {
  */
 
 /**
- * Copy upgrade data into one socket's own user data: the enumerable own keys,
- * as the adapter copies them. A value that is not an object passes through.
+ * Give each accepted test connection its own adapter-shaped user data.
  * @param {any} source
  */
 function _copyUpgradeData(source) {
-	if (source === null || typeof source !== 'object') return source;
-	const copy = {};
-	for (const key of Reflect.ownKeys(source)) {
-		if (Object.prototype.propertyIsEnumerable.call(source, key)) copy[key] = source[key];
-	}
+	const copy = source !== null && typeof source === 'object' ? { ...source } : {};
+	if (!copy.remoteAddress) copy.remoteAddress = '127.0.0.1';
 	return copy;
 }
