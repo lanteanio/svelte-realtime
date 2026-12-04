@@ -182,6 +182,38 @@ describe('relay gap markers', () => {
 		} finally { off(); }
 	});
 
+	it.each([false, true])('handles cached source notices on initial attach (fresh notice: %s)', async (freshNotice) => {
+		const { ws, off } = await loadedStream();
+		runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		// The first stream keeps the adapter's last topic event available to
+		// the next subscriber. This notice predates the next stream's loader.
+		sourceGap(ws, 1000);
+		const late = client.__stream('items/late', { merge: 'crud', key: 'id' });
+		let value;
+		const offLate = late.subscribe((v) => { value = v; });
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			const [initial] = subscribes(ws, 'items/late');
+			answer(ws, initial, { attach: true, topic: 'items' });
+			if (freshNotice) sourceGap(ws, 1000);
+			answer(ws, initial, { ok: true, data: [{ id: 2 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
+			const reload = freshNotice && adapter.features?.sourceGap === true;
+			expect(value).toEqual(reload ? undefined : [{ id: 2 }]);
+			await vi.advanceTimersByTimeAsync(500);
+			const requests = subscribes(ws, 'items/late');
+			expect(requests).toHaveLength(reload ? 2 : 1);
+			if (reload) {
+				expect(requests[1].seq).toBeUndefined();
+				answer(ws, requests[1], { ok: true, data: [{ id: 3 }], topic: 'items', merge: 'crud', key: 'id', seq: 11 });
+				expect(value).toEqual([{ id: 3 }]);
+			}
+		} finally {
+			offLate();
+			off();
+		}
+	});
+
 	it('a marker that arrives after the re-snapshot was requested gets its own', async () => {
 		const { ws, off } = await loadedStream();
 		gap(ws);

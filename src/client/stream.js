@@ -2094,13 +2094,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _lastEnvelope = null;
 	/** @type {{ deref(): object | undefined } | null} Identity survives cold reset without retaining its payload. */
 	let _coldEnvelope = null;
-	function _subscribeLive() {
+	function _subscribeLive(skipCachedSourceGap = false) {
 		if (!topic || topicUnsub) return;
 		if (_coldEnvelope) {
 			_lastEnvelope = _coldEnvelope.deref() ?? null;
 			_coldEnvelope = null;
 		}
 		topicUnsub = _listenToTopic(topic, (envelope) => {
+			const cached = skipCachedSourceGap;
+			skipCachedSourceGap = false;
 			// The adapter's topic store hands a new listener the last event it
 			// dispatched. One this stream already received predates the snapshot
 			// a resubscribe loads, so replaying it would overwrite fresher data.
@@ -2108,11 +2110,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (discardedEnvelope?.has(envelope)) { _lastEnvelope = null; return; }
 			discardedEnvelope = null;
 			_lastEnvelope = envelope;
-			if (_marksSourceGaps && envelope.sourceGap === true) { _onGapMarker(envelope); return; }
+			if (_marksSourceGaps && envelope.sourceGap === true) {
+				if (!cached) _onGapMarker(envelope);
+				return;
+			}
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
 			else _jitter.dispatch(envelope);
 		});
+		skipCachedSourceGap = false;
 	}
 
 	/**
@@ -2361,7 +2367,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				const listenerBefore = topicUnsub;
 				_bindTopic(attachTopic);
 				_subscribeNamed(ticket, attachTopic);
-				_subscribeLive();
+				// A full load starts after this early attach. The adapter's
+				// cached notice predates it, but a new delivery can supersede it.
+				_subscribeLive(request.seq === undefined && request.version === undefined);
 				_attachAcquiredRef = heldBefore !== _managedHeldTopic;
 				_attachInstalledListener = listenerBefore === null && topicUnsub !== null;
 			},
