@@ -14,7 +14,7 @@ import { _requireClusterGenerationStore, _refreshAggregateTopology } from './agg
 import { REALTIME_ERROR_IDS, ALARM_STORE_MIN_EXTENSIONS_VERSION, realtimeErrorMessage } from '../error-registry.js';
 import { state, registry } from './state.js';
 import { _IS_DEV } from './env.js';
-import { wallEpoch, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { wallEpoch, monotonicNow, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
@@ -36,7 +36,7 @@ import { _validTenantId, _topicInTenant } from './tenant.js';
  * Per-room pending alarms (the in-memory store). One entry per room, keyed by the
  * WIRE topic (already tenant-scoped, so two tenants' same logical room never
  * collide). `setAlarm` replaces the entry.
- * @type {Map<string, { at: number, timer: any, onAlarm: Function, meta: AlarmMeta | null, misfireMs?: number, store?: any, generation?: string | null, epoch?: number, earlyWake?: boolean, hopTarget?: number }>}
+ * @type {Map<string, { at: number, timer: any, onAlarm: Function, meta: AlarmMeta | null, misfireMs?: number, store?: any, generation?: string | null, epoch?: number, retryAt?: number }>}
  */
 const _pending = new Map();
 const _mutations = new Map();
@@ -76,8 +76,11 @@ let _alarmStore = null;
 const _REQUIRED_RUNTIME_STORE_METHODS = ['nextGeneration', 'get', 'set', 'delete', 'claim', 'complete', 'fail'];
 const _REQUIRED_OPERATOR_STORE_METHODS = ['getExecution', 'executions', 'requeue'];
 const _EXECUTION_RETENTION_STORE_METHODS = ['claim', 'complete', 'fail', 'getExecution', 'executions', 'requeue'];
-/** Upper bound on re-arm delay after an early timer wake so a transient backward clock step recovers promptly. */
-const _EARLY_WAKE_MAX_DELAY_MS = 1000;
+const _CLOCK_CHECK_MS = 1000;
+// Ignore small sampling differences between the monotonic and wall reads.
+const _CLOCK_STEP_MS = 50;
+let _alarmClockOffset = 0;
+/** @type {any} */ let _alarmClockTimer = null;
 let _alarmPollMs = 15000;
 /** @type {any} */ let _alarmPollTimer = null;
 /** @type {any} */ let _alarmStartupTimer = null;
@@ -278,7 +281,7 @@ function _armAlarm(wireTopic, at, onAlarm, meta, misfireMs, store, generation) {
 		? { at, timer: null, onAlarm, meta, misfireMs, store, generation, epoch: _alarmEpoch }
 		: { at, timer: null, onAlarm, meta, misfireMs };
 	_pending.set(wireTopic, entry);
-	entry.timer = _schedule(wireTopic, entry);
+	_schedule(wireTopic, entry, _watchAlarmClock());
 }
 
 function _setAlarm(wireTopic, at, onAlarm, meta = null, misfireMs = undefined) {
@@ -310,50 +313,76 @@ function _setAlarm(wireTopic, at, onAlarm, meta = null, misfireMs = undefined) {
 const _MAX_TIMER_DELAY_MS = 2147483647;
 
 /**
- * Arm the next timer toward the ABSOLUTE deadline `at`. When the remaining time
- * fits in one `setTimeout`, this is the final timer that runs `_fire`. When it is
- * longer, we arm a capped hop that re-checks the remaining time on wake and
- * re-arms (chasing the deadline in <= 24.8-day hops), firing `onAlarm` only on the
- * final hop. The remaining time is read from the EXACT wall clock (`wallEpoch`,
- * not the 1Hz-cached `now`) so the delay is accurate to the millisecond. A
- * past/<=now `at` fires on the next tick (clamped to 0) - "fire ASAP" is a valid
- * intent, not an error.
- * @returns {any} the timer handle
+ * Keep a single timer per alarm and reject a callback superseded by a clock
+ * correction. Leave a spent handle during shutdown so dev resume can re-arm it.
  */
-function _schedule(wireTopic, entry, maxDelay = _MAX_TIMER_DELAY_MS) {
-	const now = wallEpoch();
-	const remaining = entry.at - now;
-	const capped = remaining > maxDelay;
-	const isHop = capped && maxDelay === _MAX_TIMER_DELAY_MS;
-	entry.hopTarget = isHop ? now + maxDelay : 0;
-	const timer = setTimer(
-		isHop ? () => _hop(wireTopic, entry) : () => _fire(wireTopic, entry),
-		capped ? maxDelay : Math.max(0, remaining)
-	);
-	if (timer && timer.unref) timer.unref();
-	return timer;
+function _setAlarmTimer(wireTopic, entry, delay, run) {
+	if (entry.timer !== null) clearTimer(entry.timer);
+	const timer = setTimer(() => {
+		if (_isShuttingDown() || _pending.get(wireTopic) !== entry || entry.timer !== timer) return;
+		entry.timer = null;
+		return run();
+	}, delay);
+	entry.timer = timer;
+	timer?.unref?.();
 }
 
 /**
- * A long-deadline hop woke up: re-arm toward the SAME absolute deadline (another
- * capped hop, or the final fire when the remaining time now fits in one timer).
- * If the wall clock stepped backward before this hop's expected wall time, wake
- * again in a short bounded interval until the clock recovers so a transient
- * backward step cannot delay the final fire by the step size.
+ * Arm toward the absolute wall deadline, using capped hops for long waits.
+ * A wake before the deadline rechecks the wall clock before claiming or firing.
  */
-function _hop(wireTopic, entry) {
-	if (_isShuttingDown()) return;
-	if (_pending.get(wireTopic) !== entry) return;
-	const now = wallEpoch();
-	if (entry.hopTarget && now < entry.hopTarget) {
-		entry.earlyWake = true;
-		const timer = setTimer(() => _hop(wireTopic, entry), Math.min(_EARLY_WAKE_MAX_DELAY_MS, entry.hopTarget - now));
-		if (timer && timer.unref) timer.unref();
-		entry.timer = timer;
-		return;
+function _schedule(wireTopic, entry, now) {
+	const wallDelay = entry.at - now;
+	const retryDelay = entry.retryAt === undefined ? 0 : entry.retryAt - monotonicNow();
+	const remaining = Math.max(0, wallDelay, retryDelay);
+	if (remaining > _MAX_TIMER_DELAY_MS) {
+		_setAlarmTimer(wireTopic, entry, _MAX_TIMER_DELAY_MS, () => {
+			_schedule(wireTopic, entry, _watchAlarmClock());
+		});
+	} else {
+		_setAlarmTimer(wireTopic, entry, remaining, () => _fire(wireTopic, entry));
 	}
-	entry.earlyWake = false;
-	entry.timer = _schedule(wireTopic, entry);
+}
+
+function _rescheduleAlarms(now) {
+	for (const [wireTopic, entry] of _pending) {
+		// A claim in flight already observed the deadline and owns its next step.
+		if (entry.timer !== null) _schedule(wireTopic, entry, now);
+	}
+}
+
+function _stopAlarmClock() {
+	if (_alarmClockTimer !== null) clearIntervalTimer(_alarmClockTimer);
+	_alarmClockTimer = null;
+}
+
+function _checkAlarmClock(now) {
+	const offset = now - monotonicNow();
+	if (Math.abs(offset - _alarmClockOffset) < _CLOCK_STEP_MS) return;
+	_alarmClockOffset = offset;
+	_rescheduleAlarms(now);
+}
+
+function _tickAlarmClock() {
+	if (_pending.size === 0) _stopAlarmClock();
+	else if (!_isShuttingDown()) _checkAlarmClock(wallEpoch());
+}
+
+function _watchAlarmClock() {
+	// Use this same wall value when arming so a step between clock reads
+	// cannot create a timer that the observer has no record of.
+	const now = wallEpoch();
+	if (_isShuttingDown()) return now;
+	if (_alarmClockTimer !== null) {
+		// Record a step seen on the arm path even if it is corrected before the
+		// next sample. Otherwise a timer created during it could oversleep.
+		_checkAlarmClock(now);
+		return now;
+	}
+	_alarmClockOffset = now - monotonicNow();
+	_alarmClockTimer = setIntervalTimer(_tickAlarmClock, _CLOCK_CHECK_MS);
+	_alarmClockTimer?.unref?.();
+	return now;
 }
 
 function _getAlarm(wireTopic) {
@@ -402,12 +431,8 @@ async function _fireClaim(wireTopic, entry) {
 	if (_isShuttingDown() || _pending.get(wireTopic) !== entry) return;
 	const dueAt = wallEpoch();
 	if (dueAt < entry.at) {
-		// The timer woke before the absolute wall-clock deadline (e.g. a backward
-		// wall-clock step). Bound the re-arm so a transient backward step that is
-		// corrected later fires within a short interval instead of sleeping for
-		// the full step size.
-		entry.earlyWake = true;
-		entry.timer = _schedule(wireTopic, entry, _EARLY_WAKE_MAX_DELAY_MS);
+		// Record the stepped wall clock even if it moved between samples.
+		_schedule(wireTopic, entry, _watchAlarmClock());
 		return;
 	}
 	const leader = state.alarmLeader;
@@ -428,8 +453,8 @@ async function _fireClaim(wireTopic, entry) {
 		catch {
 			// Keep the row and retry its exact generation; never fire without a claim.
 			if (_pending.get(wireTopic) === entry && entry.epoch === _alarmEpoch) {
-				entry.timer = setTimer(() => _fire(wireTopic, entry), _alarmPollMs);
-				entry.timer?.unref?.();
+				entry.retryAt = monotonicNow() + _alarmPollMs;
+				_schedule(wireTopic, entry, _watchAlarmClock());
 			}
 			return;
 		}
@@ -441,7 +466,6 @@ async function _fireClaim(wireTopic, entry) {
 		attempt = claimed.attempt;
 	}
 	if (_pending.get(wireTopic) === entry) _pending.delete(wireTopic);
-	clearTimer(entry.timer);
 	_releaseTopic(wireTopic);
 
 	// Misfire policy: with `misfireMs` set, an alarm firing later than its
@@ -717,18 +741,17 @@ function _clearAlarmPoll() {
  * @internal
  */
 export function _resumeAlarms() {
-	for (const [wireTopic, entry] of _pending) {
-		clearTimer(entry.timer);
-		entry.timer = _schedule(wireTopic, entry, entry.earlyWake ? _EARLY_WAKE_MAX_DELAY_MS : _MAX_TIMER_DELAY_MS);
-	}
+	_stopAlarmClock();
+	if (_pending.size > 0) _rescheduleAlarms(_watchAlarmClock());
 	if (_alarmStore && typeof _alarmStore.due === 'function') {
 		_ensureAlarmPoll();
 	}
 }
 
-/** Stop the recovery poll on graceful shutdown. @internal */
+/** Stop the recovery poll and clock checks on graceful shutdown. @internal */
 export function _stopAlarmPoll() {
 	_clearAlarmPoll();
+	_stopAlarmClock();
 }
 
 /**
@@ -744,6 +767,7 @@ export function _resetAlarms() {
 	for (const e of _pending.values()) clearTimer(e.timer);
 	_pending.clear();
 	_clearAlarmPoll();
+	_stopAlarmClock();
 	_alarmPlatformWarnFired = false;
 	_alarmDueWarnFired = false;
 	_alarmUnresolvedWarned.clear();

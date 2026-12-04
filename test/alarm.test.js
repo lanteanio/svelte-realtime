@@ -5,7 +5,7 @@ import { memoryAlarmStore as memStore } from './helpers/alarm-store.js';
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { live, configureAlarm, _resetAlarms } from '../src/server.js';
-import { _bindAlarmCtx, _pollAlarms } from '../src/server/alarm.js';
+import { _bindAlarmCtx, _pollAlarms, _resumeAlarms, _stopAlarmPoll } from '../src/server/alarm.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { state, registry } from '../src/server/state.js';
 import { ALARM_STORE_MIN_EXTENSIONS_VERSION } from '../src/error-registry.js';
@@ -439,9 +439,17 @@ describe('live.alarm', () => {
 	describe('fire-time visibility (ctx.alarm) + misfire policy', () => {
 		function createFakeTimers() {
 			const timers = [];
+			const clockChecks = new Set();
 			return {
 				timers,
+				clockChecks,
+				checkClock() { for (const check of clockChecks) check(); },
 				env: {
+					setInterval(callback) {
+						if (callback.name === '_tickAlarmClock') clockChecks.add(callback);
+						return callback;
+					},
+					clearInterval(callback) { clockChecks.delete(callback); },
 					set(callback, delay) {
 						const timer = { callback, delay, cleared: false };
 						timers.push(timer);
@@ -486,106 +494,202 @@ describe('live.alarm', () => {
 			}
 		});
 
-		it.each(['memory', 'durable'])('transient backward clock step recovers within a short bounded interval (%s mode)', async (mode) => {
+		it.each(['memory', 'durable'])('retimes an early %s alarm after a transient backward clock step', async (mode) => {
 			const store = mode === 'durable' ? memStore() : null;
 			const claim = store ? vi.spyOn(store, 'claim') : null;
 			if (store) configureAlarm({ store });
-			const T = 10_000_000;
-			const at = T + 60_000;
-			let now = T;
-			const { timers, env } = createFakeTimers();
-			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
+			const origin = 10_000_000;
+			const at = origin + 60_000;
+			const step = 2 * 60 * 60 * 1000;
+			let wall = origin;
+			let elapsed = 0;
+			const { timers, env, checkClock, clockChecks } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => wall, monotonic: () => elapsed }, timers: env });
 			try {
 				const fire = vi.fn();
 				const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
 				_bindAlarmCtx(ctx, { wireTopic: 'room:transient-step', onAlarm: fire, misfireMs: 5_000 });
 				await ctx.setAlarm(at);
-				expect(timers).toHaveLength(1);
 				expect(timers[0].delay).toBe(60_000);
-				// Wall clock steps back two hours before the deadline; initial timer wakes at T+60s.
-				now = at - 2 * 60 * 60 * 1000;
+				expect(clockChecks.size).toBe(1);
+
+				elapsed = 60_000;
+				wall = at - step;
 				await timers.shift().callback();
 				expect(fire).not.toHaveBeenCalled();
 				if (claim) expect(claim).not.toHaveBeenCalled();
-				expect(timers).toHaveLength(1);
-				// Re-arm must be bounded (at most 1000 ms), NOT the 2-hour wall remainder.
-				expect(timers[0].delay).toBeGreaterThan(0);
-				expect(timers[0].delay).toBeLessThanOrEqual(1000);
-				// Another wake while still stepped back stays bounded.
-				now += timers[0].delay;
+				const rearmed = timers[0];
+				expect(rearmed.delay).toBe(step);
+
+				// A sustained step shares the clock check without per-alarm wakes.
+				elapsed += 1_000;
+				wall += 1_000;
+				checkClock();
+				expect(timers).toEqual([rearmed]);
+
+				elapsed += 1_000;
+				wall = at + 2_000;
+				checkClock();
+				expect(rearmed.cleared).toBe(true);
+				expect(timers[0].delay).toBe(0);
 				await timers.shift().callback();
-				expect(fire).not.toHaveBeenCalled();
-				if (claim) expect(claim).not.toHaveBeenCalled();
-				expect(timers).toHaveLength(1);
-				expect(timers[0].delay).toBeGreaterThan(0);
-				expect(timers[0].delay).toBeLessThanOrEqual(1000);
-				// Clock is corrected back before the misfire window elapses (at T+62s).
-				now = at + 2_000;
-				await timers.shift().callback();
-				expect(fire).toHaveBeenCalledTimes(1);
-				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at, firedAt: at + 2_000, lateMs: 2_000, recovered: false });
+				expect(fire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+					alarm: expect.objectContaining({ at, firedAt: at + 2_000, lateMs: 2_000, recovered: false })
+				}));
+				checkClock();
+				expect(clockChecks.size).toBe(0);
 				expect(timers).toHaveLength(0);
 			} finally {
+				_resetAlarms();
 				resetRuntimeEnv();
 			}
 		});
 
-		it('long-hop alarm (> 24.8 days) recovers promptly from a transient backward clock step at hop boundary', async () => {
-			const MAX_DELAY = 2147483647;
-			const T = 10_000_000;
-			const at = T + MAX_DELAY + 60_000;
-			let now = T;
-			const { timers, env } = createFakeTimers();
-			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
+		it.each(['memory', 'durable without recovery polling'])('retimes an alarm armed during a backward step (%s)', async (mode) => {
+			const store = mode === 'memory' ? null : memStore();
+			const claim = store ? vi.spyOn(store, 'claim') : null;
+			if (store) {
+				delete store.due;
+				configureAlarm({ store });
+			}
+			const origin = 10_000_000;
+			const at = origin + 60_000;
+			let wall = origin;
+			let elapsed = 0;
+			const { timers, env, checkClock, clockChecks } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => wall, monotonic: () => elapsed }, timers: env });
+			try {
+				// Arm an existing alarm so the brief step must be detected on arm,
+				// even though it ends before any periodic clock sample can see it.
+				await alarmCtx('room:future', () => {}).setAlarm(origin + 120_000);
+				const fire = vi.fn();
+				const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+				_bindAlarmCtx(ctx, { wireTopic: 'room:armed-during-step', onAlarm: fire, misfireMs: 5_000 });
+				elapsed = 5_000;
+				wall = origin + elapsed - 2 * 60 * 60 * 1000;
+				await ctx.setAlarm(at);
+				const original = timers.at(-1);
+				expect(original.delay).toBe(at - wall);
+				expect(clockChecks.size).toBe(1);
+
+				elapsed = 20_000;
+				wall = origin + elapsed;
+				checkClock();
+				expect(original.cleared).toBe(true);
+				const corrected = timers.find(timer => timer.delay === at - wall);
+				expect(corrected).toBeDefined();
+				if (claim) expect(claim).not.toHaveBeenCalled();
+
+				elapsed = 60_000;
+				wall = at;
+				// Even an obsolete callback with the same pending entry is inert.
+				await original.callback();
+				expect(fire).not.toHaveBeenCalled();
+				await corrected.callback();
+				expect(fire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+					alarm: expect.objectContaining({ at, firedAt: at, lateMs: 0, recovered: false })
+				}));
+				if (claim) expect(claim).toHaveBeenCalledOnce();
+			} finally {
+				_resetAlarms();
+				resetRuntimeEnv();
+			}
+		});
+
+		it('retimes a pending alarm on a forward step and reports its observed lateness', async () => {
+			let wall = 10_000_000;
+			let elapsed = 0;
+			const at = wall + 60_000;
+			const { timers, env, checkClock } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => wall, monotonic: () => elapsed }, timers: env });
 			try {
 				const fire = vi.fn();
-				const ctx = alarmCtx('room:long-hop-step', fire);
-				await ctx.setAlarm(at);
-				expect(timers).toHaveLength(1);
-				expect(timers[0].delay).toBe(MAX_DELAY);
-				// Wall clock steps back two hours before hop wakes at real T + MAX_DELAY.
-				now = T + MAX_DELAY - 2 * 60 * 60 * 1000;
+				await alarmCtx('room:clock-forward', fire).setAlarm(at);
+				const original = timers[0];
+				elapsed = 10_000;
+				wall = at + 2_000;
+				checkClock();
+				expect(original.cleared).toBe(true);
+				expect(timers[0].delay).toBe(0);
 				await timers.shift().callback();
-				expect(fire).not.toHaveBeenCalled();
-				expect(timers).toHaveLength(1);
-				expect(timers[0].delay).toBeGreaterThan(0);
-				expect(timers[0].delay).toBeLessThanOrEqual(1000);
-				// Clock recovers 10 seconds after hop boundary (still 50 seconds before at).
-				now = T + MAX_DELAY + 10_000;
-				await timers.shift().callback();
-				expect(fire).not.toHaveBeenCalled();
-				expect(timers).toHaveLength(1);
-				expect(timers[0].delay).toBe(50_000);
-				// Final fire runs on time at `at`.
-				now = at;
-				await timers.shift().callback();
-				expect(fire).toHaveBeenCalledTimes(1);
-				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at, firedAt: at, lateMs: 0, recovered: false });
+				expect(fire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+					alarm: expect.objectContaining({ at, firedAt: wall, lateMs: 2_000, recovered: false })
+				}));
 			} finally {
+				_resetAlarms();
 				resetRuntimeEnv();
 			}
 		});
 
-		it('timer path keeps observed dueAt when the wall clock steps back during durable claim', async () => {
+		it('keeps long hops after an early wake and a dev lifecycle resume', async () => {
+			const maxDelay = 2147483647;
+			const origin = 10_000_000;
+			const at = origin + 2 * maxDelay + 60_000;
+			let wall = origin;
+			let elapsed = 0;
+			const { timers, env, checkClock, clockChecks } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => wall, monotonic: () => elapsed }, timers: env });
+			try {
+				const fire = vi.fn();
+				await alarmCtx('room:long-hop-step', fire).setAlarm(at);
+				expect(timers[0].delay).toBe(maxDelay);
+				elapsed = maxDelay;
+				wall = origin + elapsed - 2 * 60 * 60 * 1000;
+				await timers.shift().callback();
+				expect(timers[0].delay).toBe(maxDelay);
+				expect(fire).not.toHaveBeenCalled();
+
+				_stopAlarmPoll();
+				expect(clockChecks.size).toBe(0);
+				_resumeAlarms();
+				expect(timers[0].delay).toBe(maxDelay);
+				expect(clockChecks.size).toBe(1);
+
+				elapsed += 10_000;
+				wall = origin + elapsed;
+				checkClock();
+				expect(timers[0].delay).toBe(maxDelay);
+				elapsed += maxDelay;
+				wall = origin + elapsed;
+				await timers.shift().callback();
+				expect(timers[0].delay).toBe(50_000);
+				wall = at;
+				await timers.shift().callback();
+				expect(fire).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+					alarm: expect.objectContaining({ at, firedAt: at, lateMs: 0, recovered: false })
+				}));
+			} finally {
+				_resetAlarms();
+				resetRuntimeEnv();
+			}
+		});
+
+		it('keeps the observed due time without rearming a claim already in flight', async () => {
 			const store = memStore();
 			const claimRow = store.claim.bind(store);
 			let now = 100;
-			vi.spyOn(store, 'claim').mockImplementationOnce((...args) => {
-				now = 95;
+			let elapsed = 0;
+			configureAlarm({ store });
+			const { timers, env, checkClock } = createFakeTimers();
+			setRuntimeEnv({ clock: { wallEpoch: () => now, monotonic: () => elapsed }, timers: env });
+			const claim = vi.spyOn(store, 'claim').mockImplementationOnce((...args) => {
+				now = 40;
+				checkClock();
 				return claimRow(...args);
 			});
-			configureAlarm({ store });
-			const { timers, env } = createFakeTimers();
-			setRuntimeEnv({ clock: { wallEpoch: () => now }, timers: env });
 			try {
 				const fire = vi.fn();
 				const ctx = alarmCtx('room:claim-step', fire);
 				await ctx.setAlarm(110);
 				now = 112;
+				elapsed = 12;
 				await timers.shift().callback();
+				expect(claim).toHaveBeenCalledOnce();
+				expect(timers).toHaveLength(0);
 				expect(fire).toHaveBeenCalledTimes(1);
 				expect(fire.mock.calls[0][0].alarm).toMatchObject({ at: 110, firedAt: 112, lateMs: 2, recovered: false });
 			} finally {
+				_resetAlarms();
 				resetRuntimeEnv();
 			}
 		});

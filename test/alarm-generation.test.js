@@ -6,6 +6,7 @@ import { _runShutdown, _resetLifecycle, inFlightCount } from '../src/server/life
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { memoryAlarmStore } from './helpers/alarm-store.js';
+import { installFakeRuntimeClock, releaseRuntimeClock } from './helpers/runtime-clock.js';
 
 function deferred() {
 	let resolve;
@@ -22,6 +23,7 @@ describe('durable alarm generations', () => {
 		_resetLifecycle();
 		vi.useFakeTimers();
 		vi.setSystemTime(10000);
+		installFakeRuntimeClock();
 		savedPlatform = state.cronPlatform;
 		state.cronPlatform = mockPlatform();
 		store = memoryAlarmStore();
@@ -37,6 +39,7 @@ describe('durable alarm generations', () => {
 		state.cronPlatform = savedPlatform;
 		registry.delete(meta.path);
 		_resetLifecycle();
+		releaseRuntimeClock();
 		vi.useRealTimers();
 	});
 

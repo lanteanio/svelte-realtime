@@ -12,7 +12,7 @@ function context(topic) {
 }
 beforeEach(() => {
 	_resetAlarms(); configureAlarm(null);
-	setRuntimeEnv({ clock: { wallEpoch: () => 1000 }, timers: { set: () => 0, clear: () => {}, setInterval: () => 0, clearInterval: () => {} } });
+	setRuntimeEnv({ clock: { wallEpoch: () => 1000, monotonic: () => 0 }, timers: { set: () => 0, clear: () => {}, setInterval: () => 0, clearInterval: () => {} } });
 });
 afterEach(() => { _resetAlarms(); configureAlarm(null); resetRuntimeEnv(); });
 
