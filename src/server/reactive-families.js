@@ -15,13 +15,14 @@ import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT
 // helpers stay in server.js (shared with live.stream and live.room); the
 // reactive families reach them through this, set at init (mirrors installSmooth).
 let _flagCell, _installFlagWatcher, _validateWindowSpec;
-let _leadingScopedLoaderChecks, _scopedStreamFilter, _hasNestedStream, _nestedStreamError;
+let _leadingScopedLoaderChecks, _scopedStreamFilter, _copyLoaderGate, _hasNestedStream, _nestedStreamError;
 export function installReactiveFamilies(seams) {
 	_flagCell = seams.flagCell;
 	_installFlagWatcher = seams.installFlagWatcher;
 	_validateWindowSpec = seams.validateWindowSpec;
 	_leadingScopedLoaderChecks = seams.leadingScopedLoaderChecks;
 	_scopedStreamFilter = seams.scopedStreamFilter;
+	_copyLoaderGate = seams.copyLoaderGate;
 	_hasNestedStream = seams.hasNestedStream;
 	_nestedStreamError = seams.nestedStreamError;
 }
@@ -215,6 +216,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		: fn;
 	if (typeof inner === 'function') {
 		const w = /** @type {any} */ (derivedFn);
+		_copyLoaderGate(w, inner);
 		delete w.__isRateLimited;
 		delete w.__rateLimitPath;
 		delete w.__isIdempotent;

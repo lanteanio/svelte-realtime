@@ -2197,10 +2197,13 @@ export namespace live {
 	 * or `FORBIDDEN` rather than learning the gate's verdict. Stacked
 	 * `live.gate()` wrappers compose and evaluate outer-to-inner with
 	 * short-circuiting so every declared gate must pass before subscribing.
+	 * Gates on `live.stream()` and `live.derived()` loaders apply to their
+	 * stream. Gates on room or multiplayer `init` apply to the data stream.
+	 * A gated callback registered as an RPC throws `VALIDATION`.
 	 *
 	 * @param predicate - Function checked before subscribing. Sync or async;
 	 *                    the framework awaits the return.
-	 * @param fn - The stream function to gate
+	 * @param fn - The stream, channel, aggregate, or stream loader to gate
 	 *
 	 * @example
 	 * ```js

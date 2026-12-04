@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { __register, __directCall, close, handleRpc, live, pipe } from '../src/server.js';
+import { __register, __directCall, close, handleRpc, live, pipe, LiveError } from '../src/server.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -102,5 +102,90 @@ describe('stacked live.gate() predicates', () => {
 		const pred = () => true;
 		const single = live.gate(pred, live.stream('gate:single', async () => []));
 		expect(/** @type {any} */ (single).__gatePredicate).toBe(pred);
+	});
+
+	it.each([
+		['stream', (topic, init) => live.stream(topic, init)],
+		['derived', (_topic, init) => live.derived([], init)]
+	])('runs gates inside leading scoped layers of a %s loader', async (kind, declare) => {
+		const route = 'gate/loader-' + kind;
+		const topic = 'gate:loader-' + kind;
+		const order = [];
+		const load = vi.fn(async () => [{ id: 1 }]);
+		const init = live.scoped(
+			() => { order.push('access'); return true; },
+			live.gate(
+				() => { order.push('outer'); return true; },
+				live.gate(() => { order.push('inner'); return false; }, load)
+			)
+		);
+		__register(route, declare(topic, init));
+
+		expect(await subscribe(route)).toMatchObject({ ok: true, data: null, gated: true });
+		expect(order).toEqual(['access', 'outer', 'inner']);
+		expect(load).not.toHaveBeenCalled();
+		expect(ws.getTopics()).toEqual([]);
+	});
+
+	it.each([
+		['room', live.room],
+		['multiplayer', live.multiplayer]
+	])('runs the guard before the %s init gate and skips its loader and joins on refusal', async (kind, declare) => {
+		const order = [];
+		const load = vi.fn(async () => [{ id: 1 }]);
+		const join = vi.fn();
+		const topic = 'gate:' + kind;
+		const route = 'gate/' + kind + '/__data';
+		const declaration = declare({
+			topic: () => topic,
+			guard: () => { order.push('guard'); },
+			init: live.gate(ctx => { order.push('gate'); return ctx.user.role === 'allowed'; }, load),
+			onJoin: join
+		});
+		__register(route, declaration.__dataStream);
+
+		expect(await subscribe(route)).toMatchObject({ ok: true, data: null, gated: true });
+		expect(ws.getTopics()).toEqual([]);
+		expect(order).toEqual(['guard', 'gate']);
+		expect(load).not.toHaveBeenCalled();
+		expect(join).not.toHaveBeenCalled();
+
+		ws.getUserData().role = 'allowed';
+		expect(await subscribe(route)).toMatchObject({ topic, data: [{ id: 1 }] });
+		expect(ws.isSubscribed(topic)).toBe(true);
+		expect(order).toEqual(['guard', 'gate', 'guard', 'gate']);
+		expect(load).toHaveBeenCalledTimes(1);
+		expect(join).toHaveBeenCalledTimes(1);
+
+		order.length = 0;
+		expect(await __directCall(route, [], platform, { user: { id: 'm', role: 'member' } })).toBeNull();
+		expect(order).toEqual(['guard', 'gate']);
+		expect(load).toHaveBeenCalledTimes(1);
+		expect(join).toHaveBeenCalledTimes(1);
+	});
+
+	it('refuses to register a loader gate as an RPC, including through other wrappers', () => {
+		const init = live.gate(() => true, async () => []);
+		const register = fn => () => __register('gate/rpc', fn);
+		for (const attempt of [register(init), register(live.scoped(() => true, init))]) {
+			expect(attempt).toThrow(LiveError);
+			expect(attempt).toThrow('[REALTIME-ERR-GATE-REQUIRES-STREAM]');
+		}
+	});
+
+	it('refuses a gate around the room namespace at declaration', () => {
+		const room = live.room({ topic: () => 'gate:room-namespace', init: async () => [] });
+		expect(() => live.gate(() => true, room)).toThrow('[REALTIME-ERR-GATE-REQUIRES-STREAM]');
+	});
+
+	it('refuses a gated RPC when its lazy handler resolves', async () => {
+		const handler = vi.fn(async () => []);
+		const gated = live.gate(() => true, handler);
+		const load = Object.assign(async () => live.public(gated), { __lazy: true });
+		__register('gate/lazy-rpc', load);
+
+		await expect(__directCall('gate/lazy-rpc', [], platform, { user: { id: 'u1' } }))
+			.rejects.toMatchObject({ code: 'VALIDATION', message: expect.stringContaining('[REALTIME-ERR-GATE-REQUIRES-STREAM]') });
+		expect(handler).not.toHaveBeenCalled();
 	});
 });

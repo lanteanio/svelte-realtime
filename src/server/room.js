@@ -26,12 +26,13 @@ const _NAMESPACE_MEMBERS = new Set(['data', 'presence', 'cursors', 'owner', 'roo
 // path writes _rollingBack and the room onUnsubscribe reads it. Set at init
 // (mirrors installSmooth).
 let _callTopicFn, _isRollingBack;
-let _leadingScopedLoaderChecks, _scopedStreamFilter, _hasNestedStream, _nestedStreamError;
+let _leadingScopedLoaderChecks, _scopedStreamFilter, _copyLoaderGate, _hasNestedStream, _nestedStreamError;
 export function installRoom(seams) {
 	_callTopicFn = seams.callTopicFn;
 	_isRollingBack = seams.isRollingBack;
 	_leadingScopedLoaderChecks = seams.leadingScopedLoaderChecks;
 	_scopedStreamFilter = seams.scopedStreamFilter;
+	_copyLoaderGate = seams.copyLoaderGate;
 	_hasNestedStream = seams.hasNestedStream;
 	_nestedStreamError = seams.nestedStreamError;
 }
@@ -644,6 +645,7 @@ export const _roomRegister = function room(config) {
 	} else if (roomGuardFilter) {
 		/** @type {any} */ (dataStream).__streamFilter = roomGuardFilter;
 	}
+	_copyLoaderGate(dataStream, initFn);
 	// Expose initFn on roomInit after stream registration so wrapper path
 	// propagation (__idempotencyPath, __rateLimitPath) and breaker checks see it.
 	/** @type {any} */ (roomInit).__wrappedFn = initFn;

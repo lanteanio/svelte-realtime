@@ -35,6 +35,7 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	SMOOTH_DRAIN: 'REALTIME-ERR-SMOOTH-DRAIN',
 	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX',
 	NESTED_STREAM_LOADER: 'REALTIME-ERR-NESTED-STREAM-LOADER',
+	GATE_REQUIRES_STREAM: 'REALTIME-ERR-GATE-REQUIRES-STREAM',
 	SCOPED_BELOW_WRAPPER: 'REALTIME-ERR-SCOPED-BELOW-WRAPPER'
 });
 
@@ -156,6 +157,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server.js', 'src/server/reactive-families.js', 'src/server/room.js']),
 		anchor: 'realtime-err-nested-stream-loader',
 		help: 'docs/errors.md#realtime-err-nested-stream-loader'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.GATE_REQUIRES_STREAM,
+		code: 'VALIDATION',
+		event: 'stream.declaration.gate-without-stream',
+		messagePrefix: '[svelte-realtime] live.gate() requires a stream entry point',
+		cause: 'A conditional gate wraps a non-function declaration, or a registered handler contains a live.gate layer but has no stream metadata.',
+		consequence: 'The declaration or registration throws instead of exposing a handler without its gate.',
+		automaticRecovery: 'Correct the declaration and reload the module.',
+		nextAction: 'Wrap a stream or channel, or use the gated loader in live.stream(), live.derived(), or a room or multiplayer init. Use live.scoped() for RPC authorization and the room guard for room-wide authorization.',
+		sources: Object.freeze(['src/server.js']),
+		anchor: 'realtime-err-gate-requires-stream',
+		help: 'docs/errors.md#realtime-err-gate-requires-stream'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.SCOPED_BELOW_WRAPPER,

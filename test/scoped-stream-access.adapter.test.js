@@ -956,7 +956,6 @@ describe('nested stream as a live.stream loader', () => {
 		['a live.smooth export object', () => api.live.smooth({ topic: 'sm-' + nextId++, initial: () => ({}), apply: (s) => s })],
 		['live.validated around a live.room object', () => api.live.validated(permissive, api.live.room({ topic: () => 'rv-' + nextId++, init: loader }))],
 		['live.rateLimit around a live.room object', () => api.live.rateLimit({ points: 5, window: 60000 }, api.live.room({ topic: () => 'rrl-' + nextId++, init: loader }))],
-		['live.gate around a live.room object', () => api.live.gate(() => true, api.live.room({ topic: () => 'rg-' + nextId++, init: loader }))],
 		['pipe around a live.room object', () => api.pipe(api.live.room({ topic: () => 'rp-' + nextId++, init: loader }))],
 		['live.breaker around a live.room object', () => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.room({ topic: () => 'rb-' + nextId++, init: loader }))],
 		['a __lazy registry wrapper', () => Object.assign(async () => api.live.stream('lazy-' + nextId++, loader), { __lazy: true })],

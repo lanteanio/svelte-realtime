@@ -1473,6 +1473,7 @@ function _propagateWrapperPath(fn, path) {
  * @param {string} [modulePath] - Explicit module path for guard resolution (used by room sub-handlers)
  */
 export function __register(path, fn, modulePath) {
+	if (!/** @type {any} */ (fn).__lazy) _assertGateRoute(fn);
 	state.registrationRevision++;
 	if (/** @type {any} */ (fn).__lazy) _keepLoaded(registry.get(path), fn);
 	registry.set(path, fn);
@@ -1541,6 +1542,7 @@ async function _resolveRegistryEntry(path) {
 		registry.delete(path);
 		return null;
 	}
+	_assertGateRoute(fn);
 	registry.set(path, fn);
 	/** @type {any} */ (fn).__modulePath = hint || path.substring(0, path.lastIndexOf('/'));
 	_propagateWrapperPath(fn, path);
@@ -2020,6 +2022,7 @@ live.stream = function stream(topic, initFn, options) {
 		// wrapper: registration stamps the path through `__wrappedFn` onto the
 		// loader that actually reads it.
 		const w = /** @type {any} */ (initFn);
+		_copyLoaderGate(w, loader);
 		delete w.__isRateLimited;
 		delete w.__rateLimitPath;
 		delete w.__isIdempotent;
@@ -2836,6 +2839,7 @@ installReactiveFamilies({
 	validateWindowSpec: _validateWindowSpec,
 	leadingScopedLoaderChecks: _leadingScopedLoaderChecks,
 	scopedStreamFilter: _scopedStreamFilter,
+	copyLoaderGate: _copyLoaderGate,
 	hasNestedStream: _hasNestedStream,
 	nestedStreamError: _nestedStreamError
 });
@@ -3785,21 +3789,23 @@ export function _resetAggregates() {
  * @returns {Function}
  */
 live.gate = function gate(predicate, fn) {
+	if (typeof fn !== 'function') throw _gateRequiresStream();
+	if (typeof predicate !== 'function') {
+		throw new TypeError('[svelte-realtime] live.gate(predicate, fn) requires a predicate function');
+	}
 	const wrapper = async function gatedWrapper(ctx, ...args) {
 		return fn(ctx, ...args);
 	};
 
 	_copyStreamMeta(wrapper, fn);
-	const prior = /** @type {any} */ (fn).__isGated && typeof (/** @type {any} */ (fn).__gatePredicate) === 'function'
-		? /** @type {any} */ (fn).__gatePredicate
-		: null;
-	/** @type {any} */ (wrapper).__isGated = true;
-	/** @type {any} */ (wrapper).__gatePredicate = prior
+	/** @type {any} */ (wrapper).__isLive = true;
+	const prior = _streamGatePredicate(fn);
+	_setStreamGate(wrapper, prior
 		? async function composedGatePredicate(ctx, ...args) {
 			if (!(await predicate(ctx, ...args))) return false;
 			return Boolean(await prior(ctx, ...args));
 		}
-		: predicate;
+		: predicate);
 	// Registration walks this chain to stamp the path onto rate-limit and
 	// idempotency wrappers inside the gated function.
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
@@ -3814,6 +3820,44 @@ live.gate = function gate(predicate, fn) {
 
 	return wrapper;
 };
+
+// The first gate found already includes its inner gates. Looking through
+// loader wrappers also finds gates whose metadata was not copied onto them.
+/** @param {any} fn @returns {Function | null} */
+function _streamGatePredicate(fn) {
+	const seen = new Set();
+	for (let layer = fn; typeof layer === 'function' && !seen.has(layer); layer = layer.__wrappedFn) {
+		seen.add(layer);
+		if (layer.__isGated && typeof layer.__gatePredicate === 'function') return layer.__gatePredicate;
+	}
+	return null;
+}
+
+/** @param {any} fn @param {Function | null} predicate */
+function _setStreamGate(fn, predicate) {
+	if (!predicate) return;
+	fn.__isGated = true;
+	fn.__gatePredicate = predicate;
+}
+
+/** @param {Function} target @param {Function} loader */
+function _copyLoaderGate(target, loader) {
+	_setStreamGate(target, _streamGatePredicate(loader));
+}
+
+function _gateRequiresStream() {
+	return new LiveError(
+		realtimeErrorCode(REALTIME_ERROR_IDS.GATE_REQUIRES_STREAM),
+		realtimeErrorMessage(REALTIME_ERROR_IDS.GATE_REQUIRES_STREAM)
+	);
+}
+
+/** @param {any} fn */
+function _assertGateRoute(fn) {
+	if (!fn.__isStream && !(fn.__isAggregate && fn.__windowStreams) && _streamGatePredicate(fn)) {
+		throw _gateRequiresStream();
+	}
+}
 
 /**
  * Wrap a live function with an authorization predicate. Throws when the
@@ -4594,6 +4638,7 @@ installRoom({
 	isRollingBack: _isRollingBack,
 	leadingScopedLoaderChecks: _leadingScopedLoaderChecks,
 	scopedStreamFilter: _scopedStreamFilter,
+	copyLoaderGate: _copyLoaderGate,
 	hasNestedStream: _hasNestedStream,
 	nestedStreamError: _nestedStreamError
 });
