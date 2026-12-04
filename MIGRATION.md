@@ -392,14 +392,15 @@ Both `onJsonMessage` and `onUnhandled` can be set together for mixed JSON / bina
 
 ```js
 // hooks.ws.js
-import { setCronPlatform, live, message, close, unsubscribe } from 'svelte-realtime/server';
+import { live, realtime } from 'svelte-realtime/server';
 
-export function init({ platform }) {
-  setCronPlatform(platform);
+const hooks = realtime();
+export function init(ctx) {
   live.configurePush({ remoteRegistry: registry });
+  return hooks.init(ctx);
 }
 
-export { message, close, unsubscribe };
+export const { open, message, close, unsubscribe, shutdown } = hooks;
 ```
 
 Requires `svelte-adapter-uws@^0.5.0`. The legacy `open(ws, platform)` call site continues to work as a fallback.

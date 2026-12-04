@@ -175,4 +175,28 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 		expect(plainProtoReads).toBe(plainProtoAfterInit);
 		expect(plainOwnDescReads).toBe(plainOwnAfterInit);
 	});
+
+	it('retries observing a dev platform after a transient wrapper failure', async () => {
+		const lifecycle = await import('../src/server/lifecycle.js');
+		const previous = {};
+		const current = {};
+		vi.stubGlobal('__uws_dev_platform', undefined);
+		try {
+			lifecycle._activateLifecyclePlatform(previous);
+			vi.stubGlobal('__uws_dev_platform', current);
+			let available = false;
+			let reads = 0;
+			const connection = new Proxy(Object.create(current), {
+				getPrototypeOf(target) {
+					if (++reads > 1 && !available) throw new Error('platform view is initializing');
+					return Reflect.getPrototypeOf(target);
+				}
+			});
+			lifecycle._observeLifecyclePlatform(connection);
+			expect(lifecycle._isRetiredLifecyclePlatform(previous)).toBe(false);
+			available = true;
+			lifecycle._observeLifecyclePlatform(connection);
+			expect(lifecycle._isRetiredLifecyclePlatform(previous)).toBe(true);
+		} finally { vi.unstubAllGlobals(); }
+	});
 });

@@ -4896,7 +4896,8 @@ export class LiveError extends Error {
  *
  * @example
  * ```js
- * export { close, unsubscribe } from 'svelte-realtime/server';
+ * import { handleRpc, realtime } from 'svelte-realtime/server';
+ * export const { init, open, close, unsubscribe, shutdown } = realtime();
  * export function message(ws, { data, platform }) {
  *   if (handleRpc(ws, data, platform)) return;
  *   // custom non-RPC handling here
@@ -4914,11 +4915,12 @@ export function handleRpc(
  * Ready-made message hook for zero-config RPC routing.
  *
  * Signature matches the adapter's `message` hook exactly.
- * Just re-export it from your `hooks.ws.js`.
+ * Wire it with `init` so strict subscribe authorization starts before connections open.
  *
  * @example
  * ```js
- * export { message, close, unsubscribe } from 'svelte-realtime/server';
+ * import { realtime } from 'svelte-realtime/server';
+ * export const { init, open, message, close, unsubscribe, shutdown } = realtime();
  * ```
  */
 export function message(
@@ -4931,7 +4933,8 @@ export function message(
  *
  * @example
  * ```js
- * export { close, unsubscribe } from 'svelte-realtime/server';
+ * import { createMessage, realtime } from 'svelte-realtime/server';
+ * export const { init, open, close, unsubscribe, shutdown } = realtime();
  * export const message = createMessage({
  *   platform: (p) => bus.wrap(p),
  *   async beforeExecute(ws, rpcPath) {

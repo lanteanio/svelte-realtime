@@ -619,7 +619,8 @@ export function _checkHooksFile(root, liveDir, dir) {
 			`[svelte-realtime] Found live modules in ${dir}/ but no src/hooks.ws.js - ` +
 			`WebSocket RPC will not work without it.\n` +
 			`  Create src/hooks.ws.js with at minimum:\n` +
-			`    export { message, close, unsubscribe } from 'svelte-realtime/server';\n` +
+			`    import { realtime } from 'svelte-realtime/server';\n` +
+			`    export const { init, open, message, close, unsubscribe, shutdown } = realtime();\n` +
 			`    export function upgrade() { return {}; }\n` +
 			`  See: https://svti.me/hooks`
 		);
@@ -643,6 +644,8 @@ export function _checkHooksFile(root, liveDir, dir) {
 		return;
 	}
 	const missing = ['unsubscribe', 'close'].filter(handler => !exports.has(handler));
+	const armWarning = ['init', 'open', 'subscribe'].some(handler => exports.has(handler)) ? '' :
+		`  Export init from realtime() to arm strict wire-subscribe authorization before clients connect.\n`;
 	if (missing.length) {
 		const consequences = missing.map(handler => handler === 'unsubscribe'
 			? 'Without unsubscribe, stream bookkeeping stays until the socket closes.'
@@ -651,7 +654,10 @@ export function _checkHooksFile(root, liveDir, dir) {
 			`[svelte-realtime] ${name} exports message but is missing ${missing.join(' and ')}.\n` +
 			`  ${consequences.join(' ')}\n` +
 			`  Add: export { ${missing.join(', ')} } from 'svelte-realtime/server';\n` +
+			armWarning +
 			`  See: https://svti.me/hooks`
 		);
+	} else if (armWarning) {
+		console.warn(`[svelte-realtime] ${name} exports message without init, open or subscribe.\n${armWarning}  See: https://svti.me/hooks`);
 	}
 }

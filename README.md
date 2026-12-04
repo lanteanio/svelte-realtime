@@ -2248,7 +2248,7 @@ A tenant-scoped wire topic is `@t/<tenantId>/<topic>`, and the tenant id is a pl
 
 This is on by default when you export `realtime()` (or a room's `.hooks`) and needs no configuration. realtime's own client never sends a raw subscribe frame for a stream topic (it attaches server-resolved topics without one), so there is no behavior change and no extra wire traffic. The same gate protects **room guards** and any per-topic authorization, not just tenancy.
 
-Exporting `init` from `realtime()` (or a room's `.hooks`) arms strict mode at startup and fails startup closed if the installed `svelte-adapter-uws` cannot confirm strict support; exporting `open`, `subscribe`, or `subscribeBatch` arms strict mode before any RPC arrives. If an app omits `init`, `open`, and `subscribe` (wiring only `message`, `close`, `unsubscribe`, or manual `handleRpc`), nothing arms the gate until **the first frame a message hook handles on that worker** - a raw WebSocket subscribe frame accepted before that first message on a fresh worker is kept even after a later message arms the gate. On `open`, `subscribe`, `subscribeBatch`, the message hooks, and `handleRpc`, if strict mode cannot be confirmed on an unarmed socket, the connection is closed with code `1011` and `wire-subscribe.unavailable` is logged once per platform owner or socket. Upgrade the adapter, or opt out with `realtime({ authorizeWireSubscribe: false })` **only** if your hybrid app deliberately uses raw client-initiated adapter subscriptions and accepts responsibility for authorizing every one of them itself.
+Export `init` from `realtime()` or a room's `.hooks` to arm strict mode before workers accept connections. Startup fails if the adapter cannot confirm strict support. With no `init`, exporting `open` arms strict mode as connections open. The `subscribe` and `subscribeBatch` hooks can arm on the first subscription attempt and refuse admission without a prior grant in that turn. `message` and `handleRpc` only arm when invoked. On an unarmed socket, a hook that cannot confirm strict mode closes the connection with code `1011` and emits `wire-subscribe.unavailable` once per platform owner or socket. Use `realtime({ authorizeWireSubscribe: false })` only when your hybrid app owns authorization for every raw client-initiated adapter subscription.
 
 ---
 
@@ -2583,7 +2583,7 @@ For multi-instance deploys, wire the connection registry from `svelte-adapter-uw
 
 ```js
 // hooks.ws.js
-import { live } from 'svelte-realtime/server';
+import { live, realtime } from 'svelte-realtime/server';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
 
@@ -2592,10 +2592,9 @@ const registry = createConnectionRegistry(redis, {
   identify: (ws) => ws.getUserData()?.userId
 });
 
-export function init({ platform }) {
-  // Tell live.push to fall back to the registry for cross-instance lookups.
-  live.configurePush({ remoteRegistry: registry });
-}
+const hooks = realtime();
+export const { message, unsubscribe, shutdown } = hooks;
+export function init(ctx) { live.configurePush({ remoteRegistry: registry }); return hooks.init(ctx); }
 
 // Wire the registry's own connection hooks (NOT pushHooks.* in this mode --
 // the registry tracks ownership in Redis and short-circuits same-instance

@@ -64,6 +64,31 @@ let _retiredDevPlatforms = new WeakMap();
 let _knownViteOwners = new WeakSet();
 /** Dev link from a transformed platform wrapper (e.g. bus.wrap(p)) to its raw source. */
 let _platformOrigin = new WeakMap();
+/**
+ * Bumped whenever a dev verdict of _observeLifecyclePlatform or
+ * _isRetiredLifecyclePlatform can change for a platform already judged, and
+ * when globalThis.__uws_dev_platform is replaced. The message hooks ask both
+ * on every frame; a platform judged at the current revision skips the
+ * prototype-chain walks.
+ */
+let _verdictRevision = 0;
+/** @type {any} the Vite global platform the current revision was taken with. */
+let _verdictGlobal;
+/** @type {WeakMap<object, number>} revision at which a platform was observed. */
+let _observedAt = new WeakMap();
+/** @type {WeakMap<object, number>} revision at which a platform was judged not retired. */
+let _liveAt = new WeakMap();
+/** Platforms some _platformOrigin link resolves to. */
+let _originTargets = new WeakSet();
+
+function _currentVerdictRevision() {
+	const current = globalThis.__uws_dev_platform;
+	if (current !== _verdictGlobal) {
+		_verdictGlobal = current;
+		_verdictRevision++;
+	}
+	return _verdictRevision;
+}
 
 const _MAX_PROTO_HOPS = 16;
 
@@ -116,14 +141,25 @@ function _hasKnownViteOwnerInProtoChain(obj) {
 export function _beginLifecycleGeneration() {
 	if (!_IS_DEV) return 0;
 	const current = globalThis.__uws_dev_platform;
-	if (_isObj(current)) _knownViteOwners.add(current);
+	if (_isObj(current) && !_knownViteOwners.has(current)) {
+		_knownViteOwners.add(current);
+		_verdictRevision++;
+	}
 	return ++_lifecycleGeneration;
 }
 
 /** Link a transformed platform wrapper (e.g. createMessage({ platform })) to its raw source in dev. */
 export function _linkLifecyclePlatform(derived, source) {
 	if (!_IS_DEV || !_isObj(derived) || !_isObj(source) || derived === source) return;
-	_platformOrigin.set(derived, _resolveOrigin(source));
+	const origin = _resolveOrigin(source);
+	const previous = _platformOrigin.get(derived);
+	if (previous === origin) return;
+	_platformOrigin.set(derived, origin);
+	_originTargets.add(origin);
+	// A transform that returns a fresh wrapper per frame links an object no
+	// verdict was taken for and no other link resolves through, which leaves
+	// every verdict held standing.
+	if (previous !== undefined || _originTargets.has(derived) || _liveAt.has(derived) || _observedAt.has(derived)) _verdictRevision++;
 }
 
 /** The Vite adapter inherits its WebSocket and HTTP request platforms from
@@ -133,31 +169,37 @@ export function _linkLifecyclePlatform(derived, source) {
  */
 function currentViteOwner(platform) {
 	if (!_isObj(platform)) return null;
-	const current = globalThis.__uws_dev_platform;
-	if (!_isObj(current)) return null;
 	try {
-		const base = _resolveOrigin(platform);
-		return _inProtoChain(base, current) ? current : null;
+		return _viteOwnerForBase(_resolveOrigin(platform));
 	} catch {
 		return null;
 	}
 }
 
+function _viteOwnerForBase(base) {
+	const current = globalThis.__uws_dev_platform;
+	return _isObj(current) && _inProtoChain(base, current) ? current : null;
+}
+
 /** @param {any} platform */
 export function _isRetiredLifecyclePlatform(platform) {
 	if (!_IS_DEV || !_isObj(platform)) return false;
+	const revision = _currentVerdictRevision();
+	if (_liveAt.get(platform) === revision) return false;
 	try {
-		const base = _resolveOrigin(platform);
-		if (_hasRetiredInProtoChain(base)) return true;
-		const current = globalThis.__uws_dev_platform;
-		if (!_isObj(current) || _inProtoChain(base, current)) return false;
-		// Only a previously observed Vite global owner (never an arbitrary wrapper
-		// forwarding processId) is considered retired when superseded by a newer
-		// globalThis.__uws_dev_platform.
-		return _hasKnownViteOwnerInProtoChain(base);
+		if (_isRetiredBase(_resolveOrigin(platform))) return true;
 	} catch {
 		return false;
 	}
+	_liveAt.set(platform, revision);
+	return false;
+}
+
+function _isRetiredBase(base) {
+	if (_hasRetiredInProtoChain(base)) return true;
+	const current = globalThis.__uws_dev_platform;
+	// Only a previously observed Vite global owner is retired on rotation.
+	return _isObj(current) && !_inProtoChain(base, current) && _hasKnownViteOwnerInProtoChain(base);
 }
 
 /**
@@ -188,7 +230,10 @@ export function _isRetiredLifecycleInit(platform, generation = 0) {
 			const supersededByRotation = !distinctServer && (_devPlatform !== null || _shutdownPlatform !== null);
 			const supersededByActiveGen = generation > 0 && _activeGeneration > 0 && generation < _activeGeneration;
 			if (supersededByRotation || supersededByActiveGen) {
-				if (!_retiredDevPlatforms.has(base)) _retiredDevPlatforms.set(base, null);
+				if (!_retiredDevPlatforms.has(base)) {
+					_retiredDevPlatforms.set(base, null);
+					_verdictRevision++;
+				}
 				return true;
 			}
 			return false;
@@ -197,7 +242,10 @@ export function _isRetiredLifecycleInit(platform, generation = 0) {
 		// rotated/retired reload (e.g. two realtime() calls sharing one platform).
 		if (_devPlatform !== null && _inProtoChain(base, _devPlatform)) return false;
 		if (generation > 0 && _activeGeneration > 0 && generation < _activeGeneration) {
-			if (!_retiredDevPlatforms.has(base)) _retiredDevPlatforms.set(base, null);
+			if (!_retiredDevPlatforms.has(base)) {
+				_retiredDevPlatforms.set(base, null);
+				_verdictRevision++;
+			}
 			return true;
 		}
 	} catch {
@@ -213,10 +261,22 @@ export function _isRetiredLifecycleInit(platform, generation = 0) {
 export function _activateLifecyclePlatform(platform, generation = 0) {
 	if (!_IS_DEV) return;
 	const current = globalThis.__uws_dev_platform;
-	if (_isObj(current)) _knownViteOwners.add(current);
+	if (_isObj(current) && !_knownViteOwners.has(current)) {
+		_knownViteOwners.add(current);
+		_verdictRevision++;
+	}
 	platform = currentViteOwner(platform) ?? platform;
 	if (generation > _activeGeneration) _activeGeneration = generation;
 	if (platform === _devPlatform) return;
+	_verdictRevision++;
+	_activateDevPlatform(platform);
+	// Judge the new instance once here, so the first frames it serves find
+	// the verdict instead of walking its prototype chain.
+	_isRetiredLifecyclePlatform(platform);
+}
+
+/** @param {object} platform */
+function _activateDevPlatform(platform) {
 	const previous = _devPlatform ?? _shutdownPlatform;
 	if (previous !== null && previous !== platform) {
 		const drained = _shutdownPromise !== null;
@@ -265,14 +325,20 @@ function observeRequestPlatform(platform) {
  */
 export function _observeLifecyclePlatform(platform) {
 	if (!_IS_DEV || !_isObj(platform)) return;
+	if (_observedAt.get(platform) === _currentVerdictRevision()) return;
 	try {
 		const base = _resolveOrigin(platform);
-		if (_devPlatform && _inProtoChain(base, _devPlatform)) return;
-		if (_isRetiredLifecyclePlatform(base)) return;
-		observeRequestPlatform(base);
+		if (!(_devPlatform && _inProtoChain(base, _devPlatform)) && !_isRetiredBase(base)) {
+			const owner = _viteOwnerForBase(base);
+			if (owner && owner !== _devPlatform) _activateLifecyclePlatform(owner);
+		}
 	} catch {
 		// Ignore exotic platform wrappers whose traps throw.
+		return;
 	}
+	// Observing again at the same revision would find the same owner and do
+	// nothing; an activation above has already moved the revision.
+	_observedAt.set(platform, _currentVerdictRevision());
 }
 
 /** @param {object} [platform] @returns {boolean} whether this work is draining. */
@@ -372,6 +438,7 @@ export function _runShutdown(ctx, generation = 0) {
 			if (!retired) {
 				retired = _drainInFlight(0);
 				_retiredDevPlatforms.set(platform, retired);
+				_verdictRevision++;
 			}
 			return retired;
 		}
@@ -479,6 +546,10 @@ export function _resetLifecycle() {
 	_retiredDevPlatforms = new WeakMap();
 	_knownViteOwners = new WeakSet();
 	_platformOrigin = new WeakMap();
+	_observedAt = new WeakMap();
+	_liveAt = new WeakMap();
+	_originTargets = new WeakSet();
+	_verdictRevision++;
 	_shuttingDown = false;
 	_inFlight = 0;
 	_handlers = [];

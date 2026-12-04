@@ -814,15 +814,26 @@ describe('hooks.ws.js detection', () => {
 	});
 
 	it.each([
-		"export { message, close, unsubscribe } from 'svelte-realtime/server';",
-		"export const { message, close, unsubscribe } = realtime();",
-		"export { handler as message, closed as close, left as 'unsubscribe' } from './handlers';",
-		"export function message() {} export function close() {} export function unsubscribe() {}",
+		"export const { init, message, close, unsubscribe } = realtime();",
+		"export const { open, message, close, unsubscribe } = realtime();",
+		"export { arm as subscribe, handler as message, closed as close, left as 'unsubscribe' } from './handlers';",
+		"export function init() {} export function message() {} export function close() {} export function unsubscribe() {}",
 		"export * from './handlers';"
 	])('accepts complete or statically unknown cleanup exports', source => {
 		setup({ 'counter.js': 'export const counter = live.stream("count", () => 0);' });
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.mjs'), source);
 		expect(captureWarns(() => createPlugin().buildStart()).filter(warning => warning.includes('hooks.ws'))).toEqual([]);
+	});
+
+	it.each([
+		"export { message, close, unsubscribe } from 'svelte-realtime/server';",
+		"export { message, close, unsubscribe } from 'svelte-realtime/server'; export type { init } from './types';"
+	])('warns when message and cleanup are exported without an arming hook', source => {
+		setup({ 'counter.js': 'export const counter = live.stream("count", () => 0);' });
+		writeFileSync(resolve(testRoot, 'src/hooks.ws.ts'), source);
+		const warnings = captureWarns(() => createPlugin().buildStart()).filter(warning => warning.includes('hooks.ws'));
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain('Export init from realtime() to arm strict wire-subscribe authorization');
 	});
 
 	it.each([
@@ -863,6 +874,7 @@ describe('hooks.ws.js detection', () => {
 		const template = cli.match(/const UPGRADE_HOOK_SCAFFOLD = (`[\s\S]*?`);/);
 		expect(template).not.toBeNull();
 		const hook = new Function('renderScaffoldAuthWarningStatement', `return ${template[1]}`)(renderScaffoldAuthWarningStatement);
+		expect(hook).toContain('export const { init, open, message, close, unsubscribe, shutdown } = realtime();');
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.ts'), hook);
 		const warns = captureWarns(() => createPlugin().buildStart());
 		expect(warns.some(w => w.includes('hooks.ws'))).toBe(false);
@@ -925,7 +937,8 @@ export const send = live(async (ctx, text) => {});
 		});
 		mkdirSync(resolve(testRoot, 'src'), { recursive: true });
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.js'), `
-export { message, close, unsubscribe } from 'svelte-realtime/server';
+import { realtime } from 'svelte-realtime/server';
+export const { init, message, close, unsubscribe } = realtime();
 export function upgrade() { return {}; }
 `);
 
@@ -950,7 +963,8 @@ export const send = live(async (ctx, text) => {});
 		});
 		mkdirSync(resolve(testRoot, 'src'), { recursive: true });
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.ts'), `
-export { message, close, unsubscribe } from 'svelte-realtime/server';
+import { realtime } from 'svelte-realtime/server';
+export const { init, message, close, unsubscribe } = realtime();
 export function upgrade() { return {}; }
 `);
 
@@ -1052,8 +1066,8 @@ export const send = live(async (ctx, text) => {});
 		});
 		mkdirSync(resolve(testRoot, 'src'), { recursive: true });
 		writeFileSync(resolve(testRoot, 'src/hooks.ws.js'), `
-import { createMessage } from 'svelte-realtime/server';
-export { close, unsubscribe } from 'svelte-realtime/server';
+import { createMessage, realtime } from 'svelte-realtime/server';
+export const { init, close, unsubscribe } = realtime();
 export const message = createMessage({ onError: console.error });
 export function upgrade() { return {}; }
 `);

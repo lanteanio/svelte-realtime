@@ -5537,21 +5537,16 @@ export function _resetManualPlatformCallbackWarn() {
  * @example
  * ```js
  * // hooks.ws.js (Layer 1 / expert wiring)
- * import { setBus, setCronPlatform, _activateDerived, configureCron } from 'svelte-realtime/server';
+ * import { realtime } from 'svelte-realtime/server';
  * import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
  * import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
  * import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
  *
  * const redis = createRedisClient();
  * const bus = createPubSubBus(redis);
- * setBus(bus);
- * configureCron({ leader: createLeader(redis).isLeader });
- *
- * export { message, close, unsubscribe } from 'svelte-realtime/server';
- * export function init({ platform }) {
- *   setCronPlatform(platform);
- *   _activateDerived(platform);
- * }
+ * export const { init, open, message, close, unsubscribe, shutdown } = realtime({
+ *   bus, leader: createLeader(redis).isLeader
+ * });
  * ```
  */
 export function setBus(bus) {

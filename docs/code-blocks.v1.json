@@ -1292,7 +1292,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "e50bc6a93b9ac7877f261b426e14765e3356508fb7e6511eba724c8cd32a0dd9",
+			"fingerprint": "98fd4985b3b0605c2abd54542450bbce09146482a0b151c37a09655fd0b5236a",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Server-initiated push > Cluster routing",
