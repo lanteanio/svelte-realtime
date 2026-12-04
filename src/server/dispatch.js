@@ -380,10 +380,10 @@ const _smoothSyncHandlers = new WeakSet();
  * @type {WeakMap<object, { platform: any, policy: IngressRpcPolicy | null, epoch: number }>}
  */
 const _rpcLanes = new WeakMap();
-/** Monotonic epoch bumped on HMR / dev hooks reload so stale lanes cannot outlive replaced hooks. */
+/** Monotonic epoch bumped on dev hooks replacement so old lanes cannot outlive the hooks. */
 let _rpcLaneEpoch = 0;
 
-/** Invalidate recorded connection lanes (HMR and dev hooks reload). */
+/** Invalidate recorded connection lanes when the dev hooks platform is replaced. */
 export function _invalidateRpcLanes() {
 	_rpcLaneEpoch++;
 }

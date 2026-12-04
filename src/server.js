@@ -5060,9 +5060,6 @@ export function _prepareHmr() {
 	_resetLazy();
 	// A reload can fix a module that failed before, so its next failure reports.
 	_clearLoadFailureReports();
-	// Invalidate recorded message-hook lanes so binary ingress does not reuse stale hook options.
-	_invalidateRpcLanes();
-
 	// Clear all registries and lookup maps
 	registry.clear();
 	_declaredCoalesce.clear();
@@ -5761,8 +5758,7 @@ export function publish(topic, event, data, options) {
  */
 export function realtime(config) {
 	const cfg = config || {};
-	const configuredMessage = cfg.message;
-	const messageHook = configuredMessage === undefined ? message : configuredMessage;
+	const messageHook = cfg.message === undefined ? message : cfg.message;
 	if (typeof messageHook !== 'function') throw new TypeError('[svelte-realtime] realtime({ message }) requires a message hook function');
 	const { bus, leader, upgrade: upgradeFn, onError, tenant, admin, webhooks, protocolVersion, maskNotFound, authorizeWireSubscribe, privacySecret, aggregateGenerationStore, authorizeDelivery, deliveryAuthorizationOptions, rpc, subscribe: appSubscribe, subscribeBatch: appSubscribeBatch } = cfg;
 	// The subscribe hooks scope every subscribed topic to the connection's tenant
@@ -5856,7 +5852,7 @@ export function realtime(config) {
 	/** @param {any} ws @param {any} ctx */
 	function open(ws, ctx) {
 		const result = pushHooks.open(ws, ctx);
-		_bindIngressRpcPolicy(ws, ctx?.platform, configuredMessage);
+		_bindIngressRpcPolicy(ws, ctx?.platform, messageHook);
 		return result;
 	}
 	const hooks = {

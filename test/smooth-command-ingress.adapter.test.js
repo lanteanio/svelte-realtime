@@ -12,7 +12,7 @@ import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import {
 	live, message, createMessage, handleRpc, realtime, close, getIdentityKey, __register, _setSmoothRuntime, _resetSmooth,
-	LiveError, setOperationalEventSink
+	LiveError, setOperationalEventSink, _prepareHmr
 } from '../src/server.js';
 import { configureRpc } from '../src/server/rpc-admission.js';
 import { _smoothTopics } from '../src/server/smooth.js';
@@ -229,8 +229,8 @@ describe('the binary command route runs only smooth command handlers', () => {
 		expect(refusals()[0].attributes.reason).toBe(reason);
 	});
 
-	it('keeps the ordinary default JSON hook on JSON until the server explicitly enables binary', async () => {
-		await start(message, {}, false);
+	it('keeps a manually dispatched message hook on JSON and reports unavailable binary policy', async () => {
+		await start('handleRpc');
 		const shape = declare();
 		const c = await connect();
 		const reply = await c.rpc(shape.sync, ['r1']);
@@ -559,9 +559,10 @@ describe('a binary command runs the chain of a JSON fire-and-forget frame', () =
 });
 
 describe('a correct client keeps its binary commands', () => {
-	it.each(['message', 'createMessage'])('applies binary commands after the JSON sync with the %s hook', async (kind) => {
+	it.each(['default realtime', 'message', 'createMessage'])('applies binary commands after the JSON sync with the %s hook', async (kind) => {
 		const transform = (p) => { const t = Object.create(p); t.lane = 'transformed'; return t; };
-		await start(kind === 'message' ? message : createMessage({ platform: transform, onError() {} }));
+		const hook = kind === 'createMessage' ? createMessage({ platform: transform, onError() {} }) : message;
+		await start(hook, {}, kind !== 'default realtime');
 		const platforms = [];
 		const shape = declare({ guard: (ctx) => { platforms.push(ctx.platform); } });
 		const c = await connect();
@@ -578,6 +579,22 @@ describe('a correct client keeps its binary commands', () => {
 		const base = platforms.map((p) => Object.getPrototypeOf(p));
 		if (kind === 'createMessage') expect(platforms.every((p) => p.lane === 'transformed')).toBe(true);
 		else expect(base[1]).toBe(base[0]);
+	});
+
+	it('keeps the fixed hook policy when live declarations reload on an open connection', async () => {
+		await start(message, {}, false);
+		const initial = declare();
+		const client = await connect();
+		expect(await client.rpc(initial.sync, ['r1'])).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+
+		_prepareHmr();
+		const replacement = declare();
+		expect(await client.rpc(replacement.sync, ['r1'])).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+		await client.bind(1, { path: replacement.command, room: ['r1'] });
+		client.command(1, [{ id: 1, cmd: { dx: 2 } }]);
+		await until(() => replacement.applied.length === 1, 'the replacement command');
+		expect(replacement.applied).toEqual([{ dx: 2 }]);
+		expect(refusals()).toEqual([]);
 	});
 
 	it('keeps ordinary JSON sync and command calls available to a manual message hook', async () => {
@@ -604,7 +621,7 @@ describe('a correct client keeps its binary commands', () => {
 		const serverSockets = [];
 		let conn, channel;
 		try {
-			await start(createMessage({ onError() {} }), { open(ws) { serverSockets.push(ws); } });
+			await start(message, { open(ws) { serverSockets.push(ws); } }, false);
 			const shape = declare();
 			const { connect: connectAdapter } = await import('svelte-adapter-uws/client');
 			const realtimeClient = await import('../src/client.js');
