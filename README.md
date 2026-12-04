@@ -2237,7 +2237,7 @@ A few surfaces have no per-connection tenant, so the framework cannot scope them
 
 - **`live.cron`** fires on a schedule with no connection, so a cron handler has no `ctx.tenantId`. A cron that should target one tenant must publish to a tenant-scoped literal topic itself (e.g. `ctx.tenant(orgId).publish(...)` with the org you are iterating).
 - **Static `live.derived` / `live.effect` / `live.aggregate`** (declared with a fixed source list, no args) are global watchers: they watch the source topics you name verbatim. Under tenancy a tenant's writes land on its own scoped wire topic, so a global static watcher does not fire on them. For per-tenant reactivity use a **dynamic** `live.derived((tenantId) => ['orders:' + tenantId], ...)` - the dynamic form resolves its sources per subscriber and is auto-scoped to the subscriber's tenant.
-- **`ctx.signal(userId, ...)`**, **`live.push(...)`**, and **`live.notify(...)`** are NOT tenant-scoped (`ctx.signal` delivers under logical `__signal:<userId>`; `live.push` and `live.notify` are connection-less and key routes by bare `userId`, `sessionId`, or verbatim `topic`). Under tenancy, use **globally-unique user and session ids** (the norm - a user is a global identity, tenancy scopes resources) so point-to-point routes stay isolated; if your id space is per-tenant, encode the tenant into the id on `ws.getUserData()` (so `live.forget` matches push routes alongside every other surface; otherwise also pass the encoded push id to `live.forget`), into `ctx.signal` / `enableSignals` and `live.configurePush({ identify, sessionIdentify })` (plus your matching cluster registry) and push/notify targets, and pass an already-tenant-qualified topic for `{ topic }`.
+- **`ctx.signal(userId, ...)`**, **`live.push(...)`**, and **`live.notify(...)`** are NOT tenant-scoped (`ctx.signal` delivers under logical `__signal:<userId>`; `live.push` and `live.notify` are connection-less and key routes by bare `userId`, `sessionId`, or verbatim `topic`). Under tenancy, use **globally unique user and session ids** or encode each tenant and id as one string, for example `encodeURIComponent(JSON.stringify([tenantId, String(id)]))`. Keep encoded ids within the 256-character id limit and your wire topic budget. Use the same key for `ctx.signal` / `enableSignals`, `live.configurePush({ identify, sessionIdentify })`, [cluster registration](#cluster-routing), and point-to-point targets. To erase encoded user routes, store the key as the upgrade user id or erase the encoded user id with the corresponding `tenantId` alongside the application's ordinary erasure. Pass an already-tenant-qualified wire topic for `{ topic }`.
 
 > Length note: a tenant-scoped wire topic is `@t/<tenantId>/<your topic>`. The tenant id is capped at 64 chars to leave headroom, but app topics are not length-capped - a topic already near the adapter/bus 256-char limit plus the tenant prefix can exceed it and have that one tenant's cross-instance deltas dropped (no cross-tenant exposure; the single-tenant path is unaffected). Keep topic names well under ~180 chars if you use long tenant ids.
 
@@ -2404,7 +2404,7 @@ Set `maxExecutionMs` to give an acquired handler a cooperative deadline. Pass `c
 
 `live.push({ userId }, event, data, options?)` sends a server-initiated request to a connected user and awaits the reply. Routes through a per-instance userId -> WebSocket registry maintained by a small pair of hooks.
 
-> **Trust model & tenancy:** `live.push` and `live.notify` are connection-less **server-trust primitives** and are **not** auto-scoped by `live.tenant`. The `userId`, `sessionId`, or `topic` you pass is matched verbatim; the framework does NOT check that the calling context is allowed to address that target. Under multi-tenancy, `userId` and `sessionId` must be globally unique (or tenant-encoded in `configurePush({ identify, sessionIdentify })` and at the call site), otherwise an equal id in another tenant replaces the active route. If your call site interpolates a wire-supplied value, read [Trust model: target.userId is whatever the caller passes](#trust-model-targetuserid-is-whatever-the-caller-passes) below before shipping.
+> **Trust model & tenancy:** `live.push` and `live.notify` are connection-less **server-trust primitives** and are **not** auto-scoped by `live.tenant`. The `userId`, `sessionId`, or `topic` you pass is matched verbatim; the framework does NOT check that the calling context is allowed to address that target. Under multi-tenancy, `userId` and `sessionId` must be globally unique (or tenant-encoded in `configurePush({ identify, sessionIdentify })` and at the call site), because each key has one active route. A later registration of the same key replaces that route. The one-time development warning reports when a key moves to another tenant, including when a globally identified user switches tenants. If your call site interpolates a wire-supplied value, read [Trust model: target.userId is whatever the caller passes](#trust-model-targetuserid-is-whatever-the-caller-passes) below before shipping.
 
 ```js
 // hooks.ws.js - wire the registry once
@@ -2491,7 +2491,7 @@ live.notify({ sessionId: 'sess-abc' }, 'tab:focus', {});
 
 A push/notify target names exactly one of `{ userId }`, `{ sessionId }`, or `{ topic }`. The userId and sessionId registries are independent: one connection can register under both, either, or neither, and the same `pushHooks.open` / `pushHooks.close` maintain both. Session routing is **resume-aware** by the same last-write-wins lifecycle as userId - a session that reconnects with the same id flips the target to its live socket, so a push always reaches the session's current connection. `NOT_FOUND` is thrown when no connection is registered for the sessionId.
 
-Session routing follows the cluster automatically when the configured `remoteRegistry` exposes `requestSession` - the extensions connection registry created with a `sessionIdentify` option does (`svelte-adapter-uws-extensions >= 0.6.0-next.32`), so `live.push({ sessionId })` reaches the session on whichever instance currently owns it. Without a `requestSession`-capable registry it stays single-instance.
+For cluster session routing, use a remote registry that implements `requestSession` and registers session keys. With the extensions string-key registry, set `sessionIdentify` to register each session. `live.push({ sessionId })` reaches the session on its owning instance. If cluster session routing is absent, session targets use local entries.
 
 **Broadcast to a topic.** `live.push({ topic }, event, data)` fans a request out to **every** subscriber of the topic and aggregates the replies - the request/reply analog of `publish`:
 <!-- doc-code: ambient names="live" -->
@@ -2578,7 +2578,7 @@ The wire path is identical to `live.push`: the client's `onPush(event, handler)`
 
 ### Cluster routing
 
-For multi-instance deploys, wire the connection registry from `svelte-adapter-uws-extensions` so a `live.push` originating on any instance reaches the user's owning instance. With `svelte-adapter-uws >= 0.5.0-next.15`, the `init({ platform })` hook is the recommended call site - the Redis client is connected by then and the registry is wired before the first `upgrade` / `open` runs:
+For multi-instance deploys, configure the `svelte-adapter-uws-extensions` connection registry in string-key mode with `identify` and optional `sessionIdentify`. Use the same globally unique or tenant-encoded strings for registry registration and Realtime targets. The extension's `identifyIdentity` mode takes `{ tenantId, userId }` objects and is incompatible with `live.configurePush({ remoteRegistry })`. Set up the registry in `init({ platform })` before the first `upgrade` / `open`:
 
 ```js
 // hooks.ws.js
@@ -2604,12 +2604,12 @@ export const close = registry.hooks.close;
 
 Lookup order inside `live.push`:
 
-1. **Local registry** - the per-instance Map populated by `pushHooks.open` / `pushHooks.close`. Resolves directly via `platform.request(ws, ...)` with no I/O.
-2. **Remote registry** - when configured via `live.configurePush({ remoteRegistry })`, used as a fallback when the userId is not registered locally. The extensions registry looks up the owning instance in Redis and either short-circuits to a local `platform.request` or forwards the envelope on a per-instance push channel and awaits the reply.
+1. **Remote registry** - when configured via `live.configurePush({ remoteRegistry })`, it owns routing. The extensions registry looks up the owning instance in Redis, then calls `platform.request` locally or forwards on the owning instance's push channel.
+2. **Local registry** - the per-instance Map populated by `pushHooks.open` / `pushHooks.close`. Realtime uses it when cluster routing is absent for that target or the remote registry reports the connection offline.
 
 Errors with a remote registry come from the registry layer: typically an offline rejection when the user has no active connection cluster-wide, a timeout when routing succeeded but the client did not reply within `timeoutMs`, or a propagated handler error from the receiving instance. The realtime layer translates "timed out" rejections from either path into `LiveError('TIMEOUT')` so callers see the same code regardless of whether the timeout originated in the local adapter primitive or the remote registry; offline / handler-error shapes pass through unchanged so the caller can distinguish them.
 
-You can wire BOTH (`pushHooks.*` + `remoteRegistry`); the local Map wins when an entry is present and the remote registry is consulted only as fallback. In practice pick one of the two patterns - the registry-only setup is simpler and the registry already does same-instance short-circuit on its own.
+The registry-only setup already handles same-instance requests. If you also wire `pushHooks.*`, configure both registries with the same keys so local fallback can cover a brief registration propagation delay.
 
 Single-instance setups without a registry continue to throw `LiveError('NOT_FOUND')` for unknown userIds, unchanged.
 

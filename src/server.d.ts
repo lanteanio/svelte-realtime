@@ -2581,12 +2581,12 @@ export namespace live {
 	): T;
 
 	/**
-	 * Structural shape of the cluster-routing registry consumed by
-	 * `live.push`. The `ConnectionRegistry` exported by
-	 * `svelte-adapter-uws-extensions/redis/registry` conforms to this; any
-	 * other registry implementation is accepted as long as it exposes a
-	 * compatible `request(...)` method. Typed structurally so this package
-	 * does not take a hard dependency on the extensions package.
+	 * String-key cluster registry for `live.push` and `live.notify`. The
+	 * `ConnectionRegistry<string>` from `svelte-adapter-uws-extensions/redis/registry`
+	 * conforms when created with `identify` and optional `sessionIdentify`.
+	 * A registry created with `identifyIdentity` takes `{ tenantId, userId }`
+	 * targets and is incompatible. Custom string-key registries may also implement
+	 * this shape.
 	 */
 	interface PushRemoteRegistry {
 		request<TReply = unknown>(
@@ -2597,10 +2597,10 @@ export namespace live {
 		): Promise<TReply>;
 		/**
 		 * Optional cluster-routed request/reply keyed by an app session id.
-		 * When present (the extensions connection registry created with a
-		 * `sessionIdentify` option exposes it), `live.push({ sessionId })` /
-		 * `live.notify({ sessionId })` route cluster-wide; absent, the
-		 * sessionId target stays single-instance.
+		 * This method enables cluster session routing when the registry tracks
+		 * session keys. In the extensions string-key registry, set
+		 * `sessionIdentify` to register each session for `live.push({ sessionId })`
+		 * and `live.notify({ sessionId })`.
 		 */
 		requestSession?<TReply = unknown>(
 			target: string,
@@ -2611,7 +2611,7 @@ export namespace live {
 	}
 
 	/**
-	 * Configure the push registry. Accepts two independent fields:
+	 * Configure local push keys or a cluster-routing registry:
 	 *
 	 * - `identify` - override how `pushHooks.open` extracts the userId
 	 *   from a connecting WebSocket. Defaults to reading
@@ -2627,29 +2627,22 @@ export namespace live {
 	 *   Independent of `identify`: a connection may register under a userId,
 	 *   a sessionId, both, or neither. Pass `null` to clear.
 	 *
-	 * - `remoteRegistry` - wire a cluster-routing registry so `live.push`
-	 *   can reach users connected to other instances. When the userId is
-	 *   not registered locally, `live.push` falls through to
-	 *   `remoteRegistry.request(userId, ...)`. If the registry also exposes
-	 *   `requestSession(sessionId, ...)` (the extensions connection registry
-	 *   created with a `sessionIdentify` option does), `live.push({ sessionId })`
-	 *   / `live.notify({ sessionId })` route cluster-wide too; otherwise the
-	 *   sessionId target stays single-instance. Pass `null` to clear.
+	 * - `remoteRegistry` - route user targets through `request(userId, ...)`
+	 *   first. Use a string-key registry. With `requestSession(sessionId, ...)`,
+	 *   `live.push({ sessionId })` and `live.notify({ sessionId })` also route
+	 *   cluster-wide. Local entries provide a fallback when the remote registry
+	 *   reports the target offline. Pass `null` to clear.
 	 *
 	 * At least one of `identify` / `sessionIdentify` / `remoteRegistry` must be
 	 * provided per call; passing `{}` is a runtime error and rejected here at
 	 * compile time. Pass `null` (in place of the whole config object) to clear
 	 * all slots at once.
 	 *
-	 * **Multi-tenancy:** Push and session routes are keyed by the bare id returned
-	 * by `identify` / `sessionIdentify` and are NOT auto-scoped by `live.tenant`.
-	 * Under a tenant resolver, return globally unique ids (or encode the tenant
-	 * into the returned id and use the same encoded id in `live.push` /
-	 * `live.notify` and any cluster `remoteRegistry`), otherwise an equal id in
-	 * another tenant replaces the active route. Because `live.forget` matches the
-	 * registered `identify` key when purging push routes, store the globally
-	 * unique or tenant-encoded id on `ws.getUserData()` itself (or also pass the
-	 * encoded push id to `live.forget`).
+	 * **Multi-tenancy:** Push and session routes use the exact strings returned
+	 * by `identify` / `sessionIdentify`. Use globally unique ids or tenant-encoded
+	 * ids consistently for local and remote registration and Realtime targets.
+	 * To erase encoded user routes, store the key as the upgrade user id or
+	 * explicitly include the encoded user id in your erasure workflow.
 	 *
 	 * @example
 	 * ```js
@@ -2734,10 +2727,9 @@ export namespace live {
 	 * for tenant documents, or the logical name in the untenanted scope.
 	 * The durable erasure store receives the original logical names.
 	 *
-	 * Push routing still requires globally unique userIds, but erasure matches
-	 * each user and session route's tenant captured at registration. An equal
-	 * userId in another tenant keeps its routes, even if socket data or the
-	 * tenant resolver changed after registration.
+	 * Push routing uses globally unique or tenant-encoded user keys. Erasure
+	 * matches each user and session route's tenant captured at registration,
+	 * even if socket data or the tenant resolver changed after registration.
 	 *
 	 * The result carries per-surface counts for the trusted server caller. If you
 	 * re-expose forget to untrusted clients, map the result to a constant shape

@@ -46,6 +46,17 @@ void metadata;
 
 import { configureWebhooks, createDeadLetterStore, type DeadLetterStore, type DeadLetterPage, type DeadLetterPageOptions } from '../src/server.js';
 import type { RedisDeadLetterStore } from 'svelte-adapter-uws-extensions/redis/dead-letter';
+import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
+declare const pushRedis: Parameters<typeof createConnectionRegistry>[0];
+const strings = createConnectionRegistry(pushRedis, {
+  identify: () => 'account-7', sessionIdentify: () => 'session-7'
+});
+live.configurePush({ remoteRegistry: strings });
+const identities = createConnectionRegistry(pushRedis, {
+  identifyIdentity: () => ({ tenantId: 'workshop', userId: 'account-7' })
+});
+// @ts-expect-error push routes use string targets, while this registry requires identity objects
+live.configurePush({ remoteRegistry: identities });
 declare const redisDeadLetter: RedisDeadLetterStore;
 live(async (_ctx) => 1, { timeout: 300_000 });
 live.stream('budget', async (_ctx) => [], { timeout: 300_000 });

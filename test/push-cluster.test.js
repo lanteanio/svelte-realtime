@@ -80,6 +80,40 @@ describe('live.push / live.notify cluster routing', () => {
 		});
 	});
 
+	it('passes encoded string keys unchanged to the registry for push and notify', async () => {
+		const encode = (tenantId, id) => encodeURIComponent(JSON.stringify([tenantId, id]));
+		const northUser = encode('north', 'account-7');
+		const southUser = encode('south', 'account-7');
+		const northSession = encode('north', 'session-7');
+		const southSession = encode('south', 'session-7');
+		const users = new Map([[northUser, 'north'], [southUser, 'south']]);
+		const sessions = new Map([[northSession, 'north'], [southSession, 'south']]);
+		const delivered = [];
+		live.configurePush({ remoteRegistry: {
+			async request(key, event) {
+				const recipient = users.get(key);
+				delivered.push({ recipient, event });
+				return recipient;
+			},
+			async requestSession(key, event) {
+				const recipient = sessions.get(key);
+				delivered.push({ recipient, event });
+				return recipient;
+			}
+		} });
+
+		await expect(live.push({ userId: northUser }, 'confirm')).resolves.toBe('north');
+		await expect(live.push({ sessionId: southSession }, 'confirm')).resolves.toBe('south');
+		await live.notify({ userId: southUser }, 'ready');
+		await live.notify({ sessionId: northSession }, 'ready');
+		expect(delivered).toEqual([
+			{ recipient: 'north', event: 'confirm' },
+			{ recipient: 'south', event: 'confirm' },
+			{ recipient: 'south', event: 'ready' },
+			{ recipient: 'north', event: 'ready' }
+		]);
+	});
+
 	describe('sessionId via remoteRegistry.requestSession', () => {
 		it('routes to requestSession when the remoteRegistry exposes it', async () => {
 			let seen;

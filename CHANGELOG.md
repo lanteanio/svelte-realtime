@@ -93,6 +93,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** A server and a Vite plugin from this release.
   - **Compatibility:** Breaking for factories without ctx and single-parameter non-ctx-named factories: returning ctx or resolving an `[object Object]`, `undefined`, or `NaN` topic segment without matching client input is refused with `INTERNAL_ERROR` in production too (reporting `REALTIME-ERR-TOPIC-FACTORY-CTX` once per declaration), and single-parameter exports with a renamed or destructured ctx parameter now generate a plain store rather than a callable factory (type error in TypeScript, runtime `TypeError` in JavaScript when called as `inbox()`).
   - **Detail:** [Changed engineering detail](#changed).
+- **Changed: documented cluster push keys.** The push guide spells out how to register and address the same string key on every worker, use globally unique or tenant-encoded user and session ids, and select the extension registry mode that accepts those keys for `live.push()` and `live.notify()`.
+  - **Affects:** Applications using push or notify with tenants or a cluster connection registry.
+  - **Action:** Match the keys at registration and delivery. Configure the extension remote registry with `identify` and optional `sessionIdentify`.
+  - **Requires:** A string-key remote registry for cluster routing.
+  - **Compatibility:** Documentation clarification. Existing string routes keep their behavior.
+  - **Detail:** [Changed engineering detail](#changed).
+
 - **Fixed: caller refusals no longer trip circuit breakers.** `live.breaker` now validates directly nested schemas before admission and treats caller disconnects, default per-caller quota refusals, and other caller-caused errors as neutral on a healthy guard breaker, so other connections can keep using the guarded operation after one caller reaches its quota.
   - **Affects:** Servers using `live.breaker()` around RPC handlers or stream loaders.
   - **Action:** Use a breaker whose `guard()` returns a release function to return probe slots without a failure verdict.
@@ -360,6 +367,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- The extensions connection registry supplied to `live.configurePush({ remoteRegistry })` uses string keys via `identify` and optional `sessionIdentify`. When configured, it is the first lookup for supported targets. Tenant-encoded ids must match across registration and push or notify targets.
 - The Vite plugin uses the same offline queue decision for production browser builds and the Vite dependency optimizer. Vite 5 to 7 inline the queue guards before esbuild, and Vite 8 does the same before Rolldown. SSR, untransformed direct imports, and development watch builds retain support by default. See [offline configuration](README.md#offline-queue).
 - Reset aggregates require a shared generation store with multiple adapter workers, an installed cluster bus, a leader gate or a cluster coordinator. [Deployment guidance](docs/aggregate-generations.md).
 - `GET /__realtime/dlq/<topic>` reads through `store.page()` when the store has it: `?limit=` (1 to 1000, default 100), `?maxBytes=` (1 to 67108864, default 1 MiB) and `?after=<next>` select one page, and the answer adds `next` (`null` on the last page, and on the answer of a deployment without a dead-letter store). The route refuses a limit or byte budget that is out of range or not a plain integer with 400, and answers 400 with the store's message for a cursor the store refuses (`code: 'INVALID_REQUEST'`). A store without `page` keeps the `list()` answer: its first `limit` records, a limit that cannot be read taken as 100, and no `next`. Paged records come in descending `(failedAt, id)` order, which differs from the earlier newest-capture-first order only for a backdated capture. A record that cannot be serialized (a BigInt, a cycle) is listed with `data: null` and `unserializable: true` on either path; it used to fail the whole request.
@@ -590,7 +598,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** Unchanged contract; lock names over 128 UTF-8 bytes are now rejected.
   - **Detail:** [Fixed engineering detail](#fixed).
-- **Fixed: tenant isolation and subscription release.** Erasure, push routing and dead-letter records stay within their own tenant, and a stream or document subscription that is refused, closed or failed now releases its adapter membership and grant, so a later subscribe on the same socket is judged afresh and sibling streams keep their events.
+- **Fixed: tenant isolation and subscription release.** Erasure and dead-letter records stay within their own tenant, and a stream or document subscription that is refused, closed or failed now releases its adapter membership and grant, so a later subscribe on the same socket is judged afresh and sibling streams keep their events.
   - **Affects:** Multi-tenant applications and applications whose stream loaders can refuse a subscriber.
   - **Action:** None.
   - **Requires:** Nothing beyond this release.

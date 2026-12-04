@@ -124,7 +124,7 @@ function _getPushSessionIdentify() {
 let _remoteRegistry = null;
 
 /**
- * Configure the push registry. Accepts two independent fields:
+ * Configure local push keys or a cluster-routing registry:
  *
  * - `identify` - override how `pushHooks.open` extracts the userId
  *   from a connecting WebSocket. Defaults to reading
@@ -135,25 +135,22 @@ let _remoteRegistry = null;
  *   `ws.getUserData()?.session_id ?? ws.getUserData()?.sessionId`. Pass a
  *   function to override; pass `null` to clear. Independent of `identify`:
  *   a connection may register under a userId, a sessionId, both, or neither.
- * - `remoteRegistry` - an object with a
- *   `request(userId, event, data, options)` method. When supplied,
- *   `live.push({ userId })` falls back to `remoteRegistry.request(...)`
- *   if the userId is not registered on this instance, enabling
- *   cluster-routed push. If it ALSO exposes a
- *   `requestSession(sessionId, event, data, options)` method (the
- *   extensions connection registry created with a `sessionIdentify`
- *   option does), `live.push({ sessionId })` / `live.notify({ sessionId })`
- *   route cluster-wide too; otherwise the sessionId target stays
- *   single-instance. Pass `null` to clear.
+ * - `remoteRegistry` - the first lookup for user targets when configured.
+ *   `request(userId, event, data, options)` receives a string user key.
+ *   Optional `requestSession(sessionId, event, data, options)` receives a
+ *   string session key and enables cluster session routing. Use the
+ *   extensions connection registry in string-key mode with `identify`
+ *   and optional `sessionIdentify`. The `identifyIdentity` mode expects a
+ *   tenant-qualified object and is incompatible with this option.
+ *   Pass `null` to clear.
  *
- * The whole-config form `null` clears both slots.
+ * The whole-config form `null` clears all options.
  *
- * **Multi-tenancy:** Push and session routes are keyed by the bare id returned
- * by `identify` / `sessionIdentify` and are NOT auto-scoped by `live.tenant`.
- * Under a tenant resolver, use globally unique ids (or store the tenant-encoded
- * id on `ws.getUserData()` so `live.forget` matches push routes alongside every
- * other surface, or also pass the encoded push id to `live.forget`), and align
- * any cluster `remoteRegistry` to the same identifier.
+ * **Multi-tenancy:** Push and session routes use the exact strings returned
+ * by `identify` / `sessionIdentify`. Use globally unique or tenant-encoded
+ * ids consistently for local and remote registration and Realtime targets.
+ * To erase encoded user routes, store the key as the upgrade user id or
+ * explicitly include the encoded user id in your erasure workflow.
  *
  * **Recommended call site (svelte-adapter-uws >= 0.5.0-next.15):** the
  * `init({ platform })` hook in `hooks.ws.js`, alongside
