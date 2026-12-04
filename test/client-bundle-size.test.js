@@ -71,6 +71,7 @@ describe('browser bundle budgets', () => {
 		expect(leftOut.hasReplay).toBe(false);
 		expect(leftOut.lazyChunks).toBe(0);
 		expect(leftOut.brotli).toBeLessThan(21500);
+		expect(kept.brotli).toBeLessThan(30000);
 		expect(kept.brotli - leftOut.brotli).toBeGreaterThan(6500);
 	});
 
@@ -86,6 +87,7 @@ describe('browser bundle budgets', () => {
 			expect(result.modules).not.toContain('src/client/health.js');
 			expect(result.modules).not.toContain('src/client/quiescence.js');
 			expect(result.modules).not.toContain('src/client/stream.js');
+			expect(result.brotli).toBeLessThan(16000);
 			expect(result.lazyChunks).toBe(0);
 		} finally {
 			rmSync(folder, { recursive: true, force: true });
@@ -99,6 +101,7 @@ describe('browser bundle budgets', () => {
 		expect(result.modules).toContain('src/client/quiescence.js');
 		expect(result.modules).not.toContain('src/client/health.js');
 		expect(result.modules).not.toContain('src/client/protocol-notices.js');
+		expect(result.brotli).toBeLessThan(19800);
 	});
 
 	it('keeps the shared transport hook free of the client and server entries', async () => {
@@ -127,14 +130,23 @@ describe('browser bundle budgets', () => {
 	});
 
 	it.each([
-		['doc', '_acquireDoc'],
-		['smooth', 'SmoothEntity']
-	])('keeps the compiled %s entry connected to shared health without loading the general client', async (entry, name) => {
+		['doc', '_acquireDoc', 6300],
+		['smooth', 'SmoothEntity', 4800]
+	])('keeps the compiled %s entry connected to shared health without loading the general client', async (entry, name, budget) => {
 		const path = 'client-' + entry + '.svelte.js';
 		const result = await measure('import { ' + name + ' } from "#/' + path + '"; console.log(' + name + ');');
 		expect(result.modules).toContain('src/' + path);
 		expect(result.modules).toContain('src/client/health.js');
 		expect(result.modules).not.toContain('src/client.js');
 		expect(result.modules).not.toContain('src/client/misc.js');
+		expect(result.brotli).toBeLessThan(budget);
+	});
+
+	it('keeps testing-client on the stream runtime', async () => {
+		const result = await measure("import { subscribeAt } from '#/testing-client.js'; console.log(subscribeAt);");
+		expect(result.modules).toContain('src/client/stream.js');
+		expect(result.modules).not.toContain('src/client.js');
+		expect(result.modules).not.toContain('src/client/misc.js');
+		expect(result.brotli).toBeLessThan(20500);
 	});
 });

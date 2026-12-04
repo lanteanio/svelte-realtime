@@ -36,20 +36,32 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 		const paths = () => runtime.introspect({ handlers: true }).handlers.paths;
 		await expect.poll(paths, { timeout: 10000 }).toEqual(['chat/send']);
 		const loaded = [];
+		const evaluated = [];
 		const load = server.ssrLoadModule.bind(server);
-		server.ssrLoadModule = async (...args) => { loaded.push(args[0]); return load(...args); };
+		server.ssrLoadModule = async (...args) => {
+			loaded.push(args[0]);
+			const module = await load(...args);
+			evaluated.push(args[0]);
+			return module;
+		};
 		await expect.poll(() => Object.keys(server.watcher.getWatched()).map(watchPath), { timeout: 10000 }).toContain(watchPath(foreignDir));
-		await new Promise((resolve, reject) => {
+		const writeWatched = (path, content) => new Promise((resolve, reject) => {
 			const finish = (error) => {
 				clearTimeout(timer);
 				server.watcher.off('add', added);
 				error ? reject(error) : resolve();
 			};
-			const added = file => { if (watchPath(file) === watchPath(foreign)) finish(); };
-			const timer = setTimeout(() => finish(new Error('Nested file was not observed by the Vite watcher')), 10000);
+			const added = file => { if (watchPath(file) === watchPath(path)) finish(); };
+			const timer = setTimeout(() => finish(new Error('File was not observed by the Vite watcher: ' + path)), 10000);
 			server.watcher.on('add', added);
-			try { writeFileSync(foreign, moduleSource); } catch (error) { finish(error); }
+			try { writeFileSync(path, content); } catch (error) { finish(error); }
 		});
+		await writeWatched(foreign, moduleSource);
+		// The root watcher must still see a new top-level folder even though
+		// this project did not have an index.html during the offline scan.
+		const top = join(root, 'late-folder');
+		mkdirSync(top);
+		await writeWatched(join(top, 'note.txt'), 'new file');
 		// Drain watcher callbacks before inspecting the SSR work they scheduled.
 		await new Promise(resolve => setImmediate(resolve));
 		expect(loaded).not.toContain('/@svelte-realtime-registry');
@@ -59,6 +71,9 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 		const owned = join(liveDir, 'added.js');
 		writeFileSync(owned, moduleSource);
 		await expect.poll(paths, { timeout: 10000 }).toEqual(['added/send', 'chat/updated']);
+		// The registry installs lazy handlers before its reload finishes
+		// evaluating the added file. Wait for that evaluation before deleting.
+		await expect.poll(() => evaluated.map(watchPath), { timeout: 10000 }).toContain(watchPath(owned));
 		unlinkSync(owned);
 		await expect.poll(paths, { timeout: 10000 }).toEqual(['chat/updated']);
 		expect(errors).toEqual([]);

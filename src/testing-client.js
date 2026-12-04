@@ -1,5 +1,5 @@
 // @ts-check
-import { _createStreamAtSchemaVersion } from './client.js';
+import { _createStreamAtSchemaVersion } from './client/stream.js';
 
 /**
  * Test/demo affordance: subscribe to a stream at a chosen client-side

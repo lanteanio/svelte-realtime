@@ -1,6 +1,9 @@
 // @ts-check
+import { realpathSync } from 'node:fs';
 import { readFile } from 'fs/promises';
-import { _offlineUsage } from './offline-usage.js';
+import { createRequire } from 'node:module';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { _offlineUsage, _scannedSourcePath } from './offline-usage.js';
 
 /** The identifier the client modules read to know whether the queue is built in. */
 export const OFFLINE_FLAG = '__SVELTE_REALTIME_OFFLINE__';
@@ -86,6 +89,85 @@ export function _leaveOfflineOutOfOptimizer(config, rolldown) {
 	};
 }
 
+
+/** Resolve Vite's nested or promised plugins before reading framework options.
+ * @param {any} plugins
+ * @param {(plugins: any[]) => void} apply
+ * @returns {void | Promise<void>}
+ */
+export function _withOfflinePlugins(plugins, apply) {
+	const entries = [plugins].flat(Infinity);
+	if (entries.some((plugin) => typeof plugin?.then === 'function')) {
+		return Promise.all(entries).then((resolved) => _withOfflinePlugins(resolved, apply));
+	}
+	apply(entries);
+}
+
+/** @param {string} directory @param {string} path */
+function _inside(directory, path) {
+	const nested = relative(directory, path);
+	return nested !== '..' && !nested.startsWith('..' + sep) && !isAbsolute(nested);
+}
+
+/** @param {any} build */
+function _browserInputs(build) {
+	const input = build?.rolldownOptions?.input ?? build?.rollupOptions?.input;
+	const library = build?.lib?.entry;
+	return [input, library].flatMap((entry) => typeof entry === 'string' ? [entry] : Object.values(entry ?? {}));
+}
+
+/**
+ * SvelteKit's browser entry wrappers are generated from its routes and hooks.
+ * Treat only those exact entries as covered by the source scan.
+ * @param {Record<string, any>} config
+ * @param {string} root
+ * @param {any[]} plugins
+ * @returns {{ outsideSource: boolean, htmlEntries: string[] }}
+ */
+export function _offlineBrowserInputs(config, root, plugins) {
+	const source = resolve(root, 'src');
+	const insideSource = (/** @type {string} */ name) => {
+		const path = resolve(root, name);
+		return _inside(source, path) && !relative(source, path).split(sep).some((part) => part.startsWith('.') || part === 'node_modules');
+	};
+	const kit2 = plugins.some((plugin) => plugin?.name === 'vite-plugin-sveltekit-compile');
+	const setup = plugins.find((plugin) => plugin?.name === 'vite-plugin-sveltekit-setup');
+	const options = setup?.api?.options;
+	const kit = options?.kit ?? options;
+	const htmlEntries = [];
+	if (kit2 || setup) {
+		const files = kit?.files;
+		if (!files || [files.src, files.routes, files.params, files.lib, files.hooks?.client,
+			files.hooks?.universal, files.serviceWorker, files.appTemplate]
+			.some((path) => typeof path === 'string' && !insideSource(path)) ||
+			[...(options.extensions ?? ['.svelte']), ...(kit.moduleExtensions ?? ['.js', '.ts'])]
+				.some((extension) => !_scannedSourcePath('entry' + extension))) {
+			return { outsideSource: true, htmlEntries };
+		}
+		if (typeof files.appTemplate === 'string') htmlEntries.push(resolve(root, files.appTemplate));
+	}
+	const inputs = [
+		...(config.build?.ssr ? [] : _browserInputs(config.build)),
+		..._browserInputs(config.environments?.client?.build)
+	];
+	const outside = inputs.filter((entry) => typeof entry !== 'string' || !insideSource(entry));
+	if (!outside.length || !kit2 || typeof kit?.outDir !== 'string') return { outsideSource: outside.length > 0, htmlEntries };
+	let runtime;
+	try { runtime = resolve(dirname(createRequire(resolve(root, 'package.json')).resolve('@sveltejs/kit/package.json')), 'src/runtime/client'); }
+	catch { return { outsideSource: true, htmlEntries }; }
+	const generated = resolve(root, kit.outDir, 'generated/client-optimized');
+	const outsideSource = outside.some((entry) => {
+		if (typeof entry !== 'string') return true;
+		const path = resolve(root, entry);
+		let actual = path;
+		try { actual = realpathSync(path); } catch { /* Kit has yet to generate some entries */ }
+		if (_inside(runtime, actual) && ['entry.js', 'bundle.js'].includes(relative(runtime, actual))) return false;
+		if (!_inside(generated, path)) return true;
+		return !/^(?:app\.js|nodes\/\d+\.js)$/.test(relative(generated, path).split(sep).join('/'));
+	});
+	return { outsideSource, htmlEntries };
+}
+
 /**
  * Whether the config belongs to Vitest's own Vite server. Child processes
  * inherit VITEST, so the variable alone would also match a `vite build` a
@@ -113,7 +195,8 @@ export function _isVitest(plugins) {
  *   sourceFiles: string[],
  *   dependents: boolean,
  *   dependentFolders: string[],
- *   watchFiles: string[]
+ *   watchFiles: string[],
+ *   htmlEntries: string[]
  * }} OfflineDecision
  */
 
@@ -123,16 +206,16 @@ export function _isVitest(plugins) {
  * one configuration for every rebuild, which could not take the queue back
  * in. Otherwise `realtime({ offline })` decides, then the scan of the
  * project. A custom build entry outside src/ cannot be inferred by the scan.
- * @param {{ option: boolean | undefined, command: string, isPreview: boolean, watch: boolean, vitest: boolean, root: string, outsideSource?: boolean }} input
+ * @param {{ option: boolean | undefined, command: string, isPreview: boolean, watch: boolean, vitest: boolean, root: string, outsideSource?: boolean, htmlEntries?: string[] }} input
  * @returns {OfflineDecision}
  */
-export function _offlineDecision({ option, command, isPreview, watch, vitest, root, outsideSource }) {
+export function _offlineDecision({ option, command, isPreview, watch, vitest, root, outsideSource, htmlEntries = [] }) {
 	/** @type {OfflineDecision} */
-	const keep = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [] };
+	const keep = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [], htmlEntries };
 	if (isPreview || vitest) return keep;
 	if (option === true) return keep;
 	if (option === false) return { ...keep, leftOut: true, reason: 'option' };
-	if (command === 'build' && (watch || outsideSource)) return keep;
-	const usage = _offlineUsage(root);
-	return { leftOut: usage.sourceFiles.length === 0 && !usage.dependents, reason: 'scan', scanned: true, ...usage };
+	if (outsideSource || (command === 'build' && watch)) return keep;
+	const usage = _offlineUsage(root, htmlEntries);
+	return { htmlEntries, leftOut: usage.sourceFiles.length === 0 && !usage.dependents, reason: 'scan', scanned: true, ...usage };
 }

@@ -282,6 +282,42 @@ describe('when the client leaves the queue out', () => {
 		expect(written(configured(project(files), options, env).p)).toBe('kept');
 	});
 
+
+	it('ignores only Kit 2 generated browser inputs when the app sources are scanned', () => {
+		const root = project(unused);
+		const kitPath = resolve(repo, 'node_modules/@sveltejs/kit');
+		mkdirSync(join(root, 'node_modules/@sveltejs'), { recursive: true });
+		symlinkSync(kitPath, join(root, 'node_modules/@sveltejs/kit'), 'junction');
+		const kit = {
+			outDir: join(root, '.svelte-kit'),
+			files: {
+				src: join(root, 'src'),
+				routes: join(root, 'src/routes'),
+				appTemplate: join(root, 'src/app.html')
+			}
+		};
+		const setup = { name: 'vite-plugin-sveltekit-setup', api: { options: { kit, extensions: ['.svelte'] } } };
+		const plugins = [[setup, { name: 'vite-plugin-sveltekit-compile' }]];
+		const generated = {
+			start: join(kitPath, 'src/runtime/client/entry.js'),
+			app: join(kit.outDir, 'generated/client-optimized/app.js'),
+			page: join(kit.outDir, 'generated/client-optimized/nodes/0.js')
+		};
+		const config = (input) => ({ plugins, build: { rollupOptions: { input } } });
+		for (const command of ['build', 'serve']) {
+			expect(written(configured(root, {}, { command, config: config(generated) }).p)).toBe('left out');
+			expect(written(configured(root, {}, { command, config: config({ ...generated, custom: 'extra.js' }) }).p)).toBe('kept');
+		}
+		setup.api.options.extensions.push('.md');
+		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
+		setup.api.options.extensions.pop();
+		kit.files.routes = join(root, 'routes');
+		expect(written(configured(root, {}, { command: 'serve', config: config(generated) }).p)).toBe('kept');
+		kit.files.routes = join(root, 'src/routes');
+		write(root, { 'src/app.html': '<script type="module">import "/extra.js";</script>' });
+		expect(written(configured(root, {}, { command: 'build', config: config(generated) }).p)).toBe('kept');
+	});
+
 	it('keeps it for Vitest\'s own server, but not for a Vite run that inherited its variable', () => {
 		process.env.VITEST = 'true';
 		try {

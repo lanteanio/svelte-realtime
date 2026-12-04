@@ -55,7 +55,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Affects:** Browser bundles using the Vite plugin.
   - **Action:** Keep using `configure({ offline })`. For options injected by build plugins or custom entry points, set `realtime({ offline: true })` in Vite.
   - **Requires:** The Vite plugin from this release.
-  - **Compatibility:** Direct imports keep the queue. An explicit `offline: false` Vite setting rejects an attempt to configure it.
+  - **Compatibility:** Direct imports keep the queue. Whenever a bundle omits the queue, attempting `configure({ offline })` rejects before applying the options in that call.
   - **Detail:** [Changed engineering detail](#changed).
 - **Changed: shared generations for clustered reset aggregates.** Applications that reset aggregates now receive a startup error when the runtime recognizes a cluster without a shared generation store, and a production warning when they use local generations in a deployment whose worker topology cannot be detected.
   - **Affects:** Applications using `live.aggregate(..., { forget: 'reset' })`.

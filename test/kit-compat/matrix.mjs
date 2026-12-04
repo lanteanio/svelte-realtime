@@ -91,6 +91,7 @@ async function main() {
 				run.signal = signal;
 				const report = JSON.parse(await readFile(reportPath, 'utf8'));
 				run.checks = report.checks;
+				if (report.browserBundle) run.browserBundle = report.browserBundle;
 				assert.equal(code, 0, name + ' exited unsuccessfully');
 				assert.equal(signal, null, name + ' was terminated');
 				assert.ok(['passed', 'known-adapter-failure'].includes(report.status), name + ' did not pass');
@@ -113,7 +114,7 @@ async function main() {
 					'Vite 5 resolves SSR externalization conflict warnings for true, string list, and RegExp',
 					'Vite 5 invalidates shared state after resolving a live handler'
 				);
-				if (variant.mode === 'production') expected.push('production build');
+				if (variant.mode === 'production') expected.push('production build', 'production browser bundle and offline replay');
 				if (variant.driveCase) expected.push('Vite and SvelteKit spell the root differently');
 				if (variant.args.includes('--hmr') && !variant.adapter) expected.push('cron keeps ticking after a hooks-only reload');
 				if (kit === '3' && variant.args.includes('--hmr')) expected.push('cron and effects do not double-fire after reloads');

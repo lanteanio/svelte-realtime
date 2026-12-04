@@ -377,11 +377,12 @@ export function _realtimeDependents(root) {
  * folders whose changes can change that answer. Under Yarn Plug'n'Play the
  * dependencies cannot be read, so they count as configuring the queue.
  * @param {string} root
+ * @param {string[]} [additionalHtml] Framework templates read by the browser build
  * @returns {{ sourceFiles: string[], dependents: boolean, dependentFolders: string[], watchFiles: string[] }}
  */
-export function _offlineUsage(root) {
-	const entry = join(resolve(root), 'index.html');
-	let sourceUncertain = _uncertainHtmlEntry(entry);
+export function _offlineUsage(root, additionalHtml = []) {
+	const entries = [join(resolve(root), 'index.html'), ...additionalHtml];
+	let sourceUncertain = entries.some(_uncertainHtmlEntry);
 	const sourceFiles = _offlineSourceFiles(join(resolve(root), 'src'), false, undefined, () => { sourceUncertain = true; });
 	const { app, dependents: dependentFolders, files, uncertain } = _dependencies(root);
 	let dependents = uncertain || sourceUncertain;
@@ -391,7 +392,7 @@ export function _offlineUsage(root) {
 		const skip = app === null ? undefined : (/** @type {string} */ real) => _within(app, real) && !_within(directory, real);
 		if (_offlineSourceFiles(directory, true, skip, () => { dependents = true; }).length > 0) dependents = true;
 	}
-	return { sourceFiles, dependents, dependentFolders, watchFiles: [...files, entry] };
+	return { sourceFiles, dependents, dependentFolders, watchFiles: [...files, ...entries] };
 }
 
 /**

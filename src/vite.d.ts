@@ -29,7 +29,9 @@ export interface SvelteRealtimeOptions {
 	 * and show no offline configuration. It keeps the queue when it detects
 	 * offline options or cannot establish that they are absent. Set `true`
 	 * to include it for custom entry points or generated configuration, or
-	 * `false` to leave it out explicitly. Vitest keeps it for tests.
+	 * `false` to leave it out explicitly. A browser bundle with no queue
+	 * rejects a call to `configure({ offline })` before applying its options.
+	 * Vitest keeps it for tests.
 	 * `vite build --watch` keeps it unless this is `false`.
 	 * @default undefined
 	 */
