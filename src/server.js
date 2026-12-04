@@ -520,7 +520,7 @@ function _callTopicFn(fn, ctx, args, report = true) {
 				}
 			}
 		}
-		_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; write it as (ctx, ...args) => topic', report);
+		_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; check the context field or client argument used to build the topic', report);
 	}
 	if (result.includes('NaN') && _NAN_SEGMENT_RE.test(result)) {
 		const info = _inspectTopicFactory(fn);
@@ -541,7 +541,7 @@ function _callTopicFn(fn, ctx, args, report = true) {
 				}
 			}
 		}
-		_throwTopicFactoryFault(fn, '; resolved topic contains a "NaN" segment; write it as (ctx, ...args) => topic', report);
+		_throwTopicFactoryFault(fn, '; resolved topic contains a "NaN" segment; check the input to the numeric conversion used to build the topic', report);
 	}
 	return result;
 }
