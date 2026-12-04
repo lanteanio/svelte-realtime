@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
-import { live, handleRpc, close, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
+import { live, handleRpc, close, __register, onError, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
 import { _smoothTopics } from '../src/server/smooth.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -467,6 +467,71 @@ describe('failed smooth sync against the installed adapter', () => {
 		await Promise.all([rpc(accepted, pingPath), rpc(refused, pingPath)]);
 		expect(updates(accepted).map(frame => frame.data.data.x)).toEqual([7]);
 		expect(updates(refused)).toEqual([]);
+	});
+
+	it.each(['single', 'owner', 'forwarder'])('syncs past an unpackable peer state (%s)', async mode => {
+		const initial = key => ({ x: 0, y: 0, label: key });
+		if (mode === 'owner') {
+			server.platform.smooth = {
+				ownershipVersion: 1, renewOwner: async () => ({ epoch: '1', leaseMs: 10000 }),
+				acquireOwner: async () => ({ epoch: '1', leaseMs: 10000 }), releaseOwner() {}
+			};
+		} else if (mode === 'forwarder') {
+			let handlers;
+			server.platform.smooth = {
+				ownershipVersion: 1, acquireOwner: async () => null, renewOwner: async () => null,
+				instanceId: 'edge', onMessage(value) { handlers = value; }, releaseOwner() {}, relayLeave() {},
+				requestSync(wire, identity, _origin, corr) {
+					const states = [...new Set(['calibration', 'scout', identity])].map(key => ({ key, state: initial(key) }));
+					queueMicrotask(() => handlers.onSyncReply(wire, corr, { ack: 0, states }, '1'));
+				}
+			};
+		}
+
+		let failPeer = false;
+		const failure = Error('application codec temporarily unavailable');
+		const name = shape(initial, {
+			tickMs: 60000,
+			interest: { radius: 32, cell: 16, position: state => state },
+			wire: { state: {
+				pack(state) {
+					if (failPeer && state.label === 'calibration') throw failure;
+					return [state.x, state.y];
+				},
+				unpack: ([x, y]) => ({ x, y })
+			} }
+		});
+		const join = async (id) => {
+			const client = await connect();
+			client.native.getUserData().id = id;
+			return client;
+		};
+		const peer = await join('calibration');
+		expect((await rpc(peer, name + '/sync')).ok).toBe(true);
+		const scout = await join('scout');
+		expect((await rpc(scout, name + '/sync')).ok).toBe(true);
+		failPeer = true;
+		const report = vi.fn();
+		onError(report);
+		try {
+			const observer = await join('observer');
+			const reply = await rpc(observer, name + '/sync');
+			expect(reply.ok).toBe(true);
+			expect(reply.data.states).toEqual([
+				{ key: 'scout', state: [0, 0] },
+				{ key: 'observer', state: [0, 0] }
+			]);
+			expect(observer.native.isSubscribed(wireTopic)).toBe(true);
+			expect(report).toHaveBeenCalledExactlyOnceWith(topic, failure);
+			expect((await rpc(peer, name + '/sync')).ok).toBe(false);
+			expect(peer.native.isSubscribed(wireTopic)).toBe(true);
+			failPeer = false;
+			const recovered = await rpc(observer, name + '/sync');
+			expect(recovered.ok).toBe(true);
+			expect(recovered.data.states.map(({ key }) => key)).toEqual(['calibration', 'scout', 'observer']);
+		} finally {
+			onError(null);
+		}
 	});
 
 	it('packs each visible state once before accepting a single-instance sync', async () => {

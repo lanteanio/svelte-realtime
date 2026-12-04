@@ -4169,6 +4169,8 @@ export interface SmoothConfig {
 	 * throws while publishing a tick update or acknowledgement, only that frame
 	 * is dropped, other entities keep publishing, and the failure is reported
 	 * through `onError` (or the rate-limited `REALTIME-ERR-SMOOTH-DRAIN` line).
+	 * Sync reports and omits peers whose state fails to pack. Failure packing
+	 * the joiner's own state refuses its sync.
 	 */
 	wire?: {
 		state?: { pack: (state: any) => any; unpack: (packed: any) => any };

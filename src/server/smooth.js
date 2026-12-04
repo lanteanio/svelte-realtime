@@ -1008,14 +1008,25 @@ function _smoothWireState(rec, state) {
 	return w !== undefined && w.state !== undefined ? w.state.pack(state) : state;
 }
 
-/** Pack a sync-reply roster for the client wire. */
-function _smoothWireStates(rec, states) {
-	const w = rec.cfg.wire;
-	if (w === undefined || w.state === undefined || !Array.isArray(states)) return states;
+/** Pack a sync-reply roster, omitting peers whose codec fails. */
+function _smoothWireStates(rec, identity, states) {
+	const codec = rec.cfg.wire?.state;
+	if (codec === undefined || !Array.isArray(states)) return states;
 	const out = new Array(states.length);
+	let count = 0;
 	for (let i = 0; i < states.length; i++) {
-		out[i] = { key: states[i].key, state: w.state.pack(states[i].state) };
+		const { key, state } = states[i];
+		try {
+			out[count] = { key, state: codec.pack(state) };
+			count++;
+		} catch (err) {
+			// The joiner needs its own state to reconcile. The caller rolls back
+			// an unaccepted sync before a new socket can take entity ownership.
+			if (key === identity) throw err;
+			_smoothReportFailure(rec, err, false, 'pack');
+		}
 	}
+	out.length = count;
 	return out;
 }
 
@@ -1709,11 +1720,11 @@ function _smoothJoinSnapshot(rec, identity, catalog) {
  * the reply serialization a cache could never remove.
  */
 function _smoothSyncRoster(rec, identity, initial) {
-	// Prepare the prospective roster before ensure transfers ownership and clears
-	// another socket's queued commands. App wire packing can throw.
+	// Pack before ensure transfers ownership and clears another socket's
+	// queued commands. A failed own entry must leave the current owner intact.
 	const catalog = rec.authority.catalog();
 	if (rec.authority.get(identity) === undefined) catalog.push({ key: identity, state: initial });
-	return _smoothWireStates(rec, _smoothJoinSnapshot(rec, identity, catalog));
+	return _smoothWireStates(rec, identity, _smoothJoinSnapshot(rec, identity, catalog));
 }
 
 /**
@@ -4523,7 +4534,7 @@ export const _smoothRegister = function smooth(config) {
 				}
 				// Scope and pack before committing any local subscriber state.
 				const catalog = reply && Array.isArray(reply.states) ? reply.states : [];
-				const states = _smoothWireStates(rec, _smoothJoinSnapshot(rec, key, catalog));
+				const states = _smoothWireStates(rec, key, _smoothJoinSnapshot(rec, key, catalog));
 				// Cells mode on a non-owner: the local authority is empty, so place the
 				// joiner's cell block from its own entry in the owner's reply (recorded
 				// into lastPos by the follow), and scope the client-facing roster to its
