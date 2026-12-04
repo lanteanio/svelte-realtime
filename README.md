@@ -4022,7 +4022,7 @@ const fill = colorForKey(user.id);
 
 ## Smoothed entities
 
-`live.smooth()` is the responsiveness primitive for entities a user drives continuously - a dragged shape, an avatar, a game character. The local entity responds to input on the same frame it happens; remote entities animate smoothly between server updates; and the server remains the only authority on truth - a client can only ever send commands, never state.
+`live.smooth()` is the responsiveness primitive for entities a user drives continuously - a dragged shape, an avatar, a game character. The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
 
 The whole contract is one pure function the app writes once, in a plain module both sides import:
 
@@ -4252,7 +4252,7 @@ States pack at every client delivery - tick updates, acknowledgements, the sync 
 
 ## Shared documents
 
-`live.doc()` / `live.map()` / `live.array()` merge edits for collaborative state such as boards, forms, and text. Local edits apply immediately to a replica, and concurrent accepted edits converge. Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB and the document limit) and `maxDocumentBytes` (safe integer of at least two bytes, defaults to 1 MiB) to set per-declaration limits. Custom limits require an adapter authority with `features.documentBudget` and take effect when the authority is created. The update limit applies to client writes. The document limit applies to retained and pending state and to snapshots loaded from persistence or other workers. An edit refused as `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, or `MALFORMED_UPDATE` is available on the view's `lastRefusal`, and the affected client replica reloads accepted state.
+`live.doc()` / `live.map()` / `live.array()` merge edits for collaborative state such as boards, forms, and text. Local edits apply immediately to a replica, and concurrent accepted edits converge. The helpers share a namespace per tenant and one for the untenanted scope. Use one declaration for each document and disjoint topic ranges across workers and deployments. Duplicate literals, identical resolver source, and detectable worker-local overlaps are refused. Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB and the document limit) and `maxDocumentBytes` (safe integer of at least two bytes, defaults to 1 MiB) to set per-declaration limits. Custom limits require an adapter authority with `features.documentBudget` and take effect when the authority is created. The update limit applies to client writes. The document limit applies to retained and pending state and to snapshots loaded from persistence or other workers. An edit refused as `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, or `MALFORMED_UPDATE` is available on the view's `lastRefusal`, and the affected client replica reloads accepted state.
 
 The server declares a document like any other live export:
 

@@ -1212,7 +1212,6 @@ describe('hot reload ownership, sequence floor, and pending sync cleanup', () =>
 
 		// Also verify a socket closing while restore reacquisition is in flight releases the lease cleanly.
 		ws = mockWs({ id: 'live-then-closed' });
-		declare();
 		grant = { epoch: '2', leaseMs: 100 };
 		expect((await rpc('sync')).ok).toBe(true);
 		const snap2 = _prepareHmr();

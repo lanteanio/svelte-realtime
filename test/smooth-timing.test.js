@@ -9,7 +9,7 @@ import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 
 let mono, wallOffset, timers, stamps, workMs, hitchMs, keepAlive, platform, ws, path;
-let healthSnapshots;
+let healthSnapshots, declared;
 let sequence = 0;
 beforeEach(() => {
 	mono = 0;
@@ -17,6 +17,7 @@ beforeEach(() => {
 	timers = new Map();
 	stamps = [];
 	healthSnapshots = null;
+	declared = false;
 	workMs = 0;
 	hitchMs = 0;
 	keepAlive = true;
@@ -35,7 +36,6 @@ beforeEach(() => {
 	platform = mockPlatform();
 	ws = mockWs({ id: 'player' });
 	path = 'timing' + ++sequence;
-	declare(20);
 });
 function declare(tickMs) {
 	const shape = live.smooth({
@@ -51,6 +51,7 @@ function declare(tickMs) {
 	});
 	__register(path + '/sync', shape.__smoothSync, path);
 	__register(path + '/command', shape.__smoothCommand, path);
+	declared = true;
 }
 afterEach(() => {
 	_resetSmooth();
@@ -60,6 +61,7 @@ afterEach(() => {
 });
 
 async function rpc(action, args = []) {
+	if (!declared) declare(20);
 	const id = 'clock-' + ++sequence;
 	handleRpc(ws, new TextEncoder().encode(JSON.stringify({ rpc: path + '/' + action, id, args })).buffer, platform);
 	for (let count = 0; count < 100; count++) {

@@ -191,6 +191,19 @@ function declareShape(extra = {}) {
 }
 
 describe('live.smooth config validation', () => {
+	it('refuses duplicate literal topics and restores their reservations after a failed reload', () => {
+		const config = { topic: 'literal-smooth-declaration', apply: (state) => state, initial: {} };
+		live.smooth(config);
+		expect(() => live.smooth(config)).toThrow(/duplicates a declaration/);
+
+		const previous = _prepareHmr();
+		live.smooth({ ...config, topic: 'smooth-failed-reload-declaration' });
+		_restoreHmr(previous);
+		expect(() => live.smooth(config)).toThrow(/duplicates a declaration/);
+		expect(() => live.smooth({ ...config, topic: 'smooth-failed-reload-declaration' })).not.toThrow();
+		_resetSmooth();
+	});
+
 	it('rejects a missing config object', () => {
 		expect(() => live.smooth()).toThrow('config object');
 	});
@@ -808,8 +821,8 @@ describe('live.smooth commands and the authoritative tick', () => {
 			await call(mockWs({ id: 'u1' }), wirePlatform(), capable + '/shape/__smooth/sync', ['r1']);
 			expect(warn).not.toHaveBeenCalled();
 			// A wire-less platform warns - but only once, however many topics register on it.
-			const { name: a } = declareShape();
-			const { name: b } = declareShape();
+			const { name: a } = declareShape({ topic: (ctx, room) => 'legacy-a:' + room });
+			const { name: b } = declareShape({ topic: (ctx, room) => 'legacy-b:' + room });
 			await call(mockWs({ id: 'u2' }), mockPlatform(), a + '/shape/__smooth/sync', ['r1']);
 			await call(mockWs({ id: 'u3' }), mockPlatform(), b + '/shape/__smooth/sync', ['r1']);
 			expect(warn).toHaveBeenCalledTimes(1);
@@ -2728,9 +2741,9 @@ describe('live.smooth interest validation', () => {
 		const p = () => null;
 		expect(() => live.smooth({ ...base, interest: { radius: 100, position: p, centerPolicy: 'nope' } })).toThrow('centerPolicy');
 		expect(() => live.smooth({ ...base, interest: { radius: 100, position: p, centerPolicy: 5 } })).toThrow('centerPolicy');
-		expect(() => live.smooth({ ...base, interest: { radius: 100, position: p, centerPolicy: 'any' } })).not.toThrow();
-		expect(() => live.smooth({ ...base, interest: { radius: 100, position: p, centerPolicy: 'own-entity' } })).not.toThrow();
-		expect(() => live.smooth({ ...base, interest: { radius: 100, position: p, centerPolicy: () => true } })).not.toThrow();
+		expect(() => live.smooth({ ...base, topic: 'policy-any', interest: { radius: 100, position: p, centerPolicy: 'any' } })).not.toThrow();
+		expect(() => live.smooth({ ...base, topic: 'policy-owner', interest: { radius: 100, position: p, centerPolicy: 'own-entity' } })).not.toThrow();
+		expect(() => live.smooth({ ...base, topic: 'policy-callback', interest: { radius: 100, position: p, centerPolicy: () => true } })).not.toThrow();
 	});
 });
 
@@ -2751,7 +2764,7 @@ describe('live.smooth hitTest validation (lag compensation)', () => {
 	});
 	it('accepts hitTest with cell-topic interest (the cell subscription is the candidate gate)', () => {
 		expect(() => live.smooth({
-			topic: 't', apply: () => ({}), initial: {},
+			topic: 'hit-test-cells', apply: () => ({}), initial: {},
 			interest: { cells: true, radius: 500, position },
 			hitTest: { shot, onHit, hitbox: { shape: 'circle', radius: 10 } }
 		})).not.toThrow();
@@ -2779,11 +2792,11 @@ describe('live.smooth hitTest validation (lag compensation)', () => {
 		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, hitbox: { shape: 'circle', radius: 10 }, broadphase: { cone: 2 } } })).toThrow('cone');
 	});
 	it('accepts a well-formed declarative hitTest', () => {
-		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, hitbox: { shape: 'circle', radius: 24 }, teleportThreshold: 300 } })).not.toThrow();
-		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, hitbox: { shape: 'aabb', w: 20, h: 40 } } })).not.toThrow();
+		expect(() => live.smooth({ ...base, topic: 'hit-test-circle', hitTest: { shot, onHit, hitbox: { shape: 'circle', radius: 24 }, teleportThreshold: 300 } })).not.toThrow();
+		expect(() => live.smooth({ ...base, topic: 'hit-test-aabb', hitTest: { shot, onHit, hitbox: { shape: 'aabb', w: 20, h: 40 } } })).not.toThrow();
 	});
 	it('accepts the resolve escape hatch without a hitbox', () => {
-		expect(() => live.smooth({ ...base, hitTest: { shot, onHit, resolve: () => null, broadphase: { maxDist: 1500, cone: 0.707 } } })).not.toThrow();
+		expect(() => live.smooth({ ...base, topic: 'hit-test-resolve', hitTest: { shot, onHit, resolve: () => null, broadphase: { maxDist: 1500, cone: 0.707 } } })).not.toThrow();
 	});
 });
 

@@ -261,7 +261,7 @@ describe('live.doc sync', () => {
 		const res = await call(mockWs({ id: 'u1' }), wirePlatform(), name + '/board/__doc/sync', ['r1', []]);
 		expect(res.data.access).toEqual({ read: true, write: true, comment: true });
 
-		const ro = declareBoard({ guard: () => ({ read: true }) });
+		const ro = declareBoard({ topic: (ctx, id) => 'preview:' + id, guard: () => ({ read: true }) });
 		const res2 = await call(mockWs({ id: 'u2' }), wirePlatform(), ro.name + '/board/__doc/sync', ['r1', []]);
 		expect(res2.data.access).toEqual({ read: true, write: false, comment: false });
 	});
@@ -583,26 +583,36 @@ describe('live.doc mount counting (several stores, one connection, one document)
 
 describe('live.doc declaration hygiene', () => {
 	let rt;
-	let warnSpy;
 	beforeEach(() => {
 		vi.useFakeTimers();
 		rt = fakeRuntime();
 		_setCrdtRuntime(rt.mod);
-		warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 	});
 	afterEach(() => {
-		warnSpy.mockRestore();
 		_resetCrdt();
 		_setCrdtRuntime(null);
 		vi.useRealTimers();
 	});
 
-	it('warns when two live declarations share one string topic', () => {
+	it('refuses duplicate declarations in the document family', () => {
 		live.doc({ topic: 'shared-topic-xyz' });
-		expect(warnSpy).not.toHaveBeenCalled();
-		live.map({ topic: 'shared-topic-xyz' });
-		expect(warnSpy).toHaveBeenCalledTimes(1);
-		expect(warnSpy.mock.calls[0][0]).toContain('share the topic');
+		expect(() => live.map({ topic: 'shared-topic-xyz' })).toThrow(/duplicates a document declaration/);
+		expect(() => live.array({ topic: 'shared-topic-xyz' })).toThrow(/duplicates a document declaration/);
+	});
+
+	it('refuses two resolver declarations with the same replica key', () => {
+		const topic = (ctx, id) => 'article:' + id;
+		live.doc({ topic });
+		expect(() => live.doc({ topic })).toThrow(/same topic function source/);
+	});
+
+	it('restores declaration reservations after a failed reload', () => {
+		live.doc({ topic: 'original-article' });
+		const previous = _prepareHmr();
+		live.doc({ topic: 'temporary-article' });
+		_restoreHmr(previous);
+		expect(() => live.doc({ topic: 'original-article' })).toThrow(/duplicates a document declaration/);
+		expect(() => live.doc({ topic: 'temporary-article' })).not.toThrow();
 	});
 
 	it('does not leak a reference for a ws-less (direct) sync', async () => {
@@ -1084,9 +1094,8 @@ describe('live.doc HMR survival', () => {
 		expect(rt.calls.acquire).toEqual([topicString]);
 
 		// Hot reload: registries clear, the document records survive.
-		const snap = _prepareHmr();
+		_prepareHmr();
 		expect(rt.calls.destroyed).toBe(0);
-		_restoreHmr(snap);
 
 		// The re-imported module re-declares the same topic: the new export
 		// re-attaches to the surviving record - same authority instance, no

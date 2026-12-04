@@ -6,7 +6,7 @@ import { reportDeploymentFault } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
-import { _resolveTenantTopic } from './tenant.js';
+import { _resolveTenantTopic, _stripTenantTopic } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
@@ -213,17 +213,31 @@ function _hasCrdtMountRoom(docs, pending, key, mountId) {
  */
 export const _crdtClosedWs = new WeakSet();
 
-/**
- * Registration count per declaration key, to warn when two LIVE declarations
- * share one topic: they would share one replica set while the persistence
- * hooks follow whichever declaration synced last - a silent persistence
- * hazard. Cleared on hot reload (a re-import re-registers the same
- * declaration once; that is a re-attach, not a duplicate).
- * @type {Map<string, number>}
- */
-export const _crdtDeclRegistrations = new Map();
-/** Current declarations, snapshotted with the other HMR registration state. */
+/** Current declarations by replica key, snapshotted with HMR registration state. */
 export const _crdtCurrentConfigs = new Map();
+
+/** @type {Map<string, { key: string, count: number }>} */
+const _crdtLoadingTopics = new Map();
+
+/** @param {string} declarationKey @param {string} name @param {string | null} tenantId */
+function _assertCrdtLiteralTopic(declarationKey, name, tenantId) {
+	if (declarationKey.startsWith('fn:') && _crdtCurrentConfigs.has('topic:' + _stripTenantTopic(tenantId, name))) {
+		throw new LiveError('FORBIDDEN', 'Document topic belongs to another declaration');
+	}
+}
+
+/** @param {string} declarationKey @param {string} name */
+function _assertCrdtTopicOwner(declarationKey, name) {
+	const loading = _crdtLoadingTopics.get(name);
+	if (loading && loading.key !== declarationKey) {
+		throw new LiveError('FORBIDDEN', 'Document topic belongs to another declaration');
+	}
+	for (const [key, record] of _crdtDecls) {
+		if (key !== declarationKey && record.authority?.has?.(name)) {
+			throw new LiveError('FORBIDDEN', 'Document topic belongs to another declaration');
+		}
+	}
+}
 
 /** Test seam: destroy every document record (replicas included). */
 export function _resetCrdt() {
@@ -233,7 +247,7 @@ export function _resetCrdt() {
 		}
 	}
 	_crdtDecls.clear();
-	_crdtDeclRegistrations.clear();
+	_crdtLoadingTopics.clear();
 	_crdtCurrentConfigs.clear();
 	_crdtPendingSyncs = new WeakMap();
 }
@@ -526,21 +540,11 @@ export function _crdtRegister(kind, config) {
 		? config.topicArgs
 		: (typeof topicFn === 'function' ? Math.max(0, topicFn.length - 1) : 0);
 	const declKey = typeof topicFn === 'string' ? 'topic:' + topicFn : 'fn:' + topicFn.toString();
-	const priorRegistrations = _crdtDeclRegistrations.get(declKey) || 0;
-	_crdtDeclRegistrations.set(declKey, priorRegistrations + 1);
-	if (priorRegistrations > 0) {
-		// Two distinct live declarations resolve to one declKey (same string
-		// topic, or byte-identical topic-function source). They will share
-		// one replica set while the persistence hooks follow whichever
-		// declaration synced last - a silent persistence hazard. A hot reload
-		// re-registers the SAME declaration once (a re-attach, not a
-		// duplicate): _prepareHmr clears this counter so the re-import does
-		// not trip the warning.
-		console.warn(
-			'[svelte-realtime] two ' + label + '-family declarations share the topic ' +
+	if (_crdtCurrentConfigs.has(declKey)) {
+		throw new Error(
+			'[svelte-realtime] ' + label + ' duplicates a document declaration for ' +
 			(typeof topicFn === 'string' ? '"' + topicFn + '"' : '(same topic function source)') +
-			': they share one replica set and the persistence hooks follow whichever synced last. ' +
-			'Declare one document per topic.\n  See: https://svti.me/doc'
+			'. Declare one document per topic.\n  See: https://svti.me/doc'
 		);
 	}
 	const cfg = {
@@ -756,6 +760,8 @@ export function _crdtRegister(kind, config) {
 		const rt = await _loadCrdtRuntime();
 		if (_crdtCurrentConfigs.get(declKey) !== cfg) throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
 		if (ctx.ws && _crdtClosedWs.has(ctx.ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
+		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
+		_assertCrdtTopicOwner(declKey, name);
 		const rec = _record(rt);
 		// The record follows the caller's live platform (dev-server restarts
 		// and multi-platform test processes otherwise publish into a dead
@@ -770,6 +776,7 @@ export function _crdtRegister(kind, config) {
 		const alreadyHeld = !!heldAtStart;
 		const wireTopic = rec.prefix + name;
 		function assertCurrent() {
+			_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 			if (_crdtCurrentConfigs.get(declKey) === cfg && _crdtDecls.get(declKey) === rec
 				&& (!claim || claim.valid()) && (!alreadyHeld || _crdtWsDocs.get(ctx.ws)?.get(wsKey) === heldAtStart)) return;
 			throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
@@ -778,6 +785,14 @@ export function _crdtRegister(kind, config) {
 		const claim = ctx.ws ? _claimCrdtSync(ctx.ws, wsKey, mountId, cfg) : null;
 		try {
 			if (!alreadyHeld) {
+				// The adapter only exposes loaded replicas through has(). Hold
+				// the name across acquire until the load succeeds or fails.
+				let loading = _crdtLoadingTopics.get(name);
+				if (!loading) {
+					loading = { key: declKey, count: 0 };
+					_crdtLoadingTopics.set(name, loading);
+				}
+				loading.count++;
 				try {
 					await rec.authority.acquire(name);
 					acquired = true;
@@ -787,6 +802,8 @@ export function _crdtRegister(kind, config) {
 						if (isDocRefusal(refusal.code)) throw _docRefusalError(refusal.code, refusal.limit, refusal.actual);
 					}
 					throw new Error('Document load failed', { cause: err });
+				} finally {
+					if (--loading.count === 0 && _crdtLoadingTopics.get(name) === loading) _crdtLoadingTopics.delete(name);
 				}
 			}
 			assertCurrent();
@@ -968,6 +985,7 @@ export function _crdtRegister(kind, config) {
 		}
 		// Apply + fan-out is one synchronous unit from here (no awaits): an
 		// update arriving in the next task sees this one's applied state.
+		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 		if (bytes.length > rec.maxUpdateBytes) {
 			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
 		}

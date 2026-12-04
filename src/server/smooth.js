@@ -8,7 +8,7 @@ import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../
 import { _setResponseFence } from './response-fence.js';
 import { _subscribeTracked, releaseSubscription } from './membership.js';
 import { _getIdentityKey } from './identity.js';
-import { _resolveTenantTopic, _topicInTenant } from './tenant.js';
+import { _resolveTenantTopic, _stripTenantTopic, _topicInTenant } from './tenant.js';
 import { createInterestState, targetDelayMs } from './interest.js';
 import { cellRange, MAX_CELL_BLOCK } from './spatial.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
@@ -247,6 +247,9 @@ export function _setSmoothSpecifierForTest(spec) {
  * @type {Map<string, { name: string, wireTopic: string, authority: any, codec: any, platform: any, tickMs: number, noEcho: boolean, timer: any }>}
  */
 export const _smoothTopics = new Map();
+
+/** Literal logical topics and the declaration configs that reserve them. */
+export const _smoothLiteralTopics = new Map();
 
 /**
  * Sockets whose close path has already run. The sync/command handlers await
@@ -547,6 +550,7 @@ export function _resetSmooth() {
 	_smoothReleases = new WeakMap();
 	_smoothAcquisitions = new WeakMap();
 	_smoothTopics.clear();
+	_smoothLiteralTopics.clear();
 	_smoothSeqFloor = 0;
 	_refusedByReason.clear();
 	_smoothFailurePrints = new WeakMap();
@@ -668,6 +672,7 @@ function _requireSmoothBudget(rt) {
 
 export function _smoothRecord(name, cfg, platform, rt) {
 	let rec = _smoothTopics.get(name);
+	if (rec && rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 	if (rec === undefined) {
 		if (cfg.maxCommandsPerTick !== undefined) _requireSmoothBudget(rt);
 		const applySeen = { ctx: null, command: undefined, hasCommand: false };
@@ -4333,12 +4338,22 @@ export const _smoothRegister = function smooth(config) {
 	const argCount = config.topicArgs !== undefined
 		? config.topicArgs
 		: (typeof topicFn === 'function' ? Math.max(0, topicFn.length - 1) : 0);
+	if (typeof topicFn === 'string') {
+		if (_smoothLiteralTopics.has(topicFn)) {
+			throw new Error('[svelte-realtime] live.smooth() duplicates a declaration for "' + topicFn + '". Declare one smooth world per topic.\n  See: https://svti.me/smooth');
+		}
+		_smoothLiteralTopics.set(topicFn, cfg);
+	}
 
 	// Prefix the resolved name ONCE with the connection's tenant: the wire topic
 	// (SMOOTH_TOPIC_PREFIX + name), the `_smoothTopics` map key, the cluster relay
 	// channel, and the reverse `_smoothRecByWire` lookup all derive from `name`, so
 	// scoping it here isolates an entire smooth entity per tenant. Null tenant ->
 	// unchanged (byte-identical single-tenant path).
+	const assertLiteralTopic = (ctx, name) => {
+		const literal = _smoothLiteralTopics.get(_stripTenantTopic(ctx.tenantId, name));
+		if (literal && literal !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
+	};
 	const resolveName = (ctx, roomArgs) =>
 		_resolveTenantTopic(ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
 
@@ -4355,6 +4370,7 @@ export const _smoothRegister = function smooth(config) {
 		if (guard) await guard(ctx, ...roomArgs);
 		const name = resolveName(ctx, roomArgs);
 		const rt = _smoothRuntime || await _loadSmoothRuntime();
+		assertLiteralTopic(ctx, name);
 		const rec = _smoothRecord(name, cfg, ctx.platform, rt);
 		const key = _getIdentityKey(ctx);
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
@@ -4430,6 +4446,7 @@ export const _smoothRegister = function smooth(config) {
 			if (_smoothTopics.get(name) !== rec) {
 				throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 			}
+			assertLiteralTopic(ctx, name);
 			if (!_smoothSyncAdmit(rec, key)) {
 				throw new LiveError(
 					'RATE_LIMITED',
@@ -4459,6 +4476,7 @@ export const _smoothRegister = function smooth(config) {
 				if (_smoothTopics.get(name) !== rec) {
 					throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 				}
+				assertLiteralTopic(ctx, name);
 				if (owned) {
 					// This instance ticks the topic: ensure the entity against the real
 					// socket (seeded from the snapshot when one was recovered, else the
@@ -4495,6 +4513,7 @@ export const _smoothRegister = function smooth(config) {
 				}
 				const received = await _smoothRequestSync(rec, cluster, key, corr, ctx.ws);
 				if (received === _SMOOTH_SYNC_DROPPED) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
+				assertLiteralTopic(ctx, name);
 				const reply = received && received.payload;
 				const valid = () => _smoothTopics.get(name) === rec && (!received || received.epoch === rec.lastSeenEpoch);
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
@@ -4651,6 +4670,7 @@ export const _smoothRegister = function smooth(config) {
 		// close drain already ran must not re-create its entity. Volatile
 		// path, so bail silently - there is no reply to error.
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) return;
+		assertLiteralTopic(ctx, name);
 		const rec = _smoothRecord(name, cfg, ctx.platform, rt);
 		const key = _getIdentityKey(ctx);
 		const cluster = ctx.platform && ctx.platform.smooth;
@@ -4695,11 +4715,13 @@ export const _smoothRegister = function smooth(config) {
 		if (guard) await guard(ctx, ...roomArgs);
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) return;
 		const name = resolveName(ctx, roomArgs);
+		assertLiteralTopic(ctx, name);
 		const rec = _smoothTopics.get(name);
 		// Only a live, interest-on or cells topic has a center to act on. No runtime
 		// load and no record creation: a center for a topic with no entities yet is
 		// moot, so it is dropped, not buffered.
 		if (rec === undefined || (!rec.interest && !rec.cells)) return;
+		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 		const key = _getIdentityKey(ctx);
 		const center = args[argCount];
 		// Cells mode: the reported center (or its clearing) drives which cell topics
@@ -4779,10 +4801,12 @@ export const _smoothRegister = function smooth(config) {
 		}
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) return;
 		const name = resolveName(ctx, roomArgs);
+		assertLiteralTopic(ctx, name);
 		const rec = _smoothTopics.get(name);
 		// No live record, or hit testing off: nothing to resolve. (Defense in depth -
 		// the RPC is only registered when hitTest is configured.)
 		if (rec === undefined || rec.lagComp === null) return;
+		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 		const shooterKey = _getIdentityKey(ctx);
 		const cluster = ctx.platform && ctx.platform.smooth;
 		if (cluster && !_smoothOwnerValid(rec)) {

@@ -89,8 +89,8 @@ import { _setBus, _getBus } from './server/bus.js';
 import { _afterPublish, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
-import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtDeclRegistrations, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
-import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, installSmooth } from './server/smooth.js';
+import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
+import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
 export { _beginHmrReload, _isHmrReloading };
 import { validateFunctionTimeout } from './shared/function-timeout.js';
@@ -5012,6 +5012,7 @@ export function _prepareHmr() {
 		declaredCoalesce: new Map(_declaredCoalesce),
 		declaredCoalescePattern: new Map(_declaredCoalescePattern),
 		crdtConfigs: new Map(_crdtCurrentConfigs),
+		smoothLiteralTopics: new Map(_smoothLiteralTopics),
 	};
 
 	// Clear debounce timers
@@ -5068,11 +5069,10 @@ export function _prepareHmr() {
 	aggregateRegistry.clear();
 	_smoothDropForReload();
 	// The document records (_crdtDecls) deliberately survive HMR (they hold
-	// unpersisted edits); only the per-load registration counter resets, so a
-	// re-imported declaration re-attaches without tripping the
-	// duplicate-topic warning.
-	_crdtDeclRegistrations.clear();
+	// unpersisted edits). The re-import registers the current configs again
+	// so the declaration can re-attach to its retained record.
 	_crdtCurrentConfigs.clear();
+	_smoothLiteralTopics.clear();
 	_derivedBySource.clear();
 	_effectBySource.clear();
 	_webhookOutBySource.clear();
@@ -5113,6 +5113,7 @@ export function _restoreHmr(snap) {
 	for (const [key, value] of snap.declaredCoalesce || []) _declaredCoalesce.set(key, value);
 	for (const [key, value] of snap.declaredCoalescePattern || []) _declaredCoalescePattern.set(key, value);
 	for (const [key, value] of snap.crdtConfigs || []) _crdtCurrentConfigs.set(key, value);
+	for (const [key, value] of snap.smoothLiteralTopics || []) _smoothLiteralTopics.set(key, value);
 	for (const [k, v] of snap.registry) {
 		registry.set(k, v);
 		if (/** @type {any} */ (v).__isStream && /** @type {any} */ (v).__onUnsubscribe) {

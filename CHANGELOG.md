@@ -336,6 +336,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** NUL keys now fail with `VALIDATION` in scoped and unscoped calls. Valid keys and key bypasses keep their behavior.
   - **Detail:** [Fixed engineering detail](#fixed).
 
+- **Fixed: overlapping document and smooth topics.** Realtime refuses duplicate literal documents and smooth worlds, rejects duplicate document topic function source that would share a replica authority, and refuses conflicting routes it can identify on the same worker while preserving existing topic names and snapshot keys.
+  - **Affects:** Applications declaring multiple documents, maps, arrays, or smooth worlds.
+  - **Action:** Give each declaration a disjoint topic range across workers and deployments. If a persisted name must change, migrate its data explicitly.
+  - **Requires:** A server from this release.
+  - **Compatibility:** Duplicate declarations now throw. Wire topics and persistence keys retain their format.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 <!-- consumer-release-summary:end -->
 
 ### Added
@@ -367,6 +374,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Document and smooth declarations refuse duplicate literal topics. Document declarations also refuse identical topic resolver source, which shares a replica authority. Both families refuse overlaps with locally known literal topics and locally held state. Topic function ranges must be disjoint across workers and deployments, because routing and persistence still use the resolved name.
 - `live.lock()` rejects any resolved key containing a NUL character with `VALIDATION` before tenant scoping or lock acquisition. The check covers static keys and callbacks and applies in both scoped and unscoped calls.
 - `live.binary()`, `live.upload()` and room actions reject completed stream declarations with `REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`. The Vite plugin also refuses inline declarations it can resolve.
 - `live.forget` refuses to start an erasure on a detected cluster unless the caller explicitly requests a worker-scoped run. Applications with durable erasure delivery can pass `scope: 'worker'` in their worker handlers and track each worker's result.
