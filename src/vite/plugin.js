@@ -15,7 +15,7 @@ import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEP, DEVTOOLS_DE
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
 import { _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
-import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineBrowserInputs, _offlineDecision, _withOfflinePlugins, _writeOfflineFlag } from './offline-flag.js';
+import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineBrowserInputs, _offlineDecision, _writeOfflineFlag } from './offline-flag.js';
 
 let _loadVite = () => import('vite');
 
@@ -58,7 +58,7 @@ export default function svelteRealtime(options) {
 	if (offlineOption !== undefined && typeof offlineOption !== 'boolean') {
 		throw new Error('[svelte-realtime] realtime({ offline }): must be true, false or omitted');
 	}
-	// Decided in config(): whether the client leaves the offline queue out,
+	// Decided after Vite merges its build and environment options,
 	// and what the decision rests on.
 	/** @type {import('./offline-flag.js').OfflineDecision} */
 	let offline = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [], htmlEntries: [] };
@@ -144,8 +144,8 @@ export default function svelteRealtime(options) {
 	 */
 	const watchOfflineSource = (server) => {
 		const started = offline;
-		const projectRoot = configRoot || root;
-		const spelled = resolve(projectRoot, 'src');
+		const projectRoot = root;
+		const spelled = resolve(configRoot || projectRoot, 'src');
 		let real = spelled;
 		try { real = realpathSync(spelled); } catch { /* src/ may not exist yet */ }
 		const sourceDirs = [...new Set([spelled, resolve(root, 'src'), real])];
@@ -293,6 +293,23 @@ export default function svelteRealtime(options) {
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
 			isDev = config.command === 'serve';
+			const { outsideSource, htmlEntries, watch } = _offlineBrowserInputs(config, root, config.plugins ?? []);
+			offline = _offlineDecision({
+				option: offlineOption,
+				command: config.command,
+				isPreview: !!config.isPreview,
+				watch,
+				devCanWatch: config.server?.watch !== null,
+				outsideSource,
+				htmlEntries,
+				vitest: _isVitest(config.plugins),
+				root
+			});
+			if (offline.leftOut && isDev) {
+				// Resolved before Vite hashes optimizer plugins or starts a dev scan.
+				// @ts-ignore Vite 8 passes a Rolldown context, Vite 5-7 do not.
+				_leaveOfflineOutOfOptimizer(config, !!this?.meta?.rolldownVersion);
+			}
 			svelteVersion = _installedSvelteVersion(root);
 			// Vite otherwise discovers these client entries on the first page
 			// load and reloads the page once for each, which can abort the
@@ -522,28 +539,7 @@ export default function svelteRealtime(options) {
 			// The root SvelteKit and svelte-adapter-uws use: the configured one
 			// or the working directory, as the user spelled it.
 			configRoot = config.root ? resolve(config.root) : process.cwd();
-			// Kit's plugin can be a promise, but Vite has resolved it before
-			// running config hooks and awaits this decision before optimizing.
-			const projectRoot = configRoot;
-			const offlineReady = _withOfflinePlugins(config.plugins, (plugins) => {
-				const { outsideSource, htmlEntries } = _offlineBrowserInputs(config, projectRoot, plugins);
-				offlineReported = false;
-				offline = _offlineDecision({
-					option: offlineOption,
-					command,
-					isPreview: !!isPreview,
-					watch: !!config.build?.watch,
-					outsideSource,
-					htmlEntries,
-					vitest: _isVitest(plugins),
-					root: projectRoot
-				});
-				if (offline.leftOut && command === 'serve') {
-					// Vite 8 passes a context with the bundler version; older Vite none.
-					// @ts-ignore the config hook's context
-					_leaveOfflineOutOfOptimizer(config, !!this?.meta?.rolldownVersion);
-				}
-			});
+			offlineReported = false;
 			if (command === 'serve') {
 				// Keep the server's mutable registry on one Node instance. SSR
 				// optimization can change the version query of unbundled package
@@ -594,7 +590,6 @@ export default function svelteRealtime(options) {
 				// creating a separate module instance with its own registry Map.
 				_externalizeRealtime(config.build.rollupOptions);
 			}
-			return offlineReady;
 		},
 
 		configureServer(server) {

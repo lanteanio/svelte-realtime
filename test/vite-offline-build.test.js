@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
+import { build, createServer } from 'vite';
 import realtime from '../src/vite.js';
 import { _projectUsesOffline, _realtimeDependents, _scannedSourcePath, _sourceUsesOffline } from '../src/vite/offline-usage.js';
 import { OFFLINE_FLAG, OFFLINE_FLAG_FILES, _writeOfflineFlag } from '../src/vite/offline-flag.js';
@@ -111,8 +111,12 @@ describe('offline configuration in source', () => {
 		expect(_projectUsesOffline(project({ 'src/lib/rt.ts': source }))).toBe(false);
 	});
 
-	it.each(['<script type="module" src="./bootstrap.js"></script>', '<script type="module">start();</script>'])('keeps the queue for an HTML entry outside the scanned source', (html) => {
-		expect(_projectUsesOffline(project({ 'index.html': html }))).toBe(true);
+	it.each([
+		'<script type="module" src="./bootstrap.js"></script>',
+		'<script type="module">start();</script>',
+		'<script type="module" data-src="/src/main.js">start();</script>'
+	])('keeps the queue for HTML modules outside the scanned source', (html) => {
+		expect(_projectUsesOffline(project({ 'index.html': html, 'src/main.js': 'export {};' }))).toBe(true);
 	});
 
 	it('can exclude the queue when the HTML entry is under src', () => {
@@ -246,7 +250,11 @@ function configured(root, options, env, context = {}) {
 	const p = realtime({ typedImports: false, devtools: false, ...options });
 	const config = { root, ...env.config };
 	p.config.call(context, config, { command: env.command, mode: env.mode ?? 'development', isPreview: env.isPreview });
-	p.configResolved({ root, command: env.command, build: config.build ?? {}, logger: { info() {} } });
+	p.configResolved.call(context, Object.assign(config, {
+		root, command: env.command, isPreview: env.isPreview,
+		build: config.build ?? {}, plugins: (config.plugins ?? []).flat(Infinity),
+		logger: { info() {} }
+	}));
 	return { p, config };
 }
 
@@ -277,6 +285,8 @@ describe('when the client leaves the queue out', () => {
 		['realtime({ offline: true })', unused, { offline: true }, { command: 'build' }],
 		['vite preview', unused, {}, { command: 'serve', isPreview: true }],
 		['vite build --watch', unused, {}, { command: 'build', config: { build: { watch: {} } } }],
+		['Vite client environment watch', unused, {}, { command: 'build', config: { environments: { client: { build: { watch: {} } } } } }],
+		['dev file watching is disabled', unused, {}, { command: 'serve', config: { server: { watch: null } } }],
 		['a custom build entry outside src', unused, {}, { command: 'build', config: { build: { rollupOptions: { input: 'external.js' } } } }]
 	])('keeps it when %s', (_name, files, options, env) => {
 		expect(written(configured(project(files), options, env).p)).toBe('kept');
@@ -284,7 +294,7 @@ describe('when the client leaves the queue out', () => {
 
 
 	it('ignores only Kit 2 generated browser inputs when the app sources are scanned', () => {
-		const root = project(unused);
+		const root = project({ ...unused, 'src/app.html': '<!doctype html>' });
 		const kitPath = resolve(repo, 'node_modules/@sveltejs/kit');
 		mkdirSync(join(root, 'node_modules/@sveltejs'), { recursive: true });
 		symlinkSync(kitPath, join(root, 'node_modules/@sveltejs/kit'), 'junction');
@@ -435,6 +445,72 @@ describe('how the flag reaches the client modules', () => {
 			expect(config.optimizeDeps).toBeUndefined();
 		}
 	});
+});
+
+describe('resolved Vite browser builds', () => {
+	const configureOffline = "import { configure } from 'svelte-realtime/client'; configure({ offline: { queue: true } });";
+	const includesQueue = (code) => /function _drainOfflineQueue\b|\.beforeReplay\b/.test(code);
+	const configFor = root => ({
+		root,
+		configFile: false,
+		logLevel: 'silent',
+		resolve: { alias: { 'svelte-realtime/client': join(repo, 'src/client.js') } },
+		plugins: [realtime({ typedImports: false, devtools: false })]
+	});
+	it.each(['Vite 8 input', 'secondary HTML', 'late config hook'])('retains the queue for a configured browser entry (%s)', async (form) => {
+		const root = project({
+			'secondary.js': configureOffline,
+			'src/secondary.html': '<script type="module">' + configureOffline + '</script>'
+		});
+		const config = configFor(root);
+		config.build = { minify: false, write: false };
+		if (form === 'Vite 8 input') {
+			config.input = join(root, 'secondary.js');
+		} else if (form === 'secondary HTML') {
+			config.build.rollupOptions = { input: join(root, 'src/secondary.html') };
+		} else {
+			config.plugins.push({
+				name: 'second-browser-entry',
+				config: { order: 'post', handler: () => ({ build: { rollupOptions: { input: join(root, 'secondary.js') } } }) }
+			});
+		}
+		const output = await build(config);
+		expect([output].flat().flatMap(result => result.output)
+			.some(chunk => chunk.type === 'chunk' && includesQueue(chunk.code))).toBe(true);
+	});
+
+	it('keeps replay in a client environment watch rebuild that adds offline configuration', async () => {
+		const root = project({
+			'index.html': '<script type="module" src="/src/main.js"></script>',
+			'src/main.js': 'export {};'
+		});
+		const watcher = await build({
+			...configFor(root),
+			build: { minify: false },
+			environments: { client: { build: { watch: {} } } }
+		});
+		let timeout;
+		try {
+			await new Promise((resolve, reject) => {
+				let completed = 0;
+				timeout = setTimeout(() => reject(new Error('Timed out waiting for Vite watch rebuild')), 10000);
+				watcher.on('event', event => {
+					if (event.code === 'ERROR') reject(event.error);
+					if (event.code !== 'END') return;
+					if (++completed === 2) resolve();
+					else {
+						try { write(root, { 'src/main.js': configureOffline }); }
+						catch (err) { reject(err); }
+					}
+				});
+			});
+			const assets = join(root, 'dist/assets');
+			expect(readdirSync(assets).some(file => file.endsWith('.js') && includesQueue(readFileSync(join(assets, file), 'utf8')))).toBe(true);
+		} finally {
+			clearTimeout(timeout);
+			await watcher.close();
+		}
+	}, 15000);
 });
 
 describe('a dev server following the project', () => {

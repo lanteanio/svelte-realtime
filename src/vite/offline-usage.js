@@ -9,16 +9,26 @@ const CLIENT_PACKAGE = 'svelte-realtime/client';
  * A Vite HTML entry can import code outside the scanned source directory.
  * Keep the queue when it points elsewhere or has an inline module.
  * @param {string} index
+ * @param {string} root
+ * @param {boolean} required
  */
-function _uncertainHtmlEntry(index) {
+function _uncertainHtmlEntry(index, root, required) {
 	let html;
 	try { html = readFileSync(index, 'utf8'); }
-	catch (error) { return error?.code !== 'ENOENT'; }
-	for (const [, attributes] of html.matchAll(/<script\b([^>]*)>/gi)) {
-		if (!/\btype\s*=\s*(?:["']module["']|module\b)/i.test(attributes)) continue;
-		const url = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attributes);
-		const source = url?.[1] ?? url?.[2] ?? url?.[3];
-		if (!source || !/^(?:\.\/|\/)?src\//.test(source) || source.includes('..') || source.includes('%')) return true;
+	catch (error) { return required || error?.code !== 'ENOENT'; }
+	const scanned = resolve(root, 'src');
+	for (const [, attributes] of html.matchAll(/<script(?=[\s/>])((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+		const fields = new Map();
+		for (const [, name, double, single, bare] of attributes.matchAll(/([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+)))?/g)) {
+			const key = name.toLowerCase();
+			if (!fields.has(key)) fields.set(key, double ?? single ?? bare ?? '');
+		}
+		if (fields.get('type')?.trim().toLowerCase() !== 'module') continue;
+		const src = fields.get('src');
+		if (!src || src.startsWith('//') || /[\\%?#:]|\0/.test(src)) return true;
+		const file = src.startsWith('/') ? resolve(root, src.slice(1)) : resolve(dirname(index), src);
+		const inside = relative(scanned, file);
+		if (isAbsolute(inside) || !_scannedSourcePath(inside) || !existsSync(file)) return true;
 	}
 	return false;
 }
@@ -381,8 +391,8 @@ export function _realtimeDependents(root) {
  * @returns {{ sourceFiles: string[], dependents: boolean, dependentFolders: string[], watchFiles: string[] }}
  */
 export function _offlineUsage(root, additionalHtml = []) {
-	const entries = [join(resolve(root), 'index.html'), ...additionalHtml];
-	let sourceUncertain = entries.some(_uncertainHtmlEntry);
+	const entries = [...new Set([join(resolve(root), 'index.html'), ...additionalHtml])];
+	let sourceUncertain = entries.some(entry => _uncertainHtmlEntry(entry, root, additionalHtml.includes(entry)));
 	const sourceFiles = _offlineSourceFiles(join(resolve(root), 'src'), false, undefined, () => { sourceUncertain = true; });
 	const { app, dependents: dependentFolders, files, uncertain } = _dependencies(root);
 	let dependents = uncertain || sourceUncertain;

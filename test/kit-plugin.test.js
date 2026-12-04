@@ -38,6 +38,10 @@ function server(modern = true) {
 	};
 	return s;
 }
+function emitWatched(s, event, file) {
+	return Promise.all(s.watcher.on.mock.calls.filter(([name]) => name === event).map(([, listener]) => listener(file)));
+}
+
 // Configure the plugin on the mock server and finish its startup registry load,
 // so later events are not folded into startup.
 async function started(p, s) {
@@ -506,10 +510,9 @@ describe('Windows root spelling', () => {
 		writeFileSync(file, "import { live } from 'svelte-realtime/server';\nexport const count = live(() => 2);\n");
 		await p.handleHotUpdate({ file: posix(file), server: s });
 		expect(s.runtime._prepareHmr).toHaveBeenCalledTimes(2);
-		const listeners = s.watcher.on.mock.calls.filter(([event]) => event === 'unlink').map(([, listener]) => listener);
 		rmSync(file);
 		for (const spelling of [respell(root), root]) {
-			await Promise.all(listeners.map(listener => listener(join(spelling, 'src/live/count.js'))));
+			await emitWatched(s, 'unlink', join(spelling, 'src/live/count.js'));
 		}
 		expect(s.runtime._prepareHmr).toHaveBeenCalledTimes(3);
 	});
@@ -627,11 +630,10 @@ describe('repeated live module updates', () => {
 		s.httpServer = undefined;
 		s.runtime._prepareHmr.mockImplementationOnce(() => { throw new Error('runtime unavailable'); });
 		p.configureServer(s);
-		const add = s.watcher.on.mock.calls.find(([event]) => event === 'add')[1];
 		const file = join(root, 'src/live/count.js');
 		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 		try {
-			await Promise.all([add(file), p.handleHotUpdate({ file: file.replaceAll('\\', '/'), server: s })]);
+			await Promise.all([emitWatched(s, 'add', file), p.handleHotUpdate({ file: file.replaceAll('\\', '/'), server: s })]);
 		} finally { error.mockRestore(); }
 		expect(s.runtime._prepareHmr).toHaveBeenCalledTimes(2);
 		expect(s.load.mock.calls.slice(-2).map(call => call[0])).toEqual(['/@svelte-realtime-registry', file.replaceAll('\\', '/')]);
@@ -639,10 +641,9 @@ describe('repeated live module updates', () => {
 	it('invalidates the server module of a live file that is added again', async () => {
 		const p = plugin();
 		const s = await started(p, server());
-		const add = s.watcher.on.mock.calls.find(([event]) => event === 'add')[1];
 		const file = join(root, 'src/live/count.js');
 		// An editor that saves by replacing the file reports unlink and add.
-		await add(file);
+		await emitWatched(s, 'add', file);
 		expect(s.graph.getModulesByFile).toHaveBeenCalledWith(file.replaceAll('\\', '/'));
 		expect(s.graph.invalidateModule).toHaveBeenCalledWith(s.changed);
 		expect(s.graph.invalidateModule.mock.invocationCallOrder[0]).toBeLessThan(s.load.mock.invocationCallOrder.at(-1));
@@ -672,9 +673,8 @@ describe('repeated live module updates', () => {
 		try {
 			s.httpServer = undefined;
 			p.configureServer(s);
-			const add = s.watcher.on.mock.calls.find(([event]) => event === 'add')[1];
 			const file = join(root, 'src/live/count.js');
-			await add(file);
+			await emitWatched(s, 'add', file);
 			expect(s.runtime._restoreHmr).toHaveBeenCalledTimes(1);
 			await p.handleHotUpdate({ file: file.replaceAll('\\', '/'), server: s });
 			expect(s.runtime._prepareHmr).toHaveBeenCalledTimes(2);
@@ -717,11 +717,10 @@ describe('repeated live module updates', () => {
 		const p = plugin();
 		const s = await started(p, server());
 		s.graph.invalidateModule.mockImplementationOnce(() => { throw new Error('runtime unavailable'); });
-		const add = s.watcher.on.mock.calls.find(([event]) => event === 'add')[1];
 		const file = join(root, 'src/live/count.js');
 		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 		try {
-			await add(file);
+			await emitWatched(s, 'add', file);
 			expect(error).toHaveBeenCalledWith(expect.stringContaining('Could not reload live handlers after add'), expect.objectContaining({ message: 'runtime unavailable' }));
 		} finally { error.mockRestore(); }
 		await p.handleHotUpdate({ file: file.replaceAll('\\', '/'), server: s });
@@ -739,9 +738,8 @@ describe('repeated live module updates', () => {
 		});
 		s.httpServer = undefined;
 		p.configureServer(s);
-		const add = s.watcher.on.mock.calls.find(([event]) => event === 'add')[1];
 		const file = join(root, 'src/live/count.js');
-		const added = add(file);
+		const added = emitWatched(s, 'add', file);
 		let changeDone = false;
 		const change = p.handleHotUpdate({ file: file.replaceAll('\\', '/'), server: s }).then(result => { changeDone = true; return result; });
 		await new Promise(resolve => setTimeout(resolve, 20));
