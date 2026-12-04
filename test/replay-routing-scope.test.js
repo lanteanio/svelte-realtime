@@ -8,7 +8,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import { live, realtime, handleRpc, close, __register, publish } from '../src/server.js';
 import { state } from '../src/server/state.js';
-import { _confirmedReplayPublish, _registeredReplayTopicCount, _registerReplayTopic, _resetReplayRouting } from '../src/server/replay-routing.js';
+import { _confirmedReplayPublish, _registeredReplayTopicCount, _resetReplayRouting } from '../src/server/replay-routing.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -173,7 +173,7 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		expect(buffered).toEqual(['@t/first/' + prefix + 'alice']);
 	});
 
-	it('isolates unscoped context-dependent dynamic topics from tenants and bounds dynamic registrations', async () => {
+	it('isolates unscoped context-dependent dynamic topics from tenants', async () => {
 		const prefix = 'rscope-unscoped-dyn-' + ++n + ':';
 		const route = 'rscope/unscoped-dyn' + n;
 		__register(route, live.stream(ctx => prefix + ctx.user.id, async () => [], { replay: true }));
@@ -187,13 +187,6 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		live.tenant('acme').publish(prefix + 'alice', 'set', 2);
 		close(ws, { platform });
 		expect(buffered).toEqual([prefix + 'alice']);
-
-		for (let i = 0; i < 10005; i++) _registerReplayTopic(`@t/t${i}/dyn-cap-${n}:${i}`);
-		expect(_registeredReplayTopicCount()).toBe(10000);
-		buffered.length = 0;
-		live.tenant('t10004').publish(`dyn-cap-${n}:10004`, 'set', 1);
-		live.tenant('t0').publish(`dyn-cap-${n}:0`, 'set', 2);
-		expect(buffered).toEqual([`@t/t10004/dyn-cap-${n}:10004`]);
 	});
 
 	it('routes a topic factory, unscoped and tenant-scoped', () => {

@@ -301,15 +301,13 @@ describe('piiRedact - declaration-time coverage (zero-subscriber + out-of-band)'
 	});
 
 	it('redacts a zero-subscriber publish to a DYNAMIC topic after the subscriber leaves', async () => {
-		// Dynamic-topic leak: replay-eligibility is permanent but the subscribe-time
-		// redactor is refcount-evicted on close. The resolved topic must keep a
-		// permanent redactor or a later zero-subscriber publish poisons the buffer.
+		// The declaration pattern covers the topic after exact live state is gone.
 		__register('pii/dyn', live.stream((ctx, room) => 'dyn:' + room, async () => ({}), { merge: 'set', replay: true, piiRedact: { fields: { ssn: 'omit' } } }));
 		const ws = mockWs({ id: 'd1' });
 		const platform = mockPlatform();
 		handleRpc(ws, toArrayBuffer({ rpc: 'pii/dyn', id: 'd', args: ['1'], stream: true }), platform);
 		await flush();
-		expect(_declaredRedact.has('dyn:1')).toBe(true);
+		expect(_declaredRedact.has('dyn:1')).toBe(false);
 		close(ws, { platform });
 		expect(_topicRedact.has('dyn:1')).toBe(false);   // subscribe-time entry gone
 		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
@@ -450,9 +448,11 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		try {
 			__register('pii/dup-a', live.stream((ctx, room) => 'dup:' + room, async () => ({}), { merge: 'set', piiRedact: { fields: { a: 'omit' } } }));
 			expect(warn).not.toHaveBeenCalled();   // first declaration is silent
+			expect(_redactOrDrop('dup:room', { a: 1, b: 2 })).toEqual({ b: 2 });
 			__register('pii/dup-b', live.stream((ctx, room) => 'dup:' + room, async () => ({}), { merge: 'set', piiRedact: { fields: { b: 'omit' } } }));
 			expect(warn).toHaveBeenCalledTimes(1);
 			expect(warn.mock.calls[0][0]).toContain('dup:{arg1}');
+			expect(_redactOrDrop('dup:room', { a: 1, b: 2 })).toEqual({ a: 1 });
 		} finally {
 			warn.mockRestore();
 		}
@@ -584,6 +584,7 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 
 	it('excludes a static sibling in a colon namespace but still covers resolved instances', () => {
 		__register('pii/room', live.stream((ctx, id) => 'room:' + id, async () => ({}), { merge: 'set', piiRedact: { fields: { ssn: 'omit' } } }));
+		expect(_resolveRedactor('room:lobby')).toBeTruthy();
 		__register('pii/lobby', live.channel('room:lobby', { merge: 'set' }));
 		expect(_resolveRedactor('room:lobby')).toBeNull();     // declared static -> excluded
 		expect(_resolveRedactor('room:42')).toBeTruthy();      // resolved dynamic instance -> covered

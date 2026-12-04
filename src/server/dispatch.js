@@ -16,7 +16,7 @@ import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, 
 import { copyErrorMetadata } from '../shared/error-metadata.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
-import { state, registry, guards, cronRegistry, _declaredRedact, _pendingSubscribeHooks, _topicWsCounts } from './state.js';
+import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
 import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { _endStreamAdmissions } from './stream-admission.js';
@@ -26,7 +26,8 @@ import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOv
 import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
-import { _registerReplayTopic } from './replay-routing.js';
+import { _reserveReplayTopic } from './replay-routing.js';
+import { _reserveRedactTopic } from './publish-helpers.js';
 import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _ownerClaimBegin, _ownerClaimResolve, _presenceClaimBegin, _presenceClaimResolve, _claimGateBegin, _claimGateEnd } from './room-owner.js';
@@ -1307,10 +1308,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		_bindAlarmCtx(ctx, { wireTopic: topic, onAlarm: streamOpts.alarm.onAlarm, alarmId: streamOpts.alarm.id, path: msg.rpc, tenantId: ctx.tenantId, misfireMs: streamOpts.alarm.misfireMs });
 	}
 	const replayOpts = /** @type {any} */ (fn).__replay;
-	// NOTE: replay-topic and dynamic-piiRedact registration for this topic
-	// happen AFTER subscribe admission below (the access filter already ran
-	// above) - a denied subscribe must leave no permanent registry entry (and
-	// must not make an attacker-chosen topic replay-eligible).
 
 	/** @type {string[] | null | undefined} */
 	let resolvedDerivedSources;
@@ -1352,16 +1349,32 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		_settleClaimBarriers(ws, topic, fn);
 		return { id, ok: false, code: 'INVALID_REQUEST', error: 'Call already answered' };
 	}
+	// Access already passed. Reserve capacity before the async adapter check,
+	// but only keep the exact policy for a successful, current admission.
+	const dynamic = typeof rawTopic === 'function';
+	const redact = /** @type {any} */ (fn).__streamPiiRedact;
+	const settleReplay = replayOpts && typeof topic === 'string' && (dynamic || ctx.tenantId) &&
+		!(/** @type {any} */ (fn).__implicitReplay)
+		? _reserveReplayTopic(topic, Boolean(platform.replay)) : null;
+	const settleRedact = settleReplay !== false && dynamic && redact && typeof topic === 'string'
+		? _reserveRedactTopic(topic, redact, /** @type {any} */ (fn).__streamOnError || null) : null;
+	if (settleReplay === false || settleRedact === false) {
+		if (settleReplay) settleReplay(false);
+		_settleClaimBarriers(ws, topic, fn);
+		return { id, ok: false, code: 'OVERLOADED', error: 'Resolved stream topic limit reached' };
+	}
 	// Attribute the topic before the adapter can deliver on it: a frame
 	// published as soon as the subscribe takes effect reaches the delivery
 	// policy with this stream's rpc and args. A refused admission drops it.
-	const _admission = beginDeliveryAdmission(ws, topic, msg.rpc, streamArgs);
+	let _admission;
 	let _subscribeDenial = null;
+	let keepTopicMetadata = false;
 	// A tenant-scoped topic must pass the subscribe hooks from realtime(), which
 	// hand the application's gate the logical topic; a gate that sees the wire
 	// topic would match none of its patterns and let the subscribe through.
 	let _guard = null;
 	try {
+		_admission = beginDeliveryAdmission(ws, topic, msg.rpc, streamArgs);
 		if (typeof platform.subscribe === 'function') {
 			// Another stream's failed admission on this socket may release the
 			// shared membership after this admission resolved but before this
@@ -1385,18 +1398,22 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		} else {
 			_subscribeDenial = _subscribeTracked(ws, topic);
 		}
+		if (_guard) {
+			const unguarded = _endGuardedSubscribe(ws, topic, _guard, _subscribeDenial);
+			if (unguarded !== null) {
+				_undoUnguardedSubscribe(platform, ws, topic);
+				_subscribeDenial = unguarded;
+			}
+		}
+		keepTopicMetadata = !_subscribeDenial && !subscribedRef.cancelled && state.registrationRevision === registrationRevision;
 	} catch {
 		if (_guard) _cancelGuardedSubscribe(ws, topic, _guard);
 		endDeliveryAdmission(ws, topic, msg.rpc, streamArgs, false, _admission);
 		_settleClaimBarriers(ws, topic, fn);
 		return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
-	}
-	if (_guard) {
-		const _unguarded = _endGuardedSubscribe(ws, topic, _guard, _subscribeDenial);
-		if (_unguarded !== null) {
-			_undoUnguardedSubscribe(platform, ws, topic);
-			_subscribeDenial = _unguarded;
-		}
+	} finally {
+		settleReplay?.(keepTopicMetadata);
+		settleRedact?.(keepTopicMetadata);
 	}
 	endDeliveryAdmission(ws, topic, msg.rpc, streamArgs, !_subscribeDenial, _admission);
 	if (state.registrationRevision !== registrationRevision) {
@@ -1444,47 +1461,6 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx);
 	subscribedRef.topic = topic;
 	subscribedRef.owner = subscribedRef.isActive.owner;
-
-	// Replay-topic + dynamic-piiRedact registration, performed only now that
-	// the subscribe is ADMITTED (access filter passed, platform.subscribe
-	// accepted). Running these pre-guard let every denied frame mint a
-	// permanent registry entry keyed by an attacker-chosen topic and make that
-	// topic replay-eligible. Re-admission of a previously-denied topic is
-	// covered naturally: registration runs on every admitted subscribe.
-	//
-	// Deliberate trade-off, and the opposite of room.js's ordering: registering
-	// AFTER `await platform.subscribe` leaves a narrow window where a concurrent
-	// publish to a first-subscribed dynamic topic is not yet
-	// replay-eligible and so misses the buffer. room.js registers before its
-	// subscribe precisely to close that window, but it is not taking an
-	// attacker-chosen topic string. Here the topic is client-influenced, so
-	// paying one possibly-unbuffered event on a first subscribe beats handing
-	// every denied frame a permanent registry entry. Do not "fix" the ordering
-	// without restoring an equivalent bound on denied registrations.
-	// Explicit static streams already have a logical registration. Internal
-	// streams and context-dependent factories can need an exact wire entry.
-	if (replayOpts && typeof topic === 'string' && (typeof rawTopic === 'function' || ctx.tenantId)) {
-		// An implicit-replay stream (internal, e.g. the room owner) engages the
-		// buffer only when the replay extension is present. Registering it without
-		// a platform.replay would burn a permanent registry slot and make
-		// _maybeReplayPublish warn about a missing extension the app never opted
-		// into; a user-declared replay stream still registers (and warns) as before.
-		if (!(/** @type {any} */ (fn).__implicitReplay) || platform.replay) _registerReplayTopic(topic, Boolean(platform.replay));
-	}
-	// Dynamic (factory) topic piiRedact: a factory topic has no static
-	// `_declaredRedact` entry (that map is keyed by the declaration-time string).
-	// After the last subscriber leaves, the refcounted `_topicRedact` entry is
-	// evicted - but a replay-eligible topic stays permanently registered, so a
-	// later zero-subscriber publish to the resolved wire topic (another RPC, a
-	// reactive recompute, top-level publish) would reach the buffer / cluster
-	// un-redacted. Register the resolved wire topic's redactor permanently here,
-	// mirroring `_registerReplayTopic`'s permanence (bounded by the same per-topic
-	// cardinality as the subscriber index). Tenant-scoped STATIC topics are
-	// covered instead by the tenant-prefix strip in `_resolveRedactor`.
-	const _dynRedactor = /** @type {any} */ (fn).__streamPiiRedact;
-	if (_dynRedactor && typeof rawTopic === 'function' && typeof topic === 'string') {
-		_declaredRedact.set(topic, { redact: _dynRedactor, onError: /** @type {any} */ (fn).__streamOnError || null });
-	}
 
 	_assertRegistrationRevision(registrationRevision);
 	if (/** @type {any} */ (fn).__onSubscribe) {

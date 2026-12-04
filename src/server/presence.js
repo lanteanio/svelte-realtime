@@ -3,7 +3,7 @@ import { _presenceRef, state } from './state.js';
 import { clearTimer, setTimer } from '../shared/runtime.js';
 import { _topicInTenant } from './tenant.js';
 import { _ownerPurge, _ownerEmit } from './room-owner.js';
-import { _maybeReplayPublish, _confirmedReplayPublish, _registerReplayTopic } from './replay-routing.js';
+import { _maybeReplayPublish, _confirmedReplayPublish, _withReplayTopic } from './replay-routing.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { safeAssign } from '../shared/safe-assign.js';
 import * as adapterConnection from 'svelte-adapter-uws/connection';
@@ -329,19 +329,9 @@ export async function _clusterPresenceRelease(platform, topic, key) {
 
 /**
  * Build the `:owner` publish closure that routes an ownership change through the
- * replay buffer. The `:owner` sub-stream is replay-backed by construction (room.js
- * declares `__replay: { size: 1 }`), but `_maybeReplayPublish` writes the buffer
- * only when THIS instance already registered the topic as replay-eligible (a local
- * claim or a local `:owner` subscribe). A succession driven by a purge on an
- * instance that never held a local `:owner` subscriber - a load-balanced forget
- * request, a dedicated erasure job, or the durable-store owner-succession fan-in -
- * would otherwise advance no buffer, leaving a later resumer or fresh connect to
- * gap-fill the erased owner. Registering here (idempotent, mirroring room.js's
- * claim-time registration) keeps the buffer advanced; `_maybeReplayPublish` still
- * owns the WRAPPED_FOR_REPLAY defer and the sync-throw fallback. Falls back to a
- * bare publish when the topic is not replay-eligible or no replay extension is
- * wired (single-process is unchanged). Null platform -> null (nothing to publish
- * through). Shared by the presence purge and the `live.forget` store fan-in.
+ * replay buffer. Purges can run on a worker that never had an owner subscriber.
+ * Route the known owner event through replay for this publish so a resumer
+ * cannot recover an erased owner. Shared by presence purge and `live.forget`.
  * @param {any} platform
  * @param {boolean} [confirmed] Require replay and bare publication acknowledgement.
  * @returns {((wireTopic: string, event: string, data: any) => any) | null}
@@ -349,10 +339,9 @@ export async function _clusterPresenceRelease(platform, topic, key) {
 export function _ownerReplayPublisher(platform, confirmed = false) {
 	if (!platform) return null;
 	return (wireTopic, event, data) => {
-		if (platform.replay) _registerReplayTopic(wireTopic);
-		const replayed = confirmed
+		const replayed = platform.replay && _withReplayTopic(wireTopic, () => confirmed
 			? _confirmedReplayPublish(platform, wireTopic, event, data)
-			: _maybeReplayPublish(platform, wireTopic, event, data);
+			: _maybeReplayPublish(platform, wireTopic, event, data));
 		return replayed || _platformPublish(platform, wireTopic, event, data, UNSEQUENCED);
 	};
 }

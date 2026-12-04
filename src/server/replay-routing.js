@@ -3,6 +3,7 @@ import { _IS_DEV } from './env.js';
 import { _noteTopicPublish } from './publish-helpers.js';
 import { _declaredStreamTopic } from './state.js';
 import { _stripAnyTenantTopic } from './tenant.js';
+import { createTopicReservations, EXACT_TOPIC_LIMIT } from './topic-reservations.js';
 
 /**
  * Topics declared with `live.stream(..., { replay: true })`. Populated at
@@ -20,9 +21,9 @@ import { _stripAnyTenantTopic } from './tenant.js';
 const _replayEligibleTopics = new Set();
 // Bounded wire registrations for resolved dynamic topics without a static or pattern match.
 const _replayWireTopics = new Set();
+const _replayReservations = createTopicReservations(EXACT_TOPIC_LIMIT);
 // Dev-only logical topic tracker for missing-extension warnings when subscribed without platform.replay.
 const _replayUnbufferedTopics = new Set();
-const _REPLAY_WIRE_MAX = 10000;
 /** Fast-path flag: false while no static topic, wire topic, or pattern is registered. */
 let _hasAnyReplay = false;
 /** True when non-`@` publishes may match a replay pattern, dynamic wire topic, or dev unbuffered warning. */
@@ -101,7 +102,7 @@ export function _declareReplayTopic(topic, implicit) {
 }
 
 /**
- * Register a resolved wire topic when neither a static topic nor a replay
+ * Reserve a resolved wire topic when neither a static topic nor a replay
  * pattern already covers it. Pass `hasReplay = false` when no replay extension
  * is installed on the subscribing platform so lazy factories are never probed
  * without a buffer while dev mode still tracks logical topics for the one-shot
@@ -110,33 +111,57 @@ export function _declareReplayTopic(topic, implicit) {
  * @param {string} topic
  * @param {boolean} [hasReplay=true]
  */
-export function _registerReplayTopic(topic, hasReplay = true) {
-	if (typeof topic !== 'string' || topic.length === 0) return;
+export function _reserveReplayTopic(topic, hasReplay = true) {
+	if (typeof topic !== 'string' || topic.length === 0) return null;
 	const logical = _stripAnyTenantTopic(topic);
-	if (_replayEligibleTopics.has(logical)) return;
+	if (_replayEligibleTopics.has(logical)) return null;
 	if (!hasReplay) {
-		if (!_IS_DEV) return;
-		if (!_replayUnbufferedTopics.has(logical)) {
-			if (_replayUnbufferedTopics.size >= _REPLAY_WIRE_MAX) {
-				const oldest = _replayUnbufferedTopics.values().next().value;
-				if (oldest !== undefined) _replayUnbufferedTopics.delete(oldest);
-			}
+		if (!_IS_DEV) return null;
+		return (/** @type {boolean} */ admitted) => {
+			if (!admitted || _replayUnbufferedTopics.size >= EXACT_TOPIC_LIMIT) return;
 			_replayUnbufferedTopics.add(logical);
-		}
-		if (logical.charCodeAt(0) !== 64) _hasPlainSlow = true;
-		_hasAnyReplay = true;
-		return;
+			if (logical.charCodeAt(0) !== 64) _hasPlainSlow = true;
+			_hasAnyReplay = true;
+		};
 	}
-	if (_matchesReplayPattern(logical)) return;
-	if (!_replayWireTopics.has(topic)) {
-		if (_replayWireTopics.size >= _REPLAY_WIRE_MAX) {
-			const oldest = _replayWireTopics.values().next().value;
-			if (oldest !== undefined) _replayWireTopics.delete(oldest);
-		}
-		_replayWireTopics.add(topic);
-	}
+	if (_replayReservations.retained(topic) || _matchesReplayPattern(logical)) return null;
+	const settle = _replayReservations.reserve(topic);
+	if (settle === false) return false;
+	return (/** @type {boolean} */ admitted) => {
+		settle(admitted);
+		if (admitted) _addReplayWireTopic(topic);
+	};
+}
+
+/** @param {string} topic */
+function _addReplayWireTopic(topic) {
+	_replayWireTopics.add(topic);
 	if (topic.charCodeAt(0) !== 64) _hasPlainSlow = true;
 	_hasAnyReplay = true;
+}
+
+/** Register a resolved replay topic directly. Tests only. @internal */
+export function _registerReplayTopic(topic) {
+	const settle = _reserveReplayTopic(topic);
+	if (settle) settle(true);
+}
+
+/**
+ * Publish a framework-owned event whose topic already has a replay contract.
+ * The callback publishes synchronously through the usual publish pipeline.
+ * Internal publications do not reserve names for future subscriptions.
+ * @template T
+ * @param {string} topic
+ * @param {() => T} publish
+ * @returns {T}
+ */
+export function _withReplayTopic(topic, publish) {
+	if (_replayWireTopics.has(topic)) return publish();
+	_addReplayWireTopic(topic);
+	try { return publish(); }
+	finally {
+		if (!_replayReservations.retained(topic)) _replayWireTopics.delete(topic);
+	}
 }
 
 /**
@@ -375,7 +400,7 @@ export function _maybeReplayPublishScoped(platform, topic, event, data, logical)
 }
 
 function _warnMissingReplay(topic, logical) {
-	if (!_replayMissingWarned.has(logical)) {
+	if (_replayMissingWarned.size < EXACT_TOPIC_LIMIT && !_replayMissingWarned.has(logical)) {
 		_replayMissingWarned.add(logical);
 		console.warn(
 			"[svelte-realtime] live.stream('" + topic + "', ..., { replay: true }) is declared but " +
@@ -460,6 +485,7 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
 export function _resetReplayRouting() {
 	_replayEligibleTopics.clear();
 	_replayWireTopics.clear();
+	_replayReservations.clear();
 	_replayUnbufferedTopics.clear();
 	_pendingReplayPatterns = [];
 	_resolvedReplayPatterns.clear();

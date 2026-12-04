@@ -15,11 +15,18 @@ import { _getIdentityKey } from './identity.js';
 import { _tenantTopic, _resolveTenantTopic, _tenantKey, _stripTenantTopic, _TENANT_TOPIC_NS } from './tenant.js';
 import { _registerEnumGate, _seedEnumVisibility } from './rooms-gate.js';
 import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
-import { _registerReplayTopic } from './replay-routing.js';
+import { _withReplayTopic } from './replay-routing.js';
 import { _bindAlarmCtx } from './alarm.js';
 
 // Reserve optional surfaces too, so enabling one cannot change an action's meaning.
 const _NAMESPACE_MEMBERS = new Set(['data', 'presence', 'cursors', 'owner', 'rooms']);
+
+/** @param {any} ctx @param {string} topic @param {Parameters<typeof _ownerEmit>[2]} change */
+function _publishOwnerChange(ctx, topic, change) {
+	const publish = () => _ownerEmit(topic, ctx.tenantId, change, ctx._publishWire);
+	if (ctx.platform?.replay) _withReplayTopic(topic + ':owner', publish);
+	else publish();
+}
 
 // Seam: the shared topic-fn resolver (_callTopicFn) and the rollback marker
 // set (_rollingBack) stay in server.js - the staying stream-subscribe rollback
@@ -454,7 +461,7 @@ export const _roomRegister = function room(config) {
 						// The successor is named before the roster drops the departed
 						// owner (see releaseIdentity below).
 						const succession = _ownerOnLeave(ctx.platform, t, u).then((change) => {
-							if (change) _ownerEmit(t, ctx.tenantId, change, ctx._publishWire);
+						if (change) _publishOwnerChange(ctx, t, change);
 						}).catch(() => {});
 						pending.push(succession);
 						if (hadPresence || r.cursors) pending.push(Promise.all([_clusterPresenceRelease(ctx.platform, t, u), succession]).then(([res]) => {
@@ -514,12 +521,6 @@ export const _roomRegister = function room(config) {
 					try {
 						const change = await _ownerOnJoin(ctx.platform, topic, userId, onOwnerChange);
 						if (change && !member.erasure) {
-							// Seed the owner replay buffer before the emit so a racing first-joiner
-							// subscribe reads the just-claimed owner from the buffer. Registering the
-							// wire :owner topic here (not only at owner-stream subscribe) closes the
-							// window where the emit would run before that subscribe registered it.
-							// Only when the replay extension is wired; single-process needs neither.
-							if (ctx.platform && ctx.platform.replay) _registerReplayTopic(topic + ':owner');
 							// Fan the change out to EXISTING subscribers (and across the cluster)
 							// via the :owner topic. The FIRST-JOINER's own store, however, is
 							// seeded by the claim barrier below - sequenced into that socket's
@@ -527,7 +528,7 @@ export const _roomRegister = function room(config) {
 							// the race against its own subscribe-ack (an earlier deferred-unicast
 							// attempt did, and lost). A redundant same-value 'set' reaching the
 							// first joiner later is an idempotent merge:'set' no-op.
-							_ownerEmit(topic, ctx.tenantId, change, ctx._publishWire);
+							_publishOwnerChange(ctx, topic, change);
 							if (change.owner) ownerValue = { key: change.owner, reason: change.reason };
 						}
 					} catch { /* owner is best-effort */ }
@@ -594,7 +595,7 @@ export const _roomRegister = function room(config) {
 				let clusterLast = true;
 				const succession = ownerEnabled
 					? _ownerOnLeave(ctx.platform, topic, userId).then((change) => {
-						if (change) _ownerEmit(topic, ctx.tenantId, change, ctx._publishWire);
+						if (change) _publishOwnerChange(ctx, topic, change);
 					}).catch(() => {})
 					: undefined;
 				if (succession) pending.push(succession);
@@ -949,7 +950,7 @@ export const _roomRegister = function room(config) {
 					ctx.transferOwner = async (to) => {
 						if (typeof to !== 'string' || to.length === 0) return false;
 						const change = await _ownerTransfer(ctx.platform, wireRoomTopic, _getIdentityKey(ctx), to);
-						if (change) _ownerEmit(wireRoomTopic, ctx.tenantId, change, ctx._publishWire);
+						if (change) _publishOwnerChange(ctx, wireRoomTopic, change);
 						return change !== null;
 					};
 				}

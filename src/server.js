@@ -68,7 +68,7 @@ import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-g
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveRedactor, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveRedactor, _declareRedactPattern, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
@@ -688,13 +688,14 @@ export function _resetTransformRegistry() {
 const _wsRedactContrib = new WeakMap();
 
 function _registerRedact(ws, topic, redact, onError) {
+	let contrib = _wsRedactContrib.get(ws);
+	if (contrib?.has(topic)) return;
 	let entry = _topicRedact.get(topic);
 	if (!entry) {
 		entry = { redact, onError: onError || null, refcount: 0 };
 		_topicRedact.set(topic, entry);
 	}
 	entry.refcount++;
-	let contrib = _wsRedactContrib.get(ws);
 	if (!contrib) { contrib = new Set(); _wsRedactContrib.set(ws, contrib); }
 	contrib.add(topic);
 }
@@ -716,6 +717,7 @@ function _unregisterRedact(ws, topic) {
 export function _resetRedactRegistry() {
 	_topicRedact.clear();
 	_declaredRedact.clear();
+	_resetRedactReservations();
 	_declaredRedactPattern.clear();
 	_declaredStreamTopic.clear();
 	_redactPatternWarned.clear();
@@ -1271,7 +1273,7 @@ function _trackStreamSub(ws, topic, fn, ctx) {
 			/** @type {any} */ (fn).__streamOnError || null
 		);
 	}
-	if (isFirstSubForTopic && /** @type {any} */ (fn).__streamPiiRedact) {
+	if (/** @type {any} */ (fn).__streamPiiRedact) {
 		_registerRedact(
 			ws,
 			topic,
@@ -2114,7 +2116,7 @@ live.stream = function stream(topic, initFn, options) {
 						'them distinct topic shapes. (A dev HMR reload of one stream also triggers this and is harmless.)'
 					);
 				}
-				_declaredRedactPattern.set(_pattern, { regex: _compiled.regex, prefix: _compiled.prefix, redact: _piiRedactor, onError: streamOnError || null });
+			_declareRedactPattern(_pattern, { regex: _compiled.regex, prefix: _compiled.prefix, redact: _piiRedactor, onError: streamOnError || null });
 			} else if (_IS_DEV) {
 				// The derived skeleton could not be compiled to a safe matcher: a
 				// ctx-reading or destructuring factory ('<dynamic>'), a constant, or a

@@ -5,6 +5,7 @@ import { _IS_DEV } from './env.js';
 import { _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _stripAnyTenantTopic } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
+import { createTopicReservations, EXACT_TOPIC_LIMIT } from './topic-reservations.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
@@ -45,6 +46,51 @@ export function _platformPublish(platform, topic, event, data, options) {
  * Fail-closed: the caller MUST NOT publish on this value.
  */
 export const REDACT_DROP = Symbol('svti.redact.drop');
+
+const _redactReservations = createTopicReservations(EXACT_TOPIC_LIMIT);
+const _REDACT_PATTERN_CACHE_LIMIT = 1000;
+/** @type {Map<string, { redact: Function, onError: Function | null }>} */
+const _redactPatternCache = new Map();
+
+/**
+ * Replace a declaration and discard derived matches. Active and exact
+ * redactors have their own lifetime and take precedence over this cache.
+ * @param {string} pattern
+ * @param {{ regex: RegExp, prefix: string, redact: Function, onError: Function | null }} entry
+ */
+export function _declareRedactPattern(pattern, entry) {
+	_declaredRedactPattern.set(pattern, entry);
+	_redactPatternCache.clear();
+}
+
+/**
+ * Reserve exact coverage only when the declaration-time fallback would not
+ * apply the same policy after the last local subscriber leaves.
+ * @param {string} topic
+ * @param {Function} redact
+ * @param {Function | null} onError
+ */
+export function _reserveRedactTopic(topic, redact, onError) {
+	if (_declaredRedactPattern.size !== 0) {
+		const logical = _stripAnyTenantTopic(topic);
+		if (!_declaredRedact.has(topic) && !_declaredRedact.has(logical)) {
+			const pattern = _matchRedactPattern(topic) || (logical !== topic ? _matchRedactPattern(logical) : null);
+			if (pattern?.redact === redact && pattern.onError === onError) return null;
+		}
+	}
+	const settle = _redactReservations.reserve(topic);
+	if (settle === false) return false;
+	return (/** @type {boolean} */ admitted) => {
+		settle(admitted);
+		if (admitted) _declaredRedact.set(topic, { redact, onError });
+	};
+}
+
+/** Reset admitted exact-topic reservations. Tests only. @internal */
+export function _resetRedactReservations() {
+	_redactReservations.clear();
+	_redactPatternCache.clear();
+}
 
 /** Resolve declared coalescing even when the publishing replica has no members. */
 export function _resolveCoalesce(topic) {
@@ -111,9 +157,18 @@ export function _resolveRedactor(topic) {
  */
 function _matchRedactPattern(topic) {
 	if (_declaredStreamTopic.has(topic)) return null;
+	const cached = _redactPatternCache.get(topic);
+	if (cached) return cached;
 	for (const entry of _declaredRedactPattern.values()) {
 		if (entry.prefix && !topic.startsWith(entry.prefix)) continue;
-		if (entry.regex.test(topic)) return entry;
+		if (entry.regex.test(topic)) {
+			if (_redactPatternCache.size === _REDACT_PATTERN_CACHE_LIMIT) {
+				const oldest = _redactPatternCache.keys().next().value;
+				if (oldest !== undefined) _redactPatternCache.delete(oldest);
+			}
+			_redactPatternCache.set(topic, entry);
+			return entry;
+		}
 	}
 	return null;
 }

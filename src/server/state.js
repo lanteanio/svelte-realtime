@@ -127,10 +127,9 @@ export const _topicTransform = new Map();
 export const _topicRedact = new Map();
 
 /**
- * Declaration-scoped PII redaction registry. Mirrors `_topicRedact` but is
- * keyed and populated at stream DECLARATION time (for static string topics),
- * not at subscribe time, and is never refcount-evicted. This is the
- * security-load-bearing half: a `replay: true` + `piiRedact` topic can be
+ * Persistent exact-topic PII redaction registry. Static string topics are
+ * recorded at declaration and bounded dynamic fallback topics at admission.
+ * A `replay: true` + `piiRedact` topic can be
  * published to (cron tick, top-level `publish()`, reactive recompute, an RPC
  * write) while NO client is subscribed on this instance, and the buffer write
  * must still be redacted or raw PII rests in the replay store and relays across
