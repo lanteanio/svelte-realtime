@@ -116,7 +116,18 @@ describe('runtime error reference', () => {
 });
 
 describe('guidance gate', () => {
-	const withExtra = (source) => scanRuntimeErrors([...runtimeSources(), { path: 'src/example.js', source }]);
+	let baseline;
+	const baseInventory = () => baseline ??= scanRuntimeErrors();
+	const withExtra = (source) => {
+		const actual = baseInventory();
+		const example = scanRuntimeErrors([{ path: 'src/example.js', source }]);
+		return {
+			errors: [...actual.errors, ...example.errors],
+			diagnostics: [...actual.diagnostics, ...example.diagnostics],
+			dynamicSites: [...actual.dynamicSites, ...example.dynamicSites],
+			consoleSites: [...actual.consoleSites, ...example.consoleSites]
+		};
+	};
 
 	it('refuses a new runtime code until it has guidance', () => {
 		const inventory = withExtra("new LiveError('BRAND_NEW_CODE', 'Something new');");
@@ -141,7 +152,7 @@ describe('guidance gate', () => {
 	});
 
 	it('refuses guidance for a code or event nothing emits', () => {
-		const inventory = scanRuntimeErrors();
+		const inventory = baseInventory();
 		expect(validateGuidance(inventory, { ...CODE_GUIDANCE, GHOST: guidance('x') })).toEqual([
 			'CODE_GUIDANCE.GHOST documents a code that nothing in src emits'
 		]);
@@ -151,7 +162,7 @@ describe('guidance gate', () => {
 	});
 
 	it('refuses incomplete or non-ASCII guidance', () => {
-		const inventory = scanRuntimeErrors();
+		const inventory = baseInventory();
 		const [first] = Object.keys(CODE_GUIDANCE);
 		const errors = validateGuidance(inventory, {
 			...CODE_GUIDANCE,
@@ -166,7 +177,7 @@ describe('guidance gate', () => {
 		const shifted = files.map((file) => file.path === 'src/client/stream.js' || file.path === 'src/server/dispatch.js'
 			? { ...file, source: '// moved\n\n\n' + file.source.replace('\n', '\n\n// unrelated\n') }
 			: file);
-		expect(renderErrorReference(undefined, scanRuntimeErrors(shifted))).toBe(renderErrorReference(undefined, scanRuntimeErrors(files)));
+		expect(renderErrorReference(undefined, scanRuntimeErrors(shifted))).toBe(renderErrorReference(undefined, baseInventory()));
 	});
 
 	it('refuses a computed emission site without a recorded reason, and a reason that matches nothing', () => {
@@ -176,7 +187,7 @@ describe('guidance gate', () => {
 		]);
 		expect(() => renderErrorReference(undefined, inventory)).toThrow(/relay\(\)::new LiveError/);
 		const stale = { ...DECISIONS, dynamic: { ...DECISIONS.dynamic, 'src/gone.js::gone()::new LiveError': { count: 1, reason: 'x' } } };
-		expect(validateDecisions(scanRuntimeErrors(), stale)).toEqual([
+		expect(validateDecisions(baseInventory(), stale)).toEqual([
 			'DYNAMIC_SITE_REASONS["src/gone.js::gone()::new LiveError"] matches no computed emission site'
 		]);
 	});
@@ -200,7 +211,7 @@ describe('guidance gate', () => {
 		]);
 		const reasoned = { ...DECISIONS, console: { ...DECISIONS.console, 'src/example.js::[svelte-realtime] tick store failed:': 'Recorded.' } };
 		expect(validateDecisions(inventory, reasoned)).toEqual([]);
-		expect(validateDecisions(scanRuntimeErrors(), reasoned)).toEqual([
+		expect(validateDecisions(baseInventory(), reasoned)).toEqual([
 			'CONSOLE_REASONS["src/example.js::[svelte-realtime] tick store failed:"] matches no console line'
 		]);
 		const routed = withExtra("export function tick(err) { console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' x'), err); }");
