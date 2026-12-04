@@ -506,9 +506,11 @@ describe('Windows root spelling', () => {
 		writeFileSync(file, "import { live } from 'svelte-realtime/server';\nexport const count = live(() => 2);\n");
 		await p.handleHotUpdate({ file: posix(file), server: s });
 		expect(s.runtime._prepareHmr).toHaveBeenCalledTimes(2);
-		const unlink = s.watcher.on.mock.calls.find(([event]) => event === 'unlink')[1];
+		const listeners = s.watcher.on.mock.calls.filter(([event]) => event === 'unlink').map(([, listener]) => listener);
 		rmSync(file);
-		for (const spelling of [respell(root), root]) await unlink(join(spelling, 'src/live/count.js'));
+		for (const spelling of [respell(root), root]) {
+			await Promise.all(listeners.map(listener => listener(join(spelling, 'src/live/count.js'))));
+		}
 		expect(s.runtime._prepareHmr).toHaveBeenCalledTimes(3);
 	});
 	it('keeps paths case-sensitive off Windows', () => {

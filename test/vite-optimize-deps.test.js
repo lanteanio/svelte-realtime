@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
+import { parse } from 'acorn';
 import realtime from '../src/vite.js';
 import { ADAPTER_CLIENT_DEPS } from '../src/vite/optimize-deps.js';
 
@@ -360,9 +361,15 @@ describe('dependency optimization for generated modules', () => {
 		const visit = (file) => {
 			if (seen.has(file)) return;
 			seen.add(file);
-			const code = readFileSync(file, 'utf8');
-			for (const match of code.matchAll(/\bfrom\s*['"]([^'"]+)['"]|\bimport\s*\(?\s*['"]([^'"]+)['"]/g)) {
-				const spec = match[1] ?? match[2];
+			const program = parse(readFileSync(file, 'utf8'), { ecmaVersion: 'latest', sourceType: 'module' });
+			const pending = [program];
+			while (pending.length) {
+				const node = pending.pop();
+				if (node === null || typeof node !== 'object') continue;
+				pending.push(...Object.values(node));
+				if (!['ImportDeclaration', 'ExportNamedDeclaration', 'ExportAllDeclaration', 'ImportExpression'].includes(node.type)) continue;
+				const spec = node.source?.value;
+				if (typeof spec !== 'string') continue;
 				if (spec.startsWith('.')) visit(resolve(dirname(file), spec));
 				else if (spec === 'svelte-adapter-uws' || spec.startsWith('svelte-adapter-uws/')) found.add(spec);
 			}

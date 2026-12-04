@@ -30,19 +30,19 @@ function channels(instance) {
 	});
 	return new Function('__rpc', 'status', '_acquireDoc', 'createCrdtChannel',
 		executable + '\nreturn [document.doc(7), dictionary.map(7), list.array(7)];')(
-		rpc, {}, (_key, _kind, create) => create(), (options) => options);
+		rpc, {}, (_key, _kind, create) => create(() => {}), (options) => options);
 }
 
 describe('document reconcile configuration', () => {
-	it.each([0, 1250, 2147483647, 2147483648, Number.MAX_VALUE])('passes interval %s to every generated document channel', (interval) => {
+	it.each([0, 1250, 2147483647, 2147483648, Number.MAX_VALUE])('passes interval %s to every generated document channel', async (interval) => {
 		for (const [index, channel] of channels(plugin(interval)).entries()) {
 			expect(channel.reconcileIntervalMs).toBe(Math.min(interval, 2147483647));
 			const name = ['document', 'dictionary', 'list'][index];
-			expect(channel.transport.sync('vector', 'mount')).toEqual({
-				path: `docs/${name}/__doc/sync`, args: [7, 'vector', 'mount']
+			await expect(channel.transport.sync('vector', 2)).resolves.toEqual({
+				path: `docs/${name}/__doc/sync`, args: [7, 'vector', 2]
 			});
 			expect(channel.transport.sendUpdate([1])).toEqual({
-				path: `docs/${name}/__doc/update`, args: [7, [1]]
+				path: `docs/${name}/__doc/update`, args: [7, [1], 2]
 			});
 		}
 	});

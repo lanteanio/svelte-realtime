@@ -10,7 +10,11 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 	const root = mkdtempSync(join(tmpdir(), 'realtime-vite-integration-'));
 	const source = fileURLToPath(new URL('../src/', import.meta.url));
 	const liveDir = join(root, 'src/live');
+	const foreign = join(root, '.claude/worktrees/other/src/live/foreign.js');
+	const foreignDir = resolve(foreign, '..');
+	const watchPath = file => process.platform === 'win32' ? resolve(root, file).toLowerCase() : resolve(root, file);
 	mkdirSync(liveDir, { recursive: true });
+	mkdirSync(foreignDir, { recursive: true });
 	const moduleSource = "import { live } from 'svelte-realtime/server'; export const send = live(async () => 'ready');";
 	writeFileSync(join(liveDir, 'chat.js'), moduleSource);
 	let server;
@@ -34,15 +38,14 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 		const loaded = [];
 		const load = server.ssrLoadModule.bind(server);
 		server.ssrLoadModule = async (...args) => { loaded.push(args[0]); return load(...args); };
-		const foreign = join(root, '.claude/worktrees/other/src/live/foreign.js');
-		mkdirSync(resolve(foreign, '..'), { recursive: true });
+		await expect.poll(() => Object.keys(server.watcher.getWatched()).map(watchPath), { timeout: 10000 }).toContain(watchPath(foreignDir));
 		await new Promise((resolve, reject) => {
 			const finish = (error) => {
 				clearTimeout(timer);
 				server.watcher.off('add', added);
 				error ? reject(error) : resolve();
 			};
-			const added = file => { if (file.replaceAll('\\', '/') === foreign.replaceAll('\\', '/')) finish(); };
+			const added = file => { if (watchPath(file) === watchPath(foreign)) finish(); };
 			const timer = setTimeout(() => finish(new Error('Nested file was not observed by the Vite watcher')), 10000);
 			server.watcher.on('add', added);
 			try { writeFileSync(foreign, moduleSource); } catch (error) { finish(error); }
