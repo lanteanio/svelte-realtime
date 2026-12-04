@@ -50,7 +50,7 @@ export const { open, close, message, unsubscribe, init, shutdown } = realtime({
     // Read current state; never trust what was true at subscribe time.
     const session = await db.sessions.find(ctx.user?.sessionId);
     if (!session || session.revoked) return false;
-    if (delivery.kind === 'request') return true;
+    if (delivery.kind === 'request') return false;
     if (delivery.rpc === 'checkin/scans') {
       const [eventId] = delivery.args;
       return db.scanners.isAssigned(ctx.user.id, eventId);
@@ -69,7 +69,7 @@ per-request view) and a frozen descriptor:
 | Field | Meaning |
 | --- | --- |
 | `kind` | `message` (publishes and sends), `replay` (replayed frames and a stream's replay response), `snapshot` (a stream's initial data inside its RPC response), `request` (`platform.request`). Branch on it first. |
-| `topic` | Wire topic, including any tenant prefix. Replay is shown under the topic it replays. `null` for a request, which is addressed to one socket. |
+| `topic` | Wire topic, including any tenant prefix. Replay is shown under the topic it replays. Adapter next.97 supplies `null` for requests, including those delivered to topic subscribers. |
 | `event` | Event name, or `null` for a binary frame, a snapshot, or an envelope that names none. |
 | `data` | The parsed payload; `undefined` for a binary frame. A replayed frame carries the replay envelope (`{ seq, event, data }` for `msg`, `null` or `{ truncated: true }` for `end`, plus `reqId` when the client asked with one); a replay response carries the array of missed events. |
 | `binary` | Whether the frame is binary. |
@@ -79,8 +79,13 @@ Dynamic derived output topics are opaque hashes: identify their resource by
 `rpc` and `args` instead of parsing the topic. A topic the connection joined
 outside a stream RPC (a raw adapter subscription, signals, and channels a room
 or plugin joins itself, such as presence) has `rpc: null`; authorize it by its
-exact topic. Requests have `topic: null`; decide them on `event` and
-`data`. Deny whatever the policy does not recognize.
+exact topic. With adapter next.97, `live.push({ topic })` and
+`live.notify({ topic })` address subscribers through `platform.requestTopic`.
+The adapter passes each delivery to the policy as `kind: 'request'` with
+`topic: null`, the same descriptor as a direct socket request. A policy that
+depends on the topic should refuse those requests unless an application-owned
+rule can authorize the recipient independently using `event` and `data`.
+Deny whatever the policy does not recognize.
 
 RPC results, upload responses and protocol frames are not shown to the
 policy: each answers a request that already passed its own guard. Stream
