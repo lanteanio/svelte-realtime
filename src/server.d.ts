@@ -6359,15 +6359,16 @@ export function getDeadLetter(): DeadLetterStore | null;
  *
  * One call handles the first `limit` records (default 100, at most 1000) in
  * the store's list order (the in-memory store lists newest first). Replayed
- * records leave the queue; failed and `webhook-unregistered` records stay in
- * place, so later calls see them again. Stop when a call replays
- * nothing, and reach records behind them by passing their `ids`
+ * records leave the queue. Records with `failed`, `admission-denied` or
+ * `webhook-unregistered` status stay in place. Stop when a call replays
+ * nothing. Reach records behind them by passing their `ids`
  * (read them with `getDeadLetter().list({ topic, limit })`) or by raising
  * `limit`. `ids` names records explicitly (at most 1000); `limit` is
  * validated but not applied to an `ids` call. An out-of-range limit, a malformed or oversized id list, or a bad
  * initiator rejects with `INVALID_REQUEST`. Each call emits a
  * `webhook.dead-letter.replayed` operational event carrying `initiator`
- * (default `'api'`) and its counts.
+ * (default `'api'`) and its counts. When admission refuses a replay, the
+ * event includes the `admissionDenied` count.
  */
 export function replayDeadLetter(opts?: {
 	topic?: string;

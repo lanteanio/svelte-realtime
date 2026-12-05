@@ -937,7 +937,7 @@ import { z } from 'zod';
 import { live } from 'svelte-realtime/server';
 
 const CreateTodo = z.object({
-  text: z.string().min(1).max(200),
+  id: z.string().uuid(), text: z.string().min(1).max(200),
   priority: z.enum(['low', 'medium', 'high']).optional()
 });
 
@@ -954,7 +954,7 @@ Because `live.validated()` uses the [Standard Schema](https://standardschema.dev
 import { type } from 'arktype';
 import { live } from 'svelte-realtime/server';
 
-const CreateTodo = type({ text: 'string>0', priority: '"low"|"medium"|"high"|undefined' });
+const CreateTodo = type({ id: 'string>0', text: 'string>0', priority: '"low"|"medium"|"high"|undefined' });
 
 export const addTodo = live.validated(CreateTodo, async (ctx, input) => {
   const todo = await db.todos.insert({ ...input, userId: ctx.user.id });
@@ -1226,7 +1226,7 @@ The marker composes with the handler's other markers in any wrap order (rateLimi
 
 ## Optimistic updates
 
-Apply changes to a stream store instantly, then roll back if the server call fails.
+Apply changes to a stream store instantly, then roll back if the server call fails. The [`addTodo` handler](#schema-validation) stores the supplied `id` and publishes it with the row.
 
 ```svelte
 <script>
@@ -4490,9 +4490,9 @@ export const { open, close, message, unsubscribe, init, shutdown, admin } = real
 | --- | --- |
 | `GET /__realtime/dlq` | Counts-only summary: `{ total, byTopic, oldest, newest }`. |
 | `GET /__realtime/dlq/<topic>` | The retained records for a topic, including the event data. With a store that pages, which the built-in store does: one page, newest failure first, selected by `?limit=` (1 to 1000, default 100), `?maxBytes=` (1 to 67108864, default 1 MiB of event data; a larger record comes alone) and `?after=<next>`; the answer carries `next`, continue while it is a string, and a value out of range or a cursor the store refuses answers 400. A store without `page` answers its first `limit` records (default 100) and no `next`. A record that cannot be serialized (a BigInt, a cycle) is listed with `data: null` and `unserializable: true`. With the built-in store every worker has its own queue and its own cursors, so page through one worker or use a shared store. |
-| `POST /__realtime/dlq/<topic>/replay` | Replay. Body `{ dryRun?: boolean, ids?: string[], limit?: number }` - a dry-run reports what would replay; a confirm re-fires each event and removes it on success. One call handles the first `limit` records in store list order (default 100, max 1000; the in-memory store lists newest first), or up to 1000 named `ids`, in which case `limit` is validated but not applied. Replayed records leave the queue; failed and `webhook-unregistered` records stay in place, so stop when a call replays nothing. Reach records behind them by passing their `ids`, which `GET /__realtime/dlq/<topic>` lists page by page. Invalid input answers 400. |
+| `POST /__realtime/dlq/<topic>/replay` | Replay. Body `{ dryRun?: boolean, ids?: string[], limit?: number }` - a dry-run reports what would replay; a confirm re-fires each event and removes it on success. One call handles the first `limit` records in store list order (default 100, max 1000; the in-memory store lists newest first), or up to 1000 named `ids`, in which case `limit` is validated but not applied. Replayed records leave the queue. Records with `failed`, `admission-denied` or `webhook-unregistered` status stay in place, so stop when a call replays nothing. Reach records behind them by passing their `ids`, which `GET /__realtime/dlq/<topic>` lists page by page. Invalid input answers 400. |
 
-Replay rechecks admission and re-runs the **complete** delivery path, so the SSRF gate is re-applied at fire time (re-resolving and re-pinning the host) - a dead-lettered event can never be replayed to a host that has since become internal or started rebinding. A record whose webhook was removed from your code since it failed reports `webhook-unregistered` rather than firing. Every replay call emits a `webhook.dead-letter.replayed` operational event with its initiator (`'admin'` for the route, `replayDeadLetter({ initiator })` from code, default `'api'`) and its counts.
+Replay rechecks admission and re-runs the **complete** delivery path, so the SSRF gate is re-applied at fire time (re-resolving and re-pinning the host) - a dead-lettered event can never be replayed to a host that has since become internal or started rebinding. A record whose webhook was removed from your code since it failed reports `webhook-unregistered` rather than firing. Every replay call emits a `webhook.dead-letter.replayed` operational event with its initiator (`'admin'` for the route, `replayDeadLetter({ initiator })` from code, default `'api'`) and its counts. When admission refuses a replay, the event includes the `admissionDenied` count.
 
 `configureWebhooks({ deadLetter })` is the imperative equivalent of the `webhooks` config; `createDeadLetterStore({ max, ttlMs })` builds the synchronous default store. Its `page({ topic?, limit?, maxBytes?, after? })` returns `{ records, next }` in descending `(failedAt, id)` order, examining at most `limit` candidates (default 100, max 1000) and returning at most `maxBytes` of payload (default 1 MiB; a larger record is returned alone); continue while `next !== null`, including after an empty page. Custom stores may omit `page`. A cluster substitutes a durable Redis/Postgres store that meets the [dead-letter store contract](docs/dead-letter-store.md), which covers continuation, capture keys and receipts. When a capture cannot be persisted, the event is lost, the `webhook.dead-letter.persist-failed` operational event fires with the webhook id (never the payload), and `svelte_realtime_webhook_dead_letter_failures_total` counts it. Alert on that counter, because an empty queue alone does not prove nothing failed.
 

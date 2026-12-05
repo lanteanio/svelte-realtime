@@ -414,7 +414,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "f37982e4b7a302fd32a5575620a6b650615ddd2e01743378379c1b292de6c7da",
+			"fingerprint": "fa2dd64f35bee7050a77cd72a263118becf02c03f8a2e53eed86ef81b572605f",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Schema validation",
@@ -424,7 +424,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "bca65818778a2ae5f3da49b915477fd46adf87194156879771a6e79529f51489",
+			"fingerprint": "d735baac46d4e20a1e2fe97568b1b0d6ef1a1003b16c43d9c1f421b33ddd10f9",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Schema validation",

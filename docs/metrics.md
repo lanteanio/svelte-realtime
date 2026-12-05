@@ -17,6 +17,7 @@
 - `svelte_realtime_cron_total` - cron execution count by path and status
 - `svelte_realtime_cron_errors_total` - cron errors by path
 - `svelte_realtime_assertion_violations_total` - production-assertion violations by category (see [Production assertions](../README.md#production-assertions))
+- `svelte_realtime_webhook_admission_denied_total` - outbound webhook deliveries and dead-letter replays refused before their first attempt. This counter has no labels.
 - `svelte_realtime_webhook_dead_letter_failures_total` - failed webhook deliveries the dead-letter store could not persist (see [Dead-letter queue](../README.md#dead-letter-queue))
 - `svelte_realtime_background_*` - cron, alarm, poll, derived, effect, outbound webhook and dead-letter work, one bounded schema described in [Background work metrics](background-metrics.md)
 

@@ -15,7 +15,7 @@ The schema is exported as `BACKGROUND_METRICS` from `svelte-realtime/server`, an
 | `svelte_realtime_background_oldest_age_seconds` | gauge | `kind` | Age in seconds of the oldest waiting background work item |
 | `svelte_realtime_background_retries_exhausted_total` | counter | `kind` | Background work items that failed on the last attempt their retry policy allows |
 
-The duration histogram uses the bucket bounds 0.001, 0.005, 0.025, 0.1, 0.25, 1, 2.5, 10, 30, 60, 300, 900, 3600 seconds, so a millisecond effect and an hour-long job land in the same series. It observes only items that finished (`ok`, `error`). An item that never started, or that was released at its deadline while still running (`timeout`), is counted, not timed.
+The duration histogram uses the bucket bounds 0.001, 0.005, 0.025, 0.1, 0.25, 1, 2.5, 10, 30, 60, 300, 900, 3600 seconds, so a millisecond effect and an hour-long job land in the same series. It observes the run time of finished items (`ok`, `error`) and the elapsed time before admission refuses an outbound delivery or dead-letter replay (`skipped`). Items skipped before timing begins, rejected or coalesced in the queue, or released at their deadline (`timeout`) contribute to the counter only.
 
 The gauges are written with `set`, so the registry's gauge needs a `set(labels, value)` method (the extensions `createMetrics()` gauge has one). `inflight` and `queued` are written once per microtask in which they change. `oldest_age_seconds` is refreshed every second while anything waits and reads 0 when nothing does.
 
@@ -48,7 +48,7 @@ Each series of a kind has exactly one producer. A producer registers the whole s
 | `ok` | The item ran and succeeded. |
 | `error` | The item ran and failed. |
 | `timeout` | The item ran past its deadline and its slot was released. |
-| `skipped` | The item was due but did not run: a cron tick while the previous run of that cron is still going, a tick or alarm before a platform is captured, an alarm past `misfireMs`, a dead-lettered event whose webhook is no longer registered. |
+| `skipped` | The item was due but did not run: a cron tick while the previous run of that cron is still going, a tick or alarm before a platform is captured, an alarm past `misfireMs`, a dead-lettered event whose webhook is no longer registered, or an outbound delivery or dead-letter replay refused at admission. |
 | `rejected` | The item arrived while its queue was full and was dropped. |
 | `coalesced` | The item replaced the newest waiting item of its queue. |
 
