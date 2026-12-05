@@ -100,11 +100,11 @@ function delegatesInit(fn, isHookObject) {
  * null means the host compiler must decide (unsupported syntax or a star export).
  * @param {string} source
  * @param {string} filename
- * @param {{ verified: boolean, parsed: boolean }} arming
- * @param {string[]} liveFiles
+ * @param {{ verified: boolean, parsed: boolean }} [arming]
+ * @param {string[]} [liveFiles]
  * @returns {Set<string> | null}
  */
-export function _runtimeExports(source, filename, arming, liveFiles) {
+export function _runtimeExports(source, filename, arming = { verified: false, parsed: false }, liveFiles = []) {
 	const body = parseModule(source, filename);
 	if (!body) return null;
 	arming.parsed = true;
