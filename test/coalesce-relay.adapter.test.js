@@ -196,6 +196,44 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		}
 	);
 
+	it.each(['publish', 'batch', 'publishBatched'])('falls back to ordinary fan-out across both workers (%s)', async (method) => {
+		const topic = 'fallback-quotes-' + ++seq;
+		const streamRoute = topic + '/stream';
+		const writeRoute = topic + '/write';
+		const { workerA, workerB, forwardedFromA } = await startTwoWorkers({ workerBTopics: [topic] });
+		delete workerA.platform.relayCoalesced;
+		const sendCoalesced = vi.spyOn(workerA.platform, 'sendCoalesced');
+		__register(streamRoute, live.public(live.stream(topic, () => null, {
+			merge: 'set',
+			coalesceBy: item => item.symbol,
+			transform: item => ({ price: item.price })
+		})));
+		__register(writeRoute, live.public(live((ctx, item, relay) => {
+			const options = { relay };
+			if (method === 'publish') return ctx.publish(topic, 'set', item, options);
+			return ctx[method]([{ topic, event: 'set', data: item, options }]);
+		})));
+		const clientA = await openSocket(workerA.wsUrl);
+		const clientB = await openSocket(workerB.wsUrl);
+		await rpcCall(clientA, streamRoute, [], true);
+		await waitFor(() => workerB.platform.subscribers(topic) === 1, 'worker B subscriber');
+
+		await rpcCall(clientA, writeRoute, [{ symbol: 'AAPL', price: 215 }, true]);
+		const delivered = client => client.frames.filter(frame => frame.topic === topic);
+		await waitFor(() => delivered(clientB).length > 0, 'fallback relay frame');
+		expect(delivered(clientA).map(frame => frame.data)).toEqual([{ price: 215 }]);
+		expect(delivered(clientB).map(frame => frame.data)).toEqual([{ price: 215 }]);
+		expect(sendCoalesced).not.toHaveBeenCalled();
+		const forwarded = forwardedFromA.length;
+
+		await rpcCall(clientA, writeRoute, [{ symbol: 'AAPL', price: 216 }, false]);
+		await waitFor(() => delivered(clientA).length === 2, 'local coalesced frame');
+		expect(delivered(clientA)[1].data).toEqual({ price: 216 });
+		expect(sendCoalesced).toHaveBeenCalledOnce();
+		expect(forwardedFromA).toHaveLength(forwarded);
+		expect(delivered(clientB)).toHaveLength(1);
+	});
+
 	it('re-coalesces bursts on worker B behind backpressure while worker A also has a local subscriber', async () => {
 		const id = ++seq;
 		const topic = `ticker-${id}`;

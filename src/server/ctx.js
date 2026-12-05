@@ -382,7 +382,9 @@ export function _getCtxHelpers(platform) {
 			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if (pendingBatch !== null) _flushBatch();
 			const shouldRelay = finalOptions?.relay !== false;
-			if ((c.ws.size ?? c.ws.length) === 0) {
+			// A custom platform without a remote-only relay must publish once
+			// through its ordinary fan-out, which also reaches local sockets.
+			if ((c.ws.size ?? c.ws.length) === 0 || (shouldRelay && !platform.relayCoalesced)) {
 				if (shouldRelay && platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
 				const res = logical !== undefined
 					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
@@ -606,7 +608,7 @@ export function _getCtxHelpers(platform) {
 							if (hasInval) _afterPublish(wireTopic, event, undefined);
 							continue;
 						}
-					} else {
+					} else if (!shouldRelay || platform.relayCoalesced) {
 						const fullKey = wireTopic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 						for (const ws of c.ws) {
 							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: wireData });
