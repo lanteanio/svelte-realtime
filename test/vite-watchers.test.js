@@ -7,6 +7,10 @@ import svelteRealtime from '../src/vite.js';
 
 let root, liveDir;
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+async function notifyWatcher(server, event, file) {
+	await Promise.all(server.watcher.listeners(event).map(listener => listener.call(server.watcher, file)));
+}
 beforeEach(() => {
 	root = mkdtempSync(join(tmpdir(), 'realtime-vite-watch-'));
 	liveDir = join(root, 'src/live');
@@ -67,19 +71,18 @@ it('waits for the settled change source before clearing handlers or generating d
 it.each(['add', 'unlink'])('ignores foreign and adjacent live directories on %s', async event => {
 	const { server, start } = fixture();
 	await start(); server.ssrLoadModule.mockClear();
-	const listener = server.watcher.listeners(event)[0];
 	for (const file of [
 		join(root, '.claude/worktrees/other/src/live/chat.js'),
 		join(root, 'src/live-other/chat.js'),
 		join(root, '../other/src/live/chat.js'),
 		join(root, 'src/live/../../other/src/live/chat.js')
-	]) await listener(file.replaceAll('\\', '/'));
+	]) await notifyWatcher(server, event, file.replaceAll('\\', '/'));
 	expect(server.ssrLoadModule).not.toHaveBeenCalled();
 });
 it.each(['add', 'unlink'])('reloads an owned nested module on %s', async event => {
 	const { server, runtime, start } = fixture();
 	await start(); server.ssrLoadModule.mockClear();
-	await server.watcher.listeners(event)[0](join(liveDir, 'rooms/chat.ts').replaceAll('\\', '/'));
+	await notifyWatcher(server, event, join(liveDir, 'rooms/chat.ts').replaceAll('\\', '/'));
 	expect(runtime._prepareHmr).toHaveBeenCalledOnce();
 	expect(server.ssrLoadModule).toHaveBeenCalledWith('/@svelte-realtime-registry');
 });
@@ -106,9 +109,9 @@ it('serializes add, unlink and ordinary edits through the same registry queue', 
 		if (++imports === 1) await held;
 		return {};
 	});
-	const first = server.watcher.listeners('add')[0](join(liveDir, 'one.js'));
+	const first = notifyWatcher(server, 'add', join(liveDir, 'one.js'));
 	await flush();
-	const removed = server.watcher.listeners('unlink')[0](join(liveDir, 'two.js'));
+	const removed = notifyWatcher(server, 'unlink', join(liveDir, 'two.js'));
 	const changed = plugin.handleHotUpdate({ file: join(liveDir, 'chat.js'), server });
 	await flush();
 	expect(runtime._prepareHmr).toHaveBeenCalledTimes(1);
@@ -130,7 +133,7 @@ it('waits for cold registry initialization before handling file additions', asyn
 	});
 	const initial = start();
 	await flush();
-	const change = server.watcher.listeners('add')[0](join(liveDir, 'new.js'));
+	const change = notifyWatcher(server, 'add', join(liveDir, 'new.js'));
 	await flush();
 	expect(runtime._prepareHmr).not.toHaveBeenCalled();
 	release(); await Promise.all([initial, change]);
@@ -140,8 +143,8 @@ it('contains a failed preparation and still processes the next edit', async () =
 	const { server, runtime, start } = fixture();
 	await start();
 	runtime._prepareHmr.mockImplementationOnce(() => { throw new ReferenceError('Server module is not initialized'); });
-	await expect(server.watcher.listeners('add')[0](join(liveDir, 'new.js'))).resolves.toBeUndefined();
-	await server.watcher.listeners('unlink')[0](join(liveDir, 'new.js'));
+	await expect(notifyWatcher(server, 'add', join(liveDir, 'new.js'))).resolves.toBeUndefined();
+	await notifyWatcher(server, 'unlink', join(liveDir, 'new.js'));
 	expect(runtime._prepareHmr).toHaveBeenCalledTimes(2);
 	expect(console.error).toHaveBeenCalled();
 });
@@ -150,8 +153,8 @@ it('contains asynchronous watcher failures without poisoning later work', async 
 	const { server, runtime, start } = fixture();
 	await start();
 	server.moduleGraph.invalidateModule.mockImplementationOnce(() => { throw new Error('Registry invalidation failed'); });
-	await expect(server.watcher.listeners('add')[0](join(liveDir, 'new.js'))).resolves.toBeUndefined();
-	await server.watcher.listeners('unlink')[0](join(liveDir, 'new.js'));
+	await expect(notifyWatcher(server, 'add', join(liveDir, 'new.js'))).resolves.toBeUndefined();
+	await notifyWatcher(server, 'unlink', join(liveDir, 'new.js'));
 	expect(runtime._prepareHmr).toHaveBeenCalledOnce();
 	expect(console.error).toHaveBeenCalled();
 });
@@ -169,7 +172,7 @@ it('awaits fallback registration before a queued reload can clear it', async () 
 		return {};
 	});
 	const initial = start(); await flush();
-	const change = server.watcher.listeners('add')[0](join(liveDir, 'new.js'));
+	const change = notifyWatcher(server, 'add', join(liveDir, 'new.js'));
 	await flush();
 	expect(runtime._prepareHmr).not.toHaveBeenCalled();
 	release(); await Promise.all([initial, change]);
@@ -182,7 +185,7 @@ it('folds pre-listening edits into fresh startup registration and declarations',
 	plugin.buildStart();
 	writeFileSync(join(liveDir, 'chat.js'), 'export const updated = live(async () => {});');
 	writeFileSync(join(liveDir, 'added.js'), 'export const other = live(async () => {});');
-	await server.watcher.listeners('add')[0](join(liveDir, 'added.js'));
+	await notifyWatcher(server, 'add', join(liveDir, 'added.js'));
 	await plugin.handleHotUpdate({ file: join(liveDir, 'chat.js'), server });
 	expect(runtime._prepareHmr).not.toHaveBeenCalled();
 	await start();
