@@ -384,9 +384,12 @@ export function _getCtxHelpers(platform) {
 			if (pendingBatch !== null) _flushBatch();
 			const shouldRelay = finalOptions?.relay !== false;
 			const canRelay = shouldRelay && _canRelayCoalesced(platform);
-			// A custom platform without a remote-only relay must publish once
-			// through its ordinary fan-out, which also reaches local sockets.
-			if ((c.ws.size ?? c.ws.length) === 0 || (shouldRelay && !canRelay)) {
+			// Send through ordinary fan-out once. A custom bus may wrap
+			// publish without wrapping publishBatched.
+			if (shouldRelay && !canRelay) {
+				return _afterPublish(topic, event, platform.publish(topic, event, wireData, finalOptions));
+			}
+			if ((c.ws.size ?? c.ws.length) === 0) {
 				if (canRelay && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
 				const res = logical !== undefined
 					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
@@ -606,12 +609,17 @@ export function _getCtxHelpers(platform) {
 					flushPlain();
 					const shouldRelay = entryOptions?.relay !== false;
 					const canRelay = shouldRelay && _canRelayCoalesced(platform);
+					if (shouldRelay && !canRelay) {
+						platform.publish(wireTopic, event, wireData, entryOptions);
+						if (hasInval) _afterPublish(wireTopic, event, undefined);
+						continue;
+					}
 					if ((c.ws.size ?? c.ws.length) === 0) {
 						if (canRelay && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) {
 							if (hasInval) _afterPublish(wireTopic, event, undefined);
 							continue;
 						}
-					} else if (!shouldRelay || canRelay) {
+					} else {
 						const fullKey = wireTopic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 						for (const ws of c.ws) {
 							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: wireData });

@@ -51,7 +51,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		}
 	};
 
-	async function startTwoWorkers({ tenant, workerBTopics = [], nativeRelay = true } = {}) {
+	async function startTwoWorkers({ tenant, workerBTopics = [], nativeRelay = true, nativePublish = true } = {}) {
 		let workerA;
 		let workerB;
 		const forwardedFromA = [];
@@ -70,7 +70,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 
 		const hooks = realtime(tenant ? { tenant } : {});
 		workerA = await createTestServer({
-			__onPublish: relayFromA,
+			...(nativePublish ? { __onPublish: relayFromA } : {}),
 			handler: {
 				...hooks,
 				...(nativeRelay ? {} : {
@@ -209,18 +209,21 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		const topic = 'fallback-quotes-' + ++seq;
 		const streamRoute = topic + '/stream';
 		const writeRoute = topic + '/write';
-		const { workerA, workerB, forwardedFromA } = await startTwoWorkers({ workerBTopics: [topic], nativeRelay: false });
+		const { workerA, workerB, forwardedFromA } = await startTwoWorkers({
+			workerBTopics: [topic],
+			nativeRelay: false,
+			nativePublish: !withBus
+		});
 		const busPublishes = [];
 		if (withBus) setBus({
 			wrap(platform) {
 				return {
 					publish(name, event, data, options) {
-						busPublishes.push(name);
-						return platform.publish(name, event, data, options);
-					},
-					publishBatched(entries, options) {
-						busPublishes.push(...entries.map(entry => entry.topic));
-						return platform.publishBatched(entries, options);
+						if (options?.relay !== false) {
+							busPublishes.push(name);
+							timers.push(setTimeout(() => workerB.platform.publish(name, event, data, { relay: false }), 0));
+						}
+						return platform.publish(name, event, data, { ...options, relay: false });
 					}
 				};
 			}
