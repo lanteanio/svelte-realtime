@@ -3,7 +3,7 @@ import { serialize, deserialize } from 'node:v8';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
-import { _getBus, _registerBusRelaySync } from './bus.js';
+import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
@@ -1024,6 +1024,14 @@ function _wrapPlatformPublish(platform) {
 		}
 		return originalRelayCoalesced ? originalRelayCoalesced(topic, event, data, coalesceKey) : false;
 	}
+	// A publish-only bus can install this wrapper without adding a relay.
+	// Resolve that capability lazily so choosing a bus still does not wrap
+	// every live platform or run a custom hook before its first publication.
+	derivedRelayCoalesced[COALESCED_RELAY_AVAILABLE] = () => {
+		if (originalRelayCoalesced) return true;
+		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
+		return _busRelayCoalesced !== null;
+	};
 	function syncRelayCoalesced() {
 		const current = /** @type {any} */ (platform).relayCoalesced;
 		if (_getBus()) {

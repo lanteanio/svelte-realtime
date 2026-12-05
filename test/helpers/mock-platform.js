@@ -24,6 +24,9 @@ export function mockPlatform() {
 			p.coalesced.push({ ws, ...payload });
 			return true;
 		},
+		relayCoalesced() {
+			return false;
+		},
 		sendTo(filter, topic, event, data) {
 			return 0;
 		},

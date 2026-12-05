@@ -1,6 +1,7 @@
 // @ts-check
 import { now as runtimeNow, microtask } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
+import { _canRelayCoalesced } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
@@ -382,10 +383,11 @@ export function _getCtxHelpers(platform) {
 			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if (pendingBatch !== null) _flushBatch();
 			const shouldRelay = finalOptions?.relay !== false;
+			const canRelay = shouldRelay && _canRelayCoalesced(platform);
 			// A custom platform without a remote-only relay must publish once
 			// through its ordinary fan-out, which also reaches local sockets.
-			if ((c.ws.size ?? c.ws.length) === 0 || (shouldRelay && !platform.relayCoalesced)) {
-				if (shouldRelay && platform.relayCoalesced && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
+			if ((c.ws.size ?? c.ws.length) === 0 || (shouldRelay && !canRelay)) {
+				if (canRelay && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
 				const res = logical !== undefined
 					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
 					: _plainPublish(topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
@@ -397,7 +399,7 @@ export function _getCtxHelpers(platform) {
 				const res = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
 				if (res !== undefined) last = res;
 			}
-			if (shouldRelay && platform.relayCoalesced) platform.relayCoalesced(topic, event, wireData, coalesceKey);
+			if (canRelay) platform.relayCoalesced(topic, event, wireData, coalesceKey);
 			return _afterPublish(topic, event, last);
 		};
 		// Direct 4-arg function (no Function.prototype.bind wrapper) so the
@@ -603,17 +605,18 @@ export function _getCtxHelpers(platform) {
 				if (c) {
 					flushPlain();
 					const shouldRelay = entryOptions?.relay !== false;
+					const canRelay = shouldRelay && _canRelayCoalesced(platform);
 					if ((c.ws.size ?? c.ws.length) === 0) {
-						if (shouldRelay && platform.relayCoalesced && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) {
+						if (canRelay && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) {
 							if (hasInval) _afterPublish(wireTopic, event, undefined);
 							continue;
 						}
-					} else if (!shouldRelay || platform.relayCoalesced) {
+					} else if (!shouldRelay || canRelay) {
 						const fullKey = wireTopic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 						for (const ws of c.ws) {
 							platform.sendCoalesced(ws, { key: fullKey, topic: wireTopic, event, data: wireData });
 						}
-						if (shouldRelay && platform.relayCoalesced) platform.relayCoalesced(wireTopic, event, wireData, coalesceKey);
+						if (canRelay) platform.relayCoalesced(wireTopic, event, wireData, coalesceKey);
 						if (hasInval) _afterPublish(wireTopic, event, undefined);
 						continue;
 					}

@@ -51,7 +51,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		}
 	};
 
-	async function startTwoWorkers({ tenant, workerBTopics = [] } = {}) {
+	async function startTwoWorkers({ tenant, workerBTopics = [], nativeRelay = true } = {}) {
 		let workerA;
 		let workerB;
 		const forwardedFromA = [];
@@ -73,6 +73,12 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 			__onPublish: relayFromA,
 			handler: {
 				...hooks,
+				...(nativeRelay ? {} : {
+					init(ctx) {
+						delete ctx.platform.relayCoalesced;
+						return hooks.init(ctx);
+					}
+				}),
 				upgrade(req) {
 					const u = new URL(req.url, 'http://localhost');
 					return {
@@ -196,12 +202,29 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		}
 	);
 
-	it.each(['publish', 'batch', 'publishBatched'])('falls back to ordinary fan-out across both workers (%s)', async (method) => {
+	it.each([
+		['publish', false], ['batch', false], ['publishBatched', false],
+		['publish', true], ['batch', true], ['publishBatched', true]
+	])('falls back to ordinary fan-out across both workers (%s, bus=%s)', async (method, withBus) => {
 		const topic = 'fallback-quotes-' + ++seq;
 		const streamRoute = topic + '/stream';
 		const writeRoute = topic + '/write';
-		const { workerA, workerB, forwardedFromA } = await startTwoWorkers({ workerBTopics: [topic] });
-		delete workerA.platform.relayCoalesced;
+		const { workerA, workerB, forwardedFromA } = await startTwoWorkers({ workerBTopics: [topic], nativeRelay: false });
+		const busPublishes = [];
+		if (withBus) setBus({
+			wrap(platform) {
+				return {
+					publish(name, event, data, options) {
+						busPublishes.push(name);
+						return platform.publish(name, event, data, options);
+					},
+					publishBatched(entries, options) {
+						busPublishes.push(...entries.map(entry => entry.topic));
+						return platform.publishBatched(entries, options);
+					}
+				};
+			}
+		});
 		const sendCoalesced = vi.spyOn(workerA.platform, 'sendCoalesced');
 		__register(streamRoute, live.public(live.stream(topic, () => null, {
 			merge: 'set',
@@ -224,6 +247,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		expect(delivered(clientA).map(frame => frame.data)).toEqual([{ price: 215 }]);
 		expect(delivered(clientB).map(frame => frame.data)).toEqual([{ price: 215 }]);
 		expect(sendCoalesced).not.toHaveBeenCalled();
+		expect(busPublishes).toEqual(withBus ? [topic] : []);
 		const forwarded = forwardedFromA.length;
 
 		await rpcCall(clientA, writeRoute, [{ symbol: 'AAPL', price: 216 }, false]);

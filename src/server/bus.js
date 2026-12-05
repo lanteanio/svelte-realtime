@@ -2,6 +2,14 @@
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { state } from './state.js';
 
+export const COALESCED_RELAY_AVAILABLE = Symbol();
+
+/** @param {{ relayCoalesced?: Function }} platform */
+export function _canRelayCoalesced(platform) {
+	const relay = platform.relayCoalesced;
+	return typeof relay === 'function' && /** @type {any} */ (relay)[COALESCED_RELAY_AVAILABLE]?.() !== false;
+}
+
 /**
  * WeakRef + ephemeron WeakMap sync hooks so wrapped platforms update
  * `platform.relayCoalesced` when the process-wide bus is installed, swapped,
