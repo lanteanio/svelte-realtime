@@ -252,11 +252,13 @@ function _afterPublish(topic, event, result) {
  * @param {string} event
  * @param {any} data
  * @param {any} [options]
+ * @param {string} [logical] Known logical topic for a tenant-scoped publication.
  */
-export function _publishApplicationEvent(platform, topic, event, data, options) {
-	const result = !(options && options.jitterMs > 0) && _maybeReplayPublish(platform, topic, event, data)
-		? true : _platformPublish(platform, topic, event, data, options);
-	return _afterPublish(topic, event, result);
+export function _publishApplicationEvent(platform, topic, event, data, options, logical) {
+	const replayed = !(options && options.jitterMs > 0) && (logical === undefined
+		? _maybeReplayPublish(platform, topic, event, data)
+		: _maybeReplayPublishScoped(platform, topic, event, data, logical));
+	return _afterPublish(topic, event, replayed || _platformPublish(platform, topic, event, data, options));
 }
 
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
@@ -387,7 +389,7 @@ export function _getCtxHelpers(platform) {
 			// Send through ordinary fan-out once. A custom bus may wrap
 			// publish without wrapping publishBatched.
 			if (shouldRelay && !canRelay) {
-				return _afterPublish(topic, event, platform.publish(topic, event, wireData, finalOptions));
+				return _publishApplicationEvent(platform, topic, event, wireData, finalOptions, logical);
 			}
 			if ((c.ws.size ?? c.ws.length) === 0) {
 				if (canRelay && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
@@ -610,8 +612,7 @@ export function _getCtxHelpers(platform) {
 					const shouldRelay = entryOptions?.relay !== false;
 					const canRelay = shouldRelay && _canRelayCoalesced(platform);
 					if (shouldRelay && !canRelay) {
-						platform.publish(wireTopic, event, wireData, entryOptions);
-						if (hasInval) _afterPublish(wireTopic, event, undefined);
+						_publishApplicationEvent(platform, wireTopic, event, wireData, entryOptions, logicals?.[i]);
 						continue;
 					}
 					if ((c.ws.size ?? c.ws.length) === 0) {

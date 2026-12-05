@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { live, setBus, _activateDerived, _resetCoalesceRegistry, _resetTransformRegistry, _resetRedactRegistry, _prepareHmr, _restoreHmr, unsubscribe } from '../src/server.js';
+import { live, setBus, _activateDerived, _resetCoalesceRegistry, _resetTransformRegistry, _resetRedactRegistry, _resetReplayRouting, _prepareHmr, _restoreHmr, unsubscribe } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 
 let env;
 beforeEach(() => { _resetCoalesceRegistry(); _resetTransformRegistry(); _resetRedactRegistry(); });
-afterEach(() => { setBus(null); env?.cleanup(); _resetCoalesceRegistry(); _resetTransformRegistry(); _resetRedactRegistry(); _resetTenantResolver(); });
+afterEach(() => { setBus(null); env?.cleanup(); _resetCoalesceRegistry(); _resetTransformRegistry(); _resetRedactRegistry(); _resetReplayRouting(); _resetTenantResolver(); });
 function setup(topic, options = {}) {
   env = createTestEnv();
   env.platform.relayCoalesced = vi.fn(() => true);
@@ -50,6 +50,18 @@ describe('declared coalescing', () => {
     await expect(publisher.call('prices/write', 'quotes', { id: 'asset', price: 6 })).resolves.toBe(true);
     expect(env.platform.relayCoalesced).toHaveBeenCalledOnce();
     expect(publish).not.toHaveBeenCalledWith('quotes', expect.anything(), expect.anything(), expect.anything());
+  });
+
+  it('records projected fallback publications in an active replay buffer', async () => {
+    const { publisher } = setup('quotes', { replay: true });
+    const replayPublish = vi.fn();
+    env.platform.replay = { publish: replayPublish };
+    delete env.platform.relayCoalesced;
+    const reader = env.connect({ id: 'reader' });
+    await reader.subscribe('prices/stream').waitFor(value => value === null);
+    await publisher.call('prices/write', 'quotes', { id: 'asset', price: 7 });
+    expect(replayPublish).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'quotes', 'set', { price: 7 });
+    expect(env.platform.sendCoalesced).not.toHaveBeenCalled();
   });
 
   it('keeps coalescing onto a local subscriber when the relay reaches no other worker', async () => {
