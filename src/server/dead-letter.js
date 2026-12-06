@@ -327,7 +327,8 @@ export function createDeadLetterStore(options = {}) {
 		/**
 		 * Retain an undeliverable event. Returns the record id (the receipt), or
 		 * `null` when a forget tombstone drops the record (its delivery was in
-		 * flight when `live.forget` ran). Evicts the oldest record when over `max`.
+		 * flight when `live.forget` ran) or its failedAt is already at or past
+		 * the TTL boundary. Evicts the oldest record when over `max`.
 		 * With a `key`, the add is idempotent per webhook while the keyed record is
 		 * retained: a repeat returns the original id and changes nothing. The key
 		 * is the delivery's identity, so the content of a repeat is not compared.
@@ -372,6 +373,8 @@ export function createDeadLetterStore(options = {}) {
 				const held = keys.get(_scopedKey(rec.webhookId, rec.topic, key));
 				if (held !== undefined) return held;
 			}
+			const failedAt = Number.isFinite(rec.failedAt) ? rec.failedAt : now();
+			if (ttlMs && failedAt <= now() - ttlMs) return null;
 			const id = String(++seq);
 			/** @type {DeadLetterRecord} */
 			const record = {
@@ -382,7 +385,7 @@ export function createDeadLetterStore(options = {}) {
 				data: rec.data,
 				attempts: rec.attempts | 0,
 				error: rec.error,
-				failedAt: Number.isFinite(rec.failedAt) ? rec.failedAt : now(),
+				failedAt,
 				traceContext: rec.traceContext ?? null,
 				userId,
 				key

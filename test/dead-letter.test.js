@@ -53,6 +53,24 @@ describe('createDeadLetterStore', () => {
 		expect(sum.newest).toBe(30);
 	});
 
+	it('refuses new captures at or past ttl while returning a live keyed receipt', () => {
+		setRuntimeEnv({ clock: { now: () => 1000, wallEpoch: () => 1000 } });
+		try {
+			const s = createDeadLetterStore({ ttlMs: 100 });
+			const liveId = s.add({ webhookId: 'w', topic: 't', event: 'e', data: 1, attempts: 1, error: 'x', failedAt: 901, key: 'live' });
+			expect(liveId).not.toBeNull();
+			expect(s.add({ webhookId: 'w', topic: 't', event: 'e', data: 2, attempts: 1, error: 'x', failedAt: 900 })).toBeNull();
+			expect(s.add({ webhookId: 'w', topic: 't', event: 'e', data: 3, attempts: 1, error: 'x', failedAt: 899 })).toBeNull();
+			expect(s.count()).toBe(1);
+			expect(s.add({ webhookId: 'w', topic: 't', event: 'e', data: 4, attempts: 1, error: 'x', failedAt: 1, key: 'live' })).toBe(liveId);
+			expect(s.count()).toBe(1);
+			expect(s.add({ webhookId: 'w', topic: 't', event: 'e', data: 5, attempts: 1, error: 'x', failedAt: 901 })).not.toBeNull();
+			expect(s.count()).toBe(2);
+		} finally {
+			resetRuntimeEnv();
+		}
+	});
+
 	it('evicts the oldest beyond max', () => {
 		const s = createDeadLetterStore({ max: 2 });
 		s.add({ webhookId: 'w', topic: 't', event: 'e', data: 1, attempts: 1, error: 'x', failedAt: 1 });

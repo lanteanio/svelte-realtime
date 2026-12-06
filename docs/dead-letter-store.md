@@ -1,6 +1,6 @@
 # Dead-letter stores
 
-`configureWebhooks({ deadLetter })` takes `true` for the built-in in-memory store (`createDeadLetterStore({ max, ttlMs, forgetUserId })`) or a store instance. A cluster substitutes a durable Redis/Postgres store with the same interface; every `DeadLetterStore` method may return a promise. `purgeUser(tenantId, userId)` must tolerate concurrent calls for the same user: every worker's erasure runs it, possibly at the same time, and an erasure job may run it again after a lost reply. `add` returns a record ID or `null` when an erasure tombstone suppresses capture.
+`configureWebhooks({ deadLetter })` takes `true` for the built-in in-memory store (`createDeadLetterStore({ max, ttlMs, forgetUserId })`) or a store instance. A cluster substitutes a durable Redis/Postgres store with the same interface; every `DeadLetterStore` method may return a promise. `purgeUser(tenantId, userId)` must tolerate concurrent calls for the same user: every worker's erasure runs it, possibly at the same time, and an erasure job may run it again after a lost reply. `add` returns a record ID or `null` when an erasure tombstone suppresses capture or a new capture is already at or past `ttlMs`. A retained live keyed receipt is still returned for a repeated capture whose new input carries an expired `failedAt`.
 
 ## Indexed continuation
 
@@ -45,7 +45,7 @@ A store that declares `keyedAdd` must implement `add` as one atomic step:
 | --- | --- |
 | Tombstone | An erasure tombstone for the record's user and tenant scope drops the add (`null`) before any key lookup, so a repeated capture of an erased user's event stays dropped. A keyed capture can reach the store up to `callbackTimeoutMs` + 600 ms + the store's own write latency after the delivery failed, so a durable store keeps its tombstone at least that long after `purgeUser`. |
 | Lookup | `key` is 1 to 256 characters and unique per `webhookId` and tenant scope of `topic` (the same scope the erasure tombstone uses), so a callback key that repeats across tenants never merges their records. When a retained record holds the same webhook, scope and key, return that record's ID and write nothing. The content of the repeat is not compared. |
-| Insert | Otherwise insert the record, hold the key for it, and return the new ID. Concurrent adds with the same webhook, scope and key produce one record and one ID. |
+| Insert | Otherwise insert the record unless its `failedAt` is at or past `ttlMs`, hold the key for it, and return the new ID. An expired new capture returns `null` and is not retained. Concurrent adds with the same webhook, scope and key produce one record and one ID. |
 | Release | A key is held exactly as long as its record: replay, `remove`, eviction, TTL expiry, `purgeUser` and `clear` release it. |
 | Read | Records expose `key` (`null` for an unkeyed add). |
 
