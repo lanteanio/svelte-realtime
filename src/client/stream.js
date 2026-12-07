@@ -843,8 +843,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let buffer = [];
 	// A negative weight means the pending answer cannot cover an overflow.
 	let bufferWeight = 0;
-	/** @type {WeakSet<object> | null} Last discarded frame the adapter may replay on attachment. */
-	let discardedEnvelope = null;
 
 	function resetBuffer() {
 		buffer = [];
@@ -861,16 +859,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			const weight = envelopeWeight(envelope, WAITING_WEIGHT_MAX - bufferWeight);
 			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
 			bufferWeight += weight;
-			if (bufferWeight <= WAITING_WEIGHT_MAX) { discardedEnvelope = null; return; }
+			if (bufferWeight <= WAITING_WEIGHT_MAX) return;
 		}
 		batch.length = 0;
 		bufferWeight = -1;
 		_resnapshotOwed = true;
-		const last = _lastEnvelope;
-		_lastEnvelope = null;
-		// The adapter can synchronously repeat this object when a new
-		// listener attaches. An identity marker does not retain its payload.
-		discardedEnvelope = last && typeof last === 'object' ? new WeakSet([last]) : null;
 	}
 
 
@@ -2112,35 +2105,42 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * delta-sync resume path, so the two listener installs can never drift (a prior
 	 * copy on the resume path silently bypassed the dispatcher).
 	 */
-	/** @type {unknown} The last topic event this stream's listener received */
-	let _lastEnvelope = null;
-	/** @type {{ deref(): object | undefined } | null} Identity survives cold reset without retaining its payload. */
-	let _coldEnvelope = null;
+	/** @type {unknown} The last source-gap notice this stream already saw or loaded past */
+	let _lastSourceGap = null;
 	function _subscribeLive(skipCachedSourceGap = false) {
 		if (!topic || topicUnsub) return;
-		if (_coldEnvelope) {
-			_lastEnvelope = _coldEnvelope.deref() ?? null;
-			_coldEnvelope = null;
-		}
+		let initial = true;
 		topicUnsub = _listenToTopic(topic, (envelope) => {
-			const cached = skipCachedSourceGap;
-			skipCachedSourceGap = false;
-			// The adapter's topic store hands a new listener the last event it
-			// dispatched. One this stream already received predates the snapshot
-			// a resubscribe loads, so replaying it would overwrite fresher data.
-			if (!envelope || envelope === _lastEnvelope) return;
-			if (discardedEnvelope?.has(envelope)) { _lastEnvelope = null; return; }
-			discardedEnvelope = null;
-			_lastEnvelope = envelope;
-			if (isValidSourceGapNotice(envelope, topic, _marksSourceGaps)) {
-				if (!cached) _onGapMarker(envelope);
+			if (initial) {
+				// The adapter's topic store synchronously emits its last
+				// dispatched frame to every new listener. That frame predates
+				// this subscribe's attach/loader (and may belong to a prior
+				// stream instance or pre-restart server state), so never buffer
+				// or apply it as a live event. Only an unseen source-gap notice
+				// on an incremental resume still triggers a fresh snapshot,
+				// since it may have landed while this stream was detached.
+				if (isValidSourceGapNotice(envelope, topic, _marksSourceGaps)) {
+					if (envelope !== _lastSourceGap) {
+						_lastSourceGap = envelope;
+						if (!skipCachedSourceGap) _onGapMarker(envelope);
+					}
+				} else {
+					_lastSourceGap = null;
+				}
 				return;
 			}
+			if (!envelope) return;
+			if (isValidSourceGapNotice(envelope, topic, _marksSourceGaps)) {
+				_lastSourceGap = envelope;
+				_onGapMarker(envelope);
+				return;
+			}
+			_lastSourceGap = null;
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
 			else _jitter.dispatch(envelope);
 		});
-		skipCachedSourceGap = false;
+		initial = false;
 	}
 
 	/**
@@ -2212,6 +2212,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (topic && topic !== nextTopic) {
 			_unregisterTopicErrorSetter(topic, _setError);
 			if (topicUnsub) { topicUnsub(); topicUnsub = null; }
+			_lastSourceGap = null;
 			resetBuffer();
 		}
 		topic = nextTopic || null;
@@ -2406,9 +2407,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// Bound and settled before any store update runs app code.
 				_bindTopic(response.topic || null);
 				_subscribeDone(ticket);
-				// Without early attach the adapter can replay its current frame on
-				// this listener's installation, including an oversized frame or a
-				// cached source-gap notice from before this fresh full load.
+				// Without early attach the listener installs here; the initial-
+				// emission guard skips any retained frame already in the store,
+				// including a cached source-gap notice from before this full load.
 				_subscribeLive(request.seq === undefined && request.version === undefined);
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
@@ -2718,16 +2719,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _resetSession() {
 		_replaceManualSnapshot();
-		// Keep only identity while this store is cached without subscribers.
-		// The adapter may still own the event and replay it on a cold attach;
-		// once it releases that event, this marker must not retain user data.
-		// Runtimes without WeakRef keep the event itself, which still skips the
-		// replay at the cost of holding the event until the next subscribe.
-		if (_lastEnvelope && typeof _lastEnvelope === 'object') {
-			const envelope = _lastEnvelope;
-			_coldEnvelope = typeof WeakRef === 'function' ? new WeakRef(envelope) : { deref: () => envelope };
-		}
-		_lastEnvelope = null;
+		_lastSourceGap = null;
 		if (topic) _unregisterTopicErrorSetter(topic, _setError);
 		topic = null;
 		initialLoaded = false;

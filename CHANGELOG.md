@@ -106,6 +106,13 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Documentation clarification. Existing string routes keep their behavior.
   - **Detail:** [Changed engineering detail](#changed).
 
+- **Fixed: stale retained topic frames on fresh stream attach.** A new or replaced stream instance attaching to a shared topic store now ignores the store's synchronous initial emission of an earlier live frame instead of buffering and replaying it over the fresh server snapshot, while genuine live updates arriving during snapshot loading still buffer and apply in order.
+  - **Affects:** Applications with sibling streams or dynamic-argument streams sharing a wire topic, and callers attaching additional `onSignal()` listeners.
+  - **Action:** None.
+  - **Requires:** A client from this release.
+  - **Compatibility:** Unchanged API; incremental resumes still react once to an unseen cached source-gap notice, and `onSignal()` ignores previously delivered signals when new listeners attach.
+  - **Detail:** [Fixed engineering detail](#fixed).
+
 - **Fixed: checked stream replay cursors.** A numbered live frame still updates the stream immediately, but the next subscribe takes a full snapshot when the frame has no replay generation, so a delayed update from ended history cannot move the cursor in the current generation or make the client skip newer changes.
   - **Affects:** Applications using `replay: true` and replay-enabled stream declarations.
   - **Action:** Deploy the current client and use a backend with atomic `replay.read()` for incremental recovery.
@@ -418,6 +425,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Dynamic streams keep distinct subscriptions for arguments with different types or arities. RPC deadlines release closed connections and settled calls immediately.
 - In-memory dead-letter `add()` refuses new captures already at or past `ttlMs`, matching the durable stores. A retained live keyed receipt is still returned when the repeated input carries an expired `failedAt`.
+- Stream live listeners (`_subscribeLive`) now guard against the adapter topic store's synchronous initial emission on attach instead of filtering only frames reference-identical to the same instance's previous envelope. Fresh sibling streams, dynamic-argument stream replacements sharing a wire topic after server restart, and re-subscribing streams no longer buffer or replay a retained prior frame over a fresh snapshot, while live frames arriving after attach during snapshot loading still buffer and replay in order. Incremental resumes (`seq`/`version`) still act once on an unseen cached `sourceGap` notice, and `onSignal()` likewise skips the synchronous retained initial emission when attaching a listener to an active signal topic.
 - Exact replay and redaction reservations have worker, tenant, and principal limits configured through `realtime({ topicMetadata })`. Failed pending admissions release their capacity. Admitted names retain their exact routing until worker restart. Static declarations and equivalent topic patterns use no exact slots.
 - `createTestEnv().connect()` gives accepted anonymous connections adapter-shaped user data with a `remoteAddress`. Tests now check an actual identity field for authentication, as deployed guards do.
 - Document and smooth declarations refuse duplicate literal topics. Document declarations also refuse identical topic resolver source, which shares a replica authority. Both families refuse overlaps with locally known literal topics and locally held state. Topic function ranges must be disjoint across workers and deployments, because routing and persistence still use the resolved name.

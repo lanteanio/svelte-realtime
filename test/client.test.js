@@ -3767,6 +3767,169 @@ describe('__stream() hydrate reconnect', () => {
 		}
 	});
 
+	it.each([true, false])('sibling fresh stream skips retained prior frame and still buffers in-window live frames (earlyAttach: %s)', async (earlyAttach) => {
+		retainedTopicValues = new Map();
+		const wire = 'retained-sibling-' + earlyAttach;
+		const first = __stream('retained/sibling-a-' + earlyAttach, { merge: 'crud', key: 'id' });
+		const second = __stream('retained/sibling-b-' + earlyAttach, { merge: 'crud', key: 'id' });
+		let firstVal, secondVal;
+		const offFirst = first.subscribe((v) => { firstVal = v; });
+		await flush();
+		const reqA = sendQueuedFn.mock.calls.at(-1)[0];
+		simulateRpcResponse(reqA.id, { ok: true, data: [{ id: 1, text: 'init' }], topic: wire, merge: 'crud', key: 'id', seq: 1 });
+		simulateTopicMessage(wire, { event: 'created', data: { id: 99, text: 'stale-prior' }, seq: 50 });
+		expect(firstVal).toEqual([{ id: 1, text: 'init' }, { id: 99, text: 'stale-prior' }]);
+
+		// Fresh sibling stream attaches while the topic store still holds seq 50.
+		const offSecond = second.subscribe((v) => { secondVal = v; });
+		await flush();
+		const reqB = sendQueuedFn.mock.calls.at(-1)[0];
+		if (earlyAttach) {
+			simulateRpcResponse(reqB.id, { attach: true, topic: wire });
+			// A genuine live frame arriving during snapshot load must still buffer.
+			simulateTopicMessage(wire, { event: 'created', data: { id: 2, text: 'live-in-window' }, seq: 51 });
+		}
+		simulateRpcResponse(reqB.id, { ok: true, data: [{ id: 1, text: 'fresh' }], topic: wire, merge: 'crud', key: 'id', seq: 50 });
+		expect(secondVal).toEqual(
+			earlyAttach
+				? [{ id: 1, text: 'fresh' }, { id: 2, text: 'live-in-window' }]
+				: [{ id: 1, text: 'fresh' }]
+		);
+
+		// Post-snapshot live frames continue to apply cleanly.
+		simulateTopicMessage(wire, { event: 'created', data: { id: 3, text: 'after' }, seq: 52 });
+		expect(secondVal.at(-1)).toEqual({ id: 3, text: 'after' });
+		offSecond();
+		offFirst();
+	});
+
+	it('dynamic-arg replacement ignores pre-restart retained frame on shared wire topic', async () => {
+		retainedTopicValues = new Map();
+		const notes = __stream('retained/notes', { merge: 'crud', key: 'id' }, true);
+		const wire = 'notes:board-1';
+		let val0, val1;
+
+		const store0 = notes('board-1', 0);
+		const off0 = store0.subscribe((v) => { val0 = v; });
+		await flush();
+		const req0 = sendQueuedFn.mock.calls.at(-1)[0];
+		simulateRpcResponse(req0.id, { ok: true, data: [{ id: 'a', text: 'v1' }], topic: wire, merge: 'crud', key: 'id', seq: 10 });
+		simulateTopicMessage(wire, { event: 'created', data: { id: 'stale', text: 'pre-restart' }, seq: 42 });
+		expect(val0).toEqual([{ id: 'a', text: 'v1' }, { id: 'stale', text: 'pre-restart' }]);
+
+		// Replace notes('board-1', 0) with notes('board-1', 1) after a server restart.
+		// The topic store still retains the pre-restart seq 42 frame.
+		const store1 = notes('board-1', 1);
+		off0();
+		const off1 = store1.subscribe((v) => { val1 = v; });
+		await flush();
+		const req1 = sendQueuedFn.mock.calls.at(-1)[0];
+		simulateRpcResponse(req1.id, { attach: true, topic: wire });
+		simulateRpcResponse(req1.id, { ok: true, data: [{ id: 'fresh', text: 'post-restart' }], topic: wire, merge: 'crud', key: 'id', seq: 1 });
+		expect(val1).toEqual([{ id: 'fresh', text: 'post-restart' }]);
+
+		// Subsequent post-restart live frames apply cleanly.
+		simulateTopicMessage(wire, { event: 'created', data: { id: 'live', text: 'new' }, seq: 2 });
+		expect(val1).toEqual([{ id: 'fresh', text: 'post-restart' }, { id: 'live', text: 'new' }]);
+		off1();
+	});
+
+	it('re-subscribing the same stream skips retained frame while buffering genuine in-window live frames', async () => {
+		vi.useFakeTimers();
+		try {
+			retainedTopicValues = new Map();
+			const wire = 'retained-resub-window';
+			const store = __stream('retained/resub-window', { merge: 'set' });
+			let val;
+			const off = store.subscribe((v) => { val = v; });
+			await flush();
+			const first = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(first.id, { ok: true, data: 'init', topic: wire, merge: 'set' });
+			simulateTopicMessage(wire, { event: 'set', data: 'stale-before-drop' });
+			expect(val).toBe('stale-before-drop');
+
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(250);
+			const second = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(second.id).not.toBe(first.id);
+			simulateRpcResponse(second.id, { attach: true, topic: wire });
+			// Genuine live frame during subscribe window should buffer and apply over snapshot.
+			simulateTopicMessage(wire, { event: 'set', data: 'live-in-window' });
+			simulateRpcResponse(second.id, { ok: true, data: 'fresh-snapshot', topic: wire, merge: 'set' });
+			expect(val).toBe('live-in-window');
+
+			// Live frames after snapshot apply normally.
+			simulateTopicMessage(wire, { event: 'set', data: 'after-snapshot' });
+			expect(val).toBe('after-snapshot');
+			off();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('incremental grace resume still reacts to an unseen cached sourceGap once without re-triggering after recovery', async () => {
+		vi.useFakeTimers();
+		try {
+			retainedTopicValues = new Map();
+			configure({ resumeGraceMs: 60000 });
+			const wire = 'retained-gap-resume';
+			const holder = __stream('retained/gap-holder', { merge: 'crud', key: 'id' });
+			const offHolder = holder.subscribe(() => {});
+			await flush();
+			const reqH = sendQueuedFn.mock.calls.at(-1)[0];
+			const target = __stream('retained/gap-target', { merge: 'crud', key: 'id' });
+			let targetVal;
+			const offTarget1 = target.subscribe((v) => { targetVal = v; });
+			await flush();
+			const reqT1 = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(reqH.id, { ok: true, data: [{ id: 1 }], topic: wire, merge: 'crud', key: 'id', seq: 7 });
+			simulateRpcResponse(reqT1.id, { ok: true, data: [{ id: 1 }], topic: wire, merge: 'crud', key: 'id', seq: 7 });
+			expect(targetVal).toEqual([{ id: 1 }]);
+
+			// Target detaches into grace while holder keeps the wire topic store alive.
+			offTarget1();
+			await flush();
+			const gapEnvelope = { topic: wire, event: '__realtime.gap', data: { source: 'pg' }, sourceGap: true };
+			simulateTopicMessage(wire, gapEnvelope);
+
+			// Target resumes from grace with seq 7: unseen cached sourceGap must trigger a fresh full snapshot.
+			const offTarget2 = target.subscribe((v) => { targetVal = v; });
+			await flush();
+			const reqT2 = sendQueuedFn.mock.calls.map((c) => c[0]).filter((f) => f.rpc === 'retained/gap-target').at(-1);
+			expect(reqT2.seq).toBe(7);
+			simulateRpcResponse(reqT2.id, { attach: true, topic: wire });
+			simulateRpcResponse(reqT2.id, { ok: true, unchanged: true, topic: wire, merge: 'crud', key: 'id', seq: 7 });
+			await vi.advanceTimersByTimeAsync(10);
+			const reqT3 = sendQueuedFn.mock.calls.map((c) => c[0]).filter((f) => f.rpc === 'retained/gap-target').at(-1);
+			expect(reqT3.id).not.toBe(reqT2.id);
+			expect(reqT3.seq).toBeUndefined();
+			simulateRpcResponse(reqT3.id, { attach: true, topic: wire });
+			simulateRpcResponse(reqT3.id, { ok: true, data: [{ id: 2 }], topic: wire, merge: 'crud', key: 'id', seq: 10 });
+			expect(targetVal).toEqual([{ id: 2 }]);
+
+			// Detach and resume again while the same gapEnvelope is still cached on the topicStore:
+			// target already loaded past it, so it must not re-trigger another reload.
+			offTarget2();
+			await flush();
+			const offTarget3 = target.subscribe((v) => { targetVal = v; });
+			await flush();
+			const reqT4 = sendQueuedFn.mock.calls.map((c) => c[0]).filter((f) => f.rpc === 'retained/gap-target').at(-1);
+			expect(reqT4.seq).toBe(10);
+			simulateRpcResponse(reqT4.id, { attach: true, topic: wire });
+			simulateRpcResponse(reqT4.id, { ok: true, unchanged: true, topic: wire, merge: 'crud', key: 'id', seq: 10 });
+			await vi.advanceTimersByTimeAsync(100);
+			const allTargetReqs = sendQueuedFn.mock.calls.map((c) => c[0]).filter((f) => f.rpc === 'retained/gap-target');
+			expect(allTargetReqs).toHaveLength(4);
+			expect(targetVal).toEqual([{ id: 2 }]);
+
+			offTarget3();
+			offHolder();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('channel applies live events on top of hydrated data', async () => {
 		const store = __stream('hydrate/live', { merge: 'presence' });
 		store.hydrate([{ key: 'u1', name: 'Alice' }]);
@@ -6631,6 +6794,26 @@ describe('onSignal()', () => {
 		expect(calls).toEqual(['test']);
 
 		unsub();
+	});
+
+	it('ignores a retained prior signal when a new listener attaches to the same topic', () => {
+		retainedTopicValues = new Map();
+		const firstCalls = [];
+		const secondCalls = [];
+		const offFirst = onSignal('user42', (event, data) => firstCalls.push({ event, data }));
+
+		simulateTopicMessage('__signal:user42', { event: 'call:offer', data: { from: 'alice' } });
+		expect(firstCalls).toEqual([{ event: 'call:offer', data: { from: 'alice' } }]);
+
+		const offSecond = onSignal('user42', (event, data) => secondCalls.push({ event, data }));
+		expect(secondCalls).toEqual([]);
+
+		simulateTopicMessage('__signal:user42', { event: 'call:answer', data: { from: 'bob' } });
+		expect(firstCalls).toHaveLength(2);
+		expect(secondCalls).toEqual([{ event: 'call:answer', data: { from: 'bob' } }]);
+
+		offSecond();
+		offFirst();
 	});
 });
 

@@ -1042,10 +1042,15 @@ export function onSignal(userId, callback) {
 	}
 	const topic = userId ? ('__signal:' + userId) : '__signal';
 	const store = _conn().on(topic);
-	return store.subscribe((envelope) => {
-		if (!envelope) return;
+	let initial = true;
+	const unsub = store.subscribe((envelope) => {
+		// The adapter's topic store synchronously emits its last dispatched
+		// signal to every new listener; ignore that stale retained frame.
+		if (initial || !envelope) return;
 		callback(envelope.event, envelope.data);
 	});
+	initial = false;
+	return unsub;
 }
 
 // - onPush -------------------------------------------------------------------
