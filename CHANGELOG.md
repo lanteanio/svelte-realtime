@@ -321,11 +321,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Compatibility:** Close hooks that omit the close code release immediately. Unsubscribe still uses the reconnect grace window.
   - **Detail:** [Fixed engineering detail](#fixed).
 
-- **Fixed: external source-gap recovery.** Mounted streams using an adapter that validates external source-gap notices now reload only when the adapter recognizes the notice, preserve ordinary data delivery for other events of that name, and discard an in-flight snapshot when a later validated notice supersedes it.
-  - **Affects:** Applications using `sourceGap()` from an external event bridge.
-  - **Action:** Use an adapter client that exposes `features.sourceGap` on every browser build that needs source-gap recovery.
-  - **Requires:** The client runtime from this release and an adapter client with `features.sourceGap`.
-  - **Compatibility:** Older adapter clients process unmarked events through the ordinary topic event path. Relay-gap recovery remains available.
+- **Fixed: external source-gap recovery.** Mounted streams now validate external source-gap notices before clearing resume cursors and reloading authoritative state, preserve ordinary data delivery for sequenced or malformed events of the same name, ignore cached notices on fresh subscriptions, and discard an in-flight snapshot when a later valid notice supersedes it.
+  - **Affects:** Applications using `sourceGap()` from an external event bridge or sharing a stream topic with custom `__realtime.gap` frames.
+  - **Action:** Use an adapter client exposing `features.sourceGap` for complete raw-frame envelope validation (including absent `type`/`id`/`epoch`, non-numeric `seq`/`j`, and binary framing).
+  - **Requires:** The client runtime from this release (and an adapter client with `features.sourceGap` for raw wire-frame classification).
+  - **Compatibility:** Older adapter clients keep recovering valid `sourceGap()` notices while validating all retained fields (rejecting sequenced, malformed, system-topic, or out-of-range jitter frames). Relay-gap recovery remains available.
   - **Detail:** [Fixed engineering detail](#fixed).
 
 - **Fixed: RPC wrappers keep stream declarations intact.** A completed stream, channel, derived view, or other realtime declaration passed to a body wrapper such as `live.validated`, `live.rateLimit`, `live.idempotent`, or `live.lock` now raises a typed declaration error naming the wrapper so it can be moved inside the stream loader.
@@ -422,7 +422,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Browser bundles can tree-shake the health and degradation stores independently of protocol notices and stream quiescence. Protocol opt-in and health continue to share one system subscription, including jittered notices.
 - Fixed-source derived recomputation preserves context-free pipes and breaker layers in their declared order and refuses per-subscriber pipes at declaration.
 - RPC body wrappers validate stream declaration order at construction, and Vite rejects the same unsupported order in inline exports.
-- External change-source gap recovery reads the adapter's validated notice flag before clearing stream cursors. The data listener stays attached during the reload, and a notice that supersedes a pending snapshot prevents that snapshot from being displayed.
+- External change-source gap recovery validates notices through a shared predicate before clearing stream cursors: on adapter clients exposing `features.sourceGap` it requires the adapter's raw-frame flag alongside retained fields, and on older adapter clients it validates all retained fields so valid notices still recover while sequenced or malformed frames stay on the ordinary event path. Fresh full subscriptions skip cached notices with or without early attach, the data listener stays attached during reload, and a fresh notice superseding a pending snapshot prevents that snapshot from being displayed.
 - Room membership and cursor publishers apply the adapter's reconnect-grace decision. The client exposes `revoked` on its current connection and resets it when a replacement connects.
 - The multiplayer client imports `RpcError` from its defining module, keeping general client setup, health, and offline queue code out of the standalone multiplayer bundle. Document and smooth clients import their degradation helpers from the shared health module.
 - Stream and derived declarations fold their loader's gate chain into subscribe admission. Room and multiplayer data streams do the same for `init`. Registration rejects gated RPCs with `REALTIME-ERR-GATE-REQUIRES-STREAM`. See [gate and wrapper order](docs/stream-gates.md).

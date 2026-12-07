@@ -103,8 +103,10 @@ export function createSharedRandom(seed?: number): SharedRandom;
 
 /**
  * Report an external change-source delivery gap for one concrete stream topic.
- * Mounted streams reload authoritative state when their adapter client
- * supports validated source-gap notices (`features.sourceGap`).
+ * Mounted streams validate the notice before discarding resume cursors and
+ * reloading authoritative state; adapter clients exposing `features.sourceGap`
+ * add complete raw wire-frame validation while older adapter clients still
+ * recover valid notices and reject sequenced or malformed frames.
  * Returns false when the adapter refuses the publish; retry the signal.
  */
 export function sourceGap(

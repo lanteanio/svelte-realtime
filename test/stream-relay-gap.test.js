@@ -44,6 +44,29 @@ class MockWebSocket {
 	}
 
 	receive(msg) { this.onmessage?.({ data: JSON.stringify(msg) }); }
+
+	receiveBinary(bytes) {
+		const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+		const buf = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+		this.onmessage?.({ data: buf });
+	}
+}
+
+/** Build a raw 0x03 game-lane binary frame for [event, { source }] with seq=0. */
+function buildGameLaneBinaryFrame(topicId, event, source) {
+	const enc = new TextEncoder();
+	const evBytes = enc.encode(event);
+	const keyBytes = enc.encode('source');
+	const valBytes = enc.encode(source);
+	const bytes = [
+		0x03, 1, topicId, 0, // tag=0x03, schema=1, topicId, seq=0
+		6, 2, // TAG_ARRAY, len=2
+		5, evBytes.length, ...evBytes, // TAG_STRING, event
+		7, 1, // TAG_OBJECT, len=1
+		keyBytes.length, ...keyBytes, // key 'source'
+		5, valBytes.length, ...valBytes // TAG_STRING, source
+	];
+	return new Uint8Array(bytes);
 }
 
 
@@ -58,7 +81,7 @@ let client;
 let runtime;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
-const rpcFrames = (ws) => ws.frames().filter((f) => f.rpc !== undefined);
+const rpcFrames = (ws) => ws.frames().flatMap((f) => (Array.isArray(f.batch) ? f.batch : (f.rpc !== undefined ? [f] : [])));
 const subscribes = (ws, path) => rpcFrames(ws).filter((f) => f.rpc === path && f.stream === true);
 const answer = (ws, frame, data) => ws.receive({ topic: '__rpc', event: frame.id, data });
 
@@ -132,24 +155,50 @@ describe('relay gap markers', () => {
 		off();
 	});
 
-	it('reloads only when the adapter recognizes the external change-source notice', async () => {
+	it('reloads on a valid external change-source notice without polluting set or latest streams', async () => {
 		const { ws, off, value } = await loadedStream();
+		const setStore = client.__stream('flag/state', { merge: 'set' });
+		let setVal;
+		const offSet = setStore.subscribe((v) => { setVal = v; });
+		const latestStore = client.__stream('feed/latest', { merge: 'latest' });
+		let latestVal;
+		const offLatest = latestStore.subscribe((v) => { latestVal = v; });
 		try {
+			await tick();
+			answer(ws, subscribes(ws, 'flag/state')[0], { ok: true, data: { mode: 'a' }, topic: 'items', merge: 'set', seq: 7 });
+			answer(ws, subscribes(ws, 'feed/latest')[0], { ok: true, data: [{ n: 1 }], topic: 'items', merge: 'latest', seq: 7 });
+			await tick();
+			expect(setVal).toEqual({ mode: 'a' });
+			expect(latestVal).toEqual([{ n: 1 }]);
+
 			runtime.setRuntimeEnv({ rng: { float: () => 0 } });
 			sourceGap(ws, 1000);
 			await tick();
-			const resumed = subscribes(ws, 'items/list');
-			if (adapter.features?.sourceGap === true) {
-				expect(resumed).toHaveLength(2);
-				expect(resumed[1].seq).toBeUndefined();
-				answer(ws, resumed[1], { ok: true, data: [{ id: 2 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
-				expect(value()).toEqual([{ id: 2 }]);
-			} else {
-				expect(resumed).toHaveLength(1);
-				ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8 });
-				expect(value()).toEqual([{ id: 1 }, { id: 2 }]);
-			}
-		} finally { off(); }
+
+			const resumedCrud = subscribes(ws, 'items/list');
+			const resumedSet = subscribes(ws, 'flag/state');
+			const resumedLatest = subscribes(ws, 'feed/latest');
+			expect(resumedCrud).toHaveLength(2);
+			expect(resumedCrud[1].seq).toBeUndefined();
+			expect(resumedSet).toHaveLength(2);
+			expect(resumedSet[1].seq).toBeUndefined();
+			expect(resumedLatest).toHaveLength(2);
+			expect(resumedLatest[1].seq).toBeUndefined();
+			// The source-gap payload must never be merged into set or latest values.
+			expect(setVal).toEqual({ mode: 'a' });
+			expect(latestVal).toEqual([{ n: 1 }]);
+
+			answer(ws, resumedCrud[1], { ok: true, data: [{ id: 2 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
+			answer(ws, resumedSet[1], { ok: true, data: { mode: 'b' }, topic: 'items', merge: 'set', seq: 10 });
+			answer(ws, resumedLatest[1], { ok: true, data: [{ n: 2 }], topic: 'items', merge: 'latest', seq: 10 });
+			expect(value()).toEqual([{ id: 2 }]);
+			expect(setVal).toEqual({ mode: 'b' });
+			expect(latestVal).toEqual([{ n: 2 }]);
+		} finally {
+			offLatest();
+			offSet();
+			off();
+		}
 	});
 
 	it('coalesces source notices and discards a snapshot superseded during its jitter window', async () => {
@@ -162,10 +211,6 @@ describe('relay gap markers', () => {
 			sourceGap(ws, 1000);
 			await vi.advanceTimersByTimeAsync(300);
 			const sent = subscribes(ws, 'items/list');
-			if (adapter.features?.sourceGap !== true) {
-				expect(sent).toHaveLength(1);
-				return;
-			}
 			expect(sent).toHaveLength(2);
 			expect(sent[1].seq).toBeUndefined();
 			sourceGap(ws, 1000);
@@ -198,18 +243,194 @@ describe('relay gap markers', () => {
 			answer(ws, initial, { attach: true, topic: 'items' });
 			if (freshNotice) sourceGap(ws, 1000);
 			answer(ws, initial, { ok: true, data: [{ id: 2 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
-			const reload = freshNotice && adapter.features?.sourceGap === true;
-			expect(value).toEqual(reload ? undefined : [{ id: 2 }]);
+			expect(value).toEqual(freshNotice ? undefined : [{ id: 2 }]);
 			await vi.advanceTimersByTimeAsync(500);
 			const requests = subscribes(ws, 'items/late');
-			expect(requests).toHaveLength(reload ? 2 : 1);
-			if (reload) {
+			expect(requests).toHaveLength(freshNotice ? 2 : 1);
+			if (freshNotice) {
 				expect(requests[1].seq).toBeUndefined();
 				answer(ws, requests[1], { ok: true, data: [{ id: 3 }], topic: 'items', merge: 'crud', key: 'id', seq: 11 });
 				expect(value).toEqual([{ id: 3 }]);
 			}
 		} finally {
 			offLate();
+			off();
+		}
+	});
+
+	it('ignores a cached source notice on fresh subscribe without early attach', async () => {
+		const { ws, off } = await loadedStream();
+		runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		sourceGap(ws, 1000);
+		const late = client.__stream('items/late-no-attach', { merge: 'crud', key: 'id' });
+		let value;
+		const offLate = late.subscribe((v) => { value = v; });
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			const [initial] = subscribes(ws, 'items/late-no-attach');
+			answer(ws, initial, { ok: true, data: [{ id: 2 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
+			expect(value).toEqual([{ id: 2 }]);
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(subscribes(ws, 'items/late-no-attach')).toHaveLength(1);
+		} finally {
+			offLate();
+			off();
+		}
+	});
+
+	it('rejects sequenced game frames, malformed payloads, and invalid jitter without clearing cursors', async () => {
+		const { ws, off, value } = await loadedStream();
+		const setStore = client.__stream('flag/custom', { merge: 'set' });
+		const setSeen = [];
+		const offSet = setStore.subscribe((v) => { setSeen.push(v); });
+		const latestStore = client.__stream('feed/custom', { merge: 'latest' });
+		let latestVal;
+		const offLatest = latestStore.subscribe((v) => { latestVal = v; });
+		try {
+			await tick();
+			answer(ws, subscribes(ws, 'flag/custom')[0], { ok: true, data: { mode: 'init' }, topic: 'items', merge: 'set', seq: 7, version: 'v7' });
+			answer(ws, subscribes(ws, 'feed/custom')[0], { ok: true, data: [{ n: 0 }], topic: 'items', merge: 'latest', seq: 7, version: 'v7' });
+			await tick();
+
+			// Zero jitter delay so ordinary non-gap frames with a j field flush on the next tick.
+			runtime.setRuntimeEnv({ rng: { float: () => 0 } });
+			const invalidFrames = [
+				// Sequenced game/replay fan-out carrying the same event name.
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'game' }, seq: 8 },
+				// Malformed data shapes.
+				{ topic: 'items', event: '__realtime.gap', data: null },
+				{ topic: 'items', event: '__realtime.gap', data: ['bad'] },
+				{ topic: 'items', event: '__realtime.gap', data: {} },
+				{ topic: 'items', event: '__realtime.gap', data: { source: '   ' } },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 42 } },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'pg', reason: 123 } },
+				// Out-of-range jitter bounds.
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'pg', tag: 'neg-j' }, j: -1 },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'pg', tag: 'big-j' }, j: 60001 }
+			];
+			for (const frame of invalidFrames) {
+				ws.receive(frame);
+			}
+			await tick();
+			await tick();
+
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+			expect(subscribes(ws, 'flag/custom')).toHaveLength(1);
+			expect(subscribes(ws, 'feed/custom')).toHaveLength(1);
+			// Every rejected frame reached ordinary application delivery on set and latest.
+			expect(setSeen.slice(-invalidFrames.length)).toEqual(invalidFrames.map((f) => f.data));
+			expect(latestVal).toEqual([{ n: 0 }, ...invalidFrames.map((f) => f.data)]);
+
+			// Real reconnect proves resume cursors were NOT dropped by any invalid frame.
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			ws.serverClose(1006);
+			await vi.advanceTimersByTimeAsync(5000);
+			const ws2 = MockWebSocket.sockets.at(-1);
+			expect(ws2).not.toBe(ws);
+			const [resumedCrud] = subscribes(ws2, 'items/list');
+			const [resumedSet] = subscribes(ws2, 'flag/custom');
+			expect(resumedCrud.seq).toBe(8);
+			expect(resumedSet.seq).toBe(8);
+			expect(resumedSet.version).toBe('v7');
+			expect(value()).toEqual([{ id: 1 }]);
+		} finally {
+			offLatest();
+			offSet();
+			off();
+		}
+	});
+
+	it('isolates valid source notices per topic and ignores notices on system topics', async () => {
+		const { ws, off, value } = await loadedStream();
+		const sysStore = client.__stream('sys/events', { merge: 'set' });
+		let sysVal;
+		const offSys = sysStore.subscribe((v) => { sysVal = v; });
+		try {
+			await tick();
+			answer(ws, subscribes(ws, 'sys/events')[0], { ok: true, data: { ok: 1 }, topic: '__sys:feed', merge: 'set', seq: 3, version: 'v3' });
+			await tick();
+
+			runtime.setRuntimeEnv({ rng: { float: () => 0 } });
+			// Valid notice for another topic must leave 'items' untouched.
+			ws.receive({ topic: 'other', event: '__realtime.gap', data: { source: 'pg' } });
+			// Notice on a __-prefixed system topic must not trigger a source-gap reload.
+			ws.receive({ topic: '__sys:feed', event: '__realtime.gap', data: { source: 'pg' } });
+			await tick();
+			await tick();
+
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+			expect(subscribes(ws, 'sys/events')).toHaveLength(1);
+			expect(value()).toEqual([{ id: 1 }]);
+			expect(sysVal).toEqual({ source: 'pg' });
+		} finally {
+			offSys();
+			off();
+		}
+	});
+
+	it('rejects control, typed, id-bearing, non-numeric metadata, epoch, and binary 0x03 frames when adapter exposes features.sourceGap', async () => {
+		if (process.env.REQUIRE_SOURCE_GAP_CAPABILITY === '1') {
+			expect(adapter.features?.sourceGap).toBe(true);
+		}
+		if (adapter.features?.sourceGap !== true) return;
+		const { ws, off, value } = await loadedStream();
+		const setStore = client.__stream('flag/raw', { merge: 'set' });
+		let setVal;
+		const offSet = setStore.subscribe((v) => { setVal = v; });
+		const latestStore = client.__stream('feed/raw', { merge: 'latest' });
+		let latestVal;
+		const offLatest = latestStore.subscribe((v) => { latestVal = v; });
+		try {
+			await tick();
+			answer(ws, subscribes(ws, 'flag/raw')[0], { ok: true, data: { mode: 'init' }, topic: 'items', merge: 'set', seq: 7, version: 'v7' });
+			answer(ws, subscribes(ws, 'feed/raw')[0], { ok: true, data: [{ n: 0 }], topic: 'items', merge: 'latest', seq: 7, version: 'v7' });
+			await tick();
+
+			const invalidRawFrames = [
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'typed-str' }, type: 'control' },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'typed-null' }, type: null },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'id-str' }, id: 'm1' },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'id-null' }, id: null },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'seq-null' }, seq: null },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'seq-str' }, seq: 'bad' },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'j-str' }, j: 'bad' },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'j-null' }, j: null },
+				{ topic: 'items', event: '__realtime.gap', data: { source: 'epoch-num' }, epoch: 1 }
+			];
+			for (const frame of invalidRawFrames) {
+				ws.receive(frame);
+			}
+			// Binary 0x03 game-lane frame carrying ['__realtime.gap', { source: 'binary-0x03' }] with seq=0.
+			ws.receive({ type: 'wire-id', topic: 'items', id: 1 });
+			ws.receiveBinary(buildGameLaneBinaryFrame(1, '__realtime.gap', 'binary-0x03'));
+			await tick();
+			await tick();
+
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+			expect(subscribes(ws, 'flag/raw')).toHaveLength(1);
+			expect(subscribes(ws, 'feed/raw')).toHaveLength(1);
+			// Binary 0x03 frame decoded into ordinary delivery without triggering source-gap recovery.
+			expect(setVal).toEqual({ source: 'binary-0x03' });
+			expect(latestVal).toContainEqual({ source: 'epoch-num' });
+			expect(latestVal).toContainEqual({ source: 'binary-0x03' });
+
+			// Real reconnect proves resume cursors stayed intact across all rejected raw and binary frames.
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			runtime.setRuntimeEnv({ rng: { float: () => 0 } });
+			ws.serverClose(1006);
+			await vi.advanceTimersByTimeAsync(5000);
+			const ws2 = MockWebSocket.sockets.at(-1);
+			expect(ws2).not.toBe(ws);
+			const [resumedCrud] = subscribes(ws2, 'items/list');
+			const [resumedSet] = subscribes(ws2, 'flag/raw');
+			expect(resumedCrud.seq).toBe(7);
+			expect(resumedSet.seq).toBe(7);
+			expect(resumedSet.version).toBe('v7');
+			expect(value()).toEqual([{ id: 1 }]);
+		} finally {
+			offLatest();
+			offSet();
 			off();
 		}
 	});

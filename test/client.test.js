@@ -11876,8 +11876,8 @@ describe('__stream() received frames waiting for an animation frame', () => {
 	it('a gap marker still asks for a full snapshot when frames were waiting', async () => {
 		await withHeldFrames(async (mod, frames) => {
 			const s = await open(mod.__stream, 'fq/gap', { merge: 'crud', key: 'id' }, { topic: 'fq-gap', key: 'id', data: [{ id: 1 }], seq: 10 });
-			simulateTopicMessage('fq-gap', { event: 'created', data: { id: 2 }, seq: 11 });
-			simulateTopicMessage('fq-gap', { event: '__realtime.gap', data: { source: 'test' }, sourceGap: true });
+			simulateTopicMessage('fq-gap', { topic: 'fq-gap', event: 'created', data: { id: 2 }, seq: 11 });
+			simulateTopicMessage('fq-gap', { topic: 'fq-gap', event: '__realtime.gap', data: { source: 'test' }, sourceGap: true });
 			await sleep(20);
 			const refetch = requestFor('fq/gap');
 			expect(refetch.seq).toBeUndefined();
@@ -11886,6 +11886,47 @@ describe('__stream() received frames waiting for an animation frame', () => {
 			expect(s.last()).toEqual([{ id: 1 }, { id: 2, v: 'snapshot' }]);
 			s.unsub();
 		});
+	});
+
+	it('requires sourceGap: true when the adapter exposes features.sourceGap, preserving cursors and ordinary delivery', async () => {
+		const mod = await import('../src/client.js');
+		const allRequests = () => sendQueuedFn.mock.calls.flatMap(([f]) => (Array.isArray(f?.batch) ? f.batch : (f?.rpc ? [f] : [])));
+		const crud = await open(mod.__stream, 'sg/crud', { merge: 'crud', key: 'id' }, { topic: 'sg-topic', key: 'id', data: [{ id: 1 }], seq: 10, version: 'v10' });
+		const setStream = await open(mod.__stream, 'sg/set', { merge: 'set' }, { topic: 'sg-topic', data: { mode: 'init' }, seq: 10, version: 'v10' });
+		const latest = await open(mod.__stream, 'sg/latest', { merge: 'latest' }, { topic: 'sg-topic', data: [{ n: 0 }], seq: 10, version: 'v10' });
+		try {
+			const cInit = allRequests().filter((r) => r.rpc === 'sg/crud').at(-1);
+			const sInit = allRequests().filter((r) => r.rpc === 'sg/set').at(-1);
+			const callsBefore = sendQueuedFn.mock.calls.length;
+			simulateTopicMessage('sg-topic', { topic: 'sg-topic', event: '__realtime.gap', data: { source: 'unmarked' } });
+			simulateTopicMessage('sg-topic', { topic: 'sg-topic', event: '__realtime.gap', data: { source: 'false-flag' }, sourceGap: false });
+			simulateTopicMessage('sg-topic', { topic: 'sg-topic', event: '__realtime.gap', data: { source: 'truthy-num' }, sourceGap: 1 });
+			await sleep(20);
+
+			// No resync RPC was triggered by unmarked or non-boolean-true frames.
+			expect(sendQueuedFn.mock.calls.length).toBe(callsBefore);
+			// Ordinary delivery received the non-gap events on set and latest streams.
+			expect(setStream.last()).toEqual({ source: 'truthy-num' });
+			expect(latest.last()).toEqual([{ n: 0 }, { source: 'unmarked' }, { source: 'false-flag' }, { source: 'truthy-num' }]);
+			expect(crud.last()).toEqual([{ id: 1 }]);
+
+			// Reconnect proves resume cursors were NOT dropped.
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await sleep(250);
+			const cResume = allRequests().filter((r) => r.rpc === 'sg/crud').at(-1);
+			const sResume = allRequests().filter((r) => r.rpc === 'sg/set').at(-1);
+			expect(cResume.id).not.toBe(cInit.id);
+			expect(cResume.seq).toBe(10);
+			expect(cResume.version).toBe('v10');
+			expect(sResume.id).not.toBe(sInit.id);
+			expect(sResume.seq).toBe(10);
+			expect(sResume.version).toBe('v10');
+		} finally {
+			latest.unsub();
+			setStream.unsub();
+			crud.unsub();
+		}
 	});
 
 	it('a truncated replay still asks for a full snapshot when frames were waiting', async () => {

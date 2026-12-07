@@ -1,6 +1,7 @@
 // @ts-check
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
+import { isValidSourceGapNotice } from '../shared/source-gap.js';
 // Older adapters lack server-managed subscription marking and source-gap
 // validation. Check once for stream consumers so an RPC-only entry has
 // no dependency on either capability.
@@ -2131,7 +2132,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (discardedEnvelope?.has(envelope)) { _lastEnvelope = null; return; }
 			discardedEnvelope = null;
 			_lastEnvelope = envelope;
-			if (_marksSourceGaps && envelope.sourceGap === true) {
+			if (isValidSourceGapNotice(envelope, topic, _marksSourceGaps)) {
 				if (!cached) _onGapMarker(envelope);
 				return;
 			}
@@ -2406,8 +2407,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_bindTopic(response.topic || null);
 				_subscribeDone(ticket);
 				// Without early attach the adapter can replay its current frame on
-				// this listener's installation, including an oversized frame.
-				_subscribeLive();
+				// this listener's installation, including an oversized frame or a
+				// cached source-gap notice from before this fresh full load.
+				_subscribeLive(request.seq === undefined && request.version === undefined);
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
 				// A gap received after this request started can invalidate its
