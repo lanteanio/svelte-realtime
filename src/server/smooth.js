@@ -675,14 +675,15 @@ export function _smoothRecord(name, cfg, platform, rt) {
 	if (rec && rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 	if (rec === undefined) {
 		if (cfg.maxCommandsPerTick !== undefined) _requireSmoothBudget(rt);
-		const applySeen = { ctx: null, command: undefined, hasCommand: false };
+		const applySeen = { ctx: null, command: undefined, hasCommand: false, wrappedCtx: null };
+		const stampEventEntity = Boolean(cfg.interest && cfg.interest.cells);
 		rec = {
 			name,
 			wireTopic: rt.SMOOTH_TOPIC_PREFIX + name,
 			// The context and command the authority last passed to apply (see _smoothFailedEntity).
 			applySeen,
 			authority: rt.createSmoothAuthority({
-				apply: _smoothRecordingApply(cfg.apply, applySeen),
+				apply: _smoothRecordingApply(cfg.apply, applySeen, stampEventEntity),
 				onMissing: cfg.onMissing,
 				queueCap: cfg.queueCap,
 				maxCommandsPerTick: cfg.maxCommandsPerTick
@@ -813,9 +814,16 @@ export function _smoothRecord(name, cfg, platform, rt) {
 					// (a cluster non-owner). Bounded by the local registry; released with
 					// the subscriber.
 					lastPos: new Map(),
+					wsKey: new WeakMap(),
+					recordRemoved: false,
+					tickRemovedCells: null,
 					registered: false
 				}
 				: null,
+			// Reusable per-tick wire.state.pack cache (detached during a tick and
+			// cleared in finally) so ticks with wire.state avoid allocating a Map
+			// per tick while remaining safe under re-entrancy.
+			packCache: cfg.wire !== undefined && cfg.wire.state !== undefined ? new Map() : null,
 			// Receive-side cull state (a cluster non-owner with interest on; empty and
 			// untouched otherwise, so the OFF path and the owner path are byte-identical).
 			// `shadow` is this instance's running view of every entity's last-known state -
@@ -1032,38 +1040,78 @@ function _smoothWireStates(rec, identity, states) {
 
 /** Sentinel returned by `_smoothWireFrame` when `wire.state.pack` threw. */
 const _SMOOTH_PACK_FAILED = Symbol('smooth.packFailed');
+/** Distinct map key so `-0` and `+0` never alias inside a per-tick pack cache. */
+const _SMOOTH_NEG_ZERO = Symbol('smooth.negZero');
+/** Non-enumerable entity-key stamp attached to `emitEvent` options in cells mode. */
+const _SMOOTH_EVENT_ENTITY = Symbol('smooth.eventEntity');
+
+/** Acquire a clean per-tick pack cache (reusing the record's Map when available). */
+function _acquirePackCache(rec) {
+	if (rec.cfg.wire === undefined || rec.cfg.wire.state === undefined) return null;
+	const c = rec.packCache;
+	if (c != null) {
+		rec.packCache = null;
+		return c;
+	}
+	return new Map();
+}
+
+/** Clear and return a per-tick pack cache to the record for reuse on the next tick. */
+function _releasePackCache(rec, cache) {
+	if (cache === null) return;
+	cache.clear();
+	if (rec.packCache === null) rec.packCache = cache;
+}
+
+/**
+ * Pack one entity state for the client wire, reusing a per-tick cache when
+ * supplied so updates, culled deliveries and acknowledgements share one
+ * `wire.state.pack(state)` invocation per distinct state reference per tick.
+ * A throwing `pack` is reported once and cached as failed for the same tick.
+ * @param {any} rec @param {any} state @param {Map<any, any> | null} [packCache]
+ */
+function _smoothPackState(rec, state, packCache = null) {
+	const w = rec.cfg.wire;
+	if (w === undefined || w.state === undefined) return state;
+	const cacheKey = state === 0 && 1 / state < 0 ? _SMOOTH_NEG_ZERO : state;
+	if (packCache !== null) {
+		const cached = packCache.get(cacheKey);
+		if (cached !== undefined || packCache.has(cacheKey)) return cached;
+	}
+	let packed;
+	try { packed = w.state.pack(state); }
+	catch (err) {
+		_smoothReportFailure(rec, err, false, 'pack');
+		if (packCache !== null) packCache.set(cacheKey, _SMOOTH_PACK_FAILED);
+		return _SMOOTH_PACK_FAILED;
+	}
+	if (packCache !== null) packCache.set(cacheKey, packed);
+	return packed;
+}
 
 /** Rebuild a frame payload with its state packed, for the frames that carry
  * one: an update's `data`, an ack's `state`. Every other event passes through.
  * A throwing `pack` is reported and drops only that frame so the tick and
  * other entities keep publishing. */
-function _smoothWireFrame(rec, event, data) {
+function _smoothWireFrame(rec, event, data, packCache = null) {
 	const w = rec.cfg.wire;
 	if (w === undefined || w.state === undefined || data === null || typeof data !== 'object') return data;
 	if (event === 'update') {
-		let packed;
-		try { packed = w.state.pack(data.data); }
-		catch (err) {
-			_smoothReportFailure(rec, err, false, 'pack');
-			return _SMOOTH_PACK_FAILED;
-		}
+		const packed = _smoothPackState(rec, data.data, packCache);
+		if (packed === _SMOOTH_PACK_FAILED) return _SMOOTH_PACK_FAILED;
 		return { ...data, data: packed };
 	}
 	if (event === 'ack') {
-		let packed;
-		try { packed = w.state.pack(data.state); }
-		catch (err) {
-			_smoothReportFailure(rec, err, false, 'pack');
-			return _SMOOTH_PACK_FAILED;
-		}
+		const packed = _smoothPackState(rec, data.state, packCache);
+		if (packed === _SMOOTH_PACK_FAILED) return _SMOOTH_PACK_FAILED;
 		return { ...data, state: packed };
 	}
 	return data;
 }
 
-function _smoothPublish(rec, event, data, excludeWs, received = false) {
+function _smoothPublish(rec, event, data, excludeWs, received = false, packCache = null) {
 	const platform = rec.platform;
-	data = _smoothWireFrame(rec, event, data);
+	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	if (rec.codec && typeof platform.publishWire === 'function') {
@@ -1124,9 +1172,9 @@ function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
 	}
 }
 
-function _smoothSendTo(rec, ws, event, data, received = false) {
+function _smoothSendTo(rec, ws, event, data, received = false, packCache = null) {
 	const platform = rec.platform;
-	data = _smoothWireFrame(rec, event, data);
+	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	if (rec.codec && typeof platform.sendWire === 'function') {
@@ -1143,13 +1191,13 @@ function _smoothSendTo(rec, ws, event, data, received = false) {
  * platform walk); an older platform, a single update, or a codec-less record
  * take the per-entity path unchanged. Entries: { key, state, excludeWs? }.
  */
-function _smoothPublishUpdates(rec, list) {
+function _smoothPublishUpdates(rec, list, packCache = null) {
 	if (list.length === 0) return;
 	const platform = rec.platform;
 	if (rec.codec && list.length > 1 && typeof platform.publishWireBatch === 'function') {
 		const entries = [];
 		for (let i = 0; i < list.length; i++) {
-			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state });
+			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }, packCache);
 			if (frame === _SMOOTH_PACK_FAILED) continue;
 			entries.push({ data: frame, excludeWs: list[i].excludeWs });
 		}
@@ -1158,7 +1206,7 @@ function _smoothPublishUpdates(rec, list) {
 		return;
 	}
 	for (let i = 0; i < list.length; i++) {
-		_smoothPublish(rec, 'update', { key: list[i].key, data: list[i].state }, list[i].excludeWs);
+		_smoothPublish(rec, 'update', { key: list[i].key, data: list[i].state }, list[i].excludeWs, false, packCache);
 	}
 }
 
@@ -1167,13 +1215,13 @@ function _smoothPublishUpdates(rec, list) {
  * single-target wire send, the whole set is one frame; otherwise the
  * per-entity sends this call replaces. Entries: { key, state }.
  */
-function _smoothSendUpdatesTo(rec, ws, list, received = false) {
+function _smoothSendUpdatesTo(rec, ws, list, received = false, packCache = null) {
 	if (list.length === 0) return;
 	const platform = rec.platform;
 	if (rec.codec && list.length > 1 && typeof platform.sendWireBatch === 'function') {
 		const entries = [];
 		for (let i = 0; i < list.length; i++) {
-			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state });
+			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }, packCache);
 			if (frame === _SMOOTH_PACK_FAILED) continue;
 			entries.push({ data: frame });
 		}
@@ -1182,7 +1230,7 @@ function _smoothSendUpdatesTo(rec, ws, list, received = false) {
 		return;
 	}
 	for (let i = 0; i < list.length; i++) {
-		_smoothSendTo(rec, ws, 'update', { key: list[i].key, data: list[i].state }, received);
+		_smoothSendTo(rec, ws, 'update', { key: list[i].key, data: list[i].state }, received, packCache);
 	}
 }
 
@@ -1345,22 +1393,236 @@ function _cellBlock(cells, x, y, extra, limit = MAX_CELL_BLOCK) {
 	return out;
 }
 
-/** Publish a cell-scoped frame (update / remove) via the stateless shared codec. */
-function _smoothPublishCell(rec, cellKey, event, data, received = false) {
+/** Publish a cell-scoped frame (update / remove / event) via the stateless shared codec. */
+function _smoothPublishCell(rec, cellKey, event, data, received = false, excludeWs = undefined, packCache = null) {
 	const cells = rec.cells;
 	const platform = rec.platform;
-	data = _smoothWireFrame(rec, event, data);
+	const canPublishWire = Boolean(cells.codec && typeof platform.publishWire === 'function');
+	if (excludeWs != null && !canPublishWire) {
+		_smoothPublishCellExcluding(rec, cellKey, event, data, new Set([excludeWs]), received, packCache);
+		return;
+	}
+	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	const topic = cells.prefix + cellKey;
-	if (cells.codec && typeof platform.publishWire === 'function') {
+	if (canPublishWire) {
 		if (!cells.registered && typeof platform.registerWireCodec === 'function') {
 			platform.registerWireCodec(cells.codec);
 			cells.registered = true;
 		}
-		platform.publishWire(topic, event, data, cells.codec, UNSEQUENCED);
+		platform.publishWire(topic, event, data, cells.codec, excludeWs != null ? { excludeWs, seq: false } : UNSEQUENCED);
 	} else if (typeof platform.publish === 'function') {
 		_platformPublish(platform, topic, event, data, { compress: false, seq: false });
+	}
+}
+
+/**
+ * Resolve the local socket(s) belonging to `excludeIdentity` on a relay
+ * receiver, accounting for concurrent forwarded joins alongside a committed
+ * socket.
+ */
+function _smoothExcludeSockets(rec, excludeIdentity) {
+	const committedWs = rec.registry.get(excludeIdentity);
+	if (rec.joiningSockets === null) return { singleExclude: committedWs, excluded: null };
+	const joining = rec.joiningSockets.get(excludeIdentity);
+	if (joining === undefined) return { singleExclude: committedWs, excluded: null };
+	let singleExclude = committedWs !== undefined && !_smoothClosedWs.has(committedWs) ? committedWs : undefined;
+	/** @type {Set<any> | null} */
+	let excluded = null;
+	for (let i = 0; i < joining.length; i++) {
+		const ws = joining[i];
+		if (_smoothClosedWs.has(ws)) continue;
+		if (singleExclude === undefined) {
+			singleExclude = ws;
+		} else if (ws !== singleExclude) {
+			if (excluded === null) {
+				excluded = new Set();
+				excluded.add(singleExclude);
+			}
+			excluded.add(ws);
+		}
+	}
+	return { singleExclude, excluded };
+}
+
+/**
+ * Deliver a relayed cell-scoped broadcast when an identity maps to two or more
+ * live local sockets on this worker (mirroring `_smoothPublishExcluding`).
+ */
+function _smoothPublishCellExcluding(rec, cellKey, event, data, excluded, received = false, packCache = null) {
+	const cells = rec.cells;
+	const platform = rec.platform;
+	data = _smoothWireFrame(rec, event, data, packCache);
+	if (data === _SMOOTH_PACK_FAILED) return;
+	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
+	const topic = cells.prefix + cellKey;
+	const canSendWire = Boolean(cells.codec && typeof platform.sendWire === 'function');
+	if (canSendWire && !cells.registered && typeof platform.registerWireCodec === 'function') {
+		platform.registerWireCodec(cells.codec);
+		cells.registered = true;
+	}
+	const hasForEach = typeof platform.forEachSubscriber === 'function';
+	const canFanOut = canSendWire || ((hasForEach || typeof platform.publishWire === 'function') && typeof platform.send === 'function');
+	if (!canFanOut) {
+		if (typeof platform.publish === 'function') _platformPublish(platform, topic, event, data, { compress: false, seq: false });
+		return;
+	}
+	const delivered = new Set();
+	let fenced = false;
+	const sendIfEligible = (ws) => {
+		if (fenced || !ws || excluded.has(ws) || delivered.has(ws) || _smoothClosedWs.has(ws)) return;
+		if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) {
+			fenced = true;
+			return;
+		}
+		if (!hasForEach && typeof ws.isSubscribed === 'function') {
+			try { if (!ws.isSubscribed(topic)) return; } catch { return; }
+		}
+		delivered.add(ws);
+		if (canSendWire) platform.sendWire(ws, topic, event, data, cells.codec);
+		else platform.send(ws, topic, event, data, { compress: false });
+	};
+	if (hasForEach) {
+		platform.forEachSubscriber(topic, sendIfEligible);
+		return;
+	}
+	for (const [identity, subs] of cells.subs) {
+		if (!subs.has(cellKey)) continue;
+		const ws = rec.registry.get(identity);
+		if (ws) sendIfEligible(ws);
+	}
+	if (rec.joiningSockets !== null) {
+		for (const list of rec.joiningSockets.values()) {
+			for (let i = 0; i < list.length; i++) {
+				const ws = list[i];
+				if (ws && typeof ws.isSubscribed === 'function') sendIfEligible(ws);
+			}
+		}
+	}
+}
+
+/** Remember an entity's last spatial cell before same-tick removal so its drained events still route locally. */
+function _smoothRecordRemovedCell(rec, key, state) {
+	const cells = rec.cells;
+	let cellKey;
+	if (state !== undefined) {
+		const p = _smoothCellPosition(rec, state);
+		cellKey = p !== null ? (_cellKeyAt(cells, p.x, p.y) ?? 'all') : 'all';
+	} else {
+		cellKey = cells.entityCell.get(key);
+	}
+	if (cellKey !== undefined) {
+		if (cells.tickRemovedCells === null) cells.tickRemovedCells = new Map();
+		cells.tickRemovedCells.set(key, cellKey);
+	}
+}
+
+/** Record local socket ownership in the registry (and cell reverse index when cells mode is active). */
+function _smoothRegisterSocket(rec, key, ws) {
+	rec.registry.set(key, ws);
+	if (rec.cells) rec.cells.wsKey.set(ws, key);
+}
+
+/** Resolve the emitting entity key for a drained event in cells mode. */
+function _smoothEventEntityKey(rec, e) {
+	if (e.opts && typeof e.opts[_SMOOTH_EVENT_ENTITY] === 'string') return e.opts[_SMOOTH_EVENT_ENTITY];
+	if (e.ws) {
+		if (_isSmoothSurrogate(e.ws)) return e.ws.identity;
+		return rec.cells.wsKey.get(e.ws);
+	}
+	return undefined;
+}
+
+/**
+ * Resolve the target spatial cell key for a discrete event in cells mode.
+ * Precedence: explicit `opts.pos` (`null` or invalid routes to `'all'`),
+ * explicit `opts.entity`, then the emitting entity's current cell, falling
+ * back to `'all'` when no finite position resolves.
+ */
+function _smoothResolveEventCell(rec, fallbackEntityKey, opts) {
+	const cells = rec.cells;
+	if (opts && opts.pos !== undefined) {
+		const pos = opts.pos;
+		if (pos !== null && typeof pos === 'object' && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+			return _cellKeyAt(cells, pos.x, pos.y) ?? 'all';
+		}
+		return 'all';
+	}
+	const entityKey = opts && typeof opts.entity === 'string' ? opts.entity : fallbackEntityKey;
+	if (typeof entityKey === 'string') {
+		if (!(rec.broadcastEvery > 1 && rec.pendingWire.has(entityKey))) {
+			const known = cells.entityCell.get(entityKey);
+			if (known !== undefined) return known;
+		}
+		const ent = rec.authority.get(entityKey);
+		if (ent !== undefined) {
+			const p = _smoothCellPosition(rec, ent.state);
+			return p !== null ? (_cellKeyAt(cells, p.x, p.y) ?? 'all') : 'all';
+		}
+		if (cells.tickRemovedCells !== null) {
+			const removedCell = cells.tickRemovedCells.get(entityKey);
+			if (removedCell !== undefined) return removedCell;
+		}
+	}
+	return 'all';
+}
+
+/**
+ * Publish one discrete event (from `apply` drain or `hitTest` resolution),
+ * routing to the event's spatial cell topic when `interest.cells` is enabled
+ * unless `opts.global` requests a room-wide base-topic broadcast.
+ */
+function _smoothPublishEvent(rec, cluster, epoch, wire, opts, authorWs, authorKey, commanded, valid) {
+	const isGlobal = !!(opts && opts.global);
+	const toAuthor = !!(opts && opts.toAuthor);
+	const authorIncluded = toAuthor || isGlobal;
+	const isSurrogate = authorWs ? _isSmoothSurrogate(authorWs) : false;
+	const isServer = !!(authorWs && authorWs.__smoothServer);
+	const isLiveLocal = Boolean(authorWs && !isSurrogate && !isServer && !_smoothClosedWs.has(authorWs));
+	if (rec.cells !== null && !isGlobal) {
+		const cellKey = _smoothResolveEventCell(rec, authorKey, opts);
+		if (valid && !valid()) return;
+		const localExclude = !authorIncluded && rec.noEcho && commanded && isLiveLocal ? authorWs : undefined;
+		_smoothPublishCell(rec, cellKey, 'event', wire, false, localExclude);
+		// Ensure `toAuthor: true` still reaches a live registered local author
+		// whose camera or cell block does not include the event's cell (for
+		// example a distant `opts.pos` impact or a free-cam override) without
+		// double-delivering when the author is already subscribed to that cell.
+		if (toAuthor && isLiveLocal && typeof authorKey === 'string' && rec.registry.get(authorKey) === authorWs) {
+			const authorSubs = rec.cells.subs.get(authorKey);
+			if (!authorSubs || !authorSubs.has(cellKey)) {
+				_smoothSendTo(rec, authorWs, 'event', wire);
+			}
+		}
+		if (cluster) {
+			const relayExclude = !authorIncluded && rec.noEcho && commanded && isSurrogate ? authorWs.identity : undefined;
+			if (!valid || valid()) _smoothRelayCell(rec, cellKey, 'event', wire, relayExclude);
+			// Mirror the local `toAuthor` fallback for remote cluster authors over
+			// the cell topic (preserving v1 coordinator lease-key mapping): the home
+			// worker delivers directly only if the author is local and not already
+			// subscribed to `cellKey`.
+			if (toAuthor && isSurrogate && typeof authorWs.identity === 'string') {
+				if (!valid || valid()) {
+					_smoothRelayCell(rec, cellKey, '__author-event', wire, authorWs.identity);
+				}
+			}
+		}
+		return;
+	}
+	if (cluster) {
+		// Local author excluded only when its socket is on THIS instance.
+		const localExclude = !authorIncluded && rec.noEcho && commanded && isLiveLocal ? authorWs : undefined;
+		_smoothPublish(rec, 'event', wire, localExclude);
+		// A remote author is excluded on its own instance via the relay
+		// (the surrogate carries the author's identity).
+		const relayExclude = !authorIncluded && rec.noEcho && commanded && isSurrogate ? authorWs.identity : undefined;
+		if (typeof cluster.relayBroadcast === 'function') {
+			if (!valid || valid()) cluster.relayBroadcast(rec.wireTopic, 'event', wire, relayExclude, rec.eventSeq++, epoch);
+		}
+	} else {
+		const excludeWs = !authorIncluded && rec.noEcho && commanded && isLiveLocal ? authorWs : undefined;
+		_smoothPublish(rec, 'event', wire, excludeWs);
 	}
 }
 
@@ -1390,10 +1652,10 @@ function _smoothCellPosition(rec, state) {
  * per-owner seq watermark covers base and cell frames alike, in channel order.
  * A no-op single-instance and on a non-owner (byte-identical to before).
  */
-function _smoothRelayCell(rec, cellKey, event, data) {
+function _smoothRelayCell(rec, cellKey, event, data, excludeIdentity = undefined) {
 	const cluster = rec.platform && rec.platform.smooth;
 	if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
-		cluster.relayBroadcast(rec.cells.prefix + cellKey, event, data, undefined, rec.eventSeq++, rec.ownerEpoch);
+		cluster.relayBroadcast(rec.cells.prefix + cellKey, event, data, excludeIdentity, rec.eventSeq++, rec.ownerEpoch);
 	}
 }
 
@@ -1406,7 +1668,7 @@ function _smoothRelayCell(rec, cellKey, event, data) {
  * Returns the resolved finite position (or null) so the caller can drive
  * own-entity follow without invoking `cells.position` a second time.
  */
-function _smoothCellUpdate(rec, key, state, t) {
+function _smoothCellUpdate(rec, key, state, t, packCache = null) {
 	const cells = rec.cells;
 	const p = _smoothCellPosition(rec, state);
 	const cellKey = p !== null ? (_cellKeyAt(cells, p.x, p.y) ?? 'all') : 'all';
@@ -1416,7 +1678,7 @@ function _smoothCellUpdate(rec, key, state, t) {
 		_smoothRelayCell(rec, prev, 'remove', { key });
 	}
 	cells.entityCell.set(key, cellKey);
-	_smoothPublishCell(rec, cellKey, 'update', { key, data: state, t });
+	_smoothPublishCell(rec, cellKey, 'update', { key, data: state, t }, false, undefined, packCache);
 	_smoothRelayCell(rec, cellKey, 'update', { key, data: state, t });
 	return p;
 }
@@ -1777,7 +2039,7 @@ function _smoothSyncAdmit(rec, identity) {
  * @param {Map<string, { state: any, exclude: string | undefined }>} moved entities that changed this tick
  * @param {number} t wall stamp for the send-cadence estimator (hitTest only)
  */
-function _smoothDeliverCulled(rec, relevancy, lookup, moved, t, received = false) {
+function _smoothDeliverCulled(rec, relevancy, lookup, moved, t, received = false, packCache = null) {
 	for (const [identity, ws] of rec.registry) {
 		const relSet = relevancy.get(identity);
 		if (relSet === undefined) continue;
@@ -1803,7 +2065,7 @@ function _smoothDeliverCulled(rec, relevancy, lookup, moved, t, received = false
 				if (key !== identity) delivered = true;
 			}
 		}
-		_smoothSendUpdatesTo(rec, ws, toSend, received);
+		_smoothSendUpdatesTo(rec, ws, toSend, received, packCache);
 		if (received && received !== rec.lastSeenEpoch) return;
 		// Release what left this subscriber's range. Without it the client holds an
 		// out-of-range entity until its TTL sweep reaps it, so panning an interest
@@ -1859,7 +2121,12 @@ function _smoothCullTick(rec) {
 		if (rec.shadowDirty) _armSmoothTick(rec);
 		return;
 	}
-	_smoothDeliverCulled(rec, relevancy, (key) => rec.shadow.get(key), rec.pendingRelay, t, epoch);
+	const packCache = _acquirePackCache(rec);
+	try {
+		_smoothDeliverCulled(rec, relevancy, (key) => rec.shadow.get(key), rec.pendingRelay, t, epoch, packCache);
+	} finally {
+		_releasePackCache(rec, packCache);
+	}
 	if (epoch !== rec.lastSeenEpoch) {
 		rec.interest.invalidateDelivery();
 		if (rec.shadowDirty) _armSmoothTick(rec);
@@ -2184,8 +2451,9 @@ function _smoothAcquire(rec, cluster) {
 					rec.applySeen.ctx = null;
 					rec.applySeen.command = undefined;
 					rec.applySeen.hasCommand = false;
+					rec.applySeen.wrappedCtx = null;
 					rec.drainHolds = null;
-					rec.authority = rec.runtime.createSmoothAuthority({ apply: _smoothRecordingApply(rec.cfg.apply, rec.applySeen), onMissing: rec.cfg.onMissing,
+					rec.authority = rec.runtime.createSmoothAuthority({ apply: _smoothRecordingApply(rec.cfg.apply, rec.applySeen, Boolean(rec.cells)), onMissing: rec.cfg.onMissing,
 						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
 					rec.surrogates.clear();
 					if (rec.lagComp !== null) rec.lagComp.reset();
@@ -2291,243 +2559,149 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 	const { updates, acks, events = [], idle } = drained;
 	if (cluster && !_smoothOwnerValid(rec, epoch)) return;
 	const t = wallEpoch();
-	// Server world hook (the ticking instance only - a cluster non-owner
-	// returned before the drain above). Runs post-drain so it reads the tick's
-	// settled states; its writes merge into this tick's updates/acks and land
-	// in the catalog taken below, so they broadcast, ring-record, and cull
-	// atomically with the drain.
-	const worldRun = rec.world !== null ? rec.world.run(updates, acks, t) : null;
-	if (cluster && !_smoothOwnerValid(rec, epoch)) return;
-	if (rec.pendingJoins.size > 0) {
-		const changed = new Set(updates.map(update => update.key));
-		for (const key of rec.pendingJoins) {
-			const entity = rec.authority.get(key);
-			if (entity === undefined || changed.has(key)) continue;
-			// The sync snapshot is the joiner's own copy, so use the same echo
-			// suppression as acknowledged commands. Read the current authority:
-			// a departed joiner must not return, and a moved one must not rewind.
-			updates.push({ key, state: entity.state, ws: entity.ws, commanded: true });
-		}
-		rec.pendingJoins.clear();
-	}
-	// Broadcast cadence gate (broadcastHz): the simulation keeps ticking at
-	// tickMs - commands drain, acknowledgements return, events fire, the
-	// lag-compensation ring records - but continuous entity updates go on the
-	// wire only every broadcastEvery-th tick. The drain reports PER-TICK deltas,
-	// so a skipped tick's movers are accumulated into `pendingWire` rather than
-	// dropped, and the send tick re-reads each mover's CURRENT authoritative
-	// state - motion across skipped ticks is coalesced into one frame, never
-	// lost. The stored flag is the LAST tick's `commanded`: a trailing commanded
-	// change was acknowledged with the final state (the owner already holds it,
-	// so the echo exclusion may apply), a trailing onMissing/injected change was
-	// not (the owner must receive the broadcast). An idle drain with pending
-	// motion flushes immediately: the single-instance tick stops re-arming at
-	// idle, and the final rest state must reach the viewers before it does. A
-	// mover removed between accumulation and flush is skipped - its departure
-	// was already broadcast by the remove path. Everything below the gate
-	// consumes `wireUpdates`; on the default path it IS the drain's updates
-	// array, so the every-tick behavior is byte-identical.
-	let wireUpdates = updates;
-	if (rec.broadcastEvery > 1) {
-		for (let i = 0; i < updates.length; i++) {
-			rec.pendingWire.set(updates[i].key, updates[i].commanded);
-		}
-		rec.tickNo++;
-		if (rec.pendingWire.size > 0 && (rec.tickNo % rec.broadcastEvery === 0 || idle)) {
-			wireUpdates = [];
-			for (const [key, commanded] of rec.pendingWire) {
-				const e = rec.authority.get(key);
-				if (e === undefined) continue;
-				wireUpdates.push({ key, state: e.state, ws: e.ws, commanded });
+	let packCache = null;
+	const trackRemoved = rec.cells !== null && events.length > 0;
+	if (trackRemoved) rec.cells.recordRemoved = true;
+	let worldRun = null;
+	try {
+		// Server world hook (the ticking instance only - a cluster non-owner
+		// returned before the drain above). Runs post-drain so it reads the tick's
+		// settled states; its writes merge into this tick's updates/acks and land
+		// in the catalog taken below, so they broadcast, ring-record, and cull
+		// atomically with the drain.
+		worldRun = rec.world !== null ? rec.world.run(updates, acks, t) : null;
+		if (cluster && !_smoothOwnerValid(rec, epoch)) return;
+		if (rec.pendingJoins.size > 0) {
+			const changed = new Set(updates.map(update => update.key));
+			for (const key of rec.pendingJoins) {
+				const entity = rec.authority.get(key);
+				if (entity === undefined || changed.has(key)) continue;
+				// The sync snapshot is the joiner's own copy, so use the same echo
+				// suppression as acknowledged commands. Read the current authority:
+				// a departed joiner must not return, and a moved one must not rewind.
+				updates.push({ key, state: entity.state, ws: entity.ws, commanded: true });
 			}
-			rec.pendingWire.clear();
-		} else {
-			wireUpdates = [];
+			rec.pendingJoins.clear();
 		}
-	}
-	// Area-of-interest: when this topic opted into interest, build the relevancy
-	// for THIS instance's local subscribers once per tick from the drained catalog
-	// (which on a cluster owner spans every entity cluster-wide, local and remote
-	// surrogate, so a local player still sees nearby remote players). The publish
-	// loop then delivers each local subscriber only the updates inside its area of
-	// interest. Null (skipped) when interest is off or there is nothing to publish,
-	// so the broadcast-all path is byte-identical. The inter-instance relay below
-	// still fans every update out to every instance (the owner cannot cull per remote
-	// subscriber - it does not hold a remote subscriber's interest center); each
-	// RECEIVING instance then runs the same relevancy cull over its own local
-	// subscribers (_smoothCullTick), so the last hop to a remote client is culled too.
-	// The relevancy is keyed by local identity via `rec.registry`,
-	// which the single-instance sync/command paths now populate for interest too.
-	// The catalog is the post-drain authoritative state of every entity, so it is
-	// also the source for a delivery the relevancy pass forced but `updates` does
-	// not carry (an entity a subscriber just moved into range of that did not move
-	// itself this tick - the first-sight catch-up).
-	// Run the relevancy pass when an entity moved (updates) OR a subscriber just
-	// reported a new area-of-interest center (interestDirty) - the latter so a
-	// spectator panning the camera over a still board still gets caught up.
-	// The interest relevancy pass runs only on a moving / dirty tick (its existing
-	// cadence). The lag-compensation ring, in contrast, must capture EVERY tick so a
-	// stationary-but-targetable entity stays rewindable. Take the catalog once when
-	// either wants it (one allocation when both are on), but compute relevancy only
-	// on the interest cadence (so the interest LOD counter is unchanged when the
-	// catalog was taken solely for lag compensation).
-	const wantInterest = rec.interest !== null && (wireUpdates.length > 0 || rec.interestDirty);
-	const catalog = (rec.lagComp !== null || wantInterest) ? rec.authority.catalog() : null;
-	const relevancy = wantInterest
-		? rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined)
-		: null;
-	if (rec.lagComp !== null && catalog !== null) {
-		// Key the ring on the monotonic axis (immune to a wall backstep); `t` (wall)
-		// still drives the frame/ack stamps and the wall-axis idle grace below.
-		rec.lagComp.record(catalog, rec.monoClock.mono(t));
-		// World-driven motion counts as live motion for the grace window too.
-		if (!idle || (worldRun !== null && worldRun.dirty)) rec.lagCompLastActive = t;
-	}
-	rec.interestDirty = false;
-	// Broadcast updates collect here and flush as ONE batched fan-out after the
-	// loop (per-entry author exclusion rides along); the relay and the cells
-	// routing stay per-entity inside the loop. Allocated on first use: the
-	// interest and cells paths never push (their delivery runs elsewhere).
-	let broadcastUpdates = null;
-	for (let i = 0; i < wireUpdates.length; i++) {
-		const u = wireUpdates[i];
-		// Cells mode: route each changed entity to its cell topic (native shared
-		// fan-out), not the per-subscriber walk or the base broadcast. Egress is
-		// O(cells), not O(subscribers). The mover's own cell subscription follows it
-		// (unless it set an explicit reported center). No per-subscriber encode here,
-		// so a rising subscriber count never adds to the per-tick encode cost.
-		if (rec.cells) {
-			const p = _smoothCellUpdate(rec, u.key, u.state, t);
-			const ws = rec.registry.get(u.key);
-			// Under 'own-entity' the entity always drives the block (a stored
-			// override is inert for an entity owner).
-			if (p !== null && ws && (rec.cells.ownFirst || !rec.cells.centers.has(u.key))) {
-				_updateCellSubs(rec, u.key, ws, p.x, p.y);
+		let wireUpdates = updates;
+		if (rec.broadcastEvery > 1) {
+			for (let i = 0; i < updates.length; i++) {
+				rec.pendingWire.set(updates[i].key, updates[i].commanded);
 			}
-			continue;
+			rec.tickNo++;
+			if (rec.pendingWire.size > 0 && (rec.tickNo % rec.broadcastEvery === 0 || idle)) {
+				wireUpdates = [];
+				for (const [key, commanded] of rec.pendingWire) {
+					const e = rec.authority.get(key);
+					if (e === undefined) continue;
+					wireUpdates.push({ key, state: e.state, ws: e.ws, commanded });
+				}
+				rec.pendingWire.clear();
+			} else {
+				wireUpdates = [];
+			}
 		}
-		// Echo suppression applies only to commanded updates: those owners get
-		// their copy through the acknowledgement. onMissing-driven motion
-		// produces no ack, so its owner must receive the broadcast or it
-		// renders a frozen entity everyone else sees gliding.
-		if (cluster) {
-			// Local delivery: with interest on, the per-subscriber relevancy walk
-			// below delivers to local subscribers (culled). Without it, the shared
-			// fan-out broadcasts to all local subscribers, excluding the author's
-			// local socket (a remote author resolves to undefined, so the owner's
-			// own subscribers all see the move).
-			if (!relevancy) {
-				const localAuthor = rec.noEcho && u.commanded ? rec.registry.get(u.key) : undefined;
-				(broadcastUpdates ??= []).push({ key: u.key, state: u.state, excludeWs: localAuthor });
-			}
-			// Relay to other instances. Only a remote (surrogate) author needs a
-			// cross-instance exclude - a local author is already excluded (below, or
-			// by the relevancy walk's own-update suppression) and is on no other
-			// instance. The entity key IS the author identity.
-			const relayExclude = rec.noEcho && u.commanded && _isSmoothSurrogate(u.ws) ? u.key : undefined;
-			if (typeof cluster.relayBroadcast === 'function') {
-				if (_smoothOwnerValid(rec, epoch)) cluster.relayBroadcast(rec.wireTopic, 'update', { key: u.key, data: u.state }, relayExclude, rec.eventSeq++, epoch);
-			}
-		} else if (relevancy) {
-			// Interest-on: updates fan out per subscriber after this loop (the
-			// relevancy walk below), so nothing broadcasts here.
-		} else {
-			(broadcastUpdates ??= []).push({ key: u.key, state: u.state, excludeWs: rec.noEcho && u.commanded ? u.ws : undefined });
+		const wantInterest = rec.interest !== null && (wireUpdates.length > 0 || rec.interestDirty);
+		const catalog = (rec.lagComp !== null || wantInterest) ? rec.authority.catalog() : null;
+		const relevancy = wantInterest
+			? rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined)
+			: null;
+		if (rec.lagComp !== null && catalog !== null) {
+			rec.lagComp.record(catalog, rec.monoClock.mono(t));
+			if (!idle || (worldRun !== null && worldRun.dirty)) rec.lagCompLastActive = t;
 		}
-	}
-	// One tick, one fan-out: every collected update in a single batched frame
-	// per capable viewer (per-entity on an older platform). Acks, events, and
-	// removals keep their own frames below, exactly as before.
-	if (broadcastUpdates !== null) _smoothPublishUpdates(rec, broadcastUpdates);
-	// Interest-on: deliver each LOCAL subscriber (single-instance, or the owner
-	// side of a cluster) the CURRENT state of every entity the relevancy pass marked
-	// for it this tick - the entities inside its area of interest that changed since
-	// it last saw them, plus any it just moved into range of (first-sight catch-up).
-	// The state comes from this tick's update when the entity moved, else from the
-	// post-drain catalog (the catch-up case, where the entity has no update of its
-	// own). A subscriber's own entity is suppressed when noEcho is on EXCEPT for
-	// onMissing motion: a commanded change is already in hand via the acknowledgement,
-	// but server-side (onMissing) motion of the owner's entity produces no ack, so the
-	// owner must receive it. Per-subscriber sends ride the binary codec, exactly as
-	// the cursor viewport cull does. Events and removals stay on the shared broadcast
-	// path (over-deliver rather than risk a ghost or a dropped one-shot).
-	if (relevancy) {
-		// `moved` carries each entity that changed this tick with the author to suppress
-		// for that frame (the commanded author under noEcho). The shared delivery helper
-		// catches up in-range entities that did not move straight from the authority
-		// (`get` is O(1) and hands back the same state object the catalog carried -
-		// nothing mutates entries between the post-drain snapshot and this delivery).
-		// Only a remote frame advances the lag-comp send-cadence estimator (the client
-		// discards its own entity frame before measuring its interpolation delay).
-		const moved = new Map();
+		rec.interestDirty = false;
+		// Pack each distinct entity state at most once per tick across cell/broadcast/
+		// culled updates and owner acknowledgements, reusing the record's Map.
+		if (wireUpdates.length > 0 || acks.length > 0 || relevancy !== null) {
+			packCache = _acquirePackCache(rec);
+		}
+		let broadcastUpdates = null;
 		for (let i = 0; i < wireUpdates.length; i++) {
 			const u = wireUpdates[i];
-			moved.set(u.key, { state: u.state, exclude: rec.noEcho && u.commanded ? u.key : undefined });
-		}
-		_smoothDeliverCulled(rec, relevancy, (key) => {
-			const e = rec.authority.get(key);
-			return e === undefined ? undefined : e.state;
-		}, moved, t);
-	}
-	for (let i = 0; i < acks.length; i++) {
-		const a = acks[i];
-		// Remote client: its ack rides the relay back to the instance it is
-		// connected to, which delivers it to the real socket. (A surrogate is
-		// never a closed-ws ghost - a remote departure arrives as onLeave.)
-		if (cluster && _isSmoothSurrogate(a.ws)) {
-			if (typeof cluster.relayAck === 'function') {
-				if (_smoothOwnerValid(rec, epoch)) cluster.relayAck(rec.wireTopic, a.key, a.ws.originInstance, { id: a.id, state: a.state, t }, epoch);
-			}
-			continue;
-		}
-		// Self-heal: an entity whose socket closed between enqueue and drain
-		// is a ghost - remove it and broadcast its departure instead of
-		// acknowledging into a freed handle.
-		if (a.ws && _smoothClosedWs.has(a.ws)) {
-			const removed = rec.authority.removeWs(a.ws);
-			for (let j = 0; j < removed.length; j++) {
-				// Mirror the close-drain cleanup so every entity-removal site holds the
-				// same invariant: an entity removed => its registry + interest state
-				// released (the entity key IS its owner identity).
-				if (rec.interest) {
-					rec.registry.delete(removed[j]);
-					rec.interest.releaseSubscriber(removed[j]);
+			if (rec.cells) {
+				const p = _smoothCellUpdate(rec, u.key, u.state, t, packCache);
+				const ws = rec.registry.get(u.key);
+				if (p !== null && ws && (rec.cells.ownFirst || !rec.cells.centers.has(u.key))) {
+					_updateCellSubs(rec, u.key, ws, p.x, p.y);
 				}
-				if (rec.cells) {
-					rec.registry.delete(removed[j]);
-					_releaseCellSubs(rec, removed[j]);
+				continue;
+			}
+			if (cluster) {
+				if (!relevancy) {
+					const localAuthor = rec.noEcho && u.commanded ? rec.registry.get(u.key) : undefined;
+					(broadcastUpdates ??= []).push({ key: u.key, state: u.state, excludeWs: localAuthor });
 				}
-				_smoothRelayRemove(rec, removed[j]);
+				const relayExclude = rec.noEcho && u.commanded && _isSmoothSurrogate(u.ws) ? u.key : undefined;
+				if (typeof cluster.relayBroadcast === 'function') {
+					if (_smoothOwnerValid(rec, epoch)) cluster.relayBroadcast(rec.wireTopic, 'update', { key: u.key, data: u.state }, relayExclude, rec.eventSeq++, epoch);
+				}
+			} else if (relevancy) {
+				// Interest-on: updates fan out per subscriber below.
+			} else {
+				(broadcastUpdates ??= []).push({ key: u.key, state: u.state, excludeWs: rec.noEcho && u.commanded ? u.ws : undefined });
 			}
-			continue;
 		}
-		_smoothSendTo(rec, a.ws, 'ack', { id: a.id, state: a.state, t });
-	}
-	// Discrete one-shot events last (after the positions they happened at and
-	// the owner's authoritative copy). Author-exclude the owner's echo of an
-	// event it already drew optimistically, EXCEPT when it must receive the
-	// authoritative copy: `toAuthor` (a hit the victim has to see) and `global`
-	// (the author needs the broadcast - and once interest culling lands a global
-	// event routes to the base topic). Same discipline as the commanded-update
-	// exclusion above. The wire frame carries only {type,key,data,id}; the
-	// server-side ws/commanded/opts never cross the wire.
-	for (let i = 0; i < events.length; i++) {
-		const e = events[i];
-		const authorIncluded = !!(e.opts && (e.opts.toAuthor || e.opts.global));
-		const wire = { type: e.type, key: e.key, data: e.data, id: e.id };
-		if (cluster) {
-			// Local author excluded only when its socket is on THIS instance.
-			const localExclude = !authorIncluded && rec.noEcho && e.commanded && !_isSmoothSurrogate(e.ws) ? e.ws : undefined;
-			_smoothPublish(rec, 'event', wire, localExclude);
-			// A remote author is excluded on its own instance via the relay
-			// (the surrogate carries the author's identity).
-			const relayExclude = !authorIncluded && rec.noEcho && e.commanded && _isSmoothSurrogate(e.ws) ? e.ws.identity : undefined;
-			if (typeof cluster.relayBroadcast === 'function') {
-				if (_smoothOwnerValid(rec, epoch)) cluster.relayBroadcast(rec.wireTopic, 'event', wire, relayExclude, rec.eventSeq++, epoch);
+		if (broadcastUpdates !== null) _smoothPublishUpdates(rec, broadcastUpdates, packCache);
+		if (relevancy) {
+			const moved = new Map();
+			for (let i = 0; i < wireUpdates.length; i++) {
+				const u = wireUpdates[i];
+				moved.set(u.key, { state: u.state, exclude: rec.noEcho && u.commanded ? u.key : undefined });
 			}
-		} else {
-			const excludeWs = !authorIncluded && rec.noEcho && e.commanded ? e.ws : undefined;
-			_smoothPublish(rec, 'event', wire, excludeWs);
+			_smoothDeliverCulled(rec, relevancy, (key) => {
+				const e = rec.authority.get(key);
+				return e === undefined ? undefined : e.state;
+			}, moved, t, false, packCache);
+		}
+		for (let i = 0; i < acks.length; i++) {
+			const a = acks[i];
+			if (cluster && _isSmoothSurrogate(a.ws)) {
+				if (typeof cluster.relayAck === 'function') {
+					if (_smoothOwnerValid(rec, epoch)) cluster.relayAck(rec.wireTopic, a.key, a.ws.originInstance, { id: a.id, state: a.state, t }, epoch);
+				}
+				continue;
+			}
+			if (a.ws && _smoothClosedWs.has(a.ws)) {
+				if (trackRemoved) _smoothRecordRemovedCell(rec, a.key, a.state);
+				const removed = rec.authority.removeWs(a.ws);
+				for (let j = 0; j < removed.length; j++) {
+					if (trackRemoved && removed[j] !== a.key) _smoothRecordRemovedCell(rec, removed[j], undefined);
+					if (rec.interest) {
+						rec.registry.delete(removed[j]);
+						rec.interest.releaseSubscriber(removed[j]);
+					}
+					if (rec.cells) {
+						rec.registry.delete(removed[j]);
+						_releaseCellSubs(rec, removed[j]);
+					}
+					_smoothRelayRemove(rec, removed[j]);
+				}
+				continue;
+			}
+			_smoothSendTo(rec, a.ws, 'ack', { id: a.id, state: a.state, t }, false, packCache);
+		}
+		// Discrete one-shot events last (after the positions they happened at and
+		// the owner's authoritative copy). Author-exclude the owner's echo of an
+		// event it already drew optimistically, EXCEPT when it must receive the
+		// authoritative copy: `toAuthor` (a hit the victim has to see) and `global`
+		// (room-wide broadcast to the base topic). In `interest.cells` mode, non-global
+		// events publish to the spatial cell topic (from `opts.pos`, `opts.entity`,
+		// or the emitting entity's current cell) instead of the room-wide base topic.
+		// The wire frame carries only {type,key,data,id}; the server-side
+		// ws/commanded/opts never cross the wire.
+		const tickValid = cluster ? () => _smoothOwnerValid(rec, epoch) : null;
+		for (let i = 0; i < events.length; i++) {
+			const e = events[i];
+			const wire = { type: e.type, key: e.key, data: e.data, id: e.id };
+			const authorKey = rec.cells !== null ? _smoothEventEntityKey(rec, e) : undefined;
+			_smoothPublishEvent(rec, cluster, epoch, wire, e.opts, e.ws, authorKey, e.commanded, tickValid);
+		}
+	} finally {
+		_releasePackCache(rec, packCache);
+		if (trackRemoved) {
+			rec.cells.recordRemoved = false;
+			rec.cells.tickRemovedCells = null;
 		}
 	}
 	// Owner with the snapshot opt-in: debounce-persist the topic state so a sibling
@@ -2609,11 +2783,21 @@ let _smoothFailurePrints = new WeakMap();
  * was running when it threw.
  * @param {Function} apply @param {{ ctx: any, command: any, hasCommand: boolean }} seen
  */
-function _smoothRecordingApply(apply, seen) {
+function _smoothRecordingApply(apply, seen, stampEntity = false) {
 	return (state, command, ctx) => {
 		seen.ctx = ctx;
 		seen.command = command;
 		seen.hasCommand = true;
+		if (stampEntity && ctx && typeof ctx.emitEvent === 'function' && seen.wrappedCtx !== ctx) {
+			seen.wrappedCtx = ctx;
+			const rawEmit = ctx.emitEvent;
+			ctx.emitEvent = (type, data, opts) => {
+				const stamped = opts !== null && typeof opts === 'object'
+					? { ...opts, [_SMOOTH_EVENT_ENTITY]: ctx.key }
+					: { [_SMOOTH_EVENT_ENTITY]: ctx.key };
+				return rawEmit(type, data, stamped);
+			};
+		}
 		return apply(state, command, ctx);
 	};
 }
@@ -3033,7 +3217,15 @@ function _smoothForget(rec) {
 	rec.pendingSync.clear();
 	rec.joiningSockets = null;
 	if (rec.interest) rec.interest.reset();
-	if (rec.cells) { rec.cells.entityCell.clear(); rec.cells.subs.clear(); rec.cells.centers.clear(); rec.cells.lastPos.clear(); }
+	if (rec.cells) {
+		rec.cells.entityCell.clear();
+		rec.cells.subs.clear();
+		rec.cells.centers.clear();
+		rec.cells.lastPos.clear();
+		rec.cells.recordRemoved = false;
+		rec.cells.tickRemovedCells = null;
+	}
+	if (rec.packCache) rec.packCache.clear();
 	if (rec.lagComp !== null) rec.lagComp.reset();
 	const removed = _smoothTopics.get(rec.name) === rec && _smoothTopics.delete(rec.name);
 	const cluster = rec.platform && rec.platform.smooth;
@@ -3191,7 +3383,28 @@ function _ensureSmoothCluster(smooth) {
 				// A live owner republishes nothing (its own publish already reached
 				// local sockets; its own relays are instanceId-suppressed anyway).
 				if (rec.owned) return;
-				_smoothPublishCell(rec, cellHit.cellKey, event, data, accepted);
+				if (event === '__author-event') {
+					if (typeof excludeIdentity === 'string') {
+						const ws = rec.registry.get(excludeIdentity);
+						if (ws !== undefined && !_smoothClosedWs.has(ws)) {
+							const subs = rec.cells.subs.get(excludeIdentity);
+							if (!subs || !subs.has(cellHit.cellKey)) {
+								_smoothSendTo(rec, ws, 'event', data, accepted);
+							}
+						}
+					}
+					return;
+				}
+				if (excludeIdentity === undefined) {
+					_smoothPublishCell(rec, cellHit.cellKey, event, data, accepted);
+				} else {
+					const target = _smoothExcludeSockets(rec, excludeIdentity);
+					if (target.excluded !== null) {
+						_smoothPublishCellExcluding(rec, cellHit.cellKey, event, data, target.excluded, accepted);
+					} else {
+						_smoothPublishCell(rec, cellHit.cellKey, event, data, accepted, target.singleExclude);
+					}
+				}
 				// Own-entity follow: a relayed update for a LOCAL subscriber's own
 				// entity re-places its cell block (the non-owner has no tick follow).
 				// Covers server-driven (onMissing) motion; commanded motion is also
@@ -3229,40 +3442,12 @@ function _ensureSmoothCluster(smooth) {
 				_smoothPublish(rec, event, data, undefined, accepted);
 				return;
 			}
-			const committedWs = rec.registry.get(excludeIdentity);
-			if (rec.joiningSockets === null) {
-				_smoothPublish(rec, event, data, committedWs, accepted);
+			const target = _smoothExcludeSockets(rec, excludeIdentity);
+			if (target.excluded === null) {
+				_smoothPublish(rec, event, data, target.singleExclude, accepted);
 				return;
 			}
-			// A forwarded join already holds wire membership. Its owner can announce
-			// it before that socket has finished validating and installing the reply,
-			// and more than one socket of the same identity can be live at once.
-			const joining = rec.joiningSockets.get(excludeIdentity);
-			if (joining === undefined) {
-				_smoothPublish(rec, event, data, committedWs, accepted);
-				return;
-			}
-			let singleExclude = committedWs !== undefined && !_smoothClosedWs.has(committedWs) ? committedWs : undefined;
-			/** @type {Set<any> | null} */
-			let excluded = null;
-			for (let i = 0; i < joining.length; i++) {
-				const ws = joining[i];
-				if (_smoothClosedWs.has(ws)) continue;
-				if (singleExclude === undefined) {
-					singleExclude = ws;
-				} else if (ws !== singleExclude) {
-					if (excluded === null) {
-						excluded = new Set();
-						excluded.add(singleExclude);
-					}
-					excluded.add(ws);
-				}
-			}
-			if (excluded === null) {
-				_smoothPublish(rec, event, data, singleExclude, accepted);
-				return;
-			}
-			_smoothPublishExcluding(rec, event, data, excluded, accepted);
+			_smoothPublishExcluding(rec, event, data, target.excluded, accepted);
 		},
 		// The commanding client's instance: deliver the owner's ack to its socket.
 		onAck: (wireTopic, identity, payload, epoch) => {
@@ -3829,7 +4014,9 @@ function _smoothWorld(rec) {
 		 * the departure broadcast (cell-scoped in cells mode, cluster-relayed).
 		 */
 		remove(key) {
-			if (rec.authority.get(key) === undefined) return false;
+			const existing = rec.authority.get(key);
+			if (existing === undefined) return false;
+			if (rec.cells && rec.cells.recordRemoved) _smoothRecordRemovedCell(rec, key, existing.state);
 			for (let i = 0; i < updates.length; i++) {
 				if (updates[i].key === key) {
 					updates.splice(i, 1);
@@ -4007,10 +4194,7 @@ async function _smoothResolveCustomShot(rec, name, shooterKey, shooterEntity, pl
 				data: event.data,
 				id: ++rec.shootEventSeq
 			};
-			_smoothPublish(rec, 'event', wire, undefined);
-			if (cluster && typeof cluster.relayBroadcast === 'function' && valid()) {
-				cluster.relayBroadcast(rec.wireTopic, 'event', wire, undefined, rec.eventSeq++, epoch);
-			}
+			_smoothPublishEvent(rec, cluster, epoch, wire, event.options, shooterSocket, shooterKey, false, valid);
 		}
 	} finally {
 		active = false;
@@ -4192,10 +4376,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
 			data: pe.data,
 			id: ++rec.shootEventSeq
 		};
-		_smoothPublish(rec, 'event', wire, undefined);
-		if (cluster && typeof cluster.relayBroadcast === 'function') {
-			if (valid()) cluster.relayBroadcast(rec.wireTopic, 'event', wire, undefined, rec.eventSeq++, epoch);
-		}
+		_smoothPublishEvent(rec, cluster, epoch, wire, pe.opts, shooterEntity.ws, shooterKey, false, valid);
 	}
 	if (armed) _armSmoothTick(rec);
 }
@@ -4506,7 +4687,7 @@ export const _smoothRegister = function smooth(config) {
 					// rejoin an idle world, which must resume even without a new command.
 					if (rec.world !== null) _armSmoothTick(rec);
 					if (!_smoothOwnerValid(rec)) throw new LiveError('UNAVAILABLE', 'Smooth owner lease expired during sync; retry');
-					if (ctx.ws) rec.registry.set(key, ctx.ws);
+					if (ctx.ws) _smoothRegisterSocket(rec, key, ctx.ws);
 					if (join) join.retained = true;
 					const epoch = rec.ownerEpoch, generation = rec.ownerGeneration;
 					_setResponseFence(ctx, () => _smoothTopics.get(name) === rec && rec.ownerGeneration === generation && _smoothOwnerValid(rec, epoch));
@@ -4548,7 +4729,7 @@ export const _smoothRegister = function smooth(config) {
 					}, valid);
 				}
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
-				if (ctx.ws) rec.registry.set(key, ctx.ws);
+				if (ctx.ws) _smoothRegisterSocket(rec, key, ctx.ws);
 				// Seed the receive-side shadow catalog from the owner's snapshot so the cull
 				// can deliver a stationary in-range remote entity on first sight (an entity
 				// that has not moved since this client joined sends no relay frame, so without
@@ -4579,7 +4760,7 @@ export const _smoothRegister = function smooth(config) {
 			// per-subscriber relevancy and delivery set; cells mode reuses it to follow a
 			// subscriber's own entity for its cell block). No awaits follow, so the
 			// liveness re-check above still holds.
-			if ((rec.interest || rec.cells) && ctx.ws) rec.registry.set(key, ctx.ws);
+			if ((rec.interest || rec.cells) && ctx.ws) _smoothRegisterSocket(rec, key, ctx.ws);
 			// Cells mode: place the joiner's cell subscription block from its own entity's
 			// initial position now, so it starts receiving nearby cells immediately (the
 			// full catalog below is the safe over-deliver on join; ongoing deltas are

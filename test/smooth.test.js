@@ -3431,6 +3431,7 @@ describe('live.smooth lag-compensated shoot', () => {
 
 		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: Date.now() }]);
 		expect(rt.calls.inject).toEqual([]);
+		expect(platform.published.filter((w) => w.event === 'event')).toHaveLength(0);
 		expect(platform.wirePublished.filter((w) => w.event === 'event')).toHaveLength(0);
 	});
 
@@ -4119,10 +4120,12 @@ describe('live.smooth lag-compensated shoot with cell-topic interest (cells mode
 
 		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: Date.now() }]);
 		expect(rt.calls.inject).toEqual([{ key: 'u2', cmd: { damage: 25 } }]);
-		const hitEvents = platform.wirePublished.filter((w) => w.event === 'event');
+		const hitEvents = platform.published.filter((w) => w.event === 'event');
 		expect(hitEvents).toHaveLength(1);
+		expect(hitEvents[0].topic).toBe('__smoothcell:shape:r1#0,0');
 		expect(hitEvents[0].data.type).toBe('hit');
 		expect(hitEvents[0].data.data).toEqual({ victim: 'u2', by: 'u1' });
+		expect(platform.wirePublished.filter((w) => w.event === 'event')).toHaveLength(0);
 	});
 
 	it('cannot hit a target beyond the subscribed block even when it is on the ray (default-deny)', async () => {
@@ -4140,6 +4143,7 @@ describe('live.smooth lag-compensated shoot with cell-topic interest (cells mode
 
 		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: Date.now() }]);
 		expect(rt.calls.inject).toEqual([]);
+		expect(platform.published.filter((w) => w.event === 'event')).toHaveLength(0);
 		expect(platform.wirePublished.filter((w) => w.event === 'event')).toHaveLength(0);
 	});
 

@@ -74,6 +74,27 @@ const _following = {
 		return () => {};
 	}) },
 	denials: { subscribe: _followBinding((connection, fn) => connection.denials.subscribe(fn)) },
+	events: { subscribe: _followBinding((connection, fn) => {
+		if (connection.events) return connection.events.subscribe(fn);
+		fn(null);
+		return () => {};
+	}) },
+	liveEvents: { subscribe: (fn) => {
+		let initialized = false;
+		return _followBinding((connection, emit) => {
+			if (!initialized) {
+				initialized = true;
+				emit(null);
+			}
+			if (!connection.events) return () => {};
+			let live = false;
+			const unsub = connection.events.subscribe((ev) => {
+				if (live) emit(ev);
+			});
+			live = true;
+			return unsub;
+		})(fn);
+	} },
 	on: (topic) => ({ subscribe: _followBinding((connection, fn) => connection.on(topic).subscribe(fn)) }),
 	onRequest: (handler) => _followBinding((connection) => connection.onRequest(handler))(() => {}),
 	_onLeaseDegraded: _followBinding((connection, fn) => {
@@ -331,7 +352,7 @@ export function ensureDisconnectListener() {
 	// A first realtime consumer can arrive after the app already closed the
 	// adapter. Reading that closed status must not call explicit connect().
 	_bound = initialStatus === 'failed' ? {
-		status: readable('failed'), failure: readable(null), denials: readable(null),
+		status: readable('failed'), failure: readable(null), denials: readable(null), events: readable(null),
 		get revoked() { return _adapterRevoked; },
 		on: () => readable(null), onRequest: () => () => {},
 		send: () => false, sendQueued: () => false
@@ -521,6 +542,19 @@ export const status = _withCurrent({
 		return _conn().status.subscribe(fn);
 	}
 }, () => _bound === null ? 'disconnected' : _localValue(_bound.status));
+
+/**
+ * Raw inbound topic-event stream of the bound connection, used by generated
+ * smooth views to receive cell-scoped discrete events without adding an adapter
+ * import to the smooth rune module.
+ * @type {import('svelte/store').Readable<import('svelte-adapter-uws/client').WSEvent | null>}
+ * @internal
+ */
+export const __events = {
+	subscribe(fn) {
+		return _conn().liveEvents.subscribe(fn);
+	}
+};
 
 /**
  * Take the bound connection offline as a dropped network would: the socket

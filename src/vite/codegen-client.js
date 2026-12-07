@@ -166,6 +166,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			exportedNames.add(name);
 			imports.add('__rpc');
 			imports.add('status');
+			imports.add('__events');
 			if (!smoothRuntimeImported) {
 				lines.push(`import { SmoothEntity } from 'svelte-realtime/smooth';`);
 				lines.push(`import { createSmoothChannel } from 'svelte-adapter-uws/plugins/smooth/client';`);
@@ -194,7 +195,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			// The area-of-interest center report rides its own volatile RPC, not the
 			// channel transport: it is a server-side culling hint, orthogonal to the
 			// prediction/reconciliation loop the channel runs.
-			smLines.push(`    try { return new SmoothEntity(channel, status, (point) => ${name}._center.fireAndForget(...roomArgs, point), center); }`);
+			smLines.push(`    try { return new SmoothEntity(channel, status, (point) => ${name}._center.fireAndForget(...roomArgs, point), center, __events); }`);
 			smLines.push(`    catch (error) { channel.destroy(); throw error; }`);
 			smLines.push(`  },`);
 			smLines.push(`};`);

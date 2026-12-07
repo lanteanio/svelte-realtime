@@ -502,4 +502,57 @@ describe('SmoothEntity shoot', () => {
 
 		view.destroy();
 	});
+
+	it('delivers matching cell-scoped events via the raw events store without dropping legitimate same-turn events', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		const ch = mockChannel();
+		ch.topic = '__smooth:arena:r1';
+		let pushEvent;
+		const eventsStore = {
+			subscribe(fn) {
+				pushEvent = fn;
+				// Synchronous stale replay before live attach must be ignored.
+				fn({ topic: '__smoothcell:arena:r1#0,0', event: 'event', data: { type: 'stale', key: '0:0', data: {}, id: 0 } });
+				return () => { pushEvent = null; };
+			}
+		};
+		const view = new SmoothEntity(ch, statusStore, undefined, undefined, eventsStore);
+		const seen = [];
+		view.onEvent((e) => seen.push(e));
+
+		// Matching cell event arrives with origin:'server'.
+		const shotPayload = { dir: 'E' };
+		pushEvent({ topic: '__smoothcell:arena:r1#0,0', event: 'event', data: { type: 'shot', key: '1:0', data: shotPayload, id: 1 } });
+		// Unrelated rooms (prefix collision, '#' in name, empty room, empty cell) are ignored.
+		pushEvent({ topic: '__smoothcell:arena:r10#0,0', event: 'event', data: { type: 'shot', key: '2:0', data: {}, id: 2 } });
+		pushEvent({ topic: '__smoothcell:arena:r1#sub#0,0', event: 'event', data: { type: 'shot', key: '3:0', data: {}, id: 3 } });
+		pushEvent({ topic: '__smoothcell:#0,0', event: 'event', data: { type: 'shot', key: '3:1', data: {}, id: 3 } });
+		pushEvent({ topic: '__smoothcell:arena:r1#', event: 'event', data: { type: 'shot', key: '3:2', data: {}, id: 3 } });
+		// Non-'event' cell frames (updates/removes) are ignored.
+		pushEvent({ topic: '__smoothcell:arena:r1#0,0', event: 'update', data: { key: 'u2', data: { x: 1, y: 2 } } });
+		// Two distinct same-turn events sharing default key and primitive data are both delivered.
+		ch.fire({ type: 'ping', key: '1:0', data: 'ok', id: 1, origin: 'server' });
+		pushEvent({ topic: '__smoothcell:arena:r1#0,0', event: 'event', data: { type: 'ping', key: '1:0', data: 'ok', id: 1 } });
+
+		expect(seen).toEqual([
+			{ type: 'shot', key: '1:0', data: shotPayload, id: 1, origin: 'server' },
+			{ type: 'ping', key: '1:0', data: 'ok', id: 1, origin: 'server' },
+			{ type: 'ping', key: '1:0', data: 'ok', id: 1, origin: 'server' }
+		]);
+
+		view.destroy();
+		expect(pushEvent).toBeNull();
+	});
+
+	it('skips the fallback raw events subscription when the channel handles cell events natively', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		const ch = mockChannel();
+		ch.topic = '__smooth:arena:r1';
+		ch.cellEvents = true;
+		let subscribed = false;
+		const eventsStore = { subscribe() { subscribed = true; return () => {}; } };
+		const view = new SmoothEntity(ch, statusStore, undefined, undefined, eventsStore);
+		expect(subscribed).toBe(false);
+		view.destroy();
+	});
 });

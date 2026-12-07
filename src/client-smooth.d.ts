@@ -66,7 +66,7 @@ export const SMOOTH_FRESHNESS: unique symbol;
  * Requires Svelte 5 (the view is a rune class).
  */
 export class SmoothEntity<State = any, Command = any> {
-	constructor(channel: any, status?: Readable<string>, reportCenter?: (center: { x: number; y: number } | null) => void, center?: SmoothCenterOptions);
+	constructor(channel: any, status?: Readable<string>, reportCenter?: (center: { x: number; y: number } | null) => void, center?: SmoothCenterOptions, events?: Readable<{ topic: string; event: string; data: any } | null>);
 	/** The rendered local state: predicted, with corrections eased in. */
 	readonly local: State;
 	/** Remote entities, keyed by entity key, positions interpolated. Each

@@ -79,8 +79,11 @@ export class SmoothEntity {
 	 *   wires it to the topic's `smooth-center` RPC); absent on a topic without
 	 *   `interest`, where `reportCenter`/`clearCenter` are inert.
 	 * @param {{ minDelta?: number, minIntervalMs?: number }} [center]
+	 * @param {{ subscribe: (fn: (ev: any) => void) => () => void }} [events]
+	 *   the connection's raw event stream, used to receive cell-scoped discrete
+	 *   events (`__smoothcell:<name>#<cellKey>`) when `interest.cells` is on.
 	 */
-	constructor(channel, status, reportCenter, center) {
+	constructor(channel, status, reportCenter, center, events) {
 		this.#minDelta = center?.minDelta ?? 0;
 		this.#minIntervalMs = center?.minIntervalMs ?? 0;
 		if (!Number.isFinite(this.#minDelta) || this.#minDelta < 0) throw new RangeError('center.minDelta must be finite and non-negative');
@@ -125,6 +128,26 @@ export class SmoothEntity {
 			const handlers = this.#eventHandlers;
 			for (const handler of handlers) handler(e);
 		});
+		if (events && typeof events.subscribe === 'function' && channel.cellEvents !== true) {
+			// Cell-scoped discrete events arrive on `__smoothcell:<name>#<cellKey>`
+			// as JSON envelopes. Route matching frames into `onEvent` while skipping
+			// the synchronous initial replay (stale pre-attach event).
+			let eventsLive = false;
+			this.#unsubs.push(events.subscribe((ev) => {
+				if (!eventsLive || ev === null || typeof ev !== 'object') return;
+				if (ev.event !== 'event' || typeof ev.topic !== 'string' || !ev.topic.startsWith('__smoothcell:')) return;
+				const chTopic = this.#channel.topic;
+				if (typeof chTopic !== 'string' || !chTopic.startsWith('__smooth:')) return;
+				const hash = ev.topic.lastIndexOf('#');
+				if (hash <= 13 || hash + 1 >= ev.topic.length || ev.topic.slice(13, hash) !== chTopic.slice(9)) return;
+				const d = ev.data;
+				if (d === null || typeof d !== 'object' || typeof d.key !== 'string' || typeof d.type !== 'string' || typeof d.id !== 'number') return;
+				const mapped = { type: d.type, key: d.key, data: d.data, id: d.id, origin: 'server' };
+				const handlers = [...this.#eventHandlers];
+				for (let i = 0; i < handlers.length; i++) handlers[i](mapped);
+			}));
+			eventsLive = true;
+		}
 		if (status) {
 			this.#unsubs.push(status.subscribe((s) => {
 				// A transition INTO 'open' from a fresh (re)connect means the server

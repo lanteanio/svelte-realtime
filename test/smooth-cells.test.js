@@ -53,18 +53,20 @@ async function until(pred, timeout = 3000, step = 15) {
 }
 
 let moduleSeq = 0;
-function declareCells() {
+function declareCells(extra = {}) {
 	const name = 'cl' + ++moduleSeq;
 	const shape = live.smooth({
 		topic: (ctx, roomId) => 'arena:' + roomId,
 		topicArgs: 1,
 		apply: (state, cmd) => ({ x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) }),
 		initial: { x: 0, y: 0 },
-		interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) }
+		interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) },
+		...extra
 	});
 	__register(name + '/shape/__smooth/sync', shape.__smoothSync, name);
 	__register(name + '/shape/__smooth/command', shape.__smoothCommand, name);
 	__register(name + '/shape/__smooth/center', shape.__smoothCenter, name);
+	__register(name + '/shape/__smooth/shoot', shape.__smoothShoot, name);
 	return name;
 }
 
@@ -97,6 +99,12 @@ async function connectClient(url, caps) {
 		reply(id) { return frames.json.find((m) => m.topic === '__rpc' && m.event === id); },
 		cellUpdates(cellTopic, key) {
 			return frames.json.filter((m) => m.topic === cellTopic && m.event === 'update' && (!key || m.data.key === key));
+		},
+		events(topic, type) {
+			return frames.json.filter((m) => m.event === 'event' && (!topic || m.topic === topic) && (!type || m.data?.type === type));
+		},
+		acks() {
+			return frames.json.filter((m) => m.event === 'ack');
 		}
 	};
 }
@@ -221,5 +229,254 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		await until(() => joiner.reply(jSync));
 		const states = joiner.reply(jSync).data.data.states || [];
 		expect(states.map((s) => s.key)).not.toContain(youMover);
+	});
+
+	it('routes ctx.emitEvent to spatial cells, respects global/pos/entity/toAuthor, and excludes distant peers', async () => {
+		const name = declareCells({
+			apply(state, cmd, ctx) {
+				const next = (cmd.dx || cmd.dy) ? { x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) } : state;
+				if (cmd.fire) ctx.emitEvent('shot', { n: cmd.fire }, cmd.opts);
+				return next;
+			}
+		});
+		const nearCell = CELL_TOPIC_PREFIX + 'arena:r1#0,0';
+		const farCell = CELL_TOPIC_PREFIX + 'arena:r1#39,39';
+		const allCell = CELL_TOPIC_PREFIX + 'arena:r1#all';
+		const baseTopic = SMOOTH_TOPIC_PREFIX + 'arena:r1';
+
+		const author = await connectClient(server.wsUrl);
+		const nearPeer = await connectClient(server.wsUrl);
+		const farPeer = await connectClient(server.wsUrl);
+		clients.push(author, nearPeer, farPeer);
+
+		const aSync = author.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const nSync = nearPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const fSync = farPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		await until(() => author.reply(aSync) && nearPeer.reply(nSync) && farPeer.reply(fSync));
+		const youFar = farPeer.reply(fSync).data.data.you;
+		await sleep(100);
+
+		// Move farPeer's entity and view to (10000, 10000) -> cell 39,39.
+		farPeer.rpc(name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
+		farPeer.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 10000, dy: 10000 } }]]);
+		await until(() => farPeer.cellUpdates(farCell, youFar).some((f) => f.data.data.x === 10000));
+		await sleep(80);
+		author.frames.json.length = 0;
+		nearPeer.frames.json.length = 0;
+		farPeer.frames.json.length = 0;
+
+		// 1. Default entity-cell emit from a stationary command (state unchanged):
+		//    arrives on cell 0,0 for nearPeer, excluded for author (noEcho), absent on farPeer.
+		author.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { fire: 1 } }]]);
+		await until(() => nearPeer.events(nearCell, 'shot').some((f) => f.data.data.n === 1));
+		await sleep(80);
+		expect(author.events(undefined, 'shot').filter((f) => f.data.data.n === 1)).toHaveLength(0);
+		expect(farPeer.events(undefined, 'shot').filter((f) => f.data.data.n === 1)).toHaveLength(0);
+		expect(nearPeer.events(baseTopic, 'shot')).toHaveLength(0);
+
+		// 2. Explicit pos at (10000, 10000) with toAuthor: true:
+		//    arrives on farCell for farPeer, arrives directly on baseTopic for author (outside 39,39),
+		//    and is absent on nearPeer.
+		author.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 2, cmd: { fire: 2, opts: { pos: { x: 10000, y: 10000 }, toAuthor: true } } }]]);
+		await until(() => farPeer.events(farCell, 'shot').some((f) => f.data.data.n === 2) && author.events(baseTopic, 'shot').some((f) => f.data.data.n === 2));
+		await sleep(80);
+		expect(nearPeer.events(undefined, 'shot').filter((f) => f.data.data.n === 2)).toHaveLength(0);
+		expect(author.events(undefined, 'shot').filter((f) => f.data.data.n === 2)).toHaveLength(1);
+
+		// 3. Explicit entity targeting farPeer's entity: routes to farCell (39,39).
+		author.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 3, cmd: { fire: 3, opts: { entity: youFar } } }]]);
+		await until(() => farPeer.events(farCell, 'shot').some((f) => f.data.data.n === 3));
+		await sleep(80);
+		expect(nearPeer.events(undefined, 'shot').filter((f) => f.data.data.n === 3)).toHaveLength(0);
+
+		// 4. Explicit pos: null routes to the always-visible 'all' cell, reaching both near and far peers.
+		author.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 4, cmd: { fire: 4, opts: { pos: null } } }]]);
+		await until(() => nearPeer.events(allCell, 'shot').some((f) => f.data.data.n === 4) && farPeer.events(allCell, 'shot').some((f) => f.data.data.n === 4));
+
+		// 5. Explicit global: true routes to room-wide base topic, reaching author, nearPeer and farPeer.
+		author.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 5, cmd: { fire: 5, opts: { global: true } } }]]);
+		await until(() =>
+			author.events(baseTopic, 'shot').some((f) => f.data.data.n === 5) &&
+			nearPeer.events(baseTopic, 'shot').some((f) => f.data.data.n === 5) &&
+			farPeer.events(baseTopic, 'shot').some((f) => f.data.data.n === 5)
+		);
+	});
+
+	it('routes hitTest resolveShot emitEvent to spatial cells unless global is set', async () => {
+		const name = declareCells({
+			hitTest: {
+				resolveShot(ctx, cmd) {
+					ctx.emitEvent('impact', { tag: cmd.tag }, cmd.opts);
+				}
+			}
+		});
+		const nearCell = CELL_TOPIC_PREFIX + 'arena:r1#0,0';
+		const farCell = CELL_TOPIC_PREFIX + 'arena:r1#39,39';
+		const baseTopic = SMOOTH_TOPIC_PREFIX + 'arena:r1';
+
+		const shooter = await connectClient(server.wsUrl);
+		const nearPeer = await connectClient(server.wsUrl);
+		const farPeer = await connectClient(server.wsUrl);
+		clients.push(shooter, nearPeer, farPeer);
+
+		const sSync = shooter.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const nSync = nearPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const fSync = farPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		await until(() => shooter.reply(sSync) && nearPeer.reply(nSync) && farPeer.reply(fSync));
+		await sleep(100);
+
+		farPeer.rpc(name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
+		await sleep(100);
+		farPeer.frames.json.length = 0;
+
+		// Default shot event routes to shooter's cell (0,0), excluding farPeer.
+		shooter.rpc(name + '/shape/__smooth/shoot', ['r1', { cmd: { tag: 'local' } }]);
+		await until(() => nearPeer.events(nearCell, 'impact').some((f) => f.data.data.tag === 'local'));
+		await sleep(80);
+		expect(farPeer.events(undefined, 'impact').filter((f) => f.data.data.tag === 'local')).toHaveLength(0);
+
+		// Explicit pos routes to farCell (39,39).
+		shooter.rpc(name + '/shape/__smooth/shoot', ['r1', { cmd: { tag: 'far-pos', opts: { pos: { x: 10000, y: 10000 } } } }]);
+		await until(() => farPeer.events(farCell, 'impact').some((f) => f.data.data.tag === 'far-pos'));
+		await sleep(80);
+		expect(nearPeer.events(undefined, 'impact').filter((f) => f.data.data.tag === 'far-pos')).toHaveLength(0);
+
+		// Global shot event routes to base topic, reaching everyone.
+		shooter.rpc(name + '/shape/__smooth/shoot', ['r1', { cmd: { tag: 'room', opts: { global: true } } }]);
+		await until(() =>
+			nearPeer.events(baseTopic, 'impact').some((f) => f.data.data.tag === 'room') &&
+			farPeer.events(baseTopic, 'impact').some((f) => f.data.data.tag === 'room')
+		);
+	});
+
+	it('packs wire.state once per changed entity per tick across cell updates and owner acks', async () => {
+		let packCalls = 0;
+		const name = declareCells({
+			tickMs: 30,
+			wire: {
+				state: {
+					pack: (s) => { packCalls++; return [s.x, s.y]; },
+					unpack: (a) => ({ x: a[0], y: a[1] })
+				}
+			}
+		});
+		const cellTopic = CELL_TOPIC_PREFIX + 'arena:r1#0,0';
+
+		const author = await connectClient(server.wsUrl);
+		const peer = await connectClient(server.wsUrl);
+		clients.push(author, peer);
+
+		const aSync = author.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const pSync = peer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		await until(() => author.reply(aSync) && peer.reply(pSync));
+		const youA = author.reply(aSync).data.data.you;
+		// Wait for initial join-announcement tick and cell subscriptions to settle.
+		await sleep(120);
+		author.frames.json.length = 0;
+		peer.frames.json.length = 0;
+		packCalls = 0;
+
+		author.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 7, dy: 3 } }]]);
+		await until(() =>
+			author.acks().some((f) => f.data.id === 1) &&
+			peer.cellUpdates(cellTopic, youA).some((f) => Array.isArray(f.data.data) && f.data.data[0] === 7)
+		);
+		await sleep(60);
+
+		expect(packCalls).toBe(1);
+		expect(author.acks().find((f) => f.data.id === 1).data.state).toEqual([7, 3]);
+		expect(peer.cellUpdates(cellTopic, youA).find((f) => Array.isArray(f.data.data) && f.data.data[0] === 7).data.data).toEqual([7, 3]);
+	});
+
+	it('routes same-tick move+emit under broadcastHz and same-tick world.remove to the entity cell without leaking or double-delivering', async () => {
+		const name = declareCells({
+			tickMs: 25,
+			broadcastHz: 10, // broadcastEvery = 4
+			apply(state, cmd, ctx) {
+				const next = { x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) };
+				if (cmd.tag) ctx.emitEvent('fx', { tag: cmd.tag }, cmd.opts);
+				return next;
+			},
+			onTick(world) {
+				for (const { key, state } of world.catalog()) {
+					if (state.y >= 1000) world.remove(key);
+				}
+			}
+		});
+		const cell10 = CELL_TOPIC_PREFIX + 'arena:r1#1,0';
+		const allCell = CELL_TOPIC_PREFIX + 'arena:r1#all';
+
+		const mover = await connectClient(server.wsUrl);
+		const peer10 = await connectClient(server.wsUrl);
+		const farPeer = await connectClient(server.wsUrl);
+		clients.push(mover, peer10, farPeer);
+
+		const mSync = mover.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const pSync = peer10.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const fSync = farPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		await until(() => mover.reply(mSync) && peer10.reply(pSync) && farPeer.reply(fSync));
+		await sleep(120);
+
+		peer10.rpc(name + '/shape/__smooth/center', ['r1', { x: 300, y: 10 }]);
+		farPeer.rpc(name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
+		await sleep(120);
+		mover.frames.json.length = 0;
+		peer10.frames.json.length = 0;
+		farPeer.frames.json.length = 0;
+
+		// Move from (0,0) to (300,0) (cell 1,0) and emit on a skipped broadcast tick -> must route to cell 1,0.
+		mover.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 300, dy: 0, tag: 'moved' } }]]);
+		await until(() => peer10.events(cell10, 'fx').some((f) => f.data.data.tag === 'moved'));
+		await sleep(80);
+		expect(farPeer.events(undefined, 'fx').filter((f) => f.data.data.tag === 'moved')).toHaveLength(0);
+		expect(farPeer.events(allCell, 'fx')).toHaveLength(0);
+
+		// Move back to cell 0,0 via world.remove trigger (y=1000 -> cell 1,3) with toAuthor: true.
+		// Event must route to last cell (1,3), not 'all', so farPeer does not see it and mover is not double-delivered.
+		peer10.rpc(name + '/shape/__smooth/center', ['r1', { x: 300, y: 1000 }]);
+		await sleep(100);
+		mover.frames.json.length = 0;
+		peer10.frames.json.length = 0;
+		farPeer.frames.json.length = 0;
+		mover.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 2, cmd: { dx: 0, dy: 1000, tag: 'death', opts: { toAuthor: true } } }]]);
+		await until(() => peer10.events(CELL_TOPIC_PREFIX + 'arena:r1#1,3', 'fx').some((f) => f.data.data.tag === 'death'));
+		await sleep(100);
+		expect(farPeer.events(undefined, 'fx').filter((f) => f.data.data.tag === 'death')).toHaveLength(0);
+		expect(mover.events(undefined, 'fx').filter((f) => f.data.data.tag === 'death').length).toBeLessThanOrEqual(1);
+	});
+
+	it('handles server-entity emitEvent with toAuthor: true without throwing on sentinel ws', async () => {
+		let npcSpawned = false;
+		const name = declareCells({
+			tickMs: 25,
+			apply(state, cmd, ctx) {
+				if (cmd.burst) ctx.emitEvent('npc_burst', { by: ctx.key }, { toAuthor: true });
+				return state;
+			},
+			onTick(world) {
+				if (!npcSpawned) {
+					npcSpawned = true;
+					world.ensure('npc:turret', { x: 10, y: 10 });
+					world.applyTo('npc:turret', { burst: true });
+					return true;
+				}
+				return false;
+			}
+		});
+		const nearCell = CELL_TOPIC_PREFIX + 'arena:r1#0,0';
+		const nearPeer = await connectClient(server.wsUrl);
+		const farPeer = await connectClient(server.wsUrl);
+		clients.push(nearPeer, farPeer);
+
+		const nSync = nearPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const fSync = farPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
+		await until(() => nearPeer.reply(nSync) && farPeer.reply(fSync));
+		farPeer.rpc(name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
+		await sleep(100);
+
+		// Wait for npc burst to arrive in cell 0,0 without erroring on sentinel ws.
+		await until(() => nearPeer.events(nearCell, 'npc_burst').some((f) => f.data.data.by === 'npc:turret'));
+		await sleep(60);
+		expect(farPeer.events(undefined, 'npc_burst')).toHaveLength(0);
 	});
 });

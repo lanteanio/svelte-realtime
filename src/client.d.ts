@@ -1157,6 +1157,13 @@ export const revoked: CurrentReadable<ConnectionRevocation | null>;
 export const status: CurrentReadable<string>;
 
 /**
+ * Bound connection's inbound topic-event stream.
+ * Used by generated smooth client stubs - not called directly by users.
+ * @internal
+ */
+export const __events: Readable<WSEvent | null>;
+
+/**
  * Take the connection offline as a dropped network would, until
  * `resumeOnline()`: the socket closes, `status` reads `'disconnected'`, calls
  * wait in the offline queue (when enabled) and streams wait to resubscribe.

@@ -43,7 +43,12 @@ function fakeRuntime() {
 			return true;
 		},
 		drain() {
-			return drainQueue.length > 0 ? drainQueue.shift() : { updates: [], acks: [], events: [], idle: true };
+			const result = drainQueue.length > 0 ? drainQueue.shift() : { updates: [], acks: [], events: [], idle: true };
+			for (const u of (result.updates || [])) {
+				const e = entities.get(u.key);
+				if (e) e.state = u.state;
+			}
+			return result;
 		},
 		remove(key) {
 			return entities.delete(key);
@@ -247,5 +252,188 @@ describe('live.smooth wire views', () => {
 		expect(update.data).toEqual({ key: 'u1', data: { x: 1, y: 0 } });
 		const ack = platform.wireSent.find((f) => f.event === 'ack');
 		expect(ack.data.state).toEqual({ x: 1, y: 0 });
+	});
+
+	it('reuses a single packed state object per changed entity per tick across updates and acks', async () => {
+		let packCalls = 0;
+		const { name } = declareShape({
+			tickMs: 20,
+			wire: {
+				state: {
+					pack: (s) => { packCalls++; return [s.x, s.y]; },
+					unpack: (a) => ({ x: a[0], y: a[1] })
+				},
+				command: commandWire
+			}
+		});
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+		const sharedState = { x: 9, y: 4 };
+		rt.queueDrain({
+			updates: [{ key: 'u1', state: sharedState, ws, commanded: true }],
+			acks: [{ key: 'u1', ws, id: 1, state: sharedState }],
+			idle: true
+		});
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		packCalls = 0;
+		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: [9, 4] }]]);
+		await vi.advanceTimersByTimeAsync(20);
+		expect(packCalls).toBe(1);
+		const update = platform.wirePublished.find((f) => f.event === 'update');
+		const ack = platform.wireSent.find((f) => f.event === 'ack');
+		expect(update.data.data).toEqual([9, 4]);
+		expect(ack.data.state).toBe(update.data.data);
+	});
+
+	it('reuses a single packed state object across all culled interest subscribers and the owner ack', async () => {
+		let packCalls = 0;
+		const { name } = declareShape({
+			tickMs: 20,
+			interest: { radius: 500, position: (s) => ({ x: s.x, y: s.y }) },
+			wire: {
+				state: {
+					pack: (s) => { packCalls++; return [s.x, s.y]; },
+					unpack: (a) => ({ x: a[0], y: a[1] })
+				},
+				command: commandWire
+			}
+		});
+		const platform = wirePlatform();
+		const u1 = mockWs({ id: 'u1' });
+		const u2 = mockWs({ id: 'u2' });
+		const u3 = mockWs({ id: 'u3' });
+		await call(u1, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(u2, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(u3, platform, name + '/shape/__smooth/sync', ['r1']);
+		await vi.advanceTimersByTimeAsync(20);
+		platform.wireSent.length = 0;
+		packCalls = 0;
+
+		const moved = { x: 12, y: 7 };
+		rt.queueDrain({
+			updates: [{ key: 'u1', state: moved, ws: u1, commanded: true }],
+			acks: [{ key: 'u1', ws: u1, id: 2, state: moved }],
+			idle: true
+		});
+		await call(u1, platform, name + '/shape/__smooth/command', ['r1', [{ id: 2, cmd: [12, 7] }]]);
+		await vi.advanceTimersByTimeAsync(20);
+
+		expect(packCalls).toBe(1);
+		const updates = platform.wireSent.filter((f) => f.event === 'update' && f.data.key === 'u1');
+		const ack = platform.wireSent.find((f) => f.event === 'ack');
+		expect(updates).toHaveLength(2);
+		expect(ack.data.state).toEqual([12, 7]);
+		expect(updates[0].data.data).toBe(ack.data.state);
+		expect(updates[1].data.data).toBe(ack.data.state);
+	});
+
+	it('caches a throwing pack once per tick without duplicate error reports across updates and acks', async () => {
+		let packCalls = 0;
+		let armed = false;
+		const errors = [];
+		const { name } = declareShape({
+			tickMs: 20,
+			wire: {
+				state: {
+					pack: (s) => { if (!armed) return [s.x, s.y]; packCalls++; throw new Error('pack boom'); },
+					unpack: (a) => a
+				},
+				command: commandWire
+			}
+		});
+		const ws = mockWs({ id: 'u1' });
+		const platform = wirePlatform();
+		const bad = { x: 1, y: 2 };
+		rt.queueDrain({
+			updates: [{ key: 'u1', state: bad, ws, commanded: true }],
+			acks: [{ key: 'u1', ws, id: 1, state: bad }],
+			idle: true
+		});
+		const { onError } = await import('../src/server.js');
+		const { state: serverState } = await import('../src/server/state.js');
+		const prevErr = serverState.serverErrorHandler;
+		onError((path, err) => errors.push({ path, err }));
+		try {
+			await call(ws, platform, name + '/shape/__smooth/sync', ['r-throw']);
+			armed = true;
+			await call(ws, platform, name + '/shape/__smooth/command', ['r-throw', [{ id: 1, cmd: [1, 2] }]]);
+			await vi.advanceTimersByTimeAsync(20);
+		} finally {
+			serverState.serverErrorHandler = prevErr;
+		}
+		expect(packCalls).toBe(1);
+		expect(errors).toHaveLength(1);
+		expect(platform.wirePublished.filter((f) => f.event === 'update')).toHaveLength(0);
+		expect(platform.wireSent.filter((f) => f.event === 'ack')).toHaveLength(0);
+	});
+
+	it('caches falsy packed values (undefined, null, false) and keeps -0 distinct from +0', async () => {
+		let falsyIdx = 0;
+		for (const falsy of [undefined, null, false]) {
+			let packCalls = 0;
+			const uid = 'uf' + ++falsyIdx;
+			const roomId = 'rf' + falsyIdx;
+			const { name } = declareShape({
+				tickMs: 20,
+				wire: {
+					state: {
+						pack: () => { packCalls++; return falsy; },
+						unpack: (a) => a
+					},
+					command: commandWire
+				}
+			});
+			const ws = mockWs({ id: uid });
+			const platform = wirePlatform();
+			const st = { x: 3, y: 4 };
+			rt.queueDrain({
+				updates: [{ key: uid, state: st, ws, commanded: true }],
+				acks: [{ key: uid, ws, id: 1, state: st }],
+				idle: true
+			});
+			await call(ws, platform, name + '/shape/__smooth/sync', [roomId]);
+			packCalls = 0;
+			await call(ws, platform, name + '/shape/__smooth/command', [roomId, [{ id: 1, cmd: [3, 4] }]]);
+			await vi.advanceTimersByTimeAsync(20);
+			expect(packCalls).toBe(1);
+			expect(platform.wirePublished.find((f) => f.event === 'update').data.data).toBe(falsy);
+			expect(platform.wireSent.find((f) => f.event === 'ack').data.state).toBe(falsy);
+		}
+
+		// -0 and +0 primitive states must not alias in the per-tick pack cache.
+		const packedInputs = [];
+		const { name: zeroName } = declareShape({
+			tickMs: 20,
+			wire: {
+				state: {
+					pack: (s) => { packedInputs.push(s); return Object.is(s, -0) ? 'neg' : 'pos'; },
+					unpack: (a) => a
+				},
+				command: commandWire
+			}
+		});
+		const wsA = mockWs({ id: 'a' });
+		const wsB = mockWs({ id: 'b' });
+		const platform = wirePlatform();
+		rt.queueDrain({
+			updates: [
+				{ key: 'a', state: 0, ws: wsA, commanded: true },
+				{ key: 'b', state: -0, ws: wsB, commanded: true }
+			],
+			acks: [
+				{ key: 'a', ws: wsA, id: 1, state: 0 },
+				{ key: 'b', ws: wsB, id: 1, state: -0 }
+			],
+			idle: true
+		});
+		await call(wsA, platform, zeroName + '/shape/__smooth/sync', ['r-zero']);
+		packedInputs.length = 0;
+		await call(wsA, platform, zeroName + '/shape/__smooth/command', ['r-zero', [{ id: 1, cmd: [0, 0] }]]);
+		await vi.advanceTimersByTimeAsync(20);
+		expect(packedInputs).toHaveLength(2);
+		expect(Object.is(packedInputs[0], 0)).toBe(true);
+		expect(Object.is(packedInputs[1], -0)).toBe(true);
+		expect(platform.wireSent.find((f) => f.ws === wsA && f.event === 'ack').data.state).toBe('pos');
+		expect(platform.wireSent.find((f) => f.ws === wsB && f.event === 'ack').data.state).toBe('neg');
 	});
 });

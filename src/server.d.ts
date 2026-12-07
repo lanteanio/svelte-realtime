@@ -4046,7 +4046,11 @@ export interface SmoothConfig {
 	 * one-shot event (a shot, a hit) outside the reconciled state: emitted once
 	 * per command (replay-suppressed on the client, author-excluded on the
 	 * broadcast), delivered to `view.onEvent` with a shared
-	 * `<commandId>:<ordinal>` correlation key.
+	 * `<commandId>:<ordinal>` correlation key. When `interest.cells` is enabled,
+	 * non-global events publish to the spatial cell topic resolved from
+	 * `opts.pos`, `opts.entity`, or the emitting entity's current cell (falling
+	 * back to the always-visible cell when unpositioned); pass `{ global: true }`
+	 * for a room-wide base-topic broadcast.
 	 *
 	 * `command` is whatever the client sent: return `state` unchanged for a
 	 * command you cannot use. A throw on the server is contained by the tick:
@@ -4067,7 +4071,7 @@ export interface SmoothConfig {
 			emitEvent(
 				type: string,
 				payload?: any,
-				opts?: { key?: string | number; toAuthor?: boolean; global?: boolean }
+				opts?: { key?: string | number; toAuthor?: boolean; global?: boolean; pos?: SmoothPoint | null; entity?: string }
 			): string | undefined;
 		}
 	) => any;
@@ -4170,10 +4174,11 @@ export interface SmoothConfig {
 	 * The topic's wire views: app-owned codec pairs applied at the CLIENT wire
 	 * boundary and nowhere else. `state` packs every state the clients receive
 	 * (tick updates, acknowledgements, the sync roster) into a compact
-	 * JSON-serializable form - a rich simulation state stops paying
-	 * verbose-JSON prices per entity per tick; `command` is the inverse for
-	 * inbound commands and shots, unpacked at the RPC entry (a malformed
-	 * packed command is dropped, never applied). Everything internal - the
+	 * JSON-serializable form, invoked at most once per distinct state reference
+	 * per tick and reused across updates, culled deliveries and acknowledgements -
+	 * a rich simulation state stops paying verbose-JSON prices per entity per
+	 * tick; `command` is the inverse for inbound commands and shots, unpacked at
+	 * the RPC entry (a malformed packed command is dropped, never applied). Everything internal - the
 	 * authority, lag compensation, interest culling, the cluster relay, the
 	 * warm-handoff snapshot - runs on the full state; each instance packs
 	 * independently at its own client edge. The client channel must declare
@@ -4354,9 +4359,15 @@ export interface SmoothShotCtx {
 	/**
 	 * Signal a discrete one-shot event on the `view.onEvent` channel, broadcast
 	 * after the shot resolves. `opts.key` overrides the event key (default: the
-	 * shooter's key).
+	 * shooter's key). When `interest.cells` is enabled, non-global events route
+	 * to the cell for `opts.pos`, `opts.entity`, or the shooter's current cell;
+	 * pass `{ global: true }` for a room-wide base-topic broadcast.
 	 */
-	emitEvent(type: string, data?: any, opts?: { key?: string }): void;
+	emitEvent(
+		type: string,
+		data?: any,
+		opts?: { key?: string; toAuthor?: boolean; global?: boolean; pos?: SmoothPoint | null; entity?: string }
+	): void;
 }
 
 /** A target as handed to `hitTest.onHit` / `hitTest.resolve`, rewound to the shot instant. */

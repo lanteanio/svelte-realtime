@@ -1702,4 +1702,104 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		expect(_smoothTopics.get(topic).ownerEpoch).toBe('1');
 		expect(seen).toEqual([2, 2]);
 	});
+
+	it('relays cell-scoped events with remote author exclusion and honors exclusion on the receiving worker', async () => {
+		const wireCalls = [];
+		platform.publishWire = (t, event, data, codec, options) => {
+			wireCalls.push({ topic: t, event, data, options });
+			return true;
+		};
+		// Owner side: remote surrogate emits a non-global cell-scoped event -> relayed on cell topic with author identity excluded.
+		declare({
+			apply(state, cmd, ctx) {
+				if (cmd.fire) ctx.emitEvent('shot', { n: cmd.fire }, cmd.opts);
+				return { x: state.x + (cmd.dx || 0), y: state.y };
+			},
+			interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		await rpc('sync');
+		const baseWire = '__smooth:' + topic;
+		handlers.onSync(baseWire, 'remote-shooter', 'edge-b', 'corr-1');
+		handlers.onCommand(baseWire, 'remote-shooter', 'edge-b', [{ id: 1, cmd: { dx: 300, fire: 7 } }]);
+		fire();
+		const cellRelays = platform.smooth.relayBroadcast.mock.calls.filter((c) => c[1] === 'event');
+		expect(cellRelays).toHaveLength(1);
+		expect(cellRelays[0][0]).toBe('__smoothcell:' + topic + '#1,0');
+		expect(cellRelays[0][3]).toBe('remote-shooter');
+
+		// Non-owner side: receiving the relayed cell-scoped event excludes the author's local socket.
+		_resetSmooth();
+		wireCalls.length = 0;
+		grant = null;
+		declare({
+			interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		await answerSync(rpc('sync'), '1');
+		handlers.onBroadcast('__smoothcell:' + topic + '#0,0', 'event', { type: 'shot', key: '1:0', data: { n: 7 }, id: 1 }, 'player', 0, 'owner-a', '1');
+		const delivered = wireCalls.filter((c) => c.event === 'event');
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0].topic).toBe('__smoothcell:' + topic + '#0,0');
+		expect(delivered[0].options?.excludeWs).toBe(ws);
+	});
+
+	it('delivers cell-scoped toAuthor events to remote authors outside the target cell without double-delivering subscribed authors', async () => {
+		const wireCalls = [];
+		const directSent = [];
+		platform.registerWireCodec = () => {};
+		platform.publishWire = (t, event, data, codec, options) => {
+			wireCalls.push({ topic: t, event, data, options });
+			return true;
+		};
+		platform.sendWire = (targetWs, t, event, data) => {
+			directSent.push({ ws: targetWs, topic: t, event, data });
+			return 1;
+		};
+
+		// Owner side: remote author at (0,0) emits a toAuthor event at distant pos (5000,5000) -> cell 19,19.
+		declare({
+			apply(state, cmd, ctx) {
+				if (cmd.fire) ctx.emitEvent('impact', { tag: 'distant' }, { pos: { x: 5000, y: 5000 }, toAuthor: true });
+				return state;
+			},
+			interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		await rpc('sync');
+		const baseWire = '__smooth:' + topic;
+		handlers.onSync(baseWire, 'remote-author', 'edge-b', 'corr-ta-1');
+		handlers.onCommand(baseWire, 'remote-author', 'edge-b', [{ id: 1, cmd: { fire: true } }]);
+		fire();
+		const relays = platform.smooth.relayBroadcast.mock.calls.filter((c) => c[1] === 'event' || c[1] === '__author-event');
+		expect(relays).toHaveLength(2);
+		expect(relays[0][0]).toBe('__smoothcell:' + topic + '#19,19');
+		expect(relays[0][1]).toBe('event');
+		expect(relays[0][3]).toBeUndefined();
+		expect(relays[1][0]).toBe('__smoothcell:' + topic + '#19,19');
+		expect(relays[1][1]).toBe('__author-event');
+		expect(relays[1][3]).toBe('remote-author');
+
+		// Non-owner side: local author is subscribed to cell 0,0 (NOT 19,19) -> direct fallback delivers once.
+		_resetSmooth();
+		wireCalls.length = 0;
+		directSent.length = 0;
+		grant = null;
+		declare({
+			interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		const syncReq = rpc('sync');
+		for (let i = 0; i < 100 && !platform.smooth.requestSync.mock.calls.length; i++) await settle();
+		const [syncWire, , , syncCorr] = platform.smooth.requestSync.mock.calls.at(-1);
+		handlers.onSyncReply(syncWire, syncCorr, { ack: 0, states: [{ key: 'player', state: { x: 10, y: 10 } }] }, '1');
+		await syncReq;
+		const evPayload = { type: 'impact', key: '1:0', data: { tag: 'distant' }, id: 1 };
+		handlers.onBroadcast('__smoothcell:' + topic + '#19,19', 'event', evPayload, undefined, 0, 'owner-a', '1');
+		handlers.onBroadcast('__smoothcell:' + topic + '#19,19', '__author-event', evPayload, 'player', 1, 'owner-a', '1');
+		expect(wireCalls.filter((c) => c.event === 'event')).toHaveLength(1);
+		expect(directSent.filter((c) => c.event === 'event' && c.ws === ws)).toHaveLength(1);
+
+		// When the author IS subscribed to the event's cell (0,0), __author-event must NOT double-deliver.
+		directSent.length = 0;
+		handlers.onBroadcast('__smoothcell:' + topic + '#0,0', 'event', evPayload, undefined, 2, 'owner-a', '1');
+		handlers.onBroadcast('__smoothcell:' + topic + '#0,0', '__author-event', evPayload, 'player', 3, 'owner-a', '1');
+		expect(directSent.filter((c) => c.event === 'event' && c.ws === ws)).toHaveLength(0);
+	});
 });

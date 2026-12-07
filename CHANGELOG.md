@@ -51,6 +51,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release for the built-in store; a durable store needs a release that implements `page`.
   - **Compatibility:** Additive; `page` is optional on `DeadLetterStore`, and `list()` and replay read as before.
   - **Detail:** [Added engineering detail](#added).
+- **Changed: cell-scoped smooth events and single wire pack per tick.** Under `live.smooth({ interest: { cells: true } })`, non-global `ctx.emitEvent()` calls now publish to the spatial cell topic resolved from `opts.pos`, `opts.entity`, or the emitting entity's cell instead of the room-wide topic, and `wire.state.pack()` now runs once per distinct state per tick across updates and acknowledgements.
+  - **Affects:** Applications using `live.smooth()` with `interest: { cells: true }` or `wire.state`.
+  - **Action:** Pass `{ global: true }` on `ctx.emitEvent()` for events that must reach every subscriber in the room regardless of cell position, or `{ pos }` / `{ entity }` to override the emitting entity's cell. Rebuild generated client modules so `SmoothEntity` receives cell-scoped events.
+  - **Requires:** A server and generated client from this release.
+  - **Compatibility:** Topics without `interest.cells` keep room-wide event broadcasts unchanged; `global: true` preserves room-wide delivery in cells mode, and `toAuthor: true` still reaches an author outside the event's cell.
+  - **Detail:** [Changed engineering detail](#changed).
 - **Changed: offline queue bundled when needed.** The Vite plugin leaves queueing and replay out of browser development and production bundles when it can scan the application and its dependencies and establish that offline options are absent, reducing the browser download while preserving the runtime configuration API.
   - **Affects:** Browser bundles using the Vite plugin.
   - **Action:** Keep using `configure({ offline })`. For options injected by build plugins or custom entry points, set `realtime({ offline: true })` in Vite.
@@ -381,6 +387,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- `live.smooth()` discrete events (`ctx.emitEvent` in `apply`, `hitTest.onHit`, and `hitTest.resolveShot`) now route to spatial cell topics (`__smoothcell:<name>#<cellKey>`) when `interest.cells` is enabled unless `{ global: true }` is passed. Cell resolution checks `opts.pos` (`{ x, y }`, or `null` / non-finite for the always-visible `all` cell), then `opts.entity`, then the emitting entity's current cell. Author echo exclusion (`noEcho`), cluster relay exclusion, and `toAuthor` delivery (with a direct fallback when a local or remote author is not subscribed to the target cell) are preserved; generated `SmoothEntity` views subscribe to inbound cell event envelopes.
+- `live.smooth()` ticks and non-owner receive-side cull ticks now memoize `wire.state.pack(state)` per distinct state reference within each tick, reusing one packed wire object across cell updates, broadcast updates, per-subscriber culled deliveries, and owner acknowledgements (and caching a pack failure for that state within the same tick without duplicate error reports).
 - The extensions connection registry supplied to `live.configurePush({ remoteRegistry })` uses string keys via `identify` and optional `sessionIdentify`. When configured, it is the first lookup for supported targets. Tenant-encoded ids must match across registration and push or notify targets.
 - The Vite plugin uses the same offline queue decision for production browser builds and the Vite dependency optimizer. Vite 5 to 7 inline the queue guards before esbuild, and Vite 8 does the same before Rolldown. The scan uses Vite's resolved browser inputs and checks explicitly configured HTML entries. SSR, untransformed direct imports, browser watch builds, and dev servers with file watching disabled retain support by default. See [offline configuration](README.md#offline-queue).
 - Reset aggregates require a shared generation store with multiple adapter workers, an installed cluster bus, a leader gate or a cluster coordinator. [Deployment guidance](docs/aggregate-generations.md).
