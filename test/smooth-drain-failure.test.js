@@ -317,16 +317,24 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		await until(() => later.acks().some(a => a.id === laterId), 'later entity keeps acknowledging');
 		expect(later.acks().at(-1).state).toEqual({ x: laterId });
 
-		// Now switch to a valid injection while the hold is active and stop further
-		// commands/injections: the room must keep ticking until the stash flushes.
+		// On a freshly held entity, inject a valid command through the real world
+		// hook while the hold is active and stop all further commands/injections:
+		// the room must keep ticking until the stashed injection flushes.
 		injectTarget = null;
-		const hold = room.record().drainHolds.get(target.you);
-		hold.stash = [{ dx: 42 }];
+		const held = await room.join();
+		injectTarget = held.you;
+		injectCmd = { boom: true };
+		tick();
+		injectCmd = { dx: 42 };
+		tick();
+		injectTarget = null;
+		const hold = room.record().drainHolds.get(held.you);
+		expect(hold?.stash).toEqual([{ dx: 42 }]);
 		while (hold.stash !== null) {
 			expect(ticks.size).toBeGreaterThan(0);
 			tick();
 		}
-		expect(room.record().authority.get(target.you).state).toEqual({ x: 42 });
+		expect(room.record().authority.get(held.you).state).toEqual({ x: 42 });
 	});
 
 	it('keeps server injections landing on an entity whose own command failed', async () => {
