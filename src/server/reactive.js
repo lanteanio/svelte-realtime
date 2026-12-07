@@ -686,6 +686,8 @@ function _wrapPlatformPublish(platform) {
 	let _busPublishBatched = null;
 	/** @type {((topic: string, event: string, data: any, coalesceKey?: any) => any) | null} */
 	let _busRelayCoalesced = null;
+	/** @type {any} */
+	let _replacedRelay = undefined;
 	function _refreshBusCache() {
 		if (_wrappingBus) return;
 		const epoch = state.busEpoch;
@@ -706,7 +708,9 @@ function _wrapPlatformPublish(platform) {
 		const surrogate = Object.create(platform);
 		surrogate.publish = derivedPublishLocal;
 		if (originalPublishBatched) surrogate.publishBatched = derivedPublishBatchedLocal;
-		surrogate.relayCoalesced = originalRelayCoalesced || undefined;
+		const hasNativeRelay = originalRelayCoalesced !== null
+			&& (/** @type {any} */ (platform).relayCoalesced === originalRelayCoalescedRaw || _replacedRelay !== undefined);
+		surrogate.relayCoalesced = hasNativeRelay ? originalRelayCoalesced : undefined;
 		_wrappingBus = true;
 		try {
 			const wrapped = bus.wrap(surrogate);
@@ -1014,8 +1018,6 @@ function _wrapPlatformPublish(platform) {
 	// bus implements relayCoalesced (e.g. Redis pub/sub). Without a bus, leave
 	// platform.relayCoalesced untouched so single-process / worker-cluster
 	// platforms keep their native method and zero-bus platforms stay falsy.
-	/** @type {any} */
-	let _replacedRelay = undefined;
 	function derivedRelayCoalesced(topic, event, data, coalesceKey) {
 		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 		if (_busRelayCoalesced) {
@@ -1024,22 +1026,29 @@ function _wrapPlatformPublish(platform) {
 		}
 		return originalRelayCoalesced ? originalRelayCoalesced(topic, event, data, coalesceKey) : false;
 	}
-	// A publish-only bus can install this wrapper without adding a relay.
-	// Resolve that capability lazily so choosing a bus still does not wrap
-	// every live platform or run a custom hook before its first publication.
-	derivedRelayCoalesced[COALESCED_RELAY_AVAILABLE] = () => {
-		if (originalRelayCoalesced) return true;
+	// Used when the platform currently has no native relayCoalesced so a
+	// publish-only bus falls back to ordinary fan-out without calling a
+	// previously removed native hook, while native multi-worker platforms keep
+	// derivedRelayCoalesced without a capability callback on hot writes.
+	function derivedBusRelayCoalesced(topic, event, data, coalesceKey) {
+		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
+		return _busRelayCoalesced ? _busRelayCoalesced(topic, event, data, coalesceKey) : false;
+	}
+	derivedBusRelayCoalesced[COALESCED_RELAY_AVAILABLE] = () => {
 		if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 		return _busRelayCoalesced !== null;
 	};
 	function syncRelayCoalesced() {
 		const current = /** @type {any} */ (platform).relayCoalesced;
 		if (_getBus()) {
-			if (current === undefined || current === originalRelayCoalescedRaw) {
+			if (originalRelayCoalesced !== null && current === originalRelayCoalescedRaw) {
 				_replacedRelay = current;
 				/** @type {any} */ (platform).relayCoalesced = derivedRelayCoalesced;
+			} else if (current === undefined) {
+				_replacedRelay = undefined;
+				/** @type {any} */ (platform).relayCoalesced = derivedBusRelayCoalesced;
 			}
-		} else if (current === derivedRelayCoalesced) {
+		} else if (current === derivedRelayCoalesced || current === derivedBusRelayCoalesced) {
 			if (_replacedRelay !== undefined) /** @type {any} */ (platform).relayCoalesced = _replacedRelay;
 			else delete /** @type {any} */ (platform).relayCoalesced;
 			_replacedRelay = undefined;

@@ -223,6 +223,33 @@ describe('declared coalescing', () => {
     expect(env.platform.relayCoalesced).toBeUndefined();
   });
 
+  it('falls back to a publish-only bus without resurrecting a deleted native relay', async () => {
+    const { publisher } = setup('quotes');
+    const deletedNative = env.platform.relayCoalesced;
+    delete env.platform.relayCoalesced;
+    const reader = env.connect({ id: 'reader' });
+    await reader.subscribe('prices/stream').waitFor(value => value === null);
+
+    const busPublishes = [];
+    let sawRelayOnSurrogate = false;
+    setBus({
+      wrap(surrogate) {
+        sawRelayOnSurrogate = surrogate.relayCoalesced !== undefined;
+        return {
+          publish(topic, event, data, options) {
+            busPublishes.push({ topic, event, data, options });
+            return surrogate.publish(topic, event, data, options);
+          }
+        };
+      }
+    });
+    await expect(publisher.call('prices/write', 'quotes', { id: 'asset', price: 19 })).resolves.toBe(true);
+    expect(sawRelayOnSurrogate).toBe(false);
+    expect(deletedNative).not.toHaveBeenCalled();
+    expect(env.platform.sendCoalesced).not.toHaveBeenCalled();
+    expect(busPublishes).toEqual([{ topic: 'quotes', event: 'set', data: { price: 19 }, options: undefined }]);
+  });
+
   it('resolves a new bus lazily and retries a failed wrap on the next publish', async () => {
     const { publisher } = setup('quotes');
     _activateDerived(env.platform);
