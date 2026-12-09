@@ -263,7 +263,7 @@ export class SmoothEntity {
 		if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return;
 		this.#lastCenterX = x;
 		this.#lastCenterY = y;
-		if (this.#centerTimer === null && !this.#pendingCenterResend) this.#flushCenter(false);
+		if (this.#centerTimer === null && (!this.#minIntervalMs || !this.#pendingCenterResend)) this.#flushCenter(false);
 	}
 
 	#cancelCenterTimer() {
@@ -274,7 +274,8 @@ export class SmoothEntity {
 	#flushCenter(force) {
 		const x = this.#lastCenterX;
 		const y = this.#lastCenterY;
-		if (this.#reportCenter === null || x === undefined || (this.#status !== 'open' && this.#status !== 'idle')) return;
+		if (this.#reportCenter === null || x === undefined) return;
+		if (this.#minIntervalMs && this.#status !== 'open' && this.#status !== 'idle') return;
 		if (!force && this.#sentCenterX !== undefined) {
 			if (x === this.#sentCenterX && y === this.#sentCenterY) return;
 			if (this.#minDelta && Math.hypot(x - this.#sentCenterX, y - this.#sentCenterY) < this.#minDelta) return;

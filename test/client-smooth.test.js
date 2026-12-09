@@ -323,9 +323,13 @@ describe('SmoothEntity reportCenter / clearCenter', () => {
 		// Background then foreground with the socket alive: server interest is
 		// intact (the adapter soft-resumes in place), so no re-send.
 		emit('suspended');
+		view.reportCenter(9, 10);
+		view.clearCenter();
+		view.reportCenter(11, 12);
+		expect(reports).toEqual([{ x: 7, y: 8 }, { x: 9, y: 10 }, null, { x: 11, y: 12 }]);
 		emit('open');
 		ch.frame({ x: 0, y: 0 }, new Map());
-		expect(reports).toEqual([{ x: 7, y: 8 }]);
+		expect(reports).toHaveLength(4);
 		view.destroy();
 	});
 });
