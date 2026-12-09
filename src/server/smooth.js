@@ -3114,20 +3114,17 @@ function _ensureSmoothCluster(smooth) {
 	/** @type {(rec: any, epoch: any, owner?: string) => string | null} */
 	const deliveredUnder = (rec, epoch, owner) => preV1 ? _smoothPreV1Received(rec, owner) : _smoothAcceptEpoch(rec, epoch, owner) ? epoch : null;
 	smooth.onMessage({
-		// Owner: a non-owner forwarded a client's command batch. Ensure the
-		// client's surrogate entity (idle until commands flow), drop ids the
-		// authority has already acked (relay reorder/redelivery is then an
-		// idempotent discard, not a re-apply), enqueue, and arm the tick.
+		// Owner: a non-owner forwarded a client's command batch. The non-owner edge
+		// gates `relayCommand` on an established local sync (`rec.registry`), so
+		// arriving commands belong to synced sockets tracked for close-path leave;
+		// lazy ensure here preserves continuity across owner failover.
 		onCommand: (wireTopic, identity, originInstance, batch) => {
 			const rec = _smoothRecByWire(wireTopic);
 			if (!rec || !_smoothOwnerValid(rec) || !Array.isArray(batch) || batch.length === 0) return;
 			if (rec.drainHolds !== null && _smoothCommandsHeld(rec, identity)) return;
 			const surrogate = _smoothSurrogate(rec, originInstance, identity);
 			let existing = rec.authority.get(identity);
-			if (existing === undefined) {
-				_smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity));
-				existing = rec.authority.get(identity);
-			} else if (existing.ws !== surrogate) {
+			if (existing !== undefined && existing.ws !== surrogate) {
 				// A newer sync re-owns this identity from another connection; a
 				// command bound to the stale surrogate is ignored (one owning
 				// socket per entity, the same rule the local command path holds).
@@ -3136,6 +3133,9 @@ function _ensureSmoothCluster(smooth) {
 			const lastAcked = existing ? existing.lastAckedId : 0;
 			const fresh = batch.filter((c) => _smoothCommandEntry(c) && c.id > lastAcked);
 			if (fresh.length === 0) return;
+			if (existing === undefined) {
+				_smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity));
+			}
 			if (_smoothOwnerValid(rec) && rec.authority.enqueue(identity, fresh)) _armSmoothTick(rec);
 		},
 		// Owner: a non-owner asked for the catalog on behalf of a cold-joining
@@ -4675,19 +4675,21 @@ export const _smoothRegister = function smooth(config) {
 			batch = _smoothValidCommands(batch);
 		}
 		if (batch.length === 0) return;
-		const name = resolveName(ctx, roomArgs);
-		const rt = await _loadSmoothRuntime();
-		// Liveness re-check after the awaits: a command from a socket whose
-		// close drain already ran must not re-create its entity. Volatile
-		// path, so bail silently - there is no reply to error.
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) return;
+		const name = resolveName(ctx, roomArgs);
 		assertLiteralTopic(ctx, name);
-		const rec = _smoothRecord(name, cfg, ctx.platform, rt);
+		const rec = _smoothTopics.get(name);
+		// Only a synced member of an active topic may submit commands; unsynced
+		// commands must never create topic records, bypass subscribe admission,
+		// or spawn ghost entities on a cluster owner.
+		if (rec === undefined) return;
+		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 		const key = _getIdentityKey(ctx);
 		const cluster = ctx.platform && ctx.platform.smooth;
 		if (cluster && !_smoothOwnerValid(rec)) {
-			// Non-owner: forward the batch to the topic's owner as one envelope
-			// (fire-and-forget; the owner drops already-acked ids and ticks).
+			// Non-owner: require an established local sync for this socket before
+			// forwarding the batch to the topic's owner.
+			if (!ctx.ws || rec.registry.get(key) !== ctx.ws) return;
 			if (typeof cluster.relayCommand === 'function') {
 				cluster.relayCommand(rec.wireTopic, key, cluster.instanceId, batch);
 			}
@@ -4697,16 +4699,16 @@ export const _smoothRegister = function smooth(config) {
 		if (rec.drainHolds !== null && _smoothCommandsHeld(rec, key)) return;
 		const existing = rec.authority.get(key);
 		if (existing === undefined) {
+			// Require an established sync before accepting commands. Only a socket
+			// already admitted in `rec.registry` on a promoted cluster owner may
+			// re-ensure its entity across failover without a fresh sync round-trip.
+			if (!cluster || !ctx.ws || rec.registry.get(key) !== ctx.ws) return;
 			_smoothEnsureJoined(rec, key, ctx.ws, _smoothSeed(rec, key));
-			// Owner (or any interest / cells topic): register this socket so its ack,
-			// author exclusion, and the interest relevancy cull (or cells own-entity
-			// follow) can resolve it by identity.
-			if ((cluster || rec.interest || rec.cells) && ctx.ws) rec.registry.set(key, ctx.ws);
-			if (rec.cells && ctx.ws) _placeCellSubscriber(rec, key, ctx.ws);
-		} else if (ctx.ws && existing.ws !== ctx.ws) {
+			if (rec.cells) _placeCellSubscriber(rec, key, ctx.ws, () => _smoothOwnerValid(rec));
+		} else if (!ctx.ws || existing.ws !== ctx.ws) {
 			// One entity, one owning socket: the socket that last synced owns
 			// the command stream. A second tab takes over by syncing, never
-			// by racing commands.
+			// by racing commands, and a socket-less context cannot steer an entity.
 			return;
 		}
 		if ((!cluster || _smoothOwnerValid(rec)) && rec.authority.enqueue(key, batch)) _armSmoothTick(rec);

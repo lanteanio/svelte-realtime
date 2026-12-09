@@ -609,6 +609,28 @@ describe('a correct client keeps its binary commands', () => {
 		expect(shape.applied).toEqual([{ dx: 1 }]);
 	});
 
+	it('drops binary commands from an unsynced socket without creating an entity', async () => {
+		await start(message, {}, false);
+		const shape = declare();
+		const synced = await connect();
+		const unsynced = await connect();
+
+		// Establish the topic via a synced connection.
+		expect(await synced.rpc(shape.sync, ['r1'])).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+
+		// Unsynced socket binds the binary command target and sends frames without calling sync.
+		await unsynced.bind(1, { path: shape.command, room: ['r1'] });
+		unsynced.command(1, [{ id: 1, cmd: { dx: 77 } }]);
+		await sleep(80);
+		expect(shape.applied).toEqual([]);
+
+		// Once the same socket syncs, its subsequent binary command applies normally.
+		expect(await unsynced.rpc(shape.sync, ['r1'])).toMatchObject({ ok: true });
+		unsynced.command(1, [{ id: 2, cmd: { dx: 5 } }]);
+		await until(() => shape.applied.length === 1, 'binary command after sync');
+		expect(shape.applied).toEqual([{ dx: 5 }]);
+	});
+
 	it('keeps the shipped clients on the binary lane without a refusal, across a reconnect', async () => {
 		const Native = globalThis.WebSocket;
 		const binarySends = [];

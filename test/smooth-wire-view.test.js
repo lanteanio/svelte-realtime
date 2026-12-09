@@ -175,6 +175,7 @@ describe('live.smooth wire views', () => {
 			acks: [{ ws, id: 1, state: { x: 5, y: 2 } }],
 			idle: true
 		});
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: [5, 2] }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		const update = platform.wirePublished.find((f) => f.event === 'update');
@@ -187,7 +188,9 @@ describe('live.smooth wire views', () => {
 	it('unpacks the command batch before the authority sees it', async () => {
 		const { name } = declareShape({ tickMs: 20 });
 		const ws = mockWs({ id: 'u1' });
-		await call(ws, wirePlatform(), name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: [3, 4] }, { id: 2, cmd: [1, 0] }]]);
+		const platform = wirePlatform();
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: [3, 4] }, { id: 2, cmd: [1, 0] }]]);
 		expect(rt.calls.enqueue.length).toBe(1);
 		expect(rt.calls.enqueue[0].batch).toEqual([
 			{ id: 1, cmd: { dx: 3, dy: 4 } },
@@ -198,7 +201,9 @@ describe('live.smooth wire views', () => {
 	it('drops a malformed packed command and applies the rest', async () => {
 		const { name } = declareShape({ tickMs: 20 });
 		const ws = mockWs({ id: 'u1' });
-		await call(ws, wirePlatform(), name + '/shape/__smooth/command', ['r1', [
+		const platform = wirePlatform();
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [
 			{ id: 1, cmd: 'garbage' },
 			{ id: 2, cmd: [2, 2] },
 			null,
@@ -211,7 +216,9 @@ describe('live.smooth wire views', () => {
 	it('drops an all-malformed batch without touching the authority', async () => {
 		const { name } = declareShape({ tickMs: 20 });
 		const ws = mockWs({ id: 'u1' });
-		await call(ws, wirePlatform(), name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: 'garbage' }]]);
+		const platform = wirePlatform();
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: 'garbage' }]]);
 		expect(rt.calls.enqueue.length).toBe(0);
 	});
 

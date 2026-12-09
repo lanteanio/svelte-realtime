@@ -128,6 +128,7 @@ describe('batched update egress (broadcast path)', () => {
 			acks: [],
 			idle: true
 		});
+		await call(owner, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(owner, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 5 } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 
@@ -149,6 +150,7 @@ describe('batched update egress (broadcast path)', () => {
 		const owner = mockWs({ id: 'u1' });
 		const platform = batchWirePlatform();
 		rt.queueDrain({ updates: [{ key: 'u1', state: { x: 1, y: 0 }, ws: owner, commanded: true }], acks: [], idle: true });
+		await call(owner, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(owner, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		expect(platform.batchPublished).toHaveLength(0);
@@ -171,6 +173,7 @@ describe('batched update egress (broadcast path)', () => {
 			acks: [],
 			idle: true
 		});
+		await call(owner, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(owner, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 5 } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		const ups = platform.wirePublished.filter((w) => w.event === 'update');

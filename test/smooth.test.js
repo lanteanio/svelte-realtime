@@ -481,10 +481,11 @@ describe('live.smooth commands and the authoritative tick', () => {
 		vi.useRealTimers();
 	});
 
-	it('ensures on first command, enqueues, drains on the tick, publishes with sender exclusion, and acks the owner', async () => {
+	it('enqueues after sync, drains on the tick, publishes with sender exclusion, and acks the owner', async () => {
 		const { name } = declareShape({ tickMs: 20 });
 		const ws = mockWs({ id: 'u1' });
 		const platform = wirePlatform();
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		rt.queueDrain({
 			updates: [{ key: 'u1', state: { x: 5, y: 0 }, ws, commanded: true }],
 			acks: [{ key: 'u1', ws, id: 3, state: { x: 5, y: 0 } }],
@@ -515,6 +516,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 		const ws = mockWs({ id: 'u1' });
 		const platform = wirePlatform();
 		rt.queueDrain({ updates: [{ key: 'u1', state: { x: 1, y: 0 }, ws, commanded: true }], acks: [], idle: true });
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		expect(platform.wirePublished[0].options?.excludeWs).toBeUndefined();
@@ -550,6 +552,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 			acks: [],
 			idle: true
 		});
+		await call(owner, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(owner, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 5 } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		expect(platform.wirePublished).toHaveLength(2);
@@ -581,6 +584,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 			acks: [{ key: 'u1', ws, id: 3, state: { x: 3, y: 0 } }],
 			idle: true
 		});
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 
 		// Tick 1 (skipped): no update on the wire, but the acknowledgement still
@@ -628,6 +632,8 @@ describe('live.smooth commands and the authoritative tick', () => {
 			acks: [],
 			idle: true
 		});
+		await call(w1, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(w2, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(w1, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 		// u2 needs an entity for the flush to read its current state from.
 		await call(w2, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 10 } }]]);
@@ -658,6 +664,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 			acks: [],
 			idle: true
 		});
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		await vi.advanceTimersByTimeAsync(20);
@@ -677,6 +684,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 			idle: false
 		});
 		rt.queueDrain({ updates: [], acks: [], idle: true });
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 		await vi.advanceTimersByTimeAsync(20); // skipped tick: u1 pends
 		rt.entities.delete('u1'); // the entity departs before the send tick
@@ -730,6 +738,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 			idle: false
 		});
 		rt.queueDrain({ updates: [], acks: [], idle: true });
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 		// The skipped tick withholds the update but fires the one-shot event NOW.
 		await vi.advanceTimersByTimeAsync(20);
@@ -754,6 +763,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 			],
 			idle: true
 		});
+		await call(owner, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(owner, platform, name + '/shape/__smooth/command', ['r1', [{ id: 3, cmd: { fire: true } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		const evs = platform.wirePublished.filter((p) => p.event === 'event');
@@ -777,6 +787,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 			events: [{ type: 'shot', key: '1:0', data: {}, id: 1, opts: null, ws: owner, commanded: true }],
 			idle: true
 		});
+		await call(owner, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(owner, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { fire: true } }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		const ev = platform.wirePublished.find((p) => p.event === 'event');
@@ -795,6 +806,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 				acks: [{ key: 'u1', ws, id: 1, state: { x: 2, y: 0 } }],
 				idle: true
 			});
+			await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 			await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 2 } }]]);
 			const sentBefore = platform.sent.length;
 			await vi.advanceTimersByTimeAsync(20);
@@ -836,6 +848,7 @@ describe('live.smooth commands and the authoritative tick', () => {
 		const { name } = declareShape({ tickMs: 20 });
 		const ws = mockWs({ id: 'u1' });
 		const platform = wirePlatform();
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		rt.queueDrain({ updates: [], acks: [], idle: false });
 		rt.queueDrain({ updates: [], acks: [], idle: true });
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: {} }]]);
@@ -877,17 +890,37 @@ describe('live.smooth commands and the authoritative tick', () => {
 		expect(rt.calls.enqueue).toHaveLength(0);
 	});
 
-	it('drops malformed command entries before ensuring or queueing anything', async () => {
+	it('drops malformed command entries before queueing anything and rejects unsynced commands', async () => {
 		const { name } = declareShape();
 		const platform = wirePlatform();
 		const ws = mockWs({ id: 'u1' });
 		const command = args => call(ws, platform, name + '/shape/__smooth/command', ['r1', args]);
-		await command([null, 7, [], { cmd: {} }, { id: -1, cmd: {} }, { id: 1.5, cmd: {} }, { id: '2', cmd: {} }]);
+		// Unsynced commands never create records or entities (even when well-formed).
+		await command([{ id: 1, cmd: { dx: 1 } }]);
 		expect(rt.calls.ensure).toHaveLength(0);
+		expect(rt.calls.enqueue).toHaveLength(0);
+		expect(_smoothTopics.has('shape:r1')).toBe(false);
+
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		await command([null, 7, [], { cmd: {} }, { id: -1, cmd: {} }, { id: 1.5, cmd: {} }, { id: '2', cmd: {} }]);
 		expect(rt.calls.enqueue).toHaveLength(0);
 		const kept = { id: 3, cmd: { dx: 1 } };
 		await command([{ id: 2, cmd: null }, null, kept]);
 		expect(rt.calls.enqueue).toEqual([{ key: 'u1', batch: [{ id: 2, cmd: null }, kept] }]);
+	});
+
+	it('drops unsynced commands in cells mode without creating entities or subscribing cell topics', async () => {
+		const { name } = declareShape({
+			interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		const platform = wirePlatform();
+		const synced = mockWs({ id: 'u1' });
+		const intruder = mockWs({ id: 'u2' });
+		await call(synced, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(intruder, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 5 } }]]);
+		expect(rt.entities.has('u2')).toBe(false);
+		expect(_smoothTopics.get('shape:r1').cells.subs.has('u2')).toBe(false);
+		expect(intruder.isSubscribed('__smoothcell:shape:r1#0,0')).toBe(false);
 	});
 });
 
@@ -1354,28 +1387,115 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		expect(reply.data.states).toEqual([]);
 	});
 
-	it('forwards a command to the owner when this instance is not the owner', async () => {
+	it('forwards a command to the owner when this instance is not the owner, and drops unsynced or wrong-socket commands', async () => {
 		const { name } = declareShape();
 		const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
 		const platform = clusterPlatform(sc);
-		fire(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		const ws = mockWs({ id: 'u2' });
+		const unsynced = mockWs({ id: 'ghost' });
+		const wrongTab = mockWs({ id: 'u2' });
+		fire(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await vi.advanceTimersByTimeAsync(1);
 		sc.emit.syncReply(WT, sc.calls.requestSync[0][3], { ack: 0, states: [] });
 		await vi.advanceTimersByTimeAsync(1);
-		await call(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+		// Unsynced socket and different socket for the same identity must not relay commands (prevents owner ghost entities).
+		await call(unsynced, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+		await call(wrongTab, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+		expect(sc.calls.relayCommand).toHaveLength(0);
+
+		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
 		expect(sc.calls.relayCommand).toEqual([[WT, 'u2', 'B', [{ id: 1, cmd: { dx: 1 } }]]]);
 		expect(rt.calls.enqueue).toHaveLength(0); // a non-owner does not tick locally
+	});
+
+	it('blocks __smoothCommand when platform.subscribe denies sync, while sync is in flight, or with null ws', async () => {
+		const { name, shape } = declareShape({ tickMs: 20 });
+		const platform = wirePlatform();
+		const wsDenied = mockWs({ id: 'denied' });
+		const origSub = platform.subscribe.bind(platform);
+		let releaseSub = null;
+		const wsSlow = mockWs({ id: 'slow' });
+		const wsOwner = mockWs({ id: 'u1' });
+		const spy = vi.spyOn(platform, 'subscribe').mockImplementation((ws, topic) => {
+			if (ws === wsDenied) return 'FORBIDDEN';
+			if (ws === wsSlow) return new Promise((resolve) => { releaseSub = () => { origSub(ws, topic); resolve(null); }; });
+			return origSub(ws, topic);
+		});
+		try {
+			// u1 syncs so the topic record is active.
+			await call(wsOwner, platform, name + '/shape/__smooth/sync', ['r1']);
+			// Denied socket fails sync and cannot submit commands.
+			const deniedRes = await call(wsDenied, platform, name + '/shape/__smooth/sync', ['r1']);
+			expect(deniedRes.ok).toBe(false);
+			await call(wsDenied, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+			expect(rt.entities.has('denied')).toBe(false);
+			expect(rt.calls.enqueue.filter((e) => e.key === 'denied')).toHaveLength(0);
+
+			// In-flight sync (suspended inside platform.subscribe) must not accept commands yet.
+			const pendingSync = call(wsSlow, platform, name + '/shape/__smooth/sync', ['r1']);
+			await vi.advanceTimersByTimeAsync(1);
+			await call(wsSlow, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 2 } }]]);
+			expect(rt.entities.has('slow')).toBe(false);
+			expect(rt.calls.enqueue.filter((e) => e.key === 'slow')).toHaveLength(0);
+			releaseSub();
+			await pendingSync;
+			await call(wsSlow, platform, name + '/shape/__smooth/command', ['r1', [{ id: 2, cmd: { dx: 3 } }]]);
+			expect(rt.calls.enqueue.filter((e) => e.key === 'slow')).toHaveLength(1);
+
+			// Socket-less context (ctx.ws === null) cannot steer an existing entity.
+			await shape.__smoothCommand({ ws: null, user: { id: 'u1' }, platform }, 'r1', [{ id: 1, cmd: { dx: 9 } }]);
+			expect(rt.calls.enqueue.filter((e) => e.key === 'u1')).toHaveLength(0);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it('cluster non-owner blocks relayCommand while requestSync is in flight, and promoted owner re-ensures only synced sockets', async () => {
+		const { name } = declareShape({ tickMs: 20 });
+		const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
+		const platform = clusterPlatform(sc);
+		const wsSynced = mockWs({ id: 'u2' });
+		const wsUnsynced = mockWs({ id: 'ghost' });
+		const wsWrongTab = mockWs({ id: 'u2' });
+
+		// Start sync on non-owner; requestSync is in flight (no syncReply yet).
+		fire(wsSynced, platform, name + '/shape/__smooth/sync', ['r1']);
+		await vi.advanceTimersByTimeAsync(1);
+		await call(wsSynced, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+		expect(sc.calls.relayCommand).toHaveLength(0);
+
+		// Complete syncReply -> wsSynced is now registered in rec.registry.
+		sc.emit.syncReply(WT, sc.calls.requestSync[0][3], { ack: 0, states: [] });
+		await vi.advanceTimersByTimeAsync(1);
+
+		// Promote B to cluster owner via another client's sync (simulating failover):
+		// u2 is in rec.registry on B but not yet in B's local authority.
+		sc.setOwner(true);
+		await call(mockWs({ id: 'u3' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		expect(rt.entities.has('u2')).toBe(false);
+
+		// Unsynced socket and wrong tab are rejected on the promoted owner.
+		await call(wsUnsynced, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+		await call(wsWrongTab, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 1 } }]]);
+		expect(rt.entities.has('ghost')).toBe(false);
+		expect(rt.entities.has('u2')).toBe(false);
+
+		// Already-synced socket re-ensures cleanly across failover and enqueues its command.
+		await call(wsSynced, platform, name + '/shape/__smooth/command', ['r1', [{ id: 2, cmd: { dx: 4 } }]]);
+		expect(rt.entities.has('u2')).toBe(true);
+		expect(rt.calls.enqueue).toContainEqual({ key: 'u2', batch: [{ id: 2, cmd: { dx: 4 } }] });
 	});
 
 	it('forwards only well-formed command entries to the owner', async () => {
 		const { name } = declareShape();
 		const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
 		const platform = clusterPlatform(sc);
-		fire(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		const ws = mockWs({ id: 'u2' });
+		fire(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await vi.advanceTimersByTimeAsync(1);
 		sc.emit.syncReply(WT, sc.calls.requestSync[0][3], { ack: 0, states: [] });
 		await vi.advanceTimersByTimeAsync(1);
-		const command = args => call(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/command', ['r1', args]);
+		const command = args => call(ws, platform, name + '/shape/__smooth/command', ['r1', args]);
 		await command([null, { id: -1, cmd: {} }, { id: 2, cmd: null }, { cmd: {} }, { id: '3', cmd: {} }]);
 		expect(sc.calls.relayCommand).toEqual([[WT, 'u2', 'B', [{ id: 2, cmd: null }]]]);
 		await command([null, 7, { id: 1.5, cmd: {} }]);
@@ -2989,6 +3109,7 @@ describe('live.smooth interest (area-of-interest culling)', () => {
 			acks: [],
 			idle: true
 		});
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
 		await call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: {} }]]);
 		await vi.advanceTimersByTimeAsync(20);
 		expect(platform.wirePublished.filter((p) => p.event === 'update')).toHaveLength(1);
