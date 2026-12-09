@@ -7,9 +7,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
-import { configureWebhooks, getDeadLetter, replayDeadLetter, setOperationalEventSink, realtime, live, __registerWebhookOut, _prepareHmr } from '../src/server.js';
+import { configureWebhooks, getDeadLetter, replayDeadLetter, setOperationalEventSink, realtime, live, __registerWebhookOut, _resetAggregates, _prepareHmr } from '../src/server.js';
+import { createTestEnv } from '../src/testing.js';
 import { _fireWebhookOut } from '../src/server/webhook-out.js';
-import { state, _webhookOutById } from '../src/server/state.js';
+import { state, _webhookOutById, _watchedTopics } from '../src/server/state.js';
 
 function reset() {
 	configureWebhooks({ deadLetter: false, budget: false, breaker: false, admission: false });
@@ -105,6 +106,35 @@ describe('_fireWebhookOut threads the controls into delivery', () => {
 	});
 
 	const entry = (extra) => ({ id: 'orders/wh', config: { url: `http://127.0.0.1:${port}/hook`, urlMode: 'off', ...extra } });
+
+	it('delivers after the last dynamic derived subscriber disconnects from a shared source', async () => {
+		const env = createTestEnv();
+		try {
+			const onUnsubscribe = vi.fn();
+			__registerWebhookOut('orders/wh', live.webhooks.outbound(['orders'], entry().config));
+			env.register('stats', { count: live.derived(() => ['orders', 'refunds'], () => 1, { onUnsubscribe }) });
+			const client = env.connect();
+			await client.subscribe('stats/count').waitFor(value => value === 1);
+			expect(_watchedTopics.has('refunds')).toBe(true);
+			client.disconnect();
+			await vi.waitFor(() => expect(onUnsubscribe).toHaveBeenCalledOnce());
+			expect(_watchedTopics.has('refunds')).toBe(false);
+
+			env.platform.publish('orders', 'created', { id: 1 });
+			await vi.waitFor(() => expect(srv.received).toEqual(['/hook']));
+		} finally { env.cleanup(); _prepareHmr(); }
+	});
+
+	it('preserves a webhook on a shared source when clearing aggregate registrations', async () => {
+		const env = createTestEnv();
+		try {
+			__registerWebhookOut('orders/wh', live.webhooks.outbound(['orders'], entry().config));
+			env.register('stats', { total: live.aggregate('orders', { count: { init: () => 0, reduce: n => n + 1 } }, { topic: 'stats:total' }) });
+			_resetAggregates();
+			env.platform.publish('orders', 'created', { id: 1 });
+			await vi.waitFor(() => expect(srv.received).toEqual(['/hook']));
+		} finally { env.cleanup(); _prepareHmr(); }
+	});
 
 	it.each([[60000, 1], [0, 2], [undefined, 2]])('forwards pinCacheMs=%s from registration through real delivery', async (pinCacheMs, expectedResolves) => {
 		let resolves = 0;

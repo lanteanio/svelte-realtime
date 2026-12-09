@@ -89,7 +89,7 @@ export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishApplicationEvent, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
-import { _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
+import { _pruneWatchedTopic, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
@@ -2893,12 +2893,6 @@ live.effect = function effect(...args) { return _effectRegister(...args); };
  * @param {string} path
  * @param {Function} fn
  */
-function _pruneWatchedTopic(src) {
-	if (!_derivedBySource.has(src) && !_effectBySource.has(src) && !_webhookOutBySource.has(src) && !_aggregateBySource.has(src)) {
-		_watchedTopics.delete(src);
-	}
-}
-
 export function __registerEffect(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'effect', path, loader: fn });
@@ -3772,21 +3766,9 @@ export function _resetAggregates() {
 	// retains derived key material whose lifetime should not outlive them (HMR
 	// reloads, test teardown).
 	_resetNoiseBlockCache();
-	for (const [src, set] of _aggregateBySource) {
-		// Drop only aggregate entries; effects/derived may share the source.
-		if (set.size === 0) {
-			_aggregateBySource.delete(src);
-			if (!_derivedBySource.has(src) && !_effectBySource.has(src)) {
-				_watchedTopics.delete(src);
-			}
-		}
-	}
-	// Source-tracked watcher entries are entry-keyed; clearing the
-	// registry above already orphaned them. Drop the source map wholesale
-	// rather than iterating to keep this cheap and correct.
-	_aggregateBySource.clear();
-	if (_derivedBySource.size === 0 && _effectBySource.size === 0) {
-		_watchedTopics.clear();
+	for (const src of _aggregateBySource.keys()) {
+		_aggregateBySource.delete(src);
+		_pruneWatchedTopic(src);
 	}
 }
 

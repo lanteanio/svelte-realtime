@@ -1526,6 +1526,16 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 }
 
 /**
+ * Remove a source from the publish fast-path index once its last watcher is gone.
+ * @param {string} src
+ */
+export function _pruneWatchedTopic(src) {
+	if (!_derivedBySource.has(src) && !_effectBySource.has(src) && !_webhookOutBySource.has(src) && !_aggregateBySource.has(src)) {
+		_watchedTopics.delete(src);
+	}
+}
+
+/**
  * Deactivate a dynamic derived instance when the last subscriber disconnects.
  * Removes the instance from _derivedBySource and cleans up.
  * @param {Function} fn - The derived compute function
@@ -1560,9 +1570,7 @@ export function _deactivateDynamicDerived(fn, resolvedTopic, ctx) {
 			set.delete(instance);
 			if (set.size === 0) {
 				_derivedBySource.delete(src);
-				if (!_effectBySource.has(src) && !_aggregateBySource.has(src)) {
-					_watchedTopics.delete(src);
-				}
+				_pruneWatchedTopic(src);
 			}
 		}
 	}
