@@ -9149,6 +9149,47 @@ describe('schema evolution', () => {
 		expect(response.schemaVersion).toBe(2);
 	});
 
+	it.each([
+		['unchanged', { version: 7 }, { unchanged: true }],
+		['diff', { version: 6 }, { delta: true }],
+		['fromSeq', { seq: 3 }, { fromSeq: true }],
+		['replay', { seq: 3, epoch: 12 }, { replay: true }]
+	])('replaces an older schema on %s resume', async (mode, cursor, incremental) => {
+		const platform = mockPlatform();
+		const events = [{ seq: 4, event: 'created', data: { id: 2 } }];
+		const loader = vi.fn(async () => [{ id: 1, name: 'row' }]);
+		const diff = vi.fn(async () => [{ id: 2 }]);
+		const fromSeq = vi.fn(async () => events);
+		const options = {
+			version: 1, migrate: { 0: ({ id, name }) => ({ id, label: name }) },
+			merge: 'crud', key: 'id'
+		};
+		if (mode === 'replay') {
+			options.replay = true;
+			platform.replay = { read: async () => ({ events, seq: 4, epoch: 12, complete: true }) };
+		} else {
+			options.delta = { version: async () => 7, diff, fromSeq };
+		}
+		__register('schema/resume', live.stream('schema-resume', loader, options));
+		async function resume(schemaVersion) {
+			const id = 'resume-' + schemaVersion;
+			handleRpc(mockWs(), toArrayBuffer({ rpc: 'schema/resume', id, stream: true, args: [], schemaVersion, ...cursor }), platform);
+			await vi.waitFor(() => expect(platform.sent.some((frame) => frame.data.id === id)).toBe(true));
+			return platform.sent.find((frame) => frame.data.id === id).data;
+		}
+
+		const snapshot = await resume(0);
+		expect(snapshot).toMatchObject({ ok: true, schemaVersion: 1, data: [{ id: 1, label: 'row' }] });
+		if ('seq' in cursor) expect(snapshot.replay).toBe(false);
+		if (mode === 'replay') expect(snapshot).toMatchObject({ seq: 4, epoch: 12 });
+		expect(loader).toHaveBeenCalledTimes(1);
+		expect(diff).not.toHaveBeenCalled();
+		expect(fromSeq).not.toHaveBeenCalled();
+
+		expect(await resume(1)).toMatchObject({ ok: true, ...incremental });
+		expect(loader).toHaveBeenCalledTimes(1);
+	});
+
 	it('chains migrations from v1 to v3', async () => {
 		const fn = live.stream('todos', async (ctx) => [
 			{ id: 1, text: 'Test', done: true }

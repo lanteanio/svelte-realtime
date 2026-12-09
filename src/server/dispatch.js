@@ -1504,6 +1504,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (/** @type {any} */ (fn).__streamInvalidateOn) _registerInvalidationWatch(topic, fn, ctx, streamArgs, platform);
 	};
 
+	// Deltas and replay events only apply to a baseline in the same schema.
+	// An older client needs the loader snapshot even without migration hooks.
+	const serverVersion = /** @type {any} */ (fn).__streamVersion;
+	const olderSchema = serverVersion !== undefined && Number.isInteger(clientSchemaVersion)
+		&& clientSchemaVersion >= 0 && clientSchemaVersion < serverVersion;
+
 	// Delta sync. Every delta hook receives, after its cursor, the ctx and
 	// arguments the loader receives, so a stream whose topic depends on them
 	// can read only that topic's changes.
@@ -1511,7 +1517,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const clientVersion = msg.version;
 	const replay = replayOpts ? platform.replay : undefined;
 	const resumesFromBuffer = !!(replay && typeof clientSeq === 'number');
-	if (!resumesFromBuffer && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
+	if (!olderSchema && !resumesFromBuffer && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
 		try {
 			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
@@ -1548,7 +1554,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// Read before the loader so a publish during the load cannot move the
 			// returned cursor beyond the snapshot. An out-of-range cursor requests
 			// just the head when there is no incremental read or flag to seed.
-			const checkedResume = resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
+			const checkedResume = !olderSchema && resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
 			let read = await replay.read(topic, checkedResume ? clientSeq : sharedFlag ? 0 : Number.MAX_SAFE_INTEGER, checkedResume ? clientEpoch : undefined);
 			_assertRegistrationRevision(registrationRevision);
 			if (_hasReplayHead(read)) {
@@ -1590,7 +1596,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 
 	// Consult the durable log when no replay buffer handles this resume.
-	if (!resumesFromBuffer && deltaOpts && typeof deltaOpts.fromSeq === 'function' && typeof clientSeq === 'number') {
+	if (!olderSchema && !resumesFromBuffer && deltaOpts && typeof deltaOpts.fromSeq === 'function' && typeof clientSeq === 'number') {
 		try {
 			let events = await deltaOpts.fromSeq(clientSeq, ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
@@ -1665,16 +1671,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		}
 	}
 
-	// Schema migration. `schemaVersion` arrives on the client frame, so
-	// re-validate the client's own contract (subscribeAt: "must be a
-	// non-negative integer") at the trust boundary: anything else - negative,
-	// fractional, NaN, or -Infinity (JSON -1e999) - means NO migration. A
-	// negative value would otherwise send `_migrateItem`'s `from < to` loop
-	// into an unbounded spin (-Infinity: a permanent one), wedging the
-	// event loop on a single frame.
-	const serverVersion = /** @type {any} */ (fn).__streamVersion;
 	const migrateFns = /** @type {any} */ (fn).__streamMigrate;
-	if (serverVersion !== undefined && migrateFns && Number.isInteger(clientSchemaVersion) && clientSchemaVersion >= 0 && clientSchemaVersion < serverVersion) {
+	if (olderSchema && migrateFns) {
 		resultData = _migrateData(resultData, clientSchemaVersion, serverVersion, migrateFns);
 	}
 
