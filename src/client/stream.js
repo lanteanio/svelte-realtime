@@ -520,16 +520,20 @@ const _evictable = new Set();
  */
 export function __stream(path, options, isDynamic) {
 	if (isDynamic) {
+		// Escape control characters once so a path cannot end inside an argument tag.
+		const prefix = JSON.stringify(path).slice(1, -1);
+		const stringPrefix = prefix + '\x01';
+		const numberPrefix = prefix + '\x02';
+		const jsonPrefix = prefix + '\0';
 		const dynamicStream = function dynamicStream(...args) {
 			let cacheKey;
 			if (args.length === 1) {
-				const a = args[0];
-				const t = typeof a;
-				if (t === 'string' || t === 'number') cacheKey = path + ':' + a;
-				else cacheKey = path + ':' + JSON.stringify(args);
-			} else {
-				cacheKey = path + ':' + JSON.stringify(args);
+				const arg = args[0];
+				if (typeof arg === 'number') cacheKey = numberPrefix + arg;
+					else if (typeof arg === 'string') cacheKey = stringPrefix + arg;
+				else if (arg === undefined) cacheKey = prefix + '\x03';
 			}
+			cacheKey ??= jsonPrefix + JSON.stringify(args);
 			const cached = _streamCache.get(cacheKey);
 			if (cached) return cached.store;
 

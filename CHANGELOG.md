@@ -407,6 +407,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Outbound webhooks keep receiving events after the last subscriber disconnects from a dynamic derived stream watching the same source.
 - A stream whose initial subscriber callback throws releases that subscription and its dynamic cache reference. Other subscribers continue receiving updates.
 
+- Dynamic streams keep distinct subscriptions for arguments with different types or arities. RPC deadlines release closed connections and settled calls immediately.
 - Exact replay and redaction reservations have worker, tenant, and principal limits configured through `realtime({ topicMetadata })`. Failed pending admissions release their capacity. Admitted names retain their exact routing until worker restart. Static declarations and equivalent topic patterns use no exact slots.
 - `createTestEnv().connect()` gives accepted anonymous connections adapter-shaped user data with a `remoteAddress`. Tests now check an actual identity field for authentication, as deployed guards do.
 - Document and smooth declarations refuse duplicate literal topics. Document declarations also refuse identical topic resolver source, which shares a replica authority. Both families refuse overlaps with locally known literal topics and locally held state. Topic function ranges must be disjoint across workers and deployments, because routing and persistence still use the resolved name.

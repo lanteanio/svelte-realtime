@@ -936,9 +936,8 @@ export function _workOrigin(ctx) {
  */
 export let _startCall;
 /**
- * The call settled: unbind it, and return its context when the handler read
- * the signal (so admission retires it), else null.
- * @type {(ctx: LiveCallContext) => LiveCallContext | null}
+ * The call settled: unbind it and return its signal registration, if any.
+ * @type {(ctx: LiveCallContext) => import('./rpc-admission.js').RpcCallSignal | null}
  */
 export let _endCall;
 
@@ -957,6 +956,8 @@ export class LiveCallContext {
 	#deadline = -1;
 	/** The signal once read or set, else null. */
 	#signal = null;
+	/** @type {import('./rpc-admission.js').RpcCallSignal | null} */
+	#callSignal = null;
 
 	static {
 		_startCall = (ctx, conn, deadline) => {
@@ -965,7 +966,9 @@ export class LiveCallContext {
 		};
 		_endCall = (ctx) => {
 			ctx.#conn = null;
-			return ctx.#signal !== null ? ctx : null;
+			const call = ctx.#callSignal;
+			ctx.#callSignal = null;
+			return call;
 		};
 	}
 
@@ -1052,7 +1055,8 @@ export class LiveCallContext {
 	get abortSignal() {
 		if (this.#signal !== null) return this.#signal;
 		if (this.#conn === null) return NEVER_ABORTED;
-		return (this.#signal = _openCallSignal(this, this.#conn, this.#deadline));
+		this.#callSignal ??= _openCallSignal(this.#conn, this.#deadline);
+		return (this.#signal = this.#callSignal.ctrl.signal);
 	}
 
 	set abortSignal(value) {

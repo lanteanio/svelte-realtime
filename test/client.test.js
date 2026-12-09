@@ -2942,6 +2942,30 @@ describe('__stream() dynamic topics', () => {
 		expect(store1).not.toBe(store2);
 	});
 
+	it('isolates route names and argument values containing cache separators', () => {
+		const factory = __stream('a', { merge: 'set' }, true);
+		const nested = __stream('a\x01b', { merge: 'set' }, true);
+		expect(factory('b\x01c')).not.toBe(nested('c'));
+		expect(factory(null)).not.toBe(factory(undefined));
+	});
+
+	it('preserves argument type and arity on the wire for cached stores', async () => {
+		const factory = __stream('rooms/typed', { merge: 'set' }, true);
+		const inputs = [[123], ['123'], ['[1,2]'], [1, 2], ['[]'], [], [[1, 2]], [null], ['[null]']];
+		const stores = inputs.map(args => factory(...args));
+		expect(new Set(stores).size).toBe(inputs.length);
+		for (let i = 0; i < inputs.length; i++) {
+			expect(factory(...inputs[i])).toBe(stores[i]);
+			const stop = stores[i].subscribe(() => {});
+			await flush();
+			const request = sendQueuedFn.mock.lastCall[0];
+			expect(request).toMatchObject({ rpc: 'rooms/typed', args: inputs[i] });
+			simulateRpcResponse(request.id, { ok: true, topic: 'typed', data: null, merge: 'set' });
+			stop();
+			await flush();
+		}
+	});
+
 	it('same args return the same cached store', () => {
 		const factory = __stream('rooms/cached', { merge: 'crud', key: 'id' }, true);
 

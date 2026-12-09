@@ -66,6 +66,50 @@ describe('per-call abort signal', () => {
 		expect(fired).toEqual([]);
 	});
 
+	it.each([false, true])('retires long deadlines before the next idle tick (disconnect: %s)', async (disconnect) => {
+		fakeTime();
+		let finish;
+		let signal;
+		const gate = new Promise(resolve => { finish = resolve; });
+		api.__register('signal/long', api.live(async ctx => { signal = ctx.abortSignal; await gate; }, { timeout: 60000 }));
+		const ws = mockWs({ id: 'tab' });
+		const platform = mockPlatform();
+		api.handleRpc(ws, text('signal/long', 'a'), platform);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(signal.aborted).toBe(false);
+		expect(admission._rpcAdmissionSnapshot().scheduledSignals).toBe(1);
+		if (disconnect) {
+			api.close(ws, { platform });
+			expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 1, scheduledSignals: 0 });
+		}
+		expect(signal.aborted).toBe(disconnect);
+		finish();
+		await vi.advanceTimersByTimeAsync(admission.RPC_DEADLINE_TICK_MS);
+		expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 0, openSignals: 0, ticking: false });
+	});
+
+	it('keeps the other signal in a shared deadline after one handler settles', async () => {
+		fakeTime();
+		const finish = [];
+		const signals = [];
+		api.__register('signal/shared-deadline', api.live(async ctx => {
+			signals.push(ctx.abortSignal);
+			await new Promise(resolve => finish.push(resolve));
+		}, { timeout: 500 }));
+		const ws = mockWs({ id: 'tab' });
+		const platform = mockPlatform();
+		api.handleRpc(ws, text('signal/shared-deadline', 'a'), platform);
+		api.handleRpc(ws, text('signal/shared-deadline', 'b'), platform);
+		await vi.advanceTimersByTimeAsync(0);
+		finish[0]();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(signals[0].aborted).toBe(false);
+		expect(signals[1].reason.code).toBe('TIMEOUT');
+		finish[1]();
+		await vi.advanceTimersByTimeAsync(admission.RPC_DEADLINE_TICK_MS);
+		expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 0, openSignals: 0, ticking: false });
+	});
+
 	it('gives each call its own signal: two calls in one window both see their abort', async () => {
 		let release;
 		const gate = new Promise(resolve => { release = resolve; });

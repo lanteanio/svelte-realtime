@@ -141,13 +141,16 @@ export function _validateRouteConcurrent(value, where) {
  * @property {object | undefined} ws - the socket the record belongs to
  * @property {number} queued - calls waiting in the queue
  * @property {boolean} closed
- * @property {Map<any, RpcCallSignal> | null} calls - running calls whose handler read its signal, by ctx
+ * @property {Set<RpcCallSignal> | null} calls - running calls whose handler read its signal
  */
 
 /**
  * @typedef {object} RpcCallSignal
  * @property {AbortController} ctrl
  * @property {number} deadline - its deadline tick, -1 for none
+ * @property {Set<RpcCallSignal> | null} calls
+ * @property {Set<RpcCallSignal> | undefined} bucket
+ * @property {typeof _retireSignal} retire - release in the module that registered the signal
  */
 
 /**
@@ -198,8 +201,10 @@ let _active = 0;
 let _openSignals = 0;
 /** @type {QueuedCall[]} */
 const _queue = [];
-/** Running calls whose signal was read, by deadline tick. @type {Map<number, Set<RpcConn>>} */
+/** Signal registrations by deadline tick. @type {Map<number, Set<RpcCallSignal>>} */
 const _buckets = new Map();
+/** Empty deadline buckets reused within this tick. @type {Set<number>} */
+const _retiredDeadlines = new Set();
 /** The deadline clock, in ticks of RPC_DEADLINE_TICK_MS. Read it to stamp a call's arrival. */
 export let rpcTick = 0;
 /** @type {any} */
@@ -393,17 +398,16 @@ export function _admitRpc(user, ws, route, arrived, opened) {
 
 /**
  * The handler of an admitted call settled: give its permits back and start
- * what the queue can now run. `ctx` is the call's context when its handler
- * read the signal, else null; its signal is then retired and never fires.
+ * what the queue can now run. Retire a signal still registered by this call.
  * @param {RpcRoute} route
  * @param {RpcConn} conn
- * @param {any} opened
+ * @param {RpcCallSignal | null} opened
  */
 export function _releaseRpc(route, conn, opened) {
 	conn.active--;
 	route.active--;
 	_active--;
-	if (opened !== null) _retireCall(opened, conn);
+	if (opened?.calls) opened.retire(opened);
 	if (_queue.length !== 0) _drain();
 }
 
@@ -427,12 +431,11 @@ export function _isRpcDisconnect(ctx) {
 /**
  * A handler read `ctx.abortSignal` for the first time: create its
  * controller and register it for its deadline and its connection's close.
- * @param {any} ctx
  * @param {RpcConn} conn
  * @param {number} deadline - its deadline tick, -1 for none
- * @returns {AbortSignal}
+ * @returns {RpcCallSignal}
  */
-export function _openCallSignal(ctx, conn, deadline) {
+export function _openCallSignal(conn, deadline) {
 	const ctrl = new AbortController();
 	if (conn.closed) {
 		_abortForDisconnect(ctrl);
@@ -440,28 +443,34 @@ export function _openCallSignal(ctx, conn, deadline) {
 		ctrl.abort(new LiveError('TIMEOUT', 'The call passed its deadline'));
 	} else {
 		_openSignals++;
-		(conn.calls || (conn.calls = new Map())).set(ctx, { ctrl, deadline });
+		let bucket;
 		if (deadline !== -1) {
-			let bucket = _buckets.get(deadline);
+			bucket = _buckets.get(deadline);
 			if (bucket === undefined) {
 				bucket = new Set();
 				_buckets.set(deadline, bucket);
 			}
-			bucket.add(conn);
 			if (_ticker === null) _startTicker();
 		}
+		const calls = conn.calls || (conn.calls = new Set());
+		const call = { ctrl, deadline, calls, bucket, retire: _retireSignal };
+		calls.add(call);
+		bucket?.add(call);
+		return call;
 	}
-	return ctrl.signal;
+	return { ctrl, deadline, calls: null, bucket: undefined, retire: _retireSignal };
 }
 
-/**
- * Take a settled call's controller out of its connection, so neither its
- * deadline nor its connection's close fires it.
- * @param {any} ctx
- * @param {RpcConn} conn
- */
-function _retireCall(ctx, conn) {
-	if (conn.calls?.delete(ctx)) _openSignals--;
+/** @param {RpcCallSignal} call */
+function _retireSignal(call) {
+	_openSignals--;
+	call.calls?.delete(call);
+	call.calls = null;
+	const bucket = call.bucket;
+	if (!bucket) return;
+	call.bucket = undefined;
+	bucket.delete(call);
+	if (!bucket.size) _retiredDeadlines.add(call.deadline);
 }
 
 /** Start queued calls, oldest first, while their scopes have room. */
@@ -513,7 +522,7 @@ export function _closeRpcConnection(user, ws) {
 	conn.calls = null;
 	if (calls !== null) {
 		for (const call of calls.values()) {
-			_openSignals--;
+			call.retire(call);
 			_abortForDisconnect(call.ctrl);
 		}
 	}
@@ -527,20 +536,16 @@ function _startTicker() {
 
 function _onTick() {
 	const tick = ++rpcTick;
+	for (const deadline of _retiredDeadlines) {
+		if (_buckets.get(deadline)?.size === 0) _buckets.delete(deadline);
+	}
+	_retiredDeadlines.clear();
 	const bucket = _buckets.get(tick);
 	if (bucket !== undefined) {
 		_buckets.delete(tick);
-		// A bucket names the connections with a call due now; a call that
-		// settled since has left its connection's map and is not fired.
-		for (const conn of bucket) {
-			const calls = conn.calls;
-			if (calls === null) continue;
-			for (const [ctx, call] of calls) {
-				if (call.deadline !== tick) continue;
-				calls.delete(ctx);
-				_openSignals--;
-				call.ctrl.abort(new LiveError('TIMEOUT', 'The call passed its deadline'));
-			}
+		for (const call of bucket) {
+			call.retire(call);
+			call.ctrl.abort(new LiveError('TIMEOUT', 'The call passed its deadline'));
 		}
 	}
 	let deadlines = false;
@@ -606,9 +611,11 @@ export function _publishRpcGauges() {
 
 /** Current totals, for tests and introspection. */
 export function _rpcAdmissionSnapshot() {
+	let scheduledSignals = 0;
+	for (const bucket of _buckets.values()) scheduledSignals += bucket.size;
 	const routes = {};
 	for (const [path, route] of _routes) routes[path] = { active: route.active, queued: route.queued, cap: route.cap };
-	return { active: _active, queued: _queue.length, config: _config, routes, openSignals: _openSignals, ticking: _ticker !== null };
+	return { active: _active, queued: _queue.length, config: _config, routes, openSignals: _openSignals, scheduledSignals, ticking: _ticker !== null };
 }
 
 /**
@@ -627,6 +634,7 @@ export function _resetRpcAdmission() {
 	_active = 0;
 	_openSignals = 0;
 	_buckets.clear();
+	_retiredDeadlines.clear();
 	_shown.clear();
 	if (_ticker !== null) clearIntervalTimer(_ticker);
 	_ticker = null;
