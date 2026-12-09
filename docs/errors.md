@@ -542,7 +542,7 @@ A code reaches the client as `RpcError.code` and is thrown on the server as `Liv
 - Next action: Correlate the operational event and `onError` log by request ID and path. For a document load or plugin failure, inspect the server error cause and fix the storage backend or deployment. Throw a LiveError with a specific code for application failures the client is expected to handle.
 - Stable IDs: [`REALTIME-ERR-TOPIC-FACTORY-CTX`](#realtime-err-topic-factory-ctx)
 - Message patterns: <code>Internal server error</code>
-- Owning sources: [src/server.js](../src/server.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/upload.js](../src/server/upload.js)
+- Owning sources: [src/server.js](../src/server.js), [src/server/ctx.js](../src/server/ctx.js), [src/server/dispatch.js](../src/server/dispatch.js), [src/server/upload.js](../src/server/upload.js)
 
 <a id="live-error-invalid-arg"></a>
 ### `INVALID_ARG`
@@ -1232,7 +1232,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Consequence: The handler does not run and its admission permit is released. Calls with a response receive INTERNAL_ERROR with a generic message; volatile calls have no response. Tenant values and the resolver error are omitted from this diagnostic.
 - Automatic recovery: The next call builds a new context and can succeed after the resolver is fixed.
 - Next action: Check the tenant resolver and the reported RPC path. The configured onError callback can inspect the original error on the server.
-- Owning sources: [src/server/dispatch.js](../src/server/dispatch.js)
+- Owning sources: [src/server/ctx.js](../src/server/ctx.js)
 
 <a id="diagnostic-rpc.dispatch.failed"></a>
 ### `rpc.dispatch.failed`
