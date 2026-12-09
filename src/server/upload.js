@@ -6,7 +6,7 @@ import { _assertRegistrationRevision } from './registration.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { state } from './state.js';
-import { _getCtxHelpers, _buildCtx } from './ctx.js';
+import { _contextFailure, _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _recordRpcMetrics, _recordRejectedRpc, _registeredPathLabel } from './metrics.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
@@ -283,7 +283,7 @@ function _respondUpload(ws, platform, streamId, payload) {
 		: payload;
 	let willInform = false;
 	if (_uploadMaxFrameSize > 0 && !_informedAboutUploadCap.has(ws)) {
-		envelope = { ...payload, __cap: _uploadMaxFrameSize };
+		envelope = { ...envelope, __cap: _uploadMaxFrameSize };
 		willInform = true;
 	}
 	try {
@@ -911,8 +911,14 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			if (upload._bucket) upload._bucket.entry.bytes += delta;
 		});
 
-		const _h = _getCtxHelpers(platform);
-		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, null, null, _streamIdHex(streamId));
+		const requestId = _streamIdHex(streamId);
+		try {
+			ctx = _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId);
+		} catch (err) {
+			const failure = _contextFailure(path, requestId, err, options);
+			upload.fail(failure.code, failure.error);
+			return;
+		}
 		ctx.stream = upload.streamWrap.stream;
 		ctx.abortSignal = upload.ctrl.signal;
 		ctx.signal = ctx.abortSignal;

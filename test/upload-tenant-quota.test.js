@@ -53,6 +53,35 @@ function replies(platform, code) {
 }
 
 describe('upload quotas spanning sessions', () => {
+	it('keeps tenant resolution errors private and correlates the first upload refusal', async () => {
+		const events = [];
+		const onError = vi.fn();
+		const handler = vi.fn(async () => 'ok');
+		server.setOperationalEventSink(event => events.push(event));
+		try {
+			server.__register('upload/file', server.live.upload(handler));
+			tenant._setTenantResolver(user => user.tenant);
+			const ws = mockWs({ tenant: 'invalid/private' });
+			const platform = mockPlatform();
+			platform.maxPayloadLength = 4096;
+			server.handleRpc(ws, chunk(0, 0, true, 42), platform, { onError });
+			await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+			expect(platform.sent[0].data).toEqual({
+				ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error',
+				requestId: '0000002a', __cap: 4096
+			});
+			expect(events.some(event => event.event === 'rpc.context.failed')).toBe(true);
+			expect(JSON.stringify(events)).not.toContain('invalid/private');
+			expect(onError).toHaveBeenCalledOnce();
+			expect(handler).not.toHaveBeenCalled();
+			tenant._setTenantResolver(() => 'valid');
+			server.handleRpc(ws, chunk(0, 0, true, 42), platform);
+			await vi.waitFor(() => expect(handler).toHaveBeenCalledOnce());
+			expect(platform.sent.at(-1).data).toMatchObject({ ok: true });
+			expect(platform.sent.at(-1).data).not.toHaveProperty('__cap');
+		} finally { server.setOperationalEventSink(null); }
+	});
+
 	for (const sessions of [100, 1000, 5000]) {
 		it(`bounds one tenant opening a stalled upload on each of ${sessions} sessions`, async () => {
 			tenant._setTenantResolver(user => user.tenant);

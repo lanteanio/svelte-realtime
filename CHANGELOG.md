@@ -395,6 +395,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Uploads keep tenant resolution errors private and include the request ID when the first refusal also announces the frame size limit.
+
 - A stream reconnecting with an older schema receives a fresh snapshot and its new schema version, even if its replay cursor or delta version is still current.
 
 - Exact replay and redaction reservations have worker, tenant, and principal limits configured through `realtime({ topicMetadata })`. Failed pending admissions release their capacity. Admitted names retain their exact routing until worker restart. Static declarations and equivalent topic patterns use no exact slots.

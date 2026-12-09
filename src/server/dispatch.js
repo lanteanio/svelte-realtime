@@ -20,7 +20,7 @@ import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _topicWs
 import { _getBus } from './bus.js';
 import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { _endStreamAdmissions } from './stream-admission.js';
-import { _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
+import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
 import { _checkRegistryRateLimit } from './rate-limit.js';
 import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _rpcClosedSockets } from './metrics.js';
 import { _shouldShed } from './admission.js';
@@ -38,26 +38,6 @@ import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authori
 import { RPC_ROUTE, rpcTick, _rpcRoute, _admitRpc, _releaseRpc } from './rpc-admission.js';
 
 const textDecoder = new TextDecoder();
-
-// No application value from a failed context is safe to put on the wire or
-// in a diagnostic: tenant validation errors can contain the rejected id.
-function _contextFailure(path, requestId, err, options) {
-	if (options?.onError) {
-		try {
-			const pending = options.onError(path, err, null);
-			if (pending && typeof pending.then === 'function') Promise.resolve(pending).catch(() => {});
-		} catch {}
-	}
-	try {
-		emitOperationalEvent({
-			source: 'svelte-realtime', component: 'server.rpc',
-			event: 'rpc.context.failed', severity: 'error',
-			message: 'An RPC context could not be created; the call received an internal error.',
-			attributes: { path, requestId, help: 'https://svti.me/tenant' }
-		});
-	} catch {}
-	return { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' };
-}
 
 // Synchronous ingress launches async dispatch without awaiting its response.
 // Keep the final observer non-throwing, including when delivery or telemetry

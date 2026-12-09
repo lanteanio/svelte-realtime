@@ -1,5 +1,6 @@
 // @ts-check
 import { now as runtimeNow, microtask } from '../shared/runtime.js';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
 import { _canRelayCoalesced } from './bus.js';
 import { _IS_DEV } from './env.js';
@@ -14,6 +15,26 @@ import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _isTenancyEnabled, _validTenantId } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
+
+// No application value from a failed context is safe to put on the wire or
+// in a diagnostic: tenant validation errors can contain the rejected id.
+export function _contextFailure(path, requestId, err, options) {
+	if (options?.onError) {
+		try {
+			const pending = options.onError(path, err, null);
+			if (pending && typeof pending.then === 'function') Promise.resolve(pending).catch(() => {});
+		} catch {}
+	}
+	try {
+		emitOperationalEvent({
+			source: 'svelte-realtime', component: 'server.rpc',
+			event: 'rpc.context.failed', severity: 'error',
+			message: 'An RPC context could not be created; the call received an internal error.',
+			attributes: { path, requestId, help: 'https://svti.me/tenant' }
+		});
+	} catch {}
+	return { ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' };
+}
 
 /**
  * Reject a publish to a `__`-prefixed (framework-internal) topic. Shared by the
