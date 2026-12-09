@@ -1,32 +1,31 @@
+import { once } from 'node:events';
 import { Worker, parentPort } from 'node:worker_threads';
 import { realtime, live, setBus, __registerAggregate, _activateDerived, _resetAggregates, configureForget } from '../../src/server.js';
 
 function serve(run) {
-	process.once('disconnect', () => {
-		_resetAggregates();
-		process.exit(0);
-	});
+	if (!process.connected) { _resetAggregates(); return; }
+	process.once('disconnect', () => _resetAggregates());
 	process.on('message', async message => {
 		if (message.storeResult) return;
 		const { id, operation, token } = message;
 		try { send({ id, value: await run(operation, token) }); }
 		catch (error) { send({ id, error: error.message }); }
 	});
-	if (process.connected) send({ ready: true });
-	else process.exit(0);
+	send({ ready: true });
 }
 
 function send(message) {
 	if (process.connected) process.send(message, () => {});
 }
 
-function topologyWorker() {
-	return new Promise((resolve, reject) => {
-		const worker = new Worker(new URL(import.meta.url), { workerData: { totalWorkers: 2 } });
-		worker.once('message', resolve);
-		worker.once('error', reject);
-		worker.once('exit', code => reject(new Error('Worker exited before reporting topology: ' + code)));
-	});
+async function topologyWorker() {
+	const worker = new Worker(new URL(import.meta.url), { workerData: { totalWorkers: 2 } });
+	let result;
+	worker.once('message', value => { result = value; });
+	const [code] = await once(worker, 'exit');
+	if (code !== 0) throw new Error('Topology worker exited with code ' + code);
+	if (result === undefined) throw new Error('Topology worker exited before reporting topology');
+	return result;
 }
 
 const reducers = () => ({ count: { init: () => 0, reduce: value => value + 1 } });

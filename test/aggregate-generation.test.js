@@ -30,9 +30,9 @@ function memoryStore(namespace = 'aggregate-test') {
 	};
 }
 
-function generationHelper(store, args = []) {
+function generationHelper(store, args = [], execArgv = []) {
 	const child = fork(new URL('./helpers/aggregate-generation-worker.mjs', import.meta.url), args, {
-		execArgv: [], serialization: 'advanced'
+		execArgv, serialization: 'advanced'
 	});
 	const ready = deferred();
 	const pending = new Map();
@@ -246,6 +246,13 @@ describe('aggregate generation topology', () => {
 			expect(result.error).toMatch(required);
 			expect(result.eagerBusError).toBeUndefined();
 			expect(result.value).toEqual({ count: 0 });
+		} finally { await worker.close(); }
+	});
+	it('reports a topology thread that exits unsuccessfully after sending its result', async () => {
+		const preload = new URL('./helpers/aggregate-topology-exit-control.mjs', import.meta.url);
+		const worker = generationHelper(null, ['topology'], ['--import', preload.href]);
+		try {
+			await expect(worker.call('topology')).rejects.toThrow('Topology worker exited with code 23');
 		} finally { await worker.close(); }
 	});
 });
