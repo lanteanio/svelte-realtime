@@ -5081,7 +5081,7 @@ describe('__stream() pagination', () => {
 // - Binary RPC (client) --------------------------------------------
 
 describe('__binaryRpc()', () => {
-	it('sends binary frame with header and payload', () => {
+	it('sends binary frame with header and payload', async () => {
 		const upload = __binaryRpc('upload/avatar');
 		const buffer = new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0]).buffer;
 
@@ -5095,6 +5095,12 @@ describe('__binaryRpc()', () => {
 		expect(frame).toBeInstanceOf(ArrayBuffer);
 		const bytes = new Uint8Array(frame);
 		expect(bytes[0]).toBe(0x00);
+		const headerLength = new DataView(frame).getUint16(1);
+		const header = JSON.parse(new TextDecoder().decode(bytes.subarray(3, 3 + headerLength)));
+		expect(header).toMatchObject({ rpc: 'upload/avatar', args: ['photo.jpg'] });
+		expect(bytes.subarray(3 + headerLength)).toEqual(new Uint8Array(buffer));
+		simulateRpcResponse(header.id, { ok: true, data: 'received' });
+		await expect(promise).resolves.toBe('received');
 	});
 
 	it('resolves when server responds', async () => {
@@ -8612,22 +8618,20 @@ describe('__stream() cursor merge ordering', () => {
 // - ordering token end to end: server send path into the client merge --------
 
 describe('live.multiplayer ordering token, server to client', () => {
+	let server;
 	// The send path publishes only for a member: seed alice's membership the
 	// way her data-stream subscribe would on this instance.
-	afterEach(async () => {
-		const { _presenceRefForTest } = await import('../src/server.js');
-		_presenceRefForTest().delete('board:b1\0alice');
+	beforeEach(async () => {
+		server = await import('../src/server.js');
+		server._presenceRefForTest().set('board:b1\0alice', { count: 1, timer: null, data: {} });
 	});
-	const joinAlice = async () => {
-		const { _presenceRefForTest } = await import('../src/server.js');
-		_presenceRefForTest().set('board:b1\0alice', { count: 1, timer: null, data: {} });
-	};
+	afterEach(() => {
+		server._presenceRefForTest().delete('board:b1\0alice');
+	});
 
 	it('a lock released after the holder reconnects to a replica whose clock runs behind still releases', async () => {
-		const { live } = await import('../src/server.js');
-		await joinAlice();
 		const { setRuntimeEnv, resetRuntimeEnv } = await import('../src/shared/runtime.js');
-		const room = live.multiplayer({
+		const room = server.live.multiplayer({
 			topic: (ctx, id) => 'board:' + id,
 			init: async () => [],
 			presence: () => ({}),
@@ -8666,9 +8670,7 @@ describe('live.multiplayer ordering token, server to client', () => {
 	});
 
 	it('a reordered pair from one connection still lands on the newer frame', async () => {
-		const { live } = await import('../src/server.js');
-		await joinAlice();
-		const room = live.multiplayer({
+		const room = server.live.multiplayer({
 			topic: (ctx, id) => 'board:' + id,
 			init: async () => [],
 			presence: () => ({}),
