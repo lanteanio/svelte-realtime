@@ -6731,6 +6731,31 @@ describe('stream resume-grace window', () => {
 		unsub();
 	});
 
+	it.each([false, true])('replaces prior-schema resume cursors (supplied: %s)', async (supplied) => {
+		const store = __stream('resume/migration', { merge: 'crud', key: 'id' });
+		const resume = async () => {
+			sendQueuedFn.mockClear();
+			const off = store.subscribe(() => {});
+			await flush();
+			return { request: sendQueuedFn.mock.calls[0][0], off };
+		};
+		const snapshot = { ok: true, topic: 'resume-migration', data: [{ id: 1 }] };
+		const first = await resume();
+		simulateRpcResponse(first.request.id, { ...snapshot, seq: 42, version: 7, schemaVersion: 0 });
+		first.off(); await flush();
+		const second = await resume();
+		expect(second.request).toMatchObject({ seq: 42, version: 7, schemaVersion: 0 });
+		const cursors = supplied ? { seq: 5, epoch: 8, version: 2 } : {};
+		simulateRpcResponse(second.request.id, { ...snapshot, ...cursors, replay: false, schemaVersion: 1 });
+		second.off(); await flush();
+		const third = await resume();
+		expect(third.request.schemaVersion).toBe(1);
+		expect(third.request.seq).toBe(cursors.seq);
+		expect(third.request.epoch).toBe(cursors.epoch);
+		expect(third.request.version).toBe(cursors.version);
+		third.off();
+	});
+
 	it('drops the cursor on a grace resume once the retained cursor exceeds resumeMaxCursorAgeMs', async () => {
 		// The grace window stays open (60s) but the cursor-age bound is tiny: a
 		// resume landing past the bound must rehydrate, not gap-fill a stale seq.

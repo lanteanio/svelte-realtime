@@ -2429,12 +2429,16 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// A loader snapshot or a flag seeded without a resume cursor can
 				// establish a lower baseline after a reset. Incremental replies
 				// only advance the held sequence.
+				// Application cursors have no replay epoch. A snapshot for a new
+				// schema must retire those cursors and the old delta version too.
+				const schemaChanged = request.schemaVersion !== undefined && response.schemaVersion !== undefined
+					&& request.schemaVersion !== response.schemaVersion;
 				const replacesCursor = response.replay !== true || ticket.request.seq === undefined;
 				if (response.seq !== undefined && (replacesCursor || _lastSeq === null || response.seq > _lastSeq)) {
 					_lastSeq = response.seq;
 					_lastReplayEpoch = Number.isSafeInteger(response.epoch) ? response.epoch : undefined;
 					_replayNeedsSnapshot = false;
-				} else if ((response.replay === false || _replayNeedsSnapshot) && _lastReplayEpoch !== undefined) {
+				} else if (schemaChanged || ((response.replay === false || _replayNeedsSnapshot) && _lastReplayEpoch !== undefined)) {
 					// The loader could not establish a new replay head.
 					_lastSeq = null;
 					_lastReplayEpoch = undefined;
@@ -2443,7 +2447,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 				// A full reply after tentative live events replaces its version
 				// baseline too. Do not retain an older version when none is returned.
-				if (response.version !== undefined || snapshotFromLive) {
+				if (response.version !== undefined || snapshotFromLive || schemaChanged) {
 					_lastVersion = response.version;
 				}
 
