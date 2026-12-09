@@ -65,7 +65,7 @@ import {
 import { _IS_DEV } from './server/env.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
 import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
-import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers } from './server/presence.js';
+import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
 import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveRedactor, _declareRedactPattern, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
@@ -5300,6 +5300,7 @@ export function unsubscribe(ws, topic, { platform }) {
 }
 
 function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant) {
+	_releaseCursorPublisherTopic(ws, topic, platform);
 	_releaseEnumVisibility(ws, topic);
 	forgetDeliverySubscription(ws, topic);
 	_forgetGuardedTopic(ws, topic);

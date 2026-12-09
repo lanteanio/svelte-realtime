@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	live,
+	realtime,
 	__registerCron,
 	__registerAggregate,
 	_tickCron,
@@ -13,12 +14,15 @@ import {
 	_resetForget
 } from '../src/server.js';
 import { _throttles, _debounces } from '../src/server/publish-helpers.js';
-import { state } from '../src/server/state.js';
-import { _purgePresenceUser } from '../src/server/presence.js';
+import { state, _presenceRef } from '../src/server/state.js';
+import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
+import { _resetOwnerForTests } from '../src/server/room-owner.js';
+import { _purgePresenceUser, _releaseCursorPublisherTopic } from '../src/server/presence.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { createTestEnv } from '../src/testing.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { mockPlatform } from './helpers/mock-platform.js';
+import { mockWs } from './helpers/mock-ws.js';
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 30));
@@ -326,6 +330,7 @@ describe('room frames on a multi-worker adapter', () => {
 
 	it('delivers the presence leave of a departing member evicted at the presence cap', async () => {
 		vi.useFakeTimers();
+		_presenceRef.clear();
 		const cap = state.maxPresenceRef;
 		state.maxPresenceRef = 1;
 		try {
@@ -348,6 +353,128 @@ describe('room frames on a multi-worker adapter', () => {
 			state.maxPresenceRef = cap;
 			state.presenceRefWarnFired = false;
 			await vi.advanceTimersByTimeAsync(10_000);
+		}
+	});
+
+	it('evicting a grace-period entry runs the evicted room onLeave and tenant-scoped onOwnerChange, never the evicting room callbacks', async () => {
+		vi.useFakeTimers();
+		_presenceRef.clear();
+		const cap = state.maxPresenceRef;
+		state.maxPresenceRef = 1;
+		_setTenantResolver((u) => u?.org ?? null);
+		const roomALeaves = [];
+		const roomBLeaves = [];
+		const roomAOwnerChanges = [];
+		const roomBOwnerChanges = [];
+		try {
+			env = createTestEnv({ hooks: realtime({ subscribe: () => true }) });
+			env.register('rooms', {
+				roomA: live.room({
+					topic: (_ctx, id) => 'room-a:' + id,
+					topicArgs: 1,
+					init: async () => [],
+					presence: (ctx) => ({ name: ctx.user.id }),
+					owner: true,
+					onOwnerChange: (info) => roomAOwnerChanges.push(info),
+					onLeave: (ctx, topic) => roomALeaves.push({ user: ctx.user.id, tenantId: ctx.tenantId, topic })
+				}),
+				roomB: live.room({
+					topic: (_ctx, id) => 'room-b:' + id,
+					topicArgs: 1,
+					init: async () => [],
+					presence: (ctx) => ({ name: ctx.user.id }),
+					owner: true,
+					onOwnerChange: (info) => roomBOwnerChanges.push(info),
+					onLeave: (ctx, topic) => roomBLeaves.push({ user: ctx.user.id, tenantId: ctx.tenantId, topic })
+				})
+			});
+
+			const alice = env.connect({ id: 'alice', org: 'tenantA' });
+			alice.subscribe('rooms/roomA/__data', 'one');
+			await vi.advanceTimersByTimeAsync(10);
+			expect(roomAOwnerChanges).toEqual([{ topic: 'room-a:one', owner: 'alice', previous: null, reason: 'claimed' }]);
+
+			// Alice disconnects cleanly -> enters 5s grace period in _presenceRef.
+			alice.disconnect();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(roomALeaves).toEqual([]);
+
+			// Bob in Tenant B joins Room B at cap=1 -> evicts Alice's Room A grace entry.
+			const bob = env.connect({ id: 'bob', org: 'tenantB' });
+			bob.subscribe('rooms/roomB/__data', 'two');
+			await vi.advanceTimersByTimeAsync(10);
+
+			// Room A's own onLeave ran with Tenant A's ctx (never Room B's onLeave or Tenant B's ctx).
+			expect(roomBLeaves).toEqual([]);
+			expect(roomALeaves).toHaveLength(1);
+			expect(roomALeaves[0]).toMatchObject({ user: 'alice', tenantId: 'tenantA' });
+			expect(roomALeaves[0].topic).toContain('room-a:one');
+
+			// Room A's onOwnerChange received the stripped logical topic (never raw @t/tenantA/...).
+			expect(roomAOwnerChanges).toEqual([
+				{ topic: 'room-a:one', owner: 'alice', previous: null, reason: 'claimed' },
+				{ topic: 'room-a:one', owner: null, previous: 'alice', reason: 'vacated' }
+			]);
+			expect(roomBOwnerChanges).toEqual([
+				{ topic: 'room-b:two', owner: 'bob', previous: null, reason: 'claimed' }
+			]);
+		} finally {
+			_resetTenantResolver();
+			_presenceRef.clear();
+			_resetOwnerForTests();
+			state.maxPresenceRef = cap;
+			state.presenceRefWarnFired = false;
+			await vi.advanceTimersByTimeAsync(10_000);
+			vi.useRealTimers();
+		}
+	});
+
+	it('caps cursor-only publishers per socket and to 25% of maxPresenceRef while releasing slots on unsubscribe', async () => {
+		const cap = state.maxPresenceRef;
+		_presenceRef.clear();
+		try {
+			const cursorsOnly = live.multiplayer({
+				topic: (_ctx, id) => 'pad:' + id,
+				topicArgs: 1,
+				init: async () => [],
+				cursors: true
+			});
+
+			// 1. Per-socket cap (64) bounds distinct cursor-only rooms per connection (both move and reportViewport).
+			const published = [];
+			const platform = mockPlatform();
+			const floodWs = mockWs({ id: 'flood' });
+			const floodCtx = { user: { id: 'flood' }, ws: floodWs, platform, publish: (t) => published.push(t) };
+			for (let i = 0; i < 80; i++) {
+				if (i % 2 === 0) await cursorsOnly.__cursorMove(floodCtx, 'r-' + i, { x: 1, y: 2 });
+				else await cursorsOnly.__cursorReportViewport(floodCtx, 'r-' + i, { x: 0, y: 0, width: 100, height: 100 });
+			}
+			expect(published).toHaveLength(64);
+			expect(_presenceRef.cursorPublisherCount).toBe(64);
+
+			// 2. Releasing a room topic on unsubscribe frees the slot immediately so an SPA switching > 64 rooms is never locked out.
+			_releaseCursorPublisherTopic(floodWs, 'pad:r-0:cursors', platform);
+			await settle();
+			expect(_presenceRef.cursorPublisherCount).toBe(63);
+			await cursorsOnly.__cursorMove(floodCtx, 'r-next', { x: 3, y: 4 });
+			expect(published).toHaveLength(65);
+			expect(_presenceRef.cursorPublisherCount).toBe(64);
+
+			// 3. Global cursor-only share cap (25% of maxPresenceRef) prevents cursor floods from starving presence/owner rooms.
+			_presenceRef.clear();
+			state.maxPresenceRef = 12; // 25% share = 3 cursor-only refs, 9 reserved for presence/owner.
+			let admitted = 0;
+			for (let i = 0; i < 10; i++) {
+				const ctx = { user: { id: 'c' + i }, ws: mockWs({ id: 'c' + i }), platform, publish: () => { admitted++; } };
+				await cursorsOnly.__cursorMove(ctx, 'room-' + i, { x: i, y: i });
+			}
+			expect(admitted).toBe(3);
+			expect(_presenceRef.cursorPublisherCount).toBe(3);
+			expect(_presenceRef.size).toBe(3);
+		} finally {
+			_presenceRef.clear();
+			state.maxPresenceRef = cap;
+			state.presenceRefWarnFired = false;
 		}
 	});
 });

@@ -19,6 +19,8 @@ const _adapterMayHold = /** @type {{ mayHoldAfterClose?: (ctx: { code?: number, 
 ).mayHoldAfterClose;
 const _CURSOR_CONTROL_PREFIX = '\0cursors:';
 const _cursorControlTopic = topic => _CURSOR_CONTROL_PREFIX + topic;
+/** Maximum distinct cursor-only topics a single WebSocket may track in `_presenceRef`. */
+const _MAX_CURSOR_PUBLISHERS_PER_SOCKET = 64;
 
 async function _presenceIdentityActive(platform, topic, key, includeOwner = false) {
 	const ref = _presenceRef.get(topic + '\0' + key);
@@ -93,11 +95,20 @@ function _trackCursorPublisherSlow(ctx, topic, key) {
 	if (held && held.cursorKey === key && !held.gone) {
 		return held.joining ? held.joining.then(() => !held.gone && slots.get(topic) === held && !_cursorClosedWs.has(ws)) : true;
 	}
+	if (slots && !held && slots.size >= _MAX_CURSOR_PUBLISHERS_PER_SOCKET) {
+		for (const [t, r] of slots) {
+			if (r.gone) slots.delete(t);
+		}
+		if (slots.size >= _MAX_CURSOR_PUBLISHERS_PER_SOCKET) return false;
+	}
 	const controlTopic = _cursorControlTopic(topic), refKey = controlTopic + '\0' + key;
 	let ref = _presenceRef.get(refKey);
 	if (ref?.erasure) return false;
 	if (ref?.leaving) return ref.leaving.then(() => _trackCursorPublisher(ctx, topic, key));
-	if (!ref && _presenceRef.size >= state.maxPresenceRef) return false;
+	// Reserve at least 75% of `_presenceRef` for presence/ownership rooms when
+	// the cap allows partitioning, so cursor-only floods cannot starve them.
+	const maxCursorRefs = state.maxPresenceRef >= 4 ? Math.floor(state.maxPresenceRef / 4) : state.maxPresenceRef;
+	if (!ref && (_presenceRef.size >= state.maxPresenceRef || _presenceRef.cursorPublisherCount >= maxCursorRefs)) return false;
 	if (!slots) { slots = new Map(); _cursorPublishers.set(ws, slots); }
 	if (held) _releaseCursorPublisher(ctx.platform, topic, held);
 	if (ref) {
@@ -110,6 +121,23 @@ function _trackCursorPublisherSlow(ctx, topic, key) {
 	}
 	slots.set(topic, ref);
 	return ref.joining ? ref.joining.then(() => !ref.gone && slots.get(topic) === ref && !_cursorClosedWs.has(ws)) : true;
+}
+
+/** Release a cursor-only publisher slot when a socket unsubscribes from its last room topic. */
+export function _releaseCursorPublisherTopic(ws, topic, platform) {
+	const slots = ws && _cursorPublishers.get(ws);
+	if (!slots) return;
+	const base = topic.endsWith(':cursors') ? topic.slice(0, -8) : topic;
+	const held = slots.get(base);
+	if (!held) return;
+	if (typeof ws.isSubscribed === 'function') {
+		try {
+			if (ws.isSubscribed(base) || ws.isSubscribed(base + ':cursors')) return;
+		} catch { /* closing native handle */ }
+	}
+	slots.delete(base);
+	if (slots.size === 0) _cursorPublishers.delete(ws);
+	_releaseCursorPublisher(platform, base, held, false);
 }
 
 /** Record close semantics before any room membership callback starts to drain. */
@@ -360,6 +388,7 @@ export function _retirePresenceRef(refKey, ref, release) {
 	ref.cursorKey = null;
 	ref.cursorTopic = null;
 	ref.count = 0;
+	ref.retire = null;
 	if (ref.timer) { clearTimer(ref.timer); ref.timer = null; }
 	ref.leaving = Promise.resolve().then(async () => {
 		if (ref.joining) await ref.joining;
@@ -395,6 +424,7 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 		const topic = cursorPublisher ? storageTopic.slice(_CURSOR_CONTROL_PREFIX.length) : storageTopic;
 		if (!_topicInTenant(tenantId, topic)) continue;
 		if (ref.timer) { clearTimer(ref.timer); ref.timer = null; }
+		ref.retire = null;
 		ref.gone = true;
 		ref.count = 0;
 		ref.data = null;

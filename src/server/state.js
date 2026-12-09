@@ -280,22 +280,31 @@ export const _lazyQueue = [];
  *    lookup. Re-inserting the same entry clears it.
  *  - `leaving` / `erasure`: departed refs retain only cleanup ownership until
  *    release settles or strict erasure confirms; their data is scrubbed.
- * @type {Map<string, { count: number, timer: ReturnType<typeof setTimeout> | null, data: any, platform?: any, cursors?: boolean, cursorKey?: string | null, cursorTopic?: string | null, cursorPublisher?: boolean, joining?: Promise<void> | null, gone?: boolean, leaving?: Promise<void>, erasure?: { presenceDone: boolean, ownerDone: boolean, ownerUnconfirmed: boolean, pending: Promise<void> | null } }>}
+ * @type {Map<string, { count: number, timer: ReturnType<typeof setTimeout> | null, data: any, platform?: any, cursors?: boolean, cursorKey?: string | null, cursorTopic?: string | null, cursorPublisher?: boolean, joining?: Promise<void> | null, gone?: boolean, leaving?: Promise<void>, retire?: (() => Promise<void>) | null, erasure?: { presenceDone: boolean, ownerDone: boolean, ownerUnconfirmed: boolean, pending: Promise<void> | null } }> & { cursorPublisherCount: number }}
  */
 export const _presenceRef = new (class PresenceRefs extends Map {
+	cursorPublisherCount = 0;
 	set(key, ref) {
 		const prev = super.get(key);
-		if (prev && prev !== ref) prev.gone = true;
+		if (prev && prev !== ref) {
+			prev.gone = true;
+			if (prev.cursorPublisher) this.cursorPublisherCount--;
+		}
+		if (ref && ref !== prev && ref.cursorPublisher) this.cursorPublisherCount++;
 		if (ref) ref.gone = false;
 		return super.set(key, ref);
 	}
 	delete(key) {
 		const ref = super.get(key);
-		if (ref) ref.gone = true;
+		if (ref) {
+			ref.gone = true;
+			if (ref.cursorPublisher) this.cursorPublisherCount--;
+		}
 		return super.delete(key);
 	}
 	clear() {
 		for (const ref of super.values()) if (ref) ref.gone = true;
+		this.cursorPublisherCount = 0;
 		super.clear();
 	}
 })();

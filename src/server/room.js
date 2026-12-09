@@ -1,5 +1,5 @@
 // @ts-check
-import { UNSEQUENCED } from './publish-helpers.js';
+import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { live, realtime } from '../server.js';
 import { wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { _runGuard } from './dispatch.js';
@@ -441,6 +441,7 @@ export const _roomRegister = function room(config) {
 				if (ref && ref.leaving) { await ref.leaving; continue; }
 				if (ref) {
 					if (ref.timer) { clearTimer(ref.timer); ref.timer = null; }
+					ref.retire = null;
 					ref.count++;
 					rememberMember(ctx, ref);
 					_presenceRef.delete(refKey);
@@ -453,31 +454,34 @@ export const _roomRegister = function room(config) {
 				for (const [k, r] of _presenceRef) {
 					if (r.erasure || (!r.timer && !r.leaving)) continue;
 					if (r.cursorPublisher) {
-						await _retireCursorPublisher(k, r, ctx.platform);
+						await _retireCursorPublisher(k, r, r.platform || ctx.platform).catch(() => {});
 						retired = true;
 						break;
 					}
+					if (typeof r.retire === 'function') {
+						await r.retire().catch(() => {});
+						retired = true;
+						break;
+					}
+					if (r.leaving) {
+						await r.leaving.catch(() => {});
+						retired = true;
+						break;
+					}
+					// Fallback only for synthetic test entries that never armed a
+					// room-scoped retire closure: never invoke the evicting room's
+					// onLeave or tenant-scoped owner hooks on another room's entry.
 					const [t, u] = k.split('\0');
 					const hadPresence = r.data != null;
-					// Keep the ref discoverable while Redis is in flight. Another
-					// admission may share this departure; both recheck afterwards.
+					const plat = r.platform || ctx.platform;
 					await _retirePresenceRef(k, r, () => {
 						const pending = [];
 						let clusterLast = true;
-						// The successor is named before the roster drops the departed
-						// owner (see releaseIdentity below).
-						const succession = _ownerOnLeave(ctx.platform, t, u).then((change) => {
-						if (change) _publishOwnerChange(ctx, t, change);
-						}).catch(() => {});
-						pending.push(succession);
-						if (hadPresence || r.cursors) pending.push(Promise.all([_clusterPresenceRelease(ctx.platform, t, u), succession]).then(([res]) => {
+						if (hadPresence || r.cursors) pending.push(_clusterPresenceRelease(plat, t, u).then((res) => {
 							clusterLast = res.isLast;
-							if (res.isLast) {
-								if (hadPresence) ctx._publishWire(t + ':presence', 'leave', { key: u }, UNSEQUENCED);
-							}
+							if (res.isLast && hadPresence) _platformPublish(plat, t + ':presence', 'leave', { key: u }, UNSEQUENCED);
 						}).catch(() => {}));
-						if (onLeave) Promise.resolve().then(() => onLeave(ctx, t)).catch(() => {});
-						return Promise.all(pending).then(() => clusterLast ? _removeCursorIfDeparted(ctx.platform, t, u, ctx._publishWire) : undefined);
+						return Promise.all(pending).then(() => clusterLast ? _removeCursorIfDeparted(plat, t, u) : undefined);
 					});
 					retired = true;
 					break;
@@ -627,8 +631,10 @@ export const _roomRegister = function room(config) {
 				return;
 			}
 
+			const retire = () => _retirePresenceRef(refKey, ref, releaseIdentity);
+			ref.retire = retire;
 			ref.timer = setTimer(() => {
-				_retirePresenceRef(refKey, ref, releaseIdentity);
+				retire().catch(() => {});
 			}, 5000);
 		} : undefined
 	});
