@@ -249,7 +249,7 @@ class SharedDoc {
 		} else if (kind === 'array') {
 			const holder = mirror ?? _createOutsideReaction(() => {
 				const h = new ListMirror();
-				h.value.push(...facet.toArray());
+				h.value = facet.toArray();
 				return h;
 			});
 			if (mirror) {
@@ -262,8 +262,11 @@ class SharedDoc {
 				for (const step of delta) {
 					if (step.retain) i += step.retain;
 					else if (step.insert) {
-						arr.splice(i, 0, ...step.insert);
-						i += step.insert.length;
+						const items = step.insert;
+						if (!items.length) continue;
+						// Shift the suffix once, then fill the gap without a variadic call.
+						for (let j = arr.length - 1; j >= i; j--) arr[j + items.length] = arr[j];
+						for (const item of items) arr[i++] = item;
 					} else if (step.delete) {
 						arr.splice(i, step.delete);
 					}

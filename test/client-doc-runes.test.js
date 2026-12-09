@@ -12,7 +12,9 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'fs';
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
+import { parse } from 'acorn';
 import { compileModule } from 'svelte/compiler';
+import { createCrdtChannel } from 'svelte-adapter-uws/plugins/crdt/channel';
 
 const SHIPPED_RUNE_PATH = resolve(import.meta.dirname, '../src/client-doc.svelte.js');
 // `svelte/reactivity` has no `node` condition, so under node it resolves to the
@@ -225,6 +227,53 @@ describe('document runes: reactions that build what they read', () => {
 		lengths.stop();
 		sizes.stop();
 		handle.destroy();
+	});
+
+	it('keeps mirror calls independent of the number of items in a facet update', () => {
+		const ast = parse(readFileSync(SHIPPED_RUNE_PATH, 'utf8'), { ecmaVersion: 'latest', sourceType: 'module' });
+		const shared = ast.body.find(node => node.type === 'ClassDeclaration' && node.id.name === 'SharedDoc');
+		const mirror = shared.body.body.find(method => method.key.name === 'mirror');
+		const inspect = (node) => {
+			if (node.type === 'CallExpression') {
+				expect(node.arguments.some(arg => arg.type === 'SpreadElement')).toBe(false);
+			}
+			for (const child of Object.values(node)) {
+				if (Array.isArray(child)) child.forEach(inspect);
+				else if (child?.type) inspect(child);
+			}
+		};
+		inspect(mirror.value);
+	});
+
+	it('keeps a held array and its index observers in sync across bulk edits', async () => {
+		const { doc, probe } = await loadRunes();
+		const channel = createCrdtChannel({
+			reconcileIntervalMs: 0,
+			transport: { sendUpdate() {}, async sync() { throw new Error('test channel is offline'); } }
+		});
+		const handle = doc._acquireDoc('probe:bulk', 'array', () => channel);
+		const facet = channel.array();
+		const count = 512;
+		channel.transact(() => {
+			for (let i = 0; i < count; i++) facet.push(i);
+		});
+		const held = handle.toArray();
+		const first = probe.watchDerived(() => handle.at(1));
+		try {
+			await flush();
+			expect(held.length).toBe(count);
+			expect(first.log).toEqual([1]);
+			channel.transact(() => {
+				facet.delete(1, 2);
+				for (let i = 0; i < count; i++) facet.insert(1 + i, -i - 1);
+			});
+			await flush();
+			expect(handle.toArray()).toBe(held);
+			expect(first.log).toEqual([1, -1]);
+			expect(Array.from(held)).toEqual(facet.toArray());
+			expect(held[count]).toBe(-count);
+			expect(held[count + 1]).toBe(3);
+		} finally { first.stop(); handle.destroy(); }
 	});
 
 	it('a reaction that acquires the document itself tracks the lifecycle fields', async () => {
