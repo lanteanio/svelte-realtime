@@ -7,7 +7,9 @@ form. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md
 
 ## Local setup
 
-Use Node 22 or newer and npm. Clone the repository, run `npm ci`, and run
+Use npm and a Node version from the [CI runtime matrix](docs/ci-support.md).
+Vitest 5 requires Node `^22.12.0 || ^24.0.0 || >=26.0.0`.
+Clone the repository, run `npm ci`, and run
 `npm run check`. The package ships source directly; there is no root build step.
 `npm test` runs the checks first, then the unit suite.
 `npm run check:publish` packs the package and checks every public export with
