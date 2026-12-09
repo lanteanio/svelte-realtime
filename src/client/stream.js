@@ -560,6 +560,17 @@ export function __stream(path, options, isDynamic) {
 				_streamOverflow.set(cacheKey, { store, refCount: 0 });
 			}
 
+			function releaseCacheRef() {
+				const mainEntry = _streamCache.get(cacheKey);
+				if (mainEntry && mainEntry.store === store && --mainEntry.refCount <= 0) {
+					_evictable.add(cacheKey);
+				}
+				const overflowEntry = _streamOverflow.get(cacheKey);
+				if (overflowEntry && overflowEntry.store === store && --overflowEntry.refCount <= 0) {
+					_streamOverflow.delete(cacheKey);
+				}
+			}
+
 			store.subscribe = function cachedSubscribe(fn) {
 				const mainEntry = _streamCache.get(cacheKey);
 				if (mainEntry && mainEntry.store === store) {
@@ -569,20 +580,19 @@ export function __stream(path, options, isDynamic) {
 				const overflowEntry = _streamOverflow.get(cacheKey);
 				if (overflowEntry && overflowEntry.store === store) overflowEntry.refCount++;
 
-				let unsub = rawSubscribe(fn);
+				let unsub;
+				try {
+					unsub = rawSubscribe(fn);
+				} catch (err) {
+					releaseCacheRef();
+					throw err;
+				}
 				return () => {
 					if (!unsub) return;
 					const release = unsub;
 					unsub = null;
 					release();
-					const mainEntry = _streamCache.get(cacheKey);
-					if (mainEntry && mainEntry.store === store && --mainEntry.refCount <= 0) {
-						_evictable.add(cacheKey);
-					}
-					const overflowEntry = _streamOverflow.get(cacheKey);
-					if (overflowEntry && overflowEntry.store === store && --overflowEntry.refCount <= 0) {
-						_streamOverflow.delete(cacheKey);
-					}
+					releaseCacheRef();
 				};
 			};
 
@@ -3062,9 +3072,22 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 			}
 
-			let unsub = store.subscribe(fn);
+			// Svelte registers its callback before delivering the current value.
+			// Acquire the unsubscribe handle before calling application code.
+			let initialValue;
+			let notify = value => { initialValue = value; };
+			let unsub = store.subscribe(value => notify(value));
+			notify = fn;
+			try {
+				fn(initialValue);
+			} catch (err) {
+				unsubscribe();
+				throw err;
+			}
+			initialValue = undefined;
+			return unsubscribe;
 
-			return () => {
+			function unsubscribe() {
 				if (!unsub) return;
 				const release = unsub;
 				unsub = null;
@@ -3115,7 +3138,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 					});
 				}
-			};
+			}
 		},
 
 		/**

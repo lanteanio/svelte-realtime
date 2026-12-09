@@ -288,6 +288,61 @@ describe('__rpc()', () => {
 
 // - __stream -----------------------------------------------------------------
 
+describe('initial stream notifications with Svelte stores', () => {
+	beforeEach(async () => {
+		vi.doUnmock('svelte/store');
+		vi.resetModules();
+		({ __stream, quiescent } = await import('../src/client.js'));
+	});
+
+	it('releases the stream when its first subscriber throws during setup', async () => {
+		const store = __stream('feed/current', { merge: 'set' });
+		const failure = new Error('reader failed');
+		const reader = vi.fn(() => { throw failure; });
+		const settled = [];
+		const stopQuiescent = quiescent.subscribe(value => settled.push(value));
+		expect(() => store.subscribe(reader)).toThrow(failure);
+		await flush();
+		expect(sendQueuedFn).not.toHaveBeenCalled();
+		expect(settled.at(-1)).toBe(true);
+		const listeners = statusCallbacks.size;
+		const seen = [];
+		const stop = store.subscribe(value => seen.push(value));
+		await flush();
+		const request = sendQueuedFn.mock.calls[0][0];
+		simulateRpcResponse(request.id, { ok: true, data: 'loaded', topic: 'feed', merge: 'set' });
+		expect(seen).toEqual([undefined, 'loaded']);
+		expect(reader).toHaveBeenCalledTimes(1);
+		expect(statusCallbacks.size).toBe(listeners + 1);
+		stop();
+		await flush();
+		expect(statusCallbacks.size).toBe(listeners);
+		expect(topicCallbacks.has('feed')).toBe(false);
+		stopQuiescent();
+	});
+
+	it('preserves a reader added inside a throwing initial callback', async () => {
+		const store = __stream('feed/shared', { merge: 'set' });
+		const seen = [];
+		let stop;
+		const failure = new Error('reader failed');
+		const reader = vi.fn(() => {
+			stop = store.subscribe(value => seen.push(value));
+			throw failure;
+		});
+		expect(() => store.subscribe(reader)).toThrow(failure);
+		await flush();
+		const request = sendQueuedFn.mock.calls[0][0];
+		simulateRpcResponse(request.id, { ok: true, data: 'loaded', topic: 'shared', merge: 'set' });
+		simulateTopicMessage('shared', { event: 'set', data: 'live' });
+		expect(seen).toEqual([undefined, 'loaded', 'live']);
+		expect(reader).toHaveBeenCalledTimes(1);
+		stop();
+		await flush();
+		expect(topicCallbacks.has('shared')).toBe(false);
+	});
+});
+
 describe('__stream()', () => {
 	it('resolves with full response (topic + data) for stream requests', async () => {
 		const store = __stream('chat/messages', { merge: 'crud', key: 'id' });
@@ -2893,6 +2948,14 @@ describe('__stream() dynamic topics', () => {
 		const store1 = factory('room-1');
 		const store2 = factory('room-1');
 		expect(store1).toBe(store2);
+	});
+
+	it('makes a cached stream evictable when its initial subscriber throws', () => {
+		const factory = __stream('rooms/feed', { merge: 'set' }, true);
+		const first = factory('first');
+		expect(() => first.subscribe(() => { throw new Error('reader failed'); })).toThrow('reader failed');
+		for (let i = 0; i < 1000; i++) factory(i);
+		expect(factory('first')).not.toBe(first);
 	});
 
 	it('sends args in the stream request', async () => {
