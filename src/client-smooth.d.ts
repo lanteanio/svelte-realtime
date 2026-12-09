@@ -1,5 +1,12 @@
 import type { Readable } from 'svelte/store';
 
+export interface SmoothCenterOptions {
+	/** Minimum Euclidean distance from the last transmitted center, in world units. Defaults to zero. */
+	minDelta?: number;
+	/** Minimum interval between sends. The latest eligible center is delivered at the trailing edge. Defaults to zero. */
+	minIntervalMs?: number;
+}
+
 /** One discrete event delivered to a {@link SmoothEntity.onEvent} handler. */
 export interface SmoothEvent<Data = any> {
 	/** The event type passed to `ctx.emitEvent(type, ...)`. */
@@ -59,7 +66,7 @@ export const SMOOTH_FRESHNESS: unique symbol;
  * Requires Svelte 5 (the view is a rune class).
  */
 export class SmoothEntity<State = any, Command = any> {
-	constructor(channel: any, status?: Readable<string>, reportCenter?: (center: { x: number; y: number } | null) => void);
+	constructor(channel: any, status?: Readable<string>, reportCenter?: (center: { x: number; y: number } | null) => void, center?: SmoothCenterOptions);
 	/** The rendered local state: predicted, with corrections eased in. */
 	readonly local: State;
 	/** Remote entities, keyed by entity key, positions interpolated. Each

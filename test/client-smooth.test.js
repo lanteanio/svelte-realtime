@@ -8,7 +8,7 @@
 // single-consumer onFrame/onOverflow/onEvent the rune wires in its constructor,
 // and the test fires the captured onEvent callback to simulate delivery.
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'fs';
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
@@ -37,7 +37,7 @@ async function loadSmoothEntity() {
 	const source = readFileSync(SHIPPED_RUNE_PATH, 'utf8');
 	const { js } = compileModule(source, { filename: 'client-smooth.svelte.js', generate: 'client' });
 	const out = resolve(probeDir, 'client-smooth.js');
-	writeFileSync(out, js.code);
+	writeFileSync(out, js.code.replace("'./client-runtime.js'", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/client-runtime.js')).href)));
 
 	const mod = await import(pathToFileURL(out).href + '?t=' + ++runeProbeCounter);
 	return mod.SmoothEntity;
@@ -136,6 +136,22 @@ describe('SmoothEntity onEvent fan-out', () => {
 		view.destroy();
 	});
 
+	it('preserves the current fan-out when handlers change during delivery', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		const ch = mockChannel();
+		const view = new SmoothEntity(ch, statusStore);
+		const calls = [];
+		const add = () => calls.push('new');
+		const remove = () => calls.push('old');
+		view.onEvent(() => { calls.push('first'); stop(); view.onEvent(add); });
+		const stop = view.onEvent(remove);
+		view.onEvent(remove);
+		ch.fire({});
+		ch.fire({});
+		expect(calls).toEqual(['first', 'old', 'first', 'new']);
+		view.destroy();
+	});
+
 	it('destroy() detaches all subscribers and releases the channel', async () => {
 		const SmoothEntity = await loadSmoothEntity();
 		const ch = mockChannel();
@@ -175,6 +191,86 @@ describe('SmoothEntity reportCenter / clearCenter', () => {
 		view.reportCenter(11, 20); // after a clear, the prior center sends again
 
 		expect(reports).toEqual([{ x: 10, y: 20 }, { x: 11, y: 20 }, null, { x: 11, y: 20 }]);
+	});
+
+	it('compares distance with the last sent center and transmits the latest eligible point per interval', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		vi.useFakeTimers();
+		const reports = [];
+		const view = new SmoothEntity(mockChannel(), statusStore, point => reports.push(point), { minDelta: 5, minIntervalMs: 100 });
+		try {
+			view.reportCenter(0, 0);
+			view.reportCenter(8, 0);
+			view.reportCenter(0, 1);
+			vi.advanceTimersByTime(100);
+			expect(reports).toEqual([{ x: 0, y: 0 }]);
+			view.reportCenter(2, 2);
+			view.reportCenter(3, 4);
+			view.reportCenter(18, 19);
+			view.reportCenter(9, 12);
+			vi.advanceTimersByTime(99);
+			expect(reports).toEqual([{ x: 0, y: 0 }, { x: 3, y: 4 }]);
+			vi.advanceTimersByTime(1);
+			expect(reports.at(-1)).toEqual({ x: 9, y: 12 });
+			vi.advanceTimersByTime(500);
+			expect(reports).toHaveLength(3);
+		} finally { view.destroy(); vi.useRealTimers(); }
+	});
+
+	it('reconnects with the latest center and cancels trailing sends on clear and destroy', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		vi.useFakeTimers();
+		const ch = mockChannel();
+		const reports = [];
+		let emit;
+		const status = { subscribe(fn) { emit = fn; fn('open'); return () => {}; } };
+		const view = new SmoothEntity(ch, status, point => reports.push(point), { minIntervalMs: 50 });
+		try {
+			view.reportCenter(1, 0);
+			view.reportCenter(2, 0);
+			emit('disconnected');
+			view.reportCenter(3, 0);
+			vi.advanceTimersByTime(100);
+			emit('open');
+			view.reportCenter(4, 0);
+			expect(reports).toEqual([{ x: 1, y: 0 }]);
+			ch.frame({}, new Map());
+			view.reportCenter(5, 0);
+			view.clearCenter();
+			vi.advanceTimersByTime(100);
+			expect(reports).toEqual([{ x: 1, y: 0 }, { x: 4, y: 0 }, null]);
+			view.reportCenter(6, 0);
+			view.reportCenter(7, 0);
+			view.destroy();
+			vi.advanceTimersByTime(100);
+			expect(reports.at(-1)).toEqual({ x: 6, y: 0 });
+		} finally { vi.useRealTimers(); }
+	});
+
+	it('delivers a trailing report after a suspended socket resumes', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		vi.useFakeTimers();
+		const reports = [];
+		let emit;
+		const status = { subscribe(fn) { emit = fn; fn('open'); return () => {}; } };
+		const view = new SmoothEntity(mockChannel(), status, point => reports.push(point), { minIntervalMs: 40 });
+		try {
+			view.reportCenter(1, 0);
+			view.reportCenter(2, 0);
+			emit('suspended');
+			vi.advanceTimersByTime(40);
+			expect(reports).toEqual([{ x: 1, y: 0 }]);
+			emit('open');
+			vi.advanceTimersByTime(40);
+			expect(reports).toEqual([{ x: 1, y: 0 }, { x: 2, y: 0 }]);
+		} finally { view.destroy(); vi.useRealTimers(); }
+	});
+
+	it('rejects invalid center reporting distances and timer intervals', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		for (const center of [{ minDelta: -1 }, { minDelta: Infinity }, { minIntervalMs: 0.1 }, { minIntervalMs: 2147483648 }]) {
+			expect(() => new SmoothEntity(mockChannel(), statusStore, () => {}, center)).toThrow(RangeError);
+		}
 	});
 
 	it('is inert when the topic has no interest (no report fn wired)', async () => {

@@ -1,4 +1,5 @@
 // @ts-check
+import { clearTimer, setTimer } from './client-runtime.js';
 import { _setSmoothDegraded } from './client/health.js';
 import { _devtoolsSmoothRegister } from './client/devtools-instrument.js';
 
@@ -57,10 +58,15 @@ export class SmoothEntity {
 	#stalled = $state(false);
 	#unsubs = [];
 	#healthFlagged = false;
-	#eventHandlers = new Set();
+	#eventHandlers = [];
 	#reportCenter;
 	#lastCenterX;
 	#lastCenterY;
+	#sentCenterX;
+	#sentCenterY;
+	#minDelta;
+	#minIntervalMs;
+	#centerTimer = null;
 	#pendingCenterResend = false;
 
 	/**
@@ -72,8 +78,15 @@ export class SmoothEntity {
 	 *   sends an area-of-interest center to the server (the generated factory
 	 *   wires it to the topic's `smooth-center` RPC); absent on a topic without
 	 *   `interest`, where `reportCenter`/`clearCenter` are inert.
+	 * @param {{ minDelta?: number, minIntervalMs?: number }} [center]
 	 */
-	constructor(channel, status, reportCenter) {
+	constructor(channel, status, reportCenter, center) {
+		this.#minDelta = center?.minDelta ?? 0;
+		this.#minIntervalMs = center?.minIntervalMs ?? 0;
+		if (!Number.isFinite(this.#minDelta) || this.#minDelta < 0) throw new RangeError('center.minDelta must be finite and non-negative');
+		if (!Number.isInteger(this.#minIntervalMs) || this.#minIntervalMs < 0 || this.#minIntervalMs > 2147483647) {
+			throw new RangeError('center.minIntervalMs must be an integer between 0 and 2147483647');
+		}
 		this.#channel = channel;
 		this.#reportCenter = typeof reportCenter === 'function' ? reportCenter : null;
 		this.#local = channel.predicted;
@@ -86,9 +99,9 @@ export class SmoothEntity {
 			// de-dupe would mask an identical re-report). Done on the first frame after
 			// the (re)connect - frame delivery means the resync has landed, so the
 			// re-report reaches a live record rather than racing it.
-			if (this.#pendingCenterResend && this.#reportCenter !== null && this.#lastCenterX !== undefined) {
+			if (this.#pendingCenterResend && this.#status === 'open') {
 				this.#pendingCenterResend = false;
-				this.#reportCenter({ x: this.#lastCenterX, y: this.#lastCenterY });
+				this.#flushCenter(true);
 			}
 		});
 		channel.onOverflow((overflowed) => {
@@ -106,11 +119,11 @@ export class SmoothEntity {
 			});
 		}
 		// The channel delivers events to a single consumer; this view owns that
-		// consumer and fans out to its subscribers. Snapshot per fire so a
+		// consumer and fans out to its subscribers. Registration replaces the list so a
 		// handler that (un)subscribes mid-dispatch does not perturb it.
 		channel.onEvent((e) => {
-			const handlers = [...this.#eventHandlers];
-			for (let i = 0; i < handlers.length; i++) handlers[i](e);
+			const handlers = this.#eventHandlers;
+			for (const handler of handlers) handler(e);
 		});
 		if (status) {
 			this.#unsubs.push(status.subscribe((s) => {
@@ -122,15 +135,14 @@ export class SmoothEntity {
 				// refocus is excluded: the socket survived, so the server never reset
 				// interest (mirrors the adapter's soft resume) - re-sending would be a
 				// redundant RPC on every tab switch.
-				if (
-					s === 'open' &&
-					this.#status !== 'open' &&
-					this.#status !== 'suspended' &&
-					this.#lastCenterX !== undefined
-				) {
-					this.#pendingCenterResend = true;
+				const refocused = s === 'open' && this.#status === 'suspended';
+				if ((s !== 'open' && s !== 'suspended') ||
+					(s === 'open' && this.#status !== 'open' && this.#status !== 'suspended')) {
+					this.#cancelCenterTimer();
+					this.#pendingCenterResend = this.#lastCenterX !== undefined;
 				}
 				this.#status = s;
+				if (refocused && !this.#pendingCenterResend && this.#centerTimer === null) this.#flushCenter(false);
 			}));
 		}
 		// Expose this channel's telemetry to the devtools "smooth" tab (dev only -
@@ -249,9 +261,32 @@ export class SmoothEntity {
 	reportCenter(x, y) {
 		if (this.#reportCenter === null) return;
 		if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return;
-		if (x === this.#lastCenterX && y === this.#lastCenterY) return;
 		this.#lastCenterX = x;
 		this.#lastCenterY = y;
+		if (this.#centerTimer === null && !this.#pendingCenterResend) this.#flushCenter(false);
+	}
+
+	#cancelCenterTimer() {
+		if (this.#centerTimer !== null) clearTimer(this.#centerTimer);
+		this.#centerTimer = null;
+	}
+
+	#flushCenter(force) {
+		const x = this.#lastCenterX;
+		const y = this.#lastCenterY;
+		if (this.#reportCenter === null || x === undefined || (this.#status !== 'open' && this.#status !== 'idle')) return;
+		if (!force && this.#sentCenterX !== undefined) {
+			if (x === this.#sentCenterX && y === this.#sentCenterY) return;
+			if (this.#minDelta && Math.hypot(x - this.#sentCenterX, y - this.#sentCenterY) < this.#minDelta) return;
+		}
+		this.#sentCenterX = x;
+		this.#sentCenterY = y;
+		if (this.#minIntervalMs) {
+			this.#centerTimer = setTimer(() => {
+				this.#centerTimer = null;
+				this.#flushCenter(false);
+			}, this.#minIntervalMs);
+		}
 		this.#reportCenter({ x, y });
 	}
 
@@ -259,6 +294,10 @@ export class SmoothEntity {
 	clearCenter() {
 		if (this.#reportCenter === null) return;
 		if (this.#lastCenterX === undefined && this.#lastCenterY === undefined) return; // already cleared
+		this.#cancelCenterTimer();
+		this.#pendingCenterResend = false;
+		this.#sentCenterX = undefined;
+		this.#sentCenterY = undefined;
 		this.#lastCenterX = undefined;
 		this.#lastCenterY = undefined;
 		this.#reportCenter(null);
@@ -276,8 +315,8 @@ export class SmoothEntity {
 	 * @returns {() => void}
 	 */
 	onEvent(handler) {
-		this.#eventHandlers.add(handler);
-		return () => this.#eventHandlers.delete(handler);
+		if (!this.#eventHandlers.includes(handler)) this.#eventHandlers = [...this.#eventHandlers, handler];
+		return () => { this.#eventHandlers = this.#eventHandlers.filter(current => current !== handler); };
 	}
 
 	destroy() {
@@ -287,7 +326,10 @@ export class SmoothEntity {
 			this.#healthFlagged = false;
 			_setSmoothDegraded(false);
 		}
-		this.#eventHandlers.clear();
+		this.#eventHandlers = [];
+		this.#cancelCenterTimer();
+		this.#pendingCenterResend = false;
+		this.#reportCenter = null;
 		this.#channel.destroy();
 	}
 }
