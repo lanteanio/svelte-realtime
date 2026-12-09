@@ -3025,24 +3025,16 @@ describe('batch()', () => {
 		await expect(promise).rejects.toThrow('oops');
 	});
 
-	it('passes sequential flag to server', async () => {
+	it.each([false, true])('sends the sequential flag only when requested (%s)', async (sequential) => {
 		const a = __rpc('seq/a');
 		const b = __rpc('seq/b');
-
-		batch(() => [a(), b()], { sequential: true });
-
+		const promise = batch(() => [a(), b()], sequential ? { sequential: true } : undefined);
 		const sent = sendQueuedFn.mock.calls[0][0];
-		expect(sent.sequential).toBe(true);
-	});
-
-	it('omits sequential flag when not requested', async () => {
-		const a = __rpc('noseq/a');
-		const b = __rpc('noseq/b');
-
-		batch(() => [a(), b()]);
-
-		const sent = sendQueuedFn.mock.calls[0][0];
-		expect(sent.sequential).toBeUndefined();
+		expect(sent.sequential).toBe(sequential || undefined);
+		simulateTopicMessage('__rpc', {
+			event: '__batch', data: { batch: sent.batch.map(({ id }) => ({ id, ok: true, data: id })) }
+		});
+		expect(await promise).toEqual(sent.batch.map(call => call.id));
 	});
 
 	it('returns empty array for empty batch', async () => {
@@ -4619,7 +4611,7 @@ describe('batch() devtools instrumentation', () => {
 });
 
 describe('batch() cleanup on throw (Bug #5 fix)', () => {
-	it('cleans up if fn() throws synchronously', () => {
+	it('cleans up if fn() throws synchronously', async () => {
 		expect(() => {
 			batch(() => { throw new Error('sync boom'); });
 		}).toThrow('sync boom');
@@ -4627,7 +4619,10 @@ describe('batch() cleanup on throw (Bug #5 fix)', () => {
 		// Subsequent batch should work fine (no leftover state)
 		const fn = __rpc('batch/ok2');
 		const promise = batch(() => [fn()]);
-		expect(sendQueuedFn).toHaveBeenCalled();
+		const sent = sendQueuedFn.mock.lastCall[0];
+		expect(sent.rpc).toBe('batch/ok2');
+		simulateRpcResponse(sent.id, { ok: true, data: 'ok' });
+		expect(await promise).toEqual(['ok']);
 	});
 });
 
