@@ -113,9 +113,143 @@ describe('plain RPC frames to stream paths', () => {
 
 	it('a fire-and-forget frame to a stream path never runs the loader', async () => {
 		const conn = rawConn(env, mallory);
+		const authConn = rawConn(env, alice);
 		send(conn, env, { rpc: 'vault/byAccess', args: [] });
+		send(conn, env, { rpc: 'vault/byAccess', args: [], stream: true });
+		send(authConn, env, { rpc: 'vault/byAccess', args: [] });
+		send(authConn, env, { rpc: 'vault/byAccess', args: [], stream: true });
 		await settle();
 		expect(loads).toBe(0);
+		expect(conn.topics.size).toBe(0);
+		expect(authConn.topics.size).toBe(0);
+	});
+
+	it('refuses non-stream and non-boolean stream RPC invocations on hooks.ws-guarded and wrapped live.stream endpoints', async () => {
+		const subHookCalls = [];
+		const hookedEnv = createTestEnv({
+			hooks: {
+				subscribe: (_ws, topic) => {
+					subHookCalls.push(topic);
+					return false;
+				}
+			}
+		});
+		let hookLoads = 0;
+		const makeLoader = () => async () => { hookLoads++; return [{ id: 1, secret: 'tenant-data' }]; };
+		const cb = { isOpen: () => false, success: () => {}, failure: () => {} };
+		hookedEnv.register('hooked', {
+			plain: live.stream((_ctx, id) => 'hooked:' + id, makeLoader()),
+			pub: live.public(live.stream('hooked:pub', makeLoader())),
+			brk: live.breaker({ breaker: cb }, live.stream('hooked:brk', makeLoader())),
+			dep: live.deprecate(live.stream('hooked:dep', makeLoader()), { message: 'old' }),
+			piped: pipe(live.stream('hooked:piped', makeLoader()), pipe.limit(10)),
+			depRpc: live.deprecate(live(async () => 'ok'), { message: 'rpc-old' })
+		});
+		const prevMask = state.maskNotFound;
+		const client = hookedEnv.connect(alice);
+		const anonClient = hookedEnv.connect({});
+		const sent = [];
+		const anonSent = [];
+		client.onMessage(({ topic, event, data }) => sent.push({ topic, event, data }));
+		anonClient.onMessage(({ topic, event, data }) => anonSent.push({ topic, event, data }));
+		const sendHooked = (frame, target = client) => target.sendRaw(textEncoder.encode(JSON.stringify(frame)).buffer);
+		const replyHooked = (id, list = sent) => list.find((f) => f.topic === '__rpc' && f.event === id)?.data;
+		const makeBinaryFrame = (rpc, id) => {
+			const hdr = textEncoder.encode(JSON.stringify({ rpc, id }));
+			const buf = new Uint8Array(1 + 2 + hdr.byteLength);
+			buf[0] = 0x00;
+			buf[1] = (hdr.byteLength >>> 8) & 0xff;
+			buf[2] = hdr.byteLength & 0xff;
+			buf.set(hdr, 3);
+			return buf.buffer;
+		};
+		const makeUploadFrame = (path, streamId) => {
+			const hdr = textEncoder.encode(JSON.stringify({ path, args: [] }));
+			const buf = new Uint8Array(12 + hdr.byteLength);
+			const view = new DataView(buf.buffer);
+			buf[0] = 0x01;
+			buf[1] = 0x03; // hasArgs | isLast
+			view.setUint32(2, streamId);
+			view.setUint32(6, 0);
+			view.setUint16(10, hdr.byteLength);
+			buf.set(hdr, 12);
+			return buf.buffer;
+		};
+		let nextStreamId = 10;
+		try {
+			for (const mask of [false, true]) {
+				state.maskNotFound = mask;
+				const expectedCode = mask ? 'FORBIDDEN' : 'INVALID_REQUEST';
+				const expectedAnonCode = mask ? 'UNAUTHENTICATED' : 'INVALID_REQUEST';
+				for (const path of ['hooked/plain', 'hooked/pub', 'hooked/brk', 'hooked/dep', 'hooked/piped']) {
+					for (const [suffix, extra] of [
+						['omitted', {}],
+						['false', { stream: false }],
+						['str', { stream: 'false' }],
+						['num', { stream: 1 }],
+						['obj', { stream: {} }]
+					]) {
+						const id = `${mask}-${path}-${suffix}`;
+						sendHooked({ rpc: path, id, args: ['t1'], ...extra });
+						await settle(5);
+						expect(replyHooked(id)).toMatchObject({ ok: false, code: expectedCode });
+					}
+					// Volatile fire-and-forget frame with stream: true must not subscribe or run loader either.
+					sendHooked({ rpc: path, args: ['t1'], stream: true });
+				}
+				// Batch (parallel and sequential) rejects false and non-boolean truthy stream flags.
+				for (const sequential of [false, true]) {
+					sent.length = 0;
+					sendHooked({
+						batch: [
+							{ rpc: 'hooked/plain', id: 'b-false', args: ['t1'], stream: false },
+							{ rpc: 'hooked/plain', id: 'b-str', args: ['t1'], stream: 'false' },
+							{ rpc: 'hooked/plain', id: 'b-num', args: ['t1'], stream: 1 },
+							{ rpc: 'hooked/plain', id: 'b-obj', args: ['t1'], stream: {} }
+						],
+						sequential
+					});
+					await settle(10);
+					const batchFrame = sent.find((f) => f.topic === '__rpc' && f.event === '__batch')?.data;
+					expect(batchFrame?.batch).toHaveLength(4);
+					for (const entry of batchFrame.batch) {
+						expect(entry).toMatchObject({ ok: false, code: expectedCode });
+					}
+				}
+				// Binary RPC (0x00) and Upload (0x01) targeting a live.stream match masking policy.
+				const binId = `bin-${mask}`;
+				client.sendRaw(makeBinaryFrame('hooked/plain', binId));
+				anonClient.sendRaw(makeBinaryFrame('hooked/plain', `anon-${binId}`));
+				const upId = nextStreamId++;
+				const anonUpId = nextStreamId++;
+				client.sendRaw(makeUploadFrame('hooked/plain', upId));
+				anonClient.sendRaw(makeUploadFrame('hooked/plain', anonUpId));
+				await settle(10);
+				expect(replyHooked(binId)).toMatchObject({ ok: false, code: expectedCode });
+				expect(replyHooked(`anon-${binId}`, anonSent)).toMatchObject({ ok: false, code: expectedAnonCode });
+				expect(sent.find((f) => f.topic === '__upload' && f.event === upId.toString(16).padStart(8, '0'))?.data)
+					.toMatchObject({ ok: false, code: expectedCode });
+				expect(anonSent.find((f) => f.topic === '__upload' && f.event === anonUpId.toString(16).padStart(8, '0'))?.data)
+					.toMatchObject({ ok: false, code: expectedAnonCode });
+
+				// Client-forged __volatile property on a valid subscribe frame must not disable response or break subscribe.
+				sendHooked({ rpc: 'hooked/plain', id: `forged-${mask}`, args: ['t1'], stream: true, __volatile: true });
+				await settle(10);
+				// hooks.subscribe denies with FORBIDDEN (never bypasses subscribe auth).
+				expect(replyHooked(`forged-${mask}`)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			}
+			// Client-forged __volatile on a succeeding deprecated RPC still delivers its deprecation signal.
+			sendHooked({ rpc: 'hooked/depRpc', id: 'forged-dep-ok', args: [], __volatile: true });
+			await settle(10);
+			expect(replyHooked('forged-dep-ok')).toMatchObject({ ok: true, data: 'ok', deprecation: { message: 'rpc-old' } });
+			expect(hookLoads).toBe(0);
+			expect(subHookCalls).toEqual(['hooked:t1', 'hooked:t1']);
+		} finally {
+			state.maskNotFound = prevMask;
+			client.disconnect();
+			anonClient.disconnect();
+			hookedEnv.cleanup();
+		}
 	});
 
 	it('the module guard still runs first: a denied guard answers with its own code', async () => {

@@ -832,6 +832,9 @@ async function _executeRpc(ws, msg, platform, options) {
 	_respond(ws, platform, msg.id, result, undefined, msg.rpc);
 }
 
+/** Internal marker for fire-and-forget volatile RPC envelopes (unforgeable from client JSON). */
+const _volatileMsgs = new WeakSet();
+
 /**
  * Execute a fire-and-forget RPC. Runs the full handler chain (middleware,
  * guards, rate limits, validation) but does NOT write a response frame.
@@ -862,7 +865,7 @@ async function _executeVolatileRpc(ws, msg, platform, options, accepts) {
 	const checkAfter = warn && (!entry || !!(/** @type {any} */ (entry).__lazy));
 	if (entry && !checkAfter) _warnUnmarkedVolatile(path, entry);
 	/** @type {any} */ (msg).id = randomUuid();
-	/** @type {any} */ (msg).__volatile = true;
+	_volatileMsgs.add(msg);
 	await _executeSingleRpc(ws, /** @type {any} */ (msg), platform, options, undefined, accepts);
 	// No _respond - fire-and-forget contract.
 	if (checkAfter) {
@@ -1030,7 +1033,7 @@ async function _executeBatch(ws, msg, platform, options) {
 			// next entry starts only after it ends.
 			/** @type {{ pending?: Promise<void>, rollbackStream?: () => void }} */
 			const track = {};
-			if (call.stream) (streamTracks ||= [])[i] = track;
+			if (call.stream === true) (streamTracks ||= [])[i] = track;
 			results[i] = await _executeSingleRpc(ws, call, platform, options, track);
 			if (track.pending) await track.pending;
 		}
@@ -1040,7 +1043,7 @@ async function _executeBatch(ws, msg, platform, options) {
 				_recordRpcMetrics('__invalid__', 'INVALID_REQUEST', _batchMetricsStart);
 				return { id: call?.id || '', ok: false, code: 'INVALID_REQUEST', error: 'Each batch entry requires rpc and id', requestId: _operationRequestId(call?.id) };
 			}
-			const track = call.stream ? {} : undefined;
+			const track = call.stream === true ? {} : undefined;
 			if (track) (streamTracks ||= [])[i] = track;
 			return _executeSingleRpc(ws, call, platform, options, track);
 		}));
@@ -1808,10 +1811,12 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	const _subscribedRef = { topic: null };
 	// Only a middleware can answer while the chain still runs; the chain's
 	// subscribe bookkeeping is then released when it ends, not here.
+	const isVolatile = _volatileMsgs.has(msg);
+	const isStreamSubscribe = isStream === true && !isVolatile;
 	const _hooks = _hasMiddleware() ? {
 		path,
 		track,
-		isStream: !!isStream,
+		isStream: isStreamSubscribe,
 		cancel() { _subscribedRef.cancelled = true; detached = true; },
 		settled() {
 			if (_subscribedRef.topic) _rollbackStreamSubscribe(ws, _subscribedRef.topic, fn, ctx, _subscribedRef.isActive);
@@ -1830,7 +1835,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		// the snapshot. Only a subscribe frame reaches a stream. Checked after
 		// the guard so the endpoint kind stays private until access is granted.
 		const isStreamEntry = /** @type {any} */ (fn).__isStream;
-		if (isStreamEntry && !isStream) {
+		if (isStreamEntry && !isStreamSubscribe) {
 			if (state.maskNotFound) return { id, ..._maskedPathReply(ctx.user) };
 			throw new LiveError('INVALID_REQUEST', 'Streams must be subscribed, not called');
 		}
@@ -1893,13 +1898,13 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		// stream-subscribe (all flow through here); binary RPC attaches its own.
 		// Skip fire-and-forget calls: no response is sent, so consuming the
 		// one-shot would silently swallow it and starve a later real call.
-		if (_result && _result.ok !== false && !msg.__volatile) {
+		if (_result && _result.ok !== false && !isVolatile) {
 			const dep = _deprecationSignal(ws, path, fn);
 			if (dep) /** @type {any} */ (_result).deprecation = dep;
 		}
 		_recordRpcMetrics(path, (_result && _result.ok === false) ? (_result.code || 'UNKNOWN') : '', _metricsStart, ws);
 		_assertRegistrationRevision(registrationRevision);
-		if (!msg.__volatile) {
+		if (!isVolatile) {
 			if (_result.ok === true && _smoothSyncHandlers.has(fn) && _matchesIngressRpcPolicy(ws, options)) {
 				_result.data = { ..._result.data, commandIngress: 1 };
 			}
@@ -2086,7 +2091,11 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 
 			// Endpoint type and limits are private until the guard permits access.
 			const endpoint = /** @type {any} */ (fn);
-			if (endpoint.__isStream || !endpoint.__isBinary) throw new LiveError('INVALID_REQUEST', 'Not a binary endpoint');
+			if (endpoint.__isStream) {
+				if (state.maskNotFound) return _maskedPathReply(ctx.user);
+				throw new LiveError('INVALID_REQUEST', 'Not a binary endpoint');
+			}
+			if (!endpoint.__isBinary) throw new LiveError('INVALID_REQUEST', 'Not a binary endpoint');
 			const maxBinarySize = /** @type {any} */ (fn).__maxBinarySize || 10485760;
 			if (payload.byteLength > maxBinarySize) throw new LiveError('PAYLOAD_TOO_LARGE', 'Binary payload exceeds size limit');
 

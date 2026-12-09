@@ -492,6 +492,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Security
 
 - `live.smooth()` `__smoothCommand` now requires an established `__smoothSync` membership (and matching owning socket) before accepting or forwarding commands, preventing unsynced sockets from bypassing `platform.subscribe` authorization, subscribing to cell topics, or creating uncollected ghost entities on cluster owners while preserving command continuity across cluster owner failover.
+- Stream dispatch requires strict boolean `stream: true` on non-volatile request frames (rejecting omitted, `false`, non-boolean truthy `stream` values, and fire-and-forget volatile stream frames) and tracks volatile envelopes internally via a `WeakSet` rather than a forgeable envelope property.
 - Document mount IDs use an unsigned 32-bit domain for sync and close. Existing per-document and per-connection quotas count pending distinct mounts until admission settles and release the records on socket close.
 - Normalized upgrade IDs using the reserved `anon`, `__guest_` or `__auth_` key names are escaped before use as Realtime identity keys. Other upgrade IDs keep their current keys. Room state, smooth state and default identity rate-limit erasure use the same mapping.
 - Predicate-based room enumeration bounds each worker's live delta queue, retained bytes, and concurrent authorization work. Slow decisions abort, incomplete snapshots report `UNAVAILABLE`, and a skipped delta requests a fresh snapshot of the affected lobby without closing other streams.

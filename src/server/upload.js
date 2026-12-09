@@ -934,7 +934,14 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			// Keep pending caps active while authorization is unresolved. Handler
 			// type and configured limits become visible only after access succeeds.
 			const endpoint = /** @type {any} */ (fn);
-			if (endpoint.__isStream || !endpoint.__isUpload) throw new LiveError('INVALID_REQUEST', 'Not an upload endpoint');
+			if (endpoint.__isStream) {
+				if (state.maskNotFound) {
+					if (_getAuthenticatedId(ctx) !== null) throw new LiveError('FORBIDDEN', 'Access denied');
+					throw new LiveError('UNAUTHENTICATED', 'Authentication required');
+				}
+				throw new LiveError('INVALID_REQUEST', 'Not an upload endpoint');
+			}
+			if (!endpoint.__isUpload) throw new LiveError('INVALID_REQUEST', 'Not an upload endpoint');
 			const uploadOptions = /** @type {any} */ (fn).__uploadOptions;
 			if (upload.bytesReceived > uploadOptions.maxSize) throw new LiveError(
 				realtimeErrorCode(REALTIME_ERROR_IDS.UPLOAD_MAX_SIZE),
