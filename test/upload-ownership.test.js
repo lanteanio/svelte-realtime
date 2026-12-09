@@ -1,10 +1,11 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
-let server, state;
+let server, state, wsUploads;
 beforeEach(async () => {
  vi.resetModules(); server = await import('../src/server.js');
  ({ state } = await import('../src/server/state.js'));
+ ({ _wsUploads: wsUploads } = await import('../src/server/upload.js'));
 });
 afterEach(() => vi.restoreAllMocks());
 function deferred() { let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve}; }
@@ -47,4 +48,47 @@ for(const running of [false,true]) it(`old cancelled upload cannot remove its ${
   await vi.waitFor(()=>expect(platform.sent.some(reply=>reply.data.ok&&reply.data.data===2)).toBe(true));
   expect(handler).toHaveBeenCalledTimes(2);
  } finally { oldGuard.resolve();newGuard.resolve();await server.close(ws,{platform,subscriptions:[]}); }
+});
+
+it('drops pendingChunks immediately on cancel, out-of-order failure, and aggregate cap failure while guard is awaiting', async () => {
+ for (const mode of ['cancel', 'out-of-order', 'aggregate-cap']) {
+  const entered = deferred(), releaseGuard = deferred();
+  server.__registerGuard('pin', server.guard(async () => { entered.resolve(); await releaseGuard.promise; }));
+  server.__register('pin/file', server.live.upload(async (ctx) => { for await (const _c of ctx.stream) {} return 'ok'; }));
+  const ws = mockWs({ id: 'u-' + mode }), platform = mockPlatform();
+  const prevCap = state.UPLOAD_PENDING_MAX_AGGREGATE;
+  try {
+   if (mode === 'aggregate-cap') state.UPLOAD_PENDING_MAX_AGGREGATE = 128;
+   server.handleRpc(ws, chunk(0, 64, false, 1, 'pin/file'), platform);
+   await entered.promise;
+   const upload = wsUploads.get(ws)?.get(1);
+   expect(upload).toBeDefined();
+   expect(upload.pendingChunks).toHaveLength(1);
+   expect(state.pendingUploadBytes).toBe(64);
+
+   if (mode === 'cancel') {
+    server.handleRpc(ws, chunk(1, 32, false, 1, 'pin/file'), platform);
+    expect(upload.pendingChunks).toHaveLength(2);
+    expect(state.pendingUploadBytes).toBe(96);
+    server.handleRpc(ws, cancel(), platform);
+   } else if (mode === 'out-of-order') {
+    server.handleRpc(ws, chunk(5, 32, false, 1, 'pin/file'), platform);
+   } else {
+    server.handleRpc(ws, chunk(1, 96, false, 1, 'pin/file'), platform);
+   }
+
+   // Before the async guard settles, both the byte counter AND the chunk buffer references must be released.
+   expect(state.pendingUploadBytes).toBe(0);
+   expect(upload.pendingChunks).toBeNull();
+   expect(wsUploads.get(ws)?.has(1) ?? false).toBe(false);
+   const expectedCode = mode === 'cancel' ? 'CANCELLED' : mode === 'out-of-order' ? 'INVALID_REQUEST' : 'OVERLOADED';
+   expect(platform.sent.at(-1)?.data.code).toBe(expectedCode);
+  } finally {
+   state.UPLOAD_PENDING_MAX_AGGREGATE = prevCap;
+   releaseGuard.resolve();
+   await new Promise((r) => setTimeout(r, 10));
+   await server.close(ws, { platform, subscriptions: [] });
+  }
+  expect(state.pendingUploadBytes).toBe(0);
+ }
 });

@@ -99,11 +99,11 @@ const _UPLOAD_PENDING_MAX_PER_SESSION = 4;
 const _pendingUploadStarts = new WeakMap();
 
 /**
- * Per-WS upload registry. WeakMap so connections that GC before close()
- * don't leak entries.
+ * @internal Per-WS upload registry (Map<streamId, uploadEntry>). WeakMap so
+ * connections that GC before close() don't leak entries.
  * @type {WeakMap<any, Map<number, any>>}
  */
-const _wsUploads = new WeakMap();
+export const _wsUploads = new WeakMap();
 
 /**
  * Uploads admitted past authorization in this process, for
@@ -522,9 +522,12 @@ function _releasePendingUploadStart(ws, upload) {
  * Idempotent.
  */
 function _cleanupUpload(ws, perWs, streamId, upload) {
+	if (upload) {
+		upload.pendingChunks = null;
+		_releasePendingUploadBytes(upload);
+	}
 	// A cancelled start may settle after this ID was reused by another upload.
 	if (!perWs || perWs.get(streamId) !== upload) return;
-	_releasePendingUploadBytes(upload);
 	perWs.delete(streamId);
 	if (perWs.size === 0) _wsUploads.delete(ws);
 }
@@ -585,6 +588,8 @@ function _createUploadEntry(ws, perWs, streamId, platform, path) {
 		fail(code, error, metadata = undefined) {
 			if (upload.phase === 'settled') return;
 			upload.phase = 'settled';
+			upload.pendingChunks = null;
+			_releasePendingUploadBytes(upload);
 			upload.recordOutcome(code);
 			if (upload._diag) _uploadStreamEnded(upload, _uploadOutcomeFor(code), code);
 			if (upload.ctrl) {
@@ -1003,13 +1008,15 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			upload.options = uploadOptions;
 			upload.phase = 'running';
 			_releasePendingUploadStart(ws, upload);
-			_releasePendingUploadBytes(upload);
-			const drained = upload.pendingChunks;
-			upload.pendingChunks = null;
-			for (let i = 0; i < drained.length; i++) {
-				const chunk = drained[i];
-				if (chunk.payload && chunk.payload.byteLength > 0) upload.streamWrap.push(new Uint8Array(chunk.payload));
-				if (chunk.isLast) upload.streamWrap.end();
+			{
+				const drained = upload.pendingChunks;
+				upload.pendingChunks = null;
+				_releasePendingUploadBytes(upload);
+				for (let i = 0; i < drained.length; i++) {
+					const chunk = drained[i];
+					if (chunk.payload && chunk.payload.byteLength > 0) upload.streamWrap.push(new Uint8Array(chunk.payload));
+					if (chunk.isLast) upload.streamWrap.end();
+				}
 			}
 			grantCredit();
 
