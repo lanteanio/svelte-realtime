@@ -189,9 +189,10 @@ append-only tables hold candidate events, published releases, routing events
 and source reconstructions; the first three follow the adapter's candidate,
 publication and routing format. The [changelog](https://github.com/lanteanio/svelte-realtime/blob/dev/CHANGELOG.md) describes behavior and must have one
 heading for every published version. `Unreleased` contains work awaiting a
-release; a dated candidate heading starts with
-`*Not published to npm; release candidate.*`. A superseded unpublished heading
-starts with `*Not published to npm; superseded before release.*`.
+release. The heading of the version `package.json` states needs no marker and no
+published row: it is the release being prepared, or the one whose row is still
+to be appended. Every other dated heading without a published row starts with
+`*Not published to npm; superseded before release.*`.
 
 ## Consumer release notes
 

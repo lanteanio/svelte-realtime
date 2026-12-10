@@ -65,12 +65,15 @@ it('rejects unrecorded and duplicate release headings, including archive shortcu
 });
 it('distinguishes unpublished candidates from published artifacts', () => {
 	expect(check(manifest, changelog.replace(NOT_PUBLISHED, ''))).toContain('Unrecorded version lacks');
-	expect(check(manifest, changelog.replace(CANDIDATE, ''))).toContain('Unrecorded version lacks');
 	expect(check(manifest, changelog.replace('## [0.1.4] - 2026-03-14', `## [0.1.4] - 2026-03-14\n\n${NOT_PUBLISHED}`))).toContain('Published version carries');
 	expect(check(manifest, changelog.replace(NOT_PUBLISHED, CANDIDATE))).toContain('Candidate marker must name the current');
 });
 const tableEnd = (text, heading) => text.indexOf('\n\n', text.indexOf('| ---', text.indexOf(`## ${heading}`)));
 const append = (text, heading, rows) => { const end = tableEnd(text, heading); return text.slice(0, end) + '\n' + rows.join('\n') + text.slice(end); };
+it('lets the heading of the current package version stand without a marker or a published row', () => {
+	expect(check(manifest, changelog.replace(CANDIDATE, ''))).toBe('');
+	expect(check(manifest, changelog.replace(CANDIDATE, '').replace(NOT_PUBLISHED, ''))).toContain('Unrecorded version lacks a not-published marker: 0.6.0-next.67');
+});
 it('allows the current package version to become published with its marker removed', () => {
 	const head = 'a'.repeat(40);
 	const row = `| svelte-realtime | ${current} | next | ${head} | svelte-realtime@${current} | sha512-${Buffer.alloc(64, 1).toString('base64')} | ${'b'.repeat(40)} | 2026-10-11T00:00:00.000Z | Published after verification. |`;

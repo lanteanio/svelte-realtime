@@ -136,7 +136,10 @@ export function validateReleaseLedger(manifest, changelog, currentVersion, basel
 		const marked = heading.marker === NOT_PUBLISHED || heading.marker === CANDIDATE;
 		if (published.has(heading.version)) {
 			if (marked) errors.push(`Published version carries a not-published marker: ${heading.version}`);
-		} else if (!marked) errors.push(`Unrecorded version lacks a not-published marker: ${heading.version}`);
+		// The version package.json states is the release being prepared, or the one
+		// whose published row is still to be appended; any other unrecorded heading
+		// keeps a marker, so a publication cannot stay unrecorded past the next bump.
+		} else if (!marked && heading.version !== currentVersion) errors.push(`Unrecorded version lacks a not-published marker: ${heading.version}`);
 		if (heading.marker === CANDIDATE && heading.version !== currentVersion) errors.push(`Candidate marker must name the current package version: ${heading.version}`);
 	}
 	for (const version of published) {

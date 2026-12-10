@@ -173,8 +173,9 @@ describe('release status marker', () => {
 		const source = insert(dated(following, CANDIDATE), dated(candidate, NOT_PUBLISHED));
 		expect(validateReleaseLedger(manifest, source, following)).toEqual([]);
 		expect(validateReleaseSummaries(source).map(item => item.block.version)).toEqual(['Unreleased', following, candidate, ...released]);
-		// An unpublished version without either marker is refused.
-		expect(validateReleaseLedger(manifest, insert(dated(candidate)), candidate)).toEqual(['Unrecorded version lacks a not-published marker: ' + candidate]);
+		// The current version may stand without a marker; an older unpublished one may not.
+		expect(validateReleaseLedger(manifest, insert(dated(candidate)), candidate)).toEqual([]);
+		expect(validateReleaseLedger(manifest, insert(dated(candidate)), following)).toEqual(['Unrecorded version lacks a not-published marker: ' + candidate]);
 	});
 	it('still refuses any other line, or a second marker, before the summary', () => {
 		expect(() => validateReleaseSummaries(insert(dated(candidate, 'Intro first.')))).toThrow('first content');

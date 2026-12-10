@@ -13,8 +13,6 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ## [0.6.0-next.93] - 2026-12-11
 
-*Not published to npm; release candidate.*
-
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
