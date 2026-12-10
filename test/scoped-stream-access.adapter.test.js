@@ -872,24 +872,26 @@ describe('live.scoped outside live.breaker', () => {
 		expect(asked).toEqual(['isOpen']);
 	});
 
-	it('leaves the breaker healthy after twenty refused subscribes and id-less frames, and checks an admitted call once', async () => {
+	it('leaves the breaker healthy after twenty-one refused subscribes and id-less frames, and checks an admitted call once', async () => {
 		const cb = circuit({ failureThreshold: 5 });
 		let checks = 0;
 		const guarded = api.live.stream('guarded', api.live.scoped((ctx) => { checks++; return isAdmin(ctx); }, api.live.breaker({ breaker: cb, fallback: [{ id: 0, secret: 'S-fallback' }] }, async () => [{ id: 1 }])));
 		await start({ 'm/guarded': guarded });
 		const client = await connect(guest);
 		for (let i = 0; i < 20; i++) expect(await subscribeStream(client, 'm/guarded')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
-		// A subscribe frame without an id gets no answer, and runs the same checks.
+		// A subscribe frame without an id is volatile: it is refused before the
+		// subscribe starts, so it runs no check and gets no answer.
 		for (let i = 0; i < 6; i++) client.ws.send(JSON.stringify({ rpc: 'm/guarded', stream: true }));
-		await vi.waitFor(() => expect(checks).toBe(26));
+		expect(await subscribeStream(client, 'm/guarded')).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(checks).toBe(21);
 		expect(cb.state).toBe('healthy');
 		expect(cb.failures).toBe(0);
 		expect(subscribed).toEqual([]);
 		expect(JSON.stringify(client.rpcFrames)).not.toContain('S-fallback');
 		expect(await subscribeStream(await connect(admin), 'm/guarded')).toMatchObject({ ok: true, data: [{ id: 1 }] });
-		expect(checks).toBe(27);
+		expect(checks).toBe(22);
 		expect(await guarded({ user: admin })).toEqual([{ id: 1 }]);
-		expect(checks).toBe(28);
+		expect(checks).toBe(23);
 	});
 
 	it('does not count a reload under a revoked subscriber against the breaker, nor publish its fallback', async () => {
