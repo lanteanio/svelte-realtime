@@ -145,6 +145,7 @@ const EXPECTED_SCRIPTS = {
 	"test:chaos": "playwright test --config test/chaos/playwright.config.js",
 	"test:fuzz": "node test/fuzz-wire.mjs",
 	"sim:golden": "node scripts/sim-golden.js",
+	"siblings": "node scripts/siblings.js",
 	"check:format": "node scripts/check-formatting.js",
 	"check:publish": "publint && attw --pack . --profile esm-only",
 	"check:verification": "node scripts/check-verification-inventory.js",

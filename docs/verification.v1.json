@@ -130,6 +130,9 @@
       "node scripts/check-release-workflow.js",
       "node scripts/check-svelte-support.js"
     ],
+    "siblings": [
+      "node scripts/siblings.js"
+    ],
     "sim:golden": [
       "node scripts/sim-golden.js"
     ],

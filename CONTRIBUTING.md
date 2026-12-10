@@ -231,6 +231,12 @@ For isolated worktrees or non-sibling paths, add `--repo <absolute-path>` for ea
 selected checkout. Retain the reported SHAs, tarballs, dependency tree and results.
 This consumer check complements each repository's own required verification lanes.
 
+To run this repository's own tests against the siblings' committed heads, run
+`npm run siblings`. It packs the adapter and extensions heads and installs the
+tarballs over the registry versions, leaving `package.json` and the lockfile
+untouched; `npm ci` goes back to the registry versions, and
+`npm run siblings -- --status` shows which is installed.
+
 ## Choose verification by the changed surface
 
 Run a focused regression while editing, then select the following lanes. Times
