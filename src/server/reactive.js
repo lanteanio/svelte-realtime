@@ -678,7 +678,7 @@ function _publishBatchEntries(messages, options, publishOne) {
 			opts = { ...opts, onCommit: (/** @type {any} */ commit) => {
 				const sink = done ? [] : errors;
 				if (perCommit !== undefined) { try { perCommit(commit); } catch (err) { sink.push(err); } }
-				try { callCommit({ index, topic: m.topic, event: m.event, data: m.data, relayed: commit?.relayed, seq: commit?.seq }); } catch (err) { sink.push(err); }
+				try { callCommit({ index, topic: m.topic, event: m.event, data: m.data, ...commit }); } catch (err) { sink.push(err); }
 				// A commit reported after the batch returned throws at its own report.
 				if (done) _throwCommitErrors(sink);
 			} };
