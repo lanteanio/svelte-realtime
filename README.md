@@ -36,7 +36,7 @@
 
 After the scaffold's native preflight and production build pass, write server functions, import them in components, and call them over WebSocket. The runtime handles pub/sub and protocol wiring; platform, native-addon, authentication, and build prerequisites still apply.
 
-**Upgrading?** Read the [0.6 upgrade actions](./docs/0.6-upgrade.md), [release scope](./docs/releasing.md#realtime-package-scope), [0.6.0-next.92 release notes](./docs/releases/0.6.0-next.92.md), [release history](./CHANGELOG.md), [migration guide](./MIGRATION.md), and [companion adapter migration guide](https://github.com/lanteanio/svelte-adapter-uws/blob/main/MIGRATION.md).
+**Upgrading?** Read the [0.6 upgrade actions](./docs/0.6-upgrade.md), [release scope](./docs/releasing.md#realtime-package-scope), [0.6.0-next.93 release notes](./docs/releases/0.6.0-next.93.md), [release history](./CHANGELOG.md), [migration guide](./MIGRATION.md), and [companion adapter migration guide](https://github.com/lanteanio/svelte-adapter-uws/blob/main/MIGRATION.md).
 
 The shared [translation contract](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/translating.md) defines the English source locale, application-owned catalogs, stable machine fields, placeholders, and bidirectional text across all three ecosystem packages.
 
@@ -54,12 +54,12 @@ Before launch or a scaling-policy change, use the ecosystem's versioned [capacit
 
 <!-- compatibility-cli:start -->
 ```bash
-npx svelte-realtime@0.6.0-next.92 my-app --template example
+npx svelte-realtime@0.6.0-next.93 my-app --template example
 cd my-app
 npm run dev
 ```
 
-For interactive prompts, run `npx svelte-realtime@0.6.0-next.92 my-app` in a terminal. Piped input and CI require both a project name and `--template minimal|example|demo`; missing values produce an immediate error with an example command.
+For interactive prompts, run `npx svelte-realtime@0.6.0-next.93 my-app` in a terminal. Piped input and CI require both a project name and `--template minimal|example|demo`; missing values produce an immediate error with an example command.
 <!-- compatibility-cli:end -->
 
 The scaffold validates Node and native-platform compatibility, installs the tuple from [Version compatibility](#version-compatibility), writes the current `sv` Vite configuration, and completes a production build before printing `Verified`. The example opens with a working counter. The [first-run transcript](./docs/first-run.md) records the checkpoints and expected scaffold-auth warning. The demo uses the immutable revision embedded in this CLI release, verified before installation or build; see [template provenance](docs/releasing.md#demo-template-provenance).
@@ -75,12 +75,12 @@ The three ecosystem packages move together. Bump them as a group. The [CI suppor
 | --- | --- | --- | --- |
 | `0.4.x` | `0.4.x` | `0.4.x` | Legacy. |
 | `^0.5.11` | `0.5.x` | `0.5.x` | Stable. Node `>=22.0.0` required. |
-| `0.6.0-next.97` | `0.6.0-next.92` | `0.6.0-next.65` | Prerelease 0.6 candidate. Node `>=22.0.0` required. Publish the tuple together before these registry commands are used. |
+| `0.6.0-next.98` | `0.6.0-next.93` | `0.6.0-next.66` | Prerelease 0.6 candidate. Node `>=22.0.0` required. Publish the tuple together before these registry commands are used. |
 
 Install the current prerelease tuple, the one the scaffolder installs, and run its native preflight:
 
 ```bash
-npm install svelte-adapter-uws@0.6.0-next.97 svelte-realtime@0.6.0-next.92
+npm install svelte-adapter-uws@0.6.0-next.98 svelte-realtime@0.6.0-next.93
 npm install https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz
 npm install -D ws
 npm exec -- svelte-adapter-uws-preflight

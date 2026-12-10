@@ -7,9 +7,9 @@
   ],
   "publishedInstall": {
     "dist_tag": "next",
-    "adapter_version": "0.6.0-next.97",
-    "realtime_version": "0.6.0-next.92",
-    "extensions_version": "0.6.0-next.65",
+    "adapter_version": "0.6.0-next.98",
+    "realtime_version": "0.6.0-next.93",
+    "extensions_version": "0.6.0-next.66",
     "realtime_adapter_floor": "0.6.0-next.97",
     "node": ">=22.0.0",
     "uwebsockets": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz"

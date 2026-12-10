@@ -38,7 +38,7 @@
 	"blocks": [
 		{
 			"document": "README.md",
-			"fingerprint": "d6e1f3648ad3f557a131160a2ed1b9e556e3338d1d3d5345cdbc4de27a247def",
+			"fingerprint": "bb44efb7630bdcbd0286ad86e911347ac9d72ee27fad1128ebbb583130a2d500",
 			"occurrence": 1,
 			"language": "bash",
 			"section": "Quick start",
@@ -47,7 +47,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "7875f251bec20c7f0177647747194eeaa914a9ac80d01dd66505fb7f2806a6bd",
+			"fingerprint": "b343caee0594a97429b35d51d8f91294ed39647e0c299aab988e165de1612f4f",
 			"occurrence": 1,
 			"language": "bash",
 			"section": "Version compatibility",

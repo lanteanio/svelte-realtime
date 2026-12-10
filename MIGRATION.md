@@ -3,7 +3,7 @@
 - **0.5.x to 0.6.x:** the [0.6 migration guide](./docs/0.6-upgrade.md) lists
   prerequisites, required source edits, default changes, wire and storage
   notes, rollback and the surfaces that need no action. The
-  [0.6.0-next.92 release notes](./docs/releases/0.6.0-next.92.md) list what
+  [0.6.0-next.93 release notes](./docs/releases/0.6.0-next.93.md) list what
   changed for consumers in this release.
 - **0.4.x to 0.5.x:** the guide below.
 
