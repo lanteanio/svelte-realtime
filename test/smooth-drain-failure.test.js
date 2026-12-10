@@ -223,6 +223,26 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		expect(earlier.acks().find(a => a.id === 2).state).toEqual({ x: 101 });
 	});
 
+	it('holds every entity whose command failed in the same tick', async () => {
+		const errors = [];
+		onError((path, error) => errors.push(error));
+		const room = declare({ apply: step });
+		const first = await room.join();
+		const second = await room.join();
+		tick();
+		await room.command(first, [{ id: 1, cmd: null }]);
+		await room.command(second, [{ id: 1, cmd: null }]);
+		tick();
+		// An authority that drains past a failure names both entities in one error;
+		// one that stops at the first failure fails the second on the next tick.
+		const named = Array.isArray(errors[0]?.failures) && errors[0].failures.length === 2;
+		if (!named) tick();
+		for (const peer of [first, second]) {
+			expect(room.record().authority.get(peer.you).queue).toEqual([]);
+			expect(room.record().drainHolds.has(peer.you)).toBe(true);
+		}
+	});
+
 	it('delivers owner commands committed before a failing injection, preserves sibling injections across backoff, and keeps commands and coasting unheld', async () => {
 		const errors = [];
 		const sent = [];

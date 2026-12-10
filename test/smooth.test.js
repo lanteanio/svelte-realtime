@@ -54,7 +54,7 @@ async function call(ws, platform, path, args) {
  */
 function fakeRuntime() {
 	const entities = new Map();
-	const calls = { ensure: [], enqueue: [], drains: 0, lastDrainAt: 0, removeWs: 0, inject: [], set: [] };
+	const calls = { ensure: [], enqueue: [], enqueueWs: [], drains: 0, lastDrainAt: 0, removeWs: 0, inject: [], set: [] };
 	let drainQueue = [];
 	const authority = {
 		ensure(key, ws, initial, opts) {
@@ -80,8 +80,9 @@ function fakeRuntime() {
 		get(key) {
 			return entities.get(key);
 		},
-		enqueue(key, batch) {
+		enqueue(key, batch, ws) {
 			calls.enqueue.push({ key, batch });
+			calls.enqueueWs.push(ws);
 			return true;
 		},
 		inject(key, cmd) {
@@ -980,6 +981,25 @@ describe('live.smooth socket close during in-flight handlers', () => {
 		expect(rt.calls.ensure).toHaveLength(0);
 		expect(rt.calls.enqueue).toHaveLength(0);
 		expect(rt.entities.size).toBe(0);
+	});
+
+	it('queues commands only from the socket that last synced an identity, naming that socket', async () => {
+		const { name } = declareShape({ tickMs: 20 });
+		const platform = wirePlatform();
+		const first = mockWs({ id: 'u1' });
+		const second = mockWs({ id: 'u1' });
+		const command = (ws, id) => call(ws, platform, name + '/shape/__smooth/command', ['r1', [{ id, cmd: { dx: 1 } }]]);
+		await call(first, platform, name + '/shape/__smooth/sync', ['r1']);
+		// The same identity on a socket that never synced cannot steer the entity.
+		await command(second, 1);
+		expect(rt.calls.enqueue).toHaveLength(0);
+		await command(first, 1);
+		expect(rt.calls.enqueueWs).toEqual([first]);
+		// Syncing takes the entity over; the earlier socket's commands stop.
+		await call(second, platform, name + '/shape/__smooth/sync', ['r1']);
+		await command(first, 2);
+		await command(second, 2);
+		expect(rt.calls.enqueueWs).toEqual([first, second]);
 	});
 
 	it('a dead socket cannot steal ownership from a live tab through a resumed sync', async () => {

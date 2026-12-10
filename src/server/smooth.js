@@ -2824,13 +2824,44 @@ function _smoothTickFailed(rec, cluster, epoch, err) {
 	};
 	// Read the authority before publishing: the world hook and the ghost
 	// cleanup below may change it.
-	const failed = _smoothFailedEntity(rec, drained);
-	if (failed !== null) _smoothEvictFailed(rec, failed.key, failed.phase);
+	const failed = _smoothFailedEntities(rec, drained, err);
+	for (const f of failed) _smoothEvictFailed(rec, f.key, f.phase, f.commandId);
 	try {
 		_smoothPublishTick(rec, cluster, epoch, drained);
 	} finally {
-		_smoothReportFailure(rec, err, partial !== null, failed === null ? null : failed.phase);
+		_smoothReportFailure(rec, err, partial !== null, failed.length === 0 ? null : failed[0].phase);
 	}
+}
+
+/**
+ * Every entity whose callback threw in one drain. An authority that keeps
+ * draining past a failure names each failed entity and command in
+ * `err.failures`; without that list, the single failed entity is inferred.
+ * @param {any} rec
+ * @param {{ updates: any[], acks: any[] }} drained
+ * @param {unknown} err
+ * @returns {Array<{ key: string, phase: 'command' | 'onMissing' | 'injection', commandId: number | null }>}
+ */
+function _smoothFailedEntities(rec, drained, err) {
+	let failures = null;
+	try {
+		const list = err !== null && typeof err === 'object' ? /** @type {any} */ (err).failures : undefined;
+		if (Array.isArray(list) && list.length > 0) failures = list;
+	} catch { /* an error that cannot be read carries no list */ }
+	if (failures !== null) {
+		/** @type {Array<{ key: string, phase: 'command' | 'onMissing' | 'injection', commandId: number | null }>} */
+		const out = [];
+		for (const f of failures) {
+			if (f === null || typeof f !== 'object' || typeof f.key !== 'string') continue;
+			const id = f.commandId;
+			// A negative id is a server injection; null means onMissing threw.
+			if (id === null) out.push({ key: f.key, phase: 'onMissing', commandId: null });
+			else if (typeof id === 'number') out.push({ key: f.key, phase: id < 0 ? 'injection' : 'command', commandId: id });
+		}
+		if (out.length > 0) return out;
+	}
+	const one = _smoothFailedEntity(rec, drained);
+	return one === null ? [] : [{ key: one.key, phase: one.phase, commandId: null }];
 }
 
 /**
@@ -2887,8 +2918,9 @@ function _smoothFailedPhase(rec, key, touched) {
  * failing entry when identified and stash remaining pending injections until
  * the backoff passes.
  * @param {any} rec @param {string} key @param {'command' | 'onMissing' | 'injection'} phase
+ * @param {number | null} [commandId] the failed injection's id, when the authority names it
  */
-function _smoothEvictFailed(rec, key, phase) {
+function _smoothEvictFailed(rec, key, phase, commandId = null) {
 	const e = rec.authority.get(key);
 	if (e === undefined) return;
 	const now = monotonicNow();
@@ -2922,9 +2954,11 @@ function _smoothEvictFailed(rec, key, phase) {
 	} else {
 		let remaining = null;
 		if (Array.isArray(e.serverQueue)) {
-			const idx = rec.applySeen.hasCommand
-				? e.serverQueue.findIndex(c => Object.is(c.cmd, rec.applySeen.command))
-				: -1;
+			const idx = typeof commandId === 'number'
+				? e.serverQueue.findIndex(c => c.id === commandId)
+				: rec.applySeen.hasCommand
+					? e.serverQueue.findIndex(c => Object.is(c.cmd, rec.applySeen.command))
+					: -1;
 			if (idx >= 0) {
 				e.serverQueue.splice(idx, 1);
 				if (e.serverQueue.length > 0) remaining = e.serverQueue.map(c => c.cmd);
@@ -3328,7 +3362,7 @@ function _ensureSmoothCluster(smooth) {
 			if (existing === undefined) {
 				_smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity));
 			}
-			if (_smoothOwnerValid(rec) && rec.authority.enqueue(identity, fresh)) _armSmoothTick(rec);
+			if (_smoothOwnerValid(rec) && rec.authority.enqueue(identity, fresh, surrogate)) _armSmoothTick(rec);
 		},
 		// Owner: a non-owner asked for the catalog on behalf of a cold-joining
 		// client. Ensure its surrogate, answer with the client's basis + catalog.
@@ -4892,7 +4926,7 @@ export const _smoothRegister = function smooth(config) {
 			// by racing commands, and a socket-less context cannot steer an entity.
 			return;
 		}
-		if ((!cluster || _smoothOwnerValid(rec)) && rec.authority.enqueue(key, batch)) _armSmoothTick(rec);
+		if ((!cluster || _smoothOwnerValid(rec)) && rec.authority.enqueue(key, batch, ctx.ws)) _armSmoothTick(rec);
 	});
 	// The binary command route accepts this handler and validates its room arity.
 	_smoothCommandArity.set(smoothExport.__smoothCommand, argCount);
