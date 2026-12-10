@@ -662,6 +662,9 @@ function _wrapPlatformPublish(platform) {
 	const originalPublishBatched = typeof /** @type {any} */ (platform).publishBatched === 'function'
 		? /** @type {any} */ (platform).publishBatched.bind(platform)
 		: null;
+	const originalBatch = typeof /** @type {any} */ (platform).batch === 'function'
+		? /** @type {any} */ (platform).batch.bind(platform)
+		: null;
 	const originalRelayCoalescedRaw = typeof /** @type {any} */ (platform).relayCoalesced === 'function'
 		? /** @type {any} */ (platform).relayCoalesced
 		: null;
@@ -684,6 +687,8 @@ function _wrapPlatformPublish(platform) {
 	let _busPublish = null;
 	/** @type {((batch: any) => any) | null} */
 	let _busPublishBatched = null;
+	/** @type {((messages: any, options?: any) => any) | null} */
+	let _busBatch = null;
 	/** @type {((topic: string, event: string, data: any, coalesceKey?: any) => any) | null} */
 	let _busRelayCoalesced = null;
 	/** @type {any} */
@@ -694,6 +699,7 @@ function _wrapPlatformPublish(platform) {
 		const bus = _getBus();
 		_busPublish = null;
 		_busPublishBatched = null;
+		_busBatch = null;
 		_busRelayCoalesced = null;
 		if (!bus) {
 			_cachedBusEpoch = epoch;
@@ -708,6 +714,7 @@ function _wrapPlatformPublish(platform) {
 		const surrogate = Object.create(platform);
 		surrogate.publish = derivedPublishLocal;
 		if (originalPublishBatched) surrogate.publishBatched = derivedPublishBatchedLocal;
+		if (originalBatch) surrogate.batch = derivedBatchLocal;
 		const hasNativeRelay = originalRelayCoalesced !== null
 			&& (/** @type {any} */ (platform).relayCoalesced === originalRelayCoalescedRaw || _replacedRelay !== undefined);
 		surrogate.relayCoalesced = hasNativeRelay ? originalRelayCoalesced : undefined;
@@ -722,6 +729,10 @@ function _wrapPlatformPublish(platform) {
 			const relay = typeof wrappedRelay === 'function' && wrappedRelay !== originalRelayCoalesced
 				? wrappedRelay.bind(wrapped)
 				: null;
+			// A bus that does not wrap batch leaves the surrogate's local batch
+			// inherited; its entries then relay one publish at a time.
+			const wrappedBatch = /** @type {any} */ (wrapped).batch;
+			_busBatch = typeof wrappedBatch === 'function' && wrappedBatch !== derivedBatchLocal ? wrappedBatch.bind(wrapped) : null;
 			_busPublish = publish;
 			_busPublishBatched = batched;
 			_busRelayCoalesced = relay;
@@ -985,6 +996,31 @@ function _wrapPlatformPublish(platform) {
 		return result;
 	}
 
+	/**
+	 * Local batch with watcher fan-out. The adapter keeps its own batch rules
+	 * (all-or-nothing validation, delivery authorization, commit hooks); an
+	 * adapter whose batch publishes through platform.publish gets the raw
+	 * publish meanwhile, so watchers fire once, here.
+	 * @param {any} messages @param {any} [options]
+	 */
+	function derivedBatchLocal(messages, options) {
+		if (!Array.isArray(messages)) return originalBatch(messages, options);
+		// Gated enumeration deltas need the per-subscriber walk of the single publish.
+		if (_enumGates.size !== 0) return messages.map((m) => derivedPublishLocal(m.topic, m.event, m.data, m.options));
+		if (_silentTopicWatch.size > 0) {
+			for (const m of messages) if (m && typeof m.topic === 'string') _noteTopicPublish(m.topic);
+		}
+		const publish = platform.publish;
+		platform.publish = originalPublish;
+		let results;
+		try { results = originalBatch(messages, options); }
+		finally { platform.publish = publish; }
+		if (_watchedTopics.size > 0) {
+			for (const m of messages) if (m && typeof m.topic === 'string') fireWatchers(m.topic, m.event, m.data);
+		}
+		return results;
+	}
+
 	// Outbound user-facing publish. When a bus is configured, routes
 	// through the wrapped surrogate so the publish both broadcasts
 	// locally (with watchers) and relays to the cluster in one step.
@@ -1011,6 +1047,21 @@ function _wrapPlatformPublish(platform) {
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busPublishBatched) return _busPublishBatched(batch, opts);
 			return derivedPublishBatchedLocal(batch, opts);
+		};
+	}
+
+	if (originalBatch) {
+		// ctx.batch publishes through platform.batch. An adapter that runs batch
+		// entries through its built-in publish never reaches the wrap above, so
+		// batch takes the same bus relay and watcher fan-out itself.
+		/** @type {any} */ (platform).batch = function derivedBatch(messages, options) {
+			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
+			if (_busBatch) return _busBatch(messages, options);
+			if (_busPublish && Array.isArray(messages)) {
+				const bus = _busPublish;
+				return messages.map((m) => bus(m.topic, m.event, m.data, m.options));
+			}
+			return derivedBatchLocal(messages, options);
 		};
 	}
 
