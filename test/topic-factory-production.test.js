@@ -258,10 +258,11 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		expect(await sendRpc(ws, platform, 'client/num', [42])).toMatchObject({ ok: true, topic: 'b:42' });
 	});
 
-	it('accepts client text that carries undefined or NaN and still refuses bare or converted values', async () => {
+	it('serves client text that carries undefined or NaN and refuses a segment outside it', async () => {
 		api.__register('text/room', api.live.stream((ctx, slug) => 'room:' + slug, async () => []));
 		api.__register('text/pair', api.live.stream((ctx, slug, id) => slug + ':' + Number(id), async () => []));
 		api.__register('text/two', api.live.stream((ctx, a, b) => a + ':' + b, async () => []));
+		api.__register('text/org', api.live.stream((ctx, slug) => 'org:' + ctx.user.orgId + ':' + slug, async () => []));
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'u1' });
 
@@ -269,14 +270,24 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		expect(await sendRpc(ws, platform, 'text/room', ['undefined-behavior'])).toMatchObject({ ok: true, topic: 'room:undefined-behavior' });
 		expect(await sendRpc(ws, platform, 'text/two', ['NaN-x', 'abc'])).toMatchObject({ ok: true, topic: 'NaN-x:abc' });
 		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', '7'])).toMatchObject({ ok: true, topic: 'NaN-x:7' });
+		// A loader-only argument after the carrier is not judged.
+		expect(await sendRpc(ws, platform, 'text/room', ['NaN-killer', 'newest'])).toMatchObject({ ok: true, topic: 'room:NaN-killer' });
+		// Only carriers that occur in the topic count toward the limit of four.
+		expect(await sendRpc(ws, platform, 'text/room', ['NaN-killer', 'NaN-a', 'NaN-b', 'NaN-c', 'NaN-d'])).toMatchObject({ ok: true, topic: 'room:NaN-killer' });
 
-		// The bare word, and an argument the factory converted, stay refused.
+		// A segment left outside the carriers gets the strict rules.
 		expect(await sendRpc(ws, platform, 'text/room', ['NaN'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
 		expect(await sendRpc(ws, platform, 'text/room', [' undefined '])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
-		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', 'abc'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
-		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', 'NaN'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', {}])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', 'x'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', 'NaN-x'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
 		expect(await sendRpc(ws, platform, 'text/two', ['undefined-x', 'undefined'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
 		expect(faultReports()).toEqual([]);
+
+		// A missing context field next to client text is still the factory's fault.
+		expect(await sendRpc(ws, platform, 'text/org', ['undefined-x'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/org', ['lobby'])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(faultReports('text/org')).toHaveLength(1);
 	});
 
 	it('allows valid topics containing benign substrings like banana, my_undefined_stream, or NaN2', async () => {
