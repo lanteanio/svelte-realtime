@@ -300,6 +300,18 @@ const _UNDEFINED_SEGMENT_RE = /(^|[^\w$])undefined([^\w$]|$)/;
 const _NAN_SEGMENT_RE = /(^|[^\w$])NaN([^\w$]|$)/;
 
 /**
+ * A client string can carry `undefined` or `NaN` as part of its text, such as a
+ * room slug `'NaN-killer'`. When the topic holds that argument unchanged, the
+ * segment is matching client input. The bare word alone is not: a factory bug
+ * produces exactly that segment, so accepting it would let a client join the
+ * topic the bug collapses other callers onto.
+ * @param {unknown} arg @param {string} result @param {string} marker
+ */
+function _markerText(arg, result, marker) {
+	return typeof arg === 'string' && arg.trim() !== marker && arg.includes(marker) && result.includes(arg);
+}
+
+/**
  * Skip a JS string, template literal, or comment starting at `i` in `src`.
  * Returns the index of the closing character, or `-1` if `src[i]` is code.
  * @param {string} src
@@ -510,17 +522,20 @@ function _callTopicFn(fn, ctx, args, report = true) {
 			if (args.length < info.requiredClientArgs || (info.hasRest && args.length === 0)) {
 				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 			}
+			const textual = args.some((arg) => _markerText(arg, result, 'undefined'));
 			for (let i = 0; i < args.length; i++) {
 				const arg = args[i];
-				if (arg === undefined ||
+				if (textual ? arg === undefined || (typeof arg === 'string' && arg.trim() === 'undefined') : (arg === undefined ||
 					arg === null ||
 					typeof arg === 'object' ||
-					(typeof arg === 'string' && arg.includes('undefined'))) {
+					(typeof arg === 'string' && arg.includes('undefined')))) {
 					throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 				}
 			}
+			if (!textual) _throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; check the context field or client argument used to build the topic', report);
+		} else {
+			_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; check the context field or client argument used to build the topic', report);
 		}
-		_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; check the context field or client argument used to build the topic', report);
 	}
 	if (result.includes('NaN') && _NAN_SEGMENT_RE.test(result)) {
 		const info = _inspectTopicFactory(fn);
@@ -528,8 +543,17 @@ function _callTopicFn(fn, ctx, args, report = true) {
 			if (args.length < info.requiredClientArgs || (info.hasRest && args.length === 0)) {
 				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 			}
+			const textual = args.some((arg) => _markerText(arg, result, 'NaN'));
 			for (let i = 0; i < args.length; i++) {
 				const arg = args[i];
+				if (textual) {
+					if (_markerText(arg, result, 'NaN')) continue;
+					if ((typeof arg === 'number' && Number.isNaN(arg)) ||
+						(typeof arg === 'string' && (arg.trim() === 'NaN' || (Number.isNaN(Number(arg)) && !result.includes(arg))))) {
+						throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+					}
+					continue;
+				}
 				if ((typeof arg === 'number' && Number.isNaN(arg)) ||
 					(typeof arg === 'string' && (arg.trim() === '' || arg.includes('NaN') || Number.isNaN(Number(arg)))) ||
 					arg === null ||
@@ -540,6 +564,7 @@ function _callTopicFn(fn, ctx, args, report = true) {
 					throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 				}
 			}
+			if (textual) return result;
 		}
 		_throwTopicFactoryFault(fn, '; resolved topic contains a "NaN" segment; check the input to the numeric conversion used to build the topic', report);
 	}

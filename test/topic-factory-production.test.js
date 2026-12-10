@@ -258,6 +258,27 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		expect(await sendRpc(ws, platform, 'client/num', [42])).toMatchObject({ ok: true, topic: 'b:42' });
 	});
 
+	it('accepts client text that carries undefined or NaN and still refuses bare or converted values', async () => {
+		api.__register('text/room', api.live.stream((ctx, slug) => 'room:' + slug, async () => []));
+		api.__register('text/pair', api.live.stream((ctx, slug, id) => slug + ':' + Number(id), async () => []));
+		api.__register('text/two', api.live.stream((ctx, a, b) => a + ':' + b, async () => []));
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'u1' });
+
+		expect(await sendRpc(ws, platform, 'text/room', ['NaN-killer'])).toMatchObject({ ok: true, topic: 'room:NaN-killer' });
+		expect(await sendRpc(ws, platform, 'text/room', ['undefined-behavior'])).toMatchObject({ ok: true, topic: 'room:undefined-behavior' });
+		expect(await sendRpc(ws, platform, 'text/two', ['NaN-x', 'abc'])).toMatchObject({ ok: true, topic: 'NaN-x:abc' });
+		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', '7'])).toMatchObject({ ok: true, topic: 'NaN-x:7' });
+
+		// The bare word, and an argument the factory converted, stay refused.
+		expect(await sendRpc(ws, platform, 'text/room', ['NaN'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/room', [' undefined '])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', 'abc'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', 'NaN'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/two', ['undefined-x', 'undefined'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(faultReports()).toEqual([]);
+	});
+
 	it('allows valid topics containing benign substrings like banana, my_undefined_stream, or NaN2', async () => {
 		api.__register('benign/topic', api.live.stream((ctx, slug) => slug, async () => ['ok']));
 		const platform = mockPlatform();
