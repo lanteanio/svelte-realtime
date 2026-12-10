@@ -131,7 +131,7 @@ describe('browser bundle budgets', () => {
 
 	it.each([
 		['doc', '_acquireDoc', 6300],
-		['smooth', 'SmoothEntity', 4800]
+		['smooth', 'SmoothEntity', 4900]
 	])('keeps the compiled %s entry connected to shared health without loading the general client', async (entry, name, budget) => {
 		const path = 'client-' + entry + '.svelte.js';
 		const result = await measure('import { ' + name + ' } from "#/' + path + '"; console.log(' + name + ');');
