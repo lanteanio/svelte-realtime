@@ -361,6 +361,18 @@ function _isOrdered(data) {
 }
 
 /**
+ * Would `next` replace `prev` for the same cursor key when applied right after
+ * it? Unordered samples always do; ordered ones when the same publisher sent a
+ * newer one.
+ * @param {any} prev @param {any} next
+ */
+function _sameCursorPublisher(prev, next) {
+	const ordered = _isOrdered(prev);
+	if (ordered !== _isOrdered(next)) return false;
+	return !ordered || (prev._p === next._p && next._n > prev._n);
+}
+
+/**
  * Admit an ordered frame unless its publisher has already delivered this
  * sequence or a later one, and record it as that publisher's newest. Frames
  * from different publishers are never ordered against each other: no clock is
@@ -849,9 +861,73 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		bufferWeight = 0;
 	}
 
+	/**
+	 * Frames a set, latest or cursor stream can drop before its answer without
+	 * changing what applying all of them would show: a set keeps its last
+	 * frame, a latest stream its newest entries, and a cursor sample gives way
+	 * to the next sample for its key when that one comes from the same
+	 * publisher. A remove, a whole value or another publisher in between keeps
+	 * both. Returns null when nothing can be dropped.
+	 * @param {Array<{ event: string, data: any }>} frames
+	 * @returns {Array<{ event: string, data: any }> | null}
+	 */
+	function _newestFrames(frames) {
+		if (_optimisticQueue.length > 0 || _manualRollbacks) return null;
+		if (merge === 'set') return frames.length > 1 ? [frames[frames.length - 1]] : null;
+		if (merge === 'latest') {
+			// Each frame adds one entry and the stream keeps its newest `max`.
+			const keep = _PRE_ANSWER_MAX >> 1;
+			return max > 0 && max <= keep && frames.length > keep ? frames.slice(-keep) : null;
+		}
+		// A row limit evicts by position, so only an unlimited cursor stream folds.
+		if (merge !== 'cursor' || max) return null;
+		const kept = frames.slice();
+		/** @type {Map<any, number>} */
+		const lastFor = new Map();
+		let folded = false;
+		for (let i = 0; i < kept.length; i++) {
+			const frame = kept[i];
+			if (frame.event === 'set' || frame.event === 'refreshed') { lastFor.clear(); continue; }
+			const data = frame.data;
+			if (data == null || typeof data !== 'object' || data.key === undefined) continue;
+			const at = lastFor.get(data.key);
+			const prev = at === undefined ? null : kept[at];
+			if (prev && prev.event === 'update' && frame.event === 'update' && _sameCursorPublisher(prev.data, data)) {
+				// The later sample takes the earlier one's place, where its key first appeared.
+				kept[/** @type {number} */ (at)] = frame;
+				kept[i] = /** @type {any} */ (null);
+				folded = true;
+			} else {
+				lastFor.set(data.key, i);
+			}
+		}
+		return folded ? kept.filter(Boolean) : null;
+	}
+
+	/**
+	 * Shrink a full pre-answer buffer to its newest frames.
+	 * @param {Array<{ event: string, data: any }>} batch
+	 * @returns {boolean} true when the buffer now holds fewer frames
+	 */
+	function _foldBuffer(batch) {
+		const kept = _newestFrames(batch);
+		if (kept === null) return false;
+		let weight = 0;
+		for (const frame of kept) {
+			weight += envelopeWeight(frame, WAITING_WEIGHT_MAX - weight);
+			if (buffer !== batch || initialLoaded || bufferWeight < 0) return false;
+		}
+		batch.length = 0;
+		for (const frame of kept) batch.push(frame);
+		bufferWeight = weight;
+		return true;
+	}
+
 	/** @param {{ event: string, data: any }} envelope */
 	function bufferBeforeAnswer(envelope) {
 		const batch = buffer;
+		if (bufferWeight >= 0 && batch.length >= _PRE_ANSWER_MAX) _foldBuffer(batch);
+		if (buffer !== batch || initialLoaded) return;
 		if (bufferWeight >= 0 && batch.length < _PRE_ANSWER_MAX) {
 			// Reserve arrival order before inspecting a payload: a getter can
 			// synchronously deliver another frame or settle this request.
@@ -860,6 +936,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
 			bufferWeight += weight;
 			if (bufferWeight <= WAITING_WEIGHT_MAX) return;
+			if (_foldBuffer(batch) && bufferWeight <= WAITING_WEIGHT_MAX) return;
+			if (buffer !== batch || initialLoaded) return;
 		}
 		batch.length = 0;
 		bufferWeight = -1;

@@ -8076,7 +8076,7 @@ describe('__stream() early attach frame', () => {
 		unsub();
 	});
 
-	it.each(['crud', 'set', 'latest', 'presence', 'cursor'])('recovers %s from a full snapshot after pre-answer count overflow', async merge => {
+	it.each(['crud', 'presence', 'cursor'])('recovers %s from a full snapshot after pre-answer count overflow', async merge => {
 		const path = 'early/overflow';
 		const wire = 'early:overflow';
 		const stream = __stream(path, { merge, key: 'id' });
@@ -8126,7 +8126,8 @@ describe('__stream() early attach frame', () => {
 		const offStatus = stream.status.subscribe(status => {
 			if (status !== 'connected' || filled) return;
 			filled = true;
-			for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'set', data: i });
+			// One frame over the byte budget: keeping the newest frame cannot shrink it.
+			simulateTopicMessage(wire, { event: 'set', data: 'x'.repeat(5 * 1024 * 1024) });
 		});
 		try {
 			await flush();
@@ -8282,7 +8283,7 @@ describe('__stream() early attach frame', () => {
 			await flush();
 			const sent = sendQueuedFn.mock.calls[0][0];
 			simulateRpcResponse(sent.id, { attach: true, topic: wire });
-			for (let i = 0; i < 1025; i++) simulateTopicMessage(wire, { event: 'set', data: i });
+			simulateTopicMessage(wire, { event: 'set', data: 'x'.repeat(5 * 1024 * 1024) });
 			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge: 'set', channel: true, data: null });
 			await flush();
 			const retry = sendQueuedFn.mock.calls.at(-1)[0];
@@ -8291,6 +8292,45 @@ describe('__stream() early attach frame', () => {
 			expect(stream.current).toBe(null);
 			simulateTopicMessage(wire, { event: 'set', data: 'new live value' });
 			expect(stream.current).toBe('new live value');
+		} finally { off(); }
+	});
+
+	it.each([
+		['set', (i) => ({ event: 'set', data: i }), 'old', (current) => expect(current).toBe(1499)],
+		['latest', (i) => ({ event: 'created', data: { id: i } }), [], (current) => expect(current).toEqual(Array.from({ length: 50 }, (_, j) => ({ id: 1450 + j })))],
+		['cursor', (i) => ({ event: 'update', data: { key: 'k' + (i % 3), x: i } }), [], (current) => expect(current).toEqual([{ key: 'k0', x: 1497 }, { key: 'k1', x: 1498 }, { key: 'k2', x: 1499 }])]
+	])('keeps the newest %s frames when the pre-answer buffer fills', async (merge, frame, snapshot, check) => {
+		const wire = 'early:newest-' + merge;
+		const stream = __stream('early/newest-' + merge, { merge, key: 'id' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { attach: true, topic: wire });
+			for (let i = 0; i < 1500; i++) simulateTopicMessage(wire, frame(i));
+			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge, data: snapshot });
+			await flush();
+			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+			check(stream.current);
+		} finally { off(); }
+	});
+
+	it('keeps every cursor sample when publishers alternate on a key and recovers from a snapshot', async () => {
+		const wire = 'early:cursor-takeover';
+		const stream = __stream('early/cursor-takeover', { merge: 'cursor' });
+		const off = stream.subscribe(() => {});
+		try {
+			await flush();
+			const sent = sendQueuedFn.mock.calls[0][0];
+			simulateRpcResponse(sent.id, { attach: true, topic: wire });
+			// Another publisher between two samples decides the takeover order, so nothing folds.
+			for (let i = 0; i < 1100; i++) simulateTopicMessage(wire, { event: 'update', data: { key: 'a', _p: i % 2 ? 'p2' : 'p1', _n: i, x: i } });
+			simulateRpcResponse(sent.id, { ok: true, topic: wire, merge: 'cursor', data: [] });
+			await flush();
+			const retry = sendQueuedFn.mock.calls.at(-1)[0];
+			expect(retry.id).not.toBe(sent.id);
+			simulateRpcResponse(retry.id, { ok: true, topic: wire, merge: 'cursor', data: [{ key: 'a', x: 'fresh' }] });
+			expect(stream.current).toEqual([{ key: 'a', x: 'fresh' }]);
 		} finally { off(); }
 	});
 
