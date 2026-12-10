@@ -4665,7 +4665,7 @@ Resolution order on reconnect-with-seq: a stream with a replay buffer resumes fr
 
 ### Replay
 
-A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. Realtime still applies live frames as they arrive. When a numbered live frame has no confirmed replay generation, the next subscribe loads a full snapshot so delayed frames cannot establish the resume position.
+A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. Realtime still applies live frames as they arrive. A numbered live frame carrying the next sequence number moves the resume position within the confirmed generation, and the server refuses a resume in a generation it no longer holds; a frame with any other number makes the next subscribe load a full snapshot.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const feed = live.stream('feed', async (ctx) => {

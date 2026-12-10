@@ -149,7 +149,7 @@ describe('stream resume against a replay buffer that cannot fill the gap', () =>
 	});
 });
 
-it('applies live frames immediately and resumes with a fresh loader snapshot', async () => {
+it('applies live frames immediately and resumes from the buffer after them', async () => {
 	const topic = 'resume-live-' + ++n;
 	const path = 'resumelive' + n + '/items';
 	let rows = [{ id: 1 }];
@@ -174,9 +174,9 @@ it('applies live frames immediately and resumes with a fresh loader snapshot', a
 		server.platform.replay.publish(server.platform, topic, 'deleted', { id: 1 });
 		server.platform.replay.publish(server.platform, topic, 'created', { id: 3 });
 		resumeOnline();
-		await until(() => get(store).some((row) => row.id === 3), 'the replacement snapshot');
+		await until(() => get(store).some((row) => row.id === 3), 'the replayed frames');
 		expect(ids(get(store))).toEqual(['2', '3']);
-		expect(loads).toBe(2);
+		expect(loads).toBe(1);
 	} finally {
 		off();
 	}

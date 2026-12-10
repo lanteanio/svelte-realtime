@@ -12035,7 +12035,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		});
 	});
 
-	it('a resubscribe drains the jittered display but requests a snapshot for unverified frames', async () => {
+	it('a resubscribe drains the jittered display and resumes after frames that continue the replay sequence', async () => {
 		await withHeldFrames(async (mod, frames, runtime) => {
 			const timers = holdLongTimers(runtime);
 			const s = await open(mod.__stream, 'fq/jitter', { merge: 'crud', key: 'id' }, { topic: 'fq-jitter', key: 'id', data: [{ id: 1 }], seq: 10, epoch: 81, version: 3 });
@@ -12047,14 +12047,32 @@ describe('__stream() received frames waiting for an animation frame', () => {
 			await sleep(250);
 			expect(timers.count).toBe(0);
 			const resume = requestFor('fq/jitter');
-			expect(resume.seq).toBeUndefined();
-			expect(resume.epoch).toBeUndefined();
-			expect(resume.version).toBeUndefined();
+			expect(resume.seq).toBe(12);
+			expect(resume.epoch).toBe(81);
+			expect(resume.version).toBe(3);
 			expect(s.last()).toEqual([{ id: 1 }, { id: 2 }, { id: 3, v: 'held' }]);
 			simulateRpcResponse(resume.id, { ok: true, data: [{ id: 2 }, { id: 3, v: 'current' }], topic: 'fq-jitter', merge: 'crud', key: 'id', seq: 12, epoch: 81 });
 			frames.run();
 			expect(s.last()).toEqual([{ id: 2 }, { id: 3, v: 'current' }]);
 			s.unsub();
+		});
+	});
+
+	it('requests a snapshot after a replay frame that skips a sequence number', async () => {
+		await withHeldFrames(async (mod, frames, runtime) => {
+			const timers = holdLongTimers(runtime);
+			const s = await open(mod.__stream, 'fq/skip', { merge: 'crud', key: 'id' }, { topic: 'fq-skip', key: 'id', data: [{ id: 1 }], seq: 10, epoch: 81, version: 3 });
+			simulateTopicMessage('fq-skip', { event: 'created', data: { id: 2 }, seq: 12 });
+			simulateTopicMessage('fq-skip', { event: 'created', data: { id: 3 }, seq: 13 });
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await sleep(250);
+			const resume = requestFor('fq/skip');
+			expect(resume.seq).toBeUndefined();
+			expect(resume.epoch).toBeUndefined();
+			expect(resume.version).toBeUndefined();
+			s.unsub();
+			timers.fire();
 		});
 	});
 

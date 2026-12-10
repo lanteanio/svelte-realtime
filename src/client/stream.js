@@ -1688,10 +1688,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (envelope.seq !== undefined) {
 			if (_lastReplayEpoch !== undefined) {
 				// The adapter sends a replay generation on the subscribe reply, but
-				// live frames only carry the sequence. Even the next expected number
-				// can belong to an older generation. A fresh snapshot will replace
-				// this live view on resume.
-				if (!checkedReplay) _replayNeedsSnapshot = true;
+				// live frames only carry the sequence. The next number continues the
+				// generation the reply stated, and the server refuses a resume whose
+				// generation it no longer holds. Any other number means a reset or a
+				// gap, and a fresh snapshot replaces this live view on resume.
+				if (!checkedReplay) {
+					if (!_replayNeedsSnapshot && _lastSeq !== null && envelope.seq === _lastSeq + 1) _lastSeq = envelope.seq;
+					else _replayNeedsSnapshot = true;
+				}
 			} else if (_lastSeq === null || envelope.seq > _lastSeq) {
 				// An application fromSeq cursor keeps its own monotonic numbering.
 				_lastSeq = envelope.seq;
