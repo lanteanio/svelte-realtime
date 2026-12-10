@@ -11,6 +11,7 @@
 // work builds on.
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { loadUws } from './helpers/uws.js';
 import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
 import {
 	createSmoothAuthority,
@@ -19,12 +20,7 @@ import {
 	SMOOTH_CAPABILITY
 } from 'svelte-adapter-uws/plugins/smooth';
 
-let uWS;
-try {
-	uWS = (await import('uWebSockets.js')).default;
-} catch {
-	uWS = null;
-}
+const uWS = await loadUws();
 const describeUWS = uWS ? describe : describe.skip;
 const { createTestServer } = uWS ? await import('svelte-adapter-uws/testing') : {};
 const smoothUrl = new URL(import.meta.resolve('svelte-adapter-uws/plugins/smooth'));

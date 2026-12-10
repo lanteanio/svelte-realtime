@@ -1,10 +1,10 @@
 import { fork } from 'node:child_process';
+import { loadUws } from './helpers/uws.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 
-let native;
-try { native = await import('uWebSockets.js'); } catch { native = null; }
+const native = await loadUws();
 const workers = [];
 const clients = [];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));

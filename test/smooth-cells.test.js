@@ -8,6 +8,7 @@
 // elsewhere is NOT subscribed to that cell and receives nothing.
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { loadUws } from './helpers/uws.js';
 import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
 // Namespace import: the cell-codec exports are new in the adapter, so a stale
@@ -21,12 +22,7 @@ const CELL_TOPIC_PREFIX = smoothPlugin.CELL_TOPIC_PREFIX;
 const CELL_CAPABILITY = smoothPlugin.CELL_CAPABILITY;
 const cellsSupported = typeof createCellWireCodec === 'function';
 
-let uWS;
-try {
-	uWS = (await import('uWebSockets.js')).default;
-} catch {
-	uWS = null;
-}
+const uWS = await loadUws();
 // Requires a real uWS server AND an adapter that exports the cell codec.
 const describeUWS = (uWS && cellsSupported) ? describe : describe.skip;
 const { createTestServer } = uWS ? await import('svelte-adapter-uws/testing') : {};
