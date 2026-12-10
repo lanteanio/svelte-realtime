@@ -1,20 +1,48 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { live, __register, __registerEffect, _activateDerived, handleRpc, setBus } from '../src/server.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
+import { _registerEnumGate, _enumGates } from '../src/server/rooms-gate.js';
 
 afterEach(() => setBus(null));
 
 let n = 0;
 
-/** A platform whose batch publishes through its own built-in publish instead of platform.publish. */
+/**
+ * The adapter shape from 0.6.0-next.98: publish reports onCommit, and batch runs
+ * entries through that built-in publish, reporting each to the entry and call hooks.
+ */
 function builtinBatchPlatform() {
 	const platform = mockPlatform();
-	const builtin = platform.publish.bind(platform);
-	platform.batch = (messages) => messages.map((m) => builtin(m.topic, m.event, m.data, m.options));
+	const raw = platform.publish.bind(platform);
+	const builtin = (topic, event, data, options) => {
+		const hook = options == null ? undefined : options.onCommit;
+		if (hook !== undefined && typeof hook !== 'function') throw new TypeError('publish options.onCommit must be a function');
+		const result = raw(topic, event, data, options);
+		if (hook) hook({ relayed: false, seq: null });
+		return result;
+	};
+	platform.publish = builtin;
+	platform.deliverReceived = () => true;
+	platform.batch = (messages, options) => {
+		const call = options == null ? undefined : options.onCommit;
+		if (call !== undefined && typeof call !== 'function') throw new TypeError('batch options.onCommit must be a function');
+		return messages.map((m, index) => builtin(m.topic, m.event, m.data, { ...m.options, onCommit: (commit) => {
+			m.options?.onCommit?.(commit);
+			call?.({ index, topic: m.topic, event: m.event, data: m.data, ...commit });
+		} }));
+	};
 	return platform;
 }
+
+const publishOnlyBus = (relayed) => ({
+	wrap(p) {
+		const wrapped = Object.create(p);
+		wrapped.publish = (topic, event, data, options) => { relayed.push(topic); return p.publish(topic, event, data, options); };
+		return wrapped;
+	}
+});
 
 /** Run ctx.batch(entries) from an RPC on the given platform. */
 async function batchFromRpc(platform, entries) {
@@ -42,13 +70,7 @@ it.each([
 
 it('relays ctx.batch entries through a bus that wraps only publish, delivering each locally once', async () => {
 	const relayed = [];
-	setBus({
-		wrap(p) {
-			const wrapped = Object.create(p);
-			wrapped.publish = (topic, event, data, options) => { relayed.push(topic); return p.publish(topic, event, data, options); };
-			return wrapped;
-		}
-	});
+	setBus(publishOnlyBus(relayed));
 	const platform = builtinBatchPlatform();
 	_activateDerived(platform);
 	const a = 'batchwatch:relay-a' + ++n;
@@ -56,4 +78,63 @@ it('relays ctx.batch entries through a bus that wraps only publish, delivering e
 	await batchFromRpc(platform, [{ topic: a, event: 'set', data: 1 }, { topic: b, event: 'set', data: 2 }]);
 	expect(relayed).toEqual([a, b]);
 	expect(platform.published.filter((p) => p.topic === a || p.topic === b).map((p) => p.topic)).toEqual([a, b]);
+});
+
+describe('call-level batch commit reports on the per-entry paths', () => {
+	const entries = (prefix) => [0, 1, 2].map((i) => ({ topic: prefix + i, event: 'set', data: i }));
+	const cases = [
+		['enumeration gates active', () => { _registerEnumGate('batchwatch:gate', () => true); }],
+		['a bus that wraps only publish', () => { setBus(publishOnlyBus([])); }]
+	];
+	afterEach(() => { _enumGates.delete('batchwatch:gate'); });
+	it.each(cases)('reports every committed entry once, in order, with %s', (_, arrange) => {
+		arrange();
+		const platform = builtinBatchPlatform();
+		_activateDerived(platform);
+		const prefix = 'batchwatch:commit' + ++n + ':';
+		const reports = [];
+		const own = [];
+		const list = entries(prefix).map((m, i) => ({ ...m, options: { onCommit: () => own.push(i) } }));
+		platform.batch(list, { onCommit: (report) => reports.push([report.index, report.topic, report.data]) });
+		expect(own).toEqual([0, 1, 2]);
+		expect(reports).toEqual([[0, prefix + 0, 0], [1, prefix + 1, 1], [2, prefix + 2, 2]]);
+	});
+	it.each(cases)('refuses a call-level onCommit that is not a function with %s', (_, arrange) => {
+		arrange();
+		const platform = builtinBatchPlatform();
+		_activateDerived(platform);
+		expect(() => platform.batch(entries('batchwatch:bad' + ++n + ':'), { onCommit: 'nope' })).toThrow(new TypeError('batch options.onCommit must be a function'));
+	});
+	it('rethrows several callback errors as one AggregateError after every entry reported', () => {
+		_registerEnumGate('batchwatch:gate', () => true);
+		const platform = builtinBatchPlatform();
+		_activateDerived(platform);
+		const reported = [];
+		const run = () => platform.batch(entries('batchwatch:err' + ++n + ':'), { onCommit: (r) => { reported.push(r.index); throw new Error('report ' + r.index); } });
+		expect(run).toThrow(AggregateError);
+		expect(reported).toEqual([0, 1, 2]);
+	});
+});
+
+it('relays and watches a publish made inside an entry onCommit while a batch runs', async () => {
+	const relayed = [];
+	setBus({
+		wrap(p) {
+			const wrapped = Object.create(p);
+			wrapped.publish = (topic, event, data, options) => { relayed.push(topic); return p.publish(topic, event, data, options); };
+			wrapped.batch = (messages, options) => { for (const m of messages) relayed.push(m.topic); return p.batch(messages, options); };
+			return wrapped;
+		}
+	});
+	const inner = 'batchwatch:inner' + ++n;
+	const seen = [];
+	__registerEffect('batchwatch/inner' + n, live.effect([inner], (event, data) => { seen.push(data); }));
+	const platform = builtinBatchPlatform();
+	_activateDerived(platform);
+	const outer = 'batchwatch:outer' + n;
+	platform.batch([{ topic: outer, event: 'set', data: 1, options: { onCommit: () => platform.publish(inner, 'set', 'from-commit') } }]);
+	expect(relayed).toEqual([outer, inner]);
+	await vi.waitFor(() => expect(seen).toEqual(['from-commit']));
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	expect(seen).toEqual(['from-commit']);
 });

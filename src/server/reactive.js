@@ -656,6 +656,46 @@ function _resolveWrapTarget(p) {
 	return p;
 }
 
+/**
+ * Publish batch entries one at a time and keep batch's commit reports: each
+ * committed entry reports to its own onCommit, then to the call-level
+ * `options.onCommit` with its index and entry. Callback errors are rethrown
+ * after the last entry, one as it is and several as an AggregateError.
+ * @param {any[]} messages @param {any} options
+ * @param {(topic: string, event: string, data: any, options?: any) => any} publishOne
+ */
+function _publishBatchEntries(messages, options, publishOne) {
+	const callCommit = options == null ? undefined : options.onCommit;
+	if (callCommit !== undefined && typeof callCommit !== 'function') throw new TypeError('batch options.onCommit must be a function');
+	/** @type {unknown[]} */
+	const errors = [];
+	let done = false;
+	const results = messages.map((m, index) => {
+		let opts = m.options;
+		const perCommit = opts == null ? undefined : opts.onCommit;
+		// A malformed entry hook reaches the publish unchanged, which refuses it.
+		if (callCommit !== undefined && (perCommit === undefined || typeof perCommit === 'function')) {
+			opts = { ...opts, onCommit: (/** @type {any} */ commit) => {
+				const sink = done ? [] : errors;
+				if (perCommit !== undefined) { try { perCommit(commit); } catch (err) { sink.push(err); } }
+				try { callCommit({ index, topic: m.topic, event: m.event, data: m.data, relayed: commit?.relayed, seq: commit?.seq }); } catch (err) { sink.push(err); }
+				// A commit reported after the batch returned throws at its own report.
+				if (done) _throwCommitErrors(sink);
+			} };
+		}
+		return publishOne(m.topic, m.event, m.data, opts);
+	});
+	done = true;
+	_throwCommitErrors(errors);
+	return results;
+}
+
+/** @param {unknown[]} errors */
+function _throwCommitErrors(errors) {
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) throw new AggregateError(errors, 'batch onCommit callbacks failed');
+}
+
 function _wrapPlatformPublish(platform) {
 
 	const originalPublish = platform.publish.bind(platform);
@@ -665,6 +705,10 @@ function _wrapPlatformPublish(platform) {
 	const originalBatch = typeof /** @type {any} */ (platform).batch === 'function'
 		? /** @type {any} */ (platform).batch.bind(platform)
 		: null;
+	// An adapter that has deliverReceived (0.6.0-next.98 and later) publishes
+	// batch entries through its built-in publish; an older one calls
+	// platform.publish, which must be the raw publish while its batch runs.
+	const batchCallsPublish = originalBatch !== null && typeof /** @type {any} */ (platform).deliverReceived !== 'function';
 	const originalRelayCoalescedRaw = typeof /** @type {any} */ (platform).relayCoalesced === 'function'
 		? /** @type {any} */ (platform).relayCoalesced
 		: null;
@@ -1000,21 +1044,27 @@ function _wrapPlatformPublish(platform) {
 	 * Local batch with watcher fan-out. The adapter keeps its own batch rules
 	 * (all-or-nothing validation, delivery authorization, commit hooks); an
 	 * adapter whose batch publishes through platform.publish gets the raw
-	 * publish meanwhile, so watchers fire once, here.
+	 * publish meanwhile, so watchers fire once, here. On such an adapter an
+	 * entry a delivery policy defers is published after the swap ends, and its
+	 * watchers can fire a second time.
 	 * @param {any} messages @param {any} [options]
 	 */
 	function derivedBatchLocal(messages, options) {
 		if (!Array.isArray(messages)) return originalBatch(messages, options);
 		// Gated enumeration deltas need the per-subscriber walk of the single publish.
-		if (_enumGates.size !== 0) return messages.map((m) => derivedPublishLocal(m.topic, m.event, m.data, m.options));
+		if (_enumGates.size !== 0) return _publishBatchEntries(messages, options, derivedPublishLocal);
 		if (_silentTopicWatch.size > 0) {
 			for (const m of messages) if (m && typeof m.topic === 'string') _noteTopicPublish(m.topic);
 		}
-		const publish = platform.publish;
-		platform.publish = originalPublish;
 		let results;
-		try { results = originalBatch(messages, options); }
-		finally { platform.publish = publish; }
+		if (batchCallsPublish) {
+			const publish = platform.publish;
+			platform.publish = originalPublish;
+			try { results = originalBatch(messages, options); }
+			finally { platform.publish = publish; }
+		} else {
+			results = originalBatch(messages, options);
+		}
 		if (_watchedTopics.size > 0) {
 			for (const m of messages) if (m && typeof m.topic === 'string') fireWatchers(m.topic, m.event, m.data);
 		}
@@ -1057,10 +1107,7 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).batch = function derivedBatch(messages, options) {
 			if (_cachedBusEpoch !== state.busEpoch) _refreshBusCache();
 			if (_busBatch) return _busBatch(messages, options);
-			if (_busPublish && Array.isArray(messages)) {
-				const bus = _busPublish;
-				return messages.map((m) => bus(m.topic, m.event, m.data, m.options));
-			}
+			if (_busPublish && Array.isArray(messages)) return _publishBatchEntries(messages, options, _busPublish);
 			return derivedBatchLocal(messages, options);
 		};
 	}
