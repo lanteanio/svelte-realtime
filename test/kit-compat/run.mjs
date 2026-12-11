@@ -532,7 +532,7 @@ async function runFixture() {
 	});
 	if (viteMajor === '5' && hmr) await check('a generated store refetches after overflow before its first answer', async () => {
 		const value = await pages[0].evaluate(() => window.compat.readEarly());
-		assert.equal(value, 'fresh snapshot');
+		assert.deepEqual(value, ['fresh snapshot']);
 		assert.equal(frames.sent.filter(frame => frame.includes('counter/early')).length, 2);
 	});
 	await check('server-published live stores', async () => {
