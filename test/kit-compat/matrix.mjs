@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isScriptEntry } from '../../scripts/script-entry.js';
 import { entriesFor, matchKnown } from './known-failures.mjs';
+import { probeSsrControl, ssrControlExpected } from './ssr-control.mjs';
 
 export function parseViteMajor(version) {
 	const match = typeof version === 'string' ? /^(\d+)\./.exec(version.trim()) : null;
@@ -75,6 +76,20 @@ async function main() {
 			const run = { name, reportPath, status: 'failed' };
 			console.log('\nRunning ' + name);
 			try {
+				if (variant.args.includes('--ssr-optimize')) {
+					const viteVersion = await installedPackage(fixtureName, 'vite');
+					const control = await probeSsrControl(customFixture ? path.resolve(customFixture) : path.join(root, 'test', 'fixtures', fixtureName));
+					run.ssrControl = { vite: viteVersion, statuses: control.statuses };
+					if (!control.stable) {
+						assert.ok(!ssrControlExpected(viteVersion), 'A plain SvelteKit 2 app did not render under SSR dependency discovery on Vite ' + viteVersion
+							+ ', which is expected to render it: ' + control.statuses.join(' '));
+						run.status = 'skipped';
+						run.reason = 'Vite ' + viteVersion + ' does not render a plain SvelteKit 2 app under SSR dependency discovery';
+						console.log('Skipping ' + name + ': ' + run.reason + ' (' + control.statuses.join(' ') + ')');
+						runs.push(run);
+						continue;
+					}
+				}
 				const adapter = await installedPackage(fixtureName, 'svelte-adapter-uws');
 				const known = entriesFor(adapter, name);
 				// Require a report produced by this invocation.
@@ -148,8 +163,10 @@ async function main() {
 	const status = failed ? 'failed' : withKnown.length ? 'passed-with-known-adapter-failures' : 'passed';
 	const reportPath = path.join(reportDir, 'kit-compat-matrix.json');
 	await writeFile(reportPath, JSON.stringify({ status, runs }, null, 2) + '\n');
+	const skipped = runs.filter(run => run.status === 'skipped');
 	console.log('\nCompatibility matrix: ' + status + ' (' + runs.filter(run => run.status === 'passed').length + '/' + runs.length + ' passed, '
-		+ withKnown.length + ' with known adapter failures)');
+		+ withKnown.length + ' with known adapter failures' + (skipped.length ? ', ' + skipped.length + ' skipped' : '') + ')');
+	for (const run of skipped) console.log('  skipped ' + run.name + ': ' + run.reason);
 	for (const run of withKnown) {
 		for (const entry of run.knownAdapterFailures) {
 			console.log('  known adapter failure (svelte-adapter-uws ' + entry.adapter + ') in ' + run.name + ': ' + entry.check + '. ' + entry.reason);

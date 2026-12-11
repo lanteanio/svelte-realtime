@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseViteMajor, variantsFor } from './kit-compat/matrix.mjs';
+import { ssrControlExpected } from './kit-compat/ssr-control.mjs';
 
 const runner = fileURLToPath(new URL('./kit-compat/run.mjs', import.meta.url));
 
@@ -54,6 +55,11 @@ describe('Kit compatibility SSR-optimize Vite major gating', () => {
 
 		const kit3 = variantsFor({ kit: '3', vite: 'locked', viteMajor: 8, platform: 'linux' });
 		expect(kit3.some(v => v.args.includes('--ssr-optimize'))).toBe(false);
+	});
+
+	it('expects the plain SSR control to render on Vite 6.4+ and 8+, and leaves 6.0 to 6.3 and 7 to the probe', () => {
+		for (const version of ['6.4.0', '6.4.5', '6.4.6', '8.0.0', '8.1.2']) expect(ssrControlExpected(version), version).toBe(true);
+		for (const version of ['6.0.0', '6.3.9', '7.0.0', '7.3.8']) expect(ssrControlExpected(version), version).toBe(false);
 	});
 
 	it('rejects --ssr-optimize immediately when --vite 5 is passed', async () => {
