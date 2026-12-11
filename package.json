@@ -163,7 +163,7 @@
     "publint": "^0.3.22",
     "rolldown": "^1.2.12",
     "semver": "^7.8.5",
-    "svelte-adapter-uws-extensions": "^0.6.0-next.65",
+    "svelte-adapter-uws-extensions": "^0.6.0-next.66",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2",
     "yaml": "^2.9.0"
