@@ -350,6 +350,9 @@ describe('circuit breaker integration', () => {
 		vi.useFakeTimers();
 		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 1000 });
 		cleanups.push(() => cb.destroy());
+		// Older breakers admit without handing back a release function.
+		const guard = cb.guard;
+		cb.guard = (key) => { guard.call(cb, key); };
 		cb.failure(new Error('backend down'));
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(cb.state).toBe('probing');

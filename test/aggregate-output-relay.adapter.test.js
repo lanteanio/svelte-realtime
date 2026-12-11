@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
 import { live, realtime, __registerAggregate, _resetAggregates, setBus, setCronPlatform } from '../src/server.js';
 
@@ -93,8 +94,9 @@ function redisTransport() {
 
 it('relays output through the sharded bus to a worker that follows only output', async () => {
 	const transport = redisTransport();
-	const producerBus = createShardedBus(transport);
-	const receiverBus = createShardedBus(transport);
+	// Both buses activate on createTestServer platforms, which declare the testing contract.
+	const producerBus = createShardedBus(transport, { platformContract: TEST_PLATFORM_CONTRACT });
+	const receiverBus = createShardedBus(transport, { platformContract: TEST_PLATFORM_CONTRACT });
 	buses.push(producerBus, receiverBus);
 	const { server: peer, received } = await receiver();
 	await receiverBus.activate(peer.platform);
