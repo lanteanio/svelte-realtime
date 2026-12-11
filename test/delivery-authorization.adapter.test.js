@@ -210,9 +210,10 @@ describe.skipIf(!NATIVE)('delivery authorization on the adapter policy (requires
 			url.searchParams.set('session', sessionId);
 			const ws = new WebSocket(url);
 			clients.push(ws);
-			const client = { ws, frames: [], opened: false, closeCode: null };
+			const client = { ws, frames: [], opened: false, failed: false, closeCode: null };
 			ws.addEventListener('open', () => { client.opened = true; });
 			ws.addEventListener('message', ({ data }) => client.frames.push(JSON.parse(data)));
+			ws.addEventListener('error', () => { if (!client.opened) client.failed = true; });
 			ws.addEventListener('close', ({ code }) => { client.closeCode = code; });
 			return client;
 		}
@@ -242,8 +243,11 @@ describe.skipIf(!NATIVE)('delivery authorization on the adapter policy (requires
 
 		const reconnect = connect(revokedSession);
 		if (committed.revoked) {
-			await vi.waitFor(() => expect(reconnect.closeCode).toBe(1006));
+			// A refused handshake fires error, then close with 1006. Node 22.23.2's
+			// WebSocket fires only the error, so the refusal is the failed connect.
+			await vi.waitFor(() => expect(reconnect.failed).toBe(true));
 			expect(reconnect.opened).toBe(false);
+			if (reconnect.closeCode !== null) expect(reconnect.closeCode).toBe(1006);
 		} else {
 			await vi.waitFor(() => expect(reconnect.opened).toBe(true));
 			expect(await subscribeResponse(reconnect, eventId)).toMatchObject({ ok: false, code: 'FORBIDDEN' });
