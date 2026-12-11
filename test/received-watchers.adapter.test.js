@@ -105,6 +105,11 @@ for (const kind of ['pubsub', 'sharded']) {
 				expect(seen.derived).toBeGreaterThan(runsBefore);
 				expect(seen.aggregate).toEqual([1]);
 			});
+			// Exactly once: a second fire from another wrapped layer would land after
+			// the first one satisfied waitFor.
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			expect(seen.effect).toEqual([1]);
+			expect(seen.aggregate).toEqual([1]);
 		});
 	}
 }
