@@ -520,15 +520,24 @@ async function runFixture() {
 		for (const page of pages) {
 			const response = await page.goto(origin);
 			assert.equal(response.status(), 200);
-			// On a cold dev optimizer, Vite can find a dependency of Kit's client
-			// runtime (devalue on Kit 2.22) after the first bundle, re-bundle it and
-			// reload the page; the document being replaced briefly holds the
-			// server-rendered tree and a second client mount. Retry until the page
-			// settles; a lasting double mount still fails.
-			await expect(async () => {
+			const settled = () => expect(async () => {
 				await page.waitForFunction(() => window.compat, null, { timeout: 5000 });
 				await expect(page.getByTestId('counter')).toHaveText('0', { timeout: 2000 });
 			}).toPass({ timeout: 20000 });
+			try {
+				await settled();
+			} catch (error) {
+				// On a cold dev optimizer Kit 2.22 imports devalue late, so Vite
+				// re-bundles and broadcasts a reload. When that broadcast goes out
+				// before the page's HMR socket connects, the page never reloads and
+				// keeps chunks from both bundles, which mounts the app twice. Reload
+				// once, as a developer would; without the broadcast a double mount
+				// still fails.
+				if (mode !== 'dev' || !output.includes('optimized dependencies changed. reloading')) throw error;
+				console.log('Reloading the first page once: Vite broadcast its optimizer reload before the page connected');
+				await page.reload();
+				await settled();
+			}
 		}
 	});
 	await check('browser RPC roundtrip', async () => {
