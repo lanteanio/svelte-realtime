@@ -394,9 +394,9 @@ describe('live.alarm', () => {
 		});
 
 		it('a store-backed non-leader alarm with misfireMs < pollMs is NOT silently dropped', async () => {
-			// Pre-fix, a non-leader precise fire returned at the leader gate, leaving
-			// only the recovery sweep - which drops any alarm later than misfireMs. A
-			// healthy cluster thus silently dropped the majority of misfire-guarded
+			// A non-leader's precise fire must not return at the leader gate: that
+			// would leave only the recovery sweep, which drops any alarm later than
+			// misfireMs, so a healthy cluster would silently drop most misfire-guarded
 			// alarms. The precise fire is on time, so misfireMs never trips.
 			let fired = 0;
 			const store = memStore();

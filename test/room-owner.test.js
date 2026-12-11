@@ -696,10 +696,11 @@ describe('live.room owner - forget purge', () => {
 	it('advances the :owner replay buffer even when the forget instance never locally registered :owner (a resumer gap-fills the successor, not the erased owner)', async () => {
 		// The cross-instance hole: succession runs on an instance that never held a
 		// local :owner subscriber (a load-balanced forget, a dedicated erasure job),
-		// so :owner is not in THIS instance's replay-eligible set. Pre-fix,
-		// _maybeReplayPublish's local-eligibility gate missed and the buffer was
-		// never advanced -> a resuming/fresh client gap-fills the ERASED owner. The
-		// fix registers the replay-backed :owner topic when the extension is present.
+		// so :owner is not in THIS instance's replay-eligible set. Succession
+		// registers the replay-backed :owner topic when the extension is present;
+		// otherwise _maybeReplayPublish's local-eligibility gate would miss, the
+		// buffer would never advance, and a resuming/fresh client would gap-fill
+		// the ERASED owner.
 		const game = mkRoom({ presence: (ctx) => ({ name: ctx.user.id }) });
 		const ds = game.__dataStream;
 		// Subscribe with the default (no-replay) platform, so the claim does NOT

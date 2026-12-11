@@ -36,9 +36,8 @@ test('enumerable owner room: presence self-delivery, cross-replica roster, and r
 	// RoomsList keys its entries by the room's identifying arg, not the topic.
 	const roomKey = table;
 	try {
-		// Alice joins on instance A: she must see HERSELF immediately (the
-		// pre-fix bug left the first joiner's own entry out of both the
-		// snapshot and the live event), and the registry opens at count 1.
+		// Alice joins on instance A: she must see HERSELF immediately, in both
+		// the snapshot and the live event, and the registry opens at count 1.
 		await a.page.evaluate((id) => window.__test.join(id), table);
 		await a.page.evaluate((args) => window.__test.waitRoster(args.roster), { roster: ['alice'] });
 		await a.page.evaluate((args) => window.__test.waitRoomCount(args.key, args.count), { key: roomKey, count: 1 });

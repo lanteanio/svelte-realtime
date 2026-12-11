@@ -2154,7 +2154,7 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		fire(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/sync', ['r1']);
 		await vi.advanceTimersByTimeAsync(1);
 		// u2 syncs WHILE the read is in flight: it must await the same read, not seed
-		// from `initial` (the pre-fix bug seeded u2 to spawn here).
+		// from `initial` (which would spawn u2 here).
 		fire(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/sync', ['r1']);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(sc.calls.readSnapshot).toHaveLength(1); // ONE shared read for both
@@ -2783,8 +2783,8 @@ describe('live.smooth onTick (the server world hook)', () => {
 		const ws1 = mockWs({ id: 'u1' });
 		let spawned = false;
 		// The hook spawns a server entity: proves onTick RAN and produced an entity a
-		// purely-watching subscriber (no client command) can see. Before the fix the
-		// tick never armed without a client command, so onTick never ran.
+		// purely-watching subscriber (no client command) can see. The tick arms
+		// without any client command, so onTick runs for a watching subscriber.
 		tickFn = (world) => { world.ensure('npc:1', { x: 1, y: 2 }); spawned = true; };
 		await call(ws1, platform, name + '/shape/__smooth/sync', ['r1']);
 		expect(rt.calls.drains).toBe(0);

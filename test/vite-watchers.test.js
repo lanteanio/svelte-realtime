@@ -72,7 +72,7 @@ it.each(['add', 'unlink'])('ignores foreign and adjacent live directories on %s'
 	const { server, start } = fixture();
 	await start(); server.ssrLoadModule.mockClear();
 	for (const file of [
-		join(root, '.claude/worktrees/other/src/live/chat.js'),
+		join(root, 'packages/other/src/live/chat.js'),
 		join(root, 'src/live-other/chat.js'),
 		join(root, '../other/src/live/chat.js'),
 		join(root, 'src/live/../../other/src/live/chat.js')
@@ -91,9 +91,9 @@ it('ignores an adjacent live prefix in ordinary hot updates', async () => {
 	await plugin.handleHotUpdate({ file: liveDir + '-other/chat.js', server });
 	expect(server.ssrLoadModule).not.toHaveBeenCalled();
 });
-it('keeps nested worktree hooks outside the parent registry transform', () => {
+it('keeps nested repository hooks outside the parent registry transform', () => {
 	const { plugin } = fixture();
-	expect(plugin.transform('export const message = () => {};', join(root, '.claude/worktrees/other/src/hooks.ws.js'), { ssr: true })).toBeNull();
+	expect(plugin.transform('export const message = () => {};', join(root, 'packages/other/src/hooks.ws.js'), { ssr: true })).toBeNull();
 	expect(plugin.transform('export const message = () => {};', join(root, 'src/hooks.ws.js'), { ssr: true }).code).toContain('/@svelte-realtime-registry');
 });
 it('serializes add, unlink and ordinary edits through the same registry queue', async () => {

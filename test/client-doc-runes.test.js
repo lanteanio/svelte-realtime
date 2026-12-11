@@ -3,8 +3,8 @@
 // reaction, and reads of it in the same run are deliberately not tracked. The
 // document mirrors and the shared document itself are built lazily on first
 // access, so a reaction that reaches a mirror (or acquires the document) for
-// the first time used to read the seed value once and never re-run, while the
-// same read after another caller had built it tracked fine. The module is
+// the first time could read the seed value once and never re-run, while the
+// same read after another caller had built it tracks fine. The module is
 // compiled with compileModule and imported, like the other rune probes; the
 // adapter channel is a scripted fake.
 

@@ -1,8 +1,8 @@
 // Unknown/unregistered RPC paths and arbitrary codes must NOT allocate one
 // Prometheus series per distinct value. An unauthenticated
-// caller can spray valid-format but unregistered paths; pre-fix each created its
-// own `path=<raw>` series, inflating registry memory and scrape/query cost (the
-// extensions cap only drops after the first 10,000). Dispatch now folds an
+// caller can spray valid-format but unregistered paths; one series per raw
+// path would inflate registry memory and scrape/query cost (the extensions
+// cap only drops after the first 10,000). Dispatch folds an
 // unregistered path to `__unknown__` and a malformed request to `__invalid__`
 // before it emits, and _recordRpcMetrics length-bounds every label as a backstop.
 // Driven through the REAL handleRpc dispatch path; asserts the emitted series.

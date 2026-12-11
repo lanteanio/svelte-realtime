@@ -135,7 +135,7 @@ describe('shared/safe-assign', () => {
 			expect(Object.prototype.hasOwnProperty.call(result, 'prototype')).toBe(false);
 		});
 
-		it('verifies prototype-pollution PoC is blocked end-to-end', () => {
+		it('blocks a prototype-pollution payload end-to-end', () => {
 			// A target object that a future Object.assign might use.
 			const target = {};
 			// Wire-shape envelope an attacker could send via a CRUD created event.

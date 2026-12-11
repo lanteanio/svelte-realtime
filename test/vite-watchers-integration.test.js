@@ -10,7 +10,7 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 	const root = mkdtempSync(join(tmpdir(), 'realtime-vite-integration-'));
 	const source = fileURLToPath(new URL('../src/', import.meta.url));
 	const liveDir = join(root, 'src/live');
-	const foreign = join(root, '.claude/worktrees/other/src/live/foreign.js');
+	const foreign = join(root, 'packages/other/src/live/foreign.js');
 	const foreignDir = resolve(foreign, '..');
 	const watchPath = file => process.platform === 'win32' ? resolve(root, file).toLowerCase() : resolve(root, file);
 	mkdirSync(liveDir, { recursive: true });
@@ -68,6 +68,9 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 		expect(paths()).toEqual(['chat/send']);
 		writeFileSync(join(liveDir, 'chat.js'), moduleSource.replace('const send', 'const updated'));
 		await expect.poll(paths, { timeout: 10000 }).toEqual(['chat/updated']);
+		// Every reload runs on one registry queue, so one the nested file had
+		// scheduled has finished by now: only the owned edit reloaded the registry.
+		expect(loaded.filter(id => id === '/@svelte-realtime-registry')).toHaveLength(1);
 		const owned = join(liveDir, 'added.js');
 		writeFileSync(owned, moduleSource);
 		await expect.poll(paths, { timeout: 10000 }).toEqual(['added/send', 'chat/updated']);

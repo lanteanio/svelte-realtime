@@ -160,10 +160,10 @@ describe('shortCodes (unguessable, bijective room/share codes)', () => {
 
 	// The round keys fold in every key word, so no part of the seed is dropped.
 	describe('wide key space', () => {
-		it('shortCodes({ secret }) no longer equals the 32-bit fnv1a-squashed codec', () => {
-			// Pre-fix the factory did createShortCode({ seed: fnv1a32(secret) }), so a
-			// brute force over the 2^32 fnv1a seeds recovered the key from one known
-			// (id, code) pair. The mapping must now differ from EVERY candidate a
+		it('shortCodes({ secret }) differs from the 32-bit fnv1a-squashed codec', () => {
+			// Seeding the codec with fnv1a32(secret) would let a brute force over the
+			// 2^32 fnv1a seeds recover the key from one known (id, code) pair. The
+			// mapping must differ from EVERY candidate a
 			// 32-bit brute force can produce - spot-checked at the exact seed the
 			// old derivation would have used.
 			const secret = 'correct horse battery staple';

@@ -1885,7 +1885,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 		expect(published.map((p) => p.data)).toEqual([{ key: 'alice', 'lock:title': true }]);
 	});
 
-	it('replays the accumulation PoC: many frames of undeclared keys leave the roster entry untouched', async () => {
+	it('many frames of undeclared keys leave the roster entry untouched', async () => {
 		const redis = makeFakeRedis();
 		const platform = { redis };
 		const room = live.multiplayer({
@@ -1963,7 +1963,7 @@ describe('live.multiplayer() sticky lock bounds', () => {
 		const roster = await _clusterPresenceList(platform, 'board:b1');
 		const alice = roster.find((e) => e.key === 'alice');
 		const bytes = JSON.stringify(alice.data).length;
-		// Pre-fix: 40 frames x 64 keys grew the entry to >100 KB. Post-fix the
+		// 40 frames x 64 keys would grow an uncapped entry past 100 KB; the
 		// entry stays under the merge cap (16 KB) - growth beyond it is dropped.
 		expect(bytes).toBeLessThanOrEqual(16384);
 	});

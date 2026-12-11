@@ -3185,10 +3185,9 @@ describe('__rpc().fireAndForget()', () => {
 	it('drops silently when disconnected and mirrors the counter to devtools', async () => {
 		expect(__devtools).not.toBeNull();
 		const fn = __rpc('vol/offline');
-		// The old version of this test sent `'closed'`, which the config status
-		// listener does not act on at all - only 'disconnected'/'failed' set
-		// `isOffline` - and the listener also skips its FIRST status. So it never
-		// reached the offline branch it was named for, and asserted nothing either.
+		// The config status listener acts only on 'disconnected'/'failed' (it
+		// ignores 'closed') and skips its FIRST status, so the test sends
+		// 'disconnected' to reach the offline branch it is named for.
 		// Sent twice so it lands whether or not the first-status skip is still armed.
 		configure({});
 		simulateStatus('disconnected');
@@ -4755,10 +4754,10 @@ describe('__stream() dynamic subscribe wrapper (Bug #4 fix)', () => {
 // - Bug #5: batch() cleanup on throw --------------------------------
 
 describe('batch() devtools instrumentation', () => {
-	// The batch branch returns before the normal `_devtoolsStart` and used to store
-	// the raw resolve/reject, so calls made inside `batch()` never appeared in the
-	// pending map or the history ring at all - a blind spot over exactly the path
-	// bulk traffic uses.
+	// The batch branch returns before the normal `_devtoolsStart`, so it must
+	// record its calls itself: storing only the raw resolve/reject would keep
+	// calls made inside `batch()` out of the pending map and the history ring -
+	// a blind spot over exactly the path bulk traffic uses.
 	it('records batched calls in the devtools pending map and history ring', async () => {
 		expect(__devtools).not.toBeNull();
 		// TWO calls deliberately: a batch of one is sent as a bare RPC frame rather

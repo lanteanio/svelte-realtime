@@ -4,11 +4,12 @@
 // in parallel: the :presence loader's shared-roster read can beat the
 // data-join's cluster acquire (an owner room delays the acquire further behind
 // the owner join's redis round-trips), and the acquire's live 'join' can hit
-// the socket before the client registers the :presence store. Pre-fix, the
-// joiner's own entry was missing from the snapshot AND the live event - on a
-// cluster (platform.redis) every member saw everyone except themselves.
+// the socket before the client registers the :presence store. Unhandled, the
+// joiner's own entry would be missing from the snapshot AND the live event -
+// on a cluster (platform.redis) every member would see everyone except
+// themselves.
 //
-// The fix sequences the joiner's own roster entry into the :presence subscribe
+// The joiner's own roster entry is sequenced into the :presence subscribe
 // RESPONSE via the per-socket claim barrier (see room-owner.js), exactly like
 // the owner first-joiner delivery. These tests feed the exact batch frame to
 // handleRpc and assert the delivered response.
@@ -270,10 +271,11 @@ describe('live.room presence - first-joiner self delivery (real dispatch, batche
 // DATA subscribe is DENIED (a MAX_SUBSCRIPTIONS boundary race, or a per-topic
 // subscribe hook that authorizes the sub-stream but refuses the data topic), the
 // barrier was already opened at dispatch topic-resolution but the data item
-// returns before the settle. Pre-fix, the paired sub-stream loader awaited that
-// never-resolved barrier forever: Promise.all never settled, so the WHOLE batch
-// response was never sent, and the hung item leaked its in-flight count (which
-// blocks the graceful-shutdown drain). These drive the real dispatch path.
+// returns before the settle. The denied item settles the barrier; otherwise
+// the paired sub-stream loader would await it forever, Promise.all would never
+// settle, the WHOLE batch response would never be sent, and the hung item would
+// leak its in-flight count (which blocks the graceful-shutdown drain). These
+// drive the real dispatch path.
 describe('live.room claim barriers - a denied data subscribe settles the barrier (no batch hang)', () => {
 	let env, redis;
 
@@ -318,8 +320,8 @@ describe('live.room claim barriers - a denied data subscribe settles the barrier
 		const before = inFlightCount();
 		const alice = openConn(env, { id: 'alice', name: 'Alice' });
 		const res = await sendBatch(env, alice, joinBatch('game/lobby', 70));
-		// The batch RESPONDED at all: pre-fix the :presence loader awaited the
-		// never-settled barrier and no __batch was ever sent (res would be empty).
+		// The batch RESPONDED at all: a :presence loader awaiting a never-settled
+		// barrier would leave the __batch unsent (res would be empty).
 		expect(res.d).toBeDefined();
 		expect(res.d.ok).toBe(false);
 		expect(res.d.code).toBe('FORBIDDEN');
@@ -327,7 +329,7 @@ describe('live.room claim barriers - a denied data subscribe settles the barrier
 		expect(res.p.ok).toBe(true);
 		// No self injected: the data-join was denied, so the roster is empty.
 		expect(res.p.data).toEqual([]);
-		// The in-flight counter was released (pre-fix the hung item leaked it).
+		// The in-flight counter was released (a hung item would leak it).
 		expect(inFlightCount()).toBe(before);
 	});
 
@@ -384,7 +386,7 @@ describe('live.room claim barriers - a denied data subscribe settles the barrier
 		expect(denied.p.ok).toBe(false);
 
 		// Guard now allows; a lone :presence subscribe on the SAME socket must
-		// respond (pre-fix it awaited the stale open barrier from the denied join).
+		// respond, not await the stale open barrier from the denied join.
 		allow = true;
 		const res = await sendBatch(env, alice, [
 			{ rpc: 'gate/hall/__presence', id: 'p', args: [5], stream: true }

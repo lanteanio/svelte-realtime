@@ -518,7 +518,7 @@ describe('Windows command resolution', () => {
 			};
 			expect(launch('bun', ['-e', 'console.log(JSON.stringify(process.argv.slice(1)))', ...install])).toEqual(install);
 			expect(launch('pnpm', install)).toEqual(install);
-			// The bun installer ships no shim, so the name the scaffolder used to run does not exist.
+			// The bun installer ships no .cmd shim, so a lookup limited to .CMD finds nothing.
 			expect(findWindowsCommand('bun', { PATH: pathEnv.PATH, PATHEXT: '.CMD' }, isFile)).toBeNull();
 		} finally {
 			rmSync(root, { recursive: true, force: true });

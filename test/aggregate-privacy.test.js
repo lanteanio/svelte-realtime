@@ -184,7 +184,7 @@ describe('_applyAggregatePrivacy - keyed noise seed', () => {
 		const seedStr = '' + ' ' + 'metrics:revenue' + ' ' + 0;
 		const gated = _applyAggregatePrivacy({ ...trueState }, Number.POSITIVE_INFINITY, seedStr, cfg, SECRET);
 
-		// The pre-fix public derivation, exactly as a subscriber would recompute it.
+		// The derivation from the public seed alone, exactly as a subscriber would recompute it.
 		let h = 0x811c9dc5;
 		for (let i = 0; i < seedStr.length; i++) { h ^= seedStr.charCodeAt(i); h = Math.imul(h, 0x01000193); }
 		const gen = createSharedRandom(h >>> 0);

@@ -365,9 +365,9 @@ describe('live.tenant: dynamic derived watches its own tenant sources', () => {
 
 describe('live.tenant: unscoped (null-tenant) connections cannot enter the @t/ wire namespace', () => {
 	// A null-tenant connection's namespace is "every topic NOT starting with
-	// @t/" (_topicInTenant). Before the fix, a client-controlled dynamic topic
-	// arg of '@t/<victim>/...' resolved RAW as the wire topic: cross-tenant
-	// subscribe AND publish.
+	// @t/" (_topicInTenant). A client-controlled dynamic topic arg of
+	// '@t/<victim>/...' must never resolve raw as the wire topic, which would
+	// allow cross-tenant subscribe AND publish.
 
 	function registerPassThroughStream() {
 		// Pass-through factory topic (client arg becomes the topic verbatim),

@@ -2017,12 +2017,12 @@ describe('live.upload()', () => {
 		expect(b).toEqual({ ok: true, data: { label: 2, total: 5 } });
 	});
 
-	// Pre-fix, every concurrent stream got its own 16 MB pre-handler
-	// buffer with no aggregate cap. N concurrent connections opening
-	// streamId 0 with a 16 MB chunk-0 payload each = 16*N MB worker
-	// memory before any handler-side cap could fire. Post-fix, an
-	// aggregate accumulator caps total pending bytes; the cap is a
-	// per-process knob settable via _setCapsForTest(uploadPendingMaxAggregate).
+	// Every concurrent stream gets its own 16 MB pre-handler buffer, so
+	// without an aggregate cap N connections opening streamId 0 with a
+	// 16 MB chunk-0 payload each would hold 16*N MB of worker memory
+	// before any handler-side cap could fire. An aggregate accumulator
+	// caps total pending bytes; the cap is a per-process knob settable
+	// via _setCapsForTest(uploadPendingMaxAggregate).
 	it('aggregate pre-handler buffer cap rejects further chunk-0 with OVERLOADED', async () => {
 		// Lower the aggregate cap so a single small chunk fills it. The
 		// per-stream chunk fits inside the per-stream 16 MB cap, so the
@@ -3495,11 +3495,10 @@ describe('setBus / getBus + cross-seam bus routing', () => {
 	});
 
 	it('live.effect handler publish relays via the bus when configured (regression for the demo bug)', async () => {
-		// The exact bug from the report: a live.effect handler called
-		// platform.publish(audit, ...) and platform.publish(notifications,
-		// ...) and those publishes stayed local instead of relaying to
-		// other replicas. Post-fix, the reactive wrap consults the
-		// process-wide bus at publish time and routes through bus.wrap.
+		// A live.effect handler that calls platform.publish(audit, ...) and
+		// platform.publish(notifications, ...) relays both publishes to other
+		// replicas: the reactive wrap consults the process-wide bus at publish
+		// time and routes through bus.wrap.
 		const bus = makeRecordingBus();
 		setBus(bus);
 
@@ -3516,8 +3515,7 @@ describe('setBus / getBus + cross-seam bus routing', () => {
 		await new Promise((r) => setTimeout(r, 20));
 
 		// The audit + notifications publishes from inside the effect
-		// handler both reached the bus relay - they would have stayed
-		// local pre-fix.
+		// handler both reached the bus relay instead of staying local.
 		const auditRelay = bus.relays.find((r) => r.topic === 'audit-bus-fx');
 		const notifRelay = bus.relays.find((r) => r.topic === 'notifications-bus-fx');
 		expect(auditRelay).toBeDefined();
@@ -3907,12 +3905,11 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		_resetManualPlatformCallbackWarn();
 	});
 
-	it('realtime({ bus }) + RPC ctx.publish relays EXACTLY ONCE (the demo bug)', async () => {
-		// The demo's `/demos/effect` page: 5 placeOrder RPCs over 2 replicas
-		// observed orders=5, audit=10, notif=10 pre-fix. Post-fix the
-		// framework's single publish wrap (installed by `_ensureWrap`) is
-		// the only `bus.wrap(...)` site, so each ctx.publish issues one
-		// `scheduleRelay`.
+	it('realtime({ bus }) + RPC ctx.publish relays EXACTLY ONCE', async () => {
+		// 5 placeOrder RPCs over 2 replicas must not double the audit and
+		// notification relays: the framework's single publish wrap (installed
+		// by `_ensureWrap`) is the only `bus.wrap(...)` site, so each
+		// ctx.publish issues one `scheduleRelay`.
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus, leader: () => true });
 
@@ -5466,10 +5463,10 @@ describe('live.access', () => {
 		expect(filter({ user: { role: {} } })).toBe(false);
 	});
 
-	// The README documents `{ admin: true, viewer: false }`. `false` is not a
-	// function, so the old code CALLED it and threw a TypeError, which the
-	// dispatcher reported as INTERNAL_ERROR - fail-closed, but a 5xx for what is
-	// an ordinary denial, and every such subscribe logged as a server fault.
+	// The README documents `{ admin: true, viewer: false }`. A rule that is
+	// neither a function nor `true` denies the subscribe as an ordinary
+	// FORBIDDEN; calling `false` would throw a TypeError that the dispatcher
+	// reports as INTERNAL_ERROR, a 5xx logged as a server fault.
 	it('role() denies on a non-function, non-true rule instead of throwing', () => {
 		const filter = live.access.role({ admin: true, viewer: false });
 		expect(filter({ user: { role: 'admin' } })).toBe(true);
@@ -8647,8 +8644,8 @@ describe('_activateDerived late-activation', () => {
 	});
 
 	// 1. Static aggregate registered AFTER _activateDerived was called against
-	// an empty registry receives source-topic publishes. Pre-fix: silently
-	// dropped. The dev-mode SSR fallback path goes through this code shape.
+	// an empty registry receives source-topic publishes instead of silently
+	// dropping them. The dev-mode SSR fallback path goes through this code shape.
 	it('static aggregate registered after _activateDerived (empty registry) still receives source publishes', async () => {
 		const platform = mockPlatform();
 		_activateDerived(platform); // registry is empty here
@@ -11516,12 +11513,11 @@ describe('live.idempotent()', () => {
 
 	it('a commit failure leaves the slot intact and does NOT double-apply on retry', async () => {
 		// A durable store can apply its record (SET) then lose the ack, or reject
-		// after a partial write. A single catch around handler+commit used to call
-		// slot.abort() on a commit throw, deleting the committed record so a retry
-		// re-ran the handler and double-applied the effect. Now the handler and the
-		// commit have SEPARATE error scopes: a commit failure never aborts, surfaces
-		// a typed IDEMPOTENCY_COMMIT_UNKNOWN, and a retry reads the durably-applied
-		// record instead of re-running.
+		// after a partial write. The handler and the commit have SEPARATE error
+		// scopes: a commit failure never aborts the slot (aborting would delete the
+		// committed record, so a retry would re-run the handler and apply the effect
+		// twice), it surfaces a typed IDEMPOTENCY_COMMIT_UNKNOWN, and a retry reads
+		// the durably-applied record instead of re-running.
 		let calls = 0;
 		let aborted = false;
 		let record;   // the durably-applied record - survives the lost ack
@@ -11648,10 +11644,10 @@ describe('live.idempotent()', () => {
 		expect(platform.sent[0].data.data).toBe('from-custom-store');
 	});
 
-	// Pre-fix bug: live.idempotent() used the raw client envelope key
-	// as the cache slot. Two different RPCs with the same client-supplied
-	// idempotencyKey shared a slot - a public RPC returned a private
-	// RPC's cached result. Codex's round-5 PoC confirmed this end-to-end.
+	// live.idempotent() keys its cache slot by the registered RPC path plus
+	// the client-supplied idempotencyKey, so two different RPCs called with the
+	// same key never share a slot: a public RPC cannot return a private RPC's
+	// cached result.
 	it('cross-RPC isolation: same userKey on two paths returns DIFFERENT cached results', async () => {
 		const acquireCalls = [];
 		const cachePerKey = new Map();
@@ -11706,9 +11702,9 @@ describe('live.idempotent()', () => {
 		expect(platform.sent[1].data.data.secret).toBeUndefined();
 	});
 
-	// Pre-fix footgun: reusing one idempotency key with a DIFFERENT request
-	// body silently returned the FIRST call's cached result (a wrong answer).
-	// The framework now fingerprints the request args and rejects the mismatch.
+	// Reusing one idempotency key with a DIFFERENT request body must not
+	// silently return the FIRST call's cached result (a wrong answer): the
+	// framework fingerprints the request args and rejects the mismatch.
 	it('rejects a key reused with a DIFFERENT request payload (IDEMPOTENCY_KEY_REUSED)', async () => {
 		let calls = 0;
 		const handler = live.idempotent(
@@ -12620,15 +12616,15 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 
 // - Auto-replay routing for replay: true streams ----------------------------
 //
-// Pre-fix, the user was responsible for wrapping the platform with a
-// `wrapWithReplay` proxy at every seam (createMessage AND setCronPlatform).
-// Cron-published events to a replay-eligible topic silently bypassed the
-// buffer when the user wrapped only the RPC seam (the documented pattern).
-// The fix moves replay routing into the framework: `live.stream(topic,
-// loader, { replay: true })` registers the topic; the publish surface
+// Replay routing lives in the framework: `live.stream(topic, loader,
+// { replay: true })` registers the topic, and the publish surface
 // (ctx.publish + cron auto-publish) auto-routes through `platform.replay
-// .publish` when the adapter exposes it. User-managed replay proxies opt
-// out via the `WRAPPED_FOR_REPLAY` marker for back-compat.
+// .publish` when the adapter exposes it. Users do not wrap the platform
+// with a `wrapWithReplay` proxy at every seam (createMessage AND
+// setCronPlatform); wrapping only the RPC seam would let cron-published
+// events to a replay-eligible topic bypass the buffer. User-managed
+// replay proxies opt out via the `WRAPPED_FOR_REPLAY` marker for
+// back-compat.
 
 describe('auto-replay routing', () => {
 	// getPlatform() (used by the top-level publish()) resolves
@@ -13476,11 +13472,9 @@ describe('guard auto-classification', () => {
 		expect(platform.sent[0].data.error).toBe('Internal server error');
 	});
 
-	// Pre-fix bug: the wire path read `if (!streamFilter(ctx, ...))` and
-	// the SSR path read `if (!predicate(ctx, ...))` synchronously. An
-	// async predicate returns a Promise, which is truthy, which bypassed
-	// the `!` deny branch entirely. async-deny became async-allow. The
-	// fix is to await before the truthiness check.
+	// An async predicate returns a Promise, which is always truthy, so both the
+	// wire path and the SSR path await the predicate before the deny check;
+	// otherwise an async deny would read as an allow.
 	it('async access predicate returning false denies on the wire path with FORBIDDEN', async () => {
 		const stream = live.stream('gc-access-async-user', async () => [], {
 			merge: 'crud', key: 'id',
@@ -13540,9 +13534,8 @@ describe('guard auto-classification', () => {
 	});
 
 	it('live.gate with async predicate returning false yields {gated:true} on wire path', async () => {
-		// Pre-fix bug: the !predicate check against an async predicate's
-		// Promise was always falsy (Promise is truthy), so async-gate
-		// always proceeded with the loader, leaking initial data.
+		// The gate awaits an async predicate before its check; read unawaited, the
+		// Promise is truthy and the loader would run, leaking initial data.
 		const stream = live.stream('gated-async-stream', async () => [{ secret: 'do-not-leak' }], {
 			merge: 'crud', key: 'id'
 		});
@@ -13572,7 +13565,7 @@ describe('guard auto-classification', () => {
 	});
 
 	it('async streamFilter rejecting async hook DOES skip the loader (no data leak)', async () => {
-		// Verifies the loader is not called. Pre-fix bug let it run.
+		// Verifies the loader is not called.
 		let loaderRan = false;
 		const stream = live.stream('gc-loader-not-leak', async () => {
 			loaderRan = true;
@@ -15913,10 +15906,10 @@ describe('live.push() / pushHooks', () => {
 		// a Redis hop -- so single-tab perf is unchanged. When the
 		// canonical owner is a DIFFERENT instance (multi-tab same-user
 		// where the more recent open landed elsewhere), the cluster route
-		// is the correct deterministic recipient; pre-fix the local short-
-		// circuit beat the cluster lookup whenever this instance had any
-		// local entry, routing to the older tab regardless of caller
-		// location.
+		// is the correct deterministic recipient, so the local short-circuit
+		// must not beat the cluster lookup just because this instance has a
+		// local entry (that would route to the older tab regardless of caller
+		// location).
 		const platform = mockPlatform();
 		const ws = { getUserData: () => ({ user_id: 'u-local' }) };
 		pushHooks.open(ws, { platform });

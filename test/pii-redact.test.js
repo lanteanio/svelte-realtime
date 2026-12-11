@@ -461,8 +461,8 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		try {
 			// The idiomatic multi-tenant shape: a ctx-reading factory derives
 			// '<dynamic>' (it throws on the {argN} sentinels), so it gets NO pattern
-			// coverage - pre-fix that was silent, hiding a raw-PII-relay gap on a
-			// never-subscribed instance.
+			// coverage - that is reported once, because silence would hide a
+			// raw-PII-relay gap on a never-subscribed instance.
 			__register('pii/ctxread', live.stream((ctx, room) => ctx.user.org + ':' + room, async () => ({}), { merge: 'set', piiRedact: { fields: { ssn: 'omit' } } }));
 			expect(_declaredRedactPattern.size).toBe(0);
 			expect(warn).toHaveBeenCalledTimes(1);
@@ -712,9 +712,9 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 });
 
 // Replay-topic + dynamic-piiRedact registration happens only AFTER the
-// subscribe is admitted (access filter + platform.subscribe). Pre-fix, every
-// DENIED subscribe frame minted a permanent registry entry keyed by the
-// attacker-chosen topic and made that topic replay-eligible.
+// subscribe is admitted (access filter + platform.subscribe), so a DENIED
+// subscribe frame never mints a permanent registry entry keyed by the
+// attacker-chosen topic or makes that topic replay-eligible.
 describe('piiRedact/replay registration is post-admission', () => {
 	afterEach(() => { _resetRedactRegistry(); _resetReplayRouting(); });
 

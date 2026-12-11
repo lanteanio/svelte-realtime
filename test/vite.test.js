@@ -3146,8 +3146,8 @@ export const fetch = live(async (ctx) => 'data');
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:chat', {});
 
-		// Pre-fix: __rpc('chat/send'); / __rpc('chat/fetch');
-		// Post-fix: __rpc("chat/send"); / __rpc("chat/fetch");
+		// Unsafe form: __rpc('chat/send'); / __rpc('chat/fetch');
+		// Emitted form: __rpc("chat/send"); / __rpc("chat/fetch");
 		// The single-quote interpolation form is the BREACH point that lets
 		// a path containing `'` escape the literal.
 		expect(code).not.toMatch(/__rpc\('/);
@@ -3167,8 +3167,8 @@ export const handler = live(async (ctx) => 'ok');
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:__registry', { ssr: true });
 
-		// Pre-fix: __register('foo/handler', ...) / __registerGuard('foo', ...)
-		// Post-fix: __register("foo/handler", ...) / __registerGuard("foo", ...)
+		// Unsafe form: __register('foo/handler', ...) / __registerGuard('foo', ...)
+		// Emitted form: __register("foo/handler", ...) / __registerGuard("foo", ...)
 		expect(code).not.toMatch(/__register\('/);
 		expect(code).not.toMatch(/__registerGuard\('/);
 		expect(code).toMatch(/__register\("foo\/handler"/);
@@ -3178,10 +3178,10 @@ export const handler = live(async (ctx) => 'ok');
 	it('produces parseable JS even when the relative path contains a single quote', () => {
 		// Filenames containing `'` are legal on Windows and most Unixes; a
 		// hostile dependency or a co-developer's bad rename can introduce
-		// one. Pre-fix, that path got dropped verbatim into a single-quoted
-		// JS string literal in the generated registry, breaking out into a
-		// syntax error at best (build fails) and arbitrary expression at
-		// worst (a working PoC reached RCE in the generated server bundle).
+		// one. Dropped verbatim into a single-quoted JS string literal in the
+		// generated registry, such a path would break out into a syntax error
+		// at best (build fails) and an arbitrary expression at worst (code
+		// execution in the generated server bundle).
 		setup({
 			"weird'name.js": `
 import { live } from 'svelte-realtime/server';
@@ -3193,8 +3193,8 @@ export const handler = live(async (ctx) => 'ok');
 		const code = plugin.load('\0live:__registry', { ssr: true });
 
 		// Treat the registry as a freshly-generated script and parse it.
-		// Pre-fix this throws a SyntaxError because the embedded `'` ends
-		// the string literal early; post-fix it parses cleanly because
+		// With single quotes the embedded `'` would end the string literal
+		// early and this would throw a SyntaxError; it parses cleanly because
 		// JSON.stringify wraps the path in `"..."` and escapes inner `"`.
 		// Strip the leading ESM `import` statement so the body parses
 		// inside `new Function` (which forbids ESM syntax). The lazy
@@ -3211,10 +3211,9 @@ export const handler = live(async (ctx) => 'ok');
 		)).not.toThrow();
 	});
 	it('JSON-quotes the module name in $types.d.ts so a hostile filename cannot inject declarations', () => {
-		// A filename containing `'` is legal on NTFS/ext4/APFS. Pre-fix the
-		// raw filename broke out of the single-quoted module-name string and
-		// injected arbitrary declaration text; post-fix it stays inside a
-		// JSON-quoted string.
+		// A filename containing `'` is legal on NTFS/ext4/APFS. Left raw, it
+		// would break out of a single-quoted module-name string and inject
+		// arbitrary declaration text; JSON-quoted, it stays inside the string.
 		setup({
 			"x'; export type PWNED = 1; declare module 'y.ts": `
 import { live } from 'svelte-realtime/server';
