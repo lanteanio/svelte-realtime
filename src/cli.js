@@ -25,6 +25,7 @@ const {
 	SCAFFOLD_UWS_SPEC,
 	VALID_NAME_RE,
 	windowsCommand,
+	withNativeResolution,
 	withoutAdapterAuto
 } = await import('./cli-utils.js');
 
@@ -163,6 +164,10 @@ if (template === 'demo') {
 		process.exit(1);
 	}
 	p.log.info('Demo template revision: ' + DEMO_COMMIT);
+	if (agent === 'yarn') {
+		const manifestPath = join(dest, 'package.json');
+		writeFileSync(manifestPath, JSON.stringify(withNativeResolution(JSON.parse(readFileSync(manifestPath, 'utf8'))), null, 2) + '\n');
+	}
 
 	p.log.step('Installing the audited dependency tuple');
 	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
@@ -174,7 +179,8 @@ if (template !== 'demo') {
 	run('npx', ['-y', SCAFFOLD_SV_SPEC, 'create', name, '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install']);
 	// The generated configuration below uses the native adapter exclusively.
 	const manifestPath = join(dest, 'package.json');
-	writeFileSync(manifestPath, JSON.stringify(withoutAdapterAuto(JSON.parse(readFileSync(manifestPath, 'utf8'))), null, 2) + '\n');
+	const manifest = withoutAdapterAuto(JSON.parse(readFileSync(manifestPath, 'utf8')));
+	writeFileSync(manifestPath, JSON.stringify(agent === 'yarn' ? withNativeResolution(manifest) : manifest, null, 2) + '\n');
 
 	p.log.step('Installing dependencies');
 	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC], dest);

@@ -101,7 +101,7 @@ Starting from a SvelteKit 2 or 3 project. If you do not have one yet, run `npx s
 
 Run the install and native preflight commands in [Version compatibility](#version-compatibility).
 
-Continue only after the last command prints `preflight OK`. A failure stops at the unmet prerequisite and prints the matching install or platform action.
+Continue only after the last command prints `preflight OK`. A failure stops at the unmet prerequisite and prints the matching install or platform action. With yarn, first put the uWebSockets.js archive URL from those commands under `"resolutions": { "uWebSockets.js": ... }` in `package.json`, as the adapter's [package-manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers) shows.
 
 `svelte-adapter-uws` runs the SvelteKit server, `svelte-realtime` provides RPC and streams, `uWebSockets.js` supplies the native HTTP/WebSocket server, and the dev-only `ws` dependency supports `npm run dev`.
 
