@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
+import { live, handleRpc, realtime, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
 
@@ -52,6 +52,9 @@ beforeEach(async () => {
 		};
 		return authority;
 	} });
+	// The archived adapter predates strict wire-subscribe authorization, so an app
+	// on it opts out; the installed adapter confirms strict mode itself.
+	if (legacyRoot) realtime({ authorizeWireSubscribe: false });
 	server = await createTestServer({ handler: {
 		message(ws, ctx) {
 			if (!ctx.isBinary && ctx.msg === undefined) handleRpc(ws, ctx.data, server.platform);
