@@ -50,6 +50,36 @@ export function withNativeResolution(manifest) {
 }
 
 /**
+ * The install argument for the release archive. Yarn 2 and later refuse a bare
+ * URL and need the package named; npm, pnpm and bun take the URL as it is.
+ * @param {string} agent
+ */
+export function nativeInstallSpec(agent) {
+	return agent === 'yarn' ? 'uWebSockets.js@' + SCAFFOLD_UWS_SPEC : SCAFFOLD_UWS_SPEC;
+}
+
+/**
+ * The adapter's build resolves modules through Node, which Yarn's Plug'n'Play
+ * linker does not serve, so a yarn app installs into node_modules. Yarn 1
+ * ignores .yarnrc.yml. An existing file keeps its settings: the line is added
+ * when it names no linker, and a file that picks another linker is left as it
+ * is and reported in `linker`.
+ * @param {string | null} existing - Current .yarnrc.yml content, or null when there is none
+ * @returns {{ content: string | null, linker: string | null }} New content to write (null: leave the file), and the other linker it sets
+ */
+export function withNodeModulesLinker(existing) {
+	if (existing === null) return { content: 'nodeLinker: node-modules\n', linker: null };
+	const match = existing.match(/^nodeLinker[ \t]*:[ \t]*(.*?)[ \t]*\r?$/m);
+	if (match) {
+		const linker = match[1].replace(/^(['"])(.*)\1$/, '$2');
+		return { content: null, linker: linker === 'node-modules' ? null : linker };
+	}
+	const eol = existing.includes('\r\n') ? '\r\n' : '\n';
+	const separator = existing === '' || existing.endsWith('\n') ? '' : eol;
+	return { content: existing + separator + 'nodeLinker: node-modules' + eol, linker: null };
+}
+
+/**
  * The generated configuration uses svelte-adapter-uws only, so drop the
  * adapter-auto entry `sv create` lists. Other entries keep their order.
  * @param {any} manifest - Parsed package.json of the generated project

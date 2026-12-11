@@ -22,10 +22,11 @@ const {
 	SCAFFOLD_ADAPTER_SPEC,
 	SCAFFOLD_REALTIME_SPEC,
 	SCAFFOLD_SV_SPEC,
-	SCAFFOLD_UWS_SPEC,
 	VALID_NAME_RE,
+	nativeInstallSpec,
 	windowsCommand,
 	withNativeResolution,
+	withNodeModulesLinker,
 	withoutAdapterAuto
 } = await import('./cli-utils.js');
 
@@ -167,11 +168,12 @@ if (template === 'demo') {
 	if (agent === 'yarn') {
 		const manifestPath = join(dest, 'package.json');
 		writeFileSync(manifestPath, JSON.stringify(withNativeResolution(JSON.parse(readFileSync(manifestPath, 'utf8'))), null, 2) + '\n');
+		useNodeModulesLinker(dest);
 	}
 
 	p.log.step('Installing the audited dependency tuple');
 	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
-	run(agent, [add, SCAFFOLD_UWS_SPEC], dest);
+	run(agent, [add, nativeInstallSpec(agent)], dest);
 }
 
 if (template !== 'demo') {
@@ -181,10 +183,11 @@ if (template !== 'demo') {
 	const manifestPath = join(dest, 'package.json');
 	const manifest = withoutAdapterAuto(JSON.parse(readFileSync(manifestPath, 'utf8')));
 	writeFileSync(manifestPath, JSON.stringify(agent === 'yarn' ? withNativeResolution(manifest) : manifest, null, 2) + '\n');
+	if (agent === 'yarn') useNodeModulesLinker(dest);
 
 	p.log.step('Installing dependencies');
 	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
-	run(agent, [add, SCAFFOLD_UWS_SPEC], dest);
+	run(agent, [add, nativeInstallSpec(agent)], dest);
 	run(agent, [add, '-D', 'ws'], dest);
 
 	p.log.step('Configuring svelte-realtime');
@@ -284,6 +287,18 @@ runScaffoldVerification({
 p.outro(`Verified. cd ${name} && ${agent} run dev`);
 
 // ---------------------------------------------------------------------------
+
+/**
+ * Point yarn at the node-modules linker before the first install, keeping any
+ * .yarnrc.yml the project already has.
+ * @param {string} dest
+ */
+function useNodeModulesLinker(dest) {
+	const path = join(dest, '.yarnrc.yml');
+	const { content, linker } = withNodeModulesLinker(existsSync(path) ? readFileSync(path, 'utf8') : null);
+	if (content !== null) writeFileSync(path, content);
+	if (linker !== null) p.log.warn(`.yarnrc.yml sets nodeLinker: ${linker}; svelte-adapter-uws needs nodeLinker: node-modules.`);
+}
 
 /**
  * Run an external binary. On Linux / Mac args are passed as an explicit array
