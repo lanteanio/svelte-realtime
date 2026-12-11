@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +10,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temporary = mkdtempSync(path.join(tmpdir(), 'realtime-smooth-stack-'));
 const npm = process.env.npm_execpath || path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
 const vitest = path.join(root, 'node_modules/vitest/vitest.mjs');
-let dependencies;
+/** @type {string[]} */
+const links = [];
 function run(label, adapterRoot) {
 	const env = { ...process.env };
 	delete env.REALTIME_SMOOTH_LEGACY_ROOT;
@@ -38,12 +40,20 @@ try {
 	const adapterRoot = path.join(temporary, 'package');
 	// Reuse only native/peer dependencies. The adapter implementation and codecs
 	// come from the historical archive; the supported installed floor stays intact.
-	dependencies = path.join(adapterRoot, 'node_modules');
-	symlinkSync(path.join(root, 'node_modules'), dependencies, process.platform === 'win32' ? 'junction' : 'dir');
+	// The installed adapter bundles uWebSockets.js from 0.6.0-next.98, so the
+	// archive gets that copy next to links to the project's packages.
+	const dependencies = path.join(adapterRoot, 'node_modules');
+	mkdirSync(dependencies);
+	const kind = process.platform === 'win32' ? 'junction' : 'dir';
+	const link = (target, name) => { const at = path.join(dependencies, name); symlinkSync(target, at, kind); links.push(at); };
+	for (const entry of readdirSync(path.join(root, 'node_modules'))) if (!entry.startsWith('.')) link(path.join(root, 'node_modules', entry), entry);
+	if (!links.some(at => path.basename(at) === 'uWebSockets.js')) {
+		link(path.dirname(createRequire(path.join(root, 'node_modules/svelte-adapter-uws/package.json')).resolve('uWebSockets.js')), 'uWebSockets.js');
+	}
 	run('next.61', adapterRoot);
 } finally {
-	// Unlink the shared dependency junction before deleting the owned temp root.
-	if (dependencies) { try { unlinkSync(dependencies); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+	// Unlink every dependency link before deleting the owned temp root.
+	for (const at of links) { try { unlinkSync(at); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
 	assert.equal(path.dirname(path.resolve(temporary)), path.resolve(tmpdir()));
 	assert(path.basename(temporary).startsWith('realtime-smooth-stack-'));
 	rmSync(temporary, { recursive: true, force: true });

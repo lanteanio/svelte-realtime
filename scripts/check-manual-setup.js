@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -131,7 +132,9 @@ try {
 	console.log('manual setup: packing local candidates');
 	dependencies['svelte-realtime'] = 'file:' + pack(root);
 	dependencies['svelte-adapter-uws'] = 'file:' + pack(join(root, 'node_modules/svelte-adapter-uws'));
-	dependencies['uWebSockets.js'] = 'file:' + pack(join(root, 'node_modules/uWebSockets.js'));
+	// The adapter bundles uWebSockets.js from 0.6.0-next.98; an older one leaves it at the root.
+	const native = dirname(createRequire(join(root, 'node_modules/svelte-adapter-uws/package.json')).resolve('uWebSockets.js'));
+	dependencies['uWebSockets.js'] = 'file:' + pack(native);
 	writeFileSync(join(app, 'package.json'), JSON.stringify({ private: true, type: 'module', scripts: { dev: 'vite dev', build: 'vite build' }, dependencies }, null, 2));
 	if (freshInstall) {
 		// A new app and a new npm cache exercise installation without a warm
