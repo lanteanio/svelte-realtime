@@ -41,12 +41,6 @@ export const SCAFFOLD_AUTH_WARNING = Object.freeze({
 });
 
 /**
- * The generated configuration uses svelte-adapter-uws only, so drop the
- * adapter-auto entry `sv create` lists. Other entries keep their order.
- * @param {any} manifest - Parsed package.json of the generated project
- * @returns {any}
- */
-/**
  * Yarn looks the adapter's exact uWebSockets.js version up on the npm registry,
  * which does not carry it, so a yarn app resolves it to the release archive.
  * @param {Record<string, any>} manifest
@@ -55,6 +49,12 @@ export function withNativeResolution(manifest) {
 	return { ...manifest, resolutions: { ...manifest.resolutions, 'uWebSockets.js': SCAFFOLD_UWS_SPEC } };
 }
 
+/**
+ * The generated configuration uses svelte-adapter-uws only, so drop the
+ * adapter-auto entry `sv create` lists. Other entries keep their order.
+ * @param {any} manifest - Parsed package.json of the generated project
+ * @returns {any}
+ */
 export function withoutAdapterAuto(manifest) {
 	const next = { ...manifest };
 	for (const field of ['dependencies', 'devDependencies']) {
