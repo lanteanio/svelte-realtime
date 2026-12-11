@@ -33,9 +33,15 @@ import {
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-// Keep the published v1 case runnable after the installed adapter moves to v2.
-const manifestText = read('test/fixtures/compatibility.v1.csv');
-const rows = parseManifest(manifestText);
+// Keep the published v1 case runnable after the installed adapter moves to v2. Its current
+// row carries the tuple docs/documentation.v1.json publishes, so README, scaffolder and
+// first-run checks follow every release stamp.
+const { publishedInstall } = JSON.parse(read('docs/documentation.v1.json'));
+const tupleFields = ['adapter_version', 'realtime_version', 'extensions_version', 'realtime_adapter_floor'];
+const rows = parseManifest(read('test/fixtures/compatibility.v1.csv')).map((row) => row.current === 'true'
+	? { ...row, ...Object.fromEntries(tupleFields.map((field) => [field, publishedInstall[field]])) }
+	: row);
+const manifestText = csv(rows);
 const current = currentRow(rows);
 const actualPackage = JSON.parse(read('package.json'));
 const pkg = {
@@ -44,6 +50,9 @@ const pkg = {
 	peerDependencies: { ...actualPackage.peerDependencies, 'svelte-adapter-uws': '^' + current.realtime_adapter_floor },
 	devDependencies: { ...actualPackage.devDependencies, 'svelte-adapter-uws-extensions': '^' + current.extensions_version }
 };
+const withPeer = (base, range) => ({ ...base, peerDependencies: { ...base.peerDependencies, 'svelte-adapter-uws': range } });
+// A checkout at another version than the current row follows the current adapter.
+const aheadOf = (version) => withPeer({ ...pkg, version }, '^' + current.adapter_version);
 const adapter = {
 	version: current.adapter_version,
 	engines: { node: current.node },
@@ -131,7 +140,7 @@ describe('README blocks generated from the adapter manifest', () => {
 		expect(table).toContain('Install the current stable tuple');
 		expect(table).not.toMatch(/candidate|Publish the tuple together|newer `svelte-adapter-uws`/);
 		// The stable cut of the prerelease series this package develops on stays in series.
-		expect(validatePackage({ ...pkg, version: '0.6.0' }, current)).toEqual([]);
+		expect(validatePackage(aheadOf('0.6.0'), current)).toEqual([]);
 	});
 
 	it('keeps the 0.5 adapter floor this package declares instead of the bare series', () => {
@@ -295,7 +304,6 @@ describe('manifest parsing', () => {
 describe('agreement with package, scaffolder and docs', () => {
 	it('compares engines.node and both package floors with the current row', () => {
 		expect(validatePackage(pkg, current)).toEqual([]);
-		const withPeer = (base, range) => ({ ...base, peerDependencies: { ...base.peerDependencies, 'svelte-adapter-uws': range } });
 		// The release the row pairs with declares the caret range of the row's
 		// floor, the range the upgrade guide states.
 		const floor = current.realtime_adapter_floor;
@@ -327,7 +335,7 @@ describe('agreement with package, scaffolder and docs', () => {
 	});
 
 	it('lets development run ahead of the manifest but releases only the declared version', () => {
-		const ahead = { ...pkg, version: current.realtime_version.replace(/\d+$/, (n) => String(Number(n) + 1)) };
+		const ahead = aheadOf(current.realtime_version.replace(/\d+$/, (n) => String(Number(n) + 1)));
 		expect(ahead.version).not.toBe(current.realtime_version);
 		expect(validatePackage(ahead, current)).toEqual([]);
 		expect(validatePackage(ahead, current, { release: true }).join('\n')).toContain('manifest declares svelte-realtime ' + current.realtime_version);
@@ -397,6 +405,7 @@ describe('check-compatibility entry point', () => {
 		withFixture((directory, get, put) => {
 			const next = JSON.parse(get('package.json'));
 			next.version = current.realtime_version.replace(/\d+$/, (n) => String(Number(n) + 1));
+			next.peerDependencies['svelte-adapter-uws'] = '^' + current.adapter_version;
 			put('package.json', JSON.stringify(next, null, 2) + '\n');
 			expect(() => checkCompatibility(directory)).not.toThrow();
 			expect(() => checkCompatibility(directory, { release: true })).toThrow(/manifest declares svelte-realtime/);
@@ -409,7 +418,7 @@ describe('check-compatibility entry point', () => {
 			const stale = marked
 				.replace('npx svelte-realtime@' + current.realtime_version + ' my-app --template', 'npx svelte-realtime@0.0.1 my-app --template')
 				.replace('| `' + current.adapter_version + '` |', '| `0.0.2` |');
-			const staleUpgrade = upgrade.replace('`^' + current.adapter_version + '` as a peer', '`^0.0.3` as a peer');
+			const staleUpgrade = upgrade.replace('`^' + current.realtime_adapter_floor + '` as a peer', '`^0.0.3` as a peer');
 			expect(stale).not.toBe(marked);
 			expect(staleUpgrade).not.toBe(upgrade);
 			put('README.md', stale);
