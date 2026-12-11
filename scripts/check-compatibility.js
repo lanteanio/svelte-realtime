@@ -254,10 +254,18 @@ export function validatePackage(pkg, current, { release = false } = {}) {
 	return errors;
 }
 
+// An adapter declares uWebSockets.js either as its release archive or, from
+// 0.6.0-next.98, as the exact version; both mean that version's archive.
+export function nativeArchive(spec) {
+	return typeof spec === 'string' && /^\d+\.\d+\.\d+$/.test(spec)
+		? 'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v' + spec + '.tar.gz'
+		: spec;
+}
+
 export function validateInstalledAdapter(adapter, current) {
 	const errors = [];
 	if (adapter.version !== current.adapter_version) errors.push('Installed svelte-adapter-uws ' + adapter.version + ' is not the manifest current adapter ' + current.adapter_version + '; reinstall dependencies');
-	if (adapter.optionalDependencies?.['uWebSockets.js'] !== current.uwebsockets) errors.push('Installed adapter native pin differs from the manifest uwebsockets value');
+	if (nativeArchive(adapter.optionalDependencies?.['uWebSockets.js']) !== current.uwebsockets) errors.push('Installed adapter native pin differs from the manifest uwebsockets value');
 	if (adapter.engines?.node !== current.node) errors.push('Installed adapter engines.node ' + JSON.stringify(adapter.engines?.node) + ' differs from the manifest Node prerequisite ' + current.node);
 	if (adapter.publishConfig?.tag !== current.dist_tag) errors.push('Installed adapter publishConfig.tag ' + JSON.stringify(adapter.publishConfig?.tag) + ' differs from the manifest dist tag ' + current.dist_tag);
 	if (current.schema_version === '2') {

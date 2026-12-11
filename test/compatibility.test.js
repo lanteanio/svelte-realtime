@@ -365,6 +365,10 @@ describe('agreement with package, scaffolder and docs', () => {
 		expect(validateInstalledAdapter(adapter, current)).toEqual([]);
 		expect(validateInstalledAdapter({ ...adapter, version: '0.6.0-next.1' }, current).join('\n')).toContain('reinstall dependencies');
 		expect(validateInstalledAdapter({ ...adapter, optionalDependencies: {} }, current).join('\n')).toContain('native pin');
+		// From 0.6.0-next.98 the adapter declares the exact version of that archive.
+		const nativeVersion = current.uwebsockets.match(/\/v(\d+\.\d+\.\d+)\.tar\.gz$/)[1];
+		expect(validateInstalledAdapter({ ...adapter, optionalDependencies: { 'uWebSockets.js': nativeVersion } }, current)).toEqual([]);
+		expect(validateInstalledAdapter({ ...adapter, optionalDependencies: { 'uWebSockets.js': '20.68.0' } }, current).join('\n')).toContain('native pin');
 		expect(validateInstalledAdapter({ ...adapter, engines: { node: '>=24.0.0' } }, current)).toEqual(['Installed adapter engines.node ">=24.0.0" differs from the manifest Node prerequisite ' + current.node]);
 		expect(validateInstalledAdapter({ ...adapter, publishConfig: { tag: 'latest' } }, current)).toEqual(['Installed adapter publishConfig.tag "latest" differs from the manifest dist tag ' + current.dist_tag]);
 	});
