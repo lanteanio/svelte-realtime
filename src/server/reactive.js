@@ -709,6 +709,11 @@ function _wrapPlatformPublish(platform) {
 	// batch entries through its built-in publish; an older one calls
 	// platform.publish, which must be the raw publish while its batch runs.
 	const batchCallsPublish = originalBatch !== null && typeof /** @type {any} */ (platform).deliverReceived !== 'function';
+	// A bus hands a message from another instance to deliverReceived when the
+	// adapter has it, where an older adapter got publish with relay: false.
+	const originalDeliverReceived = typeof /** @type {any} */ (platform).deliverReceived === 'function'
+		? /** @type {any} */ (platform).deliverReceived.bind(platform)
+		: null;
 	const originalRelayCoalescedRaw = typeof /** @type {any} */ (platform).relayCoalesced === 'function'
 		? /** @type {any} */ (platform).relayCoalesced
 		: null;
@@ -1009,6 +1014,21 @@ function _wrapPlatformPublish(platform) {
 		const result = originalPublish(topic, event, data, opts);
 		fireWatchers(topic, event, data);
 		return result;
+	}
+
+	// The bus reads deliverReceived from the platform at each delivery, so
+	// replacing it here holds whichever of bus activation and this wrap ran first.
+	if (originalDeliverReceived) {
+		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
+			_noteTopicPublish(topic);
+			if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
+				fireWatchers(topic, event, data);
+				return true;
+			}
+			const result = originalDeliverReceived(topic, event, data, opts);
+			fireWatchers(topic, event, data);
+			return result;
+		};
 	}
 
 	function derivedPublishBatchedLocal(batch, opts) {
