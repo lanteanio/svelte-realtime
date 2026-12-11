@@ -520,8 +520,15 @@ async function runFixture() {
 		for (const page of pages) {
 			const response = await page.goto(origin);
 			assert.equal(response.status(), 200);
-			await page.waitForFunction(() => window.compat);
-			await expect(page.getByTestId('counter')).toHaveText('0');
+			// On a cold dev optimizer, Vite can find a dependency of Kit's client
+			// runtime (devalue on Kit 2.22) after the first bundle, re-bundle it and
+			// reload the page; the document being replaced briefly holds the
+			// server-rendered tree and a second client mount. Retry until the page
+			// settles; a lasting double mount still fails.
+			await expect(async () => {
+				await page.waitForFunction(() => window.compat, null, { timeout: 5000 });
+				await expect(page.getByTestId('counter')).toHaveText('0', { timeout: 2000 });
+			}).toPass({ timeout: 20000 });
 		}
 	});
 	await check('browser RPC roundtrip', async () => {
