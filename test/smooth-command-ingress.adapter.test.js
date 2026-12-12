@@ -702,6 +702,51 @@ describe('a correct client keeps its binary commands', () => {
 		expect(shape.applied).toEqual([{ dx: 5 }]);
 	});
 
+	// The client with the action opcode also queues input until sync.
+	// Drive the flush explicitly while the request is still blocked.
+	it.runIf(typeof smoothClient.CMD_OP_ACTION === 'number')('holds commands in order while the first sync is delayed', async () => {
+		let conn, channel, resume;
+		try {
+			await start();
+			const shape = declare();
+			const { connect: connectAdapter } = await import('svelte-adapter-uws/client');
+			const { __rpc } = await import('../src/client.js');
+			conn = connectAdapter({ url: server.wsUrl });
+			const command = __rpc(shape.command);
+			const sync = __rpc(shape.sync);
+			const sent = [];
+			channel = smoothClient.createSmoothChannel({
+				mode: 'pull',
+				apply: (state, cmd) => ({ x: state.x + cmd.dx }),
+				initial: { x: 0 },
+				transport: {
+					sendCommand(batch) {
+						sent.push(...batch.map(entry => entry.id));
+						command.fireAndForget('r1', batch);
+					},
+					async sync() {
+						await new Promise(resolve => { resume = resolve; });
+						return sync('r1');
+					}
+				}
+			});
+			await until(() => resume, 'the first sync attempt');
+			const inputs = [{ dx: 1 }, { dx: 2 }, { dx: 4 }];
+			for (const cmd of inputs) channel.command(cmd);
+			channel.sample();
+			expect(sent).toEqual([]);
+			resume();
+			await until(() => channel.self, 'the first sync reply');
+			channel.sample();
+			await until(() => shape.applied.length >= inputs.length, 'the held commands');
+			expect(sent).toEqual([1, 2, 3]);
+			expect(shape.applied).toEqual(inputs);
+		} finally {
+			channel?.destroy();
+			conn?.close();
+		}
+	});
+
 	it('keeps shipped client commands flowing across reconnect with the available transport', async () => {
 		const Native = globalThis.WebSocket;
 		const binarySends = [];
@@ -735,6 +780,7 @@ describe('a correct client keeps its binary commands', () => {
 			async function drive(count) {
 				for (let i = 0; i < count; i++) { channel.command({ dx: 1 }); await sleep(10); }
 			}
+			await until(() => syncs >= 1 && channel.self, 'the first sync');
 			await drive(40);
 			await until(() => shape.applied.length === 40, 'the first 40 commands');
 			const firstBinary = binarySends.filter((b) => b === 0x03).length;
