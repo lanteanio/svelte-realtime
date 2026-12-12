@@ -217,6 +217,18 @@ describe('connection closed for good (real adapter client)', () => {
 		unsub();
 	});
 
+	it('a network drop immediately puts a live stream into recovery', async () => {
+		const ws = await openWithRpc();
+		const { store, values, errors, unsub } = await loadedStream(ws, 'board/items', 'board:1');
+		expect(store.status.current).toBe('connected');
+		ws.serverClose(1006);
+		expect(client.status.current).toBe('disconnected');
+		expect(store.status.current).toBe('reconnecting');
+		expect(values.at(-1)).toEqual([{ id: 1 }]);
+		expect(errors.at(-1)).toBeNull();
+		unsub();
+	});
+
 	it('a live stream keeps its data and shows CONNECTION_CLOSED', async () => {
 		const ws = await openWithRpc();
 		const { values, errors, unsub } = await loadedStream(ws, 'board/items', 'board:1');

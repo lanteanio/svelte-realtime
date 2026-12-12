@@ -654,7 +654,7 @@ The data store value never changes shape. It is always your data type or `undefi
 | `store.current` | `T \| undefined` | Your data. Never replaced by an error object. On failure, the last loaded value is preserved. |
 | `store.error` | `CurrentReadable<RpcError \| null>` | Current error, or `null` when healthy. |
 | `store.pending` | `CurrentReadable<boolean>` | Attach spinner indicator, delayed by 100ms by default; false on SSR. |
-| `store.status` | `CurrentReadable<'loading' \| 'connected' \| 'reconnecting' \| 'error'>` | Connection status. |
+| `store.status` | `CurrentReadable<'loading' \| 'connected' \| 'reconnecting' \| 'error'>` | An active stream reports `reconnecting` as soon as its live socket drops. The last data remains available until recovery. |
 
 For a spinner without fast-response flicker, subscribe to `store.pending`. It becomes true only while an initial attach, reconnect, or resume takes longer than `pendingDelay`, and clears immediately on completion, failure, or detachment. Set `pendingDelay` in the `live.stream()` options to another nonnegative integer of milliseconds, or `0` for an immediate indicator; the build reads it, so write it in the options or in a module-level const. Observing this indicator alone does not attach the stream. Connection `status` and page quiescence still report work immediately. RPC promises, pagination and predicted writes do not expose this attach indicator.
 

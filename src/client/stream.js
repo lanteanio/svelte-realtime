@@ -276,7 +276,7 @@ import { createManualRollbacks } from './manual-rollback.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { formatTimeout } from './rpc-error.js';
-import { clientState, RpcError, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
+import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './quiescence.js';
 import { _conn, _closedForGoodNow, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
 import { _maybeHintPublishRate } from './rpc.js';
@@ -832,11 +832,25 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_phaseStore.set(p);
 	}
 
+	function _setReconnecting() {
+		if (_status === 'reconnecting') return;
+		_status = 'reconnecting';
+		_statusStore.set('reconnecting');
+	}
+
 	function _setError(/** @type {RpcError} */ err) {
 		_error = err;
 		_errorStore.set(err);
-		_status = 'error';
-		_statusStore.set('error');
+		// A drop may reject an in-flight resubscribe before the stream hears
+		// the socket status. That attempt failed, but recovery continues.
+		// Initial loads and server errors with the same code still fail.
+		if (err.code === 'DISCONNECTED' && _isConnectionLoss(err) && subCount > 0
+			&& (_status === 'connected' || _status === 'reconnecting')) {
+			_setReconnecting();
+		} else {
+			_status = 'error';
+			_statusStore.set('error');
+		}
 		_setPhase('failed');
 		_devtoolsStreamError(path, err);
 	}
@@ -2553,8 +2567,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_hiddenAt !== null) _hiddenAt = now();
 				_reconnectAttempts = 0;
 				_clearError();
-				_status = 'connected';
-				_statusStore.set('connected');
+				// A late answer from a socket being replaced can refresh the
+				// retained data but cannot establish a live connection.
+				if (_listenerDown) _setReconnecting();
+				else {
+					_status = 'connected';
+					_statusStore.set('connected');
+				}
 				// Status and phase observers run synchronously. An observer may
 				// have delivered more frames while this answer was settling.
 				if (_resnapshotOwed && _gapTimer !== null) return;
@@ -2955,6 +2974,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (_downAt === null) _downAt = now();
 				}
 				if (s === 'failed') _closedForGood();
+				else if (subCount > 0 && _status === 'connected') _setReconnecting();
 				return;
 			}
 			if (s === 'suspended') {
@@ -2990,8 +3010,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (attaching || fetching || (initialLoaded && !droppedBeforeOpen)) return;
 			}
 			if (subCount > 0) {
-				_status = 'reconnecting';
-				_statusStore.set('reconnecting');
+				_setReconnecting();
 				if (_reconnectTimer) clearTimer(_reconnectTimer);
 				let delay;
 				// Reconnect jitter: spread a fleet's reconnect attempts across the
@@ -3143,6 +3162,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					_pendingCleanup = false;
 					_cleanupsPending--;
 					_detachRequested = false;
+					if (_listenerDown && _status === 'connected') _setReconnecting();
 				} else if (_inGracePeriod) {
 					// Resume during the grace window: WS handles were released but
 					// session state (currentValue, _lastSeq, _lastVersion, _cursor)

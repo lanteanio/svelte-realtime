@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Active streams now report `reconnecting` as soon as their connection drops. They retain the last data while waiting for the resubscribe response.
 - Development builds warn once when the first argument of `LiveError(code, message)` looks like a message or a non-string value. Neither argument is logged.
 - Wire `createMetrics()` from the Prometheus extension into `live.metrics()` under strict TypeScript. Gauge labels now match the strings Realtime supplies.
 - Pass the adapter test server's platform to `_activateDerived`, `message`, `close` and `unsubscribe` without casting it to a production platform.

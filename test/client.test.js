@@ -4273,6 +4273,103 @@ describe('__stream() hydrate derived', () => {
 // - __stream() WS-status baseline (regression: spurious reconnect on first open) --
 
 describe('__stream() initial-connect status handling', () => {
+	it.each(['disconnected', 'connecting'])('reports a drop to %s until the resubscribe succeeds', async (down) => {
+		vi.useFakeTimers();
+		try {
+			statusInitialValue = 'connecting';
+			const store = __stream('ws-status/data', { merge: 'set' });
+			const statuses = [];
+			const stopStatus = store.status.subscribe(s => statuses.push(s));
+			const stop = store.subscribe(() => {});
+			await flush();
+			simulateStatus('open');
+			expect(statuses).toEqual(['loading']);
+			simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: true, data: 1, topic: 'ws-status' });
+			simulateStatus('suspended');
+			expect(store.status.current).toBe('connected');
+			simulateStatus('open');
+
+			// The adapter can replace an open socket without reporting disconnected.
+			simulateStatus(down);
+			expect(store.status.current).toBe('reconnecting');
+			expect(store.current).toBe(1);
+			expect(store.error.current).toBeNull();
+			simulateStatus('connecting');
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(100);
+			expect(sendQueuedFn).toHaveBeenCalledTimes(2);
+			expect(statuses).toEqual(['loading', 'connected', 'reconnecting']);
+			simulateRpcResponse(sendQueuedFn.mock.calls[1][0].id, { ok: true, data: 2, topic: 'ws-status' });
+			expect(store.current).toBe(2);
+			expect(statuses).toEqual(['loading', 'connected', 'reconnecting', 'connected']);
+			stop();
+			stopStatus();
+			await flush();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('carries an outage across a synchronous subscriber handoff and a late answer', async () => {
+		vi.useFakeTimers();
+		try {
+			const store = __stream('ws-status/handoff', { merge: 'set' });
+			const stop = store.subscribe(() => {});
+			await flush();
+			simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: true, data: 1, topic: 'ws-status' });
+			stop();
+			simulateStatus('connecting');
+			const stopNext = store.subscribe(() => {});
+			expect(store.status.current).toBe('reconnecting');
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(100);
+			// A replacement can leave the pending subscribe alive.
+			simulateStatus('connecting');
+			simulateRpcResponse(sendQueuedFn.mock.calls[1][0].id, { ok: true, data: 2, topic: 'ws-status' });
+			expect(store.status.current).toBe('reconnecting');
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(100);
+			// A server error with the same code as a transport drop is still an error.
+			simulateRpcResponse(sendQueuedFn.mock.calls[2][0].id, { ok: false, code: 'DISCONNECTED', error: 'Rejected' });
+			expect(store.status.current).toBe('error');
+			stopNext();
+			await flush();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps recovering through another transport loss but reports terminal failure', async () => {
+		vi.useFakeTimers();
+		try {
+			const store = __stream('ws-status/retry', { merge: 'set' });
+			const statuses = [];
+			const stopStatus = store.status.subscribe(s => statuses.push(s));
+			const stop = store.subscribe(() => {});
+			await flush();
+			simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: true, data: 1, topic: 'ws-status' });
+			await vi.advanceTimersByTimeAsync(1000);
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await vi.advanceTimersByTimeAsync(100);
+			expect(sendQueuedFn).toHaveBeenCalledTimes(2);
+			simulateStatus('disconnected');
+			expect(statuses).toEqual(['loading', 'connected', 'reconnecting']);
+			expect(store.error.current?.code).toBe('DISCONNECTED');
+			simulateStatus('failed');
+			expect(store.status.current).toBe('error');
+			expect(store.error.current?.code).toBe('CONNECTION_CLOSED');
+			expect(store.current).toBe(1);
+			stop();
+			stopStatus();
+			await flush();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('does not treat the first WS open as a reconnect when subscribed mid-connect', async () => {
 		// Page-load case: WS is still 'connecting' when the stream's
 		// internal status.subscribe runs synchronously. The previous
@@ -9262,7 +9359,7 @@ describe('quiescent store', () => {
 		unsub();
 	});
 
-	it('reconnect cycle: re-enters in-flight on re-subscribe attempt', async () => {
+	it('reconnect cycle: counts recovery from the drop until the last subscriber leaves', async () => {
 		const values = [];
 		const unsub = quiescent.subscribe((v) => values.push(v));
 
@@ -9273,13 +9370,15 @@ describe('quiescent store', () => {
 		simulateRpcResponse(sent.id, { ok: true, data: [], topic: 'feed:r', merge: 'crud', key: 'id' });
 		expect(values[values.length - 1]).toBe(true);
 
-		// Simulate a reconnect: status flips to 'open' again, stream goes 'reconnecting'
+		const listeners = statusCallbacks.size;
 		simulateStatus('disconnected');
-		simulateStatus('open');
-		// Stream listener kicks in, _status -> 'reconnecting', count -> 1
 		expect(values[values.length - 1]).toBe(false);
-
 		sub();
+		await flush();
+		expect(statusCallbacks.size).toBe(listeners - 1);
+		expect(values[values.length - 1]).toBe(true);
+		simulateStatus('open');
+		expect(values[values.length - 1]).toBe(true);
 		unsub();
 	});
 });
