@@ -2221,7 +2221,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "a1a20f1edf32c79970ece57679d428f202000345e4455bdb4bebc09ad976d2be",
+			"fingerprint": "64a7133de4618cd12d1628f7219c57570412c3459939050be7fee7b71bd2b61d",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Redis multi-instance > Graceful shutdown",
@@ -2231,7 +2231,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "7f2ac9b2affb8bd974ddd6e21e8c001dff1620f53eb3a01da2c9bb035bb6b1ac",
+			"fingerprint": "46d09362e747419995aa2bc7ebce43f1daa5010ebca8fe4eb28b03c76c58fd00",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Redis multi-instance > Layer 1: manual wiring (experts)",
@@ -2241,7 +2241,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "303a35dfe04efbe9ae22ef6d05e301f286511fec6abdf68b9e43939e484235f0",
+			"fingerprint": "3eb716f512afa3e46026aa33158d8cd02b25f63470ecf0461d4c26dbaddc9292",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Redis multi-instance > Combined: Redis + rate limiting",

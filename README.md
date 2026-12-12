@@ -4728,6 +4728,23 @@ export function upgrade({ cookies }) {
 }
 ```
 
+The returned `init(ctx)` awaits `bus.activate(ctx.platform)` when available.
+If you wrap `init`, return or await its result. A failed subscription rejects
+startup and Realtime calls `deactivate` when available to cancel retries.
+The exported `shutdown` hook stops this subscriber after the drain. Existing
+explicit activation of the extensions bus on the same platform is idempotent.
+
+Health notifications are opt-in. To enroll a socket in the broadcast bus's
+system channel, keep the Realtime `open(ws, ctx)` call and also call
+`bus.hooks.open(ws, ctx)`. This uses a subscription slot. Ordinary
+cross-instance delivery works without this extra subscription.
+
+With `redis/sharded-pubsub`, activation alone follows no topic. Use the
+bus's `subscribe` and `subscribeBatch` hooks to follow shard channels, and
+call both the Realtime and bus hooks on `unsubscribe` and `close`. Preserve
+the original subscription hooks when exporting them. If you have custom
+authorization, follow only topics your application has authorized.
+
 Single-replica is the same file with no config:
 
 ```js
@@ -4750,7 +4767,6 @@ export const { open, close, message, unsubscribe, init, shutdown } = realtime({ 
 
 onShutdown(async () => {
   await leader.stop();        // release the lease so a sibling takes over fast
-  await bus.deactivate?.();
 }, { drainMs: 3000 });         // wait up to 3s for in-flight work before teardown
 ```
 
@@ -4778,9 +4794,15 @@ configureCron({ leader: leader.isLeader });
 export { message };
 export const open = pushHooks.open;
 export const close = pushHooks.close;
-export function init({ platform }) {
+export async function init({ platform }) {
+  await bus.activate(platform);
   setCronPlatform(platform);
   _activateDerived(platform);
+}
+
+export async function shutdown() {
+  await leader.stop();
+  await bus.deactivate();
 }
 
 export function upgrade({ cookies }) {
@@ -4806,10 +4828,12 @@ When you add the Redis extensions from [svelte-adapter-uws-extensions](https://g
 
 ### Combined: Redis + rate limiting
 
-`realtime()` returns the standard hook set; for the cross-cutting `beforeExecute` rate-limit gate, swap `realtime()`'s `message` for a `createMessage` you composed yourself. The bus is still wired once via `setBus`, so the reactive seam and cron tick stay cluster-correct without a per-hook bus callback:
+For a `beforeExecute` rate limit, replace the factory's `message` with a
+custom `createMessage`. Keep the factory's `init` and `shutdown` so it can
+start and stop the subscriber.
 
 ```js
-import { realtime, createMessage, setBus, LiveError } from 'svelte-realtime/server';
+import { realtime, createMessage, LiveError } from 'svelte-realtime/server';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
 import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
@@ -4820,9 +4844,7 @@ const bus = createPubSubBus(redis);
 const leader = createLeader(redis);
 const limiter = createRateLimit(redis, { points: 30, interval: 10000 });
 
-setBus(bus);
-
-export const { open, close, unsubscribe, init, shutdown } = realtime({ leader: leader.isLeader });
+export const { open, close, unsubscribe, init, shutdown } = realtime({ bus, leader: leader.isLeader });
 export function upgrade({ cookies }) { return validateSession(cookies.session_id) || false; }
 
 export const message = createMessage({

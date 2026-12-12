@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `realtime({ bus })` now starts the cluster subscriber during initialization and stops it after the shutdown drain. Return or await `init(ctx)` in custom hooks. A failed activation rejects startup. Manual `setBus` users still manage activation and teardown.
 - Shutdown, lazy registration, document persistence, scheduling, dynamic source and smooth callback failures now reach the operational event sink with private references. Existing error callbacks still run.
 - `live.breaker` counts a stalled RPC once at its server deadline, even when the handler ignores `ctx.abortSignal`. A late result cannot reset the breaker or record another failure.
 - The Vite plugin recognizes hooks that forward startup context to Realtime after awaited setup. It also recognizes unconditional `open` delegation before any suspension. Conditional or delayed connection setup can still warn.
