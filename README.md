@@ -76,19 +76,36 @@ The three ecosystem packages move together. Bump them as a group. The [CI suppor
 | --- | --- | --- | --- |
 | `0.4.x` | `0.4.x` | `0.4.x` | Legacy. |
 | `^0.5.11` | `0.5.x` | `0.5.x` | Stable. Node `>=22.0.0` required. |
-| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Prerelease 0.6 candidate. Node `>=22.0.0` required. Publish the tuple together before these registry commands are used. |
+| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Prerelease 0.6 candidate. Node `>=22.0.0` required. |
 
-Install the current prerelease tuple, the one the scaffolder installs, and run its native preflight:
+For the uWS prerelease, choose **one** install command. Upgrade all the ecosystem packages your app uses in one npm transaction. Separate installs can leave incompatible peers with only a warning, then fail with `ERESOLVE` on the next command.
+
+**Without extensions**
 
 ```bash
-npm install svelte-adapter-uws@0.6.0-next.99 svelte-realtime@0.6.0-next.93
-npm install https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz
+npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-realtime@0.6.0-next.93
+```
+
+**With extensions**
+
+```bash
+npm install --save-exact svelte-adapter-uws@0.6.0-next.99 svelte-adapter-uws-extensions@0.6.0-next.66 svelte-realtime@0.6.0-next.93
+```
+
+After upgrading, run `npm uninstall uWebSockets.js` if you installed it directly only for the 0.5 adapter. The published 0.6 adapter bundles the native addon. Keep a direct dependency if your own code imports it.
+
+For either setup, install `ws` for development if needed, then check the dependency tree and native runtime.
+
+```bash
 npm install -D ws
+npm ls --all
 npm exec -- svelte-adapter-uws-preflight
 ```
 <!-- compatibility:end -->
 
-Mixed-version installs are rejected at install time with a peer-dep warning. SvelteKit 2 and 3 are supported. The scaffolder and SvelteKit 3 need Node 22.17+ on 22.x, or Node 24+; the pinned native server supports Node 22 or newer with a matching OS/architecture binary. Linux requires glibc 2.38 or newer; musl (including Alpine) is unsupported. Run the native preflight above before building; it checks the installed addon as well as Node, OS, architecture and libc.
+Follow the [0.6 upgrade guide](docs/0.6-upgrade.md#installation) for source edits and verification in adapter, extensions and Realtime order.
+
+SvelteKit 2 and 3 are supported. The scaffolder and SvelteKit 3 need Node 22.17+ on 22.x, or Node 24+; the pinned native server supports Node 22 or newer with a matching OS/architecture binary. Linux requires glibc 2.38 or newer; musl (including Alpine) is unsupported. Run the native preflight above before building; it checks the installed addon as well as Node, OS, architecture and libc.
 
 Svelte 4 and 5 are both supported; the [locked Svelte 4 profile](docs/svelte-support.md) gives exact versions and executable checks. Four features ship Svelte 5 rune modules and need Svelte 5: `live.doc`, `live.smooth`, a `live.multiplayer` export with presence, cursors, an owner or a field surface (Svelte 5.7 or later), and an enumerable `live.room` (its `rooms()` lobby view). On an older Svelte the Vite plugin stops the build with an error naming the `$live` module, the feature and the Svelte it needs. Every store also has a cached `.current` value; reading it in a Svelte 5 reaction subscribes automatically.
 
@@ -118,7 +135,7 @@ The [manual setup guide](https://svelte-realtime.dev/docs/manual-setup) walks th
 
 Run the install and native preflight commands in [Version compatibility](#version-compatibility).
 
-Continue only after the last command prints `preflight OK`. A failure stops at the unmet prerequisite and prints the matching install or platform action. With yarn, first put the uWebSockets.js archive URL from those commands under `"resolutions": { "uWebSockets.js": ... }` in `package.json`, as the adapter's [package-manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers) shows, set `nodeLinker: node-modules` in `.yarnrc.yml` and add the archive as `uWebSockets.js@<archive URL>`; the scaffolder does all three in a yarn app.
+Continue only after the last command prints `preflight OK`. A failure stops at the unmet prerequisite and prints the matching install or platform action. With Yarn, first put the archive URL `https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz` under `"resolutions": { "uWebSockets.js": ... }` in `package.json`, as the adapter's [package-manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers) shows, set `nodeLinker: node-modules` in `.yarnrc.yml` and add the archive as `uWebSockets.js@<archive URL>`. The scaffolder does all three in a Yarn app.
 
 `svelte-adapter-uws` runs the SvelteKit server, `svelte-realtime` provides RPC and streams, `uWebSockets.js` supplies the native HTTP/WebSocket server, and the dev-only `ws` dependency supports `npm run dev`.
 
