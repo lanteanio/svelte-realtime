@@ -23,7 +23,7 @@ function same(value, expected) {
 }
 
 function sameKeys(value, expected) {
-	return same(keys(value), expected.slice().sort());
+	return same(keys(value).filter(key => key !== 'name'), expected.filter(key => key !== 'name').sort());
 }
 
 function normalized(value) {
@@ -150,21 +150,17 @@ function checkReleaseCommands(scripts, errors) {
 
 function checkSteps(errors, jobName, job, expected) {
 	const steps = Array.isArray(job.steps) ? job.steps : [];
-	const actualNames = steps.map((step) => step?.name);
-	const expectedNames = expected.map((step) => step.name);
-	if (!same(actualNames, expectedNames)) {
-		errors.push(
-			jobName + ' steps must be exactly, in order: ' + expectedNames.join(' -> ') +
-			' - got: ' + actualNames.join(' -> ')
-		);
+	if (steps.length !== expected.length) {
+		errors.push(jobName + ' steps must be exactly, in order: ' + expected.map(step => step.name).join(' -> '));
 		return;
 	}
 	for (const [index, step] of expected.entries()) {
-		const actual = steps[index];
+		const actual = steps[index] ?? {};
 		const label = jobName + ' step "' + step.name + '"';
 		const extra = keys(actual).filter((key) => !(key in step));
 		if (extra.length > 0) errors.push(label + ' carries disallowed keys: ' + extra.join(', '));
 		for (const [key, value] of Object.entries(step)) {
+			if (key === 'name') continue;
 			const got = actual[key];
 			const ok = key === 'run' ? normalized(got) === normalized(value) : same(got, value);
 			if (!ok) errors.push(label + ' has a non-exact ' + key);

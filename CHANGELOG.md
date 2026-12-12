@@ -46,6 +46,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Release workflow validation checks the operations in order and allows display labels to change.
+
 - Short link checks can read the docs site redirect map directly. Package tests exercise hook examples, alarm handling, metrics and upload frames independently of Markdown layout.
 
 - With a tenant resolver, Realtime's init hook installs and verifies the native adapter subscription gate when available. Direct adapter hooks receive ordinary tenant names without the tenant prefix. Keep exporting the Realtime wrappers for policies configured on `realtime()` and for older adapters. [Tenant setup](README.md#multi-tenancy-livetenant) covers mixed scopes.
