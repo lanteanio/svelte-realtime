@@ -50,8 +50,8 @@ const driveCase = option('--drive-case', 'as-invoked');
 assert.ok(['as-invoked', 'lower'].includes(driveCase), '--drive-case must be lower');
 assert.ok(driveCase === 'as-invoked' || (process.platform === 'win32' && kit === '3'), '--drive-case requires Windows and Kit 3');
 const fixture = path.resolve(option('--fixture', path.join(root, 'test', 'fixtures', 'kit' + kit + (viteMajor === '5' ? '-vite5' : ''))));
-// Vite 8 realpaths its root, which on Windows upper-cases the drive letter,
-// while SvelteKit keeps the working directory as spelled.
+// The locked Vite realpaths the drive letter. Other versions can
+// preserve the spelling that SvelteKit uses for its working directory.
 const workdir = driveCase === 'lower' ? fixture.replace(/^[A-Za-z]:/, drive => drive.toLowerCase()) : fixture;
 const requireFixture = createRequire(path.join(fixture, 'package.json'));
 const installedVite = requireFixture('vite/package.json').version;
@@ -333,12 +333,14 @@ async function runFixture() {
 		if (mode === 'dev') assert.doesNotMatch(output, /resolve\.alias[^\n]*customResolver[^\n]*deprecated/i);
 	});
 	if (driveCase !== 'as-invoked') {
-		await check('Vite and SvelteKit spell the root differently', () => {
+		await check('Vite resolves the requested Windows root', () => {
 			const reported = output.match(/\[kit-compat\] vite root (.+)/)?.[1]?.trim();
 			assert.ok(reported, 'Vite did not report its root');
 			const kitRoot = workdir.split(path.sep).join('/');
 			assert.equal(reported.toLowerCase(), kitRoot.toLowerCase(), 'Vite resolved another directory: ' + reported + ' instead of ' + kitRoot);
-			assert.notEqual(reported, kitRoot, 'Vite kept the working directory spelling ' + reported + ', so this run proves nothing');
+			report.mixedDriveCase = reported !== kitRoot;
+			if (!args.includes('--fixture')) assert.ok(report.mixedDriveCase, 'The locked fixture did not exercise mixed drive case');
+			console.log('Windows drive spelling: ' + (report.mixedDriveCase ? 'mixed' : 'matching'));
 		});
 	}
 	async function coldRpc() {
