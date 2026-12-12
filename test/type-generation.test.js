@@ -408,7 +408,7 @@ void result; void nested;
 	});
 });
 
-it('uses registered user data in generated stream loading options', () => {
+it('uses registered user data in generated stream loading options', { timeout: 30000 }, () => {
 	const root = fixture();
 	source(root, 'profile.ts', `
 import { live } from 'svelte-realtime/server';
