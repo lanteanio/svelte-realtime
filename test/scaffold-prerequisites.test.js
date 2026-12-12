@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { spawnSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkScaffoldBuild } from '../scripts/check-scaffold-build.js';
@@ -12,9 +12,10 @@ afterEach(() => {
 	}
 });
 
-it('names the missing fixture install before starting a command', () => {
+it.each(['missing', 'empty'])('names the missing fixture install with a %s dependency directory', state => {
 	const fixture = mkdtempSync(join(import.meta.dirname, '.scaffold-prerequisite-'));
 	fixtures.push(fixture);
+	if (state === 'empty') mkdirSync(join(fixture, 'node_modules'));
 	const commands = [];
 	expect(() => checkScaffoldBuild({ fixture, run(file) { commands.push(file); } }))
 		.toThrow('Install fixture dependencies first: npm ci --prefix test/fixture');
@@ -30,7 +31,9 @@ it.each([
 ])('stops before building on %s using the installed adapter preflight', (_name, profile, expected) => {
 	const fixture = mkdtempSync(join(import.meta.dirname, '.scaffold-prerequisite-'));
 	fixtures.push(fixture);
-	mkdirSync(join(fixture, 'node_modules'));
+	const dependency = join(fixture, 'node_modules', 'svelte-realtime');
+	mkdirSync(dependency, { recursive: true });
+	copyFileSync(join(import.meta.dirname, '..', 'package.json'), join(dependency, 'package.json'));
 	writeFileSync(join(fixture, 'package.json'), '{"private":true,"type":"module"}');
 	const logs = [], commands = [];
 	expect(() => checkScaffoldBuild({ fixture, log: line => logs.push(line), run(file, args, options) {

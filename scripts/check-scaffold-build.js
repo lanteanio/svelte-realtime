@@ -31,7 +31,7 @@ function installedPreflight(fixture) {
 
 export function checkScaffoldBuild({ fixture = defaultFixture, run = spawnSync, log = console.log } = {}) {
 	fixture = resolve(fixture);
-	if (!existsSync(join(fixture, 'node_modules'))) {
+	if (!existsSync(join(fixture, 'node_modules', 'svelte-realtime', 'package.json'))) {
 		throw new Error('Install fixture dependencies first: npm ci --prefix test/fixture');
 	}
 	const config = join(fixture, '.scaffold-build-' + process.pid + '.mjs');
