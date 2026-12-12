@@ -620,28 +620,31 @@ async function runFixture() {
 			await rename(liveFile + '.next', liveFile);
 			assert.equal((await readFile(liveFile, 'utf8')).includes(anchor), false, 'HMR edit reached disk');
 			const deadline = Date.now() + 15000;
-			let added;
-			let reconnectError;
+			let lastResult;
 			while (Date.now() < deadline) {
 				try {
 					if (socket.readyState !== WebSocket.OPEN) await connectSocket(origin);
-					added = await rpc('added');
-					if (added.ok === true) break;
+					const added = await rpc('added');
+					if (added.ok === true) {
+						assert.equal(added.data, 'replacement', RELOAD + ': ' + JSON.stringify(added));
+						const removed = await rpc('removed');
+						assert.equal(removed.ok, false, RELOAD + ': ' + JSON.stringify(removed));
+						assert.equal(removed.code, UNREGISTERED, RELOAD + ': ' + JSON.stringify(removed));
+						const relabeled = await rpc('echo', ['changed']);
+						assert.equal(relabeled.data?.label, 'updated', RELOAD + ': ' + JSON.stringify(relabeled));
+						return;
+					}
+					lastResult = JSON.stringify(added);
 				} catch (error) {
-					// A shared SSR environment reload can close existing sockets.
-					// A timeout on an open socket is a handler failure, not a reconnect.
-					if (socket.readyState === WebSocket.OPEN) throw error;
-					reconnectError = error;
+					// Kit can restart the socket after the new handler already answered.
+					// Repeat the entire read-only probe on one connection. A wrong
+					// reply or a timeout on an open socket must still fail immediately.
+					if (error instanceof assert.AssertionError || socket.readyState === WebSocket.OPEN) throw error;
+					lastResult = error.message;
 				}
 				await pause(100);
 			}
-			assert.equal(added?.ok, true, RELOAD + ': ' + (JSON.stringify(added) || reconnectError?.message));
-			assert.equal(added.data, 'replacement', RELOAD + ': ' + JSON.stringify(added));
-			const removed = await rpc('removed');
-			assert.equal(removed.ok, false, RELOAD + ': ' + JSON.stringify(removed));
-			assert.equal(removed.code, UNREGISTERED, RELOAD + ': ' + JSON.stringify(removed));
-			const relabeled = await rpc('echo', ['changed']);
-			assert.equal(relabeled.data?.label, 'updated', RELOAD + ': ' + JSON.stringify(relabeled));
+			assert.fail(RELOAD + ': ' + lastResult);
 		});
 		await check('live stores after HMR', async () => {
 			// A full SSR graph reload may recreate module-scoped state. All
