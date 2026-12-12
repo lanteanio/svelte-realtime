@@ -1949,6 +1949,20 @@ export interface UploadContext<UserData = RegisteredUser> extends Omit<LiveConte
 	upload: { id: string };
 }
 
+// Read the optional Standard Schema type metadata structurally. Older Zod and
+// Valibot validators and schemas without metadata keep the handler's own type.
+type ValidationTypes<S> = S extends { readonly '~standard': { readonly types?: infer Types | undefined } }
+	? Types extends { readonly input: unknown; readonly output: unknown } ? Types : never
+	: never;
+type ValidationOutput<S> = [ValidationTypes<S>] extends [never] ? any : ValidationTypes<S>['output'];
+type ValidatedRpc<S, T, Input = ValidationTypes<S>['input']> = [ValidationTypes<S>] extends [never] ? T :
+	T extends (ctx: infer C, input: any, ...args: infer A) => infer R
+		// Omission remains valid when both the schema and the handler allow it.
+		? [undefined, T] extends [Input, (ctx: any) => any]
+			? (ctx: C, input?: Input, ...args: A) => R
+			: (ctx: C, input: Input, ...args: A) => R
+		: never;
+
 export namespace live {
 	/**
 	 * Mark an RPC as intentionally public while preserving its handler type.
@@ -2930,6 +2944,8 @@ export namespace live {
 	/**
 	 * Mark a function as RPC-callable with schema validation.
 	 * Validates args[0] against the schema before calling fn.
+	 * With typed Standard Schema metadata the RPC accepts the schema's input
+	 * and the handler receives its parsed output.
 	 * Supports any [Standard Schema](https://standardschema.dev/)-compatible schema,
 	 * including Zod, ArkType, Valibot v1+, and others.
 	 *
@@ -2954,10 +2970,10 @@ export namespace live {
 	 * });
 	 * ```
 	 */
-	function validated<S, T extends (ctx: LiveContext, input: any, ...args: any[]) => any>(
+	function validated<S, T extends (ctx: LiveContext, input: ValidationOutput<S>, ...args: any[]) => any>(
 		schema: S,
 		fn: T
-	): T;
+	): ValidatedRpc<S, T>;
 
 	/**
 	 * Create a server-side scheduled function that publishes to a topic on a cron schedule.

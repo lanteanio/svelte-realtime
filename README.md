@@ -930,7 +930,7 @@ The check covers static-string patterns (`feed: 'feed:notices'`) and arrow-retur
 
 ## Schema validation
 
-Use `live.validated(schema, fn)` to validate the first argument before the function runs. Pass a synchronous [Standard Schema](https://standardschema.dev/) validator such as Zod, ArkType or Valibot. Legacy `safeParse` and `_run` validators also work. An unrecognized schema throws when the module declares the handler.
+Use `live.validated(schema, fn)` to validate the first argument before the function runs. Pass a synchronous [Standard Schema](https://standardschema.dev/) validator such as Zod, ArkType or Valibot. With Standard Schema type metadata, the RPC accepts the schema input and the handler receives its parsed output. For example, a string transformed to a number is a string at the call site and a number inside the handler. Legacy `safeParse` and `_run` validators also work and keep the handler's own annotations. An unrecognized schema throws when the module declares the handler.
 
 ```js
 import { z } from 'zod';

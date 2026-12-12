@@ -305,6 +305,85 @@ void scopedChannel; void scopedDynamicChannel; void scopedRpcResult; void channe
 	});
 }, 30000);
 
+it('validates raw RPC arguments and gives the handler the parsed Standard Schema output', () => {
+	const file = resolve(import.meta.dirname, 'validated-consumer.mts').replaceAll('\\', '/');
+	const source = `
+import { live, type LiveContext } from 'svelte-realtime/server';
+
+interface StandardSchemaV1<Input = unknown, Output = Input> {
+	readonly '~standard': {
+		readonly version: 1;
+		readonly vendor: string;
+		readonly types?: { readonly input: Input; readonly output: Output } | undefined;
+		readonly validate: (value: unknown) => { value: Output } | { issues: readonly unknown[] };
+	};
+}
+
+type Raw = { text: string; count: string };
+type Parsed = { text: string; count: number };
+declare const schema: StandardSchemaV1<Raw, Parsed>;
+declare const ctx: LiveContext;
+const raw = { text: 'send', count: '2' };
+const send = live.validated(schema, async (context, input, tag: string, limit = 0, ...flags: boolean[]) => {
+	const checked: LiveContext = context;
+	const n: number = input.count;
+	// @ts-expect-error input.text is a string
+	const bad: number = input.text;
+	// @ts-expect-error missing property
+	input.nope;
+	return { n, tag, limit, flags };
+});
+const result: Promise<{ n: number; tag: string; limit: number; flags: boolean[] }> = send(ctx, raw, 'a');
+send(ctx, raw, 'b', 1, true);
+// @ts-expect-error RPC takes the schema input before transformation
+send(ctx, { text: 'send', count: 2 }, 'a');
+// @ts-expect-error invalid input
+const wrong: Parameters<typeof send>[1] = 42;
+// @ts-expect-error required trailing parameter
+send(ctx, raw);
+// @ts-expect-error rest parameters retain their element type
+send(ctx, raw, 'a', 1, 'bad');
+// @ts-expect-error handler cannot require an incompatible output
+live.validated(schema, (ctx, input: Raw) => input);
+const limited = live.rateLimit({ points: 2, window: 100 }, live.validated(schema, (ctx, input: unknown) => 1));
+limited(ctx, raw);
+// @ts-expect-error widening the handler must not widen the wire input
+limited(ctx, 42);
+const annotated = live.validated(schema, (ctx: unknown, input: Parsed) => input.count);
+annotated(ctx, raw);
+declare const optional: StandardSchemaV1<string | undefined>;
+const maybe = live.validated(optional, (ctx, input?: string) => input);
+maybe(ctx);
+maybe(ctx, 'value');
+// @ts-expect-error omission does not allow a wrong input type
+maybe(ctx, 42);
+const ignored = live.validated(schema, () => true);
+ignored(ctx, raw);
+// @ts-expect-error validation still runs when the handler ignores its input
+ignored(ctx);
+declare const generic: StandardSchemaV1;
+live.validated(generic, (ctx, input) => {
+	// @ts-expect-error a schema explicitly typed with unknown output needs narrowing
+	input.text;
+});
+
+// Validators without Standard Schema type metadata keep their handler signatures.
+const legacy = { safeParse(value: unknown) { return { success: true, data: value }; } };
+live.validated(legacy, (ctx, input) => input.anything);
+live.validated({ _run() {} }, (ctx, input) => input.anything);
+live.validated({ '~standard': { validate(value: unknown) { return { value }; } } }, (ctx, input) => input.anything);
+const legacyTyped = live.validated(legacy, (ctx, input: number, tag?: string) => input);
+legacyTyped(ctx, 1);
+// @ts-expect-error a legacy handler's explicit annotation is still checked
+legacyTyped(ctx, 'wrong');
+`;
+	checkConsumer(file, source, {
+		module: ts.ModuleKind.NodeNext,
+		moduleResolution: ts.ModuleResolutionKind.NodeNext,
+		types: []
+	});
+}, 30000);
+
 it('accepts test server hook contexts and preserves production platform types', () => {
 	const file = resolve(import.meta.dirname, 'hook-consumer.mts').replaceAll('\\', '/');
 	const source = `
