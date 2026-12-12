@@ -242,6 +242,31 @@ it.each([1, 2])('shares the last packed cell update with the owner after a slow 
 	expect(packed).toEqual(count === 1 ? [1] : [1, 2]);
 });
 
+it.each([undefined, 10])('reuses a quiet owner update packed on a later broadcast (ackHz=%s)', async ackHz => {
+	const packed = [];
+	declare(20, {
+		broadcastHz: 25, ackHz, maxCommandsPerTick: 1,
+		wire: { state: {
+			pack({ x }) { packed.push(x); return [x]; },
+			unpack: ([x]) => ({ x, y: 0 })
+		} }
+	});
+	await rpc('sync');
+	await rpc('command', [[{ id: 1, cmd: { dx: 10 } }]]);
+	const player = ws;
+	ws = mockWs({ id: 'peer' });
+	await rpc('sync');
+	await rpc('command', [[1, 2, 3, 4, 5].map(id => ({ id, cmd: { dx: 1 } }))]);
+	packed.length = 0;
+	if (ackHz) for (let i = 0; i < 5; i++) fire();
+	else fire(80);
+	expect(platform.published.filter(m => m.event === 'update').map(m => m.data.data)).toEqual([[10], [2], [4]]);
+	const acks = platform.sent.filter(m => m.event === 'ack');
+	expect(acks.filter(m => m.ws === player).map(m => m.data.state)).toEqual([[10]]);
+	expect(acks.filter(m => m.ws === ws).map(m => m.data.state)).toEqual([[5]]);
+	expect(packed).toEqual([10, 2, 4, 5]);
+});
+
 it('discards a packed update when a newer input commits between broadcasts', async () => {
 	declare(20, {
 		broadcastHz: 25, ackHz: 10, maxCommandsPerTick: 1,

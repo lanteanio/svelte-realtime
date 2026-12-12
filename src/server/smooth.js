@@ -3898,13 +3898,23 @@ function _pendingAckPack(cache, state) {
 
 // The authority can lend arrays and recycle their entries on the next drain.
 // Store the latest committed values, never a borrowed acknowledgement object.
-function _paceSmoothAcks(rec, cluster, epoch, t, updates, acks, idle, catchingUp, packCache) {
+function _paceSmoothAcks(rec, cluster, epoch, t, updates, wireUpdates, acks, idle, catchingUp, packCache) {
 	if (rec.pendingAcks.size) {
 		for (const u of updates) {
 			const pending = rec.pendingAcks.get(u.key);
 			if (pending && pending.ws === u.ws) {
 				pending.state = u.state;
 				pending.packed = _pendingAckPack(packCache, u.state);
+			}
+		}
+		// A slower broadcast can publish an earlier commit after its owner
+		// has stopped sending input. That key is absent from this drain.
+		if (wireUpdates !== updates && packCache?.size) {
+			for (const u of wireUpdates) {
+				const pending = rec.pendingAcks.get(u.key);
+				if (pending && pending.packed === _SMOOTH_PACK_FAILED && pending.ws === u.ws && Object.is(pending.state, u.state)) {
+					pending.packed = _pendingAckPack(packCache, u.state);
+				}
 			}
 		}
 	}
@@ -4260,7 +4270,7 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				else _sendSmoothAck(rec, cluster, a, t, epoch, packCache);
 			}
 		} else {
-			_paceSmoothAcks(rec, cluster, epoch, t, updates, acks, idle, catchingUp, packCache);
+			_paceSmoothAcks(rec, cluster, epoch, t, updates, wireUpdates, acks, idle, catchingUp, packCache);
 		}
 		// Discrete one-shot events last (after the positions they happened at and
 		// the owner's authoritative copy). Author-exclude the owner's echo of an
