@@ -3,6 +3,7 @@ import { _lazyQueue } from './state.js';
 import { _validSegmentRe } from './validate.js';
 import { setTimer, clearTimer } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
@@ -163,7 +164,10 @@ export async function _resolveAllLazy() {
 				}
 			} catch (err) {
 				if (generation !== _lazyGeneration) return;
-				console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, " '" + path + "'"), err);
+				emitRuntimeFailure({
+					component: 'server.lazy', event: 'lazy.registration.failed', severity: 'error',
+					message: realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' a live module.')
+				}, { path, error: err });
 			} finally { active.promise = null; }
 		}
 		if (generation !== _lazyGeneration) return;
@@ -179,15 +183,17 @@ export async function _resolveAllLazy() {
 		// which the RPC/cron/alarm paths await OUTSIDE their own try blocks and
 		// fire-and-forget, so a throw here becomes an unhandled rejection - process
 		// termination under Node's default, i.e. a crash loop under a supervisor,
-		// with the triggering call never answered. A loud, repeated console error
-		// is the right volume for a config mistake; the publish-time throw in the
-		// privacy gate remains the actual enforcement.
+		// with the triggering call never answered. The publish-time throw in
+		// the privacy gate remains the actual enforcement.
 		if (_afterResolve) {
 			try {
 				_afterResolve();
 			} catch (err) {
 				if (generation !== _lazyGeneration) return;
-				console.error('[svelte-realtime] configuration error found after lazy registration:\n', err);
+				emitRuntimeFailure({
+					component: 'server.lazy', event: 'lazy.configuration.failed', severity: 'error',
+					message: 'The configuration check after lazy registration failed.'
+				}, { error: err });
 			}
 		}
 	});

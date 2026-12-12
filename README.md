@@ -5041,6 +5041,15 @@ older registration out of order can never resurrect it later. A direct
 `.load()` failure that returns its configured fallback emits
 `direct-call.fallback.used` even when no `onError` observer is configured.
 
+The sink also reports failures in shutdown handlers, lazy registration and
+configuration, document persistence, cron and alarm leader checks, alarm
+polls, and smooth tick and empty callbacks. It reports skipped alarm misfires
+and empty dynamic derived sources. These events identify errors, topics and
+paths with worker-local references when a string is available. You can group
+repeat failures within that worker without logging the original text. A
+document's `onError` callback still receives the original failure. A failing
+smooth tick reports once per record.
+
 ### onError hook
 
 Both `handleRpc` and `createMessage` accept an `onError` callback for non-LiveError exceptions. `LiveError` throws are expected errors sent to the client; everything else is an unexpected failure. The callback is an application observer; the operational sink emits independently.

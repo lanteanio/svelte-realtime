@@ -5,6 +5,7 @@ import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
 import { _resolveTenantTopic, _stripTenantTopic } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
@@ -677,9 +678,12 @@ export function _crdtRegister(kind, config) {
 					const handler = rec.current.onError;
 					if (typeof handler === 'function') {
 						try { handler(err, info); } catch { /* the host's handler must not break the schedule */ }
-					} else {
-						console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' ' + label + ' ' + info.op + ' for "' + info.topic + '"'), err);
 					}
+					emitRuntimeFailure({
+						component: 'server.crdt', event: 'doc.persist.failed', severity: 'error',
+						message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' check the persistence hooks.'),
+						attributes: { op: info.op === 'load' ? 'load' : 'store' }
+					}, { error: err, topic: info.topic });
 				}
 			});
 			_crdtDecls.set(declKey, rec);

@@ -45,7 +45,7 @@ describe('runtime error reference', () => {
 		}
 		expect(generated).toContain('id="live-error-invalid-user-id"');
 		expect(generated).toContain('id="diagnostic-rpc.execution.non-live-error"');
-		expect(generated).toContain('printed through [`REALTIME-ERR-LAZY-REGISTRATION`](#realtime-err-lazy-registration)');
+		expect(generated).toContain('printed through [`REALTIME-ERR-ROOM-HISTORY-CAPTURE`](#realtime-err-room-history-capture)');
 	});
 
 	it('validates the owning registry and rejects unknown ids', () => {
@@ -251,7 +251,7 @@ describe('guidance gate', () => {
 	});
 });
 
-describe('registry-backed console lines', () => {
+describe('registry-backed diagnostics', () => {
 	it('prints a failed lazy registration under its stable error ID', async () => {
 		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 		const saved = _lazyQueue.splice(0);
@@ -261,8 +261,11 @@ describe('registry-backed console lines', () => {
 			await _resolveAllLazy();
 			const definition = realtimeErrorDefinition(REALTIME_ERROR_IDS.LAZY_REGISTRATION);
 			expect(errSpy).toHaveBeenCalledTimes(1);
-			expect(errSpy.mock.calls[0][0]).toBe(realtimeErrorMessage(definition.id, " 'jobs/nightly'"));
-			expect(errSpy.mock.calls[0][1].message).toBe('module boom');
+			expect(errSpy.mock.calls[0]).toHaveLength(1);
+			const [line] = errSpy.mock.calls[0];
+			expect(line).toContain('event=' + definition.event);
+			expect(line).toContain(realtimeErrorMessage(definition.id, ' a live module.'));
+			expect(line).not.toMatch(/jobs\/nightly|module boom/);
 		} finally {
 			errSpy.mockRestore();
 			_lazyQueue.length = 0;

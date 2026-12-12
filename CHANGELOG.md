@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Shutdown, lazy registration, document persistence, scheduling, dynamic source and smooth callback failures now reach the operational event sink with private references. Existing error callbacks still run.
 - `live.breaker` counts a stalled RPC once at its server deadline, even when the handler ignores `ctx.abortSignal`. A late result cannot reset the breaker or record another failure.
 - The Vite plugin recognizes hooks that forward startup context to Realtime after awaited setup. It also recognizes unconditional `open` delegation before any suspension. Conditional or delayed connection setup can still warn.
 - Generated `$live` RPC and stream types now follow inferred returns, local and imported aliases, typed schema inputs and JSDoc. TypeScript can flag incorrect calls and property reads previously accepted as `any`.

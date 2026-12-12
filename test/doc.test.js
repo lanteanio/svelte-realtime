@@ -861,11 +861,14 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 			grant();
 			await vi.advanceTimersByTimeAsync(1);
 			const definition = realtimeErrorDefinition(REALTIME_ERROR_IDS.DOC_PERSIST);
-			const line = errSpy.mock.calls.find(([message]) => String(message).startsWith(definition.messagePrefix));
+			const line = errSpy.mock.calls.find(([message]) => String(message).includes('event=' + definition.event));
 			expect(line, 'persist failure line').toBeDefined();
-			expect(line[0]).toContain('store for "' + topic + '"');
+			expect(line).toHaveLength(1);
+			expect(line[0]).toContain(definition.messagePrefix);
+			expect(line[0]).toContain('"op":"store"');
+			expect(line[0]).not.toContain(topic);
+			expect(line[0]).not.toContain('disk full');
 			expect(line[0]).toContain('[' + definition.id + '] See: ' + definition.help);
-			expect(line[1]).toBeInstanceOf(Error);
 		} finally {
 			errSpy.mockRestore();
 		}

@@ -12,6 +12,7 @@ import { _setBus } from './bus.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 
 /** @type {ReturnType<typeof setTimeout> | null} */
 let _cronInterval = null;
@@ -432,13 +433,11 @@ export async function _tickCron(_at, epoch) {
 		} catch (err) {
 			isLeader = false;
 			leaderFailed = true;
-			// A throwing leader fn is a configuration bug; fail closed
-			// (do not fire) and surface the cause in dev. Fail-closed is
-			// the safe default: better to skip a tick than to double-fire
-			// a job because the leader-election machinery is broken.
-			if (_IS_DEV) {
-				console.error('[svelte-realtime] configureCron leader function threw; skipping tick:', err, '\n  See: https://svti.me/cron');
-			}
+			// Skip this tick to avoid double-firing while leadership is unknown.
+			emitRuntimeFailure({
+				component: 'server.cron', event: 'cron.leader.failed', severity: 'error',
+				message: 'The configureCron leader function threw. This cron tick was skipped.'
+			}, { error: err });
 			if (state.metricsInstruments) state.metricsInstruments.cronCount.inc({ path: '*', status: 'leader-error' });
 		}
 		if (!isLeader && !leaderFailed) {

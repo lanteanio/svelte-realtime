@@ -5,7 +5,7 @@
 // runtime emits has an entry here, and refuses entries for codes or events the
 // runtime no longer emits. Fields are plain ASCII prose.
 
-import { ALARM_STORE_MIN_EXTENSIONS_VERSION } from '../src/error-registry.js';
+import { ALARM_STORE_MIN_EXTENSIONS_VERSION, REALTIME_ERROR_IDS, realtimeErrorDefinition } from '../src/error-registry.js';
 
 /** @typedef {{ cause: string, consequence: string, automaticRecovery: string, nextAction: string }} Guidance */
 
@@ -301,8 +301,75 @@ export const CODE_GUIDANCE = Object.freeze({
 	})
 });
 
+function registryGuidance(id) {
+	const { cause, consequence, automaticRecovery, nextAction } = realtimeErrorDefinition(id);
+	return Object.freeze({ cause, consequence, automaticRecovery, nextAction });
+}
+
 /** @type {Readonly<Record<string, Readonly<Guidance>>>} */
 export const EVENT_GUIDANCE = Object.freeze({
+	'alarm.due.failed': Object.freeze({
+		cause: 'The alarm store threw or rejected while listing due alarms.',
+		consequence: 'This recovery poll stops before claiming any rows. Local timers still run.',
+		automaticRecovery: 'The next recovery poll queries the store again.',
+		nextAction: 'Check store availability and the implementation of `due(nowMs)`.'
+	}),
+	'alarm.leader.failed': Object.freeze({
+		cause: 'The `configureAlarm` leader callback threw.',
+		consequence: 'The worker skips the recovery poll when `recovered` is true. Otherwise it drops the in-memory alarm because it cannot confirm leadership.',
+		automaticRecovery: 'The next poll checks leadership again. A dropped in-memory alarm needs to be scheduled again.',
+		nextAction: 'Make the leader callback a synchronous read of current lease state. Check the election service before rescheduling.'
+	}),
+	'alarm.misfire.skipped': Object.freeze({
+		cause: 'An alarm was later than the stream allows. Compare `lateMs` with `misfireMs`. The `recovered` flag identifies a recovery poll.',
+		consequence: 'The scheduler skips the callback and consumes any claimed durable row.',
+		automaticRecovery: 'The scheduler does not retry a skipped alarm.',
+		nextAction: 'Check worker stalls and recovery latency. Increase or omit `misfireMs` if late callbacks are acceptable.'
+	}),
+	'cron.leader.failed': Object.freeze({
+		cause: 'The `configureCron` leader callback threw.',
+		consequence: 'The worker skips jobs on this tick because it cannot confirm leadership.',
+		automaticRecovery: 'The next tick checks leadership again without replaying the skipped tick.',
+		nextAction: 'Check election health and have the callback read the current lease state synchronously.'
+	}),
+	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
+	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
+	'lazy.configuration.failed': Object.freeze({
+		cause: 'A configuration assertion failed after the lazy registration queue drained.',
+		consequence: 'Requests can continue. The privacy gate still rejects invalid publishes.',
+		automaticRecovery: 'The check runs again when new registrations finish loading.',
+		nextAction: 'Check aggregate privacy settings and provide `privacySecret` for policies that require it.'
+	}),
+	'reactive.derived.empty-sources': Object.freeze({
+		cause: 'A dynamic derived source factory returned no source topics.',
+		consequence: 'The subscription has no source watches to trigger recomputation.',
+		automaticRecovery: 'A later activation evaluates the source factory again.',
+		nextAction: 'Check the subscription arguments and return a non-empty array of source topics.'
+	}),
+	'shutdown.scheduler-stop.failed': Object.freeze({
+		cause: 'Stopping the scheduler during graceful shutdown threw.',
+		consequence: 'The shutdown gate remains closed to new work. Draining and teardown continue.',
+		automaticRecovery: 'Shutdown does not retry the failed stop.',
+		nextAction: 'Check timer cleanup and ensure the scheduler releases its resources on shutdown.'
+	}),
+	'shutdown.handler.failed': Object.freeze({
+		cause: 'An `onShutdown` handler threw or rejected.',
+		consequence: 'The handler may have left resources open. Remaining teardown handlers still run.',
+		automaticRecovery: 'The process does not retry the failed handler.',
+		nextAction: 'Check each teardown callback and handle partial cleanup before the shutdown deadline.'
+	}),
+	'smooth.empty.failed': Object.freeze({
+		cause: 'The `live.smooth()` callback `onEmpty` threw.',
+		consequence: 'The room was removed, but application cleanup may be incomplete.',
+		automaticRecovery: 'The callback runs again when a new room becomes empty.',
+		nextAction: 'Check the cleanup callback and make resource release safe after partial failure.'
+	}),
+	'smooth.tick.failed': Object.freeze({
+		cause: 'The `live.smooth()` callback `onTick` threw.',
+		consequence: 'The tick still publishes drained updates. The remaining callback work is skipped.',
+		automaticRecovery: 'Later ticks can invoke the callback again. Only the first failure per room record emits this event.',
+		nextAction: 'Inspect the tick callback for assumptions about missing entities or incomplete world state.'
+	}),
 	'close.tenant.failed': Object.freeze({
 		cause: 'A socket closes with a manual subscription whose tenant resolver throws or returns an invalid tenant.',
 		consequence: 'Its untracked unsubscribe hook is skipped. Hooks for tracked RPC subscriptions use their admitted tenant and user, and essential connection cleanup continues.',

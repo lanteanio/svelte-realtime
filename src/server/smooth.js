@@ -17,6 +17,7 @@ import { createMonotonicClock } from './monoclock.js';
 import { _executeIngressRpc, _registerSmoothSyncHandler } from './dispatch.js';
 import { _validPathRe } from './validate.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { state as _serverState } from './state.js';
@@ -849,7 +850,7 @@ export function _smoothRecord(name, cfg, platform, rt) {
 			// The server world view for the onTick hook (server game logic: forces,
 			// respawns, NPC drivers), assigned right below when onTick is configured.
 			// Null otherwise - the tick pays one null check. The warn latches keep a
-			// throwing hook / a key-collision warning to once per record in dev.
+			// throwing hook and a development key-collision warning to once per record.
 			world: null,
 			worldThrowWarned: false,
 			worldEnsureWarned: false,
@@ -3273,7 +3274,10 @@ function _smoothForget(rec) {
 	if (removed && rec.cfg.onEmpty) {
 		try { rec.cfg.onEmpty(rec.name); }
 		catch (err) {
-			if (_IS_DEV) console.warn('[svelte-realtime] live.smooth() onEmpty threw; room cleanup continued.', err);
+			emitRuntimeFailure({
+				component: 'server.smooth', event: 'smooth.empty.failed', severity: 'warn',
+				message: 'A live.smooth() onEmpty callback failed after room cleanup.'
+			}, { error: err, topic: rec.name });
 		}
 	}
 }
@@ -4090,10 +4094,13 @@ function _smoothWorld(rec) {
 			} catch (err) {
 				// App logic riding the framework tick: a throw must never kill the
 				// tick (the drain's own updates still publish). Surface it once per
-				// record in dev rather than swallowing silently.
-				if (_IS_DEV && !rec.worldThrowWarned) {
+				// record to bound reports from a continuously ticking world.
+				if (!rec.worldThrowWarned) {
 					rec.worldThrowWarned = true;
-					console.warn('[svelte-realtime] live.smooth() onTick threw; the tick continues without its remaining changes.', err);
+					emitRuntimeFailure({
+						component: 'server.smooth', event: 'smooth.tick.failed', severity: 'warn',
+						message: 'A live.smooth() onTick callback failed. The tick continues without its remaining changes.'
+					}, { error: err, topic: rec.name });
 				}
 			}
 			const result = { dirty, rearm: dirty || armed || more };

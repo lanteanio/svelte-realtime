@@ -12,7 +12,7 @@ const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'Ar
 // How a structured event leaves the process: through the installed sink, or
 // printed straight to the console in the shared line format.
 const CONSOLE_ONLY = 'console only (never sent to the operational event sink)';
-const DELIVERY = Object.freeze({ emitOperationalEvent: 'operational event sink', formatDiagnostic: CONSOLE_ONLY, defaultOperationalEventSink: CONSOLE_ONLY });
+const DELIVERY = Object.freeze({ emitOperationalEvent: 'operational event sink', emitRuntimeFailure: 'operational event sink', formatDiagnostic: CONSOLE_ONLY, defaultOperationalEventSink: CONSOLE_ONLY });
 // Helper arguments are followed through at most this many call levels.
 const MAX_HELPER_DEPTH = 4;
 export const INFORMATIONAL_SEVERITIES = Object.freeze(['debug', 'info', 'trace']);

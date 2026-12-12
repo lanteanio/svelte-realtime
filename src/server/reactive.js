@@ -1,7 +1,6 @@
 // @ts-check
 import { serialize, deserialize } from 'node:v8';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
-import { _IS_DEV } from './env.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
@@ -15,6 +14,7 @@ import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 import { _isRetiredLifecyclePlatform } from './lifecycle.js';
 import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
@@ -1624,9 +1624,10 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 		? preResolvedSources
 		: _resolveDerivedSources(tenantId, entry.sourceFactory(...args));
 	if (!resolvedSources || resolvedSources.length === 0) {
-		if (_IS_DEV) {
-			console.warn(`[svelte-realtime] Dynamic derived sourceFactory returned empty sources for topic '${resolvedTopic}'\n  See: https://svti.me/derived`);
-		}
+		emitRuntimeFailure({
+			component: 'server.reactive', event: 'reactive.derived.empty-sources', severity: 'warn',
+			message: 'A derived sourceFactory returned no sources. The stream will not recompute on publishes.'
+		}, { topic: resolvedTopic });
 		return;
 	}
 

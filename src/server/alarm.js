@@ -20,6 +20,7 @@ import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
 import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 import { _bgClock, _bgCount, _bgDone, _bgInflight } from './background-metrics.js';
 import { _validTenantId, _topicInTenant } from './tenant.js';
 
@@ -427,6 +428,22 @@ async function _fire(wireTopic, entry) {
 	finally { _exitInFlight(); }
 }
 
+function _reportAlarmMisfire(topic, lateMs, misfireMs, recovered) {
+	emitRuntimeFailure({
+		component: 'server.alarm', event: 'alarm.misfire.skipped', severity: 'warn',
+		message: 'An alarm missed its configured window and was skipped.',
+		attributes: { lateMs, misfireMs, recovered }
+	}, { topic });
+}
+
+function _reportLeaderFailure(error, recovered) {
+	emitRuntimeFailure({
+		component: 'server.alarm', event: 'alarm.leader.failed', severity: 'error',
+		message: 'The alarm leadership check failed. This worker skipped the alarm or recovery poll.',
+		attributes: { recovered }
+	}, { error });
+}
+
 async function _fireClaim(wireTopic, entry) {
 	if (_isShuttingDown() || _pending.get(wireTopic) !== entry) return;
 	const dueAt = wallEpoch();
@@ -439,7 +456,10 @@ async function _fireClaim(wireTopic, entry) {
 	if (leader !== null && !entry.store) {
 		let isLeader;
 		try { isLeader = leader(); }
-		catch { isLeader = false; }
+		catch (err) {
+			_reportLeaderFailure(err, false);
+			isLeader = false;
+		}
 		if (!isLeader) {
 			_pending.delete(wireTopic);
 			_releaseTopic(wireTopic);
@@ -476,9 +496,7 @@ async function _fireClaim(wireTopic, entry) {
 	const firedAt = _fireTime(entry.at, dueAt);
 	const lateMs = firedAt - entry.at;
 	if (typeof entry.misfireMs === 'number' && lateMs > entry.misfireMs) {
-		if (_IS_DEV) {
-			console.warn('[svelte-realtime] alarm for "' + wireTopic + '" missed its window by ' + lateMs + 'ms (misfireMs=' + entry.misfireMs + '); skipped.');
-		}
+		_reportAlarmMisfire(wireTopic, lateMs, entry.misfireMs, false);
 		_bgCount('alarm', 'skipped');
 		if (entry.store) await _settleAlarm(entry.store, wireTopic, entry.generation, attempt, true);
 		return;
@@ -619,7 +637,7 @@ async function _pollAlarmRows() {
 		let isLeader;
 		try { isLeader = leader(); }
 		catch (err) {
-			if (_IS_DEV) console.error('[svelte-realtime] configureAlarm leader threw; skipping alarm poll:', err);
+			_reportLeaderFailure(err, true);
 			return;
 		}
 		if (!isLeader) return;
@@ -628,7 +646,10 @@ async function _pollAlarmRows() {
 	let due;
 	try { due = await store.due(wallEpoch()); }
 	catch (err) {
-		if (_IS_DEV) console.error('[svelte-realtime] alarm store due() failed; skipping poll:', err);
+		emitRuntimeFailure({
+			component: 'server.alarm', event: 'alarm.due.failed', severity: 'error',
+			message: 'The alarm store failed to list due alarms. This recovery poll was skipped.'
+		}, { error: err });
 		return;
 	}
 	if (!Array.isArray(due) || due.length === 0) return;
@@ -704,9 +725,7 @@ async function _pollAlarmRows() {
 		const lateMs = at !== null ? firedAt - at : 0;
 		const misfireMs = typeof alarmOpts.misfireMs === 'number' ? alarmOpts.misfireMs : undefined;
 		if (at !== null && misfireMs !== undefined && lateMs > misfireMs) {
-			if (_IS_DEV) {
-				console.warn('[svelte-realtime] recovered alarm for "' + wireTopic + '" missed its window by ' + lateMs + 'ms (misfireMs=' + misfireMs + '); skipped.');
-			}
+			_reportAlarmMisfire(wireTopic, lateMs, misfireMs, true);
 			_bgCount('alarm', 'skipped');
 			await _settleAlarm(store, wireTopic, row.generation, claimed.attempt, true);
 			continue;

@@ -29,6 +29,7 @@
 import { _IS_DEV } from './env.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 
 /** @typedef {import('../server.js').ShutdownDrainResult} ShutdownDrainResult */
 
@@ -476,7 +477,10 @@ async function _doShutdown(ctx, generation = 0) {
 		try {
 			_stopScheduler();
 		} catch (err) {
-			console.error('[svelte-realtime] shutdown: cron scheduler stop threw (ignored):', err);
+			emitRuntimeFailure({
+				component: 'server.lifecycle', event: 'shutdown.scheduler-stop.failed', severity: 'error',
+				message: 'The cron scheduler failed to stop. Shutdown will continue.'
+			}, { error: err });
 		}
 	}
 	const budgetSource = claimedHandlers ?? _handlers;
@@ -500,7 +504,10 @@ async function _doShutdown(ctx, generation = 0) {
 			const { handler } = entry;
 			await handler(/** @type {any} */ ({ ...ctx, drain }));
 		} catch (err) {
-			console.error('[svelte-realtime] onShutdown handler threw (ignored):', err);
+			emitRuntimeFailure({
+				component: 'server.lifecycle', event: 'shutdown.handler.failed', severity: 'error',
+				message: 'An onShutdown handler failed. Teardown will continue.'
+			}, { error: err });
 		}
 	}
 	return drain;

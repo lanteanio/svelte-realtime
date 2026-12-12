@@ -51,9 +51,18 @@ function assertPrivate(response, observation, cause) {
 
 it.each(['production', 'development'])('masks actual persistence errors and correlates their server observer in %s', async mode => {
 	const observation = await setup(mode), cause = new Error(marker);
+	const onError = vi.fn();
 	const doc = server.live.doc({ topic: 'private-errors', guard: () => true, persistOnEmpty: false,
-		persist: { load: async () => { throw cause; } }, onError: vi.fn() });
+		persist: { load: async () => { throw cause; } }, onError });
 	assertPrivate(await reply(doc.__docSync, observation), observation, cause);
+	expect(onError).toHaveBeenCalledWith(cause, expect.objectContaining({ op: 'load', topic: 'private-errors' }));
+	const failures = observation.records.filter(record => record.event === 'doc.persist.failed');
+	expect(failures).toHaveLength(1);
+	expect(failures[0]).toMatchObject({
+		dataClass: 'pseudonymous', component: 'server.crdt',
+		attributes: { op: 'load', error: { valueType: 'error' }, topic: { ref: expect.stringMatching(/^topic:/) } }
+	});
+	expect(JSON.stringify(failures)).not.toMatch(/private-errors|private-backend-context-marker/);
 });
 
 it('does not trust a LiveError thrown by document persistence as public policy', async () => {
