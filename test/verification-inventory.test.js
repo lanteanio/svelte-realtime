@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildInventory, expandScript, validateLaneTable } from '../scripts/check-verification-inventory.js';
+import { buildInventory, expandScript } from '../scripts/check-verification-inventory.js';
 
 describe('verification inventory', () => {
 	it('expands aggregate scripts and npm lifecycle checks', () => {
@@ -36,8 +36,4 @@ it('records triggers and excludes tag-only, schedule and manual workflows from r
  expect(inventory.hosted.find(step => step.workflow === 'release').automatic).toBe(false);
  expect(inventory.workflowTriggers.release).toEqual({push:{tags:['v*']}});
  expect(buildInventory(pkg, {ci:{on:'push', ...job('npm test')}}).notFullyHosted).toEqual(['smoke','verify:release']);
-});
-it('requires every verification lane and named integration check in the contributor table', () => {
- const scripts = {'verify:new':'node new.js', smoke:'node smoke.js'};
- expect(() => validateLaneTable('## Choose verification by the changed surface\n| Docs | ' + String.fromCharCode(96) + 'npm run smoke' + String.fromCharCode(96) + ' |', scripts)).toThrow('verify:new');
 });

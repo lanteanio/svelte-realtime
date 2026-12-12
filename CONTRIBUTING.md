@@ -266,17 +266,9 @@ Do not claim the full lane passed when a required service or native runtime was
 unavailable: record the failed prerequisite and exact omitted command in the PR.
 Maintainers must accept the limitation or require another environment before merge.
 
-[The generated verification inventory](docs/verification.v1.json) expands package
-scripts including npm pre/post hooks and every root-package workflow command.
-`notFullyHosted` lists checks whose full command set is absent from pull-request
-or branch-push workflows. Tag-only, schedule-only and manual workflows are
-recorded with their triggers but do not qualify as automatic contribution checks;
-the application E2E lane and the complete chaos lane need contributor evidence
-(the recovery CI job runs its named recovery spec and the parallel isolation check). The inventory excludes
-steps targeting another working directory or npm prefix. Any script or workflow
-change must run `npm run generate:verification` and include the reviewed diff;
-`npm run check:verification` fails when the inventory drifts or the table omits
-a verification lane, smoke, smooth-stack or parallel chaos evidence.
+Run `npm run --silent check:verification` to see which commands each script and
+workflow runs. The `notFullyHosted` list shows checks that need a separate
+run, including browser and chaos tests.
 
 `npm run test:lifecycle` packs the current checkout, installs that tarball into
 an isolated fixture, and builds production. Docker runs the built server under

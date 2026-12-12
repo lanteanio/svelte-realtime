@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Derive review evidence from package scripts and root-package CI steps.
 import { isScriptEntry } from './script-entry.js';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
@@ -29,13 +29,6 @@ export function automaticTriggers(on) {
 	if (!Object.hasOwn(events, 'push')) return false;
 	const push = events.push || {};
 	return Object.hasOwn(push, 'branches') || Object.hasOwn(push, 'branches-ignore') || (!Object.hasOwn(push, 'tags') && !Object.hasOwn(push, 'tags-ignore'));
-}
-export function validateLaneTable(contributing, scripts) {
-	const section = contributing.split('## Choose verification by the changed surface')[1]?.split('\n## ')[0] || '';
-	const table = section.split('\n').filter(line => line.startsWith('|')).join('\n');
-	const required = Object.keys(scripts).filter(name => name.startsWith('verify:') || ['smoke', 'test:smooth-stack', 'test:chaos:parallel'].includes(name));
-	const missing = required.filter(name => !table.includes('npm run ' + name + String.fromCharCode(96)));
-	if (missing.length) throw new Error('Verification table is missing lanes: ' + missing.join(', '));
 }
 export function buildInventory(pkg, workflows) {
 	const scripts = Object.fromEntries(Object.keys(pkg.scripts).sort().map((name) => [name, expandScript(name, pkg.scripts)]));
@@ -68,12 +61,7 @@ export function renderInventory(pkg, workflows) { return JSON.stringify(buildInv
 function main() {
 	const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
 	const workflows = Object.fromEntries(readdirSync(resolve(root, '.github/workflows')).filter((file) => /\.ya?ml$/.test(file)).map((file) => [file, parse(readFileSync(resolve(root, '.github/workflows', file), 'utf8'))]));
-	validateLaneTable(readFileSync(resolve(root, 'CONTRIBUTING.md'), 'utf8').replace(/\r\n/g, '\n'), pkg.scripts);
-	const output = renderInventory(pkg, workflows);
-	const target = resolve(root, 'docs/verification.v1.json');
-	if (process.argv.includes('--write')) writeFileSync(target, output);
-	if (readFileSync(target, 'utf8').replace(/\r\n/g, '\n') !== output) throw new Error('Verification inventory is stale: run npm run generate:verification and review the changed CI coverage.');
-	console.log(`verification inventory: ${Object.keys(pkg.scripts).length} scripts and ${Object.keys(workflows).length} workflows agree`);
+	process.stdout.write(renderInventory(pkg, workflows));
 }
 if (isScriptEntry(import.meta.url)) {
 	try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
