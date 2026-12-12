@@ -417,6 +417,7 @@ const _smoothPreV1Refused = new WeakMap();
  * records raise it for the next.
  */
 let _smoothSeqFloor = 0;
+let _smoothReloadGeneration = 0;
 
 /** Sentinel resolving pending sync waiters dropped during a hot reload. */
 const _SMOOTH_SYNC_DROPPED = Symbol('smooth.syncDropped');
@@ -636,6 +637,7 @@ export function _resetSmooth() {
  * leases of owned records it drops.
  */
 export function _smoothDropForReload() {
+	_smoothReloadGeneration++;
 	const dropped = [..._smoothTopics.values()];
 	_smoothTopics.clear();
 	for (let i = 0; i < dropped.length; i++) {
@@ -5773,6 +5775,7 @@ export const _smoothRegister = function smooth(config) {
 	smoothExport.__smoothCfg = cfg;
 
 	smoothExport.__smoothSync = live(async (ctx, ...args) => {
+		const generation = _smoothReloadGeneration;
 		const order = _smoothSyncOrder(ctx);
 		const view = args[argCount]?.__smoothView;
 		if (view !== undefined && !_validView(view)) throw new LiveError('INVALID_REQUEST', 'Invalid smooth view');
@@ -5780,6 +5783,9 @@ export const _smoothRegister = function smooth(config) {
 		if (guard) await guard(ctx, ...roomArgs);
 		const name = resolveName(ctx, roomArgs);
 		const rt = _smoothRuntime || await _loadSmoothRuntime();
+		// A guard or cold runtime import can outlive the entire registry.
+		// Check before creating a record, even if dispatch will discard the reply.
+		if (generation !== _smoothReloadGeneration) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 		assertLiteralTopic(ctx, name);
 		const rec = _smoothRecord(name, cfg, ctx.platform, rt, _platformSource(ctx));
 		const key = _getIdentityKey(ctx);

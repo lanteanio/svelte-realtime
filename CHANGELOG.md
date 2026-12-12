@@ -59,6 +59,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- An in-flight Smooth sync cannot recreate a world after hot reload. A document name still held by a retired resolver reports `UNAVAILABLE` until release and final persistence finish.
 - Stalled room visibility checks release shared worker capacity. Filtered lobby snapshots have per-socket and per-tenant limits, and missed updates trigger a staggered refresh with bounded retries.
 - A stalled `live.derived` recomputation reports `TIMEOUT` after 30 seconds and allows the latest update to run. Use `timeoutMs` to discard late results or `Infinity` to wait indefinitely.
 - Replay publishers report incomplete storage and delivery in production. Realtime leaves local fallback to the backend and avoids duplicate live publishes. Replay-backed presence cleanup requires a structured receipt for owner changes.

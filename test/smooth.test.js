@@ -259,6 +259,53 @@ describe('live.smooth sync', () => {
 		vi.useRealTimers();
 	});
 
+	it('refuses a dynamic sync that resolves to an unmounted literal', async () => {
+		declareShape({ topic: 'reserved:1', topicArgs: 0 });
+		const other = declareShape({ topic: (ctx, name) => name });
+		const result = await call(mockWs({ id: 'guest' }), wirePlatform(), other.name + '/shape/__smooth/sync', ['reserved:1']);
+		expect(result).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(_smoothTopics.has('reserved:1')).toBe(false);
+	});
+
+	it('keeps overlapping dynamic declarations separate while a world is joining and after admission', async () => {
+		const owner = declareShape({ interest: { radius: 100, position: state => state } });
+		const other = declareShape({ topic: (ctx, name) => name });
+		const path = other.name + '/shape/__smooth/';
+		const joining = wirePlatform();
+		let release;
+		joining.subscribe = () => new Promise(resolve => { release = resolve; });
+		const ws = mockWs({ id: 'one' });
+		const platform = wirePlatform();
+		expect(await call(ws, joining, owner.name + '/shape/__smooth/sync', ['1'])).toBeUndefined();
+		expect(typeof release).toBe('function');
+		const denied = { ok: false, code: 'FORBIDDEN' };
+		expect(await call(mockWs({ id: 'two' }), platform, path + 'sync', ['shape:1'])).toMatchObject(denied);
+		release(null);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(joining.sent[0].data.ok).toBe(true);
+		expect(await call(ws, platform, path + 'sync', ['shape:1'])).toMatchObject(denied);
+		expect(await call(ws, platform, path + 'command', ['shape:1', [{ id: 1, cmd: { dx: 1 } }]])).toMatchObject(denied);
+		expect(await call(ws, platform, path + 'center', ['shape:1', { x: 1, y: 1 }])).toMatchObject(denied);
+		expect(await call(ws, platform, path + 'sync', ['other:1'])).toMatchObject({ ok: true });
+	});
+
+	it('prevents an old guard completion from reclaiming a name after hot reload', async () => {
+		let release;
+		const old = declareShape({ guard: () => new Promise(resolve => { release = resolve; }) });
+		const ws = mockWs({ id: 'one' });
+		const platform = wirePlatform();
+		expect(await call(ws, platform, old.name + '/shape/__smooth/sync', ['one'])).toBeUndefined();
+		const previous = _prepareHmr();
+		try {
+			const fresh = declareShape();
+			release();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(platform.sent[0].data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+			expect(_smoothTopics.has('shape:one')).toBe(false);
+			expect(await call(ws, platform, fresh.name + '/shape/__smooth/sync', ['one'])).toMatchObject({ ok: true });
+		} finally { _restoreHmr(previous); }
+	});
+
 	it('passes the tenant wire name to the observer predicate', async () => {
 		_setTenantResolver(u => u.org);
 		const observer = vi.fn((_id, topic) => topic === '@t/a/shape:r1');

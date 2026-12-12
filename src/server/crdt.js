@@ -283,10 +283,14 @@ function _assertCrdtLiteralTopic(declarationKey, name, tenantId) {
 function _assertCrdtTopicOwner(declarationKey, name) {
 	const loading = _crdtLoadingTopics.get(name);
 	if (loading && loading.key !== declarationKey) {
+		if (!_crdtCurrentConfigs.has(loading.key)) throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
 		throw new LiveError('FORBIDDEN', 'Document topic belongs to another declaration');
 	}
 	for (const [key, record] of _crdtDecls) {
 		if (key !== declarationKey && record.authority?.has?.(name)) {
+			// A retired resolver can still have mounted or persisting replicas.
+			// Never hand those bytes to a different resolver or discard edits.
+			if (!_crdtCurrentConfigs.has(key)) throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
 			throw new LiveError('FORBIDDEN', 'Document topic belongs to another declaration');
 		}
 	}

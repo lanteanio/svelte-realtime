@@ -4403,6 +4403,14 @@ States pack at every client delivery - tick updates, acknowledgements, the sync 
 
 `live.doc()` / `live.map()` / `live.array()` merge edits for collaborative state such as boards, forms, and text. Local edits apply immediately to a replica, and concurrent accepted edits converge. The helpers share a namespace per tenant and one for the untenanted scope. Use one declaration for each document and disjoint topic ranges across workers and deployments. Duplicate literals, identical resolver source, and detectable worker-local overlaps are refused. Set `maxUpdateBytes` (positive safe integer, defaults to the smaller of 256 KiB and the document limit) and `maxDocumentBytes` (safe integer of at least two bytes, defaults to 1 MiB) to set per-declaration limits. On adapter 0.6.0-next.97, default declarations enforce the 256 KiB update limit. Configuring either limit and enforcing the retained-state ceiling require an adapter authority with `features.documentBudget`. On that authority the document limit also covers pending state and snapshots loaded from persistence or other workers. During sync the server tells the client the update limit and the adapter's configured WebSocket payload limit. If the reply omits them, the client uses 256 KiB for the update and 1 MiB for the encoded frame. A transaction or reconnect upload above either limit is discarded locally with `UPDATE_TOO_LARGE` before it is sent. The view's `lastRefusal` exposes this error and the authority's `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, and `MALFORMED_UPDATE` refusals. The affected replica reloads accepted state.
 
+In development, a document keeps its replica across a hot reload when the
+topic string or resolver source stays the same. Editing the resolver source
+creates a new declaration. If it resolves to an old name, sync returns
+`UNAVAILABLE` while the previous replica is mounted or saving. Close the
+old connections and let persistence finish. The document channel retries
+while connected. Configure persistence before changing resolvers if you
+need edits to survive unloading the last replica.
+
 The server declares a document like any other live export:
 
 ```js

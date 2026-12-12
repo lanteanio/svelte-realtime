@@ -946,6 +946,130 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		return doc.getMap('m').toJSON();
 	}
 
+	describe('resolved document topic ownership', () => {
+		function routes(topic, extra = {}) {
+			const { name } = declareBoard({
+				topic, topicArgs: typeof topic === 'string' ? 0 : 1,
+				guard: () => true, ...extra
+			});
+			return { sync: name + '/board/__doc/sync', update: name + '/board/__doc/update' };
+		}
+
+		function overlapping(persist) {
+			const notes = routes((ctx, id) => 'notes:' + id, { guard: ctx => ctx.user.id === 'editor', persist });
+			const named = routes((ctx, name) => name);
+			return { notes, named };
+		}
+
+		it('reserves an unopened literal name before a dynamic declaration can load it', async () => {
+			const platform = wirePlatform();
+			const ws = mockWs({ id: 'editor' });
+			const literal = routes('notes:one');
+			const named = routes((ctx, name) => name);
+			expect(await call(ws, platform, named.sync, ['notes:one', []])).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			expect(ws.isSubscribed(CRDT_TOPIC_PREFIX + 'notes:one')).toBe(false);
+			expect(await call(ws, platform, literal.sync, [])).toMatchObject({ ok: true, data: { topic: 'notes:one' } });
+		});
+
+		it('keeps a held replica with its declaration when two different resolvers overlap', async () => {
+			const { notes, named } = overlapping();
+			const platform = wirePlatform();
+			const editor = mockWs({ id: 'editor' });
+			const reader = mockWs({ id: 'reader' });
+			expect(await call(editor, platform, notes.sync, ['one', []])).toMatchObject({ ok: true, data: { topic: 'notes:one' } });
+			expect(await call(reader, platform, named.sync, ['notes:one', []])).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			expect(reader.isSubscribed(CRDT_TOPIC_PREFIX + 'notes:one')).toBe(false);
+			expect(await call(reader, platform, named.sync, ['notes:two', []])).toMatchObject({ ok: true });
+			await fire(editor, platform, notes.update, ['one', Array.from(edit('title', 'First'))]);
+			expect(platform.wirePublished.map(p => p.topic)).toEqual([CRDT_TOPIC_PREFIX + 'notes:one']);
+			const again = await call(editor, platform, notes.sync, ['one', []]);
+			expect(decode(again.data.diff)).toEqual({ title: 'First' });
+		});
+
+		it('waits for a retired resolver to finish storing edits before a new resolver loads that name', async () => {
+			const platform = wirePlatform();
+			const editor = mockWs({ id: 'editor' });
+			let stored, finish;
+			const pending = new Promise(resolve => { finish = resolve; });
+			const persist = {
+				load: () => stored ?? null,
+				store: async (_, bytes) => { await pending; stored = bytes; }
+			};
+			const notes = routes((ctx, id) => 'notes:' + id, { persist, persistOnEmpty: true });
+			expect(await call(editor, platform, notes.sync, ['one', []])).toMatchObject({ ok: true });
+			await fire(editor, platform, notes.update, ['one', Array.from(edit('title', 'First'))]);
+			const previous = _prepareHmr();
+			try {
+				const viewer = mockWs({ id: 'viewer' });
+				const current = routes((ctx, key) => 'notes:' + key, { persist });
+				const sync = () => call(viewer, platform, current.sync, ['one', []]);
+				expect(await sync()).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+				close(editor, { platform });
+				await vi.advanceTimersByTimeAsync(1);
+				expect(await sync()).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+				finish();
+				await vi.advanceTimersByTimeAsync(1);
+				const result = await sync();
+				expect(result.ok).toBe(true);
+				expect(decode(result.data.diff)).toEqual({ title: 'First' });
+			} finally { finish(); _restoreHmr(previous); }
+		});
+
+		it('reserves a dynamic name while its first replica is still loading', async () => {
+			let release;
+			const pending = new Promise(resolve => { release = resolve; });
+			const load = vi.fn(() => pending);
+			const { notes, named } = overlapping({ load, store: () => {} });
+			const platform = wirePlatform();
+			const editor = mockWs({ id: 'editor' });
+			const reader = mockWs({ id: 'reader' });
+			try {
+				handleRpc(editor, toArrayBuffer({ rpc: notes.sync, id: 'opening', args: ['one', []] }), platform);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(load).toHaveBeenCalledOnce();
+				expect(platform.sent).toHaveLength(0);
+				expect(await call(reader, platform, named.sync, ['notes:one', []])).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+				expect(reader.isSubscribed(CRDT_TOPIC_PREFIX + 'notes:one')).toBe(false);
+			} finally {
+				release(null);
+				await vi.advanceTimersByTimeAsync(1);
+			}
+			expect(platform.sent.find(p => p.ws === editor)?.data).toMatchObject({ ok: true, data: { topic: 'notes:one' } });
+		});
+
+		it('checks a newly registered literal before applying an edit from an existing mount', async () => {
+			const named = routes((ctx, name) => name);
+			const platform = wirePlatform();
+			const editor = mockWs({ id: 'editor' });
+			expect(await call(editor, platform, named.sync, ['notes:one', []])).toMatchObject({ ok: true });
+			routes('notes:one');
+			expect(await call(editor, platform, named.update, ['notes:one', Array.from(edit('title', 'First'))]))
+				.toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			expect(platform.wirePublished).toHaveLength(0);
+		});
+
+		it('keeps matching logical names independent across tenants for both sync and updates', async () => {
+			_setTenantResolver(user => user.org);
+			try {
+				const { notes, named } = overlapping();
+				const platform = wirePlatform();
+				const a = mockWs({ id: 'editor', org: 'acme' });
+				const b = mockWs({ id: 'writer', org: 'beta' });
+				expect(await call(a, platform, notes.sync, ['one', []])).toMatchObject({ ok: true, data: { topic: '@t/acme/notes:one' } });
+				expect(await call(b, platform, named.sync, ['notes:one', []])).toMatchObject({ ok: true, data: { topic: '@t/beta/notes:one' } });
+				await fire(a, platform, notes.update, ['one', Array.from(edit('title', 'First'))]);
+				await fire(b, platform, named.update, ['notes:one', Array.from(edit('title', 'Second'))]);
+				expect(platform.wirePublished.map(p => p.topic)).toEqual([
+					CRDT_TOPIC_PREFIX + '@t/acme/notes:one', CRDT_TOPIC_PREFIX + '@t/beta/notes:one'
+				]);
+				expect(decode((await call(a, platform, notes.sync, ['one', []])).data.diff)).toEqual({ title: 'First' });
+				expect(decode((await call(b, platform, named.sync, ['notes:one', []])).data.diff)).toEqual({ title: 'Second' });
+			} finally {
+				_resetTenantResolver();
+			}
+		});
+	});
+
 	/** A lease whose first grant the test releases by hand. */
 	function heldLease() {
 		let grant;
