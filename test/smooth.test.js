@@ -439,7 +439,19 @@ describe('live.smooth sync', () => {
 			}
 		});
 		const res = await call(mockWs({ id: 'u1' }), wirePlatform(), name + '/shape/__smooth/sync', ['locked']);
-		expect(res.ok).toBe(false);
+		expect(res).toMatchObject({ ok: false, code: 'FORBIDDEN', error: 'Access denied' });
+	});
+
+	it.each(['Command', 'Action', 'Center', 'Shoot'])('classifies guard refusals on %s and passes only room arguments', async kind => {
+		const guard = vi.fn(() => { throw new Error('private reason'); });
+		const { shape } = declareShape({ guard, onAction: () => {} });
+		const ctx = { ws: mockWs({ id: 'u1' }), user: { id: 'u1' } };
+		const invoke = () => shape['__smooth' + kind](ctx, 'locked', { x: 4, y: 5 });
+		await expect(invoke()).rejects.toMatchObject({ code: 'FORBIDDEN', message: 'Access denied' });
+		expect(guard).toHaveBeenCalledExactlyOnceWith(ctx, 'locked');
+		const typed = new LiveError('RATE_LIMITED', 'Please wait');
+		guard.mockRejectedValueOnce(typed);
+		await expect(invoke()).rejects.toBe(typed);
 	});
 
 });

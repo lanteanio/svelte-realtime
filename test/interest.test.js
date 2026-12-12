@@ -219,6 +219,26 @@ describe('interest relevancy', () => {
 		}
 	});
 
+	it('drops pending range exits immediately on reset, before the next compute', () => {
+		const state = createInterestState({ radius: 100, position });
+		state.reportCenter('viewer', 0, 0);
+		state.compute([at('mover', 10, 0)], ['viewer'], 0);
+		state.compute([at('mover', 101, 0)], ['viewer'], 1);
+		expect(state.exitsFor('viewer')).toEqual(['mover']);
+		state.reset();
+		expect(state.exitsFor('viewer')).toBeUndefined();
+	});
+
+	it('owes a new pass for the same center after reset but not after a delivery handoff', () => {
+		const state = createInterestState({ radius: 100, position });
+		expect(state.reportCenter('viewer', 5, 6)).toBe(true);
+		state.invalidateDelivery();
+		expect(state.reportCenter('viewer', 5, 6)).toBe(false);
+		state.reset();
+		expect(state.reportCenter('viewer', 5, 6)).toBe(true);
+		expect(state.reportCenter('viewer', 5, 6)).toBe(false);
+	});
+
 	it('keeps stagger slots attached to the entity across reordering and repeated tick numbers', () => {
 		const rate = 11;
 		const state = createInterestState({ radius: 100, position, lod: [{ within: 100, rate }] });

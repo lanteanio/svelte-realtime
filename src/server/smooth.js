@@ -14,7 +14,7 @@ import { cellRange, MAX_CELL_BLOCK } from './spatial.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
 import { createRttTracker } from './rtt.js';
 import { createMonotonicClock } from './monoclock.js';
-import { _executeIngressRpc, _registerSmoothSyncHandler, _acceptsIngressRpcBinding, _readIngressData, _smoothSyncOrder } from './dispatch.js';
+import { _runGuard, _executeIngressRpc, _registerSmoothSyncHandler, _acceptsIngressRpcBinding, _readIngressData, _smoothSyncOrder } from './dispatch.js';
 import { _platformSource } from './ctx.js';
 import { adapterPackage, getPlatformCapabilities } from './platform-contract.js';
 import { _validPathRe } from './validate.js';
@@ -5780,7 +5780,7 @@ export const _smoothRegister = function smooth(config) {
 		const view = args[argCount]?.__smoothView;
 		if (view !== undefined && !_validView(view)) throw new LiveError('INVALID_REQUEST', 'Invalid smooth view');
 		const roomArgs = args.slice(0, argCount);
-		if (guard) await guard(ctx, ...roomArgs);
+		if (guard) await _runGuard(guard, ctx, roomArgs);
 		const name = resolveName(ctx, roomArgs);
 		const rt = _smoothRuntime || await _loadSmoothRuntime();
 		// A guard or cold runtime import can outlive the entire registry.
@@ -6061,7 +6061,7 @@ export const _smoothRegister = function smooth(config) {
 	});
 
 	smoothExport.__smoothCommand = live.volatile(async (ctx, ...args) => {
-		if (guard) await guard(ctx, ...args.slice(0, argCount));
+		if (guard) await _runGuard(guard, ctx, args.slice(0, argCount));
 		command(ctx, args, _readIngressData(ctx));
 	});
 
@@ -6153,7 +6153,7 @@ export const _smoothRegister = function smooth(config) {
 	smoothExport.__smoothAction = live.volatile(async (ctx, ...args) => {
 		if (!onAction || !ctx.ws) return;
 		const roomArgs = args.slice(0, argCount);
-		if (guard) await guard(ctx, ...roomArgs);
+		if (guard) await _runGuard(guard, ctx, roomArgs);
 		if (_smoothClosedWs.has(ctx.ws)) return;
 		const name = resolveName(ctx, roomArgs);
 		assertLiteralTopic(ctx, name);
@@ -6176,7 +6176,7 @@ export const _smoothRegister = function smooth(config) {
 	// now a non-owner via its receive-side cull tick. A null payload clears the override
 	// (reverting to the own-entity center).
 	smoothExport.__smoothCenter = live.volatile(async (ctx, ...args) => {
-		if (guard) await guard(ctx, ...args.slice(0, argCount));
+		if (guard) await _runGuard(guard, ctx, args.slice(0, argCount));
 		reportCenter(ctx, args, _readIngressData(ctx));
 	});
 
@@ -6283,7 +6283,7 @@ export const _smoothRegister = function smooth(config) {
 	// framework's; there is no reply.
 	smoothExport.__smoothShoot = live.volatile(async (ctx, ...args) => {
 		const roomArgs = args.slice(0, argCount);
-		if (guard) await guard(ctx, ...roomArgs);
+		if (guard) await _runGuard(guard, ctx, roomArgs);
 		let payload = args[argCount];
 		if (payload === null || typeof payload !== 'object') return;
 		// Wire view: a shot's command arrives packed like any other command.

@@ -488,7 +488,13 @@ describe('a binary command runs the chain of a JSON fire-and-forget frame', () =
 		const failures = [];
 		const platforms = [];
 		const transform = (p) => { const t = Object.create(p); t.lane = 'transformed'; return t; };
-		await start(createMessage({ platform: transform, onError: (path, error, ctx) => { failures.push({ path, error, ctx }); } }));
+		await start(createMessage({
+			platform: transform,
+			beforeExecute(_ws, _path, args) {
+				if (args[0] === 'fault') throw new Error('application failed');
+			},
+			onError: (path, error, ctx) => { failures.push({ path, error, ctx }); }
+		}));
 		const shape = declare({
 			guard: (ctx, room) => {
 				platforms.push(ctx.platform);
@@ -499,12 +505,15 @@ describe('a binary command runs the chain of a JSON fire-and-forget frame', () =
 		await c.rpc(shape.sync, ['r1']);
 		await c.bind(1, { path: shape.command, room: ['boom'] });
 		await c.bind(2, { path: shape.command, room: ['r1'] });
+		await c.bind(3, { path: shape.command, room: ['fault'] });
 		c.command(1, [{ id: 1, cmd: { dx: 9 } }]);
 		c.command(2, [{ id: 2, cmd: { dx: 1 } }]);
 		await until(() => shape.applied.length === 1, 'the valid command');
+		expect(failures).toEqual([]);
+		c.command(3, [{ id: 3, cmd: { dx: 9 } }]);
 		await until(() => failures.length === 1, 'the onError report');
 		expect(failures[0].path).toBe(shape.command);
-		expect(failures[0].error.message).toBe('guard failed');
+		expect(failures[0].error.message).toBe('application failed');
 		expect(failures[0].ctx.platform.lane).toBe('transformed');
 		expect(platforms).toHaveLength(3);
 		expect(platforms.every((p) => p.lane === 'transformed')).toBe(true);

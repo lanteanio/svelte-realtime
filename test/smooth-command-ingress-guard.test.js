@@ -274,11 +274,12 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		order.length = 0;
 		fail = true;
 		send();
-		await vi.waitFor(() => expect(order).toEqual(['start', 'module', 'before', 'shape', 'end', 'rejected']));
+		await vi.waitFor(() => expect(order).toEqual(['start', 'module', 'before', 'shape', 'end']));
 		expect(applied).toHaveLength(0);
 		fail = false;
 		send(2);
 		await vi.waitFor(() => expect(applied).toHaveLength(1));
+		expect(order).not.toContain('rejected');
 	});
 
 	it('keeps delegated command forwarding behind the ordinary dispatcher', async () => {

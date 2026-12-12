@@ -59,6 +59,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Smooth and multiplayer guards classify ordinary refusals as `UNAUTHENTICATED` or `FORBIDDEN`. Interest resets also clear pending centers and departures.
 - The in-memory idempotency store keeps the last tenth of global and tenant capacity available to eligible callers. Guest connections can still retry cached keys but cannot allocate reserved slots.
 - Empty RPC paths and reply IDs return `INVALID_REQUEST` for JSON, binary and batched calls. Volatile calls still omit the reply ID.
 - An in-flight Smooth sync cannot recreate a world after hot reload. A document name still held by a retired resolver reports `UNAVAILABLE` until release and final persistence finish.

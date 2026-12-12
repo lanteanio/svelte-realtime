@@ -956,6 +956,8 @@ export function createInterestState(interest, isObserver) {
 		reset() {
 			owed = false;
 			centers.clear();
+			passCenters.clear();
+			exits.clear();
 			lod.clear();
 			sendCadence.clear();
 			last = new Map();

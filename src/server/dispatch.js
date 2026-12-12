@@ -647,10 +647,12 @@ async function _guardAuthenticated(ctx) {
  *
  * @param {Function} guardFn
  * @param {any} ctx
+ * @param {any[]} [args] Topic arguments for a room guard.
  */
-export async function _runGuard(guardFn, ctx) {
+export async function _runGuard(guardFn, ctx, args) {
 	try {
-		await guardFn(ctx);
+		if (args) await guardFn(ctx, ...args);
+		else await guardFn(ctx);
 	} catch (err) {
 		if (err instanceof LiveError) throw err;
 		const code = ctx && _getAuthenticatedId(ctx) !== null ? 'FORBIDDEN' : 'UNAUTHENTICATED';

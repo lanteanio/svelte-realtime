@@ -707,7 +707,12 @@ describe('live.multiplayer()', () => {
 		expect(seen).toEqual(['b2']);
 		expect(published).toHaveLength(1);
 
-		await expect(room.__cursorMove({ publish: () => {} }, 'b3', { x: 0, y: 0 })).rejects.toThrow('denied');
+		const denied = { code: 'UNAUTHENTICATED', message: 'Authentication required' };
+		const guest = { publish: ctx.publish };
+		await expect(room.__cursorMove(guest, 'b3', { x: 0, y: 0 })).rejects.toMatchObject(denied);
+		await expect(room.__cursorReportViewport(guest, 'b3', { x: 0, y: 0, w: 1, h: 1 })).rejects.toMatchObject(denied);
+		expect(seen).toEqual(['b2', 'b3', 'b3']);
+		expect(published).toHaveLength(1);
 	});
 
 	it('exposes a presence-field send handler that publishes a keyed update to the presence sub-topic', async () => {
@@ -988,8 +993,13 @@ describe('live.multiplayer()', () => {
 		expect(seen).toEqual(['b2', 'b2']);
 		expect(published).toHaveLength(2);
 
-		await expect(room.__presenceUpdate({ publish: () => {} }, 'b3', { typing: true })).rejects.toThrow('denied');
-		await expect(room.__reactionEmit({ publish: () => {} }, 'b3', 'wave')).rejects.toThrow('denied');
+		const denied = { code: 'UNAUTHENTICATED', message: 'Authentication required' };
+		const guest = { publish: ctx.publish };
+		await expect(room.__presenceUpdate(guest, 'b3', { typing: true })).rejects.toMatchObject(denied);
+		await expect(room.__reactionEmit(guest, 'b3', 'wave')).rejects.toMatchObject(denied);
+		await expect(room.__reactionStream(guest, 'b3')).rejects.toMatchObject(denied);
+		expect(seen).toEqual(['b2', 'b2', 'b3', 'b3', 'b3']);
+		expect(published).toHaveLength(2);
 	});
 });
 

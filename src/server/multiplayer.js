@@ -1,6 +1,7 @@
 // @ts-check
 import { UNSEQUENCED } from './publish-helpers.js';
 import { live } from '../server.js';
+import { _runGuard } from './dispatch.js';
 import { _assertMergeStrategy } from './stream-declaration.js';
 import { _getIdentityKey } from './identity.js';
 import { _clusterPresenceMerge, _trackCursorPublisher } from './presence.js';
@@ -287,7 +288,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 
 	const _cursorGuard = config.guard;
 	/** @type {any} */ (roomExport).__cursorMove = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
+		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 		const tenantId = ctx.tenantId ?? null;
 		_assertLogicalTenantTopic(tenantId, topic);
@@ -301,7 +302,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 		_publishCursor(ctx, topic, key, args, {});
 	});
 	/** @type {any} */ (roomExport).__cursorReportViewport = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
+		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 		const tenantId = ctx.tenantId ?? null;
 		_assertLogicalTenantTopic(tenantId, topic);
@@ -364,7 +365,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 	};
 
 	/** @type {any} */ (roomExport).__presenceUpdate = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
+		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 		const tenantId = ctx.tenantId;
 		_assertLogicalTenantTopic(tenantId, topic);
@@ -486,7 +487,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 	};
 
 	/** @type {any} */ (roomExport).__reactionEmit = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _cursorGuard(ctx, ...args.slice(0, _cursorArgCount));
+		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 		_assertLogicalTenantTopic(ctx.tenantId, topic);
 		const key = _getIdentityKey(ctx);
@@ -503,7 +504,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 		const reactionStream = live.stream(
 			topicSuffix(_callTopicFn, topicFn, ':reactions'),
 			async (ctx, ...args) => {
-				if (/** @type {any} */ (ctx)._roomGuardRan !== true && _cursorGuard) await _cursorGuard(ctx, ...args);
+				if (/** @type {any} */ (ctx)._roomGuardRan !== true && _cursorGuard) await _runGuard(_cursorGuard, ctx, args);
 				return [];
 			},
 			{ merge: 'latest' }
