@@ -2750,6 +2750,10 @@ function _validatedInput(schema, input) {
  */
 live.validated = function validated(schema, fn) {
 	_assertRpcWrapperTarget('live.validated()', fn);
+	if (typeof schema?.['~standard']?.validate !== 'function' &&
+		typeof schema?.safeParse !== 'function' && typeof schema?._run !== 'function') {
+		throw new TypeError('[svelte-realtime] live.validated(schema, fn) expects a Standard Schema validator, Zod safeParse() or Valibot _run()');
+	}
 	const wrapper = async function validatedWrapper(ctx, ...args) {
 		args[0] = _validatedInput(schema, args[0]);
 		return fn(ctx, ...args);
@@ -2810,14 +2814,10 @@ function _validate(schema, input) {
 		};
 	}
 
-	// Valibot legacy fallback: schema is passed to a standalone safeParse
-	// In Valibot v1, schemas have a ._run or .pipe method
-	// Try to use the schema directly as a Valibot schema
-	if (schema?._run || schema?.pipe || schema?.type) {
-		// Attempt to import valibot's safeParse at call-time
-		// Since we can't do static import (it's optional), check if schema has _run
+	// Legacy Valibot schemas expose a runner directly.
+	if (typeof schema?._run === 'function') {
 		try {
-			const entries = schema._run?.({ typed: false, value: input }, {});
+			const entries = schema._run({ typed: false, value: input }, {});
 			if (entries && !entries.issues) {
 				return { ok: true, data: entries.output ?? input };
 			}

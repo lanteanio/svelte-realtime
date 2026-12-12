@@ -9899,19 +9899,16 @@ describe('live.room() .hooks', () => {
 // - live.validated() rejects unrecognized schemas ----------------------------
 
 describe('live.validated() schema rejection', () => {
-	it('rejects calls when schema type is unrecognized', async () => {
-		const ws = mockWs({ id: 'u1' });
-		const platform = mockPlatform();
-		const handler = live.validated({ notASchema: true }, async (ctx, input) => input);
-		__register('val/bad', handler);
+	it.each([null, {}, { text: 'string' }, { type: 'string' }, { pipe: [] }, { _run: true }, { '~standard': {} }])('rejects %j at declaration', (schema) => {
+		expect(() => live.validated(schema, () => {})).toThrow(/\[svelte-realtime\] live\.validated.*Standard Schema.*safeParse.*_run/);
+	});
 
-		const data = toArrayBuffer({ rpc: 'val/bad', id: 'v1', args: ['test'] });
-		handleRpc(ws, data, platform);
-		await new Promise((r) => setTimeout(r, 10));
-
-		const response = platform.sent[0]?.data;
-		expect(response.ok).toBe(false);
-		expect(response.code).toBe('VALIDATION');
+	it('accepts a legacy validator without running it during declaration', async () => {
+		const _run = vi.fn(({ value }) => ({ output: value.trim() }));
+		const handler = live.validated({ _run }, (_ctx, input) => input);
+		expect(_run).not.toHaveBeenCalled();
+		expect(await handler({}, ' hello ')).toBe('hello');
+		expect(_run).toHaveBeenCalledOnce();
 	});
 });
 

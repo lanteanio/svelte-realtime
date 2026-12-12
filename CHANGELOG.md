@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.validated` rejects an unrecognized schema at declaration, before any client can call the handler.
 - In 0.6.0-next.93, plain `live.forget` refused erasure on a detected cluster with `FORGET_CLUSTER_UNAVAILABLE`. This release restores the call and its result shape. A successful call covers this worker and the wired durable stores.
 - `live.forget` reads `cascade.crdt` once, including document names supplied by a class getter or a non-enumerable property.
 - The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
