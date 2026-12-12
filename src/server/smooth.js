@@ -3890,7 +3890,7 @@ function _flushSmoothAcks(rec, packCache = null, t = wallEpoch()) {
 // replaces it even if the authority reuses the same state object. Unpublished
 // states and failed packs take the normal packing path when the ack is due.
 function _pendingAckPack(cache, state) {
-	if (cache === null) return _SMOOTH_PACK_FAILED;
+	if (!cache?.size) return _SMOOTH_PACK_FAILED;
 	const key = _smoothPackKey(state);
 	const packed = cache.get(key);
 	return packed !== undefined || cache.has(key) ? packed : _SMOOTH_PACK_FAILED;
@@ -3904,7 +3904,7 @@ function _paceSmoothAcks(rec, cluster, epoch, t, updates, wireUpdates, acks, idl
 			const pending = rec.pendingAcks.get(u.key);
 			if (pending && pending.ws === u.ws) {
 				pending.state = u.state;
-				pending.packed = _pendingAckPack(packCache, u.state);
+				pending.packed = wireUpdates === updates ? _pendingAckPack(packCache, u.state) : _SMOOTH_PACK_FAILED;
 			}
 		}
 		// A slower broadcast can publish an earlier commit after its owner
@@ -3926,12 +3926,15 @@ function _paceSmoothAcks(rec, cluster, epoch, t, updates, wireUpdates, acks, idl
 			continue;
 		}
 		const pending = rec.pendingAcks.get(a.key);
-		const packed = _pendingAckPack(packCache, a.state);
 		if (pending && pending.ws === a.ws) {
 			pending.id = a.id;
-			pending.state = a.state;
-			pending.packed = packed;
+			// A matching update already refreshed the packed value above.
+			if (!Object.is(pending.state, a.state)) {
+				pending.state = a.state;
+				pending.packed = _pendingAckPack(packCache, a.state);
+			}
 		} else {
+			const packed = _pendingAckPack(packCache, a.state);
 			rec.pendingAcks.set(a.key, { key: a.key, id: a.id, ws: a.ws, state: a.state, epoch, packed });
 		}
 		if (a.worldSet) _flushSmoothAck(rec, a.key, packCache, t);
