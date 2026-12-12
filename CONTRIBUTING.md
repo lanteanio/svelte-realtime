@@ -187,6 +187,44 @@ tarballs over the registry versions, leaving `package.json` and the lockfile
 untouched; `npm ci` goes back to the registry versions, and
 `npm run siblings -- --status` shows which is installed.
 
+## Trace a live module
+
+Start with a file such as `src/live/chat.ts` in an application. A client
+imports its public bindings from `$live/chat`. The two sides meet at the
+module path and export name.
+
+1. [The Vite plugin](src/vite/plugin.js) resolves the import. The
+   [scanner](src/vite/scanner.js) and [option reader](src/vite/extract-options.js)
+   identify exports and declaration options without running the module.
+2. [The server registry](src/vite/codegen-registry.js) maps paths to handlers.
+   [Client generation](src/vite/codegen-client.js) builds the corresponding
+   calls and stores. [Declaration generation](src/vite/codegen-types.js)
+   writes the TypeScript view of those bindings to `$types.d.ts`.
+3. [Server hooks](src/server.js) receive the request.
+   [Dispatch](src/server/dispatch.js) selects the handler and
+   [the context helpers](src/server/ctx.js) supply operations such as
+   `ctx.publish`. On the client, follow [RPC promises](src/client/rpc.js)
+   or [stream subscription and merge logic](src/client/stream.js).
+
+### Changes that cross those boundaries
+
+- **Add a stream option.** Follow it from `live.stream` and
+  [StreamOptions](src/server.d.ts) through subscription dispatch. If the
+  browser needs the option before the first reply, check extraction and the
+  generated client stub too. Exercise a subscription in [the test environment](src/testing.js)
+  and compare it with a real [two-page exchange](test/e2e/multi-page.spec.js).
+- **Change a generated binding.** Compare the registry, browser stub and
+  generated types for the same input. Run [Vite tests](test/vite.test.js)
+  and [strict consumer tests](test/type-generation.test.js). For changes to
+  the returned store, check [client declarations](src/client.d.ts) and
+  [store tests](test/client.test.js). Update the matching README example.
+- **Change a frame.** Trace both ends of the exchange. Compare the
+  [wire schema](protocol.schema.json) with [schema tests](test/protocol-schema.test.js)
+  and the [client](test/protocol-version-client.test.js) and
+  [server](test/protocol-version-server.test.js) version tests. Exercise an
+  older peer and a [reconnect](test/e2e/reconnect.spec.js) when deciding
+  whether the change needs an [upgrade step](docs/0.6-upgrade.md).
+
 ## Choose verification by the changed surface
 
 Run a focused regression while editing, then select the following lanes. Times
