@@ -847,7 +847,20 @@ describe('hooks.ws.js detection', () => {
 		expect(warnings[0]).toContain('missing ' + missing + '.');
 	});
 
+	const withHooks = body => `import { realtime, pushHooks } from 'svelte-realtime/server';
+		const rt = realtime({});
+		export const { message, close, unsubscribe } = rt;
+		${body}`;
+
 	it.each([
+		withHooks('export function init(ctx) { setupA(ctx); setupB(); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { await setupA(ctx); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { await setupA(ctx); await rt.init(ctx); }'),
+		withHooks('export async function init({ platform }) { await setupA(platform); rt.init({ platform }); }'),
+		withHooks('export const { init } = rt;'),
+		withHooks('export const init = async ctx => { await bus.init(ctx); await rt.init(ctx); startPresence(); };'),
+		withHooks('export function open(ws, ctx) { pushHooks.open(ws, ctx); }'),
+		withHooks('const onOpen = (socket, context) => rt.open(socket, context); export { onOpen as open };'),
 		"import { realtime } from 'svelte-realtime/server'; export const { init, message, close, unsubscribe } = realtime();",
 		"import { realtime as liveHooks } from 'svelte-realtime/server'; const hooks = liveHooks(); export const { open: hookOpen, message, close, unsubscribe } = hooks; export { hookOpen as open };",
 		"import { pushHooks } from 'svelte-realtime/server'; export const open = pushHooks.open; export { message, close, unsubscribe } from 'svelte-realtime/server';",
@@ -864,6 +877,18 @@ describe('hooks.ws.js detection', () => {
 	});
 
 	it.each([
+		withHooks('export async function init(ctx) { await setup(ctx); if (ready) await rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { await setup(ctx); await rt.init(other); }'),
+		withHooks('export async function init(ctx) { await setup(ctx = other); await rt.init(ctx); }'),
+		withHooks('export async function init({ platform }) { await rt.init({ platform: other }); }'),
+		withHooks('export async function init(ctx) { await bus.init(ctx); }'),
+		withHooks('export function init(rt) { return rt.init(rt); }'),
+		withHooks('export function open(ws, ctx) { if (!ctx.user) return; pushHooks.open(ws, ctx); }'),
+		withHooks('export function open(ws, ctx) { schedule(() => pushHooks.open(ws, ctx)); }'),
+		withHooks('export function open(ws, ctx) { pushHooks.open(ctx, ws); }'),
+		withHooks('export function open(pushHooks, ctx) { pushHooks.open(pushHooks, ctx); }'),
+		withHooks('export async function open(ws, ctx) { await setup(ctx); pushHooks.open(ws, ctx); }'),
+		withHooks('export async function open(ws, ctx) { setup(await prepare()); pushHooks.open(ws, ctx); }'),
 		"export { message, close, unsubscribe } from 'svelte-realtime/server';",
 		"export { message, close, unsubscribe } from 'svelte-realtime/server'; export type { init } from './types';",
 		"export function init() {} export function message() {} export function close() {} export function unsubscribe() {}",

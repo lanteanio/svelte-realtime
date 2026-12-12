@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The Vite plugin recognizes hooks that forward startup context to Realtime after awaited setup. It also recognizes unconditional `open` delegation before any suspension. Conditional or delayed connection setup can still warn.
 - Generated `$live` RPC and stream types now follow inferred returns, local and imported aliases, typed schema inputs and JSDoc. TypeScript can flag incorrect calls and property reads previously accepted as `any`.
 - The Vite plugin now identifies default exports in live modules during SSR and client builds and shows how to use a named export and import. The per-room alarm examples use named streams.
 - Server error handlers receive the registered export path for failed effects and derived recomputations in an optional third argument. Existing two-argument handlers continue to work.

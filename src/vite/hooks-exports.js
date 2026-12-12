@@ -74,25 +74,76 @@ function exportsRoom(file, name) {
 	});
 }
 
-/** @param {any} fn @param {(node: any) => boolean} isHookObject */
-function delegatesInit(fn, isHookObject) {
-	if (fn.generator || fn.params.length !== 1 || fn.params[0].type !== 'Identifier') return false;
-	const context = fn.params[0].name;
-	let result = fn.body;
-	if (result.type === 'BlockStatement') {
-		const statements = result.body;
-		const last = statements.at(-1);
-		// First run any direct setup calls, then hand the same context to
-		// realtime. Branches or local bindings need richer scope analysis.
-		if (last?.type !== 'ReturnStatement' || statements.slice(0, -1).some(statement =>
-			statement.type !== 'ExpressionStatement' || statement.expression.type !== 'CallExpression'
-		)) return false;
-		result = last.argument;
+/** Identifier in a single { platform } binding or argument. @param {any} node */
+function platformName(node) {
+	if (node?.properties?.length !== 1) return;
+	const [prop] = node.properties;
+	if (prop.type === 'ObjectProperty' && !prop.computed && prop.key.name === 'platform' && prop.value.type === 'Identifier') {
+		return prop.value.name;
 	}
-	return result?.type === 'CallExpression' && memberName(result.callee) === 'init' &&
-		!(result.callee.object.type === 'Identifier' && result.callee.object.name === context) &&
-		isHookObject(result.callee.object) && result.arguments.length === 1 &&
-		result.arguments[0].type === 'Identifier' && result.arguments[0].name === context;
+}
+
+/** @param {any[]} params @param {any[]} args */
+function forwardsParameters(params, args) {
+	if (args.length !== params.length) return false;
+	if (params.length === 1 && params[0].type === 'ObjectPattern' && args[0].type === 'ObjectExpression') {
+		const platform = platformName(params[0]);
+		return !!platform && platform === platformName(args[0]);
+	}
+	return params.every((param, index) => param.type === 'Identifier' &&
+		args[index].type === 'Identifier' && args[index].name === param.name);
+}
+
+/**
+ * A plain-looking call may reassign a parameter in an argument. An open
+ * wrapper must also reach its hook before it suspends.
+ * @param {any} node
+ * @param {boolean} open
+ * @returns {boolean}
+ */
+function interruptsSetup(node, open) {
+	if (!node?.type) return false;
+	if (node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' || (open && node.type === 'AwaitExpression')) return true;
+	return Object.values(node).some(child => Array.isArray(child)
+		? child.some(item => interruptsSetup(item, open))
+		: interruptsSetup(child, open));
+}
+
+/**
+ * Recognize straight-line delegation only. Branches, local bindings and
+ * early returns need scope or control-flow analysis.
+ * @param {any} fn
+ * @param {(node: any) => boolean} isHookObject
+ * @param {Set<string>} pushHooks
+ */
+function delegatedHook(fn, isHookObject, pushHooks) {
+	if (fn.generator || (fn.params.length !== 1 && fn.params.length !== 2)) return;
+	const hook = fn.params.length === 1 ? 'init' : 'open';
+	const locals = new Set();
+	collectBindings(fn.id, locals);
+	for (const param of fn.params) collectBindings(param, locals);
+	const statements = fn.body.type === 'BlockStatement' ? fn.body.body : [{ type: 'ReturnStatement', argument: fn.body }];
+	let delegated = false;
+	for (const [i, statement] of statements.entries()) {
+		const expression = statement.type === 'ExpressionStatement' ? statement.expression
+			: statement.type === 'ReturnStatement' && i === statements.length - 1 ? statement.argument : null;
+		const call = expression?.type === 'AwaitExpression' ? expression.argument : expression;
+		if (call?.type !== 'CallExpression') return;
+		if (!delegated && interruptsSetup(call, hook === 'open')) return;
+		const target = memberName(call.callee) === hook ? call.callee.object : null;
+		const pushOpen = hook === 'open' && target?.type === 'Identifier' && pushHooks.has(target.name);
+		if (!target || (!pushOpen && !isHookObject(target))) {
+			// A connection can receive messages while an async open awaits setup.
+			if (hook === 'open' && !delegated && expression.type === 'AwaitExpression') return;
+			continue;
+		}
+		// A parameter or named function can shadow an imported factory,
+		// room, pushHooks or the local realtime() result.
+		const root = target.callee ?? target.object ?? target;
+		if (locals.has(root.name) || !forwardsParameters(fn.params, call.arguments)) return;
+		delegated = true;
+	}
+	if (delegated) return hook;
 }
 
 /**
@@ -165,7 +216,8 @@ export function _runtimeExports(source, filename, arming = { verified: false, pa
 	const isHookObject = node => isFactory(node) || isRoomHooks(node) || node?.type === 'Identifier' && hookObjects.has(node.name);
 	const known = new Map();
 	for (const fn of functions) {
-		if (delegatesInit(fn, isHookObject)) known.set(fn.id.name, 'init');
+		const hook = delegatedHook(fn, isHookObject, pushHooks);
+		if (hook) known.set(fn.id.name, hook);
 	}
 	for (const { id, init } of declarations) {
 		if (id.type === 'ObjectPattern' && isHookObject(init)) {
@@ -179,8 +231,9 @@ export function _runtimeExports(source, filename, arming = { verified: false, pa
 			if (hook) {
 				const pushOpen = hook === 'open' && init.object.type === 'Identifier' && pushHooks.has(init.object.name);
 				if (isHookObject(init.object) || pushOpen) known.set(id.name, hook);
-			} else if ((init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression') && delegatesInit(init, isHookObject)) {
-				known.set(id.name, 'init');
+			} else if (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression') {
+				const delegated = delegatedHook(init, isHookObject, pushHooks);
+				if (delegated) known.set(id.name, delegated);
 			}
 		}
 	}
