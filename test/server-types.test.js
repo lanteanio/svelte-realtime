@@ -22,6 +22,19 @@ realtime({ onError(path, err, source) { report(path, err, source); } });
 import { LiveError, type ErrorMetadata } from '../src/server.js';
 import { RpcError } from '../src/client.js';
 import type { SmoothCluster, SmoothClusterHandlers, SmoothOwnershipLease } from '../src/server.js';
+import type { CrdtCluster } from '../src/server.js';
+import { createCrdtCluster } from 'svelte-adapter-uws-extensions/redis/crdt';
+const legacy = {
+	onMessage() {},
+	relayUpdate(_key: string, _topic: string, _bytes: number[]) {},
+	requestSync(_key: string, _topic: string, _sv: number[]) {},
+	sendSyncReply(_key: string, _topic: string, _bytes: number[]) {}
+};
+const arrays: CrdtCluster = legacy;
+// @ts-expect-error a coordinator opting into binary transport must accept typed bytes
+const wrongTransport: CrdtCluster = { ...legacy, binaryBytes: true };
+declare const provider: ReturnType<typeof createCrdtCluster>;
+const typed: CrdtCluster = Object.assign(provider, { binaryBytes: true });
 import { TOPIC_WS_COUNTS_WARN_THRESHOLD, SILENT_TOPIC_WARN_DEDUP_MAX, PUBLISH_RATE_WARN_DEDUP_MAX } from 'svelte-realtime/server';
 import { MAX_OPTIMISTIC_QUEUE_DEPTH, assert, getAssertionCounters } from 'svelte-realtime/client';
 const thresholds: number[] = [TOPIC_WS_COUNTS_WARN_THRESHOLD, SILENT_TOPIC_WARN_DEDUP_MAX, PUBLISH_RATE_WARN_DEDUP_MAX];

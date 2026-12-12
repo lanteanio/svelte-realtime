@@ -4691,17 +4691,25 @@ export interface CrdtClusterHandlers {
 	hasTopic(declKey: string, topic: string): boolean;
 }
 
-/** Document coordinator installed as platform.crdt. See docs/crdt-cluster.md. */
-export interface CrdtCluster {
-	/** Request Uint8Array for outgoing updates, vectors and replies. Treat bytes as read-only. */
-	readonly binaryBytes?: boolean;
+interface CrdtClusterTransport<Bytes extends CrdtClusterBytes> {
 	onMessage(handlers: CrdtClusterHandlers): void;
-	relayUpdate(declKey: string, topic: string, bytes: CrdtClusterBytes): void;
-	requestSync(declKey: string, topic: string, stateVector: CrdtClusterBytes): void;
-	sendSyncReply(declKey: string, topic: string, bytes: CrdtClusterBytes, toInstance: string): void;
+	relayUpdate: (declKey: string, topic: string, bytes: Bytes) => void;
+	requestSync: (declKey: string, topic: string, stateVector: Bytes) => void;
+	sendSyncReply: (declKey: string, topic: string, bytes: Bytes, toInstance: string) => void;
 	acquirePersist?(topic: string): Promise<boolean>;
 	acquirePersistDetailed?(topic: string): Promise<{ acquired: boolean; fresh: boolean }>;
 }
+
+/**
+ * Document coordinator installed as platform.crdt. See docs/crdt-cluster.md.
+ * With binaryBytes enabled, all three outgoing paths receive Uint8Array.
+ * An array-only coordinator must also submit array vectors for sync replies.
+ * Treat bytes as read-only.
+ */
+export type CrdtCluster =
+	| (CrdtClusterTransport<number[]> & { readonly binaryBytes?: false })
+	| (CrdtClusterTransport<Uint8Array> & { readonly binaryBytes: true })
+	| (CrdtClusterTransport<CrdtClusterBytes> & { readonly binaryBytes: boolean });
 
 /**
  * Configuration for `live.doc()` / `live.map()` / `live.array()`.

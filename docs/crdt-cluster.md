@@ -20,7 +20,8 @@ the Redis coordinator from the extensions package accepts both representations.
 ```js
 import { createCrdtCluster } from 'svelte-adapter-uws-extensions/redis/crdt';
 
-platform.crdt = Object.assign(createCrdtCluster(redisClient), { binaryBytes: true });
+const crdt = Object.assign(createCrdtCluster(redisClient), { binaryBytes: true });
+Object.assign(platform, { crdt });
 ```
 
 A typed vector passed to `onSyncRequest` requests a typed response to that call
