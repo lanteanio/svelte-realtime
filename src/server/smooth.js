@@ -2248,11 +2248,14 @@ function _smoothCellRemove(rec, key) {
 	if (prev !== undefined) {
 		const prevEntry = cells.entityEntry.get(key);
 		const prevTopic = prevEntry ? prevEntry.topic : cells.allTopic;
-		_cellChange(rec, prevTopic, { key, remove: true });
-		cells.entityCell.delete(key);
-		cells.entityEntry.delete(key);
-	}
-	cells.ids?.release(key);
+		try {
+			_cellChange(rec, prevTopic, { key, remove: true });
+		} finally {
+			cells.entityCell.delete(key);
+			cells.entityEntry.delete(key);
+			cells.ids?.release(key);
+		}
+	} else cells.ids?.release(key);
 }
 
 function _subscribeCell(rec, ws, topic) {
@@ -2283,7 +2286,7 @@ function _resetCellAssignments(cells, identity) {
  * On boundary crossings, iterates integer coordinates and tests keep-membership
  * arithmetically without allocating temporary Sets or re-concatenating topics.
  */
-function _updateCellSubs(rec, identity, ws, x, y) {
+function _updateCellSubs(rec, identity, ws, x, y, tentative = false) {
 	if (!ws) return false;
 	const cells = rec.cells;
 	const platform = rec.platform;
@@ -2317,11 +2320,15 @@ function _updateCellSubs(rec, identity, ws, x, y) {
 		cells.subs.set(identity, cur);
 	}
 	if (bounds === undefined || switchingSocket) {
-		if (switchingSocket && bounds.ws && cells.wsIdentity.get(bounds.ws) === identity) {
-			cells.wsIdentity.delete(bounds.ws);
+		const prior = bounds?.ws;
+		if (switchingSocket && prior && cells.wsIdentity.get(prior) === identity) {
+			cells.wsIdentity.delete(prior);
 		}
 		bounds = { ws, valid: false, wx0: 0, wx1: 0, wy0: 0, wy1: 0, kx0: 0, kx1: 0, ky0: 0, ky1: 0 };
 		cells.bounds.set(identity, bounds);
+		// Movement can displace a spectator even without a new sync. A
+		// tentative sync instead prunes at commit, after its ownership check.
+		if (switchingSocket && !tentative) _smoothPruneKey(rec, identity, prior);
 	} else {
 		bounds.valid = false;
 	}
@@ -2370,26 +2377,26 @@ function _updateCellSubs(rec, identity, ws, x, y) {
  * precedence flips: a positioned own entity (or lastPos) beats the override, so
  * only a connection with no entity anywhere resolves through its report.
  */
-function _placeCellSubscriber(rec, identity, ws, valid) {
+function _placeCellSubscriber(rec, identity, ws, valid, tentative = false) {
 	if (!ws || (valid && !valid())) return false;
 	const cells = rec.cells;
 	const center = cells.centers.get(identity);
 	if (center !== undefined && !cells.ownFirst) {
-		return _updateCellSubs(rec, identity, ws, center.x, center.y);
+		return _updateCellSubs(rec, identity, ws, center.x, center.y, tentative);
 	}
 	const own = rec.authority.get(identity);
 	if (own !== undefined) {
 		const p = _smoothCellPosition(rec, own.state);
 		if (valid && !valid()) return false;
 		if (p !== null) {
-			return _updateCellSubs(rec, identity, ws, p.x, p.y);
+			return _updateCellSubs(rec, identity, ws, p.x, p.y, tentative);
 		}
 	}
 	const last = cells.lastPos.get(identity);
 	if (last !== undefined) {
-		return _updateCellSubs(rec, identity, ws, last.x, last.y);
+		return _updateCellSubs(rec, identity, ws, last.x, last.y, tentative);
 	}
-	if (center !== undefined) return _updateCellSubs(rec, identity, ws, center.x, center.y);
+	if (center !== undefined) return _updateCellSubs(rec, identity, ws, center.x, center.y, tentative);
 	return false;
 }
 
@@ -2400,7 +2407,7 @@ function _placeCellSubscriber(rec, identity, ws, valid) {
  * subscriber's cell block from it. The non-owner counterpart of the tick's
  * own-entity follow.
  */
-function _smoothCellFollow(rec, identity, ws, state, epoch) {
+function _smoothCellFollow(rec, identity, ws, state, epoch, tentative = false) {
 	if (!ws || (epoch !== undefined && epoch !== rec.lastSeenEpoch)) return false;
 	const cells = rec.cells;
 	const p = _smoothCellPosition(rec, state);
@@ -2412,7 +2419,7 @@ function _smoothCellFollow(rec, identity, ws, state, epoch) {
 	// Under 'own-entity' the entity always drives the block (a stored override is
 	// inert for an entity owner); otherwise a reported center wins. _updateCellSubs
 	// validates the safe grid domain before mutating subscriptions.
-	if (cells.ownFirst || !cells.centers.has(identity)) _updateCellSubs(rec, identity, ws, p.x, p.y);
+	if (cells.ownFirst || !cells.centers.has(identity)) _updateCellSubs(rec, identity, ws, p.x, p.y, tentative);
 	return true;
 }
 
@@ -3831,6 +3838,9 @@ function _smoothReportFailure(rec, err, wrapped, phase) {
 export function _drainSmoothOnClose(ws) {
 	const rooms = _smoothSocketRooms.get(ws);
 	if (!rooms) return;
+	// A publish or relay failure must not strand the remaining identities on
+	// this socket. Surface the first failure after draining all its rooms.
+	let failure;
 	for (const rec of rooms) {
 		const member = rec.closeMembers.get(ws);
 		if (!member || _smoothTopics.get(rec.name) !== rec) continue;
@@ -3860,19 +3870,23 @@ export function _drainSmoothOnClose(ws) {
 			if (rec.authority.get(key)?.ws === ws) {
 				_smoothRemoveEntity(rec, key, ws);
 				if (rec.syncRate) rec.syncRate.delete(key);
-				_smoothRelayRemove(rec, key);
+				try { _smoothRelayRemove(rec, key); }
+				catch (error) { failure ??= { error }; }
 			}
 		}
+		if (member.keys.size) member.keys.clear();
 		_smoothUntrack(rec, ws, member);
 		if (departures && !_smoothOwnerValid(rec) && typeof cluster.relayLeave === 'function') {
 			for (const key of departures) {
 				if (!rec.registry.has(key) && !_smoothJoinPending(rec, key)) {
-					cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
+					try { cluster.relayLeave(rec.wireTopic, key, cluster.instanceId); }
+					catch (error) { failure ??= { error }; }
 				}
 			}
 		}
 		if (rec.registry.size === 0 && (cluster && !rec.owned || rec.authority.size === 0)) _smoothForget(rec);
 	}
+	if (failure) throw failure.error;
 }
 
 /** Is this `ws` slot an owner-side stand-in for a remote client (not a real socket)? */
@@ -5450,7 +5464,7 @@ export const _smoothRegister = function smooth(config) {
 					// entity, or a retained reported center) - without this an owner-local
 					// joiner received nothing until its entity first moved.
 					if (rec.cells && ctx.ws) _smoothSyncPlacement(rec, key, ctx.ws,
-						() => _placeCellSubscriber(rec, key, ctx.ws, () => _smoothOwnerValid(rec)), () => _smoothOwnerValid(rec));
+						() => _placeCellSubscriber(rec, key, ctx.ws, () => _smoothOwnerValid(rec), true), () => _smoothOwnerValid(rec));
 					// New entities already arm their announcement. An existing entity may
 					// rejoin an idle world, which must resume even without a new command.
 					if (rec.world !== null) _armSmoothTick(rec);
@@ -5497,8 +5511,8 @@ export const _smoothRegister = function smooth(config) {
 				if (rec.cells && ctx.ws) {
 					_smoothSyncPlacement(rec, key, ctx.ws, () => {
 						const ownEntry = catalog.find((s) => s && s.key === key);
-						if (ownEntry !== undefined) return _smoothCellFollow(rec, key, ctx.ws, ownEntry.state, received && received.epoch);
-						return _placeCellSubscriber(rec, key, ctx.ws, valid); // a reported center / lastPos fallback
+						if (ownEntry !== undefined) return _smoothCellFollow(rec, key, ctx.ws, ownEntry.state, received && received.epoch, true);
+						return _placeCellSubscriber(rec, key, ctx.ws, valid, true); // a reported center / lastPos fallback
 					}, valid);
 				}
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
@@ -5542,9 +5556,7 @@ export const _smoothRegister = function smooth(config) {
 			// full catalog below is the safe over-deliver on join; ongoing deltas are
 			// cell-scoped).
 			if (rec.cells && ctx.ws) {
-				const prior = rec.cells.bounds.get(key)?.ws;
 				_placeCellSubscriber(rec, key, ctx.ws);
-				if (prior && prior !== ctx.ws) _smoothPruneKey(rec, key, prior);
 				_resetCellAssignments(rec.cells, key);
 			}
 			// New entities already arm their announcement. An existing entity may
@@ -5763,7 +5775,6 @@ export const _smoothRegister = function smooth(config) {
 				// A pre-sync spectator owns a cell block without a registry entry.
 				if (ctx.ws && rec.cells.bounds.get(key)?.ws === ctx.ws && prior !== ctx.ws) {
 					_smoothTrack(rec, ctx.ws)?.keys.add(key);
-					if (prior) _smoothPruneKey(rec, key, prior);
 				}
 			}
 			return;

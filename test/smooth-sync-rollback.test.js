@@ -452,6 +452,99 @@ describe('failed smooth sync against the installed adapter', () => {
 		expect(rec.closeMembers.has(closing.native)).toBe(false);
 	});
 
+	it('releases displaced pre-sync tabs when movement returns the cell block to its owner', async () => {
+		const room = live.smooth({
+			topic, tickMs: 16, initial: { x: 1, y: 1 }, apply: (_, cmd) => cmd,
+			interest: { cells: true, radius: 2, cell: 10, position: state => state }
+		});
+		const owner = await connect();
+		const ctx = client => ({ ws: client.native, platform: server.platform, user: { id: 'moving' } });
+		const { you } = await room.__smoothSync(ctx(owner));
+		const rec = _smoothTopics.get(topic);
+		await until(() => rec.cells.entityCell.has(you));
+		for (let id = 1; id <= 3; id++) {
+			const tab = await connect();
+			await room.__smoothCenter(ctx(tab), { x: 100, y: 1 });
+			await room.__smoothCenter(ctx(tab), null);
+			expect(rec.cells.bounds.get(you)?.ws).toBe(tab.native);
+			await room.__smoothCommand(ctx(owner), [{ id, cmd: { x: id * 10, y: 1 } }]);
+			await until(() => rec.cells.bounds.get(you)?.ws === owner.native);
+			expect(rec.closeMembers.has(tab.native)).toBe(false);
+			close(tab.native, { platform: server.platform });
+			expect(rec.closeMembers.size).toBe(1);
+			expect(rec.authority.get(you)?.ws).toBe(owner.native);
+			expect(rec.cells.bounds.get(you)?.ws).toBe(owner.native);
+		}
+	});
+
+	it('keeps a spectator tracked if a forwarded sync rolls its cell placement back', async () => {
+		let handlers;
+		server.platform.smooth = {
+			ownershipVersion: 1, renewOwner: async () => null, releaseOwner() {}, instanceId: 'edge', acquireOwner: async () => null,
+			onMessage(value) { handlers = value; }, relayLeave() {},
+			requestSync(wire, identity, origin, corr) { handlers.onSyncReply(wire, corr, { ack: 0, states: [] }, '1'); }
+		};
+		const room = live.smooth({
+			topic, initial: { x: 1, y: 1 }, apply: state => state,
+			interest: { cells: true, radius: 2, cell: 10, position: state => state }
+		});
+		const viewer = await connect(), replacement = await connect();
+		const ctx = (client, id) => ({ ws: client.native, platform: server.platform, user: { id } });
+		await room.__smoothSync(ctx(replacement, 'member'));
+		await room.__smoothCenter(ctx(viewer, 'viewer'), { x: 25, y: 25 });
+		const rec = _smoothTopics.get(topic);
+		const previous = [...rec.cells.subs.get('viewer').keys()];
+		const subscribe = server.platform.subscribe;
+		server.platform.subscribe = (ws, name) => {
+			if (name.startsWith('__smoothcell:')) throw Error('placement refused');
+			return subscribe.call(server.platform, ws, name);
+		};
+		try {
+			await expect(room.__smoothSync(ctx(replacement, 'viewer'))).rejects.toThrow('placement refused');
+		} finally { server.platform.subscribe = subscribe; }
+		expect(rec.cells.bounds.get('viewer')?.ws).toBe(viewer.native);
+		expect([...rec.cells.subs.get('viewer').keys()]).toEqual(previous);
+		expect(rec.closeMembers.get(viewer.native)?.keys.has('viewer')).toBe(true);
+		close(viewer.native, { platform: server.platform });
+		expect(rec.cells.bounds.has('viewer')).toBe(false);
+		expect(rec.registry.get('member')).toBe(replacement.native);
+	});
+
+	it('drains every identity and room before surfacing a failed cell removal', async () => {
+		const room = live.smooth({
+			topic: (_, id) => 'depart:' + id, topicArgs: 1, tickMs: 16, initial: { x: 1, y: 1 }, apply: state => state,
+			interest: { cells: true, radius: 2, cell: 10, position: state => state }
+		});
+		const departing = await connect(), survivor = await connect();
+		const join = (client, id, name) => room.__smoothSync({ ws: client.native, platform: server.platform, user: { id } }, name);
+		await join(departing, 'first', 'active');
+		await join(departing, 'second', 'active');
+		await join(survivor, 'kept', 'active');
+		await join(departing, 'third', 'empty');
+		const rec = _smoothTopics.get('depart:active');
+		await until(() => rec.cells.entityCell.size === 3 && _smoothTopics.get('depart:empty').cells.entityCell.size === 1);
+		const failure = new Error('removal failed');
+		const deliveries = [];
+		const publish = server.platform.publishWire;
+		server.platform.publishWire = (topic, event, data, ...rest) => {
+			if (event === 'remove') {
+				deliveries.push(data.key);
+				if (deliveries.length === 1) throw failure;
+			}
+			return publish.call(server.platform, topic, event, data, ...rest);
+		};
+		try {
+			expect(() => close(departing.native, { platform: server.platform })).toThrow(failure);
+			expect(deliveries).toEqual(['first', 'second', 'third']);
+			expect(_smoothTopics.has('depart:empty')).toBe(false);
+			expect(rec.closeMembers.has(departing.native)).toBe(false);
+			expect(rec.authority.catalog().map(row => row.key)).toEqual(['kept']);
+			for (const map of [rec.registry, rec.cells.bounds, rec.cells.subs, rec.cells.entityCell, rec.cells.entityEntry]) {
+				expect([...map.keys()]).toEqual(['kept']);
+			}
+		} finally { server.platform.publishWire = publish; }
+	});
+
 	it('relays one leave when the socket closes between a remote reply and registry commit', async () => {
 		let handlers;
 		const client = await connect(), relayLeave = vi.fn();
@@ -470,9 +563,11 @@ describe('failed smooth sync against the installed adapter', () => {
 		expect(_smoothTopics.has(topic)).toBe(false);
 	});
 
-	it('releases all forwarded identities registered on a single socket', async () => {
+	it.each([false, true])('releases all forwarded identities registered on a single socket (throwing relay %s)', async fail => {
 		let handlers;
 		const client = await connect(), relayLeave = vi.fn();
+		const failure = new Error('leave failed');
+		if (fail) relayLeave.mockImplementationOnce(() => { throw failure; });
 		server.platform.smooth = {
 			ownershipVersion: 1, renewOwner: async () => null, releaseOwner() {}, instanceId: 'edge', acquireOwner: async () => null, relayLeave,
 			onMessage(value) { handlers = value; },
@@ -480,7 +575,9 @@ describe('failed smooth sync against the installed adapter', () => {
 		};
 		const value = live.smooth({ topic, initial: {}, apply: state => state });
 		for (const id of ['one', 'two']) await value.__smoothSync({ ws: client.native, platform: server.platform, user: { id } });
-		close(client.native, { platform: server.platform });
+		const disconnect = () => close(client.native, { platform: server.platform });
+		if (fail) expect(disconnect).toThrow(failure);
+		else disconnect();
 		expect(relayLeave.mock.calls).toEqual([[wireTopic, 'one', 'edge'], [wireTopic, 'two', 'edge']]);
 		expect(_smoothTopics.has(topic)).toBe(false);
 	});
