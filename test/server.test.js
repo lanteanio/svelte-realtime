@@ -12351,22 +12351,6 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 			.toThrow(/delta must be an object/);
 	});
 
-	it('warns once in dev when a stream declares both replay and delta.fromSeq', () => {
-		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		try {
-			const fromSeq = async () => [];
-			live.stream('tt/both-declared', async () => [], { merge: 'crud', key: 'id', replay: true, delta: { fromSeq } });
-			live.stream('tt/both-declared', async () => [], { merge: 'crud', key: 'id', replay: true, delta: { fromSeq } });
-			live.stream('tt/fromseq-only', async () => [], { merge: 'crud', key: 'id', delta: { fromSeq } });
-			live.stream('tt/replay-only', async () => [], { merge: 'crud', key: 'id', replay: true, delta: { version: async () => 1 } });
-			const calls = warn.mock.calls.filter((c) => String(c[0]).includes('delta.fromSeq'));
-			expect(calls).toHaveLength(1);
-			expect(calls[0][0]).toContain('"tt/both-declared" declares both replay and delta.fromSeq');
-		} finally {
-			warn.mockRestore();
-		}
-	});
-
 	it('tier 1: replay buffer satisfies the gap (fromSeq not called)', async () => {
 		const ws = mockWs();
 		const platform = mockPlatform();
@@ -12379,7 +12363,7 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 		});
 		__register('tt/replay-wins', stream);
 
-		handleRpc(ws, toArrayBuffer({ rpc: 'tt/replay-wins', id: 't1', args: [], stream: true, seq: 3, epoch: 12 }), platform);
+		handleRpc(ws, toArrayBuffer({ rpc: 'tt/replay-wins', id: 't1', args: [], stream: true, seq: 3, applicationSeq: true }), platform);
 		await new Promise((r) => setTimeout(r, 10));
 
 		const response = platform.sent[0].data;
@@ -12394,7 +12378,7 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 		['returns no array', 10, async () => null],
 		['restarted behind the cursor', 2, async () => []],
 		['fails', 10, async () => { throw new Error('replay store down'); }]
-	])('a replay buffer that %s answers from the loader and never calls fromSeq', async (_, current, since) => {
+	])('a cursor without application provenance uses the loader when the buffer %s', async (_, current, since) => {
 		const ws = mockWs();
 		const platform = mockPlatform();
 		platform.replay = { seq: async () => current, since };
@@ -12412,7 +12396,7 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 		expect(fromSeqCalls).toEqual([]);
 		expect(response.replay).toBe(false);
 		expect(response.data).toEqual([{ id: 1, name: 'fresh' }]);
-		expect(response.seq).toBe(current);
+		expect(response.seq).toBeNull();
 	});
 
 	it('a replay buffer whose seq() fails answers from the loader and never calls fromSeq', async () => {
@@ -12439,7 +12423,7 @@ describe('three-tier reconnect (replay -> delta.fromSeq -> rehydrate)', () => {
 		expect(sinceCalls).toBe(0);
 		expect(response.replay).toBe(false);
 		expect(response.data).toEqual([{ id: 1, name: 'fresh' }]);
-		expect(response.seq).toBeUndefined();
+		expect(response.seq).toBeNull();
 	});
 
 	it.each([

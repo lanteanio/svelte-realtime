@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Streams with `replay` and `delta.fromSeq` can recover from a complete buffer, then their durable log, then the loader. Supply the same strictly increasing application sequence on every publish and keep the log and replay writer in order. A full snapshot clears an unverified cursor. Empty log answers preserve it. See [sequence-based reconnect](./README.md#sequence-based-reconnect-with-deltafromseq).
 - Realtime checks the worker platform at startup and reports missing capabilities together. Custom adapters must declare their worker surface with `platformContract`. Setting `authorizeWireSubscribe: false` alone still requires the standard platform. See [custom adapter migration](./MIGRATION.md#custom-adapters-in-06) for the new startup requirements.
 
 ### Fixed
@@ -704,7 +705,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Detail:** [Changed engineering detail](#changed).
 - **Changed: stream resume from a replay buffer.** A stream that declares `replay` now takes a replay on resume only when the buffer can answer the whole gap, and otherwise reloads through its loader instead of calling `delta.fromSeq`, so a trimmed or restarted buffer no longer leaves stale rows and a `live.flag` resumes to its newest value.
   - **Affects:** Applications that declare streams with `replay` and expose `platform.replay`, especially those that also declare `delta.fromSeq`.
-  - **Action:** Declare a stream that resumes its gaps through `delta.fromSeq` without `replay` and publish its events with their own `seq`; where `platform.replay` is installed, a stream that declares both resumes from the buffer or its loader, and it warns in dev.
+  - **Action:** On this release, use `delta.fromSeq` without `replay` for log recovery. With the new [application-numbered replay](./README.md#sequence-based-reconnect-with-deltafromseq), enable both and publish each event with its durable `seq`. Start a new topic when switching from a buffer counter.
   - **Requires:** Nothing beyond this release. Against an older server the client discards a crud or latest replay with a hole and reloads, while a set stream applies its newest entry; that includes an older server's `delta.fromSeq` answer, which is not marked, when its events are not numbered on from the cursor.
   - **Compatibility:** Behavior change: with a replay buffer, a buffer that cannot answer, including one whose store is unreachable such as during a Redis outage, now sends the resume to the loader, not to `delta.fromSeq`; a stream without a buffer uses `delta.fromSeq` as before.
   - **Detail:** [Changed engineering detail](#changed).

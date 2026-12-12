@@ -1655,6 +1655,44 @@ describe('attach-window replay inclusion', () => {
   return { result, response };
  }
 
+ it.each([true, false])('deduplicates sparse application events delivered before and after the answer (covered: %s)', async covered => {
+  clientState.config.resumeGraceMs = 30000;
+  const topic = 'inclusion:events';
+  const event = seq => ({ event: 'push', data: { id: seq }, seq });
+  const gate = deferred();
+  let resume = false, started = false;
+  const fromSeq = vi.fn(() => [event(45), event(80)]);
+  env.platform.replay = {
+   async read(_topic, since) {
+    if (!resume) return { seq: 10, epoch: 81, complete: since === 10, events: [] };
+    started = true;
+    await gate.promise;
+    return { seq: 80, epoch: 91, complete: covered, events: [event(45), event(80)] };
+   }
+  };
+  env.register('inclusion', { feed: live.stream(topic, () => [], { merge: 'latest', replay: true, delta: { fromSeq } }) });
+  const stream = __stream('inclusion/feed', { merge: 'latest' });
+  let off = stream.subscribe(() => {});
+  await ticks(); await deliverToServer(); await deliverToClient();
+  off(); await ticks(); await deliverToServer();
+  resume = true;
+  off = stream.subscribe(() => {});
+  await ticks();
+  expect(subscribeFrames().at(-1)).toMatchObject({ seq: 10, applicationSeq: true });
+  await deliverToServer(1, 'attach'); await deliverToClient();
+  await until(() => started);
+  emit(topic, event(45));
+  gate.resolve();
+  await until(() => net.toClient.some(frame => frame.data?.replay === true));
+  await deliverToClient();
+  emit(topic, event(80));
+  emit(topic, event(150));
+  await settle();
+  expect(get(stream)).toEqual([{ id: 45 }, { id: 80 }, { id: 150 }]);
+  expect(fromSeq).toHaveBeenCalledTimes(covered ? 0 : 1);
+  off(); await ticks(); await deliverToServer();
+ });
+
  it('deduplicates only exact replay members and keeps a later live sequence', async () => {
   const event = seq => ({ event: 'push', data: { id: seq }, seq });
   const { result, response } = await resumeReplay('latest', [event(2), event(3)], [event(2), event(3), event(4)], 3);

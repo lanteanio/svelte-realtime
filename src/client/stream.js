@@ -1085,6 +1085,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _lastSeq = null;
 	/** @type {number | undefined} Generation paired with the replay sequence */
 	let _lastReplayEpoch;
+	/** @type {boolean | undefined} True for a proven application cursor, false until a live position is verified. */
+	let _applicationSeq;
 	// A snapshot can lack a head during a backend outage. Remember the
 	// generation seen on the wire without inventing a verified resume cursor.
 	/** @type {number | undefined} */
@@ -2339,6 +2341,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						return;
 					}
 				}
+				if (_applicationSeq && _lastSeq !== null && envelope.seq <= _lastSeq) return;
 				_jitter.dispatch(envelope);
 			}
 		});
@@ -2611,10 +2614,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (_lastSeq !== null) {
 				request.seq = _lastSeq;
 				if (_lastReplayEpoch !== undefined) request.epoch = _lastReplayEpoch;
+				if (_applicationSeq !== undefined) request.applicationSeq = _applicationSeq;
 			}
 			if (_lastVersion !== undefined) request.version = _lastVersion;
 		}
-		const resumeTopic = request.epoch !== undefined ? topic : null;
+		const resumeTopic = request.epoch !== undefined || request.applicationSeq !== undefined ? topic : null;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {SubscribeTicket} */
 		const ticket = { request, state: 'queued', topic: null };
@@ -2679,12 +2683,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_subscribeLive(request.seq === undefined && request.version === undefined);
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
-				const replayAnswer = response.replay === true && response.fromSeq !== true;
+				const applicationAnswer = response.applicationSeq === true;
+				const replayAnswer = !applicationAnswer && response.replay === true && response.fromSeq !== true;
 				// A coalesced sample can hide a generation change within its run.
 				// Compare before merging or advancing any cursor, using the same
 				// bounded retry policy as other incomplete early deliveries.
-				if (!response.channel && (mixedEpochs || (response.epoch !== undefined && bufferedEpoch !== undefined &&
-					response.epoch !== bufferedEpoch))) _loseBuffer();
+				const answerEpoch = applicationAnswer ? response.wireEpoch : response.epoch;
+				if (!response.channel && (mixedEpochs || (answerEpoch !== undefined && bufferedEpoch !== undefined &&
+					answerEpoch !== bufferedEpoch))) _loseBuffer();
 				// Early attachment only knows the local declaration. If the
 				// server needs more history, retry under its actual settings.
 				if (folded) {
@@ -2709,7 +2715,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// snapshot. A `delta.fromSeq` answer carries the application's own
 				// numbering and is applied as given.
 				const replayTopicChanged = resumeTopic !== null && response.topic !== resumeTopic;
-				if (replayAnswer && (replayTopicChanged || !_replayContinues(response, ticket.request))) {
+				if ((response.replay === true && replayTopicChanged) || (replayAnswer && !_replayContinues(response, ticket.request))) {
 					retryFullSubscribe();
 					return;
 				}
@@ -2720,6 +2726,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// schema must retire those cursors and the old delta version too.
 				const schemaChanged = request.schemaVersion !== undefined && response.schemaVersion !== undefined
 					&& request.schemaVersion !== response.schemaVersion;
+				if (response.delta !== true && !response.unchanged) _applicationSeq = response.applicationSeq;
 				const replacesCursor = response.replay !== true || ticket.request.seq === undefined;
 				if (response.seq !== undefined && (replacesCursor || _lastSeq === null || response.seq > _lastSeq)) {
 					_lastSeq = response.seq;
@@ -2733,7 +2740,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 
 				_channel = response.channel === true;
-				_wireEpoch = _channel ? undefined : _lastReplayEpoch ?? bufferedEpoch;
+				_wireEpoch = _channel ? undefined : answerEpoch ?? bufferedEpoch;
 				// A full reply after tentative live events replaces its version
 				// baseline too. Do not retain an older version when none is returned.
 				if (response.version !== undefined || snapshotFromLive || schemaChanged) {
@@ -2847,8 +2854,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// can also buffer live events during that read. For latest, skip a
 				// sequence explicitly included in the buffer replay.
 				// For set, the newest replay entry replaces every earlier value.
-				// Application fromSeq answers carry no buffer coverage guarantee.
+				// An application replay or log answer covers the same numbered live prefix.
 				if (buffer.length > 0) {
+					const covered = applicationAnswer && response.replay === true ? _lastSeq : null;
 					let included = null;
 					let replacedTo = -1;
 					if ((merge === 'latest' || merge === 'set') && response.replay === true && response.fromSeq !== true && Array.isArray(response.data)) {
@@ -2862,6 +2870,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 					const checked = _advanceFoldedSequence(replayAnswer);
 					for (const evt of buffer) {
+						if (covered !== null && evt.seq <= covered) continue;
 						if (included?.has(evt.seq)) continue;
 						if (replacedTo >= 0 && Number.isSafeInteger(evt.seq) && evt.seq <= replacedTo) continue;
 						_applyMerge(evt, false, null, checked);
@@ -2923,8 +2932,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * _hasMore, _schemaVersion, topic) intact so that a subscribe() call
 	 * landing during the resume-grace window can reattach listeners,
 	 * call fetchAndSubscribe() with the retained seq and version, and
-	 * let a buffered stream resume from replay or reload via its loader.
-	 * Without a buffer, a stream can use fromSeq or its loader.
+	 * let a stream resume from replay, its application log or its loader.
 	 */
 	function _releaseSubscription() {
 		// A subscribe already sent goes to an orphan record together with the
@@ -2982,6 +2990,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _dropResumeCursors() {
 		_lastSeq = null;
+		_applicationSeq = undefined;
 		_wireEpoch = undefined;
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
@@ -3017,6 +3026,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_reconnectAttempts = 0;
 		_resnapshotOwed = false;
 		_lastSeq = null;
+		_applicationSeq = undefined;
 		_wireEpoch = undefined;
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
@@ -3316,8 +3326,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// session state (currentValue, _lastSeq, _lastVersion, _cursor)
 					// is intact. Re-attach lifecycle listeners and call
 					// fetchAndSubscribe() sends the retained seq and version on the
-					// subscribe envelope. A buffered stream uses replay or its loader.
-					// Without a buffer, a stream can use fromSeq or its loader.
+					// subscribe envelope. A gap can use the application log or the loader.
 					if (_resumeGraceTimer) {
 						clearTimer(_resumeGraceTimer);
 						_resumeGraceTimer = null;

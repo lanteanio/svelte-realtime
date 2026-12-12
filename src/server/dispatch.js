@@ -1134,16 +1134,27 @@ function _hasReplayHead(read) {
 }
 
 /**
- * Replay backends can also serve caller-numbered timelines. Realtime publishes
- * auto-numbered events, so each checked result must cover every sequence.
+ * A counter-numbered timeline must cover every sequence in the same generation.
  * @param {import('svelte-adapter-uws/plugins/replay').ReplayRead} read
  * @param {number} seq
  * @param {unknown} epoch
  */
 function _continuesReplay(read, seq, epoch) {
+	// A new generation may reuse an old sequence.
 	if (read.complete !== true || read.epoch !== epoch || !Array.isArray(read.events)) return false;
 	if (!Number.isSafeInteger(seq) || seq < 0 || read.seq - seq !== read.events.length) return false;
 	return read.events.every((entry, index) => entry?.seq === seq + index + 1);
+}
+
+// An application log may have sparse IDs. A complete read without an epoch
+// proves the retention floor covers this cursor even after a buffer restart.
+function _continuesApplicationLog(read, since) {
+	if (read?.complete !== true || !Array.isArray(read.events)) return false;
+	for (const entry of read.events) {
+		if (!Number.isSafeInteger(entry?.seq) || entry.seq <= since) return false;
+		since = entry.seq;
+	}
+	return read.seq === since;
 }
 
 /**
@@ -1162,7 +1173,7 @@ function _continuesReplay(read, seq, epoch) {
  * @param {Function} fn
  * @param {any} ctx
  * @param {any[]} args
- * @param {{ id: string, seq?: number, epoch?: number, schemaVersion?: number, version?: any, attach?: boolean }} msg
+ * @param {{ id: string, seq?: number, epoch?: number, applicationSeq?: boolean, schemaVersion?: number, version?: any, attach?: boolean }} msg
  * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
  * @returns {Promise<any>}
  */
@@ -1504,10 +1515,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const deltaOpts = /** @type {any} */ (fn).__delta;
 	const clientVersion = msg.version;
 	const replay = replayOpts ? platform.replay : undefined;
+	const hasLog = typeof deltaOpts?.fromSeq === 'function';
+	const applicationReplay = !!replayOpts && hasLog;
+	const logCursor = hasLog && !olderSchema && clientEpoch === undefined && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
+	const logResume = logCursor && (!applicationReplay || msg.applicationSeq === true);
+	// A snapshot without a proven head can see a first live frame. Only a
+	// complete caller-numbered read can promote that tentative cursor.
+	const tentative = logCursor && applicationReplay && msg.applicationSeq === false;
 	const resumesFromBuffer = !!(replay && typeof clientSeq === 'number');
 	// A backend without atomic reads can still use an independent application
 	// version. A generation-bound cursor always requires a checked read.
-	const needsReplayCheck = clientEpoch !== undefined || (resumesFromBuffer && typeof replay.read === 'function');
+	const needsReplayCheck = (applicationReplay && (logResume || tentative)) || clientEpoch !== undefined || (resumesFromBuffer && typeof replay.read === 'function');
 	if (!olderSchema && !needsReplayCheck && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
 		try {
 			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
@@ -1531,16 +1549,36 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		} catch {}
 	}
 
-	// Replay (bounded recent buffer). A stream with a buffer resumes from it
-	// or from its loader: a gap the buffer cannot cover goes to the loader,
-	// never to `delta.fromSeq`, whose events are numbered by the application.
 	const sharedFlag = /** @type {any} */ (fn).__isFlag;
 	const replayReply = (data, cursor, incremental) => {
 		armReloads();
 		return { id, ok: true, data, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, ...cursor, replay: incremental };
 	};
 	let head;
-	if (replay && typeof replay.read === 'function') {
+	if (applicationReplay) {
+		// Read before loading. A counter or an unknown head cannot seed an
+		// application cursor. A full reload after a failed bridge also retires
+		// the old cursor, since the log may be ahead of the buffer.
+		if (typeof replay?.read === 'function') {
+			try {
+				if (logResume || tentative) {
+					const read = await replay.read(topic, clientSeq);
+					_assertRegistrationRevision(registrationRevision);
+					if (_continuesApplicationLog(read, clientSeq)) {
+						return replayReply(read.events, { seq: read.seq, applicationSeq: true, wireEpoch: read.epoch }, true);
+					}
+				} else {
+					const { seq } = await replay.read(topic, Number.MAX_SAFE_INTEGER);
+					_assertRegistrationRevision(registrationRevision);
+					if (Number.isSafeInteger(seq) && seq > 0) {
+						const proof = await replay.read(topic, seq);
+						_assertRegistrationRevision(registrationRevision);
+						if (_continuesApplicationLog(proof, seq)) head = { seq, wireEpoch: proof.epoch };
+					}
+				}
+			} catch {}
+		}
+	} else if (replay && typeof replay.read === 'function') {
 		try {
 			// Read before the loader so a publish during the load cannot move the
 			// returned cursor beyond the snapshot. An out-of-range cursor requests
@@ -1586,8 +1624,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		} catch {}
 	}
 
-	// Consult the durable log when no replay buffer handles this resume.
-	if (!olderSchema && !resumesFromBuffer && clientEpoch === undefined && deltaOpts && typeof deltaOpts.fromSeq === 'function' && typeof clientSeq === 'number') {
+	// An incomplete or unavailable buffer falls through to the durable log.
+	if (logResume) {
 		try {
 			let events = await deltaOpts.fromSeq(clientSeq, ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
@@ -1613,6 +1651,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					// the client applies them without checking their continuity.
 					replay: true, fromSeq: true
 				};
+				if (applicationReplay) deltaResp.applicationSeq = true;
 				if (respSeq !== undefined) deltaResp.seq = respSeq;
 				armReloads();
 				return deltaResp;
@@ -1679,6 +1718,11 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (result.cursor !== undefined) response.cursor = result.cursor;
 	}
 	if (typeof clientSeq === 'number') response.replay = false;
+	if (applicationReplay) {
+		response.applicationSeq = !replay || !!head;
+		if (head) response.wireEpoch = head.wireEpoch;
+	}
+	if (hasLog && !head) response.seq = null;
 	if (deltaOpts && deltaOpts.version) {
 		try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
 	}

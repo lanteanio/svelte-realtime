@@ -760,9 +760,6 @@ const _redactPatternWarned = new Set();
 /** One-shot dedup for the "piiRedact factory has no cluster-transient coverage" warning (keyed by factory source). */
 const _redactUncompilableWarned = new Set();
 
-/** One-shot dedup for the "replay and delta.fromSeq both declared" warning (keyed by topic source). */
-const _replayFromSeqWarned = new Set();
-
 /** One-shot dedup for the "delta hook may not be scoped to its topic" warning (keyed by topic source and hook). */
 const _deltaScopeWarned = new Set();
 
@@ -2021,22 +2018,6 @@ live.stream = function stream(topic, initFn, options) {
 		}
 		if (delta.fromSeq !== undefined && typeof delta.fromSeq !== 'function') {
 			throw new Error('[svelte-realtime] live.stream delta.fromSeq must be a function (sinceSeq) => events[]');
-		}
-		// With a replay buffer installed, a resume the buffer cannot cover
-		// reloads through the loader: `fromSeq` then never runs, which is easy
-		// to miss when both are declared. Once per topic, so HMR stays quiet.
-		if (_IS_DEV && replay && typeof delta.fromSeq === 'function') {
-			const _key = String(topic);
-			if (!_replayFromSeqWarned.has(_key)) {
-				_replayFromSeqWarned.add(_key);
-				const _label = typeof topic === 'string' ? topic : 'topic factory';
-				console.warn(
-					'[svelte-realtime] live.stream "' + _label + '"' +
-					' declares both replay and delta.fromSeq. Where platform.replay is installed, a resume the buffer ' +
-					'cannot cover reloads through the loader and delta.fromSeq is not called. A stream that resumes ' +
-					'through delta.fromSeq declares it without replay and publishes with its own seq.'
-				);
-			}
 		}
 		// A topic factory gives every subscriber its own topic, but a diff or
 		// fromSeq hook that declares no parameter after its cursor cannot tell

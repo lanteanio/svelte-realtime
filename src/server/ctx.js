@@ -291,8 +291,8 @@ function _afterPublish(topic, event, result) {
  */
 export function _publishApplicationEvent(platform, topic, event, data, options, logical) {
 	const replayed = !(options && options.jitterMs > 0) && (logical === undefined
-		? _maybeReplayPublish(platform, topic, event, data)
-		: _maybeReplayPublishScoped(platform, topic, event, data, logical));
+		? _maybeReplayPublish(platform, topic, event, data, options)
+		: _maybeReplayPublishScoped(platform, topic, event, data, logical, options));
 	return _afterPublish(topic, event, replayed || _platformPublish(platform, topic, event, data, options));
 }
 
@@ -357,12 +357,12 @@ export function _getCtxHelpers(platform) {
 			// internally, so the local broadcast still happens. Cannot
 			// batch through publishBatched in this case -- the extension's
 			// per-call write is what stamps the seq envelope.
-			if (!_jittered && (firstChar !== 64 ? _maybeReplayPublishPlain(platform, topic, event, data) : _maybeReplayPublish(platform, topic, event, data))) return true;
+			if (!_jittered && (firstChar !== 64 ? _maybeReplayPublishPlain(platform, topic, event, data, finalOptions) : _maybeReplayPublish(platform, topic, event, data, finalOptions))) return true;
 			return _deliverPlain(topic, event, data, finalOptions, _jittered);
 		};
 		const _plainPublishScoped = (topic, event, data, finalOptions, logical) => {
 			const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
-			if (!_jittered && _maybeReplayPublishScoped(platform, topic, event, data, logical)) return true;
+			if (!_jittered && _maybeReplayPublishScoped(platform, topic, event, data, logical, finalOptions)) return true;
 			return _deliverPlain(topic, event, data, finalOptions, _jittered);
 		};
 		const _publishComplex = (topic, event, data, finalOptions, c, logical) => {
@@ -416,8 +416,8 @@ export function _getCtxHelpers(platform) {
 			if (!c) {
 				const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
 				if (!_jittered && (logical !== undefined
-					? _maybeReplayPublishScoped(platform, topic, event, wireData, logical)
-					: _maybeReplayPublish(platform, topic, event, wireData))) return _afterPublish(topic, event, true);
+					? _maybeReplayPublishScoped(platform, topic, event, wireData, logical, finalOptions)
+					: _maybeReplayPublish(platform, topic, event, wireData, finalOptions))) return _afterPublish(topic, event, true);
 				return _afterPublish(topic, event, _deliverPlain(topic, event, wireData, finalOptions, _jittered));
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
@@ -684,21 +684,21 @@ export function _getCtxHelpers(platform) {
 						if (_wouldReplayPublish(platform, wireTopic, logical)) {
 							flushPlain();
 							routed = logical !== undefined
-								? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical)
+								? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical, entryOptions)
 								: (wireTopic.charCodeAt(0) !== 64
-									? _maybeReplayPublishPlain(platform, wireTopic, event, wireData)
-									: _maybeReplayPublish(platform, wireTopic, event, wireData));
+									? _maybeReplayPublishPlain(platform, wireTopic, event, wireData, entryOptions)
+									: _maybeReplayPublish(platform, wireTopic, event, wireData, entryOptions));
 						} else if (_IS_DEV && !(platform && /** @type {any} */ (platform).replay)) {
-							if (logical !== undefined) _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical);
-							else if (wireTopic.charCodeAt(0) !== 64) _maybeReplayPublishPlain(platform, wireTopic, event, wireData);
-							else _maybeReplayPublish(platform, wireTopic, event, wireData);
+							if (logical !== undefined) _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical, entryOptions);
+							else if (wireTopic.charCodeAt(0) !== 64) _maybeReplayPublishPlain(platform, wireTopic, event, wireData, entryOptions);
+							else _maybeReplayPublish(platform, wireTopic, event, wireData, entryOptions);
 						}
 					} else {
 						routed = logical !== undefined
-							? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical)
+							? _maybeReplayPublishScoped(platform, wireTopic, event, wireData, logical, entryOptions)
 							: (wireTopic.charCodeAt(0) !== 64
-								? _maybeReplayPublishPlain(platform, wireTopic, event, wireData)
-								: _maybeReplayPublish(platform, wireTopic, event, wireData));
+								? _maybeReplayPublishPlain(platform, wireTopic, event, wireData, entryOptions)
+								: _maybeReplayPublish(platform, wireTopic, event, wireData, entryOptions));
 					}
 					if (routed) {
 						if (hasInval) _afterPublish(wireTopic, event, undefined);

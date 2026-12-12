@@ -975,12 +975,10 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 *   since that version. Useful when the data shape has a coarse
 	 *   version stamp (e.g., a `last_modified_at` aggregate).
 	 *
-	 * - **Seq-based delta** (`fromSeq`): the user-provided bridge for a
-	 *   stream without a replay buffer. On a resume the server calls
+	 * - **Seq-based delta** (`fromSeq`): a bridge to the application log. On a resume the server calls
 	 *   `fromSeq(clientSeq, ctx, ...args)` to fetch missed events from the
-	 *   durable store (e.g., Postgres). A stream configured for replay on a
-	 *   platform with a replay buffer uses the buffer or its loader. Only a
-	 *   stream without an active buffer can use this hook on a sequence resume.
+	 *   durable store (e.g., Postgres). With replay enabled, a complete application-numbered
+	 *   buffer read answers first. A gap or failed read uses this hook.
 	 *
 	 *   Returning `null`/`undefined` falls through to rehydrate. Returning
 	 *   `[]` means "nothing missed" (no-op for the client). The client resumes
@@ -989,7 +987,7 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 *   `ctx.publish(topic, 'created', row, { seq: row.seq })`. On a multi-worker
 	 *   adapter, the ordered source fans out the numbered event to every worker,
 	 *   whose local adapter publish takes `{ seq: row.seq, relay: false }`.
-	 *   A loader for a stream without an active buffer sends no seq and the client keeps its cursor.
+	 *   A full loader snapshot clears any cursor it cannot verify.
 	 *
 	 * Every hook receives, after its cursor, the `ctx` and arguments the
 	 * loader receives. A stream with a topic factory reads only the changes of
@@ -1003,8 +1001,7 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 		/** Return only the items of this topic that changed since `sinceVersion`. Return null to try sequence recovery or reload through the loader. */
 		diff?(sinceVersion: any, ctx: LiveContext, ...args: any[]): any[] | Promise<any[] | null> | null;
 		/**
-		 * Read missed events for a sequence resume on a stream without a replay
-		 * buffer. Returns the `{ event, data, seq }` envelopes the client
+		 * Read missed events when a complete replay is unavailable. Returns the `{ event, data, seq }` envelopes the client
 		 * missed, oldest first, or `null`/`undefined` to fall through to full
 		 * rehydrate.
 		 *

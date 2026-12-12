@@ -1,12 +1,12 @@
 // A stream that resumes from its cursor gets a replay only when the buffer
 // still holds every frame after that cursor. A buffer trimmed past it, or one
-// whose sequence restarted behind it, answers from the loader - never from
-// `delta.fromSeq`, whose events the application numbers - and the view is
+// whose sequence restarted behind it, answers from the loader, and the view is
 // replaced rather than built on the rows the client held. Runs the real
 // client, the installed adapter client and the adapter's test server with the
 // adapter's in-memory replay buffer.
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { _getCtxHelpers } from '../src/server/ctx.js';
 import { get } from 'svelte/store';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { connect } from 'svelte-adapter-uws/client';
@@ -45,24 +45,13 @@ afterAll(async () => {
 /**
  * A crud stream over `rows`, published through a replay buffer of `size`.
  * `write` changes the rows and publishes the change the way the app would.
- * Its `delta.fromSeq` would answer with a row that does not exist; `bridged`
- * counts the calls. Declaring both warns in dev, once per topic.
  */
 function declare(size) {
 	const topic = 'resume-items-' + ++n;
 	const path = 'resume' + n + '/items';
 	const rows = new Map();
-	const d = { topic, path, rows, bridged: 0, write: null };
-	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-	try {
-		__register(path, live.public(live.stream(topic, async () => [...rows.values()], {
-			merge: 'crud', key: 'id', replay: true,
-			delta: { fromSeq: async () => { d.bridged++; return [{ seq: 99, event: 'created', data: { id: 99 } }]; } }
-		})));
-		expect(warn.mock.calls.filter((c) => String(c[0]).includes('declares both replay and delta.fromSeq'))).toHaveLength(1);
-	} finally {
-		warn.mockRestore();
-	}
+	const d = { topic, path, rows, write: null };
+	__register(path, live.public(live.stream(topic, async () => [...rows.values()], { merge: 'crud', key: 'id', replay: true })));
 	server.platform.replay = createReplay({ size });
 	d.write = (event, row) => {
 		if (event === 'deleted') rows.delete(row.id);
@@ -141,7 +130,7 @@ describe('stream resume against a replay buffer that cannot fill the gap', () =>
 		await until(() => !get(store).some((r) => r.id === 1), 'the resume');
 		await sleep(30);
 		expect(ids(get(store))).toEqual(['2', '3:1', '4']);
-		expect(d.bridged).toBe(0);
+
 		// Live frames apply on the new base.
 		d.write('updated', { id: 2, v: 1 });
 		await until(() => get(store).some((r) => r.v === 1 && r.id === 2), 'the next live frame');
@@ -167,7 +156,7 @@ describe('stream resume against a replay buffer that cannot fill the gap', () =>
 		await until(() => !get(store).some((r) => r.id === 1), 'the resume');
 		await sleep(30);
 		expect(ids(get(store))).toEqual(caughtUp ? ['2:1', '3', '4:1'] : ['2', '3']);
-		expect(d.bridged).toBe(0);
+
 		d.write('created', { id: 5 });
 		await until(() => get(store).some((r) => r.id === 5), 'the next live frame');
 		expect(ids(get(store))).toEqual(caughtUp ? ['2:1', '3', '4:1', '5'] : ['2', '3', '5']);
@@ -355,4 +344,131 @@ describe('a stream whose events each replace the whole value', () => {
 		expect(loads).toBe(2);
 		off();
 	});
+});
+
+
+it('keeps sparse application cursors across a covered resume, trim, restart, empty bridge and outage', async () => {
+	const topic = 'app-events';
+	const path = 'resumeApplication/items';
+	const rows = [];
+	const loader = vi.fn(() => [...rows]);
+	const fromSeq = vi.fn(since => rows.filter(row => row.id > since).map(data => ({ seq: data.id, event: 'created', data })));
+	const warn = vi.spyOn(console, 'warn');
+	try {
+		__register(path, live.public(live.stream(topic, loader, { merge: 'crud', key: 'id', replay: true, delta: { fromSeq } })));
+		expect(warn.mock.calls.flat().join(' ')).not.toContain('declares both replay and delta.fromSeq');
+	} finally { warn.mockRestore(); }
+	const publish = _getCtxHelpers(server.platform).publish;
+	const write = id => {
+		const row = { id };
+		rows.push(row);
+		publish(topic, 'created', row, { seq: id, compress: false });
+	};
+	const offline = async () => { simulateOffline(); await sleep(20); };
+	server.platform.replay = createReplay({ size: 2 });
+	write(40);
+	expect(await server.platform.replay.seq(topic)).toBe(40);
+	const store = __stream(path, { merge: 'crud', key: 'id' });
+	const off = store.subscribe(() => {});
+	const synced = async () => {
+		await until(() => get(store)?.length === rows.length, 'all application rows');
+		expect(get(store)).toEqual(rows);
+	};
+	try {
+		await synced();
+		await offline();
+		write(75);
+		write(91);
+		resumeOnline();
+		await synced();
+		expect(fromSeq).not.toHaveBeenCalled();
+		await offline();
+		for (const id of [100, 120, 157]) write(id);
+		resumeOnline();
+		await synced();
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([91]);
+		await offline();
+		server.platform.replay = createReplay({ size: 2 });
+		write(202);
+		resumeOnline();
+		await synced();
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([91, 157]);
+		await offline();
+		server.platform.replay.read = async () => { throw new Error('offline'); };
+		resumeOnline();
+		await until(() => fromSeq.mock.calls.length === 3, 'empty log read');
+		await sleep(25);
+		await offline();
+		write(260);
+		resumeOnline();
+		await synced();
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([91, 157, 202, 202]);
+		expect(loader).toHaveBeenCalledTimes(1);
+	} finally { off(); }
+});
+
+it('retires a durable cursor after a replacement snapshot without a trustworthy head', async () => {
+	const topic = 'log-events';
+	const path = 'log/items';
+	const loader = vi.fn(() => [{ id: loader.mock.calls.length * 10 }]);
+	const fromSeq = vi.fn(() => null);
+	__register(path, live.public(live.stream(topic, loader, { merge: 'crud', key: 'id', delta: { fromSeq } })));
+	const store = __stream(path, { merge: 'crud', key: 'id' });
+	const off = store.subscribe(() => {});
+	try {
+		await until(() => get(store)?.[0]?.id === 10, 'first snapshot');
+		server.platform.publish(topic, 'created', { id: 11 }, { seq: 11 });
+		await until(() => get(store)?.length === 2, 'live cursor');
+		for (const next of [20, 30]) {
+			simulateOffline();
+			await sleep(20);
+			resumeOnline();
+			await until(() => get(store)?.[0]?.id === next, 'replacement snapshot');
+		}
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([11]);
+	} finally { off(); }
+});
+
+it('does not send a live buffer counter to an unrelated application log', async () => {
+	const topic = 'counter-events';
+	const path = 'counterEvents/items';
+	const rows = [{ id: 8 }];
+	const loader = vi.fn(() => [...rows]);
+	const fromSeq = vi.fn(() => [{ seq: 100, event: 'created', data: { id: 'foreign' } }]);
+	__register(path, live.public(live.stream(topic, loader, { merge: 'crud', key: 'id', replay: true, delta: { fromSeq } })));
+	const replay = server.platform.replay = createReplay({ size: 1 });
+	replay.publish(server.platform, topic, 'created', rows[0]);
+	const store = __stream(path, { merge: 'crud', key: 'id' });
+	const off = store.subscribe(() => {});
+	try {
+		await until(() => get(store)?.length === 1, 'counter snapshot');
+		rows.push({ id: 10 });
+		replay.publish(server.platform, topic, 'created', rows[1]);
+		await until(() => get(store)?.length === 2, 'counter frame');
+		simulateOffline();
+		await sleep(20);
+		rows.push({ id: 20 });
+		resumeOnline();
+		await until(() => get(store)?.length === 3, 'counter refresh');
+		expect(fromSeq).not.toHaveBeenCalled();
+		expect(get(store)).toEqual(rows);
+	} finally { off(); }
+});
+
+it('keeps refused application sequences out of live delivery and forwards explicit batch options', () => {
+	const topic = 'refused-events';
+	__register('refused/items', live.public(live.stream(topic, () => [], {
+		replay: true, delta: { fromSeq: () => [] }
+	})));
+	const replay = server.platform.replay = createReplay({ size: 2 });
+	const delivered = vi.fn();
+	const platform = { publish: delivered, replay, publishBatched: vi.fn() };
+	const { publish, publishBatched } = _getCtxHelpers(platform);
+	publish(topic, 'created', { id: 8 }, { seq: 10 });
+	expect(() => publish(topic, 'created', { id: 9 }, { seq: 5 })).toThrow(/not above/);
+	expect(() => publish(topic, 'created', { id: 9 })).toThrow(/without a seq/);
+	expect(() => publish(topic, 'created', { id: 9 }, { seq: -1 })).toThrow(/positive/);
+	publishBatched([{ topic, event: 'created', data: { id: 10 }, options: { seq: 50 } }]);
+	expect(delivered.mock.calls.map(args => args[3].seq)).toEqual([10, 50]);
+	expect(replay.seq(topic)).toBe(50);
 });

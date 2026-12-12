@@ -323,19 +323,20 @@ function _logicalForWire(topic) {
  * @param {string} topic
  * @param {string} event
  * @param {any} data
+ * @param {{seq?: number | bigint | false}} [options]
  * @returns {boolean}
  */
-export function _maybeReplayPublishPlain(platform, topic, event, data) {
+export function _maybeReplayPublishPlain(platform, topic, event, data, options) {
 	if (!_hasPlainSlow) {
 		if (_replayEligibleTopics.size === 0 || !_replayEligibleTopics.has(topic)) return false;
-		return _publishReplayCandidate(platform, topic, event, data, topic, true);
+		return _publishReplayCandidate(platform, topic, event, data, topic, true, options);
 	}
-	return _maybeReplayPlainSlow(platform, topic, event, data);
+	return _maybeReplayPlainSlow(platform, topic, event, data, options);
 }
 
-function _maybeReplayPlainSlow(platform, topic, event, data) {
+function _maybeReplayPlainSlow(platform, topic, event, data, options) {
 	if (_replayEligibleTopics.has(topic) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) {
-		return _publishReplayCandidate(platform, topic, event, data, topic, true);
+		return _publishReplayCandidate(platform, topic, event, data, topic, true, options);
 	}
 	const replay = platform && /** @type {any} */ (platform).replay;
 	if (!replay || typeof replay.publish !== 'function') {
@@ -346,7 +347,7 @@ function _maybeReplayPlainSlow(platform, topic, event, data) {
 	}
 	if (!_matchesReplayPattern(topic)) return false;
 	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
-	return _dispatchReplay(platform, replay, topic, event, data);
+	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
 /**
@@ -359,27 +360,28 @@ function _maybeReplayPlainSlow(platform, topic, event, data) {
  * @param {string} topic
  * @param {string} event
  * @param {any} data
+ * @param {{seq?: number | bigint | false}} [options]
  * @returns {boolean} true if routed through replay, false if caller should fall back
  */
-export function _maybeReplayPublish(platform, topic, event, data) {
+export function _maybeReplayPublish(platform, topic, event, data, options) {
 	if (!_hasAnyReplay) return false;
 	if (!_hasPlainSlow && !_replayEligibleTopics.has(topic) && (typeof topic !== 'string' || topic.charCodeAt(0) !== 64)) {
 		return false;
 	}
-	return _maybeReplaySlow(platform, topic, event, data);
+	return _maybeReplaySlow(platform, topic, event, data, options);
 }
 
-function _maybeReplaySlow(platform, topic, event, data) {
+function _maybeReplaySlow(platform, topic, event, data, options) {
 	if (_replayEligibleTopics.has(topic) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) {
-		return _publishReplayCandidate(platform, topic, event, data, _logicalForWire(topic), true);
+		return _publishReplayCandidate(platform, topic, event, data, _logicalForWire(topic), true, options);
 	}
 	if (typeof topic === 'string' && topic.charCodeAt(0) === 64) {
 		const logical = _stripAnyTenantTopic(topic);
 		const registered = logical !== topic && _replayEligibleTopics.has(logical);
 		if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.length === 0 && _replayUnbufferedTopics.size === 0) return false;
-		return _publishReplayCandidate(platform, topic, event, data, logical, registered);
+		return _publishReplayCandidate(platform, topic, event, data, logical, registered, options);
 	}
-	return _publishReplayCandidate(platform, topic, event, data, topic, false);
+	return _publishReplayCandidate(platform, topic, event, data, topic, false, options);
 }
 
 /**
@@ -391,14 +393,15 @@ function _maybeReplaySlow(platform, topic, event, data) {
  * @param {string} event
  * @param {any} data
  * @param {string} logical - unprefixed logical topic
+ * @param {{seq?: number | bigint | false}} [options]
  * @returns {boolean}
  */
-export function _maybeReplayPublishScoped(platform, topic, event, data, logical) {
+export function _maybeReplayPublishScoped(platform, topic, event, data, logical, options) {
 	if (!_hasAnyReplay) return false;
 	const registered = _replayEligibleTopics.has(logical)
 		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
 	if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.length === 0 && _replayUnbufferedTopics.size === 0) return false;
-	return _publishReplayCandidate(platform, topic, event, data, logical, registered);
+	return _publishReplayCandidate(platform, topic, event, data, logical, registered, options);
 }
 
 function _warnMissingReplay(topic, logical) {
@@ -416,7 +419,7 @@ function _warnMissingReplay(topic, logical) {
 }
 
 // Keep extension handling and diagnostics off the common unregistered publish path.
-function _publishReplayCandidate(platform, topic, event, data, logical, registered) {
+function _publishReplayCandidate(platform, topic, event, data, logical, registered, options) {
 	const replay = platform && /** @type {any} */ (platform).replay;
 	if (!replay || typeof replay.publish !== 'function') {
 		// Without a buffer only the missing-extension warning needs an answer,
@@ -430,15 +433,20 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	}
 	if (!registered && !_matchesReplayPattern(logical)) return false;
 	if (/** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
-	return _dispatchReplay(platform, replay, topic, event, data);
+	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
-function _dispatchReplay(platform, replay, topic, event, data) {
+function _dispatchReplay(platform, replay, topic, event, data, options) {
 	// The extension broadcasts through platform.publish internally, so this
 	// is the only place the framework can observe the event for the dev watchdog.
 	_noteTopicPublish(topic);
+	const seq = options?.seq;
 	try {
-		const ret = replay.publish(platform, topic, event, data);
+		// Replay accepts only its own sequence option. Compression, relay and
+		// jitter settings belong to the adapter's direct publish surface.
+		const ret = seq === undefined || seq === false
+			? replay.publish(platform, topic, event, data)
+			: replay.publish(platform, topic, event, data, { seq });
 		if (ret && typeof ret.then === 'function') {
 			ret.catch((err) => {
 				if (_IS_DEV) {
@@ -450,6 +458,8 @@ function _dispatchReplay(platform, replay, topic, event, data) {
 			});
 		}
 	} catch (err) {
+		// A refused sequence must never escape as a separate live publish.
+		if ((seq !== undefined && seq !== false) || err?.code === 'REPLAY_SEQ_MODE' || err?.code === 'REPLAY_SEQ_NOT_INCREASING') throw err;
 		if (_IS_DEV) {
 			console.warn(
 				"[svelte-realtime] replay.publish('" + topic + "') threw synchronously:",
