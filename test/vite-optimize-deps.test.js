@@ -233,7 +233,7 @@ describe('dependency optimization for generated modules', () => {
 
 		it('optimizes the smoothed-entity runtime for a live.smooth export', () => {
 			writeLive("export const game = live.smooth({ topic: 'game', apply: (s) => s });");
-			expect(resolveWith()).toEqual([...DEPS, 'svelte-realtime/smooth', SMOOTH_CHANNEL]);
+			expect(resolveWith()).toEqual([...DEPS, 'svelte-realtime/smooth', SMOOTH_CHANNEL, ADAPTER[0]]);
 		});
 
 		it('optimizes the CRDT runtime for a live.doc, live.map or live.array export', () => {
@@ -289,7 +289,8 @@ describe('dependency optimization for generated modules', () => {
 
 		it('keeps excluded runtime modules out of the list', () => {
 			writeLive("export const game = live.smooth({ topic: 'game', apply: (s) => s });");
-			expect(resolveWith({}, { exclude: [SMOOTH_CHANNEL] })).toEqual([...DEPS, 'svelte-realtime/smooth']);
+			expect(resolveWith({}, { exclude: [SMOOTH_CHANNEL] })).toEqual([...DEPS, 'svelte-realtime/smooth', ADAPTER[0]]);
+			expect(resolveWith({}, { exclude: [ADAPTER[0]] })).toEqual([...DEPS, 'svelte-realtime/smooth', SMOOTH_CHANNEL]);
 			expect(resolveWith({}, { exclude: ['svelte-adapter-uws', 'svelte-realtime/smooth'] })).toEqual(DEPS);
 			expect(resolveWith({}, { noDiscovery: true })).toEqual([]);
 		});
