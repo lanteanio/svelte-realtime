@@ -4678,6 +4678,31 @@ export interface SmoothExport {
 	__smoothAction: any;
 }
 
+/** Update and Yjs state-vector representations accepted by the document coordinator. */
+export type CrdtClusterBytes = Uint8Array | number[];
+
+/** Realtime installs these handlers once on the coordinator at platform.crdt. */
+export interface CrdtClusterHandlers {
+	onUpdate(declKey: string, topic: string, bytes: CrdtClusterBytes): void;
+	/** A typed vector requests a synchronous typed reply, even for an empty vector. */
+	onSyncRequest(declKey: string, topic: string, stateVector: CrdtClusterBytes, fromInstance: string): void;
+	onSyncReply(declKey: string, topic: string, bytes: CrdtClusterBytes): void;
+	/** Check whether a local replica is loaded without encoding its state. */
+	hasTopic(declKey: string, topic: string): boolean;
+}
+
+/** Document coordinator installed as platform.crdt. See docs/crdt-cluster.md. */
+export interface CrdtCluster {
+	/** Request Uint8Array for outgoing updates, vectors and replies. Treat bytes as read-only. */
+	readonly binaryBytes?: boolean;
+	onMessage(handlers: CrdtClusterHandlers): void;
+	relayUpdate(declKey: string, topic: string, bytes: CrdtClusterBytes): void;
+	requestSync(declKey: string, topic: string, stateVector: CrdtClusterBytes): void;
+	sendSyncReply(declKey: string, topic: string, bytes: CrdtClusterBytes, toInstance: string): void;
+	acquirePersist?(topic: string): Promise<boolean>;
+	acquirePersistDetailed?(topic: string): Promise<{ acquired: boolean; fresh: boolean }>;
+}
+
 /**
  * Configuration for `live.doc()` / `live.map()` / `live.array()`.
  * One connection holds at most 128 distinct mounts per document and 1,024

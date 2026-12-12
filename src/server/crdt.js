@@ -467,6 +467,14 @@ function _sameBytes(a, b) {
 	return true;
 }
 
+// Existing coordinators receive plain arrays unless they opt in. A typed
+// vector asks for a typed reply to just that request, including the local
+// synchronous snapshot reads used by the Redis coordinator.
+/** @param {any} coordinator @param {Uint8Array} bytes @param {boolean} [typedRequest] */
+function _clusterBytes(coordinator, bytes, typedRequest = false) {
+	return typedRequest || coordinator.binaryBytes === true ? bytes : _jsonBytes(bytes);
+}
+
 /**
  * Cluster coordinators (`platform.crdt`) whose inbound relay handlers have
  * been wired. One registration per coordinator for the process lifetime: the
@@ -492,6 +500,7 @@ function _ensureCrdtCluster(crdt) {
 	if (!crdt || typeof crdt.onMessage !== 'function' || _crdtClustersWired.has(crdt)) return;
 	_crdtClustersWired.add(crdt);
 	crdt.onMessage({
+		hasTopic: (declKey, topic) => _crdtDecls.get(declKey)?.authority?.has(topic) === true,
 		onUpdate: (declKey, topic, bytes) => {
 			const rec = _crdtDecls.get(declKey);
 			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
@@ -501,9 +510,10 @@ function _ensureCrdtCluster(crdt) {
 		onSyncRequest: (declKey, topic, sv, fromInstance) => {
 			const rec = _crdtDecls.get(declKey);
 			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
-			const diff = rec.authority.diff(topic, Array.isArray(sv) ? sv : null);
+			const typed = sv instanceof Uint8Array;
+			const diff = rec.authority.diff(topic, typed || Array.isArray(sv) ? sv : null);
 			if (diff && diff.length > 0 && typeof crdt.sendSyncReply === 'function') {
-				crdt.sendSyncReply(declKey, topic, Array.from(diff), fromInstance);
+				crdt.sendSyncReply(declKey, topic, _clusterBytes(crdt, diff, typed), fromInstance);
 			}
 		},
 		onSyncReply: (declKey, topic, bytes) => {
@@ -738,7 +748,7 @@ export function _crdtRegister(kind, config) {
 								if (signal.aborted) return false;
 								if (stored && stored.length > 0 && rec.authority.has(topic)) {
 									const added = _mergeAndFanOut(rec, topic, stored, true);
-									if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(rec.key, topic, Array.from(added));
+									if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(rec.key, topic, _clusterBytes(crdt, added));
 								}
 							}
 							// Edits and peer state merged while waiting are part
@@ -1018,7 +1028,7 @@ export function _crdtRegister(kind, config) {
 			if (_crdtSync) {
 				_ensureCrdtCluster(_crdtSync);
 				if (!alreadyHeld && typeof _crdtSync.requestSync === 'function') {
-					_crdtSync.requestSync(rec.key, name, sv === null ? [] : Array.from(sv));
+					_crdtSync.requestSync(rec.key, name, _clusterBytes(_crdtSync, sv ?? _emptyBytes));
 				}
 			}
 			const frameBytes = caps.maxPayloadLength ? ctx.platform.maxPayloadLength : undefined;
@@ -1029,8 +1039,8 @@ export function _crdtRegister(kind, config) {
 				maxUpdateBytes: rec.maxUpdateBytes,
 				maxFrameBytes: Number.isSafeInteger(frameBytes) && frameBytes > 0 ? frameBytes : DEFAULT_DOC_FRAME_BYTES,
 				t: wallEpoch(),
-				diff: diff === null ? [] : Array.from(diff),
-				sv: sv === null ? [] : Array.from(sv)
+				diff: diff === null ? [] : _jsonBytes(diff),
+				sv: sv === null ? [] : _jsonBytes(sv)
 			};
 		} finally {
 			try {
@@ -1129,7 +1139,7 @@ export function _crdtRegister(kind, config) {
 		// so there is no loop; peers echo-suppress our own instance id.
 		const crdt = ctx.platform && ctx.platform.crdt;
 		if (crdt && typeof crdt.relayUpdate === 'function') {
-			crdt.relayUpdate(rec.key, name, Array.from(out));
+			crdt.relayUpdate(rec.key, name, _clusterBytes(crdt, out));
 		}
 	});
 
