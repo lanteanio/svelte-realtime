@@ -87,6 +87,7 @@ const parsed = parseArgs(process.argv.slice(2), {
 if ('help' in parsed) {
 	console.log(`
   Usage: npx svelte-realtime [project-name] [--template minimal|example|demo]
+         npx svelte-realtime --help (-h)
 
   Scaffolds a SvelteKit project with svelte-realtime wired up and ready to go.
 `);

@@ -39,6 +39,26 @@ await import(${JSON.stringify(cli)});`;
 	return { ...result, output: result.stdout + result.stderr };
 }
 
+describe('scaffold option validation', () => {
+	it.each([
+		['--tempalte', ['example-app', '--tempalte', 'minimal']],
+		['--unknown-flag', ['example-app', '--template', 'minimal', '--unknown-flag']],
+		['--version', ['--version']],
+		['-x', ['-x', 'example-app']],
+		['--token', ['example-app', '--token=private-value']],
+		['--verbose', ['example-app', '--template', '--verbose']]
+	])('rejects %s before invoking any external command', (flag, args) => {
+		const result = runCli(process.versions.node, args);
+		expect(result.status).toBe(1);
+		expect(result.stderr).toContain('Unknown option "' + flag + '"');
+		expect(result.stderr).toContain('--template minimal|example|demo');
+		expect(result.stderr).toContain('--help');
+		expect(result.stderr).toContain('-h');
+		expect(result.output).not.toContain('private-value');
+		expect(result.output).not.toContain('EXTERNAL_COMMAND_REACHED');
+	}, PROCESS_TEST_TIMEOUT);
+});
+
 describe('scaffold Node prerequisite', () => {
 	it('keeps dependency resolution behind the Node prerequisite', () => {
 		const entry = parse(readFileSync(new URL(cli), 'utf8'), { sourceType: 'module' });

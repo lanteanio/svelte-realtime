@@ -301,6 +301,12 @@ export function detectAgent(ua) {
 	return 'npm';
 }
 
+/** @param {string} arg */
+function unknownOption(arg) {
+	const name = arg.split('=', 1)[0];
+	return 'Unknown option ' + JSON.stringify(name) + '. Use --template minimal|example|demo or --help (-h).';
+}
+
 /**
  * Parse and validate CLI arguments. Returns an object or an error string.
  * Parses in one pass so that flag values (e.g. --template minimal) are consumed
@@ -324,6 +330,9 @@ export function parseArgs(argv, opts) {
 			const next = argv[i + 1];
 			if (next === undefined || next.startsWith('-')) {
 				if (next === '--help' || next === '-h') return { help: true };
+				if (next && next !== '--' && next !== '--template' && !next.startsWith('--template=')) {
+					return { error: unknownOption(next) + ' --template requires a value.' };
+				}
 				return { error: '--template requires a value: minimal, example, or demo.' };
 			}
 			template = argv[++i];
@@ -344,7 +353,9 @@ export function parseArgs(argv, opts) {
 			continue;
 		}
 
-		if (arg.startsWith('-')) continue;
+		// Some package runners forward their argument separator.
+		if (arg === '--') continue;
+		if (arg.startsWith('-')) return { error: unknownOption(arg) };
 
 		positional.push(arg);
 	}

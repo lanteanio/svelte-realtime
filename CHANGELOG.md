@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The scaffolder reports unknown options and lists the supported flags before creating any files.
 - Client timeout errors show milliseconds below one second and preserve fractional seconds for longer budgets. A multi-call batch can time out after 90 seconds without being mistaken for device sleep.
 - Invalid arguments to `live`, `live.stream`, `live.breaker` and the test environment's `register` now identify the argument and its expected form.
 - `live.validated` rejects an unrecognized schema or missing handler at declaration. Asynchronous validators and malformed legacy results cannot pass unchecked input to a handler or circuit breaker.
