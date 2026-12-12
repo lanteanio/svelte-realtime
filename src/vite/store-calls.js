@@ -15,8 +15,9 @@ import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
  * @param {string} code
  * @param {string} id
  * @param {string} liveDir
+ * @param {string} dir
  */
-export function _guardStoreCalls(code, id, liveDir) {
+export function _guardStoreCalls(code, id, liveDir, dir) {
 	if (!code.includes('$live/') || !code.includes('(')) return null;
 	const file = id.split('?')[0];
 	if (!/\.(?:svelte|[cm]?[jt]sx?)$/.test(file)) return null;
@@ -87,7 +88,7 @@ export function _guardStoreCalls(code, id, liveDir) {
 				if (/\.shared(?:\.[jt]s)?$/.test(path)) continue;
 				if (!sources.has(path)) {
 					const live = _resolveFile(liveDir, path);
-					sources.set(path, live ? _liveSource(_readCached(live)).text : null);
+					sources.set(path, live ? _liveSource(_readCached(live), dir + '/' + path.replace(/\.(?:[jt]s|mjs)$/, '')).text : null);
 				}
 				const text = sources.get(path);
 				if (!text || !['live\\.stream', 'live\\.channel'].some(api => _topicShape(text, name, api) === 'ctx-only')) continue;

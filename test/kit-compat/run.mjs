@@ -341,14 +341,28 @@ async function runFixture() {
 			assert.notEqual(reported, kitRoot, 'Vite kept the working directory spelling ' + reported + ', so this run proves nothing');
 		});
 	}
-	await check('cold WebSocket RPC before any page load', async () => {
+	async function coldRpc() {
 		await connectSocket(origin);
 		const response = await rpc('echo', ['cold-start']);
 		assert.equal(response.ok, true, JSON.stringify(response));
 		assert.deepEqual(response.data, { value: 'cold-start', token: 'fixture-secret', label: 'initial' });
-	});
-
+	}
 	if (probeSsr) {
+		async function renderSsrCounter(expectedCount) {
+			const response = await fetch(origin + '/ssr-counter', { signal: AbortSignal.timeout(15000) });
+			const html = await response.text();
+			assert.equal(response.status, 200, html.slice(0, 1000));
+			const match = /data-ssr-count="([^"]+)"/.exec(html);
+			assert.ok(match, 'The server-rendered stream did not contain the fixture count marker: ' + html.slice(0, 1000));
+			await sameState(Number(match[1]), expectedCount, 'The server-rendered stream count differs from the WebSocket count');
+			const bareMatch = /data-ssr-bare-count="([^"]+)"/.exec(html);
+			assert.ok(bareMatch, 'The server-rendered stream did not contain the bare-import count marker: ' + html.slice(0, 1000));
+			await sameState(Number(bareMatch[1]), expectedCount, 'The bare svelte-realtime SSR import count differs from the WebSocket count');
+		}
+		await check('cold SSR page load before any WebSocket RPC', async () => {
+			await renderSsrCounter(0);
+			await coldRpc();
+		});
 		let ssrClockBefore;
 		await check('Kit 2 renders stream.load across cold SSR dependency optimization', async () => {
 			const metadataFile = path.join(ssrCache, 'deps_ssr', '_metadata.json');
@@ -363,17 +377,6 @@ async function runFixture() {
 				} while (Date.now() < deadline);
 				assert.fail('SSR optimizer did not reach the expected generation: ' + JSON.stringify(state));
 			}
-			async function render(expectedCount) {
-				const response = await fetch(origin + '/ssr-counter', { signal: AbortSignal.timeout(15000) });
-				const html = await response.text();
-				assert.equal(response.status, 200, html.slice(0, 1000));
-				const match = /data-ssr-count="([^"]+)"/.exec(html);
-				assert.ok(match, 'The server-rendered stream did not contain the fixture count marker: ' + html.slice(0, 1000));
-				await sameState(Number(match[1]), expectedCount, 'The server-rendered stream count differs from the WebSocket count');
-				const bareMatch = /data-ssr-bare-count="([^"]+)"/.exec(html);
-				assert.ok(bareMatch, 'The server-rendered stream did not contain the bare-import count marker: ' + html.slice(0, 1000));
-				await sameState(Number(bareMatch[1]), expectedCount, 'The bare svelte-realtime SSR import count differs from the WebSocket count');
-			}
 			const clockBefore = await rpc('clockState');
 			assert.equal(clockBefore.ok, true, JSON.stringify(clockBefore));
 			assert.equal(typeof clockBefore.data.instance, 'string');
@@ -381,7 +384,7 @@ async function runFixture() {
 			const first = await rpc('increment', [3]);
 			assert.equal(first.ok, true, JSON.stringify(first));
 			assert.equal(first.data, 3);
-			await render(3);
+			await renderSsrCounter(3);
 			const before = await optimizerState(state => state.optimized.picocolors);
 			assert.ok(!before.optimized['picocolors/picocolors.js'], 'The late dependency was already optimized');
 			const trigger = await fetch(origin + '/ssr-counter/optimize', { signal: AbortSignal.timeout(15000) });
@@ -397,7 +400,7 @@ async function runFixture() {
 			const second = await freshRpc('increment', result => result.ok, [4]);
 			assert.equal(typeof second.data, 'number', JSON.stringify(second));
 			assert.ok(second.data >= 4, 'Expected post-optimization count >= 4, got ' + JSON.stringify(second));
-			await render(second.data);
+			await renderSsrCounter(second.data);
 		});
 		await check('cron publishes from the current module after SSR optimization', async () => {
 			await connectSocket(origin);
@@ -427,8 +430,9 @@ async function runFixture() {
 				await mkdir(path.join(tempRoot, 'src', 'live'), { recursive: true });
 				await writeFile(path.join(tempRoot, 'package.json'), JSON.stringify({ name: 'kit-compat-bare-opt', type: 'module' }));
 				await writeFile(path.join(tempRoot, 'src', 'live', 'counter.js'), "// realtime-allow-public\nimport { live } from 'svelte-realtime';\nexport const read = live.public(() => 'from-bare-live');\n");
-				await writeFile(path.join(tempRoot, 'src', 'hooks.ws.js'), "export { message, close, unsubscribe, __register as register, __directCall as call } from 'svelte-realtime/server';\n");
+				await writeFile(path.join(tempRoot, 'src', 'hooks.ws.js'), "import { realtime } from 'svelte-realtime/server';\nexport const { init, open, message, close, unsubscribe, shutdown } = realtime();\nexport { __register as register, __directCall as call } from 'svelte-realtime/server';\n");
 				await writeFile(path.join(tempRoot, 'src', 'from-ssr-dep.js'), "export { register, call } from 'ssr-bare-consumer';\n");
+				await writeFile(path.join(tempRoot, 'src', 'from-ssr-late.js'), "import late from 'ssr-late-dep';\nexport const marker = late.marker;\n");
 				const installedRealtime = path.join(tempRoot, 'node_modules', 'svelte-realtime');
 				await cp(path.join(fixture, 'node_modules', 'svelte-realtime'), installedRealtime, { recursive: true });
 				for (const peer of ['svelte-adapter-uws', 'svelte', 'yjs', 'lib0']) {
@@ -444,6 +448,10 @@ async function runFixture() {
 				await mkdir(ssrDep, { recursive: true });
 				await writeFile(path.join(ssrDep, 'package.json'), JSON.stringify({ name: 'ssr-bare-consumer', type: 'module', exports: './index.js' }));
 				await writeFile(path.join(ssrDep, 'index.js'), "export { __register as register, __directCall as call } from 'svelte-realtime';\n");
+				const ssrLateDep = path.join(tempRoot, 'node_modules', 'ssr-late-dep');
+				await mkdir(ssrLateDep, { recursive: true });
+				await writeFile(path.join(ssrLateDep, 'package.json'), JSON.stringify({ name: 'ssr-late-dep', main: './index.js' }));
+				await writeFile(path.join(ssrLateDep, 'index.js'), "module.exports = { marker: 'late-ssr-dep' };\n");
 				// 1. Client optimizer against an installed copy of svelte-realtime.
 				const clientConfig = await resolveConfig({
 					root: tempRoot, configFile: false, logLevel: 'silent',
@@ -455,22 +463,38 @@ async function runFixture() {
 					assert.ok(optimized.optimized[name]?.file, 'Expected client optimizer output for ' + name);
 					await readFile(optimized.optimized[name].file);
 				}
-				// 2. SSR-optimized dependency importing bare svelte-realtime shares the live server registry.
+				// 2. SSR-optimized dependency importing bare svelte-realtime shares the live server registry,
+				//    both at initial optimization and after a late SSR re-optimization.
 				const devServer = await createViteServer({
 					root: tempRoot, configFile: false, logLevel: 'silent',
 					server: { host: '127.0.0.1', port: 0, watch: null },
 					optimizeDeps: { noDiscovery: true },
-					ssr: { noExternal: ['svelte-realtime', 'ssr-bare-consumer'], optimizeDeps: { noDiscovery: false, include: ['ssr-bare-consumer'] } },
+					ssr: { noExternal: ['svelte-realtime', 'ssr-bare-consumer', 'ssr-late-dep'], optimizeDeps: { noDiscovery: false, include: ['ssr-bare-consumer'] } },
 					plugins: [realtimePlugin({ typedImports: false, devtools: false })]
 				});
 				try {
 					await devServer.listen();
 					const hooksMod = await devServer.ssrLoadModule('/src/hooks.ws.js');
 					const ssrDepMod = await devServer.ssrLoadModule('/src/from-ssr-dep.js');
-					assert.ok(devServer.environments?.ssr?.depsOptimizer?.metadata?.optimized?.['ssr-bare-consumer'],
+					const ssrOpt = devServer.environments?.ssr?.depsOptimizer;
+					assert.ok(ssrOpt?.metadata?.optimized?.['ssr-bare-consumer'],
 						'Expected ssr-bare-consumer to be pre-bundled by the SSR optimizer');
 					assert.equal(ssrDepMod.register, hooksMod.register, 'SSR-optimized dependency must share the live server runtime');
 					assert.equal(await ssrDepMod.call('counter/read', [], { user: { id: 'test' } }), 'from-bare-live');
+
+					const lateMod = await devServer.ssrLoadModule('/src/from-ssr-late.js');
+					assert.equal(lateMod.marker, 'late-ssr-dep');
+					const deadline = Date.now() + 15000;
+					while (Date.now() < deadline && !ssrOpt.metadata?.optimized?.['ssr-late-dep']) {
+						await pause(50);
+					}
+					assert.ok(ssrOpt.metadata?.optimized?.['ssr-late-dep'], 'Expected late CJS SSR dependency to trigger SSR optimization');
+					// Force fresh importer evaluation even when the previous module is cached.
+					const afterHooksMod = await devServer.ssrLoadModule('/src/hooks.ws.js');
+					const afterDepMod = await devServer.ssrLoadModule('/src/from-ssr-dep.js?after');
+					assert.equal(afterDepMod.register, afterHooksMod.register, 'SSR-optimized dependency must share the live server runtime after late re-optimization');
+					assert.equal(afterDepMod.register, hooksMod.register, 'Live server runtime must stay a single instance across late SSR re-optimization');
+					assert.equal(await afterDepMod.call('counter/read', [], { user: { id: 'test' } }), 'from-bare-live');
 				} finally {
 					await devServer.close();
 				}
@@ -481,6 +505,8 @@ async function runFixture() {
 		});
 		return;
 	}
+
+	await check('cold WebSocket RPC before any page load', coldRpc);
 
 	if (hmr && adapterMode === 'default') {
 		await check('cron keeps ticking after a hooks-only reload', async () => {

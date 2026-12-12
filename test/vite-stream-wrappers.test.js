@@ -7,7 +7,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { resolve } from 'path';
+import { build } from 'vite';
 import svelteRealtime from '../src/vite.js';
+import { _extractFunctionTimeout, _extractStreamOptions, _liveSource } from '../src/vite/extract-options.js';
 import { _fileCache, _codeCache, _warnedExports } from '../src/vite/source-cache.js';
 import { _generateTypeDeclarations } from '../src/vite/codegen-types.js';
 
@@ -143,9 +145,74 @@ describe('codegen for wrapped streams', () => {
 		['lock', "'key'", "pipe(live.gate(() => true, live.stream('feed', async () => [])))"]
 	])('rejects inline %s around a completed stream before generating a stub', (name, config, stream) => {
 		setup({ 'bad.js': header + 'export const feed = live.public(live.' + name + '(' + config + ', ' + stream + '));\n' });
-		const error = '[REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER]';
-		expect(() => createPlugin().load('\0live:bad', { ssr: false })).toThrow(error);
-		expect(() => _generateTypeDeclarations(liveDir, 'src/live')).toThrow(error);
+		for (const generate of [
+			() => createPlugin().load('\0live:bad', { ssr: false }),
+			() => _generateTypeDeclarations(liveDir, 'src/live')
+		]) {
+			expect(generate).toThrow('[REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER]');
+			expect(generate).toThrow('export feed in src/live/bad');
+		}
+	});
+
+	it.each([
+		"live.deprecate(live.rateLimit(limit, live.stream('f', async () => [])), { use: 'newer' })",
+		"live.validated(schema, live.deprecate(live.channel('f')))",
+		"live.idempotent({}, wrapped satisfies AnyStream)",
+		"live.lock('read', base as AnyStream)",
+		"live.binary(base)",
+		"live.upload(live.gate(allow, wrapped))",
+		"live.multiplayer({ actions: { read: wrapped } })"
+	])('identifies the invalid target and its source file for %s', (expression) => {
+		setup({ 'legacy.ts': header + [
+			"type AnyStream = ReturnType<typeof live.stream>;",
+			"const base = live.stream('alias', async () => []) as AnyStream;",
+			"const wrapped = live.deprecate(base, { use: 'newer' });",
+			"export const feed = " + expression + ";"
+		].join('\n') });
+		const plugin = createPlugin();
+		for (const generate of [
+			() => plugin.transform("import { feed } from '$live/legacy'; feed()", resolve(testRoot, 'src/main.js')),
+			() => plugin.load('\0live:legacy', { ssr: false }),
+			() => plugin.load('\0live:legacy', { ssr: true }),
+			() => plugin.load('\0live:__registry', { ssr: true }),
+			() => _generateTypeDeclarations(liveDir, 'src/live')
+		]) {
+			expect(generate).toThrow('[REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER]');
+			expect(generate).toThrow('export feed in src/live/legacy');
+		}
+	});
+
+	it('builds typed local aliases as stores while keeping a stream loader callable', async () => {
+		const source = header + [
+			"type AnyStream = ReturnType<typeof live.stream>;",
+			"const base = live.stream('alias', async () => [], { merge: 'set', timeout: 9000 }) as AnyStream;",
+			"const gated = live.gate(() => true, base satisfies AnyStream);",
+			"const read = live.stream('other', async () => []).load;",
+			"export const feed = live.breaker({ breaker: cb }, gated);",
+			"export const legacy = live.deprecate(live.stream('old', async () => [], { merge: 'latest' }), { use: 'feed' });",
+			"export const inline = live.public((live.stream('more', async () => []) as AnyStream));",
+			"export const paged = pipe(live.stream((ctx, key) => 'p:' + key, async () => []) satisfies AnyStream, pipe.limit(1));",
+			"export const onDemand = live.lock('read', read);"
+		].join('\n');
+		setup({ 'aliases.ts': source });
+		const { text } = _liveSource(source);
+		expect(_extractStreamOptions(text, 'feed')).toMatchObject({ merge: 'set' });
+		expect(_extractFunctionTimeout(text, 'feed')).toBe(9000);
+		expect(_extractStreamOptions(text, 'legacy')).toMatchObject({ merge: 'latest' });
+		const entry = resolve(testRoot, 'src/main.js');
+		writeFileSync(entry, "export { feed, legacy, inline, paged, onDemand } from '$live/aliases';");
+		const output = await build({
+			root: testRoot, configFile: false, logLevel: 'silent',
+			resolve: { alias: { 'svelte-realtime/client': resolve(import.meta.dirname, '../src/client.js') } },
+			plugins: [svelteRealtime({ devtools: false })],
+			build: { write: false, lib: { entry, formats: ['es'], fileName: 'main' } }
+		});
+		const chunk = [output].flat().flatMap(result => result.output).find(item => item.isEntry);
+		const client = await import('data:text/javascript;base64,' + Buffer.from(chunk.code).toString('base64'));
+		for (const store of [client.feed, client.legacy, client.inline, client.paged('one')]) {
+			expect(store.subscribe).toBeTypeOf('function');
+		}
+		expect(client.onDemand).toBeTypeOf('function');
 	});
 
 	it.each([
@@ -163,6 +230,7 @@ describe('codegen for wrapped streams', () => {
 			const load = () => plugin.load('\0live:bad', { ssr });
 			expect(load).toThrow(error);
 			expect(load).toThrow(name);
+			expect(load).toThrow('in src/live/bad');
 		}
 		expect(() => _generateTypeDeclarations(liveDir, 'src/live')).toThrow(error);
 	});

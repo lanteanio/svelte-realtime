@@ -245,7 +245,8 @@ function excluded(exclude, id) {
  * generated modules or shared hooks import. Vite can skip both during discovery.
  * A svelte-realtime that Vite serves from source (linked outside
  * node_modules) stays served from source: an optimized client next to source
- * modules that import `./client.js` directly would run two client instances.
+ * modules that import shared client runtime modules directly would run two
+ * client instances.
  * Its client modules still import svelte-adapter-uws from node_modules, which
  * Vite discovers when the browser requests them. Vite bundles the app's
  * resolution and hands it to every importer of the same id, so an entry is

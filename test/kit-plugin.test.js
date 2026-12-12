@@ -166,11 +166,16 @@ describe('development server runtime configuration', () => {
 		await p.configResolved({ ...config, ssr: { external: ['svelte-realtime/server'], noExternal: true } });
 		expect(logger.warnOnce).not.toHaveBeenCalled();
 	});
-	it('retains an all-external SSR configuration and leaves builds unchanged', () => {
+	it('retains an all-external SSR configuration, excludes realtime from dev SSR optimizeDeps, and leaves builds unchanged', () => {
 		const p = plugin();
-		const dev = { ssr: { external: true } };
+		const dev = { ssr: { external: true, optimizeDeps: { exclude: ['user-pkg'] } } };
 		p.config(dev, { command: 'serve' });
 		expect(dev.ssr.external).toBe(true);
+		expect(dev.ssr.optimizeDeps.exclude).toEqual(expect.arrayContaining(['user-pkg', 'svelte-realtime', 'svelte-realtime/server']));
+		const envServe = p.configEnvironment('ssr', {}, { command: 'serve' });
+		expect(envServe.optimizeDeps.exclude).toEqual(expect.arrayContaining(['svelte-realtime', 'svelte-realtime/server']));
+		const envBuild = p.configEnvironment('ssr', {}, { command: 'build' });
+		expect(envBuild.optimizeDeps).toBeUndefined();
 		const build = {};
 		p.config(build, { command: 'build' });
 		expect(build).toEqual({});
@@ -214,6 +219,9 @@ describe('development server runtime configuration', () => {
 		const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 		const vite5Path = join(packageRoot, 'test/fixtures/kit2-vite5/node_modules/vite/dist/node/index.js');
 		const engines = [{ label: 'vite6+', resolve: resolveConfig, viteMod: null }];
+		if (process.env.REALTIME_REQUIRE_VITE5 === '1') {
+			expect(existsSync(vite5Path), 'REALTIME_REQUIRE_VITE5=1 requires test/fixtures/kit2-vite5 dependencies to be installed').toBe(true);
+		}
 		if (existsSync(vite5Path)) {
 			const vite5 = await import(pathToFileURL(vite5Path).href);
 			engines.push({ label: 'vite5', resolve: vite5.resolveConfig, viteMod: vite5 });
@@ -255,8 +263,14 @@ describe('development server runtime configuration', () => {
 					}, 'serve');
 					if (engine.label === 'vite5') {
 						expect(resolved.ssr.external, `${engine.label} ${label} merged external`).toEqual([true]);
+						expect(resolved.ssr.optimizeDeps?.exclude, `${engine.label} ${label} ssr optimizeDeps.exclude`).toEqual(
+							expect.arrayContaining(['svelte-realtime', 'svelte-realtime/server'])
+						);
 					} else {
 						expect((resolved.environments?.ssr?.resolve ?? resolved.ssr).external, `${engine.label} ${label} external`).toBe(true);
+						expect(resolved.environments?.ssr?.optimizeDeps?.exclude, `${engine.label} ${label} ssr optimizeDeps.exclude`).toEqual(
+							expect.arrayContaining(['svelte-realtime', 'svelte-realtime/server'])
+						);
 					}
 					expect(customLogger.warnOnce, `${engine.label} ${label}`).toHaveBeenCalledTimes(shouldWarn ? 1 : 0);
 					if (shouldWarn) {

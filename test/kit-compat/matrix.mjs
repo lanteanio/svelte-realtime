@@ -122,7 +122,7 @@ async function main() {
 				assert.equal(report.devtools, !variant.args.includes('--no-devtools'));
 				assert.equal(report.driveCase, variant.driveCase || 'as-invoked');
 				const expected = variant.args.includes('--ssr-optimize')
-					? ['server startup', 'cold WebSocket RPC before any page load', 'Kit 2 renders stream.load across cold SSR dependency optimization', 'cron publishes from the current module after SSR optimization', 'Vite 6+ optimizes bare svelte-realtime for client and SSR-optimized dependencies from an installed copy']
+					? ['server startup', 'cold SSR page load before any WebSocket RPC', 'Kit 2 renders stream.load across cold SSR dependency optimization', 'cron publishes from the current module after SSR optimization', 'Vite 6+ optimizes bare svelte-realtime for client and SSR-optimized dependencies from an installed copy']
 					: [...commonChecks];
 				if (vite === '5' && variant.args.includes('--hmr')) expected.push(
 					'existing cron jobs fire after adding a live file',

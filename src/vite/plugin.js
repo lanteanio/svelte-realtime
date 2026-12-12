@@ -560,7 +560,7 @@ export default function svelteRealtime(options) {
 				const injected = _writeSvelte5Client(code);
 				if (injected !== null) return { code: injected, map: null };
 			}
-			const guarded = _guardStoreCalls(code, id, liveDir);
+			const guarded = _guardStoreCalls(code, id, liveDir, dir);
 			// Co-locate the live registry with the WebSocket hooks module in
 			// dev. svelte-adapter-uws loads src/hooks.ws.* via ssrLoadModule and
 			// binds its `message` handler to whatever `svelte-realtime/server`

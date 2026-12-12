@@ -40,7 +40,7 @@ function fixture() {
 }
 
 // Both checkouts spawn real Git subprocesses. Even isolated from user hooks,
-// 13 spawns take ~1.2 s on idle Windows and several times longer under load.
+// the two checkouts can take several seconds on Windows under load.
 it('keeps the same vetted template after the remote default branch moves', { timeout: 30_000 }, () => {
 	const { root, repository, commit, git } = fixture();
 	const revision = commit('vetted');

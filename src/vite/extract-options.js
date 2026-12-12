@@ -45,7 +45,7 @@ export function _extractFunctionTimeout(source, name) {
 			}
 			return validateFunctionTimeout(Number(raw.replaceAll('_', '')));
 		}
-		if (/^live\.(?:public|validated|lock|idempotent|rateLimit|volatile|breaker|scoped|gate)$/.test(call.callee)) {
+		if (/^live\.(?:public|validated|lock|idempotent|rateLimit|volatile|breaker|scoped|gate|deprecate)$/.test(call.callee)) {
 			for (const arg of args) {
 				const timeout = read(arg, depth + 1);
 				if (timeout !== undefined) return timeout;
@@ -1415,8 +1415,8 @@ export function _extractBraceContent(str) {
 
 // - Stream wrappers -----------------------------------------------------------
 //
-// `live.public`, `live.gate`, `live.scoped`, `live.breaker` and `pipe` keep a
-// wrapped stream a stream: the server answers it only to a subscribe, and
+// `live.public`, `live.gate`, `live.scoped`, `live.breaker`, `live.deprecate`
+// and `pipe` preserve a stream: the server answers it only to a subscribe, and
 // runtime metadata preserves derived, aggregate, flag and channel behavior.
 // Codegen reads declarations as `export const name = live.<stream kind>(...)`,
 // so a wrapped stream is read as the stream it wraps.
@@ -1428,13 +1428,15 @@ const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|validated|rateLim
 const _RPC_WRAPPER_KINDS = new Set(['validated', 'rateLimit', 'idempotent', 'lock']);
 
 /**
+ * Recovery for incomplete source while editing, when parsing fails.
  * The ranges to blank so each wrapped stream declaration
  * (`live.public`, `live.gate`, `live.scoped`, `live.breaker`, `pipe`, in any
  * nesting) reads as the underlying `live.<stream kind>(...)`.
  * @param {string} scan - the source with non-code declarations hidden
+ * @param {string} [file]
  * @returns {{ cuts: Array<[number, number]>, publicMarked: boolean }}
  */
-function _streamWrapperCuts(scan) {
+function _streamWrapperCuts(scan, file) {
 	/** @type {Array<[number, number]>} */
 	const all = [];
 	let publicMarked = false;
@@ -1496,7 +1498,7 @@ function _streamWrapperCuts(scan) {
 				if (scan[close] === ')' && _skipBlank(scan, close + 1) === cuts.at(-1)?.[0]) {
 					throw new Error(realtimeErrorMessage(
 						REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
-						' (live.' + rpcWrapper + '(), export ' + m[1] + ')'
+						' (live.' + rpcWrapper + '(), export ' + m[1] + (file ? ' in ' + file : '') + ')'
 					));
 				}
 			}
@@ -1528,7 +1530,8 @@ function _applyCuts(s, cuts) {
 
 const _HANDLER_FIRST = new Set(['live', 'pipe', 'public', 'volatile', 'deprecate']);
 const _HANDLER_SECOND = new Set(['gate', 'scoped', 'breaker', ..._RPC_WRAPPER_KINDS]);
-const _COMPLETED_DECLARATIONS = new Set(['stream', 'channel', 'derived', 'aggregate', 'flag', 'room', 'multiplayer', 'doc', 'map', 'array', 'smooth']);
+const _STREAM_KINDS = new Set(['stream', 'channel', 'derived', 'aggregate', 'flag']);
+const _COMPLETED_DECLARATIONS = new Set([..._STREAM_KINDS, 'room', 'multiplayer', 'doc', 'map', 'array', 'smooth']);
 const _TRANSPARENT_SYNTAX = new Set(['ParenthesizedExpression', 'TSAsExpression', 'TSTypeAssertion', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSInstantiationExpression']);
 
 /** @param {any} node */
@@ -1546,15 +1549,29 @@ function _inlineLiveCallName(call) {
 	return callee.property?.type === 'Identifier' ? callee.property.name : null;
 }
 
-/** @param {any} expression */
-function _unwrapInlineHandler(expression) {
+/**
+ * Follow only direct calls and module-local constants. Property reads
+ * (including a stream's .load), callback bodies and mutable bindings may
+ * produce ordinary RPC handlers and are intentionally left alone.
+ * @param {any} expression
+ * @param {Map<string, any>} bindings
+ * @param {string[]} [wrappers]
+ */
+function _unwrapInlineHandler(expression, bindings, wrappers) {
 	let call = _unwrapTypedExpression(expression);
+	let remaining = bindings.size;
 	for (;;) {
+		// A longer chain would repeat a binding (cyclic aliases).
+		if (call?.type === 'Identifier' && remaining-- > 0 && bindings.has(call.name)) {
+			call = _unwrapTypedExpression(bindings.get(call.name));
+			continue;
+		}
 		const name = _inlineLiveCallName(call);
 		if (name === null) return call;
 		if (_HANDLER_FIRST.has(name)) call = _unwrapTypedExpression(call.arguments[0]);
 		else if (_HANDLER_SECOND.has(name)) call = _unwrapTypedExpression(call.arguments[1]);
 		else return call;
+		wrappers?.push(name);
 	}
 }
 
@@ -1577,31 +1594,56 @@ function _inlineObjectProperties(expression) {
 	return properties;
 }
 
-/** @param {string} source */
-function _inspectExports(source) {
-	// Most live modules have none of these declarations. Parse only the
-	// ones that may need object members or typed callback boundaries.
-	if (!source.includes('default') && !/\blive\s*\.\s*(?:binary|upload|room|multiplayer)\b/.test(source)) return false;
+/** @typedef {{ from: number, to: number, start: number, end: number }} StreamEdit */
+
+/**
+ * Use the same parse for wrapper, transport and default-export checks.
+ * Skip parsing plain streams and modules containing only ordinary RPCs.
+ * @param {string} source
+ * @param {string} [file]
+ */
+function _inspectExports(source, file) {
+	const wrapped = /\b(?:live\s*\.\s*(?:public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|pipe)\b/.test(source)
+		&& /\blive\s*\.\s*(?:stream|derived|channel|aggregate|flag|doc|map|array|smooth)\b/.test(source);
+	if (!wrapped && !source.includes('default') && !/\blive\s*\.\s*(?:binary|upload|room|multiplayer)\b/.test(source)) return;
 	let body;
-	try { body = parse(source, { sourceType: 'module', attachComment: false, plugins: ['typescript', 'decorators-legacy'] }).program.body; }
-	catch { return false; } // The compiler or runtime owns syntax it cannot inspect.
+	try {
+		body = parse(source, {
+			sourceType: 'module', attachComment: false, createParenthesizedExpressions: true,
+			plugins: ['typescript', 'decorators-legacy']
+		}).program.body;
+	} catch { return null; }
+	/** @type {Map<string, any>} */
+	const bindings = new Map();
+	for (const statement of body) {
+		const declaration = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
+		if (declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') continue;
+		for (const { id, init } of declaration.declarations) {
+			if (id.type === 'Identifier' && init) bindings.set(id.name, init);
+		}
+	}
+	const inFile = file ? ' in ' + file : '';
+	/** @type {StreamEdit[]} */
+	const edits = [];
+	let publicMarked = false;
 	/** @param {any} node @param {string} where */
 	const assertTarget = (node, where) => {
-		const target = _inlineLiveCallName(_unwrapInlineHandler(node));
+		const target = _inlineLiveCallName(_unwrapInlineHandler(node, bindings));
 		if (target !== null && _COMPLETED_DECLARATIONS.has(target)) {
-			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + ')'));
+			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + inFile + ')'));
 		}
 	};
 	/** @param {any} node @param {string} where */
 	const assertLoaderTransport = (node, where) => {
-		const transport = _inlineLiveCallName(_unwrapInlineHandler(node));
+		const transport = _inlineLiveCallName(_unwrapInlineHandler(node, bindings));
 		if (transport === 'binary' || transport === 'upload') {
-			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + ')'));
+			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + inFile + ')'));
 		}
 	};
 	let hasDefault = false;
 	for (const statement of body) {
-		if (statement.type === 'ExportDefaultDeclaration' && statement.declaration.type !== 'TSInterfaceDeclaration') hasDefault = true;
+		// Babel also returns TSInterfaceDeclaration here for a type-only default.
+		if (statement.type === 'ExportDefaultDeclaration' && /** @type {string} */ (statement.declaration.type) !== 'TSInterfaceDeclaration') hasDefault = true;
 		if (statement.type === 'ExportNamedDeclaration' && statement.exportKind !== 'type') {
 			for (const spec of statement.specifiers) {
 				if (spec.type === 'ExportSpecifier' && spec.exportKind === 'type') continue;
@@ -1611,8 +1653,20 @@ function _inspectExports(source) {
 		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
 		for (const { id, init } of statement.declaration.declarations) {
 			if (id.type !== 'Identifier') continue;
-			const call = _unwrapInlineHandler(init);
+			/** @type {string[]} */
+			const wrappers = [];
+			const call = _unwrapInlineHandler(init, bindings, wrappers);
 			const kind = _inlineLiveCallName(call);
+			if (kind && _COMPLETED_DECLARATIONS.has(kind)) {
+				const rpc = wrappers.findLast(name => _RPC_WRAPPER_KINDS.has(name));
+				if (rpc) throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
+					' (live.' + rpc + '(), export ' + id.name + inFile + ')'));
+				if (wrappers.length && _STREAM_KINDS.has(kind) && !wrappers.includes('live') && !wrappers.includes('volatile')
+					&& init?.start != null && init.end != null) {
+					if (wrappers.includes('public')) publicMarked = true;
+					edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
+				}
+			}
 			if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + id.name);
 			else if (kind === 'stream' || kind === 'derived') assertLoaderTransport(call.arguments[1], 'live.' + kind + '() loader, export ' + id.name);
 			else if (kind === 'room' || kind === 'multiplayer') {
@@ -1625,7 +1679,20 @@ function _inspectExports(source) {
 			}
 		}
 	}
-	return hasDefault;
+	return { hasDefault, edits, publicMarked };
+}
+
+// Copy the same underlying declaration into both views, preserving matching
+// offsets even when the initializer is only a short alias of a long call.
+/** @param {string} source @param {StreamEdit[]} edits */
+function _applyStreamEdits(source, edits) {
+	let result = '';
+	let last = 0;
+	for (const edit of edits) {
+		result += source.slice(last, edit.from) + source.slice(edit.start, edit.end);
+		last = edit.to;
+	}
+	return result + source.slice(last);
 }
 
 // - Live source ---------------------------------------------------------------
@@ -1639,8 +1706,8 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  *   only to find declarations and read their names.
  * - `text`: the source as written. Values, options, topics and types are read
  *   from it, at the offsets found in `scan` (see `_locate`).
- * In both, a stream wrapped in `live.public` / `live.gate` / `live.scoped` reads
- * as the stream it wraps. `publicMarked` says whether the module exports a
+ * In both, supported wrappers around inline streams and local constants
+ * read as the stream they wrap. `publicMarked` says whether the module exports a
  * `live.public(...)`, wrapped stream or not, which suppresses the missing-guard
  * warning.
  * @param {string} source
@@ -1648,15 +1715,25 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  * @returns {{ scan: string, text: string, publicMarked: boolean, hasDefault: boolean }}
  */
 export function _liveSource(source, file) {
-	const hasDefault = _inspectExports(source);
+	const inspected = _inspectExports(source, file);
+	const hasDefault = inspected?.hasDefault ?? false;
 	if (hasDefault && file && !_warnedExports.has('default\0' + file)) {
 		_warnedExports.add('default\0' + file);
 		console.warn(`[svelte-realtime] ${file} has a default export that is unavailable through $live. Use a named export such as export const feed = live.stream(...) and import { feed } instead.`);
 	}
 	const hidden = _hideNonCodeExports(source, file);
-	const { cuts, publicMarked } = _streamWrapperCuts(hidden);
-	const scan = _applyCuts(hidden, cuts);
-	const text = _applyCuts(source, cuts);
+	let scan = hidden;
+	let text = source;
+	let publicMarked = inspected?.publicMarked ?? false;
+	if (inspected === null) {
+		const recovery = _streamWrapperCuts(hidden, file);
+		publicMarked = recovery.publicMarked;
+		scan = _applyCuts(hidden, recovery.cuts);
+		text = _applyCuts(source, recovery.cuts);
+	} else if (inspected?.edits.length) {
+		scan = _applyStreamEdits(hidden, inspected.edits);
+		text = _applyStreamEdits(source, inspected.edits);
+	}
 	_rememberScan(text, scan);
 	return { scan, text, hasDefault, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(hidden) };
 }

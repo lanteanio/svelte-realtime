@@ -141,6 +141,10 @@ jobs:
       - run: npm ci --install-links --prefix test/fixtures/kit2
       - run: npm ci --install-links --prefix test/fixtures/kit2-vite5
       - run: npm ci --install-links --prefix test/fixtures/kit3
+      - name: Run Vite 5 plugin unit checks
+        env:
+          REALTIME_REQUIRE_VITE5: '1'
+        run: npx vitest run test/kit-plugin.test.js
       - run: npm run test:kit
       - run: npm run test:scaffold
       - name: Exercise the SvelteKit 3 manual counter in a fresh app
