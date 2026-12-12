@@ -155,8 +155,7 @@ Continue only after the last command prints `preflight OK`. A failure stops at t
 
 The example uses `svelte-adapter-uws`. Use one active adapter per app and import its matching Vite plugin. See the [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter) for [configuration](https://svelte-realtime.dev/docs/ecosystem/adapter/config), the [platform API](https://svelte-realtime.dev/docs/ecosystem/adapter/platform) and [plugin contracts](https://svelte-realtime.dev/docs/ecosystem/adapter/plugins).
 
-Current `sv` projects pass SvelteKit options directly in `vite.config.ts`.
-Keep the adapter and both realtime plugins in that one file:
+**SvelteKit 3** requires adapter configuration in `sveltekit({ ... })`. **SvelteKit 2.62 and later 2.x versions** also support this layout. Keep the adapter and both Vite plugins in `vite.config.ts` or `vite.config.js`.
 
 ```ts
 // vite.config.ts
@@ -177,9 +176,9 @@ export default defineConfig({
 });
 ```
 
-Do not add a second `svelte.config.js` to a current `sv` project: the direct `sveltekit({ ... })` configuration takes precedence, so the sidecar adapter can look configured while producing no runnable server.
+When switching to this layout, move `kit.adapter` to the top-level `adapter` option shown above. Migrate your other settings and remove `svelte.config.js` or `svelte.config.ts`. SvelteKit 3 stops with `config_file_unsupported` if either file remains. SvelteKit 2.62 and later 2.x versions warn and ignore the file when you pass options to `sveltekit()`.
 
-SvelteKit 2 takes no options in `sveltekit()`. Keep the adapter in `svelte.config.js` and add the two plugins to `vite.config.js`:
+**SvelteKit 2 before 2.62** requires the two-file layout below. You can keep it on later 2.x versions too. Set the adapter in `svelte.config.js` and call `sveltekit()` without arguments in `vite.config.js`.
 
 ```js
 // svelte.config.js

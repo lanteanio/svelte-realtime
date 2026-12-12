@@ -80,6 +80,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Production builds on SvelteKit 2 before 2.62 now recognize the adapter in `svelte.config.js`. The manual setup guide shows when to move the adapter into Vite and how to avoid `config_file_unsupported` on SvelteKit 3.
+
 - Stream rows with a `reqId` property are delivered normally. Only an unnumbered replay terminator ends replay.
 
 - The room examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.

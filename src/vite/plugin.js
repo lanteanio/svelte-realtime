@@ -307,7 +307,7 @@ export default function svelteRealtime(options) {
 		enforce: 'pre',
 
 		configResolved(config) {
-			const selected = activeAdapter(config.plugins ?? [], config.command === 'build');
+			const selected = activeAdapter(config.plugins ?? [], config.command === 'build', { define: config.define });
 			if (selected && selected !== (alternate ?? 'svelte-adapter-uws')) {
 				throw new Error('[svelte-realtime] The active adapter changed during Vite configuration. Configure the matching adapter plugin beside realtime().');
 			}
@@ -600,7 +600,7 @@ export default function svelteRealtime(options) {
 			const plugins = /** @type {any[]} */ (config.plugins ?? []).flat(Infinity);
 			/** @param {any[]} entries */
 			const configure = (entries) => {
-				const selected = activeAdapter(entries, command === 'build');
+				const selected = activeAdapter(entries, command === 'build', { pending: true });
 				alternate = selected && selected !== 'svelte-adapter-uws' ? selected : undefined;
 				// The root SvelteKit and svelte-adapter-uws use: the configured one
 				// or the working directory, as the user spelled it.

@@ -5,13 +5,23 @@ const providers = new Map([
 	['adapter-bunserve', 'svelte-adapter-bunserve']
 ]);
 
+/** @param {unknown} value */
+function legacyAdapterName(value) {
+	if (typeof value !== 'string') return;
+	try {
+		const name = JSON.parse(value);
+		if (typeof name === 'string') return name;
+	} catch { /* Invalid definitions count as a missing adapter. */ }
+}
+
 /**
  * Use the active configuration. Installed packages are irrelevant to selection.
- * The Kit 2 plugin exposes the full config and Kit 3 exposes the Kit options.
+ * Kit 2.62+ exposes the full config and Kit 3 exposes the Kit options.
  * @param {any[]} plugins
  * @param {boolean} building
+ * @param {{ pending?: boolean, define?: Record<string, unknown> }} [config]
  */
-export function activeAdapter(plugins, building) {
+export function activeAdapter(plugins, building, { pending = false, define } = {}) {
 	const active = new Set();
 	let kit = false;
 	let adapterPlugin = false;
@@ -21,7 +31,13 @@ export function activeAdapter(plugins, building) {
 			if (kit) throw new Error('[svelte-realtime] Expected exactly one active SvelteKit adapter configuration.');
 			kit = true;
 			const options = plugin.api?.options;
-			const name = (options?.kit ?? options)?.adapter?.name;
+			// Earlier Kit 2 releases expose the adapter only as a build define.
+			// Their config hook can run after ours, so select aliases using the
+			// adapter plugin first and verify against Kit in configResolved.
+			if (!options && (pending || !building)) continue;
+			const name = options
+				? (options.kit ?? options).adapter?.name
+				: legacyAdapterName(define?.__SVELTEKIT_ADAPTER_NAME__);
 			const provider = providers.get(name);
 			if (provider) active.add(provider);
 			else if (building) throw new Error('[svelte-realtime] Expected exactly one supported SvelteKit adapter. Received ' +

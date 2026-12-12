@@ -291,9 +291,8 @@ export function renderFirstRunTranscript({ name = 'my-app', agent = 'npm' } = {}
 }
 
 /**
- * Current sv projects pass SvelteKit options directly in vite.config.ts. A
- * sidecar svelte.config.js is ignored in that shape, so generate one
- * consolidated source of truth.
+ * Current sv projects pass SvelteKit options directly in vite.config.ts.
+ * Kit 3 rejects a separate svelte.config.js.
  */
 export function renderViteConfig() {
 	return `import adapter from 'svelte-adapter-uws';

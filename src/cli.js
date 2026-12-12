@@ -206,10 +206,8 @@ if (template !== 'demo') {
 
 	p.log.step('Configuring svelte-realtime');
 
-	// sv currently writes the SvelteKit options directly into vite.config.ts.
-	// Keeping a second sidecar makes the adapter setting look configured while
-	// SvelteKit ignores it, so remove any generated sidecar before writing the
-	// consolidated configuration.
+	// Kit 3 rejects svelte.config.js. Kit 2.62+ ignores it when the
+	// configuration is passed directly to sveltekit() in vite.config.ts.
 	rmSync(join(dest, 'svelte.config.js'), { force: true });
 	writeFileSync(join(dest, 'vite.config.ts'), renderViteConfig());
 
