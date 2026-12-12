@@ -1089,6 +1089,30 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {boolean} Whether more pages are available */
 	let _hasMore = false;
 
+	// A gap can clear pagination without replacing the rows. Resuming
+	// history can also change the controls without publishing a value.
+	// All four fields share one lazy retain. It participates in stream
+	// and dynamic cache lifetimes without subscribing to each row update.
+	function retainOnly() {}
+	let controls;
+	/** @param {() => any} read */
+	function _control(read) {
+		const retain = controls ??= writable(null, () => stream.subscribe(retainOnly));
+		return _withCurrent(writable(read(), () => retain.subscribe(retainOnly)), read);
+	}
+	/** @type {ReturnType<typeof _control> | undefined} */
+	let moreControl, cursorControl, undoControl, redoControl;
+	let cursorVersion = 0;
+
+	/** @param {boolean} more @param {any} cursor */
+	function _setPage(more, cursor) {
+		const changed = !Object.is(_cursor, cursor);
+		_hasMore = more;
+		_cursor = cursor;
+		moreControl?.set(more);
+		if (changed) cursorControl?.set(++cursorVersion);
+	}
+
 	/** @type {boolean} Whether a loadMore request is in flight */
 	let _loadingMore = false;
 
@@ -1154,6 +1178,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _historyPaused = false;
 	/** @type {number} Maximum history entries */
 	let _historyMax = 50;
+
+	const canUndo = () => _historyEnabled && _historyIndex > 0;
+	const canRedo = () => _historyEnabled && _historyIndex < _history.length - 1;
+	/** @param {number} index */
+	function _setHistoryIndex(index) {
+		_historyIndex = index;
+		undoControl?.set(canUndo());
+		redoControl?.set(canRedo());
+	}
 
 	/** @type {ReturnType<typeof setTimeout> | null} Reconnect debounce timer */
 	let _reconnectTimer = null;
@@ -1281,7 +1314,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// Skip history for large arrays (> 200 items) to avoid excessive memory
 		if (Array.isArray(currentValue) && currentValue.length > 200) return;
 		// Discard any redo entries after the current position
-		if (_historyIndex < _history.length - 1) {
+		const hadRedo = _historyIndex < _history.length - 1;
+		if (hadRedo) {
 			_history.length = _historyIndex + 1;
 		}
 		// Snapshot must be a copy since _applyMerge mutates currentValue in place
@@ -1290,7 +1324,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_history.length > _historyMax) {
 			_history.shift();
 		}
-		_historyIndex = _history.length - 1;
+		// Appending at the tip of an undoable history leaves both controls
+		// unchanged, including when a full stack drops its oldest entry.
+		if (hadRedo || _historyIndex <= 0) _setHistoryIndex(_history.length - 1);
+		else _historyIndex = _history.length - 1;
 	}
 
 	/**
@@ -2634,11 +2671,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 				if (response.delta === true || response.replay === true) {
 					// A gap-fill does not replace the retained pagination position.
-					if (response.hasMore !== undefined) _hasMore = response.hasMore;
-					if (response.cursor !== undefined || response.hasMore !== undefined) _cursor = response.cursor ?? null;
+					if (response.cursor !== undefined || response.hasMore !== undefined) {
+						_setPage(response.hasMore === undefined ? _hasMore : response.hasMore, response.cursor ?? null);
+					}
 				} else {
-					_hasMore = response.hasMore ?? false;
-					_cursor = response.cursor ?? null;
+					_setPage(response.hasMore ?? false, response.cursor ?? null);
 				}
 				if (response.schemaVersion !== undefined) _schemaVersion = response.schemaVersion;
 
@@ -2790,8 +2827,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
-		_cursor = null;
-		_hasMore = false;
+		_setPage(false, null);
 	}
 
 	/**
@@ -2818,7 +2854,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_presenceSeeded.clear();
 		_cursorOrder.clear();
 		_history = [];
-		_historyIndex = -1;
+		_setHistoryIndex(-1);
 		_reconnectAttempts = 0;
 		_resnapshotOwed = false;
 		_lastSeq = null;
@@ -2826,8 +2862,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
 		_schemaVersion = initialSchemaVersion;
-		_cursor = null;
-		_hasMore = false;
+		_setPage(false, null);
 		_loadingMore = false;
 		_downAt = null;
 		_graceStartAt = null;
@@ -3020,7 +3055,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_devtoolsStreamError(path, _error);
 	}
 
-	return _withCurrent({
+	const stream = _withCurrent({
 		// Stamped metadata so test-affordances like `subscribeAt`
 		// (`svelte-realtime/testing/client`) can construct a parallel store
 		// at a chosen schemaVersion without needing the user to pass the
@@ -3157,7 +3192,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// Acquire the unsubscribe handle before calling application code.
 			let initialValue;
 			let notify = value => { initialValue = value; };
-			let unsub = store.subscribe(value => notify(value));
+			let unsub = fn === retainOnly ? retainOnly : store.subscribe(value => notify(value));
 			notify = fn;
 			try {
 				fn(initialValue);
@@ -3549,8 +3584,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								if (!manual.active || !manual.hasLive) _replaceManualSnapshot();
 							} else _replaceManualSnapshot();
 						}
-						_hasMore = response.hasMore ?? false;
-						_cursor = response.cursor ?? null;
+						_setPage(response.hasMore ?? false, response.cursor ?? null);
 
 						// Queue mode: currentValue is a display overlay recomputed
 						// from _serverValue on every queue transition, so a page
@@ -3622,11 +3656,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {boolean}
 		 */
 		get hasMore() {
-			return _hasMore;
+			return (moreControl ??= _control(() => _hasMore)).current;
 		},
 
 		/** The opaque cursor supplied for the next page, or null if none was supplied. */
 		get cursor() {
+			// A detached Svelte bridge may cache its last value across a reset.
+			// Keep the opaque cursor only in the stream session.
+			void (cursorControl ??= _control(() => cursorVersion)).current;
 			return _cursor;
 		},
 
@@ -3681,7 +3718,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (_history.length === 0 && currentValue !== undefined) {
 				const snapshot = Array.isArray(currentValue) ? [...currentValue] : currentValue;
 				_history.push(snapshot);
-				_historyIndex = 0;
+				_setHistoryIndex(0);
 			}
 		},
 
@@ -3696,12 +3733,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_history.length === 0 && currentValue !== undefined) {
 					const snapshot = Array.isArray(currentValue) ? [...currentValue] : currentValue;
 					_history.push(snapshot);
-					_historyIndex = 0;
+					_setHistoryIndex(0);
 				}
 				return;
 			}
 			if (_historyIndex <= 0) return;
-			_historyIndex--;
+			_setHistoryIndex(_historyIndex - 1);
 			_replaceManualSnapshot();
 			currentValue = Array.isArray(_history[_historyIndex])
 				? [..._history[_historyIndex]]
@@ -3721,12 +3758,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_history.length === 0 && currentValue !== undefined) {
 					const snapshot = Array.isArray(currentValue) ? [...currentValue] : currentValue;
 					_history.push(snapshot);
-					_historyIndex = 0;
+					_setHistoryIndex(0);
 				}
 				return;
 			}
 			if (_historyIndex >= _history.length - 1) return;
-			_historyIndex++;
+			_setHistoryIndex(_historyIndex + 1);
 			_replaceManualSnapshot();
 			currentValue = Array.isArray(_history[_historyIndex])
 				? [..._history[_historyIndex]]
@@ -3740,7 +3777,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {boolean}
 		 */
 		get canUndo() {
-			return _historyEnabled && _historyIndex > 0;
+			return (undoControl ??= _control(canUndo)).current;
 		},
 
 		/**
@@ -3748,7 +3785,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {boolean}
 		 */
 		get canRedo() {
-			return _historyEnabled && _historyIndex < _history.length - 1;
+			return (redoControl ??= _control(canRedo)).current;
 		},
 
 		/**
@@ -3938,4 +3975,5 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			);
 		}
 	}, () => currentValue, () => currentVersion);
+	return stream;
 }
