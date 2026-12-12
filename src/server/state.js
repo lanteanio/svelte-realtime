@@ -233,10 +233,10 @@ export const _rateLimits = new Map();
 /** @type {Map<string, { schedule: number[], fn: Function, topic: string, lastSlot: number }>} */
 export const cronRegistry = new Map();
 
-/** @type {Map<string, { sources: string[], fn: Function, topic: string, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
+/** @type {Map<string, { id: string, sources: string[], fn: Function, topic: string, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
 export const derivedRegistry = new Map();
 
-/** @type {Map<string, { sources: string[], fn: Function, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
+/** @type {Map<string, { id: string, sources: string[], fn: Function, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
 export const effectRegistry = new Map();
 
 /** @type {Map<string, { source: string, reducers: any, topic: string, state: any, snapshot: Function | null, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
@@ -332,7 +332,7 @@ export const state = {
 	/**
 	 * Global handler for server-side errors (cron, effects, derived, webhook
 	 * delivery, dispatch). Set via onError(); null until configured.
-	 * @type {((path: string, error: unknown) => void) | null}
+	 * @type {import('../server.d.ts').ServerErrorHandler | null}
 	 */
 	serverErrorHandler: null,
 

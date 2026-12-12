@@ -1266,9 +1266,22 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 }
 
 /**
+ * The registered export path is shared across all instances. Never use a
+ * resolved topic, event, or subscriber context to identify a failure.
+ * @param {'derived' | 'effect'} kind
+ * @param {unknown} err
+ * @param {string} path
+ */
+function _reportReactiveError(kind, err, path) {
+	if (state.serverErrorHandler) {
+		try { state.serverErrorHandler(kind, err, { kind, path }); } catch {}
+	}
+}
+
+/**
  * Recompute a derived stream and publish the result.
  * For dynamic instances, entry.args holds the runtime args and a ctx is built from the platform.
- * @param {{ fn: Function, topic: string, snapshotEvent: string, args?: any[] }} entry
+ * @param {{ id: string, fn: Function, topic: string, snapshotEvent: string, args?: any[] }} entry
  * @param {import('svelte-adapter-uws').Platform} platform
  */
 async function _recomputeDerived(entry, platform) {
@@ -1326,9 +1339,7 @@ async function _recomputeDerived(entry, platform) {
 		if (wire !== REDACT_DROP) _platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
 	} catch (err) {
 		outcome = 'error';
-		if (state.serverErrorHandler) {
-			try { state.serverErrorHandler('derived', err); } catch {}
-		}
+		_reportReactiveError('derived', err, entry.id);
 		emitOperationalEvent({
 			source: 'svelte-realtime',
 			component: 'server.reactive',
@@ -1620,6 +1631,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 	}
 
 	const instance = {
+		id: entry.id,
 		fn: entry.fn,
 		args,
 		topic: resolvedTopic,
@@ -1704,15 +1716,16 @@ export function _deactivateDynamicDerived(fn, resolvedTopic, ctx) {
  */
 function _effectLane(entry) {
 	const limits = entry.limits || { maxConcurrent: EFFECT_MAX_CONCURRENT, maxQueued: EFFECT_MAX_QUEUED, timeoutMs: EFFECT_TIMEOUT_MS };
+	const id = entry.id || 'unknown';
 	// The lane calls the handler directly and reports a throw or a rejection
 	// through onError, so an effect call costs no wrapper and no extra promise.
 	const lane = _createLane('effect', limits, (event, data, platform) => entry.fn(event, data, platform), {
-		onError: _reportEffectFailure,
+		onError: err => _reportEffectFailure(err, id),
 		onReject: _effectRejected,
 		onOverflowEnded: _effectOverflowEnded,
 		onTimeout: _effectTimedOut
 	});
-	lane.id = entry.id || 'unknown';
+	lane.id = id;
 	return entry.lane = lane;
 }
 
@@ -1738,9 +1751,7 @@ function _effectRejected(lane) {
 	const err = new LiveError('OVERLOADED',
 		"live.effect '" + lane.id + "' is at its limit (maxConcurrent " + lane.maxConcurrent + ', maxQueued ' + lane.maxQueued +
 		'); calls for new publishes are skipped until its queue has room.');
-	if (state.serverErrorHandler) {
-		try { state.serverErrorHandler('effect', err); } catch {}
-	}
+	_reportReactiveError('effect', err, lane.id);
 	emitOperationalEvent({
 		source: 'svelte-realtime',
 		component: 'server.reactive',
@@ -1761,9 +1772,7 @@ function _effectRejected(lane) {
 function _effectTimedOut(lane, released) {
 	const err = new LiveError('TIMEOUT',
 		"live.effect '" + lane.id + "' calls did not settle within timeoutMs " + lane.timeoutMs + '; their slots were released.');
-	if (state.serverErrorHandler) {
-		try { state.serverErrorHandler('effect', err); } catch {}
-	}
+	_reportReactiveError('effect', err, lane.id);
 	emitOperationalEvent({
 		source: 'svelte-realtime',
 		component: 'server.reactive',
@@ -1788,11 +1797,9 @@ function _effectOverflowEnded(lane, rejected) {
 	});
 }
 
-/** @param {unknown} err */
-function _reportEffectFailure(err) {
-	if (state.serverErrorHandler) {
-		try { state.serverErrorHandler('effect', err); } catch {}
-	}
+/** @param {unknown} err @param {string} path */
+function _reportEffectFailure(err, path) {
+	_reportReactiveError('effect', err, path);
 	emitOperationalEvent({
 		source: 'svelte-realtime',
 		component: 'server.reactive',

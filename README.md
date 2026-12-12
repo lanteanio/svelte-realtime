@@ -5057,7 +5057,7 @@ export const message = createMessage({
 
 ### Standalone onError
 
-For errors in cron jobs, effects, derived streams, and `live.smooth()` callbacks that throw inside the tick, use the standalone `onError` function (a smooth failure passes the topic name and the adapter's `SmoothDrainError`, whose `cause` is the thrown value, after the tick has delivered its `partial` output):
+Use the standalone `onError` function for cron jobs, effects, derived streams and `live.smooth()` tick callbacks. For an effect or derived recomputation, the first argument stays `'effect'` or `'derived'`. An optional third argument, `{ kind, path }`, identifies the registered export, such as `dashboard/stats`. Every dynamic instance shares this path. A smooth failure passes the topic name and the adapter's `SmoothDrainError`, whose `cause` is the thrown value, after the tick has delivered its `partial` output.
 
 ```js
 import { onError } from 'svelte-realtime/server';

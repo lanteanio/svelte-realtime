@@ -2892,7 +2892,7 @@ function _validate(schema, input) {
 /**
  * Set a global error handler for server-side errors (cron, effects, derived).
  * Without this, errors are logged in dev and silently swallowed in production.
- * @param {(path: string, error: unknown) => void} handler
+ * @param {import('./server.d.ts').ServerErrorHandler} handler
  */
 export function onError(handler) {
 	state.serverErrorHandler = handler;
@@ -4937,7 +4937,7 @@ export function __registerDerived(path, fn) {
 		const topicFn = /** @type {any} */ (fn).__streamTopic;
 
 		const entry = {
-			sources: null, sourceFactory, fn, topic: topicFn, snapshotEvent,
+			id: path, sources: null, sourceFactory, fn, topic: topicFn, snapshotEvent,
 			debounce, timer: null, dynamic: true, instances: new Map()
 		};
 		derivedRegistry.set(path, entry);
@@ -4955,7 +4955,7 @@ export function __registerDerived(path, fn) {
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	const entry = { sources, fn: computeFn, topic: path, snapshotEvent, debounce, timer: null, active: true, generation: 0, running: false, pending: false };
+	const entry = { id: path, sources, fn: computeFn, topic: path, snapshotEvent, debounce, timer: null, active: true, generation: 0, running: false, pending: false };
 	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);
@@ -5805,7 +5805,7 @@ export function publish(topic, event, data, options) {
  *   bus?: { wrap: (platform: any) => any } | null,
  *   leader?: (() => boolean) | null,
  *   upgrade?: (...args: any[]) => any,
- *   onError?: (path: string, error: unknown) => void,
+ *   onError?: import('./server.d.ts').ServerErrorHandler,
  *   privacySecret?: string,
  *   aggregateGenerationStore?: import('./server.d.ts').AggregateGenerationStore | null,
  *   authorizeDelivery?: (ctx: any, delivery: any) => unknown,

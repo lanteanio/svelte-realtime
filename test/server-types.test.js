@@ -6,6 +6,19 @@ it('accepts typed server options and rejects invalid values', () => {
 	const file = resolve(import.meta.dirname, 'smooth-config-consumer.ts').replaceAll('\\', '/');
 	const source = `
 import { configureForget, introspect, live, type SmoothConfig, type TenantConfig } from '../src/server.js';
+import { onError, onCronError, realtime, type ServerErrorHandler } from '../src/server.js';
+const legacyHandler = (path: string, err: unknown) => {};
+onError(legacyHandler);
+const report: ServerErrorHandler = (path, err, source) => {
+	if (!source) return;
+	const kind: 'derived' | 'effect' = source.kind;
+	const registered: string = source.path;
+	// @ts-expect-error a resolved topic may identify a subscriber
+	source.topic;
+};
+onCronError(report);
+onError((path, err, source) => report(path, err, source));
+realtime({ onError(path, err, source) { report(path, err, source); } });
 import { LiveError, type ErrorMetadata } from '../src/server.js';
 import { RpcError } from '../src/client.js';
 import type { SmoothCluster, SmoothClusterHandlers, SmoothOwnershipLease } from '../src/server.js';

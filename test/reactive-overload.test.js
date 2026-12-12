@@ -62,7 +62,7 @@ function setupEffect(options) {
 
 function captureErrors() {
 	const errors = [];
-	onError((path, err) => errors.push({ path, err }));
+	onError((path, err, source) => errors.push({ path, err, source }));
 	const events = [];
 	setOperationalEventSink((record) => events.push(record));
 	return { errors, events };
@@ -80,6 +80,50 @@ function fakeRegistry() {
 		gauge(def) { defs.push(def); return { inc() {}, dec() {}, set(labels, v) { gauges.set(key(def.name, labels), v); } }; }
 	};
 }
+
+it('reports only registered reactive identities in production, including separate dynamic instances', async () => {
+	vi.stubEnv('NODE_ENV', 'production');
+	vi.resetModules();
+	let production, unsink;
+	try {
+		const api = await import('../src/server.js');
+		const { createTestEnv } = await import('../src/testing.js');
+		expect((await import('../src/server/env.js'))._IS_DEV).toBe(false);
+		const report = vi.fn();
+		unsink = api.setOperationalEventSink(() => {});
+		api.realtime({ onError: report });
+		production = createTestEnv();
+		const staticFailure = new Error('static');
+		const dynamicFailure = new Error('dynamic');
+		const effectFailure = new Error('effect');
+		production.register('dashboard', {
+			stats: api.live.derived(['orders'], () => { throw staticFailure; }),
+			personal: api.live.derived(() => ['orders'], async (ctx) => {
+				if (ctx.rerun === 'derived') throw dynamicFailure;
+				return 1;
+			}),
+			notify: api.live.effect(['orders'], async () => { throw effectFailure; })
+		});
+		const first = production.connect({ id: 'alice' }).subscribe('dashboard/personal', 'private-a');
+		const second = production.connect({ id: 'bob' }).subscribe('dashboard/personal', 'private-b');
+		await Promise.all([first.waitFor(v => v === 1), second.waitFor(v => v === 1)]);
+		expect(first.topic).not.toBe(second.topic);
+		production.platform.publish('orders', 'private-event', { note: 'private-data' });
+		await flush();
+		const sources = (error) => report.mock.calls.filter(call => call[1] === error);
+		expect(sources(staticFailure)).toStrictEqual([['derived', staticFailure, { kind: 'derived', path: 'dashboard/stats' }]]);
+		expect(sources(dynamicFailure)).toStrictEqual([
+			['derived', dynamicFailure, { kind: 'derived', path: 'dashboard/personal' }],
+			['derived', dynamicFailure, { kind: 'derived', path: 'dashboard/personal' }]
+		]);
+		expect(sources(effectFailure)).toStrictEqual([['effect', effectFailure, { kind: 'effect', path: 'dashboard/notify' }]]);
+	} finally {
+		production?.cleanup();
+		unsink?.();
+		vi.unstubAllEnvs();
+		vi.resetModules();
+	}
+});
 
 describe('live.effect concurrency and queue limits', () => {
 	it.each([1000, 5000, 20000])('a stalled effect holds at most the default limits for %i publishes', async (count) => {
@@ -110,6 +154,7 @@ describe('live.effect concurrency and queue limits', () => {
 		expect(fx.started).toEqual([1, 2, 3, 4, 5]);
 		expect(errors).toHaveLength(1);
 		expect(errors[0].err.code).toBe('OVERLOADED');
+		expect(errors[0].source).toStrictEqual({ kind: 'effect', path: 'jobs/notify' });
 		const overflow = events.filter((e) => e.event === 'reactive.effect.overflow');
 		expect(overflow).toHaveLength(1);
 		expect(overflow[0]).toMatchObject({ severity: 'warn', attributes: { effect: 'jobs/notify', maxConcurrent: 2, maxQueued: 3 } });
@@ -228,6 +273,7 @@ describe('live.effect concurrency and queue limits', () => {
 		await flush(30);
 		expect(seen).toEqual([0, 1, 2, 3, 4]);
 		expect(errors.map((e) => [e.path, e.err.message])).toEqual([0, 1, 2, 3, 4].map((i) => ['effect', 'boom ' + i]));
+		for (const { source } of errors) expect(source).toStrictEqual({ kind: 'effect', path: 'jobs/notify' });
 		expect(events.filter((e) => e.event === 'reactive.effect.failed')).toHaveLength(5);
 	});
 
@@ -307,6 +353,7 @@ describe('live.effect concurrency and queue limits', () => {
 		const timeouts = errors.filter((e) => e.err?.code === 'TIMEOUT');
 		expect(timeouts).toHaveLength(1);
 		expect(timeouts[0]).toMatchObject({ path: 'effect' });
+		expect(timeouts[0].source).toStrictEqual({ kind: 'effect', path: 'jobs/notify' });
 		expect(events.filter((e) => e.event === 'reactive.effect.timeout').map((e) => e.attributes)).toEqual([{ effect: 'jobs/notify', timeoutMs: 400, released: 1, abandoned: 1 }]);
 	}
 

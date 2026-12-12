@@ -5820,6 +5820,12 @@ export function _clearCron(options?: { preserveSlots?: boolean }): void;
  */
 export function _tickCron(): Promise<void>;
 
+/** For derived recomputations and effects, source.path is the registered export path shared by all instances. */
+export type ServerErrorHandler = (
+	path: string, error: unknown,
+	source?: { readonly kind: 'derived' | 'effect'; readonly path: string }
+) => void;
+
 /**
  * Set a global error handler for server-side errors (cron, effects, derived,
  * and `live.smooth()` callbacks that throw inside the tick, which pass the
@@ -5838,7 +5844,7 @@ export function _tickCron(): Promise<void>;
  * });
  * ```
  */
-export function onError(handler: (path: string, error: unknown) => void): void;
+export function onError(handler: ServerErrorHandler): void;
 
 export interface OperationalEventRecord {
 	readonly schemaVersion: 1;
@@ -5881,7 +5887,7 @@ export function emitOperationalEvent(input: {
 }): OperationalEventRecord;
 
 /** @deprecated Use `onError()` instead. */
-export function onCronError(handler: (path: string, error: unknown) => void): void;
+export function onCronError(handler: ServerErrorHandler): void;
 
 /**
  * Subscribe a WebSocket to its user's signal topic.
@@ -6136,7 +6142,7 @@ export interface RealtimeConfig {
 	 * `live.smooth()` callbacks that throw inside the tick.
 	 * Equivalent to calling `onError(handler)`.
 	 */
-	onError?: (path: string, error: unknown) => void;
+	onError?: ServerErrorHandler;
 	/**
 	 * Opt-in multi-tenancy resolver. Maps the authenticated user
 	 * (`ws.getUserData()`) to a server-trusted tenant id, or `null`/`undefined`
