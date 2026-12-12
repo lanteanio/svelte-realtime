@@ -5434,7 +5434,7 @@ Import from `svelte-realtime/server`.
 | `live.middleware(fn)` | Global middleware (runs before guards) |
 | `live.access.*` | Subscribe-time access control helpers |
 | `guard(...fns)` | Per-module auth middleware |
-| `LiveError(code, message?)` | Typed error (propagates to client) |
+| `LiveError(code, message?)` | Typed error sent to the client. Pass a string identifier such as `NOT_FOUND` first and the human-readable message second. |
 | `handleRpc(ws, data, platform, options?)` | Low-level RPC handler |
 | `message` | Ready-made message hook (auto bus-wraps when `setBus` is wired) |
 | `createMessage(options?)` | Custom message hook factory (auto bus-wraps unless `options.platform` is provided) |

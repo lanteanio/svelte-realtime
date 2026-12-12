@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import svelteRealtime from '../src/vite.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
 import { LiveError } from '../src/server/live-error.js';
@@ -30,11 +30,17 @@ import { isInformational, runtimeSources, scanRuntimeErrors } from '../scripts/r
 const read = (relative) => readFileSync(new URL('../' + relative, import.meta.url), 'utf8');
 const guidance = (text) => ({ cause: text, consequence: text, automaticRecovery: text, nextAction: text });
 
+// Scan the unchanged checkout once. Tests with modified inputs run their own scans.
+let baseline;
+beforeAll(() => {
+	baseline = scanRuntimeErrors();
+}, 30000);
+
 describe('runtime error reference', () => {
 	it('gives every emitted code and failure event full guidance', () => {
-		const inventory = scanRuntimeErrors();
+		const inventory = baseline;
 		expect(validateGuidance(inventory)).toEqual([]);
-		const generated = renderErrorReference();
+		const generated = renderErrorReference(undefined, baseline);
 		for (const row of inventory.errors) {
 			const section = generated.slice(generated.indexOf('<a id="' + row.anchor + '"></a>'));
 			expect(section.split('\n').slice(0, 7).join('\n'), row.key).toContain('- Cause: ' + CODE_GUIDANCE[row.key].cause);
@@ -59,7 +65,7 @@ describe('runtime error reference', () => {
 
 	it('keeps the shipped generated reference byte-exact', () => {
 		const generated = read('docs/errors.md');
-		expect(generated).toBe(renderErrorReference());
+		expect(generated).toBe(renderErrorReference(undefined, baseline));
 		for (const entry of REALTIME_ERROR_REGISTRY) {
 			expect(generated).toContain('<a id="' + entry.anchor + '"></a>');
 			expect(generated).toContain('`' + entry.messagePrefix + '`');
@@ -116,10 +122,8 @@ describe('runtime error reference', () => {
 });
 
 describe('guidance gate', () => {
-	let baseline;
-	const baseInventory = () => baseline ??= scanRuntimeErrors();
 	const withExtra = (source) => {
-		const actual = baseInventory();
+		const actual = baseline;
 		const example = scanRuntimeErrors([{ path: 'src/example.js', source }]);
 		return {
 			errors: [...actual.errors, ...example.errors],
@@ -152,7 +156,7 @@ describe('guidance gate', () => {
 	});
 
 	it('refuses guidance for a code or event nothing emits', () => {
-		const inventory = baseInventory();
+		const inventory = baseline;
 		expect(validateGuidance(inventory, { ...CODE_GUIDANCE, GHOST: guidance('x') })).toEqual([
 			'CODE_GUIDANCE.GHOST documents a code that nothing in src emits'
 		]);
@@ -162,7 +166,7 @@ describe('guidance gate', () => {
 	});
 
 	it('refuses incomplete or non-ASCII guidance', () => {
-		const inventory = baseInventory();
+		const inventory = baseline;
 		const [first] = Object.keys(CODE_GUIDANCE);
 		const errors = validateGuidance(inventory, {
 			...CODE_GUIDANCE,
@@ -177,7 +181,7 @@ describe('guidance gate', () => {
 		const shifted = files.map((file) => file.path === 'src/client/stream.js' || file.path === 'src/server/dispatch.js'
 			? { ...file, source: '// moved\n\n\n' + file.source.replace('\n', '\n\n// unrelated\n') }
 			: file);
-		expect(renderErrorReference(undefined, scanRuntimeErrors(shifted))).toBe(renderErrorReference(undefined, baseInventory()));
+		expect(renderErrorReference(undefined, scanRuntimeErrors(shifted))).toBe(renderErrorReference(undefined, baseline));
 	});
 
 	it('refuses a computed emission site without a recorded reason, and a reason that matches nothing', () => {
@@ -187,7 +191,7 @@ describe('guidance gate', () => {
 		]);
 		expect(() => renderErrorReference(undefined, inventory)).toThrow(/relay\(\)::new LiveError/);
 		const stale = { ...DECISIONS, dynamic: { ...DECISIONS.dynamic, 'src/gone.js::gone()::new LiveError': { count: 1, reason: 'x' } } };
-		expect(validateDecisions(baseInventory(), stale)).toEqual([
+		expect(validateDecisions(baseline, stale)).toEqual([
 			'DYNAMIC_SITE_REASONS["src/gone.js::gone()::new LiveError"] matches no computed emission site'
 		]);
 	});
@@ -211,7 +215,7 @@ describe('guidance gate', () => {
 		]);
 		const reasoned = { ...DECISIONS, console: { ...DECISIONS.console, 'src/example.js::[svelte-realtime] tick store failed:': 'Recorded.' } };
 		expect(validateDecisions(inventory, reasoned)).toEqual([]);
-		expect(validateDecisions(baseInventory(), reasoned)).toEqual([
+		expect(validateDecisions(baseline, reasoned)).toEqual([
 			'CONSOLE_REASONS["src/example.js::[svelte-realtime] tick store failed:"] matches no console line'
 		]);
 		const routed = withExtra("export function tick(err) { console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' x'), err); }");
@@ -280,7 +284,7 @@ describe('guidance gate', () => {
 
 	it('checks sibling error references only where a sibling checkout exists', () => {
 		expect(checkSiblingDocuments(fileURLToPath(new URL('./__no-siblings-here__', import.meta.url)))).toEqual([]);
-		const generated = renderErrorReference();
+		const generated = renderErrorReference(undefined, baseline);
 		expect(generated).toContain('[svelte-adapter-uws errors](https://github.com/lanteanio/svelte-adapter-uws/blob/');
 		expect(generated).toContain('[svelte-adapter-uws-extensions errors](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/');
 	});
@@ -497,13 +501,13 @@ describe('code and message resolution', () => {
 	});
 
 	it('indexes the real connection-replaced message under DISCONNECTED', () => {
-		expect(scanRuntimeErrors().errors.find((row) => row.key === 'DISCONNECTED').prefixes).toContain('WebSocket connection replaced');
+		expect(baseline.errors.find((row) => row.key === 'DISCONNECTED').prefixes).toContain('WebSocket connection replaced');
 	});
 });
 
 describe('client and plain error coverage', () => {
 	it('indexes emitted client codes and lock errors with their literal messages', () => {
-		const inventory = scanRuntimeErrors();
+		const inventory = baseline;
 		const row = (code) => inventory.errors.find(entry => entry.key === code);
 		for (const code of ['QUEUE_FULL', 'STALE', 'STREAM_ERROR', 'LOAD_MORE_ERROR', 'SOURCE_ERROR', 'OFFLINE_CLEAR_FAILED', 'OFFLINE_SCOPE_CHANGED', 'OFFLINE_CLEARED', 'LOCK_CLEARED', 'UNKNOWN', 'INVALID_USER_ID']) expect(row(code), code).toBeDefined();
 		expect(row('LOCK_CLEARED').prefixes).toContain('lock: cleared');
@@ -512,7 +516,7 @@ describe('client and plain error coverage', () => {
 		expect(row('STREAM_ERROR').prefixes).toContain('Stream failed');
 		expect(row('LOAD_MORE_ERROR').prefixes).toContain('Load more failed');
 		expect(row('TIMEOUT').prefixes).toContain("RPC '<path>' timed out after <value>");
-		expect(renderErrorReference()).toContain("<code>RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>");
+		expect(renderErrorReference(undefined, baseline)).toContain("<code>RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>");
 	});
 	it('resolves plain Error declarations only in their lexical scope', () => {
 		const inventory = scanRuntimeErrors([{path:'src/example.js', source: "{const err = new Error('first'); err.code='ONE';} {const err = new Error('second'); err.code='TWO';}"}]);

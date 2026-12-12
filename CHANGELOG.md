@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Development builds warn once when the first argument of `LiveError(code, message)` looks like a message or a non-string value. Neither argument is logged.
 - Wire `createMetrics()` from the Prometheus extension into `live.metrics()` under strict TypeScript. Gauge labels now match the strings Realtime supplies.
 - Pass the adapter test server's platform to `_activateDerived`, `message`, `close` and `unsubscribe` without casting it to a production platform.
 - Name a client export `empty` without colliding with the generated placeholder. Other modules still supply the placeholder store.

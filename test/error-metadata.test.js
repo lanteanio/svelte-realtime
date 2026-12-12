@@ -11,6 +11,29 @@ beforeEach(async () => {
 });
 afterEach(() => vi.restoreAllMocks());
 const metadata = { params: { count: 3, field: 'title' }, details: { allowed: ['reader', null], retry: false } };
+it.each(['Row not found', 404, ''])('warns once about malformed LiveError codes in development (%j)', code => {
+	new server.LiveError('NOT_FOUND', 'Row not found');
+	new server.LiveError('customCode_2');
+	expect(console.warn).not.toHaveBeenCalled();
+	const error = new server.LiveError(code, 'private message', metadata);
+	new server.LiveError('another invalid code', 'PRIVATE');
+	expect(error).toMatchObject({ code, message: 'private message', ...metadata });
+	expect(console.warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('LiveError(code, message)'));
+	expect(console.warn.mock.calls[0][0]).not.toMatch(/Row not found|404|private|PRIVATE/);
+});
+
+it('preserves the error without emitting a development diagnostic in production', async () => {
+	vi.stubEnv('NODE_ENV', 'production');
+	try {
+		vi.resetModules();
+		const { LiveError } = await import('../src/server/live-error.js');
+		expect(new LiveError(404, 'Missing')).toMatchObject({ code: 404, message: 'Missing' });
+		expect(console.warn).not.toHaveBeenCalled();
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
+
 function frame(kind) {
 	const request = { rpc: 'errors/fail', id: 'request', args: [] };
 	if (kind === 'text' || kind === 'batch') return new TextEncoder().encode(JSON.stringify(kind === 'batch' ? { batch: [request] } : request)).buffer;
