@@ -365,6 +365,80 @@ describe('deadline and abort signal', () => {
 		} finally { cb.destroy(); }
 	});
 
+	it.each([true, false])('releases a disconnected probe at its deadline even if it stays pending (signal read: %s)', async (readSignal) => {
+		fakeTime();
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100 });
+		try {
+			cb.failure();
+			await vi.advanceTimersByTimeAsync(100);
+			const failure = vi.spyOn(cb, 'failure');
+			const success = vi.spyOn(cb, 'success');
+			let reject;
+			const operation = api.live(ctx => {
+				if (ctx.user.id === 'bob') return 'recovered';
+				if (readSignal) void ctx.abortSignal;
+				return new Promise((_, fail) => { reject = fail; });
+			}, { timeout: 250 });
+			api.__register('deadline/disconnected', api.live.breaker({ breaker: cb }, operation));
+			const ws = mockWs({ id: 'alice' }), platform = mockPlatform();
+			api.handleRpc(ws, text('deadline/disconnected', 'one'), platform);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(reject).toBeTypeOf('function');
+			api.close(ws, { platform });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(failure).not.toHaveBeenCalled();
+			expect(success).not.toHaveBeenCalled();
+			expect(cb.state).toBe('probing');
+			api.handleRpc(mockWs({ id: 'bob' }), text('deadline/disconnected', 'two'), platform);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(replies(platform).get('two')).toMatchObject({ ok: true, data: 'recovered' });
+			reject(new Error('late'));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(failure).not.toHaveBeenCalled();
+			expect(cb.state).toBe('healthy');
+		} finally { cb.destroy(); }
+	});
+
+	it.each(['guard', 'isOpen'])('preserves %s accounting on a disconnect without a deadline or signal', async method => {
+		fakeTime();
+		api.configureRpc({ timeout: 0 });
+		const cb = { [method]: () => false, isHealthy: true, success: vi.fn(), failure: vi.fn() };
+		let reject;
+		const operation = api.live(() => new Promise((_, fail) => { reject = fail; }));
+		api.__register('deadline/disabled', api.live.breaker({ breaker: cb }, operation));
+		const ws = mockWs({ id: 'alice' }), platform = mockPlatform();
+		api.handleRpc(ws, text('deadline/disabled', 'one'), platform);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(admission._rpcAdmissionSnapshot().openSignals).toBe(0);
+		api.close(ws, { platform });
+		reject(new Error('interrupted'));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(cb.failure).toHaveBeenCalledTimes(method === 'isOpen' ? 1 : 0);
+		expect(cb.success).not.toHaveBeenCalled();
+	});
+
+	it.each(['reason', 'typed reply'])('counts the RPC deadline once before a disconnect and a late %s', async (outcome) => {
+		fakeTime();
+		const release = vi.fn();
+		const cb = { guard: () => release, failure: vi.fn(), success: vi.fn() };
+		let signal, reject;
+		const operation = api.live(ctx => {
+			signal = ctx.abortSignal;
+			return new Promise((_, fail) => { reject = fail; });
+		}, { timeout: 250 });
+		api.__register('deadline/first', api.live.breaker({ breaker: cb }, operation));
+		const ws = mockWs({ id: 'alice' }), platform = mockPlatform();
+		api.handleRpc(ws, text('deadline/first', 'one'), platform);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(signal.reason).toMatchObject({ code: 'TIMEOUT' });
+		api.close(ws, { platform });
+		reject(outcome === 'reason' ? signal.reason : new api.LiveError('CONFLICT', 'late'));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(cb.failure).toHaveBeenCalledOnce();
+		expect(release).not.toHaveBeenCalled();
+		expect(cb.success).not.toHaveBeenCalled();
+	});
+
 	it.each(['guard', 'isOpen'])('counts stalled %s calls at the shared deadline without opening signals or adding timers', async (method) => {
 		fakeTime();
 		const cb = { [method]: () => false, failure: vi.fn(), success: vi.fn() };

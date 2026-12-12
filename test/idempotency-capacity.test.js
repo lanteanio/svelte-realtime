@@ -279,8 +279,12 @@ describe('idempotency capacity preserves accepted effects', () => {
 		await run(alice, 'first');
 		clock += 5000;
 		for (let i = 1; i < TENANT; i++) await run(alice, 'k' + i);
-		const refusal = await run(alice, 'over').catch(error => error);
+		const cb = { guard() {}, isHealthy: true, success: vi.fn(), failure: vi.fn() };
+		const guarded = live.breaker({ breaker: cb }, run);
+		const refusal = await guarded(alice, 'over').catch(error => error);
 		expect(refusal).toMatchObject({ code: 'IDEMPOTENCY_CAPACITY', retryAfter: 55000 });
+		expect(cb.failure).not.toHaveBeenCalled();
+		expect(cb.success).not.toHaveBeenCalled();
 		expect(refusal.message).not.toMatch(/store is full/);
 		clock += 55000;
 		await expect(run(alice, 'over')).resolves.toBe(TENANT + 1);

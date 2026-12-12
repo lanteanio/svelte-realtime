@@ -3609,16 +3609,11 @@ export namespace live {
 	 * and its issues (including when a fallback is configured) without spending a
 	 * probe.
 	 *
-	 * Caller-caused `LiveError` refusals thrown by the wrapped function
-	 * (`VALIDATION`, `INVALID_REQUEST`, `NOT_FOUND`, `UNAUTHENTICATED`,
-	 * `FORBIDDEN`, `IDEMPOTENCY_KEY_REUSED`, `PAYLOAD_TOO_LARGE`,
-	 * `PROTOCOL_MISMATCH`, `CANCELLED`) are neutral on a `guard()` breaker.
-	 * Failures after the call's `abortSignal` fires on actual socket close are
-	 * neutral even when a dependency wraps the abort. Refusals from exhausted
-	 * `live.rateLimit` buckets are neutral for default and custom keys.
-	 * Bucket-table capacity errors, application errors with the same codes,
-	 * deadlines, and unrelated dependency aborts still count when the call's
-	 * signal did not fire on socket close.
+	 * A guard-based breaker counts unexpected throws, the RPC's own deadline
+	 * and LiveError codes SERVICE_UNAVAILABLE, INTERNAL_ERROR, INTERNAL and
+	 * LOCK_EXECUTION_TIMEOUT. Other typed replies, including TIMEOUT from
+	 * a peer, are neutral. A disconnect before the deadline makes a later
+	 * rejection or deadline neutral.
 	 * A returned release function returns the probe slot without a verdict.
 	 * Without release, the breaker skips `failure()` if it reports
 	 * `isHealthy === true` at admission or when the refusal settles. Otherwise

@@ -255,7 +255,13 @@ describe('circuit breaker integration', () => {
 		'IDEMPOTENCY_KEY_REUSED',
 		'PAYLOAD_TOO_LARGE',
 		'PROTOCOL_MISMATCH',
-		'CANCELLED'
+		'CANCELLED',
+		'TIMEOUT',
+		'CONNECTION_CLOSED',
+		'RATE_LIMITED',
+		'TOO_MANY_UPLOADS',
+		'IDEMPOTENCY_IN_PROGRESS',
+		'DB_UNREACHABLE'
 	])('does not count caller refusal %s against a healthy guard() breaker', async (code) => {
 		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
 		cleanups.push(() => cb.destroy());
@@ -277,13 +283,9 @@ describe('circuit breaker integration', () => {
 		['INTERNAL', () => new LiveError('INTERNAL', 'upstream failed')],
 		['INTERNAL_ERROR', () => new LiveError('INTERNAL_ERROR', 'upstream failed')],
 		['SERVICE_UNAVAILABLE', () => new LiveError('SERVICE_UNAVAILABLE', 'downstream overloaded')],
-		['TIMEOUT', () => new LiveError('TIMEOUT', 'upstream timed out')],
-		['upstream CONNECTION_CLOSED', () => new LiveError('CONNECTION_CLOSED', 'upstream closed')],
+		['LOCK_EXECUTION_TIMEOUT', () => new LiveError('LOCK_EXECUTION_TIMEOUT', 'holder stalled')],
 		['unrelated AbortError', () => new DOMException('upstream cancelled', 'AbortError')],
-		['RATE_LIMITED', () => new LiveError('RATE_LIMITED', 'shared dependency limit')],
-		['TOO_MANY_UPLOADS', () => new LiveError('TOO_MANY_UPLOADS', 'shared upload limit')],
-		['IDEMPOTENCY_IN_PROGRESS', () => new LiveError('IDEMPOTENCY_IN_PROGRESS', 'unsettled')],
-		['custom dependency code', () => new LiveError('DB_UNREACHABLE', 'database unavailable')]
+		['ordinary error with a caller code', () => Object.assign(new Error('reset'), { code: 'CONFLICT' })]
 	])('counts %s as a breaker failure', async (_label, makeError) => {
 		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
 		cleanups.push(() => cb.destroy());
@@ -294,17 +296,20 @@ describe('circuit breaker integration', () => {
 		expect(cb.state).toBe('broken');
 	});
 
-	it('records rate-limit bucket saturation even for the default identity key', async () => {
+	it('keeps rate-limit table saturation neutral for the default identity key', async () => {
 		const cb = breaker();
 		const wrapped = live.breaker({ breaker: cb }, live.rateLimit({ points: 1, window: 60000 }, async () => 'ok'));
 		const windowStart = Date.now();
 		for (let i = 0; i < 5000; i++) _rateLimits.set('breaker-capacity:' + i, { prev: 0, curr: 1, windowStart, windowMs: 60000 });
 		try {
-			await expect(wrapped({ user: { id: 'alice' } })).rejects.toMatchObject({
-				code: 'RATE_LIMITED',
-				message: 'Too many concurrent rate-limit identities'
-			});
-			expect(cb.failures).toBe(1);
+			for (let i = 0; i < 5; i++) {
+				await expect(wrapped({ user: { id: 'alice' } })).rejects.toMatchObject({
+					code: 'RATE_LIMITED',
+					message: 'Too many concurrent rate-limit identities'
+				});
+			}
+			expect(cb.failures).toBe(0);
+			expect(cb.state).toBe('healthy');
 		} finally {
 			for (let i = 0; i < 5000; i++) _rateLimits.delete('breaker-capacity:' + i);
 		}
@@ -316,6 +321,44 @@ describe('circuit breaker integration', () => {
 		await expect(wrapped({})).resolves.toBe('ok');
 		await expect(wrapped({})).rejects.toMatchObject({ code: 'RATE_LIMITED' });
 		expect(cb.failures).toBe(0);
+	});
+
+	it.each([
+		['LOCK_QUEUE_FULL', { maxWaitersPerKey: 0 }],
+		['LOCK_TIMEOUT', { maxWaitMs: 1 }]
+	])('keeps waiting callers neutral when the lock refuses with %s', async (code, config) => {
+		vi.useFakeTimers();
+		const cb = breaker();
+		let finish;
+		const handler = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+		const guarded = live.breaker({ breaker: cb }, live.lock({ key: 'held', ...config }, handler));
+		const holder = guarded({});
+		await flush();
+		try {
+			for (let i = 0; i < 5; i++) {
+				const refusal = expect(guarded({})).rejects.toMatchObject({ code });
+				await Promise.all([refusal, vi.advanceTimersByTimeAsync(1)]);
+			}
+			expect(handler).toHaveBeenCalledOnce();
+			expect(cb.failures).toBe(0);
+			expect(cb.state).toBe('healthy');
+		} finally {
+			finish();
+			await holder;
+		}
+	});
+
+	it('counts a lock holder missing its execution deadline', async () => {
+		vi.useFakeTimers();
+		const cb = breaker();
+		let finish;
+		const held = live.lock({ key: 'slow', maxExecutionMs: 20 }, () => new Promise(resolve => { finish = resolve; }));
+		const timedOut = expect(live.breaker({ breaker: cb }, held)({})).rejects.toMatchObject({ code: 'LOCK_EXECUTION_TIMEOUT' });
+		await vi.advanceTimersByTimeAsync(20);
+		finish();
+		await timedOut;
+		expect(cb.failures).toBe(1);
+		expect(cb.state).toBe('broken');
 	});
 
 	it('returns the probing slot neutrally when guard() returns a release function', async () => {

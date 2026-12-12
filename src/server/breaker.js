@@ -4,32 +4,36 @@ import { LIVE_ERROR_BRAND, hasErrorBrand } from '../shared/error-brand.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
-import { _isQuotaRefusal } from './rate-limit.js';
-import { _isRpcDisconnect, _RPC_DEADLINE, _watchRpcDeadline, _unwatchRpcDeadline, rpcTick } from './rpc-admission.js';
+import { _RPC_DISCONNECTED, _RPC_DEADLINE, _watchRpcDeadline, _unwatchRpcDeadline, rpcTick } from './rpc-admission.js';
 
 /**
- * Registered LiveError codes that indicate a caller-caused refusal rather than
- * a dependency fault. Disconnects and rate-limit bucket refusals require
- * framework provenance. Infrastructure faults still count.
+ * Only these typed replies indicate failure of the protected operation.
+ * A handler may use TIMEOUT for an unanswered push to another client.
+ * BreakerAttempt accounts for the RPC's own deadline separately.
  */
-const _CALLER_REFUSAL_CODES = new Set([
-	'VALIDATION',
-	'INVALID_REQUEST',
-	'NOT_FOUND',
-	'UNAUTHENTICATED',
-	'FORBIDDEN',
-	'IDEMPOTENCY_KEY_REUSED',
-	'PAYLOAD_TOO_LARGE',
-	'PROTOCOL_MISMATCH',
-	'CANCELLED'
+const _FAILURE_CODES = new Set([
+	'SERVICE_UNAVAILABLE',
+	'INTERNAL_ERROR',
+	'INTERNAL',
+	'LOCK_EXECUTION_TIMEOUT'
 ]);
 
 /** @param {unknown} err */
-function _isCallerRefusal(err) {
-	if (!(err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))) return false;
-	const refusal = /** @type {LiveError} */ (err);
-	const { code } = refusal;
-	return _CALLER_REFUSAL_CODES.has(code) || (code === 'RATE_LIMITED' && _isQuotaRefusal(refusal));
+function _isNeutralReply(err) {
+	try {
+		return (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
+			&& !_FAILURE_CODES.has(/** @type {LiveError} */ (err).code);
+	} catch { return false; }
+}
+
+/** @param {any} cb @param {any} release @param {boolean} admittedHealthy */
+function _releaseNeutral(cb, release, admittedHealthy) {
+	if (typeof release === 'function') {
+		try { release(); } catch { /* neutral release must not mask the caller error */ }
+		return true;
+	}
+	if (admittedHealthy) return true;
+	try { return cb.isHealthy === true; } catch { return false; }
 }
 
 // A probeTimeout can close a probing window before the RPC deadline. A
@@ -71,10 +75,13 @@ function _flushDue(cb) {
 }
 
 class BreakerAttempt {
-	/** @param {{ tick: number, signalRead: boolean }} deadline @param {any} cb */
-	constructor(deadline, cb) {
+	/** @param {{ tick: number, signalRead: boolean, close: { tick: number } }} deadline
+	 * @param {any} cb @param {any} [release] @param {boolean} [admittedHealthy] */
+	constructor(deadline, cb, release, admittedHealthy) {
 		this.deadline = deadline;
 		this.cb = cb;
+		this.release = release;
+		this.admittedHealthy = admittedHealthy;
 		this.probe = _observeProbe(cb);
 		this.done = false;
 		if (deadline.tick <= rpcTick) this.expire();
@@ -110,6 +117,11 @@ class BreakerAttempt {
 		if (attempts?.delete(this) && !attempts.size) _pending.delete(this.cb);
 		if (!this.take()) return;
 		try {
+			// Legacy isOpen breakers have no admission snapshot or neutral verdict.
+			// A disconnect earlier than the deadline wins even for stalled work.
+			// A close during deadline abort listeners cannot undo that deadline.
+			if (this.admittedHealthy !== undefined && this.deadline.close.tick < this.deadline.tick
+				&& _releaseNeutral(this.cb, this.release, this.admittedHealthy)) return;
 			this.cb.failure?.(err ?? new LiveError('TIMEOUT', 'The call passed its deadline'));
 		} catch { /* A custom breaker must not interrupt the shared deadline tick. */ }
 	}
@@ -125,10 +137,10 @@ class BreakerAttempt {
 	}
 }
 
-/** @param {any} ctx @param {any} cb */
-function _watchAttempt(ctx, cb) {
+/** @param {any} ctx @param {any} cb @param {any} [release] @param {boolean} [admittedHealthy] */
+function _watchAttempt(ctx, cb, release, admittedHealthy) {
 	const deadline = ctx?.[_RPC_DEADLINE];
-	return deadline ? new BreakerAttempt(deadline, cb) : null;
+	return deadline ? new BreakerAttempt(deadline, cb, release, admittedHealthy) : null;
 }
 
 // Seams: _copyStreamMeta (copies stream registration metadata onto a wrapper)
@@ -209,7 +221,7 @@ export const _breakerRegister = function breaker(options, fn) {
 			try { admittedHealthy = cb.isHealthy === true; } catch { admittedHealthy = false; }
 		}
 		openReported = false;
-		const attempt = _watchAttempt(ctx, cb);
+		const attempt = _watchAttempt(ctx, cb, release, admittedHealthy);
 		try {
 			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
 			if (attempt && !attempt.settle()) return result;
@@ -217,17 +229,7 @@ export const _breakerRegister = function breaker(options, fn) {
 			return result;
 		} catch (err) {
 			if (attempt && !attempt.settle(err)) throw err;
-			if (_isCallerRefusal(err) || _isRpcDisconnect(ctx)) {
-				if (typeof release === 'function') {
-					try { release(); } catch { /* neutral release must not mask the caller error */ }
-					throw err;
-				}
-				let healthy = admittedHealthy;
-				if (!healthy) {
-					try { healthy = cb.isHealthy === true; } catch { healthy = false; }
-				}
-				if (healthy) throw err;
-			}
+			if ((ctx?.[_RPC_DISCONNECTED] || _isNeutralReply(err)) && _releaseNeutral(cb, release, admittedHealthy)) throw err;
 			if (cb.failure) cb.failure(err);
 			throw err;
 		}

@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Guard-based circuit breakers keep caller refusals and peer timeouts neutral. Unexpected throws, service and internal failures, execution timeouts and the RPC deadline still count.
 - Room presence, ownership and directory keys honor the extensions Redis client prefix when you pass that client as `platform.redis`. Raw clients keep their existing key behavior.
 - Local observers and room enumeration filters receive the original publish data when a cluster bus provides `resolvePublishData`. The adapter keeps the same serialization behavior.
 - Direct calls to ctx-only stream and channel imports now identify the store and show how to read it in the runtime error.

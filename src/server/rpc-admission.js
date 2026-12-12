@@ -141,6 +141,7 @@ export function _validateRouteConcurrent(value, where) {
  * @property {object | undefined} ws - the socket the record belongs to
  * @property {number} queued - calls waiting in the queue
  * @property {boolean} closed
+ * @property {{ tick: number } | null} close - shared with timed breaker calls without retaining the socket
  * @property {Set<RpcCallSignal> | null} calls - running calls whose handler read its signal
  */
 
@@ -192,12 +193,10 @@ const _CLOSED_COUNT = Infinity;
  * @type {WeakMap<object, RpcConn>}
  */
 const _socketConnections = new WeakMap();
-// A context can expose an existing signal without triggering lazy admission.
-export const _OPENED_RPC_SIGNAL = Symbol('svelte-realtime.openedRpcSignal');
+// Read the connection state without opening a signal.
+export const _RPC_DISCONNECTED = Symbol('svelte-realtime.rpcDisconnected');
 // Read the deadline without opening a signal or retaining the connection.
 export const _RPC_DEADLINE = Symbol('svelte-realtime.rpcDeadline');
-/** @type {WeakSet<AbortSignal>} */
-const _disconnectedCallSignals = new WeakSet();
 let _active = 0;
 /** Signals created and not yet retired or fired, for tests and introspection. */
 let _openSignals = 0;
@@ -288,7 +287,7 @@ export function _rpcRoute(path, fn) {
 /** @returns {RpcConn} */
 /** @param {object} [ws] @returns {RpcConn} */
 function _newConn(ws) {
-	const conn = { active: 0, queued: 0, closed: false, calls: null, ws };
+	const conn = { active: 0, queued: 0, closed: false, calls: null, close: null, ws };
 	if (ws) _socketConnections.set(ws, conn);
 	return conn;
 }
@@ -420,18 +419,7 @@ export function _releaseRpc(route, conn, opened) {
 /** @param {AbortController} ctrl */
 function _abortForDisconnect(ctrl) {
 	if (ctrl.signal.aborted) return;
-	_disconnectedCallSignals.add(ctrl.signal);
 	ctrl.abort(new LiveError('CONNECTION_CLOSED', 'The connection closed'));
-}
-
-/**
- * A dependency can reject with any error shape when a caller disconnects.
- * Inspect the existing signal so a caught error cannot create an abort.
- * Only admission marks signals that fired on socket close.
- * @param {any} ctx
- */
-export function _isRpcDisconnect(ctx) {
-	return _disconnectedCallSignals.has(ctx?.[_OPENED_RPC_SIGNAL]);
 }
 
 /**
@@ -548,6 +536,9 @@ export function _closeRpcConnection(user, ws) {
 	// A record another socket opened on the same user data is not this one's.
 	if (conn.closed || (conn.ws !== undefined && conn.ws !== ws)) return;
 	conn.closed = true;
+	// An outer wrapper may still enter a breaker after the close.
+	if (conn.close) conn.close.tick = rpcTick;
+	else if (conn.active) conn.close = { tick: rpcTick };
 	conn.active = _CLOSED_COUNT;
 	for (let i = _queue.length - 1; i >= 0; i--) {
 		if (_queue[i].conn === conn) _dropQueued(i, _CLOSED_WAITING);

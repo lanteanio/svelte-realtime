@@ -22,16 +22,6 @@ const _RATE_LIMIT_MAX = 5000;
  */
 const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
 
-// An exhausted configured bucket refuses before the protected handler runs.
-// Bucket-table capacity and application errors have the same public code.
-/** @type {WeakSet<LiveError>} */
-const _quotaRefusals = new WeakSet();
-
-/** @param {LiveError} error */
-export function _isQuotaRefusal(error) {
-	return _quotaRefusals.has(error);
-}
-
 /**
  * Sliding-window rate-limit bucket consume. Mutates the shared `_rateLimits` map.
  * Returns `{ ok: true, bucket, windowStart }` on accept, `{ ok: false, retryAfter }` on reject.
@@ -187,7 +177,6 @@ const _liveRateLimit = function rateLimit(config, fn) {
 		if (!result.ok) {
 			const err = new LiveError('RATE_LIMITED', 'Too many requests');
 			/** @type {any} */ (err).retryAfter = result.retryAfter;
-			_quotaRefusals.add(err);
 			throw err;
 		}
 		return fn(ctx, ...args);

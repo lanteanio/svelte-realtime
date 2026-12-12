@@ -9,7 +9,7 @@ import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScope
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
-import { NEVER_ABORTED, _OPENED_RPC_SIGNAL, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
+import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
@@ -1055,13 +1055,18 @@ export class LiveCallContext {
 		this.rerun = null;
 	}
 
-	get [_OPENED_RPC_SIGNAL]() {
-		return this.#signal;
+	get [_RPC_DISCONNECTED]() {
+		// An outer wrapper may already have retired the call.
+		return this.#conn?.closed ?? (this.#deadlineWatch !== null && this.#deadlineWatch.close.tick !== Infinity);
 	}
 
 	get [_RPC_DEADLINE]() {
 		if (this.#conn === null || this.#deadline < 0) return null;
-		return this.#deadlineWatch ??= { tick: this.#deadline, signalRead: this.#callSignal !== null };
+		return this.#deadlineWatch ??= {
+			tick: this.#deadline,
+			signalRead: this.#callSignal !== null,
+			close: this.#conn.close ??= { tick: Infinity }
+		};
 	}
 
 	/**

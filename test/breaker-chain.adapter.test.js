@@ -287,6 +287,69 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 		}
 	});
 
+	it('keeps twenty replies per application code neutral and serves another caller', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 60000 });
+		try {
+			cb.failure(new Error('previous failure'));
+			await start({
+				'items/reserve': api.live.breaker({ breaker: cb }, async (ctx, code) => {
+					if (code) throw new api.LiveError(code, 'refused');
+					return ctx.user.id;
+				})
+			}, ['alice', 'bob']);
+			const client = await connect();
+			for (const code of ['OUT_OF_STOCK', 'CONFLICT', 'RATE_LIMITED', 'UNAVAILABLE', 'TIMEOUT']) {
+				for (let i = 0; i < 20; i++) {
+					expect(await request(client, 'items/reserve', { args: [code] })).toMatchObject({ ok: false, code });
+				}
+				expect(cb.state).toBe('healthy');
+				expect(cb.failures).toBe(1);
+			}
+			expect(await request(await connect(), 'items/reserve')).toMatchObject({ ok: true, data: 'bob' });
+			expect(cb.failures).toBe(0);
+		} finally { cb.destroy(); }
+	});
+
+	it('opens on five consecutive service or internal errors', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 60000 });
+		try {
+			await start({
+				'items/load': api.live.breaker({ breaker: cb, fallback: 'cached' }, async (_ctx, code) => {
+					throw new api.LiveError(code, 'failed');
+				})
+			});
+			const client = await connect();
+			for (const code of ['SERVICE_UNAVAILABLE', 'INTERNAL_ERROR', 'INTERNAL']) {
+				cb.reset();
+				for (let i = 1; i <= 5; i++) {
+					expect(await request(client, 'items/load', { args: [code] })).toMatchObject({ ok: false, code });
+					expect(cb.failures).toBe(i);
+				}
+				expect(cb.state).toBe('broken');
+				expect(await request(client, 'items/load')).toMatchObject({ ok: true, data: 'cached' });
+			}
+		} finally { cb.destroy(); }
+	});
+
+	it('keeps a live.push recipient timeout neutral within the caller deadline', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 60000 });
+		api.live.configurePush({ identify: ws => ws.getUserData().id });
+		try {
+			await start({
+				'items/confirm': api.live.breaker({ breaker: cb }, async () =>
+					api.live.push({ userId: 'bob' }, 'confirm', {}, { timeoutMs: 25 }))
+			}, ['alice', 'bob']);
+			const client = await connect();
+			await connect(); // Bob never replies to the push.
+			expect(await request(client, 'items/confirm')).toMatchObject({ ok: false, code: 'TIMEOUT' });
+			expect(cb.failures).toBe(0);
+			expect(cb.state).toBe('healthy');
+		} finally {
+			api.live.configurePush(null);
+			cb.destroy();
+		}
+	});
+
 	it.each(['direct', 'wrapped', 'under a lock'])('keeps a guard breaker healthy for a caller disconnect (%s)', async (delivery) => {
 		const cb = createCircuitBreaker({ failureThreshold: 2, resetTimeout: 60000 });
 		const success = vi.spyOn(cb, 'success');
