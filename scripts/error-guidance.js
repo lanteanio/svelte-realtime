@@ -308,6 +308,12 @@ function registryGuidance(id) {
 
 /** @type {Readonly<Record<string, Readonly<Guidance>>>} */
 export const EVENT_GUIDANCE = Object.freeze({
+	'replay.publish.incomplete': Object.freeze({
+		cause: 'The replay buffer reported a storage, retention or live delivery failure, or the publication threw without confirming its outcome.',
+		consequence: 'The outcome identifies what the buffer could confirm. A degraded write may have reached local subscribers without a durable row. A fanout-failed write was stored but may have reached only some subscribers.',
+		automaticRecovery: 'Realtime does not repeat the write or broadcast. A durability-first backend can refuse the write, while an availability-first backend can perform its own local fallback.',
+		nextAction: 'Inspect the backing store. For retention-failed, repair retention. For an indeterminate result, reconcile the application event before retrying.'
+	}),
 	'alarm.due.failed': Object.freeze({
 		cause: 'The alarm store threw or rejected while listing due alarms.',
 		consequence: 'This recovery poll stops before claiming any rows. Local timers still run.',

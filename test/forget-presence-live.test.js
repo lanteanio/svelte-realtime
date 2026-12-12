@@ -5,6 +5,7 @@ import { WRAPPED_FOR_REPLAY } from '../src/server/replay-routing.js';
 import { _presenceRef } from '../src/server/state.js';
 import { _resetOwnerForTests } from '../src/server/room-owner.js';
 import { _setTenantResolver, _resetTenantResolver, _tenantTopic } from '../src/server/tenant.js';
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 
 function fakeRedis() {
 	const hashes = new Map();
@@ -139,16 +140,88 @@ describe('forget updates connected room peers', () => {
 				if (mode === 'synchronous') throw new Error('replay unavailable');
 				return Promise.reject(new Error('replay unavailable'));
 			}
-			return originalPublish(topic, event, data, { seq: false });
+			return { outcome: 'committed', persisted: true, broadcasted: !!originalPublish(topic, event, data, { seq: false }) };
 		} };
 		await connect('alice'); const bob = await connect('bob'); const { owner } = await watch(bob);
 		const completed = vi.fn(); published.mockClear(); broken = true;
-		await expect(live.forget('alice', { onForget: completed })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
+		try {
+			await expect(live.forget('alice', { onForget: completed })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+			expect(records.filter(record => record.event === 'replay.publish.incomplete').map(record => record.attributes.outcome)).toEqual(['indeterminate']);
+			expect(JSON.stringify(records)).not.toContain('replay unavailable');
+		} finally { restore(); }
 		expect(completed).not.toHaveBeenCalled(); expect(owner.value.key).toBe('alice');
 		expect(published.mock.calls.filter(([topic]) => topic.endsWith(':owner'))).toEqual([]);
 		expect(_presenceRef.get('forget-board\0alice')).toMatchObject({ data: null, gone: true, erasure: { ownerDone: false } });
 		broken = false; await live.forget('alice');
 		expect(owner.value.key).toBe('bob'); expect(_presenceRef.has('forget-board\0alice')).toBe(false);
+	});
+
+	it.each([
+		['storage-rejected', false, false],
+		['degraded', true, false],
+		['fanout-failed', null, false],
+		['retention-failed', null, false],
+		['retention-failed', false, false],
+		['retention-failed', true, true],
+		['indeterminate', false, false],
+		['committed', false, true]
+	])('confirms owner erasure for %s with broadcasted=%s only when storage and fan-out settled', async (outcome, broadcasted, complete) => {
+		env.platform.redis = fakeRedis();
+		await connect('alice');
+		const bob = await connect('bob');
+		await connect('carol');
+		await watch(bob);
+		const persisted = ['committed', 'fanout-failed', 'retention-failed', 'indeterminate'].includes(outcome);
+		const receipt = vi.fn(async () => ({ outcome, persisted, broadcasted }));
+		env.platform.replay = { publish: receipt };
+		const onForget = vi.fn();
+		const result = live.forget('alice', { onForget });
+		if (complete) await result;
+		else await expect(result).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(onForget).toHaveBeenCalledTimes(complete ? 1 : 0);
+		expect(receipt.mock.calls).toHaveLength(1);
+		if (!complete && persisted) {
+			published.mockClear();
+			await env.platform.redis.hset('__live-room-owner:forget-board', 'o', 'carol');
+			await live.forget('alice', { onForget });
+			expect(onForget).toHaveBeenCalledTimes(1);
+			expect(receipt).toHaveBeenCalledTimes(1);
+			expect(published).toHaveBeenCalledWith('forget-board:owner', 'set', { key: 'carol', reason: 'succeeded' }, { seq: false });
+		}
+	});
+
+	it.each([true, false, undefined])('does not confirm erasure on an unstructured receipt (%s)', async reply => {
+		await connect('alice');
+		const bob = await connect('bob');
+		const { owner } = await watch(bob);
+		env.platform.replay = { publish: vi.fn(async () => reply) };
+		const onForget = vi.fn();
+		await expect(live.forget('alice', { onForget })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(env.platform.replay.publish).toHaveBeenCalledOnce();
+		expect(owner.value.key).toBe('alice');
+		expect(onForget).not.toHaveBeenCalled();
+	});
+
+	it.each(['bob', 'carol'])('reconciles an unknown commit on retry when the current owner is %s', async currentOwner => {
+		env.platform.redis = fakeRedis();
+		await connect('alice');
+		await connect('bob');
+		await connect('carol');
+		const rows = [];
+		env.platform.replay = {
+			async publish(platform, topic, event, data) {
+				rows.push(data.key);
+				if (rows.length === 1) return { outcome: 'indeterminate', persisted: null, broadcasted: false };
+				return { outcome: 'committed', persisted: true, broadcasted: false };
+			}
+		};
+		await expect(live.forget('alice')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(rows).toEqual(['bob']);
+		await env.platform.redis.hset('__live-room-owner:forget-board', 'o', currentOwner);
+		await live.forget('alice');
+		expect(rows).toEqual(['bob', currentOwner]);
 	});
 
 	it.each([false, true])('does not complete or audit until owner replay publication settles (wrapped=%s)', async wrapped => {
@@ -159,7 +232,9 @@ describe('forget updates connected room peers', () => {
 			if (hold && topic.endsWith(':owner')) { entered(); return gate.then(() => originalPublish(topic, event, data, options)); }
 			return originalPublish(topic, event, data, options);
 		};
-		const replay = vi.fn((_platform, topic, event, data) => route(topic, event, data, { seq: false }));
+		const replay = vi.fn(async (_platform, topic, event, data) => ({
+			outcome: 'committed', persisted: true, broadcasted: !!(await route(topic, event, data, { seq: false }))
+		}));
 		env.platform.replay = { publish: replay };
 		if (wrapped) { env.platform[WRAPPED_FOR_REPLAY] = true; published.mockImplementation(route); }
 		await connect('alice'); const bob = await connect('bob'); const { owner } = await watch(bob);

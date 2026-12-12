@@ -511,7 +511,7 @@ describe('live.forget - durable store owner-succession envelope', () => {
 		const platform = {
 			publish: (t, e, d) => bare.push({ t, e, d }),
 			replay: {
-				publish: (_p, topic, event, data) => { buffered.push({ topic, event, data }); return Promise.resolve(); },
+				publish: (_p, topic, event, data) => { buffered.push({ topic, event, data }); return Promise.resolve({ outcome: 'committed', persisted: true, broadcasted: false }); },
 				since: async () => [],
 				seq: async () => 0
 			}
@@ -653,7 +653,7 @@ describe('live.forget - durable store owner-succession envelope', () => {
 		const platform = {
 			publish: (t, e, d) => bare.push({ t, e, d }),
 			replay: {
-				publish: (_p, topic, event, data) => { buffered.push({ topic, event, data }); return Promise.resolve(); },
+				publish: (_p, topic, event, data) => { buffered.push({ topic, event, data }); return Promise.resolve({ outcome: 'committed', persisted: true, broadcasted: false }); },
 				since: async () => [],
 				seq: async () => 0
 			}

@@ -54,7 +54,7 @@ describe('declared coalescing', () => {
 
   it('records projected fallback publications in an active replay buffer', async () => {
     const { publisher } = setup('quotes', { replay: true });
-    const replayPublish = vi.fn();
+    const replayPublish = vi.fn(() => ({ outcome: 'committed', persisted: true, broadcasted: false }));
     env.platform.replay = { publish: replayPublish };
     delete env.platform.relayCoalesced;
     const reader = env.connect({ id: 'reader' });

@@ -13,6 +13,7 @@ import { _resetTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 import { mockPlatform } from './helpers/mock-platform.js';
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 
 let n = 0;
 let saved;
@@ -21,7 +22,10 @@ function replayPlatform() {
 	const platform = mockPlatform();
 	const buffered = [];
 	platform.replay = {
-		publish(target, topic, event, data) { buffered.push(topic); return target.publish(topic, event, data); },
+		publish(target, topic, event, data) {
+			const seq = buffered.push(topic);
+			return { outcome: 'committed', phase: 'complete', seq, persisted: true, broadcasted: target.publish(topic, event, data) };
+		 },
 		seq: async () => 0,
 		since: async () => null
 	};
@@ -32,6 +36,90 @@ beforeEach(() => { saved = state.cronPlatform; });
 afterEach(() => { state.cronPlatform = saved; _resetReplayRouting(); _resetTenantResolver(); });
 
 describe('replay buffer routing for a publisher without a local subscriber', () => {
+	it.each([
+		['committed', true, false],
+		['storage-rejected', false, false],
+		['degraded', false, true],
+		['retention-failed', true, false],
+		['fanout-failed', true, null],
+		['indeterminate', null, false]
+	])(
+		'uses the replay publisher once and observes its %s outcome', async (outcome, persisted, broadcasted) => {
+			const topic = 'rscope-outcome-' + ++n;
+			__register(topic, live.stream(topic, async () => [], { replay: true }));
+			const { platform, buffered } = replayPlatform();
+			state.cronPlatform = platform;
+			const records = [];
+			const restore = setOperationalEventSink(record => records.push(record));
+			try {
+				let complete;
+				platform.replay.publish = vi.fn(() => new Promise(resolve => { complete = resolve; }));
+				expect(publish(topic, 'created', { private: 'record data' })).toBe(true);
+				expect(records).toHaveLength(0);
+				complete({ outcome, persisted, broadcasted, error: new Error('private storage detail') });
+				await Promise.resolve();
+				expect(platform.replay.publish).toHaveBeenCalledTimes(1);
+				expect(buffered).toEqual([]);
+				expect(platform.published).toEqual([]);
+				if (outcome === 'committed') expect(records).toEqual([]);
+				else {
+					expect(records).toHaveLength(1);
+					expect(records[0]).toMatchObject({ event: 'replay.publish.incomplete', attributes: { outcome } });
+					expect(JSON.stringify(records)).not.toContain('private');
+					expect(JSON.stringify(records)).not.toContain(topic);
+				}
+			} finally { restore(); }
+		}
+	);
+
+	it('observes a rejected transport from the in-memory buffer without retrying its fan-out', () => {
+		const topic = 'rscope-transport-' + ++n;
+		__register(topic, live.stream(topic, async () => [], { replay: true }));
+		const platform = mockPlatform();
+		state.cronPlatform = platform;
+		platform.replay = createReplay();
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
+		try {
+			const delivered = platform.publish;
+			platform.publish = (...args) => {
+				delivered(...args);
+				throw new Error('private delivery detail');
+			};
+			// An unconfirmed transport can be a thrown error or a returned
+			// receipt. Both must be reported without a second broadcast.
+			try { publish(topic, 'created', { private: 'data' }); }
+			catch (error) { expect(error.message).toBe('Replay publication was not confirmed'); }
+			expect(platform.published).toHaveLength(1);
+			expect(records).toHaveLength(1);
+			expect(records[0]).toMatchObject({ event: 'replay.publish.incomplete', attributes: { outcome: 'indeterminate' } });
+			expect(JSON.stringify(records)).not.toContain('private');
+		} finally { restore(); }
+	});
+
+	it('returns the original settled storage receipt to a confirmation caller', async () => {
+		const topic = 'rscope-confirmed-' + ++n;
+		__register(topic, live.stream(topic, async () => [], { replay: true }));
+		const { platform } = replayPlatform();
+		const result = { outcome: 'committed', phase: 'complete', seq: 4, persisted: true, broadcasted: false };
+		platform.replay.publish = vi.fn(async () => result);
+		await expect(_confirmedReplayPublish(platform, topic, 'set', 'value')).resolves.toBe(result);
+		expect(platform.replay.publish).toHaveBeenCalledExactlyOnceWith(platform, topic, 'set', 'value');
+		expect(platform.published).toHaveLength(0);
+	});
+
+	it('preserves application sequence refusals without unsequenced fallback', () => {
+		const topic = 'rscope-sequence-' + ++n;
+		__register(topic, live.stream(topic, async () => [], { replay: true }));
+		const platform = mockPlatform();
+		state.cronPlatform = platform;
+		platform.replay = createReplay();
+		publish(topic, 'created', { id: 1 }, { seq: 40 });
+		expect(() => publish(topic, 'created', { id: 2 }, { seq: 39 })).toThrow(expect.objectContaining({ code: 'REPLAY_SEQ_NOT_INCREASING' }));
+		expect(platform.published).toHaveLength(1);
+		expect(platform.published[0].options.seq).toBe(40);
+	});
+
 	it('routes a static topic, unscoped and tenant-scoped', () => {
 		const topic = 'rscope-static-' + ++n;
 		__register('rscope/static' + n, live.stream(topic, async () => [], { merge: 'crud', key: 'id', replay: true }));
@@ -335,4 +423,38 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			warn.mockRestore();
 		}
 	});
+});
+
+it('reports failed or unrecognized receipts in production without exposing payload or backend details', async () => {
+	vi.stubEnv('NODE_ENV', 'production');
+	vi.resetModules();
+	const records = [];
+	const restore = setOperationalEventSink(record => records.push(record));
+	try {
+		const { _IS_DEV } = await import('../src/server/env.js');
+		expect(_IS_DEV).toBe(false);
+		const { _maybeReplayPublish, _declareReplayTopic } = await import('../src/server/replay-routing.js');
+		const topic = 'private-room';
+		_declareReplayTopic(topic);
+		const platform = mockPlatform();
+		platform.replay = { publish: vi.fn()
+			.mockResolvedValueOnce({ outcome: 'storage-rejected', persisted: false, broadcasted: false, error: 'private-storage' })
+			.mockReturnValueOnce({ outcome: 'private-unknown' })
+			.mockReturnValueOnce(true)
+		};
+		for (let i = 0; i < 3; i++) {
+			expect(_maybeReplayPublish(platform, topic, 'created', { key: 'private-data' })).toBe(true);
+			await Promise.resolve();
+		}
+		expect(records.map(record => record.attributes)).toEqual([
+			{ outcome: 'storage-rejected' }, { outcome: 'indeterminate' }, { outcome: 'indeterminate' }
+		]);
+		expect(JSON.stringify(records)).not.toContain('private');
+		expect(platform.replay.publish).toHaveBeenCalledTimes(3);
+		expect(platform.published).toHaveLength(0);
+	} finally {
+		restore();
+		vi.unstubAllEnvs();
+		vi.resetModules();
+	}
 });

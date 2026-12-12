@@ -58,6 +58,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Replay publishers report incomplete storage and delivery in production. Realtime leaves local fallback to the backend and avoids duplicate live publishes. Replay-backed presence cleanup requires a structured receipt for owner changes.
 - A socket that joined a forwarded Smooth room under several identities now relays a departure for each of them when it closes. Presence lists and socket cleanup visit only the affected rooms.
 - Cluster document sync now honors typed state vectors when computing missing updates. Coordinators can opt into Uint8Array relays and check held topics without encoding snapshots.
 - An interest budget that defers a newly visible entity no longer hides another entity leaving the visible area.

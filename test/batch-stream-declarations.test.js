@@ -107,7 +107,8 @@ function attachReplayBuffer(platform, order = []) {
 			buffers.set(wireTopic, list);
 			calls.push({ topic: wireTopic, event, data, seq: next });
 			order.push({ kind: 'replay', topic: wireTopic, event, data, seq: next });
-			return target.publish(wireTopic, event, data, { seq: next });
+			const broadcasted = target.publish(wireTopic, event, data, { seq: next });
+			return { outcome: 'committed', phase: 'complete', seq: next, persisted: true, broadcasted };
 		},
 		seq: async (wireTopic) => seqs.get(wireTopic) || 0,
 		async read(wireTopic, afterSeq, epoch) {

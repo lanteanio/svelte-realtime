@@ -479,14 +479,25 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 							owner, previous: null, reason: owner === null ? 'vacated' : 'succeeded', _hook: null
 						} : null);
 						if (announcement) {
+							// A new change needs its own row. After an earlier committed
+							// change only live delivery of the current owner is outstanding.
+							if (change) progress.ownerUnconfirmed = true;
+							const send = progress.ownerUnconfirmed === 'delivery' ? publish : ownerPublish;
 							let published;
 							_ownerEmit(topic, tenantId, announcement, (wireTopic, event, data, options) => {
-								published = Promise.resolve().then(() => ownerPublish(wireTopic, event, data, options));
+								published = Promise.resolve().then(() => send(wireTopic, event, data, options));
 							});
-							await published;
+							const receipt = await published;
+							if (receipt?.outcome && receipt.outcome !== 'committed') {
+								if (receipt.persisted === true) progress.ownerUnconfirmed = 'delivery';
+								// A retention failure may have stopped before live delivery.
+								if (!(receipt.outcome === 'retention-failed' && receipt.persisted === true && receipt.broadcasted === true)) {
+									throw new Error('Replay publication was not confirmed');
+								}
+							}
 						}
 						progress.ownerDone = true;
-					} catch { progress.ownerUnconfirmed = true; incomplete = true; }
+					} catch { progress.ownerUnconfirmed ||= true; incomplete = true; }
 				}
 				if (incomplete) throw new Error('Presence or owner erasure could not be confirmed');
 				if (_presenceRef.get(refKey) === ref) _presenceRef.delete(refKey);

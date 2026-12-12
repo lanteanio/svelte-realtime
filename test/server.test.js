@@ -1,3 +1,4 @@
+import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
 	live,
@@ -12646,8 +12647,8 @@ describe('auto-replay routing', () => {
 				calls.push({ topic, event, data });
 				// Mirror the production extension: replay.publish does the
 				// local broadcast itself via platform.publish.
-				platform.publish(topic, event, data);
-				return true;
+				const broadcasted = platform.publish(topic, event, data);
+				return { outcome: 'committed', phase: 'complete', seq: calls.length, persisted: true, broadcasted };
 			},
 			seq: async () => calls.length,
 			since: async () => calls.slice()
@@ -13004,66 +13005,34 @@ describe('auto-replay routing', () => {
 		expect(platform.publishBatched).toHaveBeenCalledTimes(1);
 	});
 
-	it('synchronous throw from replay.publish falls back to platform.publish (no event lost)', async () => {
+	it.each(['sync', 'async'])('publishes only once when a replay %s failure follows fan-out', async mode => {
 		const platform = mockPlatform();
+		const issue = new LiveError('VALIDATION', 'private replay detail');
 		platform.replay = {
-			publish: () => { throw new Error('redis exploded'); },
-			seq: async () => 0,
-			since: async () => []
-		};
-		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		try {
-			const stream = live.stream('throw/sync', async () => [], { merge: 'crud', key: 'id', replay: true });
-			__register('throw/sync', stream);
-
-			const handler = live(async (ctx) => {
-				ctx.publish('throw/sync', 'created', { id: 1 });
-				return 'ok';
-			});
-			__register('emit/throw-sync', handler);
-			const ws = mockWs();
-			handleRpc(ws, toArrayBuffer({ rpc: 'emit/throw-sync', id: 'r1', args: [] }), platform);
-			await new Promise((r) => setTimeout(r, 10));
-
-			// Local broadcast still happened (sync-throw fallback).
-			expect(platform.published.length).toBe(1);
-			expect(platform.published[0].topic).toBe('throw/sync');
-			// Dev warn surfaces the throw so the misconfig is visible.
-			expect(warnSpy.mock.calls.some((c) => typeof c[0] === 'string' && c[0].includes('threw synchronously'))).toBe(true);
-		} finally {
-			warnSpy.mockRestore();
-		}
-	});
-
-	it('async rejection from replay.publish surfaces as a dev warn but does not break the publisher', async () => {
-		const platform = mockPlatform();
-		platform.replay = {
-			publish: async (p, topic, event, data) => {
+			publish(p, topic, event, data) {
 				p.publish(topic, event, data);
-				throw new Error('redis hiccup');
-			},
-			seq: async () => 0,
-			since: async () => []
+				if (mode === 'sync') throw issue;
+				return Promise.reject(issue);
+			}
 		};
-		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
 		try {
-			const stream = live.stream('throw/async', async () => [], { merge: 'crud', key: 'id', replay: true });
-			__register('throw/async', stream);
-
-			const handler = live(async (ctx) => {
-				ctx.publish('throw/async', 'created', { id: 1 });
+			const topic = 'throw/' + mode;
+			__register(topic, live.stream(topic, async () => [], { merge: 'crud', key: 'id', replay: true }));
+			__register('emit/' + mode, live(ctx => {
+				ctx.publish(topic, 'created', { id: 1 });
 				return 'ok';
-			});
-			__register('emit/throw-async', handler);
-			const ws = mockWs();
-			handleRpc(ws, toArrayBuffer({ rpc: 'emit/throw-async', id: 'r1', args: [] }), platform);
-			await new Promise((r) => setTimeout(r, 10));
-
-			expect(platform.published.length).toBe(1);
-			expect(warnSpy.mock.calls.some((c) => typeof c[0] === 'string' && c[0].includes('failed'))).toBe(true);
-		} finally {
-			warnSpy.mockRestore();
-		}
+			}));
+			await handleRpc(mockWs(), toArrayBuffer({ rpc: 'emit/' + mode, id: 'r1', args: [] }), platform);
+			await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+			expect(platform.published.map(entry => entry.topic)).toEqual([topic]);
+			expect(platform.sent[0].data.ok).toBe(mode === 'async');
+			const failure = records.filter(record => record.event === 'replay.publish.incomplete');
+			expect(failure).toHaveLength(1);
+			expect(failure[0].attributes).toEqual({ outcome: 'indeterminate' });
+			expect(JSON.stringify([records, platform.sent])).not.toContain('private replay detail');
+		} finally { restore(); }
 	});
 
 	it('exports a stable WRAPPED_FOR_REPLAY symbol via Symbol.for', () => {

@@ -1,4 +1,5 @@
 // @ts-check
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
 import { _noteTopicPublish } from './publish-helpers.js';
 import { _declaredStreamTopic } from './state.js';
@@ -438,40 +439,66 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
-function _dispatchReplay(platform, replay, topic, event, data, options) {
+const _incompleteOutcomes = new Set(['storage-rejected', 'degraded', 'retention-failed', 'fanout-failed', 'indeterminate']);
+
+/** @param {string} [outcome] */
+function _reportReplayFailure(outcome) {
+	// Backend errors and wire topics can both contain tenant or application data.
+	const known = outcome && _incompleteOutcomes.has(outcome) ? outcome : 'indeterminate';
+	emitOperationalEvent({
+		source: 'svelte-realtime', component: 'server.replay', event: 'replay.publish.incomplete',
+		severity: known === 'degraded' ? 'warn' : 'error', dataClass: 'operational',
+		message: 'A replay publish reported incomplete storage, maintenance or live delivery.',
+		attributes: { outcome: known }
+	});
+}
+
+function _observeReplayOutcome(result) {
+	const outcome = result?.outcome;
+	if (outcome === 'committed' && result.persisted === true && typeof result.broadcasted === 'boolean') return result;
+	_reportReplayFailure(outcome);
+	// A missing or malformed receipt cannot confirm an erasure. Delivery may
+	// already have occurred, so it must not trigger an automatic local publish.
+	return _incompleteOutcomes.has(outcome) ? result : {
+		outcome: 'indeterminate', persisted: result?.persisted === true ? true : null, broadcasted: null
+	};
+}
+
+function _unconfirmedReplay() {
+	_reportReplayFailure();
+	throw new Error('Replay publication was not confirmed');
+}
+
+function _writeReplay(platform, replay, topic, event, data, options) {
 	// The extension broadcasts through platform.publish internally, so this
 	// is the only place the framework can observe the event for the dev watchdog.
 	_noteTopicPublish(topic);
 	const seq = options?.seq;
+	let result;
 	try {
 		// Replay accepts only its own sequence option. Compression, relay and
 		// jitter settings belong to the adapter's direct publish surface.
-		const ret = seq === undefined || seq === false
+		result = seq === undefined || seq === false
 			? replay.publish(platform, topic, event, data)
 			: replay.publish(platform, topic, event, data, { seq });
-		if (ret && typeof ret.then === 'function') {
-			ret.catch((err) => {
-				if (_IS_DEV) {
-					console.warn(
-						"[svelte-realtime] replay.publish('" + topic + "') failed:",
-						err
-					);
-				}
-			});
+		if (result && typeof result.then === 'function') {
+			return Promise.resolve(result).then(_observeReplayOutcome, _unconfirmedReplay);
 		}
 	} catch (err) {
-		// A refused sequence must never escape as a separate live publish.
-		if ((seq !== undefined && seq !== false) || err?.code === 'REPLAY_SEQ_MODE' || err?.code === 'REPLAY_SEQ_NOT_INCREASING') throw err;
-		if (_IS_DEV) {
-			console.warn(
-				"[svelte-realtime] replay.publish('" + topic + "') threw synchronously:",
-				err
-			);
-		}
-		// On sync throw the local broadcast didn't happen; fall back to
-		// platform.publish so subscribers still receive the event live.
-		return false;
+		// Preserve application sequence refusals. Neither a rejected sequence
+		// nor an ambiguous publish may escape as an unsequenced live event.
+		if (err?.code === 'REPLAY_SEQ_MODE' || err?.code === 'REPLAY_SEQ_NOT_INCREASING') throw err;
+		if (seq !== undefined && seq !== false && (err instanceof TypeError || err instanceof RangeError)) throw err;
+		return _unconfirmedReplay();
 	}
+	return _observeReplayOutcome(result);
+}
+
+function _dispatchReplay(platform, replay, topic, event, data, options) {
+	const result = _writeReplay(platform, replay, topic, event, data, options);
+	// The ordinary API acknowledges synchronous routing. Async failures have
+	// already been reported to the operational sink by the replay observer.
+	if (result instanceof Promise) result.catch(() => {});
 	return true;
 }
 
@@ -488,8 +515,7 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
 	const registered = _replayEligibleTopics.has(logical)
 		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
 	if (!registered && !_matchesReplayPattern(logical)) return false;
-	_noteTopicPublish(topic);
-	return Promise.resolve(replay.publish(platform, topic, event, data)).then(() => true);
+	return Promise.resolve(_writeReplay(platform, replay, topic, event, data, undefined));
 }
 
 /**

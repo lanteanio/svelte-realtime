@@ -256,7 +256,7 @@ describe('piiRedact - live publish egress', () => {
 		const buffer = [];
 		const platform = mockPlatform();
 		platform.replay = {
-			publish: (_p, topic, event, data) => { buffer.push({ topic, event, data }); return true; },
+			publish: (_p, topic, event, data) => { buffer.push({ topic, event, data }); return { outcome: 'committed', persisted: true, broadcasted: false }; },
 			seq: async () => 0
 		};
 		_registerReplayTopic('room:rep');
@@ -722,7 +722,7 @@ describe('piiRedact - cluster-transient DYNAMIC topic (never-subscribed instance
 		__register('pii/sibling', live.channel('closed:typing'));
 		const platform = mockPlatform();
 		const writes = [];
-		platform.replay = { publish: (_p, topic, event, data) => { writes.push({ topic, event, data }); return true; } };
+		platform.replay = { publish: (_p, topic, event, data) => { writes.push({ topic, event, data }); return { outcome: 'committed', persisted: true, broadcasted: false }; } };
 		_registerReplayTopic('closed:private');
 		state.cronPlatform = platform;
 		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
@@ -831,7 +831,7 @@ describe('piiRedact/replay registration is post-admission', () => {
 	function replayPlatform(replayWrites) {
 		const platform = mockPlatform();
 		platform.replay = {
-			publish: (p, topic) => { replayWrites.push(topic); return true; },
+			publish: (p, topic) => { replayWrites.push(topic); return { outcome: 'committed', persisted: true, broadcasted: false }; },
 			since: async () => null,
 			seq: async () => 0
 		};
@@ -931,7 +931,7 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 		platform.replay = {
 			publish(_platform, topic, event, data) {
 				replayWrites.push({ topic, event, data });
-				return true;
+				return { outcome: 'committed', persisted: true, broadcasted: false };
 			}
 		};
 		const observed = [];
@@ -982,7 +982,7 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 		platform.replay = {
 			publish(_platform, topic, event, data) {
 				replayWrites.push({ topic, event, data });
-				return true;
+				return { outcome: 'committed', persisted: true, broadcasted: false };
 			}
 		};
 		const ws = mockWs({ id: 'u1' });
@@ -1029,7 +1029,7 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 		platform.replay = {
 			publish(_platform, topic, event, data) {
 				replayWrites.push({ topic, event, data });
-				return true;
+				return { outcome: 'committed', persisted: true, broadcasted: false };
 			}
 		};
 		const observed = [];
@@ -1073,15 +1073,18 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 		}
 	});
 
-	it('redacts and routes dynamic factory-topic and tenanted webhook topics with zero subscribers and keeps redacted data on replay fallback', async () => {
+	it('redacts tenant factory webhook data before replay, delivery failure, and unbuffered publication', async () => {
 		const replayWrites = [];
 		let throwReplay = false;
 		const platform = mockPlatform();
 		platform.replay = {
 			publish(_platform, topic, event, data) {
-				if (throwReplay) throw new Error('replay unavailable');
+				if (throwReplay) {
+					_platform.publish(topic, event, data, { seq: false });
+					throw new Error('transport failed after delivering');
+				}
 				replayWrites.push({ topic, event, data });
-				return true;
+				return { outcome: 'committed', persisted: true, broadcasted: false };
 			}
 		};
 
@@ -1110,14 +1113,12 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 		}]);
 		expect(platform.published).toEqual([]);
 
-		// Sync-throwing replay.publish falls back to unsequenced platform.publish with redacted data.
 		throwReplay = true;
-		const res2 = await tenantedHook.handle({
+		await expect(tenantedHook.handle({
 			body: JSON.stringify({ id: 'd2', api_token: 'tok', ok: 2 }),
 			headers: {},
 			platform
-		});
-		expect(res2).toEqual({ status: 200, body: 'OK' });
+		})).rejects.toThrow('Replay publication was not confirmed');
 		expect(platform.published).toHaveLength(1);
 		expect(platform.published[0]).toMatchObject({
 			topic: '@t/acme/wh-dyn:42',
@@ -1126,5 +1127,15 @@ describe('inbound live.webhook egress routing (transform, piiRedact, replay)', (
 			options: { seq: false }
 		});
 		expect(platform.published[0].data.api_token).toBeUndefined();
+
+		delete platform.replay;
+		expect(await tenantedHook.handle({
+			body: JSON.stringify({ id: 'd3', api_token: 'tok', ok: 3 }), headers: {}, platform
+		})).toEqual({ status: 200, body: 'OK' });
+		expect(platform.published).toHaveLength(2);
+		expect(platform.published[1]).toMatchObject({
+			topic: '@t/acme/wh-dyn:42', event: 'created', data: { id: 'd3', ok: 3 }, options: { seq: false }
+		});
+		expect(platform.published[1].data.api_token).toBeUndefined();
 	});
 });

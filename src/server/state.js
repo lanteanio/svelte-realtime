@@ -280,7 +280,7 @@ export const _presenceByTopic = new Map();
  *    lookup. Re-inserting the same entry clears it.
  *  - `leaving` / `erasure`: departed refs retain only cleanup ownership until
  *    release settles or strict erasure confirms; their data is scrubbed.
- * @type {Map<string, { count: number, timer: ReturnType<typeof setTimeout> | null, data: any, platform?: any, cursors?: boolean, cursorKey?: string | null, cursorTopic?: string | null, cursorPublisher?: boolean, joining?: Promise<void> | null, gone?: boolean, leaving?: Promise<void>, retire?: (() => Promise<void>) | null, erasure?: { presenceDone: boolean, ownerDone: boolean, ownerUnconfirmed: boolean, pending: Promise<void> | null } }> & { cursorPublisherCount: number }}
+ * @type {Map<string, { count: number, timer: ReturnType<typeof setTimeout> | null, data: any, platform?: any, cursors?: boolean, cursorKey?: string | null, cursorTopic?: string | null, cursorPublisher?: boolean, joining?: Promise<void> | null, gone?: boolean, leaving?: Promise<void>, retire?: (() => Promise<void>) | null, erasure?: { presenceDone: boolean, ownerDone: boolean, ownerUnconfirmed: boolean | 'delivery', pending: Promise<void> | null } }> & { cursorPublisherCount: number }}
  */
 export const _presenceRef = new (class PresenceRefs extends Map {
 	cursorPublisherCount = 0;
