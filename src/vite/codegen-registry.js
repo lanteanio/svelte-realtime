@@ -219,14 +219,22 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 	if (!existsSync(liveDir)) return '// No live modules found\n';
 
 	const files = _findLiveFiles(liveDir);
-	const lines = [
-		`import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, __registerFlag, __registerWebhookOut } from 'svelte-realtime/server';`,
-		`const __L = fn => (fn.__lazy = true, fn);\n`
-	];
+	/** @type {Set<string>} */
+	const hooks = new Set();
+	/** @type {string[]} */
+	const lines = [];
+	/** @param {string} hook @param {string} path @param {string | null} value @param {string} [guardPath] */
+	function register(hook, path, value, guardPath) {
+		hooks.add(hook);
+		const args = [JSON.stringify(path)];
+		if (value !== null) args.push(value);
+		if (guardPath !== undefined) args.push(JSON.stringify(guardPath));
+		lines.push(`${hook}(${args.join(', ')});`);
+	}
 
 	// Vite can replace an SSR module when the optimizer discovers a dependency.
 	// Keep the first schedule and topic, and call the current export on each tick.
-	if (development) lines.push(
+	if (development && files.length) lines.push(
 		`const __devCron = load => __L(async () => {`,
 		`  const initial = await load();`,
 		`  if (typeof initial !== 'function') return initial;`,
@@ -288,7 +296,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 				if (!/^\w+$/.test(name)) continue;
 				if (registered.has(name)) continue;
 				registered.add(name);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__register', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -297,7 +305,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		while ((match = STREAM_EXPORT_RE.exec(scan)) !== null) {
 			const name = match[1];
 			if (!/^\w+$/.test(name)) continue;
-			lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+			register('__register', rel + '/' + name, _lazy(name));
 
 			// Check for duplicate stream topics
 			const topicPattern = new RegExp(
@@ -324,7 +332,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		// Register guard
 		GUARD_EXPORT_RE.lastIndex = 0;
 		if (GUARD_EXPORT_RE.exec(scan) !== null || development) {
-			lines.push(`__registerGuard(${JSON.stringify(rel)}, ${_lazy('_guard')});`);
+			register('__registerGuard', rel, _lazy('_guard'));
 		}
 
 		// Register live.binary() exports
@@ -334,7 +342,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__register', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -345,7 +353,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__register', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -357,7 +365,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			const loader = development
 				? `__devCron(() => import(${_importPath}).then(m => m.${name}))`
 				: _lazy(name);
-			lines.push(`__registerCron(${JSON.stringify(rel + '/' + name)}, ${loader});`);
+			register('__registerCron', rel + '/' + name, loader);
 		}
 
 		// Register live.derived() exports
@@ -367,8 +375,8 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
-				lines.push(`__registerDerived(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__register', rel + '/' + name, _lazy(name));
+				register('__registerDerived', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -381,10 +389,10 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!registered.has(name)) {
 				registered.add(name);
 				const importPath = JSON.stringify(normalizedPath);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__smooth/command')}, __L(() => import(${importPath}).then(m => m.${name}.__smoothCommand)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__smooth/sync')}, __L(() => import(${importPath}).then(m => m.${name}.__smoothSync)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__smooth/center')}, __L(() => import(${importPath}).then(m => m.${name}.__smoothCenter)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__smooth/shoot')}, __L(() => import(${importPath}).then(m => m.${name}.__smoothShoot)), ${JSON.stringify(rel)});`);
+				register('__register', rel + '/' + name + '/__smooth/command', `__L(() => import(${importPath}).then(m => m.${name}.__smoothCommand))`, rel);
+				register('__register', rel + '/' + name + '/__smooth/sync', `__L(() => import(${importPath}).then(m => m.${name}.__smoothSync))`, rel);
+				register('__register', rel + '/' + name + '/__smooth/center', `__L(() => import(${importPath}).then(m => m.${name}.__smoothCenter))`, rel);
+				register('__register', rel + '/' + name + '/__smooth/shoot', `__L(() => import(${importPath}).then(m => m.${name}.__smoothShoot))`, rel);
 			}
 		}
 
@@ -397,9 +405,9 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!registered.has(name)) {
 				registered.add(name);
 				const importPath = JSON.stringify(normalizedPath);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__doc/sync')}, __L(() => import(${importPath}).then(m => m.${name}.__docSync)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__doc/update')}, __L(() => import(${importPath}).then(m => m.${name}.__docUpdate)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__doc/close')}, __L(() => import(${importPath}).then(m => m.${name}.__docClose)), ${JSON.stringify(rel)});`);
+				register('__register', rel + '/' + name + '/__doc/sync', `__L(() => import(${importPath}).then(m => m.${name}.__docSync))`, rel);
+				register('__register', rel + '/' + name + '/__doc/update', `__L(() => import(${importPath}).then(m => m.${name}.__docUpdate))`, rel);
+				register('__register', rel + '/' + name + '/__doc/close', `__L(() => import(${importPath}).then(m => m.${name}.__docClose))`, rel);
 			}
 		}
 
@@ -415,16 +423,16 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!registered.has(name)) {
 				registered.add(name);
 				const importPath = JSON.stringify(normalizedPath);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__data')}, __L(() => import(${importPath}).then(m => m.${name}.__dataStream)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__presence')}, __L(() => import(${importPath}).then(m => m.${name}.__presenceStream)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__owner')}, __L(() => import(${importPath}).then(m => m.${name}.__ownerStream)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__cursors')}, __L(() => import(${importPath}).then(m => m.${name}.__cursorStream)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__cursor/move')}, __L(() => import(${importPath}).then(m => m.${name}.__cursorMove)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__cursor/reportViewport')}, __L(() => import(${importPath}).then(m => m.${name}.__cursorReportViewport)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__presence/update')}, __L(() => import(${importPath}).then(m => m.${name}.__presenceUpdate)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__reactions')}, __L(() => import(${importPath}).then(m => m.${name}.__reactionStream)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__reaction/emit')}, __L(() => import(${importPath}).then(m => m.${name}.__reactionEmit)), ${JSON.stringify(rel)});`);
-				lines.push(`__registerRoomActions(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__register', rel + '/' + name + '/__data', `__L(() => import(${importPath}).then(m => m.${name}.__dataStream))`, rel);
+				register('__register', rel + '/' + name + '/__presence', `__L(() => import(${importPath}).then(m => m.${name}.__presenceStream))`, rel);
+				register('__register', rel + '/' + name + '/__owner', `__L(() => import(${importPath}).then(m => m.${name}.__ownerStream))`, rel);
+				register('__register', rel + '/' + name + '/__cursors', `__L(() => import(${importPath}).then(m => m.${name}.__cursorStream))`, rel);
+				register('__register', rel + '/' + name + '/__cursor/move', `__L(() => import(${importPath}).then(m => m.${name}.__cursorMove))`, rel);
+				register('__register', rel + '/' + name + '/__cursor/reportViewport', `__L(() => import(${importPath}).then(m => m.${name}.__cursorReportViewport))`, rel);
+				register('__register', rel + '/' + name + '/__presence/update', `__L(() => import(${importPath}).then(m => m.${name}.__presenceUpdate))`, rel);
+				register('__register', rel + '/' + name + '/__reactions', `__L(() => import(${importPath}).then(m => m.${name}.__reactionStream))`, rel);
+				register('__register', rel + '/' + name + '/__reaction/emit', `__L(() => import(${importPath}).then(m => m.${name}.__reactionEmit))`, rel);
+				register('__registerRoomActions', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -437,19 +445,19 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 				registered.add(name);
 				const importPath = JSON.stringify(normalizedPath);
 				// Register the data stream - inherit file-level guard via explicit module path
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__data')}, __L(() => import(${importPath}).then(m => m.${name}.__dataStream)), ${JSON.stringify(rel)});`);
+				register('__register', rel + '/' + name + '/__data', `__L(() => import(${importPath}).then(m => m.${name}.__dataStream))`, rel);
 				// Register presence stream if present
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__presence')}, __L(() => import(${importPath}).then(m => m.${name}.__presenceStream)), ${JSON.stringify(rel)});`);
+				register('__register', rel + '/' + name + '/__presence', `__L(() => import(${importPath}).then(m => m.${name}.__presenceStream))`, rel);
 				// Register owner stream if present
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__owner')}, __L(() => import(${importPath}).then(m => m.${name}.__ownerStream)), ${JSON.stringify(rel)});`);
+				register('__register', rel + '/' + name + '/__owner', `__L(() => import(${importPath}).then(m => m.${name}.__ownerStream))`, rel);
 				// Register cursor stream if present
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__cursors')}, __L(() => import(${importPath}).then(m => m.${name}.__cursorStream)), ${JSON.stringify(rel)});`);
+				register('__register', rel + '/' + name + '/__cursors', `__L(() => import(${importPath}).then(m => m.${name}.__cursorStream))`, rel);
 				// Register the enumeration stream + one-shot snapshot if the room opted
 				// in (resolves to undefined and is never subscribed for a plain room).
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__rooms')}, __L(() => import(${importPath}).then(m => m.${name}.__roomsStream)), ${JSON.stringify(rel)});`);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__roomsSync')}, __L(() => import(${importPath}).then(m => m.${name}.__roomsSync)), ${JSON.stringify(rel)});`);
+				register('__register', rel + '/' + name + '/__rooms', `__L(() => import(${importPath}).then(m => m.${name}.__roomsStream))`, rel);
+				register('__register', rel + '/' + name + '/__roomsSync', `__L(() => import(${importPath}).then(m => m.${name}.__roomsSync))`, rel);
 				// Register actions (deferred - resolved on first RPC or cron tick)
-				lines.push(`__registerRoomActions(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__registerRoomActions', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -471,7 +479,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				lines.push(`__registerWebhookOut(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__registerWebhookOut', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -482,7 +490,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__register', rel + '/' + name, _lazy(name));
 			}
 			const channelTopicPattern = new RegExp(
 				`export\\s+const\\s+${name}\\s*=\\s*live\\.channel\\s*\\(\\s*['"\`]([^'"\`]+)['"\`]`
@@ -500,7 +508,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				lines.push(`__registerEffect(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__registerEffect', rel + '/' + name, _lazy(name));
 			}
 		}
 
@@ -520,13 +528,13 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 					// stream functions live on the root export as
 					// `__windowStreams[windowName]`.
 					const importPath = JSON.stringify(normalizedPath);
-					lines.push(`__registerAggregate(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+					register('__registerAggregate', rel + '/' + name, _lazy(name));
 					for (const wn of windowKeys) {
-						lines.push(`__register(${JSON.stringify(rel + '/' + name + '/__window/' + wn)}, __L(() => import(${importPath}).then(m => m.${name}.__windowStreams[${JSON.stringify(wn)}])), ${JSON.stringify(rel)});`);
+						register('__register', rel + '/' + name + '/__window/' + wn, `__L(() => import(${importPath}).then(m => m.${name}.__windowStreams[${JSON.stringify(wn)}]))`, rel);
 					}
 				} else {
-					lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
-					lines.push(`__registerAggregate(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+					register('__register', rel + '/' + name, _lazy(name));
+					register('__registerAggregate', rel + '/' + name, _lazy(name));
 				}
 			}
 		}
@@ -543,12 +551,9 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				lines.push(`__register(${JSON.stringify(rel + '/' + name)}, ${_lazy(name)});`);
+				register('__register', rel + '/' + name, _lazy(name));
 				const decl = _extractFlagDecl(source, name);
-				if (decl) {
-					const initArg = decl.initialArg === null ? '' : `, ${decl.initialArg}`;
-					lines.push(`__registerFlag(${JSON.stringify(decl.topic)}${initArg});`);
-				}
+				if (decl) register('__registerFlag', decl.topic, decl.initialArg);
 			}
 		}
 
@@ -558,16 +563,22 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		if (development) lines.push('}');
 	}
 
+	const header = [];
+	if (hooks.size) {
+		header.push(`import { ${[...hooks].join(', ')} } from 'svelte-realtime/server';`);
+		header.push('const __L = fn => (fn.__lazy = true, fn);\n');
+	}
+	if (!development) return [...header, ...lines].join('\n') + '\n';
+
 	// A runnable SSR environment clears every evaluated module on a route
 	// reload, even when the registry is not an affected entry point. Rebind
 	// the native handlers before the next request resolves fresh modules.
-	if (!development) return lines.join('\n') + '\n';
 	return [
 		"import { statSync as __statSync } from 'node:fs';",
 		"import { _prepareHmr, _restoreHmr } from 'svelte-realtime/server';",
-		...lines.slice(0, 2),
+		...header,
 		"const __present = file => { try { __statSync(file); return true; } catch (error) { if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false; throw error; } };",
-		'const __registerAll = () => {', ...lines.slice(2), '};',
+		'const __registerAll = () => {', ...lines, '};',
 		'__registerAll();',
 		"if (import.meta.hot) import.meta.hot.on('vite:beforeFullReload', () => { const previous = _prepareHmr(); try { __registerAll(); } catch (error) { _restoreHmr(previous); throw error; } });"
 	].join('\n') + '\n';

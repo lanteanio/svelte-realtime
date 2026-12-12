@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, statSync, utimesSync } from 'fs';
 import { resolve } from 'path';
+import { parse } from 'acorn';
 import svelteRealtime from '../src/vite.js';
 import { renderScaffoldAuthWarningStatement } from '../src/cli-utils.js';
 
@@ -380,6 +381,37 @@ export const editor = live.multiplayer({
 describe('registry module', () => {
 	afterEach(teardown);
 
+	it.each([
+		['an empty directory', {}],
+		['only inbound webhooks', { 'hooks.js': 'export const inbound = live.webhooks.inbound("charge", {});' }],
+		['a single RPC', { 'single.js': 'export const greet = live(() => "hi");' }],
+		['multiple kinds and repeated registrations', {
+			'chat.js': `
+export const _guard = guard(() => {});
+export const messages = live.stream('messages', async () => []);
+export const send = live(async () => {});
+export const board = live.room({ topic: () => 'board', init: async () => [] });
+export const flag = live.flag('enabled', false);
+`,
+			'jobs.js': `
+export const report = live.cron('*/5 * * * *', 'stats', async () => {});
+export const total = live.derived(['messages'], () => 1);
+export const notify = live.effect(['messages'], () => {});
+export const counts = live.aggregate(['messages'], {});
+export const outgoing = live.webhooks.outbound({});
+`
+		}]
+	])('imports exactly the registration hooks called for %s', (_, files) => {
+		setup(files);
+		const code = createPlugin().load('\0live:__registry', { ssr: true });
+		const { body } = parse(code, { ecmaVersion: 'latest', sourceType: 'module' });
+		const imports = body.filter(node => node.type === 'ImportDeclaration' && node.source.value === 'svelte-realtime/server')
+			.flatMap(node => node.specifiers.map(specifier => specifier.imported.name));
+		const calls = body.filter(node => node.type === 'ExpressionStatement' && node.expression.type === 'CallExpression')
+			.map(node => node.expression.callee.name);
+		expect(imports.sort()).toEqual([...new Set(calls)].sort());
+	});
+
 	it('imports and registers all live exports', () => {
 		setup({
 			'chat.js': `
@@ -393,7 +425,7 @@ export const messages = live.stream('messages', async (ctx) => []);
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:__registry', { ssr: true });
 
-		expect(code).toContain("import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, __registerFlag, __registerWebhookOut } from 'svelte-realtime/server'");
+		expect(code).toContain("import { __register, __registerGuard } from 'svelte-realtime/server'");
 		expect(code).toContain('__register("chat/sendMessage"');
 		expect(code).toContain('__register("chat/messages"');
 		expect(code).toContain('__registerGuard("chat"');
@@ -2068,7 +2100,7 @@ export const refreshStats = live.cron('*/5 * * * *', 'stats', async () => {});
 		const code = plugin.load('\0live:__registry', { ssr: true });
 
 		expect(code).toContain('__registerCron("jobs/refreshStats"');
-		expect(code).toContain("import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, __registerFlag, __registerWebhookOut }");
+		expect(code).toContain("import { __registerCron } from 'svelte-realtime/server'");
 	});
 
 	it('does not generate client stub for cron exports', () => {
