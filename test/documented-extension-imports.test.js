@@ -61,6 +61,10 @@ function scanFile(file, text) {
 	for (const match of text.matchAll(QUOTED)) {
 		// An install spec such as name@1.2.3 is a dependency, not an import.
 		if (covered.has(match.index) || /^[^/]*@[0-9]/.test(match[2])) continue;
+		const before = text.slice(0, match.index);
+		const after = text.slice(match.index + match[0].length);
+		if (match[2] === PACKAGE && /\b(?:devDependencies|dependencies)(?:\?\.)?\[\s*$/.test(before) && /^\s*\]/.test(after)) continue;
+		if (match[2] === PACKAGE + '@' && /^\s*\+/.test(after)) continue;
 		problems.push(`${file}:${line(match.index)} quotes ${match[2]} outside an import form this check can read`);
 	}
 	const subpaths = [...text.matchAll(SUBPATH)].map(match => ({ file, line: line(match.index), subpath: '.' + match[1] }));
@@ -136,7 +140,10 @@ describe('extension import scanner', () => {
 			`// or: from '${PACKAGE}/postgres/alarm-store'`,
 			`const spec = '${PACKAGE}@1.2.3';`,
 			`See \`${PACKAGE}/redis/missing\` for details.`,
-			`import { a b } from '${PACKAGE}/redis';`
+			`import { a b } from '${PACKAGE}/redis';`,
+			`const dev = pkg.devDependencies?.['${PACKAGE}'];`,
+			`const install = '${PACKAGE}@' + dev;`,
+			`const unsupported = require('${PACKAGE}');`
 		].join('\n');
 		const scan = scanFile('fixture.js', text);
 		expect(scan.statements.map(s => [s.specifier, s.names.map(n => (n.type ? 'type ' : '') + n.name).join(',')])).toEqual([
@@ -150,7 +157,8 @@ describe('extension import scanner', () => {
 		]);
 		expect(scan.problems).toEqual([
 			`fixture.js:14 has an import clause this check cannot read: import { a b } from '${PACKAGE}/redis'`,
-			`fixture.js:11 quotes ${PACKAGE}/postgres/alarm-store outside an import form this check can read`
+			`fixture.js:11 quotes ${PACKAGE}/postgres/alarm-store outside an import form this check can read`,
+			`fixture.js:17 quotes ${PACKAGE} outside an import form this check can read`
 		]);
 		expect(scan.subpaths.map(s => s.subpath)).toContain('./redis/missing');
 		expect(scanFile('url.md', `https://github.com/lanteanio/${PACKAGE}/blob/dev/src/redis/pubsub.js`).subpaths).toEqual([]);
