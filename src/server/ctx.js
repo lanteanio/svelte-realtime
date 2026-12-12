@@ -1243,7 +1243,7 @@ export class LiveCallContext {
 		// swaps the value, never the shape.
 		this.compensate = _compensateUnavailable;
 		this._compensateDepth = 0;
-		// Per-room alarm (live.alarm). Defaults throw / return-null outside an
+		// Per-room alarm. Defaults throw / return-null outside an
 		// alarm-enabled stream; an alarm-enabled stream/room shadows them with live
 		// closures bound to the room topic (same value-swap-not-shape-change rule as
 		// compensate, to keep one hidden class).

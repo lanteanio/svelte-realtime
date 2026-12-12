@@ -72,6 +72,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The room examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
+
 - Windows peer tests run the full app when Vite preserves the drive letter casing. The locked fixture still exercises mixed casing.
 
 - Kit fixtures now check the installed adapter against the root even when the local package archive has been pruned.

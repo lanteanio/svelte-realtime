@@ -1,6 +1,6 @@
 // @ts-check
 //
-// `live.alarm`: per-room durable alarm primitive. A stream/room
+// Durable alarms for streams and rooms. A stream/room
 // declares `{ alarm: { onAlarm } }`; a handler arms the room's single pending
 // alarm with `ctx.setAlarm(at)`. When `at` arrives the framework rebuilds a fresh
 // server ctx (no ws - the room may be empty) and runs `onAlarm`, even if everyone

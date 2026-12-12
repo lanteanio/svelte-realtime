@@ -1384,7 +1384,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (_claimGate) _claimGateEnd(ws, _claimGate);
 	}
 	const streamOpts = /** @type {any} */ (fn).__streamOptions;
-	// Per-room alarm (live.alarm): when this stream declares an `alarm` config, bind
+	// Per-room alarm: when this stream declares an `alarm` config, bind
 	// ctx.setAlarm/getAlarm/deleteAlarm to the resolved WIRE topic so the loader (and
 	// any handler running with this ctx) can arm the room's single pending alarm.
 	// Keyed by the wire topic so two tenants' same logical room never share an alarm.

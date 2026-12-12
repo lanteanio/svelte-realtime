@@ -2180,7 +2180,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (streamOnError !== undefined && typeof streamOnError !== 'function') {
 		throw new Error('[svelte-realtime] live.stream onError must be a function (err, ctx, topic) => void');
 	}
-	// Per-room alarm (live.alarm). `{ alarm: { onAlarm } }` flows into
+	// Per-room alarm. `{ alarm: { onAlarm } }` flows into
 	// __streamOptions via `...rest`; validate the shape here so a typo throws at
 	// declaration time and the dispatch loader-bind can trust it.
 	if (options && options.alarm !== undefined) {
@@ -5417,7 +5417,7 @@ export function _prepareHmr() {
 	// reload mid-slot cannot fire the same job a second time in the same slot).
 	_clearCron({ preserveSlots: true });
 
-	// Clear pending alarm timers (live.alarm); keeps the store/leader config like cron.
+	// Clear pending alarm timers; keeps the store/leader config like cron.
 	_resetAlarms();
 
 	// Erasure retry timers start over; the forget config and the work it owes stay.

@@ -13,7 +13,7 @@
 // entries, so the purge surface is reviewable in one place and a test fails if
 // a known user-keyed in-memory store has no descriptor (forget-completeness -
 // a missed store is residual PII). Durable cluster stores (Redis / Postgres)
-// ride the pluggable `store` seam, exactly like `live.alarm({ store })` /
+// ride the pluggable `store` seam, exactly like `configureAlarm({ store })` /
 // `live.idempotent({ store })`; the realtime layer never imports the durable
 // store, it only duck-types `store.purgeUser`.
 

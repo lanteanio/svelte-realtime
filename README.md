@@ -926,7 +926,7 @@ Use a function instead of a string as the first argument to `live.stream()` for 
 
 For computed segments, return a tagged template directly from the factory, for example <code>(ctx, slug, id) =&gt; live.topic&#96;room:${slug}:${Number(id)}&#96;</code>. The tag accepts strings, finite numbers and booleans. It preserves literal text like `NaN-killer` while rejecting failed numeric conversions before they become shared topic names. See [topic factory validation](docs/0.6-upgrade.md#topic-factories) for the limits of ordinary strings.
 
-> **The first argument's shape decides the client export.** A string topic or a zero- or one-parameter topic function (`() => ...`, `(ctx) => ...`, `(c) => ...`, `({ user }) => ...`) exports a plain Svelte store that you read as `messages.current` (calling it as `inbox()` gives a TypeScript type error or a JavaScript runtime `TypeError`). A function taking client arguments after ctx (`(ctx, roomId) => ...` or `(...args) => ...`) exports a factory that you must call first: `const messages = roomMessages(data.roomId); ... messages.current` - forgetting the call gives `Svelte error: store_invalid_shape` during SSR.
+> **The first argument's shape decides the client export.** A string topic or a zero- or one-parameter topic function (`() => ...`, `(ctx) => ...`, `(c) => ...`, `({ user }) => ...`) exports a plain Svelte store that you read as `messages.current` (calling it as `inbox()` gives a TypeScript type error or a JavaScript runtime `TypeError`). A function taking client arguments after ctx (`(ctx, roomId) => ...` or `(...args) => ...`) exports a factory that you must call first: `const messages = $derived(roomMessages(data.roomId)); ... messages.current` - forgetting the call gives `Svelte error: store_invalid_shape` during SSR.
 
 ```js
 // src/live/rooms.js
@@ -4187,7 +4187,7 @@ bytes if you retain them. An encoder exception is reported and uses standard
 encoding. A decoder exception drops that update or acknowledgement. Keep the
 packed form JSON-compatible for sync and JSON connections.
 
-Use the generated `$live` factory for entities a user drives continuously, such as a dragged shape or an avatar. The server declares `live.smooth()` and the generated client imports `SmoothEntity` from `svelte-realtime/smooth` for each entity's reactive view. The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
+Use the generated `$live` factory for entities a user drives continuously, such as a dragged shape or an avatar. The server declares `live.smooth()`. The generated client imports `createSmoothView` from `svelte-realtime/smooth`. It returns a reactive `SmoothEntity` by default. With `mode: 'pull'`, it returns a pull view for reading state from your own render loop. The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
 
 The whole contract is one pure function the app writes once, in a plain module both sides import:
 

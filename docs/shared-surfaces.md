@@ -56,7 +56,7 @@ Bare `<logical>`, tenant `@t/<tenantId>/<logical>`, and shared `@s/<logical>` ar
 - Inside `ctx.batch(async (ctx) => { ... })`: `ctx.shared.publish`, `ctx.shared.batch`, and `ctx.shared.publishBatched` are collected atomically alongside `ctx.publish` and retracted on throw or rejection.
 - Outside a handler (`live.shared`): `live.shared.publish(topic, event, data, options?)` publishes through the active server platform, and `live.shared.topic(logical)` validates a logical topic and returns `'@s/' + logical` for low-level wire utilities such as `sourceGap()` or `live.push()`.
 
-Framework-owned publishers (room actions, `live.flag().set()`, `live.derived`, `live.aggregate`, `live.cron`, `live.webhook`, `live.alarm`, and multiplayer cursors, presence, ownership, and reactions) route to their declared scope automatically.
+Framework-owned publishers (room actions, `live.flag().set()`, `live.derived`, `live.aggregate`, `live.cron`, `live.webhook`, stream and room alarms, and multiplayer cursors, presence, ownership, and reactions) route to their declared scope automatically.
 
 ## Authorization and subscribe hooks
 
@@ -65,7 +65,7 @@ Every subscriber to a shared topic can receive the same published data. A guard 
 - `ctx.tenantId` remains the caller's server-trusted tenant id (or `null` for unscoped visitors) in module `_guard`, stream `access` / `filter`, `live.scoped`, `live.gate`, room/doc/smooth `guard`, `enumerable(ctx, room)`, and `authorizeDelivery`.
 - `live.rateLimit`, `live.rateLimits`, `live.idempotent`, `live.lock`, `ctx.skip`, and `live.upload` stay keyed by the caller's real `ctx.tenantId`.
 - `realtime({ subscribe, subscribeBatch })` receives the logical topic with `ctx.tenantId`, `ctx.wireTopic` (or `ctx.wireTopics`), and `ctx.scope` (`'tenant'` or `'shared'`). Mixed `subscribeBatch` requests containing both `@t/<tenantId>/X` and `@s/X` are partitioned by `scope` into separate gate calls so logical names never collide.
-- Shared surface alarms (`live.alarm`) persist `tenantId: null` so `onAlarm(ctx)` never binds the arming caller's tenant.
+- Alarms on shared streams and rooms persist `tenantId: null` so `onAlarm(ctx)` never binds the arming caller's tenant.
 
 ## Participant identity and erasure
 
