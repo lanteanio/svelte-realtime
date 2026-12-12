@@ -2201,7 +2201,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "dc17e0abd88e2b07fb109a0bb47e8815acd675d310910124bf662b75a7a6cd50",
+			"fingerprint": "92519eb135140ed8e5827c9953c54ecbc49d17bf817e2cf267477d30d74f2794",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Redis multi-instance",

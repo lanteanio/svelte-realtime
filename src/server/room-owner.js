@@ -1,4 +1,5 @@
 // @ts-check
+import { _roomHashStore, _OWNER_KEY_PREFIX } from './room-redis.js';
 import { _stripTenantTopic } from './tenant.js';
 
 // Per-room owner role with deterministic succession.
@@ -48,7 +49,6 @@ import { _stripTenantTopic } from './tenant.js';
 // counter or Redis HINCRBY; the grace window is presence's (room.js owns
 // the timer).
 
-const _OWNER_KEY_PREFIX = '__live-room-owner:';
 const _OWNER_TTL_SEC = 3600;
 
 // First-joiner owner delivery, sequenced (not timed).
@@ -326,15 +326,6 @@ export function _resetOwnerForTests() {
 	_ownerRooms.clear();
 }
 
-// The same capability gate the room's cluster helpers use: every hash op the
-// owner transitions need must exist, or the topic falls back to the local Map
-// consistently (never half Redis, half memory).
-const _ownerRedis = (platform) => {
-	const r = platform && platform.redis;
-	return r && typeof r.hincrby === 'function' && typeof r.hgetall === 'function'
-		&& typeof r.hdel === 'function' && typeof r.hget === 'function' ? r : null;
-};
-
 // Join transition. Bumps the identity's cluster count, records the join
 // sequence when the identity has none (kept across reconnect-within-grace
 // because leave never ran; re-allocated on a true rejoin), and claims the
@@ -519,10 +510,10 @@ export async function _ownerOnJoin(platform, topic, key, hook) {
 	} else if (hook && !entry.hook) {
 		entry.hook = hook;
 	}
-	const redis = _ownerRedis(platform);
-	if (redis) {
+	const store = _roomHashStore(platform);
+	if (store) {
 		entry.members.set(key, (entry.members.get(key) || 0) + 1);
-		const change = _asChange(await _runOwnerScript(redis, _OWNER_JOIN_SCRIPT, _OWNER_KEY_PREFIX + topic, [key, String(_OWNER_TTL_SEC)]));
+		const change = _asChange(await _runOwnerScript(store.redis, _OWNER_JOIN_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]));
 		return change ? { ...change, _hook: entry.hook } : null;
 	}
 	if (entry.members.has(key)) return null;
@@ -548,8 +539,8 @@ export async function _ownerOnLeave(platform, topic, key) {
 	const entry = _ownerRooms.get(topic);
 	if (!entry || !entry.members.has(key)) return null;
 	const hook = entry.hook;
-	const redis = _ownerRedis(platform);
-	if (redis) {
+	const store = _roomHashStore(platform);
+	if (store) {
 		const local = entry.members.get(key) || 0;
 		if (local <= 1) {
 			entry.members.delete(key);
@@ -557,7 +548,7 @@ export async function _ownerOnLeave(platform, topic, key) {
 		} else {
 			entry.members.set(key, local - 1);
 		}
-		const change = _asChange(await _runOwnerScript(redis, _OWNER_LEAVE_SCRIPT, _OWNER_KEY_PREFIX + topic, [key, String(_OWNER_TTL_SEC)]));
+		const change = _asChange(await _runOwnerScript(store.redis, _OWNER_LEAVE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]));
 		return change ? { ...change, _hook: hook } : null;
 	}
 	entry.members.delete(key);
@@ -586,13 +577,13 @@ export async function _ownerOnLeave(platform, topic, key) {
  * @internal
  */
 export async function _ownerPurge(platform, topic, key) {
-	const redis = _ownerRedis(platform);
-	if (!redis) {
+	const store = _roomHashStore(platform);
+	if (!store) {
 		const change = await _ownerOnLeave(platform, topic, key);
 		return { owner: change ? change.owner : await _ownerGet(platform, topic), change };
 	}
 	const entry = _ownerRooms.get(topic);
-	const result = await _runOwnerScript(redis, _OWNER_PURGE_SCRIPT, _OWNER_KEY_PREFIX + topic, [key, String(_OWNER_TTL_SEC)], true);
+	const result = await _runOwnerScript(store.redis, _OWNER_PURGE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)], true);
 	if (!Array.isArray(result) || result.length !== 3 || result.some(v => typeof v !== 'string')
 		|| !['', 'succeeded', 'vacated'].includes(result[1])) throw new Error('Owner erasure was not confirmed');
 	if (entry) {
@@ -617,9 +608,9 @@ export async function _ownerTransfer(platform, topic, from, to) {
 	if (from === to) return null;
 	const entry = _ownerRooms.get(topic);
 	const hook = entry ? entry.hook : null;
-	const redis = _ownerRedis(platform);
-	if (redis) {
-		const change = _asChange(await _runOwnerScript(redis, _OWNER_TRANSFER_SCRIPT, _OWNER_KEY_PREFIX + topic, [from, to, String(_OWNER_TTL_SEC)]));
+	const store = _roomHashStore(platform);
+	if (store) {
+		const change = _asChange(await _runOwnerScript(store.redis, _OWNER_TRANSFER_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [from, to, String(_OWNER_TTL_SEC)]));
 		return change ? { ...change, _hook: hook } : null;
 	}
 	if (!entry || entry.owner !== from || !entry.members.has(to)) return null;
@@ -636,10 +627,10 @@ export async function _ownerTransfer(platform, topic, from, to) {
  * @returns {Promise<string | null>}
  */
 export async function _ownerGet(platform, topic) {
-	const redis = _ownerRedis(platform);
-	if (redis) {
+	const store = _roomHashStore(platform);
+	if (store) {
 		try {
-			const o = await redis.hget(_OWNER_KEY_PREFIX + topic, 'o');
+			const o = await store.redis.hget(store.key(_OWNER_KEY_PREFIX + topic), 'o');
 			return o == null || o === '' ? null : String(o);
 		} catch {
 			return null;

@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Room presence, ownership and directory keys honor the extensions Redis client prefix when you pass that client as `platform.redis`. Raw clients keep their existing key behavior.
 - Local observers and room enumeration filters receive the original publish data when a cluster bus provides `resolvePublishData`. The adapter keeps the same serialization behavior.
 - Direct calls to ctx-only stream and channel imports now identify the store and show how to read it in the runtime error.
 - A timed-out waiter on `live.lock` with `createDistributedLock` receives `LOCK_TIMEOUT`, including when the distributed lock supplies the wait limit.

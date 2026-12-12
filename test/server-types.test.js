@@ -397,6 +397,45 @@ legacyTyped(ctx, 'wrong');
 	});
 }, 30000);
 
+it('accepts wrapped and raw room Redis clients and preserves adapter augmentations', () => {
+	const file = resolve(import.meta.dirname, 'room-redis-consumer.mts').replaceAll('\\', '/');
+	const imports = `
+import type { Platform } from 'svelte-adapter-uws';
+import type { LiveContext, RealtimeHooks } from 'svelte-realtime/server';
+declare const platform: Platform;
+declare const hooks: RealtimeHooks;
+declare const ctx: LiveContext;
+hooks.init({ platform });
+`;
+	const options = {
+		module: ts.ModuleKind.NodeNext,
+		moduleResolution: ts.ModuleResolutionKind.NodeNext
+	};
+	checkConsumer(file, imports + `
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+const client = createRedisClient({ keyPrefix: 'tb:' });
+const init: RealtimeHooks['init'] = ({ platform }) => {
+	platform.redis = client;
+	platform.redis = client.redis;
+	// @ts-expect-error a wrapper needs a key builder
+	platform.redis = { redis: client.redis };
+};
+hooks.init({ platform: { ...platform, redis: client } });
+hooks.init({ platform: { ...platform, redis: client.redis } });
+const store = ctx.platform.redis;
+if (store && 'key' in store) store.redis.hgetall(store.key('rooms'));
+`, options);
+	checkConsumer(file, imports + `
+declare module 'svelte-adapter-uws' {
+	interface Platform { redis: { appSpecific(): string } }
+}
+const init: RealtimeHooks['init'] = ({ platform }) => {
+	const value: string = platform.redis.appSpecific();
+};
+const value: string = ctx.platform.redis.appSpecific();
+`, options);
+}, 30000);
+
 it('accepts test server hook contexts and preserves production platform types', () => {
 	const file = resolve(import.meta.dirname, 'hook-consumer.mts').replaceAll('\\', '/');
 	const source = `

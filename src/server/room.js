@@ -1,4 +1,5 @@
 // @ts-check
+import { _roomHashStore } from './room-redis.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { live, realtime } from '../server.js';
 import { wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
@@ -309,15 +310,6 @@ export const _roomRegister = function room(config) {
 			return {};
 		}
 	};
-	// A platform whose redis client can host the shared roster: it must expose
-	// every hash op the cluster helpers use. Decided uniformly so the sub/unsub
-	// writes and the snapshot read never split between Redis and the in-memory Map
-	// (a client with some ops but not others falls back to in-memory consistently).
-	const _clusterRedis = (ctx) => {
-		const r = ctx && ctx.platform && ctx.platform.redis;
-		return r && typeof r.hincrby === 'function' && typeof r.hgetall === 'function'
-			&& typeof r.hdel === 'function' && typeof r.hget === 'function' ? r : null;
-	};
 	// First subscriber opens the room (created); later subscribers bump the count
 	// (updated). `args` is the room-identifying args of the topic, forwarded by
 	// the stream subscribe path as the hook's 3rd argument. With `platform.redis`
@@ -343,7 +335,7 @@ export const _roomRegister = function room(config) {
 		// published, so the origin instance can never broadcast it raw - even
 		// when no local lobby viewer has registered the gate via subscribe.
 		if (listPredicate) _registerEnumGate(channel, listPredicate);
-		if (_clusterRedis(ctx)) {
+		if (_roomHashStore(ctx?.platform)) {
 			const res = await _clusterRoomsAcquire(ctx.platform, rosterId, dataTopic, safeArgs, () => _roomMeta(safeArgs));
 			if (!res) return;
 			ctx._publishWire(channel, res.isFirst ? 'created' : 'updated', { topic: dataTopic, args: res.args, count: res.count, meta: res.meta }, UNSEQUENCED);
@@ -377,7 +369,7 @@ export const _roomRegister = function room(config) {
 		const channel = _tenantTopic(ctx.tenantId, enumTopic);
 		// Same pre-publish gating as the subscribe hook (see _enumOnSub).
 		if (listPredicate) _registerEnumGate(channel, listPredicate);
-		if (_clusterRedis(ctx)) {
+		if (_roomHashStore(ctx?.platform)) {
 			const res = await _clusterRoomsRelease(ctx.platform, rosterId, dataTopic);
 			if (!res) return;
 			if (res.isLast) ctx._publishWire(channel, 'deleted', { topic: dataTopic }, UNSEQUENCED);
@@ -494,7 +486,7 @@ export const _roomRegister = function room(config) {
 					console.warn(
 						"[svelte-realtime] presence-ref map reached MAX_PRESENCE_REF=" + state.maxPresenceRef +
 						"; new joiners will not appear in any subscriber's roster, and their cursor samples, presence fields and reactions are not published, until existing entries clear.\n" +
-						"  For multi-instance deploys, wire `platform.redis` (raw ioredis client) so the cluster-shared Redis presence is bypasses the in-memory cap.\n" +
+						"  For multi-instance deploys, wire `platform.redis` with the extensions Redis client or a raw ioredis client for shared presence.\n" +
 						"  See: https://svti.me/presence"
 					);
 				}
@@ -724,7 +716,7 @@ export const _roomRegister = function room(config) {
 			// Read only the requesting connection's tenant partition / roster key, so
 			// a lobby viewer enumerates its own tenant's rooms and never another's.
 			const readRooms = async () => {
-				if (_clusterRedis(ctx)) {
+				if (_roomHashStore(ctx?.platform)) {
 					const list = await _clusterRoomsList(ctx.platform, _tenantKey(ctx.tenantId, enumId));
 					if (list) return list;
 				}

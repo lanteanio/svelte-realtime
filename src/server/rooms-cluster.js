@@ -1,9 +1,10 @@
 // @ts-check
+import { _roomRedis } from './room-redis.js';
 
 /**
  * Cluster-shared roster for `live.room` enumeration (`<export>.rooms()`). Used
- * when `platform.redis` is wired by the host app (raw ioredis-shaped client with
- * hincrby / hset / hdel / hgetall / hget / expire). Falls back to the in-process
+ * when `platform.redis` is wired by the host app (extensions client or raw
+ * ioredis-shaped client). Falls back to the in-process
  * registry in `room.js` when absent, preserving zero-config dev behavior.
  *
  * Storage layout (one Redis HASH per enumerable room export):
@@ -133,9 +134,10 @@ async function _readCard(redis, hKey, metaField) {
  * @returns {Promise<{ isFirst: boolean, count: number, args: any[], meta: any } | null>}
  */
 export async function _clusterRoomsAcquire(platform, enumId, topic, args, getMeta) {
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	if (!redis || typeof redis.hincrby !== 'function') return null;
-	const hKey = _ROOMS_KEY_PREFIX + enumId;
+	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
 	const countField = 'c:' + topic;
 	const metaField = 'm:' + topic;
 	const safeArgs = Array.isArray(args) ? args : [];
@@ -183,9 +185,10 @@ export async function _clusterRoomsAcquire(platform, enumId, topic, args, getMet
  * @returns {Promise<{ isLast: boolean, count: number, args: any[], meta: any } | null>}
  */
 export async function _clusterRoomsRelease(platform, enumId, topic) {
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	if (!redis || typeof redis.hincrby !== 'function') return null;
-	const hKey = _ROOMS_KEY_PREFIX + enumId;
+	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
 	const countField = 'c:' + topic;
 	const metaField = 'm:' + topic;
 	try {
@@ -216,9 +219,10 @@ export async function _clusterRoomsRelease(platform, enumId, topic) {
  * @returns {Promise<Array<{ topic: string, args: any[], count: number, meta: any }> | null>}
  */
 export async function _clusterRoomsList(platform, enumId) {
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	if (!redis || typeof redis.hgetall !== 'function') return null;
-	const hKey = _ROOMS_KEY_PREFIX + enumId;
+	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
 	try {
 		const all = await redis.hgetall(hKey);
 		/** @type {Map<string, number>} */

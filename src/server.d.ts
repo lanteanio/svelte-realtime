@@ -237,11 +237,31 @@ export interface TenantHandle {
 	publish(topic: string, event: string, data: any, options?: any): any;
 }
 
+/** Hash commands used by the shared room stores. */
+interface RoomRedisCommands {
+	hincrby(key: string, field: string, increment: number): Promise<number>;
+	hgetall(key: string): Promise<Record<string, string>>;
+	hget(key: string, field: string): Promise<string | null>;
+	hset(key: string, field: string, value: string): Promise<number>;
+	hdel(key: string, ...fields: string[]): Promise<number>;
+	expire(key: string, seconds: number): Promise<number>;
+}
+
+// Keep an application's existing adapter Platform augmentation authoritative.
+type RoomPlatform = 'redis' extends keyof Platform ? Platform : Platform & {
+	/**
+	 * Set this in the worker init hook to share room presence, ownership and
+	 * the room directory. Pass the extensions client itself to apply its
+	 * keyPrefix. A raw ioredis client receives the original room keys.
+	 */
+	redis?: RoomRedisCommands | { readonly redis: RoomRedisCommands; key(name: string): string };
+};
+
 /**
  * Adapter platform view scoped to one live operation. `requestId` identifies
  * the current operation; `connectionId` remains stable for the WebSocket.
  */
-export interface LiveOperationPlatform extends Platform {
+export interface LiveOperationPlatform extends RoomPlatform {
 	readonly connectionId?: string;
 	/** The adapter-declared trace surface, spelled the way the adapter spells it. */
 	readonly traceContext: Platform['traceContext'];
@@ -6561,7 +6581,7 @@ export interface RealtimeHooks {
 	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform }) => Promise<Record<string, boolean | string>>;
 	unsubscribe: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform }) => void;
 	/** Await or return this hook when wrapping it. Bus activation can reject startup. */
-	init(ctx: { platform: Platform }): void | Promise<void>;
+	init(ctx: { platform: RoomPlatform }): void | Promise<void>;
 	/**
 	 * Graceful shutdown. The adapter calls this once on SIGTERM, before it
 	 * closes the listen socket and flushes the open WebSockets. Drains

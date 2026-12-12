@@ -1,4 +1,5 @@
 // @ts-check
+import { _roomRedis, _OWNER_KEY_PREFIX } from './room-redis.js';
 import { _presenceRef, state } from './state.js';
 import { clearTimer, setTimer } from '../shared/runtime.js';
 import { _topicInTenant } from './tenant.js';
@@ -25,11 +26,12 @@ const _MAX_CURSOR_PUBLISHERS_PER_SOCKET = 64;
 async function _presenceIdentityActive(platform, topic, key, includeOwner = false) {
 	const ref = _presenceRef.get(topic + '\0' + key);
 	if (ref && !ref.gone) return true;
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	if (!redis || typeof redis.hget !== 'function') return false;
 	try {
-		if (Number(await redis.hget(_PRESENCE_KEY_PREFIX + topic, 'c:' + key)) > 0) return true;
-		return includeOwner && Number(await redis.hget('__live-room-owner:' + topic, 'n:' + key)) > 0;
+		if (Number(await redis.hget(store.key(_PRESENCE_KEY_PREFIX + topic), 'c:' + key)) > 0) return true;
+		return includeOwner && Number(await redis.hget(store.key(_OWNER_KEY_PREFIX + topic), 'n:' + key)) > 0;
 	}
 	catch { return false; }
 }
@@ -169,8 +171,8 @@ export function _presenceRefForTest() {
 
 /**
  * Cluster-shared presence-ref store. Used by `live.room({ presence })` when
- * `platform.redis` is wired by the host app (raw ioredis-shaped client with
- * hincrby / hset / hdel / hgetall / expire). Falls back to the in-process
+ * `platform.redis` is wired by the host app (extensions client or raw
+ * ioredis-shaped client). Falls back to the in-process
  * `_presenceRef` Map when absent, preserving zero-config dev behavior.
  *
  * Storage layout (one Redis HASH per topic):
@@ -283,9 +285,10 @@ function _hasStamp(delta) {
  * platform.redis is missing (single-replica dev path).
  */
 export async function _clusterPresenceAcquire(platform, topic, key, data) {
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	if (!redis || typeof redis.hincrby !== 'function') return { isFirst: true };
-	const hKey = _PRESENCE_KEY_PREFIX + topic;
+	const hKey = store.key(_PRESENCE_KEY_PREFIX + topic);
 	const countField = 'c:' + key;
 	const dataField = 'd:' + key;
 	let serialized;
@@ -335,9 +338,10 @@ export async function _clusterPresenceAcquire(platform, topic, key, data) {
  * expiry as the final leave).
  */
 export async function _clusterPresenceRelease(platform, topic, key) {
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	if (!redis || typeof redis.hincrby !== 'function') return { isLast: true };
-	const hKey = _PRESENCE_KEY_PREFIX + topic;
+	const hKey = store.key(_PRESENCE_KEY_PREFIX + topic);
 	const countField = 'c:' + key;
 	const dataField = 'd:' + key;
 	try {
@@ -453,11 +457,12 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 				let incomplete = false;
 				if (!progress.presenceDone) {
 					try {
-						const redis = storagePlatform && storagePlatform.redis;
+						const store = _roomRedis(storagePlatform);
+						const redis = store?.redis;
 						if (redis && typeof redis.hincrby === 'function') {
 							// HDEL is idempotent even if Redis applied a previous attempt
 							// whose response never reached this process.
-							const count = await redis.hdel(_PRESENCE_KEY_PREFIX + storageTopic, 'c:' + userId, 'd:' + userId);
+							const count = await redis.hdel(store.key(_PRESENCE_KEY_PREFIX + storageTopic), 'c:' + userId, 'd:' + userId);
 							if (!Number.isSafeInteger(count) || count < 0) throw new Error('Presence erasure was not confirmed');
 						}
 						if (!cursorPublisher) await publish(topic + ':presence', 'leave', { key: userId }, UNSEQUENCED);
@@ -529,7 +534,8 @@ export function _presenceRosterEntry(key, data, isSticky) {
  * when platform.redis is missing.
  */
 export async function _clusterPresenceList(platform, topic) {
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	if (!redis || typeof redis.hgetall !== 'function') {
 		const prefix = topic + '\0';
 		const out = [];
@@ -540,7 +546,7 @@ export async function _clusterPresenceList(platform, topic) {
 		}
 		return out;
 	}
-	const hKey = _PRESENCE_KEY_PREFIX + topic;
+	const hKey = store.key(_PRESENCE_KEY_PREFIX + topic);
 	try {
 		const all = await redis.hgetall(hKey);
 		const out = [];
@@ -587,25 +593,26 @@ export async function _clusterPresenceList(platform, topic) {
  * @returns {string | null | Promise<string | null>} why the delta's new values were refused, or null
  */
 export function _clusterPresenceMerge(platform, topic, key, delta) {
-	const redis = platform && platform.redis;
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
 	const refKey = topic + '\0' + key;
 	// Same test `_clusterPresenceList` uses to pick the roster it serves.
 	if (!redis || typeof redis.hgetall !== 'function') return _localPresenceMerge(refKey, delta, true);
-	return _mergeRedisPresenceRoster(redis, topic, key, delta, refKey);
+	return _mergeRedisPresenceRoster(redis, store.key(_PRESENCE_KEY_PREFIX + topic), key, delta, refKey);
 }
 
 /**
  * Keep the local merge synchronous; only shared storage introduces a lifetime gap.
  * @param {any} redis
- * @param {string} topic
+ * @param {string} hKey
  * @param {string} key
  * @param {Record<string, any>} delta
  * @param {string} refKey
  * @returns {Promise<string | null>}
  */
-async function _mergeRedisPresenceRoster(redis, topic, key, delta, refKey) {
+async function _mergeRedisPresenceRoster(redis, hKey, key, delta, refKey) {
 	const ref = _presenceRef.get(refKey);
-	const result = await _redisPresenceMerge(redis, topic, key, delta, ref);
+	const result = await _redisPresenceMerge(redis, hKey, key, delta, ref, refKey);
 	// A reconnect reads this copy. Follow the accepted Redis row, including
 	// other replicas' fields and cap decisions, only for this membership.
 	if (ref && !ref.gone && _presenceRef.get(refKey) === ref) {
@@ -656,15 +663,14 @@ function _localPresenceMerge(refKey, delta, stamps) {
  * Merge into the Redis roster row ('d:'+key JSON field). Returns the accepted
  * row and any refusal reason (its releases still apply), or null without a row.
  * @param {any} redis
- * @param {string} topic
+ * @param {string} hKey
  * @param {string} key
  * @param {Record<string, any>} delta
  * @param {any} ref the local membership that issued this merge
+ * @param {string} refKey
  * @returns {Promise<{ row: string, refused: string | null } | null>}
  */
-async function _redisPresenceMerge(redis, topic, key, delta, ref) {
-	const refKey = topic + '\0' + key;
-	const hKey = _PRESENCE_KEY_PREFIX + topic;
+async function _redisPresenceMerge(redis, hKey, key, delta, ref, refKey) {
 	const dataField = 'd:' + key;
 	const countField = 'c:' + key;
 	// Preferred path: a compare-and-set gated on the count field, so a

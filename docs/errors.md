@@ -1778,12 +1778,6 @@ Some development logs include the original error from an application hook, store
 - Message pattern: <code>[svelte-realtime] live.smooth() cluster coordinator without ownershipVersion answered a lease call with neither true nor false</code>
 - [src/server/smooth.js](../src/server/smooth.js) (`console.error`): printed through [`REALTIME-ERR-SMOOTH-LEASE-ANSWER`](#realtime-err-smooth-lease-answer)
 
-<a id="diagnostic-console-20d5b2115cb1e212"></a>
-### <code>console-20d5b2115cb1e212</code>
-
-- Message pattern: <code>[svelte-realtime] presence-ref map reached MAX_PRESENCE_REF=&lt;maxPresenceRef&gt;; new joiners will not appear in any subscriber's roster, and their cursor samples, presence fields and reactions are not published, until existing entries clear.\n  For multi-instance deploys, wire `platform.redis` (raw ioredis client) so the cluster-shared Redis presence is bypasses the in-memory cap.\n  See: https://svti.me/presence</code>
-- [src/server/room.js](../src/server/room.js) (`console.warn`)
-
 <a id="diagnostic-console-22272f48525dad70"></a>
 ### <code>console-22272f48525dad70</code>
 
@@ -2240,6 +2234,12 @@ Some development logs include the original error from an application hook, store
 
 - Message pattern: <code>[svelte-realtime] topic-subscribers index reached TOPIC_WS_COUNTS_WARN_THRESHOLD=&lt;topicWsCountsWarnThreshold&gt; distinct topics.\n  Eviction would corrupt subscribe/unsubscribe routing, so the index keeps growing.\n  Check for runaway dynamic-topic generation (e.g. per-request topic strings) and prefer aggregating into stable topics.\n  See: https://svti.me/topic-cardinality</code>
 - [src/server.js](../src/server.js) (`console.warn`)
+
+<a id="diagnostic-console-da463d90b167e7f2"></a>
+### <code>console-da463d90b167e7f2</code>
+
+- Message pattern: <code>[svelte-realtime] presence-ref map reached MAX_PRESENCE_REF=&lt;maxPresenceRef&gt;; new joiners will not appear in any subscriber's roster, and their cursor samples, presence fields and reactions are not published, until existing entries clear.\n  For multi-instance deploys, wire `platform.redis` with the extensions Redis client or a raw ioredis client for shared presence.\n  See: https://svti.me/presence</code>
+- [src/server/room.js](../src/server/room.js) (`console.warn`)
 
 <a id="diagnostic-console-dae1faf134b73c55"></a>
 ### <code>console-dae1faf134b73c55</code>

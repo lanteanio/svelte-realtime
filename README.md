@@ -4743,7 +4743,7 @@ const hooks = realtime({
 export const { open, close, message, unsubscribe, shutdown } = hooks;
 
 export function init(ctx) {
-  ctx.platform.redis = redis.redis;
+  ctx.platform.redis = redis;
   return hooks.init(ctx);
 }
 
@@ -4754,6 +4754,11 @@ export function upgrade({ cookies }) {
 
 This file exports a single `init`. It makes the Redis connection available
 to room coordination on `platform.redis` before delegating to Realtime.
+Pass the extensions client itself so its `keyPrefix` applies to presence,
+room owners and the room directory. Passing the raw `redis.redis` client
+keeps the previous unprefixed keys. If you switch an existing deployment
+to a prefix, update all workers together. The new namespace starts with
+empty rosters until clients rejoin.
 Keep `open` and delegate to `hooks.init(ctx)` so the framework can arm
 subscription authorization and start the subscriber.
 
