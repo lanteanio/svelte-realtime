@@ -52,6 +52,13 @@ function replies(platform, code) {
 	return platform.sent.filter(entry => entry.topic === '__upload' && entry.data.code === code).length;
 }
 
+function trackUploadLimits() {
+	const limits = [];
+	const noop = { inc() {}, observe() {}, set() {} };
+	state.metricsInstruments = /** @type {any} */ (new Proxy({ uploadLimits: { inc: labels => limits.push(labels) } }, { get: (target, key) => key in target ? target[key] : noop }));
+	return limits;
+}
+
 describe('upload quotas spanning sessions', () => {
 	it('keeps tenant resolution errors private and correlates the first upload refusal', async () => {
 		const events = [];
@@ -225,6 +232,40 @@ describe('upload quotas spanning sessions', () => {
 		}
 	});
 
+	it('counts unread bytes across running uploads from different tenants against the process quota', async () => {
+		tenant._setTenantResolver(user => user.tenant);
+		const limits = trackUploadLimits();
+		const { gate, entered } = stalledEndpoint({ maxBufferedBytesTotal: 16, maxBufferedBytesPerTenant: 32 });
+		const platform = mockPlatform();
+		const a = mockWs({ id: 'a', tenant: 'acme' }), b = mockWs({ id: 'b', tenant: 'other' });
+		try {
+			server.handleRpc(a, chunk(0, 4), platform);
+			server.handleRpc(b, chunk(0, 4), platform);
+			await vi.waitFor(() => expect(entered()).toBe(2));
+
+			// Both handlers are running. Each now holds eight unread bytes.
+			server.handleRpc(a, chunk(1, 4, true), platform);
+			server.handleRpc(b, chunk(1, 4), platform);
+			expect(replies(platform, 'OVERLOADED')).toBe(0);
+			expect(limits).toEqual([]);
+			server.handleRpc(b, chunk(2, 1, true), platform);
+			expect(replies(platform, 'OVERLOADED')).toBe(1);
+			expect(platform.sent.find(entry => entry.data.code === 'OVERLOADED').ws).toBe(b);
+			expect(limits).toEqual([{ limit: 'process_bytes' }]);
+
+			// The first upload can finish and the entire byte allowance is reusable.
+			gate.resolve();
+			await vi.waitFor(() => expect(platform.sent.some(entry => entry.ws === a && entry.data.ok)).toBe(true));
+			server.handleRpc(b, chunk(0, 16, true, 2), platform);
+			await vi.waitFor(() => expect(platform.sent.some(entry => entry.ws === b && entry.data.ok)).toBe(true));
+			expect(entered()).toBe(3);
+			expect(limits).toEqual([{ limit: 'process_bytes' }]);
+		} finally {
+			gate.resolve();
+			for (const ws of [a, b]) server.close(ws, { platform, subscriptions: [] });
+		}
+	});
+
 	it('bounds one tenant\'s unread buffered bytes across sessions', async () => {
 		tenant._setTenantResolver(user => user.tenant);
 		const { gate, entered } = stalledEndpoint({ maxBufferedBytesPerTenant: 64 * 1024 });
@@ -274,9 +315,7 @@ describe('upload quotas spanning sessions', () => {
 
 	it('counts refusals by limit without labelling tenants', async () => {
 		tenant._setTenantResolver(user => user.tenant);
-		const limits = [];
-		const noop = { inc() {}, observe() {}, set() {} };
-		state.metricsInstruments = /** @type {any} */ (new Proxy({ uploadLimits: { inc: labels => limits.push(labels) } }, { get: (target, key) => key in target ? target[key] : noop }));
+		const limits = trackUploadLimits();
 		const { gate, entered } = stalledEndpoint({ maxConcurrentPerTenant: 1 });
 		const platform = mockPlatform();
 		const a = mockWs({ id: 'a', tenant: 'acme' }), b = mockWs({ id: 'b', tenant: 'acme' });
