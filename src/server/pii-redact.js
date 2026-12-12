@@ -15,7 +15,8 @@ export const SENSITIVE_KEY_RE = /token|secret|password|auth|session|cookie|jwt|c
 
 const MASK_TOKEN = '***';
 
-// A stream and its publisher policy must share one callback identity.
+// Cache only the wrapper by declaration function so both the stream and
+// publisher policy resolve to the same callback. No payloads are retained.
 const checkedRedactors = new WeakMap();
 
 // Never silently ignore a rule inherited from another policy. The same
