@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { join, resolve } from 'node:path';
 import ts from 'typescript';
 import * as realtime from '../src/vite.js';
+import { npmCli } from '../scripts/check-lockfiles.js';
+import { execFileSync, PROCESS_TEST_TIMEOUT } from './process-fixtures.js';
 
 const ownedRoots = [];
 function fixture(dir = 'src/live') {
@@ -33,6 +35,46 @@ afterEach(() => {
 });
 
 describe('standalone live declaration generation', () => {
+	it('keeps stream errors separate from typed data in a packed consumer', () => {
+		const root = fixture();
+		// Give the consumer its own package scope so imports resolve to the tarball.
+		writeFileSync(join(root, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
+		const [packed] = JSON.parse(execFileSync(process.execPath, [
+			npmCli(), 'pack', '--offline', '--ignore-scripts', '--json', '--pack-destination', root
+		], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }));
+		const installed = join(root, 'node_modules/svelte-realtime');
+		mkdirSync(installed, { recursive: true });
+		execFileSync('tar', ['-xzf', packed.filename, '-C', installed, '--strip-components=1'], { cwd: root });
+		source(root, 'catalog.ts', `
+import { live } from 'svelte-realtime/server';
+export const names = live.stream('names', async (): Promise<string[]> => []);
+export const total = live.stream('total', async (): Promise<number> => 0);
+export const entries = live.stream(
+  (ctx, group: string) => 'entries:' + group,
+  async (ctx, group: string): Promise<{ id: number; title: string }[]> => []
+);
+`);
+		execFileSync(process.execPath, ['--input-type=module', '--eval',
+			"import { generateTypes } from 'svelte-realtime/vite'; generateTypes();"
+		], { cwd: root });
+		writeFileSync(join(root, 'consumer.ts'), `
+import { names, total, entries } from '$live/catalog';
+import type { RpcError } from 'svelte-realtime/client';
+const visible: string[] = (names.current ?? []).filter(n => n.length > 0);
+const doubled: number = (total.current ?? 0) * 2;
+const feed = entries('news');
+const titles: string[] = (feed.current ?? []).map(row => row.title);
+const failure: RpcError | null = feed.error.current;
+// @ts-expect-error data can still be undefined while loading
+const ready: number = total.current;
+// @ts-expect-error the factory takes a string
+entries(42);
+// @ts-expect-error the loader returns numeric ids
+const ids: string[] = (feed.current ?? []).map(row => row.id);
+`);
+		expect(diagnostics(root)).toEqual([]);
+	}, PROCESS_TEST_TIMEOUT);
+
 	it('typechecks a newly added module from a cold tree without running a build or its server code', () => {
 		const root = fixture();
 		source(root, 'widgets.ts', `

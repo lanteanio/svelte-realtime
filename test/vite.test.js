@@ -1834,7 +1834,7 @@ export const items = live.stream('items', async (ctx: LiveContext): Promise<Item
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/items"');
-		expect(content).toContain('StreamStore<Item[] | undefined | { error: RpcError }>');
+		expect(content).toContain('StreamStore<Item[] | undefined>');
 	});
 
 	it('handles mixed RPC and stream exports', () => {
@@ -1925,7 +1925,7 @@ export const items = live.stream('items', async (ctx): Promise<Item[]> => [], { 
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('StreamStore<Item[] | undefined | { error: RpcError }>');
+		expect(content).toContain('StreamStore<Item[] | undefined>');
 		expect(content).toContain('load(platform: any, options?: { args?: any[]; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<Item[]>');
 	});
 
@@ -1945,7 +1945,7 @@ export const notes = live.stream(
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('(boardId: string) => StreamStore<Note[] | undefined | { error: RpcError }>');
+		expect(content).toContain('(boardId: string) => StreamStore<Note[] | undefined>');
 		expect(content).toContain('load(platform: any, options?: { args?: any[]; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<Note[]>');
 	});
 

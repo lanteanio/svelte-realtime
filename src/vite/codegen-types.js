@@ -132,11 +132,10 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			const name = match[1];
 			handledNames.add(name);
 			needsStreamStore = true;
-			needsRpcError = true;
 			const isDynamic = _isDynamicExport(source, name, 'live\\.stream');
 			if (isTS) {
 				const returnType = _extractStreamReturnType(source, name);
-				const storeType = `StreamStore<${returnType} | undefined | { error: RpcError }>`;
+				const storeType = `StreamStore<${returnType} | undefined>`;
 				const loadSig = `{ load(platform: any, options?: ${LOAD_OPTS}): Promise<${returnType}> }`;
 				if (isDynamic) {
 					const factoryParams = _extractDynamicFactoryParams(source, name, 'live\\.stream');
