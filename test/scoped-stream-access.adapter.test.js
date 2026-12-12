@@ -966,7 +966,7 @@ describe('nested stream as a live.stream loader', () => {
 		['a live.array export object', () => api.live.array({ topic: 'arr-' + nextId++ })],
 		['a live.smooth export object', () => api.live.smooth({ topic: 'sm-' + nextId++, initial: () => ({}), apply: (s) => s })],
 		['pipe around a live.room object', () => api.pipe(api.live.room({ topic: () => 'rp-' + nextId++, init: loader }))],
-		['live.breaker around a live.room object', () => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.room({ topic: () => 'rb-' + nextId++, init: loader }))],
+		['live.breaker around a room data stream', () => api.live.breaker({ breaker: { isOpen: () => false } }, api.live.room({ topic: () => 'rb-' + nextId++, init: loader }).__dataStream)],
 		['a __lazy registry wrapper', () => Object.assign(async () => api.live.stream('lazy-' + nextId++, loader), { __lazy: true })],
 		['live.scoped around a stream', () => api.live.scoped(a1, api.live.stream('t1-scoped', loader))],
 		['pipe around a stream', () => api.pipe(api.live.stream('t1-pipe', loader, { access: a1 }))],
@@ -993,6 +993,12 @@ describe('nested stream as a live.stream loader', () => {
 			expect(error.message).toContain('[REALTIME-ERR-NESTED-STREAM-LOADER]');
 		});
 	}
+
+	it('rejects a room object when declaring the breaker itself', () => {
+		const room = api.live.room({ topic: () => 'rb-' + nextId++, init: loader });
+		expect(() => api.live.breaker({ breaker: { isOpen: () => false } }, room))
+			.toThrow('[svelte-realtime] live.breaker({ breaker }, fn) expects a function as the second argument');
+	});
 
 	it('enforces composed access checks through live.scoped around a stream on the real adapter', async () => {
 		expect(() => api.live.stream('t2-nested', api.live.scoped(a2, api.live.stream('t1-nested', loader, { access: a1 }))))
