@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const scenarios = [
 	'tenant miss', 'tenant equal-length miss', 'tenant hit', 'plain miss', 'plain hit',
-	'bare miss', 'tenant none', 'bare none', 'bare factory miss', 'bare wire miss',
+	'bare miss', 'tenant none', 'bare none', 'bare factory miss', 'bare wire miss', 'bare redact miss',
 	'transport plain', 'transport inherited', 'transport error'
 ];
 
@@ -35,7 +35,8 @@ async function prepare(root, scenario) {
 	const hit = scenario.endsWith('hit');
 	const topic = hit ? 'orders' : scenario.includes('equal-length') ? 'prices' : 'notifications';
 	if (!bare) _setTenantResolver(() => tenant ? 'north' : null);
-	if (scenario.includes('wire')) _registerReplayTopic('@t/north/orders');
+	if (scenario.includes('redact')) live.stream((_ctx, id) => 'orders:' + id, () => [], { piiRedact: data => data });
+	else if (scenario.includes('wire')) _registerReplayTopic('@t/north/orders');
 	else if (!scenario.endsWith('none')) {
 		live.stream(scenario.includes('factory') ? (_ctx, id) => 'orders:' + id : 'orders', () => [], { replay: true });
 	}

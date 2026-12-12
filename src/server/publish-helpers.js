@@ -5,7 +5,7 @@ import { _IS_DEV } from './env.js';
 import { registry, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
-import { createTopicReservations } from './topic-reservations.js';
+import { createTopicReservations, topicFamily } from './topic-reservations.js';
 
 /** Framework frames do not use an adapter worker's local sequence counter. */
 export const UNSEQUENCED = Object.freeze({ seq: false });
@@ -88,6 +88,19 @@ export function _reserveRedactTopic(topic, redact, onError, caller) {
 }
 
 /** Reset admitted exact-topic reservations. Tests only. @internal */
+/** @param {Map<string, import('./topic-reservations.js').TopicFamily>} families */
+export function _installRedactFamilies(families) {
+	for (const { prefix, piiRedact, onError } of families.values()) {
+		if (piiRedact) _declareRedactPattern('\0' + prefix, {
+			prefix, regex: new RegExp('^' + prefix), redact: piiRedact, onError: onError ?? null
+		});
+	}
+	_redactReservations.promoteIdle((name, family) => {
+		const old = _declaredRedact.get(name);
+		return !!old && old.redact === family.piiRedact && old.onError === (family.onError ?? null) && _declaredRedact.delete(name);
+	});
+}
+
 export function _resetRedactReservations() {
 	_redactReservations.clear();
 	_redactPatternCache.clear();
@@ -145,6 +158,19 @@ export function _resolveTransform(topic, logical) {
 	if (typeof topic !== 'string') return null;
 	if (logical === undefined) logical = topic.charCodeAt(0) === 64 ? _stripAnyTenantTopic(topic) : topic;
 	if (heldTransforms) _checkHeldTransform(topic, logical);
+	const entry = _lookupTransform(topic, logical);
+	if (entry) {
+		const family = topicFamily(logical);
+		if (family && (!!entry.projectionReplay !== family.replay || (entry.redact ?? undefined) !== family.piiRedact ||
+			(family.piiRedact && (entry.onError ?? undefined) !== family.onError))) {
+			throw new LiveError('VALIDATION', 'Projection conflicts with its topicMetadata family');
+		}
+	}
+	return entry;
+}
+
+/** @param {string} topic @param {string} logical */
+function _lookupTransform(topic, logical) {
 	const exact = _declaredTransform.size && _declaredTransform.get(logical);
 	if (exact) return exact;
 	if (_declaredTransformPatterns.size && !_declaredStreamTopic.has(logical)) {
@@ -234,6 +260,11 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true) {
 	return entry?.redact || _topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size ? _redactOrDrop(topic, data, entry) : data;
 }
 
+const _conflictingRedactor = {
+	redact() { throw new LiveError('VALIDATION', 'Redactor conflicts with its topicMetadata family'); },
+	onError: null
+};
+
 /**
  * Resolve a topic's piiRedact redactor entry (or null) for a WIRE topic at a
  * publish chokepoint. Checks the subscribe-time `_topicRedact` then the
@@ -262,9 +293,11 @@ export function _resolveRedactor(topic) {
 		if (e) return e;
 	}
 	if (_declaredRedactPattern.size > 0) {
-		const m = _matchRedactPattern(topic);
-		if (m) return m;
-		if (logical !== topic) return _matchRedactPattern(logical);
+		const family = topicFamily(logical);
+		if (family?.piiRedact) return _declaredRedactPattern.get('\0' + family.prefix);
+		const match = _matchRedactPattern(topic) || (logical !== topic ? _matchRedactPattern(logical) : null);
+		if (family && match) return _conflictingRedactor;
+		return match;
 	}
 	return null;
 }
@@ -322,7 +355,7 @@ export function _redactOrDrop(topic, data, projection) {
 	try {
 		return e.redact(data);
 	} catch (err) {
-		if (e.onError) { try { e.onError(err, null, topic); } catch {} }
+		if (e.onError) { try { Promise.resolve(e.onError(err, null, topic)).catch(() => {}); } catch {} }
 		return REDACT_DROP;
 	}
 }

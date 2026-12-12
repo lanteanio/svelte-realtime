@@ -422,7 +422,7 @@ export function _getCtxHelpers(platform) {
 					wireData = r.redact(wireData);
 				} catch (err) {
 					if (r.onError) {
-						try { r.onError(err, null, topic); } catch {}
+						try { Promise.resolve(r.onError(err, null, topic)).catch(() => {}); } catch {}
 						return false;
 					} else {
 						throw err;

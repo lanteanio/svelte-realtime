@@ -125,6 +125,7 @@ it('reclaims a pending slot when the adapter refuses the subscription', async ()
 	const waiting = request(first, 'archive/opaque', ['meeting']);
 	try {
 		await vi.waitFor(() => expect(attempted).toBe(true));
+		expect(() => configure(family)).toThrow(/pending admissions/);
 		expect(await subscribe(other, 'archive/opaque', ['design'])).toMatchObject({ ok: false, code: 'OVERLOADED' });
 	} finally {
 		finish(false);
@@ -177,4 +178,134 @@ it('shares an anonymous allowance across connections within the unscoped group',
 	expect(await subscribe(second, 'archive/opaque', ['meeting'])).toMatchObject({ ok: false, code: 'OVERLOADED' });
 	const signedIn = await connect({ ...guest, id: 'reader' });
 	expect(await subscribe(signedIn, 'archive/opaque', ['meeting'])).toMatchObject({ ok: true });
+});
+
+const limits = { maxTopics: 4, maxTopicsPerTenant: 3, maxTopicsPerPrincipal: 2 };
+const policy = { replay: true, piiRedact: redact };
+const family = { prefix: 'archive:', ...policy };
+const configure = (...families) => api.realtime({ topicMetadata: { ...limits, families } });
+
+it('transfers idle coverage without clearing the buffer or losing active redaction', async () => {
+	api.__register('archive/opaque', api.live.stream(topicFor, empty, policy));
+	await start();
+	const first = await connect();
+	const active = await connect();
+	const cursor = await subscribe(first, 'archive/opaque', ['planning']);
+	expect(await subscribe(active, 'archive/opaque', ['meeting'])).toMatchObject({ ok: true });
+	api.publish('archive:planning', 'created', { id: 'one', private: 'example' });
+	await vi.waitFor(() => expect(first.frames.find(f => f.topic === 'archive:planning')?.seq).toBe(1));
+	await disconnect(first);
+	const other = await connect({ ...reader, namespace: 'other' });
+	expect(await subscribe(other, 'archive/opaque', ['one'])).toMatchObject({ code: 'OVERLOADED' });
+	expect(() => configure({ ...family, piiRedact: data => data })).toThrow(/redactor/);
+	expect(() => configure(family)).toThrow(/subscribers leave/);
+	api.publish('archive:meeting', 'created', { id: 'live', private: 'example' });
+	await vi.waitFor(() => expect(active.frames.find(f => f.topic === 'archive:meeting')?.data).toEqual({ id: 'live' }));
+	await disconnect(active);
+	configure(family);
+	expect(await subscribe(other, 'archive/opaque', ['one'])).toMatchObject({ ok: true });
+	const snap = api._prepareHmr();
+	configure(family);
+	api.publish('archive:planning', 'created', { id: 'two', private: 'example' });
+	api._restoreHmr(snap);
+	expect(await subscribe(other, 'archive/opaque', ['two'])).toMatchObject({ ok: true });
+	const back = await connect();
+	const resumed = await subscribe(back, 'archive/opaque', ['planning'], { seq: 1, epoch: cursor.epoch });
+	expect(resumed).toMatchObject({ ok: true, replay: true, seq: 2 });
+	expect(resumed.data).toEqual([{ topic: 'archive:planning', event: 'created', seq: 2, data: { id: 'two' } }]);
+	for (const id of ['one', 'two', 'three', 'four', 'five']) {
+		expect(await subscribe(back, 'archive/opaque', [id])).toMatchObject({ ok: true });
+	}
+});
+
+it('protects a cold publisher and rejects conflicting declarations and reloads', async () => {
+	await start(undefined, { ...limits, families: [family] });
+	const client = await connect();
+	api.publish('archive:cold', 'created', { id: 'cold', private: 'example' });
+	expect(await server.platform.replay.since('archive:cold', 0)).toEqual([
+		{ topic: 'archive:cold', event: 'created', seq: 1, data: { id: 'cold' } }
+	]);
+	expect(() => api.live.stream('archive:static', empty)).toThrow(/family/);
+	expect(() => api.live.channel('archive:static')).toThrow(/family/);
+	expect(() => configure()).toThrow(/Restart/);
+	expect(() => configure({ ...family, replay: false })).toThrow(/Restart/);
+	api.__register('archive/conflict', api.live.stream(topicFor, empty, { replay: true }));
+	expect(await subscribe(client, 'archive/conflict', ['cold'])).toMatchObject({ ok: false, code: 'VALIDATION' });
+	api.publish('archive:cold', 'created', { id: 'drop', reject: true });
+	expect(await server.platform.replay.seq('archive:cold')).toBe(1);
+});
+
+it('keeps tenant buffers distinct under a shared logical family', async () => {
+	api.__register('archive/opaque', api.live.stream(topicFor, empty, policy));
+	await start(undefined, { ...limits, families: [family] }, user => user.tenant);
+	for (const tenant of ['alpha', 'beta']) {
+		const client = await connect({ ...reader, tenant });
+		for (const name of ['one', 'two', 'three']) {
+			expect(await subscribe(client, 'archive/opaque', [name])).toMatchObject({ ok: true });
+		}
+		await disconnect(client);
+		const topic = '@t/' + tenant + '/archive:one';
+		api.publish(topic, 'created', { id: tenant, private: 'example' });
+		expect(await server.platform.replay.since(topic, 0)).toEqual([{ topic, event: 'created', seq: 1, data: { id: tenant } }]);
+	}
+});
+
+it('requires a distinct, literal namespace and synchronous policy', () => {
+	for (const prefix of ['', ':', '__sys:', '@t/x/', 'foo:bar:', 'foo.*:', 'bad']) {
+		expect(() => configure({ ...family, prefix })).toThrow(/topicMetadata/);
+	}
+	expect(() => configure(family, family)).toThrow(/topicMetadata/);
+	expect(() => configure({ ...family, piiRedact: async data => data })).toThrow(/topicMetadata/);
+	api.live.stream('archive:existing', empty);
+	expect(() => configure(family)).toThrow(/overlaps/);
+});
+
+it('rejects mismatched direct calls and refuses to publish through a conflicting transform', async () => {
+	await start(undefined, { ...limits, families: [family] });
+	await connect();
+	const factory = (_ctx, name) => 'archive:' + name;
+	api.__register('archive/other', api.live.public(api.live.stream(factory, () => ({}), {
+		replay: true, transform: data => data, piiRedact: data => data
+	})));
+	await expect(api.__directCall('archive/other', ['cold'], { user: reader })).rejects.toMatchObject({ code: 'VALIDATION' });
+	expect(() => api.publish('archive:cold', 'created', { private: 'example' })).toThrow(/conflicts/);
+	expect(await server.platform.replay.seq('archive:cold')).toBe(0);
+});
+
+it('prevents a different factory from enabling replay on a redaction-only family', async () => {
+	await start(undefined, { ...limits, families: [{ ...family, replay: false }] });
+	await connect();
+	api.live.stream((_ctx, name) => 'archive:' + name, empty, policy);
+	for (const topic of ['archive:cold', '@t/red/archive:cold']) {
+		api.publish(topic, 'created', { id: 'one', private: 'example' });
+		expect(await server.platform.replay.seq(topic)).toBe(0);
+	}
+});
+
+it('rejects a policy change over buffered unredacted history', async () => {
+	api.__register('archive/opaque', api.live.stream(topicFor, empty, { replay: true }));
+	await start();
+	const client = await connect();
+	expect(await subscribe(client, 'archive/opaque', ['one'])).toMatchObject({ ok: true });
+	await disconnect(client);
+	expect(() => configure(family)).toThrow(/replay coverage/);
+	expect(() => configure({ ...family, replay: false })).toThrow(/replay coverage/);
+});
+
+it('leaves policies untouched after invalid configuration or a failed module reload', () => {
+	expect(() => api.realtime({ privacySecret: '', topicMetadata: { families: [family] } })).toThrow(/privacySecret/);
+	api.live.stream('archive:prior', empty);
+	const snap = api._prepareHmr();
+	expect(() => configure(family)).toThrow(/before module reloads/);
+	api._restoreHmr(snap);
+	expect(() => api.live.channel('archive:plain')).not.toThrow();
+});
+
+it('drops an asynchronous projection and consumes a rejected error hook', async () => {
+	const onError = vi.fn(async () => { throw new Error('hook'); });
+	await start(undefined, { ...limits, families: [{ ...family, piiRedact: () => Promise.reject(new Error('late')), onError }] });
+	await connect();
+	api.publish('archive:cold', 'created', { id: 'one', private: 'example' });
+	expect(onError).toHaveBeenCalledWith(expect.any(TypeError), null, 'archive:cold');
+	expect(await server.platform.replay.seq('archive:cold')).toBe(0);
 });

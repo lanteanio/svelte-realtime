@@ -75,12 +75,12 @@ import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-g
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns } from './server/replay-routing.js';
-import { _configureTopicMetadata } from './server/topic-reservations.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns } from './server/replay-routing.js';
+import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
 export { PRESSURE_REASONS } from './server/admission.js';
@@ -2034,6 +2034,7 @@ function _projectionPattern(topic) {
 function _registerStreamProjection(fn) {
 	const entry = fn.__streamProjection;
 	if (!entry) return;
+	if (topicFamily(entry.topic)) throw new TypeError('A static stream or channel overlaps a topicMetadata family');
 	if (entry.coalescing) {
 		const { key, policy } = entry.coalescing;
 		(policy.verify ? _declaredCoalescePattern : _declaredCoalesce).set(key, policy);
@@ -2071,6 +2072,7 @@ function _installProjection(fn, projection, pattern, coalescing) {
  * @returns {Function}
  */
 live.stream = function stream(topic, initFn, options) {
+	if (topicFamily(topic)) throw new TypeError('A static stream overlaps a topicMetadata family');
 	if (typeof topic !== 'string' && typeof topic !== 'function') {
 		throw new TypeError('[svelte-realtime] live.stream(topic, initFn) expects a string or a synchronous function as the topic');
 	}
@@ -2337,13 +2339,13 @@ live.stream = function stream(topic, initFn, options) {
 							? 'its topic resolves to a constant (declare it as a static string topic instead)'
 							: 'its topic starts with a variable, so it has no leading literal namespace to anchor the match';
 					console.warn(
-						'[svelte-realtime] a piiRedact factory topic has NO cluster-transient redaction coverage - ' + _why +
+						'[svelte-realtime] without a matching topicMetadata family, a piiRedact factory topic has NO cluster-transient redaction coverage - ' + _why +
 						' (derived skeleton: "' + _pattern + '"). In a cluster, an instance that publishes to a resolved ' +
 						'topic it never subscribed to relays the RAW, un-redacted frame to the peer holding the subscriber, ' +
 						'which never re-redacts. Give the topic a leading literal namespace and single-segment args - e.g. ' +
 						"(ctx, roomId) => 'chat:' + roomId - not a ctx-derived or variable-first topic. Publishing before " +
 						'a local subscription resolves the topic can send raw data, even on a single instance. ' +
-						'Only topics already resolved by a local subscription have exact-topic coverage.'
+						'Only topics already resolved by a local subscription have exact-topic coverage. An explicit topicMetadata family can cover this namespace on every publisher.'
 					);
 				}
 			}
@@ -2397,6 +2399,7 @@ live.stream = function stream(topic, initFn, options) {
  * @returns {Function}
  */
 live.channel = function channel(topic, options) {
+	if (topicFamily(topic)) throw new TypeError('A static channel overlaps a topicMetadata family');
 	if (typeof topic === 'string' && topic.startsWith('__')) {
 		throw new Error(`[svelte-realtime] live.channel topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
 	}
@@ -6019,7 +6022,6 @@ export function realtime(config) {
 	// RPC admission limits for this worker. Validated here, so a bad value
 	// fails at startup; omitted keys keep their defaults.
 	if (rpc !== undefined) configureRpc(rpc);
-	if (cfg.topicMetadata !== undefined) _configureTopicMetadata(cfg.topicMetadata);
 
 	// Per-recipient delivery authorization (opt-in). Validated here and installed
 	// at the first capture point: init fails without the adapter capability, and
@@ -6221,6 +6223,16 @@ export function realtime(config) {
 			throw new Error('[svelte-realtime] realtime({ admin }): admin must be an object like { requires: (request) => boolean }');
 		}
 		/** @type {any} */ (hooks).admin = _createAdminHandler(admin);
+	}
+	if (cfg.topicMetadata !== undefined) {
+		const families = _configureTopicMetadata(cfg.topicMetadata, next => {
+			if (_hmrGeneration || _isHmrReloading()) throw new TypeError('Install topicMetadata families before module reloads begin');
+			_checkReplayFamilies(next);
+		});
+		if (families?.size) {
+			_installRedactFamilies(families);
+			_installReplayFamilies(families);
+		}
 	}
 	return hooks;
 }

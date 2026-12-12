@@ -1,10 +1,10 @@
 // @ts-check
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
-import { _noteTopicPublish } from './publish-helpers.js';
+import { _noteTopicPublish, _resolveRedactor } from './publish-helpers.js';
 import { _declaredStreamTopic } from './state.js';
 import { _stripAnyTenantTopic } from './tenant.js';
-import { createTopicReservations } from './topic-reservations.js';
+import { createTopicReservations, topicFamily } from './topic-reservations.js';
 
 /**
  * Topics declared with `live.stream(..., { replay: true })`. Populated at
@@ -211,6 +211,31 @@ export function _registerFactoryOwner(factory, resolve) {
 	_pendingOtherPatterns.set(factory, resolve);
 }
 
+/** @param {Map<string, import('./topic-reservations.js').TopicFamily>} families */
+export function _checkReplayFamilies(families) {
+	for (const name of _replayEligibleTopics) {
+		if (topicFamily(name, families)) throw new TypeError('A topicMetadata family overlaps an existing static replay topic');
+	}
+	for (const name of _replayWireTopics) {
+		const family = topicFamily(_stripAnyTenantTopic(name), families);
+		if (family && (!family.replay || family.piiRedact !== _resolveRedactor(name)?.redact)) {
+			throw new TypeError('A topicMetadata family conflicts with existing replay coverage');
+		}
+	}
+}
+
+/** @param {Map<string, import('./topic-reservations.js').TopicFamily>} families */
+export function _installReplayFamilies(families) {
+	for (const { prefix, replay } of families.values()) {
+		if (!replay) continue;
+		const pattern = '\0' + prefix;
+		_resolvedReplayPatterns.set(pattern, { pattern, prefix, ownerVerified: true, verify: () => true });
+	}
+	_replayPatternList = Array.from(_resolvedReplayPatterns.values());
+	_replayReservations.promoteIdle((name, family) => !!family.replay && _replayWireTopics.delete(name));
+	_recomputeReplayFlags();
+}
+
 function _flushReplayPatterns() {
 	if (_pendingReplayPatterns.size === 0) return;
 	const pending = Array.from(_pendingReplayPatterns.values());
@@ -299,6 +324,8 @@ function _matchesReplayPattern(logical) {
 	if (_pendingReplayPatterns.size !== 0) _flushReplayPatterns();
 	const len = _replayPatternList.length;
 	if (len === 0 || typeof logical !== 'string') return false;
+	const family = topicFamily(logical);
+	if (family) return !!family.replay;
 	for (let i = 0; i < len; i++) {
 		const own = _replayPatternList[i];
 		if (logical.startsWith(own.prefix) && own.verify(logical)) {

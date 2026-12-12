@@ -26,10 +26,11 @@ import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOv
 import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
+import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _reserveReplayTopic } from './replay-routing.js';
 import { _checkProjectionOwner, _reserveRedactTopic } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
-import { _resolveTenantTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
+import { _stripAnyTenantTopic, _resolveTenantTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
@@ -1282,6 +1283,12 @@ async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef
 	return result;
 }
 
+/** @param {any} fn @param {import('./topic-reservations.js').TopicFamily} family */
+function matchesFamily(fn, family) {
+	return Boolean(fn.__replay) === family.replay && family.piiRedact === fn.__streamPiiRedact &&
+		(!family.piiRedact || family.onError === fn.__streamOnError);
+}
+
 async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision) {
 	_assertRegistrationRevision(registrationRevision);
 	const { id, seq: clientSeq, epoch: clientEpoch, schemaVersion: clientSchemaVersion } = msg;
@@ -1425,10 +1432,14 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// but only keep the exact policy for a successful, current admission.
 	const dynamic = typeof rawTopic === 'function';
 	const redact = /** @type {any} */ (fn).__streamPiiRedact;
+	const family = dynamic && typeof topic === 'string' && topicFamily(ctx.tenantId ? _stripAnyTenantTopic(topic) : topic);
+	if (family && !matchesFamily(fn, family)) {
+		return { id, ok: false, code: 'VALIDATION', error: 'Stream policy conflicts with its topicMetadata family' };
+	}
 	const settleReplay = replayOpts && typeof topic === 'string' && (dynamic || ctx.tenantId) &&
 		!(/** @type {any} */ (fn).__implicitReplay)
 		? _reserveReplayTopic(topic, Boolean(platform.replay), ctx) : null;
-	const settleRedact = settleReplay !== false && dynamic && redact && typeof topic === 'string'
+	const settleRedact = settleReplay !== false && !family && dynamic && redact && typeof topic === 'string'
 		? _reserveRedactTopic(topic, redact, /** @type {any} */ (fn).__streamOnError || null, ctx) : null;
 	if (settleReplay === false || settleRedact === false) {
 		if (settleReplay) settleReplay(false);
@@ -1445,6 +1456,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// topic would match none of its patterns and let the subscribe through.
 	let _guard = null;
 	try {
+		if (dynamic) beginTopicAdmission();
 		_admission = beginDeliveryAdmission(ws, topic, msg.rpc, streamArgs);
 		if (hasPlatformCapability(platform, 'subscribe')) {
 			// Another stream's failed admission on this socket may release the
@@ -1482,6 +1494,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		endDeliveryAdmission(ws, topic, msg.rpc, streamArgs, false, _admission);
 		return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
 	} finally {
+		if (dynamic) endTopicAdmission();
 		settleReplay?.(keepTopicMetadata);
 		settleRedact?.(keepTopicMetadata);
 	}
@@ -2588,6 +2601,8 @@ async function _runDirectCall(path, args, platform, options, execution) {
 				const rawTopic = /** @type {any} */ (fn).__streamTopic;
 				topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, args, false) : rawTopic;
 			} catch {}
+			const family = topicFamily(topic);
+			if (family && !matchesFamily(fn, family)) throw new LiveError('VALIDATION', 'Stream policy conflicts with its topicMetadata family');
 			try {
 				_assertRegistrationRevision(registrationRevision);
 				result = await fn(ctx, ...args);

@@ -15,6 +15,9 @@ export const SENSITIVE_KEY_RE = /token|secret|password|auth|session|cookie|jwt|c
 
 const MASK_TOKEN = '***';
 
+// A stream and its publisher policy must share one callback identity.
+const checkedRedactors = new WeakMap();
+
 // Never silently ignore a rule inherited from another policy. The same
 // map stays live for applications that load their rules after declaration.
 function _checkFieldMap(fields) {
@@ -76,7 +79,19 @@ export function createPiiRedactor(config) {
 		return (data) => _redactWalk(data, null, true, null, null);
 	}
 	if (typeof config === 'function') {
-		return config;
+		let checked = checkedRedactors.get(config);
+		if (!checked) {
+			checked = function (data) {
+				const value = config.call(this, data);
+				if (typeof value?.then === 'function') {
+					Promise.resolve(value).catch(() => {});
+					throw new TypeError('piiRedact must return a synchronous projection');
+				}
+				return value;
+			};
+			checkedRedactors.set(config, checked);
+		}
+		return checked;
 	}
 	if (!config || typeof config !== 'object') {
 		throw new Error("[svelte-realtime] piiRedact must be true, a function (data) => projection, or { fields, defaults, hashSalt }");

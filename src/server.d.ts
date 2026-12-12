@@ -6531,6 +6531,13 @@ export interface TopicMetadataOptions {
 	maxTopicsPerTenant?: number;
 	/** Exact names per authenticated ID within a tenant. Anonymous callers share one principal. Default one tenth of `maxTopicsPerTenant`, with a minimum of 1. */
 	maxTopicsPerPrincipal?: number;
+	/** Exclusive dynamic namespaces installed on every publisher. Keep policy callbacks stable across reloads. */
+	families?: readonly {
+		prefix: string;
+		replay?: boolean;
+		piiRedact?: (data: any) => any;
+		onError?: (err: unknown, ctx: LiveContext | null, topic?: string) => void | Promise<void>;
+	}[];
 }
 
 export interface RealtimeConfig {
