@@ -1,6 +1,6 @@
 // @ts-check
 import { derived, readable } from 'svelte/store';
-import { _withCurrent, _localValue } from './current.js';
+import { _withCurrent, _localValue, _notifyCurrent } from './current.js';
 import { __devtools, _devtoolsConnectionStatus, _devtoolsConnectionFailure } from './devtools-instrument.js';
 import { connect as _connect, status as _adapterStatus, revoked as _adapterRevoked } from 'svelte-adapter-uws/client';
 import { now, clearTimer } from '../client-runtime.js';
@@ -385,6 +385,7 @@ export function ensureDisconnectListener() {
 			clientState.terminated = false;
 			clientState.socketUp = false;
 		}
+		_notifyCurrent(status);
 		if (__devtools) _devtoolsConnectionStatus(s);
 		if (s === 'failed') {
 			// Before anything that can run app code: a call it makes must see it.

@@ -1,4 +1,5 @@
 // @ts-check
+import { _readView } from './client/current.js';
 import { untrack } from 'svelte';
 import { createSubscriber } from 'svelte/reactivity';
 import { colorForKey } from './shared/color.js';
@@ -599,10 +600,11 @@ export class MultiplayerRoom {
 		// template reads a view, and released a microtask after the last one
 		// goes. Svelte runs this bookkeeping itself, so a view read in a
 		// derived that is dropped, frozen or re-run keeps an honest count.
-		this.#track = createSubscriber(() => {
+		const track = createSubscriber(() => {
 			this.#start();
 			return () => { if (!this.#pinned) this.#stop(); };
 		});
+		this.#track = () => _readView(track);
 		// Every subscription belongs to something that ends it, because Svelte
 		// may run this constructor inside a derived it later throws away or
 		// re-runs with old values, and a subscribe nothing releases is a join
@@ -619,7 +621,7 @@ export class MultiplayerRoom {
 		// stays subscribed. A second child follows the args getter.
 		try {
 			$effect.pre(() => {
-				this.#track();
+				track();
 				$effect.pre(() => {
 					this.#held = true;
 					return () => { this.#held = false; };

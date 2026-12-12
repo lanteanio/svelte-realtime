@@ -267,10 +267,7 @@ function _orphanSubscribe(id, ticket, heldTopic, parked, timeout) {
 	if (clientState.socketUp) arm();
 }
 import { derived, writable } from 'svelte/store';
-import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _canPeek, _localValue } from './current.js';
-// Namespace import keeps foreign-store conversion optional on Svelte 4;
-// its missing fromStore export does not prevent ordinary store use.
-import * as _svelteStore from 'svelte/store';
+import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _sampleCurrent, _notifyCurrent } from './current.js';
 import { assert } from '../shared/assert.js';
 import { mergeKeyField, rebuildIndex, isStaleRow } from '../shared/merge.js';
 import { sanitizeRowData } from '../shared/safe-assign.js';
@@ -311,7 +308,7 @@ import { _maybeHintPublishRate } from './rpc.js';
  */
 export function createReactiveStream(source) {
 	if (_hasCurrent(source)) return source;
-	if (typeof _svelteStore.fromStore !== 'function') {
+	if (typeof _fromStore !== 'function') {
 		throw new Error(
 			'[svelte-realtime] createReactiveStream requires Svelte 5 for foreign stores (svelte/store does not export fromStore)'
 		);
@@ -320,7 +317,7 @@ export function createReactiveStream(source) {
 	if (!store || typeof store.subscribe !== 'function') {
 		throw new Error('[svelte-realtime] createReactiveStream requires a store ({ subscribe }) or a subscribe function');
 	}
-	return _svelteStore.fromStore(/** @type {any} */ (store));
+	return _fromStore(/** @type {any} */ (store));
 }
 
 /**
@@ -747,7 +744,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	const store = writable(undefined);
 	let currentVersion = 0;
 	const setValue = store.set;
-	store.set = value => { currentVersion++; setValue(value); };
+	store.set = value => {
+		currentVersion++;
+		try { setValue(value); } finally { _notifyCurrent(stream); }
+	};
 
 	/** @type {RpcError | null} */
 	let _error = null;
@@ -4021,7 +4021,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			let conditionUnsub = null;
 
 			function readCondition() {
-				if (isStore) return Boolean(_canPeek(condition) ? _peekCurrent(condition) : _localValue(condition));
+				if (isStore) return Boolean(_sampleCurrent(condition));
 				if (isFn) return Boolean(condition());
 				return Boolean(condition);
 			}
@@ -4112,7 +4112,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					};
 				}
 			},
-			() => subCount > 0 ? currentVal : (readCondition() ? currentValue : undefined),
+			() => subCount > 0 ? currentVal : (readCondition() ? _peekCurrent(self) : undefined),
 			() => subCount > 0 ? (active ? valVersion : -1) : (readCondition() ? currentVersion : -1)
 			);
 		}

@@ -600,6 +600,10 @@ Every store-shaped client value has a readonly `.current` getter. Read it direct
 
 `current` covers streams, their `error` / `status` / `pending` / `phase` stores, room and multiplayer sub-streams, connection and health stores, offline indicators, `empty`, and `map()` / `when()` / `combine()` results. A reaction acquires the source on the next microtask and releases it when its last reader goes away. Plain reads return cached state without starting or stopping a wire subscription. Before a stream has loaded or been hydrated, its value is `undefined`.
 
+Reading a detached `$derived` in an event handler uses the cached snapshot. When a component renders that same value, the subscription starts. A `combine()` with a foreign Svelte store may briefly subscribe to that store to obtain its current value. The Realtime inputs stay idle until observed.
+
+The Svelte 5 bridge checks for support for detached reads at startup. On older runtimes without that support, development builds warn once and use Svelte's `fromStore` behavior, which can retain a detached subscription. Upgrade Svelte or read the store inside a mounted component.
+
 `rune()` remains a compatible alias of the same stream or mapped-store handle. No extra call or import is needed.
 
 ```svelte

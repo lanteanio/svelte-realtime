@@ -1,5 +1,5 @@
 // @ts-check
-import { _withCurrent, _peekCurrent, _canPeek, _currentVersion, _currentReader } from './current.js';
+import { _withCurrent, _peekCurrent, _canPeek, _currentVersion, _sampleCurrent } from './current.js';
 import { connect as _connect } from 'svelte-adapter-uws/client';
 import { now, setTimer, clearTimer } from '../client-runtime.js';
 import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from './internal-state.js';
@@ -920,8 +920,6 @@ export function combine(...args) {
 	let sourceVersions;
 	let currentVersion = 0;
 	const cacheable = sources.every(_canPeek);
-	let readers;
-	let activeReader;
 
 	function compute(nextValues) {
 		const versions = cacheable ? sources.map(_currentVersion) : null;
@@ -932,31 +930,25 @@ export function combine(...args) {
 		return next;
 	}
 
-	function snapshot() {
-		if (!cacheable) {
-			if (subCount > 0) {
-				// A reaction can retain the existing combination when its explicit
-				// subscriber leaves. A plain read touches none of the inputs.
-				activeReader ??= _currentReader({ subscribe });
-				return activeReader.current;
-			}
-			readers ??= sources.map(_currentReader);
-			// Each read tracks its own inputs in a reaction. A detached foreign
-			// store has to supply its value through a synchronous subscription.
-			const next = readers.map(reader => reader.current);
-			const tokens = next.map((value, i) => _canPeek(sources[i]) ? _currentVersion(sources[i]) : value);
-			const unchanged = sourceVersions && tokens.every((token, i) => {
-				if (!Object.is(token, sourceVersions[i])) return false;
-				// A foreign store can set the same object after mutating it.
-				return _canPeek(sources[i]) || token === null || (typeof token !== 'object' && typeof token !== 'function');
-			});
-			if (!unchanged) {
-				currentValue = compute(next);
-				sourceVersions = tokens;
-			}
-		} else {
-			currentValue = compute(sources.map(_peekCurrent));
+	// Reuse a detached snapshot when the first subscription supplies the
+	// same inputs, including when the combiner allocates a new object.
+	function mixedSnapshot(next) {
+		const tokens = next.map((value, i) => _canPeek(sources[i]) ? _currentVersion(sources[i]) : value);
+		const unchanged = sourceVersions && tokens.every((token, i) => {
+			if (!Object.is(token, sourceVersions[i])) return false;
+			// A foreign store can set the same object after mutating it.
+			return _canPeek(sources[i]) || token === null || (typeof token !== 'object' && typeof token !== 'function');
+		});
+		if (!unchanged) {
+			currentValue = compute(next);
+			sourceVersions = tokens;
 		}
+		return currentValue;
+	}
+
+	function snapshot() {
+		if (!cacheable) return subCount > 0 ? currentValue : mixedSnapshot(sources.map(_sampleCurrent));
+		currentValue = compute(sources.map(_peekCurrent));
 		return currentValue;
 	}
 
@@ -980,7 +972,7 @@ export function combine(...args) {
 		}
 		initializing = false;
 		// Compute once after all sources have emitted their initial values
-		currentValue = compute(values);
+		currentValue = cacheable ? compute(values) : mixedSnapshot(values);
 		lastEmitted = currentValue;
 	}
 
@@ -1020,7 +1012,7 @@ export function combine(...args) {
 		};
 	}
 
-	return _withCurrent({ subscribe }, snapshot, () => { snapshot(); return currentVersion; }, !cacheable);
+	return _withCurrent({ subscribe }, snapshot, (fresh) => { if (!fresh) snapshot(); return currentVersion; });
 }
 
 /**

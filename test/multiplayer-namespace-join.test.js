@@ -139,6 +139,7 @@ async function setup() {
 		.replace(/from (['"])svelte\1/g, 'from ' + svelteUrl);
 	const runeSource = readFileSync(resolve(root, 'src/client-multiplayer.svelte.js'), 'utf8')
 		.replace("'./shared/color.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/shared/color.js')).href))
+		.replace("'./client/current.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/client/current.js')).href))
 		.replace("'./client/rpc-error.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/client/rpc-error.js')).href));
 	writeFileSync(resolve(dir, 'room.js'), compile(runeSource, 'client-multiplayer.svelte.js'));
 	writeFileSync(resolve(dir, 'probe.js'), compile(PROBE, 'probe.svelte.js'));

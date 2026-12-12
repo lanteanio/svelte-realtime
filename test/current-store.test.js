@@ -115,7 +115,14 @@ it('reads every client store through current with real Svelte effects and no col
 			export class State {
 				store;
 				value = $derived(this.store.current);
+				nested = $derived(this.value ? this.value.length : 0);
+				filtered = $derived((this.value ?? []).filter(() => true));
 				constructor(store) { this.store = store; }
+			}
+			export function roomView(create) {
+				const room = $derived.by(create);
+				const others = $derived(room.others);
+				return () => others;
 			}
 			export function watch(read, create) {
 				const values = [];
@@ -126,12 +133,33 @@ it('reads every client store through current with real Svelte effects and no col
 				});
 				return { values, stop };
 			}
+			export function createOwnedDerived(read) {
+				let getter;
+				const stop = $effect.root(() => {
+					const d = $derived.by(read);
+					getter = () => d;
+				});
+				return { read: () => getter(), stop };
+			}
+			export function createLocalDerived(store) {
+				let bump = $state(0);
+				let runs = 0;
+				const d = $derived.by(() => {
+					runs++;
+					return [bump, store.current];
+				});
+				return {
+					get value() { return d; },
+					get runs() { return runs; },
+					inc() { bump++; }
+				};
+			}
 		`, { filename: 'watch.svelte.js', generate: 'client' }).js.code);
 		writeFileSync(resolve(dir, 'run.js'), `
 import assert from 'node:assert/strict';
 globalThis.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 0);
 globalThis.cancelAnimationFrame = handle => clearTimeout(handle);
-const { watch, State } = await import('./watch.js');
+const { watch, State, roomView, createOwnedDerived, createLocalDerived } = await import('./watch.js');
 class Socket {
 	static sockets = [];
 	static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
@@ -153,7 +181,7 @@ let projections = 0;
 let combinations = 0;
 const mapped = stream.map(row => { projections++; return row.value; });
 const combined = client.combine(mapped, client.pendingMutations, (rows, pending) => { combinations++; return { rows, pending }; });
-const { writable } = await import('svelte/store');
+const { writable, derived } = await import('svelte/store');
 const factor = writable(2);
 const weighted = client.combine(mapped, factor, (rows, n) => rows[0] * n);
 assert.equal(weighted.current, 4);
@@ -208,7 +236,49 @@ preEnabled = true;
 assert.equal(Socket.sockets.length, 0, 'detached when/map reads must not open a socket');
 const reactivity = await import('svelte/reactivity');
 const hasCreateSubscriber = typeof reactivity.createSubscriber === 'function';
+if (hasCreateSubscriber) {
+	// Reading a disconnected $derived (module-level, nested, or effect-owned)
+	// must behave like a plain read and never open a socket or subscribe.
+	const probeState = new State(stream);
+	const mappedState = new State(mapped);
+	const whenState = new State(conditional);
+	const combinedState = new State(combined);
+	const opaque = client.combine(derived(stream, rows => rows[0].value), factor, (value, n) => value * n);
+	const opaqueState = new State(opaque);
+	assert.deepEqual(mappedState.value, [2]);
+	assert.deepEqual(whenState.value, [{ id: 1, value: 2 }]);
+	assert.deepEqual(combinedState.value, { rows: [2], pending: 0 });
+	assert.equal(opaque.current, 6);
+	assert.equal(opaqueState.value, 6);
+	assert.deepEqual(probeState.value, [{ id: 1, value: 2 }]);
+	assert.equal(probeState.nested, 1);
+	assert.deepEqual(probeState.filtered, [{ id: 1, value: 2 }]);
+	const ownedDerived = createOwnedDerived(() => stream.current);
+	assert.deepEqual(ownedDerived.read(), [{ id: 1, value: 2 }]);
+	await tick(); await tick();
+	assert.equal(Socket.sockets.length, 0, 'disconnected $derived reads must not open a socket');
+	// Repeated disconnected reads after hydrate() see the fresh snapshot with no socket.
+	stream.hydrate([{ id: 1, value: 20 }]);
+	assert.deepEqual(probeState.value, [{ id: 1, value: 20 }]);
+	assert.deepEqual(mappedState.value, [20]);
+	assert.deepEqual(whenState.value, [{ id: 1, value: 20 }]);
+	assert.deepEqual(combinedState.value, { rows: [20], pending: 0 });
+	assert.equal(opaqueState.value, 60);
+	assert.equal(probeState.nested, 1);
+	await tick(); await tick();
+	assert.equal(Socket.sockets.length, 0, 'repeated disconnected $derived reads after hydrate must not open a socket');
+	stream.hydrate([{ id: 1, value: 2 }]);
+	assert.deepEqual(probeState.value, [{ id: 1, value: 2 }]);
+	ownedDerived.stop();
+	await tick();
+	assert.equal(Socket.sockets.length, 0, 'destroying an unused owned derived must not open a socket');
+}
 const moduleState = hasCreateSubscriber ? new State(stream) : null;
+if (moduleState) {
+	// Read moduleState once while disconnected, then immediately connect it below.
+	assert.deepEqual(moduleState.value, [{ id: 1, value: 2 }]);
+	assert.equal(moduleState.nested, 1);
+}
 const observers = Object.fromEntries(Object.entries(stores).map(([name, store]) => [name, watch(() => store.current)]));
 const classObserver = watch(state => state.value, () => new State(stream));
 const moduleClassObserver = moduleState ? watch(() => moduleState.value) : null;
@@ -427,8 +497,21 @@ for (const kind of ['store', 'function']) {
 	assert.equal(gated.current, 5, 'detached when(' + kind + ').current recovers when condition turns true');
 }
 const namespaces = [(await import('./rooms-client.js')).room];
-if (hasCreateSubscriber) namespaces.push((await import('./multiplayer-client.js')).multi);
-else console.log('multiplayer store effects require Svelte 5.7');
+if (hasCreateSubscriber) {
+	namespaces.push((await import('./multiplayer-client.js')).multi);
+	const { MultiplayerRoom } = await import('./multiplayer.js');
+	let joins = 0, leaves = 0;
+	const presence = { subscribe(run) { joins++; run([]); return () => { leaves++; }; } };
+	const others = roomView(() => new MultiplayerRoom({ me: 'one', presence, status: writable('open') }));
+	assert.deepEqual(others(), []);
+	await tick();
+	assert.deepEqual([joins, leaves], [0, 0], 'detached room views do not start a subscription');
+	const visible = watch(others);
+	assert.deepEqual([joins, leaves], [1, 0], 'a rendered room joins synchronously');
+	visible.stop();
+	await tick();
+	assert.deepEqual([joins, leaves], [1, 1], 'the last view releases the room');
+} else console.log('multiplayer store effects require Svelte 5.7');
 for (const namespace of namespaces) {
 	for (const member of ['data', 'presence', 'cursors', 'owner', 'reactions']) {
 		if (!namespace[member]) continue;
@@ -459,6 +542,84 @@ for (const namespace of namespaces) {
 		await tick();
 		assert.equal(ws.sent.length, stopped, member + ' stays detached');
 	}
+}
+if (hasCreateSubscriber) {
+	client.configure({ resumeGraceMs: 0 });
+	const mixedStream = client.__stream('current/mixed', { merge: 'set' });
+	ownedStreams.push(mixedStream);
+	const mixed = client.combine(mixedStream, factor, (value, n) => value * n);
+	const leave = mixed.subscribe(() => {});
+	await tick(); await tick();
+	const frames = () => ws.sent.flatMap(f => Array.isArray(f.batch) ? f.batch : [f]);
+	const request = frames().find(f => f.rpc === 'current/mixed');
+	assert.ok(request);
+	ws.receive({ topic: '__rpc', event: request.id, data: { ok: true, data: 4, topic: 'current-mixed', merge: 'set' } });
+	await tick();
+	const detached = new State(mixed);
+	assert.equal(detached.value, mixed.current);
+	await tick();
+	leave();
+	await tick(); await tick();
+	assert.ok(frames().some(f => f.type === 'unsubscribe' && f.topic === 'current-mixed'), 'detached mixed read must not retain an explicit subscription');
+	const after = ws.sent.length;
+	assert.equal(detached.value, mixed.current);
+	await tick(); await tick();
+	assert.equal(ws.sent.length, after);
+	mixedStream.hydrate(4);
+	const projection = client.combine(mixedStream, factor, (value, n) => ({ total: value * n }));
+	const rendered = watch(() => projection.current);
+	await tick(); await tick();
+	assert.equal(rendered.values.length, 1, 'subscribing to an unchanged combination reuses its snapshot');
+	factor.set(7);
+	await tick();
+	assert.equal(rendered.values.length, 2);
+	assert.deepEqual(rendered.values.at(-1), { total: 28 });
+	rendered.stop();
+	await tick(); await tick();
+	// A fresh stream: connect -> disconnect -> disconnected read -> reconnect -> live update,
+	// plus disconnected read while another effect is subscribed, plus local $state updates.
+	const lifecycleStream = client.__stream('current/derived-lifecycle', { merge: 'crud', resumeGraceMs: 0 });
+	ownedStreams.push(lifecycleStream);
+	lifecycleStream.hydrate([{ id: 10, value: 1 }]);
+	const detachedState = new State(lifecycleStream);
+	const framesBeforeDetached = ws.sent.length;
+	assert.deepEqual(detachedState.value, [{ id: 10, value: 1 }]);
+	await tick(); await tick();
+	assert.equal(ws.sent.length, framesBeforeDetached, 'disconnected read on existing socket must not send subscribe');
+	// Connect next-tick and verify subscription and live reactivity.
+	const w1 = watch(() => detachedState.value);
+	await tick(); await tick();
+	const lifeReq = ws.sent.flatMap(f => Array.isArray(f.batch) ? f.batch : [f]).find(f => f.rpc === 'current/derived-lifecycle');
+	assert.ok(lifeReq, 'connecting a previously disconnected derived subscribes on the wire');
+	ws.receive({ topic: '__rpc', event: lifeReq.id, data: { ok: true, data: [{ id: 10, value: 2 }], topic: 'current-derived-lifecycle', merge: 'crud' } });
+	await tick();
+	assert.deepEqual(w1.values.at(-1), [{ id: 10, value: 2 }]);
+	// A second disconnected derived read while w1 is live must not pin the subscription after w1 stops.
+	const bystander = new State(lifecycleStream);
+	assert.deepEqual(bystander.value, [{ id: 10, value: 2 }]);
+	w1.stop();
+	await tick(); await tick();
+	const framesAfterStop = ws.sent.length;
+	lifecycleStream.hydrate([{ id: 10, value: 3 }]);
+	assert.deepEqual(detachedState.value, [{ id: 10, value: 3 }]);
+	assert.deepEqual(bystander.value, [{ id: 10, value: 3 }]);
+	await tick(); await tick();
+	assert.equal(ws.sent.length, framesAfterStop, 'disconnected reads after disconnect must not re-subscribe');
+	// Local $state updates inside a connected $derived do not churn upstream subscriptions or double-run.
+	const localDerived = createLocalDerived(lifecycleStream);
+	const wLocal = watch(() => localDerived.value);
+	const wFiltered = watch(() => detachedState.filtered);
+	await tick(); await tick();
+	assert.equal(wFiltered.values.length, 1, 'filtered derived runs downstream effect once on initial connect');
+	const runsBefore = localDerived.runs;
+	const framesBeforeLocal = ws.sent.length;
+	localDerived.inc();
+	await tick();
+	assert.equal(localDerived.runs, runsBefore + 1, 'local $state update runs connected derived exactly once');
+	assert.equal(ws.sent.length, framesBeforeLocal, 'local $state update causes no wire churn');
+	wLocal.stop();
+	wFiltered.stop();
+	await tick(); await tick();
 }
 client.configure({ offline: { queue: true } });
 ws.readyState = Socket.CLOSED;
@@ -930,4 +1091,282 @@ it('scaffolds the Svelte 5 example template using .current without $store prefix
 	expect(source).not.toMatch(/\$counter\b|\$counterStatus\b|\$counterError\b|\brune\s*\(|\bfromStore\b/);
 	const compiled = compile(source, { filename: 'example/+page.svelte', generate: 'client', dev: true });
 	expect(compiled.warnings.filter(w => w.code.startsWith('a11y'))).toEqual([]);
+});
+it('avoids opening a socket on a tick-0 disconnected $derived read before internals finish loading', () => {
+	const dir = mkdtempSync(resolve('test/__current_rune__'));
+	try {
+		writeFileSync(resolve(dir, 'state.js'), compileModule(`
+			export class State {
+				store;
+				value = $derived(this.store.current);
+				constructor(store) { this.store = store; }
+			}
+			export function watch(read) {
+				const values = [];
+				const stop = $effect.root(() => {
+					const v = $derived.by(read);
+					$effect.pre(() => { values.push(v); });
+				});
+				return { values, stop };
+			}
+		`, { filename: 'state.svelte.js', generate: 'client' }).js.code);
+		writeFileSync(resolve(dir, 'run.js'), `
+import assert from 'node:assert/strict';
+class Socket {
+	static sockets = [];
+	static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+	constructor() { this.readyState = 0; this.sent = []; Socket.sockets.push(this); queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.(); } }); }
+	send(frame) { this.sent.push(JSON.parse(frame)); }
+	close(code = 1000) { this.readyState = 3; queueMicrotask(() => this.onclose?.({ code, reason: '' })); }
+	receive(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+}
+globalThis.WebSocket = Socket;
+globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' }, addEventListener() {}, removeEventListener() {} };
+globalThis.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 0);
+globalThis.cancelAnimationFrame = h => clearTimeout(h);
+import { State, watch } from './state.js';
+import { __stream, configure } from '../../src/client.js';
+import { connect } from 'svelte-adapter-uws/client';
+const stream = __stream('current/tick0', { merge: 'set' });
+stream.hydrate('initial');
+const state = new State(stream);
+assert.equal(state.value, 'initial');
+await new Promise(setImmediate);
+assert.equal(Socket.sockets.length, 0, 'tick-0 disconnected $derived read must not open a socket');
+const obs = watch(() => state.value);
+await new Promise(setImmediate);
+assert.equal(Socket.sockets.length, 1, 'connecting after tick-0 read opens the socket');
+const ws = Socket.sockets[0];
+const req = ws.sent.flatMap(f => Array.isArray(f.batch) ? f.batch : [f]).find(f => f.rpc === 'current/tick0');
+assert.ok(req, 'subscribes to current/tick0');
+ws.receive({ topic: '__rpc', event: req.id, data: { ok: true, data: 'server-value', topic: 'current-tick0', merge: 'set' } });
+await new Promise(setImmediate);
+assert.equal(obs.values.at(-1), 'server-value');
+configure({ resumeGraceMs: 0 });
+obs.stop();
+await new Promise(setImmediate);
+connect().close();
+console.log('tick-0 disconnected derived passed');
+`);
+		const result = spawnSync(process.execPath, ['--conditions=browser', resolve(dir, 'run.js')], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+		expect(result.error, result.stdout + result.stderr).toBeUndefined();
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+		expect(result.stdout).toContain('tick-0 disconnected derived passed');
+	} finally {
+		if (dirname(dir) !== resolve('test') || !basename(dir).startsWith('__current_rune__')) throw new Error('Invalid test directory');
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it('handles interleaved stop/remount without deadlocking, keeps tick-0 effects single-run, and survives plain reads on fallback', async () => {
+	const dir = mkdtempSync(resolve('test/__current_rune__'));
+	try {
+		writeFileSync(resolve(dir, 'helpers.js'), compileModule(`
+			export function watchEffect(store, cb) {
+				return $effect.root(() => {
+					$effect.pre(() => { cb(store.current); });
+				});
+			}
+			export function watchDerived(read, cb) {
+				return $effect.root(() => {
+					const d = $derived.by(read);
+					$effect.pre(() => { cb(d); });
+				});
+			}
+			export function makeDerived(read) {
+				const d = $derived.by(read);
+				return () => d;
+			}
+		`, { filename: 'helpers.svelte.js', generate: 'client' }).js.code);
+		writeFileSync(resolve(dir, 'tick0-effect.js'), `
+import assert from 'node:assert/strict';
+import { watchEffect, watchDerived, makeDerived } from './helpers.js';
+import { _withCurrent } from '../../src/client/current.js';
+let val = 1;
+let emit;
+let subCalls = 0;
+const store = _withCurrent({
+	subscribe(run) {
+		subCalls++;
+		emit = run;
+		run(val);
+		return () => { emit = null; };
+	}
+}, () => val);
+const seen = [];
+const stop = watchEffect(store, v => seen.push(v));
+await new Promise(setImmediate);
+assert.deepEqual(seen, [1], 'tick-0 connected $effect.pre must run exactly once');
+assert.equal(subCalls, 1);
+val = 2;
+emit(val);
+await new Promise(setImmediate);
+assert.deepEqual(seen, [1, 2]);
+stop();
+let val2 = 10;
+let emit2;
+let subCalls2 = 0;
+const store2 = _withCurrent({
+	subscribe(run) {
+		subCalls2++;
+		emit2 = run;
+		run(val2);
+		return () => { emit2 = null; };
+	}
+}, () => val2);
+const seen2 = [];
+const w1 = watchEffect(store2, () => {});
+let w2;
+queueMicrotask(() => {
+	w2 = watchEffect(store2, v => seen2.push(v));
+});
+w1();
+await new Promise(setImmediate);
+assert.equal(subCalls2, 1, 'replacement consumer mounted between stop microtasks must subscribe');
+val2 = 20;
+emit2(val2);
+await new Promise(setImmediate);
+assert.deepEqual(seen2, [10, 20], 'replacement consumer must receive live updates');
+w2();
+const client = await import('../../src/client.js');
+const s = client.__stream('current/same-tick-stop', { merge: 'set' });
+s.hydrate('v1');
+const readD = makeDerived(() => s.current);
+const stopW = watchDerived(() => readD(), () => {});
+stopW();
+s.hydrate('v2');
+assert.equal(readD(), 'v2', 'same-tick stop + hydrate must refresh disconnected derived');
+const rollback = s.optimistic('set', 'v3');
+assert.equal(readD(), 'v3', 'same-tick optimistic must refresh disconnected derived');
+rollback();
+assert.equal(readD(), 'v2', 'same-tick optimistic rollback must refresh disconnected derived');
+console.log('interleave and tick0 effect checks passed');
+`);
+		const res1 = spawnSync(process.execPath, ['--conditions=browser', resolve(dir, 'tick0-effect.js')], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+		expect(res1.error, res1.stdout + res1.stderr).toBeUndefined();
+		expect(res1.status, res1.stdout + res1.stderr).toBe(0);
+		expect(res1.stdout).toContain('interleave and tick0 effect checks passed');
+		const currentSrc = readFileSync(resolve('src/client/current.js'), 'utf8');
+		const { _writeSvelte5Client, _isCurrentModule, _injectSvelte5ClientInOptimizer } = await import('../src/vite/svelte5-client.js');
+		expect(_isCurrentModule('/pkg/src/client/current.js')).toBe(true);
+		expect(_isCurrentModule('C:\\pkg\\src\\client\\current.js?v=123')).toBe(true);
+		expect(_isCurrentModule('/pkg/src/client/stream.js')).toBe(false);
+		expect(_isCurrentModule('/.vite/deps/svelte-realtime_client.js')).toBe(false);
+		const rolldownCfg = { optimizeDeps: { esbuildOptions: { define: { __CUSTOM__: '"ok"' } } } };
+		_injectSvelte5ClientInOptimizer(rolldownCfg, true);
+		expect(rolldownCfg.optimizeDeps.rolldownOptions.transform.define).toEqual({ __CUSTOM__: '"ok"' });
+		const transformed = _writeSvelte5Client(currentSrc);
+
+		writeFileSync(resolve(dir, 'current-transformed.js'), transformed.replace("'../client-runtime.js'", "'../../src/client-runtime.js'"));
+		writeFileSync(resolve(dir, 'sync-rt.js'), `
+import assert from 'node:assert/strict';
+import { watchDerived, makeDerived } from './helpers.js';
+import { _withCurrent } from './current-transformed.js';
+let val = [1, 2];
+let emit;
+const store = _withCurrent({
+	subscribe(run) { emit = run; run(val); return () => { emit = null; }; }
+}, () => val);
+const seen = [];
+const stop = watchDerived(() => store.current.filter(() => true), v => seen.push(v));
+await new Promise(setImmediate);
+assert.equal(seen.length, 1, 'statically injected Svelte 5 runtime runs tick-0 filtered derived once');
+val = [1, 2, 3];
+emit(val);
+await new Promise(setImmediate);
+assert.deepEqual(seen.at(-1), [1, 2, 3]);
+stop();
+let plainVal = 'old';
+const plainStore = _withCurrent({
+	subscribe(run) { run(plainVal); return () => {}; }
+}, () => plainVal);
+const readPlain = makeDerived(() => plainStore.current);
+const stopSameTick = watchDerived(() => readPlain(), () => {});
+stopSameTick();
+await new Promise(setImmediate);
+plainVal = 'new';
+assert.equal(readPlain(), 'new', 'same-tick mount and unmount must invalidate derived before later reads');
+const reconnected = [];
+const stopRe = watchDerived(() => readPlain(), v => reconnected.push(v));
+await new Promise(setImmediate);
+assert.deepEqual(reconnected, ['new'], 'reconnecting after same-tick unmount must see updated value');
+stopRe();
+let allocVal = [10, 20];
+const allocStore = _withCurrent({
+	subscribe(run) { run(allocVal); return () => {}; }
+}, () => allocVal);
+const readAlloc = makeDerived(() => allocStore.current.filter(() => true));
+assert.deepEqual(readAlloc(), [10, 20]);
+const allocSeen = [];
+const stopAlloc = watchDerived(() => readAlloc(), v => allocSeen.push(v));
+await new Promise(setImmediate);
+assert.equal(allocSeen.length, 1, 'same-tick disconnected read then connect must run effect once');
+stopAlloc();
+let attempts = 0;
+let okEmit;
+let okVal = 'ready';
+const flakyStore = _withCurrent({
+	subscribe(run) {
+		attempts++;
+		if (attempts === 1) throw new Error('boom');
+		okEmit = run;
+		run(okVal);
+		return () => { okEmit = null; };
+	}
+}, () => okVal);
+const uncaught = [];
+const onUncaught = e => uncaught.push(e);
+process.on('uncaughtException', onUncaught);
+const stopFail = watchDerived(() => flakyStore.current, () => {});
+await new Promise(setImmediate);
+process.off('uncaughtException', onUncaught);
+assert.equal(uncaught.length, 1);
+stopFail();
+await new Promise(setImmediate);
+const okSeen = [];
+const stopOk = watchDerived(() => flakyStore.current, v => okSeen.push(v));
+await new Promise(setImmediate);
+okVal = 'updated';
+okEmit(okVal);
+await new Promise(setImmediate);
+assert.deepEqual(okSeen, ['ready', 'updated'], 'failed subscribe must not poison subsequent mount');
+stopOk();
+console.log('static svelte5 runtime check passed');
+`);
+		const res2 = spawnSync(process.execPath, ['--conditions=browser', resolve(dir, 'sync-rt.js')], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+		expect(res2.error, res2.stdout + res2.stderr).toBeUndefined();
+		expect(res2.status, res2.stdout + res2.stderr).toBe(0);
+		expect(res2.stdout).toContain('static svelte5 runtime check passed');
+		const fallbackSrc = currentSrc.replace('const _SVELTE5_CLIENT = null;', 'const _SVELTE5_CLIENT = {};')
+			.replace('import.meta.env?.DEV', 'true');
+		writeFileSync(resolve(dir, 'current-fallback.js'), fallbackSrc.replace("'../client-runtime.js'", "'../../src/client-runtime.js'"));
+		writeFileSync(resolve(dir, 'fallback-plain.js'), `
+import assert from 'node:assert/strict';
+import { watchEffect } from './helpers.js';
+import { _withCurrent } from './current-fallback.js';
+let val = 'a';
+let emit;
+const store = _withCurrent({
+	subscribe(run) { emit = run; run(val); return () => { emit = null; }; }
+}, () => val);
+const seen = [];
+const stop = watchEffect(store, v => seen.push(v));
+await new Promise(setImmediate);
+assert.equal(store.current, 'a');
+val = 'b';
+emit(val);
+await new Promise(setImmediate);
+assert.deepEqual(seen, ['a', 'b'], 'plain read must not break fallback bridge reactivity');
+stop();
+console.log('fallback bridge plain read check passed');
+`);
+		const res3 = spawnSync(process.execPath, ['--conditions=browser', resolve(dir, 'fallback-plain.js')], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+		expect(res3.error, res3.stdout + res3.stderr).toBeUndefined();
+		expect(res3.status, res3.stdout + res3.stderr).toBe(0);
+		expect(res3.stderr.match(/detached \.current reads/g)).toHaveLength(1);
+		expect(res3.stdout).toContain('fallback bridge plain read check passed');
+	} finally {
+		if (dirname(dir) !== resolve('test') || !basename(dir).startsWith('__current_rune__')) throw new Error('Invalid test directory');
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

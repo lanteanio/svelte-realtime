@@ -9,6 +9,7 @@ import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile 
 import { _generateSsrStubs } from './codegen-ssr.js';
 import { _generateClientStubs } from './codegen-client.js';
 import { _guardStoreCalls } from './store-calls.js';
+import { _injectSvelte5ClientInOptimizer, _isCurrentModule, _writeSvelte5Client } from './svelte5-client.js';
 import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment, _scopeHookReloads } from './hmr.js';
 import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
 import { _injectDevtools } from './devtools-inject.js';
@@ -339,6 +340,10 @@ export default function svelteRealtime(options) {
 				_leaveOfflineOutOfOptimizer(config, !!this?.meta?.rolldownVersion);
 			}
 			svelteVersion = _installedSvelteVersion(root);
+			if (isDev && !config.isPreview && svelteVersion?.major === 5) {
+				// @ts-ignore Vite 8 passes a Rolldown context, Vite 5-7 do not.
+				_injectSvelte5ClientInOptimizer(config, !!this?.meta?.rolldownVersion);
+			}
 			// Vite otherwise discovers these client entries on the first page
 			// load and reloads the page once for each, which can abort the
 			// first navigation. Runs before the caches below are cleared, so
@@ -540,6 +545,10 @@ export default function svelteRealtime(options) {
 			// a define or a global to decide.
 			const replaced = _writeOfflineFlag(code, serverGraph(this, options) || !offline.leftOut);
 			if (replaced !== null) return { code: replaced, map: null };
+			if (svelteVersion?.major === 5 && _isCurrentModule(id) && !serverGraph(this, options)) {
+				const injected = _writeSvelte5Client(code);
+				if (injected !== null) return { code: injected, map: null };
+			}
 			const guarded = _guardStoreCalls(code, id, liveDir);
 			// Co-locate the live registry with the WebSocket hooks module in
 			// dev. svelte-adapter-uws loads src/hooks.ws.* via ssrLoadModule and

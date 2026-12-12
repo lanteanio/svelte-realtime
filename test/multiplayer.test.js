@@ -2457,6 +2457,7 @@ async function loadShippedRuneModule() {
 
 	const runeSource = readFileSync(SHIPPED_RUNE_PATH, 'utf8')
 		.replace(/(['"])\.\/shared\/color\.js\1/g, "'./color.js'")
+		.replace(/(['"])\.\/client\/current\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client/current.js')).href))
 		.replace(/(['"])\.\/client\/rpc-error\.js\1/g, JSON.stringify(pathToFileURL(resolve(SHIPPED_RUNE_PATH, '..', 'client/rpc-error.js')).href));
 
 	const { js } = compileModule(runeSource, {
