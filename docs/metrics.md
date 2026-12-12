@@ -19,6 +19,7 @@
 - `svelte_realtime_assertion_violations_total` - production-assertion violations by category (see [Production assertions](../README.md#production-assertions))
 - `svelte_realtime_webhook_admission_denied_total` - outbound webhook deliveries and dead-letter replays refused before their first attempt. This counter has no labels.
 - `svelte_realtime_webhook_dead_letter_failures_total` - failed webhook deliveries the dead-letter store could not persist (see [Dead-letter queue](../README.md#dead-letter-queue))
+- `svelte_realtime_smooth_ticks_late_total`, `svelte_realtime_smooth_tick_dropped_debt_ticks`, `svelte_realtime_smooth_tick_overrun_backoffs_total` - worker-total authoritative `live.smooth()` tick lateness, discarded catch-up ticks (histogram), and overrun backoffs. Intentionally unlabeled (no per-room or channel label) so high room churn cannot explode metric cardinality; read per-room values from `world.tickHealth()` inside `onTick`.
 - `svelte_realtime_background_*` - cron, alarm, poll, derived, effect, outbound webhook and dead-letter work, one bounded schema described in [Background work metrics](background-metrics.md)
 
 ## Cohort-stratified metrics - never trust the aggregate

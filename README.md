@@ -1197,6 +1197,8 @@ export const resetBoard = live(async (ctx, boardId) => {
 });
 ```
 
+Calling `ctx.batch()` without an argument or passing a malformed list throws `VALIDATION` in both handlers and the testing harness. Validate application callbacks before publishing a list. A later transform can throw after earlier events have already been sent.
+
 ### Atomic publishing (`ctx.batch(fn)`)
 
 Pass a function instead of a list and `ctx.batch` becomes an all-or-nothing collector: every `ctx.publish` the function makes - **including after `await`s** - is buffered, published together when the function returns (or its promise resolves), and dropped entirely when it throws (or rejects). A rejected handler never leaves a partial publish trail:
@@ -2035,7 +2037,7 @@ export const auditFeed = live.stream(
 );
 ```
 
-Watchdog state is per-topic. Multiple subscribers share one timer; the timer arms on the first subscribe and clears when the last subscriber leaves. The reload runs once under one current subscriber's `ctx` and `args` (skipping subscribers whose auth check refuses with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding) and broadcasts `refreshed` to every subscriber of the topic. Because the broadcast is shared, `staleAfterMs` and `invalidateOn` require topic-identical loader output: scope the topic per viewer (for example `(ctx) => 'inbox:' + ctx.user.id`) for viewer-specific data, and do not combine them with per-subscriber pipe transforms such as `pipe.filter` (refused at declaration).
+Watchdog state is per-topic. Multiple subscribers share one timer; the timer arms on the first subscribe and clears when the last subscriber leaves. The reload runs once under one current subscriber's `ctx` and `args` (skipping subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN` to try the next binding; `onError` fires only on non-auth errors or if every binding is refused) and broadcasts `refreshed` to every subscriber of the topic. Because the broadcast is shared, `staleAfterMs` and `invalidateOn` require topic-identical loader output: scope the topic per viewer (for example `(ctx) => 'inbox:' + ctx.user.id`) for viewer-specific data, and do not combine them with per-subscriber pipe transforms such as `pipe.filter` (refused at declaration; a dev heuristic also warns on direct `ctx.user`/`ctx.ws` reads).
 
 `onError(err, ctx, topic)` is observer-only. It fires on loader throws across three paths - the initial subscribe, the staleness-driven reload, and the `.load()` SSR path. Errors thrown inside `onError` are silently swallowed so a buggy logger never breaks the original error path. Apps that want a topic-scoped degraded signal can publish a system event from inside the handler:
 
@@ -2469,6 +2471,8 @@ Timed-out waiters are removed immediately, even if the current holder never sett
 Set `maxExecutionMs` to give an acquired handler a cooperative deadline. Pass `ctx.lockSignal` to abort-aware work such as `fetch`. The deadline aborts that signal and rejects the caller with `LOCK_EXECUTION_TIMEOUT`; the key stays held until the handler actually settles, preserving mutual exclusion even when the handler ignores cancellation. The deadline starts on acquisition and also works with custom lock instances. Both timer options accept milliseconds from 0 through 2147483647.
 
 ---
+
+Socketless anonymous calls share the identity key `anon`. Pass a connection or a context to `getIdentityKey`. A missing or primitive argument throws a `TypeError`.
 
 ## Disconnecting live connections
 
@@ -3497,7 +3501,7 @@ When the predicate returns false, the server responds with a graceful no-op (no 
 
 ## Pipes
 
-Composable server-side stream transforms for initial data. Fixed-source `live.derived()` also applies context-free pipes to shared recomputes, and rejects pipes that need a subscriber context. Use the stream's `transform` option for live publish projection. When using the Vite plugin, inline the wrapped stream declaration in its exported initializer so the plugin can generate its subscription stub.
+Composable server-side stream transforms for initial data. Fixed-source `live.derived()` also applies context-free pipes (`pipe.sort`, `pipe.limit`, `pipe.join`) to shared recomputes, and rejects `pipe.filter()` (always treated as per-subscriber `(ctx, item)`) and ctx-taking custom transforms. Use the stream's `transform` option for live publish projection. When using the Vite plugin, inline the wrapped stream declaration in its exported initializer so the plugin can generate its subscription stub.
 
 ```js
 // src/live/notifications.js
@@ -3517,10 +3521,10 @@ export const myNotifications = pipe(
 
 | Transform | Initial data | Live events |
 |-----------|-------------|-------------|
-| `pipe.filter(predicate)` | Filters the array | Initial data only |
-| `pipe.sort(field, dir)` | Sorts the array | Initial data only |
-| `pipe.limit(n)` | Slices to N items | Initial data only |
-| `pipe.join(field, resolver, as)` | Enriches each item | Initial data only |
+| `pipe.filter(predicate)` | Filters the array (per-subscriber) | Initial data only |
+| `pipe.sort(field, dir)` | Sorts the array | Initial data & fixed `live.derived` |
+| `pipe.limit(n)` | Slices to N items | Initial data & fixed `live.derived` |
+| `pipe.join(field, resolver, as)` | Enriches each item | Initial data & fixed `live.derived` |
 
 Piped functions preserve all stream metadata. The client receives already-transformed data.
 
@@ -4862,7 +4866,7 @@ With adapter 0.4.0+, the replay end marker sends `{ reqId }` (replay complete) o
 
 #### Auto-routing: `replay: true` is the only declaration you need
 
-Once `platform.replay` is exposed (typically with `platform.replay = createReplay(redisClient)` in your hooks), each publish to a replay-eligible topic uses `platform.replay.publish` on the publishing worker. `live.stream(topic, loader, { replay: true })` registers a string topic at declaration time, and `ctx.tenant(id).publish(topic, ...)` writes to the tenant's own buffer. A factory with a leading literal namespace and one argument per segment, such as `(ctx, roomId) => 'chat:' + roomId`, registers its pattern at declaration. Factories that require exact registrations, such as those that read `ctx`, acquire them when a local subscriber joins the resolved topic. A worker without that exact registration publishes without buffering. Use declaration-time coverage for a topic published across replicas. Each worker holds independent exact-topic registries for replay and redaction. Defaults for each are 10,000 worker-wide, 1,000 per tenant, and 100 per authenticated principal within a tenant. The first pending admission is charged for a new name. Other authorized subscriptions to the same name share that slot. With a tenant resolver, unscoped connections share one tenant allowance. Without a resolver, the worker and principal limits apply. Anonymous connections share one principal allowance within their group, including across reconnects. Static and equivalent pattern coverage uses no exact capacity. Set `realtime({ topicMetadata: { maxTopics, maxTopicsPerTenant, maxTopicsPerPrincipal } })` to size the limits. The values must be safe integers with `1 <= maxTopicsPerPrincipal < maxTopicsPerTenant < maxTopics`. An omitted tenant or principal limit is one tenth of the enclosing limit, rounded down, with minimums of two and one respectively. A subscription that needs a new exact name at one of its limits gets `OVERLOADED` before it joins. Pending names release capacity if all admissions fail. Admitted names retain their coverage for the worker lifetime, including across disconnects and development reloads. Changing the limits affects future reservations and leaves previously admitted names in place. If retained names use up a share, retries alone will not make room. Plan for the total distinct names across the worker lifetime or use declaration-time coverage. Configure event retention separately in the replay extension.
+Once `platform.replay` is exposed (typically with `platform.replay = createReplay(redisClient)` in your hooks), each publish to a replay-eligible topic uses `platform.replay.publish` on any worker that has loaded the stream's module. `live.stream(topic, loader, { replay: true })` registers a string topic at declaration time, and `ctx.tenant(id).publish(topic, ...)` writes to the tenant's own buffer. A factory with a leading literal namespace and one argument per segment, such as `(ctx, roomId) => 'chat:' + roomId`, registers its pattern at declaration. Factories that require exact registrations, such as those that read `ctx`, acquire them when a local subscriber joins the resolved topic. A worker without that exact registration publishes without buffering. Use declaration-time coverage for a topic published across replicas. Each worker holds independent exact-topic registries for replay and redaction. Defaults for each are 10,000 worker-wide, 1,000 per tenant, and 100 per authenticated principal within a tenant. The first pending admission is charged for a new name. Other authorized subscriptions to the same name share that slot. With a tenant resolver, unscoped connections share one tenant allowance. Without a resolver, the worker and principal limits apply. Anonymous connections share one principal allowance within their group, including across reconnects. Static and equivalent pattern coverage uses no exact capacity. Set `realtime({ topicMetadata: { maxTopics, maxTopicsPerTenant, maxTopicsPerPrincipal } })` to size the limits. The values must be safe integers with `1 <= maxTopicsPerPrincipal < maxTopicsPerTenant < maxTopics`. An omitted tenant or principal limit is one tenth of the enclosing limit, rounded down, with minimums of two and one respectively. A subscription that needs a new exact name at one of its limits gets `OVERLOADED` before it joins. Pending names release capacity if all admissions fail. Admitted names retain their coverage for the worker lifetime, including across disconnects and development reloads. Changing the limits affects future reservations and leaves previously admitted names in place. If retained names use up a share, retries alone will not make room. Size the limits for the total distinct names across the worker lifetime or use declaration-time coverage. Configure event retention separately in the replay extension.
 
 This applies to every sequenced framework publish surface - `ctx.publish`, `ctx.batch(list)`, `ctx.publishBatched(list, options)`, top-level `publish()`, inbound `live.webhook()`, cron auto-publish (`live.cron('* * * * * *', topic, async (ctx) => result)` where `result !== undefined`), and `ctx.publish` from inside cron handlers - without the user wiring anything beyond `replay: true`. (`ctx.publishThrottled` and `ctx.publishDebounced` publish unsequenced `{ seq: false }` by design and bypass the replay buffer, so do not feed a `replay: true` stream through them.)
 

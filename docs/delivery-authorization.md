@@ -31,12 +31,14 @@ replaced one is retired for good, with one `delivery-authorization.replaced`
 warning. Hooks of a retired call never take back over: `init` throws, and the
 other hooks close their connection with 1011 and log
 `delivery-authorization.stale` once. A dev reload of `hooks.ws` therefore
-switches to the new policy without reinstalling it (the dev server closes the
-old connections and runs only the new hooks), and a `realtime()` call whose
-hooks are never mounted changes nothing. Calls with the same function and
-equal options are one policy. The adapter's bounds are fixed once installed:
-hooks of a call with different `deliveryAuthorizationOptions` throw in `init`
-and close connections with 1011 elsewhere.
+switches to the new policy without reinstalling it when
+`deliveryAuthorizationOptions` are unchanged and the server runtime remains a
+single module instance (the dev server closes the old connections and runs only
+the new hooks), and a `realtime()` call whose hooks are never mounted changes
+nothing. Calls with the same function and equal options are one policy. The
+adapter's bounds are fixed once installed: hooks of a call with different
+`deliveryAuthorizationOptions` throw in `init` and close connections with 1011
+elsewhere.
 Without the option, nothing changes: subscription admission and native
 delivery behave as before.
 
@@ -95,15 +97,19 @@ in a batch response.
 When several streams on one connection resolve to the same topic, the first
 admission names it (`rpc` and `args`) until the connection leaves the topic.
 After an unsubscribe, a frame still held for that topic keeps its
-attribution; the connection remembers its last 64 retired topics, and a
-closed connection forgets all of them.
+attribution; the connection remembers its last 64 retired topics (and that
+retired attribution persists until replaced by a later stream subscribe on the
+same topic, evicted past 64 retired topics, or cleared when the connection
+closes, even if a non-stream subscription joins that topic in between).
 
 ## Answers and closes
 
-Only a literal `true` admits a message. A synchronous answer delivers inline;
-a promise (or any thenable) holds that message and every later frame for the
-connection, in order, until it settles. The adapter bounds what a connection
-may hold and how long a decision may take:
+Only a literal `true` admits a message. A synchronous answer delivers inline
+when no earlier frame is already held or draining for that connection; a
+promise (or any thenable) holds that message and every later frame for the
+connection (including subsequent synchronous answers), in order, until it
+settles. The adapter bounds what a connection may hold and how long a decision
+may take:
 
 <!-- doc-code: ambient names="realtime, authorize" -->
 ```js
@@ -114,17 +120,20 @@ realtime({
 ```
 
 `maxPendingBytes` defaults to the adapter's `websocket.maxBackpressure` and is
-counted together with the transport's unflushed bytes. Each held application
-text frame is charged twice its encoded size, and each held control or binary
-frame is charged its encoded size. Each entry also costs 128 bytes. The adapter
-checks the bytes already held and buffered before admitting a new frame. Once
-those bytes exceed the bound, the next frame is dropped, or the connection closes when
+counted together with the transport's unflushed bytes. With adapter
+`0.6.0-next.97`, each held application text frame is charged twice its encoded
+size, each held control or binary frame is charged its encoded size, and each
+entry also costs 128 bytes (exact per-frame byte accounting is adapter-defined
+and may change in newer adapter builds). The adapter checks the bytes already
+held and buffered before admitting a new frame. Once those bytes exceed the
+bound, the next frame is dropped, or the connection closes when
 `closeOnBackpressureLimit` is set.
 `timeoutMs` (1 to 2147483647, default 5000) bounds each pending decision and
 how long an adapter-initiated close or shutdown waits for held frames. The
 adapter rejects unknown option keys. If a policy synchronously calls another
-delivery operation or closes a socket, the adapter defers that action until
-the enclosing adapter call finishes.
+adapter-routed delivery operation or adapter close, the adapter defers that
+action until the enclosing adapter call finishes; direct `ws.end()` or
+`ws.close()` calls bypass the adapter and take effect immediately.
 
 A refusal (`false`) closes the connection with 1013. The bundled client
 reconnects after its base delay and subscription admission runs again, so a

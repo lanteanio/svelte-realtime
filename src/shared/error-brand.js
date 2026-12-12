@@ -11,8 +11,8 @@ export const LIVE_ERROR_BRAND = /* @__PURE__ */ Symbol.for('svelte-realtime.live
 
 /**
  * Whether `value` inherits `brand` from an own prototype descriptor, from any
- * copy of its class. Walking prototype descriptors avoids invoking property
- * getters or Proxy `get` traps on arbitrary objects.
+ * copy of its class. The walk avoids reading value[brand] directly. It can
+ * invoke prototype or descriptor traps and the inherited brand getter.
  * @param {unknown} value
  * @param {symbol} brand
  * @returns {boolean}

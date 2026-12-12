@@ -7,6 +7,11 @@
   notes, rollback and the surfaces that need no action. The
   [0.6.0-next.93 release notes](./docs/releases/0.6.0-next.93.md) list what
   changed for consumers in this release.
+  - **`live.smooth({ interest: { cells: true } })` 4,096-cell bound:** declarations
+    whose `radius` and `cell` produce a hysteresis cell block larger than 4,096
+    cells now throw at declaration time instead of subscribing unbounded cell
+    ranges at runtime. Increase `interest.cell` or reduce `interest.radius` so
+    `(Math.ceil(2 * ((radius + cell) / cell)) + 1)^2 <= 4096`.
 - **0.4.x to 0.5.x:** the guide below.
 
 ## Custom adapters in 0.6

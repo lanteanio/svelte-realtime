@@ -252,7 +252,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Inspect the error message and server logs for the subscribe. Fix the cause, then `detach()` and `attach()` or resubscribe.'
 	}),
 	TENANT_GUARD_REQUIRED: Object.freeze({
-		cause: 'A tenant resolver is configured, and a stream, document or smooth subscribe of a tenant-scoped connection reached the adapter without passing the `subscribe` / `subscribeBatch` hooks from `realtime()`: hooks.ws exports its own subscribe hook, or none.',
+		cause: 'A tenant resolver is configured, and a stream, document or smooth subscribe of a tenant-scoped connection reached the adapter without passing the `subscribe` / `subscribeBatch` hooks from `realtime()`: either hooks.ws exports its own subscribe hook (or none), or the socket already held a pre-existing membership on that topic admitted outside the `realtime()` hooks (such as an overriding hook or direct `ws.subscribe`).',
 		consequence: 'The subscribe is refused before its loader runs and holds no membership, so no frame of the topic reaches the connection. Every tenant-scoped subscribe fails the same way until the hooks are exported. The server warns once with the fix.',
 		automaticRecovery: 'None. The configuration stays wrong until the server restarts with the hooks exported.',
 		nextAction: 'Export `subscribe` and `subscribeBatch` from the `realtime()` result in src/hooks.ws.js. Pass your own gate as `realtime({ subscribe, subscribeBatch })`; it then receives the logical topic and `ctx.tenantId`.'
@@ -552,9 +552,15 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'If another source event arrived during the failed run, it recomputes immediately. Otherwise the next source event triggers a recompute.',
 		nextAction: 'Fix the compute error reported in the `error` attribute. Check that the source streams return data in the shape the derived function expects.'
 	}),
+	'aggregate.generation.store-required': Object.freeze({
+		cause: 'A reset aggregate (`live.aggregate(..., { forget: \'reset\' })`) was registered alongside a detected cluster signal (multiple adapter workers, a cluster bus, a cron or alarm leader gate, or a smooth, CRDT, or topicBroadcast coordinator) without configuring a shared `aggregateGenerationStore`.',
+		consequence: 'Eagerly registered reset aggregates fail startup immediately; lazily registered ones log an error on first lazy drain and stay closed (rejecting loads and suppressing output) rather than serving worker-local generations. Emitted once per process.',
+		automaticRecovery: 'None until a shared `aggregateGenerationStore` is configured across all workers.',
+		nextAction: 'Configure `realtime({ aggregateGenerationStore: store })` with the same namespace and backing store on every worker before aggregate use, as described in `docs/aggregate-generations.md`.'
+	}),
 	'deployment.capability.missing': Object.freeze({
-		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, push-topic-platform, crdt-plugin, smooth-plugin, smooth-command-drain or smooth-cluster-ownership.',
-		consequence: 'The operation returns its typed error (INTERNAL, or VALIDATION for live.push({ topic }) without requestTopic). Requests with the same configuration fault share one operator report in this runtime.',
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, push-topic-platform, crdt-plugin, crdt-document-budget, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.',
+		consequence: 'The operation returns its typed error (INTERNAL, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
 		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing.'
 	}),
@@ -666,7 +672,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The hook is not retried. Later attaches and releases run their own hooks.',
 		nextAction: 'Check the hook attribute, reconcile application demand and handle failures inside the observer.'
 	}),
-	'subscribe.hook-failed': Object.freeze({
+	'testing.subscribe.hook-failed': Object.freeze({
 		cause: 'A `subscribe` or `subscribeBatch` hook passed to `createTestEnv({ hooks })` threw or rejected, or reading an entry from the `subscribeBatch` result threw.',
 		consequence: 'The test subscribe fails closed with INTERNAL_ERROR and the stream loader does not run.',
 		automaticRecovery: 'None. The test hook is invoked again on the next subscribe attempt.',

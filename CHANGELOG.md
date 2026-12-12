@@ -42,6 +42,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- `live.gate()` must lead a stream, derived or room loader. A gate below `live.validated`, `live.rateLimit`, `live.idempotent`, `live.lock` or another non-gate wrapper, a non-function predicate or a gated room action now throws `VALIDATION` at declaration.
+- Exported `live.breaker()` functions register as endpoints. Keep internal helpers private. The Vite plugin identifies the file and export for misplaced RPC wrappers, follows module-local aliases and excludes `svelte-realtime` subpaths from dev SSR dependency optimization.
+- List-form `ctx.batch` and `ctx.publishBatched` accept iterables and reject malformed input with `VALIDATION` before delivering entries. A later transform can still fail after earlier entries flush. Concurrent callback collectors commit or roll back independently. `createTestContext` also requires a list or callback.
+- Clustered reset aggregates require `aggregateGenerationStore` at startup for eager declarations and on first drain for lazy declarations. Configuration reports distinguish the cluster signals and count affected aggregates. Application errors identify affected topics locally.
+- Smooth cell declarations with more than 4,096 cells in the hysteresis block throw at declaration. Reduce the radius or enlarge the cells. Coordinator acquisition, snapshot reads and releases each have a 30 second deadline. Failed development reloads can reset owned worlds. A joining socket is excluded from its own remote sync delivery.
+- Existing durable idempotency results for anonymous envelope keys, unstamped wrappers, cron `keyFrom`, alarms and room `init` can miss once after upgrading because the key format changed. Socketless anonymous callers share `anon`. The `@t/` prefix is reserved for tenant routing.
 - Smooth catch-up callbacks combine regular acknowledgements per player and schedule one timer per callback. Set ackHz to reduce the rate for continuous inputs. Corrections and discrete events still flush immediately.
 - Smooth groups ordered changes per cell and shares compact room entity keys with compatible adapters. Deploy matching versions on clients and servers.
 - Joined local Smooth commands can run synchronously. Guarded, queued and delegated commands continue through normal RPC handling.
@@ -60,6 +66,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Confirming local creates in capped CRUD streams preserves the retained server window and eviction order. Presence and cursor updates append and trim older rows regardless of `prepend`.
+- Refused background reload bindings rotate so successful bindings can serve subsequent reloads. Per-subscriber pipes are invalid on reloadable streams and fixed-source shared derived values. Repeated development reloads replace pending replay factories and deduplicate only matching cron slots.
+- Inbound webhook publishes share projection, redaction, invalidation and replay routing with `publish()`. An unhandled transform exception rejects `.handle()`. A redaction failure drops the event and acknowledges the webhook.
+- Registry rate limits cover binary RPCs and upload starts, excluding stream subscriptions and server-side `.load()`. Missing topic notification and document budget capabilities produce a deployment diagnostic. The test harness emits `testing.subscribe.hook-failed` for failing subscription hooks.
+- Error brand checks in `realtimeTransport` walk prototype descriptors. Proxy traps and a brand getter can run. Vite 8 and Rolldown development builds require Node 22.12 or later on Node 22.
 - Smooth uses recent round trips even when they exceed the one-way rewind cap. Missing or stale echoes allow only the capped interpolation delay. Timing follows the player across quick reconnects and `detectionHook` reports `ackMissing`.
 - Smooth cell subscriptions now await individual grants, roll back refused placements, and release camera subscriptions independently for each tab on close.
 - Rate limits separate guest and signed-in capacity, reserve space for small tenants, and release socket-specific guest windows on close.
