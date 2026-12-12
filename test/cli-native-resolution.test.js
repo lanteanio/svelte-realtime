@@ -133,7 +133,12 @@ describe('yarn installs the release archive with the node-modules linker', () =>
 	it('leaves npm without a .yarnrc.yml and with the bare archive URL', () => {
 		const { result, calls, yarnrc } = scaffold('npm/11.6.0 node/v22.17.0 linux x64');
 		expect(result.status, result.stderr).toBe(0);
-		expect(calls.filter((call) => call.name === 'npm').map((call) => call.args)).toContainEqual(['install', SCAFFOLD_UWS_SPEC]);
+		const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+		const { packages } = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
+		const adapter = packages['node_modules/svelte-adapter-uws'];
+		const installs = calls.filter((call) => call.name === 'npm').map((call) => call.args);
+		expect(installs).toContainEqual(['install', 'svelte-adapter-uws@' + adapter.version, 'svelte-realtime@' + pkg.version]);
+		expect(installs).toContainEqual(['install', SCAFFOLD_UWS_SPEC]);
 		expect(yarnrc).toBeNull();
 	}, PROCESS_TEST_TIMEOUT);
 

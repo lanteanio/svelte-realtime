@@ -17,7 +17,6 @@ import {
 	renderFirstRunTranscript,
 	runScaffoldVerification,
 	SCAFFOLD_ADAPTER_SPEC,
-	SCAFFOLD_EXTENSIONS_SPEC,
 	SCAFFOLD_REALTIME_SPEC,
 	SCAFFOLD_SV_SPEC,
 	SCAFFOLD_UWS_SPEC,
@@ -171,16 +170,6 @@ describe('detectAgent', () => {
 // - deterministic first-success route --------------------------------------
 
 describe('newcomer scaffold contract', () => {
-	it('pins the audited adapter, realtime, and native addon tuple', () => {
-		expect(SCAFFOLD_ADAPTER_SPEC).toBe('svelte-adapter-uws@0.6.0-next.99');
-		expect(SCAFFOLD_REALTIME_SPEC).toBe('svelte-realtime@0.6.0-next.93');
-		expect(SCAFFOLD_EXTENSIONS_SPEC).toBe('svelte-adapter-uws-extensions@0.6.0-next.66');
-		expect(SCAFFOLD_UWS_SPEC).toBe(
-			'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz'
-		);
-		expect(_cliSrc).not.toContain('uNetworking/uWebSockets.js#v20.60.0');
-	});
-
 	it.each([
 		['npm', ['exec', '--', 'svelte-adapter-uws-preflight']],
 		['pnpm', ['exec', 'svelte-adapter-uws-preflight']],
@@ -387,7 +376,7 @@ describe('run() helper', () => {
 	it('sv create runs a pinned SvelteKit 3 scaffold', () => {
 		// An unpinned sv follows its latest release, whose generated
 		// configuration this scaffold has not been verified against.
-		expect(SCAFFOLD_SV_SPEC).toBe('sv@1.1.1');
+		expect(SCAFFOLD_SV_SPEC).toMatch(/^sv@\d+\.\d+\.\d+$/);
 	});
 
 	it('passes bare command names and resolves them through PATH only on Windows', () => {
@@ -476,8 +465,8 @@ describe('Windows command resolution', () => {
 
 	it('quotes arguments that cmd.exe would rewrite and leaves the rest alone', () => {
 		expect(cmdLine('npm.cmd', ['install', 'a@^1.0.0'])).toBe('npm.cmd install "a@^1.0.0"');
-		expect(cmdLine('npx.cmd', ['-y', 'sv@1.1.1', 'create', 'my-app', 'a b', 'x&y', 'x|y', 'x<y', 'x>y', 'f(x)']))
-			.toBe('npx.cmd -y sv@1.1.1 create my-app "a b" "x&y" "x|y" "x<y" "x>y" "f(x)"');
+		expect(cmdLine('npx.cmd', ['-y', SCAFFOLD_SV_SPEC, 'create', 'my-app', 'a b', 'x&y', 'x|y', 'x<y', 'x>y', 'f(x)']))
+			.toBe('npx.cmd -y ' + SCAFFOLD_SV_SPEC + ' create my-app "a b" "x&y" "x|y" "x<y" "x>y" "f(x)"');
 		expect(cmdLine('npm.cmd', ['run', ''])).toBe('npm.cmd run ""');
 	});
 

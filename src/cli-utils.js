@@ -5,12 +5,14 @@ import { readFileSync } from 'fs';
 export const VALID_NAME_RE = /^[a-zA-Z0-9_-]+$/;
 const VALID_TEMPLATES = ['minimal', 'example', 'demo'];
 
-// One audited onboarding tuple. Keep these exact so a scaffold cannot silently
-// combine independent "latest" releases whose native ABI or peer contract has
-// not been verified together.
+// The published CLI installs its own version. Its package.json travels with
+// the tarball, unlike the development lockfile. The adapter peer range is a
+// lower bound, so keep the tested adapter and native archive explicit.
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const extensions = pkg.devDependencies?.['svelte-adapter-uws-extensions'];
 export const SCAFFOLD_ADAPTER_SPEC = 'svelte-adapter-uws@0.6.0-next.99';
-export const SCAFFOLD_REALTIME_SPEC = 'svelte-realtime@0.6.0-next.93';
-export const SCAFFOLD_EXTENSIONS_SPEC = 'svelte-adapter-uws-extensions@0.6.0-next.66';
+export const SCAFFOLD_REALTIME_SPEC = 'svelte-realtime@' + pkg.version;
+export const SCAFFOLD_EXTENSIONS_SPEC = extensions && 'svelte-adapter-uws-extensions@' + extensions.replace(/^\^/, '');
 export const SCAFFOLD_UWS_SPEC =
 	'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz';
 // Pinned so generated configuration stays on the SvelteKit 3 scaffold this

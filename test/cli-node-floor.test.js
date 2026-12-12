@@ -6,6 +6,7 @@ import { isBuiltin } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parse } from '@babel/parser';
+import { SCAFFOLD_SV_SPEC } from '../src/cli-utils.js';
 
 const fixtures = [];
 const testRoot = resolve(import.meta.dirname);
@@ -104,7 +105,7 @@ describe('scaffold Node prerequisite', () => {
 		}
 		const reached = JSON.parse(result.output.match(/EXTERNAL_COMMAND_REACHED (\{[^\r\n]+\})/)[1]);
 		// A .cmd shim on Windows runs as one command line in place of an args array.
-		expect([reached.file, ...reached.args].join(' ').split(' ')).toContain('sv@1.1.1');
+		expect([reached.file, ...reached.args].join(' ').split(' ')).toContain(SCAFFOLD_SV_SPEC);
 		const shim = join(bin, 'npx.cmd');
 		if (process.platform === 'win32') expect([shim, '"' + shim + '"'].some(prefix => reached.file.startsWith(prefix + ' '))).toBe(true);
 		expect(reached.env).toContain('npm_config_registry');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { stripVTControlCharacters } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { join, win32 } from 'node:path';
+import { SCAFFOLD_SV_SPEC } from '../src/cli-utils.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -101,7 +102,7 @@ describe('interactive CLI prompts', { timeout: 25000 }, () => {
 		expect(result.code).toBe(1);
 		expect(result.completedSteps).toBe(2);
 		const captured = JSON.parse(result.output.match(/CLI_EXEC (\{[^\r\n]+\})/)[1]);
-		expect(command(captured)).toEqual({ name: 'npx', args: ['-y', 'sv@1.1.1', 'create', 'my-app', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install'] });
+		expect(command(captured)).toEqual({ name: 'npx', args: ['-y', SCAFFOLD_SV_SPEC, 'create', 'my-app', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install'] });
 	});
 
 	it('accepts a valid name and exposes every cancellable template choice', async () => {
@@ -125,6 +126,6 @@ describe('interactive CLI prompts', { timeout: 25000 }, () => {
 		expect(result.output).toMatch(new RegExp('Which template would you like\\?[^\\n]*\\n[^\\n]*' + selected));
 		const captured = JSON.parse(result.output.match(/CLI_EXEC (\{[^\r\n]+\})/)[1]);
 		if (template === 'demo') expect(command(captured)).toEqual({ name: 'git', args: ['clone', '--no-checkout', '--no-recurse-submodules', '--filter=blob:none', '--no-tags', 'https://github.com/lanteanio/svelte-realtime-demo.git', join(root, 'prompt-probe')] });
-		else expect(command(captured)).toEqual({ name: 'npx', args: ['-y', 'sv@1.1.1', 'create', 'prompt-probe', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install'] });
+		else expect(command(captured)).toEqual({ name: 'npx', args: ['-y', SCAFFOLD_SV_SPEC, 'create', 'prompt-probe', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install'] });
 	});
 });
