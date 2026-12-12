@@ -274,8 +274,8 @@ describe('missing live directory', () => {
 		const root = project({});
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		for (const ssr of [true, false]) {
-			const { p } = configured(root, {}, { command: 'build', config: { plugins, build: { ssr } } });
-			p.buildStart();
+			const { p, config } = configured(root, {}, { command: 'build', config: { plugins, build: { ssr } } });
+			p.buildStart(config.build.rollupOptions);
 		}
 		expect(warn).toHaveBeenCalledExactlyOnceWith(warning);
 	});

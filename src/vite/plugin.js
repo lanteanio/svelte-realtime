@@ -383,11 +383,12 @@ export default function svelteRealtime(options) {
 			}
 		},
 
-		buildStart() {
-			// SvelteKit 3 shares one plugin instance between the client and SSR
-			// environments of a build, so config() never sees build.ssr. The
-			// Kit 2 SSR build gets the registry through its input in config().
-			if (!isDev && !isSsr && this.environment?.name === 'ssr') {
+		buildStart(options) {
+			// Kit 2 may select its SSR inputs after the early resolver runs.
+			// Kit 3 shares this plugin between multiple build environments.
+			// Inspect the final inputs so both produce exactly one registry.
+			const serverBuild = this.environment ? this.environment.name === 'ssr' : isSsr;
+			if (!isDev && serverBuild && options?.input?.['__live-registry'] !== REGISTRY_ID) {
 				this.emitFile({ type: 'chunk', id: REGISTRY_ID, fileName: '__live-registry.js' });
 			}
 			_fileCache.clear();

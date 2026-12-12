@@ -54,6 +54,19 @@ async function started(p, s) {
 }
 
 describe('SvelteKit build environments', () => {
+	it('restores an omitted Kit 2 registry without duplicating an existing entry', () => {
+		const p = plugin('build');
+		p.configResolved({ root, command: 'build', build: { ssr: true } });
+		const emitFile = vi.fn();
+		const server = { environment: { name: 'ssr' }, emitFile };
+		p.buildStart.call(server, { input: { index: 'server.js' } });
+		expect(emitFile).toHaveBeenCalledExactlyOnceWith({ type: 'chunk', id: '\0live:__registry', fileName: '__live-registry.js' });
+		emitFile.mockClear();
+		p.buildStart.call(server, { input: { index: 'server.js', '__live-registry': '\0live:__registry' } });
+		p.buildStart.call({ environment: { name: 'client' }, emitFile }, { input: { index: 'client.js' } });
+		expect(emitFile).not.toHaveBeenCalled();
+	});
+
 	it('emits the registry only in the production SSR environment', () => {
 		const p = plugin('build');
 		const emitFile = vi.fn();
