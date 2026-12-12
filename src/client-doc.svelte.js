@@ -23,13 +23,14 @@
  * @module svelte-realtime/doc
  */
 
+import { decodeUpdate, equalDeleteSets } from 'yjs';
 import { SvelteMap } from 'svelte/reactivity';
 import { on } from 'svelte-adapter-uws/client';
 import { _setCrdtDegraded } from './client/health.js';
 import { microtask } from './client-runtime.js';
 import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from './shared/doc-refusal.js';
 
-/** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number }} DocSendLimits */
+/** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number, diff?: number[] }} DocSendLimits */
 /** @typedef {{ code: 'UPDATE_TOO_LARGE' | 'DOCUMENT_TOO_LARGE' | 'MALFORMED_UPDATE', message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
 /** @typedef {(topic: string, mountId: number, limits?: DocSendLimits) => void} BindDocMount */
 /** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
@@ -150,8 +151,14 @@ class SharedDoc {
 
 	#startChannel() {
 		const generation = ++this.#generation;
+		// The adapter can echo a delete set during sync even when both
+		// replicas agree. Compare only a refused delete-only upload with the
+		// current reply, without pinning a full snapshot between exchanges.
+		/** @type {WeakRef<number[]> | undefined} */
+		let serverDiff;
 		this.channel = this.#makeChannel((topic, id, limits) => {
 			if (this.#destroyed || generation !== this.#generation || typeof topic !== 'string') return;
+			serverDiff = Array.isArray(limits?.diff) ? new WeakRef(limits.diff) : undefined;
 			this.#releaseRetiring();
 			this.#mount = { topic, id, limits: { maxUpdateBytes: limits?.maxUpdateBytes, maxFrameBytes: limits?.maxFrameBytes } };
 			this.#listenForRefusal();
@@ -159,6 +166,12 @@ class SharedDoc {
 			if (this.#destroyed || this.#resetQueued || generation !== this.#generation) return;
 			const refusal = _docUpdateRefusal(path, roomArgs, bytes, id, this.#mount?.limits);
 			if (refusal !== null) {
+				const diff = bytes[0] === 0 && serverDiff?.deref();
+				if (diff) {
+					try {
+						if (equalDeleteSets(decodeUpdate(Uint8Array.from(bytes)).ds, decodeUpdate(Uint8Array.from(diff)).ds)) return;
+					} catch { /* an unconfirmed match must still reset */ }
+				}
 				this.#queueRefusal(refusal, generation);
 				return;
 			}

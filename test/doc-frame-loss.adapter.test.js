@@ -283,6 +283,29 @@ describe('document authority byte budgets', () => {
 		await until(() => ids().size === 2, 'a fresh binding after the last view was released');
 	});
 
+	it('does not upload or reset a clean replica when the shared delete set exceeds the update limit', async () => {
+		const doc = new Y.Doc();
+		const root = doc.getMap('root');
+		for (let i = 0; i < 80; i++) {
+			root.set('old' + i, i);
+			root.set('live' + i, i);
+			root.delete('old' + i);
+		}
+		const snapshot = Y.encodeStateAsUpdate(doc);
+		expect(Y.encodeStateAsUpdate(doc, Y.encodeStateVector(doc)).length).toBeGreaterThan(128);
+		doc.destroy();
+		const base = declare({ maxUpdateBytes: 128, maxDocumentBytes: 16384, persist: { load: () => snapshot } });
+		const { view, synced } = await mount(base, 0);
+		expect(view.lastRefusal).toBeNull();
+		expect(view.size).toBe(80);
+		view.set('accepted', true);
+		view.resync();
+		await until(() => synced() >= 2 && view.synced, 'second sync with shared delete set');
+		expect(view.lastRefusal).toBeNull();
+		expect(view.get('accepted')).toBe(true);
+		expect(synced()).toBe(2);
+	});
+
 	it.each([false, true])('preserves the only mount through a 400 KiB refusal (negotiated %s)', async negotiated => {
 		const base = declare({ guard: () => true });
 		const { view, synced } = await mount(base, 0, negotiated);

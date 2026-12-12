@@ -67,6 +67,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- A document sync no longer resets the writer for an oversized deletion history that the server just sent. Local deletes still count against the update limit.
 - When a document update exceeds its byte limit, the client keeps the original mount until its replacement acquires the accepted state. A single view can recover without losing earlier edits in a non-persistent document.
 - The scaffolder checks the native platform before creating a project, including on Debian 12 and Alpine. Optional framework peers let `npx` run the CLI without installing SvelteKit or Svelte first. The generated project still installs its application dependencies and checks the native addon before building.
 - Confirming local creates in capped CRUD streams preserves the retained server window and eviction order. Presence and cursor updates append and trim older rows regardless of `prepend`.
