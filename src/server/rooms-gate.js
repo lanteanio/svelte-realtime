@@ -1,6 +1,6 @@
 // @ts-check
 import { _getCtxHelpers } from './ctx.js';
-import { _resolveTenant } from './tenant.js';
+import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
 import { _IS_DEV } from './env.js';
 import { LiveError } from './live-error.js';
 import { types } from 'node:util';
@@ -10,7 +10,7 @@ import { hasPlatformCapability } from './platform-contract.js';
 // Predicate-based enumeration never uses the shared broadcast. Deltas retain
 // channel order, while recipients of one delta authorize independently. A
 // stalled predicate denies its recipient after the deadline; the unresolved
-// callback still holds its own permit until it actually settles.
+// callback still counts against its policy until it actually settles.
 //
 // Overflow retires that channel's queued work and asks only its active
 // viewers for a fresh per-caller snapshot over the adapter's replay-gap
@@ -28,6 +28,8 @@ export const _ENUM_GATE_LIMITS = Object.freeze({
 	maxOwnerPredicates: 32,
 	maxPredicateBytes: 1048576,
 	maxSnapshots: 16,
+	maxOwnerSnapshots: 4,
+	maxTenantSnapshots: 8,
 	maxSnapshotRooms: 1024,
 	maxSnapshotBytes: 1048576,
 	deltaTimeoutMs: 30000,
@@ -51,14 +53,21 @@ const _channels = new Map();
 const _recovering = new Set();
 /** @type {Map<string, { count: number, bytes: number }>} */
 const _topicCharges = new Map();
-/** @type {Set<any>} Actual unresolved callbacks, including timed-out ones. */
+/** @type {Set<any>} Live decisions using the shared worker pool. */
 const _predicates = new Set();
 /** @type {Set<any>} Recipient waits in admission order, without unbounded promises. */
 const _waiting = new Set();
-/** @type {Set<any>} Queued and actual callbacks; actual timeouts remain charged. */
+/** @type {Set<any>} Queued and active decisions. */
 const _records = new Set();
 /** @type {WeakMap<object, Set<any>>} */
 const _byOwner = new WeakMap();
+// Stranded application promises stay charged to the responsible predicate,
+// without pinning a connection, roster, or the worker's shared permits.
+/** @type {WeakMap<Function, { count: number, bytes: number, blocked: WeakSet<object> }>} */
+const _policies = new WeakMap();
+const _ownerSnapshots = new WeakMap();
+const _tenantSnapshots = new Map();
+const _rosterReads = new WeakMap();
 /** One listener per parent signal, even when a delta has many recipients. */
 const _parentWatches = new WeakMap();
 let _deltaCount = 0, _deltaBytes = 0, _predicateBytes = 0;
@@ -114,7 +123,7 @@ export function _seedEnumVisibility(ws, topic, rooms) {
 
 /**
  * Called before the ordinary unsubscribe/close drains. Only this subscription's
- * pending decisions are cancelled; unresolved callbacks keep their permits.
+ * pending decisions are cancelled. Unresolved callbacks retain policy permits.
  * @param {any} ws @param {string} [topic]
  */
 export function _releaseEnumVisibility(ws, topic) {
@@ -289,7 +298,7 @@ function _cancelChannel(channel) {
 /** @param {any} platform @param {string} topic @param {any} ws @param {boolean} [member] */
 function _requestSnapshot(platform, topic, ws, member = false) {
 	if (_retired.has(ws) || (!member && !_stillSubscribed(platform, topic, ws))) return;
-	try { platform.send(ws, '__replay:' + topic, 'gap', { lost: 1 }); } catch {}
+	try { platform.send(ws, '__replay:' + topic, 'gap', { lost: 1, jitterMs: 1000 }); } catch {}
 }
 
 /** @param {any} platform @param {string} topic */
@@ -387,13 +396,28 @@ function _drain(channel) {
 }
 
 /** @param {any} record */
-function _releasePredicate(record) {
+function _releasePredicate(record, detached = false) {
+	if (!detached && record.permit) {
+		record.permit.count--;
+		record.permit.bytes -= record.bytes;
+		if (record.detachedOwner) {
+			const owner = record.detachedOwner.deref();
+			if (owner) record.permit.blocked.delete(owner);
+		}
+		record.permit = null;
+	}
 	if (!_records.delete(record)) return;
-	_predicates.delete(record); _waiting.delete(record);
+	if (record.state === 'active') _predicates.delete(record);
+	else _waiting.delete(record);
 	_predicateBytes -= record.bytes;
-	const owner = _byOwner.get(record.owner);
-	if (owner) { owner.delete(record); if (owner.size === 0) _byOwner.delete(record.owner); }
-	record.ctx = null; record.room = null; record.predicate = null;
+	// Reuse the empty set on the next delta. Its weak key follows the socket.
+	_byOwner.get(record.owner)?.delete(record);
+	if (detached) {
+		record.ctx = null; record.room = null; record.predicate = null;
+		record.ws = null; record.owner = null; record.policy = null;
+		record.busy = null; record.decision = null;
+		record.parent = null; record.valid = null; record.onTimeout = null;
+	}
 	record.state = 'done';
 }
 
@@ -401,6 +425,11 @@ function _releasePredicate(record) {
 function _finishDecision(record, allowed) {
 	const resolve = record.resolve;
 	if (!resolve) return;
+	// A promise can settle after the deadline but before its timer runs.
+	if (!record.abandoned && monotonicNow() >= record.until) {
+		_expire(record);
+		return;
+	}
 	const valid = record.valid;
 	record.resolve = null; record.valid = null; record.onTimeout = null;
 	if (record.timer !== null) clearTimer(record.timer);
@@ -417,16 +446,22 @@ function _finishDecision(record, allowed) {
 	}
 	record.parent = null;
 	let ok = false;
-	try { ok = !!allowed && monotonicNow() < record.until && !record.controller.signal.aborted && valid(); } catch {}
+	try { ok = !!allowed && !record.controller.signal.aborted && valid(); } catch {}
 	resolve(ok);
 }
 
 /** @param {any} record */
 function _deny(record) {
+	if (record.abandoned || record.state === 'done') return;
 	record.abandoned = true;
+	if (record.permit) {
+		record.permit.blocked.add(record.owner);
+		record.detachedOwner = new WeakRef(record.owner);
+	}
 	try { record.controller.abort(); } catch {}
 	_finishDecision(record, false);
-	if (record.state === 'queued') { _releasePredicate(record); _pump(); }
+	_releasePredicate(record, true);
+	_pump();
 }
 
 /** A recipient that never reached authorization needs a fresh snapshot. @param {any} record */
@@ -434,7 +469,7 @@ function _expire(record) {
 	const timedOut = record.onTimeout;
 	record.onTimeout = null;
 	if (timedOut) timedOut();
-	if (record.state === 'queued' && record.busy) { try { record.busy(); } catch {} }
+	if (record.busy && !record.snapshot) { try { record.busy(); } catch {} }
 	_deny(record);
 }
 
@@ -466,31 +501,47 @@ function _waitDecision(record) {
 
 /** @param {any} record @returns {boolean | Promise<boolean>} */
 function _startPredicate(record) {
-	_waiting.delete(record);
+	if (record.decision) _waiting.delete(record);
+	let permit = _policies.get(record.policy);
+	if (!permit) {
+		permit = { count: 0, bytes: 0, blocked: new WeakSet() };
+		_policies.set(record.policy, permit);
+	}
+	if (permit.blocked.has(record.owner) || permit.count >= _ENUM_GATE_LIMITS.maxPredicates ||
+		permit.bytes + record.bytes > _ENUM_GATE_LIMITS.maxPredicateBytes) {
+		try {
+			if (record.decision && record.snapshot) record.onTimeout?.();
+			else record.busy();
+		} finally { _deny(record); }
+		return false;
+	}
+	record.permit = permit;
+	permit.count++;
+	permit.bytes += record.bytes;
 	record.state = 'active'; _predicates.add(record);
 	const { ctx, room, predicate } = record;
 	record.ctx = null; record.room = null; record.predicate = null;
-	record.busy = null;
 	let result;
 	try {
 		result = predicate({ ...ctx, abortSignal: record.controller.signal }, room);
 		if (!result || typeof result.then !== 'function') {
-			const allowed = !!result && !record.parent?.aborted && monotonicNow() < record.until && record.valid();
-			_releasePredicate(record);
+			if (!record.abandoned && monotonicNow() >= record.until) _expire(record);
+			const allowed = !!result && !record.abandoned && !record.parent?.aborted && record.valid();
 			if (record.decision) _finishDecision(record, allowed);
-			_pump();
+			_releasePredicate(record);
+			if (_waiting.size) _pump();
 			return allowed;
 		}
 	} catch {
+		_finishDecision(record, false);
 		_releasePredicate(record);
-		if (record.decision) _finishDecision(record, false);
 		_pump();
 		return false;
 	}
-	const decision = _waitDecision(record);
+	const decision = record.abandoned ? false : _waitDecision(record);
 	Promise.resolve(result).then(value => {
-		_releasePredicate(record); _finishDecision(record, value); _pump();
-	}, () => { _releasePredicate(record); _finishDecision(record, false); _pump(); });
+		_finishDecision(record, value); _releasePredicate(record); _pump();
+	}, () => { _finishDecision(record, false); _releasePredicate(record); _pump(); });
 	if (record.parent?.aborted || !record.valid || !record.valid()) _deny(record);
 	return decision;
 }
@@ -502,7 +553,8 @@ function _pump() {
 	try {
 		for (const record of _waiting) {
 			if (_predicates.size >= _ENUM_GATE_LIMITS.maxPredicates) break;
-			if (record.parent?.aborted || monotonicNow() >= record.until || !record.valid()) { _deny(record); continue; }
+			if (record.parent?.aborted || !record.valid()) { _deny(record); continue; }
+			if (monotonicNow() >= record.until) { _expire(record); continue; }
 			if (!_runningOwner(record.owner, record.policy)) _startPredicate(record);
 		}
 	} finally { _pumping = false; }
@@ -521,17 +573,14 @@ function _pump() {
  */
 function _check(predicate, ctx, room, bytes, topic, parent, until, valid, busy, snapshot = false, onTimeout = null) {
 	const owner = ctx.ws || ctx;
-	if (parent?.aborted || !valid() || monotonicNow() >= until) return false;
+	if (parent?.aborted || !valid()) return false;
+	if (monotonicNow() >= until) { busy(); return false; }
 	let owned = _byOwner.get(owner);
-	if (owned) for (const record of owned) if (record.abandoned && record.policy === predicate) {
-		if (snapshot) busy();
-		return false;
-	}
 	const start = _predicates.size < _ENUM_GATE_LIMITS.maxPredicates && !_runningOwner(owner, predicate);
 	if ((!start && _waiting.size >= _ENUM_GATE_LIMITS.maxQueuedPredicates) || (owned && owned.size >= _ENUM_GATE_LIMITS.maxOwnerPredicates)
 		|| _predicateBytes + bytes > _ENUM_GATE_LIMITS.maxPredicateBytes) { busy(); return false; }
 	const record = { owner, ws: ctx.ws, topic, bytes, ctx, room, predicate, policy: predicate, controller: new AbortController(), timer: null,
-		parent, resolve: null, valid, until, busy, onTimeout, decision: null, state: 'queued', abandoned: false };
+		parent, resolve: null, valid, until, busy, onTimeout, snapshot, decision: null, state: 'queued', abandoned: false, permit: null, detachedOwner: null };
 	_records.add(record); _predicateBytes += bytes;
 	if (!owned) { owned = new Set(); _byOwner.set(owner, owned); }
 	owned.add(record);
@@ -623,7 +672,17 @@ function _deliver(channel, job) {
  * @param {boolean} seed Whether this caller holds a live room-list subscription
  */
 export async function _filterEnumSnapshot(ctx, readRooms, predicate, topic, seed = true) {
-	if (_snapshots >= _ENUM_GATE_LIMITS.maxSnapshots) throw new LiveError('UNAVAILABLE', 'Room enumeration authorization is busy; retry');
+	const owner = ctx.ws || ctx;
+	const tenant = ctx.tenantId ?? null;
+	const scoped = tenant !== null || _isTenancyEnabled();
+	const held = _ownerSnapshots.get(owner) ?? 0;
+	const tenantHeld = scoped ? _tenantSnapshots.get(tenant) ?? 0 : 0;
+	if (held >= _ENUM_GATE_LIMITS.maxOwnerSnapshots || tenantHeld >= _ENUM_GATE_LIMITS.maxTenantSnapshots ||
+		_snapshots >= _ENUM_GATE_LIMITS.maxSnapshots || _policies.get(predicate)?.blocked.has(owner)) {
+		throw new LiveError('UNAVAILABLE', 'Room enumeration authorization is busy; retry');
+	}
+	_ownerSnapshots.set(owner, held + 1);
+	if (scoped) _tenantSnapshots.set(tenant, tenantHeld + 1);
 	_snapshots++;
 	const watch = { predicate, alive: true };
 	let watches = _snapshotWatches.get(topic);
@@ -637,8 +696,12 @@ export async function _filterEnumSnapshot(ctx, readRooms, predicate, topic, seed
 		try { parent = ctx.abortSignal; } catch { throw new LiveError('UNAVAILABLE', 'Room enumeration authorization did not complete; retry'); }
 		const until = monotonicNow() + _ENUM_GATE_LIMITS.predicateTimeoutMs;
 		if (parent?.aborted || !valid()) throw new LiveError('UNAVAILABLE', 'Room enumeration authorization did not complete; retry');
-		// Hold the snapshot slot while its roster loader is using it too.
-		const roster = await readRooms();
+		// A stalled store must not strand the shared snapshot slot. The read
+		// itself remains charged to this policy until it actually finishes.
+		const reads = _rosterReads.get(predicate) ?? 0;
+		if (reads >= _ENUM_GATE_LIMITS.maxSnapshots) throw new LiveError('UNAVAILABLE', 'Room enumeration authorization is busy; retry');
+		_rosterReads.set(predicate, reads + 1);
+		const roster = await _readRoster(predicate, readRooms, parent);
 		if ((Array.isArray(roster) ? roster.length : roster.size) > _ENUM_GATE_LIMITS.maxSnapshotRooms) throw new LiveError('UNAVAILABLE', 'Room enumeration snapshot exceeds the supported size');
 		const rooms = Array.isArray(roster) ? roster : Array.from(roster.values());
 		const visible = [];
@@ -671,6 +734,14 @@ export async function _filterEnumSnapshot(ctx, readRooms, predicate, topic, seed
 		} finally { _snapshotBytes -= retained; }
 	} finally {
 		_snapshots--;
+		const remaining = _ownerSnapshots.get(owner) - 1;
+		if (remaining) _ownerSnapshots.set(owner, remaining);
+		else _ownerSnapshots.delete(owner);
+		if (scoped) {
+			const left = _tenantSnapshots.get(tenant) - 1;
+			if (left) _tenantSnapshots.set(tenant, left);
+			else _tenantSnapshots.delete(tenant);
+		}
 		watches.delete(watch);
 		if (watches.size === 0 && _snapshotWatches.get(topic) === watches) _snapshotWatches.delete(topic);
 	}
@@ -679,6 +750,31 @@ export async function _filterEnumSnapshot(ctx, readRooms, predicate, topic, seed
 /** @internal Test observation contains counts only, never application data. */
 export function _enumGateStateForTests() {
 	return { deltas: _deltaCount, deltaBytes: _deltaBytes, predicates: _predicates.size, queuedPredicates: _waiting.size, predicateBytes: _predicateBytes, snapshotBytes: _snapshotBytes, snapshots: _snapshots };
+}
+
+/** @param {Function} policy @param {Function} read @param {AbortSignal | undefined} signal */
+function _readRoster(policy, read, signal) {
+	const finish = () => _rosterReads.set(policy, _rosterReads.get(policy) - 1);
+	let result;
+	try { result = read(); }
+	catch (error) { finish(); throw error; }
+	return new Promise((resolve, reject) => {
+		const timeout = () => {
+			cleanup();
+			reject(new LiveError('UNAVAILABLE', 'Room enumeration authorization did not complete; retry'));
+		};
+		const timer = setTimer(timeout, _ENUM_GATE_LIMITS.predicateTimeoutMs);
+		const cleanup = () => {
+			clearTimer(timer);
+			signal?.removeEventListener('abort', timeout);
+		};
+		Promise.resolve(result).then(
+			rooms => { finish(); cleanup(); resolve(rooms); },
+			error => { finish(); cleanup(); reject(error); }
+		);
+		if (signal?.aborted) timeout();
+		else signal?.addEventListener('abort', timeout, { once: true });
+	});
 }
 
 /** @internal Cancel queued decisions when suites clear their registrations. */

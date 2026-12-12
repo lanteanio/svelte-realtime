@@ -1028,6 +1028,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _gapTimer = null;
 	/** @type {boolean} A gap marker arrived and no subscribe has been sent since: the next one must be a full snapshot */
 	let _resnapshotOwed = false;
+	// Remaining targeted lobby retries. Ordinary relay gaps have no retries.
+	let _lobbyRetries = 0;
 	let _overflowRetries = 0;
 	/** @type {ReturnType<typeof setTimeout> | null} */
 	let _overflowRetryTimer = null;
@@ -2364,17 +2366,21 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * later marker.
 	 * @param {any} envelope
 	 */
-	function _onGapMarker(envelope) {
+	function _onGapMarker(envelope, backoff = 0) {
 		// Freeze only generation-bound views. Channels have no replacement
 		// snapshot and must still deliver events during a delayed resubscribe.
 		if (_wireEpoch !== undefined) initialLoaded = false;
 		_dropResumeCursors();
 		_resnapshotOwed = true;
+		const targeted = envelope.event === 'gap' && envelope.data?.jitterMs > 0;
+		if (targeted && !_lobbyRetries) _lobbyRetries = 3;
 		if (_gapTimer !== null) return;
 		// If a recovery was already scheduled, wait for both delays. Whichever
 		// timer finishes last sends that one retry, using the same budget.
 		const duringBackoff = _overflowRetryTimer !== null;
-		const j = envelope.j;
+		// Targeted lobby recovery uses send(), which carries the window
+		// in the gap payload. Broadcast markers use the envelope field.
+		const j = envelope.j ?? (envelope.event === 'gap' ? envelope.data?.jitterMs : undefined);
 		const delay = typeof j === 'number' && j > 0 ? randomFloat() * (j > 60000 ? 60000 : j) : 0;
 		_gapTimer = setTimer(() => {
 			_gapTimer = null;
@@ -2395,7 +2401,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			fetching = false;
 			resetBuffer();
 			fetchAndSubscribe();
-		}, delay);
+		}, backoff + delay);
 	}
 
 	/**
@@ -2419,6 +2425,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	function _stopGapListener() {
+		_lobbyRetries = 0;
 		if (_gapUnsub) { _gapUnsub(); _gapUnsub = null; }
 		_gapTopic = null;
 		if (_gapTimer !== null) { clearTimer(_gapTimer); _gapTimer = null; }
@@ -2558,6 +2565,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_hiddenAt !== null) _hiddenAt = now();
 		_reconnectAttempts = 0;
 		_overflowRetries = 0;
+		_lobbyRetries = 0;
 		_clearError();
 		if (fetching || _closedForGoodNow()) return;
 		// A late answer from a lost socket may refresh the data only.
@@ -2609,6 +2617,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 		/** @type {any} */
 		// The first subscribe after a gap marker asks for a full snapshot.
+		const lobbyRecovery = _resnapshotOwed && _lobbyRetries > 0;
 		if (_resnapshotOwed) {
 			_resnapshotOwed = false;
 			_dropResumeCursors();
@@ -2910,6 +2919,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// The stream's own status listener may have shown the close already.
 				// A server can answer a subscribe with CONNECTION_CLOSED too, on a
 				// socket that stays open.
+				if (lobbyRecovery && err?.code === 'UNAVAILABLE' && _lobbyRetries > 0 && subCount > 0 &&
+					clientState.socketUp && !_closedForGoodNow() && _gapTimer === null) {
+					const delay = 1000 * (1 << (3 - _lobbyRetries--));
+					_onGapMarker({ event: 'gap', j: 1000 }, delay);
+					return;
+				}
 				if (clientState.terminated && err && err.code === 'CONNECTION_CLOSED') _closedForGood();
 				else _setError(err instanceof RpcError ? err : new RpcError('STREAM_ERROR', err?.message || 'Stream failed'));
 			},

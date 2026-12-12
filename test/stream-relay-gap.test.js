@@ -512,13 +512,15 @@ describe('relay gap markers', () => {
 		off();
 	});
 
-	it('stagger the re-snapshot inside the marker window and collapse the markers in it', async () => {
+	it.each(['envelope', 'targeted'])('staggers snapshots and collapses %s gap markers inside the window', async kind => {
 		const { ws, off } = await loadedStream();
 		runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-		gap(ws, 1000);
+		const marker = () => kind === 'envelope' ? gap(ws, 1000) :
+			ws.receive({ topic: '__replay:items', event: 'gap', data: { lost: 1, jitterMs: 1000 } });
+		marker();
 		await vi.advanceTimersByTimeAsync(200);
-		gap(ws, 1000);
+		marker();
 		// A live frame inside the window moves the cursor past the hole again.
 		ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8 });
 		await vi.advanceTimersByTimeAsync(299);
@@ -529,6 +531,39 @@ describe('relay gap markers', () => {
 		expect(subscribes(ws, 'items/list')).toHaveLength(2);
 		expect(subscribes(ws, 'items/list')[1].seq).toBeUndefined();
 		off();
+	});
+
+	it.each(['recover', 'exhaust', 'release', 'forbidden'])('bounds retries of a busy targeted snapshot (%s)', async mode => {
+		const { ws, off, value } = await loadedStream();
+		runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		ws.receive({ topic: '__replay:items', event: 'gap', data: { lost: 1, jitterMs: 1000 } });
+		const requests = () => subscribes(ws, 'items/list');
+		await vi.advanceTimersByTimeAsync(500);
+		const refuse = () => answer(ws, requests().at(-1), { ok: false, code: mode === 'forbidden' ? 'FORBIDDEN' : 'UNAVAILABLE', error: 'busy' });
+		expect(requests()).toHaveLength(2);
+		refuse();
+		await vi.advanceTimersByTimeAsync(0);
+		if (mode === 'release') off();
+		let total = 2;
+		if (mode === 'recover' || mode === 'exhaust') {
+			for (const wait of [1500, 2500, 4500]) {
+				await vi.advanceTimersByTimeAsync(wait - 1);
+				expect(requests()).toHaveLength(total);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(requests()).toHaveLength(++total);
+				expect(requests().at(-1).seq).toBeUndefined();
+				if (mode === 'recover') {
+					answer(ws, requests().at(-1), { ok: true, data: [{ id: 8 }], topic: 'items', seq: 10 });
+					break;
+				}
+				refuse();
+			}
+		}
+		await vi.advanceTimersByTimeAsync(15000);
+		expect(requests()).toHaveLength(total);
+		if (mode === 'recover') expect(value()).toEqual([{ id: 8 }]);
+		if (mode !== 'release') off();
 	});
 
 	it('a released stream does not re-snapshot, and a marker seen earlier is not replayed to it', async () => {

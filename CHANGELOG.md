@@ -59,6 +59,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Stalled room visibility checks release shared worker capacity. Filtered lobby snapshots have per-socket and per-tenant limits, and missed updates trigger a staggered refresh with bounded retries.
 - A stalled `live.derived` recomputation reports `TIMEOUT` after 30 seconds and allows the latest update to run. Use `timeoutMs` to discard late results or `Infinity` to wait indefinitely.
 - Replay publishers report incomplete storage and delivery in production. Realtime leaves local fallback to the backend and avoids duplicate live publishes. Replay-backed presence cleanup requires a structured receipt for owner changes.
 - A socket that joined a forwarded Smooth room under several identities now relays a departure for each of them when it closes. Presence lists and socket cleanup visit only the affected rooms.

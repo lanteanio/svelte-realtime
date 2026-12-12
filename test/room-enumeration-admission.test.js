@@ -40,7 +40,7 @@ describe('bounded room enumeration authorization', () => {
 		vi.useRealTimers();
 	});
 
-	it('delivers independently, aborts a slow predicate and releases its permit only on settlement', async () => {
+	it('delivers independently, aborts a slow predicate and frees its worker permit at the deadline', async () => {
 		const topic = 'lobby';
 		const { frames, platform } = lobby([open('slow', topic), open('ready', topic)]);
 		const lookup = deferred();
@@ -56,10 +56,11 @@ describe('bounded room enumeration authorization', () => {
 
 		await vi.advanceTimersByTimeAsync(_ENUM_GATE_LIMITS.predicateTimeoutMs);
 		expect(signal.aborted).toBe(true);
-		expect(_enumGateStateForTests()).toMatchObject({ deltas: 0, deltaBytes: 0, predicates: 1 });
+		expect(_enumGateStateForTests()).toMatchObject({ deltas: 0, deltaBytes: 0, predicates: 0 });
+		expect(frames[1]).toEqual({ id: 'slow', topic: '__replay:lobby', event: 'gap', data: { lost: 1, jitterMs: 1000 } });
 		lookup.resolve(true);
 		await tick();
-		expect(frames.map(({ id }) => id)).toEqual(['ready']);
+		expect(frames).toHaveLength(2);
 		expect(_enumGateStateForTests()).toMatchObject({ predicates: 0, predicateBytes: 0 });
 	});
 
@@ -104,7 +105,7 @@ describe('bounded room enumeration authorization', () => {
 		const rejection = expect(snapshot).rejects.toMatchObject({ code: 'UNAVAILABLE' });
 		await vi.advanceTimersByTimeAsync(_ENUM_GATE_LIMITS.predicateTimeoutMs);
 		await rejection;
-		expect(_enumGateStateForTests()).toMatchObject({ predicates: 1, snapshotBytes: 0, snapshots: 0 });
+		expect(_enumGateStateForTests()).toMatchObject({ predicates: 0, snapshotBytes: 0, snapshots: 0 });
 		lookup.resolve(true);
 		await tick();
 		expect(_enumGateStateForTests()).toMatchObject({ predicates: 0, predicateBytes: 0 });

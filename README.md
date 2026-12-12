@@ -3841,6 +3841,23 @@ The predicate receives the requesting connection's `ctx` and the room's card (`{
 - **Cost is opt-in and local to the export.** `enumerable: true` (and every other stream in the app) keeps the shared single-frame fan-out. With a predicate, each of this export's lobby deltas walks that channel's local subscribers and evaluates the predicate per subscriber - fine for lobby-scale channels; keep the predicate cheap and synchronous when you can. Async predicates can use the callback's abortSignal for cancellation. They have a five-second decision budget and live deltas stay ordered per channel. If bounded work must be skipped, the affected lobby requests a fresh, per-caller snapshot without closing the connection.
 - **Cluster and multi-worker deploys need the pub/sub bus** (the standard cluster wiring): filtered deltas are evaluated on the instance that holds each subscriber, which the bus already delivers to. The Redis roster snapshot is filtered per caller the same way the local one is.
 
+**Limits for filtered lobbies.** One worker admits 16 snapshots at once, up to
+four per socket and eight per tenant when tenancy is configured. A snapshot
+can inspect at most 1,024 rooms. The Redis roster is read in full before that
+check. Each room entry needs to fit in 64 KiB. Snapshots share 1 MiB of
+projection space per worker, so one large read can temporarily block even
+a small one. A busy or oversized snapshot fails with `UNAVAILABLE` and
+never replaces the lobby with a partial list.
+
+A timed-out decision releases its worker slot. Until it settles, the same
+socket cannot start another lookup with that predicate. Each predicate
+retains charges for up to 64 outstanding decisions and 16 roster reads,
+including abandoned work. Give the underlying query its own timeout.
+When the server asks a viewer to refresh after a missed update, the client
+spreads requests over one second. A busy refresh gets up to three retries
+after one, two and four seconds plus jitter. If those fail, retry after
+the underlying store or predicate recovers.
+
 #### Unguessable join / share codes (`shortCodes`)
 
 Per-caller visibility hides a room's *existence*, but a room a user joins by a **code or share link** has a second exposure: if the code is the room's sequential id (`?game=1`, `?game=2`, ...), anyone can scan the id space to find and address rooms. `shortCodes()` turns a monotonic counter into an unguessable, non-sequential code and back:
