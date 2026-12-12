@@ -11,7 +11,11 @@ function _getTopicMarker() {
 }
 
 function _getSourceGapCapability() {
-	return 'features' in _adapterClient && /** @type {any} */ (_adapterClient).features?.sourceGap === true;
+	// A direct property read becomes a named import in Vite, even behind
+	// the presence check. Older adapters omit this optional export.
+	/** @param {{ features?: { sourceGap?: boolean } }} client */
+	const supportsGaps = client => client.features?.sourceGap === true;
+	return 'features' in _adapterClient && supportsGaps(_adapterClient);
 }
 
 const setTopicManaged = /* @__PURE__ */ _getTopicMarker();
