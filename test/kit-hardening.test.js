@@ -59,8 +59,13 @@ describe('build environment hardening', () => {
 	});
 	it('does not emit a second registry chunk in a Kit 2 SSR build', () => {
 		const p = plugin('build', { ssr: true });
+		const config = { root, build: { ssr: true, rollupOptions: { input: 'server.js' } } };
+		p.config(config, { command: 'build', mode: 'production' });
+		p.configResolved({ ...config, command: 'build' });
+		const { input } = config.build.rollupOptions;
+		expect(input).toEqual({ index: 'server.js', '__live-registry': '\0live:__registry' });
 		const emitFile = vi.fn();
-		p.buildStart.call({ environment: { name: 'ssr' }, emitFile });
+		p.buildStart.call({ environment: { name: 'ssr' }, emitFile }, { input });
 		expect(emitFile).not.toHaveBeenCalled();
 	});
 });
