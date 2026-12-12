@@ -219,8 +219,9 @@ const rpcForms = [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EX
  * @param {string} source
  * @param {string} scan
  * @param {string} file
+ * @param {boolean} development
  */
-function projectionPlan(source, scan, file) {
+function projectionPlan(source, scan, file, development) {
 	const names = new Set();
 	// validated, lock, idempotent, rateLimit and breaker reject stream targets.
 	for (const form of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, STREAM_EXPORT_RE, CHANNEL_EXPORT_RE]) {
@@ -231,7 +232,14 @@ function projectionPlan(source, scan, file) {
 	let body;
 	try {
 		body = parse(source, { sourceType: 'module', plugins: file.endsWith('.ts') ? ['typescript'] : [], attachComment: false }).program.body;
-	} catch { return 'dynamic'; }
+	} catch (error) {
+		// HMR loads the edited file separately and restores the previous
+		// handlers on failure. Importing a broken save at registry top level
+		// would also break hooks.ws for every new connection. Keep the eager
+		// fallback for builds and syntax that needs another parser plugin.
+		if (development && error instanceof SyntaxError && !('missingPlugin' in error)) return null;
+		return 'dynamic';
+	}
 	let plan = null;
 	for (const statement of body) {
 		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
@@ -338,7 +346,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
 		const raw = _readCached(filePath);
 		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
-		return { filePath, rel, scan, source, plan: projectionPlan(raw, scan, filePath) };
+		return { filePath, rel, scan, source, plan: projectionPlan(raw, scan, filePath, development) };
 	});
 	const dynamic = modules.some(mod => mod.plan === 'dynamic');
 	const imports = [];

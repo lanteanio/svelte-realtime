@@ -85,6 +85,18 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 		expect(await hooks.call('count/after', [], { user: { id: 'test' } })).toBe('after');
 		expect(await native.__directCall('count/after', [], { user: { id: 'test' } })).toBe('after');
 		await expect(hooks.call('count/before', [], { user: { id: 'test' } })).rejects.toThrow();
+		// The adapter loads hooks again for new connections. That import must
+		// succeed while the edited RPC has a syntax error, even with an eager
+		// projection elsewhere in the registry.
+		writeFileSync(file, source('after') + '\nexport const broken = live(() => {;\n');
+		await plugin.handleHotUpdate({ file, server });
+		const reloaded = await server.ssrLoadModule('/src/hooks.ws.js');
+		expect(await reloaded.call('count/after', [], { user: { id: 'test' } })).toBe('after');
+		expect(await projected()).toEqual({ id: 8, revision: 1 });
+		writeFileSync(file, source('fixed'));
+		await plugin.handleHotUpdate({ file, server });
+		const fixed = await server.ssrLoadModule('/src/hooks.ws.js');
+		expect(await fixed.call('count/fixed', [], { user: { id: 'test' } })).toBe('fixed');
 		// The declaration module was cached across an unrelated update. A broken
 		// edit must restore its projection, even if it threw after declaration.
 		expect(await projected()).toEqual({ id: 8, revision: 1 });
