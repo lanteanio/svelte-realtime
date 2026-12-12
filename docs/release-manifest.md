@@ -1,8 +1,7 @@
 # Release manifest
 
-Append-only candidate events, published identities and routing events. See
-[releasing](releasing.md) for recording a candidate, publication or rollback.
-The changelog describes behavior; this ledger identifies npm artifacts.
+This archive identifies historical npm artifacts and their source commits.
+See [releasing](releasing.md) for local verification and publication.
 
 Published rows copy the
 [primary npm registry metadata](https://registry.npmjs.org/svelte-realtime):

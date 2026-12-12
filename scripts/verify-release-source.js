@@ -1,6 +1,5 @@
 // Repack a recorded release from repository bytes and compare it with the ledger.
 import { isScriptEntry } from './script-entry.js';
-import { parseManifest, WINDOWS_RECONSTRUCTION } from './check-release-ledger.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,13 +8,29 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-/** The source commit the ledger names for a version: its Git head, or its source reconstruction. */
+const WINDOWS_RECONSTRUCTION = 'git-archive-pack-crlf';
+
+// Only historical publications and their source reconstructions participate
+// in a byte comparison. New local package versions need no archive entry.
+function sourceRow(manifest, section, version) {
+	const block = manifest.split(/^## /m).find(text => text.startsWith(section + '\n'));
+	const rows = (block ?? '').split('\n').filter(line => line.startsWith('|'))
+		.map(line => line.split('|').slice(1, -1).map(item => item.trim()))
+		.filter(row => row[0] === 'svelte-realtime' && row[1] === version);
+	if (rows.length > 1) throw new Error('Duplicate ' + section + ' entry for ' + version);
+	return rows[0];
+}
+
 export function recordedSource(manifest, version) {
-	const tables = parseManifest(manifest);
-	const row = tables['Published releases'].find((values) => values[1] === version);
+	const archive = manifest.replace(/\r\n/g, '\n');
+	const row = sourceRow(archive, 'Published releases', version);
 	if (!row) throw new Error(`No published row for ${version}`);
-	const reconstruction = tables['Source reconstructions'].find((values) => values[1] === version);
+	const reconstruction = sourceRow(archive, 'Source reconstructions', version);
 	const head = row[3] === 'legacy-unrecorded' ? reconstruction?.[2] : row[3];
+	if (head && !/^[0-9a-f]{40}$/.test(head)) throw new Error('Invalid source commit for ' + version);
+	if (reconstruction && !['git-archive-pack', WINDOWS_RECONSTRUCTION].includes(reconstruction[3])) {
+		throw new Error('Unknown source reconstruction method for ' + version);
+	}
 	return { head, integrity: row[5], shasum: row[6], method: reconstruction?.[3] };
 }
 

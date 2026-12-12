@@ -80,16 +80,10 @@ Add user-visible changes under `CHANGELOG.md` Unreleased. Describe compatibility
 impact using semver: fixes preserve the contract, additions preserve existing
 calls, and breaking changes require migration guidance. Maintainers choose the
 release version and prerelease tag; do not bump the version merely to open a PR.
-Keep the consumer summary at the top of Unreleased current: each Added, Changed
-and Fixed section needs an entry in the
-[consumer release note shape](docs/releasing.md#consumer-release-notes), whose
-**Action:** line states the migration or that none is needed. Put
-implementation rationale and test inventories in review evidence, not release
-prose. Update the
+Explain who is affected and any action needed in the
+[consumer release notes](docs/releasing.md#consumer-release-notes). Update the
 [0.6 capability index](docs/0.6-upgrade.md) when its upgrade guidance changes.
 Preserve published release bodies and artifact identities.
-Record published artifact identities and routing events as described in
-[releasing](docs/releasing.md); `npm run check:release` verifies the local ledger.
 Keep dependency changes and their root or fixture lockfiles together. Use npm to
 update lockfiles, review the resolved diff, and do not hand-edit generated lock data.
 
