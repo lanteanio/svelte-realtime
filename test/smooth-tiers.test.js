@@ -96,7 +96,10 @@ function room({ observer = key => key === 'viewer', ...options }, edge = false, 
 		const updates = shared ? platform.published.filter(f => f.topic === cell) : platform.sent.filter(f => f.ws === viewer);
 		return updates.filter(f => f.event === 'update' && f.data.key === key).map(f => f.data.data);
 	}
-	return { platform, topic, cell, viewer, near, overflow, start, sync, command, frames, relay };
+	const center = (ws, x) => rpc(ws, 'center', { x, y: 0 });
+	const relayCell = (cell, event, data, epoch = '1') =>
+		handlers.onBroadcast('__smoothcell:' + topic + '#' + cell, event, data, undefined, ++seq, 'owner' + epoch, epoch);
+	return { platform, topic, cell, viewer, near, overflow, start, sync, command, frames, relay, center, relayCell };
 }
 
 // First sight is tick 0. 'overflow' is due on ticks 3 (distance) or 4
@@ -157,6 +160,98 @@ it('keeps the existing shared cell delivery for cells with distance bands alone'
 });
 
 const sleepKey = state => state.revision;
+
+it.each([false, true])('catches up a stationary sleeper only on entering its shared cell (sync grant=%s)', async immediate => {
+	const { platform, topic, viewer, near, overflow, start, command, center, frames } = room({ sleepKey, radius: 2, cell: 10 });
+	if (immediate) platform.subscribe = (ws, topic) => { ws.subscribe(topic); return null; };
+	await start();
+	const topic50 = '__smoothcell:' + topic + '#50,0';
+	const state = { x: 505, y: 0, revision: 1 };
+	await command(overflow, 1, state);
+	await tick();
+	await command(overflow, 2, { ...state, sample: 2 });
+	await tick();
+	expect(viewer.isSubscribed(topic50)).toBe(false);
+	expect(frames('overflow')).toEqual([]);
+	platform.published.length = 0;
+	await center(viewer, 505);
+	expect(viewer.isSubscribed(topic50)).toBe(true);
+	expect(frames('overflow')).toEqual([{ ...state, sample: 2 }]);
+	expect(platform.sent.filter(m => m.topic === topic50).map(m => m.ws)).toEqual([viewer]);
+	await center(viewer, 503);
+	await center(viewer, 510);
+	for (let i = 3; i <= 6; i++) {
+		await command(overflow, i, { ...state, sample: i });
+		await tick();
+	}
+	expect(frames('overflow')).toHaveLength(1);
+	expect(platform.published.filter(m => m.topic === topic50)).toEqual([]);
+	await command(near, 1, { x: 505 });
+	await tick();
+	expect(platform.sent.filter(m => m.ws === near && m.topic === topic50 && m.data.key === 'overflow')
+		.map(m => m.data.data.sample)).toEqual([6]);
+	await center(viewer, 0);
+	expect(viewer.isSubscribed(topic50)).toBe(false);
+	await center(viewer, 505);
+	expect(frames('overflow').map(s => s.sample)).toEqual([2, 6]);
+	await center(viewer, 0);
+	await command(overflow, 7, { revision: null });
+	await tick();
+	await center(viewer, 505);
+	expect(frames('overflow')).toHaveLength(2);
+});
+
+it('waits for the entire camera placement before sending a sleeping cell', async () => {
+	const { platform, topic, viewer, overflow, start, command, center, frames } = room({ sleepKey, radius: 2, cell: 10 });
+	await start();
+	await command(overflow, 1, { x: 505, revision: 1 });
+	await tick();
+	platform.checkSubscribe = (_ws, cell) => cell === '__smoothcell:' + topic + '#50,0' ? 'FORBIDDEN' : null;
+	await center(viewer, 505);
+	expect(frames('overflow')).toEqual([]);
+	delete platform.checkSubscribe;
+	await center(viewer, 505);
+	expect(frames('overflow')).toEqual([{ x: 505, y: 0, revision: 1 }]);
+});
+
+it.each([false, true])('seeds a stationary sleeper outside the initial view from the owner roster (legacy=%s)', async legacy => {
+	const { platform, viewer, sync, center, frames, relayCell } = room({
+		radius: 2, cell: 10, observer: () => false,
+		sleepKey: state => state.x === 70 ? 1 : null
+	}, true);
+	if (legacy) {
+		delete platform.smooth.ownershipVersion;
+		platform.smooth.acquireOwner = async () => false;
+	}
+	const reply = await sync(viewer);
+	expect(reply.states.map(s => s.key)).not.toContain('overflow');
+	relayCell('1,0', 'update', { key: 'near', data: { x: 11, y: 0 } });
+	await center(viewer, 74);
+	expect(frames('overflow')).toEqual([initial('overflow')]);
+});
+
+it('catches up relayed sleepers on shared cells and drops moved, removed and superseded entries', async () => {
+	const { viewer, start, center, frames, relayCell } = room({ sleepKey, radius: 2, cell: 10 }, true);
+	await start();
+	const first = { key: 'overflow', data: { x: 505, y: 0, revision: 1 } };
+	const next = { key: 'overflow', data: { x: 705, y: 0, revision: 2 } };
+	relayCell('50,0', 'update', first);
+	await center(viewer, 505);
+	expect(frames('overflow')).toEqual([first.data]);
+	await center(viewer, 0);
+	relayCell('70,0', 'cell-batch', { entries: [next] });
+	relayCell('50,0', 'remove', { key: 'overflow' });
+	await center(viewer, 505);
+	await center(viewer, 705);
+	expect(frames('overflow')).toEqual([first.data, next.data]);
+	await center(viewer, 0);
+	relayCell('70,0', 'cell-batch', { entries: [{ key: 'overflow', remove: true }] });
+	await center(viewer, 705);
+	relayCell('50,0', 'update', first);
+	relayCell('20,0', 'update', { key: 'near', data: { x: 205, y: 0 } }, '2');
+	await center(viewer, 505);
+	expect(frames('overflow')).toEqual([first.data, next.data]);
+});
 
 it.each([false, true])('gives a late subscriber the latest sleeping state after elision (perViewer=%s)', async perViewer => {
 	const { start, sync, command, overflow, frames } = room({ perViewer, sleepKey, ...(perViewer && { hotspot }) });

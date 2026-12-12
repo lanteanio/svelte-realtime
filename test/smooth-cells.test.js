@@ -261,6 +261,43 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		expect(player.cellUpdates(cellTopic, cameraJoin.you)).toEqual([]);
 	});
 
+	it('sends a stationary sleeper on the newly joined cell to JSON and binary viewers', async () => {
+		const url = new URL(import.meta.resolve('svelte-adapter-uws/plugins/smooth'));
+		const { parseBinaryFrame } = await import(new URL('../../runtime/wire.js', url).href);
+		const name = declareCells({
+			initial: { x: 5, y: 5 }, apply: (_, cmd) => cmd,
+			interest: { cells: true, radius: 2, cell: 10, position: state => state, sleepKey: state => state.revision },
+			wire: { state: { pack: s => [s.x, s.y], unpack: ([x, y]) => ({ x, y }) } }
+		});
+		const path = name + '/shape/__smooth/';
+		const rpc = async (client, action, ...args) => {
+			const id = client.rpc(path + action, ['r1', ...args]);
+			const reply = (await until(() => client.reply(id))).data;
+			expect(reply.ok).toBe(true);
+			return reply.data;
+		};
+		const author = await connectClient(server.wsUrl);
+		clients.push(author);
+		const { you } = await rpc(author, 'sync');
+		await rpc(author, 'command', [{ id: 1, cmd: { x: 505, y: 5, revision: 1 } }]);
+		await until(() => author.acks().some(m => m.data.id === 1));
+		const json = await connectClient(server.wsUrl);
+		const binary = await connectClient(server.wsUrl, [CELL_CAPABILITY]);
+		clients.push(json, binary);
+		for (const client of [json, binary]) {
+			const reply = await rpc(client, 'sync');
+			expect(reply.states.map(s => s.key)).not.toContain(you);
+			await rpc(client, 'center', { x: 505, y: 5 });
+			await rpc(client, 'center', { x: 506, y: 5 });
+		}
+		const topic = CELL_TOPIC_PREFIX + 'arena:r1#50,0';
+		expect(json.cellUpdates(topic, you).map(m => m.data.data)).toEqual([[505, 5]]);
+		const decoded = binary.frames.binary.map(bytes => parseBinaryFrame(bytes)).filter(Boolean)
+			.map(frame => smoothPlugin.decodeCell(frame.payload, frame.schemaVersion))
+			.filter(frame => frame?.event === 'update' && frame.data.key === you);
+		expect(decoded.map(frame => frame.data.data)).toEqual([[505, 5]]);
+	});
+
 	it('delivers tiered movement over the negotiated per-viewer channel', async () => {
 		const name = declareCells({ interest: { cells: true, perViewer: true, radius: 100, cell: 256, position: s => s, lod: [{ within: 40, rate: 1 }, { within: 100, rate: 2 }], hotspot: { nearest: 1, rate: 2 } } });
 		const player = await connectClient(server.wsUrl);

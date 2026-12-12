@@ -536,7 +536,10 @@ export function _purgeSmoothUser(tenantId, identity) {
 		const surrogateSuffix = '\u0000' + targetKey;
 		if (rec.pendingJoins?.delete(targetKey)) count++;
 		if (rec.entityPhase && !rec.authority.get(targetKey)) _releasePhase(rec, targetKey);
-		if (rec.sleeping?.delete(targetKey)) count++;
+		if (rec.sleeping?.delete(targetKey)) {
+			rec.cells?.sleepers?.delete(targetKey);
+			count++;
+		}
 		if (rec.pendingAcks?.delete(targetKey)) count++;
 		if (rec.drainHolds && rec.drainHolds.delete(targetKey)) {
 			count++;
@@ -952,6 +955,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					// Joins need simulation positions, while hit tests use the last
 					// published positions, potentially several ticks behind.
 					currentCells: new CellMembers(),
+					sleepers: cfg.interest.sleepKey ? new CellMembers() : null,
 					unplaced: new Set(),
 					previewTick: null,
 					entityCell: cfg.hitTest ? new CellMembers() : new Map(),
@@ -1963,6 +1967,7 @@ function _announceCellKeys(rec, topic, event, data) {
 function _smoothPublishCell(rec, topic, event, data, received = false, excludeWs = undefined, packCache = null) {
 	const cells = rec.cells;
 	const platform = rec.platform;
+	if (cells.sleepers && (received || rec.sleeping.size)) _recordCellSleepers(rec, topic, event, data, received);
 	const canPublishWire = Boolean(cells.codec && rec.caps.publishWire);
 	if (excludeWs != null && !canPublishWire) {
 		_smoothPublishCellExcluding(rec, topic, event, data, new Set([excludeWs]), received, packCache);
@@ -2388,6 +2393,72 @@ function _smoothCellUpdate(rec, key, state, t, packCache = null, position = unde
 	return p;
 }
 
+// Index the published position, which may lag the simulation. An edge
+// receives the full state and applies the same sleep policy locally.
+function _recordCellSleepers(rec, topic, event, data, received) {
+	const cell = topic.slice(rec.cells.prefix.length);
+	if (event === 'cell-batch') {
+		for (const item of data.entries) _recordCellSleeper(rec, cell, item, item.remove, received);
+	} else if (event === 'update' || event === 'remove') {
+		_recordCellSleeper(rec, cell, data, event === 'remove', received);
+	}
+}
+
+function _recordCellSleeper(rec, cell, item, remove, received) {
+	const { sleepers } = rec.cells;
+	if (remove) {
+		// A move's old-cell removal can follow the new-cell update.
+		if (received && sleepers.get(item.key) === cell) {
+			sleepers.delete(item.key);
+			rec.sleeping.delete(item.key);
+		}
+		return;
+	}
+	if (received) _smoothWakeOrChange(rec, item.key, item.data);
+	if (rec.sleeping.has(item.key)) sleepers.set(item.key, cell);
+}
+
+// Synchronous grants append to the current block. A camera change can
+// also append grants that were pending until the entire view was ready.
+function _sendNewCellSleepers(rec, tab, count) {
+	let retained = tab.subs.size - count;
+	for (const entry of tab.subs.values()) {
+		if (retained-- > 0) continue;
+		_sendCellSleepers(rec, tab, entry);
+		if (--count === 0) break;
+	}
+}
+
+// The transition already went to the old subscribers. Only the newly
+// admitted socket needs this copy. A full key needs no id announcement.
+function _sendCellSleepers(rec, tab, entry) {
+	const { cells, platform } = rec;
+	const cell = entry?.key ?? 'all';
+	const bucket = cells.sleepers.buckets.get(cell);
+	if (!bucket) return;
+	const { ws } = tab;
+	const topic = entry?.topic ?? cells.allTopic;
+	const t = wallEpoch();
+	for (const { key } of bucket) {
+		const marker = rec.sleeping.get(key);
+		if (!marker || key === tab.identity) continue;
+		const data = _smoothWireFrame(rec, 'update', { key, data: marker.state, t, fullT: true });
+		if (data === _SMOOTH_PACK_FAILED || rec.sleeping.get(key) !== marker) continue;
+		if (tab.closed || !tab.subs.has(cell) || _smoothClosedWs.has(ws) || _smoothTopics.get(rec.name) !== rec) return;
+		if (typeof ws.isSubscribed === 'function') {
+			try { if (!ws.isSubscribed(topic)) return; } catch { return; }
+		}
+		if (platform.smooth && rec.owned && !_smoothOwnerValid(rec)) return;
+		if (cells.codec && rec.caps.sendWire) {
+			if (!cells.registered && rec.caps.registerWireCodec) {
+				platform.registerWireCodec(cells.codec);
+				cells.registered = true;
+			}
+			platform.sendWire(ws, topic, 'update', data, cells.codec);
+		} else if (rec.caps.send) platform.send(ws, topic, 'update', data, { compress: false });
+	}
+}
+
 /** Publish an entity removal to its last-known cell and forget it. */
 function _smoothCellRemove(rec, key) {
 	const cells = rec.cells;
@@ -2395,6 +2466,7 @@ function _smoothCellRemove(rec, key) {
 	rec.pendingJoins.delete(key);
 	cells.unplaced.delete(key);
 	cells.currentCells.delete(key);
+	cells.sleepers?.delete(key);
 	const prev = cells.entityCell.get(key);
 	if (prev !== undefined) {
 		const prevEntry = cells.entityEntry.get(key);
@@ -2444,8 +2516,12 @@ function _setCellCenter(cells, tab, applied) {
 function _commitCellCenter(rec, placement, view, applied) {
 	const { tab, follow } = placement;
 	const { ws, identity } = tab;
+	// Committing trims old entries and appends the pending grants. Only
+	// the new suffix needs a first sight. Sync has its own scoped roster.
+	const added = rec.sleeping && tab.subs.size + tab.pending.size - placement.before;
 	if (_finishCellRequest(rec, placement, view === undefined || rec.views.get(ws)?.id === view)) {
 		_setCellCenter(rec.cells, tab, applied);
+		if (added && rec.sleeping.size) _sendNewCellSleepers(rec, tab, added);
 	} else if (follow && rec.registry.get(identity) === ws && !rec.cells.centers.has(identity)) {
 		_updateCellSubs(rec, identity, ws, follow.x, follow.y);
 	}
@@ -2546,7 +2622,7 @@ function _clearCellTabs(rec, reload = false) {
 
 // A follow commits each admitted cell independently. Sync and explicit camera
 // changes reserve the new grants until the caller can commit the entire view.
-function _settleCellGrant(rec, tab, key, grant, denial, error) {
+function _settleCellGrant(rec, tab, key, grant, denial, error, deferred = false) {
 	const { ws } = tab;
 	const { topic, entry, token } = grant;
 	if (tab.pending.get(key) !== grant) {
@@ -2572,8 +2648,11 @@ function _settleCellGrant(rec, tab, key, grant, denial, error) {
 		if (--request.waiting === 0 || error) request.resolve?.();
 	} else {
 		tab.pending.delete(key);
-		if (!error) tab.subs.set(key, entry);
-		else {
+		if (!error) {
+			tab.subs.set(key, entry);
+			// Immediate grants are covered by the placement's new suffix.
+			if (deferred && rec.sleeping?.size) _sendCellSleepers(rec, tab, entry);
+		} else {
 			tab.bounds.valid = false;
 			if (!denial) _unsubscribeCell(rec, ws, key, entry);
 		}
@@ -2589,7 +2668,7 @@ function _reserveCellGrant(rec, tab, request, key, entry, topic, token, result, 
 	} else if (token) _cancelGuardedSubscribe(ws, topic, token);
 	if (result && typeof result.then === 'function') {
 		Promise.resolve(result).then(
-			reason => _settleCellGrant(rec, tab, key, grant, reason),
+			reason => _settleCellGrant(rec, tab, key, grant, reason, undefined, true),
 			err => _settleCellGrant(rec, tab, key, grant, null, err || new LiveError('FORBIDDEN', 'Smooth cell subscribe denied'))
 		);
 	} else _settleCellGrant(rec, tab, key, grant, result, failure);
@@ -2729,9 +2808,10 @@ function _updateCellSubs(rec, identity, ws, x, y, tentative = false, globalOnly 
 		_cancelCellGrants(rec, tab);
 	}
 	const cur = tab.subs;
+	const before = cur.size;
 	const pending = tab.pending.size ? tab.pending : null;
 	const target = (!tentative && tab.bounds) || { ws, valid: true, wx0, wx1, wy0, wy1, kx0, kx1, ky0, ky1, direction: 0, run: 0 };
-	const request = tentative ? { tab, bounds: target, waiting: 0, before: cur.size } : null;
+	const request = tentative ? { tab, bounds: target, waiting: 0, before } : null;
 	if (request) tab.request = request;
 	else {
 		target.valid = true;
@@ -2790,7 +2870,9 @@ function _updateCellSubs(rec, identity, ws, x, y, tentative = false, globalOnly 
 	target.wy0 = wy0; target.wy1 = wy1;
 	target.kx0 = kx0; target.kx1 = kx1;
 	target.ky0 = ky0; target.ky1 = ky1;
+	const added = cur.size - before;
 	_trimCellBlock(rec, tab, ordered);
+	if (added && rec.sleeping?.size) _sendNewCellSleepers(rec, tab, added);
 	return true;
 }
 
@@ -3256,7 +3338,7 @@ function _smoothCompareEpoch(a, b) {
 }
 
 function _smoothDemote(rec) {
-	rec.sleeping?.clear();
+	_clearSmoothSleepers(rec);
 	rec.owned = false;
 	rec.ownerDeadline = 0;
 	rec.ownerGeneration++;
@@ -3310,7 +3392,7 @@ function _smoothAcceptEpoch(rec, epoch, owner) {
 		if (rec.ownerEpoch !== null && _smoothCompareEpoch(epoch, rec.ownerEpoch) > 0) _smoothDemote(rec);
 		rec.lastSeenEpoch = epoch;
 		rec.cells?.announced?.clear();
-		rec.sleeping?.clear();
+		_clearSmoothSleepers(rec);
 		rec.lastSeenOwner = owner ?? null;
 		rec.lastSeenSeq = -1;
 		rec.shadow.clear();
@@ -3382,7 +3464,8 @@ function _smoothPreV1Received(rec, owner) {
 	if (owner !== undefined && (rec.owned || rec.ownerLoading)) return null;
 	if (rec.lastSeenEpoch === null) rec.lastSeenEpoch = '1';
 	if (owner !== undefined && owner !== rec.lastSeenOwner) {
-		rec.sleeping?.clear();
+		// The first broadcast identifies the owner of the seeded roster.
+		if (rec.lastSeenOwner !== null) _clearSmoothSleepers(rec);
 		rec.lastSeenOwner = owner;
 		rec.lastSeenSeq = -1;
 	}
@@ -3660,7 +3743,7 @@ function _smoothAcquire(rec, cluster, restoring = false) {
 				return false;
 			}
 			if (!continuing) {
-				rec.sleeping?.clear();
+				_clearSmoothSleepers(rec);
 				rec.owned = false;
 				generation = ++rec.ownerGeneration;
 				operation.generation = generation;
@@ -3976,6 +4059,11 @@ function _resetPhases(rec) {
 	} else rec.pendingBuckets.clear();
 }
 
+function _clearSmoothSleepers(rec) {
+	rec.sleeping?.clear();
+	rec.cells?.sleepers?.clear();
+}
+
 // A stable sleep key represents equivalent wire state. The authority still
 // drains every command, and acknowledgements and events follow their own paths.
 function _smoothWakeOrChange(rec, key, state) {
@@ -3984,12 +4072,17 @@ function _smoothWakeOrChange(rec, key, state) {
 		token = rec.cfg.interest.sleepKey(state);
 		if (token?.then) Promise.resolve(token).catch(() => {});
 	} catch { token = null; }
+	const previous = rec.sleeping.get(key);
+	if (previous && previous.token === token) {
+		if (rec.cells) previous.state = state;
+		return false;
+	}
+	if (previous) rec.cells?.sleepers?.delete(key);
 	if (typeof token !== 'string' && !Number.isFinite(token)) {
-		rec.sleeping.delete(key);
+		if (previous) rec.sleeping.delete(key);
 		return true;
 	}
-	if (rec.sleeping.get(key)?.token === token) return false;
-	rec.sleeping.set(key, { token });
+	rec.sleeping.set(key, rec.cells ? { token, state } : { token });
 	return true;
 }
 
@@ -4811,6 +4904,20 @@ function _ensureSmoothCluster(smooth) {
 			if (!pending) return;
 			rec.pendingSync.delete(corr);
 			if (pending.timer !== null) clearTimer(pending.timer);
+			if (rec.cells?.sleepers && !rec.owned && Array.isArray(payload?.states)) {
+				// The owner sends its full roster. Seed off-screen sleepers too,
+				// before a later cell relay can replace or remove one.
+				for (const item of payload.states) {
+					if (accepted !== rec.lastSeenEpoch || rec.owned) break;
+					if (!item || typeof item.key !== 'string') continue;
+					const { key, state } = item;
+					_smoothWakeOrChange(rec, key, state);
+					if (!rec.sleeping.has(key)) continue;
+					const p = _smoothCellPosition(rec, state);
+					const entry = p && _cellEntryAt(rec.cells, p.x, p.y);
+					if (accepted === rec.lastSeenEpoch && !rec.owned) rec.cells.sleepers.set(key, entry?.key ?? 'all');
+				}
+			}
 			pending.resolve({ payload, epoch: accepted });
 		},
 		// Every instance: the owner relayed a broadcast. Drop older epochs and
