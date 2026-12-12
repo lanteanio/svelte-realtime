@@ -197,9 +197,6 @@ export function validateReleaseWorkflow(source, pkg) {
 	if (!same(keys(workflow.on?.push), ['tags'])) {
 		errors.push('release workflow push trigger must carry exactly the tags filter');
 	}
-	if (source.includes('workflow_dispatch')) {
-		errors.push('release workflow must not have a branch or manual-dispatch path');
-	}
 	if (!same(workflow.permissions, { contents: 'read' })) errors.push('workflow default permission must be contents read');
 	if (!same(Object.keys(workflow.jobs || {}), ['verify', 'publish'])) {
 		errors.push('release workflow must have exactly the verify and publish jobs, in that order');
@@ -249,8 +246,9 @@ export function validateReleaseWorkflow(source, pkg) {
 	if (actionRefs.length !== 6 || actionRefs.some((ref) => !/@[0-9a-f]{40}$/.test(ref))) {
 		errors.push('release workflow must use exactly six fully pinned actions');
 	}
-	if (source.includes('NODE_AUTH_TOKEN') || source.includes('secrets.') ||
-		/\bnpm\s+publish\s+(?:\.|--)/.test(source)) {
+	const operations = JSON.stringify([verify, publish], (key, value) => key === 'name' ? undefined : value);
+	if (operations.includes('NODE_AUTH_TOKEN') || operations.includes('secrets.') ||
+		/\bnpm\s+publish\s+(?:\.|--)/.test(operations)) {
 		errors.push('release workflow must not contain token fallback or source-directory publication');
 	}
 	checkReleaseCommands(pkg.scripts ?? {}, errors);

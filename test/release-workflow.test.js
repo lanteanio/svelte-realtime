@@ -42,7 +42,7 @@ describe('trusted release workflow', () => {
 		for (const job of ['verify', 'publish']) {
 			const source = changeSteps(job, steps => {
 				for (const step of steps) delete step.name;
-				steps[0].name = 'Fetch the package source';
+				steps[0].name = 'Confirm workflow_dispatch is disabled before npm publish --provenance';
 			});
 			expect(validateReleaseWorkflow(source, pkg)).toEqual([]);
 		}
