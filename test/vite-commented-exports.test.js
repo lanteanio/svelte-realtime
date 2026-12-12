@@ -68,6 +68,29 @@ describe('commented and quoted live exports', () => {
 		if (existsSync(testRoot)) rmSync(testRoot, { recursive: true, force: true });
 	});
 
+	it.each([
+		"export default live.stream('doc:current', () => 1);",
+		"export /* binding */ default live(() => 1); export const save = live(() => 2);",
+		"const read = live(() => 1); export { read as default };"
+	])('explains a missing default binding in SSR and client builds: %s', body => {
+		setup({ 'doc.js': body });
+		const { warns } = captureWarns(() => {
+			const plugin = createPlugin();
+			plugin.load('\0live:doc', { ssr: true });
+			plugin.load('\0live:doc', { ssr: false });
+		});
+		expect(warns.filter(w => w.includes('src/live/doc') && w.includes('default export') && w.includes('named export'))).toHaveLength(1);
+		expect(warns.some(w => w.includes('no live()'))).toBe(false);
+	});
+
+	it('ignores default declarations in text, comments and type-only exports', () => {
+		setup({ 'text.ts': `// export default live(() => 1);
+			export default interface Item { id: string }
+			export const read = live(() => 'export default');` });
+		const { warns } = captureWarns(() => createPlugin().load('\0live:text', { ssr: false }));
+		expect(warns.some(w => w.includes('default export'))).toBe(false);
+	});
+
 	it('get no client stub, SSR stub, registry entry or declaration; real exports do', () => {
 		setup({ 'mixed.js': source });
 		const plugin = createPlugin();

@@ -1,5 +1,6 @@
 // @ts-check
 import { parse } from '@babel/parser';
+import { _warnedExports } from './source-cache.js';
 import { _skipNonCode, _readStringLiteral, _hideNonCodeExports, _rememberScan, _locate } from './scanner.js';
 import { _validSegmentReVite } from './patterns.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
@@ -1577,13 +1578,13 @@ function _inlineObjectProperties(expression) {
 }
 
 /** @param {string} source */
-function _assertInlineHandlerTargets(source) {
+function _inspectExports(source) {
 	// Most live modules have none of these declarations. Parse only the
 	// ones that may need object members or typed callback boundaries.
-	if (!/\blive\s*\.\s*(?:binary|upload|room|multiplayer)\b/.test(source)) return;
+	if (!source.includes('default') && !/\blive\s*\.\s*(?:binary|upload|room|multiplayer)\b/.test(source)) return false;
 	let body;
 	try { body = parse(source, { sourceType: 'module', attachComment: false, plugins: ['typescript', 'decorators-legacy'] }).program.body; }
-	catch { return; } // The compiler or runtime owns syntax it cannot inspect.
+	catch { return false; } // The compiler or runtime owns syntax it cannot inspect.
 	/** @param {any} node @param {string} where */
 	const assertTarget = (node, where) => {
 		const target = _inlineLiveCallName(_unwrapInlineHandler(node));
@@ -1598,7 +1599,15 @@ function _assertInlineHandlerTargets(source) {
 			throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER, ' (' + where + ')'));
 		}
 	};
+	let hasDefault = false;
 	for (const statement of body) {
+		if (statement.type === 'ExportDefaultDeclaration' && statement.declaration.type !== 'TSInterfaceDeclaration') hasDefault = true;
+		if (statement.type === 'ExportNamedDeclaration' && statement.exportKind !== 'type') {
+			for (const spec of statement.specifiers) {
+				if (spec.type === 'ExportSpecifier' && spec.exportKind === 'type') continue;
+				if (spec.exported.type === 'Identifier' ? spec.exported.name === 'default' : spec.exported.value === 'default') hasDefault = true;
+			}
+		}
 		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
 		for (const { id, init } of statement.declaration.declarations) {
 			if (id.type !== 'Identifier') continue;
@@ -1616,6 +1625,7 @@ function _assertInlineHandlerTargets(source) {
 			}
 		}
 	}
+	return hasDefault;
 }
 
 // - Live source ---------------------------------------------------------------
@@ -1635,14 +1645,18 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  * warning.
  * @param {string} source
  * @param {string} [file]
- * @returns {{ scan: string, text: string, publicMarked: boolean }}
+ * @returns {{ scan: string, text: string, publicMarked: boolean, hasDefault: boolean }}
  */
 export function _liveSource(source, file) {
-	_assertInlineHandlerTargets(source);
+	const hasDefault = _inspectExports(source);
+	if (hasDefault && file && !_warnedExports.has('default\0' + file)) {
+		_warnedExports.add('default\0' + file);
+		console.warn(`[svelte-realtime] ${file} has a default export that is unavailable through $live. Use a named export such as export const feed = live.stream(...) and import { feed } instead.`);
+	}
 	const hidden = _hideNonCodeExports(source, file);
 	const { cuts, publicMarked } = _streamWrapperCuts(hidden);
 	const scan = _applyCuts(hidden, cuts);
 	const text = _applyCuts(source, cuts);
 	_rememberScan(text, scan);
-	return { scan, text, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(hidden) };
+	return { scan, text, hasDefault, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(hidden) };
 }

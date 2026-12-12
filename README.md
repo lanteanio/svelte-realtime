@@ -2895,7 +2895,7 @@ surface project both trace fields as `null`.
 `live.alarm` is "wake this room once at time T, even if nobody is connected." Declare a stream (or room) with an `alarm` handler, then arm it imperatively from inside the room's handlers with `ctx.setAlarm(at)`:
 <!-- doc-code: ambient names="live" -->
 ```js
-export default live.stream('doc:current', loadDoc, {
+export const currentDoc = live.stream('doc:current', loadDoc, {
   alarm: {
 	// Stable across an RPC/export rename; stage before the first rename.
 	id: 'document-archive',
@@ -2938,7 +2938,7 @@ Give every durable alarm a stable `alarm.id` before renaming its stream RPC path
 A durable alarm can fire late - a restart-recovered alarm arbitrarily so. Inside `onAlarm`, `ctx.alarm` says exactly how the fire happened: `{ at, firedAt, lateMs, recovered, generation, attempt, idempotencyKey }` - the deadline, execution time, lateness, recovery origin, and durable retry identity. An early timer waits until the wall clock reaches `at`. Each worker checks for wall-clock steps once a second while it has pending alarms and adjusts local timers, including timers installed while the clock was set back. If the clock moves back below `at` during a durable claim, `firedAt` uses the time when the worker observed the alarm was due. In-memory alarms use null generation/key and attempt one; durable attempts share the key described in the [store contract](docs/durable-alarms.md). For handlers where a late fire would be wrong rather than merely delayed (an auction close, a game round end), declare a misfire threshold and stale fires are skipped declaratively - the alarm is consumed, never run:
 <!-- doc-code: ambient names="live" -->
 ```js
-export default live.stream('auction:current', loadAuction, {
+export const currentAuction = live.stream('auction:current', loadAuction, {
   alarm: {
 	id: 'auction-close',
     onAlarm: async (ctx) => {

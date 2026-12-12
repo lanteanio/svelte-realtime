@@ -1401,7 +1401,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "24878171e2da1b3ac0855797533781909a14480bfad6ae5007d5dc9ee7c68cd6",
+			"fingerprint": "9ce495a24711308f9ca38e0aa4bd9e3643547762ece27e92242b2e9678653cef",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Per-room alarms",
@@ -1421,7 +1421,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "d78f7eb931a266a5c9fb98853f6d6953f206a9dce763f14db14472e021d26fa8",
+			"fingerprint": "7308f453cece9cdb005c6d8a7fa392bc97972e92fbeb681665ff0a5b7c769ca9",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Per-room alarms",

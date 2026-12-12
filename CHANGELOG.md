@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The Vite plugin now identifies default exports in live modules during SSR and client builds and shows how to use a named export and import. The per-room alarm examples use named streams.
 - Server error handlers receive the registered export path for failed effects and derived recomputations in an optional third argument. Existing two-argument handlers continue to work.
 - Vite dev and preview no longer warn about a deprecated alias resolver for the bare `svelte-realtime` import. The plugin preserves application aliases and the shared server registry.
 - `live.validated` now types server handlers with the Standard Schema output and accepts raw schema input at the RPC boundary. Check explicit handler annotations against the parsed value and pass untransformed arguments when calling the RPC.

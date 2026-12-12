@@ -15,7 +15,7 @@ import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE,
  */
 export function _generateClientStubs(filePath, modulePath, dir, reconcileIntervalMs) {
 	// Declarations are found in `scan` and read from `source` (see _liveSource).
-	const { scan, text: source, publicMarked } = _liveSource(_readCached(filePath), `${dir}/${modulePath}`);
+	const { scan, text: source, publicMarked, hasDefault } = _liveSource(_readCached(filePath), `${dir}/${modulePath}`);
 
 	/** @type {string[]} */
 	const lines = [];
@@ -541,7 +541,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	// Warn about exports with non-path-safe names
 	_warnUnsafeExports(scan, `${dir}/${modulePath}`, exportedNames);
 
-	if (exportedNames.size === 0 && !hasGuard) {
+	if (exportedNames.size === 0 && !hasGuard && !hasDefault) {
 		// Only warn "no live exports" if the file truly has none --
 		// don't emit this when exports exist but were skipped due to invalid names
 		// (those already got their own warning from _warnUnsafeExports).
