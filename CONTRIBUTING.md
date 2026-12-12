@@ -45,16 +45,14 @@ stop/start, isolation and cleanup checks remain required. Local application and
 cleanup servers continue using loopback. This option configures test services
 only and does not change an application endpoint or waive a failing check.
 
-The [runtime and peer matrix](docs/ci-support.md) is generated from
+The [runtime and peer matrix](docs/ci-support.md) is described in
 `docs/ci-support.v1.json` and checked by `npm run check:ci-support`. Linux runs
 the exact Node baseline plus the newest patch of each maintained Node major,
 including native, browser, lifecycle and recovery suites on every leg.
 Dev pushes, nightly schedules and explicit dispatches cover each compatible Svelte/Kit/Vite major
 combination with each package separately at its floor and latest version on
 every maintained Node major. Each consumer records its target and resolved versions.
-When changing supported ranges, update the lifecycle table and compatible
-combinations, then run `node scripts/check-ci-support.js --write`. An expired
-table or missing CI leg fails the check. Legacy Vite 5 coverage preserves the
+When changing supported ranges, update the supported runtimes and peer combinations in the JSON file. Run `npm run check:ci-support` to check the jobs against that matrix. Legacy Vite 5 coverage preserves the
 Svelte 4 compatibility promise; it is not upstream security support.
 
 DevTools and generated counter browser checks share 320x568, 768x1024, and
@@ -95,9 +93,8 @@ Record published artifact identities and routing events as described in
 Keep dependency changes and their root or fixture lockfiles together. Use npm to
 update lockfiles, review the resolved diff, and do not hand-edit generated lock data.
 
-Generated error and onboarding references declare their generator in their
-headers. Run `npm run generate:errors` or the documented onboarding generator,
-then review the generated diff. Update simulation goldens only for an intentional
+Run `npm run generate:errors` when adding a public diagnostic. Keep the
+[first-run guide](docs/first-run.md) in sync with the CLI. Update simulation goldens only for an intentional
 behavior change, recording the seed and rationale. Never bless a failing result
 just to make a check green.
 
@@ -314,11 +311,9 @@ requests, including GitHub heading slugs, duplicate headings, compatibility
 anchors, exact-case paths, tracked targets and files available in the npm package.
 Use a relative link for a packaged file. For repository-only source, use its
 GitHub `blob/dev` route; new source and its link must be staged together. Stable
-`blob/main` links use the committed `docs/main-source-tree.v1.json` snapshot.
-After a stable promotion, fetch the new main ref and run
-`node scripts/check-links.js --write-main-tree`, then review that diff. A main
-commit that changes no path and no Markdown heading, such as a lockfile update,
-leaves the snapshot valid.
+`blob/main` links use the staged tree on main. Elsewhere the checker reads
+`origin/main` or local `main` when available. Fetch the stable ref to check
+these links in a checkout without it.
 
 `npm run check:links:external` performs bounded HTTP requests and reports redirects,
 hard errors and HTML titles/headings that indicate a soft 404. Its read-only CI
@@ -371,38 +366,9 @@ homepage and display width. It snapshots the image previously served at
 `https://svelte-realtime.dev/svelte_orange.png`. Review replacements as local
 asset changes so a remote update cannot silently change a released README.
 
-## README entry ownership and size
+## Editing documentation
 
-[docs/documentation.v1.json](docs/documentation.v1.json) owns the eight ordered
-reader paths: package identity, first success and compatibility stay in README;
-tutorial, how-to, reference, explanation and operations route to the owned site.
-`npm run generate:documentation` renders the routing table from that manifest,
-the topic index from the README headings and `docs/package-exports.md` from the
-package exports, and resizes the README limit. It does not touch the
-compatibility blocks; `node scripts/check-compatibility.js` owns them.
-
-The Quick start command, version table and install commands are generated from
-the installed adapter's `docs/compatibility.v1.csv`; refresh them with
-`node scripts/check-compatibility.js --write`. The table also names adapter
-releases that documented features need beyond the current tuple: any release
-newer than the tuple written next to the package name (`svelte-adapter-uws >= X`,
-`@X`, `^X`, `vX` or a bare `X`) in the README, `MIGRATION.md` or `docs/*.md`. The check requires the scaffolder tuple in
-`src/cli-utils.js`, `docs/first-run.md`, the package floors, `engines.node`, the
-README's native Node floor and the stated floors in `docs/0.6-upgrade.md` to
-match the manifest's current row, and refuses ecosystem install commands, pins,
-dist-tags or uWebSockets.js sources in the README outside the generated blocks.
-With `--release` it also requires the package version to be the declared
-realtime release and no documented feature to need a newer adapter.
-The documentation generator automatically tightens the README size allowance when content shrinks.
-After changing generated commands, run `npm run generate:examples` to refresh their
-code-fence inventory.
-
-`entryBudgetLines` caps the line where the routing block ends.
-`readmeMaxLines` independently caps the entire README and is pinned at the current
-length. Adding one line fails the size gate. Move extended content into package
-docs or the owning site as content grows. An intentional increase requires
-`npm run generate:documentation -- --accept-readme-growth`; this adds an explicit
-`readmeGrowth` record against the committed limit for review. Raising the README and
-its limit together without that record fails, including after an unrelated commit.
-Keep committed growth records intact. The manifest routes readers; it does not claim
-that the site's information architecture is complete.
+Keep the README quick start and topic index useful for newcomers. Update the
+[package exports](docs/package-exports.md) when adding public import paths.
+The documentation site lives in the separate `svelte-realtime-docs` repository.
+Run `npm run verify:docs` to check links, compatibility and runnable examples.
