@@ -252,8 +252,8 @@ The `ctx` object passed to every server function contains:
 | `ctx.connectionId` | Stable WebSocket connection id (`undefined` for direct HTTP/SSR work) |
 | `ctx.requestId` | Per-operation correlation id; a bounded RPC envelope id on WebSocket or the per-request adapter id for HTTP/SSR |
 | `ctx.abortSignal` | This call's `AbortSignal`: fires within 250 ms after its budget (the function's `timeout`, else 30 s, on both ends) or when its connection closes, never after the call settled; pass it to `fetch` or a database driver. See [RPC admission](docs/rpc-admission.md) |
-| `ctx.throttle` | `(topic, event, data, ms)` (alias of `ctx.publishThrottled`) - publish at most once per `ms` ms, unsequenced (`{ seq: false }`); applies tenant scoping and `piiRedact` and bypasses `replay`, `transform`, `coalesceBy`, `invalidateOn`, and `staleAfterMs` (do not feed `replay: true` streams through it) |
-| `ctx.debounce` | `(topic, event, data, ms)` (alias of `ctx.publishDebounced`) - publish after `ms` ms of silence, unsequenced (`{ seq: false }`); applies tenant scoping and `piiRedact` and bypasses `replay`, `transform`, `coalesceBy`, `invalidateOn`, and `staleAfterMs` (do not feed `replay: true` streams through it) |
+| `ctx.publishThrottled` | `(topic, event, data, ms)` (deprecated alias `ctx.throttle`) - send the first value immediately and the last pending value after `ms` milliseconds. Delivery is unsequenced (`{ seq: false }`), applies tenant scoping and `piiRedact` and bypasses `replay`, `transform`, `coalesceBy`, `invalidateOn`, and `staleAfterMs` (do not feed `replay: true` streams through it) |
+| `ctx.publishDebounced` | `(topic, event, data, ms)` (deprecated alias `ctx.debounce`) - send after `ms` milliseconds of silence. Delivery is unsequenced (`{ seq: false }`), applies tenant scoping and `piiRedact` and bypasses `replay`, `transform`, `coalesceBy`, `invalidateOn`, and `staleAfterMs` (do not feed `replay: true` streams through it) |
 | `ctx.signal` | `(userId, event, data)` - point-to-point message (upload handlers use `ctx.abortSignal` for cancellation; their legacy `ctx.signal` is a deprecated cancellation alias - see [Streaming uploads](#streaming-uploads)) |
 | `ctx.batch` / `ctx.publishBatched` | `ctx.batch(messages)` publishes a list; `ctx.publishBatched(messages, { compress: true })` requests native wire batching. Both accept arrays/iterables of logical topics in tenant scope, honor all stream declarations (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`), and refuse non-iterables with `TypeError`. |
 
@@ -1886,21 +1886,21 @@ Work with no subscriber identity (cron jobs, effects, aggregates, static derived
 
 ## Throttle and debounce
 
-Use `ctx.throttle()` and `ctx.debounce()` inside any `live()` function to rate-limit publishes.
+Use `ctx.publishThrottled()` and `ctx.publishDebounced()` to limit outgoing updates. The handler still runs for every request.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const updatePosition = live(async (ctx, x, y) => {
-  // Throttle: publishes immediately, then at most once per 50ms (trailing edge guaranteed)
-  ctx.throttle('cursors', 'update', { key: ctx.user.id, x, y }, 50);
+  // Send the first position immediately and the latest pending position after 50 ms.
+  ctx.publishThrottled('cursors', 'update', { key: ctx.user.id, x, y }, 50);
 });
 
 export const saveSearch = live(async (ctx, query) => {
-  // Debounce: waits for 300ms of silence before publishing
-  ctx.debounce('search:' + ctx.user.id, 'set', { query }, 300);
+  // Wait for 300 ms of silence before publishing.
+  ctx.publishDebounced('search:' + ctx.user.id, 'set', { query }, 300);
 });
 ```
 
-`ctx.throttle` publishes the first call immediately, stores subsequent calls, and sends the last value when the interval expires (trailing edge). `ctx.debounce` resets the timer on each call and only publishes after silence.
+Each timer groups calls by topic, event and optional `data.key`. `ctx.publishThrottled` sends the first value immediately and the latest pending value at the end of the interval. `ctx.publishDebounced` restarts the timer on each call and sends the latest value after silence.
 
 ---
 
@@ -4966,7 +4966,7 @@ Per-function rate limiting (`live.rateLimit()`) tracks sliding-window buckets in
 
 ### Throttle/debounce timers (5,000)
 
-Active per-key throttle and debounce entries (`ctx.throttle()` / `ctx.debounce()`). At capacity, new entries bypass the timer and publish immediately so data is never silently dropped.
+Active per-key throttle and debounce entries (`ctx.publishThrottled()` / `ctx.publishDebounced()`). At capacity, new entries bypass the timer and publish immediately so data is never silently dropped.
 
 ### MAX_PRESENCE_REF (1,000,000)
 

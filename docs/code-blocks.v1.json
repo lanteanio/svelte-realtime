@@ -942,7 +942,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "a6dde120d7aad03d1164e6fc3f45d5890c21b58b85c2cf8064e3ba9ebc1f1468",
+			"fingerprint": "2c754f8438e50cea6d2a8337b6b9ff8f89a441c23defa5236f3c1f2d16bf40d2",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Throttle and debounce",
