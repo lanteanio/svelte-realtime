@@ -276,23 +276,29 @@ function _connectionTenant(ws) {
 	catch { return undefined; }
 }
 
+// These protocols put their type prefix before the tenant-scoped name.
+/** @internal Protocol prefixes that precede the tenant segment. */
+export const _scopedFrameworkPrefixes = Object.freeze(['__crdt:', '__smooth:', '__smoothcell:']);
+
 /**
  * Scope a requested wire topic to the connection. A tenant-scoped topic of the
  * connection's own tenant yields its logical topic; one of another tenant, or
  * any tenant-scoped topic of an untenanted connection, is refused. Any other
  * topic is returned as is.
- * @param {any} ws
  * @param {string} topic
- * @param {string | null | undefined} [tenantId] - the connection's tenant, when already resolved
+ * @param {string | null | undefined} tenantId - the resolved connection tenant
  * @returns {{ denial: string } | { denial: null, logical: string, tenantId: string | null }}
  */
-function _scopeTopic(ws, topic, tenantId = _connectionTenant(ws)) {
+function _scopeTopic(topic, tenantId) {
 	if (tenantId === undefined) return { denial: 'FORBIDDEN' };
-	if (typeof topic === 'string' && topic.startsWith(_TENANT_TOPIC_NS)) {
+	const prefix = typeof topic === 'string' && topic.startsWith('__')
+		? _scopedFrameworkPrefixes.find(prefix => topic.startsWith(prefix)) ?? ''
+		: '';
+	if (typeof topic === 'string' && topic.startsWith(_TENANT_TOPIC_NS, prefix.length)) {
 		if (tenantId === null) return { denial: 'FORBIDDEN' };
 		const own = _TENANT_TOPIC_NS + tenantId + '/';
-		if (!topic.startsWith(own)) return { denial: 'FORBIDDEN' };
-		return { denial: null, logical: topic.slice(own.length), tenantId };
+		if (!topic.startsWith(own, prefix.length)) return { denial: 'FORBIDDEN' };
+		return { denial: null, logical: prefix + topic.slice(prefix.length + own.length), tenantId };
 	}
 	return { denial: null, logical: topic, tenantId };
 }
@@ -306,7 +312,7 @@ function _scopeTopic(ws, topic, tenantId = _connectionTenant(ws)) {
  * @returns {string | null}
  */
 export function _scopeSubscribe(ws, topic) {
-	const scoped = _scopeTopic(ws, topic);
+	const scoped = _scopeTopic(topic, _connectionTenant(ws));
 	if (scoped.denial !== null) return scoped.denial;
 	_markGuarded(ws, topic);
 	return null;
@@ -377,7 +383,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		if (armStatus === 0) return 'FORBIDDEN';
 		_noteSubscribeArm(ws, armStatus);
 		if (_isUngrantedPreArmSubscribe(ws, topic)) return 'FORBIDDEN';
-		const scoped = _scopeTopic(ws, topic);
+		const scoped = _scopeTopic(topic, _connectionTenant(ws));
 		if (scoped.denial !== null) return scoped.denial;
 		const captured = _capturePendingAdapterSubscribe(ws, topic);
 		if (appSubscribe) {
@@ -422,7 +428,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		let tenantId = null;
 		for (const topic of topics) {
 			if (_isUngrantedPreArmSubscribe(ws, topic)) { result[topic] = 'FORBIDDEN'; continue; }
-			const scoped = _scopeTopic(ws, topic, connectionTenant);
+			const scoped = _scopeTopic(topic, connectionTenant);
 			if (scoped.denial !== null) { result[topic] = scoped.denial; continue; }
 			tenantId = scoped.tenantId;
 			logicals.push(scoped.logical);

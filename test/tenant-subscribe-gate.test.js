@@ -75,6 +75,28 @@ describe('subscribe hooks from realtime()', () => {
 		expect(gate.mock.calls[1][2]).toEqual({ platform: ctx.platform, tenantId: 'acme', wireTopic: '@t/acme/audit:acme' });
 	});
 
+	it('keeps document, smooth and cell topics logical for tenant gates', async () => {
+		const single = vi.fn(() => true);
+		const batch = vi.fn((_ws, topics) => Object.fromEntries(topics.map(topic => [topic, 'PAUSED'])));
+		const hooks = realtime({ tenant: user => user.org, subscribe: single, subscribeBatch: batch });
+		const ws = mockWs({ org: 'acme' });
+		const entries = [
+			['__crdt:@t/acme/board', '__crdt:board'],
+			['__smooth:@t/acme/arena', '__smooth:arena'],
+			['__smoothcell:@t/acme/arena#3,-2', '__smoothcell:arena#3,-2'],
+			['__smooth:public', '__smooth:public'],
+			['notice:@t/acme/board', 'notice:@t/acme/board']
+		];
+		for (const [wireTopic, logical] of entries) {
+			expect(await hooks.subscribe(ws, wireTopic, ctx)).toBe(true);
+			expect(single).toHaveBeenLastCalledWith(ws, logical, { ...ctx, tenantId: 'acme', wireTopic });
+		}
+		const wires = entries.map(([wire]) => wire);
+		const decisions = await hooks.subscribeBatch(ws, wires, ctx);
+		expect(batch).toHaveBeenCalledWith(ws, entries.map(([, logical]) => logical), { ...ctx, tenantId: 'acme', wireTopics: wires });
+		expect({ ...decisions }).toEqual(Object.fromEntries(wires.map(wire => [wire, 'PAUSED'])));
+	});
+
 	it('passes a bare topic of a tenanted connection through with its tenant on ctx', async () => {
 		const gate = vi.fn(() => true);
 		const hooks = realtime({ tenant: (user) => user.org ?? null, subscribe: gate });

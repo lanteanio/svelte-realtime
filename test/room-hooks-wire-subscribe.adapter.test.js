@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { mockContractPlatform } from './helpers/mock-platform.js';
+import { _scopedFrameworkPrefixes } from '../src/server/subscribe-gate.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, what) {
@@ -99,6 +100,39 @@ async function connect(user) {
 		}
 	};
 }
+
+describe('tenant isolation of framework subscriptions', () => {
+	it.each([false, true])('returns the scoped admission result over a live connection (batch=%s)', async batch => {
+		const seen = [];
+		const hooks = api.realtime({
+			tenant: user => user.org ?? null,
+			...(batch ? { subscribeBatch(_ws, topics) { seen.push(...topics); return {}; } }
+				: { subscribe(_ws, topic) { seen.push(topic); return true; } })
+		});
+		// Use a server subscription. A raw wire request could be refused
+		// independently of tenant scoping by the adapter's grant check.
+		api.__register('collab/join', api.live(async (ctx, topic) => {
+			const refusal = await ctx.platform.subscribe(ctx.ws, topic);
+			if (refusal) throw new api.LiveError(refusal, 'Subscription refused');
+			return ctx.ws.isSubscribed(topic);
+		}), 'collab');
+		await start(hooks);
+		const tenant = await connect({ id: 'alice', org: 'acme' });
+		const unscoped = await connect({ id: 'bob' });
+		expect(_scopedFrameworkPrefixes).toEqual(expect.arrayContaining(['__crdt:', '__smooth:', '__smoothcell:']));
+		for (const prefix of _scopedFrameworkPrefixes) {
+			const suffix = prefix === '__smoothcell:' ? 'arena#3,-2' : 'arena';
+			const own = prefix + '@t/acme/' + suffix;
+			const other = prefix + '@t/globex/' + suffix;
+			seen.length = 0;
+			expect(await tenant.call('collab/join', [other])).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			expect(await unscoped.call('collab/join', [own])).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+			expect(seen).toEqual([]);
+			expect(await tenant.call('collab/join', [own])).toMatchObject({ ok: true, data: true });
+			expect(seen).toEqual([prefix + suffix]);
+		}
+	});
+});
 
 /** A raw subscriber must not receive what a member's action publishes. */
 async function leaks(intruder) {
