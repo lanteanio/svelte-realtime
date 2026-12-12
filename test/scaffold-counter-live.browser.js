@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { chromium } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { createServer } from 'vite';
@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import svelteRealtime from '../src/vite.js';
+import { _generateClientStubs } from '../src/vite/codegen-client.js';
 import { browserViewports } from './browser-viewports.js';
 
 // The scaffolder's own counter module and page, compiled by the real Vite plugin
@@ -31,7 +32,8 @@ beforeAll(async () => {
 	vite = await createServer({
 		configFile: false, logLevel: 'silent',
 		root: fileURLToPath(new URL('..', import.meta.url)),
-		server: { host: '127.0.0.1', port: 0 },
+		// The generated inputs stay fixed. Avoid watching the entire checkout during SSR startup.
+		server: { host: '127.0.0.1', port: 0, watch: null },
 		resolve: { alias: [
 			{ find: /^svelte-realtime\/server$/, replacement: source('server.js') },
 			{ find: /^svelte-realtime\/client$/, replacement: source('client.js') }
@@ -81,6 +83,16 @@ afterAll(async () => {
 	await vite?.close();
 	await adapter?.close();
 	if (liveDir) rmSync(liveDir, { recursive: true, force: true });
+});
+
+it('declares public counter access when generating the client module', () => {
+	const warn = vi.spyOn(console, 'warn');
+	try {
+		_generateClientStubs(join(liveDir, 'counter.ts'), 'counter', 'src/live');
+		expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('no _guard'));
+	} finally {
+		warn.mockRestore();
+	}
 });
 
 const countOf = (target) => target.waitForFunction(() => {

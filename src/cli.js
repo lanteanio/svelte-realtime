@@ -207,7 +207,9 @@ if (template !== 'demo') {
 
 		writeFileSync(
 			join(dest, 'src', 'live', 'counter.ts'),
-			`import { live } from 'svelte-realtime/server';
+			`// Everyone connected to this example can read and increment the shared count.
+// realtime-allow-public
+import { live } from 'svelte-realtime/server';
 
 let count = 0;
 

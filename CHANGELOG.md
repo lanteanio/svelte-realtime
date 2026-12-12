@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The example scaffold declares its shared counter public, so it starts without the missing-guard warning. The authentication reminder still applies.
 - Import `DocView` from `svelte-realtime/doc` at runtime to check document handles and containers with `instanceof`. Obtain concrete views from a mounted document.
 - Call `ctx.publish(event, data)` in typed room and multiplayer actions. The new `RoomActionContext` reflects the room topic supplied by the server.
 - Fix misspelled `merge` values before starting the server. Streams, channels, derived streams, rooms and multiplayer rooms now reject unknown strategies at declaration. Derived streams using `crud` send recomputed rows as a `refreshed` snapshot, including an empty array after the last row disappears.
