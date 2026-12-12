@@ -38,7 +38,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
-- Smooth groups ordered changes per cell and shares compact room entity keys with compatible adapters. Upgrade clients before servers when deploying the new wire format.
+- Smooth groups ordered changes per cell and shares compact room entity keys with compatible adapters. Deploy matching versions on clients and servers.
 - Joined local Smooth commands can run synchronously. Guarded, queued and delegated commands continue through normal RPC handling.
 - Generated document clients send binary updates when the adapter supports them. RPC middleware and `beforeExecute` receive a `Uint8Array` for binary document updates and a number array for JSON updates. Sync vectors and cluster relay keep their array format.
 - Degradation and recovery notices use `messageKey` and `messageParams`. Replace `bannerCopy` with a code and render the message and fallback in your application. Clients discard legacy display text while preserving the outage and recovery signals.
