@@ -31,6 +31,9 @@ function installedPreflight(fixture) {
 
 export function checkScaffoldBuild({ fixture = defaultFixture, run = spawnSync, log = console.log } = {}) {
 	fixture = resolve(fixture);
+	if (!existsSync(join(fixture, 'node_modules'))) {
+		throw new Error('Install fixture dependencies first: npm ci --prefix test/fixture');
+	}
 	const config = join(fixture, '.scaffold-build-' + process.pid + '.mjs');
 	const output = join(fixture, 'build');
 	const entry = join(output, 'index.js');

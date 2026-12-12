@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { spawnSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkScaffoldBuild } from '../scripts/check-scaffold-build.js';
@@ -12,6 +12,16 @@ afterEach(() => {
 	}
 });
 
+it('names the missing fixture install before starting a command', () => {
+	const fixture = mkdtempSync(join(import.meta.dirname, '.scaffold-prerequisite-'));
+	fixtures.push(fixture);
+	const commands = [];
+	expect(() => checkScaffoldBuild({ fixture, run(file) { commands.push(file); } }))
+		.toThrow('Install fixture dependencies first: npm ci --prefix test/fixture');
+	expect(commands).toEqual([]);
+	expect(existsSync(join(fixture, 'build'))).toBe(false);
+});
+
 it.each([
 	['Node below the supported floor', { nodeVersion: '20.0.0' }, /node.*requires/i],
 	['older glibc', { platform: 'linux', arch: 'x64', libc: { name: 'glibc', version: '2.37' } }, /glibc.*2\.38/i],
@@ -20,6 +30,7 @@ it.each([
 ])('stops before building on %s using the installed adapter preflight', (_name, profile, expected) => {
 	const fixture = mkdtempSync(join(import.meta.dirname, '.scaffold-prerequisite-'));
 	fixtures.push(fixture);
+	mkdirSync(join(fixture, 'node_modules'));
 	writeFileSync(join(fixture, 'package.json'), '{"private":true,"type":"module"}');
 	const logs = [], commands = [];
 	expect(() => checkScaffoldBuild({ fixture, log: line => logs.push(line), run(file, args, options) {

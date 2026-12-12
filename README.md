@@ -5544,7 +5544,7 @@ See [bench/rpc.mjs](https://github.com/lanteanio/svelte-realtime/blob/dev/bench/
 
 ---
 
-You can also run the package's own tests:
+To run the package's own tests from a fresh clone, install both the root dependencies (`npm ci`) and the scaffold fixture (`npm ci --prefix test/fixture`) first.
 
 ```bash
 npm test

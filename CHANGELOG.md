@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Scaffold verification now names the fixture install command when dependencies are missing.
 - The scaffolder reports unknown options and lists the supported flags before creating any files.
 - Client timeout errors show milliseconds below one second and preserve fractional seconds for longer budgets. A multi-call batch can time out after 90 seconds without being mistaken for device sleep.
 - Invalid arguments to `live`, `live.stream`, `live.breaker` and the test environment's `register` now identify the argument and its expected form.

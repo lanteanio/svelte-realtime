@@ -9,8 +9,17 @@ form. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md
 
 Use npm and a Node version from the [CI runtime matrix](docs/ci-support.md).
 Vitest 5 requires Node `^22.12.0 || ^24.0.0 || >=26.0.0`.
-Clone the repository, run `npm ci`, and run
-`npm run check`. The package ships source directly; there is no root build step.
+From the root of a fresh clone, install both dependency trees and run the checks.
+
+```bash
+npm ci
+npm ci --prefix test/fixture
+npm run check
+```
+
+The package ships source directly. The checks build the scaffold in
+`test/fixture`, so `npm test`, `verify:fast`, `verify:unit` and `verify:pr`
+also need the fixture install.
 `npm test` runs the checks first, then the unit suite.
 `npm run check:publish` packs the package and checks every public export with
 publint and Are The Types Wrong in ESM-only mode. CommonJS and legacy Node 10
@@ -20,8 +29,8 @@ use `npx vitest run test/<name>.test.js`; the focused command does not replace
 execution policy blocks the PowerShell shims.
 
 The browser suites require `npx playwright install chromium`. DevTools uses
-`npm run test:devtools`. Application E2E tests use `npm ci --prefix test/fixture`
-then `npm run test:e2e`. The fixture starts its own development and production
+`npm run test:devtools`. Run `npm run test:e2e` for application E2E tests.
+The installed fixture starts its own development and production
 servers. Tests that use the native adapter require a supported uWebSockets.js
 binary. State your Node version, OS, architecture, addon availability, exact
 commands and omitted checks in the pull request; a skipped native test is not
@@ -263,7 +272,7 @@ first dependency and browser downloads take longer. CI uses the same scripts.
 
 `verify:pr` composes unit (including pretest), deterministic simulation/fuzz and
 DevTools and scaffold browser checks. `verify:full` adds application E2E and all chaos tests.
-Install fixture dependencies and Chromium as above before browser or full lanes.
+Complete local setup above and install Chromium before browser or full lanes.
 Chaos additionally needs a working Docker daemon (`docker info`) for Redis.
 Each invocation owns a UUID context and fixture under the OS temporary directory,
 a separate Compose project and Redis container, and results under
