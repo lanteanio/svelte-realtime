@@ -3725,6 +3725,11 @@ export namespace live {
 	): T;
 }
 
+/** An action publishes directly to its room's data stream. */
+export type RoomActionContext<UserData = RegisteredUser> = Omit<LiveContext<UserData>, 'publish'> & {
+	publish(event: string, data?: unknown): ReturnType<LiveContext<UserData>['publish']>;
+};
+
 /**
  * Room configuration for `live.room()`.
  */
@@ -3744,7 +3749,7 @@ export interface RoomConfig {
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };
 	/** Room-scoped RPC actions. */
-	actions?: Record<string, (ctx: LiveContext, ...args: any[]) => any>;
+	actions?: Record<string, (ctx: RoomActionContext, ...args: any[]) => any>;
 	/** Guard function run before data access and actions. */
 	guard?: (ctx: LiveContext, ...args: any[]) => void | Promise<void>;
 	/** Called when a user joins the room. */
@@ -3914,7 +3919,7 @@ export interface MultiplayerConfig {
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
 	cursors?: boolean | { throttle?: number };
 	/** Room-scoped RPC actions on the data stream. */
-	actions?: Record<string, (ctx: LiveContext, ...args: any[]) => any>;
+	actions?: Record<string, (ctx: RoomActionContext, ...args: any[]) => any>;
 	/** Guard run before data access and actions. */
 	guard?: (ctx: LiveContext, ...args: any[]) => void | Promise<void>;
 	/** Called when a user joins. */

@@ -25,6 +25,29 @@ live.channel('rows', { merge: 'lates' });
 // @ts-expect-error unknown stream strategy
 live.stream('rows', async () => [], { merge: 'crdu' });
 
+const card = { id: 1, title: 'news' };
+live.room({ ...roomOptions, actions: {
+	add(ctx) {
+		const accepted: boolean = ctx.publish('created', card);
+		// @ts-expect-error the room supplies its own topic
+		ctx.publish('other', 'created', card);
+		return accepted;
+	},
+	typed(ctx: import('../src/server.js').LiveContext) { return ctx.user; }
+} });
+live.multiplayer({ ...roomOptions, actions: {
+	edit(ctx) {
+		ctx.publish('updated', card);
+		// @ts-expect-error an event name must be a string
+		ctx.publish(2, card);
+	}
+} });
+live(ctx => {
+	ctx.publish('other', 'created', card);
+	// @ts-expect-error normal handlers need a topic and event name
+	ctx.publish('created', card);
+});
+
 declare const coordinator: SmoothCluster;
 declare const handlers: SmoothClusterHandlers;
 const lease: SmoothOwnershipLease = { epoch: '9007199254740993', leaseMs: 10000 };

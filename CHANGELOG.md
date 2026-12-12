@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Call `ctx.publish(event, data)` in typed room and multiplayer actions. The new `RoomActionContext` reflects the room topic supplied by the server.
 - Fix misspelled `merge` values before starting the server. Streams, channels, derived streams, rooms and multiplayer rooms now reject unknown strategies at declaration so live updates cannot silently disappear.
 - `live.rateLimit` rejects unknown options and invalid rules at declaration. Both per-handler and registry rules require positive finite numbers for `points` and `window` (milliseconds).
 - Scaffold verification now names the fixture install command when dependencies are missing.

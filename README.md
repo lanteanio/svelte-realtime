@@ -3573,7 +3573,7 @@ Two frame markers join `0x00` (binary RPC) and `0x7B` (JSON RPC) on the existing
 
 ## Rooms
 
-Bundle data, presence, cursors, and scoped actions into a single declaration.
+Bundle data, presence, cursors, and scoped actions into a single declaration. In room and multiplayer actions, `ctx.publish(event, data)` sends to the current room. Use `RoomActionContext` from `svelte-realtime/server` when typing an action separately.
 <!-- doc-code: ambient names="LiveError" -->
 ```js
 // src/live/collab.js
