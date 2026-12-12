@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Busy streams compact compatible updates while waiting for a subscribe answer. If recovery exhausts three retries, the stream reports `OVERLOADED` and retains its last accepted state.
 - In a multi-worker runtime a refused `ctx.publish` now throws during the call so the handler can catch it and the worker stays alive. The adapter still decides which sequences it accepts. Use `ctx.publishBatched` to group updates explicitly.
 - Guard-based circuit breakers keep caller refusals and peer timeouts neutral. Unexpected throws, service and internal failures, execution timeouts and the RPC deadline still count.
 - Room presence, ownership and directory keys honor the extensions Redis client prefix when you pass that client as `platform.redis`. Raw clients keep their existing key behavior.

@@ -182,6 +182,67 @@ it('applies live frames immediately and resumes from the buffer after them', asy
 	}
 });
 
+it.each(['set', 'latest', 'cursor'])('settles a busy %s stream on the first real loader', async merge => {
+	const topic = 'resume-fast-' + ++n;
+	const path = 'resumefast' + n + '/items';
+	const options = merge === 'latest' ? { merge, max: 700 } : { merge };
+	let loads = 0;
+	__register(path, live.public(live.stream(topic, ctx => {
+		loads++;
+		for (let i = 0; i < 1500; i++) {
+			if (merge === 'cursor') ctx.publish(topic, 'update', { key: 'p' + (i % 2), x: i });
+			else ctx.publish(topic, 'set', i);
+		}
+		return merge === 'set' ? -1 : [];
+	}, options)));
+	const store = __stream(path, options);
+	try {
+		await store.attach();
+		expect(loads).toBe(1);
+		if (merge === 'set') expect(store.current).toBe(1499);
+		if (merge === 'latest') expect(store.current).toEqual(Array.from({ length: 700 }, (_, i) => 800 + i));
+		if (merge === 'cursor') expect(store.current).toEqual([{ key: 'p0', x: 1498 }, { key: 'p1', x: 1499 }]);
+	} finally { store.detach(); }
+});
+
+it('stops resubscribing when every real loader overflows the pre-answer budget', async () => {
+	const topic = 'resume-busy-' + ++n;
+	const path = 'resumebusy' + n + '/items';
+	let busy = false;
+	let loads = 0;
+	__register(path, live.public(live.stream(topic, ctx => {
+		loads++;
+		if (busy) {
+			for (let i = 0; i < 1025; i++) ctx.publish(topic, 'created', { id: i });
+		}
+		return [{ id: loads === 1 ? 'original' : 'replacement' }];
+	}, { merge: 'crud', key: 'id' })));
+	const store = __stream(path, { merge: 'crud', key: 'id' });
+	try {
+		await store.attach();
+		expect(store.current).toEqual([{ id: 'original' }]);
+
+		busy = true;
+		simulateOffline();
+		await until(() => get(conn.status) !== 'open', 'the disconnected socket');
+		resumeOnline();
+		await until(() => store.phase.current === 'attaching', 'the reconnecting stream');
+		await expect(store.attach()).rejects.toMatchObject({ code: 'OVERLOADED' });
+		expect(store.current).toEqual([{ id: 'original' }]);
+		expect(loads).toBe(5);
+		await until(() => server.platform.subscribers(topic) === 0, 'the overloaded stream to release its wire topic');
+		expect(store.phase.current).toBe('failed');
+
+		busy = false;
+		simulateOffline();
+		await until(() => get(conn.status) !== 'open', 'the next disconnected socket');
+		resumeOnline();
+		await until(() => store.phase.current === 'attached', 'the next subscribe to establish a valid snapshot');
+		expect(store.current).toEqual([{ id: 'replacement' }]);
+		expect(loads).toBe(6);
+	} finally { store.detach(); }
+});
+
 describe('a stream whose events each replace the whole value', () => {
 	it('a flag resumes to the latest set the buffer holds when it kept only that one', async () => {
 		const topic = 'resume-flag-' + ++n;

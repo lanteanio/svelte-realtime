@@ -515,6 +515,10 @@ Erasure destroys the loaded server replicas without persisting them (requires `s
 
 ### Reconnection
 
+While a subscribe answer is pending, each stream buffers up to 1,024 envelopes or an estimated 4 MiB of payload, whichever comes first. The limits apply separately to every pending stream. Under pressure, `set` retains the newest value, `latest` retains its configured window when it fits, and `cursor` combines compatible samples from the same publisher where ordering and eviction permit.
+
+If the history cannot safely fit, the stream requests a full snapshot. It retries once immediately and twice with increasing jittered delays. Continued overflow releases the subscription and reports `OVERLOADED`. The last accepted state remains visible. Reconnecting can start a fresh attempt. A stream refreshing over an open socket keeps its connected status.
+
 When the WebSocket reconnects, active streams resubscribe. The store keeps its last value visible until the server supplies missed changes or a fresh snapshot.
 
 **Shared managed topics.** A stream marks its wire topic as server-managed for every local holder, including application listeners attached with `on(topic)`. Those listeners depend on the framework owner to restore server-authorized membership after reconnect. A denial or release of one framework holder does not grant the remaining listeners ordinary client wire-subscribe authority. The managed mark clears only when every local ref is released, or after an explicit force unsubscribe; a later plain listener may then subscribe normally. There is no `clearTopicManaged` escape hatch.

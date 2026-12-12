@@ -340,6 +340,8 @@ const _ORDER_MARKS_MAX = 4;
 
 /** Frames retained between early topic attachment and its subscribe answer. */
 const _PRE_ANSWER_MAX = 1024;
+// A burst gets one immediate recovery. Repeated bursts back off, then stop.
+const _PRE_ANSWER_RETRY_DELAYS = [0, 100, 200];
 
 /**
  * Does a replay answer from the buffer continue a resume from `cursor`? Its
@@ -874,95 +876,140 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let buffer = [];
 	// A negative weight means the pending answer cannot cover an overflow.
 	let bufferWeight = 0;
+	let folded = false;
+	// Coalescing must not turn a gap or generation reset into an apparent
+	// continuation, or erase the proof that a numbered run was contiguous.
+	/** @type {number | undefined} */
+	let firstBufferedSeq;
+	/** @type {number | undefined} */
+	let lastBufferedSeq;
+	let consecutive = true;
+	/** @type {number[] | null} Weights of frames we might coalesce. */
+	let frameWeights = null;
+	/** @type {Map<any, number> | null} */
+	let cursorSlots = null;
+	let indexedCursors = 0;
+	let measuring = false;
 
 	function resetBuffer() {
 		buffer = [];
 		bufferWeight = 0;
+		folded = false;
+		firstBufferedSeq = lastBufferedSeq = undefined;
+		consecutive = true;
+		frameWeights = null;
+		cursorSlots = null;
+		indexedCursors = 0;
 	}
 
-	/**
-	 * Frames a set, latest or cursor stream can drop before its answer without
-	 * changing what applying all of them would show: a set keeps its last
-	 * frame, a latest stream its newest entries, and a cursor sample gives way
-	 * to the next sample for its key when that one comes from the same
-	 * publisher. A remove, a whole value or another publisher in between keeps
-	 * both. Returns null when nothing can be dropped.
-	 * @param {Array<{ event: string, data: any }>} frames
-	 * @returns {Array<{ event: string, data: any }> | null}
-	 */
-	function _newestFrames(frames) {
-		if (_optimisticQueue.length > 0 || _manualRollbacks) return null;
-		if (merge === 'set') return frames.length > 1 ? [frames[frames.length - 1]] : null;
-		if (merge === 'latest') {
-			// Each frame adds one entry and the stream keeps its newest `max`.
-			const keep = _PRE_ANSWER_MAX >> 1;
-			return max > 0 && max <= keep && frames.length > keep ? frames.slice(-keep) : null;
-		}
-		// A row limit evicts by position, so only an unlimited cursor stream folds.
-		if (merge !== 'cursor' || max) return null;
-		const kept = frames.slice();
-		/** @type {Map<any, number>} */
-		const lastFor = new Map();
-		let folded = false;
-		for (let i = 0; i < kept.length; i++) {
-			const frame = kept[i];
-			if (frame.event === 'set' || frame.event === 'refreshed') { lastFor.clear(); continue; }
-			const data = frame.data;
-			if (data == null || typeof data !== 'object' || data.key === undefined) continue;
-			const at = lastFor.get(data.key);
-			const prev = at === undefined ? null : kept[at];
-			if (prev && prev.event === 'update' && frame.event === 'update' && _sameCursorPublisher(prev.data, data)) {
-				// The later sample takes the earlier one's place, where its key first appeared.
-				kept[/** @type {number} */ (at)] = frame;
-				kept[i] = /** @type {any} */ (null);
-				folded = true;
-			} else {
-				lastFor.set(data.key, i);
-			}
-		}
-		return folded ? kept.filter(Boolean) : null;
-	}
-
-	/**
-	 * Shrink a full pre-answer buffer to its newest frames.
-	 * @param {Array<{ event: string, data: any }>} batch
-	 * @returns {boolean} true when the buffer now holds fewer frames
-	 */
-	function _foldBuffer(batch) {
-		const kept = _newestFrames(batch);
-		if (kept === null) return false;
-		let weight = 0;
-		for (const frame of kept) {
-			weight += envelopeWeight(frame, WAITING_WEIGHT_MAX - weight);
-			if (buffer !== batch || initialLoaded || bufferWeight < 0) return false;
-		}
-		batch.length = 0;
-		for (const frame of kept) batch.push(frame);
-		bufferWeight = weight;
-		return true;
-	}
-
-	/** @param {{ event: string, data: any }} envelope */
-	function bufferBeforeAnswer(envelope) {
-		const batch = buffer;
-		if (bufferWeight >= 0 && batch.length >= _PRE_ANSWER_MAX) _foldBuffer(batch);
-		if (buffer !== batch || initialLoaded) return;
-		if (bufferWeight >= 0 && batch.length < _PRE_ANSWER_MAX) {
-			// Reserve arrival order before inspecting a payload: a getter can
-			// synchronously deliver another frame or settle this request.
-			batch.push(envelope);
-			const weight = envelopeWeight(envelope, WAITING_WEIGHT_MAX - bufferWeight);
-			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
-			bufferWeight += weight;
-			if (bufferWeight <= WAITING_WEIGHT_MAX) return;
-			if (_foldBuffer(batch) && bufferWeight <= WAITING_WEIGHT_MAX) return;
-			if (buffer !== batch || initialLoaded) return;
-		}
-		batch.length = 0;
+	function _loseBuffer() {
+		buffer.length = 0;
+		frameWeights = null;
+		cursorSlots = null;
+		indexedCursors = 0;
 		bufferWeight = -1;
 		_resnapshotOwed = true;
 	}
 
+	/**
+	 * Preserve the first insertion position of each cursor key. Index the
+	 * retained prefix once, so a full set of hot keys takes constant work
+	 * per new sample. With row eviction only adjacent samples can combine.
+	 * @param {typeof buffer} batch
+	 * @param {number[]} weights
+	 */
+	function _foldCursorBuffer(batch, weights) {
+		const slots = cursorSlots ??= new Map();
+		let kept = indexedCursors;
+		for (let i = kept; i < batch.length; i++) {
+			const frame = batch[i];
+			const whole = frame.event === 'set' || frame.event === 'refreshed';
+			const key = whole ? undefined : frame.data?.key;
+			const at = key === undefined ? undefined : slots.get(key);
+			const replaces = at !== undefined && frame.event === 'update' &&
+				_sameCursorPublisher(batch[at].data, frame.data);
+			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
+			if (replaces) {
+				bufferWeight -= weights[at];
+				batch[at] = frame;
+				weights[at] = weights[i];
+			} else {
+				if (whole || max) slots.clear();
+				if (key !== undefined) {
+					if (frame.event === 'update') slots.set(key, kept);
+					else slots.delete(key);
+				}
+				batch[kept] = frame;
+				weights[kept++] = weights[i];
+			}
+		}
+		batch.length = weights.length = indexedCursors = kept;
+	}
+
+	/** @param {{ event: string, data: any, seq?: number }} envelope */
+	function bufferBeforeAnswer(envelope) {
+		if (bufferWeight < 0) return;
+		const batch = buffer;
+		const i = batch.length;
+		if ((measuring && bufferWeight > WAITING_WEIGHT_MAX) || (i >= _PRE_ANSWER_MAX &&
+			(measuring || !consecutive || (merge !== 'set' && merge !== 'latest' && merge !== 'cursor')))) {
+			_loseBuffer();
+			return;
+		}
+		// Reserve arrival order before inspecting a payload. A getter may
+		// deliver another frame or settle this request synchronously.
+		batch.push(envelope);
+		const nested = measuring;
+		measuring = true;
+		try {
+			const seq = envelope.seq;
+			if (i === 0) firstBufferedSeq = seq;
+			else if (lastBufferedSeq === undefined ? seq !== undefined : seq !== lastBufferedSeq + 1) consecutive = false;
+			if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) consecutive = false;
+			lastBufferedSeq = seq;
+			const weight = envelopeWeight(envelope, WAITING_WEIGHT_MAX);
+			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
+			bufferWeight += weight;
+			if (merge === 'latest' || merge === 'cursor') (frameWeights ??= [])[i] = weight;
+			if (weight > WAITING_WEIGHT_MAX || (folded && !consecutive)) { _loseBuffer(); return; }
+			if (batch.length <= _PRE_ANSWER_MAX && bufferWeight <= WAITING_WEIGHT_MAX) return;
+
+			// A pending local edit can observe intermediate confirmations.
+			if (!nested && consecutive && !_optimisticQueue.length && !_manualRollbacks) {
+				if (merge === 'set' && batch.length === i + 1) {
+					bufferWeight = weight;
+					batch.length = 1;
+					batch[0] = envelope;
+				} else if (merge === 'latest' && frameWeights && max > 0 && batch.length > max) {
+					const count = batch.length - max;
+					for (let j = 0; j < count; j++) bufferWeight -= frameWeights[j];
+					frameWeights.splice(0, count);
+					batch.splice(0, count);
+				} else if (merge === 'cursor' && frameWeights) {
+					try { _foldCursorBuffer(batch, frameWeights); }
+					catch { if (buffer === batch && !initialLoaded) _loseBuffer(); return; }
+					if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
+				}
+				if (buffer.length <= _PRE_ANSWER_MAX && bufferWeight <= WAITING_WEIGHT_MAX) {
+					folded = true;
+					return;
+				}
+			}
+			_loseBuffer();
+		} finally { measuring = nested; }
+	}
+
+	// A validated replay may include an initial prefix of the live run.
+	// Preserve the original range even when the retained samples are sparse
+	// or cursor replacement put them in insertion order instead of seq order.
+	function _advanceFoldedSequence(/** @type {boolean} */ replay) {
+		if (!folded || lastBufferedSeq === undefined || _lastReplayEpoch === undefined) return false;
+		if (_lastSeq === null || firstBufferedSeq === undefined ||
+			(firstBufferedSeq !== _lastSeq + 1 && !(replay && firstBufferedSeq <= _lastSeq))) {
+			_replayNeedsSnapshot = true;
+		} else if (!_replayNeedsSnapshot) _lastSeq = Math.max(_lastSeq, lastBufferedSeq);
+		return true;
+	}
 
 	/** @type {boolean} */
 	let initialLoaded = false;
@@ -981,6 +1028,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _gapTimer = null;
 	/** @type {boolean} A gap marker arrived and no subscribe has been sent since: the next one must be a full snapshot */
 	let _resnapshotOwed = false;
+	let _overflowRetries = 0;
+	/** @type {ReturnType<typeof setTimeout> | null} */
+	let _overflowRetryTimer = null;
 
 	/** @type {string | null} Managed wire topic this instance holds a `_managedTopicRefs` ref on (see the module-level release machinery). */
 	let _managedHeldTopic = null;
@@ -2296,6 +2346,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_dropResumeCursors();
 		_resnapshotOwed = true;
 		if (_gapTimer !== null) return;
+		// If a recovery was already scheduled, wait for both delays. Whichever
+		// timer finishes last sends that one retry, using the same budget.
+		const duringBackoff = _overflowRetryTimer !== null;
 		const j = envelope.j;
 		const delay = typeof j === 'number' && j > 0 ? randomFloat() * (j > 60000 ? 60000 : j) : 0;
 		_gapTimer = setTimer(() => {
@@ -2303,6 +2356,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// A subscribe sent since (a reconnect, a resume) already asked for the
 			// full snapshot; while the socket is down the reconnect will.
 			if (!_resnapshotOwed || subCount === 0 || !clientState.socketUp || _closedForGoodNow()) return;
+			if (_overflowRetryTimer !== null) return;
+			if (bufferWeight < 0) {
+				if (fetching) return;
+				if (duringBackoff) retryFullSubscribe();
+				else _recoverAnswerOverflow();
+				return;
+			}
 			// A later source notice can invalidate this in-flight snapshot.
 			// Keep the topic listener attached while its answer is pending.
 			_jitter.clear();
@@ -2436,6 +2496,55 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		fetchAndSubscribe();
 	}
 
+	function _cancelOverflowRetry() {
+		if (_overflowRetryTimer === null) return;
+		clearTimer(_overflowRetryTimer);
+		_overflowRetryTimer = null;
+	}
+
+	function _recoverAnswerOverflow() {
+		// Respect the source notice's de-herd timer when both identify the
+		// same lost window. That timer will account for this overflow.
+		if (_gapTimer !== null) return;
+		const delay = _PRE_ANSWER_RETRY_DELAYS[_overflowRetries++];
+		if (delay === 0) {
+			retryFullSubscribe();
+			return;
+		}
+		if (delay !== undefined) {
+			_overflowRetryTimer = setTimer(() => {
+				_overflowRetryTimer = null;
+				if (subCount > 0 && _gapTimer === null) retryFullSubscribe();
+			}, delay + Math.floor(delay * randomFloat()));
+			return;
+		}
+		_dropResumeCursors();
+		if (topic) _unregisterTopicErrorSetter(topic, _setError);
+		_releaseTopicSubscription();
+		_jitter.clear();
+		_setError(new RpcError('OVERLOADED', `Stream '${path}' could not keep up during subscribe`));
+	}
+
+	function _finishSubscribe() {
+		if (fetching || (_resnapshotOwed && _gapTimer !== null) || _closedForGoodNow()) return;
+		// Once the baseline and its queued frames are applied, an earlier
+		// outage no longer ages its cursor. A hidden outage starts from here.
+		_downAt = _listenerDown ? now() : null;
+		if (_hiddenAt !== null) _hiddenAt = now();
+		_reconnectAttempts = 0;
+		_overflowRetries = 0;
+		_clearError();
+		if (fetching || _closedForGoodNow()) return;
+		// A late answer from a lost socket may refresh the data only.
+		if (_listenerDown) _setReconnecting();
+		else {
+			_status = 'connected';
+			_statusStore.set('connected');
+			if (!fetching && _status === 'connected') _trackInFlight(false);
+		}
+		if (!fetching && !_resnapshotOwed && !_closedForGoodNow()) _setPhase('attached');
+	}
+
 	/**
 	 * Fetch initial data and subscribe to live updates.
 	 */
@@ -2451,6 +2560,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		_setPhase('attaching');
 		fetching = true;
+		// A resnapshot over a healthy socket keeps its connected status.
+		_trackInFlight(true);
 		// Frames received before this subscribe must not land after its
 		// answer, and an answer need not carry them again (a channel resends
 		// nothing): apply them now, so a resume starts after them.
@@ -2551,6 +2662,23 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_subscribeLive(request.seq === undefined && request.version === undefined);
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
+				const replayAnswer = response.replay === true && response.fromSeq !== true;
+				// Early attachment only knows the local declaration. If the
+				// server needs more history, retry under its actual settings.
+				if (folded) {
+					const changedMerge = response.merge && response.merge !== merge;
+					const changedLimit = response.max !== undefined &&
+						((merge === 'latest' && response.max > max) || (merge === 'cursor' && response.max !== max));
+					if (changedMerge || changedLimit) {
+						if (changedMerge) merge = response.merge;
+						max = response.max ?? (merge === 'latest' ? 50 : 0);
+						_loseBuffer();
+					}
+					// Only frames after the requested cursor can overlap its replay.
+					if (replayAnswer && request.seq !== undefined && firstBufferedSeq !== undefined &&
+						firstBufferedSeq <= request.seq) _loseBuffer();
+				}
+				if (bufferWeight < 0) { _recoverAnswerOverflow(); return; }
 				// A gap received after this request started can invalidate its
 				// answer before the jittered replacement has been sent.
 				if (_resnapshotOwed && _gapTimer !== null) return;
@@ -2558,34 +2686,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// stream subscribes again without a cursor and takes the full
 				// snapshot. A `delta.fromSeq` answer carries the application's own
 				// numbering and is applied as given.
-				const replayAnswer = response.replay === true && response.fromSeq !== true;
 				const replayTopicChanged = resumeTopic !== null && response.topic !== resumeTopic;
-				if (bufferWeight < 0 || (replayAnswer && (replayTopicChanged || !_replayContinues(response, ticket.request)))) {
+				if (replayAnswer && (replayTopicChanged || !_replayContinues(response, ticket.request))) {
 					retryFullSubscribe();
 					return;
 				}
-				// The answer is the cursor's new baseline: an outage before it no
-				// longer ages the cursor. Over a socket the listener counts as down
-				// (an answer landing in a hidden tab) staleness runs from here.
-				_downAt = _listenerDown ? now() : null;
-				if (_hiddenAt !== null) _hiddenAt = now();
-				_reconnectAttempts = 0;
-				_clearError();
-				// A late answer from a socket being replaced can refresh the
-				// retained data but cannot establish a live connection.
-				if (_listenerDown) _setReconnecting();
-				else {
-					_status = 'connected';
-					_statusStore.set('connected');
-				}
-				// Status and phase observers run synchronously. An observer may
-				// have delivered more frames while this answer was settling.
-				if (_resnapshotOwed && _gapTimer !== null) return;
-				if (bufferWeight < 0) { retryFullSubscribe(); return; }
-				_setPhase('attached');
-				if (_resnapshotOwed && _gapTimer !== null) return;
-				if (bufferWeight < 0) { retryFullSubscribe(); return; }
-
 				// A loader snapshot or a flag seeded without a resume cursor can
 				// establish a lower baseline after a reset. Incremental replies
 				// only advance the held sequence.
@@ -2624,7 +2729,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					initialLoaded = true;
 					// Drain anything buffered between listener attach and now
 					if (buffer.length > 0) {
-						for (const evt of buffer) _applyMerge(evt);
+						const checked = _advanceFoldedSequence(false);
+						for (const evt of buffer) _applyMerge(evt, false, null, checked);
 						if (_optimisticQueue.length > 0) _recomputeDisplay();
 						else {
 							if (Array.isArray(currentValue)) currentValue = currentValue.slice();
@@ -2632,6 +2738,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 						resetBuffer();
 					}
+					_finishSubscribe();
 					return;
 				}
 
@@ -2684,7 +2791,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (bufferWeight < 0 && !incremental) {
 						_serverValue = oldServer;
 						_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
-						retryFullSubscribe();
+						_recoverAnswerOverflow();
 						return;
 					}
 					currentValue = displayed;
@@ -2708,7 +2815,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				store.set(currentValue);
 				_recordHistory();
 				if (overflowed || bufferWeight < 0) {
-					if (!fetching) retryFullSubscribe();
+					if (!fetching) _recoverAnswerOverflow();
 					return;
 				}
 
@@ -2729,10 +2836,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							}
 						}
 					}
+					const checked = _advanceFoldedSequence(replayAnswer);
 					for (const evt of buffer) {
 						if (included?.has(evt.seq)) continue;
 						if (replacedTo >= 0 && Number.isSafeInteger(evt.seq) && evt.seq <= replacedTo) continue;
-						_applyMerge(evt);
+						_applyMerge(evt, false, null, checked);
 					}
 					if (_optimisticQueue.length > 0) _recomputeDisplay();
 					else {
@@ -2742,6 +2850,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 				}
 				resetBuffer();
+				_finishSubscribe();
 			},
 			reject(err) {
 				fetching = false;
@@ -2772,6 +2881,17 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_batchedSubscribe(ticket);
 	}
 
+	function _releaseTopicSubscription() {
+		if (topicUnsub) { topicUnsub(); topicUnsub = null; }
+		_stopGapListener();
+		resetBuffer();
+		if (_managedHeldTopic) {
+			const releasedTopic = _managedHeldTopic;
+			_managedHeldTopic = null;
+			_sendManagedRelease(releasedTopic);
+		}
+	}
+
 	/**
 	 * Tear down WS-level subscription handles, transient flags, and any
 	 * in-flight subscribe request. Leaves the in-memory data model
@@ -2793,18 +2913,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_managedHeldTopic = null;
 			_orphanSubscribe(inFlight.id, inFlight.ticket, handedRef, false, _streamTimeout());
 		}
-		if (topicUnsub) {
-			topicUnsub();
-			topicUnsub = null;
-		}
-		_stopGapListener();
-		resetBuffer();
-		// Let go of the held adapter ref once this stream has no pending work.
-		if (_managedHeldTopic) {
-			const releasedTopic = _managedHeldTopic;
-			_managedHeldTopic = null;
-			_sendManagedRelease(releasedTopic);
-		}
+		_releaseTopicSubscription();
+		_cancelOverflowRetry();
+		_overflowRetries = 0;
 		if (statusUnsub) {
 			statusUnsub();
 			statusUnsub = null;
@@ -2924,6 +3035,17 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {boolean} Set by detach(): the next last-unsubscriber cleanup tears down IMMEDIATELY (no resume grace) and rests in the 'detached' phase */
 	let _detachRequested = false;
 
+	/** @param {boolean} inFlight */
+	function _trackInFlight(inFlight) {
+		if (inFlight && !_countedInFlight) {
+			_countedInFlight = true;
+			_addInFlight();
+		} else if (!inFlight && _countedInFlight) {
+			_countedInFlight = false;
+			_removeInFlight();
+		}
+	}
+
 	/**
 	 * Wire up the per-subscribe lifecycle listeners: quiescence tracking
 	 * (registers the stream with the global in-flight counter) and the
@@ -2941,14 +3063,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_listenerDown = false;
 		_hiddenAt = null;
 		_quiescenceUnsub = _statusStore.subscribe((s) => {
-			const inFlight = s === 'loading' || s === 'reconnecting';
-			if (inFlight && !_countedInFlight) {
-				_countedInFlight = true;
-				_addInFlight();
-			} else if (!inFlight && _countedInFlight) {
-				_countedInFlight = false;
-				_removeInFlight();
-			}
+			_trackInFlight(s === 'loading' || s === 'reconnecting');
 		});
 
 		// `status.subscribe` fires synchronously with the current value, which
@@ -2964,6 +3079,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// A tab hidden over an open socket ('suspended') is up: the socket
 			// still carries this stream's subscription and frames.
 			if (s !== 'open' && s !== 'suspended') {
+				_cancelOverflowRetry();
 				// First step away from a live connection: record when the outage
 				// began (once) so the reconnect can measure how stale the retained
 				// cursor is. Only after we have opened at least once - the initial
@@ -3014,6 +3130,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (attaching || fetching || (initialLoaded && !droppedBeforeOpen)) return;
 			}
 			if (subCount > 0) {
+				_overflowRetries = 0;
 				_setReconnecting();
 				if (_reconnectTimer) clearTimer(_reconnectTimer);
 				let delay;
@@ -3062,6 +3179,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * grace window) only returns to the failed state.
 	 */
 	function _closedForGood() {
+		_cancelOverflowRetry();
 		if (_reconnectTimer) {
 			clearTimer(_reconnectTimer);
 			_reconnectTimer = null;
