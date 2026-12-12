@@ -95,6 +95,7 @@
     "test:watch": "vitest",
     "test:devtools": "vitest run --config vitest.devtools.config.js",
     "test:e2e": "playwright test --config test/e2e/playwright.config.js",
+    "test:client-recovery": "playwright test --config test/client-recovery/playwright.config.js",
     "test:chaos": "playwright test --config test/chaos/playwright.config.js",
     "test:fuzz": "node test/fuzz-wire.mjs",
     "sim:golden": "node scripts/sim-golden.js",

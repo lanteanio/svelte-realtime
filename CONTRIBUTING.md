@@ -29,7 +29,10 @@ execution policy blocks the PowerShell shims.
 The browser suites require `npx playwright install chromium`. DevTools uses
 `npm run test:devtools`. Run `npm run test:e2e` for application E2E tests.
 The installed fixture starts its own development and production
-servers. Tests that use the native adapter require a supported uWebSockets.js
+servers. Run `npm run test:client-recovery` to exercise missed, duplicated
+and reordered WebSocket messages in Chromium. It builds an isolated production
+app using the installed `test/fixture` dependencies.
+Tests that use the native adapter require a supported uWebSockets.js
 binary. State your Node version, OS, architecture, addon availability, exact
 commands and omitted checks in the pull request; a skipped native test is not
 evidence of native runtime coverage.

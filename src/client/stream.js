@@ -1810,7 +1810,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					else _replayNeedsSnapshot = true;
 				}
 			} else if (_lastSeq === null || envelope.seq > _lastSeq) {
-				// An application fromSeq cursor keeps its own monotonic numbering.
+				// An application log can intentionally number entries sparsely.
+				// A live jump alone cannot prove that the intervening edits
+				// were absent. Display it, but require a snapshot on resume.
+				if (_applicationSeq !== undefined && !checkedReplay && _lastSeq !== null && envelope.seq !== _lastSeq + 1) {
+					_replayNeedsSnapshot = true;
+				}
 				_lastSeq = envelope.seq;
 			}
 		}
@@ -2794,7 +2799,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 				} else if (response.replay === true && Array.isArray(response.data)) {
 					for (const evt of response.data) {
-						_applyMerge(evt, false, null, replayAnswer);
+						_applyMerge(evt, false, null, replayAnswer || applicationAnswer);
 					}
 				} else if (response.channel && currentValue !== undefined) {
 					// Channels have no loader and answer with an empty placeholder,

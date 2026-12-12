@@ -1,0 +1,57 @@
+import { test, expect } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+import { openActor, releaseActors } from './helpers.js';
+
+const expected = (number, readerLocal = false) => ({ map: readerLocal ? { value: number, readerLocal: true } : { value: number }, list: Array.from({ length: number }, (_, index) => index + 1), text: Array.from({ length: number }, (_, index) => String(index + 1)).join('') });
+const syncs = page => page.evaluate(() => window.__gapWire.sent().filter(frame => frame.rpc === 'gaps/document/__doc/sync').length);
+
+test('built document map, array and text recover native dependency and terminal losses and absorb repeated/reordered bytes', async ({ browser }) => {
+	test.setTimeout(60000);
+	const room = randomUUID(), actors = [];
+	try {
+		const reader = await openActor(browser, 'reader', room, 'doc'); actors.push(reader);
+		const writer = await openActor(browser, 'writer', room, 'doc'); actors.push(writer);
+		const authority = await openActor(browser, 'authority-observer', room, 'doc'); actors.push(authority);
+		const topic = '__crdt:gap-doc:' + room;
+		await writer.page.evaluate(() => window.__gapTest.edit(1));
+		await expect(reader.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(1)));
+		await expect(authority.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(1)));
+		const initialSyncs = await syncs(reader.page);
+		await reader.page.evaluate(topic => window.__gapWire.arm({ mode: 'drop', topic }), topic);
+		await writer.page.evaluate(() => window.__gapTest.edit(2));
+		await reader.page.evaluate(() => window.__gapWire.waitFor('dropped', 1));
+		await expect(authority.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(2)));
+		expect(await reader.page.evaluate(() => window.__gapTest.read())).toEqual(expected(1));
+		await reader.page.evaluate(() => window.__gapTest.markLocal());
+		expect(await reader.page.evaluate(() => window.__gapTest.read())).toEqual(expected(1, true));
+		await writer.page.evaluate(() => window.__gapTest.edit(3));
+		await expect(reader.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(3, true)));
+		await expect(authority.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(3, true)));
+		expect(await syncs(reader.page)).toBeGreaterThan(initialSyncs);
+		await reader.page.evaluate(topic => window.__gapWire.arm({ mode: 'duplicate', topic }), topic);
+		await writer.page.evaluate(() => window.__gapTest.edit(4));
+		await reader.page.evaluate(() => window.__gapWire.waitFor('duplicated', 1));
+		await expect(reader.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(4, true)));
+		await reader.page.evaluate(topic => window.__gapWire.arm({ mode: 'swap', topic }), topic);
+		await writer.page.evaluate(() => window.__gapTest.edit(5));
+		await reader.page.evaluate(() => window.__gapWire.waitFor('held', 1));
+		await writer.page.evaluate(() => window.__gapTest.edit(6));
+		await reader.page.evaluate(() => window.__gapWire.waitFor('swapped', 1));
+		await expect(reader.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(6, true)));
+		await expect(authority.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(6, true)));
+		const beforeTerminal = await syncs(reader.page);
+		await reader.page.evaluate(topic => window.__gapWire.arm({ mode: 'drop', topic }), topic);
+		await writer.page.evaluate(() => window.__gapTest.edit(7));
+		await reader.page.evaluate(() => window.__gapWire.waitFor('dropped', 1));
+		await expect(authority.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(7, true)));
+		expect(await reader.page.evaluate(() => window.__gapTest.read())).toEqual(expected(6, true));
+		// Advance the adapter's configured healthy reconcile timer.
+		await reader.page.clock.fastForward(11000);
+		await expect(reader.page.getByTestId('doc')).toHaveText(JSON.stringify(expected(7, true)));
+		expect(await syncs(reader.page)).toBeGreaterThan(beforeTerminal);
+		const evidence = await reader.page.evaluate(() => window.__gapWire.observations());
+		expect(evidence).toHaveLength(5);
+		expect(evidence.every(record => Array.isArray(record.bytes) && record.bytes[0] === 3)).toBe(true);
+		expect(evidence.every(record => record.binary.seq === 0)).toBe(true);
+	} finally { await releaseActors(actors); }
+});

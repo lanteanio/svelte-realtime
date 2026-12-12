@@ -1731,9 +1731,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					prepend: streamOpts.prepend, max: streamOpts.max,
 					// The application numbers these events, not a replay buffer:
 					// the client applies them without checking their continuity.
-					replay: true, fromSeq: true
+					replay: true, fromSeq: true, applicationSeq: true
 				};
-				if (applicationReplay) deltaResp.applicationSeq = true;
 				if (respSeq !== undefined) deltaResp.seq = respSeq;
 				armReloads();
 				return deltaResp;
@@ -1800,7 +1799,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		if (result.cursor !== undefined) response.cursor = result.cursor;
 	}
 	if (typeof clientSeq === 'number') response.replay = false;
-	if (applicationReplay) {
+	if (hasLog) {
 		response.applicationSeq = !replay || !!head;
 		if (head) response.wireEpoch = head.wireEpoch;
 	}
