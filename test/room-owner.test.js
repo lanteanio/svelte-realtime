@@ -693,7 +693,7 @@ describe('live.room owner - forget purge', () => {
 		expect(changes.at(-1)).toEqual({ topic: 'game:7', owner: 'bob', previous: 'alice', reason: 'succeeded' });
 	});
 
-	it('advances the :owner replay buffer even when the forget instance never locally registered :owner (a resumer gap-fills the successor, not the erased owner)', async () => {
+	it.each(['receipt', 'boolean'])('advances the :owner replay buffer even when the forget instance never locally registered :owner (%s acknowledgement)', async (ack) => {
 		// The cross-instance hole: succession runs on an instance that never held a
 		// local :owner subscriber (a load-balanced forget, a dedicated erasure job),
 		// so :owner is not in THIS instance's replay-eligible set. Succession
@@ -716,15 +716,21 @@ describe('live.room owner - forget purge', () => {
 		const platform = {
 			publish: (topic, event, data) => { published.push({ topic, event, data }); },
 			replay: {
-				publish: (p, topic, event, data) => { buffer.push({ topic, event, data }); p.publish(topic, event, data); return true; },
+				publish: (p, topic, event, data) => {
+					buffer.push({ topic, event, data });
+					p.publish(topic, event, data);
+					if (ack === 'boolean') return true;
+					return { outcome: 'committed', phase: 'complete', seq: buffer.length, persisted: true, broadcasted: true };
+				},
 				seq: async () => buffer.length,
 				since: async () => buffer.slice()
 			}
 		};
 
-		const removed = await _purgePresenceUser(platform, null, 'alice', null);
+		const removal = _purgePresenceUser(platform, null, 'alice', null);
+		if (ack === 'boolean') await expect(removal).rejects.toThrow('Presence erasure could not be confirmed');
+		else await expect(removal).resolves.toBe(1);
 		await flushAsync();
-		expect(removed).toBe(1);
 		// The successor is written to the :owner replay buffer (what a resumer/fresh
 		// connect reads), not merely broadcast live - so a resumer reads 'bob'.
 		expect(buffer).toContainEqual({ topic: 'game:701:owner', event: 'set', data: { key: 'bob', reason: 'succeeded' } });
