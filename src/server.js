@@ -155,6 +155,7 @@ export { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceList, _cl
 // so app/game code can draw the same reproducible randomness outside `apply` (world
 // generation, spawns, deterministic tests) without importing the adapter subpath.
 export { createSharedRandom } from 'svelte-adapter-uws/plugins/smooth/random';
+export { authorizeReplay } from './server/replay-authorization.js';
 
 /** One-time dev warning when shortCodes() runs without a configured secret. */
 let _shortCodesSecretWarned = false;

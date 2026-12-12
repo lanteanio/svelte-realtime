@@ -28,6 +28,10 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Detail:** [Lockfile diagnostics](#fixed).
 <!-- consumer-release-summary:end -->
 
+### Added
+
+- External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
+
 ### Changed
 
 - Streams with `replay` and `delta.fromSeq` can recover from a complete buffer, then their durable log, then the loader. Supply the same strictly increasing application sequence on every publish and keep the log and replay writer in order. A full snapshot clears an unverified cursor. Empty log answers preserve it. See [sequence-based reconnect](./README.md#sequence-based-reconnect-with-deltafromseq).

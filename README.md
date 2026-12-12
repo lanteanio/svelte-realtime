@@ -4724,6 +4724,8 @@ Without a buffer, `delta.fromSeq` can read directly from the log. On a multi-wor
 
 ### Replay
 
+For an external history store, import `authorizeReplay` from `svelte-realtime/server`. Call `await authorizeReplay(ws, topic, platform, requestId, async (id, send) => { /* read and send history here */ })`. Start the read inside the callback, use its sanitized `id` and deliver each frame with `send(event, data)`. Stop when it returns false. The active adapter waits for confirmed membership and checks that the same subscription still holds when sending. The helper resolves to `null` on success or a denial reason. You can omit `requestId`. The adapter must expose `authorizeReplay` in its replay plugin.
+
 A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. A live frame with the next sequence advances that cursor. A conflicting generation or a `rehydrate` notice triggers a fresh snapshot. Frames from another generation are discarded even if their sequence numbers appear consecutive. For a sequence gap within the same generation the next subscribe loads a full snapshot.
 <!-- doc-code: ambient names="live" -->
 ```js

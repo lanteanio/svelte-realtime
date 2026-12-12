@@ -2,6 +2,14 @@ import type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 export type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 import type { Platform, WebSocket } from 'svelte-adapter-uws';
 
+/** Issue a replay response while the admitted membership is still active. Stop on false. */
+export type ReplaySend = (event: string, data?: unknown) => boolean;
+/** Read history only here. Use the sanitized request id and send every frame through send. */
+export type ReplayAdmittedHandler = (reqId: number | string | undefined, send: ReplaySend) => void | Promise<void>;
+/** Wait for confirmed membership. Resolves to null on success or the adapter's denial reason. */
+export function authorizeReplay(ws: WebSocket<any>, topic: string, platform: Platform, reqId: number | string | undefined, replay: ReplayAdmittedHandler): Promise<string | null>;
+export function authorizeReplay(ws: WebSocket<any>, topic: string, platform: Platform, replay: ReplayAdmittedHandler): Promise<string | null>;
+
 /** Every pressure reason emitted by the supported adapter, least to most severe. */
 export const PRESSURE_REASONS: readonly [
 	'NONE',
