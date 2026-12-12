@@ -26,7 +26,7 @@
 | Run the first working example | First success | [Quick start](#quick-start) | README.md |
 | Choose a supported tuple | Compatibility | [Version compatibility](#version-compatibility) | README.md |
 | Learn by building | Tutorial | [Interactive lessons](https://svelte-realtime.dev/tutorial) | svelte-realtime.dev |
-| Add realtime to an existing app | How-to | [Manual setup](#manual-setup) | README.md |
+| Add realtime to an existing app | How-to | [Manual setup guide](https://svelte-realtime.dev/docs/manual-setup) | svelte-realtime.dev |
 | Look up RPC behavior | Reference | [RPC reference](https://svelte-realtime.dev/docs/rpc) | svelte-realtime.dev |
 | Understand boundaries and flow | Explanation | [Architecture](https://svelte-realtime.dev/docs/architecture) | svelte-realtime.dev |
 | Deploy and operate a service | Operations | [Deployment guide](https://svelte-realtime.dev/guides/deployment) | svelte-realtime.dev |
@@ -95,7 +95,7 @@ Svelte 4 and 5 are both supported; the [locked Svelte 4 profile](docs/svelte-sup
 
 ## Manual setup
 
-Starting from a SvelteKit 2 or 3 project. If you do not have one yet, run `npx sv@1.1.1 create my-app && cd my-app && npm install` first; it creates a SvelteKit 3 project.
+The [manual setup guide](https://svelte-realtime.dev/docs/manual-setup) walks through adding Realtime to an existing project. For this release, use the [compatibility table](#version-compatibility) for the install versions and the tested SvelteKit 2 and 3 files below. For a new project, start with [Quick start](#quick-start).
 
 ### Step 1: Install everything
 
