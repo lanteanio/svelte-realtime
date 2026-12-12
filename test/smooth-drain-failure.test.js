@@ -710,4 +710,47 @@ describe('throwing publish-step callbacks inside the authoritative tick', () => 
 		expect(errors.some(e => e.err instanceof TypeError)).toBe(true);
 		expect(errors.some(e => e.err instanceof smooth.SmoothDrainError && e.err.cause instanceof RangeError)).toBe(true);
 	});
+
+	it('delivers committed earlier-entity ctx.emitEvent once and never delivers an event emitted by a failing entity', async () => {
+		const errors = [];
+		onError((path, err) => errors.push({ path, err }));
+		const room = declare({
+			apply(state, cmd, ctx) {
+				if (cmd.kind === 'hit') {
+					ctx.emitEvent('hit', { by: 'first', dx: cmd.dx });
+					return { x: state.x + cmd.dx };
+				}
+				if (cmd.kind === 'bad') {
+					ctx.emitEvent('bad', { by: 'failing' });
+					throw new RangeError('boom after emitEvent');
+				}
+				return step(state, cmd);
+			}
+		});
+		const first = await room.join();
+		const failing = await room.join();
+		const observer = await room.join();
+		tick();
+
+		await room.command(first, [{ id: 1, cmd: { kind: 'hit', dx: 2 } }]);
+		await room.command(failing, [{ id: 1, cmd: { kind: 'bad' } }]);
+
+		expect(() => tick()).not.toThrow();
+		await until(
+			() => observer.json.some(f => f.topic === '__smooth:' + room.name && f.event === 'event' && f.data?.type === 'hit'),
+			'committed hit event on observer'
+		);
+		// Tick again to confirm no duplicate delivery and no leaked event from the rolled-back failing entity.
+		tick();
+		// Wait for a later frame on this same socket to cover all preceding events.
+		const barrier = 'barrier' + ++sequence;
+		observer.ws.send(JSON.stringify({ rpc: room.name + '/s/__smooth/sync', id: barrier, args: [] }));
+		await until(() => observer.json.find(f => f.topic === '__rpc' && f.event === barrier), 'observer barrier');
+		const eventsOnObserver = observer.json
+			.filter(f => f.topic === '__smooth:' + room.name && f.event === 'event')
+			.map(f => f.data?.type);
+		expect(eventsOnObserver.filter(n => n === 'hit')).toHaveLength(1);
+		expect(eventsOnObserver).not.toContain('bad');
+		expect(errors).toHaveLength(1);
+	});
 });

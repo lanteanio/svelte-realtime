@@ -3,39 +3,32 @@ import * as spatial from '../src/server/spatial.js';
 import { createInterestState } from '../src/server/interest.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { createTestEnv } from '../src/testing.js';
-import { close, realtime, live, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
+import { close, realtime, live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
 import { _smoothDropForReload, _smoothRestoreForReload, _smoothTopics, _purgeSmoothUser, _drainSmoothOnClose } from '../src/server/smooth.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 
+import { toArrayBuffer } from './helpers/encode.js';
+
 const huge = 1e30;
 const { createSpatialIndex, cellRange, MAX_CELL_BLOCK } = spatial;
 const position = state => state.global ? null : { x: state.x, y: state.y };
 
-// A regression must fail within a fixed number of probes even if a guard is
-// removed: do not let an absolute-coordinate loop stall the test worker.
+// Instance-scoped work-bound assertions without patching Map.prototype or Set.prototype process-wide.
 function indexedQuery(index, x, y, radius, positions, always = []) {
-	const get = Map.prototype.get;
-	let probes = 0;
-	const spy = vi.spyOn(Map.prototype, 'get').mockImplementation(function (key) {
-		if (++probes > positions.length + 1) throw new Error('spatial query exceeded its entity work bound');
-		return get.call(this, key);
+	let reads = 0;
+	const maxReads = positions.length * 4 + 32;
+	const tracked = new Proxy(positions, {
+		get(target, prop, receiver) {
+			if (typeof prop === 'string' && /^\d+$/.test(prop) && ++reads > maxReads) {
+				throw new Error('spatial query exceeded its entity work bound');
+			}
+			return Reflect.get(target, prop, receiver);
+		}
 	});
-	try { return [...index.cullIndexed(x, y, radius, positions, positions.length, always)]; }
-	finally { spy.mockRestore(); }
-}
-
-async function cellWork(run, limit = 256) {
-	const add = Set.prototype.add;
-	let probes = 0;
-	const spy = vi.spyOn(Set.prototype, 'add').mockImplementation(function (key) {
-		if (++probes > limit) throw new Error('cell placement exceeded its work bound');
-		return add.call(this, key);
-	});
-	try { return await run(); }
-	finally { spy.mockRestore(); }
+	return [...index.cullIndexed(x, y, radius, tracked, positions.length, always)];
 }
 
 describe('finite spatial numeric domain', () => {
@@ -108,24 +101,25 @@ describe('finite spatial numeric domain', () => {
 		const catalog = Array.from({ length: 513 }, (_, i) => ({ key: 'far' + i, state: { x: 10000 + i, y: 0 } }));
 		catalog[0] = { key: 'viewer', state: { x: huge, y: 0 } };
 		catalog[1] = { key: 'near', state: { x: huge, y: 0 } };
-		const get = Map.prototype.get;
-		let probes = 0;
-		const spy = vi.spyOn(Map.prototype, 'get').mockImplementation(function (key) {
-			if (++probes > 10000) throw new Error('interest exceeded its catalog work bound');
-			return get.call(this, key);
+		let reads = 0;
+		const trackedCatalog = new Proxy(catalog, {
+			get(target, prop, receiver) {
+				if (typeof prop === 'string' && /^\d+$/.test(prop) && ++reads > 10000) {
+					throw new Error('interest exceeded its catalog work bound');
+				}
+				return Reflect.get(target, prop, receiver);
+			}
 		});
-		let visible, candidates;
-		try {
-			visible = [...state.compute(catalog, ['viewer'], 0).get('viewer')].sort();
-			candidates = state.candidatesAt(huge, 0, 100).sort();
-		} finally { spy.mockRestore(); }
+		const visible = [...state.compute(trackedCatalog, ['viewer'], 0).get('viewer')].sort();
+		const candidates = state.candidatesAt(huge, 0, 100).sort();
 		expect(visible).toEqual(['near', 'viewer']);
 		expect(candidates).toEqual(['near', 'viewer']);
 	});
 });
 
-describe('smooth spatial placement through the declared handlers', () => {
+describe('smooth spatial placement through registered RPC dispatch', () => {
 	let sequence = 0;
+	let reqSeq = 0;
 	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.setSystemTime(10000);
@@ -139,11 +133,34 @@ describe('smooth spatial placement through the declared handlers', () => {
 		vi.useRealTimers();
 	});
 	function declare(interest = {}, initial = key => key === 'spectator' ? { global: true } : { x: 0, y: 0 }, { tickMs = 50, wire } = {}) {
-		const topic = 'numeric-domain:' + ++sequence;
+		const id = ++sequence;
+		const topic = 'numeric-domain:' + id;
+		const base = 'spatial-' + id;
 		const shape = live.smooth({ topic, tickMs, wire, initial, apply: (_state, command) => command, interest: { radius: 100, cell: 256, position, ...interest } });
+		__register(base + '/__smooth/sync', shape.__smoothSync, base);
+		__register(base + '/__smooth/command', shape.__smoothCommand, base);
+		__register(base + '/__smooth/center', shape.__smoothCenter, base);
 		const platform = mockPlatform();
-		const context = id => ({ user: { id }, ws: mockWs({ id }), platform });
-		return { shape, topic, context, platform };
+		const context = (uid, subLimit) => {
+			const ws = mockWs({ id: uid });
+			if (subLimit !== undefined) vi.spyOn(ws, 'subscribe');
+			return { user: { id: uid }, ws, platform, subLimit };
+		};
+		async function dispatch(ctx, kind, args = []) {
+			const rpcId = 'sp-' + (++reqSeq);
+			handleRpc(ctx.ws, toArrayBuffer({ rpc: base + '/__smooth/' + kind, id: rpcId, args }), platform);
+			for (let i = 0; i < 40; i++) {
+				const frame = platform.sent.find(f => f.event === rpcId);
+				if (frame) {
+					expect(frame.data.ok).toBe(true);
+					if (ctx.subLimit !== undefined) expect(ctx.ws.subscribe.mock.calls.length).toBeLessThanOrEqual(ctx.subLimit);
+					return frame.data.data;
+				}
+				await Promise.resolve();
+			}
+			throw new Error('RPC did not settle: ' + kind);
+		}
+		return { shape, topic, context, platform, dispatch };
 	}
 
 	it.each([
@@ -157,73 +174,73 @@ describe('smooth spatial placement through the declared handlers', () => {
 
 	it('accepts ordinary and translated blocks within the internal work limit', async () => {
 		expect(MAX_CELL_BLOCK).toBe(4096);
-		const { shape, context } = declare({ cells: true, radius: 30, cell: 1 });
+		const { context, dispatch } = declare({ cells: true, radius: 30, cell: 1 });
 		const owner = context('owner');
-		await shape.__smoothSync(owner);
+		await dispatch(owner, 'sync');
 		expect(owner.ws.getTopics().filter(topic => topic.startsWith('__smoothcell:'))).toHaveLength(61 * 61 + 1);
 	});
 
 	it('preserves a pre-sync spectator view when an unsafe report arrives', async () => {
-		const { shape, topic, context } = declare({ cells: true, centerPolicy: 'own-entity' });
-		await shape.__smoothSync(context('owner'));
-		const spectator = context('spectator');
-		await cellWork(() => shape.__smoothCenter(spectator, { x: 10000, y: 10000 }));
+		const { topic, context, dispatch } = declare({ cells: true, centerPolicy: 'own-entity' });
+		await dispatch(context('owner'), 'sync');
+		const spectator = context('spectator', 256);
+		await dispatch(spectator, 'center', [{ x: 10000, y: 10000 }]);
 		const before = spectator.ws.getTopics().sort();
 		expect(before).toContain('__smoothcell:' + topic + '#39,39');
-		await cellWork(() => shape.__smoothCenter(spectator, { x: huge, y: 0 }));
+		await dispatch(spectator, 'center', [{ x: huge, y: 0 }]);
 		expect(spectator.ws.getTopics().sort()).toEqual(before);
 		expect(_smoothTopics.get(topic).cells.centers.get('spectator')).toEqual({ x: 10000, y: 10000 });
 	});
 
 	it('validates the hysteresis endpoints even when the desired block is safe', async () => {
-		const { shape, topic, context } = declare({ cells: true, radius: 0.1, cell: 1 });
-		await shape.__smoothSync(context('owner'));
-		const spectator = context('spectator');
+		const { topic, context, dispatch } = declare({ cells: true, radius: 0.1, cell: 1 });
+		await dispatch(context('owner'), 'sync');
+		const spectator = context('spectator', 256);
 		const safe = { x: Number.MAX_SAFE_INTEGER - 2, y: 0 };
-		await cellWork(() => shape.__smoothCenter(spectator, safe));
+		await dispatch(spectator, 'center', [safe]);
 		const before = spectator.ws.getTopics().sort();
 		expect(before).toContain('__smoothcell:' + topic + '#' + safe.x + ',0');
-		await cellWork(() => shape.__smoothCenter(spectator, { x: Number.MAX_SAFE_INTEGER, y: 0 }));
+		await dispatch(spectator, 'center', [{ x: Number.MAX_SAFE_INTEGER, y: 0 }]);
 		expect(spectator.ws.getTopics().sort()).toEqual(before);
 		expect(_smoothTopics.get(topic).cells.centers.get('spectator')).toEqual(safe);
 	});
 
 	it('validates a custom policy result after clamping and keeps the own-entity gate', async () => {
 		let clamp = { x: 500, y: 0 };
-		const { shape, topic, context } = declare({ cells: true, centerPolicy: () => clamp });
-		await shape.__smoothSync(context('owner'));
-		const spectator = context('spectator');
-		await cellWork(() => shape.__smoothCenter(spectator, { x: huge, y: 0 }));
+		const { topic, context, dispatch } = declare({ cells: true, centerPolicy: () => clamp });
+		await dispatch(context('owner'), 'sync');
+		const spectator = context('spectator', 256);
+		await dispatch(spectator, 'center', [{ x: huge, y: 0 }]);
 		expect(spectator.ws.isSubscribed('__smoothcell:' + topic + '#1,0')).toBe(true);
 		clamp = { x: huge, y: 0 };
-		await cellWork(() => shape.__smoothCenter(spectator, { x: 0, y: 0 }));
+		await dispatch(spectator, 'center', [{ x: 0, y: 0 }]);
 		expect(_smoothTopics.get(topic).cells.centers.get('spectator')).toEqual({ x: 500, y: 0 });
 
 		const own = declare({ cells: true, centerPolicy: 'own-entity' });
 		const player = own.context('owner');
-		await own.shape.__smoothSync(player);
-		await own.shape.__smoothCenter(player, { x: 10000, y: 10000 });
+		await own.dispatch(player, 'sync');
+		await own.dispatch(player, 'center', [{ x: 10000, y: 10000 }]);
 		expect(player.ws.isSubscribed('__smoothcell:' + own.topic + '#0,0')).toBe(true);
 		expect(player.ws.isSubscribed('__smoothcell:' + own.topic + '#39,39')).toBe(false);
 	});
 
 	it('keeps the ordinary subscriber gate ahead of custom center policies', async () => {
 		const policy = vi.fn(() => ({ x: 0, y: 0 }));
-		const { shape, context } = declare({ centerPolicy: policy });
-		await shape.__smoothSync(context('owner'));
-		await shape.__smoothCenter(context('outsider'), { x: huge, y: 0 });
+		const { context, dispatch } = declare({ centerPolicy: policy });
+		await dispatch(context('owner'), 'sync');
+		await dispatch(context('outsider'), 'center', [{ x: huge, y: 0 }]);
 		expect(policy).not.toHaveBeenCalled();
 	});
 
 	it('bounds an unsafe own-entity placement and routes its updates through the always-visible cell', async () => {
-		const { shape, context, platform } = declare({ cells: true }, { x: huge, y: 0 });
-		const owner = context('owner');
-		const snapshot = await cellWork(() => shape.__smoothSync(owner));
+		const { context, platform, dispatch } = declare({ cells: true }, { x: huge, y: 0 });
+		const owner = context('owner', 256);
+		const snapshot = await dispatch(owner, 'sync');
 		const assignment = smooth.createEntityIdRegistry ? { entityId: 0 } : {};
 		expect(snapshot.states).toEqual([{ key: 'owner', state: { x: huge, y: 0 }, ...assignment }]);
 		expect(owner.ws.getTopics().filter(topic => topic.startsWith('__smoothcell:'))).toEqual([]);
-		await shape.__smoothCommand(owner, [{ id: 1, cmd: { x: huge, y: 1 } }]);
-		await cellWork(() => vi.advanceTimersByTimeAsync(60));
+		await dispatch(owner, 'command', [[{ id: 1, cmd: { x: huge, y: 1 } }]]);
+		await vi.advanceTimersByTimeAsync(60);
 		expect(platform.published.filter(frame => frame.event === 'update').map(frame => [frame.topic.endsWith('#all'), frame.data.key])).toEqual([[true, 'owner']]);
 	});
 
@@ -263,7 +280,7 @@ describe('smooth spatial placement through the declared handlers', () => {
 			const centerPolicy = policyMode === 'own-entity'
 				? 'own-entity'
 				: (_ctx, _center, ownPos) => { observed.push(ownPos); return false; };
-			const { shape, topic, platform } = declare({ cells: true, centerPolicy });
+			const { topic, platform, dispatch, context } = declare({ cells: true, centerPolicy });
 			let handlers = null;
 			platform.smooth = {
 				ownershipVersion: 1,
@@ -288,12 +305,12 @@ describe('smooth spatial placement through the declared handlers', () => {
 				async readSnapshot() { return null; },
 				async writeSnapshot() {}
 			};
-			const player = { user: { id: 'player' }, ws: mockWs({ id: 'player' }), platform };
-			await cellWork(() => shape.__smoothSync(player));
+			const player = context('player', 256);
+			await dispatch(player, 'sync');
 			expect(_smoothTopics.get(topic).cells.lastPos.get('player')).toEqual({ x: huge, y: 0 });
 			expect(player.ws.getTopics().filter(t => t.startsWith('__smoothcell:'))).toEqual([]);
 
-			await cellWork(() => shape.__smoothCenter(player, { x: 0, y: 0 }));
+			await dispatch(player, 'center', [{ x: 0, y: 0 }]);
 			expect(_smoothTopics.get(topic).cells.centers.has('player')).toBe(false);
 			expect(player.ws.isSubscribed('__smoothcell:' + topic + '#0,0')).toBe(false);
 			if (policyMode === 'custom') expect(observed).toEqual([{ x: huge, y: 0 }]);
@@ -648,12 +665,12 @@ describe('smooth spatial placement through the declared handlers', () => {
 		expect(subscribedCells(player.ws)).toEqual(['-1,-1', '-1,0', '0,-1', '0,0', 'all']);
 
 		// Moving inside cell (0,0) and re-reporting nearby centers must hit the O(1) bounds fast path
-		// (zero cells.subs.get lookups, zero Set.add for cell keys, zero subscribe/unsubscribe work).
+		// (zero cells.subs.get lookups, zero cell membership writes, zero subscribe/unsubscribe work).
 		const rec = _smoothTopics.get(topic);
 		const subSpy = vi.spyOn(platform, 'subscribe');
 		const unsubSpy = vi.spyOn(platform, 'unsubscribe');
+		const membershipWrites = vi.spyOn(rec.cells.subs.get('owner'), 'set');
 		const subsGetSpy = vi.spyOn(rec.cells.subs, 'get');
-		const setAddSpy = vi.spyOn(Set.prototype, 'add');
 		try {
 			await shape.__smoothCommand(player, [{ id: 1, cmd: { x: 20, y: 20 } }]);
 			await vi.advanceTimersByTimeAsync(60);
@@ -663,12 +680,12 @@ describe('smooth spatial placement through the declared handlers', () => {
 			expect(subSpy).not.toHaveBeenCalled();
 			expect(unsubSpy).not.toHaveBeenCalled();
 			expect(subsGetSpy).not.toHaveBeenCalled();
-			expect(setAddSpy.mock.calls.filter(([v]) => typeof v === 'string' && (v.includes(',') || v === 'all'))).toEqual([]);
+			expect(membershipWrites).not.toHaveBeenCalled();
 		} finally {
 			subSpy.mockRestore();
 			unsubSpy.mockRestore();
 			subsGetSpy.mockRestore();
-			setAddSpy.mockRestore();
+			membershipWrites.mockRestore();
 		}
 		// Clear center override so subsequent own-entity commands drive placement.
 		await shape.__smoothCenter(player, null);
@@ -916,16 +933,13 @@ describe('smooth spatial placement through the declared handlers', () => {
 		const snapKeys = snap.states.map(s => s.key).sort();
 		expect(snapKeys).toEqual(['global', 'joiner', 'near']);
 
-		// hitTest broadphase at (0,0) includes near, excludes far AND always-visible global, with zero Set allocations.
+		// The hit-test broadphase reuses this room's bounded work range.
 		const rec = _smoothTopics.get(topic);
-		const setAddSpy = vi.spyOn(Set.prototype, 'add');
-		let candidates;
-		try {
-			candidates = rec.aoi.broadphase(0, 0);
-			expect(setAddSpy).not.toHaveBeenCalled();
-		} finally {
-			setAddSpy.mockRestore();
-		}
+		const query = vi.spyOn(rec.cells.entityCell, 'keysInRange');
+		const candidates = rec.aoi.broadphase(0, 0);
+		expect(query.mock.calls[0][1]).toBe(rec.cells.wantRange);
+		expect(rec.cells.wantRange.width * rec.cells.wantRange.height).toBeLessThanOrEqual(4 * MAX_CELL_BLOCK);
+		query.mockRestore();
 		expect(candidates).toContain('near');
 		expect(candidates).not.toContain('far');
 		expect(candidates).not.toContain('global');

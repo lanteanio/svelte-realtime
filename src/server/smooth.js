@@ -645,11 +645,14 @@ export function _smoothDropForReload() {
 		rec.pendingSync.clear();
 		// Keep the identity reservations until all settled joins finish rollback.
 		const cluster = rec.platform && rec.platform.smooth;
-		if (rec.owned && cluster) {
+		const acquiring = Boolean(cluster && _smoothAcquisitions.get(cluster)?.get(rec.wireTopic)?.record === rec);
+		if ((rec.owned || acquiring) && cluster) {
 			rec._reloadOwned = true;
-			const epoch = rec.ownerEpoch;
-			_smoothDemote(rec);
-			if (typeof cluster.releaseOwner === 'function') _smoothReleaseOwner(rec, cluster, epoch);
+			if (rec.owned) {
+				const epoch = rec.ownerEpoch;
+				_smoothDemote(rec);
+				if (typeof cluster.releaseOwner === 'function') _smoothReleaseOwner(rec, cluster, epoch);
+			}
 		}
 	}
 }
@@ -684,6 +687,7 @@ export function _smoothRestoreForReload(entries) {
 		if (rec.closeMembers) {
 			for (const [ws, member] of rec.closeMembers) {
 				if (_smoothClosedWs.has(ws)) {
+					member.wire = false;
 					for (const key of member.keys) {
 						if (rec.cells) _releaseSpectator(rec, ws, key);
 						if (rec.authority.get(key)?.ws === ws) {
@@ -692,6 +696,7 @@ export function _smoothRestoreForReload(entries) {
 							if (!cluster) _smoothRelayRemove(rec, key);
 						}
 					}
+					_smoothUntrack(rec, ws, member);
 				} else {
 					_smoothAttachSocket(rec, ws);
 				}
@@ -708,8 +713,8 @@ export function _smoothRestoreForReload(entries) {
 		if (rec.eventSeq < _smoothSeqFloor) rec.eventSeq = _smoothSeqFloor;
 		_smoothTopics.set(name, rec);
 		if (!cluster && rec.pendingAcks.size) _flushSmoothAcks(rec);
-		if (wasOwned && cluster && rec.registry.size > 0) {
-			_smoothAcquire(rec, cluster).then(ok => {
+		if (wasOwned && cluster && (rec.registry.size > 0 || rec.syncPending > 0)) {
+			_smoothAcquire(rec, cluster, true).then(ok => {
 				if (!ok || _smoothTopics.get(name) !== rec || !_smoothOwnerValid(rec)) return;
 				for (const [key, ws] of [...rec.registry]) {
 					if (_smoothClosedWs.has(ws)) {
@@ -1122,8 +1127,14 @@ function _smoothLoadSnapshot(rec, cluster) {
 	const generation = rec.ownerGeneration;
 	rec.snapshotReady = (async () => {
 		let snap = null;
-		try { snap = await cluster.readSnapshot(rec.wireTopic); } catch { snap = null; }
+		try { snap = await _smoothRaceTimeout(cluster.readSnapshot(rec.wireTopic)); } catch { snap = null; }
 		if (rec.ownerGeneration !== generation || _smoothTopics.get(rec.name) !== rec) return;
+		if (snap === _SMOOTH_TIMED_OUT) {
+			// A stalled read is not an empty snapshot. Do not start a fresh
+			// world that could overwrite an existing one on a long lease.
+			_smoothDemote(rec);
+			return;
+		}
 		if (Array.isArray(snap) && snap.length > 0) {
 			const pending = new Map();
 			for (let i = 0; i < snap.length; i++) {
@@ -1329,6 +1340,9 @@ function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
 		platform.forEachSubscriber(rec.wireTopic, sendIfEligible);
 		return;
 	}
+	if (rec.closeMembers) for (const [ws, member] of rec.closeMembers) {
+		if (member.wire) sendIfEligible(ws);
+	}
 	for (const ws of rec.registry.values()) sendIfEligible(ws);
 	for (const ws of rec.syncJoins.keys()) sendIfEligible(ws);
 	if (rec.joiningSockets !== null) {
@@ -1498,8 +1512,13 @@ function _runSmoothTicks(rec) {
 			const debt = now - rec.tickDue;
 			if (authoritative && rec.tickHealth !== null && debt > rec.tickHealth.peakLagMs) rec.tickHealth.peakLagMs = debt;
 			if (debt > maxDebt) {
-				if (authoritative) _observeSmoothDrop(rec, Math.ceil((debt - maxDebt) / rec.tickMs));
-				rec.tickDue = now - maxDebt;
+				const dropped = Math.floor((debt - maxDebt) / rec.tickMs);
+				if (dropped > 0) {
+					if (authoritative) _observeSmoothDrop(rec, dropped);
+					rec.tickDue = Number.isFinite(dropped) && dropped < Number.MAX_SAFE_INTEGER
+						? rec.tickDue + dropped * rec.tickMs
+						: now - maxDebt;
+				}
 			}
 			// If sending the regular acknowledgements itself consumed the
 			// remaining budget, continue on a new callback after yielding to I/O.
@@ -1548,7 +1567,7 @@ function _smoothTrack(rec, ws) {
 	const members = rec.closeMembers ??= new Map();
 	let member = members.get(ws);
 	if (!member) {
-		member = { keys: new Set(), joins: null };
+		member = { keys: new Set(), joins: null, wire: false };
 		members.set(ws, member);
 		_smoothAttachSocket(rec, ws);
 	}
@@ -1556,7 +1575,7 @@ function _smoothTrack(rec, ws) {
 }
 
 function _smoothUntrack(rec, ws, member) {
-	if (member.keys.size || member.joins?.size || rec.closeMembers.get(ws) !== member) return;
+	if (member.wire || member.keys.size || member.joins?.size || rec.closeMembers.get(ws) !== member) return;
 	rec.closeMembers.delete(ws);
 	const rooms = _smoothSocketRooms.get(ws);
 	if (rooms && rooms.delete(rec) && !rooms.size) _smoothSocketRooms.delete(ws);
@@ -1578,7 +1597,12 @@ export function _smoothRegisterSocket(rec, key, ws) {
 		// A replacement with no resolvable position may have no block yet.
 		if (previous && previous !== ws) _releaseSpectator(rec, previous, key);
 	}
-	_smoothTrack(rec, ws)?.keys.add(key);
+	const member = _smoothTrack(rec, ws);
+	if (member) {
+		member.keys.add(key);
+		// Taking over control does not end a previous tab's wire subscription.
+		if (!rec.caps.forEachSubscriber && !rec.cells && !rec.interest) member.wire = true;
+	}
 	if (previous !== ws) _smoothPruneKey(rec, key, previous);
 }
 
@@ -2028,10 +2052,8 @@ function _smoothPublishCellExcluding(rec, topic, event, data, excluded, received
 		return;
 	}
 	const cellKey = topic.slice(cells.prefix.length);
-	for (const [identity, subs] of cells.subs) {
-		if (!subs.has(cellKey)) continue;
-		const ws = rec.registry.get(identity);
-		if (ws) sendIfEligible(ws);
+	for (const tabs of cells.tabs.values()) for (const tab of tabs.values()) {
+		if (tab.subs.has(cellKey)) sendIfEligible(tab.ws);
 	}
 	if (rec.joiningSockets !== null) {
 		for (const list of rec.joiningSockets.values()) {
@@ -3381,11 +3403,45 @@ function _smoothRenew(rec, cluster) {
 	});
 }
 
-// Safety bound on awaiting a coordinator release promise so a custom coordinator
-// whose releaseOwner never settles cannot permanently fence a topic on this instance.
+// Safety bound on awaiting a coordinator release or acquisition promise so a
+// custom coordinator whose releaseOwner / acquireOwner / readSnapshot never
+// settles cannot permanently fence or wedge a topic on this instance.
 const _SMOOTH_RELEASE_TIMEOUT_MS = 30000;
+const _SMOOTH_ACQUIRE_TIMEOUT_MS = 30000;
+const _SMOOTH_TIMED_OUT = Symbol('smooth-timed-out');
 /** @type {Set<() => void>} */
 const _smoothActiveReleases = new Set();
+
+/**
+ * Race a coordinator promise against a safety deadline tracked in
+ * `_smoothActiveReleases` (unref'd so it never blocks shutdown and cleared on
+ * `_resetSmooth`).
+ * @template T
+ * @param {Promise<T> | T} value
+ * @returns {Promise<T | typeof _SMOOTH_TIMED_OUT>}
+ */
+function _smoothRaceTimeout(value) {
+	if (!value || typeof (/** @type {any} */ (value)).then !== 'function') return Promise.resolve(value);
+	return new Promise((resolve, reject) => {
+		let done = false;
+		let timer = null;
+		const finish = (fn, arg) => {
+			if (done) return;
+			done = true;
+			if (timer !== null) { clearTimer(timer); timer = null; }
+			_smoothActiveReleases.delete(cancel);
+			fn(arg);
+		};
+		const cancel = () => finish(resolve, _SMOOTH_TIMED_OUT);
+		timer = setTimer(cancel, _SMOOTH_ACQUIRE_TIMEOUT_MS);
+		if (timer && typeof timer.unref === 'function') timer.unref();
+		_smoothActiveReleases.add(cancel);
+		/** @type {Promise<T>} */ (value).then(
+			(res) => finish(resolve, res),
+			(err) => finish(reject, err)
+		);
+	});
+}
 
 // A clock fence or the last subscriber can also release a lease while a sync is
 // waiting. Keep each release in order, even when the coordinator answers slowly.
@@ -3405,6 +3461,7 @@ function _smoothReleaseOwner(rec, cluster, epoch) {
 	topics.set(topic, release);
 	let timer = null;
 	let done = false;
+	let timedOut = false;
 	const complete = () => {
 		if (done) return;
 		done = true;
@@ -3412,6 +3469,10 @@ function _smoothReleaseOwner(rec, cluster, epoch) {
 		_smoothActiveReleases.delete(complete);
 		if (topics.get(topic) === release) topics.delete(topic);
 		finish();
+	};
+	const onTimeout = () => {
+		timedOut = true;
+		complete();
 	};
 	_smoothActiveReleases.add(complete);
 	async function run() {
@@ -3423,10 +3484,23 @@ function _smoothReleaseOwner(rec, cluster, epoch) {
 			const call = legacy ? cluster.releaseOwner(topic) : cluster.releaseOwner(topic, epoch);
 			if (call && typeof call.then === 'function') {
 				if (!done) {
-					timer = setTimer(complete, _SMOOTH_RELEASE_TIMEOUT_MS);
+					timer = setTimer(onTimeout, _SMOOTH_RELEASE_TIMEOUT_MS);
 					if (timer && typeof timer.unref === 'function') timer.unref();
 				}
 				await call;
+				// If a pre-v1 instance-only release completed AFTER the safety
+				// deadline unblocked a local reacquisition, it may have deleted
+				// the newly acquired lease on the coordinator: demote immediately
+				// so this worker stops ticking without a valid lease.
+				if (legacy && timedOut) {
+					const liveRec = _smoothRecByWire(topic);
+					if (liveRec && liveRec.platform?.smooth === cluster) {
+						const activeAcq = _smoothAcquisitions.get(cluster)?.get(topic);
+						if (liveRec.owned || liveRec.ownerLoading || activeAcq?.record === liveRec) {
+							_smoothDemote(liveRec);
+						}
+					}
+				}
 			}
 		} catch { /* on coordinator failure its TTL still bounds the lease */ }
 		finally {
@@ -3447,21 +3521,54 @@ function _smoothWaitForOperation(operation) {
 	});
 }
 
+function _smoothReleaseLateGrant(rec, cluster, epoch, legacy, waited = false) {
+	if (typeof cluster.releaseOwner !== 'function') return;
+	const liveRec = _smoothRecByWire(rec.wireTopic);
+	const sameTenure = Boolean(
+		liveRec
+		&& liveRec.platform?.smooth === cluster
+		&& (liveRec.owned || liveRec.ownerLoading)
+		&& (legacy || liveRec.ownerEpoch === epoch)
+	);
+	if (sameTenure) {
+		if (monotonicNow() < liveRec.ownerDeadline) return;
+		_smoothDemote(liveRec);
+		_smoothReleaseOwner(rec, cluster, epoch);
+		return;
+	}
+	// An acquisition already in flight can receive this same epoch. Wait
+	// for its bounded outcome before deciding whether the grant is unused.
+	const active = _smoothAcquisitions.get(cluster)?.get(rec.wireTopic);
+	if (active) {
+		if (!waited) {
+			const retry = () => _smoothReleaseLateGrant(rec, cluster, epoch, legacy, true);
+			active.pending.then(retry, retry);
+		}
+		return;
+	}
+	_smoothReleaseOwner(rec, cluster, epoch);
+}
+
 // A hot reload can replace a record while its coordinator still holds an acquisition.
 // Serialize that wire topic through the release so a legacy compare-and-delete
 // cannot remove a lease that the same instance has already acquired again.
 let _smoothAcquisitions = new WeakMap();
-function _smoothAcquire(rec, cluster) {
+function _smoothAcquire(rec, cluster, restoring = false) {
 	let topics = _smoothAcquisitions.get(cluster);
 	if (!topics) _smoothAcquisitions.set(cluster, topics = new Map());
 	const previous = topics.get(rec.wireTopic);
-	if (previous?.record === rec) return previous.pending;
+	if (previous?.record === rec && previous.generation === rec.ownerGeneration) return previous.pending;
 	if (previous) {
-		return _smoothWaitForOperation(previous).then(settled => {
+		// Serving a sync can fall back to a remote owner after a short wait.
+		// Failed reload recovery has no caller to retry, so wait for the
+		// retired operation's own deadline before attempting a fresh grant.
+		const wait = restoring ? previous.pending.then(() => true, () => true) : _smoothWaitForOperation(previous);
+		return wait.then(settled => {
 			if (!settled || _smoothTopics.get(rec.name) !== rec) return false;
-			return _smoothAcquire(rec, cluster);
+			return _smoothAcquire(rec, cluster, restoring);
 		});
 	}
+	const operation = { record: rec, generation: rec.ownerGeneration, pending: null, wait: null };
 	const pending = (async () => {
 		// Register the shared promise before a coordinator callback can reenter.
 		await Promise.resolve();
@@ -3469,9 +3576,13 @@ function _smoothAcquire(rec, cluster) {
 		let releaseAtStart;
 		if (legacy) {
 			releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
-			if (releaseAtStart && (!(await _smoothWaitForOperation(releaseAtStart)) || _smoothReleases.get(cluster)?.has(rec.wireTopic))) return false;
+			if (releaseAtStart) {
+				if (restoring) await releaseAtStart.pending;
+				else if (!(await _smoothWaitForOperation(releaseAtStart))) return false;
+				if (_smoothReleases.get(cluster)?.has(rec.wireTopic)) return false;
+			}
 		}
-		if (_smoothTopics.get(rec.name) !== rec) return false;
+		if (_smoothTopics.get(rec.name) !== rec || rec.ownerGeneration !== operation.generation) return false;
 		if (_smoothClockFenced(rec)) {
 			if (rec.owned) {
 				const epoch = rec.ownerEpoch;
@@ -3484,7 +3595,10 @@ function _smoothAcquire(rec, cluster) {
 		if (!legacy) {
 			if (rec.owned) {
 				if (monotonicNow() < rec.ownerDeadline) heldEpoch = rec.ownerEpoch;
-				else _smoothDemote(rec);
+				else {
+					_smoothDemote(rec);
+					operation.generation = rec.ownerGeneration;
+				}
 			}
 			if (_smoothTopics.get(rec.name) !== rec) return false;
 			releaseAtStart = _smoothReleases.get(cluster)?.get(rec.wireTopic);
@@ -3492,14 +3606,25 @@ function _smoothAcquire(rec, cluster) {
 		const started = monotonicNow();
 		let generation = rec.ownerGeneration;
 		let grant;
-		if (legacy) {
-			try { grant = await _smoothPreV1Grant(rec, cluster, 'acquireOwner', null); } catch (err) {
-				// A refused answer ends a tenure as a false one does.
+		try {
+			const answer = legacy ? _smoothPreV1Grant(rec, cluster, 'acquireOwner', null)
+				: cluster.acquireOwner(rec.wireTopic, heldEpoch);
+			if (answer && typeof answer.then === 'function') {
+				const raw = Promise.resolve(answer);
+				grant = await _smoothRaceTimeout(raw);
+				if (grant === _SMOOTH_TIMED_OUT) {
+					raw.then(late => {
+						if (_smoothEpoch(late?.epoch)) _smoothReleaseLateGrant(rec, cluster, late.epoch, legacy);
+					}, () => {});
+					grant = null;
+				}
+			} else grant = answer;
+		} catch (error) {
+			if (legacy) {
 				if (_smoothTopics.get(rec.name) === rec && rec.ownerGeneration === generation) _smoothDemote(rec);
-				throw err;
+				throw error;
 			}
-		} else {
-			try { grant = await cluster.acquireOwner(rec.wireTopic, heldEpoch); } catch { grant = null; }
+			grant = null;
 		}
 		let adopted = false;
 		try {
@@ -3530,6 +3655,7 @@ function _smoothAcquire(rec, cluster) {
 				rec.sleeping?.clear();
 				rec.owned = false;
 				generation = ++rec.ownerGeneration;
+				operation.generation = generation;
 				rec.ownerRenewing = false;
 				_resetPhases(rec);
 				rec.pendingAcks.clear();
@@ -3591,7 +3717,7 @@ function _smoothAcquire(rec, cluster) {
 				// A failed reload may have restored a record that still owns this tenure.
 				const current = _smoothTopics.get(rec.name);
 				const sameTenure = current && current !== rec && current.platform?.smooth === cluster
-					&& current.owned && (legacy || current.ownerEpoch === grant.epoch);
+					&& (current.owned || current.ownerLoading) && (legacy || current.ownerEpoch === grant.epoch);
 				if (!sameTenure || monotonicNow() >= current.ownerDeadline) {
 					if (sameTenure) _smoothDemote(current);
 					_smoothReleaseOwner(rec, cluster, grant.epoch);
@@ -3599,7 +3725,7 @@ function _smoothAcquire(rec, cluster) {
 			}
 		}
 	})();
-	const operation = { record: rec, pending, wait: null };
+	operation.pending = pending;
 	topics.set(rec.wireTopic, operation);
 	const settled = () => { if (topics.get(rec.wireTopic) === operation) topics.delete(rec.wireTopic); };
 	pending.then(settled, settled);
@@ -4478,6 +4604,7 @@ export function _drainSmoothOnClose(ws) {
 			departures?.add(key);
 		}
 		member.joins = null;
+		member.wire = false;
 		for (const key of member.keys) {
 			if (rec.registry.get(key) === ws) {
 				_smoothUnregisterSocket(rec, key);

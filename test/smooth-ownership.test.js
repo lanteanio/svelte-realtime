@@ -1899,3 +1899,284 @@ it('ignores a delayed acknowledgement from the previous view at the same owner e
 	handlers.onAck(wire, 'player', { ...ack, __smoothView: b }, '2');
 	expect(platform.sent.filter(m => m.event === 'ack').map(m => m.data)).toEqual([ack]);
 });
+
+describe('coordinator recovery and custom subscriber delivery', () => {
+	function expireCoordinatorCall() {
+		const deadline = [...timers].find(([, timer]) => timer.at === mono + 30000);
+		expect(deadline).toBeDefined();
+		timers.delete(deadline[0]);
+		mono = deadline[1].at;
+		deadline[1].fn();
+	}
+
+	it('reacquires ownership after a failed dev reload interrupts an in-flight acquisition', async () => {
+		const coordinator = platform.smooth;
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		// Demote via failed renewal so record keeps its live subscriber in registry, then start a re-acquisition.
+		coordinator.renewOwner.mockResolvedValueOnce(null);
+		fire();
+		await settle();
+		expect(record.owned).toBe(false);
+
+		let resolveFirstAcquire;
+		coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveFirstAcquire = resolve; }));
+		const pendingSync = rpc('sync');
+		await settle();
+		expect(resolveFirstAcquire).toBeTypeOf('function');
+
+		// Dev reload starts while acquisition is in flight, then fails and restores AFTER first acquire settles.
+		const snap = _prepareHmr();
+		resolveFirstAcquire({ epoch: '2', leaseMs: 100 });
+		await settle();
+		coordinator.acquireOwner.mockResolvedValueOnce({ epoch: '3', leaseMs: 100 });
+		_restoreHmr(snap);
+		await settle();
+		await settle();
+
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('3');
+		// Settle the interrupted sync if still pending.
+		await pendingSync.catch(() => {});
+	});
+
+	it('reacquires ownership when _restoreHmr runs before an interrupted in-flight acquire settles', async () => {
+		const coordinator = platform.smooth;
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		const record = _smoothTopics.get(topic);
+		coordinator.renewOwner.mockResolvedValueOnce(null);
+		fire();
+		await settle();
+		expect(record.owned).toBe(false);
+
+		let resolveFirstAcquire;
+		coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveFirstAcquire = resolve; }));
+		const pendingSync = rpc('sync');
+		await settle();
+		expect(resolveFirstAcquire).toBeTypeOf('function');
+
+		// Restore happens BEFORE the interrupted first acquire settles; restore must wait for it and start a fresh acquire.
+		const snap = _prepareHmr();
+		coordinator.acquireOwner.mockResolvedValueOnce({ epoch: '3', leaseMs: 100 });
+		_restoreHmr(snap);
+		await settle();
+		// The old operation can outlast a normal RPC wait. Restore cannot
+		// rely on a new client arriving to retry acquisition.
+		const later = mono + 2500;
+		while ([...timers.values()].some(timer => timer.at <= later)) {
+			fire();
+			await settle();
+		}
+		mono = later;
+
+		resolveFirstAcquire({ epoch: '2', leaseMs: 100 });
+		await settle();
+		await settle();
+
+		expect(_smoothTopics.get(topic)).toBe(record);
+		expect(record.owned).toBe(true);
+		expect(record.ownerEpoch).toBe('3');
+		expect(coordinator.releaseOwner).toHaveBeenCalledWith('__smooth:' + topic, '2');
+		await pendingSync.catch(() => {});
+	});
+
+	it('does not release a live reacquired tenure when an earlier timed-out acquireOwner settles late', async () => {
+		// Pre-v1: instance-only releaseOwner(topic) must NOT fire if this worker holds a live reacquired tenure.
+		const coordinator = platform.smooth;
+		delete coordinator.ownershipVersion;
+		let lateLegacyResolve;
+		coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { lateLegacyResolve = resolve; }));
+		declare();
+		const hungLegacy = rpc('sync');
+		await settle();
+		expireCoordinatorCall();
+		expect((await answerSync(hungLegacy)).ok).toBe(true);
+
+		// Reacquire a fresh live pre-v1 tenure before the hung acquire resolves.
+		coordinator.acquireOwner.mockResolvedValueOnce(true);
+		ws = mockWs({ id: 'reacquired-legacy' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		coordinator.releaseOwner.mockClear();
+
+		// Hung acquire now settles positively -> must NOT release the live tenure.
+		lateLegacyResolve(true);
+		await settle();
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(coordinator.releaseOwner).not.toHaveBeenCalled();
+
+		// v1: same-epoch late grant must NOT release a live unexpired tenure holding that epoch.
+		_prepareHmr();
+		coordinator.ownershipVersion = 1;
+		coordinator.releaseOwner.mockClear();
+		coordinator.requestSync.mockClear();
+		let lateV1Resolve;
+		coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { lateV1Resolve = resolve; }));
+		declare();
+		ws = mockWs({ id: 'v1-a' });
+		const hungV1 = rpc('sync');
+		await settle();
+		expireCoordinatorCall();
+		expect((await answerSync(hungV1, '1')).ok).toBe(true);
+
+		let resolveNew;
+		coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve; }));
+		ws = mockWs({ id: 'v1-b' });
+		const reacquire = rpc('sync');
+		await settle();
+		coordinator.releaseOwner.mockClear();
+		lateV1Resolve({ epoch: '9', leaseMs: 100 });
+		await settle();
+		resolveNew({ epoch: '9', leaseMs: 100 });
+		expect((await reacquire).ok).toBe(true);
+		expect(_smoothTopics.get(topic).ownerEpoch).toBe('9');
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+		expect(coordinator.releaseOwner).not.toHaveBeenCalled();
+	});
+
+	it('prevents ownership adoption when a timed-out pre-v1 releaseOwner finishes during snapshot load', async () => {
+		const coordinator = platform.smooth;
+		delete coordinator.ownershipVersion;
+		coordinator.acquireOwner.mockResolvedValue(true);
+		let finishLateRelease;
+		coordinator.releaseOwner.mockImplementationOnce(() => new Promise(resolve => { finishLateRelease = resolve; }));
+		declare({ snapshot: true });
+		coordinator.readSnapshot.mockResolvedValueOnce(null);
+		expect((await rpc('sync')).ok).toBe(true);
+		close(ws, { platform });
+		await settle();
+
+		expireCoordinatorCall();
+		await settle();
+
+		// Start reacquisition which pauses inside readSnapshot (ownerLoading = true, owned = false).
+		let finishSnapshot;
+		coordinator.readSnapshot.mockImplementationOnce(() => new Promise(resolve => { finishSnapshot = resolve; }));
+		ws = mockWs({ id: 'loading-reacquire' });
+		const reacquireSync = rpc('sync');
+		await settle();
+		expect(finishSnapshot).toBeTypeOf('function');
+		const liveRec = _smoothTopics.get(topic);
+		expect(liveRec.ownerLoading).toBe(true);
+		expect(liveRec.owned).toBe(false);
+
+		// Earlier timed-out pre-v1 release completes during snapshot load -> must invalidate the in-flight adoption.
+		finishLateRelease();
+		await settle();
+		finishSnapshot(null);
+		expect((await answerSync(reacquireSync)).ok).toBe(true);
+		expect(liveRec.owned).toBe(false);
+	});
+
+	it.each([100, 60000])('bounds a hung acquisition and snapshot and releases unused grants (lease %i ms)', async leaseMs => {
+		const coordinator = platform.smooth;
+		const wireTopic = '__smooth:' + topic;
+		let lateResolve;
+		coordinator.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { lateResolve = resolve; }));
+		declare();
+		const hungSync = rpc('sync');
+		await settle();
+
+		// Trigger the 30s acquisition safety deadline.
+		expireCoordinatorCall();
+		expect((await answerSync(hungSync)).ok).toBe(true);
+		expect(_smoothTopics.get(topic).owned).toBe(false);
+
+		// A late positive grant arriving after timeout must be released immediately.
+		lateResolve({ epoch: '4', leaseMs: 100 });
+		await settle();
+		expect(coordinator.releaseOwner).toHaveBeenCalledWith(wireTopic, '4');
+
+		// A missing snapshot must not promote an empty authority, even with lease time left.
+		coordinator.requestSync.mockClear();
+		coordinator.acquireOwner.mockResolvedValueOnce({ epoch: '5', leaseMs });
+		coordinator.readSnapshot.mockImplementationOnce(() => new Promise(() => {}));
+		_prepareHmr();
+		declare({ snapshot: true });
+		const snapSync = rpc('sync');
+		await settle();
+		expireCoordinatorCall();
+		expect((await answerSync(snapSync, '6')).ok).toBe(true);
+		expect(coordinator.releaseOwner).toHaveBeenCalledWith(wireTopic, '5');
+	});
+
+	it('demotes a newly reacquired pre-v1 tenure if the earlier timed-out releaseOwner completes late', async () => {
+		const coordinator = platform.smooth;
+		delete coordinator.ownershipVersion;
+		coordinator.acquireOwner.mockResolvedValue(true);
+		let finishLateRelease;
+		coordinator.releaseOwner.mockImplementationOnce(() => new Promise(resolve => { finishLateRelease = resolve; }));
+		declare();
+		expect((await rpc('sync')).ok).toBe(true);
+		close(ws, { platform });
+		await settle();
+
+		// Advance past the 30s release safety deadline so a replacement sync reacquires ownership.
+		expireCoordinatorCall();
+		await settle();
+
+		ws = mockWs({ id: 'reacquired' });
+		expect((await rpc('sync')).ok).toBe(true);
+		expect(_smoothTopics.get(topic).owned).toBe(true);
+
+		// Late instance-only release now completes on the coordinator -> must demote the live record immediately.
+		finishLateRelease();
+		await settle();
+		expect(_smoothTopics.get(topic).owned).toBe(false);
+	});
+
+	it('delivers non-forEachSubscriber broadcasts to all tabs sharing an identity', async () => {
+		const coordinator = platform.smooth;
+		// Wire-capable platform without forEachSubscriber enters the per-socket fallback in _smoothPublishExcluding.
+		delete platform.forEachSubscriber;
+		platform.publishWire = vi.fn();
+		delete platform.sendWire;
+		coordinator.acquireOwner.mockResolvedValue(null);
+		declare();
+
+		const tab1 = mockWs({ id: 'same-user' });
+		const tab2 = mockWs({ id: 'same-user' });
+		const joinTab = async (sock) => {
+			coordinator.requestSync.mockClear();
+			ws = sock;
+			const p = rpc('sync');
+			return answerSync(p, '2');
+		};
+		expect((await joinTab(tab1)).ok).toBe(true);
+		expect((await joinTab(tab2)).ok).toBe(true);
+		// Two concurrent joining tabs for another identity produce a multi-socket exclude set,
+		// exercising _smoothPublishExcluding while tab1 and tab2 share the 'same-user' identity.
+		coordinator.requestSync.mockClear();
+		const tab3a = mockWs({ id: 'other-user' });
+		ws = tab3a;
+		const tab3aJoin = rpc('sync');
+		await settle();
+		const tab3aCorr = coordinator.requestSync.mock.calls.at(-1)[3];
+		const tab3b = mockWs({ id: 'other-user' });
+		ws = tab3b;
+		const tab3bJoin = rpc('sync');
+		await settle();
+		const tab3bCorr = coordinator.requestSync.mock.calls.at(-1)[3];
+
+		platform.sent.length = 0;
+		const wireTopic = '__smooth:' + topic;
+		handlers.onBroadcast(wireTopic, 'update', { key: 'other-user', data: { x: 9 } }, 'other-user', 1, 'remote-owner', '2');
+		const recipients = platform.sent.filter(f => f.topic === wireTopic && f.event === 'update').map(f => f.ws);
+		expect(recipients).toContain(tab1);
+		expect(recipients).toContain(tab2);
+		expect(recipients).not.toContain(tab3a);
+		expect(recipients).not.toContain(tab3b);
+
+		handlers.onSyncReply(wireTopic, tab3aCorr, { ack: 0, states: [] }, '2');
+		handlers.onSyncReply(wireTopic, tab3bCorr, { ack: 0, states: [] }, '2');
+		expect((await tab3aJoin).ok).toBe(true);
+		expect((await tab3bJoin).ok).toBe(true);
+		close(tab1, { platform });
+		expect(_smoothTopics.get(topic).closeMembers.has(tab1)).toBe(false);
+		close(tab2, { platform });
+		close(tab3a, { platform });
+		close(tab3b, { platform });
+	});
+});

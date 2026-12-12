@@ -582,3 +582,20 @@ it('forgets a lost burst once the room goes idle and wakes again', async () => {
 	// A single hitch on the first tick after the wake keeps its debt.
 	expect(next()[1].at).toBeLessThanOrEqual(mono);
 });
+
+it('counts only whole discarded ticks and does not round a partial-tick debt overshoot up', async () => {
+	const metrics = installMetrics();
+	healthSnapshots = [];
+	await rpc('sync');
+	// tickMs = 20, maxDebt = 2000. After first tick at mono = 20 + 2025 = 2045,
+	// tickDue = 40, debt = 2005 (5 ms over maxDebt -> 0 whole ticks dropped).
+	fire(2025);
+	while (next()[1].at <= mono) fire();
+	expect(healthSnapshots.at(-1).droppedTicks).toBe(0);
+
+	// Now overshoot by 2045 ms (debt = 2025 -> 25 ms over maxDebt = 1 whole tick + 5 ms, NOT 2).
+	fire(2045);
+	while (next()[1].at <= mono) fire();
+	expect(healthSnapshots.at(-1).droppedTicks).toBe(1);
+	expect(await metrics.serialize()).toContain('svelte_realtime_smooth_tick_dropped_debt_ticks_sum 1');
+});
