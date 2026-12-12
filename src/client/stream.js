@@ -1720,6 +1720,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				const confirmed = merge === 'crud' && rowKey !== undefined && envelope.event === 'updated' &&
 					!base.index.has(rowKey) && rollback.hasLocalCreate(rowKey);
 				const change = confirmed ? { event: 'created', data: envelope.data } : envelope;
+				// A confirmation that only updates a retained row cannot reorder
+				// the window. Check before confirm() consumes the pending edits.
+				const changesWindow = merge === 'crud' && max > 0 &&
+					(change.event !== 'updated' || rollback.hasLocalCreate(rowKey));
 				const first = rowKey !== undefined ? base.value?.[0]?.[keyField] : undefined;
 				const last = rowKey !== undefined ? base.value?.at?.(-1)?.[keyField] : undefined;
 				const presenceDelta = rollback.hasWhole && merge === 'presence' && change.event === 'update' ? {} : null;
@@ -1754,9 +1758,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					const visibleIndex = (_serverIndex ?? _index).get(rowKey);
 					const visible = _serverIndex ? _serverValue : frame ? _frameValue : currentValue;
 					const visibleRow = visibleIndex === undefined ? undefined : visible[visibleIndex];
-					// The optimistic edit may have removed the updated row, or
-					// supplied a version that would conceal a real server write.
-					if ((visibleIndex === undefined && envelope.event === 'updated') ||
+					// On capped crud windows, confirming a local create can differ in
+					// order or eviction from merging onto the capped visible copy; also
+					// rebuild if the optimistic edit removed the row or supplied a
+					// version that would conceal a real server write.
+					if (changesWindow || (visibleIndex === undefined && envelope.event === 'updated') ||
 						(rowVersion && visibleRow && isStaleRow(rowVersion, envelope.data, visibleRow, envelope.event === 'deleted'))) {
 						corrected = rollback.display();
 					}

@@ -12201,6 +12201,43 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		});
 	});
 
+	it.each([false, true])('keeps a capped crud window aligned after confirming a local create (prepend %s)', async (prepend) => {
+		await withHeldFrames(async (mod, frames) => {
+			// Server creates another row before confirming the local create: confirmation
+			// must align visible order with the capped server window so later evictions match.
+			const s1 = await open(mod.__stream, 'fq/cap-order-' + prepend, { merge: 'crud', key: 'id', max: 2, prepend },
+				{ topic: 'fq-cap-order-' + prepend, key: 'id', data: [{ id: 'a' }, { id: 'b' }] });
+			try {
+				s1.store.optimistic('created', { id: 'c' });
+				simulateTopicMessage('fq-cap-order-' + prepend, { event: 'created', data: { id: 'x' } });
+				frames.run();
+				simulateTopicMessage('fq-cap-order-' + prepend, { event: 'created', data: { id: 'c' } });
+				frames.run();
+				expect(s1.last()).toEqual(prepend ? [{ id: 'c' }, { id: 'x' }] : [{ id: 'x' }, { id: 'c' }]);
+				// Next server create must evict x (older in server order), keeping c.
+				simulateTopicMessage('fq-cap-order-' + prepend, { event: 'created', data: { id: 'y' } });
+				frames.run();
+				expect(s1.last()).toEqual(prepend ? [{ id: 'y' }, { id: 'c' }] : [{ id: 'c' }, { id: 'y' }]);
+			} finally { s1.unsub(); }
+
+			// Confirming an earlier local create while another local create handle stays live
+			// keeps the visible capped window consistent before and after rolling back the second handle.
+			const s2 = await open(mod.__stream, 'fq/cap-live-' + prepend, { merge: 'crud', key: 'id', max: 2, prepend },
+				{ topic: 'fq-cap-live-' + prepend, key: 'id', data: [{ id: 'a' }, { id: 'b' }] });
+			try {
+				const rbC = s2.store.optimistic('created', { id: 'c' });
+				const rbD = s2.store.optimistic('created', { id: 'd' });
+				simulateTopicMessage('fq-cap-live-' + prepend, { event: 'created', data: { id: 'c' } });
+				frames.run();
+				expect(s2.last()).toEqual(prepend ? [{ id: 'c' }, { id: 'd' }] : [{ id: 'd' }, { id: 'c' }]);
+				rbD();
+				expect(s2.last()).toEqual(prepend ? [{ id: 'c' }, { id: 'a' }] : [{ id: 'b' }, { id: 'c' }]);
+				rbC();
+				expect(s2.last()).toEqual(prepend ? [{ id: 'c' }, { id: 'a' }] : [{ id: 'b' }, { id: 'c' }]);
+			} finally { s2.unsub(); }
+		});
+	});
+
 	it('publishes the accepted row from the pending frame after an earlier swap-delete moved its key', async () => {
 		await withHeldFrames(async (mod, frames) => {
 			const s = await open(mod.__stream, 'fq/manual-version', { merge: 'crud', key: 'id', rowVersion: 'v' },

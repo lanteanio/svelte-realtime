@@ -50,6 +50,10 @@ const SCENARIOS = {
 	cursor: { path: 'bench/cursor', topic: 'bench-cursor', options: { merge: 'cursor' }, total: 100000, burst: 200, hidden: false },
 	// Row updates of about 600 bytes each over 100 rows.
 	crud: { path: 'bench/crud', topic: 'bench-crud', options: { merge: 'crud', key: 'id' }, total: 50000, burst: 100, hidden: false },
+	// Keep an unrelated optimistic handle live. Confirm a local write on
+	// every row update in the second run, including the cost of the edit.
+	pending: { path: 'bench/held', topic: 'bench-held', options: { merge: 'crud', key: 'id', max: 102 }, total: 5000, burst: 25, hidden: false },
+	confirmed: { path: 'bench/confirm', topic: 'bench-confirm', options: { merge: 'crud', key: 'id', max: 102 }, total: 5000, burst: 25, hidden: false },
 	// Small appended messages.
 	latest: { path: 'bench/latest', topic: 'bench-latest', options: { merge: 'latest', max: 100 }, total: 50000, burst: 100, hidden: false },
 	// Small appended messages that each carry a field nested 40 levels deep:
@@ -63,8 +67,8 @@ const SCENARIOS = {
 	hiddenLarge: { path: 'bench/large', topic: 'bench-large', options: { merge: 'crud', key: 'id' }, total: 3000, burst: 16, hidden: true }
 };
 /** @type {Record<string, string>} */
-const hiddenKinds = { hidden: 'crud', hiddenLarge: 'large', hiddenCursor: 'cursor' };
-const kindOf = (/** @type {string} */ name) => hiddenKinds[name] ?? name;
+const kinds = { pending: 'crud', confirmed: 'crud', hidden: 'crud', hiddenLarge: 'large', hiddenCursor: 'cursor' };
+const kindOf = (/** @type {string} */ name) => kinds[name] ?? name;
 // Scenarios whose stream appends messages: `latest`, and `deep` with its nested field.
 const appends = (/** @type {string} */ kind) => kind === 'latest' || kind === 'deep';
 
@@ -242,6 +246,7 @@ async function client() {
 	const adapter = await import('svelte-adapter-uws/client');
 	const conn = adapter.connect({ url: wsUrl });
 	const on = conn.on.bind(conn);
+	let beforeDelivery;
 	// Time all synchronous work in each live topic callback.
 	conn.on = (/** @type {string} */ topic) => {
 		const store = on(topic);
@@ -254,6 +259,7 @@ async function client() {
 					if (!measuring) return fn(v);
 					const t = performance.now();
 					try {
+						beforeDelivery?.(v);
 						fn(v);
 					} finally {
 						dispatchMs += performance.now() - t;
@@ -281,6 +287,14 @@ async function client() {
 		if (isEnd(kind, v)) done();
 	});
 	while (!loaded) await new Promise((r) => setTimeout(r, 5));
+	if (scenario === 'confirmed' || scenario === 'pending') {
+		store.optimistic('created', { id: 'local' });
+		if (scenario === 'confirmed') {
+			beforeDelivery = envelope => {
+				if (envelope.event === 'updated') store.optimistic('updated', { ...envelope.data, n: -1 });
+			};
+		}
+	}
 	await new Promise((r) => setTimeout(r, 100));
 	const heap0 = heapAfterCollection();
 	let held = 0;

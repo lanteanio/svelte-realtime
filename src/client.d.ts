@@ -274,7 +274,7 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	 * `subscribe()`/`attach()` re-attaches from scratch.
 	 */
 	detach(): void;
-	/** Apply a local update. Rollback preserves later server updates on crud, latest and set streams. */
+	/** Apply a local update. Rollback preserves later server updates on crud, latest, set, presence, and cursor streams. */
 	optimistic(event: string, data: any): () => void;
 	/**
 	 * Apply an optimistic update + run an async operation with auto-rollback.
