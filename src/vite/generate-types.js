@@ -1,5 +1,5 @@
 // @ts-check
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { _writeTypeDeclarations } from './codegen-types.js';
 
@@ -11,5 +11,10 @@ import { _writeTypeDeclarations } from './codegen-types.js';
 export function generateTypes(options = {}) {
 	const root = resolve(options.root ?? process.cwd());
 	const dir = options.dir ?? 'src/live';
-	_writeTypeDeclarations(resolve(root, dir), dir, path => readFileSync(path, 'utf8'));
+	const liveDir = resolve(root, dir);
+	if (!statSync(liveDir, { throwIfNoEntry: false })) {
+		console.warn('[svelte-realtime] generateTypes: live directory not found at ' + liveDir + '. Check root and dir against your Vite configuration.');
+		return;
+	}
+	_writeTypeDeclarations(liveDir, dir, path => readFileSync(path, 'utf8'));
 }

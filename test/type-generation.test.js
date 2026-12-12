@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import ts from 'typescript';
@@ -136,6 +136,24 @@ void result; void nested;
 		expect(statSync(output).mtimeMs).toBe(oldTime.getTime());
 		expect(readFileSync(output, 'utf8')).toContain('$live/rooms/lobby');
 		expect(existsSync(join(root, 'src/live/$types.d.ts'))).toBe(false);
+	});
+
+	it('reports resolved missing paths while accepting an empty live directory', () => {
+		const root = fixture();
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			realtime.generateTypes({ root });
+			expect(warn).not.toHaveBeenCalled();
+			for (const options of [{ root, dir: 'src/typo' }, { root: join(root, 'absent') }]) {
+				const path = resolve(options.root, options.dir ?? 'src/live');
+				realtime.generateTypes(options);
+				expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(path));
+				expect(existsSync(path)).toBe(false);
+				warn.mockClear();
+			}
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it('uses the working directory by default and tolerates a project with no live files', () => {

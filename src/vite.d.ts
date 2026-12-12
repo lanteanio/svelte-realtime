@@ -80,7 +80,8 @@ export interface GenerateTypesOptions {
  * Synchronously write $types.d.ts for all $live imports without running a build
  * or executing live modules. Reads current files on every call, removes stale
  * declarations when no live modules remain, and preserves unchanged output.
- * Does not load Vite configuration; pass the same dir used by the plugin.
+ * A missing directory warns with its resolved path and produces no output file.
+ * Does not load Vite configuration. Pass the same dir used by the plugin.
  * Include the generated file in your typecheck and run this before svelte-check.
  */
 export function generateTypes(options?: GenerateTypesOptions): void;

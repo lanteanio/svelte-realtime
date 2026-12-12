@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `generateTypes()` warns with the resolved path when the live directory is missing. Existing empty directories remain valid.
 - Generated TypeScript stream declarations keep errors on `store.error.current`. The value of `store.current` is the stream's data or `undefined` while loading.
 - Set `NODE_DEBUG=svelte-realtime` to see why Vite omitted the offline queue. A missing live directory warns once per build. The minimal scaffold now creates `src/live` for the first module.
 - Read `hasMore`, `cursor`, `canUndo` and `canRedo` directly in Svelte 5 templates and runes. Controls now update even when the displayed rows stay the same.
