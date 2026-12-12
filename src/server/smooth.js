@@ -2420,18 +2420,18 @@ function _recordCellSleeper(rec, cell, item, remove, received) {
 
 // Synchronous grants append to the current block. A camera change can
 // also append grants that were pending until the entire view was ready.
-function _sendNewCellSleepers(rec, tab, count) {
+function _sendNewCellSleepers(rec, tab, count, limits) {
 	let retained = tab.subs.size - count;
 	for (const entry of tab.subs.values()) {
 		if (retained-- > 0) continue;
-		_sendCellSleepers(rec, tab, entry);
+		_sendCellSleepers(rec, tab, entry, limits?.get(entry?.key ?? 'all'));
 		if (--count === 0) break;
 	}
 }
 
 // The transition already went to the old subscribers. Only the newly
 // admitted socket needs this copy. A full key needs no id announcement.
-function _sendCellSleepers(rec, tab, entry) {
+function _sendCellSleepers(rec, tab, entry, limit = Infinity) {
 	const { cells, platform } = rec;
 	const cell = entry?.key ?? 'all';
 	const bucket = cells.sleepers.buckets.get(cell);
@@ -2439,7 +2439,8 @@ function _sendCellSleepers(rec, tab, entry) {
 	const { ws } = tab;
 	const topic = entry?.topic ?? cells.allTopic;
 	const t = wallEpoch();
-	for (const { key } of bucket) {
+	for (const { key, order } of bucket) {
+		if (order >= limit) continue;
 		const marker = rec.sleeping.get(key);
 		if (!marker || key === tab.identity) continue;
 		const data = _smoothWireFrame(rec, 'update', { key, data: marker.state, t, fullT: true });
@@ -2521,7 +2522,7 @@ function _commitCellCenter(rec, placement, view, applied) {
 	const added = rec.sleeping && tab.subs.size + tab.pending.size - placement.before;
 	if (_finishCellRequest(rec, placement, view === undefined || rec.views.get(ws)?.id === view)) {
 		_setCellCenter(rec.cells, tab, applied);
-		if (added && rec.sleeping.size) _sendNewCellSleepers(rec, tab, added);
+		if (added && rec.sleeping.size) _sendNewCellSleepers(rec, tab, added, placement.sleepLimits);
 	} else if (follow && rec.registry.get(identity) === ws && !rec.cells.centers.has(identity)) {
 		_updateCellSubs(rec, identity, ws, follow.x, follow.y);
 	}
@@ -2564,8 +2565,10 @@ function _detachCellGrants(rec, tab, request, pending) {
 		if (left-- > 0) continue;
 		const key = entry?.key ?? 'all';
 		tab.subs.delete(key);
-		if (pending) tab.pending.set(key, { entry, topic: entry?.topic ?? rec.cells.allTopic });
-		else _unsubscribeCell(rec, tab.ws, key, entry);
+		if (pending) {
+			tab.pending.set(key, { entry, topic: entry?.topic ?? rec.cells.allTopic });
+			if (rec.cells.sleepers) (request.sleepLimits ??= new Map()).set(key, rec.cells.sleepers.nextOrder);
+		} else _unsubscribeCell(rec, tab.ws, key, entry);
 	}
 }
 
@@ -2645,13 +2648,14 @@ function _settleCellGrant(rec, tab, key, grant, denial, error, deferred = false)
 	const request = tab.request;
 	if (request) {
 		if (error) request.error ??= error;
+		else if (rec.cells.sleepers) (request.sleepLimits ??= new Map()).set(key, grant.sleepLimit ?? rec.cells.sleepers.nextOrder);
 		if (--request.waiting === 0 || error) request.resolve?.();
 	} else {
 		tab.pending.delete(key);
 		if (!error) {
 			tab.subs.set(key, entry);
 			// Immediate grants are covered by the placement's new suffix.
-			if (deferred && rec.sleeping?.size) _sendCellSleepers(rec, tab, entry);
+			if (deferred && rec.sleeping?.size) _sendCellSleepers(rec, tab, entry, grant.sleepLimit);
 		} else {
 			tab.bounds.valid = false;
 			if (!denial) _unsubscribeCell(rec, ws, key, entry);
@@ -2667,6 +2671,12 @@ function _reserveCellGrant(rec, tab, request, key, entry, topic, token, result, 
 		if (request) request.waiting++;
 	} else if (token) _cancelGuardedSubscribe(ws, topic, token);
 	if (result && typeof result.then === 'function') {
+		// Native membership can precede promise settlement. Every sleep
+		// transition from that point already reaches this socket by publish.
+		if (rec.cells.sleepers && typeof ws.isSubscribed === 'function') {
+			try { if (ws.isSubscribed(topic)) grant.sleepLimit = rec.cells.sleepers.nextOrder; }
+			catch { /* the socket may have closed during subscription */ }
+		}
 		Promise.resolve(result).then(
 			reason => _settleCellGrant(rec, tab, key, grant, reason, undefined, true),
 			err => _settleCellGrant(rec, tab, key, grant, null, err || new LiveError('FORBIDDEN', 'Smooth cell subscribe denied'))
@@ -2709,8 +2719,8 @@ function _orderedCellExit(old, x, y, x1, y1, kx0, kx1, ky0, ky1) {
 	return old.run > (dx ? old.kx1 - old.kx0 + 1 : old.ky1 - old.ky0 + 1);
 }
 
-function _trimCellBlock(rec, tab, ordered = false, remaining = Infinity) {
-	const { kx0, kx1, ky0, ky1 } = tab.bounds;
+function _trimCellBlock(rec, tab, ordered = false, remaining = Infinity, bounds = tab.bounds) {
+	const { kx0, kx1, ky0, ky1 } = bounds;
 	const ws = tab.ws;
 	const direct = rec.caps.unsubscribe && rec.closeMembers?.get(ws)?.keys.size === 1;
 	for (const entry of tab.subs.values()) {
@@ -2992,6 +3002,13 @@ function _commitCellSync(rec, identity, ws, placement, order, valid) {
 	if (tab && tab.center === undefined) tab.center = cells.centers.get(identity);
 	if (tab?.bounds && previous && previous !== ws) _releaseSpectator(rec, previous, identity);
 	if (tab?.bounds) _selectCellTab(cells, tab);
+	// A fresh sync replaces the client roster with just the requested block.
+	// Release the margin so re-entering it fetches stationary sleepers again.
+	if (cells.sleepers && tab?.bounds && (placement === true || placement?.before)) {
+		const { wx0, wx1, wy0, wy1 } = tab.bounds;
+		_trimCellBlock(rec, tab, false, Infinity, { kx0: wx0, kx1: wx1, ky0: wy0, ky1: wy1 });
+		tab.bounds.run = 0;
+	}
 	const follow = placement?.follow;
 	if (follow && (cells.ownFirst || !tab.center)) _updateCellSubs(rec, identity, ws, follow.x, follow.y);
 	_resetCellAssignments(cells, identity);

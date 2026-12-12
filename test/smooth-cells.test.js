@@ -292,6 +292,11 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		}
 		const topic = CELL_TOPIC_PREFIX + 'arena:r1#50,0';
 		expect(json.cellUpdates(topic, you).map(m => m.data.data)).toEqual([[505, 5]]);
+		await rpc(json, 'center', { x: 515, y: 5 });
+		const fresh = await rpc(json, 'sync');
+		expect(fresh.states.map(s => s.key)).not.toContain(you);
+		await rpc(json, 'center', { x: 505, y: 5 });
+		expect(json.cellUpdates(topic, you).map(m => m.data.data)).toEqual([[505, 5], [505, 5]]);
 		const decoded = binary.frames.binary.map(bytes => parseBinaryFrame(bytes)).filter(Boolean)
 			.map(frame => smoothPlugin.decodeCell(frame.payload, frame.schemaVersion))
 			.filter(frame => frame?.event === 'update' && frame.data.key === you);

@@ -201,6 +201,51 @@ it.each([false, true])('catches up a stationary sleeper only on entering its sha
 	expect(frames('overflow')).toHaveLength(2);
 });
 
+it.each(['sync', 'immediate', 'delayed'])('delivers a concurrent sleep transition once during a follow (%s admission)', async admission => {
+	const { platform, topic, near, overflow, start, command } = room({ sleepKey, radius: 2, cell: 10 });
+	await start();
+	const cell = '__smoothcell:' + topic + '#50,0';
+	if (admission === 'sync') platform.subscribe = (ws, name) => { ws.subscribe(name); return null; };
+	if (admission === 'delayed') platform.checkSubscribe = async () => null;
+	const received = [];
+	const publish = platform.publish;
+	platform.publish = (topic, event, data, options) => {
+		if (topic === cell && near.isSubscribed(cell)) {
+			const entries = event === 'cell-batch' ? data.entries : event === 'update' ? [data] : [];
+			for (const entry of entries) if (entry.key === 'overflow') received.push(entry.data);
+		}
+		return publish(topic, event, data, options);
+	};
+	await command(near, 1, { x: 505 });
+	await command(overflow, 1, { x: 505, revision: 1 });
+	await tick();
+	expect(near.isSubscribed(cell)).toBe(true);
+	for (const m of platform.sent) {
+		if (m.ws === near && m.topic === cell && m.event === 'update' && m.data.key === 'overflow') received.push(m.data.data);
+	}
+	expect(received).toEqual([{ x: 505, y: 0, revision: 1 }]);
+});
+
+it.each([false, true])('restores a sleeper after a same-socket sync inside the hysteresis margin (edge=%s)', async edge => {
+	const { topic, viewer, start, sync, center, frames } = room({
+		radius: 2, cell: 10, sleepKey: state => state.x === 70 ? 1 : null
+	}, edge);
+	await start();
+	const cell = '__smoothcell:' + topic + '#7,0';
+	await center(viewer, 75);
+	expect(frames('overflow')).toEqual([initial('overflow')]);
+	await center(viewer, 85);
+	expect(viewer.isSubscribed(cell)).toBe(true);
+	const fresh = await sync(viewer);
+	expect(fresh.states.map(entry => entry.key)).not.toContain('overflow');
+	expect(viewer.isSubscribed(cell)).toBe(false);
+	await center(viewer, 75);
+	expect((await sync(viewer)).states.find(entry => entry.key === 'overflow')?.state).toEqual(initial('overflow'));
+	expect(viewer.isSubscribed(cell)).toBe(true);
+	await center(viewer, 74);
+	expect(frames('overflow')).toEqual([initial('overflow'), initial('overflow')]);
+});
+
 it('waits for the entire camera placement before sending a sleeping cell', async () => {
 	const { platform, topic, viewer, overflow, start, command, center, frames } = room({ sleepKey, radius: 2, cell: 10 });
 	await start();
