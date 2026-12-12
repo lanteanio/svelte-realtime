@@ -2,14 +2,7 @@
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
 import { isValidSourceGapNotice } from '../shared/source-gap.js';
-// Older adapters lack server-managed subscription marking and source-gap
-// validation. Check once for stream consumers so an RPC-only entry has
-// no dependency on either capability.
-function _getTopicMarker() {
-	const mark = _adapterClient.setTopicManaged;
-	return typeof mark === 'function' ? mark : undefined;
-}
-
+// Source-gap notices are optional above the adapter floor.
 function _getSourceGapCapability() {
 	// A direct property read becomes a named import in Vite, even behind
 	// the presence check. Older adapters omit this optional export.
@@ -18,8 +11,6 @@ function _getSourceGapCapability() {
 	return 'features' in _adapterClient && supportsGaps(_adapterClient);
 }
 
-const setTopicManaged = /* @__PURE__ */ _getTopicMarker();
-const _hasManagedMarking = setTopicManaged !== undefined;
 const _marksSourceGaps = /* @__PURE__ */ _getSourceGapCapability();
 const _NO_OPTIMISTIC_KEY = /* @__PURE__ */ Symbol('no optimistic key');
 
@@ -56,7 +47,7 @@ let _waitingTimer = null;
 function _managedRefAcquire(t) {
 	const held = _managedTopicRefs.get(t);
 	if (held) { held.count++; return; }
-	setTopicManaged?.(t);
+	_adapterClient.setTopicManaged(t);
 	const release = _conn().on(t).subscribe(() => {});
 	_managedTopicRefs.set(t, { count: 1, listeners: 0, release });
 }
@@ -206,7 +197,7 @@ function _orphanSubscribe(id, ticket, heldTopic, parked, timeout) {
 	if (prev && prev.timer) clearTimer(prev.timer);
 	/** @param {any} answeredTopic */
 	const release = (answeredTopic) => {
-		if (_hasManagedMarking && typeof answeredTopic === 'string') {
+		if (typeof answeredTopic === 'string') {
 			_managedRefAcquire(answeredTopic);
 			_sendManagedRelease(answeredTopic);
 		}
@@ -2448,10 +2439,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// resubscribe-batch skips it. Under wire-subscribe authorization that
 		// is what keeps a legitimate reconnect from racing the server's
 		// re-subscribe. Must precede _subscribeLive().
-		setTopicManaged?.(topic);
+		_adapterClient.setTopicManaged(topic);
 		// Hold an adapter ref across listener replacement and pending requests.
 		// A topic switch transfers that ownership to the new wire topic.
-		if (_hasManagedMarking && _managedHeldTopic !== topic) {
+		if (_managedHeldTopic !== topic) {
 			if (_managedHeldTopic) _sendManagedRelease(_managedHeldTopic);
 			_managedRefAcquire(topic);
 			_managedHeldTopic = topic;
@@ -3713,7 +3704,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// takes the stream path), so the page holds the stream's topic
 				// until it is answered: a release in between stays off the wire.
 				// A page the stream stops waiting for goes to an orphan record.
-				const heldTopic = _hasManagedMarking ? _managedHeldTopic : null;
+				const heldTopic = _managedHeldTopic;
 				if (heldTopic) _managedRefAcquire(heldTopic);
 				/** @type {SubscribeTicket} */
 				const ticket = { request: null, state: 'done', topic: null };
@@ -3735,7 +3726,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						// The topic the page subscribed: released unless a stream
 						// still holds it (a page asked for after the stream let go
 						// of its topic would otherwise keep the socket subscribed).
-						if (_hasManagedMarking && typeof response.topic === 'string') {
+						if (typeof response.topic === 'string') {
 							_managedRefAcquire(response.topic);
 							_sendManagedRelease(response.topic);
 						}

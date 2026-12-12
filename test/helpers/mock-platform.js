@@ -1,4 +1,42 @@
+import { definePlatformContract } from 'svelte-adapter-uws/platform-contract';
+import { REALTIME_PLATFORM_CONTRACT } from '../../src/server/platform-contract.js';
 import { _scopeSubscribe } from '../../src/server/subscribe-gate.js';
+
+/**
+ * Contract matching the minimal synchronous `mockPlatform()` helper.
+ * Tests that call `realtime().init({ platform: mockPlatform() })` while
+ * asserting synchronous `platform.published` delivery (without `publishBatched`)
+ * can pass this contract explicitly.
+ */
+export const MOCK_PLATFORM_CONTRACT = definePlatformContract({
+	schemaVersion: 1,
+	adapter: 'realtime-test-mock',
+	members: {
+		authorizeWireSubscribe: { kind: 'function', context: 'worker' },
+		batch: { kind: 'function', context: 'worker' },
+		connections: { kind: 'number', context: 'worker' },
+		pressure: { kind: 'object', context: 'worker' },
+		publish: { kind: 'function', context: 'worker' },
+		request: { kind: 'function', context: 'worker' },
+		send: { kind: 'function', context: 'worker' },
+		sendCoalesced: { kind: 'function', context: 'worker' },
+		sendTo: { kind: 'function', context: 'worker' },
+		subscribe: { kind: 'function', context: 'worker' },
+		subscribers: { kind: 'function', context: 'worker' },
+		topic: { kind: 'function', context: 'worker' },
+		unsubscribe: { kind: 'function', context: 'worker' }
+	}
+});
+
+/**
+ * Derive an alternate test contract from `REALTIME_PLATFORM_CONTRACT` with named members omitted.
+ * @param {string[]} members
+ */
+export function mockPlatformContractWithout(...members) {
+	const selected = { ...REALTIME_PLATFORM_CONTRACT.members };
+	for (const name of members) delete selected[name];
+	return definePlatformContract({ schemaVersion: 1, adapter: 'realtime-test-alternate', members: selected });
+}
 
 /**
  * Create a mock platform that records publish/send calls.
@@ -118,5 +156,58 @@ export function mockPlatform() {
 			p.pressure = { active: false, subscriberRatio: 0, publishRate: 0, memoryMB: 0, reason: 'NONE', ...snapshot };
 		}
 	};
+	return p;
+}
+
+/**
+ * Create a mock platform implementing every worker member declared by
+ * `REALTIME_PLATFORM_CONTRACT` so `realtime().init({ platform })` succeeds
+ * without overriding `platformContract`.
+ * @param {Record<string, any>} [overrides]
+ */
+export function mockContractPlatform(overrides) {
+	const p = mockPlatform();
+	Object.assign(p, {
+		authorizeDelivery(fn, opts) {
+			p._deliveryGate = fn;
+			p._deliveryOptions = opts;
+		},
+		closedWsAborts: 0,
+		diagnostic() { return null; },
+		forEachSubscriber() {},
+		hlc() { return { wall: Date.now(), logical: 0, nodeId: 'mock-node' }; },
+		introspect() { return { connections: p.connections, topics: 0 }; },
+		maxPayloadLength: 1024 * 1024,
+		monotonic() { return Date.now(); },
+		now() { return Date.now(); },
+		processId: 'mock-process',
+		publishBatched(batch, options) {
+			for (const msg of batch) p.publish(msg.topic, msg.event, msg.data, msg.options ?? options);
+			return true;
+		},
+		publishWire(topic, event, data, _codec, options) {
+			return p.publish(topic, event, data, options);
+		},
+		publishWireBatch(topic, event, entries, _codec, options) {
+			for (const entry of entries) p.publish(topic, event, entry.data, options);
+			return true;
+		},
+		random: {
+			float: () => Math.random(),
+			u32: () => (Math.random() * 0x100000000) >>> 0,
+			uuid: () => '00000000-0000-4000-8000-000000000000',
+			bytes: (n) => new Uint8Array(n)
+		},
+		registerWireCodec() {},
+		relayCoalesced() { return false; },
+		async requestTopic() { return []; },
+		sendWire(ws, topic, event, data) { return p.send(ws, topic, event, data); },
+		sendWireBatch(ws, topic, event, entries) {
+			for (const entry of entries) p.send(ws, topic, event, entry.data);
+			return 1;
+		},
+		trace: { span: (_name, fn) => fn() },
+		traceContext: null
+	}, overrides);
 	return p;
 }

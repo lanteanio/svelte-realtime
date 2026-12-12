@@ -12,6 +12,8 @@ import { _resolveTenantTopic, _stripTenantTopic } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
+import { _platformSource } from './ctx.js';
+import { getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
 import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from '../shared/doc-refusal.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
@@ -72,8 +74,8 @@ function _loadCrdtRuntime() {
 }
 
 /**
- * Classify a CRDT-plugin import failure. Only a missing module/subpath means
- * version skew; unexpected failures keep their cause on the server.
+ * Missing plugin imports report an installation fault. Keep other failures
+ * and their causes on the server.
  * @param {any} err
  * @returns {Error}
  * @internal exported for tests
@@ -84,7 +86,7 @@ export function _crdtLoadError(err) {
 	if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
 		return reportDeploymentFault('crdt-plugin', new LiveError(
 			'INTERNAL',
-			'live.doc() requires svelte-adapter-uws 0.6.0-next.25 or newer (the CRDT replica plugin is missing from the installed adapter)'
+			'live.doc() could not load the CRDT replica plugin. Check the svelte-adapter-uws installation.'
 		));
 	}
 	return new Error('live.doc() failed to load the adapter CRDT plugin', { cause: err });
@@ -175,7 +177,7 @@ function _hasCrdtSyncOwner(ws, key, config) {
 function _unsubscribeCrdtTopic(ctx, rec, name) {
 	const topic = rec.prefix + name;
 	_forgetGuardedTopic(ctx.ws, topic);
-	if (ctx.platform && typeof ctx.platform.unsubscribe === 'function') {
+	if (ctx.platform && hasPlatformCapability(ctx.platform, 'unsubscribe')) {
 		try { ctx.platform.unsubscribe(ctx.ws, topic); } catch { /* freed handle */ }
 	} else if (typeof ctx.ws.unsubscribe === 'function') {
 		try { trackedUnsubscribe(ctx.ws, topic); } catch { /* freed handle */ }
@@ -375,12 +377,12 @@ function _publishUpdate(rec, name, bytes, excludeWs) {
 	const platform = rec.platform;
 	const wireTopic = rec.prefix + name;
 	const data = { op: 'update', bytes: Array.from(bytes) };
-	if (rec.codec && platform && typeof platform.publishWire === 'function') {
+	if (rec.codec && platform && rec.caps.publishWire) {
 		platform.publishWire(wireTopic, 'crdt', data, rec.codec, excludeWs !== undefined ? { excludeWs, seq: false } : UNSEQUENCED);
 	} else if (platform) {
-		// Older platform: JSON envelope for everyone; the channel's JSON tap
-		// applies it identically. No exclusion walk - the idempotent merge
-		// makes the echoed frame a no-op for its sender.
+		// Platform without binary wire fan-out: JSON envelope for everyone;
+		// the channel's JSON tap applies it identically. No exclusion walk -
+		// the idempotent merge makes the echoed frame a no-op for its sender.
 		_platformPublish(platform, wireTopic, 'crdt', data, { compress: false, seq: false });
 	}
 }
@@ -592,6 +594,7 @@ export function _crdtRegister(kind, config) {
 				codec: rt.createCrdtWireCodec(),
 				prefix: rt.CRDT_TOPIC_PREFIX,
 				platform: null,
+				caps: getPlatformCapabilities(null),
 				current: cfg,
 				maxUpdateBytes,
 				documentBudget: rt.documentBudget === true,
@@ -798,7 +801,11 @@ export function _crdtRegister(kind, config) {
 		// The record follows the caller's live platform (dev-server restarts
 		// and multi-platform test processes otherwise publish into a dead
 		// instance), matching the smooth record discipline.
-		rec.platform = ctx.platform;
+		if (rec.platform !== ctx.platform) {
+			rec.platform = ctx.platform;
+			rec.caps = getPlatformCapabilities(_platformSource(ctx));
+		}
+		const caps = rec.caps;
 		const wsKey = rec.key + '\u0000' + name;
 		const docs = ctx.ws ? _crdtWsDocs.get(ctx.ws) : undefined;
 		if (ctx.ws && !_hasCrdtMountRoom(docs, _crdtPendingSyncs.get(ctx.ws), wsKey, mountId)) {
@@ -841,7 +848,7 @@ export function _crdtRegister(kind, config) {
 			assertCurrent();
 			// Walk-visible membership for the reserved wire topic, same as smooth:
 			// reserved-prefix topics never ride the client's own subscribe frames.
-			if (ctx.ws && ctx.platform && typeof ctx.platform.subscribe === 'function') {
+			if (ctx.ws && ctx.platform && caps.subscribe) {
 				// A tenant-scoped document topic must pass the hooks from realtime().
 				const tenantGuard = ctx.tenantId ? _beginGuardedSubscribe(ctx.ws, wireTopic) : null;
 				let denial;
@@ -941,7 +948,7 @@ export function _crdtRegister(kind, config) {
 					_crdtSync.requestSync(rec.key, name, sv === null ? [] : Array.from(sv));
 				}
 			}
-			const frameBytes = ctx.platform?.maxPayloadLength;
+			const frameBytes = caps.maxPayloadLength ? ctx.platform.maxPayloadLength : undefined;
 			// Direct callers return the exchange; finally releases their temporary reference.
 			return {
 				topic: name,
@@ -1036,7 +1043,10 @@ export function _crdtRegister(kind, config) {
 			out = rec.authority.applyUpdate(name, bytes);
 			if (out === null) return; // A legacy authority cannot classify its refusal.
 		}
-		rec.platform = ctx.platform;
+		if (rec.platform !== ctx.platform) {
+			rec.platform = ctx.platform;
+			rec.caps = getPlatformCapabilities(_platformSource(ctx));
+		}
 		_publishUpdate(rec, name, out, ctx.ws);
 		// Clustered: relay the applied bytes so every other instance's replica
 		// converges and its local subscribers see the edit. Only client-

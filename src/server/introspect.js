@@ -23,6 +23,7 @@ import { _pushRegistry, _pushSessionRegistry } from './push.js';
 import { _throttles, _debounces } from './publish-helpers.js';
 import { _tenantConfigRegistry } from './tenant.js';
 import { _isShuttingDown, inFlightCount } from './lifecycle.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { _cronIntrospect } from './cron-engine.js';
 
 /**
@@ -109,7 +110,7 @@ export function introspect(options = {}) {
 	let transport = null;
 	try {
 		const p = state.cronPlatform;
-		if (p && typeof p.introspect === 'function') transport = p.introspect();
+		if (p && hasPlatformCapability(p, 'introspect')) transport = p.introspect();
 	} catch {
 		transport = null;
 	}

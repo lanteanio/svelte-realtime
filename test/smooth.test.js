@@ -22,7 +22,8 @@ import {
 	LiveError
 } from '../src/server.js';
 import { mockWs } from './helpers/mock-ws.js';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockPlatform, MOCK_PLATFORM_CONTRACT } from './helpers/mock-platform.js';
+import { resolvePlatformContract } from '../src/server/platform-contract.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import svelteRealtime from '../src/vite.js';
@@ -402,7 +403,7 @@ describe('live.smooth without the adapter smooth plugin', () => {
 		expect(res).toBeDefined();
 		expect(res.ok).toBe(false);
 		if (res.code === 'INTERNAL') {
-			expect(res.error).toContain('svelte-adapter-uws 0.6.0-next.24');
+			expect(res.error).toContain('could not load the smooth plugin');
 		} else {
 			expect(res).toMatchObject({ code: 'INTERNAL_ERROR', error: 'Internal server error' });
 		}
@@ -445,22 +446,22 @@ describe('live.smooth without the adapter smooth plugin', () => {
 });
 
 describe('smooth load-error classification', () => {
-	it('a missing module surfaces as version skew', () => {
+	it('a missing module surfaces as a plugin installation fault', () => {
 		for (const code of ['ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED']) {
 			const e = _smoothLoadError(Object.assign(new Error('not found'), { code }));
 			expect(e).toBeInstanceOf(LiveError);
 			expect(e.code).toBe('INTERNAL');
-			expect(e.message).toContain('svelte-adapter-uws 0.6.0-next.24');
+			expect(e.message).toContain('could not load the smooth plugin');
 		}
 	});
 
-	it('keeps unexpected failures server-side, never as version skew', () => {
+	it('keeps unexpected failures server-side', () => {
 		const cause = new SyntaxError('Unexpected token');
 		const broken = _smoothLoadError(cause);
 		expect(broken).not.toBeInstanceOf(LiveError);
 		expect(broken.cause).toBe(cause);
 		expect(broken.message).not.toContain('Unexpected token');
-		expect(broken.message).not.toContain('0.6.0-next.24');
+		expect(broken.message).not.toContain('could not load the smooth plugin');
 		const weird = _smoothLoadError('plain string rejection');
 		expect(weird.cause).toBe('plain string rejection');
 		expect(weird.message).not.toContain('plain string rejection');
@@ -795,13 +796,15 @@ describe('live.smooth commands and the authoritative tick', () => {
 		expect(ev.options?.excludeWs).toBeUndefined();
 	});
 
-	it('falls back to plain publish/send on a platform without the wire methods, and warns once', async () => {
+	it.each([false, true])('uses JSON for smooth updates and acks without declared wire methods (methods present: %s)', async (present) => {
 		_resetSmoothFanoutWarning();
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		try {
 			const { name } = declareShape({ tickMs: 20 });
 			const ws = mockWs({ id: 'u1' });
-			const platform = mockPlatform();
+			const worker = present ? wirePlatform() : mockPlatform();
+			resolvePlatformContract(MOCK_PLATFORM_CONTRACT, 'test').assertWorker(worker);
+			const platform = Object.create(worker);
 			rt.queueDrain({
 				updates: [{ key: 'u1', state: { x: 2, y: 0 }, ws }],
 				acks: [{ key: 'u1', ws, id: 1, state: { x: 2, y: 0 } }],
@@ -816,6 +819,10 @@ describe('live.smooth commands and the authoritative tick', () => {
 			expect(update.options).toEqual({ compress: false, seq: false });
 			const ack = platform.sent.slice(sentBefore).find((s) => s.event === 'ack');
 			expect(ack).toBeDefined();
+			if (present) {
+				expect(worker.wirePublished).toHaveLength(0);
+				expect(worker.wireSent).toHaveLength(0);
+			}
 			// The wire-less platform trips the one-shot dev warning.
 			expect(warn).toHaveBeenCalledTimes(1);
 			expect(warn.mock.calls[0][0]).toContain('publishWire');
@@ -2606,15 +2613,6 @@ describe('live.smooth onTick (the server world hook)', () => {
 
 	it('rejects a non-function onTick at registration', () => {
 		expect(() => live.smooth({ topic: 't', apply: () => ({}), initial: {}, onTick: 5 })).toThrow('onTick must be a function');
-	});
-
-	it('fails actionably on an adapter authority without the server-entity surface', async () => {
-		const { name } = declareWorld();
-		delete rt.mod.createSmoothAuthority().set; // simulate an old adapter (shared authority object)
-		const platform = wirePlatform();
-		const res = await call(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/sync', ['r1']);
-		expect(res.ok).toBe(false);
-		expect(res.error).toContain('requires svelte-adapter-uws');
 	});
 
 	it('world.topic names the resolved room, so one hook can key per-room state', async () => {

@@ -13,6 +13,7 @@ import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../
 import { _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _checkRegistryRateLimit } from './rate-limit.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { diagnosticErrorMessage, emitOperationalEvent } from '../shared/diagnostic.js';
 
 const textDecoder = new TextDecoder();
@@ -180,7 +181,7 @@ const _informedAboutUploadCap = new WeakSet();
 
 function _captureUploadMaxFrameSize(platform) {
 	if (_uploadMaxFrameSize > 0) return;
-	if (platform && typeof platform.maxPayloadLength === 'number' && platform.maxPayloadLength > 0) {
+	if (platform && hasPlatformCapability(platform, 'maxPayloadLength') && platform.maxPayloadLength > 0) {
 		_uploadMaxFrameSize = platform.maxPayloadLength;
 	}
 }

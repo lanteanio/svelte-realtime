@@ -1,7 +1,7 @@
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import { createTestEnv } from '../src/testing.js';
 import { mockWs } from './helpers/mock-ws.js';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockContractPlatform as mockPlatform } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
 import { realtime } from '../src/server.js';
 import { installDeliveryAuthorization, beginDeliveryAdmission, endDeliveryAdmission, forgetDeliverySubscription } from '../src/server/delivery-authorization.js';

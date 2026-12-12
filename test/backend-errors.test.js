@@ -158,18 +158,18 @@ it('reports distinct missing plugins separately and excludes private import cont
 	assertExactDeploymentFault(
 		faults[0],
 		'crdt-plugin',
-		'live.doc() requires svelte-adapter-uws 0.6.0-next.25 or newer (the CRDT replica plugin is missing from the installed adapter)'
+		'live.doc() could not load the CRDT replica plugin. Check the svelte-adapter-uws installation.'
 	);
 	assertExactDeploymentFault(
 		faults[1],
 		'smooth-plugin',
-		'live.smooth() requires svelte-adapter-uws 0.6.0-next.24 or newer (the smooth plugin is missing from the installed adapter)'
+		'live.smooth() could not load the smooth plugin. Check the svelte-adapter-uws installation.'
 	);
 });
 
 it('reports live.push({ topic }) without requestTopic once while preserving the VALIDATION reply', async () => {
 	const observation = await setup();
-	const message = '[svelte-realtime] live.push({ topic }): requires a captured platform with requestTopic (svelte-adapter-uws >= 0.6.0-next.39). Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.';
+	const message = '[svelte-realtime] live.push({ topic }): requires a captured platform with requestTopic. Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.';
 	const handler = server.live(async () => server.live.push({ topic: 'alerts-' + marker }, 'ping', { secret: marker }));
 	for (let i = 0; i < 2; i++) {
 		const platform = mockPlatform();
@@ -229,29 +229,14 @@ it('reports smooth-command-drain once when the smooth authority lacks command dr
 	assertExactDeploymentFault(faults[0], 'smooth-command-drain', message);
 });
 
-it('reports smooth-server-entities once when the smooth authority lacks the server-entity surface', async () => {
+it('runs onTick with the installed smooth authority without a deployment fault', async () => {
 	const observation = await setup();
-	server._setSmoothRuntime({
-		...installedSmooth,
-		createSmoothAuthority(options) {
-			const auth = installedSmooth.createSmoothAuthority(options);
-			const { set: _omitted, ...legacy } = auth;
-			return legacy;
-		}
-	});
+	server._setSmoothRuntime(installedSmooth);
 	const smooth = server.live.smooth({
-		topic: 'entity-fault-' + marker, tickMs: 20, initial: { x: 0 }, apply: s => s, onTick: () => {}
+		topic: 'entity-' + marker, tickMs: 20, initial: { x: 0 }, apply: s => s, onTick: () => {}
 	});
-	const message = 'live.smooth() onTick requires svelte-adapter-uws 0.6.0-next.47 or newer (the installed adapter authority has no server-entity surface)';
-	for (let i = 0; i < 2; i++) {
-		const platform = mockPlatform();
-		expect(await reply(smooth.__smoothSync, observation, platform, [])).toMatchObject({
-			ok: false, code: 'INTERNAL', error: message
-		});
-	}
-	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
-	expect(faults).toHaveLength(1);
-	assertExactDeploymentFault(faults[0], 'smooth-server-entities', message);
+	expect(await reply(smooth.__smoothSync, observation, mockPlatform(), [])).toMatchObject({ ok: true });
+	expect(observation.records.filter(record => record.event === 'deployment.capability.missing')).toHaveLength(0);
 });
 
 it.each(['FORBIDDEN', 'VALIDATION', 'INTERNAL'])('preserves explicitly public application LiveErrors (%s)', async code => {

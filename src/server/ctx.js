@@ -14,6 +14,7 @@ import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _isTenancyEnabled, _validTenantId } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 
@@ -319,7 +320,8 @@ export function _getCtxHelpers(platform) {
 		// non-batch-capable subscribers.
 		/** @type {Array<{ topic: string, event: string, data: any, options: any }> | null} */
 		let pendingBatch = null;
-		const _hasBatched = typeof /** @type {any} */ (platform).publishBatched === 'function';
+		const _hasBatched = hasPlatformCapability(platform, 'publishBatched');
+		const _hasBatch = hasPlatformCapability(platform, 'batch');
 		const _flushBatch = () => {
 			const batch = pendingBatch;
 			pendingBatch = null;
@@ -500,7 +502,7 @@ export function _getCtxHelpers(platform) {
 			if (len === 0) {
 				if (pendingBatch !== null) _flushBatch();
 				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched([], batchOptions);
-				if (platform.batch) return _callNativeBatch([]);
+				if (_hasBatch) return _callNativeBatch([]);
 				return;
 			}
 			const hasFeatures = _hasReplayRouting()
@@ -569,7 +571,7 @@ export function _getCtxHelpers(platform) {
 			if (pendingBatch !== null) _flushBatch();
 			if (!hasFeatures && !needsSlow) {
 				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched(entries, batchOptions);
-				if (platform.batch) return _callNativeBatch(entries);
+				if (_hasBatch) return _callNativeBatch(entries);
 				for (let i = 0; i < len; i++) {
 					const e = entries[i];
 					_deliverPlain(e.topic, e.event, e.data, e.options, false);
@@ -577,7 +579,7 @@ export function _getCtxHelpers(platform) {
 				return;
 			}
 			const hasNativeWire = useWireBatch && _hasBatched;
-			const hasNativeList = !hasNativeWire && typeof platform.batch === 'function';
+			const hasNativeList = !hasNativeWire && _hasBatch;
 			const hasNative = hasNativeWire || hasNativeList;
 			const hasStale = _topicStaleWatch.size > 0;
 			const hasSilent = _silentTopicWatch.size > 0;
@@ -954,6 +956,11 @@ export let _startCall;
  */
 export let _endCall;
 
+// Capabilities belong to the stable connection platform, not the per-RPC
+// requestId view. Direct calls and application copies can pass a plain ctx.
+/** @type {(ctx: any) => any} */
+export let _platformSource;
+
 /**
  * The context of one operation. A class rather than a literal so every ctx
  * shares one hidden class and `abortSignal` can be an accessor on the
@@ -963,6 +970,7 @@ export let _endCall;
  * `Object.keys(ctx)` sees it and a copy does not keep the connection alive.
  */
 export class LiveCallContext {
+	#platformSource;
 	/** The call's admission record while it runs, else null. */
 	#conn = null;
 	/** The call's deadline tick, -1 for none. */
@@ -975,6 +983,7 @@ export class LiveCallContext {
 	#callSignal = null;
 
 	static {
+		_platformSource = ctx => #platformSource in ctx ? ctx.#platformSource : ctx.platform;
 		_startCall = (ctx, conn, deadline) => {
 			ctx.#conn = conn;
 			ctx.#deadline = deadline;
@@ -991,6 +1000,7 @@ export class LiveCallContext {
 		this.user = user;
 		this.ws = ws;
 		this.platform = contextPlatform;
+		this.#platformSource = platform;
 		this.publish = publish;
 		this.cursor = cursor;
 		// Same tenant namespace as ctx.publish: the deferred helpers and the

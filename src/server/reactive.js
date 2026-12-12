@@ -18,6 +18,7 @@ import { emitRuntimeFailure } from './runtime-failure.js';
 import { _isRetiredLifecyclePlatform } from './lifecycle.js';
 import { _derivedScope, _matchesDerivedScope } from './derived-topic.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
+import { hasPlatformCapability } from './platform-contract.js';
 
 // Seam: the cron leader gate lives in server.js (configureCron). The webhook
 // fan-out in fireWatchers consults it through this getter, injected at init.
@@ -697,10 +698,10 @@ function _throwCommitErrors(errors) {
 function _wrapPlatformPublish(platform) {
 
 	const originalPublish = platform.publish.bind(platform);
-	const originalPublishBatched = typeof /** @type {any} */ (platform).publishBatched === 'function'
+	const originalPublishBatched = hasPlatformCapability(platform, 'publishBatched')
 		? /** @type {any} */ (platform).publishBatched.bind(platform)
 		: null;
-	const originalBatch = typeof /** @type {any} */ (platform).batch === 'function'
+	const originalBatch = hasPlatformCapability(platform, 'batch')
 		? /** @type {any} */ (platform).batch.bind(platform)
 		: null;
 	// An adapter that has deliverReceived (0.6.0-next.98 and later) publishes
@@ -712,7 +713,7 @@ function _wrapPlatformPublish(platform) {
 	const originalDeliverReceived = typeof /** @type {any} */ (platform).deliverReceived === 'function'
 		? /** @type {any} */ (platform).deliverReceived.bind(platform)
 		: null;
-	const originalRelayCoalescedRaw = typeof /** @type {any} */ (platform).relayCoalesced === 'function'
+	const originalRelayCoalescedRaw = hasPlatformCapability(platform, 'relayCoalesced')
 		? /** @type {any} */ (platform).relayCoalesced
 		: null;
 	const originalRelayCoalesced = originalRelayCoalescedRaw
@@ -1269,7 +1270,7 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 				finally {
 					// The adapter may synchronously invoke the public unsubscribe
 					// hook; ownership has already been drained with our lifetime mark.
-					if (platform.unsubscribe) platform.unsubscribe(ws, entry.topic);
+					if (hasPlatformCapability(platform, 'unsubscribe')) platform.unsubscribe(ws, entry.topic);
 					else for (let i = 0; i < count; i++) ws.unsubscribe?.(entry.topic);
 				}
 			}

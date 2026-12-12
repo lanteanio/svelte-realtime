@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mockContractPlatform } from './helpers/mock-platform.js';
 
 const enc = new TextEncoder();
 const rpcFrame = (path, id = 'c1', args = []) => enc.encode(JSON.stringify({ rpc: path, id, args })).buffer;
 
 function createArmingFixture() {
-	const platform = { authorizeWireSubscribe: vi.fn(() => 'strict'), publish: vi.fn(), send: vi.fn() };
+	const platform = mockContractPlatform({ authorizeWireSubscribe: vi.fn(() => 'strict'), publish: vi.fn(), send: vi.fn() });
 	const ws = { getUserData: () => ({ id: 'alice' }), end: vi.fn() };
 	return { platform, ws };
 }
@@ -44,11 +45,11 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 		let protoReads = 0;
 		let ownDescReads = 0;
 		let armCalls = 0;
-		const rawBase = {
+		const rawBase = mockContractPlatform({
 			publish() { return true; },
 			send() { return true; },
 			authorizeWireSubscribe(mode) { armCalls++; return mode === 'strict' ? 'strict' : 'off'; }
-		};
+		});
 		const hooks = api.realtime();
 		hooks.init({ platform: rawBase });
 		expect(armCalls).toBe(1);

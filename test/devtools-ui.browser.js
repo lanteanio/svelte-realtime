@@ -372,7 +372,7 @@ it('localizes accessible labels, telemetry messages, preview suffixes, and durat
    'Arrow keys move; Home and End dock; click cycles corners': 'Move instructions translated',
    'err:': 'Error translated:',
    '... [+{count} code units]': '... [omitted {count}]',
-   'telemetry unavailable (needs svelte-adapter-uws >= 0.6.0-next.35)': 'Telemetry translated'
+   'Smoothed channels ({count})': 'Telemetry translated ({count})'
   } });
   const dt = window.__svelte_realtime_devtools;
   dt.history = [{ seq: 1, ok: true, path: 'example/read', duration: 1234 }];
@@ -380,7 +380,7 @@ it('localizes accessible labels, telemetry messages, preview suffixes, and durat
   const stream = dt.streams.get('chat');
   stream.error = { code: 'EXAMPLE', message: 'Example error' };
   stream.recentEvents = [{ event: 'update', ts: Date.now(), data: 'a'.repeat(220) }];
-  dt.smooth = new Set([() => undefined]);
+  dt.smooth = new Set([() => ({})]);
   return new Intl.NumberFormat('ar-EG', { style: 'unit', unit: 'millisecond', unitDisplay: 'short', maximumFractionDigits: 3 }).format(1234);
  });
  expect(await page.getByRole('region', { name: 'Inspector translated' }).count()).toBe(1);

@@ -9,6 +9,10 @@
   changed for consumers in this release.
 - **0.4.x to 0.5.x:** the guide below.
 
+## Custom adapters in 0.6
+
+Custom workers that previously supplied a partial platform must now pass an explicit `platformContract` to `realtime()`. The default checks the standard adapter surface even when `authorizeWireSubscribe` is false. Use `svelte-adapter-uws` version `0.6.0-next.97` or later in the supported range, [declare the worker capabilities](./README.md#adapter-startup-checks) and run the returned `init({ platform })` before accepting connections. Fix an invalid declaration at construction and any missing implementations at activation before retrying.
+
 ## 0.4.x to 0.5.x
 
 This guide is organized by **tier**. Most apps only need to read the first two sections.

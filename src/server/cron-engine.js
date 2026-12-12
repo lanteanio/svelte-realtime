@@ -133,18 +133,17 @@ export function _restoreCronEntry(path, entry) {
 /**
  * Capture a platform reference for cron jobs.
  *
- * **Recommended call site (svelte-adapter-uws >= 0.5.0-next.15):** the
+ * **Recommended call site:** the
  * `init({ platform })` hook in `hooks.ws.js`. The adapter fires `init`
  * exactly once per worker after the listen socket is bound and before
  * any `upgrade` / `open` / `message` hook can run, so the cron tick has
  * a platform from the very first scheduled fire and no
  * "fired but no platform captured" warning is possible.
  *
- * **Legacy / fallback call site:** the `open(ws, platform)` hook. Works
+ * **Fallback call site:** the `open(ws, platform)` hook. Works
  * but the platform is only captured on the first WebSocket connection,
  * so cron ticks during the boot-to-first-connect window are no-ops and
- * surface a single (deduped) warning. Migrate to `init` when you bump
- * the adapter to next.15+.
+ * surface a single (deduped) warning. Prefer `init`.
  *
  * In clustered deployments (CLUSTER_MODE=reuseport on Linux, or
  * acceptor mode on Windows/macOS / multi-replica Docker), `init` fires
@@ -158,7 +157,7 @@ export function _restoreCronEntry(path, entry) {
  *
  * @example
  * ```js
- * // src/hooks.ws.js (adapter next.15+)
+ * // src/hooks.ws.js
  * import { realtime } from 'svelte-realtime/server';
  * export const { init, open, close, message, unsubscribe, shutdown } = realtime();
  * export function upgrade() { return {}; }
@@ -211,7 +210,7 @@ export function setCronPlatform(platform) {
  *
  * @example
  * ```js
- * // src/hooks.ws.js (adapter next.15+, clustered deployment)
+ * // src/hooks.ws.js (clustered deployment)
  * import { setCronPlatform, configureCron } from 'svelte-realtime/server';
  * import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
  *
@@ -513,7 +512,7 @@ export async function _tickCron(_at, epoch) {
 					// missing again (defensive only - platform is sticky
 					// across HMR by design, but we don't want to assume).
 					if (_IS_DEV && !_cronPlatformWarnFired) {
-						console.warn(`[svelte-realtime] Cron registered but no platform captured. Wire setCronPlatform(platform) from your hooks.ws.js init({ platform }) hook (svelte-adapter-uws >= 0.5.0-next.15) or from your open(ws, platform) hook on older adapters.\n  See: https://svti.me/cron`);
+						console.warn(`[svelte-realtime] Cron registered but no platform captured. Wire setCronPlatform(platform) from your hooks.ws.js init({ platform }) hook.\n  See: https://svti.me/cron`);
 						_cronPlatformWarnFired = true;
 					}
 					_bgCount('cron', 'skipped');

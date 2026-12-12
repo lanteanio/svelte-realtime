@@ -23,7 +23,8 @@ import {
 } from '../src/server.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { WS_SUBSCRIPTIONS } from 'svelte-adapter-uws/testing';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockPlatform, MOCK_PLATFORM_CONTRACT } from './helpers/mock-platform.js';
+import { resolvePlatformContract } from '../src/server/platform-contract.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
 import svelteRealtime from '../src/vite.js';
@@ -474,13 +475,19 @@ describe('live.doc update path', () => {
 		expect(platform.wirePublished).toHaveLength(0);
 	});
 
-	it('falls back to a JSON publish on a platform without publishWire', async () => {
+	it.each([false, true])('uses JSON for documents without declared publishWire (method present: %s)', async (present) => {
 		const { name, topic } = declareBoard();
 		const ws = mockWs({ id: 'u1' });
-		const platform = mockPlatform(); // no publishWire
-		enforceClusterPublishPolicy(platform);
+		const worker = present ? wirePlatform() : mockPlatform();
+		if (!present) enforceClusterPublishPolicy(worker);
+		resolvePlatformContract(MOCK_PLATFORM_CONTRACT, 'test').assertWorker(worker);
+		const platform = Object.create(worker);
+		const readMethod = vi.fn(() => worker.sendCoalesced);
+		Object.defineProperty(platform, 'sendCoalesced', { get: readMethod });
 		await call(ws, platform, name + '/board/__doc/sync', ['r1', []]);
 		await fire(ws, platform, name + '/board/__doc/update', ['r1', [5]]);
+		if (present) expect(worker.wirePublished).toHaveLength(0);
+		expect(readMethod.mock.calls.length).toBeLessThanOrEqual(1);
 		const pub = platform.published.find((p) => p.topic === '__crdt:' + topic('r1'));
 		expect(pub).toBeDefined();
 		expect(pub.data).toEqual({ op: 'update', bytes: [5] });
@@ -1183,12 +1190,12 @@ describe('live.doc HMR survival', () => {
 });
 
 describe('crdt load-error classification', () => {
-	it('a missing module surfaces as version skew', () => {
+	it('a missing module surfaces as a plugin installation fault', () => {
 		for (const code of ['ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED']) {
 			const e = _crdtLoadError(Object.assign(new Error('not found'), { code }));
 			expect(e).toBeInstanceOf(LiveError);
 			expect(e.code).toBe('INTERNAL');
-			expect(e.message).toContain('svelte-adapter-uws 0.6.0-next.25');
+			expect(e.message).toContain('could not load the CRDT replica plugin');
 		}
 	});
 
@@ -1198,7 +1205,7 @@ describe('crdt load-error classification', () => {
 		expect(e).not.toBeInstanceOf(LiveError);
 		expect(e.cause).toBe(cause);
 		expect(e.message).not.toContain('syntax error in plugin');
-		expect(e.message).not.toContain('0.6.0-next.25');
+		expect(e.message).not.toContain('could not load the CRDT replica plugin');
 	});
 });
 

@@ -28,6 +28,7 @@ import { _subscribeTracked } from './server/membership.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
 import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
 import { _validPathRe, _validSegmentRe, _validUserIdReason, _MAX_USER_ID_LENGTH, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './server/validate.js';
+import { resolvePlatformContract } from './server/platform-contract.js';
 import { createPiiRedactor } from './server/pii-redact.js';
 import {
 	state,
@@ -5821,13 +5822,23 @@ const subscriberOwners = new WeakMap();
  *   deliveryAuthorizationOptions?: { maxPendingBytes?: number, timeoutMs?: number },
  *   rpc?: { perConnectionConcurrent?: number, perConnectionQueue?: number, perRouteConcurrent?: number, globalConcurrent?: number, maxQueue?: number, timeout?: number },
  *   topicMetadata?: import('./server.d.ts').TopicMetadataOptions,
+ *   platformContract?: import('svelte-adapter-uws/platform-contract').PlatformContract | null,
  * }} [config]
  */
 export function realtime(config) {
 	const cfg = config || {};
 	const messageHook = cfg.message === undefined ? message : cfg.message;
 	if (typeof messageHook !== 'function') throw new TypeError('[svelte-realtime] realtime({ message }) requires a message hook function');
-	const { bus, leader, upgrade: upgradeFn, onError, tenant, admin, webhooks, protocolVersion, maskNotFound, authorizeWireSubscribe, privacySecret, aggregateGenerationStore, authorizeDelivery, deliveryAuthorizationOptions, rpc, subscribe: appSubscribe, subscribeBatch: appSubscribeBatch } = cfg;
+	const { bus, leader, upgrade: upgradeFn, onError, tenant, admin, webhooks, protocolVersion, maskNotFound, authorizeWireSubscribe, privacySecret, aggregateGenerationStore, authorizeDelivery, deliveryAuthorizationOptions, rpc, subscribe: appSubscribe, subscribeBatch: appSubscribeBatch, platformContract } = cfg;
+	if (authorizeWireSubscribe !== undefined && typeof authorizeWireSubscribe !== 'boolean') {
+		throw new Error('[svelte-realtime] realtime({ authorizeWireSubscribe }): must be a boolean');
+	}
+	const requireStrictWire = authorizeWireSubscribe !== undefined ? authorizeWireSubscribe : state.authorizeWireSubscribe;
+	/** @type {string[]} */
+	const requiredContractMembers = ['publish', 'send'];
+	if (requireStrictWire) requiredContractMembers.push('authorizeWireSubscribe');
+	if (authorizeDelivery !== undefined && authorizeDelivery !== null) requiredContractMembers.push('authorizeDelivery');
+	const platformCaps = resolvePlatformContract(platformContract, 'realtime', requiredContractMembers);
 	// The subscribe hooks scope every subscribed topic to the connection's tenant
 	// before the application's own gate sees it. Validated here, at startup.
 	const subscribeHooks = _createSubscribeHooks(appSubscribe, appSubscribeBatch);
@@ -5871,9 +5882,6 @@ export function realtime(config) {
 	// through a stream RPC. Opt out only for a hybrid app that deliberately relies
 	// on raw client-initiated adapter subscriptions.
 	if (authorizeWireSubscribe !== undefined) {
-		if (typeof authorizeWireSubscribe !== 'boolean') {
-			throw new Error('[svelte-realtime] realtime({ authorizeWireSubscribe }): must be a boolean');
-		}
 		state.authorizeWireSubscribe = authorizeWireSubscribe;
 	}
 
@@ -5956,18 +5964,11 @@ export function realtime(config) {
 				throw new Error('[svelte-realtime] realtime().init: missing platform on hook context (expected adapter init({ platform }) signature)');
 			}
 			if (_isRetiredLifecycleInit(ctx.platform, lifecycleGen)) return;
+			platformCaps.assertWorker(ctx.platform);
 			if (state.authorizeWireSubscribe) {
-				const arm = /** @type {any} */ (ctx.platform).authorizeWireSubscribe;
-				if (typeof arm !== 'function') {
-					throw new Error(
-						'[svelte-realtime] realtime().init: strict wire-subscribe authorization is unavailable. ' +
-						'Upgrade svelte-adapter-uws to a build that supports platform.authorizeWireSubscribe(\'strict\'), ' +
-						'or explicitly opt out with realtime({ authorizeWireSubscribe: false }).'
-					);
-				}
 				let activePolicy;
 				try {
-					activePolicy = arm.call(ctx.platform, 'strict');
+					activePolicy = /** @type {any} */ (ctx.platform).authorizeWireSubscribe('strict');
 				} catch (error) {
 					throw new Error(
 						'[svelte-realtime] realtime().init: the adapter refused strict wire-subscribe authorization. ' +

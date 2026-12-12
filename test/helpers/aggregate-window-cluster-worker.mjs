@@ -20,6 +20,7 @@ setRuntimeEnv(runtime);
 // Mock local uWS platform for this replica: records every local subscriber
 // broadcast (both local-origin and cluster-inbound).
 const platform = {
+	send() { throw new Error('This aggregate worker has no connected sockets'); },
 	publish(topic, event, data, options) {
 		localFrames.push({ topic, event, data, options });
 		return true;
@@ -64,7 +65,18 @@ const agg = live.aggregate('events:view', {
 });
 
 __registerAggregate('cluster/topk', agg);
-const hooks = realtime({ bus, authorizeWireSubscribe: false });
+const hooks = realtime({
+	bus,
+	authorizeWireSubscribe: false,
+	platformContract: {
+		schemaVersion: 1,
+		adapter: 'aggregate-test-worker',
+		members: {
+			publish: { kind: 'function', context: 'worker' },
+			send: { kind: 'function', context: 'worker' }
+		}
+	}
+});
 hooks.init({ platform });
 bus.activate(platform);
 

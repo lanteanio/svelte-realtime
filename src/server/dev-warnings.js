@@ -1,6 +1,7 @@
 // @ts-check
 import { setTimer, setIntervalTimer, clearTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { state, _silentTopicWatch, _topicCoalesce, _topicVolatile } from './state.js';
 
 /**
@@ -163,7 +164,7 @@ export function _activatePublishRateWarning(platform) {
 	if (!_IS_DEV) return;
 	if (!_publishRateConfig.enabled) return;
 	if (_publishRateSamplers.has(platform)) return;
-	if (typeof platform?.pressure !== 'object' || platform.pressure === null) return;
+	if (!hasPlatformCapability(platform, 'pressure')) return;
 	const platformRef = new WeakRef(platform);
 	const epoch = _publishRateEpoch;
 	const sampler = setIntervalTimer(() => {

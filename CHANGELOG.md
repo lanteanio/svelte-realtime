@@ -28,6 +28,10 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Detail:** [Lockfile diagnostics](#fixed).
 <!-- consumer-release-summary:end -->
 
+### Changed
+
+- Realtime checks the worker platform at startup and reports missing capabilities together. Custom adapters must declare their worker surface with `platformContract`. Setting `authorizeWireSubscribe: false` alone still requires the standard platform. See [custom adapter migration](./MIGRATION.md#custom-adapters-in-06) for the new startup requirements.
+
 ### Fixed
 
 - Replay streams reload on a change of live generation, including a change during the initial load. A replay backend without atomic reads can still use an independent application version when no generation was supplied.

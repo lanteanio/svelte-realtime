@@ -5,7 +5,7 @@ import { aggregateRegistry, registry, state } from '../src/server/state.js';
 import { _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
 import { setOperationalEventSink } from '../src/server.js';
 import { _ensureWrap, _purgeAggregateCohorts } from '../src/server/reactive.js';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockContractPlatform, mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
@@ -145,7 +145,7 @@ describe('aggregate generation topology', () => {
 		['crdt', { relayUpdate() {} }],
 		['topicBroadcast', { broadcast() {} }]
 	])('blocks existing and later aggregate loads and output on the %s coordinator', async (name, coordinator) => {
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		platform[name] = coordinator;
 		const fn = register();
 		expect(() => realtime().init({ platform })).toThrow(required);

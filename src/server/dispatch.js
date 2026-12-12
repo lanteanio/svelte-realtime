@@ -29,6 +29,7 @@ import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { _reserveReplayTopic } from './replay-routing.js';
 import { _reserveRedactTopic } from './publish-helpers.js';
+import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
@@ -908,7 +909,10 @@ export function _executeIngressRpc(ws, platform, path, args, accepts) {
 			_ensureWrap(platform);
 			p = policy.transform(platform);
 			if (!p || typeof p !== 'object') return 'platform';
-			if (_IS_DEV && p && p !== platform) _linkLifecyclePlatform(p, platform);
+			if (p && p !== platform) {
+				linkPlatformCapabilities(p, platform);
+				if (_IS_DEV) _linkLifecyclePlatform(p, platform);
+			}
 		} catch {
 			return 'platform';
 		}
@@ -1340,7 +1344,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	let _guard = null;
 	try {
 		_admission = beginDeliveryAdmission(ws, topic, msg.rpc, streamArgs);
-		if (typeof platform.subscribe === 'function') {
+		if (hasPlatformCapability(platform, 'subscribe')) {
 			// Another stream's failed admission on this socket may release the
 			// shared membership after this admission resolved but before this
 			// continuation runs. Admit again in that case; the adapter judges a
@@ -2584,7 +2588,10 @@ export function createMessage(options) {
 				);
 			}
 			p = transformPlatform(platform);
-			if (_IS_DEV && p && p !== platform) _linkLifecyclePlatform(p, platform);
+			if (p && p !== platform) {
+				linkPlatformCapabilities(p, platform);
+				if (_IS_DEV) _linkLifecyclePlatform(p, platform);
+			}
 		} else {
 			p = platform;
 		}

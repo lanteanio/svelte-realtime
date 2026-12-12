@@ -7,6 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { mockContractPlatform } from './helpers/mock-platform.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, what) {
@@ -162,7 +163,7 @@ describe('room .hooks wiring', () => {
 	});
 
 	it('init fails closed when the adapter cannot arm strict wire-subscribe authorization', () => {
-		expect(() => board.hooks.init({ platform: { publish() {} } })).toThrow(/strict wire-subscribe authorization is unavailable/);
+		expect(() => board.hooks.init({ platform: { publish() {} } })).toThrow(/Platform activation failed.*authorizeWireSubscribe: missing function/);
 	});
 });
 
@@ -354,7 +355,7 @@ describe('the arming memo', () => {
 		vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args.map(String).join(' ')); });
 		// Server A arms via init; that must not suppress reporting on a separate bare platform.
 		board.hooks.init({
-			platform: { publish() {}, authorizeWireSubscribe: () => 'strict' }
+			platform: mockContractPlatform()
 		});
 		// Older adapter: per-connection Object.create(baseWithoutMethod) logs once for the whole base platform.
 		const baseWithoutMethod = { publish() {} };

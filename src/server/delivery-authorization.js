@@ -12,6 +12,7 @@
 // synchronous answer keeps the frame inline and a promise holds it; the
 // adapter owns ordering, bounds, close codes and diagnostics.
 import { _buildCtx, _getCtxHelpers } from './ctx.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { formatDiagnostic } from '../shared/diagnostic.js';
 
 /**
@@ -501,7 +502,7 @@ function _isStreamReply(reply) {
 
 /** @param {any} platform */
 function _requireCapability(platform) {
-	if (typeof platform?.authorizeDelivery !== 'function') {
+	if (!hasPlatformCapability(platform, 'authorizeDelivery')) {
 		throw new Error(
 			'[svelte-realtime] realtime({ authorizeDelivery }): the installed svelte-adapter-uws has no platform.authorizeDelivery. ' +
 			'Upgrade svelte-adapter-uws to 0.6.0-next.97 or newer, or remove authorizeDelivery.'

@@ -6,6 +6,7 @@ import { _topicInTenant } from './tenant.js';
 import { _ownerPurge, _ownerEmit } from './room-owner.js';
 import { _maybeReplayPublish, _confirmedReplayPublish, _withReplayTopic } from './replay-routing.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { safeAssign } from '../shared/safe-assign.js';
 import * as adapterConnection from 'svelte-adapter-uws/connection';
 
@@ -450,7 +451,7 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 				if (ref.leaving) await ref.leaving.catch(() => {});
 				const storagePlatform = ref.platform || platform;
 				const publishPlatform = platform || ref.platform;
-				const publish = publishLeave || (publishPlatform && typeof publishPlatform.publish === 'function'
+				const publish = publishLeave || (publishPlatform && hasPlatformCapability(publishPlatform, 'publish')
 					? (wireTopic, event, data, options) => _platformPublish(publishPlatform, wireTopic, event, data, options) : null);
 				if (!publish) throw new Error('Presence erasure has no publication platform');
 				const ownerPublish = publishLeave || _ownerReplayPublisher(publishPlatform, true);

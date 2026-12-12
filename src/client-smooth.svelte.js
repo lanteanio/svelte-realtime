@@ -113,14 +113,11 @@ export class SmoothEntity {
 		});
 		// Frame-arrival stall (adapter next.59+): the remote world went quiet on a
 		// still-open socket, which overflow never sees (that watches the local
-		// command window). Guarded so an older adapter without onStall degrades to
-		// stalled:false rather than throwing.
-		if (typeof channel.onStall === 'function') {
-			channel.onStall((stalled) => {
-				this.#stalled = stalled;
-				this.#updateHealth();
-			});
-		}
+		// command window).
+		channel.onStall((stalled) => {
+			this.#stalled = stalled;
+			this.#updateHealth();
+		});
 		// The channel delivers events to a single consumer; this view owns that
 		// consumer and fans out to its subscribers. Registration replaces the list so a
 		// handler that (un)subscribes mid-dispatch does not perturb it.
@@ -169,11 +166,9 @@ export class SmoothEntity {
 			}));
 		}
 		// Expose this channel's telemetry to the devtools "smooth" tab (dev only -
-		// the register is a no-op in production). The accessor optional-chains
-		// `stats()` so an older adapter degrades to "telemetry unavailable" rather
-		// than throwing. The unregister rides #unsubs, so destroy() drops it before
+		// the register is a no-op in production). The unregister rides #unsubs, so destroy() drops it before
 		// tearing the channel down.
-		this.#unsubs.push(_devtoolsSmoothRegister(() => this.#channel.stats?.()));
+		this.#unsubs.push(_devtoolsSmoothRegister(() => this.#channel.stats()));
 	}
 
 	/** Fold overflow OR stall into the shared degraded-health flag, transitioning

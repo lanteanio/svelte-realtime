@@ -3,6 +3,7 @@ import { _IS_DEV } from './env.js';
 import { microtask } from '../shared/runtime.js';
 import { _isTenancyEnabled, _resolveTenant, _TENANT_TOPIC_NS } from './tenant.js';
 import { _armWireSubscribeStatus } from './reactive.js';
+import { hasPlatformCapability } from './platform-contract.js';
 
 /**
  * The adapter's marker for a hook that never takes the topic decision away from
@@ -225,7 +226,7 @@ export function _cancelGuardedSubscribe(ws, topic, token) {
 export function _undoUnguardedSubscribe(platform, ws, topic) {
 	_forgetGuardedTopic(ws, topic);
 	try {
-		if (platform && typeof platform.unsubscribe === 'function') {
+		if (platform && hasPlatformCapability(platform, 'unsubscribe')) {
 			platform.unsubscribe(ws, topic);
 			if (ws && typeof ws.isSubscribed === 'function' && ws.isSubscribed(topic) === true && typeof ws.unsubscribe === 'function') {
 				ws.unsubscribe(topic);

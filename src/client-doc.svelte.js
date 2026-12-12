@@ -547,7 +547,7 @@ export class DocText extends DocView {
 	/**
 	 * Encode a `[start, end)` range as a position anchor that survives concurrent
 	 * edits (the primitive a multiplayer selection binds to). Returns opaque bytes;
-	 * resolve them with `resolveRange`. Requires `svelte-adapter-uws >= 0.6.0-next.45`.
+	 * resolve them with `resolveRange`.
 	 * @param {number} start @param {number} end @returns {Uint8Array}
 	 */
 	anchorRange(start, end) {

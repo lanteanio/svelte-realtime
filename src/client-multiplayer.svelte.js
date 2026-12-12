@@ -855,7 +855,6 @@ export class MultiplayerRoom {
 			// out of the derived and take down every collaborator's selection.
 			try {
 				const t = doc.text(sel.field);
-				if (!t || typeof t.resolveRange !== 'function') continue;
 				const r = t.resolveRange(new Uint8Array(sel.a));
 				if (r) out[p.key] = { field: sel.field, start: r.start, end: r.end };
 			} catch {
@@ -958,10 +957,6 @@ export class MultiplayerRoom {
 				return undefined;
 			}
 			const t = doc.text(field);
-			if (!t || typeof t.anchorRange !== 'function') {
-				_warnOnce('crdt selections require svelte-adapter-uws >= 0.6.0-next.45 (the live.doc text facet must expose anchorRange).');
-				return undefined;
-			}
 			const bytes = t.anchorRange(selection.start, selection.end);
 			return this.#out(b, 'setSelection', send, [{ selection: { field, a: Array.from(bytes) } }]);
 		}

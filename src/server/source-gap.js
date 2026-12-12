@@ -1,5 +1,6 @@
 // @ts-check
 import { SOURCE_GAP_EVENT } from '../shared/source-gap.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { _platformPublish } from './publish-helpers.js';
 
 /**
@@ -9,7 +10,7 @@ import { _platformPublish } from './publish-helpers.js';
  * @param {{ source: string, reason?: string, jitterMs?: number }} options
  */
 export function sourceGap(platform, topic, options) {
-	if (!platform || typeof platform.publish !== 'function') throw new TypeError('sourceGap requires a platform with publish()');
+	if (!platform || !hasPlatformCapability(platform, 'publish')) throw new TypeError('sourceGap requires a platform with publish()');
 	if (typeof topic !== 'string' || topic.length === 0 || topic.startsWith('__')) throw new TypeError('sourceGap topic must be a non-empty application topic');
 	if (!options || typeof options.source !== 'string' || options.source.trim().length === 0) throw new TypeError('sourceGap source must be a non-empty string');
 	if (options.reason !== undefined && typeof options.reason !== 'string') throw new TypeError('sourceGap reason must be a string');

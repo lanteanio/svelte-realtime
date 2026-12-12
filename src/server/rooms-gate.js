@@ -5,6 +5,7 @@ import { _IS_DEV } from './env.js';
 import { LiveError } from './live-error.js';
 import { types } from 'node:util';
 import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
+import { hasPlatformCapability } from './platform-contract.js';
 
 // Predicate-based enumeration never uses the shared broadcast. Deltas retain
 // channel order, while recipients of one delta authorize independently. A
@@ -145,10 +146,10 @@ export function _closeEnumVisibility(ws) {
 
 /** @param {any} platform */
 function _canWalk(platform) {
-	try { if (typeof platform?.forEachSubscriber === 'function' && typeof platform.send === 'function') return true; } catch { return false; }
+	try { if (hasPlatformCapability(platform, 'forEachSubscriber') && hasPlatformCapability(platform, 'send')) return true; } catch { return false; }
 	if (_IS_DEV && !_walkUnavailableWarned) {
 		_walkUnavailableWarned = true;
-		try { console.warn('[svelte-realtime] live.room enumerable(ctx, room): this platform exposes no forEachSubscriber/send, so per-caller lobby deltas are dropped (snapshots still filter). Upgrade svelte-adapter-uws.\n  See: https://svti.me/rooms'); } catch {}
+		try { console.warn('[svelte-realtime] live.room enumerable(ctx, room): this platform exposes no forEachSubscriber/send, so per-caller lobby deltas are dropped (snapshots still filter). To enable deltas, provide forEachSubscriber and send in the worker platform contract.\n  See: https://svti.me/rooms'); } catch {}
 	}
 	return false;
 }

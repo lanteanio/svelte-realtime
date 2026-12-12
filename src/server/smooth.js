@@ -15,6 +15,8 @@ import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
 import { createRttTracker } from './rtt.js';
 import { createMonotonicClock } from './monoclock.js';
 import { _executeIngressRpc, _registerSmoothSyncHandler } from './dispatch.js';
+import { _platformSource } from './ctx.js';
+import { getPlatformCapabilities } from './platform-contract.js';
 import { _validPathRe } from './validate.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
@@ -57,9 +59,7 @@ let _smoothRuntime = null;
 let _smoothRuntimePromise = null;
 
 // The specifier is assembled at runtime and the import carries @vite-ignore:
-// bundlers must not pre-resolve it (an app on an older adapter would fail its
-// BUILD instead of getting the actionable runtime error below, and this
-// module runs server-side where node resolves the subpath natively).
+// defer loading the plugin until first use and let Node resolve it natively.
 const _SMOOTH_PLUGIN_SPECIFIER = 'svelte-adapter-uws' + '/plugins/smooth';
 
 // The specifier actually imported. Equals the canonical constant in production;
@@ -196,10 +196,8 @@ function _loadSmoothRuntime() {
 }
 
 /**
- * Classify a smooth-plugin import failure. Only a missing module means
- * version skew; any other failure (a syntax error inside the plugin, a
- * broken transitive import) keeps its cause on the server rather than
- * masquerading as an out-of-date adapter or a client-safe LiveError.
+ * Missing plugin imports report an installation fault. Keep other failures
+ * and their causes on the server.
  * @param {any} err
  * @returns {Error}
  * @internal exported for tests
@@ -210,7 +208,7 @@ export function _smoothLoadError(err) {
 	if (code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
 		return reportDeploymentFault('smooth-plugin', new LiveError(
 			'INTERNAL',
-			'live.smooth() requires svelte-adapter-uws 0.6.0-next.24 or newer (the smooth plugin is missing from the installed adapter)'
+			'live.smooth() could not load the smooth plugin. Check the svelte-adapter-uws installation.'
 		));
 	}
 	return new Error('live.smooth() failed to load the adapter smooth plugin', { cause: err });
@@ -469,7 +467,7 @@ function _warnLegacyFanout() {
 		'[svelte-realtime] live.smooth() is running on a platform without the binary wire (publishWire/sendWire). ' +
 		'Smooth updates fall back to plain JSON frames: peers still see each other (interest culling still applies), but the ' +
 		'author is not excluded from its own echo on the broadcast path and frames are uncompacted JSON. Use svelte-adapter-uws ' +
-		'(or a platform that implements publishWire/sendWire) for the binary smooth wire.\n  See: https://svti.me/smooth'
+		'(or a platform that declares and implements publishWire/sendWire) for the binary smooth wire.\n  See: https://svti.me/smooth'
 	);
 }
 
@@ -671,7 +669,7 @@ function _requireSmoothBudget(rt) {
 	}
 }
 
-export function _smoothRecord(name, cfg, platform, rt) {
+export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 	let rec = _smoothTopics.get(name);
 	if (rec && rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 	if (rec === undefined) {
@@ -891,19 +889,7 @@ export function _smoothRecord(name, cfg, platform, rt) {
 		if (rec.interest !== null && cfg.interest && cfg.interest.budget) {
 			rec.budgetOf = _smoothBudgetOf(rec, cfg.interest.budget);
 		}
-		if (cfg.onTick) {
-			// Version gate: the world view needs the authority's server-entity
-			// surface. Feature-detected (not version-compared) so a custom runtime
-			// that implements it passes; an old adapter fails actionably here - the
-			// first sync/command for the topic - rather than deep in a tick.
-			if (typeof rec.authority.set !== 'function') {
-				throw reportDeploymentFault('smooth-server-entities', new LiveError(
-					'INTERNAL',
-					'live.smooth() onTick requires svelte-adapter-uws 0.6.0-next.47 or newer (the installed adapter authority has no server-entity surface)'
-				));
-			}
-			rec.world = _smoothWorld(rec);
-		}
+		if (cfg.onTick) rec.world = _smoothWorld(rec);
 		_smoothTopics.set(name, rec);
 	}
 	// Capture the reserved prefixes once so the cluster relay handlers can resolve
@@ -913,12 +899,15 @@ export function _smoothRecord(name, cfg, platform, rt) {
 	_smoothCellPrefix = rt.CELL_TOPIC_PREFIX || '__smoothcell:';
 	// The record follows the caller's live platform: dev-server restarts and
 	// multi-platform test processes otherwise publish into a dead instance.
-	rec.platform = platform;
+	if (rec.platform !== platform || !rec.caps) {
+		rec.platform = platform;
+		rec.caps = getPlatformCapabilities(source);
+	}
 	// A codec topic on a platform that cannot do the binary wire silently degrades
 	// to JSON (and loses author-exclusion on the broadcast path) - warn once in dev
 	// so a partial or custom platform surfaces it. `_IS_DEV` gates the whole check
 	// so production short-circuits on the first term.
-	if (_IS_DEV && rec.codec && typeof platform.publishWire !== 'function') _warnLegacyFanout();
+	if (_IS_DEV && rec.codec && !rec.caps.publishWire) _warnLegacyFanout();
 	return rec;
 }
 
@@ -1115,10 +1104,10 @@ function _smoothPublish(rec, event, data, excludeWs, received = false, packCache
 	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
-	if (rec.codec && typeof platform.publishWire === 'function') {
+	if (rec.codec && rec.caps.publishWire) {
 		platform.publishWire(rec.wireTopic, event, data, rec.codec, excludeWs !== undefined ? { excludeWs, seq: false } : UNSEQUENCED);
 	} else {
-		// Older platform: no per-subscriber walk, so no exclusion - the
+		// Without binary fan-out there is no per-subscriber walk, so no exclusion - the
 		// echoed frame is harmless because owners skip their own key.
 		_platformPublish(platform, rec.wireTopic, event, data, { compress: false, seq: false });
 	}
@@ -1134,14 +1123,15 @@ function _smoothPublish(rec, event, data, excludeWs, received = false, packCache
  */
 function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
 	const platform = rec.platform;
+	const caps = rec.caps;
 	data = _smoothWireFrame(rec, event, data);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
-	const canSendWire = Boolean(rec.codec && typeof platform.sendWire === 'function');
-	const hasForEach = typeof platform.forEachSubscriber === 'function';
-	const canFanOut = canSendWire || ((hasForEach || typeof platform.publishWire === 'function') && typeof platform.send === 'function');
+	const canSendWire = Boolean(rec.codec && caps.sendWire);
+	const hasForEach = caps.forEachSubscriber;
+	const canFanOut = canSendWire || ((hasForEach || caps.publishWire) && caps.send);
 	if (!canFanOut) {
-		// Older platform without per-subscriber wire fan-out: match _smoothPublish fallback.
+		// Platform without per-subscriber wire fan-out: match _smoothPublish fallback.
 		_platformPublish(platform, rec.wireTopic, event, data, { compress: false, seq: false });
 		return;
 	}
@@ -1178,9 +1168,9 @@ function _smoothSendTo(rec, ws, event, data, received = false, packCache = null)
 	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
-	if (rec.codec && typeof platform.sendWire === 'function') {
+	if (rec.codec && rec.caps.sendWire) {
 		platform.sendWire(ws, rec.wireTopic, event, data, rec.codec);
-	} else if (typeof platform.send === 'function') {
+	} else if (rec.caps.send) {
 		platform.send(ws, rec.wireTopic, event, data, { compress: false });
 	}
 }
@@ -1189,13 +1179,13 @@ function _smoothSendTo(rec, ws, event, data, received = false, packCache = null)
  * Broadcast one tick's update frames. On a platform with the batched wire
  * fan-out, every update travels in ONE frame per capable viewer (per-entry
  * author exclusion and the per-entry JSON envelopes handled inside the
- * platform walk); an older platform, a single update, or a codec-less record
+ * platform walk); a platform without batch support, a single update, or a codec-less record
  * take the per-entity path unchanged. Entries: { key, state, excludeWs? }.
  */
 function _smoothPublishUpdates(rec, list, packCache = null) {
 	if (list.length === 0) return;
 	const platform = rec.platform;
-	if (rec.codec && list.length > 1 && typeof platform.publishWireBatch === 'function') {
+	if (rec.codec && list.length > 1 && rec.caps.publishWireBatch) {
 		const entries = [];
 		for (let i = 0; i < list.length; i++) {
 			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }, packCache);
@@ -1219,7 +1209,7 @@ function _smoothPublishUpdates(rec, list, packCache = null) {
 function _smoothSendUpdatesTo(rec, ws, list, received = false, packCache = null) {
 	if (list.length === 0) return;
 	const platform = rec.platform;
-	if (rec.codec && list.length > 1 && typeof platform.sendWireBatch === 'function') {
+	if (rec.codec && list.length > 1 && rec.caps.sendWireBatch) {
 		const entries = [];
 		for (let i = 0; i < list.length; i++) {
 			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }, packCache);
@@ -1398,7 +1388,7 @@ function _cellBlock(cells, x, y, extra, limit = MAX_CELL_BLOCK) {
 function _smoothPublishCell(rec, cellKey, event, data, received = false, excludeWs = undefined, packCache = null) {
 	const cells = rec.cells;
 	const platform = rec.platform;
-	const canPublishWire = Boolean(cells.codec && typeof platform.publishWire === 'function');
+	const canPublishWire = Boolean(cells.codec && rec.caps.publishWire);
 	if (excludeWs != null && !canPublishWire) {
 		_smoothPublishCellExcluding(rec, cellKey, event, data, new Set([excludeWs]), received, packCache);
 		return;
@@ -1408,12 +1398,12 @@ function _smoothPublishCell(rec, cellKey, event, data, received = false, exclude
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	const topic = cells.prefix + cellKey;
 	if (canPublishWire) {
-		if (!cells.registered && typeof platform.registerWireCodec === 'function') {
+		if (!cells.registered && rec.caps.registerWireCodec) {
 			platform.registerWireCodec(cells.codec);
 			cells.registered = true;
 		}
 		platform.publishWire(topic, event, data, cells.codec, excludeWs != null ? { excludeWs, seq: false } : UNSEQUENCED);
-	} else if (typeof platform.publish === 'function') {
+	} else if (rec.caps.publish) {
 		_platformPublish(platform, topic, event, data, { compress: false, seq: false });
 	}
 }
@@ -1458,15 +1448,15 @@ function _smoothPublishCellExcluding(rec, cellKey, event, data, excluded, receiv
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	const topic = cells.prefix + cellKey;
-	const canSendWire = Boolean(cells.codec && typeof platform.sendWire === 'function');
-	if (canSendWire && !cells.registered && typeof platform.registerWireCodec === 'function') {
+	const canSendWire = Boolean(cells.codec && rec.caps.sendWire);
+	if (canSendWire && !cells.registered && rec.caps.registerWireCodec) {
 		platform.registerWireCodec(cells.codec);
 		cells.registered = true;
 	}
-	const hasForEach = typeof platform.forEachSubscriber === 'function';
-	const canFanOut = canSendWire || ((hasForEach || typeof platform.publishWire === 'function') && typeof platform.send === 'function');
+	const hasForEach = rec.caps.forEachSubscriber;
+	const canFanOut = canSendWire || ((hasForEach || rec.caps.publishWire) && rec.caps.send);
 	if (!canFanOut) {
-		if (typeof platform.publish === 'function') _platformPublish(platform, topic, event, data, { compress: false, seq: false });
+		if (rec.caps.publish) _platformPublish(platform, topic, event, data, { compress: false, seq: false });
 		return;
 	}
 	const delivered = new Set();
@@ -1705,7 +1695,8 @@ function _updateCellSubs(rec, identity, ws, x, y) {
 	if (!ws) return false;
 	const cells = rec.cells;
 	const platform = rec.platform;
-	if (typeof platform.subscribe !== 'function') return false;
+	const caps = rec.caps;
+	if (!caps.subscribe) return false;
 	// Evaluate the wider hysteresis block first so an out-of-range margin
 	// rejects in O(1) before allocating the inner block.
 	const keep = _cellBlock(cells, x, y, cells.size); // one-cell hysteresis margin
@@ -1719,10 +1710,11 @@ function _updateCellSubs(rec, identity, ws, x, y) {
 	for (const ck of want) {
 		if (!cur.has(ck)) { platform.subscribe(ws, cells.prefix + ck); cur.add(ck); }
 	}
+	const canUnsubscribe = caps.unsubscribe;
 	for (const ck of cur) {
 		if (!keep.has(ck)) {
 			_forgetGuardedTopic(ws, cells.prefix + ck);
-			if (typeof platform.unsubscribe === 'function') platform.unsubscribe(ws, cells.prefix + ck);
+			if (canUnsubscribe) platform.unsubscribe(ws, cells.prefix + ck);
 			cur.delete(ck);
 		}
 	}
@@ -4492,8 +4484,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
  * interest culling, the cluster relay and shadow catalog, the warm-handoff
  * snapshot - runs on the full state; each instance packs independently at its
  * own client edge. The client channel must declare the SAME pairs (share the
- * module, like `apply`; requires svelte-adapter-uws >= 0.6.0-next.49 for the
- * client-side unpack). Default off, byte-identical wire).
+ * module, like `apply`). Default off, byte-identical wire.
  *
  * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
  */
@@ -4597,7 +4588,7 @@ export const _smoothRegister = function smooth(config) {
 		const name = resolveName(ctx, roomArgs);
 		const rt = _smoothRuntime || await _loadSmoothRuntime();
 		assertLiteralTopic(ctx, name);
-		const rec = _smoothRecord(name, cfg, ctx.platform, rt);
+		const rec = _smoothRecord(name, cfg, ctx.platform, rt, _platformSource(ctx));
 		const key = _getIdentityKey(ctx);
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
 			if (rec.authority.size === 0 && rec.registry.size === 0) _smoothForget(rec);
@@ -4620,7 +4611,7 @@ export const _smoothRegister = function smooth(config) {
 			// subscribe updates the adapter's per-connection subscription state,
 			// which is what the broadcast walk delivers by. Reserved-prefix
 			// topics never ride the client's own subscribe frames.
-			if (ctx.ws && ctx.platform && typeof ctx.platform.subscribe === 'function') {
+			if (ctx.ws && ctx.platform && rec.caps.subscribe) {
 				// A tenant-scoped smooth topic must pass the hooks from realtime().
 				const tenantGuard = ctx.tenantId ? _beginGuardedSubscribe(ctx.ws, rec.wireTopic) : null;
 				let denial;

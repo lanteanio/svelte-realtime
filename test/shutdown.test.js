@@ -19,7 +19,7 @@ import { state } from '../src/server/state.js';
 import { _ensureCronInterval, _cronTimerActive } from '../src/server/cron-engine.js';
 import { _handleUploadChunkFrame } from '../src/server/upload.js';
 import { mockWs } from './helpers/mock-ws.js';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockContractPlatform as mockPlatform } from './helpers/mock-platform.js';
 import { memoryAlarmStore } from './helpers/alarm-store.js';
 import { toArrayBuffer } from './helpers/encode.js';
 

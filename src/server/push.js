@@ -8,6 +8,7 @@ import { _IS_DEV } from './env.js';
 import { state } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
 import { _armWireSubscribe } from './reactive.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { close } from '../server.js';
 
 /**
@@ -152,7 +153,7 @@ let _remoteRegistry = null;
  * To erase encoded user routes, store the key as the upgrade user id or
  * explicitly include the encoded user id in your erasure workflow.
  *
- * **Recommended call site (svelte-adapter-uws >= 0.5.0-next.15):** the
+ * **Recommended call site:** the
  * `init({ platform })` hook in `hooks.ws.js`, alongside
  * `setCronPlatform`. The Redis client is typically already connected by
  * the time `init` fires, and the hook completes before any `upgrade` /
@@ -165,7 +166,7 @@ let _remoteRegistry = null;
  *
  * @example
  * ```js
- * // src/hooks.ws.js (recommended call site, adapter next.15+)
+ * // src/hooks.ws.js (recommended call site)
  * import { live } from 'svelte-realtime/server';
  * import { createConnectionRegistry } from 'svelte-adapter-uws-extensions/redis/registry';
  *
@@ -482,7 +483,7 @@ export function _deregisterPushSession(ws) {
  * globally unique (or tenant-encoded via `live.configurePush({ identify, sessionIdentify })`),
  * and `{ topic }` targets are matched verbatim.
  *
- * Requires `svelte-adapter-uws` >= 0.5.0-next.4 for `platform.request`.
+ * Delivery uses `platform.request`.
  *
  * @param {{ userId: string }} target
  * @param {string} event
@@ -635,8 +636,8 @@ function _resolvePushTarget(target, caller) {
  */
 async function _localPushRequest(entry, event, data, options, label, id) {
 	if (entry) {
-		if (typeof entry.platform.request !== 'function') {
-			throw new Error('[svelte-realtime] live.push: platform.request is not available; requires svelte-adapter-uws >= 0.5.0-next.4');
+		if (!hasPlatformCapability(entry.platform, 'request')) {
+			throw new Error('[svelte-realtime] live.push: platform.request is not available on this platform; supply a platform with request() (supported by svelte-adapter-uws).');
 		}
 		try {
 			return await entry.platform.request(entry.ws, event, data, options || undefined);
@@ -668,7 +669,7 @@ function _ensureTopicBroadcastWired(cluster) {
 	_topicBroadcastWired.add(cluster);
 	cluster.onRequest((topic, event, data, opts) => {
 		const p = state.cronPlatform;
-		if (p && typeof p.requestTopic === 'function') return p.requestTopic(topic, event, data, opts);
+		if (p && hasPlatformCapability(p, 'requestTopic')) return p.requestTopic(topic, event, data, opts);
 		return Promise.resolve([]);
 	});
 }
@@ -713,14 +714,14 @@ async function _broadcastTopicRequest(topic, event, data, options) {
 		} catch (err) {
 			throw _translatePushError(err);
 		}
-	} else if (platform && typeof platform.requestTopic === 'function') {
+	} else if (platform && hasPlatformCapability(platform, 'requestTopic')) {
 		try {
 			results = await platform.requestTopic(topic, event, data, options || undefined);
 		} catch (err) {
 			throw _translatePushError(err);
 		}
 	} else {
-		throw reportDeploymentFault('push-topic-platform', new LiveError('VALIDATION', '[svelte-realtime] live.push({ topic }): requires a captured platform with requestTopic (svelte-adapter-uws >= 0.6.0-next.39). Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.'));
+		throw reportDeploymentFault('push-topic-platform', new LiveError('VALIDATION', '[svelte-realtime] live.push({ topic }): requires a captured platform with requestTopic. Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.'));
 	}
 	return _aggregateTopicResults(results);
 }
@@ -897,11 +898,11 @@ const _liveNotify = function notify(target, event, data) {
 				_ensureTopicBroadcastWired(cluster);
 				cluster.broadcast(/** @type {any} */ (target).topic, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS })
 					.catch(() => { /* discarded by design: notify never surfaces delivery state */ });
-			} else if (platform && typeof platform.requestTopic === 'function') {
+			} else if (platform && hasPlatformCapability(platform, 'requestTopic')) {
 				platform.requestTopic(/** @type {any} */ (target).topic, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS })
 					.catch(() => { /* discarded by design: notify never surfaces delivery state */ });
 			} else if (_IS_DEV) {
-				console.warn('[svelte-realtime] live.notify({ topic }): no topicBroadcast or requestTopic available (requires svelte-adapter-uws >= 0.6.0-next.39); broadcast silently no-op.');
+				console.warn('[svelte-realtime] live.notify({ topic }): no topicBroadcast or requestTopic available; broadcast silently no-op.');
 			}
 		} catch { /* sync throw on a torn-down platform: silent, fire-and-forget */ }
 		return Promise.resolve();
@@ -949,13 +950,12 @@ const _liveNotify = function notify(target, event, data) {
 	return Promise.resolve();
 
 	function _deliverLocalNotify(entry) {
-		if (typeof entry.platform.request !== 'function') {
-			// Same versioning constraint as live.push - platform.request
-			// requires svelte-adapter-uws >= 0.5.0-next.4. Stay silent in
-			// production: notify is fire-and-forget; a missing platform
-			// primitive shouldn't surface at the call site as a sync throw.
+		if (!hasPlatformCapability(entry.platform, 'request')) {
+			// Stay silent in production: notify is fire-and-forget; a missing
+			// platform primitive should not surface at the call site as a sync
+			// throw.
 			if (_IS_DEV) {
-				console.warn('[svelte-realtime] live.notify: platform.request is not available; requires svelte-adapter-uws >= 0.5.0-next.4. Notify dispatch silently no-op.\n  See: https://svti.me/migration');
+				console.warn('[svelte-realtime] live.notify: platform.request is not available; notify dispatch silently no-op.\n  See: https://svti.me/migration');
 			}
 			return;
 		}

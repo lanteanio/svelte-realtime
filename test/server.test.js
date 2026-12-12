@@ -85,7 +85,7 @@ import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 import http from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
 import { mockWs } from './helpers/mock-ws.js';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockContractPlatform, mockPlatform, mockPlatformContractWithout } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
 import { _handleUploadChunkFrame } from '../src/server/upload.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from './helpers/runtime-clock.js';
@@ -2973,7 +2973,6 @@ describe('live.cron()', () => {
 			)?.[0];
 			expect(msg).toBeDefined();
 			expect(msg).toContain('init({ platform })');
-			expect(msg).toContain('open(ws, platform)');
 			expect(msg).toContain('https://svti.me/cron');
 		});
 
@@ -3728,7 +3727,7 @@ describe('realtime() factory', () => {
 
 	it('init({ platform }) captures the platform for cron + derived', () => {
 		const hooks = realtime();
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 		expect(getPlatform()).toBe(platform);
 		expect(platform.wireSubscribeModes).toContain('strict');
@@ -3736,16 +3735,16 @@ describe('realtime() factory', () => {
 
 	it('init fails closed when the adapter has no strict wire-subscribe capability', () => {
 		const hooks = realtime();
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		delete platform.authorizeWireSubscribe;
 
-		expect(() => hooks.init({ platform })).toThrow(/strict wire-subscribe authorization is unavailable/);
+		expect(() => hooks.init({ platform })).toThrow(/Platform activation failed.*authorizeWireSubscribe: missing function/);
 		expect(getPlatform()).not.toBe(platform);
 	});
 
 	it('init rejects an older adapter that ignores the strict request', () => {
 		const hooks = realtime();
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		platform.authorizeWireSubscribe = () => undefined;
 
 		expect(() => hooks.init({ platform })).toThrow(/did not confirm strict wire-subscribe authorization/);
@@ -3753,8 +3752,8 @@ describe('realtime() factory', () => {
 	});
 
 	it('an explicit authorization opt-out permits a legacy adapter', () => {
-		const hooks = realtime({ authorizeWireSubscribe: false });
-		const platform = mockPlatform();
+		const hooks = realtime({ authorizeWireSubscribe: false, platformContract: mockPlatformContractWithout('authorizeWireSubscribe') });
+		const platform = mockContractPlatform();
 		delete platform.authorizeWireSubscribe;
 
 		expect(() => hooks.init({ platform })).not.toThrow();
@@ -3778,7 +3777,7 @@ describe('realtime() factory', () => {
 		});
 		__registerEffect('fx/e2e', fx);
 
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		platform.publish('orders-e2e', 'created', { id: 42 });
@@ -3794,7 +3793,7 @@ describe('realtime() factory', () => {
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus, leader: () => true });
 
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		__registerCron('test/e2e-cron', live.cron('* * * * *', 'cron-e2e-topic', async () => ({ tick: 1 })));
@@ -3806,7 +3805,7 @@ describe('realtime() factory', () => {
 
 	it('single-replica path: realtime() with no bus/leader publishes locally only', async () => {
 		const hooks = realtime();
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const fx = live.effect(['orders-single'], async (event, data, p) => {
@@ -3825,7 +3824,7 @@ describe('realtime() factory', () => {
 	it('onError option wires into the global error handler', async () => {
 		const errors = [];
 		const hooks = realtime({ onError: (path, err) => errors.push({ path, err: err.message }) });
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const fx = live.effect(['orders-err'], async () => { throw new Error('boom-realtime'); });
@@ -3919,7 +3918,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		});
 		__register('demo/placeOrder', handler);
 
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const ws = mockWs();
@@ -3940,7 +3939,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus, leader: () => true });
 
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		__registerCron('regress/cron', live.cron('* * * * *', 'cron-regress-topic', async () => ({ tick: 1 })));
@@ -3970,7 +3969,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		});
 		__register('regress/placeOrder', placeOrder);
 
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const ws = mockWs();
@@ -4034,7 +4033,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus, leader: () => true });
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });   // activates the platform
 
 		const hook = createMessage({
@@ -4073,7 +4072,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus, leader: () => true });
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const hook = createMessage({
@@ -4153,7 +4152,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus });
 
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });   // installs wrap immediately
 
 		// RPC dynamically registers an effect during its handling and
@@ -4186,7 +4185,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		// this would show roughly 200 relays.
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus, leader: () => true });
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const handler = live(async (ctx, n) => {
@@ -4218,7 +4217,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		// relay forever.
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus });
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const beforeRelays = bus.relays.length;
@@ -4250,7 +4249,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		});
 		__registerEffect('fx/cluster-inbound', fx);
 
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		// Simulate cluster inbound: another replica's relay arrives
@@ -4275,7 +4274,7 @@ describe('0.5.7 single-wrap invariant (every publish relays exactly once)', () =
 		// `derivedPublishLocal` only (no bus.wrap call).
 		const bus = makeRecordingBus();
 		const hooks = realtime({ bus });
-		const platform = mockPlatform();
+		const platform = mockContractPlatform();
 		hooks.init({ platform });
 
 		const handler = live(async (ctx) => {

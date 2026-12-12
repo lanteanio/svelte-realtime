@@ -19,6 +19,7 @@ import { introspect } from './introspect.js';
 import { getDeadLetter, replayDeadLetter } from './webhooks.js';
 import { _PAGE_MAX_LIMIT, _PAGE_MAX_BYTES } from './dead-letter.js';
 import { state } from './state.js';
+import { hasPlatformCapability } from './platform-contract.js';
 import { monotonicNow } from '../shared/runtime.js';
 
 // `no-store` so an admin snapshot can never linger in a shared/intermediary cache
@@ -146,7 +147,7 @@ export function _createAdminHandler(adminConfig) {
 			const platform = /** @type {any} */ (state.cronPlatform);
 			let diagnostic = null;
 			try {
-				if (platform && typeof platform.diagnostic === 'function') {
+				if (platform && hasPlatformCapability(platform, 'diagnostic')) {
 					diagnostic = await platform.diagnostic(diagnosticId);
 				}
 			} catch {

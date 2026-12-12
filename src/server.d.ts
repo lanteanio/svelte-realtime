@@ -2896,7 +2896,7 @@ export namespace live {
 	 * `LiveError('VALIDATION')` - `timeoutMs` must be a positive finite
 	 * number on this primitive.
 	 *
-	 * Requires `svelte-adapter-uws` >= 0.5.0-next.4 for `platform.request`.
+	 * Requires `platform.request` on the worker.
 	 *
 	 * @example
 	 * ```js
@@ -2929,7 +2929,7 @@ export namespace live {
 	 * instance) and aggregate the replies. Partial success - a subscriber that
 	 * times out / errors / closed lands in `errors`, never failing the whole
 	 * call. Single-instance today (the cross-instance broadcast is a separate
-	 * extensions primitive). Needs `svelte-adapter-uws >= 0.6.0-next.39`.
+	 * extensions primitive). Requires `platform.requestTopic` on the worker.
 	 *
 	 * **Multi-tenancy:** `topic` is matched verbatim and is NOT auto-scoped by
 	 * `live.tenant`. Under a tenant resolver, pass an already-tenant-qualified
@@ -4154,8 +4154,7 @@ export interface SmoothConfig {
 	 * `ctx.key` names the entity whose command is being applied - the
 	 * attribution handle for authoritative side effects (who fired the shot);
 	 * the same value on the authority and on the owner's own prediction (null
-	 * client-side until the first sync reply announces the identity; requires
-	 * svelte-adapter-uws >= 0.6.0-next.50). `ctx.emitEvent` fires a discrete
+	 * client-side until the first sync reply announces the identity). `ctx.emitEvent` fires a discrete
 	 * one-shot event (a shot, a hit) outside the reconciled state: emitted once
 	 * per command (replay-suppressed on the client, author-excluded on the
 	 * broadcast), delivered to `view.onEvent` with a shared
@@ -4272,7 +4271,7 @@ export interface SmoothConfig {
 	 * request the next tick even with no entity motion - the heartbeat for
 	 * time-based logic like respawn timers (ticking is otherwise demand-armed and
 	 * stops when everything rests). A throwing hook never kills the tick. Off by
-	 * default; requires svelte-adapter-uws >= 0.6.0-next.47.
+	 * default.
 	 */
 	onTick?: (world: SmoothWorld, t: number) => void | boolean;
 	/**
@@ -4295,8 +4294,7 @@ export interface SmoothConfig {
 	 * authority, lag compensation, interest culling, the cluster relay, the
 	 * warm-handoff snapshot - runs on the full state; each instance packs
 	 * independently at its own client edge. The client channel must declare
-	 * the SAME pairs (share the module, like `apply`); requires
-	 * svelte-adapter-uws >= 0.6.0-next.49 for the client-side unpack. Off by
+	 * the SAME pairs (share the module, like `apply`). Off by
 	 * default - the wire carries the raw values, byte-identical. If `state.pack`
 	 * throws while publishing a tick update or acknowledgement, only that frame
 	 * is dropped, other entities keep publishing, and the failure is reported
@@ -4410,7 +4408,7 @@ export interface SmoothInterestConfig {
 	 * topics instead of a per-subscriber server-side cull. Each changed entity is
 	 * published once to its cell's topic and fans out natively (egress is
 	 * O(cells), not O(subscribers)); the server subscribes each socket to the
-	 * cell block covering its view. Requires svelte-adapter-uws >= 0.6.0-next.46.
+	 * cell block covering its view.
 	 * @default false
 	 */
 	cells?: boolean;
@@ -5219,13 +5217,13 @@ export function __directCall(
 /**
  * Capture a platform reference for cron jobs.
  *
- * **Recommended call site (svelte-adapter-uws >= 0.5.0-next.15):** the
+ * **Recommended call site:** the
  * `init({ platform })` hook in `hooks.ws.js`. The adapter fires `init`
  * exactly once per worker after the listen socket is bound and before
  * any `upgrade` / `open` / `message` hook runs, so the cron tick has a
  * platform from the very first scheduled fire.
  *
- * **Legacy / fallback call site:** the `open(ws, platform)` hook. Works
+ * **Fallback call site:** the `open(ws, platform)` hook. Works
  * but the platform is only captured on the first WebSocket connection,
  * so cron ticks during the boot-to-first-connect window are no-ops and
  * surface a single (deduped) warning.
@@ -5237,7 +5235,7 @@ export function __directCall(
  *
  * @example
  * ```js
- * // src/hooks.ws.js (adapter next.15+)
+ * // src/hooks.ws.js
  * import { realtime } from 'svelte-realtime/server';
  * export const { init, open, close, message, unsubscribe, shutdown } = realtime();
  * export function upgrade() { return {}; }
@@ -5294,7 +5292,7 @@ export function setCronPlatform(platform: Platform): void;
  *
  * @example
  * ```js
- * // src/hooks.ws.js (adapter next.15+, clustered deployment)
+ * // src/hooks.ws.js (clustered deployment)
  * import { setCronPlatform, configureCron } from 'svelte-realtime/server';
  * import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
  * import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
@@ -6323,6 +6321,21 @@ export interface RealtimeConfig {
 	 * accepts responsibility for authorizing them another way. @default true
 	 */
 	authorizeWireSubscribe?: boolean;
+	/**
+	 * Explicit worker platform capability contract validated once inside
+	 * `realtime().init({ platform })` via `svelte-adapter-uws/platform-contract`.
+	 * When omitted or `null`, `init` validates every worker member
+	 * `svelte-realtime` consumes from its declared `svelte-adapter-uws` peer
+	 * floor (satisfied by production uWS, Vite dev, and `createTestServer`).
+	 * Pass `PLATFORM_CONTRACT` to require the complete production uWS surface,
+	 * `TEST_PLATFORM_CONTRACT` for `createTestServer`, or an alternate adapter's
+	 * declared `PlatformContract`. Every contract must declare `publish` and
+	 * `send` as worker functions, plus `authorizeWireSubscribe` unless disabled
+	 * and `authorizeDelivery` when configured. An invalid declaration throws
+	 * `INVALID_PLATFORM_CONTRACT` at construction. An incomplete worker throws
+	 * `PLATFORM_ACTIVATION_FAILED` at `init` before installing hooks.
+	 */
+	platformContract?: import('svelte-adapter-uws/platform-contract').PlatformContract | null;
 }
 
 /** A retained, undeliverable outbound-webhook event. */

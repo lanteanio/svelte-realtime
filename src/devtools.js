@@ -707,11 +707,6 @@ function renderSmooth(el, dt) {
 	for (const statsFn of accessors) {
 		let s;
 		try { s = statsFn(); } catch { s = null; }
-		if (s === undefined) {
-			html += `<div style="padding:4px 0;color:var(--svr-dt-warning, #ffe18a)">${esc(message('telemetry unavailable (needs svelte-adapter-uws >= 0.6.0-next.35)'))}</div>`;
-			shown++;
-			continue;
-		}
 		if (!s) continue;
 		shown++;
 		const topic = dt.unsafeCapturePayloads ? isolated(s.topic || message('(connecting)')) : esc(message('[topic omitted]'));

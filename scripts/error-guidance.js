@@ -541,7 +541,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Fix the compute error reported in the `error` attribute. Check that the source streams return data in the shape the derived function expects.'
 	}),
 	'deployment.capability.missing': Object.freeze({
-		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, push-topic-platform, crdt-plugin, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.',
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, push-topic-platform, crdt-plugin, smooth-plugin, smooth-command-drain or smooth-cluster-ownership.',
 		consequence: 'The operation returns its typed error (INTERNAL, or VALIDATION for live.push({ topic }) without requestTopic). Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
 		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing.'

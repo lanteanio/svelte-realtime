@@ -93,6 +93,12 @@ Svelte 4 and 5 are both supported; the [locked Svelte 4 profile](docs/svelte-sup
 
 ---
 
+### Adapter startup checks
+
+`realtime().init({ platform })` checks the worker methods supplied by `svelte-adapter-uws` starting with `0.6.0-next.97`. The standard adapter needs no extra configuration. If startup reports `PLATFORM_ACTIVATION_FAILED`, check the installed adapter version and each member listed in the error.
+
+For an alternate adapter, pass its declaration as `realtime({ platformContract })`. Build it with `definePlatformContract` from `svelte-adapter-uws/platform-contract`. Declare worker-level `publish` and `send`, plus `authorizeWireSubscribe` for strict subscriptions and `authorizeDelivery` when configuring delivery authorization. Realtime rejects an invalid declaration with `INVALID_PLATFORM_CONTRACT`. Setting `authorizeWireSubscribe: false` alone still selects the standard platform contract.
+
 ## Manual setup
 
 The [manual setup guide](https://svelte-realtime.dev/docs/manual-setup) walks through adding Realtime to an existing project. For this release, use the [compatibility table](#version-compatibility) for the install versions and the tested SvelteKit 2 and 3 files below. For a new project, start with [Quick start](#quick-start).
