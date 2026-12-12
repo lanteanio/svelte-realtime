@@ -48,10 +48,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Use the shipped client, which waits for credit before sending. A custom or outdated client must follow the credit-mode framing in docs/upload-wire.md, then start a new upload.'
 	}),
 	FORBIDDEN: Object.freeze({
-		cause: 'An authenticated caller fails an access check: a guard, `live.access` predicate, stream filter, subscribe hook, document or smooth read gate, or an owner-only room action. It also covers revoked stream access, a changed derived scope, and room membership being erased.',
+		cause: 'An authenticated caller fails an access check: a guard, `live.access` predicate, stream filter, subscribe hook, document or smooth read gate, or an owner-only room action. It also covers revoked stream access, a changed derived scope, and room membership being erased. By default, `maskNotFound` gives the same denial for an unknown path or a stream called as an RPC.',
 		consequence: 'The RPC or stream rejects with RpcError FORBIDDEN, and server code receives a LiveError. The stream\'s `error` store is set and the subscription is released. Anonymous callers get UNAUTHENTICATED instead.',
 		automaticRecovery: 'None. A denied stream or call is not retried.',
-		nextAction: 'Check the caller\'s permissions and the access rule. After a scope or access change, subscribe again. A message ending in `subscribe denied: RATE_LIMITED` means the adapter rate-limited the topic subscribe; retry later.'
+		nextAction: 'Check the path and subscribe to streams instead of calling them as RPCs. Look for the `rpc.path.not-found` warning in development for unknown paths. Use `realtime({ maskNotFound: false })` only when revealing path existence is safe. Check the caller\'s permissions and the access rule. After a scope or access change, subscribe again. A message ending in `subscribe denied: RATE_LIMITED` means the adapter rate-limited the topic subscribe; retry later.'
 	}),
 	FORGET_CANCELLED: Object.freeze({
 		cause: '`abandonForgetJob(id)` gave up an erasure job while a run of `live.forget` or `resumeForgetJobs()` was working on it, on this process or another one.',
