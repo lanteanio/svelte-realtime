@@ -3,6 +3,18 @@ export type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 import type { Readable } from 'svelte/store';
 import type { ConnectionRevocation, WSEvent } from 'svelte-adapter-uws/client';
 
+/** Maximum number of in-flight optimistic mutations per stream. */
+export const MAX_OPTIMISTIC_QUEUE_DEPTH: number;
+
+/**
+ * Count and log a failed invariant. Throws in tests and returns in production.
+ * Use a stable category and keep sensitive data out of the logged context.
+ */
+export function assert(cond: boolean, category: string, context?: Record<string, unknown>): void;
+
+/** Live assertion counts keyed by category. */
+export function getAssertionCounters(): Map<string, number>;
+
 /** A store with a cached value, reactive when read in a Svelte 5 reaction. */
 export interface CurrentReadable<T> extends Readable<T> {
 	readonly current: T;

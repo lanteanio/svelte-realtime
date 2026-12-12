@@ -1707,6 +1707,15 @@ export const MAX_AGGREGATE_BUCKETS: number;
  */
 export const MAX_PUSH_REGISTRY: number;
 
+/** Warn when the topic subscriber index reaches this size. No topics are evicted. */
+export const TOPIC_WS_COUNTS_WARN_THRESHOLD: number;
+
+/** Maximum distinct topics remembered for silent-topic warnings in development. */
+export const SILENT_TOPIC_WARN_DEDUP_MAX: number;
+
+/** Maximum distinct topics remembered for publish-rate warnings in development. */
+export const PUBLISH_RATE_WARN_DEDUP_MAX: number;
+
 /**
  * Maximum entries in the in-memory presence-ref map that backs
  * `live.room({ presence })` on the single-instance / dev path. When

@@ -9,6 +9,27 @@ import { configureForget, introspect, live, type SmoothConfig, type TenantConfig
 import { LiveError, type ErrorMetadata } from '../src/server.js';
 import { RpcError } from '../src/client.js';
 import type { SmoothCluster, SmoothClusterHandlers, SmoothOwnershipLease } from '../src/server.js';
+import { TOPIC_WS_COUNTS_WARN_THRESHOLD, SILENT_TOPIC_WARN_DEDUP_MAX, PUBLISH_RATE_WARN_DEDUP_MAX } from 'svelte-realtime/server';
+import { MAX_OPTIMISTIC_QUEUE_DEPTH, assert, getAssertionCounters } from 'svelte-realtime/client';
+const thresholds: number[] = [TOPIC_WS_COUNTS_WARN_THRESHOLD, SILENT_TOPIC_WARN_DEDUP_MAX, PUBLISH_RATE_WARN_DEDUP_MAX];
+const depth: number = MAX_OPTIMISTIC_QUEUE_DEPTH;
+const counters: Map<string, number> = getAssertionCounters();
+const checks: void = assert(depth > 0, 'realtime/test.capacity', { depth });
+assert(thresholds.every(n => n > 0), 'realtime/test.thresholds');
+declare const maybeId: string | undefined;
+assert(maybeId !== undefined, 'realtime/test.id');
+// @ts-expect-error a production assertion can return even when the condition fails
+maybeId.toUpperCase();
+// @ts-expect-error a condition must be boolean
+assert(depth, 'realtime/test.capacity');
+// @ts-expect-error assertion categories must be strings
+assert(false, 1);
+// @ts-expect-error context is a record
+assert(false, 'realtime/test.capacity', 'bad');
+// @ts-expect-error counters use string categories
+getAssertionCounters().get(1);
+void counters; void checks;
+
 const roomOptions = { topicArgs: 0, topic: () => 'rows', init: async () => [] };
 live.room({ ...roomOptions, merge: 'crud' });
 live.multiplayer({ ...roomOptions, merge: 'latest' });
