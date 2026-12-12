@@ -1,9 +1,7 @@
 # Contributing
 
-Start with a small reproducible outcome and the smallest change that proves it.
-Use the [bug report](https://github.com/lanteanio/svelte-realtime/issues/new?template=bug_report.yml)
-or [feature request](https://github.com/lanteanio/svelte-realtime/issues/new?template=feature_request.yml)
-form. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+Describe what you expected, what happened, and the smallest way to reproduce it.
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## Local setup
 
@@ -151,68 +149,11 @@ New files must be added to the Git index before this tracked-file check sees the
 
 ## Small first contributions
 
-The following bounded changes are useful starting points after confirming the
-problem on the current branch: a broken documentation link with a link-check
-regression, an error message with a minimal reproduction, or a missing example
-for an existing typed API. Choose an issue only after confirming its acceptance
-criteria and the GitHub issue's assignee and comments. Agree ownership with a
-maintainer before starting. A maintainer applies a
-`good first issue` label only when scope, expected behavior, relevant files,
-verification and an available reviewer are explicit; the label is not a promise
-that arbitrary open issues are suitable for beginners.
-
-## Backlog and review contract
-
-GitHub issues are the public backlog: they record scope, dependencies, ownership
-and status. Discuss implementation in the issue first; a maintainer confirms the
-assignee and applies a status label matching the states below. If you cannot
-assign yourself or edit labels, request the change in an issue comment. Link the
-pull request, progress and handoff evidence there. When pausing, record what
-remains and ask the maintainer to clear an inactive assignment. Maintainers may
-also track work internally; contributors do not need access to private tools.
-
-Ready means the item states a user-visible outcome, owning repository and files,
-acceptance criteria, a reproduction or verification plan, dependencies and any
-unresolved decision. Record risk, cost of delay and estimated scope. Separate a
-support question from an actionable defect or feature before scheduling it.
-An unresolved product or compatibility decision stays in backlog.
-
-| GitHub status label | Entry and exit rule |
-| --- | --- |
-| backlog | Demand is recorded; refine scope, ownership and decisions until Ready. |
-| todo | Ready and ordered; a contributor can request assignment without guessing acceptance. |
-| in_progress | The issue has an assignee implementing the agreed scope and current evidence. |
-| in_review | A linked pull request is ready for independent review and relevant checks pass. |
-| done | Close the issue after independent review and maintainer acceptance; required release or follow-up work has an explicit owner. |
-
-Done requires the accepted behavior, a regression where meaningful, relevant
-verification lanes, synchronized documentation/types/wire artifacts, changelog
-and compatibility notes where applicable, and recorded independent review.
-Code written or a green isolated test alone does not satisfy Done. Review may
-return an item to todo or in_progress with concrete unmet acceptance criteria.
-
-Use a provisional limit of three implementation issues per repository. Finish
-or unblock existing work before starting another issue. Maintainers may agree
-to more parallel work when the linked issues assign independent scopes and
-record who owns shared files and the merge order. The exception does not remove
-assignment or independent review requirements.
-
-A blocked issue keeps its actual status and also receives a blocked label. In a
-comment, link the dependency issue or decision and record the responsible owner,
-next action and evidence needed to resume. For another repository's dependency,
-open or link an issue there. Ask a maintainer to update labels or assignments if
-you lack permission. While waiting, record who will follow up and clear inactive
-implementation assignments. Recheck the blocker and agree ownership before
-resuming; record why an abandoned approach no longer applies.
-
-Order Ready work by safety and correctness risk, then cost of delay, then effort
-and dependency impact. Explain the ordering with concrete user impact; a numeric
-priority alone does not justify interrupting assigned work. Reassess the
-provisional WIP limit during backlog planning using blocked and review queues.
-At that planning point, items without fresh evidence for 30 days require a
-reproduction and ownership check before returning to todo. This is a stale-item
-rule, not a promise of scheduled triage or automatic closure. Reopen a closed
-item only with new evidence or a clearly unmet acceptance criterion.
+Good starting points include correcting a broken link, improving an error
+message with a minimal reproduction, or adding a working example for a typed
+API. Check existing issues and pull requests for related work. If the change
+depends on another package, explain which behavior it needs and link to any
+relevant discussion.
 
 ## Test coordinated sibling changes
 
