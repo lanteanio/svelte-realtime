@@ -291,11 +291,66 @@ const channelFn: Function = live.channel('admin:alerts');
 void scopedChannel; void scopedDynamicChannel; void scopedRpcResult; void channelFn;
 
 `;
+	checkConsumer(file, source, {
+		module: ts.ModuleKind.ESNext,
+		moduleResolution: ts.ModuleResolutionKind.Bundler
+	});
+}, 30000);
+
+it('accepts test server hook contexts and preserves production platform types', () => {
+	const file = resolve(import.meta.dirname, 'hook-consumer.mts').replaceAll('\\', '/');
+	const source = `
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import type { Platform, WebSocketHandler } from 'svelte-adapter-uws';
+import { _activateDerived, close, message, unsubscribe, type RealtimeHooks } from 'svelte-realtime/server';
+
+await createTestServer({
+	authorizeWireSubscribe: 'strict',
+	handler: {
+		init: ({ platform }) => _activateDerived(platform),
+		message: (ws, ctx) => message(ws, ctx),
+		close: (ws, ctx) => close(ws, ctx),
+		unsubscribe: (ws, topic, ctx) => unsubscribe(ws, topic, ctx)
+	}
+});
+const server = await createTestServer({ handler: { message, close, unsubscribe } });
+const production: WebSocketHandler = {
+	init: ({ platform }) => _activateDerived(platform),
+	message, close, unsubscribe
+};
+declare const ws: Parameters<typeof message>[0];
+declare const connection: Parameters<typeof message>[1];
+// @ts-expect-error a worker platform has no connection request ID
+message(ws, { data: new ArrayBuffer(0), platform: server.platform });
+// @ts-expect-error a message must still provide its payload
+message(ws, { platform: connection.platform });
+// @ts-expect-error a worker platform still needs its publishing methods
+_activateDerived({});
+// @ts-expect-error a close hook requires a platform
+close(ws, {});
+// @ts-expect-error an unsubscribe still requires a platform
+unsubscribe(ws, 'posts', { platform: {} });
+
+const platform: Platform = connection.platform;
+platform.onPressure(() => {});
+platform.onPublishRate(() => {});
+const onUnsubscribe: RealtimeHooks['unsubscribe'] = (ws, topic, ctx) => {
+	ctx.platform.onPressure(() => {});
+	unsubscribe(ws, topic, ctx);
+};
+void production; void onUnsubscribe;
+`;
+	checkConsumer(file, source, {
+		module: ts.ModuleKind.NodeNext,
+		moduleResolution: ts.ModuleResolutionKind.NodeNext
+	});
+}, 30000);
+
+function checkConsumer(file, source, resolution) {
 	const options = {
 		noEmit: true, strict: true, skipLibCheck: true,
 		target: ts.ScriptTarget.ES2022,
-		module: ts.ModuleKind.ESNext,
-		moduleResolution: ts.ModuleResolutionKind.Bundler
+		...resolution
 	};
 	const host = ts.createCompilerHost(options);
 	const getSourceFile = host.getSourceFile.bind(host);
@@ -306,4 +361,4 @@ void scopedChannel; void scopedDynamicChannel; void scopedRpcResult; void channe
 	const diagnostics = ts.getPreEmitDiagnostics(program)
 		.map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' '));
 	expect(diagnostics).toEqual([]);
-});
+}

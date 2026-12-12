@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Pass the adapter test server's platform to `_activateDerived`, `message`, `close` and `unsubscribe` without casting it to a production platform.
 - Name a client export `empty` without colliding with the generated placeholder. Other modules still supply the placeholder store.
 - `generateTypes()` warns with the resolved path when the live directory is missing. Existing empty directories remain valid.
 - Generated TypeScript stream declarations keep errors on `store.error.current`. The value of `store.current` is the stream's data or `undefined` while loading.

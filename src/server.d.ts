@@ -5001,6 +5001,12 @@ export function handleRpc(
 	options?: HandleRpcOptions
 ): boolean;
 
+// The adapter's test server has no pressure sampler. Worker initialization
+// also runs without a connection request ID. Keep the production signatures
+// last for callers that derive their hook contexts with Parameters.
+type ConnectionHookPlatform = Omit<Platform, 'onPressure' | 'onPublishRate'>;
+type WorkerHookPlatform = Omit<ConnectionHookPlatform, 'requestId'>;
+
 /**
  * Ready-made message hook for zero-config RPC routing.
  *
@@ -5013,6 +5019,10 @@ export function handleRpc(
  * export const { init, open, message, close, unsubscribe, shutdown } = realtime();
  * ```
  */
+export function message(
+	ws: WebSocket<RegisteredUser>,
+	ctx: { data: ArrayBuffer; isBinary?: boolean; platform: ConnectionHookPlatform }
+): void;
 export function message(
 	ws: WebSocket<RegisteredUser>,
 	ctx: { data: ArrayBuffer; isBinary?: boolean; platform: Platform }
@@ -5743,6 +5753,7 @@ export function __registerRoomActions(basePath: string, loader: Function): void;
  * Activate derived stream listeners after platform is available.
  * Wraps `platform.publish` to detect source topic events and trigger recomputation.
  */
+export function _activateDerived(platform: WorkerHookPlatform): void;
 export function _activateDerived(platform: Platform): void;
 
 /**
@@ -5853,6 +5864,11 @@ export function getIdentityKey(connection: Pick<LiveContext<unknown>, 'user' | '
 export function unsubscribe(
 	ws: WebSocket<RegisteredUser>,
 	topic: string,
+	ctx: { platform: ConnectionHookPlatform }
+): void;
+export function unsubscribe(
+	ws: WebSocket<RegisteredUser>,
+	topic: string,
 	ctx: { platform: Platform }
 ): void;
 
@@ -5873,6 +5889,10 @@ export function unsubscribe(
  * this same function under the hood), keep that - both shapes work
  * and produce identical cleanup.
  */
+export function close(
+	ws: WebSocket<RegisteredUser>,
+	ctx: { platform: ConnectionHookPlatform; subscriptions?: Set<string> | string[]; code?: number; leave?: boolean }
+): void;
 export function close(
 	ws: WebSocket<RegisteredUser>,
 	ctx: { platform: Platform; subscriptions?: Set<string> | string[]; code?: number; leave?: boolean }
@@ -6444,7 +6464,7 @@ export interface RealtimeHooks {
 	 * never shadowed by a batch hook you did not write.
 	 */
 	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform }) => Promise<Record<string, boolean | string>>;
-	unsubscribe: typeof unsubscribe;
+	unsubscribe: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform }) => void;
 	init(ctx: { platform: Platform }): void;
 	/**
 	 * Graceful shutdown. The adapter calls this once on SIGTERM, before it
