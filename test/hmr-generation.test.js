@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { live, realtime, __register, __registerGuard, __registerDerived, __registerEffect, __registerAggregate, __registerWebhookOut, __registerCron, setCronPlatform, _clearCron, __directCall, handleRpc, _activateDerived, _prepareHmr, _restoreHmr, _resetLifecycle } from '../src/server.js';
+import { live, realtime, close, __register, __registerGuard, __registerDerived, __registerEffect, __registerAggregate, __registerWebhookOut, __registerCron, setCronPlatform, _clearCron, __directCall, handleRpc, _activateDerived, _prepareHmr, _restoreHmr, _resetLifecycle } from '../src/server.js';
 import { _resolveAllLazy } from '../src/server/lazy.js';
 import { effectRegistry, _effectBySource, _derivedBySource, _aggregateBySource, _webhookOutBySource, _watchedTopics, cronRegistry } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -304,7 +304,7 @@ it.each(['same handler', 'new handler'])('a rejected batch stream preserves an a
 	const platform = mockPlatform();
 	const ws = mockWs({ id: 'test' });
 	const stream = live.stream('reload:shared', () => { loads++; return 'private snapshot'; }, { onUnsubscribe });
-	stream.__onSubscribeSuccess = () => {};
+	stream.__onSubscribeSuccess = vi.fn();
 	stream.__onUnsubscribePublic = onUnsubscribePublic;
 	__register('reload/fast', stream);
 	__register('reload/slow', live(async () => { started = true; await new Promise(resolve => { finish = resolve; }); return 'slow value'; }));
@@ -327,9 +327,14 @@ it.each(['same handler', 'new handler'])('a rejected batch stream preserves an a
 	expect(platform.sent.find(entry => entry.data?.batch).data.batch.find(result => result.id === 'fast')).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
 	await expect.poll(() => onUnsubscribe.mock.calls.length).toBe(1);
 	await new Promise(resolve => setImmediate(resolve));
-	expect(onUnsubscribePublic).toHaveBeenCalledTimes(overlap === 'same handler' ? 0 : 1);
+	expect(onUnsubscribePublic).toHaveBeenCalledTimes(1);
+	expect(onUnsubscribePublic.mock.calls[0][0]).toBe(stream.__onSubscribeSuccess.mock.calls.at(-1)[0]);
 	expect(acceptedUnsubscribe).not.toHaveBeenCalled();
 	expect(ws.isSubscribed('reload:shared')).toBe(true);
+	close(ws, { platform, subscriptions: new Set(['reload:shared']) });
+	await new Promise(resolve => setImmediate(resolve));
+	expect(onUnsubscribePublic).toHaveBeenCalledTimes(overlap === 'same handler' ? 2 : 1);
+	expect(acceptedUnsubscribe).toHaveBeenCalledTimes(overlap === 'same handler' ? 0 : 1);
 });
 
 it.each([false, true])('a native rejected batch stream releases only its own membership (accepted overlap: %s)', async overlap => {
