@@ -34,6 +34,17 @@ describe('package compatibility', () => {
 		expect(() => checkCompatibility(facts, specs)).toThrow('SCAFFOLD_ADAPTER_SPEC');
 	});
 
+	it('checks a local adapter against its own native archive before the version bump', () => {
+		const facts = structuredClone(actual);
+		facts.adapter.version = facts.lockedAdapter.version;
+		facts.installedNative = next(facts.lockedNative.version);
+		facts.adapter.optionalDependencies[native] = 'https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v' +
+			facts.installedNative + '.tar.gz';
+		expect(() => checkCompatibility(facts)).not.toThrow();
+		facts.installedNative = facts.lockedNative.version;
+		expect(() => checkCompatibility(facts)).toThrow('Installed adapter uWebSockets.js');
+	});
+
 	it('applies npm prerelease range rules to the adapter peer', () => {
 		const facts = structuredClone(actual);
 		facts.pkg.peerDependencies[adapter] = '^1.0.0-alpha.1';

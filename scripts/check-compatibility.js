@@ -81,7 +81,9 @@ export function checkCompatibility(facts = readCompatibility(), specs = cli) {
 	const native = nativeVersion(lockedAdapter);
 	const installedPin = nativeVersion(adapter);
 	if (!native || native !== lockedNative?.version) errors.push('Locked adapter and uWebSockets.js versions disagree');
-	if (!installedPin || (installedNative && installedPin !== installedNative) || (adapter.version === lockedAdapter.version && installedPin !== native)) {
+	// A local adapter can change its archive before its next release. Check
+	// the pair actually loaded by that adapter independently of the CLI lock.
+	if (!installedPin || (installedNative && installedPin !== installedNative)) {
 		errors.push('Installed adapter uWebSockets.js pin disagrees with the resolved package');
 	}
 	const expected = {
