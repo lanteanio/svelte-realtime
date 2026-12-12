@@ -23,7 +23,7 @@ function option(key, fallback) {
 const players = Number(option('--players', 128));
 const rounds = Number(option('--rounds', 2));
 const base = option('--base', undefined);
-const modes = ['steady', 'crossing', 'center', 'mixed', 'pan'];
+const modes = ['steady', 'crossing', 'center', 'mixed', 'pan', 'dense'];
 const only = option('--mode', undefined);
 if (only) assert(modes.includes(only));
 assert(Number.isSafeInteger(players) && players > 0);
@@ -54,9 +54,18 @@ async function measure() {
 		for (const mode of only ? [only] : modes) {
 			const n = mode === 'pan' ? 1 : players;
 			const topic = 'bench-' + mode;
-			let adds = 0, drops = 0, updates = 0;
+			let adds = 0, drops = 0, updates = 0, frames = 0;
 			const platform = {
-				publishWire(_topic, event) { if (event === 'update') updates++; return true; },
+				publishWire(_topic, event, data, codec) {
+					if (event === 'update') updates++;
+					if (event === 'cell-batch') {
+						for (const entry of data.entries) if (!entry.remove) updates++;
+					}
+					if (mode === 'dense') assert(codec.encode(event, data));
+					frames++;
+					return true;
+				},
+				publish() { frames++; return true; },
 				sendWire() { return 1; },
 				send() { return 1; },
 				subscribe(ws, topic) { adds++; ws.subscribe(topic); return null; },
@@ -64,7 +73,7 @@ async function measure() {
 			};
 			const shape = live.smooth({
 				topic, tickMs: 50,
-				initial: key => ({ x: Number(key) % 32 * 256, y: (Number(key) >> 5) * 256 }),
+				initial: key => mode === 'dense' ? { x: 0, y: 0 } : { x: Number(key) % 32 * 256, y: (Number(key) >> 5) * 256 },
 				apply: (_, cmd) => cmd,
 				interest: { cells: true, radius: 768, cell: 256, position: state => state }
 			});
@@ -94,7 +103,7 @@ async function measure() {
 					}
 					const move = mode === 'crossing' ? i * 256 : i % 160;
 					for (let j = 0; j < n; j++) {
-						const x = (j % 32) * 256 + move, y = (j >> 5) * 256;
+						const x = mode === 'dense' ? move : (j % 32) * 256 + move, y = mode === 'dense' ? 0 : (j >> 5) * 256;
 						if (mode !== 'center') await shape.__smoothCommand(clients[j], [{ id: i + 1, cmd: { x, y } }]);
 						// Three center reports per authoritative tick simulate 60 Hz
 						// center reports alongside the 20 Hz command stream.
@@ -107,7 +116,7 @@ async function measure() {
 			const warmup = mode === 'pan' ? 20000 : 64;
 			const count = mode === 'pan' ? 20000 : 256;
 			await run(0, warmup);
-			adds = drops = updates = 0;
+			adds = drops = updates = frames = 0;
 			const cpu = process.cpuUsage();
 			const start = performance.now();
 			await run(warmup, count);
@@ -119,7 +128,7 @@ async function measure() {
 			else assert.equal(adds + drops, 0);
 			if (mode === 'center' || mode === 'mixed') assert.equal(rec.cells.centers.size, n);
 			if (mode === 'pan') assert(spectator.ws.isSubscribed('__smoothcell:' + topic + '#0,1393'));
-			rows.push({ mode, operations: expected, adds, drops, updates, elapsed, cpu: (usage.user + usage.system) / 1000 });
+			rows.push({ mode, operations: expected, adds, drops, updates, frames, elapsed, cpu: (usage.user + usage.system) / 1000 });
 			_resetSmooth();
 			_setSmoothRuntime(runtime);
 		}

@@ -2,6 +2,7 @@
 import { clearTimer, randomUuid, setTimer } from './client-runtime.js';
 import { _setSmoothDegraded } from './client/health.js';
 import { _devtoolsSmoothRegister } from './client/devtools-instrument.js';
+import { cellKeys } from './client/smooth-cell-keys.js';
 
 /**
  * The adapter tags each remote frame state with its render freshness under this
@@ -535,13 +536,21 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 		? bindCommands(adapter, network, { ...target, view }, status, events, binaryCommands)
 		: null;
 	const identity = { __smoothView: view };
+	const keys = typeof Reflect.get(adapter, 'unwrapT16') === 'function'
+		? cellKeys(events, () => channel?.resync())
+		: null;
+	let syncGeneration = 0;
 	const syncArgs = commands ? { ...identity, commandIngress: 2 } : identity;
 	const transport = {
 		async sync() {
 			if (disposed) return null;
+			const generation = ++syncGeneration;
 			const ticket = commands?.beforeSync();
 			const basis = await rpc._sync(...room, syncArgs);
-			if (!disposed) commands?.afterSync(ticket, basis);
+			if (!disposed && generation === syncGeneration) {
+				keys?.sync(basis);
+				commands?.afterSync(ticket, basis);
+			}
 			return basis;
 		},
 		sendCommand(batch) {
@@ -558,10 +567,11 @@ export function createSmoothView(adapter, network, rpc, target, status, events, 
 	function dispose() {
 		if (disposed) return;
 		disposed = true;
+		keys?.destroy();
 		commands?.destroy();
 	}
 	try {
-		channel = adapter.createSmoothChannel({ ...opts, transport });
+		channel = adapter.createSmoothChannel({ ...opts, transport, ...(keys && { resolveEntityKey: keys.resolveEntityKey }) });
 		const result = opts.mode === 'pull'
 			? SmoothEntity.pull(channel, status, report, center, events)
 			: new SmoothEntity(channel, status, report, center, events);

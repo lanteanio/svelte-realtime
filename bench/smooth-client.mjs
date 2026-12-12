@@ -14,6 +14,7 @@ const { js } = compileModule(readFileSync(source, 'utf8'), { filename: 'client-s
 // Isolate the same external health and devtools integrations as the facade tests.
 const code = js.code.replace(/from (['"])(svelte\/[^'"]+)\1/g, (_, quote, id) => 'from ' + JSON.stringify(import.meta.resolve(id)))
 	.replace("'./client-runtime.js'", JSON.stringify(new URL('./client-runtime.js', source).href))
+	.replace("'./client/smooth-cell-keys.js'", JSON.stringify(new URL('./client/smooth-cell-keys.js', source).href))
 	.replace(/import \{ _setSmoothDegraded [^;]*;/, 'const _setSmoothDegraded = () => {};')
 	.replace(/import \{ _devtoolsSmoothRegister [^;]*;/, 'const _devtoolsSmoothRegister = () => () => {};');
 const { SmoothEntity } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));

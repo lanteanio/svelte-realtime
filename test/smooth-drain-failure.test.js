@@ -567,7 +567,11 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 describe('throwing publish-step callbacks inside the authoritative tick', () => {
 	const cellUpdates = (room, client, key) =>
 		client.json
-			.filter(f => typeof f.topic === 'string' && f.topic.startsWith('__smoothcell:' + room.name + '#') && f.event === 'update' && f.data.key === key)
+			.filter(f => typeof f.topic === 'string' && f.topic.startsWith('__smoothcell:' + room.name + '#'))
+			.flatMap(f => f.event === 'cell-batch'
+				? f.data.entries.filter(e => !e.remove).map(data => ({ topic: f.topic, data }))
+				: f.event === 'update' ? [f] : [])
+			.filter(f => f.data.key === key)
 			.map(f => ({ topic: f.topic, data: f.data.data }));
 
 	it('contains a throwing cells-mode interest.position callback, falls back to the all cell, and keeps other entities publishing', async () => {

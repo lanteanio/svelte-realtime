@@ -61,7 +61,8 @@ async function loadSmoothEntity() {
 	writeFileSync(resolve(probeDir, 'client', 'devtools-instrument.js'), 'export function _devtoolsSmoothRegister() { return () => {}; }\n');
 	const { js } = compileModule(readFileSync(SHIPPED_RUNE_PATH, 'utf8'), { filename: 'client-smooth.svelte.js', generate: 'client' });
 	const out = resolve(probeDir, 'client-smooth.js');
-	writeFileSync(out, js.code.replace("'./client-runtime.js'", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/client-runtime.js')).href)));
+	writeFileSync(out, js.code.replace(/'\.\/(client-runtime|client\/smooth-cell-keys)\.js'/g,
+		(_, name) => JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src', name + '.js')).href)));
 	return (await import(pathToFileURL(out).href + '?t=' + ++probeCounter)).SmoothEntity;
 }
 

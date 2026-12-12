@@ -4107,6 +4107,14 @@ const fill = colorForKey(user.id);
 
 ## Smoothed entities
 
+For `interest: { cells: true }`, adapters with grouped cell frames can share
+up to 256 ordered changes per cell in one publish. A single change keeps its
+own frame. Adapters with numeric entity keys use a room-wide assignment sent
+on sync and when an entity enters a subscribed cell. Application keys stay
+strings. A missing assignment prompts a resync. Deploy compatible clients
+before enabling the newer adapter on every server. Older adapters continue
+to send individual changes with string keys.
+
 For application-specific binary state, pass a synchronous `encodeBinary(packed)`
 to `live.smooth` on the server and `decodeBinary(bytes)` to the corresponding
 client view. The encoder receives the result of `wire.state.pack` when configured.

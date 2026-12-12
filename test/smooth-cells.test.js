@@ -30,6 +30,7 @@ const { createTestServer } = uWS ? await import('svelte-adapter-uws/testing') : 
 // The real authority + both codecs from the installed adapter, in the shape
 // _setSmoothRuntime expects (so cells mode runs against the genuine wire).
 const realRuntime = {
+	...smoothPlugin,
 	createSmoothAuthority,
 	createSmoothWireCodec,
 	createCellWireCodec,
@@ -94,7 +95,11 @@ async function connectClient(url, caps) {
 		},
 		reply(id) { return frames.json.find((m) => m.topic === '__rpc' && m.event === id); },
 		cellUpdates(cellTopic, key) {
-			return frames.json.filter((m) => m.topic === cellTopic && m.event === 'update' && (!key || m.data.key === key));
+			return frames.json.filter(m => m.topic === cellTopic)
+				.flatMap(m => m.event === 'cell-batch'
+					? m.data.entries.filter(e => !e.remove).map(data => ({ topic: m.topic, data }))
+					: m.event === 'update' ? [m] : [])
+				.filter(m => !key || m.data.key === key);
 		},
 		events(topic, type) {
 			return frames.json.filter((m) => m.event === 'event' && (!topic || m.topic === topic) && (!type || m.data?.type === type));
@@ -166,6 +171,66 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		// frames (0x03) - the shared fan-out, not a per-subscriber walk.
 		await until(() => binPeer.frames.binary.length >= 1);
 		expect(binPeer.frames.binary[0][0]).toBe(0x03);
+	});
+
+	it.runIf(typeof smoothPlugin.createEntityIdRegistry === 'function')('publishes ordered cell changes with one room id per entity through join, movement and resync', async () => {
+		const url = new URL(import.meta.resolve('svelte-adapter-uws/plugins/smooth'));
+		const { parseBinaryFrame } = await import(new URL('../../runtime/wire.js', url).href);
+		let next;
+		const name = declareCells({ tickMs: 20, onTick(world) {
+			const fn = next;
+			next = undefined;
+			fn?.(world);
+			return true;
+		} });
+		const sync = async c => {
+			const id = c.rpc(name + '/shape/__smooth/sync', ['r1']);
+			return (await until(() => c.reply(id))).data.data;
+		};
+		const a = await connectClient(server.wsUrl, [CELL_CAPABILITY]);
+		const b = await connectClient(server.wsUrl, [CELL_CAPABILITY]);
+		const json = await connectClient(server.wsUrl);
+		clients.push(a, b, json);
+		await Promise.all(clients.map(sync));
+		next = w => {
+			w.ensure('one', { x: 1, y: 1 });
+			w.ensure('two', { x: 2, y: 2 });
+		};
+		const assignments = c => new Map(c.frames.json.filter(f => f.event === 'entity-keys').flatMap(f => f.data.keys));
+		const packets = c => c.frames.binary.map(bytes => parseBinaryFrame(bytes)).filter(Boolean);
+		const frames = c => {
+			const ids = assignments(c);
+			return packets(c).map(f => smoothPlugin.decodeCell(f.payload, f.schemaVersion, {
+				refEpochMs: Date.now(), resolveEntityKey: id => ids.get(id)
+			})).filter(f => f?.event === 'cell-batch');
+		};
+		const spawn = c => frames(c).find(f => f.data.entries.some(e => e.key === 'one'));
+		await until(() => spawn(a) && spawn(b));
+		const entries = spawn(a).data.entries.filter(e => ['one', 'two'].includes(e.key));
+		expect(entries.map(e => e.key)).toEqual(['one', 'two']);
+		expect(entries[0].entityId).toBeTypeOf('number');
+		expect(entries[0].entityId).not.toBe(entries[1].entityId);
+		expect(spawn(a)).toEqual(spawn(b));
+		expect(Math.abs(spawn(a).t - Date.now())).toBeLessThan(32768);
+		const late = await connectClient(server.wsUrl);
+		clients.push(late);
+		for (const c of [late, a]) {
+			const basis = await sync(c);
+			for (const entry of entries) expect(basis.states.find(s => s.key === entry.key)?.entityId).toBe(entry.entityId);
+		}
+		next = w => {
+			w.remove('one');
+			w.set('two', { x: 3, y: 1 });
+		};
+		const changes = await until(() => frames(a).find(f => f.data.entries.some(e => e.key === 'one' && e.event === 'remove')));
+		expect(changes.data.entries.map(e => [e.event, e.key])).toEqual([['remove', 'one'], ['update', 'two']]);
+		await until(() => late.cellUpdates('__smoothcell:arena:r1#0,0', 'two').some(f => f.data.data.x === 3));
+		next = w => {
+			w.set('two', { x: 280, y: 1 });
+			w.ensure('three', { x: 4, y: 1 });
+		};
+		await until(() => frames(b).some(f => f.data.entries.some(e => e.key === 'two' && e.event === 'remove')));
+		expect([...assignments(b).keys()].find(id => assignments(b).get(id) === 'three')).toBeGreaterThan(entries[1].entityId);
 	});
 
 	it('does not deliver a near-cell update to a peer whose reported view is far away', async () => {
