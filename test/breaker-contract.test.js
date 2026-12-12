@@ -25,11 +25,16 @@ describe('circuit breaker integration', () => {
 		const read = (_ctx, value) => value;
 		expect(await live.validated(schema, read)({}, '42')).toBe(42);
 		expect(await live.validated({ _run: () => ({ output: null }) }, read)({}, 'raw')).toBeNull();
+		class Result { get output() { return 42; } }
+		expect(await live.validated({ _run: () => new Result() }, read)({}, '42')).toBe(42);
 	});
 
 	it.each([
 		{ _run: async () => ({ issues: [{ message: 'invalid' }] }) },
 		{ _run: () => ({}) },
+		{ _run: ({ value }) => ({ typed: false, output: value }) },
+		{ safeParse: data => ({ success: 'false', data }) },
+		{ '~standard': { validate: () => ({}) } },
 		{ _run: () => Promise.reject(new Error('schema failed')) },
 		{ safeParse: () => Promise.reject(new Error('schema failed')) },
 		{ '~standard': { validate: () => Promise.reject(new Error('schema failed')) } }

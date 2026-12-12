@@ -2797,10 +2797,10 @@ function _validate(schema, input) {
 	if (schema?.['~standard'] && typeof schema['~standard'].validate === 'function') {
 		const result = schema['~standard'].validate(input);
 		if (typeof result?.then === 'function') return _asyncSchemaFailure(result);
-		if (result.issues == null) {
+		if (result?.issues == null && result && typeof result === 'object' && 'value' in result) {
 			return { ok: true, data: result.value };
 		}
-		const issues = result.issues.map((/** @type {any} */ i) => ({
+		const issues = (Array.isArray(result?.issues) ? result.issues : []).map((/** @type {any} */ i) => ({
 			path: (i.path || []).map((/** @type {any} */ p) => {
 				const key = typeof p === 'object' && p !== null && 'key' in p ? p.key : p;
 				return key != null ? String(key) : '';
@@ -2814,10 +2814,10 @@ function _validate(schema, input) {
 	if (typeof schema?.safeParse === 'function') {
 		const result = schema.safeParse(input);
 		if (typeof result?.then === 'function') return _asyncSchemaFailure(result);
-		if (result.success) {
+		if (result?.success === true && 'data' in result) {
 			return { ok: true, data: result.data };
 		}
-		const issues = (result.error?.issues || result.error?.errors || []).map((/** @type {any} */ i) => ({
+		const issues = (result?.error?.issues || result?.error?.errors || []).map((/** @type {any} */ i) => ({
 			path: i.path?.map(String) || [],
 			message: i.message || 'Validation failed'
 		}));
@@ -2833,10 +2833,10 @@ function _validate(schema, input) {
 		try {
 			const entries = schema._run({ typed: false, value: input }, {});
 			if (typeof entries?.then === 'function') return _asyncSchemaFailure(entries);
-			if (entries && !entries.issues && Object.hasOwn(entries, 'output')) {
+			if (entries && !entries.issues && entries.typed !== false && 'output' in entries) {
 				return { ok: true, data: entries.output };
 			}
-			if (entries?.typed === true && !entries.issues && Object.hasOwn(entries, 'value')) {
+			if (entries?.typed === true && !entries.issues && 'value' in entries) {
 				return { ok: true, data: entries.value };
 			}
 			if (entries?.issues) {
