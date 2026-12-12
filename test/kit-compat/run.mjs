@@ -686,7 +686,13 @@ async function runFixture() {
 			const anchor = 'Response.json({ count: state.count, instance: state.instance })';
 			assert.equal(route.split(anchor).length, 2, 'Route source anchor must occur once');
 			const changed = route.replace(anchor, "Response.json({ count: state.count, instance: state.instance }, { headers: { 'x-route-version': 'updated' } })");
-			await writeFile(routeFile, changed);
+			// Vite 5 reloads both documents on a route edit. The updated HTTP
+			// handler can answer before either browser even starts navigating.
+			// Subscribe before saving so the increment runs once on the new pages.
+			const navigations = viteMajor === '5'
+				? pages.map(page => page.waitForEvent('framenavigated', frame => frame === page.mainFrame()))
+				: [];
+			await Promise.all([...navigations, writeFile(routeFile, changed)]);
 			assert.notEqual(hash(await readFile(routeFile)), hash(originalRoute), 'Route edit reached disk');
 			const deadline = Date.now() + 15000;
 			let response;
