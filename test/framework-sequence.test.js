@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	live,
@@ -30,6 +32,21 @@ let env;
 afterEach(() => { env?.cleanup(); env = undefined; });
 
 describe('framework frames on a multi-worker adapter', () => {
+	it.each([1, 2])('keeps the socket alive after application publishes with %i workers', async totalWorkers => {
+		const worker = new Worker(new URL('./helpers/cluster-publish-worker.mjs', import.meta.url), { workerData: { totalWorkers } });
+		try {
+			const [result] = await once(worker, 'message', { signal: AbortSignal.timeout(15000) });
+			for (const reply of [result.plain, result.transformed]) {
+				expect(reply.ok).toBe(true);
+				if (totalWorkers > 1) expect(reply.data).toMatch(/clustered publish/);
+				else expect(reply.data).toBe('accepted');
+			}
+			expect(result.uncaught.ok).toBe(totalWorkers === 1);
+			expect(result.nextCall).toMatchObject({ ok: true, data: 'accepted' });
+			expect(result.delivered).toBe(totalWorkers === 1 ? 4 : 1);
+		} finally { await worker.terminate(); }
+	}, 20000);
+
 	it('delivers user signals without a per-worker sequence counter', () => {
 		const platform = mockPlatform();
 		enforceClusterPublishPolicy(platform);

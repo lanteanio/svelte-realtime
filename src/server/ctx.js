@@ -1,4 +1,5 @@
 // @ts-check
+import { workerData } from 'node:worker_threads';
 import { now as runtimeNow, microtask } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
@@ -15,6 +16,8 @@ import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
 import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _isTenancyEnabled, _validTenantId } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
+
+const multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 
 // No application value from a failed context is safe to put on the wire or
 // in a diagnostic: tenant validation errors can contain the rejected id.
@@ -307,13 +310,13 @@ export function _getCtxHelpers(platform) {
 	let helpers = _ctxHelpersCache.get(platform);
 	if (!helpers) {
 		if (_IS_DEV) _activatePublishRateWarning(platform);
-		// Per-platform microtask-scoped batch buffer. Every ctx.publish() that
+		// Per-platform microtask-scoped batch buffer. Single-worker calls that
 		// can route through platform.publishBatched (no per-topic coalesce or
 		// sendCoalesced fanout) is queued here; the buffer drains in one
 		// queueMicrotask and is handed to the adapter as a single batched
 		// frame, fanning out as one WebSocket frame per subscriber. The
 		// adapter handles capability negotiation and per-event fallback for
-		// non-batch-capable subscribers, so the call is always safe.
+		// non-batch-capable subscribers.
 		/** @type {Array<{ topic: string, event: string, data: any, options: any }> | null} */
 		let pendingBatch = null;
 		const _hasBatched = typeof /** @type {any} */ (platform).publishBatched === 'function';
@@ -324,6 +327,12 @@ export function _getCtxHelpers(platform) {
 		};
 		const _deliverPlain = (topic, event, data, finalOptions, jittered) => {
 			if (jittered || !_hasBatched) return platform.publish(topic, event, data, finalOptions);
+			// Only the adapter can admit a clustered sequence. Keep its decision
+			// inside the caller's error boundary, including through a bus wrapper.
+			if (multiWorker) {
+				/** @type {any} */ (platform).publishBatched([{ topic, event, data, options: finalOptions }]);
+				return true;
+			}
 			if (!pendingBatch) {
 				pendingBatch = [];
 				microtask(_flushBatch);
@@ -405,13 +414,7 @@ export function _getCtxHelpers(platform) {
 				if (!_jittered && (logical !== undefined
 					? _maybeReplayPublishScoped(platform, topic, event, wireData, logical)
 					: _maybeReplayPublish(platform, topic, event, wireData))) return _afterPublish(topic, event, true);
-				if (_jittered || !_hasBatched) return _afterPublish(topic, event, platform.publish(topic, event, wireData, finalOptions));
-				if (!pendingBatch) {
-					pendingBatch = [];
-					microtask(_flushBatch);
-				}
-				pendingBatch.push({ topic, event, data: wireData, options: finalOptions });
-				return _afterPublish(topic, event, true);
+				return _afterPublish(topic, event, _deliverPlain(topic, event, wireData, finalOptions, _jittered));
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if (pendingBatch !== null) _flushBatch();

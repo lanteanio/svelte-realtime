@@ -1152,7 +1152,7 @@ export const transferFunds = live(async (ctx, from, to, amount) => {
 
 Two contrasts worth knowing:
 
-- **Bare `ctx.publish` flushes at each microtask boundary** - an `await` splits publishes into separate wire batches, and a publish made before the `await` is already sent when a later throw happens. Inside `ctx.batch(fn)` the publishes are held across awaits precisely so a post-await throw can retract them; atomicity is the point of the collector form.
+- **Bare `ctx.publish` can send before your handler finishes.** A single worker groups eligible publishes until the next microtask. Multi-worker calls reach the adapter immediately so the caller can catch a refused publish. Inside `ctx.batch(fn)` the publishes are held across awaits precisely so a post-await throw can retract them; atomicity is the point of the collector form.
 - **The client-side `batch(fn)` shares the name and shape but not the failure contract**: it collects RPC calls into one frame and each settles independently. The server collector is deliberately all-or-nothing.
 
 `ctx.publish`, `ctx.batch(list)`, and `ctx.publishBatched(list, options)` are all collected in call order (list and wire-batch iterables are validated and snapshotted at call time). `ctx.publishThrottled` / `ctx.publishDebounced` (timer-deferred, unsequenced, bypassing replay), `ctx.signal` (point-to-point), and `ctx.tenant(id).publish` (the explicit cross-tenant escape) pass through immediately. Buffered calls flush through the real publish/batch path, so tenant scoping, redaction, transform, replay routing, coalescing, and wire batching all still apply. Nesting composes: an inner collector flushes into the outer one. The collector returns the function's return value.
@@ -4967,7 +4967,7 @@ A single `batch()` call is capped at 50 RPC calls - the client rejects before se
 
 svelte-realtime works with the adapter's `CLUSTER_WORKERS` mode. The adapter spawns N worker threads (default: number of CPUs). On Linux, workers share the port via `SO_REUSEPORT` and the kernel distributes incoming connections. On macOS and Windows, a primary thread accepts connections and routes them to workers via uWS child app descriptors.
 
-Cross-worker `ctx.publish()` calls are batched via microtask coalescing - all publishes within one event loop tick are bundled into a single `postMessage` to the primary thread, which fans them out to other workers. This keeps IPC overhead constant regardless of publish volume.
+With multiple workers, `ctx.publish()` passes your options to the adapter during the call. A refusal throws in the handler, so you can catch it or let the RPC fail. For unsequenced updates use `{ seq: false }`. For an externally ordered stream, supply the authoritative sequence and `relay: false` and provide fan-out through that authority. Use `ctx.publishBatched(entries)` for a group of updates.
 
 Workers are health-checked every 10 seconds. If a worker fails to respond within 30 seconds, it is terminated and restarted with exponential backoff (starting at 100ms, max 5s, up to 50 restart attempts before the process exits). On graceful shutdown (`SIGTERM` / `SIGINT`), the primary stops accepting connections, sends a shutdown signal to all workers, and waits for them to drain in-flight requests and close WebSocket connections with code 1001 (Going Away) so clients reconnect to another instance.
 
