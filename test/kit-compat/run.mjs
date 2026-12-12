@@ -689,7 +689,7 @@ async function runFixture() {
 			// Vite 5 reloads both documents on a route edit. The updated HTTP
 			// handler can answer before either browser even starts navigating.
 			// Subscribe before saving so the increment runs once on the new pages.
-			const navigations = viteMajor === '5'
+			const navigations = installedViteMajor === 5
 				? pages.map(page => page.waitForEvent('framenavigated', frame => frame === page.mainFrame()))
 				: [];
 			await Promise.all([...navigations, writeFile(routeFile, changed)]);
