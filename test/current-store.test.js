@@ -100,7 +100,10 @@ it('releases inputs when starting a combination fails', async () => {
 	fresh();
 });
 
-it('reads every client store through current with real Svelte effects and no cold wire subscriptions', () => {
+// The compiled Svelte probes allow their child process 15 seconds. Leave
+// time for bundling and cleanup outside that deadline on busy builders.
+const compilerTimeout = { timeout: 30000 };
+it('reads every client store through current with real Svelte effects and no cold wire subscriptions', compilerTimeout, () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		const rooms = resolve(dir, 'rooms.js');
@@ -663,7 +666,7 @@ console.log('current store effects and lifetime passed');
 	}
 });
 
-it('types current as readonly on every public store result', () => {
+it('types current as readonly on every public store result', compilerTimeout, () => {
 	const file = resolve('test/current-consumer.ts').replaceAll('\\', '/');
 	const source = `
 import { __stream, combine, createReactiveStream, onDerived, status, failure, health, degradation,
@@ -711,7 +714,7 @@ void topic; void alias; void readable; void migratedValue; void primitive; void 
 	expect(diagnostics).toEqual([]);
 });
 
-it('types current as readonly on generated room and multiplayer stores', () => {
+it('types current as readonly on generated room and multiplayer stores', compilerTimeout, () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		writeFileSync(resolve(dir, 'rooms.js'), roomSource);
@@ -745,7 +748,7 @@ void data; void presence; void cursors; void owner; void reactions; void status;
 	}
 });
 
-it('renders current values, maps and combinations from generated SSR stores', () => {
+it('renders current values, maps and combinations from generated SSR stores', compilerTimeout, () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		const source = resolve(dir, 'live.js');
@@ -964,7 +967,7 @@ it('keeps when() version synchronized with combine(), avoids wire churn on packa
 	}
 });
 
-it('keeps pending.current synchronized inside a Svelte 5 effect when the delay timer fires early', async () => {
+it('keeps pending.current synchronized inside a Svelte 5 effect when the delay timer fires early', compilerTimeout, async () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		writeFileSync(resolve(dir, 'run.js'), `
@@ -1031,7 +1034,7 @@ console.log('pending effect verified');
 	}
 });
 
-it('suppresses redundant initial microtask notification when value and version are unchanged', async () => {
+it('suppresses redundant initial microtask notification when value and version are unchanged', compilerTimeout, async () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		writeFileSync(resolve(dir, 'run.js'), `
@@ -1092,7 +1095,7 @@ it('scaffolds the Svelte 5 example template using .current without $store prefix
 	const compiled = compile(source, { filename: 'example/+page.svelte', generate: 'client', dev: true });
 	expect(compiled.warnings.filter(w => w.code.startsWith('a11y'))).toEqual([]);
 });
-it('avoids opening a socket on a tick-0 disconnected $derived read before internals finish loading', () => {
+it('avoids opening a socket on a tick-0 disconnected $derived read before internals finish loading', compilerTimeout, () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		writeFileSync(resolve(dir, 'state.js'), compileModule(`
@@ -1158,7 +1161,7 @@ console.log('tick-0 disconnected derived passed');
 	}
 });
 
-it('handles interleaved stop/remount without deadlocking, keeps tick-0 effects single-run, and survives plain reads on fallback', async () => {
+it('handles interleaved stop/remount without deadlocking, keeps tick-0 effects single-run, and survives plain reads on fallback', compilerTimeout, async () => {
 	const dir = mkdtempSync(resolve('test/__current_rune__'));
 	try {
 		writeFileSync(resolve(dir, 'helpers.js'), compileModule(`
