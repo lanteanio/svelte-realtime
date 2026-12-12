@@ -33,7 +33,7 @@ if (name === 'git' && args[0] === 'checkout') {
 }
 if (name === 'npx' && args.includes('create')) {
 	const app = args[args.indexOf('create') + 1];
-	mkdirSync(join(app, 'src'), { recursive: true });
+	mkdirSync(join(app, 'src', 'routes'), { recursive: true });
 	writeFileSync(join(app, 'package.json'), JSON.stringify({ name: app, private: true, devDependencies: { '@sveltejs/adapter-auto': '^7.0.0', '@sveltejs/kit': '^2.0.0' } }));
 }
 `;
@@ -119,14 +119,20 @@ describe('yarn installs the release archive with the node-modules linker', () =>
 		expect(withNodeModulesLinker("nodeLinker: 'pnpm'\n")).toEqual({ content: null, linker: 'pnpm' });
 	});
 
-	it('writes the linker before the first yarn install and names the archive package', () => {
-		const { result, calls, yarnrc } = scaffold(YARN);
+	it.each(['minimal', 'example'])('installs the named archive and verifies the %s scaffold with Yarn 4', (template) => {
+		const { result, calls, yarnrc } = scaffold(YARN, { template });
 		expect(result.status, result.stderr).toBe(0);
 		const adds = yarnAdds(calls);
-		expect(adds.length).toBeGreaterThan(0);
-		for (const call of adds) expect(call.yarnrc).toBe(LINKER);
+		for (const call of adds) {
+			expect(call.yarnrc).toBe(LINKER);
+			expect(call.manifest.resolutions['uWebSockets.js']).toBe(SCAFFOLD_UWS_SPEC);
+		}
 		expect(adds.map((call) => call.args)).toContainEqual(['add', 'uWebSockets.js@' + SCAFFOLD_UWS_SPEC]);
 		expect(adds.flatMap((call) => call.args)).not.toContain(SCAFFOLD_UWS_SPEC);
+		expect(calls.slice(-2).map(({ name, args }) => [name, ...args])).toEqual([
+			['yarn', 'exec', 'svelte-adapter-uws-preflight'],
+			['yarn', 'run', 'build']
+		]);
 		expect(yarnrc).toBe(LINKER);
 	}, PROCESS_TEST_TIMEOUT);
 
