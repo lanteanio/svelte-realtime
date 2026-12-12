@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Vite dev and preview no longer warn about a deprecated alias resolver for the bare `svelte-realtime` import. The plugin preserves application aliases and the shared server registry.
 - `live.validated` now types server handlers with the Standard Schema output and accepts raw schema input at the RPC boundary. Check explicit handler annotations against the parsed value and pass untransformed arguments when calling the RPC.
 - The Vite dev server pre-bundles `svelte-realtime/hooks` alongside the installed client so a shared SvelteKit hook can load without an extra dependency discovery during hydration.
 - Vite 7 SSR builds import only the registration hooks the app uses, eliminating unused import warnings from the generated registry.

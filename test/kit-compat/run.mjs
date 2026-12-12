@@ -328,7 +328,10 @@ async function runFixture() {
 		launch = [[vite, '--force', '--host', '127.0.0.1', '--port', String(port), '--strictPort']];
 	}
 	child = start(...launch);
-	await check('server startup', () => waitForFixture({ child, origin, token: readinessToken }));
+	await check('server startup', async () => {
+		await waitForFixture({ child, origin, token: readinessToken });
+		if (mode === 'dev') assert.doesNotMatch(output, /resolve\.alias[^\n]*customResolver[^\n]*deprecated/i);
+	});
 	if (driveCase !== 'as-invoked') {
 		await check('Vite and SvelteKit spell the root differently', () => {
 			const reported = output.match(/\[kit-compat\] vite root (.+)/)?.[1]?.trim();

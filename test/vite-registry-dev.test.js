@@ -7,7 +7,7 @@
 // it. Verified against a real Vite dev server, both directions.
 
 import { describe, it, expect, afterEach } from 'vitest';
-import { createServer, optimizeDeps, resolveConfig } from 'vite';
+import { createLogger, createServer, optimizeDeps, resolveConfig } from 'vite';
 import { mkdirSync, writeFileSync, rmSync, existsSync, realpathSync, cpSync, symlinkSync } from 'fs';
 import { resolve } from 'path';
 import svelteRealtime from '../src/vite.js';
@@ -31,6 +31,48 @@ function teardown() {
 
 describe('dev server registry exposure', () => {
 	afterEach(teardown);
+
+	it.each([false, true])('avoids the deprecated alias resolver during serve (preview: %s)', async preview => {
+		setup();
+		const warnings = [];
+		const logger = createLogger('warn');
+		logger.warn = message => warnings.push(message);
+		const config = await resolveConfig({
+			root: testRoot, configFile: false, customLogger: logger,
+			plugins: [svelteRealtime({ devtools: false })]
+		}, 'serve', 'development', 'development', preview);
+		expect(warnings.join('\n')).not.toContain('customResolver');
+		expect(config.resolve.alias.some(alias => alias.customResolver)).toBe(false);
+	});
+
+	it.each([false, true])('honors server subpath aliases during dependency and client resolution (explicit bare alias: %s)', async explicit => {
+		setup();
+		const alias = [{ find: /^svelte-realtime\/(server)$/, replacement: resolve(testRoot, 'src/$1.js') }];
+		const mock = resolve(testRoot, 'src/bare.js');
+		if (explicit) alias.push({ find: /^svelte-realtime$/, replacement: mock });
+		const subpath = resolve(testRoot, 'src/server.js');
+		for (const file of [mock, subpath]) writeFileSync(file, 'export const live = true;');
+		const expected = realpathSync.native(explicit ? mock : subpath);
+		const server = await createServer({
+			root: testRoot, configFile: false, logLevel: 'silent',
+			resolve: { alias },
+			optimizeDeps: { noDiscovery: true },
+			server: { middlewareMode: true, hmr: false, watch: null },
+			plugins: [svelteRealtime({ devtools: false })]
+		});
+		try {
+			const importer = resolve(testRoot, 'src/live/counter.js');
+			const dep = server.config.createResolver();
+			expect(realpathSync.native(await dep('svelte-realtime', importer))).toBe(expected);
+			const client = await server.environments.client.pluginContainer.resolveId('svelte-realtime', importer);
+			expect(realpathSync.native(client.id)).toBe(expected);
+			const ssr = await server.environments.ssr.pluginContainer.resolveId('svelte-realtime', importer);
+			if (explicit) expect(realpathSync.native(ssr.id)).toBe(expected);
+			else expect(ssr.id).toBe('\0live-server');
+		} finally {
+			await server.close();
+		}
+	});
 
 	it('denies the registry to the client graph but still resolves it for SSR', async () => {
 		setup();

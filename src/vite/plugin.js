@@ -25,6 +25,19 @@ const debug = debuglog('svelte-realtime');
 const _wrappedSsrHot = new WeakSet();
 
 /**
+ * Vite's standalone dependency resolver runs only its alias and package
+ * plugins. The package exports "." and "./server" already share one file,
+ * but when the app aliases the server subpath its bare imports must follow.
+ * Append after user aliases so an explicit bare alias still wins.
+ * @param {import('vite').Alias[]} aliases
+ */
+function _mirrorServerAlias(aliases) {
+	const entry = 'svelte-realtime/server';
+	const alias = aliases.find(({ find }) => typeof find === 'string' ? find === entry : new RegExp(find).test(entry));
+	if (alias) aliases.push({ ...alias, find: /^svelte-realtime$/, replacement: entry.replace(alias.find, alias.replacement) });
+}
+
+/**
  * Test seam for simulating Vite resolution failures during configResolved.
  * @param {(() => Promise<any>) | null} loader
  */
@@ -283,6 +296,7 @@ export default function svelteRealtime(options) {
 
 	return {
 		name: 'svelte-realtime',
+		enforce: 'pre',
 
 		configResolved(config) {
 			// SvelteKit imports routes under the root as the user spelled it, and
@@ -297,6 +311,11 @@ export default function svelteRealtime(options) {
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
 			isDev = config.command === 'serve';
+			if (isDev) {
+				for (const aliases of new Set([config.resolve?.alias, config.environments?.client?.resolve?.alias])) {
+					if (Array.isArray(aliases)) _mirrorServerAlias(aliases);
+				}
+			}
 			isKitBuild = config.command === 'build' && !!config.plugins?.some(plugin => plugin?.name === 'vite-plugin-sveltekit-compile');
 			const { outsideSource, htmlEntries, watch } = _offlineBrowserInputs(config, root, config.plugins ?? []);
 			offline = _offlineDecision({
@@ -419,6 +438,13 @@ export default function svelteRealtime(options) {
 			// server could otherwise fetch it. Mirrors the transform gate below.
 			// The server re-export module is server-only too.
 			const ssr = serverGraph(this, resolveOptions);
+			// Only runtime SSR needs the private re-export for its shared Node
+			// registry. Scans and client imports need a public entry and must
+			// still pass through the application's aliases for that entry.
+			if (isDev && id === 'svelte-realtime') {
+				if (ssr && !resolveOptions?.scan) return SERVER_ID;
+				return this.resolve('svelte-realtime/server', importer, { ...resolveOptions, skipSelf: true });
+			}
 			if (id === REGISTRY_ID || id === REGISTRY_PUBLIC_ID) return ssr ? REGISTRY_ID : null;
 			if (id === SERVER_ID || id === SERVER_PUBLIC_ID) return ssr ? SERVER_ID : null;
 			if (id.startsWith('$live/')) {
@@ -560,22 +586,6 @@ export default function svelteRealtime(options) {
 				}
 				config.ssr.optimizeDeps ??= {};
 				config.ssr.optimizeDeps.exclude = [...new Set([...(config.ssr.optimizeDeps.exclude ?? []), 'svelte-realtime', 'svelte-realtime/server'])];
-				// Use a real package entry during dependency optimization and scanning.
-				// Runtime SSR alone needs the private re-export so Node and Vite share
-				// the same registry without failing inside esbuild/rolldown dep scans.
-				config.resolve ??= {};
-				const aliases = config.resolve.alias ?? [];
-				config.resolve.alias = [
-					...(Array.isArray(aliases) ? aliases : Object.entries(aliases).map(([find, replacement]) => ({ find, replacement }))),
-					{
-						find: /^svelte-realtime$/, replacement: 'svelte-realtime/server',
-						customResolver(id, importer, options) {
-							if (serverGraph(this, options) && !options?.scan) return SERVER_ID;
-							// Re-enter Vite 5's alias plugin so application subpath aliases also apply.
-							return this.resolve(id, importer, { ...options, skipSelf: false });
-						}
-					}
-				];
 			}
 			// During SSR build, inject the registry as an additional input
 			if (command === 'build' && config.build?.ssr) {
