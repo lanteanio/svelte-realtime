@@ -2186,8 +2186,7 @@ live.stream = function stream(topic, initFn, options) {
 				// variable-first topic with no leading literal. So this piiRedact factory
 				// gets NO cluster-transient coverage - an instance publishing to a
 				// resolved topic it never subscribed to relays the RAW frame to the peer
-				// holding the subscriber, which never re-redacts. Silent by default
-				// pre-fix; warn once per distinct factory (keyed by source, so an
+				// holding the subscriber, which never re-redacts. Warn once per distinct factory (keyed by source, so an
 				// unchanged HMR reload does not re-warn) so the gap is visible.
 				const _key = String(topic);
 				if (!_redactUncompilableWarned.has(_key)) {
@@ -2489,11 +2488,8 @@ live.access = {
 			// away from passing a role gate it never declared.
 			if (!Object.prototype.hasOwnProperty.call(map, role)) return false;
 			const rule = map[role];
-			// A non-function, non-`true` value denies rather than being CALLED. The
-			// documented `{ viewer: false }` shape used to reach `rule(ctx)` and
-			// throw a TypeError, which the dispatcher turned into INTERNAL_ERROR -
-			// fail-closed, but it reported a server fault for an ordinary denial and
-			// logged every such subscribe as a 5xx.
+			// Only literal true grants access without a predicate. Treat
+			// { viewer: false } as an ordinary denial without calling the value.
 			if (typeof rule !== 'function') return rule === true;
 			// Returned as-is, not coerced: a predicate may be async, and the gate
 			// awaits it. `!!` here would turn a pending Promise<false> into an admit.

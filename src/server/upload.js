@@ -654,11 +654,8 @@ export function _handleUploadChunkFrame(ws, data, platform, options) {
 		}
 		// Aggregate pre-handler-resolution memory cap. Reject chunk-0
 		// BEFORE allocating the pending entry so the registry does not
-		// even hold a record of the rejected upload. Worst-case attack
-		// pre-fix: N concurrent WS opening streamId 0 with a 16 MB
-		// payload each = 16 * N MB held until a handler resolves, with
-		// no handler-side cap able to fire. Post-fix: aggregate is
-		// bounded by state.UPLOAD_PENDING_MAX_AGGREGATE regardless of N.
+		// even hold a record of the rejected upload. The worker-wide limit
+		// bounds memory across sockets while handlers are still pending.
 		const initialBytes = payload ? payload.byteLength : 0;
 		if (state.pendingUploadBytes + initialBytes > state.UPLOAD_PENDING_MAX_AGGREGATE) {
 			_recordRejectedRpc(metricsPath, 'OVERLOADED', ws);

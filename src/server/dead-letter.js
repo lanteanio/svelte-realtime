@@ -364,8 +364,7 @@ export function createDeadLetterStore(options = {}) {
 				// so the comparison is step-immune. A caller that does not thread
 				// startedAt falls back to the current monotonic time (never the wall
 				// `failedAt`, which would mix clock domains): an unattributed start is
-				// treated as "now", so it is not tombstoned - the pre-fix direction for
-				// that untraced path, never a raw-PII drop nor a resurrection.
+				// treated as "now" so a tombstone cannot discard it based on a guess.
 				const startedAt = typeof rec.startedAt === 'number' ? rec.startedAt : monotonicNow();
 				if (tomb !== undefined && tomb >= startedAt) return null;
 			}

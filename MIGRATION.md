@@ -57,11 +57,11 @@ The fix awaits the predicate before the truthiness check. The matching adapter-s
 - For Redis-backed idempotency stores: schedule the upgrade for a low-traffic window or accept that any in-flight retry that lands on the new build re-runs the handler. Old keys eventually TTL out (default 48 hours).
 - For in-memory stores: entries clear on process restart, no action needed.
 - Custom `keyFrom` callbacks: still encode tenant scope explicitly. The framework cannot guess the app's tenant shape; the new namespacing only closes the cross-RPC class.
-- New cap: `idempotencyKey` longer than 256 characters now throws `LiveError('INVALID_REQUEST', ...)`. Pre-fix, stores accepted attacker-supplied 200KB keys.
+- New cap: `idempotencyKey` longer than 256 characters now throws `LiveError('INVALID_REQUEST', ...)`. This bounds the size of keys held by the store.
 
 ### `ctx.publish('__*', ...)` now throws `LiveError('INVALID_TOPIC')`
 
-**What changed.** Pre-fix, app code could call `ctx.publish('__signal:victim', ...)` or `ctx.publish('__rpc', { id: 'guess', ok: true, data })` to spoof framework-internal frames. Combined with the wire-side `__`-subscribe block, only the framework should publish system channels. `ctx.publish()` now throws `LiveError('INVALID_TOPIC', ...)` when the topic begins with `__`.
+**What changed.** Only the framework can publish system channels. `ctx.publish()` now throws `LiveError('INVALID_TOPIC', ...)` when the topic begins with `__`.
 
 **How to migrate.**
 
@@ -227,9 +227,7 @@ Code that uses `$store === undefined` for loading and otherwise treats the value
 
 ### Auto-replay routing for `live.stream({ replay: true })` -- bespoke `wrapWithReplay` proxies must opt out via `WRAPPED_FOR_REPLAY` or be dropped
 
-**What changed.** Pre-fix, the user was responsible for wrapping the platform with a `wrapWithReplay` proxy at every seam (`createMessage({ platform: wrapWithReplay })` AND `setCronPlatform(wrapWithReplay(platform))`). The docs showed the wrap only on the RPC seam, so cron events on a `replay: true` topic bypassed the buffer. Reconnecting clients could reload the stream's snapshot but could not replay the missed cron events.
-
-The fix moves replay routing into the framework. `live.stream(topic, loader, { replay: true })` registers the topic at declaration time (or at first-subscribe time for dynamic topic factories). When `platform.replay` is exposed by the adapter, the framework auto-routes every publish to a registered topic through `platform.replay.publish(...)` -- regardless of which seam the publisher sits on. Cron auto-publish, `ctx.publish` from RPC handlers, `ctx.publish` from cron handlers, all flow through the same routing helper. The buffer is populated end-to-end with no user wiring beyond `replay: true`.
+**What changed.** `live.stream(topic, loader, { replay: true })` registers the topic at declaration time (or at first-subscribe time for dynamic topic factories). When `platform.replay` is exposed by the adapter, the framework auto-routes every publish to a registered topic through `platform.replay.publish(...)` -- regardless of which seam the publisher sits on. Cron auto-publish, `ctx.publish` from RPC handlers, `ctx.publish` from cron handlers, all flow through the same routing helper. The buffer is populated end-to-end with no user wiring beyond `replay: true`.
 
 **This is observable for two user shapes:**
 
@@ -259,19 +257,19 @@ The fix moves replay routing into the framework. `live.stream(topic, loader, { r
 
 ### `live.upload` aggregate pre-handler buffer cap raised; chunk-0 frames may be rejected with `OVERLOADED`
 
-**What changed.** Pre-fix, every concurrent upload stream got its own 16 MB pre-handler-resolution buffer with no aggregate cap. N concurrent connections opening streamId 0 with a 16 MB chunk-0 payload each could allocate `16 * N` MB of worker memory before any handler-side cap could fire. The default aggregate cap is now 64 MB across all in-flight pending uploads; chunk-0 frames that would exceed are rejected with `OVERLOADED` and the streamId is never registered.
+**What changed.** The worker limits buffered data across all pending uploads to 64 MB by default. If the first chunk would exceed that limit, the worker returns `OVERLOADED` without registering the stream ID.
 
 **How to migrate.** No action required for normal traffic. If you orchestrate many concurrent uploads (batch import, parallel media transcode), surface the `OVERLOADED` code to the client and either retry with backoff or queue uploads. The cap is tunable via `_setCapsForTest({ uploadPendingMaxAggregate: bytes })` for tests; a runtime option is a follow-up.
 
 ### Global middleware `next()` is single-call-guarded
 
-**What changed.** Pre-fix, a buggy middleware written as `next().then(() => next())` re-entered the chain and executed the downstream handler twice. Side-effecting handlers (charge customer, send email, increment counter) silently doubled. Each middleware frame in `_runWithMiddleware` now creates its own one-shot `next()`. The second call throws `Error('middleware: next() called more than once. ...')`.
+**What changed.** Calling `next()` twice risks repeating downstream side effects. Each middleware frame in `_runWithMiddleware` now creates its own one-shot `next()`. The second call throws `Error('middleware: next() called more than once. ...')`.
 
 **How to migrate.** If your middleware was buggy (calling `next()` twice), the throw lands inside your middleware function (typically caught by the surrounding RPC error handler). Fix the bug; the call now fails loud rather than silently doubling.
 
 ### `live.push` rejects with structured `LiveError` codes (not message-substring sniffing)
 
-**What changed.** Pre-fix, callers had to sniff `err.message.includes('timed out')` to distinguish deadline expiry from other failures. Deadline expiry from the adapter primitive (`Error('request timed out')`) is now translated to `LiveError('TIMEOUT', ...)`; argument-validation throws lift from plain `Error` to `LiveError('VALIDATION', ...)`. Message text is preserved verbatim on `.message` (so existing substring checks keep working) and the original error rides on `.cause`.
+**What changed.** Use `err.code` to distinguish deadline expiry from other failures. Deadline expiry from the adapter primitive (`Error('request timed out')`) is now translated to `LiveError('TIMEOUT', ...)`; argument-validation throws lift from plain `Error` to `LiveError('VALIDATION', ...)`. Message text is preserved verbatim on `.message` (so existing substring checks keep working) and the original error rides on `.cause`.
 
 The full `live.push` failure surface now discriminates via `err.code`: `VALIDATION` / `NOT_FOUND` / `TIMEOUT` / `CONNECTION_CLOSED` / caller-defined.
 
@@ -409,7 +407,7 @@ Requires `svelte-adapter-uws@^0.5.0`. The legacy `open(ws, platform)` call site 
 
 ### `live.upload({ reauthEvery })` mid-stream re-auth
 
-**What changed.** Pre-fix, `_startUpload` ran the module guard once at chunk-0 arrival; if the user's session was revoked mid-upload (token expiry, explicit logout, role downgrade) the upload kept running with the original auth grant. Passing `live.upload(handler, { reauthEvery: <bytes> })` re-runs the same guard against the live `ctx` every N bytes received past the last re-auth. If the guard rejects, the upload aborts with `UNAUTHENTICATED` / `FORBIDDEN` and the consumer observes the abort signal.
+**What changed.** The initial guard checks access at the first chunk. To catch a session change during a long upload, enable periodic checks. Passing `live.upload(handler, { reauthEvery: <bytes> })` re-runs the same guard against the live `ctx` every N bytes received past the last re-auth. If the guard rejects, the upload aborts with `UNAUTHENTICATED` / `FORBIDDEN` and the consumer observes the abort signal.
 
 Default is unset (legacy behavior: guard runs once at chunk-0). The option must be opted into per upload because not every upload has a meaningful re-auth boundary.
 
@@ -517,13 +515,13 @@ If you wrote `ctx.throttle('move:id', 50)` thinking it would gate handler execut
 
 ### Snapshot hydration for `live.aggregate` skips `__proto__` / `constructor` / `prototype`
 
-**What changed.** Pre-fix, `Object.assign(entry.state, snapshotState)` accepted any keys present in the snapshot payload. A snapshot returned from a backend (Redis cache, JSON payload from another service) is a hostile-input boundary - a payload like `JSON.parse('{"__proto__":{"polluted":1}}')` would have stamped `polluted` on `Object.prototype`. Snapshot hydration now copies own enumerable keys via a helper that skips `__proto__`, `constructor`, and `prototype`.
+**What changed.** A snapshot may contain untrusted keys. Snapshot hydration now copies own enumerable keys via a helper that skips `__proto__`, `constructor`, and `prototype`.
 
 **How to migrate.** No action required unless you stored values under literal keys named `__proto__` / `constructor` / `prototype` in your aggregate state (don't). Both the single-snapshot path (`live.aggregate(..., { snapshot })`) and the per-window snapshot path (`live.aggregate(..., { snapshots: { ... } })`) go through the helper.
 
 ### Realtime rate-limit identity probes `id`, `user_id`, and `userId`
 
-**What changed.** Pre-fix, the default per-handler rate-limit identity key read only `ctx.user.id`. Apps with sessions whose shape uses Postgres-convention `user_id` or camelCase `userId` fell back to the per-connection guest bucket - defeating per-user rate limits exactly when they mattered most. `_getIdentityKey` now reads `id`, then `user_id`, then `userId`. Each alias is probed independently rather than chained with `??`, so an empty-string `id` (a common "no session" sentinel) falls through to a valid `user_id` instead of swallowing the probe. A value that is not a usable identity - an empty string, a boolean, a plain `{}`, or something whose only stringification is a generic `[object Promise]` tag - is treated as no identity at all and falls back to the per-connection guest bucket.
+**What changed.** The rate limiter recognizes common session field names to keep authenticated users in their per-user buckets. `_getIdentityKey` now reads `id`, then `user_id`, then `userId`. Each alias is probed independently rather than chained with `??`, so an empty-string `id` (a common "no session" sentinel) falls through to a valid `user_id` instead of swallowing the probe. A value that is not a usable identity - an empty string, a boolean, a plain `{}`, or something whose only stringification is a generic `[object Promise]` tag - is treated as no identity at all and falls back to the per-connection guest bucket.
 
 **How to migrate.** No action required if your session shape exposes any of the three. If your session uses a different field, override:
 
@@ -533,7 +531,7 @@ live.rateLimit({ identity: ctx => ctx.user?.tenant_user_id, /* ... */ })
 
 ### Vite codegen path interpolation now JSON-quoted (RCE fix)
 
-**What changed.** Pre-fix, the Vite plugin emitted client stubs and server-bundle registrations as `__rpc('${modulePath}/${name}')`. A filename containing a `'` could break out of the generated string literal and inject code. Every interpolation now routes through `JSON.stringify(...)`.
+**What changed.** Generated client stubs and server registrations must quote module paths so filenames remain string literals. Every interpolation now routes through `JSON.stringify(...)`.
 
 **How to migrate.** No action required. Regenerate the build (`vite build`); old generated bundles on disk should be discarded.
 

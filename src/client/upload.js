@@ -51,11 +51,9 @@ const _DEFAULT_UPLOAD_FRAME_SIZE = 12 * 1024;
 
 /** Per-chunk envelope overhead. Chunks 1+ are 10 bytes (frame header).
  * Chunk 0 is 12 bytes (frame header + argsLen uint16) plus the args JSON
- * itself (`argsLen` bytes). Pre-fix, the chunk size knob was used as raw
- * payload bytes per chunk: `frame = chunkSize + overhead` could overflow
- * the adapter's `maxPayloadLength` cap, and the adapter closed the
- * connection with code 1009. Post-fix, the knob is the frame size and
- * the framework subtracts overhead per chunk -- no overflow possible. */
+ * itself (`argsLen` bytes). The chunk size limits the entire frame.
+ * Subtract each envelope before slicing the payload so a frame fits
+ * the configured adapter limit. */
 const _UPLOAD_FRAME_HEADER_BYTES = 10;
 const _UPLOAD_FRAME_HEADER_WITH_ARGS_BYTES = 12;
 

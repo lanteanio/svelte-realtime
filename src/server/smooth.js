@@ -1977,10 +1977,9 @@ function _smoothJoinSnapshot(rec, identity, catalog) {
  * hands back stale positions. The deltas do not repair it either: a tick only
  * carries entities whose state changed THAT tick, so an entity that moved during
  * the cache window and then stopped is never re-sent and the client stays wrong
- * until it moves again. That lands squarely on the reconnect case a re-sync
- * exists to serve. The flood this function used to be throttled against is
- * bounded by `_SMOOTH_SYNC_MAX_PER_WINDOW` at the RPC instead, which also caps
- * the reply serialization a cache could never remove.
+ * until it moves again. Limit sync requests at the RPC with
+ * `_SMOOTH_SYNC_MAX_PER_WINDOW` to bound both snapshot work and reply
+ * serialization while returning fresh state on reconnect.
  */
 function _smoothSyncRoster(rec, identity, initial) {
 	// Pack before ensure transfers ownership and clears another socket's

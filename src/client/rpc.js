@@ -592,11 +592,8 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 	if (clientState.batchCollector) {
 		if (serialized !== undefined) args = JSON.parse(serialized);
 		clientState.batchCollector.push(idempotencyKey ? { rpc: path, id, args, idempotencyKey } : { rpc: path, id, args });
-		// Batched calls used to be invisible in DevTools entirely: this branch
-		// returns before the `_devtoolsStart` below, and stored the RAW resolve and
-		// reject, so nothing sent inside `batch()` ever reached the pending map or
-		// the history ring. Not a leak - nothing was started - but a real hole in
-		// the panel, since batching is exactly where bulk app traffic lives.
+		// This branch returns before the normal DevTools hooks. Track each
+		// call separately so the panel shows its duration and outcome.
 		_devtoolsStart(path, id, args);
 		return new Promise((resolve, reject) => {
 			pending.set(id, {
