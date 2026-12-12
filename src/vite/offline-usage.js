@@ -38,6 +38,12 @@ function _staticName(node) {
 	return node?.type === 'Identifier' ? node.name : node?.type === 'StringLiteral' ? node.value : null;
 }
 
+/** @param {any} node */
+function _clientSpecifier(node) {
+	return node?.value === CLIENT_PACKAGE ||
+		(node?.type === 'TemplateLiteral' && !node.expressions.length && node.quasis[0].value.cooked === CLIENT_PACKAGE);
+}
+
 /**
  * A literal options object with only named own properties cannot acquire a
  * queue configuration from an unknown spread or computed key.
@@ -75,7 +81,8 @@ function _uncertainConfigure(code, file, markup) {
 	for (const node of program.body) {
 		if (node.source?.value !== CLIENT_PACKAGE) continue;
 		if (node.type !== 'ImportDeclaration') {
-			if (node.type === 'ExportAllDeclaration' || node.specifiers?.some((/** @type {any} */ specifier) => _staticName(specifier.local) === 'configure')) return true;
+			if (node.type === 'ExportAllDeclaration' || node.specifiers?.some((/** @type {any} */ specifier) =>
+				specifier.type === 'ExportNamespaceSpecifier' || _staticName(specifier.local) === 'configure')) return true;
 			continue;
 		}
 		if (node.importKind === 'type') continue;
@@ -90,9 +97,9 @@ function _uncertainConfigure(code, file, markup) {
 	const pending = [{ node: program, parent: null, grandparent: null }];
 	for (const next of pending) {
 		const { node, parent, grandparent } = next;
-		if ((node.type === 'ImportExpression' && node.source?.value === CLIENT_PACKAGE) ||
+		if ((node.type === 'ImportExpression' && _clientSpecifier(node.source)) ||
 			(node.type === 'TSExternalModuleReference' && node.expression?.value === CLIENT_PACKAGE) ||
-			(node.type === 'CallExpression' && node.callee?.name === 'require' && node.arguments[0]?.value === CLIENT_PACKAGE)) return true;
+			(node.type === 'CallExpression' && node.callee?.name === 'require' && _clientSpecifier(node.arguments[0]))) return true;
 		if (node.type === 'Identifier' && parent?.type !== 'ImportSpecifier' && parent?.type !== 'ImportNamespaceSpecifier') {
 			if (imports.has(node.name) && !(parent?.type === 'CallExpression' && parent.callee === node && parent.arguments.length === 1 && _knownOptions(parent.arguments[0]))) return true;
 			if (namespaces.has(node.name)) {

@@ -95,6 +95,7 @@ describe('offline configuration in source', () => {
 		"import * as rt from 'svelte-realtime/client'; rt.configure(options);",
 		"export { configure } from 'svelte-realtime/client';",
 		"const realtime = await import('svelte-realtime/client');",
+		"const realtime = require(`svelte-realtime/client`);",
 		"import { configure } from 'svelte-realtime/client'; configure(",
 	])('keeps the queue when configuration cannot be established: %s', (source) => {
 		expect(_projectUsesOffline(project({ 'src/lib/rt.ts': source }))).toBe(true);
@@ -497,6 +498,20 @@ describe('resolved Vite browser builds', () => {
 		resolve: { alias: { 'svelte-realtime/client': join(repo, 'src/client.js') } },
 		plugins: [realtime({ typedImports: false, devtools: false })]
 	});
+	it.each([
+		['namespace export', "import { client } from './api.js';", "export * as client from 'svelte-realtime/client';"],
+		['template import', "const client = await import(`svelte-realtime/client`);", '']
+	])('retains replay when a %s supplies the client', async (_form, load, api) => {
+		const root = project({
+			'index.html': '<script type="module" src="/src/main.js"></script>',
+			'src/api.js': api,
+			'src/main.js': load + 'const offline = { queue: true }; client.configure({ /* replay */ offline });'
+		});
+		const output = await build({ ...configFor(root), build: { minify: false, write: false, target: 'esnext' } });
+		expect([output].flat().flatMap(result => result.output)
+			.some(chunk => chunk.type === 'chunk' && includesQueue(chunk.code))).toBe(true);
+	});
+
 	it.each(['Vite 8 input', 'secondary HTML', 'late config hook'])('retains the queue for a configured browser entry (%s)', async (form) => {
 		const root = project({
 			'secondary.js': configureOffline,
