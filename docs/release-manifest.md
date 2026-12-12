@@ -191,6 +191,8 @@ corrections in the event log below while retaining the original row.
 | svelte-realtime | 0.6.0-next.91 | next | 54c8c55e2df0c0807650d20a72375d42591baec3 | legacy-none | sha512-iqTj1BZLwGvsbSsYCkLMZF9SNKJGnQz4oesal9kXUyk3gx6fmrDtZ/cvYGq7OmTGm/P+/QXOU0gDbRujNNdzrg== | 5b6b20f2e7a8593ef1458a53dd11395f62011cde | 2026-10-13T22:26:01.792Z | No release tag. Published from dev at 54c8c55, one ledger row past the qualified source d9a1f09; 49 text files carry CRLF line endings. |
 | svelte-realtime | 0.5.14 | latest | legacy-unrecorded | legacy-none | sha512-HH5bHtc3LPqJ9Jkj6JLqGkjfl4cXeKRZLw7tgFWx4HH4kQ8UMPXvZY5ELLx7XcLWneog+yPmbDvTAfeBmOgvrw== | 7dd08342ac28f562e84b16633025a6cd26df8524 | 2026-10-20T20:33:00.353Z | Registry omitted gitHead; no release tag. Published directly from main. |
 | svelte-realtime | 0.6.0-next.92 | next | e25a843d5fd3a1a2d642219ecd60b504db5f63bf | legacy-none | sha512-KljxFu02GaliN/yA8Yhq/Gcd6IbIgEVIElod2Ox31nQWcOm1KrL+vCJ/6GAmKt5D/pGEeqOW0/7160Ax2mxxqw== | c44e4364c7be53d3d03bb4aecf5acf87ff334408 | 2026-11-06T18:35:45.116Z | No release tag. Published from dev at e25a843, one ledger row past the qualified source c9e096c. |
+| svelte-realtime | 0.5.15 | latest | legacy-unrecorded | legacy-none | sha512-87UGSN0S2Y0ijFS7at5Q2CVAX1xixroUn/MkRkgzaVNBjRRSOcKcQmpO/xcY9QIZVtCexV4xLaKjJk5PRLrjaQ== | f6e8d37fe1f2bb01f3509c0060ddc68736bc4b72 | 2026-10-23T07:47:55.654Z | Registry omitted gitHead. Stable release from main without a release tag. |
+| svelte-realtime | 0.5.16 | latest | legacy-unrecorded | legacy-none | sha512-O9Uk1g/mGriVoIIbOmx6NKOQe5mIDH0ogAMpK37QsYzQBhAc1vryHPcGIbUxxCuGtQxaxY+wt+hzbv3gRDGxHg== | 16f1d88b9578c4ea2676a27a4dfee95cf32e4230 | 2026-10-29T21:28:21.713Z | Registry omitted gitHead. Stable release from main without a release tag. |
 
 ## Routing, corrections and rollback events
 
@@ -205,6 +207,8 @@ even if routing is rolled back or the version is later deprecated.
 | svelte-realtime-next-2026-10-13-1 | 2026-10-13T22:26:01.792Z | routed | - | - | svelte-realtime | next | 0.6.0-next.90 | 0.6.0-next.91 | - | npm publish with the next tag; observed next=0.6.0-next.90 on 2026-10-13 before publication and next=0.6.0-next.91 at 2026-10-13T22:28:50.738Z. | No quarantine candidate tag was used. |
 | svelte-realtime-latest-2026-10-20-1 | 2026-10-20T20:33:00.353Z | routed | - | - | svelte-realtime | latest | 0.5.13 | 0.5.14 | - | npm publish with the latest tag from publishConfig; observed latest=0.5.14 and next=0.6.0-next.91 on 2026-10-22. | No quarantine candidate tag was used. |
 | svelte-realtime-next-2026-11-06-1 | 2026-11-06T18:35:45.116Z | routed | - | - | svelte-realtime | next | 0.6.0-next.91 | 0.6.0-next.92 | - | npm publish with the next tag; observed next=0.6.0-next.92 and latest=0.5.16 at 2026-11-06T18:37:08.662Z. | No quarantine candidate tag was used. |
+| svelte-realtime-latest-2026-10-23-1 | 2026-10-23T07:47:55.654Z | routed | - | - | svelte-realtime | latest | 0.5.14 | 0.5.15 | - | Reconstructed from the npm publication time and the stable publishConfig on main. | The November 6 observation records latest at 0.5.16. |
+| svelte-realtime-latest-2026-10-29-1 | 2026-10-29T21:28:21.713Z | routed | - | - | svelte-realtime | latest | 0.5.15 | 0.5.16 | - | Reconstructed from the npm publication time and the stable publishConfig on main. | The November 6 observation records latest at 0.5.16. |
 
 ## Source reconstructions
 
@@ -213,9 +217,14 @@ committed bytes pack to the published shasum and integrity, verified with
 `node scripts/verify-release-source.js <version>` (method `git-archive-pack`:
 checkout without line-ending conversion, then `npm pack --dry-run --ignore-scripts`,
 whose reported shasum and integrity are those of the tarball it would write).
-One row per such version; the published row itself is never edited.
+Each version has one reconstruction. Published rows stay unchanged.
+The `git-archive-pack-crlf` method uses a Windows text checkout with the
+original LF package.json. Reconstructed releases can be appended after a
+later release on another channel. Direct routes replay at publication time.
 
 | Package | Version | Git head | Method | Verified UTC | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | svelte-realtime | 0.5.13 | 39d7504fe24f60425ce5a4d4710cbeb162e67522 | git-archive-pack | 2026-10-22T19:17:51.532Z | Commit on main titled "0.5.13 fix(cli): pin sv to 0.17.1" packs to shasum e530eb8dfa3b4b9caffd49ca2ab3a4a464fb27e5 and the recorded integrity. |
 | svelte-realtime | 0.5.14 | 1a4b7482cf0aafa7bfb1f6694a415ae48a062dae | git-archive-pack | 2026-10-22T19:17:51.532Z | Commit on main titled "Describe the logged watcher failure precisely" packs to shasum 7dd08342ac28f562e84b16633025a6cd26df8524 and the recorded integrity. |
+| svelte-realtime | 0.5.15 | 518f2849bb46b59044e6f7df5b3ad7934ff10b56 | git-archive-pack | 2026-12-12T10:02:58.665Z | Packing the main commit reproduces npm shasum f6e8d37fe1f2bb01f3509c0060ddc68736bc4b72 and the recorded SHA-512 integrity. |
+| svelte-realtime | 0.5.16 | 4ea4478d9d420a2ae8c0e8c4592be8330521a5cc | git-archive-pack-crlf | 2026-12-12T10:02:58.668Z | Packing the main commit reproduces npm shasum 16f1d88b9578c4ea2676a27a4dfee95cf32e4230 and the recorded SHA-512 integrity. |

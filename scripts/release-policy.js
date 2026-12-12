@@ -172,14 +172,25 @@ export function validateRoutingEvents(events, releases, lifecycles = new Map()) 
 	const rootById = new Map();
 	const effectiveByRoot = new Map();
 	const latestCorrectionByRoot = new Map();
+	const backfills = new Set();
 	let lastRecordedTime = 0;
 	for (const row of events) {
 		const id = row['Event ID'];
 		if (!/^[a-z0-9][a-z0-9._-]{2,79}$/.test(id)) throw new Error('invalid routing event ID ' + id);
 		if (rowsById.has(id)) throw new Error('duplicate routing event ID ' + id);
 		const recordedTime = eventTime(row['Event UTC'], 'routing event for ' + id);
-		if (recordedTime < lastRecordedTime) throw new Error('routing ledger records are not chronological at ' + id);
-		lastRecordedTime = recordedTime;
+		if (recordedTime < lastRecordedTime) {
+			// A historical direct publication can be recovered after a newer
+			// release on another channel. Its time comes from the registry.
+			const target = releasesByKey.get(PACKAGE + '@' + row['To version']);
+			if (row.Event !== 'routed' || target?.['Git head'] !== 'legacy-unrecorded' ||
+				tagged(target) || target['Published UTC'] !== row['Event UTC'] ||
+				target['Target channel'] !== row.Channel ||
+				[...rowsById.values()].some(prior => prior.Channel === row.Channel && prior['Event UTC'] > row['Event UTC'])) {
+				throw new Error('routing ledger records are not chronological at ' + id);
+			}
+			backfills.add(id);
+		} else lastRecordedTime = recordedTime;
 		if (!['routed', 'routing-aborted', 'rollback', 'correction'].includes(row.Event)) throw new Error('invalid routing event type for ' + id);
 		if (row.Package !== PACKAGE) throw new Error('invalid routing package for ' + id);
 		if (!['latest', 'next', 'candidate'].includes(row.Channel)) throw new Error('invalid routing channel for ' + id);
@@ -220,10 +231,21 @@ export function validateRoutingEvents(events, releases, lifecycles = new Map()) 
 		rowsById.set(id, row);
 	}
 
+	// Resolve corrections in physical order above so forward references
+	// stay invalid. Only move recovered direct publications for replay.
+	const replay = [];
+	for (const item of effectiveByRoot) {
+		const [id] = item;
+		const time = rowsById.get(id)['Event UTC'];
+		const before = backfills.has(id) ? replay.findIndex(([other]) => rowsById.get(other)['Event UTC'] > time) : -1;
+		if (before < 0) replay.push(item);
+		else replay.splice(before, 0, item);
+	}
+
 	// A channel's baseline is the source of its first recorded event, or its newest
 	// untagged row when nothing was recorded. Later untagged rows each owe one route.
 	const firstSource = new Map();
-	for (const row of effectiveByRoot.values()) {
+	for (const [, row] of replay) {
 		if (row.Channel !== 'candidate' && !firstSource.has(row.Channel)) firstSource.set(row.Channel, row['From version']);
 	}
 	const current = new Map([['candidate', 'none']]);
@@ -247,7 +269,7 @@ export function validateRoutingEvents(events, releases, lifecycles = new Map()) 
 	let activeQuarantine = null;
 	const quarantinedIdentities = new Set();
 	const rejectedIdentities = new Set();
-	for (const [root, row] of effectiveByRoot) {
+	for (const [root, row] of replay) {
 		const fromVersion = row['From version'];
 		const toVersion = row['To version'];
 		const fromRelease = fromVersion === 'none' ? undefined : releasesByKey.get(PACKAGE + '@' + fromVersion);

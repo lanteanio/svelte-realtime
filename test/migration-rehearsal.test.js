@@ -56,7 +56,7 @@ beforeAll(() => {
 	mkdirSync(tarballs);
 
 	const recorded = recordedSource(manifest, '0.5.14');
-	const released = packCommit(root, recorded.head, tarballs);
+	const released = packCommit(root, recorded.head, tarballs, recorded.method);
 	expect({ version: released.version, shasum: released.shasum, integrity: released.integrity })
 		.toEqual({ version: '0.5.14', shasum: recorded.shasum, integrity: recorded.integrity });
 	stable = join(temp, 'stable');

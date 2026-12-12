@@ -129,6 +129,16 @@ describe('routing replay', () => {
 		expect(() => validateRoutingEvents([route('rt-roll', 15, 'rollback', 'latest', '0.5.0', '0.4.0')], unrelated)).toThrow('untagged publication has no recorded route for svelte-realtime@0.5.1');
 		expect(() => validateRoutingEvents([direct, route('rt-latest-down', 22, 'routed', 'latest', '0.5.1', '0.5.0')], rows)).toThrow('strictly advance SemVer');
 	});
+	it('replays late evidence for an untagged publication only at its registry time', () => {
+		const recovered = release('0.5.1', 3, { tag: 'legacy-none', head: 'legacy-unrecorded' });
+		const rows = [...releases, recovered];
+		const facts = validateCandidateLifecycles(lifecycle, rows);
+		const older = route('rt-recovered', 3, 'routed', 'latest', '0.5.0', '0.5.1');
+		const replay = (event) => validateRoutingEvents([...quarantine, event], rows, facts);
+		expect(replay(older).get('latest')).toBe('0.5.1');
+		expect(() => replay({ ...older, 'Event UTC': at(4) })).toThrow('not chronological');
+		expect(() => replay({ ...older, Event: 'rollback' })).toThrow('not chronological');
+	});
 	it('replays the recorded manifest', () => {
 		const tables = parseManifest(readFileSync(new URL('../docs/release-manifest.md', import.meta.url), 'utf8'));
 		const objects = (name, fields) => tables[name].map((values) => Object.fromEntries(fields.map((field, index) => [field, values[index]])));

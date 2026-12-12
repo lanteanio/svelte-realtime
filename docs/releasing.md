@@ -274,8 +274,10 @@ When the registry omits `gitHead`, record `legacy-unrecorded` as the Git head
 and append a source reconstruction row naming the commit whose committed bytes
 pack to the recorded shasum and integrity. Find and prove it with
 `node scripts/verify-release-source.js <version> --head <commit>`; the script
-checks the commit out without line-ending conversion into a temporary
-directory and runs `npm pack --dry-run --ignore-scripts` there. A row without a
+checks out the commit in a temporary directory and runs `npm pack --dry-run
+--ignore-scripts` there. It preserves committed line endings by default.
+The 0.5.16 reconstruction uses the original Windows checkout with an LF
+package.json. A row without a
 matching commit cannot be recorded; investigate the publication instead.
 
 ## Coordinated publication and promotion

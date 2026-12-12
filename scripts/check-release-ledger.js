@@ -11,6 +11,7 @@ const manifestPath = 'docs/release-manifest.md';
 export const NOT_PUBLISHED = '*Not published to npm; superseded before release.*';
 export const CANDIDATE = '*Not published to npm; release candidate.*';
 export const RECONSTRUCTION_METHOD = 'git-archive-pack';
+export const WINDOWS_RECONSTRUCTION = 'git-archive-pack-crlf';
 const TABLES = {
 	'Candidate event log': ['Candidate', 'Event', 'Event UTC', 'Git head', 'Planned tag', 'Target channel', 'Evidence'],
 	'Published releases': ['Package', 'Version', 'Target channel', 'Git head', 'Git tag', 'npm integrity', 'npm shasum', 'Published UTC', 'Notes'],
@@ -89,12 +90,13 @@ export function validateReleaseLedger(manifest, changelog, currentVersion, basel
 		if (reconstructions.has(version)) errors.push(`Duplicate source reconstruction: ${version}`);
 		reconstructions.set(version, row);
 		if (!hashPattern.test(row['Git head'])) errors.push(`Invalid source reconstruction Git head: ${version}`);
-		if (row.Method !== RECONSTRUCTION_METHOD) errors.push(`Unknown source reconstruction method: ${version}`);
+		if (row.Method !== RECONSTRUCTION_METHOD && row.Method !== WINDOWS_RECONSTRUCTION) errors.push(`Unknown source reconstruction method: ${version}`);
 		if (!utc(row['Verified UTC'])) errors.push(`Invalid source reconstruction Verified UTC: ${version}`);
 		if (!row.Evidence) errors.push(`Source reconstruction requires evidence: ${version}`);
 	}
 	const published = new Set();
 	let priorTime = '';
+	const channelTimes = new Map();
 	for (const row of releases) {
 		const version = row.Version;
 		if (row.Package !== 'svelte-realtime') errors.push(`Unknown package in manifest: ${row.Package}`);
@@ -102,8 +104,14 @@ export function validateReleaseLedger(manifest, changelog, currentVersion, basel
 		if (published.has(version)) errors.push(`Duplicate published version: ${version}`);
 		published.add(version);
 		if (!utc(row['Published UTC'])) errors.push(`Invalid Published UTC: ${version}`);
-		if (priorTime > row['Published UTC']) errors.push(`Published rows are not in publication order: ${version}`);
-		priorTime = row['Published UTC'];
+		// An older stable release recovered from main can follow a newer
+		// prerelease in the append-only table. Preserve each channel's order.
+		const time = row['Published UTC'];
+		if (priorTime > time && (!reconstructions.has(version) || time < channelTimes.get(row['Target channel']))) {
+			errors.push(`Published rows are not in publication order: ${version}`);
+		}
+		if (time > priorTime) priorTime = time;
+		channelTimes.set(row['Target channel'], time);
 		if (!integrity(row['npm integrity'])) errors.push(`Invalid npm integrity: ${version}`);
 		if (!hashPattern.test(row['npm shasum'])) errors.push(`Invalid npm shasum: ${version}`);
 		const reconstruction = reconstructions.get(version);
