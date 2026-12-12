@@ -15,7 +15,7 @@ export interface DocAccess {
 
 /** A refused edit discarded when the client reloaded its replica. */
 export interface DocRefusal {
-	readonly code: 'UPDATE_TOO_LARGE' | 'DOCUMENT_TOO_LARGE' | 'MALFORMED_UPDATE';
+	readonly code: string;
 	readonly message: string;
 	readonly params?: { readonly limit?: number; readonly actual?: number };
 }

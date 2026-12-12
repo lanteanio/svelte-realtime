@@ -21,7 +21,7 @@ const { connect } = await import('svelte-adapter-uws/client');
 const { createCrdtChannel } = await import('svelte-adapter-uws/plugins/crdt/channel');
 const codec = await import('svelte-adapter-uws/plugins/crdt');
 const replica = await import('svelte-adapter-uws/plugins/crdt/replica');
-const { live, realtime, __register, _prepareHmr, _resetCrdt } = await import('../src/server.js');
+const { live, LiveError, realtime, __register, _prepareHmr, _resetCrdt } = await import('../src/server.js');
 const { __rpc, status } = await import('../src/client.js');
 
 const SHIPPED_RUNE_PATH = resolve(import.meta.dirname, '../src/client-doc.svelte.js');
@@ -97,17 +97,17 @@ function declare(options = {}, lazy = false) {
 }
 
 /**
- * Mount the document map the way the generated client stub does. `synced()`
+ * Mount the document the way the generated client stub does. `synced()`
  * counts the sync exchanges that have answered.
  */
-async function mount(base, reconcileIntervalMs, negotiatedUpdates = false) {
+async function mount(base, reconcileIntervalMs, negotiatedUpdates = false, kind = 'map') {
 	const call = __rpc(base + '/__doc/sync');
 	let answered = 0;
 	const sync = (sv, mountId) => call(sv, mountId).finally(() => { answered++; });
 	const updatePath = base + '/__doc/update';
 	const update = __rpc(updatePath);
 	const close = __rpc(base + '/__doc/close');
-	const view = runes._acquireDoc(base, 'map', (bindMount, sendUpdate, canSendBinaryUpdate) => {
+	const view = runes._acquireDoc(base, kind, (bindMount, sendUpdate, canSendBinaryUpdate) => {
 		let mountId;
 		return createCrdtChannel({
 			reconcileIntervalMs,
@@ -131,6 +131,20 @@ async function mount(base, reconcileIntervalMs, negotiatedUpdates = false) {
 	views.push(view);
 	await until(() => view.synced, 'the reader to sync');
 	return { view, synced: () => answered };
+}
+
+function observeBindings(base) {
+	const binding = frame => frame.type === 'ingress-bind' && frame.target?.path === base + '/__doc/update';
+	const bound = new Set();
+	lossy.link.inbound = (event, deliver, socket) => {
+		if (typeof event.data === 'string') {
+			const message = JSON.parse(event.data);
+			if (message.type === 'ingress-bound' && lossy.link.sent.some(frame =>
+				binding(frame) && frame.id === message.id)) bound.add(socket);
+		}
+		deliver();
+	};
+	return { binding, bound };
 }
 
 /** A second connection, outside the lossy socket, that edits the document. */
@@ -185,6 +199,84 @@ function loseNext(synced) {
 	return () => at;
 }
 
+describe.each(['JSON', 'negotiated'])('document validation over %s updates', mode => {
+	function readMap(bytes) {
+		const copy = new Y.Doc();
+		try {
+			Y.applyUpdate(copy, Uint8Array.from(bytes));
+			return copy.getMap('root').toJSON();
+		} finally { copy.destroy(); }
+	}
+
+	it.runIf(replica.features?.documentBudget === true).each(['VALIDATION', 'CARD_LOCKED', 'INTERNAL'])(
+		'replaces the only optimistic writer after %s and accepts the next edit', async code => {
+			const snapshots = [];
+			const candidates = [];
+			const errors = [];
+			const guarded = new Set();
+			const persistent = code === 'CARD_LOCKED';
+			const base = declare({
+				guard(ctx) { guarded.add(ctx.ws); return true; },
+				onError(error) { errors.push(error); },
+				...(persistent && { persist: {
+					load: () => null,
+					store: (_topic, bytes) => { snapshots.push(readMap(bytes)); }
+				} }),
+				validate(ctx, doc, { topic, source }) {
+					if (source === 'load') return;
+					const row = doc.getMap('root').toJSON();
+					candidates.push({ row, source, topic, guarded: guarded.has(ctx.ws) });
+					if (!row.locked) return;
+					doc.getMap('root').set('previewOnly', true);
+					if (code === 'VALIDATION') return false;
+					if (code === 'CARD_LOCKED') throw new LiveError(code, 'Card is locked');
+					throw new TypeError('Private validation detail');
+				}
+			});
+			const binary = mode === 'negotiated' && codec.features?.ingressBind === true;
+			const { bound } = observeBindings(base);
+			const { view, synced } = await mount(base, 0, mode === 'negotiated', 'doc');
+			if (binary) await until(() => bound.size === 1, 'the writer to bind');
+			const sockets = lossy.link.sockets.length;
+			const cards = view.map();
+			cards.set('title', 'First');
+			await until(() => candidates.length === 1, 'the original edit to reach validation');
+			view.transact(() => {
+				cards.set('title', 'Draft');
+				cards.set('locked', true);
+			});
+			expect(cards.toJSON()).toEqual({ title: 'Draft', locked: true });
+			await until(() => view.lastRefusal && view.synced && synced() >= 2, 'the rejected writer to recover');
+			expect(view.lastRefusal.code).toBe(code);
+			if (code === 'CARD_LOCKED') expect(view.lastRefusal.message).toBe('Card is locked');
+			if (code === 'INTERNAL') expect(errors).toContainEqual(new TypeError('Private validation detail'));
+			expect(view.lastRefusal.message).not.toContain('Private validation detail');
+			expect(cards.toJSON()).toEqual({ title: 'First' });
+			expect(lossy.link.sent.filter(f => f.rpc === base + '/__doc/update')).toHaveLength(binary ? 0 : 2);
+
+			// Read back from the same mount. A second mount would keep the
+			// authority alive and conceal a lost last reference during recovery.
+			cards.set('later', true);
+			await until(() => candidates.length >= 3, 'the edit following recovery to reach validation');
+			const syncPath = base + '/__doc/sync';
+			const mountId = lossy.link.sent.findLast(f => f.rpc === syncPath).args[1];
+			const final = await __rpc(syncPath)([], mountId);
+			expect(candidates).toEqual([
+				{ title: 'First' }, { title: 'Draft', locked: true }, { title: 'First', later: true }
+			].map(row => ({ row, topic: final.topic, source: 'client', guarded: true })));
+			expect(synced()).toBe(2);
+			expect(lossy.link.sockets.length).toBe(sockets);
+			expect(readMap(final.diff)).toEqual({ title: 'First', later: true });
+			view.destroy();
+			if (persistent) {
+				await until(() => snapshots.at(-1)?.later, 'the accepted state to persist');
+				for (const state of snapshots) {
+					expect([{ title: 'First' }, { title: 'First', later: true }]).toContainEqual(state);
+				}
+			}
+		});
+});
+
 describe('document authority byte budgets', () => {
 	it.each(['online', 'offline'])('recovers locally from a default-declaration %s edit over the negotiated frame limit', async (mode) => {
 		let snapshot = null;
@@ -235,16 +327,7 @@ describe('document authority byte budgets', () => {
 	it('updates a lazy document across reconnect using negotiated bytes or ordinary JSON', async () => {
 		const binary = codec.features?.ingressBind === true;
 		const base = declare({}, true);
-		const binding = frame => frame.type === 'ingress-bind' && frame.target?.path === base + '/__doc/update';
-		const bound = new Set();
-		lossy.link.inbound = (event, deliver, socket) => {
-			if (typeof event.data === 'string') {
-				const message = JSON.parse(event.data);
-				if (message.type === 'ingress-bound' && lossy.link.sent.some(frame =>
-					binding(frame) && frame.id === message.id)) bound.add(socket);
-			}
-			deliver();
-		};
+		const { binding, bound } = observeBindings(base);
 		const { view } = await mount(base, 0, true);
 		if (binary) await until(() => bound.size === 1, 'the document update binding');
 		const peer = await writer(base);

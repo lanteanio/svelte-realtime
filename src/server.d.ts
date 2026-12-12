@@ -4845,6 +4845,19 @@ export type CrdtCluster =
 	| (CrdtClusterTransport<Uint8Array> & { readonly binaryBytes: true })
 	| (CrdtClusterTransport<CrdtClusterBytes> & { readonly binaryBytes: boolean });
 
+/** Linearizable full-state storage. All workers must use the same store and policy. */
+export interface DocAdmissionStore {
+	load(topic: string, info: { signal: AbortSignal }): Uint8Array | null | Promise<Uint8Array | null>;
+	/** Atomically replace only matching bytes (null means absent). False signals a conflict. */
+	compareAndSet(topic: string, expected: Uint8Array | null, next: Uint8Array, info: { signal: AbortSignal }): boolean | Promise<boolean>;
+}
+
+/** A durable Redis namespace dedicated to these documents. Keys have no TTL. */
+export function createRedisDocAdmissionStore(redis: {
+	get(key: string): Promise<string | null>;
+	eval(script: string, keyCount: number, ...args: string[]): Promise<unknown>;
+}, options: { namespace: string }): DocAdmissionStore & { key(topic: string): string };
+
 /**
  * Configuration for `live.doc()` / `live.map()` / `live.array()`.
  * One connection holds at most 128 distinct mounts per document and 1,024
@@ -4859,6 +4872,11 @@ export interface DocConfig {
 	maxUpdateBytes?: number;
 	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget. */
 	maxDocumentBytes?: number;
+	/** Decide synchronously on an isolated candidate before commit. Return false or throw a LiveError to refuse.
+	 * Ordinary persistence loads use null context. Shared snapshots are already approved. A conflict can re-run validation. */
+	validate?: (ctx: LiveContext | null, candidate: import('yjs').Doc, info: { topic: string; source: 'client' | 'load' }) => boolean | void;
+	/** Atomic persistence instead of persist. Required for validation with platform.crdt. */
+	admissionStore?: DocAdmissionStore;
 	/**
 	 * Per-connection per-document access. Return a boolean (widened to all
 	 * three rights) or a `{read, write, comment}` record; a missing right is
@@ -4895,8 +4913,8 @@ export interface DocConfig {
 	persistOnEmpty?: boolean;
 	/** CRDT garbage collection on the server replica. @default true */
 	gc?: boolean;
-	/** Observe persist I/O failures (the schedule retries; this is the operator signal). */
-	onError?: (err: unknown, info: { topic: string; op: 'load' | 'store' }) => void;
+	/** Observe persistence and document admission hook failures. */
+	onError?: (err: unknown, info: { topic: string; op: 'load' | 'store' | 'validate' }) => void;
 	/** Number of room-identifying args the topic function expects (excluding ctx). @default topicFn.length - 1 */
 	topicArgs?: number;
 }

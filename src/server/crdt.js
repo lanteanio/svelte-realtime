@@ -5,6 +5,7 @@ import { _acceptsIngressRpcBinding, _executeIngressRpc } from './dispatch.js';
 import { registry } from './state.js';
 import { _validPathRe } from './validate.js';
 import { wallEpoch } from '../shared/runtime.js';
+import { cancelDocAdmissions, readCanonical, reportDocFailure, serializeDoc, stageDocWrite, validateLoadedDoc } from './doc-admission.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
@@ -146,7 +147,7 @@ export function _setCrdtRuntime(mod) {
 	_registerDocIngress(mod);
 }
 
-/** @typedef {Map<string, { permissionVersion: number }> & { observationVersion?: number }} CrdtAccessMap */
+/** @typedef {Map<string, { permissionVersion: number, generation: object }> & { observationVersion?: number }} CrdtAccessMap */
 
 /**
  * Per-declaration document records, keyed by the declaration's topic (a
@@ -157,7 +158,7 @@ export function _setCrdtRuntime(mod) {
  * re-attaches by key. The mutable `current` config is swapped on re-attach so
  * edited persist hooks and knobs take effect against the LIVE replicas (the
  * authority reads its hooks through a facade over `current`).
- * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, accessByWs: WeakMap<any, CrdtAccessMap> }>}
+ * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number }>, admissions: Map<string, any>, committing: Set<string>, refreshQueued: Set<string>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
  */
 export const _crdtDecls = new Map();
 
@@ -168,7 +169,7 @@ export const _crdtDecls = new Map();
  * `mounts` is the set of live mount ids (several client stores on one
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, mounts: Set<number> }>>}
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -299,6 +300,7 @@ function _assertCrdtTopicOwner(declarationKey, name) {
 /** Test seam: destroy every document record (replicas included). */
 export function _resetCrdt() {
 	for (const rec of _crdtDecls.values()) {
+		for (const name of rec.admissions?.keys() ?? []) cancelDocAdmissions(rec, name);
 		if (rec.authority) {
 			try { rec.authority.destroy(); } catch { /* test teardown */ }
 		}
@@ -310,13 +312,21 @@ export function _resetCrdt() {
 	_crdtAdmissions = new WeakMap();
 }
 
+function releaseGeneration(rec, name, generation) {
+	if (--generation.refs === 0 && rec.generations.get(name) === generation) rec.generations.delete(name);
+}
+
 /** Release one socket's reference on one document and forget its access record. */
 function _crdtRelease(rec, ws, name) {
 	const docs = _crdtWsDocs.get(ws);
+	const held = docs?.get(rec.key + '\u0000' + name);
 	if (docs) docs.delete(rec.key + '\u0000' + name);
 	const acc = rec.accessByWs.get(ws);
 	if (acc) acc.delete(name);
-	if (rec.authority) rec.authority.release(name);
+	if (held && rec.generations.get(name) === held.generation) {
+		releaseGeneration(rec, name, held.generation);
+		rec.authority.release(name);
+	}
 }
 
 
@@ -374,6 +384,11 @@ export function _purgeCrdtDocs(names, holders) {
 			// durable store holds then, with no merge left over from before.
 			if (rec.mergePending) rec.mergePending.delete(name);
 			try {
+				cancelDocAdmissions(rec, name);
+				// An issued storage operation cannot be recalled. Do not claim
+				// erasure until the caller can retry after it has settled.
+				if (rec.committing?.has(name)) throw new Error('Document commit in progress');
+				rec.generations?.delete(name);
 				if (rec.authority.drop(name)) count++;
 				holders?.done.add(key);
 				holders?.failed.delete(key);
@@ -408,10 +423,13 @@ export function _drainCrdtOnClose(ws) {
 	if (!docs || docs.size === 0) return;
 	const entries = [...docs.values()];
 	docs.clear();
-	for (const { rec, name } of entries) {
+	for (const { rec, name, generation } of entries) {
 		const acc = rec.accessByWs.get(ws);
 		if (acc) acc.delete(name);
-		if (rec.authority) rec.authority.release(name);
+		if (rec.generations.get(name) === generation) {
+			releaseGeneration(rec, name, generation);
+			rec.authority.release(name);
+		}
 	}
 }
 
@@ -510,6 +528,8 @@ function _ensureCrdtCluster(crdt) {
 		onUpdate: (declKey, topic, bytes) => {
 			const rec = _crdtDecls.get(declKey);
 			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
+			if (rec.current.admissionStore) return _requestCanonical(rec, topic);
+			if (rec.current.validate) return;
 			const out = rec.authority.applyUpdate(topic, bytes, { source: 'cluster' });
 			if (out) _publishUpdate(rec, topic, out, undefined);
 		},
@@ -527,6 +547,8 @@ function _ensureCrdtCluster(crdt) {
 			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
 			// A reply answers the state vector sent at cold load, so it often
 			// repeats what relayed updates or an earlier reply already brought.
+			if (rec.current.admissionStore) return _requestCanonical(rec, topic);
+			if (rec.current.validate) return;
 			_mergeAndFanOut(rec, topic, bytes);
 		}
 	});
@@ -554,6 +576,27 @@ function _mergeAndFanOut(rec, topic, bytes, persisting = false) {
 	if (after === null || (before !== null && _sameBytes(before, after))) return null;
 	_publishUpdate(rec, topic, after, undefined);
 	return after;
+}
+
+async function _refreshCanonical(rec, name, signal) {
+	const cfg = rec.current;
+	const snapshot = await readCanonical(rec, cfg, name, signal);
+	if (signal.aborted || rec.current !== cfg || !rec.authority.has(name)) throw new LiveError('UNAVAILABLE', 'Document was released');
+	if (snapshot) _mergeAndFanOut(rec, name, snapshot, true);
+}
+
+function _requestCanonical(rec, name) {
+	// Coalesce a burst while still allowing a second read if a relay
+	// arrives after the first read has already started.
+	if (rec.refreshQueued.has(name)) return;
+	rec.refreshQueued.add(name);
+	return serializeDoc(rec, name, signal => {
+		rec.refreshQueued.delete(name);
+		return _refreshCanonical(rec, name, signal);
+	}).catch(error => {
+		rec.refreshQueued.delete(name);
+		reportDocFailure(rec.current, error, name, 'load');
+	});
 }
 
 const NEVER_ABORTED = new AbortController().signal;
@@ -632,7 +675,14 @@ export function _crdtRegister(kind, config) {
 			throw new TypeError('[svelte-realtime] ' + label + ' ' + knob + ' must be a safe integer >= ' + minimum);
 		}
 	}
-	const requiresDocumentBudget = config.maxUpdateBytes !== undefined || config.maxDocumentBytes !== undefined;
+	if (config.validate !== undefined && (typeof config.validate !== 'function' || config.validate.constructor?.name === 'AsyncFunction')) {
+		throw new TypeError(label + ' validate must be a synchronous function');
+	}
+	if (config.admissionStore !== undefined && (config.persist || typeof config.admissionStore?.load !== 'function' ||
+		typeof config.admissionStore?.compareAndSet !== 'function')) {
+		throw new TypeError(label + ' admissionStore requires load and compareAndSet instead of persist');
+	}
+	const requiresDocumentBudget = !!config.validate || !!config.admissionStore || config.maxUpdateBytes !== undefined || config.maxDocumentBytes !== undefined;
 	const maxDocumentBytes = config.maxDocumentBytes ?? DEFAULT_MAX_DOCUMENT_BYTES;
 	const maxUpdateBytes = config.maxUpdateBytes ?? Math.min(DEFAULT_DOC_UPDATE_BYTES, maxDocumentBytes);
 	const guard = config.guard;
@@ -649,6 +699,8 @@ export function _crdtRegister(kind, config) {
 	}
 	const cfg = {
 		guard,
+		validate: config.validate,
+		admissionStore: config.admissionStore,
 		persist: config.persist,
 		debounceWait: config.debounceWait,
 		debounceMaxWait: config.debounceMaxWait,
@@ -690,6 +742,13 @@ export function _crdtRegister(kind, config) {
 				accessByWs: new WeakMap(),
 				// Topics whose persist lease this instance newly took and whose
 				// stored snapshot it has not merged into a successful write yet.
+				createAuthority: rt.createCrdtAuthority,
+				limits: { maxUpdateBytes, maxDocumentBytes, gc: cfg.gc },
+				refusal: _docRefusalError,
+				generations: new Map(),
+				committing: new Set(),
+				admissions: new Map(),
+				refreshQueued: new Set(),
 				mergePending: new Set()
 			};
 			// The authority reads its hooks and knobs through `rec.current`,
@@ -699,7 +758,10 @@ export function _crdtRegister(kind, config) {
 				persist: {
 					load: (topic, info) => {
 						const p = rec.current.persist;
-						return p && typeof p.load === 'function' ? p.load(topic, info) : null;
+						if (!p || typeof p.load !== 'function') return null;
+						const current = rec.current;
+						const data = p.load(topic, info);
+						return current.validate ? Promise.resolve(data).then(bytes => validateLoadedDoc(rec, current, topic, bytes)) : data;
 					},
 					store: async (topic, bytes, options) => {
 						const p = rec.current.persist;
@@ -795,6 +857,11 @@ export function _crdtRegister(kind, config) {
 			// were captured at authority creation and keep their old values
 			// until restart - documented, and far cheaper than migrating
 			// live replicas.
+			if ((rec.current.validate || cfg.validate || rec.current.admissionStore || cfg.admissionStore) &&
+				(rec.current.validate !== cfg.validate || rec.current.admissionStore !== cfg.admissionStore ||
+				 rec.limits.maxDocumentBytes !== maxDocumentBytes || rec.maxUpdateBytes !== maxUpdateBytes || rec.limits.gc !== cfg.gc)) {
+				throw new LiveError('UNAVAILABLE', 'Restart workers to change document admission policy');
+			}
 			rec.current = cfg;
 		}
 		return rec;
@@ -886,6 +953,9 @@ export function _crdtRegister(kind, config) {
 		if (ctx.ws && _crdtClosedWs.has(ctx.ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
 		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 		_assertCrdtTopicOwner(declKey, name);
+		if (cfg.validate && ctx.platform?.crdt && !cfg.admissionStore) {
+			throw new LiveError('UNAVAILABLE', 'Clustered document validation requires admissionStore');
+		}
 		const rec = _record(rt);
 		// The record follows the caller's live platform (dev-server restarts
 		// and multi-platform test processes otherwise publish into a dead
@@ -901,16 +971,22 @@ export function _crdtRegister(kind, config) {
 			throw new LiveError('RATE_LIMITED', 'Document mount limit reached; close unused document stores');
 		}
 		const heldAtStart = docs?.get(wsKey);
+		if (heldAtStart && rec.generations.get(name) !== heldAtStart.generation) {
+			throw new LiveError('UNAVAILABLE', 'Reopen the document after erasure');
+		}
 		const alreadyHeld = !!heldAtStart;
 		const wireTopic = rec.prefix + name;
 		function assertCurrent() {
 			_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
-			if (_crdtCurrentConfigs.get(declKey) === cfg && _crdtDecls.get(declKey) === rec
+			if (rec.generations.get(name) === generation && _crdtCurrentConfigs.get(declKey) === cfg && _crdtDecls.get(declKey) === rec
 				&& (!claim || claim.valid()) && (!alreadyHeld || _crdtWsDocs.get(ctx.ws)?.get(wsKey) === heldAtStart)) return;
 			throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
 		}
 		let acquired = false;
 		const claim = ctx.ws ? _claimCrdtSync(ctx.ws, wsKey, mountId, cfg) : null;
+		const generation = rec.generations.get(name) ?? { refs: 0 };
+		generation.refs++;
+		rec.generations.set(name, generation);
 		try {
 			if (!alreadyHeld) {
 				// The adapter only exposes loaded replicas through has(). Hold
@@ -925,6 +1001,7 @@ export function _crdtRegister(kind, config) {
 					await rec.authority.acquire(name);
 					acquired = true;
 				} catch (err) {
+					if (cfg.validate && err instanceof LiveError) throw err;
 					if (rt.CrdtAuthorityError && err instanceof rt.CrdtAuthorityError) {
 						const refusal = /** @type {any} */ (err);
 						if (isDocRefusal(refusal.code)) throw _docRefusalError(refusal.code, refusal.limit, refusal.actual);
@@ -935,6 +1012,11 @@ export function _crdtRegister(kind, config) {
 				}
 			}
 			assertCurrent();
+			if (cfg.admissionStore) {
+				if (ctx.platform?.crdt) _ensureCrdtCluster(ctx.platform.crdt);
+				await serializeDoc(rec, name, signal => _refreshCanonical(rec, name, signal));
+				assertCurrent();
+			}
 			// Walk-visible membership for the reserved wire topic, same as smooth:
 			// reserved-prefix topics never ride the client's own subscribe frames.
 			if (ctx.ws && ctx.platform && caps.subscribe) {
@@ -1010,7 +1092,8 @@ export function _crdtRegister(kind, config) {
 					// several client stores on one connection can resolve to the
 					// same document, and one store's close must not sever the
 					// others' subscription or authorization.
-					m.set(wsKey, { rec, name, mounts: new Set([mountId]) });
+					generation.refs++;
+					m.set(wsKey, { rec, name, generation, mounts: new Set([mountId]) });
 					acquired = false;
 				}
 				// A sync record proves this socket mounted this document. Writes
@@ -1020,7 +1103,9 @@ export function _crdtRegister(kind, config) {
 					acc = new Map();
 					rec.accessByWs.set(ctx.ws, acc);
 				}
-				acc.set(name, { permissionVersion: 0 });
+				if (!(cfg.validate || cfg.admissionStore) || !access.write || !acc.get(name)) {
+					acc.set(name, { permissionVersion: 0, generation });
+				}
 			}
 			const diff = rec.authority.diff(name, Array.isArray(stateVector) ? stateVector : null);
 			const sv = rec.authority.stateVector(name);
@@ -1033,7 +1118,7 @@ export function _crdtRegister(kind, config) {
 			const _crdtSync = ctx.platform && ctx.platform.crdt;
 			if (_crdtSync) {
 				_ensureCrdtCluster(_crdtSync);
-				if (!alreadyHeld && typeof _crdtSync.requestSync === 'function') {
+				if (!cfg.admissionStore && !alreadyHeld && typeof _crdtSync.requestSync === 'function') {
 					_crdtSync.requestSync(rec.key, name, _clusterBytes(_crdtSync, sv ?? _emptyBytes));
 				}
 			}
@@ -1050,8 +1135,9 @@ export function _crdtRegister(kind, config) {
 			};
 		} finally {
 			try {
-				if (acquired) { acquired = false; rec.authority.release(name); }
+				if (acquired && rec.generations.get(name) === generation) { acquired = false; rec.authority.release(name); }
 			} finally {
+				releaseGeneration(rec, name, generation);
 				claim?.release();
 				if (ctx.ws && !_crdtWsDocs.get(ctx.ws)?.has(wsKey) && !_hasCrdtSyncOwner(ctx.ws, wsKey, _crdtCurrentConfigs.get(declKey))) {
 					_unsubscribeCrdtTopic(ctx, rec, name);
@@ -1073,12 +1159,69 @@ export function _crdtRegister(kind, config) {
 		// fence across re-syncs, release/re-acquire and connection teardown.
 		const acc = rec.accessByWs.get(ctx.ws);
 		const access = acc ? acc.get(name) : undefined;
-		if (!acc || !access) return;
-		const mounts = bytes instanceof Uint8Array ? _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name)?.mounts : null;
+		if (!acc || !access || rec.generations.get(name) !== access.generation) return;
+		const mounts = bytes instanceof Uint8Array || mountId !== undefined ? _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name)?.mounts : null;
 		if (bytes instanceof Uint8Array && !mounts?.has(mountId)) return;
 		const current = _crdtCurrentConfigs.get(declKey);
 		if (!current) return;
+		if (rec.current !== current && (current.validate || current.admissionStore || rec.current.validate || rec.current.admissionStore)) {
+			_refuseDocUpdate(ctx, rec, name, mountId, new LiveError('UNAVAILABLE', 'Resync after document policy changes'));
+		}
 		const permissionVersion = access.permissionVersion;
+		if (current.validate || current.admissionStore) {
+			if (mountId !== undefined && !mounts?.has(mountId)) return;
+			const active = () => rec.generations.get(name) === access.generation && rec.authority.has(name) && !ctx.abortSignal?.aborted && !_crdtClosedWs.has(ctx.ws) &&
+				_crdtDecls.get(declKey) === rec && _crdtCurrentConfigs.get(declKey) === current && rec.current === current &&
+				acc.get(name) === access && permissionVersion === access.permissionVersion && (!mounts || mounts.has(mountId));
+			if (!active()) return;
+			if (bytes.length > rec.maxUpdateBytes) {
+				_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
+			}
+			const input = bytes instanceof Uint8Array ? new Uint8Array(bytes) : bytes.slice();
+			try {
+				await serializeDoc(rec, name, async signal => {
+					if (!active()) return;
+					const observation = acc.observationVersion || 0;
+					const assertCurrent = () => {
+						if (signal.aborted || !active() || observation !== (acc.observationVersion || 0)) {
+							throw new LiveError('UNAVAILABLE', 'Document admission changed');
+						}
+						_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
+					};
+					if (current.guard) {
+						const permission = _crdtRuntime.normalizeCrdtAccess(await current.guard(ctx, ...roomArgs));
+						assertCurrent();
+						if (!permission.read || !permission.write) {
+							throw new LiveError('FORBIDDEN', 'Document write denied');
+						}
+					}
+					assertCurrent();
+					const coordinator = ctx.platform?.crdt;
+					if (coordinator && !current.admissionStore) throw new LiveError('UNAVAILABLE', 'Clustered document validation requires admissionStore');
+					const changed = await stageDocWrite(rec, current, name, input, ctx, signal, assertCurrent,
+						snapshot => _mergeAndFanOut(rec, name, snapshot, true));
+					if (!changed || signal.aborted) return;
+					if (current.admissionStore) {
+						// Only announce a confirmed commit. Readers consult the shared
+						// store, including on their next sync after a missed relay.
+						if (coordinator?.relayUpdate) {
+							try { coordinator.relayUpdate(rec.key, name, _clusterBytes(coordinator, Uint8Array.from(input))); }
+							catch (error) { reportDocFailure(current, error, name, 'store'); }
+						}
+						return;
+					}
+					assertCurrent();
+					const admitted = rec.authority.admitUpdate(name, input, { source: 'client' });
+					if (!admitted.ok) throw _docRefusalError(admitted.code, admitted.limit, admitted.actual);
+					if (admitted.applied) _publishUpdate(rec, name, admitted.bytes, ctx.ws);
+				});
+			} catch (error) {
+				if (!(error instanceof LiveError)) reportDocFailure(current, error, name, 'validate');
+				if (active()) _refuseDocUpdate(ctx, rec, name, mountId, error instanceof LiveError ? error :
+					new LiveError('INTERNAL', 'Document admission failed'));
+			}
+			return;
+		}
 		/** @type {AbortSignal | undefined} */
 		let signal;
 		for (;;) {
@@ -1107,7 +1250,7 @@ export function _crdtRegister(kind, config) {
 				if (_crdtCurrentConfigs.get(declKey) === current && acc.get(name) === access) access.permissionVersion++;
 				throw error;
 			}
-			if (signal?.aborted || _crdtClosedWs.has(ctx.ws) || _crdtDecls.get(declKey) !== rec || _crdtCurrentConfigs.get(declKey) !== current
+			if (rec.generations.get(name) !== access.generation || signal?.aborted || _crdtClosedWs.has(ctx.ws) || _crdtDecls.get(declKey) !== rec || _crdtCurrentConfigs.get(declKey) !== current
 				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion || (mounts && !mounts.has(mountId))) return;
 			if (!allowed) {
 				// A newer refusal invalidates older permission checks still waiting.

@@ -28,10 +28,10 @@ import { SvelteMap } from 'svelte/reactivity';
 import { on } from 'svelte-adapter-uws/client';
 import { _setCrdtDegraded } from './client/health.js';
 import { microtask } from './client-runtime.js';
-import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from './shared/doc-refusal.js';
+import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC } from './shared/doc-refusal.js';
 
 /** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number, diff?: number[] }} DocSendLimits */
-/** @typedef {{ code: 'UPDATE_TOO_LARGE' | 'DOCUMENT_TOO_LARGE' | 'MALFORMED_UPDATE', message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
+/** @typedef {{ code: string, message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
 /** @typedef {(topic: string, mountId: number, limits?: DocSendLimits) => void} BindDocMount */
 /** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
 /** @typedef {(length: number) => boolean} CanSendBinaryUpdate */
@@ -202,7 +202,7 @@ class SharedDoc {
 			const refusal = event?.data;
 			if (initial || this.#destroyed || this.#resetQueued || event?.event !== DOC_REFUSAL_EVENT ||
 				!this.#mount || refusal?.topic !== this.#mount.topic || refusal.mountId !== this.#mount.id ||
-				!isDocRefusal(refusal.code) || typeof refusal.message !== 'string') return;
+				typeof refusal.code !== 'string' || !refusal.code || typeof refusal.message !== 'string') return;
 			this.#queueRefusal(refusal, this.#generation);
 		});
 		initial = false;

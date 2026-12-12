@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- `live.doc`, `live.map` and `live.array` support synchronous validation of isolated edits and atomic shared storage via `admissionStore`. `createRedisDocAdmissionStore` supplies the Redis implementation. Shared workers re-read approved snapshots on relay hints and sync. Validation with a cluster coordinator requires atomic storage.
 - `realtime({ topicMetadata: { families } })` gives dynamic namespaces a shared replay and redaction policy on every publisher. Equivalent idle exact reservations release their slots without clearing stored events. Conflicting subscriptions fail before joining.
 - `live.revoke()` closes tracked connections by session, user or tenant with a registered 4403 reason. Open and close hooks maintain a separate per-socket index and warn independently at `MAX_PUSH_REGISTRY`. Sibling workers share commands after init or open. Separate processes can use a private transport.
 - Smooth interest supports explicit perViewer delivery with cells, interest.hotspot for nearest-peer cadence and interest.sleepKey for unchanged states. Shared cells still ignore lod by default.

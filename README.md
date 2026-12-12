@@ -4497,6 +4497,35 @@ How it behaves:
 
 Values are plain JSON values with replace-on-write semantics (`m.set(k, { ...m.get(k), title })`); nested collaborative structures are sibling named containers on the same document, not nested values. Presence (who is here, where their cursor is) stays a sibling concern - pair a document with `live.multiplayer()` / the cursor plugin; ephemeral state never belongs in the document.
 
+### Document limits and validation
+
+The default client update limit is 256 KiB and the default retained document limit is 1 MiB. Set `maxUpdateBytes` and `maxDocumentBytes` in bytes. An omitted update limit is capped at the document limit. The retained limit includes pending edits. The negotiated WebSocket frame limit also applies, including the cost of representing bytes as numbers on JSON connections. Configuration overrides and validation require an adapter with `features.documentBudget`, such as `0.6.0-next.99`.
+
+Use `guard` for access and `validate` to decide whether to accept the resulting content. The same options work on `live.doc`, `live.map` and `live.array`. This single-worker example accepts a small list of display labels.
+
+```js
+import { live } from 'svelte-realtime/server';
+
+export const labels = live.map({
+  topic: 'labels',
+  guard: ctx => Boolean(ctx.user),
+  maxUpdateBytes: 4096,
+  maxDocumentBytes: 65536,
+  validate(ctx, candidate) {
+    const labels = candidate.getMap('root');
+    return labels.size <= 100 && [...labels.values()].every(
+      value => typeof value === 'string' && value.length <= 60
+    );
+  }
+});
+```
+
+Validation runs synchronously on an isolated Yjs document. Returning `false` refuses the edit with `VALIDATION`. Return `true` or no value to accept. Throw a `LiveError` for an application refusal. Unexpected exceptions stay on the server and the writer receives `INTERNAL`. The third argument gives the tenant-qualified topic and source. An ordinary `persist.load` snapshot is validated with a null context and source `load`. A submitted edit uses the writer context and source `client`. Keep the callback pure and do not retain the candidate. A refused writer discards optimistic changes, reloads the accepted version and exposes `lastRefusal`, including `UPDATE_TOO_LARGE` or `DOCUMENT_TOO_LARGE` for byte limits.
+
+Validation adds work proportional to the document size. On Windows x64, Node 24.13.1 with the next.99 adapter, six alternating rounds of `node bench/doc-admission.mjs --shared` measured median local write time of 9.87 to 244 microseconds with validation enabled on a 4 KiB map and 7.93 microseconds to 11.88 ms on a 1 MiB map. A 1 MiB shared snapshot with validation took about 25 ms before network or database latency. These are single-key edits with a 2 MiB limit. Prefer small documents and benchmark the actual policy at your write rate.
+
+For clustered validation and consistent retained limits, [configure atomic storage](docs/crdt-cluster.md#atomic-document-admission) on every worker.
+
 ### Running across a cluster
 
 Each socket can hold up to 128 mounts per document and 1,024 across documents. Up to 1,024 sync requests can wait for admission on a socket. The server rejects excess requests with `RATE_LIMITED`. Destroy a channel when the view closes, even during the first sync, to release the mount.
@@ -4515,7 +4544,7 @@ platform.crdt = createCrdtCluster(redisClient);   // alongside platform.redis / 
 See [cluster document sync](docs/crdt-cluster.md) for the coordinator contract
 and how to opt into typed state vectors and replies with `binaryBytes: true`.
 
-That is the whole wiring. The document layer detects `platform.crdt` and routes through it automatically: every instance keeps its own replica and serves its own subscribers (no extra hop), every edit relays so all replicas converge, and a cold-joining instance pulls the latest from a live peer. One instance at a time writes a topic's snapshot (a per-topic lease), and it writes its replica's full state at write time, so instances never store divergent snapshots side by side. When the lease moves to another instance, the new writer first merges the stored snapshot into its replica and passes what that adds to its subscribers and peers, so an edit that only the previous writer held (its relay was lost) survives the handover. That merge needs a coordinator that reports fresh leases (`acquirePersistDetailed`); with one that only offers `acquirePersist`, the new writer replaces the stored snapshot with the state its peers agreed on, and such an edit is lost. Without it the document family still works - it just runs single-instance, which is correct on one process and divergent across a cluster.
+For documents using ordinary persistence, the document layer detects `platform.crdt` and routes through it automatically: every instance keeps its own replica and serves its own subscribers (no extra hop), edits relay to peers within their retained limits, and a cold-joining instance pulls the latest from a live peer. One instance at a time writes a topic's snapshot (a per-topic lease), and it writes its replica's full state at write time, so instances never store divergent snapshots side by side. When the lease moves to another instance, the new writer first merges the stored snapshot into its replica and passes what that adds to its subscribers and peers, so an edit that only the previous writer held (its relay was lost) survives the handover. That merge needs a coordinator that reports fresh leases (`acquirePersistDetailed`); with one that only offers `acquirePersist`, the new writer replaces the stored snapshot with the state its peers agreed on, and such an edit is lost. Without it the document family still works - it just runs single-instance, which is correct on one process and divergent across a cluster.
 
 Requires Svelte 5 (the stores are rune classes) and svelte-adapter-uws 0.6.0-next.25 or newer.
 

@@ -338,6 +338,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The next tick checks leadership again without replaying the skipped tick.',
 		nextAction: 'Check election health and have the callback read the current lease state synchronously.'
 	}),
+	'doc.admission.failed': Object.freeze({
+		cause: 'A document validator, shared store operation or relay announcement failed. The op field identifies the affected step.',
+		consequence: 'A failed validation leaves the accepted state intact. An interrupted storage acknowledgement can mean the commit succeeded. A missed relay can leave a reader behind.',
+		automaticRecovery: 'The writer reloads after a reported refusal. A shared document reads the canonical snapshot on every successful sync.',
+		nextAction: 'Inspect the original error with onError. Check shared storage and the validator before retrying. Resync to confirm the committed state.'
+	}),
 	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
 	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
