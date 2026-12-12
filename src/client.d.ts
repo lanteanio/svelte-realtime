@@ -1310,12 +1310,10 @@ export const health: CurrentReadable<'healthy' | 'degraded' | 'outdated' | 'inco
 
 /** Localizable notice metadata. Application catalogs own the translated text. */
 export interface DegradationNotice {
-	/** Dot-separated catalog key, at most 128 UTF-8 bytes. Unknown keys use bannerCopy or the app's generic fallback. */
+	/** Application code, at most 128 ASCII letters, digits, dots, underscores or hyphens. */
 	messageKey?: string;
 	/** Plain interpolation object: at most 64 entries, 1024 UTF-8 bytes per string, 4096 bytes serialized. */
 	messageParams?: Record<string, string | number | boolean | null>;
-	/** Source-English fallback, nonblank plain text without control characters, at most 2048 UTF-8 bytes. */
-	bannerCopy?: string;
 }
 
 /** The precomputed client mitigation a degradation policy attached to the `degraded` event. */
@@ -1346,10 +1344,12 @@ export interface DegradationRecovery extends DegradationNotice {
  * ```svelte
  * <script>
  *   import { degradation } from 'svelte-realtime/client';
+ *   let { formatNotice } = $props();
  * </script>
  *
- * {#if degradation.current.active && degradation.current.mitigation}
- *   <Banner severity="warn">{degradation.current.mitigation.bannerCopy}</Banner>
+ * {#if degradation.current.active}
+ *   {@const notice = degradation.current.mitigation}
+ *   <p>{formatNotice(notice?.messageKey, notice?.messageParams)}</p>
  * {/if}
  * ```
  */

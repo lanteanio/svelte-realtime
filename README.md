@@ -602,23 +602,27 @@ Reactive stores from `svelte-realtime/client` render connection state without ap
 | `failure` | `{ kind, class, code, diagnosticReason } \| null` | Cause of the most recent non-open transition. `class` is `TERMINAL` (auth) / `EXHAUSTED` (max retries) / `THROTTLE` (4429) / `RETRY` / `DRAIN` (server restart advisory) / `AUTH` (HTTP preflight; carries `status` instead of `code`). Cleared on next `'open'`. Not set on intentional `close()` |
 | `quiescent` | `CurrentReadable<boolean>` | `true` when every active stream has settled (initial load + all reconnects). Continuous signal - a `false -> true` transition after a reconnect cycle marks "everything caught up" |
 | `health` | `'healthy' \| 'degraded'` | System-wide health, sourced from `degraded` / `recovered` events on the `__realtime` topic. Stays `'healthy'` until something publishes - typically the extensions package's pub/sub bus circuit breaker |
-| `degradation` | `CurrentReadable<{ active, mitigation, recovery }>` | The server-pushed degradation detail. `mitigation` carries the precomputed client action (`bannerCopy`, `retryAfterMs`, unavailable `streams` / `rpcs`) a degradation policy attached, so you render a notice + schedule a retry with zero per-failure code. Additive companion to `health` |
+| `degradation` | `CurrentReadable<{ active, mitigation, recovery }>` | Server breaker state, optional application message code and parameters, affected operations and retry or recovery hints. |
 
 `failure` and `quiescent` are pure additions; apps that don't use them pay nothing. `health` lazily subscribes to `__realtime` only while observed; plain `.current` reads do not subscribe.
 
-When the extensions pub/sub bus is wired with a degradation policy (`createDegradationPolicy`), a `degraded` event carries a precomputed client mitigation. Read it off the `degradation` store to render a banner and hold off retries with zero per-failure app code:
+A `degraded` event makes `degradation.current.active` true even if there is no mitigation. The WebSocket may still be open. Use `mitigation.streams` and `mitigation.rpcs` to identify affected operations. A `recovered` event clears mitigation and ends the outage. Clear the retry deadline and apply any `recovery.clearCache` and `recovery.refetch` hints. A refetch while already healthy is a refresh request. It does not start another outage. The broader `health` store can still reflect flow control, document sync or prediction problems.
+
+Both events can carry `messageKey` and `messageParams`. The app chooses the language and supplies a generic localized fallback for a missing or unknown key. The component below accepts an application formatter as a prop.
 
 ```svelte
 <script>
   import { degradation } from 'svelte-realtime/client';
+  let { formatNotice } = $props();
 </script>
 
-{#if degradation.current.active && degradation.current.mitigation}
-  <Banner severity="warn">{degradation.current.mitigation.bannerCopy}</Banner>
+{#if degradation.current.active}
+  {@const notice = degradation.current.mitigation}
+  <p>{formatNotice(notice?.messageKey, notice?.messageParams)}</p>
 {/if}
 ```
 
-Mitigation and recovery notices also accept `messageKey` and `messageParams` for application-owned localization catalogs. Keys contain only ASCII letters, digits, `.`, `_`, or `-` and are at most 128 UTF-8 bytes. Parameters are a plain object with at most 64 entries, string values at most 1024 UTF-8 bytes, and finite number, boolean, or null values; their serialized JSON is at most 4096 bytes. `bannerCopy` remains the nonblank source-English plain-text fallback, without control characters and at most 2048 UTF-8 bytes. Invalid notice fields are omitted independently without discarding other mitigation or recovery fields. Resolve an unknown key to `bannerCopy`, then to your application's generic localized fallback. `messageKey` does not name a built-in catalog.
+Use ASCII letters, digits, dots, underscores or hyphens for codes and parameter names, up to 128 bytes each. Parameters are a plain object with at most 64 entries and 4096 serialized UTF-8 bytes. Values can be strings of up to 1024 UTF-8 bytes, finite numbers, booleans or null. Invalid fields are omitted independently. When upgrading, replace `bannerCopy` with application codes and parameters on both transitions. The client discards legacy display text.
 
 Keep the notice region mounted with `role="status"`, `aria-live="polite"`, and `aria-atomic="true"`; update its text only on degradation and recovery transitions. Describe unavailable actions with `aria-describedby`. A control that may hold focus stays focusable with `aria-disabled="true"`; its action handler must refuse activation, including form submission. Native `disabled` removes focus from a focused control, so reserve it for controls that cannot hold focus at that moment. Recovery should restore availability without moving focus. Derive a retry deadline once from the degraded event's receipt time plus `retryAfterMs`, and render its elapsed countdown outside the live region so timer updates are not announced.
 

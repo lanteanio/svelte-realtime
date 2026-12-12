@@ -148,7 +148,7 @@ describe('protocol-compat signal: client health', () => {
 		configure({ protocolVersion: 3 });
 		deliver({ event: 'degraded', data: { mitigation: { bannerCopy: 'paused', messageKey: 'invalid key' } } });
 		expect(health.current).toBe('degraded');
-		expect(degradation.current).toEqual({ active: true, mitigation: { bannerCopy: 'paused' }, recovery: null });
+		expect(degradation.current).toEqual({ active: true, mitigation: {}, recovery: null });
 		deliver({ event: 'protocol-mismatch', data: { reason: 'too-new', client: 3, server: { current: 2, minimum: 1 } } });
 		deliver({ event: 'protocol-stale', data: { server: 4, client: 3 } });
 		const values = [];

@@ -15,17 +15,13 @@ let _healthCrdtDegraded = 0;
 /**
  * Richer companion to `health`: the server-pushed degradation detail. `active`
  * mirrors the server `degraded` / `recovered` events; `mitigation` carries the
- * precomputed client action (`bannerCopy`, `retryAfterMs`, `streams` / `rpcs` to
+ * precomputed client action (`messageKey`, `messageParams`, `retryAfterMs`, `streams` / `rpcs` to
  * treat as unavailable) while degraded; `recovery` carries any recovered-event hint
  * (`refetch` / `clearCache`). `health` stays a plain string, so this is additive.
  * @type {import('svelte/store').Writable<{ active: boolean, mitigation: any, recovery: any }>}
  */
 const _degradationStore = /* @__PURE__ */ writable({ active: false, mitigation: null, recovery: null });
 const _noticeEncoder = /* @__PURE__ */ new TextEncoder();
-
-function _noticeText(value) {
-	return typeof value === 'string' && value.trim().length > 0 && !/[\u0000-\u001F\u007F-\u009F]/.test(value) && _noticeEncoder.encode(value).byteLength <= 2048;
-}
 
 function _noticeKey(value) {
 	return typeof value === 'string' && /^[A-Za-z0-9_.-]+$/.test(value) && _noticeEncoder.encode(value).byteLength <= 128;
@@ -49,14 +45,20 @@ function _noticeParams(value) {
 }
 
 function _notice(value) {
-	if (!value || typeof value !== 'object') return value;
-	const result = { ...value };
-	if ('bannerCopy' in value && !_noticeText(value.bannerCopy)) delete result.bannerCopy;
-	if ('messageKey' in value && !_noticeKey(value.messageKey)) delete result.messageKey;
-	if ('messageParams' in value) {
-		const params = _noticeParams(value.messageParams);
-		if (params === undefined) delete result.messageParams;
-		else result.messageParams = params;
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	// Only the shared machine fields cross into the application store.
+	const result = {};
+	if (_noticeKey(value.messageKey)) result.messageKey = value.messageKey;
+	const params = _noticeParams(value.messageParams);
+	if (params !== undefined) result.messageParams = params;
+	if (Number.isFinite(value.retryAfterMs) && value.retryAfterMs >= 0) result.retryAfterMs = value.retryAfterMs;
+	if (typeof value.refetch === 'boolean') result.refetch = value.refetch;
+	if (typeof value.clearCache === 'boolean') result.clearCache = value.clearCache;
+	for (const field of ['streams', 'rpcs']) {
+		const items = value[field];
+		if (Array.isArray(items) && items.length <= 256 && items.every(item => typeof item === 'string' && item.length <= 256)) {
+			result[field] = items.slice();
+		}
 	}
 	return result;
 }

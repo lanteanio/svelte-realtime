@@ -28,7 +28,7 @@ describe('degradation store (mitigation consumer)', () => {
 		const u1 = degradation.subscribe((v) => { d = v; });
 		const u2 = health.subscribe((v) => { h = v; });
 		deliver({ event: 'degraded', data: { at: 1, mitigation: { bannerCopy: 'Read-only', retryAfterMs: 4000 } } });
-		expect(d).toEqual({ active: true, mitigation: { bannerCopy: 'Read-only', retryAfterMs: 4000 }, recovery: null });
+		expect(d).toEqual({ active: true, mitigation: { retryAfterMs: 4000 }, recovery: null });
 		expect(h).toBe('degraded');
 		u1(); u2();
 	});
@@ -40,7 +40,7 @@ describe('degradation store (mitigation consumer)', () => {
 		const u2 = health.subscribe((v) => { h = v; });
 		deliver({ event: 'degraded', data: { mitigation: { bannerCopy: 'x' } } });
 		deliver({ event: 'recovered', data: { recovery: { refetch: true, bannerCopy: 'Back online' } } });
-		expect(d).toEqual({ active: false, mitigation: null, recovery: { refetch: true, bannerCopy: 'Back online' } });
+		expect(d).toEqual({ active: false, mitigation: null, recovery: { refetch: true } });
 		expect(h).toBe('healthy');
 		u1(); u2();
 	});
@@ -59,9 +59,9 @@ describe('degradation store (mitigation consumer)', () => {
 		const messageKey = 'realtime.unavailable';
 		const messageParams = { service: 'Redis', retry: 30, transient: true, detail: null };
 		deliver({ event: 'degraded', data: { mitigation: { messageKey, messageParams, bannerCopy: 'Updates paused', retryAfterMs: 4000 } } });
-		expect(d.mitigation).toEqual({ messageKey, messageParams, bannerCopy: 'Updates paused', retryAfterMs: 4000 });
+		expect(d.mitigation).toEqual({ messageKey, messageParams, retryAfterMs: 4000 });
 		deliver({ event: 'recovered', data: { recovery: { messageKey: 'realtime.restored', messageParams: { service: 'Redis' }, bannerCopy: 'Updates restored', refetch: true } } });
-		expect(d.recovery).toEqual({ messageKey: 'realtime.restored', messageParams: { service: 'Redis' }, bannerCopy: 'Updates restored', refetch: true });
+		expect(d.recovery).toEqual({ messageKey: 'realtime.restored', messageParams: { service: 'Redis' }, refetch: true });
 		u();
 	});
 
@@ -90,6 +90,23 @@ describe('degradation store (mitigation consumer)', () => {
 		u();
 	});
 
+	it('preserves machine actions independently of display copy and malformed hints', () => {
+		let d;
+		const stop = degradation.subscribe(value => { d = value; });
+		const rpcs = ['orders/create'];
+		deliver({ event: 'degraded', data: { mitigation: {
+			rpcs, streams: ['orders'], messageKey: 'offline', bannerCopy: 'Translated', message: 'Localized',
+			retryAfterMs: 2000, refetch: 'no'
+		} } });
+		rpcs.length = 0;
+		expect(d.mitigation).toEqual({ rpcs: ['orders/create'], streams: ['orders'], messageKey: 'offline', retryAfterMs: 2000 });
+		deliver({ event: 'recovered', data: { recovery: { refetch: true, clearCache: true, messageKey: 'online', retryAfterMs: -1 } } });
+		expect(d.recovery).toEqual({ refetch: true, clearCache: true, messageKey: 'online' });
+		deliver({ event: 'recovered', data: { recovery: { refetch: true, message: 'Already healthy' } } });
+		expect(d).toEqual({ active: false, mitigation: null, recovery: { refetch: true } });
+		stop();
+	});
+
 	it('accepts omitted parameters and prevents special keys from changing prototypes', () => {
 		let d;
 		const u = degradation.subscribe((v) => { d = v; });
@@ -115,7 +132,7 @@ describe('degradation store (mitigation consumer)', () => {
 		expect(typeof fired).toBe('function');
 		fired(); // fire the de-herd timer
 		expect(d.active).toBe(true);
-		expect(d.mitigation).toEqual({ bannerCopy: 'x' }); // and the mitigation surfaced from `data`
+		expect(d.mitigation).toEqual({}); // ignore legacy display text
 		u();
 	});
 });

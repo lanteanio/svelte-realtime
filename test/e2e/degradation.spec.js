@@ -28,7 +28,7 @@ test('gates actions, keeps a stable retry deadline, and recovers without moving 
 	const action = page.locator('#update-action');
 	await expect(action).toBeEnabled();
 	await page.locator('#focus-target').focus();
-	await page.evaluate(() => window.degradationHarness.degraded({ bannerCopy: 'Service unavailable.', retryAfterMs: 60000 }));
+	await page.evaluate(() => window.degradationHarness.degraded({ messageKey: 'service.unavailable', retryAfterMs: 60000 }));
 	expect(await action.evaluate(button => button.disabled)).toBe(false);
 	await expect(action).toHaveAttribute('aria-disabled', 'true');
 	await expect(action).toHaveAttribute('aria-describedby', 'degradation-reason');
@@ -36,7 +36,7 @@ test('gates actions, keeps a stable retry deadline, and recovers without moving 
 	await page.waitForTimeout(100);
 	await expect(page.locator('#retry-deadline time')).toHaveAttribute('datetime', deadline);
 	// A repeated notice during the same outage keeps the original deadline.
-	await page.evaluate(() => window.degradationHarness.degraded({ bannerCopy: 'Service unavailable.', retryAfterMs: 60000 }));
+	await page.evaluate(() => window.degradationHarness.degraded({ messageKey: 'service.unavailable', retryAfterMs: 60000 }));
 	await expect(page.locator('#retry-deadline time')).toHaveAttribute('datetime', deadline);
 	await expect(page.getByRole('status')).not.toContainText('Retry at');
 	await page.evaluate(() => window.degradationHarness.recovered());
@@ -77,7 +77,7 @@ test('switches application catalogs and falls back safely for unknown keys', asy
 	await expect(page.locator('html')).toHaveAttribute('lang', 'de');
 	for (const messageKey of ['unknown.key', '__proto__', 'constructor', 'toString']) {
 		await page.evaluate((key) => window.degradationHarness.degraded({ messageKey: key, bannerCopy: 'Source English fallback.' }), messageKey);
-		await expect(page.locator('#degradation-reason')).toHaveText('Source English fallback.');
+		await expect(page.locator('#degradation-reason')).toHaveText('Echtzeit-Updates sind vorübergehend nicht verfügbar.');
 	}
 	await page.evaluate(() => window.degradationHarness.degraded({ messageKey: 'unknown.key' }));
 	await expect(page.locator('#degradation-reason')).toHaveText('Echtzeit-Updates sind vorübergehend nicht verfügbar.');
@@ -114,7 +114,7 @@ for (const [locale, paused, restored, known] of [
 			[{ messageKey: '__proto__' }, restored],
 			[{ messageKey: 'constructor' }, restored],
 			[{ messageKey: 'toString' }, restored],
-			[{ messageKey: 'unknown.recovery', bannerCopy: 'Source English recovery fallback.' }, 'Source English recovery fallback.'],
+			[{ messageKey: 'unknown.recovery', bannerCopy: 'Source English recovery fallback.' }, restored],
 			[{ messageKey: 'realtime.restored', bannerCopy: 'Unused source fallback.' }, known]
 		];
 		for (const [index, [notice, text]] of recoveries.entries()) {

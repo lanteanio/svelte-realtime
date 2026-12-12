@@ -35,7 +35,7 @@
 				Object.hasOwn(value.messageParams || {}, key) ? String(value.messageParams[key]) : match
 			);
 		}
-		return value.bannerCopy || catalog[fallbackKey];
+		return catalog[fallbackKey];
 	}
 
 	let unavailable = false;
@@ -47,7 +47,7 @@
 		});
 		observer.observe(statusRegion, { childList: true, characterData: true, subtree: true });
 		window.degradationHarness = {
-			degraded(mitigation = { messageKey: 'realtime.unavailable', messageParams: { service: 'Redis' }, bannerCopy: 'Updates paused.', retryAfterMs: 60000 }) {
+			degraded(mitigation = { messageKey: 'realtime.unavailable', messageParams: { service: 'Redis' }, retryAfterMs: 60000 }) {
 				const transition = !unavailable;
 				notice = mitigation;
 				unavailable = true;
@@ -58,7 +58,7 @@
 				}
 				if (transition) announcementText = translate(notice, locale);
 			},
-			recovered(recovery = { messageKey: 'realtime.restored', bannerCopy: 'Updates restored.' }) {
+			recovered(recovery = { messageKey: 'realtime.restored' }) {
 				const transition = unavailable;
 				notice = recovery;
 				unavailable = false;
