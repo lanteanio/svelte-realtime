@@ -3578,18 +3578,20 @@ Two frame markers join `0x00` (binary RPC) and `0x7B` (JSON RPC) on the existing
 ## Rooms
 
 Bundle data, presence, cursors, and scoped actions into a single declaration. In room and multiplayer actions, `ctx.publish(event, data)` sends to the current room. Use `RoomActionContext` from `svelte-realtime/server` when typing an action separately.
-<!-- doc-code: ambient names="LiveError" -->
 ```js
 // src/live/collab.js
-import { live } from 'svelte-realtime/server';
+import { live, LiveError } from 'svelte-realtime/server';
 export const board = live.room({
   topic: (ctx, boardId) => 'board:' + boardId,
   topicArgs: 1,
   init: async (ctx, boardId) => db.cards.forBoard(boardId),
   presence: (ctx) => ({ name: ctx.user.name, avatar: ctx.user.avatar }),
   cursors: true,
-  guard: async (ctx) => {
+  guard: async (ctx, boardId) => {
     if (!ctx.user) throw new LiveError('UNAUTHENTICATED');
+    if (!await db.members.has(boardId, ctx.user.id)) {
+      throw new LiveError('FORBIDDEN', 'You are not a member of this board');
+    }
   },
   actions: {
     addCard: async (ctx, boardId, title) => {
@@ -3602,6 +3604,12 @@ export const board = live.room({
 ```
 
 Whenever a room or multiplayer declaration includes `actions`, set `topicArgs` to the number of room arguments, excluding `ctx` and action payloads. Here only `boardId` identifies the room, so the count is one. Use zero for a fixed room. Room actions may not be named `data`, `presence`, `cursors`, `owner` or `rooms`, whether or not the corresponding surface is enabled. `live.room()` throws at declaration for these names; rename a conflicting action.
+
+`guard(ctx, ...roomArgs)` checks access to the data stream, sub-streams and
+actions. On action calls the payload follows the room arguments, so
+`addCard` passes `(ctx, boardId, title)` to the guard. This example uses
+only the first two parameters. Replace `db.members.has` with your membership
+lookup using the authenticated user's ID.
 
 The generated client exposes the streams and actions declared on the room. When you define the room in TypeScript, the client also infers action parameters and return types. Pass the topic arguments (here, `boardId`) before the action payload.
 

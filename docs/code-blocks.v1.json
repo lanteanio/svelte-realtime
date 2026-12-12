@@ -1711,13 +1711,13 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "280ce173fd85fa0ebe23444b60ce36c5f4fc0ddf0d19cfdc819a412dc40c45f8",
+			"fingerprint": "a9e242176a648fe753754d2ac12e11ad9b62fde7ba68c6d59a9adb30074f1882",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Rooms",
 			"classification": "syntax",
 			"channel": "acorn",
-			"reason": "not runnable: ambient-identifiers LiveError"
+			"reason": "not runnable: ambient-identifiers db"
 		},
 		{
 			"document": "README.md",
