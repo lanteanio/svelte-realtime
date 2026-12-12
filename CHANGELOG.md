@@ -119,7 +119,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Built-in `piiRedact` now preserves dates and boxed scalars and sends the origin and path of HTTP(S) URL objects. It skips functions and custom `toJSON` methods. Use a custom projection for formatted values or sensitive paths. Field maps must have a plain or null prototype and can still be updated after declaration.
 - Aggregate and derived observers receive a matching release when a registry change rolls back a duplicate subscription. Observer hook failures emit `stream.observer.failed`.
 - Production builds can omit Svelte store tracking in applications that only call RPCs. Reading a connection store still enables reactive updates.
-- Vite keeps the offline queue when a namespace re-export or a template literal import supplies the client configuration.
+- Vite keeps the offline queue when a namespace re-export, template literal import or dynamic import in Svelte markup supplies the client configuration.
 - On supported Svelte 5 runtimes, reading a detached `$derived` no longer keeps Realtime subscriptions open. This also covers combinations with ordinary Svelte stores and multiplayer roster views.
 - Stable error IDs now include a clickable HTTPS link to the relevant guidance in build logs and RPC errors.
 - Vite reloads keep a replacement hooks module's cleanup separate from the retiring module. With the Realtime plugin and adapter `0.6.0-next.99` or later, failed or superseded hooks release their pending resources at a later drain or server close.

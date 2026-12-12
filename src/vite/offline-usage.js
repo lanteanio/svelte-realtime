@@ -64,6 +64,8 @@ function _knownOptions(node) {
  * @param {string} [markup] Svelte markup, where a script binding may be read
  */
 function _uncertainConfigure(code, file, markup) {
+	// Markup expressions can load their own client without a script binding.
+	if (markup?.includes(CLIENT_PACKAGE) && /\b(?:import|require)\s*(?:\(|\/[/*])/.test(markup)) return true;
 	if (!code.includes(CLIENT_PACKAGE)) return false;
 	/** @type {any} */
 	let program;

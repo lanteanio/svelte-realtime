@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build, createServer } from 'vite';
+import { compile } from 'svelte/compiler';
 import realtime from '../src/vite.js';
 import { _projectUsesOffline, _realtimeDependents, _scannedSourcePath, _sourceUsesOffline } from '../src/vite/offline-usage.js';
 import { OFFLINE_FLAG, OFFLINE_FLAG_FILES, _writeOfflineFlag } from '../src/vite/offline-flag.js';
@@ -99,6 +100,13 @@ describe('offline configuration in source', () => {
 		"import { configure } from 'svelte-realtime/client'; configure(",
 	])('keeps the queue when configuration cannot be established: %s', (source) => {
 		expect(_projectUsesOffline(project({ 'src/lib/rt.ts': source }))).toBe(true);
+	});
+
+	it.each(['svelte', 'svx'])('keeps replay for a client import inside .%s markup', extension => {
+		const file = 'src/App.' + extension;
+		expect(_sourceUsesOffline(file, "<button onclick={async () => (await import('svelte-realtime/client')).configure(options)}>Start</button>")).toBe(true);
+		expect(_sourceUsesOffline(file, '<button onclick={async () => (await import(`svelte-realtime/client`)).configure(options)}>Start</button>')).toBe(true);
+		expect(_sourceUsesOffline(file, '<p>Use a named import from svelte-realtime/client</p>')).toBe(false);
 	});
 
 	it('keeps configuration referenced from Svelte markup or a second script', () => {
@@ -511,6 +519,31 @@ describe('resolved Vite browser builds', () => {
 		const output = await build({ ...configFor(root), build: { minify: false, write: false, target: 'esnext' } });
 		expect([output].flat().flatMap(result => result.output)
 			.some(chunk => chunk.type === 'chunk' && includesQueue(chunk.code))).toBe(true);
+	});
+
+	it.each([
+		['inline import', "<button onclick={async () => (await import('svelte-realtime/client')).configure({ url: '/handler-test', get offline() { return { maxQueue: 10 }; } })}>Start</button>", true],
+		['known options', "<script>import { configure } from 'svelte-realtime/client'; function start() { configure({ url: '/handler-test' }); }</script><button onclick={start}>Start</button>", false]
+	])('builds a Svelte event handler with replay only when needed (%s)', async (_form, component, expected) => {
+		const root = mkdtempSync(join(repo, 'test', '.offline-app-'));
+		roots.push(root);
+		write(root, {
+			'package.json': appManifest(),
+			'index.html': '<script type="module" src="/src/main.js"></script>',
+			'src/main.js': "import { mount } from 'svelte'; import App from './App.svelte'; mount(App, { target: document.body });",
+			'src/App.svelte': component
+		});
+		const config = configFor(root);
+		config.plugins.push({
+			name: 'compile-component',
+			transform(source, id) {
+				if (id.endsWith('.svelte')) return compile(source, { filename: id, generate: 'client' }).js;
+			}
+		});
+		const output = await build({ ...config, build: { minify: false, write: false, target: 'esnext' } });
+		const chunks = [output].flat().flatMap(result => result.output).filter(item => item.type === 'chunk');
+		expect(chunks.some(chunk => chunk.code.includes('/handler-test'))).toBe(true);
+		expect(chunks.some(chunk => includesQueue(chunk.code))).toBe(expected);
 	});
 
 	it.each(['Vite 8 input', 'secondary HTML', 'late config hook'])('retains the queue for a configured browser entry (%s)', async (form) => {
