@@ -338,6 +338,7 @@ describe('when the client leaves the queue out', () => {
 		mkdirSync(join(root, 'node_modules/@sveltejs'), { recursive: true });
 		symlinkSync(kitPath, join(root, 'node_modules/@sveltejs/kit'), 'junction');
 		const kit = {
+			adapter: { name: 'adapter-uws' },
 			outDir: join(root, '.svelte-kit'),
 			files: {
 				src: join(root, 'src'),
