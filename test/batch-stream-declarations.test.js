@@ -22,6 +22,28 @@ import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
+describe.each([
+	['stream', merge => live.stream('rows', async () => [], { merge }), 'crud'],
+	['channel', merge => live.channel('rows', { merge }), 'set'],
+	['derived', merge => live.derived(['rows'], () => [], { merge }), 'set'],
+	['dynamic derived', merge => live.derived(() => ['rows'], () => [], { merge }), 'set'],
+	['room', merge => live.room({ topic: () => 'rows', init: async () => [], merge }).__dataStream, 'crud'],
+	['multiplayer', merge => live.multiplayer({ topic: () => 'rows', merge }).__dataStream, 'crud']
+])('%s merge declaration', (_name, declare, fallback) => {
+	it('refuses typos and non-strategies with the supported names', () => {
+		for (const invalid of ['crdu', 'lates', '', false, null, {}, Symbol()]) {
+			expect(() => declare(invalid)).toThrow(/merge.*crud.*latest.*set.*presence.*cursor/);
+		}
+	});
+
+	it('preserves the default and every supported strategy', () => {
+		expect(declare(undefined).__streamOptions.merge).toBe(fallback);
+		for (const merge of ['crud', 'latest', 'set', 'presence', 'cursor']) {
+			expect(declare(merge).__streamOptions.merge).toBe(merge);
+		}
+	});
+});
+
 let seq = 0;
 
 function resetAll() {

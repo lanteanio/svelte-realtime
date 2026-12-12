@@ -1,6 +1,7 @@
 // @ts-check
 import { UNSEQUENCED } from './publish-helpers.js';
 import { live } from '../server.js';
+import { _assertMergeStrategy } from './stream-declaration.js';
 import { _getIdentityKey } from './identity.js';
 import { _clusterPresenceMerge, _trackCursorPublisher } from './presence.js';
 import { _presenceRef } from './state.js';
@@ -184,6 +185,8 @@ export const _multiplayerRegister = function multiplayer(config) {
 	// actions are byte-identical to a room. The codegen and the dev-direct
 	// loader dispatch on __isRoom for the sub-streams; the __isMultiplayer
 	// marker only adds the collaborative client surface.
+	const { merge = 'crud' } = config;
+	_assertMergeStrategy(merge, 'live.multiplayer');
 	const roomExport = live.room({
 		topic: topicFn,
 		init: config.init ? config.init : async () => [],
@@ -192,7 +195,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 		guard: config.guard,
 		onJoin: config.onJoin,
 		onLeave: config.onLeave,
-		merge: config.merge,
+		merge,
 		key: config.key,
 		actions: config.actions,
 		topicArgs: config.topicArgs,

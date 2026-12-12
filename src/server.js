@@ -84,7 +84,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './server/rate-limit.js';
-import { _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishApplicationEvent, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
@@ -1914,7 +1914,8 @@ live.stream = function stream(topic, initFn, options) {
 			throw new Error(`[svelte-realtime] live.stream topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
 	}
-	const { replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
+	const { merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
+	_assertMergeStrategy(merge, 'live.stream');
 	_validateRouteConcurrent(perRouteConcurrent, 'live.stream');
 	if (coalesceBy !== undefined && typeof coalesceBy !== 'function') {
 		throw new Error('[svelte-realtime] live.stream coalesceBy must be a function (data) => key');
@@ -2030,7 +2031,7 @@ live.stream = function stream(topic, initFn, options) {
 	// `key` only applies to `crud`. `set` and `latest` ignore it; `presence`
 	// and `cursor` use a fixed `'key'` field on the data shape. Stamping a
 	// default key on those just leaks dead bytes onto every subscribe response.
-	const merged = { merge: 'crud', ...rest };
+	const merged = { merge, ...rest };
 	if (merged.merge === 'crud' && merged.key === undefined) merged.key = 'id';
 	if (merged.rowVersion !== undefined) {
 		if (typeof merged.rowVersion !== 'string' || merged.rowVersion.length === 0) {
@@ -2241,7 +2242,8 @@ live.channel = function channel(topic, options) {
 			throw new Error(`[svelte-realtime] live.channel topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
 	}
-	const merge = options?.merge || 'set';
+	const { merge = 'set' } = options || {};
+	_assertMergeStrategy(merge, 'live.channel');
 	/** @type {any} */
 	const merged = { merge };
 	if (options?.key !== undefined) merged.key = options.key;

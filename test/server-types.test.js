@@ -9,6 +9,22 @@ import { configureForget, introspect, live, type SmoothConfig, type TenantConfig
 import { LiveError, type ErrorMetadata } from '../src/server.js';
 import { RpcError } from '../src/client.js';
 import type { SmoothCluster, SmoothClusterHandlers, SmoothOwnershipLease } from '../src/server.js';
+const roomOptions = { topic: () => 'rows', init: async () => [] };
+live.room({ ...roomOptions, merge: 'crud' });
+live.multiplayer({ ...roomOptions, merge: 'latest' });
+// @ts-expect-error unknown room strategy
+live.room({ ...roomOptions, merge: 'crdu' });
+// @ts-expect-error unknown multiplayer strategy
+live.multiplayer({ ...roomOptions, merge: 'crdu' });
+// @ts-expect-error unknown static derived strategy
+live.derived(['rows'], () => [], { merge: 'lates' });
+// @ts-expect-error unknown dynamic derived strategy
+live.derived(() => ['rows'], () => [], { merge: 'lates' });
+// @ts-expect-error unknown channel strategy
+live.channel('rows', { merge: 'lates' });
+// @ts-expect-error unknown stream strategy
+live.stream('rows', async () => [], { merge: 'crdu' });
+
 declare const coordinator: SmoothCluster;
 declare const handlers: SmoothClusterHandlers;
 const lease: SmoothOwnershipLease = { epoch: '9007199254740993', leaseMs: 10000 };

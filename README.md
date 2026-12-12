@@ -297,7 +297,7 @@ For per-player state, import `getIdentityKey` from `svelte-realtime/server`. `ge
 
 ## Merge strategies
 
-The `merge` option on `live.stream()` controls how live pub/sub events are applied to the store.
+The `merge` option on `live.stream()` controls how live pub/sub events are applied to the store. Streams, rooms, multiplayer rooms, derived streams and channels reject unknown merge strategies at declaration. Choose `crud`, `latest`, `set`, `presence` or `cursor`.
 
 ### crud (default)
 

@@ -17,7 +17,7 @@ import { _registerEnumGate, _filterEnumSnapshot } from './rooms-gate.js';
 import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
 import { _withReplayTopic } from './replay-routing.js';
 import { _bindAlarmCtx } from './alarm.js';
-import { _assertRpcWrapperTarget, _assertStreamLoaderTransport } from './stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport } from './stream-declaration.js';
 
 // Reserve optional surfaces too, so enabling one cannot change an action's meaning.
 const _NAMESPACE_MEMBERS = new Set(['data', 'presence', 'cursors', 'owner', 'rooms']);
@@ -79,6 +79,7 @@ export const _roomRegister = function room(config) {
 		onOwnerChange,
 		alarm: alarmCfg
 	} = config;
+	_assertMergeStrategy(mergeMode, 'live.room');
 
 	if (actions) {
 		for (const action of Object.keys(actions)) {

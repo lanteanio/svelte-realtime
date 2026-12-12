@@ -9,7 +9,7 @@ import { _awaitAggregateGeneration } from './aggregate-generation.js';
 import { _setResponseFence } from './response-fence.js';
 import { _declareReplayTopic } from './replay-routing.js';
 import { UNSEQUENCED } from './publish-helpers.js';
-import { _assertStreamLoaderTransport } from './stream-declaration.js';
+import { _assertMergeStrategy, _assertStreamLoaderTransport } from './stream-declaration.js';
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 
 // Seam: the flag cell/watcher, window-spec validator, and scoped-loader
@@ -199,8 +199,9 @@ export const _derivedRegister = function derived(sources, fn, options) {
 	if (_hasNestedStream(fn)) throw _nestedStreamError('live.derived()');
 	_assertStreamLoaderTransport('live.derived() loader', fn);
 	const scopedChecks = typeof fn === 'function' ? _leadingScopedLoaderChecks(fn, 'live.derived()') : [];
+	const { merge = 'set' } = options || {};
+	_assertMergeStrategy(merge, 'live.derived');
 	const baseTopic = /** @type {any} */ (fn).__derivedTopic || ('__derived:' + (_derivedIdCounter++));
-	const merge = options?.merge || 'set';
 	const debounce = options?.debounce || 0;
 	const dynamic = typeof sources === 'function';
 	if (options?.scopeKey !== undefined && typeof options.scopeKey !== 'function') {

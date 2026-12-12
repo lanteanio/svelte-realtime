@@ -2,6 +2,13 @@
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { LiveError } from './live-error.js';
 
+/** @param {unknown} merge @param {string} declaration */
+export function _assertMergeStrategy(merge, declaration) {
+	if (merge !== 'crud' && merge !== 'latest' && merge !== 'set' && merge !== 'presence' && merge !== 'cursor') {
+		throw new TypeError('[svelte-realtime] ' + declaration + ' merge must be one of crud, latest, set, presence, cursor');
+	}
+}
+
 /**
  * Report whether `fn` is itself a stream/realtime primitive (including
  * object-shaped primitives such as `live.room`, `live.multiplayer`, `live.doc`,

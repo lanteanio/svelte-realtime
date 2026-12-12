@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Fix misspelled `merge` values before starting the server. Streams, channels, derived streams, rooms and multiplayer rooms now reject unknown strategies at declaration so live updates cannot silently disappear.
 - `live.rateLimit` rejects unknown options and invalid rules at declaration. Both per-handler and registry rules require positive finite numbers for `points` and `window` (milliseconds).
 - Scaffold verification now names the fixture install command when dependencies are missing.
 - The scaffolder reports unknown options and lists the supported flags before creating any files.

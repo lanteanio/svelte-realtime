@@ -2015,7 +2015,7 @@ export namespace live {
 	 */
 	function channel(
 		topic: string,
-		options?: { merge?: 'crud' | 'latest' | 'set' | 'presence' | 'cursor'; key?: string; max?: number }
+		options?: { merge?: StreamOptions['merge']; key?: string; max?: number }
 	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
 
 	/**
@@ -2034,7 +2034,7 @@ export namespace live {
 	 */
 	function channel(
 		topicFn: (ctx: LiveContext, ...args: any[]) => string,
-		options?: { merge?: 'crud' | 'latest' | 'set' | 'presence' | 'cursor'; key?: string; max?: number }
+		options?: { merge?: StreamOptions['merge']; key?: string; max?: number }
 	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
 
 	/**
@@ -3229,7 +3229,7 @@ export namespace live {
 		sources: (...args: any[]) => string[],
 		fn: T,
 		options?: {
-			merge?: string;
+			merge?: StreamOptions['merge'];
 			debounce?: number;
 			/** Called after a client successfully attaches to the resolved derived output. */
 			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
@@ -3246,7 +3246,7 @@ export namespace live {
 		sources: string[],
 		fn: T,
 		options?: {
-			merge?: string;
+			merge?: StreamOptions['merge'];
 			debounce?: number;
 			/** Called after a client successfully attaches to the derived output. */
 			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
@@ -3752,7 +3752,7 @@ export interface RoomConfig {
 	/** Called when a user leaves the room. */
 	onLeave?: (ctx: LiveContext, topic: string) => void | Promise<void>;
 	/** Merge strategy for the data stream. @default 'crud' */
-	merge?: string;
+	merge?: StreamOptions['merge'];
 	/** Key field for the data stream. @default 'id' */
 	key?: string;
 	/** Number of room-identifying args the topic function expects (excluding ctx). Required when topic uses rest params and actions are defined. @default topicFn.length - 1 */
@@ -3922,7 +3922,7 @@ export interface MultiplayerConfig {
 	/** Called when a user leaves. */
 	onLeave?: (ctx: LiveContext, topic: string) => void | Promise<void>;
 	/** Merge strategy for the data stream. @default 'crud' */
-	merge?: string;
+	merge?: StreamOptions['merge'];
 	/** Key field for the data stream. @default 'id' */
 	key?: string;
 	/** Number of room-identifying args the topic function expects (excluding ctx). */
