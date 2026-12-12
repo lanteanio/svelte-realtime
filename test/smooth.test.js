@@ -138,9 +138,10 @@ function fakeRuntime() {
 		mod: {
 			SMOOTH_TOPIC_PREFIX: '__smooth:',
 			SmoothDrainError: class SmoothDrainError extends Error {
-				constructor(cause, partial) {
+				constructor(cause, partial, failures = []) {
 					super('drain failed', { cause });
 					Object.defineProperty(this, 'partial', { value: partial });
+					this.failures = failures;
 				}
 			},
 			createSmoothAuthority: () => authority,
@@ -2146,7 +2147,9 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		expect(enqueued()).toBe(1);
 		// What the authority keeps queued after apply threw on that command.
 		rt.entities.get('u2').queue = [{ id: 1, cmd: null }];
-		rt.queueDrain({ throws: new TypeError('apply failed') });
+		const cause = new TypeError('apply failed');
+		rt.queueDrain({ throws: new rt.mod.SmoothDrainError(cause, { updates: [], acks: [], events: [], idle: false },
+			[{ key: 'u2', commandId: 1, cause }]) });
 		await vi.advanceTimersByTimeAsync(20);
 		expect(rt.entities.get('u2').queue).toEqual([]);
 		sc.emit.command(WT, 'u2', 'B', [{ id: 2, cmd: { dx: 1 } }]);

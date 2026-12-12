@@ -2,9 +2,9 @@
 import * as adapter from 'svelte-adapter-uws/platform-contract';
 
 const { definePlatformContract, assertPlatformContract, TEST_PLATFORM_CONTRACT, INVALID_PLATFORM_CONTRACT } = adapter;
-const ADAPTER_GUIDANCE = 'Use svelte-adapter-uws >= 0.6.0-next.97 or supply an explicit platformContract for the alternate adapter.';
+const ADAPTER_GUIDANCE = 'Use svelte-adapter-uws >= 0.6.0-next.99 or supply an explicit platformContract for the alternate adapter.';
 function unsupportedAdapter() {
-	return Object.assign(new TypeError('svelte-realtime requires svelte-adapter-uws >= 0.6.0-next.97 for platform contract validation.'), {
+	return Object.assign(new TypeError('svelte-realtime requires svelte-adapter-uws >= 0.6.0-next.99 for platform contract validation.'), {
 		code: 'PLATFORM_ACTIVATION_FAILED'
 	});
 }

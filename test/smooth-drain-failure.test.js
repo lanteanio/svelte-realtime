@@ -135,8 +135,7 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		expect(errors[0].error).toBeInstanceOf(smooth.SmoothDrainError);
 		expect(errors[0].error.cause).toBeInstanceOf(TypeError);
 
-		tick();
-		await until(() => later.acks().length === 1, 'acknowledgement for the entity the failed drain did not reach');
+		await until(() => later.acks().length === 1, 'acknowledgement for the later entity in the same drain');
 		expect(later.acks()[0]).toMatchObject({ id: 1, state: { x: 3 } });
 		tick();
 		await until(() => room.updates(later, first.you).some(s => s.x === 1), 'the committed update reaching an observer');
@@ -233,10 +232,8 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		await room.command(first, [{ id: 1, cmd: null }]);
 		await room.command(second, [{ id: 1, cmd: null }]);
 		tick();
-		// An authority that drains past a failure names both entities in one error;
-		// one that stops at the first failure fails the second on the next tick.
-		const named = Array.isArray(errors[0]?.failures) && errors[0].failures.length === 2;
-		if (!named) tick();
+		expect(errors).toHaveLength(1);
+		expect(errors[0].failures.map(failure => failure.key).sort()).toEqual([first.you, second.you].sort());
 		for (const peer of [first, second]) {
 			expect(room.record().authority.get(peer.you).queue).toEqual([]);
 			expect(room.record().drainHolds.has(peer.you)).toBe(true);
@@ -429,7 +426,7 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		expect(room.record().authority.get(entity.you).state).toEqual({ x: 12 });
 	});
 
-	it('identifies a failing server entity through the catalog walk when apply has never run', async () => {
+	it('identifies a failing server entity on missing input before any commands', async () => {
 		const errors = [];
 		onError((path, error) => errors.push(error));
 		let spawned = false;
@@ -449,9 +446,9 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		});
 		await room.join();
 		tick(); // onTick spawns npc:good and npc:bad; apply has never run
-		expect(room.record().applySeen.ctx).toBeNull();
 		tick(); // npc:good coasts to x=1; npc:bad's onMissing throws
 		expect(errors).toHaveLength(1);
+		expect(errors[0].failures).toMatchObject([{ key: 'npc:bad', commandId: null }]);
 		expect(room.record().drainHolds.has('npc:bad')).toBe(true);
 		expect(room.record().drainHolds.has('npc:good')).toBe(false);
 		expect(room.record().authority.get('npc:good').state).toEqual({ x: 1 });

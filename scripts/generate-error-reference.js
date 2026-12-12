@@ -269,7 +269,7 @@ export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, invento
 		'## Worker activation',
 		'',
 		'- `INVALID_PLATFORM_CONTRACT` stops `realtime()` construction. Correct the worker-level declarations in `platformContract`, including publish, send and the authorization methods your configuration uses.',
-		'- `PLATFORM_ACTIVATION_FAILED` stops startup. Install a supported `svelte-adapter-uws` version starting at `0.6.0-next.97`. For an alternate adapter, implement the listed members or supply an accurate [platform contract](../README.md#adapter-startup-checks). Restart the worker after correcting the mismatch.',
+		'- `PLATFORM_ACTIVATION_FAILED` stops startup. Install a supported `svelte-adapter-uws` version starting at `0.6.0-next.99`. For an alternate adapter, implement the listed members or supply an accurate [platform contract](../README.md#adapter-startup-checks). Restart the worker after correcting the mismatch.',
 		'',
 		'<a id="stable-ids"></a>',
 		'## Stable IDs',

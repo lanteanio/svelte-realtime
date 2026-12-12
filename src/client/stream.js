@@ -2,16 +2,6 @@
 import * as _adapterClient from 'svelte-adapter-uws/client';
 import { MAX_RPC_BATCH_CALLS, STREAM_BATCH_BYTES } from '../shared/rpc-limits.js';
 import { isValidSourceGapNotice } from '../shared/source-gap.js';
-// Source-gap notices are optional above the adapter floor.
-function _getSourceGapCapability() {
-	// A direct property read becomes a named import in Vite, even behind
-	// the presence check. Older adapters omit this optional export.
-	/** @param {{ features?: { sourceGap?: boolean } }} client */
-	const supportsGaps = client => client.features?.sourceGap === true;
-	return 'features' in _adapterClient && supportsGaps(_adapterClient);
-}
-
-const _marksSourceGaps = /* @__PURE__ */ _getSourceGapCapability();
 const _NO_OPTIMISTIC_KEY = /* @__PURE__ */ Symbol('no optimistic key');
 
 // The adapter sends the wire unsubscribe when its final local subscription
@@ -2334,7 +2324,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// or apply it as a live event. Only an unseen source-gap notice
 				// on an incremental resume still triggers a fresh snapshot,
 				// since it may have landed while this stream was detached.
-				if (isValidSourceGapNotice(envelope, topic, _marksSourceGaps)) {
+				if (isValidSourceGapNotice(envelope, topic)) {
 					if (envelope !== _lastSourceGap) {
 						_lastSourceGap = envelope;
 						if (!skipCachedSourceGap) _onGapMarker(envelope);
@@ -2345,7 +2335,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				return;
 			}
 			if (!envelope) return;
-			if (isValidSourceGapNotice(envelope, topic, _marksSourceGaps)) {
+			if (isValidSourceGapNotice(envelope, topic)) {
 				_lastSourceGap = envelope;
 				_onGapMarker(envelope);
 				return;

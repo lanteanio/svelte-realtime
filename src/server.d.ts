@@ -6683,7 +6683,7 @@ export interface RealtimeConfig {
 	 * non-boolean answer or a timeout closes it with 1011. RPC, upload and
 	 * protocol responses are not shown; their guards already ran.
 	 *
-	 * Requires svelte-adapter-uws 0.6.0-next.97 or newer: `init` throws when
+	 * Requires svelte-adapter-uws 0.6.0-next.99 or newer: `init` throws when
 	 * the adapter has no `platform.authorizeDelivery`. Export `init` or `open`
 	 * from the same call; a connection the policy cannot be installed for is closed with
 	 * 1011. One policy per worker: the hooks the adapter runs decide. Another

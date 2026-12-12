@@ -46,6 +46,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Use `svelte-adapter-uws` 0.6.0-next.99 or later for source-gap notices, caller-numbered replay, smooth drain failures and shared state during development reloads.
+
 - Release workflow validation checks the operations in order and allows display labels to change.
 
 - Short link checks can read the docs site redirect map directly. Package tests exercise hook examples, alarm handling, metrics and upload frames independently of Markdown layout.

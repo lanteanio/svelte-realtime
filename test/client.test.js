@@ -12613,7 +12613,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		});
 	});
 
-	it('requires sourceGap: true when the adapter exposes features.sourceGap, preserving cursors and ordinary delivery', async () => {
+	it('requires the adapter sourceGap mark, preserving cursors and ordinary delivery', async () => {
 		const mod = await import('../src/client.js');
 		const allRequests = () => sendQueuedFn.mock.calls.flatMap(([f]) => (Array.isArray(f?.batch) ? f.batch : (f?.rpc ? [f] : [])));
 		const crud = await open(mod.__stream, 'sg/crud', { merge: 'crud', key: 'id' }, { topic: 'sg-topic', key: 'id', data: [{ id: 1 }], seq: 10, version: 'v10' });

@@ -433,11 +433,8 @@ describe('relay gap markers', () => {
 		}
 	});
 
-	it('rejects control, typed, id-bearing, non-numeric metadata, epoch, and binary 0x03 frames when adapter exposes features.sourceGap', async () => {
-		if (process.env.REQUIRE_SOURCE_GAP_CAPABILITY === '1') {
-			expect(adapter.features?.sourceGap).toBe(true);
-		}
-		if (adapter.features?.sourceGap !== true) return;
+	it('rejects control, typed, id-bearing, non-numeric metadata, epoch, and binary 0x03 frames', async () => {
+		expect(adapter.features.sourceGap).toBe(true);
 		const { ws, off, value } = await loadedStream();
 		const setStore = client.__stream('flag/raw', { merge: 'set' });
 		let setVal;

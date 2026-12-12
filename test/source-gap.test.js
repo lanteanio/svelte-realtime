@@ -36,27 +36,27 @@ describe('external source gap signal', () => {
 	});
 
 	it('validates canonical source-gap notices and rejects malformed, sequenced, typed, or mismatched frames', () => {
-		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' } }, 'items')).toBe(true);
-		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg', reason: 'reconnect' }, j: 0 }, 'items')).toBe(true);
-		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, j: 60000, sourceGap: true }, 'items', true)).toBe(true);
+		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, sourceGap: true }, 'items')).toBe(true);
+		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg', reason: 'reconnect' }, j: 0, sourceGap: true }, 'items')).toBe(true);
+		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, j: 60000, sourceGap: true }, 'items')).toBe(true);
 
 		// Null-prototype envelopes and payloads remain valid.
 		const nullData = Object.assign(Object.create(null), { source: 'pg', reason: 'reconnect' });
 		const nullEnv = Object.assign(Object.create(null), { topic: 'items', event: '__realtime.gap', data: nullData });
-		expect(isValidSourceGapNotice(nullEnv, 'items')).toBe(true);
+		expect(isValidSourceGapNotice(nullEnv, 'items')).toBe(false);
 		nullEnv.sourceGap = true;
-		expect(isValidSourceGapNotice(nullEnv, 'items', true)).toBe(true);
+		expect(isValidSourceGapNotice(nullEnv, 'items')).toBe(true);
 
-		// Missing or non-boolean-true adapter mark when required.
-		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' } }, 'items', true)).toBe(false);
-		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, sourceGap: false }, 'items', true)).toBe(false);
-		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, sourceGap: 1 }, 'items', true)).toBe(false);
+		// Missing or non-boolean-true adapter mark on the supplied envelope.
+		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' } }, 'items')).toBe(false);
+		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, sourceGap: false }, 'items')).toBe(false);
+		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, sourceGap: 1 }, 'items')).toBe(false);
 
 		// Custom-prototype envelopes and payloads (inherited mark, source, or forbidden keys) are rejected.
 		const protoMark = Object.assign(Object.create({ sourceGap: true }), { topic: 'items', event: '__realtime.gap', data: { source: 'pg' } });
-		expect(isValidSourceGapNotice(protoMark, 'items', true)).toBe(false);
+		expect(isValidSourceGapNotice(protoMark, 'items')).toBe(false);
 		const protoSource = Object.create({ source: 'pg' });
-		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: protoSource }, 'items')).toBe(false);
+		expect(isValidSourceGapNotice({ topic: 'items', event: '__realtime.gap', data: protoSource, sourceGap: true }, 'items')).toBe(false);
 		const protoForbidden = Object.assign(Object.create({ type: 'ctrl', seq: 1, id: 'm1', epoch: 1 }), {
 			topic: 'items', event: '__realtime.gap', data: { source: 'pg' }
 		});
@@ -89,9 +89,9 @@ describe('external source gap signal', () => {
 			[{ topic: 'items', event: '__realtime.gap', data: { source: 'pg' }, j: '100' }, 'items']
 		];
 		for (const [env, topic] of rejected) {
-			expect(isValidSourceGapNotice(env, topic, false), JSON.stringify(env)).toBe(false);
+			expect(isValidSourceGapNotice(env, topic), JSON.stringify(env)).toBe(false);
 			const marked = env && typeof env === 'object' && !Array.isArray(env) ? { ...env, sourceGap: true } : env;
-			expect(isValidSourceGapNotice(marked, topic, true), JSON.stringify(env)).toBe(false);
+			expect(isValidSourceGapNotice(marked, topic), JSON.stringify(env)).toBe(false);
 		}
 	});
 });

@@ -507,7 +507,7 @@ function _requireCapability(platform) {
 	if (!hasPlatformCapability(platform, 'authorizeDelivery')) {
 		throw new Error(
 			'[svelte-realtime] realtime({ authorizeDelivery }): the installed svelte-adapter-uws has no platform.authorizeDelivery. ' +
-			'Upgrade svelte-adapter-uws to 0.6.0-next.97 or newer, or remove authorizeDelivery.'
+			'Upgrade svelte-adapter-uws to 0.6.0-next.99 or newer, or remove authorizeDelivery.'
 		);
 	}
 }

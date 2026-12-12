@@ -775,7 +775,6 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 	if (rec && rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 	if (rec === undefined) {
 		if (cfg.maxCommandsPerTick !== undefined) _requireSmoothBudget(rt);
-		const applySeen = { ctx: null, command: undefined, hasCommand: false, wrappedCtx: null };
 		const stampEventEntity = Boolean(cfg.interest && cfg.interest.cells);
 		// Encode at the client edge, after wire.state.pack. A broken optional
 		// encoder must leave the regular representation usable for this frame.
@@ -804,10 +803,8 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			name,
 			views: new WeakMap(),
 			wireTopic: rt.SMOOTH_TOPIC_PREFIX + name,
-			// The context and command the authority last passed to apply (see _smoothFailedEntity).
-			applySeen,
 			authority: rt.createSmoothAuthority({
-				apply: _smoothRecordingApply(cfg.apply, applySeen, stampEventEntity),
+				apply: _smoothApply(cfg.apply, stampEventEntity),
 				onMissing: cfg.onMissing,
 				queueCap: cfg.queueCap,
 				maxCommandsPerTick: cfg.maxCommandsPerTick
@@ -3668,12 +3665,8 @@ function _smoothAcquire(rec, cluster, restoring = false) {
 				// A reacquisition starts with no queued commands or state from the old
 				// tenure. Reconnecting clients rebind from the persisted snapshot.
 				if (rec.ownerEpoch !== null) {
-					rec.applySeen.ctx = null;
-					rec.applySeen.command = undefined;
-					rec.applySeen.hasCommand = false;
-					rec.applySeen.wrappedCtx = null;
 					rec.drainHolds = null;
-					rec.authority = rec.runtime.createSmoothAuthority({ apply: _smoothRecordingApply(rec.cfg.apply, rec.applySeen, Boolean(rec.cells)), onMissing: rec.cfg.onMissing,
+					rec.authority = rec.runtime.createSmoothAuthority({ apply: _smoothApply(rec.cfg.apply, Boolean(rec.cells)), onMissing: rec.cfg.onMissing,
 						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
 					if (rec.closeMembers) {
 						for (const [ws, member] of rec.closeMembers) {
@@ -3845,8 +3838,6 @@ function _smoothTick(rec, startedAt) {
 	// can publish mid-drain, and subscribers observe each tick atomically -
 	// every update and acknowledgement below reflects the same drained state.
 	const stashed = rec.drainHolds !== null && _smoothPrepareHolds(rec);
-	rec.applySeen.command = undefined;
-	rec.applySeen.hasCommand = false;
 	let drained;
 	try {
 		// Only the world hook edits updates and acknowledgements in place.
@@ -4237,21 +4228,16 @@ const _SMOOTH_DEFAULT_QUEUE_CAP = 1024;
 /** Per declaration, count failures suppressed since the previous report. */
 let _smoothFailureReports = new WeakMap();
 
-/**
- * The application's `apply`, recording the context object and command the
- * authority passes. The authority updates that context object's `key` at the
- * start of every entity in `drain()`, so after a failed drain it names the
- * entity whose callback threw, and `command` names the exact command `apply`
- * was running when it threw.
- * @param {Function} apply @param {{ ctx: any, command: any, hasCommand: boolean }} seen
+/** Stamp predicted events with their entity only for spatial filtering.
+ * @param {Function} apply @param {boolean} stampEntity
  */
-function _smoothRecordingApply(apply, seen, stampEntity = false) {
+function _smoothApply(apply, stampEntity) {
+	if (!stampEntity) return apply;
+	/** @type {any} */
+	let wrappedCtx;
 	return (state, command, ctx) => {
-		seen.ctx = ctx;
-		seen.command = command;
-		seen.hasCommand = true;
-		if (stampEntity && ctx && typeof ctx.emitEvent === 'function' && seen.wrappedCtx !== ctx) {
-			seen.wrappedCtx = ctx;
+		if (ctx && typeof ctx.emitEvent === 'function' && wrappedCtx !== ctx) {
+			wrappedCtx = ctx;
 			const rawEmit = ctx.emitEvent;
 			ctx.emitEvent = (type, data, opts) => {
 				const stamped = opts !== null && typeof opts === 'object'
@@ -4286,7 +4272,7 @@ function _smoothTickFailed(rec, cluster, epoch, err) {
 	};
 	// Read the authority before publishing: the world hook and the ghost
 	// cleanup below may change it.
-	const failed = _smoothFailedEntities(rec, drained, err);
+	const failed = partial === null ? [] : _smoothFailedEntities(err);
 	for (const f of failed) _smoothEvictFailed(rec, f.key, f.phase, f.commandId);
 	try {
 		_smoothPublishTick(rec, cluster, epoch, drained);
@@ -4297,15 +4283,11 @@ function _smoothTickFailed(rec, cluster, epoch, err) {
 }
 
 /**
- * Every entity whose callback threw in one drain. An authority that keeps
- * draining past a failure names each failed entity and command in
- * `err.failures`; without that list, the single failed entity is inferred.
- * @param {any} rec
- * @param {{ updates: any[], acks: any[] }} drained
+ * The authority identifies every failed command, injection or missing input.
  * @param {unknown} err
  * @returns {Array<{ key: string, phase: 'command' | 'onMissing' | 'injection', commandId: number | null }>}
  */
-function _smoothFailedEntities(rec, drained, err) {
+function _smoothFailedEntities(err) {
 	let failures = null;
 	try {
 		const list = err !== null && typeof err === 'object' ? /** @type {any} */ (err).failures : undefined;
@@ -4323,54 +4305,7 @@ function _smoothFailedEntities(rec, drained, err) {
 		}
 		if (out.length > 0) return out;
 	}
-	const one = _smoothFailedEntity(rec, drained);
-	return one === null ? [] : [{ key: one.key, phase: one.phase, commandId: null }];
-}
-
-/**
- * The entity whose callback threw, and which of its work failed. The context
- * the authority passed to `apply` names the entity it was working on. When
- * `apply` has not run yet (only `onMissing` could have thrown) or when the
- * recorded key no longer holds uncommitted work, fall through to walking
- * `authority.catalog()` for the first entity still holding work that produced
- * no output.
- * @param {any} rec
- * @param {{ updates: any[], acks: any[] }} drained
- * @returns {{ key: string, phase: 'command' | 'onMissing' | 'injection' } | null}
- */
-function _smoothFailedEntity(rec, drained) {
-	const touched = new Set();
-	for (let i = 0; i < drained.updates.length; i++) touched.add(drained.updates[i].key);
-	for (let i = 0; i < drained.acks.length; i++) touched.add(drained.acks[i].key);
-	const seen = rec.applySeen.ctx;
-	if (seen !== null) {
-		const key = seen.key;
-		const phase = typeof key === 'string' ? _smoothFailedPhase(rec, key, touched) : null;
-		if (phase !== null) return { key, phase };
-	}
-	for (const { key } of rec.authority.catalog()) {
-		const phase = _smoothFailedPhase(rec, key, touched);
-		if (phase !== null) return { key, phase };
-	}
-	return null;
-}
-
-/**
- * Which work of `key` the failed drain left behind: queued commands that
- * produced no acknowledgement, an onMissing step that produced no update, or
- * kept server injections (those fail after the entity's own commands were
- * committed and reported).
- * @param {any} rec @param {string} key @param {Set<string>} touched
- * @returns {'command' | 'onMissing' | 'injection' | null}
- */
-function _smoothFailedPhase(rec, key, touched) {
-	const e = rec.authority.get(key);
-	if (e === undefined) return null;
-	const queued = Array.isArray(e.queue) && e.queue.length > 0;
-	if (queued && !touched.has(key)) return 'command';
-	if (!queued && typeof rec.cfg.onMissing === 'function' && e.active === true && !touched.has(key)) return 'onMissing';
-	if (Array.isArray(e.serverQueue) && e.serverQueue.length > 0) return 'injection';
-	return null;
+	return [];
 }
 
 /**
@@ -4417,11 +4352,7 @@ function _smoothEvictFailed(rec, key, phase, commandId = null) {
 	} else {
 		let remaining = null;
 		if (Array.isArray(e.serverQueue)) {
-			const idx = typeof commandId === 'number'
-				? e.serverQueue.findIndex(c => c.id === commandId)
-				: rec.applySeen.hasCommand
-					? e.serverQueue.findIndex(c => Object.is(c.cmd, rec.applySeen.command))
-					: -1;
+			const idx = e.serverQueue.findIndex(c => c.id === commandId);
 			if (idx >= 0) {
 				e.serverQueue.splice(idx, 1);
 				if (e.serverQueue.length > 0) remaining = e.serverQueue.map(c => c.cmd);

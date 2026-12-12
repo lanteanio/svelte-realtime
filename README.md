@@ -78,7 +78,7 @@ The three ecosystem packages move together. Bump them as a group. The [CI suppor
 | --- | --- | --- | --- |
 | `0.4.x` | `0.4.x` | `0.4.x` | Legacy. |
 | `^0.5.11` | `0.5.x` | `0.5.x` | Stable. Node `>=22.0.0` required. |
-| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Prerelease 0.6 candidate. Node `>=22.0.0` required. |
+| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Minimum uWS adapter for current development. Node `>=22.0.0` required. |
 
 For the uWS prerelease, choose **one** install command. Upgrade all the ecosystem packages your app uses in one npm transaction. Separate installs can leave incompatible peers with only a warning, then fail with `ERESOLVE` on the next command.
 
@@ -133,7 +133,7 @@ The 0.6 development build supports three individually optional adapter peers. In
 
 Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new platform and plugin entry points. Run the uWS native preflight only for uWS. With multiple packages installed, TypeScript uses your `App.Platform` declaration or an explicit `adapter` field such as `adapter: 'svelte-adapter-ws'` on `Register` in `svelte-realtime/server`. With neither hint, use the common operations. These type hints do not change the build selection.
 
-`realtime().init({ platform })` checks the worker methods supplied by `svelte-adapter-uws` starting with `0.6.0-next.97`. The standard adapter needs no extra configuration. If startup reports `PLATFORM_ACTIVATION_FAILED`, check the installed adapter version and each member listed in the error.
+`realtime().init({ platform })` checks the worker methods supplied by `svelte-adapter-uws` starting with `0.6.0-next.99`. The standard adapter needs no extra configuration. If startup reports `PLATFORM_ACTIVATION_FAILED`, check the installed adapter version and each member listed in the error.
 
 For an alternate adapter, pass its declaration as `realtime({ platformContract })`. Build it with `definePlatformContract` from `svelte-adapter-uws/platform-contract`. Declare worker-level `publish` and `send`, plus `authorizeWireSubscribe` for strict subscriptions and `authorizeDelivery` when configuring delivery authorization. Realtime rejects an invalid declaration with `INVALID_PLATFORM_CONTRACT`. Setting `authorizeWireSubscribe: false` alone still selects the standard platform contract.
 
@@ -4832,7 +4832,7 @@ sourceGap(platform, topic, {
 });
 ```
 
-`source` identifies the bridge and `reason` is an optional diagnostic string. `jitterMs` spreads the reloads over a time window. The helper publishes `__realtime.gap` on the subscribed data topic with `seq: false`, so the default relay fans it out across workers. Resolve patterns to concrete topics and retry the signal when the helper returns false. Mounted streams validate the notice before discarding resume cursors and reloading authoritative state; notices received before the reload request coalesce, and a later notice supersedes an in-flight snapshot. Complete raw-frame validation (rejecting frames carrying `type`, `id`, `epoch`, non-numeric `seq`/`j`, or binary framing) activates automatically with an adapter client exposing `features.sourceGap`; older adapter clients still recover valid notices while validating all retained fields and rejecting sequenced or malformed frames. Fresh subscriptions ignore cached notices and load current state through the normal snapshot path.
+`source` identifies the bridge and `reason` is an optional diagnostic string. `jitterMs` spreads the reloads over a time window. The helper publishes `__realtime.gap` on the subscribed data topic with `seq: false`, so the default relay fans it out across workers. Resolve patterns to concrete topics and retry the signal when the helper returns false. Mounted streams validate the notice before discarding resume cursors and reloading authoritative state; notices received before the reload request coalesce, and a later notice supersedes an in-flight snapshot. The adapter checks the full wire frame before projecting the event. Only notices it marks as valid trigger recovery. Fresh subscriptions ignore cached notices and load current state through the normal snapshot path.
 
 ### Delta sync
 

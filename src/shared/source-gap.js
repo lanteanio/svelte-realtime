@@ -13,26 +13,16 @@ function isPlainObject(value) {
  * Validate whether a received topic envelope is a canonical external-source
  * gap notice.
  *
- * When `requireAdapterMark` is true (`adapterClient.features?.sourceGap === true`),
- * the adapter validated the raw JSON wire frame before dropping wire metadata
- * (`type`, `id`, non-numeric `seq`/`j`, `epoch`, binary origin) and marked
- * valid notices with `envelope.sourceGap === true`. We still verify retained
- * fields defensively.
- *
- * When `requireAdapterMark` is false (older adapter clients without
- * `features.sourceGap`), validate every field retained on the projected
- * envelope so legitimate notices continue recovering streams while sequenced
- * game/replay frames, malformed payloads, invalid jitter bounds, and system
- * topics are rejected and left on the ordinary application path.
+ * The adapter marks complete notices before projecting the wire frame.
+ * Check the mark and the retained envelope fields.
  *
  * @param {any} envelope
  * @param {string | null | undefined} expectedTopic
- * @param {boolean} [requireAdapterMark]
  * @returns {boolean}
  */
-export function isValidSourceGapNotice(envelope, expectedTopic, requireAdapterMark = false) {
+export function isValidSourceGapNotice(envelope, expectedTopic) {
 	if (!isPlainObject(envelope)) return false;
-	if (requireAdapterMark && (!Object.hasOwn(envelope, 'sourceGap') || envelope.sourceGap !== true)) return false;
+	if (!Object.hasOwn(envelope, 'sourceGap') || envelope.sourceGap !== true) return false;
 	if (!Object.hasOwn(envelope, 'event') || envelope.event !== SOURCE_GAP_EVENT) return false;
 	if (
 		Object.hasOwn(envelope, 'type') ||
