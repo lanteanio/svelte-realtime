@@ -325,18 +325,17 @@ function _smoothRecByWire(wireTopic) {
 let _smoothCellPrefix = null;
 
 /**
- * Resolve a relayed cell wire topic to its live record and cell key, or null.
+ * Resolve a relayed cell wire topic to its live record, or null.
  * The cell key follows the LAST '#' (a cell key is `<cx>,<cy>` or `all`, never
  * containing '#', while a topic name may).
  */
 function _smoothCellRecByWire(wireTopic) {
 	if (_smoothCellPrefix === null || !wireTopic.startsWith(_smoothCellPrefix)) return null;
-	const rest = wireTopic.slice(_smoothCellPrefix.length);
-	const hash = rest.lastIndexOf('#');
-	if (hash <= 0) return null;
-	const rec = _smoothTopics.get(rest.slice(0, hash));
-	if (rec === undefined || rec.cells === null) return null;
-	return { rec, cellKey: rest.slice(hash + 1) };
+	const hash = wireTopic.lastIndexOf('#');
+	if (hash <= _smoothCellPrefix.length || hash === wireTopic.length - 1) return null;
+	const rec = _smoothTopics.get(wireTopic.slice(_smoothCellPrefix.length, hash));
+	if (rec === undefined || rec.cells === null || !wireTopic.startsWith(rec.cells.prefix)) return null;
+	return rec;
 }
 
 /**
@@ -520,6 +519,26 @@ export function _purgeSmoothUser(tenantId, identity) {
 			}
 		}
 		if (rec.interest) count += rec.interest.purgeIdentity(identity);
+		if (rec.cells) {
+			const c = rec.cells;
+			const bounds = c.bounds.get(identity);
+			if (bounds !== undefined) {
+				if (bounds.ws) {
+					_lcRtt.delete(bounds.ws);
+					if (c.wsIdentity.get(bounds.ws) === identity) c.wsIdentity.delete(bounds.ws);
+				}
+				c.bounds.delete(identity);
+				count++;
+			}
+			if (c.subs.delete(identity)) count++;
+			if (c.centers.delete(identity)) count++;
+			if (c.lastPos.delete(identity)) count++;
+			if (!rec.authority || rec.authority.get(identity) === undefined) {
+				const removedCell = c.entityCell.delete(identity);
+				const removedEntry = c.entityEntry.delete(identity);
+				if (removedCell || removedEntry) count++;
+			}
+		}
 		if (rec.lagComp) {
 			const before = rec.lagComp.size;
 			rec.lagComp.remove(identity);
@@ -786,9 +805,14 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// per-subscriber server-side cull: each changed entity is published to its
 			// cell's topic via the stateless shared codec (one encode, native fan-out),
 			// and each subscriber is server-subscribed to the cell block covering its
-			// view. `entityCell` maps a key to its current cell key (for transition
-			// removes), `subs` maps a subscriber identity to its currently-subscribed
-			// cell set, `centers` holds an explicit reported center override (else the
+			// view. `intern` caches `{ cx, cy, key, topic }` descriptors in bounded slots;
+			// `entityCell` and `entityEntry` track an entity's current cell key and
+			// descriptor (for transition removes and broadphase); `subs` maps a
+			// subscriber identity to `Map<cellKey, descriptor | null>` (null for `all`);
+			// `bounds` caches each subscriber's active socket and integer want/keep
+			// bounds for O(1) zero-allocation steady-state checks; `wsIdentity` maps a
+			// socket back to its cell identity so pre-sync spectators clean up on close;
+			// `centers` holds an explicit reported center override (else the
 			// subscriber's own entity position drives its block). `all` is the reserved
 			// cell key for always-visible (null-position) entities every subscriber sees.
 			cells: cfg.interest && cfg.interest.cells
@@ -798,15 +822,21 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					position: cfg.interest.position,
 					codec: typeof rt.createCellWireCodec === 'function' ? rt.createCellWireCodec() : null,
 					prefix: (rt.CELL_TOPIC_PREFIX || '__smoothcell:') + name + '#',
+					allTopic: (rt.CELL_TOPIC_PREFIX || '__smoothcell:') + name + '#all',
+					intern: new Map(),
 					entityCell: new Map(),
+					entityEntry: new Map(),
 					subs: new Map(),
+					bounds: new Map(),
+					wsIdentity: new WeakMap(),
 					centers: new Map(),
 					// Under centerPolicy 'own-entity' the precedence at every consumption
 					// site flips: a positioned own entity beats a stored center override,
 					// so an override accepted while the connection was a spectator turns
 					// inert the moment it owns an entity (no report-time race to exploit).
 					ownFirst: cfg.interest.centerPolicy === 'own-entity',
-					range: { x: 0, y: 0, width: 0, height: 0 },
+					keepRange: { x: 0, y: 0, width: 0, height: 0 },
+					wantRange: { x: 0, y: 0, width: 0, height: 0 },
 					// A local subscriber's last-known own-entity position, maintained by
 					// the sync placement and the ack / relayed-update follow legs. The
 					// placement fallback for a node whose local authority holds no entity
@@ -1360,43 +1390,45 @@ function _smoothEnsureJoined(rec, key, ws, initial) {
 // other path `rec.cells` is null and none of this runs, so the per-client
 // interest path and the OFF path stay byte-identical.
 
-/** The cell key "cx,cy" for a position under the topic's cell size. */
-function _cellKeyAt(cells, x, y) {
-	const cx = Math.floor(x / cells.size), cy = Math.floor(y / cells.size);
-	return Number.isSafeInteger(cx) && Number.isSafeInteger(cy) ? cx + ',' + cy : null;
+/**
+ * Keep a bounded, direct-mapped cache per topic. Replacing a slot avoids a
+ * scan over deleted Map entries when a spectator continuously visits new
+ * cells. The hash selects a slot only: both coordinates must match exactly.
+ * Existing subscriptions retain their descriptor even if its slot changes.
+ */
+function _internCell(cells, cx, cy) {
+	if (cx >= -32768 && cx <= 32767 && cy >= -32768 && cy <= 32767) {
+		const packed = ((cx + 0x8000) << 16) | (cy + 0x8000);
+		const slot = Math.imul(packed, 0x9e3779b1) >>> 18; // 14 bits, at most 16384 slots
+		const cached = cells.intern.get(slot);
+		if (cached !== undefined && cached.cx === cx && cached.cy === cy) return cached;
+		const key = cx + ',' + cy;
+		const entry = { cx, cy, key, topic: cells.prefix + key };
+		cells.intern.set(slot, entry);
+		return entry;
+	}
+	const key = cx + ',' + cy;
+	return { cx, cy, key, topic: cells.prefix + key };
 }
 
-/**
- * The set of cell keys covering the square block [center +- (radius + extra)].
- * `extra` widens the block for hysteresis: the keep-set uses a one-cell margin so
- * a subscriber hovering on a boundary does not thrash subscribe/unsubscribe.
- * Returns null outside the finite grid domain or the subscription-work bound.
- * @returns {Set<string> | null}
- */
-function _cellBlock(cells, x, y, extra, limit = MAX_CELL_BLOCK) {
-	const r = cells.radius + extra;
-	if (!cellRange(x, y, r, cells.size, limit, cells.range)) return null;
-	const { x: cx0, y: cy0, width, height } = cells.range;
-	const out = new Set();
-	for (let iy = 0; iy < height; iy++) {
-		for (let ix = 0; ix < width; ix++) out.add((cx0 + ix) + ',' + (cy0 + iy));
-	}
-	return out;
+/** The cell descriptor for a position under the topic's cell size, or null outside safe integers. */
+function _cellEntryAt(cells, x, y) {
+	const cx = Math.floor(x / cells.size), cy = Math.floor(y / cells.size);
+	return Number.isSafeInteger(cx) && Number.isSafeInteger(cy) ? _internCell(cells, cx, cy) : null;
 }
 
 /** Publish a cell-scoped frame (update / remove / event) via the stateless shared codec. */
-function _smoothPublishCell(rec, cellKey, event, data, received = false, excludeWs = undefined, packCache = null) {
+function _smoothPublishCell(rec, topic, event, data, received = false, excludeWs = undefined, packCache = null) {
 	const cells = rec.cells;
 	const platform = rec.platform;
 	const canPublishWire = Boolean(cells.codec && rec.caps.publishWire);
 	if (excludeWs != null && !canPublishWire) {
-		_smoothPublishCellExcluding(rec, cellKey, event, data, new Set([excludeWs]), received, packCache);
+		_smoothPublishCellExcluding(rec, topic, event, data, new Set([excludeWs]), received, packCache);
 		return;
 	}
 	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
-	const topic = cells.prefix + cellKey;
 	if (canPublishWire) {
 		if (!cells.registered && rec.caps.registerWireCodec) {
 			platform.registerWireCodec(cells.codec);
@@ -1441,13 +1473,12 @@ function _smoothExcludeSockets(rec, excludeIdentity) {
  * Deliver a relayed cell-scoped broadcast when an identity maps to two or more
  * live local sockets on this worker (mirroring `_smoothPublishExcluding`).
  */
-function _smoothPublishCellExcluding(rec, cellKey, event, data, excluded, received = false, packCache = null) {
+function _smoothPublishCellExcluding(rec, topic, event, data, excluded, received = false, packCache = null) {
 	const cells = rec.cells;
 	const platform = rec.platform;
 	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
-	const topic = cells.prefix + cellKey;
 	const canSendWire = Boolean(cells.codec && rec.caps.sendWire);
 	if (canSendWire && !cells.registered && rec.caps.registerWireCodec) {
 		platform.registerWireCodec(cells.codec);
@@ -1478,6 +1509,7 @@ function _smoothPublishCellExcluding(rec, cellKey, event, data, excluded, receiv
 		platform.forEachSubscriber(topic, sendIfEligible);
 		return;
 	}
+	const cellKey = topic.slice(cells.prefix.length);
 	for (const [identity, subs] of cells.subs) {
 		if (!subs.has(cellKey)) continue;
 		const ws = rec.registry.get(identity);
@@ -1496,16 +1528,16 @@ function _smoothPublishCellExcluding(rec, cellKey, event, data, excluded, receiv
 /** Remember an entity's last spatial cell before same-tick removal so its drained events still route locally. */
 function _smoothRecordRemovedCell(rec, key, state) {
 	const cells = rec.cells;
-	let cellKey;
+	let entry;
 	if (state !== undefined) {
 		const p = _smoothCellPosition(rec, state);
-		cellKey = p !== null ? (_cellKeyAt(cells, p.x, p.y) ?? 'all') : 'all';
+		entry = p !== null ? _cellEntryAt(cells, p.x, p.y) : null;
 	} else {
-		cellKey = cells.entityCell.get(key);
+		entry = cells.entityEntry.get(key);
 	}
-	if (cellKey !== undefined) {
+	if (entry !== undefined) {
 		if (cells.tickRemovedCells === null) cells.tickRemovedCells = new Map();
-		cells.tickRemovedCells.set(key, cellKey);
+		cells.tickRemovedCells.set(key, entry);
 	}
 }
 
@@ -1526,7 +1558,7 @@ function _smoothEventEntityKey(rec, e) {
 }
 
 /**
- * Resolve the target spatial cell key for a discrete event in cells mode.
+ * Resolve the target spatial cell descriptor (null for 'all') for a discrete event in cells mode.
  * Precedence: explicit `opts.pos` (`null` or invalid routes to `'all'`),
  * explicit `opts.entity`, then the emitting entity's current cell, falling
  * back to `'all'` when no finite position resolves.
@@ -1536,27 +1568,27 @@ function _smoothResolveEventCell(rec, fallbackEntityKey, opts) {
 	if (opts && opts.pos !== undefined) {
 		const pos = opts.pos;
 		if (pos !== null && typeof pos === 'object' && typeof pos.x === 'number' && typeof pos.y === 'number' && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-			return _cellKeyAt(cells, pos.x, pos.y) ?? 'all';
+			return _cellEntryAt(cells, pos.x, pos.y);
 		}
-		return 'all';
+		return null;
 	}
 	const entityKey = opts && typeof opts.entity === 'string' ? opts.entity : fallbackEntityKey;
 	if (typeof entityKey === 'string') {
 		if (!(rec.broadcastEvery > 1 && rec.pendingWire.has(entityKey))) {
-			const known = cells.entityCell.get(entityKey);
+			const known = cells.entityEntry.get(entityKey);
 			if (known !== undefined) return known;
 		}
 		const ent = rec.authority.get(entityKey);
 		if (ent !== undefined) {
 			const p = _smoothCellPosition(rec, ent.state);
-			return p !== null ? (_cellKeyAt(cells, p.x, p.y) ?? 'all') : 'all';
+			return p !== null ? _cellEntryAt(cells, p.x, p.y) : null;
 		}
 		if (cells.tickRemovedCells !== null) {
 			const removedCell = cells.tickRemovedCells.get(entityKey);
 			if (removedCell !== undefined) return removedCell;
 		}
 	}
-	return 'all';
+	return null;
 }
 
 /**
@@ -1572,10 +1604,12 @@ function _smoothPublishEvent(rec, cluster, epoch, wire, opts, authorWs, authorKe
 	const isServer = !!(authorWs && authorWs.__smoothServer);
 	const isLiveLocal = Boolean(authorWs && !isSurrogate && !isServer && !_smoothClosedWs.has(authorWs));
 	if (rec.cells !== null && !isGlobal) {
-		const cellKey = _smoothResolveEventCell(rec, authorKey, opts);
+		const entry = _smoothResolveEventCell(rec, authorKey, opts);
+		const cellKey = entry === null ? 'all' : entry.key;
+		const topic = entry === null ? rec.cells.allTopic : entry.topic;
 		if (valid && !valid()) return;
 		const localExclude = !authorIncluded && rec.noEcho && commanded && isLiveLocal ? authorWs : undefined;
-		_smoothPublishCell(rec, cellKey, 'event', wire, false, localExclude);
+		_smoothPublishCell(rec, topic, 'event', wire, false, localExclude);
 		// Ensure `toAuthor: true` still reaches a live registered local author
 		// whose camera or cell block does not include the event's cell (for
 		// example a distant `opts.pos` impact or a free-cam override) without
@@ -1588,14 +1622,14 @@ function _smoothPublishEvent(rec, cluster, epoch, wire, opts, authorWs, authorKe
 		}
 		if (cluster) {
 			const relayExclude = !authorIncluded && rec.noEcho && commanded && isSurrogate ? authorWs.identity : undefined;
-			if (!valid || valid()) _smoothRelayCell(rec, cellKey, 'event', wire, relayExclude);
+			if (!valid || valid()) _smoothRelayCell(rec, topic, 'event', wire, relayExclude);
 			// Mirror the local `toAuthor` fallback for remote cluster authors over
 			// the cell topic (preserving v1 coordinator lease-key mapping): the home
 			// worker delivers directly only if the author is local and not already
 			// subscribed to `cellKey`.
 			if (toAuthor && isSurrogate && typeof authorWs.identity === 'string') {
 				if (!valid || valid()) {
-					_smoothRelayCell(rec, cellKey, '__author-event', wire, authorWs.identity);
+					_smoothRelayCell(rec, topic, '__author-event', wire, authorWs.identity);
 				}
 			}
 		}
@@ -1643,10 +1677,10 @@ function _smoothCellPosition(rec, state) {
  * per-owner seq watermark covers base and cell frames alike, in channel order.
  * A no-op single-instance and on a non-owner (byte-identical to before).
  */
-function _smoothRelayCell(rec, cellKey, event, data, excludeIdentity = undefined) {
+function _smoothRelayCell(rec, topic, event, data, excludeIdentity = undefined) {
 	const cluster = rec.platform && rec.platform.smooth;
 	if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
-		cluster.relayBroadcast(rec.cells.prefix + cellKey, event, data, excludeIdentity, rec.eventSeq++, rec.ownerEpoch);
+		cluster.relayBroadcast(topic, event, data, excludeIdentity, rec.eventSeq++, rec.ownerEpoch);
 	}
 }
 
@@ -1662,62 +1696,112 @@ function _smoothRelayCell(rec, cellKey, event, data, excludeIdentity = undefined
 function _smoothCellUpdate(rec, key, state, t, packCache = null) {
 	const cells = rec.cells;
 	const p = _smoothCellPosition(rec, state);
-	const cellKey = p !== null ? (_cellKeyAt(cells, p.x, p.y) ?? 'all') : 'all';
+	const entry = p !== null ? _cellEntryAt(cells, p.x, p.y) : null;
+	const cellKey = entry !== null ? entry.key : 'all';
+	const topic = entry !== null ? entry.topic : cells.allTopic;
 	const prev = cells.entityCell.get(key);
 	if (prev !== undefined && prev !== cellKey) {
-		_smoothPublishCell(rec, prev, 'remove', { key });
-		_smoothRelayCell(rec, prev, 'remove', { key });
+		const prevEntry = cells.entityEntry.get(key);
+		const prevTopic = prevEntry ? prevEntry.topic : cells.allTopic;
+		_smoothPublishCell(rec, prevTopic, 'remove', { key });
+		_smoothRelayCell(rec, prevTopic, 'remove', { key });
 	}
-	cells.entityCell.set(key, cellKey);
-	_smoothPublishCell(rec, cellKey, 'update', { key, data: state, t }, false, undefined, packCache);
-	_smoothRelayCell(rec, cellKey, 'update', { key, data: state, t });
+	if (prev !== cellKey) {
+		cells.entityCell.set(key, cellKey);
+		cells.entityEntry.set(key, entry);
+	}
+	_smoothPublishCell(rec, topic, 'update', { key, data: state, t }, false, undefined, packCache);
+	_smoothRelayCell(rec, topic, 'update', { key, data: state, t });
 	return p;
 }
 
 /** Publish an entity removal to its last-known cell and forget it. */
 function _smoothCellRemove(rec, key) {
-	const prev = rec.cells.entityCell.get(key);
+	const cells = rec.cells;
+	const prev = cells.entityCell.get(key);
 	if (prev !== undefined) {
-		_smoothPublishCell(rec, prev, 'remove', { key });
-		_smoothRelayCell(rec, prev, 'remove', { key });
-		rec.cells.entityCell.delete(key);
+		const prevEntry = cells.entityEntry.get(key);
+		const prevTopic = prevEntry ? prevEntry.topic : cells.allTopic;
+		_smoothPublishCell(rec, prevTopic, 'remove', { key });
+		_smoothRelayCell(rec, prevTopic, 'remove', { key });
+		cells.entityCell.delete(key);
+		cells.entityEntry.delete(key);
 	}
 }
 
 /**
  * Server-driven cell subscription: subscribe `ws` to the cell block covering
  * (x, y) plus the always-visible `all` cell, and unsubscribe cells it left
- * (outside the hysteresis keep-block). A no-op delta touches no sockets, so a
- * stationary subscriber pays nothing after its first placement, and a subscriber
- * count rising never adds to the per-tick ENCODE cost (that stays O(cells)).
+ * (outside the hysteresis keep-block). When the integer want/keep bounds match
+ * the cached bounds for `(identity, ws)`, returns in O(1) with zero allocations.
+ * On boundary crossings, iterates integer coordinates and tests keep-membership
+ * arithmetically without allocating temporary Sets or re-concatenating topics.
  */
 function _updateCellSubs(rec, identity, ws, x, y) {
 	if (!ws) return false;
 	const cells = rec.cells;
 	const platform = rec.platform;
-	const caps = rec.caps;
-	if (!caps.subscribe) return false;
+	if (!rec.caps.subscribe) return false;
 	// Evaluate the wider hysteresis block first so an out-of-range margin
-	// rejects in O(1) before allocating the inner block.
-	const keep = _cellBlock(cells, x, y, cells.size); // one-cell hysteresis margin
-	if (keep === null) return false;
-	const want = _cellBlock(cells, x, y, 0);
-	if (want === null) return false;
-	want.add('all');
-	keep.add('all');
-	let cur = cells.subs.get(identity);
-	if (cur === undefined) { cur = new Set(); cells.subs.set(identity, cur); }
-	for (const ck of want) {
-		if (!cur.has(ck)) { platform.subscribe(ws, cells.prefix + ck); cur.add(ck); }
+	// rejects in O(1) without touching subscriptions or bounds.
+	const keepRange = cells.keepRange;
+	if (!cellRange(x, y, cells.radius + cells.size, cells.size, MAX_CELL_BLOCK, keepRange)) return false;
+	const wantRange = cells.wantRange;
+	if (!cellRange(x, y, cells.radius, cells.size, MAX_CELL_BLOCK, wantRange)) return false;
+	const kx0 = keepRange.x, ky0 = keepRange.y;
+	const kx1 = kx0 + keepRange.width - 1, ky1 = ky0 + keepRange.height - 1;
+	const wx0 = wantRange.x, wy0 = wantRange.y;
+	const wx1 = wx0 + wantRange.width - 1, wy1 = wy0 + wantRange.height - 1;
+	let bounds = cells.bounds.get(identity);
+	if (bounds !== undefined && bounds.valid && bounds.ws === ws
+		&& bounds.wx0 === wx0 && bounds.wx1 === wx1
+		&& bounds.wy0 === wy0 && bounds.wy1 === wy1
+		&& bounds.kx0 === kx0 && bounds.kx1 === kx1
+		&& bounds.ky0 === ky0 && bounds.ky1 === ky1) {
+		return true;
 	}
-	const canUnsubscribe = caps.unsubscribe;
-	for (const ck of cur) {
-		if (!keep.has(ck)) {
-			_forgetGuardedTopic(ws, cells.prefix + ck);
-			if (canUnsubscribe) platform.unsubscribe(ws, cells.prefix + ck);
-			cur.delete(ck);
+	let cur = cells.subs.get(identity);
+	const switchingSocket = bounds !== undefined && bounds.ws !== ws;
+	if (cur === undefined || switchingSocket) {
+		cur = new Map();
+		cells.subs.set(identity, cur);
+	}
+	if (bounds === undefined || switchingSocket) {
+		if (switchingSocket && bounds.ws && cells.wsIdentity.get(bounds.ws) === identity) {
+			cells.wsIdentity.delete(bounds.ws);
+		}
+		bounds = { ws, valid: false, wx0: 0, wx1: 0, wy0: 0, wy1: 0, kx0: 0, kx1: 0, ky0: 0, ky1: 0 };
+		cells.bounds.set(identity, bounds);
+	} else {
+		bounds.valid = false;
+	}
+	cells.wsIdentity.set(ws, identity);
+	for (let cy = wy0; cy <= wy1; cy++) {
+		for (let cx = wx0; cx <= wx1; cx++) {
+			const entry = _internCell(cells, cx, cy);
+			if (!cur.has(entry.key)) {
+				platform.subscribe(ws, entry.topic);
+				cur.set(entry.key, entry);
+			}
 		}
 	}
+	if (!cur.has('all')) {
+		platform.subscribe(ws, cells.allTopic);
+		cur.set('all', null);
+	}
+	for (const entry of cur.values()) {
+		if (entry === null) continue;
+		if (entry.cx < kx0 || entry.cx > kx1 || entry.cy < ky0 || entry.cy > ky1) {
+			_forgetGuardedTopic(ws, entry.topic);
+			if (rec.caps.unsubscribe) platform.unsubscribe(ws, entry.topic);
+			cur.delete(entry.key);
+		}
+	}
+	bounds.valid = true;
+	bounds.wx0 = wx0; bounds.wx1 = wx1;
+	bounds.wy0 = wy0; bounds.wy1 = wy1;
+	bounds.kx0 = kx0; bounds.kx1 = kx1;
+	bounds.ky0 = ky0; bounds.ky1 = ky1;
 	return true;
 }
 
@@ -1778,8 +1862,26 @@ function _smoothCellFollow(rec, identity, ws, state, epoch) {
 
 /** Drop a departed subscriber's cell bookkeeping. The platform auto-unsubscribes
  * a closed socket, so this only frees the maps. */
+function _releaseSpectator(rec, ws) {
+	const cells = rec.cells;
+	const identity = cells.wsIdentity.get(ws);
+	if (identity === undefined || cells.bounds.get(identity)?.ws !== ws) return;
+	const active = rec.registry.get(identity);
+	if (active === undefined || active === ws) _releaseCellSubs(rec, identity);
+	else {
+		cells.wsIdentity.delete(ws);
+		cells.subs.delete(identity);
+		cells.bounds.delete(identity);
+	}
+}
+
 function _releaseCellSubs(rec, identity) {
+	const bounds = rec.cells.bounds.get(identity);
+	if (bounds && bounds.ws && rec.cells.wsIdentity.get(bounds.ws) === identity) {
+		rec.cells.wsIdentity.delete(bounds.ws);
+	}
 	rec.cells.subs.delete(identity);
+	rec.cells.bounds.delete(identity);
 	rec.cells.centers.delete(identity);
 	rec.cells.lastPos.delete(identity);
 }
@@ -1791,7 +1893,11 @@ function _smoothSyncPlacement(rec, identity, ws, place, valid) {
 	let changed = false;
 	const cells = rec.cells;
 	const previous = cells && cells.subs.get(identity);
-	const before = previous && new Set(previous);
+	const before = previous && new Map(previous);
+	const prevBounds = cells && cells.bounds.get(identity);
+	const beforeBounds = prevBounds && { ...prevBounds };
+	const priorSocket = (beforeBounds && beforeBounds.ws) || rec.registry.get(identity) || ws;
+	const sameSocket = priorSocket === ws;
 	const last = cells && cells.lastPos.get(identity);
 	const previousPosition = last && { ...last };
 	try {
@@ -1801,22 +1907,34 @@ function _smoothSyncPlacement(rec, identity, ws, place, valid) {
 		if (!changed && epoch !== rec.lastSeenEpoch) throw error;
 		if (cells) {
 			const current = cells.subs.get(identity);
-			if (current) for (const cell of current) {
-				if (before && before.has(cell)) continue;
-				const topic = cells.prefix + cell;
-				_forgetGuardedTopic(ws, topic);
-				let released = false;
-				try { released = releaseSubscription(ws, topic); } catch { /* freed handle */ }
-				if (!released) try { ws.unsubscribe(topic); } catch { /* freed handle */ }
+			if (current && (sameSocket || current !== previous)) {
+				for (const [cell, entry] of current) {
+					if (sameSocket && before && before.has(cell)) continue;
+					const topic = entry !== null ? entry.topic : cells.allTopic;
+					_forgetGuardedTopic(ws, topic);
+					let released = false;
+					try { released = releaseSubscription(ws, topic); } catch { /* freed handle */ }
+					if (!released) try { ws.unsubscribe(topic); } catch { /* freed handle */ }
+				}
 			}
 			if (before) {
-				const priorSocket = rec.registry.get(identity) || ws;
-				for (const cell of before) {
-					if (current && current.has(cell)) continue;
-					try { rec.platform.subscribe(priorSocket, cells.prefix + cell); } catch { /* closing connection */ }
+				if (sameSocket) {
+					for (const [cell, entry] of before) {
+						if (current && current.has(cell)) continue;
+						const topic = entry !== null ? entry.topic : cells.allTopic;
+						try { rec.platform.subscribe(priorSocket, topic); } catch { /* closing connection */ }
+					}
 				}
 				cells.subs.set(identity, before);
 			} else cells.subs.delete(identity);
+			if (beforeBounds) {
+				if (!sameSocket && cells.wsIdentity.get(ws) === identity) cells.wsIdentity.delete(ws);
+				cells.bounds.set(identity, beforeBounds);
+				if (beforeBounds.ws) cells.wsIdentity.set(beforeBounds.ws, identity);
+			} else {
+				if (cells.wsIdentity.get(ws) === identity) cells.wsIdentity.delete(ws);
+				cells.bounds.delete(identity);
+			}
 			if (previousPosition) cells.lastPos.set(identity, previousPosition);
 			else cells.lastPos.delete(identity);
 		}
@@ -1858,8 +1976,10 @@ function _smoothCellSnapshot(rec, identity, catalog) {
 	}
 	if (center === undefined && cells.ownFirst) center = override;
 	if (center === undefined) return full; // no center -> whole board (safe over-deliver)
-	const block = _cellBlock(cells, center.x, center.y, 0);
-	if (block === null) return full; // an unrepresentable own center keeps the same safety polarity
+	const wantRange = cells.wantRange;
+	if (!cellRange(center.x, center.y, cells.radius, cells.size, MAX_CELL_BLOCK, wantRange)) return full;
+	const bx0 = wantRange.x, by0 = wantRange.y;
+	const bx1 = bx0 + wantRange.width - 1, by1 = by0 + wantRange.height - 1;
 	const out = [];
 	for (let i = 0; i < full.length; i++) {
 		const e = full[i];
@@ -1872,8 +1992,11 @@ function _smoothCellSnapshot(rec, identity, catalog) {
 			out.push(e); // always-visible entity: everyone sees it (the `all` cell)
 			continue;
 		}
-		const cellKey = _cellKeyAt(cells, p.x, p.y);
-		if (cellKey === null || block.has(cellKey)) out.push(e);
+		const cx = Math.floor(p.x / cells.size), cy = Math.floor(p.y / cells.size);
+		if (!Number.isSafeInteger(cx) || !Number.isSafeInteger(cy)
+			|| (cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1)) {
+			out.push(e);
+		}
 	}
 	return out;
 }
@@ -2449,7 +2572,7 @@ function _smoothAcquire(rec, cluster) {
 						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
 					rec.surrogates.clear();
 					if (rec.lagComp !== null) rec.lagComp.reset();
-					if (rec.cells) rec.cells.entityCell.clear();
+					if (rec.cells) { rec.cells.entityCell.clear(); rec.cells.entityEntry.clear(); }
 					if (rec.cfg.onTick) rec.world = _smoothWorld(rec);
 				}
 				_smoothClearSnapshotState(rec);
@@ -3155,6 +3278,7 @@ export function _drainSmoothOnClose(ws) {
 					cluster.relayLeave(rec.wireTopic, identity, cluster.instanceId);
 				}
 			}
+			if (rec.cells) _releaseSpectator(rec, ws);
 			// Owner: remove this socket's own (native) entities and broadcast.
 			const removed = rec.authority.removeWs(ws);
 			for (let i = 0; i < removed.length; i++) {
@@ -3190,6 +3314,7 @@ export function _drainSmoothOnClose(ws) {
 			if (rec.cells) _smoothCellRemove(rec, removed[i]);
 			else _smoothPublish(rec, 'remove', { key: removed[i] }, undefined);
 		}
+		if (rec.cells) _releaseSpectator(rec, ws);
 		if (rec.authority.size === 0) _smoothForget(rec);
 	}
 }
@@ -3239,6 +3364,11 @@ function _smoothForget(rec) {
 	if (rec.interest) rec.interest.reset();
 	if (rec.cells) {
 		rec.cells.entityCell.clear();
+		rec.cells.entityEntry.clear();
+		rec.cells.intern.clear();
+		rec.cells.wsIdentity = new WeakMap();
+		rec.cells.wsKey = new WeakMap();
+		rec.cells.bounds.clear();
 		rec.cells.subs.clear();
 		rec.cells.centers.clear();
 		rec.cells.lastPos.clear();
@@ -3393,9 +3523,9 @@ function _ensureSmoothCluster(smooth) {
 		// never the base topic.
 		onBroadcast: (wireTopic, event, data, excludeIdentity, seq, ownerInstance, epoch) => {
 			if (!Number.isSafeInteger(seq) || seq < 0) return;
-			const cellHit = _smoothCellRecByWire(wireTopic);
-			if (cellHit !== null) {
-				const rec = cellHit.rec;
+			const cellRec = _smoothCellRecByWire(wireTopic);
+			if (cellRec !== null) {
+				const rec = cellRec;
 				// The owner stamps base events and cell frames from ONE counter
 				// (rec.eventSeq) on one in-order channel, so the record's per-owner
 				// watermark covers both families.
@@ -3411,7 +3541,7 @@ function _ensureSmoothCluster(smooth) {
 						const ws = rec.registry.get(excludeIdentity);
 						if (ws !== undefined && !_smoothClosedWs.has(ws)) {
 							const subs = rec.cells.subs.get(excludeIdentity);
-							if (!subs || !subs.has(cellHit.cellKey)) {
+							if (!subs || !subs.has(wireTopic.slice(rec.cells.prefix.length))) {
 								_smoothSendTo(rec, ws, 'event', data, accepted);
 							}
 						}
@@ -3419,13 +3549,13 @@ function _ensureSmoothCluster(smooth) {
 					return;
 				}
 				if (excludeIdentity === undefined) {
-					_smoothPublishCell(rec, cellHit.cellKey, event, data, accepted);
+					_smoothPublishCell(rec, wireTopic, event, data, accepted);
 				} else {
 					const target = _smoothExcludeSockets(rec, excludeIdentity);
 					if (target.excluded !== null) {
-						_smoothPublishCellExcluding(rec, cellHit.cellKey, event, data, target.excluded, accepted);
+						_smoothPublishCellExcluding(rec, wireTopic, event, data, target.excluded, accepted);
 					} else {
-						_smoothPublishCell(rec, cellHit.cellKey, event, data, accepted, target.singleExclude);
+						_smoothPublishCell(rec, wireTopic, event, data, accepted, target.singleExclude);
 					}
 				}
 				// Own-entity follow: a relayed update for a LOCAL subscriber's own
@@ -3878,10 +4008,16 @@ function _smoothAoi(rec) {
 				// the broadphase - a position-based shot cannot hit them (the same
 				// exclusion the per-client broadphase applies).
 				// Twice the view radius needs at most four times its cell work.
-				const block = _cellBlock(cells, x, y, cells.radius, 4 * MAX_CELL_BLOCK);
+				const wantRange = cells.wantRange;
+				const bounded = cellRange(x, y, cells.radius + cells.radius, cells.size, 4 * MAX_CELL_BLOCK, wantRange);
+				const bx0 = wantRange.x, by0 = wantRange.y;
+				const bx1 = bx0 + wantRange.width - 1, by1 = by0 + wantRange.height - 1;
 				const out = [];
-				for (const [key, cellKey] of cells.entityCell) {
-					if (cellKey !== 'all' && (block === null || block.has(cellKey))) out.push(key);
+				for (const [key, entry] of cells.entityEntry) {
+					if (entry === null) continue;
+					if (!bounded || (entry.cx >= bx0 && entry.cx <= bx1 && entry.cy >= by0 && entry.cy <= by1)) {
+						out.push(key);
+					}
 				}
 				return out;
 			},
