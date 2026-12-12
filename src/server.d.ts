@@ -1,6 +1,6 @@
 import type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 export type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
-import type { Platform, WebSocket } from 'svelte-adapter-uws';
+import type { Platform, OperationPlatform, WebSocket, PlatformContract, WebhookAdmission, RetryBudget, WebhookBreaker } from './adapter-types.js';
 
 /** Issue a replay response while the admitted membership is still active. Stop on false. */
 export type ReplaySend = (event: string, data?: unknown) => boolean;
@@ -256,7 +256,7 @@ interface RoomRedisCommands {
 }
 
 // Keep an application's existing adapter Platform augmentation authoritative.
-type RoomPlatform = 'redis' extends keyof Platform ? Platform : Platform & {
+type RoomPlatform<P = Platform> = 'redis' extends keyof P ? P : P & {
 	/**
 	 * Set this in the worker init hook to share room presence, ownership and
 	 * the room directory. Pass the extensions client itself to apply its
@@ -269,14 +269,18 @@ type RoomPlatform = 'redis' extends keyof Platform ? Platform : Platform & {
  * Adapter platform view scoped to one live operation. `requestId` identifies
  * the current operation; `connectionId` remains stable for the WebSocket.
  */
-export interface LiveOperationPlatform extends RoomPlatform {
+export interface LiveOperationPlatform extends RoomPlatform<OperationPlatform> {
 	readonly connectionId?: string;
 	/** The adapter-declared trace surface, spelled the way the adapter spells it. */
 	readonly traceContext: Platform['traceContext'];
 	readonly trace: Platform['trace'];
 }
 
-/** App-wide types. Augment this interface with a `user` property in your app. */
+/**
+ * Augment with `user` for upgrade data. If several adapters are installed and
+ * App.Platform does not distinguish them, set `adapter` to the active package
+ * name (for example `'svelte-adapter-ws'`) for provider-specific types.
+ */
 export interface Register {}
 
 /** Registered upgrade user data; unregistered apps keep permissive callback types. */
@@ -6258,9 +6262,9 @@ export interface RealtimeConfig {
 	 */
 	webhooks?: {
 		deadLetter?: boolean | DeadLetterStore | null;
-		admission?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookAdmission | null;
-		budget?: boolean | import('svelte-adapter-uws/plugins/webhooks').RetryBudget | null;
-		breaker?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookBreaker | null;
+		admission?: boolean | WebhookAdmission | null;
+		budget?: boolean | RetryBudget | null;
+		breaker?: boolean | WebhookBreaker | null;
 	} | null;
 	/**
 	 * Protocol compatibility. A number retains the legacy one-way, notice-only
@@ -6340,7 +6344,7 @@ export interface RealtimeConfig {
 	 * `INVALID_PLATFORM_CONTRACT` at construction. An incomplete worker throws
 	 * `PLATFORM_ACTIVATION_FAILED` at `init` before installing hooks.
 	 */
-	platformContract?: import('svelte-adapter-uws/platform-contract').PlatformContract | null;
+	platformContract?: PlatformContract | null;
 }
 
 /** A retained, undeliverable outbound-webhook event. */
@@ -6523,9 +6527,9 @@ export function createDeadLetterStore(options?: {
  */
 export function configureWebhooks(config?: {
 	deadLetter?: boolean | DeadLetterStore | null;
-	admission?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookAdmission | null;
-	budget?: boolean | import('svelte-adapter-uws/plugins/webhooks').RetryBudget | null;
-	breaker?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookBreaker | null;
+	admission?: boolean | WebhookAdmission | null;
+	budget?: boolean | RetryBudget | null;
+	breaker?: boolean | WebhookBreaker | null;
 }): void;
 
 /** The configured dead-letter store, or `null` when capture is off. */

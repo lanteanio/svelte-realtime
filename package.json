@@ -4,7 +4,7 @@
   "publishConfig": {
     "tag": "next"
   },
-  "description": "Realtime RPC and reactive subscriptions for SvelteKit, built on svelte-adapter-uws",
+  "description": "Realtime RPC and reactive subscriptions for SvelteKit",
   "author": "Kevin Radziszewski",
   "license": "MIT",
   "repository": {
@@ -141,9 +141,14 @@
     "@sveltejs/kit": "^2.0.0 || ^3.0.0",
     "svelte": "^4.0.0 || ^5.0.0",
     "svelte-adapter-uws": "^0.6.0-next.97",
+    "svelte-adapter-ws": "^0.0.2-next.0",
+    "svelte-adapter-bunserve": "^0.0.4-next.0",
     "vite": ">=5.0.0"
   },
   "peerDependenciesMeta": {
+    "svelte-adapter-uws": { "optional": true },
+    "svelte-adapter-ws": { "optional": true },
+    "svelte-adapter-bunserve": { "optional": true },
     "vite": {
       "optional": true
     }
@@ -161,6 +166,7 @@
     "publint": "^0.3.22",
     "rolldown": "^1.2.12",
     "semver": "^7.8.5",
+    "svelte-adapter-uws": "^0.6.0-next.99",
     "svelte-adapter-uws-extensions": "^0.6.0-next.66",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2",

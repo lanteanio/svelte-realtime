@@ -8,7 +8,7 @@
 <h1 align="center">svelte-realtime</h1>
 
 <p align="center">
-  Realtime RPC and reactive subscriptions for SvelteKit, built on <a href="https://github.com/lanteanio/svelte-adapter-uws">svelte-adapter-uws</a>.
+  Realtime RPC and reactive subscriptions for SvelteKit.
 </p>
 
 <p align="center">
@@ -95,6 +95,16 @@ Svelte 4 and 5 are both supported; the [locked Svelte 4 profile](docs/svelte-sup
 ---
 
 ### Adapter startup checks
+
+The 0.6 development build supports three individually optional adapter peers. Install at least one, select exactly one in the SvelteKit configuration and use its matching Vite plugin. You can have several installed. Realtime uses the configured provider for the browser, the server and lazy plugins.
+
+| Provider | SvelteKit adapter name | Vite import |
+| --- | --- | --- |
+| `svelte-adapter-uws` | `adapter-uws` | `svelte-adapter-uws/vite` |
+| `svelte-adapter-ws` | `adapter-ws` | `svelte-adapter-ws/vite` |
+| `svelte-adapter-bunserve` | `adapter-bunserve` | `svelte-adapter-bunserve/vite` |
+
+Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new platform and plugin entry points. Run the uWS native preflight only for uWS. With multiple packages installed, TypeScript uses your `App.Platform` declaration or an explicit `adapter` field such as `adapter: 'svelte-adapter-ws'` on `Register` in `svelte-realtime/server`. With neither hint, use the common operations. These type hints do not change the build selection.
 
 `realtime().init({ platform })` checks the worker methods supplied by `svelte-adapter-uws` starting with `0.6.0-next.97`. The standard adapter needs no extra configuration. If startup reports `PLATFORM_ACTIVATION_FAILED`, check the installed adapter version and each member listed in the error.
 

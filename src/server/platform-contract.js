@@ -12,6 +12,10 @@ if (typeof definePlatformContract !== 'function' || typeof assertPlatformContrac
 	throw unsupportedAdapter();
 }
 
+// Lazy imports resolve in the server runtime after the Vite alias has gone.
+// Take their package from the same provider as the worker contract.
+export const adapterPackage = adapter.PLATFORM_CONTRACT.adapter;
+
 /**
  * Worker-scoped capabilities `svelte-realtime` consumes from its declared
  * `svelte-adapter-uws` peer floor. Every member here is present in both

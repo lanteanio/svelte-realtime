@@ -1,7 +1,13 @@
+/// <reference path="./optional-adapters.d.ts" />
 import type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 export type { ErrorMetadata, ErrorJsonValue } from './shared/error-metadata.js';
 import type { Readable } from 'svelte/store';
-import type { ConnectionRevocation, WSEvent } from 'svelte-adapter-uws/client';
+type ConnectionRevocation = import('svelte-adapter-uws/client').ConnectionRevocation
+	| import('svelte-adapter-ws/client').ConnectionRevocation
+	| import('svelte-adapter-bunserve/client').ConnectionRevocation;
+type WSEvent = import('svelte-adapter-uws/client').WSEvent
+	| import('svelte-adapter-ws/client').WSEvent
+	| import('svelte-adapter-bunserve/client').WSEvent;
 
 /** Maximum number of in-flight optimistic mutations per stream. */
 export const MAX_OPTIMISTIC_QUEUE_DEPTH: number;

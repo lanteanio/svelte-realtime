@@ -8,6 +8,8 @@
     "svelte": { "lines": [{ "major": 4 }, { "major": 5 }] },
     "@sveltejs/kit": { "lines": [{ "major": 2 }, { "major": 3 }] },
     "svelte-adapter-uws": { "lines": [{ "major": 0 }] },
+    "svelte-adapter-ws": { "lines": [{ "major": 0 }] },
+    "svelte-adapter-bunserve": { "lines": [{ "major": 0 }] },
     "vite": { "lines": [{ "major": 5 }, { "major": 6 }, { "major": 7 }, { "major": 8 }] }
   },
   "plugins": [

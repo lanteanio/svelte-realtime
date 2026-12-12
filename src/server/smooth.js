@@ -16,7 +16,7 @@ import { createRttTracker } from './rtt.js';
 import { createMonotonicClock } from './monoclock.js';
 import { _executeIngressRpc, _registerSmoothSyncHandler } from './dispatch.js';
 import { _platformSource } from './ctx.js';
-import { getPlatformCapabilities } from './platform-contract.js';
+import { adapterPackage, getPlatformCapabilities } from './platform-contract.js';
 import { _validPathRe } from './validate.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
@@ -60,7 +60,7 @@ let _smoothRuntimePromise = null;
 
 // The specifier is assembled at runtime and the import carries @vite-ignore:
 // defer loading the plugin until first use and let Node resolve it natively.
-const _SMOOTH_PLUGIN_SPECIFIER = 'svelte-adapter-uws' + '/plugins/smooth';
+const _SMOOTH_PLUGIN_SPECIFIER = adapterPackage + '/plugins/smooth';
 
 // The specifier actually imported. Equals the canonical constant in production;
 // a test repoints it (see _setSmoothSpecifierForTest) to exercise the load-failure

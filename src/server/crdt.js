@@ -13,7 +13,7 @@ import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _platformSource } from './ctx.js';
-import { getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
+import { adapterPackage, getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
 import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from '../shared/doc-refusal.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
@@ -31,8 +31,8 @@ let _crdtRuntimePromise = null;
 // Runtime-assembled specifiers with @vite-ignore, for the same reason as the
 // smooth loader: a bundler must not pre-resolve them, and node resolves the
 // subpaths natively server-side.
-const _CRDT_REPLICA_SPECIFIER = 'svelte-adapter-uws' + '/plugins/crdt/replica';
-const _CRDT_CODEC_SPECIFIER = 'svelte-adapter-uws' + '/plugins/crdt';
+const _CRDT_REPLICA_SPECIFIER = adapterPackage + '/plugins/crdt/replica';
+const _CRDT_CODEC_SPECIFIER = adapterPackage + '/plugins/crdt';
 
 function _loadCrdtRuntime() {
 	if (_crdtRuntime) return Promise.resolve(_crdtRuntime);

@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
 import { isAbsolute, resolve, relative, sep } from 'path';
 import { debuglog } from 'node:util';
+import { activeAdapter, flattenPlugins } from './adapter.js';
 import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID } from './constants.js';
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
@@ -14,7 +15,7 @@ import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModu
 import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
 import { _injectDevtools } from './devtools-inject.js';
 import { _createRegistryQueue } from './registry-queue.js';
-import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEPS, DEVTOOLS_DEPS } from './optimize-deps.js';
+import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEPS, DEVTOOLS_DEPS, ADAPTER_CLIENT_DEPS } from './optimize-deps.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
 import { _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
@@ -55,6 +56,8 @@ export function _setViteLoaderForTest(loader) {
  * @returns {import('vite').Plugin}
  */
 export default function svelteRealtime(options) {
+	/** @type {string | undefined} */
+	let alternate;
 	const dir = options?.dir || 'src/live';
 	const interval = options?.crdt?.reconcileIntervalMs;
 	const reconcileIntervalMs = typeof interval === 'number' && Number.isFinite(interval) && interval >= 0
@@ -304,6 +307,10 @@ export default function svelteRealtime(options) {
 		enforce: 'pre',
 
 		configResolved(config) {
+			const selected = activeAdapter(config.plugins ?? [], config.command === 'build');
+			if (selected && selected !== (alternate ?? 'svelte-adapter-uws')) {
+				throw new Error('[svelte-realtime] The active adapter changed during Vite configuration. Configure the matching adapter plugin beside realtime().');
+			}
 			// SvelteKit imports routes under the root as the user spelled it, and
 			// so does svelte-adapter-uws for hooks in development. Vite 8 realpaths
 			// its own root, which on Windows can change the drive letter's case. A
@@ -349,8 +356,12 @@ export default function svelteRealtime(options) {
 			// first navigation. Runs before the caches below are cleared, so
 			// generating the client modules here leaves no warning recorded.
 			if (isDev && !config.isPreview && config.optimizeDeps) {
+				const provider = alternate;
+				/** @param {string} id */
+				const resolveAdapter = id => provider ? id.replace(/^svelte-adapter-uws\//, provider + '/') : id;
 				_includeGeneratedDeps(config.root, config.optimizeDeps, !!config.resolve?.preserveSymlinks, devtools ? DEVTOOLS_DEPS : CLIENT_DEPS,
-					() => _generatedClientImports(liveDir, dir, reconcileIntervalMs, svelteVersion));
+					() => _generatedClientImports(liveDir, dir, reconcileIntervalMs, svelteVersion).map(resolveAdapter),
+					ADAPTER_CLIENT_DEPS.map(resolveAdapter));
 			}
 			_fileCache.clear();
 				_codeCache.clear();
@@ -419,7 +430,7 @@ export default function svelteRealtime(options) {
 		},
 
 		configEnvironment(name, config, env) {
-			if (name !== 'ssr') return;
+			if (name !== 'ssr' || alternate) return;
 			// Vite 8 passes a context with the bundler version; Vite 6 passes none.
 			const key = this?.meta?.rolldownVersion || config.build?.rolldownOptions ? 'rolldownOptions' : 'rollupOptions';
 			// Vite 8 reads rollupOptions only while rolldownOptions is unset, so
@@ -586,45 +597,60 @@ export default function svelteRealtime(options) {
 		},
 
 		config(config, { command, isPreview }) {
-			// The root SvelteKit and svelte-adapter-uws use: the configured one
-			// or the working directory, as the user spelled it.
-			configRoot = config.root ? resolve(config.root) : process.cwd();
-			offlineReported = false;
-			missingDirReported = false;
-			if (command === 'serve') {
-				// Keep the server's mutable registry on one Node instance. SSR
-				// optimization can change the version query of unbundled package
-				// files, leaving old hooks attached to a different runtime.
-				config.ssr ??= {};
-				if (config.ssr.external !== true) {
-					config.ssr.external = [...new Set([...(config.ssr.external ?? []), 'svelte-realtime/server'])];
+			const plugins = /** @type {any[]} */ (config.plugins ?? []).flat(Infinity);
+			/** @param {any[]} entries */
+			const configure = (entries) => {
+				const selected = activeAdapter(entries, command === 'build');
+				alternate = selected && selected !== 'svelte-adapter-uws' ? selected : undefined;
+				// The root SvelteKit and svelte-adapter-uws use: the configured one
+				// or the working directory, as the user spelled it.
+				configRoot = config.root ? resolve(config.root) : process.cwd();
+				offlineReported = false;
+				missingDirReported = false;
+				if (command === 'serve' && !alternate) {
+					// Keep the server's mutable registry on one Node instance. SSR
+					// optimization can change the version query of unbundled package
+					// files, leaving old hooks attached to a different runtime.
+					config.ssr ??= {};
+					if (config.ssr.external !== true) {
+						config.ssr.external = [...new Set([...(config.ssr.external ?? []), 'svelte-realtime/server'])];
+					}
+					config.ssr.optimizeDeps ??= {};
+					config.ssr.optimizeDeps.exclude = [...new Set([...(config.ssr.optimizeDeps.exclude ?? []), 'svelte-realtime', 'svelte-realtime/server'])];
 				}
-				config.ssr.optimizeDeps ??= {};
-				config.ssr.optimizeDeps.exclude = [...new Set([...(config.ssr.optimizeDeps.exclude ?? []), 'svelte-realtime', 'svelte-realtime/server'])];
-			}
-			// During SSR build, inject the registry as an additional input
-			if (command === 'build' && config.build?.ssr) {
-				config.build.rollupOptions ??= {};
-				const input = config.build.rollupOptions.input;
-				if (typeof input === 'object' && !Array.isArray(input)) {
-					input['__live-registry'] = REGISTRY_ID;
-				} else if (Array.isArray(input)) {
-					const obj = {};
-					for (let i = 0; i < input.length; i++) obj[`entry${i}`] = input[i];
-					obj['__live-registry'] = REGISTRY_ID;
-					config.build.rollupOptions.input = obj;
-				} else if (typeof input === 'string') {
-					config.build.rollupOptions.input = { index: input, '__live-registry': REGISTRY_ID };
-				} else {
-					config.build.rollupOptions.input = { '__live-registry': REGISTRY_ID };
-				}
+				// During SSR build, inject the registry as an additional input
+				if (command === 'build' && config.build?.ssr) {
+					config.build.rollupOptions ??= {};
+					const input = config.build.rollupOptions.input;
+					if (typeof input === 'object' && !Array.isArray(input)) {
+						input['__live-registry'] = REGISTRY_ID;
+					} else if (Array.isArray(input)) {
+						const obj = {};
+						for (let i = 0; i < input.length; i++) obj[`entry${i}`] = input[i];
+						obj['__live-registry'] = REGISTRY_ID;
+						config.build.rollupOptions.input = obj;
+					} else if (typeof input === 'string') {
+						config.build.rollupOptions.input = { index: input, '__live-registry': REGISTRY_ID };
+					} else {
+						config.build.rollupOptions.input = { '__live-registry': REGISTRY_ID };
+					}
 
-				// Keep svelte-realtime imports as bare specifiers so the registry
-				// and ws-handler resolve to the same Node module instance at runtime.
-				// Without this, Vite rewrites the import to a chunk-relative path,
-				// creating a separate module instance with its own registry Map.
-				_externalizeRealtime(config.build.rollupOptions);
-			}
+					// Keep svelte-realtime imports as bare specifiers so the registry
+					// and ws-handler resolve to the same Node module instance at runtime.
+					// Without this, Vite rewrites the import to a chunk-relative path,
+					// creating a separate module instance with its own registry Map.
+					if (!alternate) _externalizeRealtime(config.build.rollupOptions);
+				}
+				if (alternate) {
+					// Let Vite resolve both browser and server imports. Externalizing
+					// Realtime would leave Node to resolve the default provider.
+					return {
+						resolve: { alias: [{ find: /^svelte-adapter-uws(?=\/|$)/, replacement: alternate }] },
+						ssr: { noExternal: ['svelte-realtime'], optimizeDeps: { exclude: ['svelte-realtime'] } }
+					};
+				}
+			};
+			return plugins.some(p => p?.then) ? flattenPlugins(plugins).then(configure) : configure(plugins);
 		},
 
 		configureServer(server) {

@@ -68,6 +68,12 @@ export function compatibleCombinations({ table, kits, adapters }) {
 export function validatePeerCoverage(input) {
 	const { table, pkg, kits, adapters } = input;
 	const aliases = Object.fromEntries(Object.entries(targetPackages).map(([alias, name]) => [name, alias]));
+	// The providers are alternatives on one adapter axis. The uWS fixture
+	// exercises the peer version matrix; provider selection has its own tests.
+	for (const name of ['svelte-adapter-uws', 'svelte-adapter-ws', 'svelte-adapter-bunserve']) {
+		assert.ok(pkg.peerDependenciesMeta?.[name]?.optional, name + ' must be individually optional');
+		aliases[name] = 'adapter';
+	}
 	for (const [name, range] of Object.entries(pkg.peerDependencies)) {
 		const entry = table.peers[name];
 		assert.ok(entry?.lines?.length, name + ' is missing from the support table');

@@ -34,6 +34,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- The three WebSocket adapter peers are individually optional. Choose one supported adapter in SvelteKit and use its matching Vite plugin. A pure JavaScript ws install can run without the native adapter. See [adapter startup checks](./README.md#adapter-startup-checks).
 - Smooth cells reuse placement and subscription bounds while a participant remains in the same cell. A replacement socket receives its full view. Closing a spectator or forgetting a user clears the corresponding placement records.
 - Streams with `replay` and `delta.fromSeq` can recover from a complete buffer, then their durable log, then the loader. Supply the same strictly increasing application sequence on every publish and keep the log and replay writer in order. A full snapshot clears an unverified cursor. Empty log answers preserve it. See [sequence-based reconnect](./README.md#sequence-based-reconnect-with-deltafromseq).
 - Realtime checks the worker platform at startup and reports missing capabilities together. Custom adapters must declare their worker surface with `platformContract`. Setting `authorizeWireSubscribe: false` alone still requires the standard platform. See [custom adapter migration](./MIGRATION.md#custom-adapters-in-06) for the new startup requirements.

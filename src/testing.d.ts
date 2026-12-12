@@ -5,7 +5,7 @@
  */
 
 import { LiveError, type RealtimeHooks, type RegisteredUser } from './server.js';
-import type { WebSocket } from 'svelte-adapter-uws';
+import type { Platform, WebSocket } from './adapter-types.js';
 
 /**
  * Create a test environment for testing live functions.
@@ -75,7 +75,7 @@ export function createTestContext(options?: {
 	debounce: () => void;
 	signal: () => boolean;
 	batch: () => void;
-	publishBatched: import('svelte-adapter-uws').Platform['publishBatched'];
+	publishBatched: Platform['publishBatched'];
 	shed: () => boolean;
 	connectionId: string | undefined;
 	requestId: string;
