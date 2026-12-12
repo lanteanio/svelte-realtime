@@ -104,6 +104,15 @@ npm exec -- svelte-adapter-uws-preflight
 ```
 <!-- compatibility:end -->
 
+**pnpm 11 and 12.** If the adapter depends on an upstream Git or archive URL, pnpm can stop with `ERR_PNPM_EXOTIC_SUBDEP`. Keep the default `blockExoticSubdeps` policy and remove only the adapter's optional transitive copy in the root `pnpm-workspace.yaml`.
+
+```yaml
+overrides:
+  "svelte-adapter-uws>uWebSockets.js": "-"
+```
+
+Add the matching upstream archive URL as the application's direct production dependency named `uWebSockets.js` in `package.json`. Use the version required by your adapter. Run `pnpm install` and `pnpm exec svelte-adapter-uws-preflight`. A direct dependency alone leaves the blocked transitive URL in the graph. Projects that already set `blockExoticSubdeps: false` allow transitive URLs for the entire workspace.
+
 Follow the [0.6 upgrade guide](docs/0.6-upgrade.md#installation) for source edits and verification in adapter, extensions and Realtime order.
 
 SvelteKit 2 and 3 are supported. The scaffolder and SvelteKit 3 need Node 22.17+ on 22.x, or Node 24+; the pinned native server supports Node 22 or newer with a matching OS/architecture binary. Linux requires glibc 2.38 or newer; musl (including Alpine) is unsupported. Run the native preflight above before building; it checks the installed addon as well as Node, OS, architecture and libc.
