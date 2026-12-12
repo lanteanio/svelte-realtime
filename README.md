@@ -75,12 +75,12 @@ The three ecosystem packages move together. Bump them as a group. The [CI suppor
 | --- | --- | --- | --- |
 | `0.4.x` | `0.4.x` | `0.4.x` | Legacy. |
 | `^0.5.11` | `0.5.x` | `0.5.x` | Stable. Node `>=22.0.0` required. |
-| `0.6.0-next.98` | `0.6.0-next.93` | `0.6.0-next.66` | Prerelease 0.6 candidate. Node `>=22.0.0` required. Publish the tuple together before these registry commands are used. |
+| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Prerelease 0.6 candidate. Node `>=22.0.0` required. Publish the tuple together before these registry commands are used. |
 
 Install the current prerelease tuple, the one the scaffolder installs, and run its native preflight:
 
 ```bash
-npm install svelte-adapter-uws@0.6.0-next.98 svelte-realtime@0.6.0-next.93
+npm install svelte-adapter-uws@0.6.0-next.99 svelte-realtime@0.6.0-next.93
 npm install https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz
 npm install -D ws
 npm exec -- svelte-adapter-uws-preflight

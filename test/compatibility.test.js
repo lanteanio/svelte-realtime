@@ -30,6 +30,7 @@ import {
 	validateScaffold,
 	validateUnboundedPins
 } from '../scripts/check-compatibility.js';
+import semver from 'semver';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -496,7 +497,7 @@ describe('check-compatibility entry point', () => {
 
 describe('adapter v2 follower compatibility', () => {
 	function installV2(put) {
-		const version = '0.6.0-next.98';
+		const version = current.adapter_version;
 		const kits = ['2.70.4', '3.4.1'];
 		const header = ['schema_version', 'owner', 'current', 'channel', 'dist_tag', 'adapter_version', 'provenance', 'adapter', 'realtime', 'extensions', 'node', 'uwebsockets', 'train', 'wire_protocol', 'procedure', 'sveltekit'];
 		const v2 = rows.map((row) => row.current === 'true'
@@ -543,7 +544,7 @@ describe('adapter v2 follower compatibility', () => {
 			expect(checkCompatibility(directory, { release: true }).current.adapter_version).toBe(v2Adapter.version);
 			for (const [invalid, detail] of [
 				[{ ...candidate, version: '0.6.0' }, 'outside the manifest realtime series'],
-				[{ ...candidate, peerDependencies: { 'svelte-adapter-uws': '^0.6.0-next.99' } }, 'must be a caret floor in 0.6.0-next that admits'],
+				[{ ...candidate, peerDependencies: { 'svelte-adapter-uws': '^' + semver.inc(v2Adapter.version, 'prerelease') } }, 'must be a caret floor in 0.6.0-next that admits'],
 				[{ ...candidate, devDependencies: { 'svelte-adapter-uws-extensions': '^0.5.99' } }, 'Extensions development floor']
 			]) {
 				put('package.json', JSON.stringify(invalid));

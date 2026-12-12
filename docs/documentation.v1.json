@@ -7,7 +7,7 @@
   ],
   "publishedInstall": {
     "dist_tag": "next",
-    "adapter_version": "0.6.0-next.98",
+    "adapter_version": "0.6.0-next.99",
     "realtime_version": "0.6.0-next.93",
     "extensions_version": "0.6.0-next.66",
     "realtime_adapter_floor": "0.6.0-next.97",
