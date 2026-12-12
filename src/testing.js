@@ -310,7 +310,7 @@ function _applyTestMerge(current, envelope, merge, key, opts) {
 		? sanitizeRowData(envelope.data)
 		: envelope.data;
 
-	if (merge === 'set') return data;
+	if (event === 'refreshed' || merge === 'set') return data;
 
 	if (merge === 'latest') {
 		const arr = Array.isArray(current) ? [...current] : [];

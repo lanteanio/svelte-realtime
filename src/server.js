@@ -4898,6 +4898,8 @@ export function __registerDerived(path, fn) {
 		return;
 	}
 
+	// CRUD applies row events. A recomputation replaces all rows, including deletions.
+	const snapshotEvent = /** @type {any} */ (fn).__streamOptions?.merge === 'crud' ? 'refreshed' : 'set';
 	if (/** @type {any} */ (fn).__derivedDynamic) {
 		_removeDerivedRegistration(path);
 		const sourceFactory = /** @type {any} */ (fn).__derivedSourceFactory;
@@ -4907,7 +4909,7 @@ export function __registerDerived(path, fn) {
 		const topicFn = /** @type {any} */ (fn).__streamTopic;
 
 		const entry = {
-			sources: null, sourceFactory, fn, topic: topicFn,
+			sources: null, sourceFactory, fn, topic: topicFn, snapshotEvent,
 			debounce, timer: null, dynamic: true, instances: new Map()
 		};
 		derivedRegistry.set(path, entry);
@@ -4925,7 +4927,7 @@ export function __registerDerived(path, fn) {
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	const entry = { sources, fn: computeFn, topic: path, debounce, timer: null, active: true, generation: 0, running: false, pending: false };
+	const entry = { sources, fn: computeFn, topic: path, snapshotEvent, debounce, timer: null, active: true, generation: 0, running: false, pending: false };
 	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);

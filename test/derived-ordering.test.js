@@ -32,6 +32,23 @@ async function setup(options = {}) {
 }
 
 describe('derived recomputation ordering', () => {
+	it.each([false, true])('replaces CRUD rows with the recomputed snapshot (dynamic: %s)', async dynamic => {
+		let rows = [{ id: 1 }];
+		const source = ['source'];
+		const derived = live.derived(dynamic ? () => source : source, () => rows, { merge: 'crud' });
+		env = createTestEnv();
+		env.register('stats', { derived });
+		const stream = env.connect().subscribe('stats/derived');
+		await stream.waitFor(value => value?.[0]?.id === 1);
+		for (const next of [[{ id: 2 }], []]) {
+			rows = next;
+			env.platform.publish('source', 'set', rows);
+			await flush();
+			expect(stream.events.at(-1)).toMatchObject({ event: 'refreshed', data: next });
+			expect(stream.value).toEqual(next);
+		}
+	});
+
 	it.each([false, true])('serializes work and delivers only the latest value (dynamic: %s)', async (dynamic) => {
 		const { stream, pending, publish } = await setup({ dynamic });
 		publish(1);

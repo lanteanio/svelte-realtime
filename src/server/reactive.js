@@ -1268,7 +1268,7 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 /**
  * Recompute a derived stream and publish the result.
  * For dynamic instances, entry.args holds the runtime args and a ctx is built from the platform.
- * @param {{ fn: Function, topic: string, args?: any[] }} entry
+ * @param {{ fn: Function, topic: string, snapshotEvent: string, args?: any[] }} entry
  * @param {import('svelte-adapter-uws').Platform} platform
  */
 async function _recomputeDerived(entry, platform) {
@@ -1323,7 +1323,7 @@ async function _recomputeDerived(entry, platform) {
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
 		const wire = _redactOrDrop(entry.topic, result);
-		if (wire !== REDACT_DROP) _platformPublish(platform, entry.topic, 'set', wire, UNSEQUENCED);
+		if (wire !== REDACT_DROP) _platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
 	} catch (err) {
 		outcome = 'error';
 		if (state.serverErrorHandler) {
@@ -1623,6 +1623,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 		fn: entry.fn,
 		args,
 		topic: resolvedTopic,
+		snapshotEvent: entry.snapshotEvent,
 		resolvedSources,
 		debounce: entry.debounce,
 		timer: null,
