@@ -19,6 +19,38 @@ export function _serverEnvironment(server) {
 	return modernKit ? server.environments?.ssr ?? null : null;
 }
 
+// On Kit 3 a runner full reload re-imports entry points itself, before the
+// adapter asks for hooks again. Give those evaluations their own scope.
+// Only pair a registration with an adapter load returning the SAME namespace:
+// intervening edits can supersede an import while it is still evaluating.
+export function _scopeHookReloads(server) {
+	const dev = globalThis[Symbol.for('svelte-adapter-uws.dev-lifecycle-context')];
+	const runner = dev && _serverEnvironment(server)?.runner;
+	if (!runner || typeof runner.import !== 'function') return;
+	const load = runner.import;
+	const entries = new Set();
+	const pending = new WeakMap();
+	function scopedImport(url, ...args) {
+		const owner = dev.scopedOwner();
+		if (owner) entries.add(url);
+		if (!entries.has(url)) return load.call(this, url, ...args);
+		const scope = owner ?? dev.createOwner();
+		return dev.run(scope, () => load.call(this, url, ...args)).then(async mod => {
+			if (!owner) {
+				if (!pending.has(mod)) pending.set(mod, scope);
+			} else if (pending.has(mod)) {
+				const evaluation = pending.get(mod);
+				pending.delete(mod);
+				const { _adoptDevEvaluation } = await import('../server/lifecycle.js');
+				_adoptDevEvaluation(evaluation, owner);
+			}
+			return mod;
+		});
+	}
+	runner.import = scopedImport;
+	return () => { if (runner.import === scopedImport) runner.import = load; };
+}
+
 /**
  * Import a module into the server graph that SvelteKit and the WebSocket
  * hooks use.

@@ -4807,6 +4807,8 @@ export function upgrade({ cookies }) {
 
 ### Graceful shutdown
 
+For development reloads, use the Realtime Vite plugin with `svelte-adapter-uws` `0.6.0-next.99` or later. Each hooks evaluation then owns its `onShutdown` callbacks. A failed or superseded edit can leave callbacks pending until a later drain or server close. Older adapters without lifecycle ownership use best-effort ordering. Keep cleanup for per-instance resources in that instance's exported `shutdown` when supporting those adapters.
+
 `realtime()` includes a `shutdown` hook - **re-export it** for the graceful drain to run. On `SIGTERM` the adapter calls it before it closes the listen socket and flushes the open WebSockets: new RPC / SSR / upload / cron work is rejected with `UNAVAILABLE`, in-flight work is given a budget to settle, then your `onShutdown` handlers run in order. With no handler registered you still get the in-flight drain for free.
 
 ```js

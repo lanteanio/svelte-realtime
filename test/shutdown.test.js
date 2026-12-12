@@ -1,10 +1,15 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import 'svelte-adapter-uws/vite';
 import {
 	onShutdown,
 	_runShutdown,
 	_resetLifecycle,
 	_isShuttingDown,
 	_activateLifecyclePlatform,
+	_closeDevEvaluations,
 	_enterInFlight,
 	_exitInFlight,
 	inFlightCount
@@ -21,6 +26,18 @@ import { toArrayBuffer } from './helpers/encode.js';
 // RPC responses are written on the dispatch microtask; a macrotask flush is the
 // simplest deterministic "let the in-flight handler settle" the tests can use.
 const flush = () => new Promise((r) => setTimeout(r, 0));
+
+// Exercise the installed adapter's actual async evaluation scopes and owner
+// identities. Vite attaches the token to the platform only at activation.
+const dev = globalThis[Symbol.for('svelte-adapter-uws.dev-lifecycle-context')];
+
+function platformFor(owner) {
+	const platform = mockPlatform();
+	platform.processId = 'hooks-dev';
+	Object.defineProperty(platform, dev.ownerSymbol, { get: () => owner });
+	vi.stubGlobal('__uws_dev_platform', platform);
+	return platform;
+}
 
 function callRpc(ws, platform, rpc, id, args) {
 	return handleRpc(ws, toArrayBuffer({ rpc, id, args: args || [] }), platform);
@@ -50,6 +67,155 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		configureAlarm(null);
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
+	});
+
+	it('keeps resources registered before borrowing shared hooks through failed and superseded edits', async () => {
+		const calls = [];
+		const register = label => onShutdown(() => calls.push(label));
+		const first = dev.createOwner();
+		const previous = platformFor(first);
+		const hooks = dev.run(first, () => {
+			register('first');
+			const shared = realtime();
+			realtime();
+			register('same module');
+			return shared;
+		});
+		hooks.init({ platform: previous });
+		await expect(dev.run(dev.createOwner(), async () => {
+			await Promise.resolve();
+			onShutdown(() => calls.push('failed'), { drainMs: 5000 });
+			throw new Error('module load failed');
+		})).rejects.toThrow('module load failed');
+		const superseded = dev.createOwner();
+		dev.run(superseded, () => register('superseded'));
+		const winner = dev.createOwner();
+		const off = dev.run(winner, () => {
+			onShutdown(() => calls.push('winner'), { drainMs: 0 });
+			return register('removed');
+		});
+		off();
+		await hooks.shutdown({ platform: previous });
+		expect(calls).toEqual(['first', 'same module']);
+		const current = platformFor(winner);
+		hooks.init({ platform: current });
+		expect(_isShuttingDown()).toBe(false);
+		// The superseded module finishes evaluating after the winner starts.
+		dev.run(superseded, () => register('late registration'));
+		_enterInFlight();
+		const retired = hooks.shutdown({ platform: current });
+		_exitInFlight();
+		expect(hooks.shutdown({ platform: current })).toBe(retired);
+		expect((await retired).timedOut).toBe(true);
+		expect(calls).toEqual(['first', 'same module', 'failed', 'superseded', 'winner', 'late registration']);
+	});
+
+	it('runs late owner cleanup without draining or stopping its replacement', async () => {
+		const first = dev.createOwner();
+		const previous = platformFor(first);
+		const release = vi.fn();
+		const old = dev.run(first, () => {
+			onShutdown(release);
+			return realtime();
+		});
+		const next = dev.createOwner();
+		const current = platformFor(next);
+		const keep = vi.fn();
+		const hooks = dev.run(next, () => {
+			onShutdown(keep);
+			return realtime();
+		});
+		hooks.init({ platform: current });
+		old.init({ platform: previous });
+		const cleanup = old.shutdown({ platform: previous });
+		expect(old.shutdown({ platform: previous })).toBe(cleanup);
+		await cleanup;
+		expect(release.mock.calls.map(([ctx]) => ctx.platform)).toEqual([previous]);
+		expect(keep).not.toHaveBeenCalled();
+		expect(_isShuttingDown()).toBe(false);
+		await hooks.shutdown({ platform: current });
+		expect(keep.mock.calls.map(([ctx]) => ctx.platform)).toEqual([current]);
+	});
+
+	it('does not split one process drain across multiple realtime() calls outside Vite', async () => {
+		const hooks = realtime();
+		realtime();
+		const release = vi.fn();
+		onShutdown(release);
+		await hooks.shutdown({ platform: mockPlatform() });
+		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	it('drains cold-load cron and resources when evaluation failed before any hooks could start', async () => {
+		const platform = platformFor(null);
+		const release = vi.fn();
+		dev.run(dev.createOwner(), () => onShutdown(release));
+		_ensureCronInterval();
+		await _closeDevEvaluations('other-server');
+		expect(_cronTimerActive()).toBe(true);
+		expect(release).not.toHaveBeenCalled();
+		await _closeDevEvaluations(platform.processId);
+		expect(_cronTimerActive()).toBe(false);
+		expect(release).toHaveBeenCalledTimes(1);
+		const replacement = platformFor(dev.createOwner());
+		realtime().init({ platform: replacement });
+		expect(_isShuttingDown()).toBe(false);
+	});
+
+	it('adopts the runner reload before shutdown and releases a failed final edit on Vite close', async () => {
+		const { createServer } = await import('vite');
+		const { default: plugin } = await import('../src/vite.js');
+		const first = dev.createOwner();
+		const previous = platformFor(first);
+		const hooks = realtime();
+		const priorCleanup = vi.fn();
+		const liveCleanup = vi.fn();
+		const skippedCleanup = vi.fn();
+		const root = await mkdtemp(join(tmpdir(), 'shutdown-vite-'));
+		let server, platform;
+		try {
+			// Kit 3's runner evaluates the handler itself on a full reload. The
+			// adapter imports the cached namespace only after that evaluation.
+			const entry = '/hooks.ws.js';
+			await writeFile(join(root, entry), 'globalThis.registerHooksCleanup(); export const marker = {};');
+			vi.stubGlobal('registerHooksCleanup', () => onShutdown(priorCleanup));
+			server = await createServer({
+				root, configFile: false, logLevel: 'silent',
+				plugins: [
+					{ name: 'vite-plugin-sveltekit-setup', api: { options: { paths: {} } } },
+					plugin({ devtools: false, offline: false })
+				],
+				server: { host: '127.0.0.1', port: 0, watch: null },
+				optimizeDeps: { noDiscovery: true }
+			});
+			await server.listen();
+			const runner = server.environments.ssr.runner;
+			await dev.run(first, () => runner.import(entry));
+			hooks.init({ platform: previous });
+			runner.evaluatedModules.clear();
+			vi.stubGlobal('registerHooksCleanup', () => onShutdown(liveCleanup));
+			const replacement = await runner.import(entry);
+			const active = dev.createOwner();
+			expect(await dev.run(active, () => runner.import(entry))).toBe(replacement);
+			await hooks.shutdown({ platform: previous });
+			expect(priorCleanup).toHaveBeenCalledTimes(1);
+			expect(liveCleanup).not.toHaveBeenCalled();
+			platform = platformFor(active);
+			hooks.init({ platform });
+			dev.run(dev.createOwner(), () => onShutdown(skippedCleanup));
+			// A build plugin in the same process does not own this dev server.
+			await plugin().closeBundle();
+			expect(skippedCleanup).not.toHaveBeenCalled();
+		} finally {
+			await server?.close();
+			await rm(root, { force: true, recursive: true });
+		}
+		expect(skippedCleanup).toHaveBeenCalledTimes(1);
+		expect(liveCleanup).not.toHaveBeenCalled();
+		expect(_isShuttingDown()).toBe(false);
+		await hooks.shutdown({ platform });
+		expect(liveCleanup).toHaveBeenCalledTimes(1);
+		expect(skippedCleanup).toHaveBeenCalledTimes(1);
 	});
 
 	it('onShutdown validates its arguments', () => {
@@ -431,7 +597,7 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 			expect(state.cronPlatform).toBe(a2);
 
 			await h2.shutdown({ platform: a2 });
-			expect(runs).toEqual([['h0', a0], ['h2', a2]]);
+			expect(runs).toEqual([['h0', a0], ['h1', a1], ['h2', a2]]);
 		} finally {
 			realtime({ authorizeWireSubscribe: priorPolicy });
 		}

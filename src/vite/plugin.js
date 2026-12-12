@@ -9,7 +9,7 @@ import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile 
 import { _generateSsrStubs } from './codegen-ssr.js';
 import { _generateClientStubs } from './codegen-client.js';
 import { _guardStoreCalls } from './store-calls.js';
-import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment } from './hmr.js';
+import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment, _scopeHookReloads } from './hmr.js';
 import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
 import { _injectDevtools } from './devtools-inject.js';
 import { _createRegistryQueue } from './registry-queue.js';
@@ -66,6 +66,9 @@ export default function svelteRealtime(options) {
 	let liveDir = '';
 	/** @type {boolean} */
 	let isSsr = false;
+	/** @type {string | undefined} */
+	let devServerId;
+	let restoreHookImports;
 	/** @type {boolean} */
 	let typedImports = options?.typedImports !== false;
 	/** @type {boolean} */
@@ -641,6 +644,8 @@ export default function svelteRealtime(options) {
 
 			server.httpServer?.once('listening', () => {
 				if (registryLoaded) return;
+				devServerId = globalThis.__uws_dev_platform?.processId;
+				if (devServerId) restoreHookImports = _scopeHookReloads(server);
 				registryLoaded = true;
 				registryStarting = false;
 				const loading = enqueueRegistry(async () => {
@@ -727,6 +732,15 @@ export default function svelteRealtime(options) {
 					return result;
 				};
 			}
+		},
+
+		async closeBundle() {
+			if (!devServerId || (this.environment && this.environment.name !== 'ssr')) return;
+			const id = devServerId;
+			devServerId = undefined;
+			restoreHookImports?.();
+			const { _closeDevEvaluations } = await import('../server/lifecycle.js');
+			await _closeDevEvaluations(id);
 		},
 
 		async handleHotUpdate({ file: reported, server, read }) {

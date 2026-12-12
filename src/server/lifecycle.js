@@ -40,8 +40,11 @@ const _DRAIN_POLL_MS = 25;
 
 let _shuttingDown = false;
 let _inFlight = 0;
-/** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined, generation: number, cancelled: boolean }>} */
+/** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined, generation: number, owner: { id: number } | null, serverId: string | undefined, cancelled: boolean }>} */
 let _handlers = [];
+const _devLifecycleContext = Symbol.for('svelte-adapter-uws.dev-lifecycle-context');
+/** Owners with a platform waiting for their own shutdown, even after an init timeout. */
+let _activatedOwners = new WeakSet();
 /** @type {WeakMap<object, () => Promise<void>>} */
 let _platformTeardowns = new WeakMap();
 /** @type {(() => void) | null} cron scheduler stop, wired once at init (no import cycle). */
@@ -57,7 +60,7 @@ let _shutdownPromise = null;
 let _devPlatform = null;
 /** The first drain may belong to a hooks file that exported only shutdown. */
 let _shutdownPlatform = null;
-/** Monotonic generation minted per dev `realtime()` call so a new module's teardown stays separate from the retiring module's drain. */
+/** Best-effort fallback for Vite adapters without evaluation ownership. */
 let _lifecycleGeneration = 0;
 /** Generation of the currently active dev `realtime()` hooks instance. */
 let _activeGeneration = 0;
@@ -263,6 +266,8 @@ export function _isRetiredLifecycleInit(platform, generation = 0) {
  */
 export function _activateLifecyclePlatform(platform, generation = 0) {
 	if (!_IS_DEV) return;
+	const owner = globalThis[_devLifecycleContext]?.ownerOf(platform);
+	if (owner) _activatedOwners.add(owner);
 	const current = globalThis.__uws_dev_platform;
 	if (_isObj(current) && !_knownViteOwners.has(current)) {
 		_knownViteOwners.add(current);
@@ -403,13 +408,85 @@ export function onShutdown(handler, options) {
 			throw new Error('[svelte-realtime] onShutdown: drainMs must be a non-negative finite number');
 		}
 	}
-	const entry = { handler, drainMs, generation: _IS_DEV ? _lifecycleGeneration : 0, cancelled: false };
+	// The adapter evaluates the next module before retiring its predecessor.
+	// The async scope identifies it even before realtime(), or with shared hooks.
+	const vite = _IS_DEV ? globalThis.__uws_dev_platform : null;
+	const owner = _IS_DEV ? globalThis[_devLifecycleContext]?.currentOwner(vite) ?? null : null;
+	const entry = {
+		handler, drainMs, generation: _IS_DEV ? _lifecycleGeneration : 0, owner,
+		serverId: owner ? vite?.processId : undefined, cancelled: false
+	};
 	_handlers.push(entry);
 	return () => {
 		entry.cancelled = true;
 		const i = _handlers.indexOf(entry);
 		if (i !== -1) _handlers.splice(i, 1);
 	};
+}
+
+// Claim synchronously, preserving registration order and allowing off() while
+// the drain waits. A failed or superseded evaluation has no shutdown hook.
+// The adapter numbers evaluations in start order, so a later owner's drain
+// can release skipped evaluations without claiming a pending replacement.
+function _claimHandlers(platform, generation, late) {
+	const owner = globalThis[_devLifecycleContext]?.ownerOf(platform);
+	if (owner) _activatedOwners.delete(owner);
+	const claimed = [];
+	const remaining = [];
+	for (const entry of _handlers) {
+		let take;
+		if (entry.owner) {
+			take = entry.owner === owner || (!late && owner && entry.owner.id < owner.id
+				&& entry.serverId === platform.processId && !_activatedOwners.has(entry.owner));
+			// A skipped load never served a request. Its cleanup must not
+			// lengthen or shorten the live instance's drain.
+			if (take && entry.owner !== owner) entry.drainMs = undefined;
+		} else if (late) {
+			take = generation > 0 && generation < _activeGeneration && entry.generation === generation;
+		} else {
+			// Outside Vite, multiple realtime() calls share one process drain.
+			take = !globalThis.__uws_dev_platform || !generation || entry.generation <= generation;
+		}
+		(take ? claimed : remaining).push(entry);
+	}
+	_handlers = remaining;
+	return claimed;
+}
+
+/** Adopt a cached runner evaluation when the adapter receives its exports. */
+export function _adoptDevEvaluation(evaluation, owner) {
+	if (_activatedOwners.has(evaluation)) return;
+	for (const entry of _handlers) {
+		if (entry.owner === evaluation) entry.owner = owner;
+	}
+}
+
+/**
+ * A failed final edit (or a failed first load) may have no later owner to
+ * drain it. On Vite close release only skipped evaluations for this server.
+ * The adapter still owns the live and late-initializing instances' shutdown.
+ * @param {string} serverId
+ */
+export async function _closeDevEvaluations(serverId) {
+	const platform = globalThis.__uws_dev_platform;
+	if (!_IS_DEV || !serverId || platform?.processId !== serverId) return;
+	const dev = globalThis[_devLifecycleContext];
+	if (!dev) return;
+	const active = dev.ownerOf(platform);
+	const claimed = [];
+	_handlers = _handlers.filter(entry => {
+		if (!entry.owner || entry.serverId !== serverId || entry.owner === active || _activatedOwners.has(entry.owner)) return true;
+		claimed.push(entry);
+		return false;
+	});
+	// A cold import can start cron before throwing. With no active hooks the
+	// adapter has no shutdown to call, so drain this server's registry here.
+	if (!active && dev.ownerSymbol in platform && (!_devPlatform || _devPlatform === platform) && !_shutdownPromise) {
+		const drain = await _runShutdown({ platform });
+		await _runHandlers({ platform }, drain, claimed);
+	} else if (claimed.length) {
+		await _runHandlers({ platform }, await _drainInFlight(0), claimed);
+	}
 }
 
 /**
@@ -455,17 +532,10 @@ export function _runShutdown(ctx, generation = 0) {
 		// A timed-out dev init can settle after its replacement is serving. A
 		// late cleanup observes the old drain without stopping the new instance.
 		if ((_devPlatform !== null && platform !== _devPlatform) || _isRetiredLifecyclePlatform(platform)) {
-			if (generation > 0 && _activeGeneration > 0 && generation < _activeGeneration) {
-				_handlers = _handlers.filter((entry) => entry.generation !== generation);
-			}
 			let retired = _retiredDevPlatforms.get(platform);
 			if (!retired) {
-				const teardown = _platformTeardowns.get(platform);
-				retired = _drainInFlight(0);
-				if (teardown) retired = retired.then(async drain => {
-					await teardown().catch(reportTeardownFailure);
-					return drain;
-				});
+				const claimed = _claimHandlers(platform, generation, true);
+				retired = _drainInFlight(0).then(drain => _runTeardown(ctx, drain, claimed));
 				_retiredDevPlatforms.set(platform, retired);
 				_verdictRevision++;
 			}
@@ -485,22 +555,7 @@ export function _runShutdown(ctx, generation = 0) {
  */
 async function _doShutdown(ctx, generation = 0) {
 	_shuttingDown = true; // gate up: new RPC / SSR / cron work is now rejected
-	// In dev, synchronously claim only the handlers belonging to this (or an
-	// earlier) module generation so a newly loaded replacement module's
-	// handlers are neither run nor pruned during the retiring drain, and an
-	// overlapping replacement shutdown cannot double-run or inherit drainMs.
-	const devScoped = _IS_DEV && Boolean(ctx.platform);
-	let claimedHandlers = null;
-	if (devScoped) {
-		const maxGen = typeof generation === 'number' && generation > 0 ? generation : Infinity;
-		claimedHandlers = [];
-		const remaining = [];
-		for (const entry of _handlers) {
-			if (entry.generation <= maxGen) claimedHandlers.push(entry);
-			else remaining.push(entry);
-		}
-		_handlers = remaining;
-	}
+	const claimedHandlers = _IS_DEV && ctx.platform ? _claimHandlers(ctx.platform, generation, false) : null;
 	if (_stopScheduler) {
 		try {
 			_stopScheduler();
@@ -524,8 +579,16 @@ async function _doShutdown(ctx, generation = 0) {
 			attributes: { ...drain }
 		});
 	} catch { /* Telemetry must not prevent teardown. */ }
+	return _runTeardown(ctx, drain, claimedHandlers);
+}
+
+async function _runTeardown(ctx, drain, claimedHandlers) {
 	const teardown = _platformTeardowns.get(ctx.platform);
 	if (teardown) await teardown().catch(reportTeardownFailure);
+	return _runHandlers(ctx, drain, claimedHandlers);
+}
+
+async function _runHandlers(ctx, drain, claimedHandlers) {
 	const toRun = claimedHandlers ?? _handlers.slice();
 	for (const entry of toRun) {
 		if (entry.cancelled) continue;
@@ -573,6 +636,7 @@ function _drainInFlight(budgetMs) {
  * unwire `_installLifecycle` (the cron stop binding is process-stable).
  */
 export function _resetLifecycle() {
+	_activatedOwners = new WeakSet();
 	_devPlatform = null;
 	_shutdownPlatform = null;
 	_lifecycleGeneration = 0;
