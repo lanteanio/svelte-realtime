@@ -464,6 +464,8 @@ describe('SmoothEntity shoot', () => {
 	// facade is the instant the transport sends, so an app can measure the
 	// rewind ceiling from its own side.
 	it('carries an app-supplied render instant through the real channel to the transport', async () => {
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const { connect, status } = await import('svelte-adapter-uws/client');
 		const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
 		const SmoothEntity = await loadSmoothEntity();
 
@@ -482,25 +484,33 @@ describe('SmoothEntity shoot', () => {
 				states: [{ key: 'me', state: { x: 0, y: 0 } }]
 			})
 		};
-		const ch = createSmoothChannel({
-			apply: (state) => state,
-			initial: { x: 0, y: 0 },
-			transport
-		});
-		const view = new SmoothEntity(ch, statusStore);
-		// No live socket in this rig: ask for the sync the connection would trigger.
-		view.resync();
-		await new Promise((r) => setTimeout(r, 20));
+		// The channel syncs on an open socket. Wait for the reply to establish
+		// our entity and seed the server clock before capturing a render instant.
+		const server = await createTestServer({ handler: {} });
+		let connection, view;
+		try {
+			connection = connect({ url: server.wsUrl });
+			const ch = createSmoothChannel({
+				apply: (state) => state,
+				initial: { x: 0, y: 0 },
+				transport
+			});
+			view = new SmoothEntity(ch, status);
+			await expect.poll(() => view.self).toBe('me');
 
-		const held = view.now() - 750;
-		view.shoot({ angle: 1 }, { rt: held });
-		view.shoot({ angle: 1 });
+			const held = view.now() - 750;
+			view.shoot({ angle: 1 }, { rt: held });
+			view.shoot({ angle: 1 });
 
-		expect(transport.shots).toHaveLength(2);
-		expect(transport.shots[0].rt).toBe(held);
-		expect(transport.shots[1].rt).not.toBe(held);
-
-		view.destroy();
+			expect(transport.shots).toHaveLength(2);
+			expect(transport.shots[0].rt).toBe(held);
+			expect(Number.isFinite(transport.shots[1].rt)).toBe(true);
+			expect(transport.shots[1].rt).not.toBe(held);
+		} finally {
+			view?.destroy();
+			connection?.close();
+			await server.close();
+		}
 	});
 
 	it('delivers matching cell-scoped events via the raw events store without dropping legitimate same-turn events', async () => {
