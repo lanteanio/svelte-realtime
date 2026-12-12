@@ -17,7 +17,8 @@ export class LiveError extends Error {
 	constructor(code, message, metadata) {
 		super(message || code);
 		this.code = code;
-		if (_IS_DEV && !warnedCode && (typeof code !== 'string' || !/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(code))) {
+		// The transport hook shares this class with browser bundles.
+		if (!import.meta.env?.PROD && _IS_DEV && !warnedCode && (typeof code !== 'string' || !/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(code))) {
 			warnedCode = true;
 			console.warn('[svelte-realtime] Expected LiveError(code, message) with a string identifier such as NOT_FOUND first. Check the argument order.');
 		}
