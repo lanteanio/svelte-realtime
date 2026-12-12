@@ -123,7 +123,8 @@ export function _acquireDoc(
 	kind: 'doc' | 'map' | 'array',
 	makeChannel: (
 		bindMount: (topic: string, mountId: number, limits?: { maxUpdateBytes?: number; maxFrameBytes?: number }) => void,
-		sendUpdate: (path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void
+		sendUpdate: (path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void,
+		canSendBinaryUpdate: (length: number) => boolean
 	) => unknown,
 	status?: Readable<string>
 ): DocHandle | DocMap | DocList;

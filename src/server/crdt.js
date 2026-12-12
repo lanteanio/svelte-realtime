@@ -1,6 +1,9 @@
 // @ts-check
 import { isDeepStrictEqual } from 'node:util';
 import { live } from '../server.js';
+import { _acceptsIngressRpcBinding, _executeIngressRpc } from './dispatch.js';
+import { registry } from './state.js';
+import { _validPathRe } from './validate.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
@@ -34,6 +37,44 @@ let _crdtRuntimePromise = null;
 const _CRDT_REPLICA_SPECIFIER = adapterPackage + '/plugins/crdt/replica';
 const _CRDT_CODEC_SPECIFIER = adapterPackage + '/plugins/crdt';
 
+// Only generated document update handlers can receive this ingress kind.
+const _docUpdateArity = new WeakMap();
+const _docSyncArity = new WeakMap();
+const _ingressCodecs = new WeakSet();
+const _emptyBytes = new Uint8Array(0);
+
+function _acceptDocUpdate(fn, args) {
+	return _docUpdateArity.get(fn) === args.length - 2;
+}
+
+function _registerDocIngress(codec) {
+	if (!codec?.features?.ingressBind || typeof codec.registerIngress !== 'function' ||
+		typeof codec.decodeCrdtIngressUpdate !== 'function' || typeof codec.CRDT_INGRESS_KIND !== 'string' ||
+		_ingressCodecs.has(codec)) return;
+	codec.registerIngress(codec.CRDT_INGRESS_KIND, {
+		bind(ws, target, platform) {
+			if (typeof target?.path !== 'string' || !_validPathRe.test(target.path) || !Array.isArray(target.room)) return false;
+			const entry = registry.get(target.path);
+			// Generated routes load independently. A successful sync resolves
+			// only the sibling sync handler, so use its room arity for the first
+			// bind. Dispatch still checks the resolved update on every call.
+			const arity = /** @type {any} */ (entry)?.__lazy && target.path.endsWith('/__doc/update')
+				? _docSyncArity.get(registry.get(target.path.slice(0, -'update'.length) + 'sync'))
+				: _docUpdateArity.get(entry);
+			return arity === target.room.length &&
+				_acceptsIngressRpcBinding(ws, platform, [...target.room, _emptyBytes, 0]);
+		},
+		decode: (payload, version) => codec.decodeCrdtIngressUpdate(payload, version),
+		route(ws, target, update, platform) {
+			// A uWS input buffer expires after its callback. Own the bytes before
+			// middleware, guards or admission can suspend the document write.
+			const args = [...target.room, new Uint8Array(update.bytes), update.mountId];
+			_executeIngressRpc(ws, platform, target.path, args, _acceptDocUpdate);
+		}
+	});
+	_ingressCodecs.add(codec);
+}
+
 function _loadCrdtRuntime() {
 	if (_crdtRuntime) return Promise.resolve(_crdtRuntime);
 	if (!_crdtRuntimePromise) {
@@ -57,6 +98,7 @@ function _loadCrdtRuntime() {
 					return _crdtRuntime !== null ? _crdtRuntime : mod;
 				}
 				_crdtRuntime = mod;
+				_registerDocIngress(codec);
 				return mod;
 			},
 			(err) => {
@@ -101,6 +143,7 @@ export function _crdtLoadError(err) {
 export function _setCrdtRuntime(mod) {
 	_crdtRuntime = mod;
 	_crdtRuntimePromise = null;
+	_registerDocIngress(mod);
 }
 
 /** @typedef {Map<string, { permissionVersion: number }> & { observationVersion?: number }} CrdtAccessMap */
@@ -366,6 +409,16 @@ export function _drainCrdtOnClose(ws) {
 	}
 }
 
+/** @param {Uint8Array | number[]} bytes */
+function _jsonBytes(bytes) {
+	if (Array.isArray(bytes)) return bytes;
+	// Copy into the final array directly. Large document updates otherwise
+	// grow the array repeatedly while iterating the typed-array values.
+	const numbers = new Array(bytes.length);
+	for (let i = 0; i < bytes.length; i++) numbers[i] = bytes[i];
+	return numbers;
+}
+
 /**
  * Fan one document update out to a record's local subscribers over the
  * reserved wire topic (excluding the originating socket when given). Pure over
@@ -376,15 +429,35 @@ export function _drainCrdtOnClose(ws) {
 function _publishUpdate(rec, name, bytes, excludeWs) {
 	const platform = rec.platform;
 	const wireTopic = rec.prefix + name;
-	const data = { op: 'update', bytes: Array.from(bytes) };
 	if (rec.codec && platform && rec.caps.publishWire) {
+		// JSON and worker structured-clone both read enumerable fields. Only
+		// those fallbacks materialize the number array; the local codec gets raw bytes.
+		let numbers;
+		const data = {
+			op: 'update',
+			get bytes() {
+				return numbers ??= _jsonBytes(bytes);
+			}
+		};
+		_rawUpdates.set(data, { op: 'update', bytes });
 		platform.publishWire(wireTopic, 'crdt', data, rec.codec, excludeWs !== undefined ? { excludeWs, seq: false } : UNSEQUENCED);
 	} else if (platform) {
 		// Platform without binary wire fan-out: JSON envelope for everyone;
 		// the channel's JSON tap applies it identically. No exclusion walk -
 		// the idempotent merge makes the echoed frame a no-op for its sender.
-		_platformPublish(platform, wireTopic, 'crdt', data, { compress: false, seq: false });
+		_platformPublish(platform, wireTopic, 'crdt', { op: 'update', bytes: _jsonBytes(bytes) }, { compress: false, seq: false });
 	}
+}
+
+const _rawUpdates = new WeakMap();
+function _docWireCodec(codec) {
+	if (!codec || typeof codec.encode !== 'function') return codec;
+	return {
+		...codec,
+		encode(event, data, state) {
+			return codec.encode(event, _rawUpdates.get(data) ?? data, state);
+		}
+	};
 }
 
 /** @param {Uint8Array} a @param {Uint8Array} b */
@@ -591,7 +664,7 @@ export function _crdtRegister(kind, config) {
 			rec = {
 				key: declKey,
 				authority: null,
-				codec: rt.createCrdtWireCodec(),
+				codec: _docWireCodec(rt.createCrdtWireCodec()),
 				prefix: rt.CRDT_TOPIC_PREFIX,
 				platform: null,
 				caps: getPlatformCapabilities(null),
@@ -975,7 +1048,7 @@ export function _crdtRegister(kind, config) {
 		const roomArgs = args.slice(0, argCount);
 		const bytes = args[argCount];
 		const mountId = args[argCount + 1];
-		if (!Array.isArray(bytes) || bytes.length === 0) return;
+		if (!(bytes instanceof Uint8Array || Array.isArray(bytes)) || bytes.length === 0) return;
 		if (!ctx.ws || _crdtClosedWs.has(ctx.ws)) return;
 		const rec = _crdtDecls.get(declKey);
 		if (!rec || !rec.authority) return; // no completed sync anywhere yet
@@ -985,6 +1058,8 @@ export function _crdtRegister(kind, config) {
 		const acc = rec.accessByWs.get(ctx.ws);
 		const access = acc ? acc.get(name) : undefined;
 		if (!acc || !access) return;
+		const mounts = bytes instanceof Uint8Array ? _crdtWsDocs.get(ctx.ws)?.get(declKey + '\u0000' + name)?.mounts : null;
+		if (bytes instanceof Uint8Array && !mounts?.has(mountId)) return;
 		const current = _crdtCurrentConfigs.get(declKey);
 		if (!current) return;
 		const permissionVersion = access.permissionVersion;
@@ -1017,7 +1092,7 @@ export function _crdtRegister(kind, config) {
 				throw error;
 			}
 			if (signal?.aborted || _crdtClosedWs.has(ctx.ws) || _crdtDecls.get(declKey) !== rec || _crdtCurrentConfigs.get(declKey) !== current
-				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion) return;
+				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion || (mounts && !mounts.has(mountId))) return;
 			if (!allowed) {
 				// A newer refusal invalidates older permission checks still waiting.
 				access.permissionVersion++;
@@ -1058,6 +1133,8 @@ export function _crdtRegister(kind, config) {
 		}
 	});
 
+	_docSyncArity.set(docExport.__docSync, argCount);
+	_docUpdateArity.set(docExport.__docUpdate, argCount);
 	docExport.__docClose = live.volatile(async (ctx, ...args) => {
 		const roomArgs = args.slice(0, argCount);
 		const rawMount = args[argCount];

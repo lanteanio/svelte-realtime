@@ -83,13 +83,15 @@ afterAll(async () => {
 });
 
 /** Register a fresh document and return its RPC base path. */
-function declare(options = {}) {
+function declare(options = {}, lazy = false) {
 	const n = ++docSeq;
 	const board = live.doc({ topic: 'frame-loss-' + n, ...options });
 	const name = 'lossdoc' + n;
-	__register(name + '/board/__doc/sync', board.__docSync, name);
-	__register(name + '/board/__doc/update', board.__docUpdate, name);
-	__register(name + '/board/__doc/close', board.__docClose, name);
+	// Match the registry generator. Each route resolves independently.
+	const entry = (fn) => lazy ? Object.assign(async () => fn, { __lazy: true }) : fn;
+	__register(name + '/board/__doc/sync', entry(board.__docSync), name);
+	__register(name + '/board/__doc/update', entry(board.__docUpdate), name);
+	__register(name + '/board/__doc/close', entry(board.__docClose), name);
 	return name + '/board';
 }
 
@@ -97,18 +99,19 @@ function declare(options = {}) {
  * Mount the document map the way the generated client stub does. `synced()`
  * counts the sync exchanges that have answered.
  */
-async function mount(base, reconcileIntervalMs) {
+async function mount(base, reconcileIntervalMs, negotiatedUpdates = false) {
 	const call = __rpc(base + '/__doc/sync');
 	let answered = 0;
 	const sync = (sv, mountId) => call(sv, mountId).finally(() => { answered++; });
 	const updatePath = base + '/__doc/update';
 	const update = __rpc(updatePath);
 	const close = __rpc(base + '/__doc/close');
-	const view = runes._acquireDoc(base, 'map', (bindMount, sendUpdate) => {
+	const view = runes._acquireDoc(base, 'map', (bindMount, sendUpdate, canSendBinaryUpdate) => {
 		let mountId;
 		return createCrdtChannel({
 			reconcileIntervalMs,
 			transport: {
+				...(negotiatedUpdates && { ingress: { path: updatePath, room: [] }, canSendBinaryUpdate }),
 				sendUpdate: (bytes) => sendUpdate(updatePath, [], bytes, mountId, (...args) => {
 					// Keep the test local if a regression hands us an oversized send.
 					expect(Buffer.byteLength(JSON.stringify({ rpc: updatePath, args }))).toBeLessThanOrEqual(testFrameBytes);
@@ -134,10 +137,12 @@ async function writer(base) {
 	const ws = new lossy.Native(server.wsUrl);
 	ws.binaryType = 'arraybuffer';
 	const replies = new Map();
+	const updates = [];
 	ws.addEventListener('message', (e) => {
 		if (typeof e.data !== 'string') return;
 		const msg = JSON.parse(e.data);
 		if (msg.topic === '__rpc') replies.set(msg.event, msg.data);
+		if (msg.event === 'crdt' && msg.data?.op === 'update') updates.push(msg.data.bytes);
 	});
 	await new Promise((done, fail) => {
 		ws.addEventListener('open', done, { once: true });
@@ -150,6 +155,7 @@ async function writer(base) {
 	const diff = replies.get('w-sync').data?.diff;
 	if (diff && diff.length > 0) Y.applyUpdate(doc, Uint8Array.from(diff));
 	return {
+		updates,
 		set(key, value) {
 			const before = Y.encodeStateVector(doc);
 			doc.getMap('root').set(key, value);
@@ -223,6 +229,48 @@ describe('document authority byte budgets', () => {
 			Y.applyUpdate(doc, Uint8Array.from(final.diff));
 			expect(doc.getMap('root').toJSON()).toEqual({ accepted: 'first', later: true });
 		} finally { doc.destroy(); }
+	});
+
+	it('binds before the lazy update handler has ever run and fits raw bytes under the frame cap', async () => {
+		const base = declare({}, true);
+		const binding = frame => frame.type === 'ingress-bind' && frame.target?.path === base + '/__doc/update';
+		const bound = new Set();
+		lossy.link.inbound = (event, deliver, socket) => {
+			if (typeof event.data === 'string') {
+				const message = JSON.parse(event.data);
+				if (message.type === 'ingress-bound' && lossy.link.sent.some(frame =>
+					binding(frame) && frame.id === message.id)) bound.add(socket);
+			}
+			deliver();
+		};
+		const { view } = await mount(base, 0, true);
+		await until(() => bound.size === 1, 'the document update binding');
+		const peer = await writer(base);
+		const shared = await mount(base, 0, true);
+		view.destroy();
+		const value = 'x'.repeat(660);
+		shared.view.set('value', value);
+		await until(() => peer.updates.length === 1, 'the JSON subscriber to receive the binary edit');
+		conn.simulateOffline();
+		await until(() => !shared.view.synced, 'disconnect');
+		conn.resumeOnline();
+		await until(() => bound.size === 2 && shared.view.synced, 'the shared document to rebind');
+		shared.view.set('second', value);
+		await until(() => peer.updates.length === 2, 'the next edit after reconnect');
+		const copy = new Y.Doc();
+		try {
+			for (const bytes of peer.updates) {
+				expect(Array.isArray(bytes)).toBe(true);
+				Y.applyUpdate(copy, Uint8Array.from(bytes));
+			}
+			expect(copy.getMap('root').toJSON()).toEqual({ value, second: value });
+		} finally { copy.destroy(); }
+		expect(lossy.link.sent.some(frame => frame.rpc === base + '/__doc/update')).toBe(false);
+		const ids = () => new Set(lossy.link.sent.filter(binding).map(frame => frame.id));
+		expect(ids().size).toBe(1);
+		shared.view.destroy();
+		await mount(base, 0, true);
+		await until(() => ids().size === 2, 'a fresh binding after the last view was released');
 	});
 
 	it.skipIf(replica.features?.documentBudget === true)('refuses configurable budgets on an older authority', async () => {

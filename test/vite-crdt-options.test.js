@@ -22,6 +22,7 @@ function plugin(interval) {
 	return instance;
 }
 
+const canSendBinaryUpdate = () => true;
 function channels(instance) {
 	const code = instance.load('\0live:docs', { ssr: false });
 	const executable = code.replace(/^(?:import |export \{).*;$/gm, '').replace(/^export const /gm, 'const ').replaceAll('import.meta.hot', 'undefined');
@@ -30,7 +31,7 @@ function channels(instance) {
 	});
 	return new Function('__rpc', 'status', '_acquireDoc', 'createCrdtChannel',
 		executable + '\nreturn [document.doc(7), dictionary.map(7), list.array(7)];')(
-		rpc, {}, (_key, _kind, create) => create(() => {}, (_path, args, bytes, id, send) => send(...args, bytes, id)), (options) => options);
+		rpc, {}, (_key, _kind, create) => create(() => {}, (_path, args, bytes, id, send) => send(...args, bytes, id), canSendBinaryUpdate), (options) => options);
 }
 
 describe('document reconcile configuration', () => {
@@ -38,6 +39,8 @@ describe('document reconcile configuration', () => {
 		for (const [index, channel] of channels(plugin(interval)).entries()) {
 			expect(channel.reconcileIntervalMs).toBe(Math.min(interval, 2147483647));
 			const name = ['document', 'dictionary', 'list'][index];
+			expect(channel.transport.ingress).toEqual({ path: `docs/${name}/__doc/update`, room: [7] });
+			expect(channel.transport.canSendBinaryUpdate).toBe(canSendBinaryUpdate);
 			await expect(channel.transport.sync('vector', 2)).resolves.toEqual({
 				path: `docs/${name}/__doc/sync`, args: [7, 'vector', 2]
 			});

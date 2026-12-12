@@ -34,6 +34,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Generated document clients send binary updates when the adapter supports them. RPC middleware and `beforeExecute` receive a `Uint8Array` for binary document updates and a number array for JSON updates. Sync vectors and cluster relay keep their array format.
 - Degradation and recovery notices use `messageKey` and `messageParams`. Replace `bannerCopy` with a code and render the message and fallback in your application. Clients discard legacy display text while preserving the outage and recovery signals.
 - Smooth clients can opt into `mode: 'pull'` and call `sample()` from their own render loop. Reactive push views remain the default.
 - Smooth indexes world changes, cell rosters and hit-test candidates. Joins preserve entity order and use current positions between broadcasts. Ticks without a world hook can borrow the adapter drain view for one tick.

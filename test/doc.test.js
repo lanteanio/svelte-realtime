@@ -11,6 +11,8 @@ import { mkdirSync, writeFileSync, rmSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import {
 	live,
+	createMessage,
+	realtime,
 	handleRpc,
 	__register,
 	close,
@@ -32,7 +34,7 @@ import { _purgeCrdtDocs } from '../src/server/crdt.js';
 import { REALTIME_ERROR_IDS, realtimeErrorDefinition } from '../src/error-registry.js';
 import * as Y from 'yjs';
 import { createCrdtAuthority, normalizeCrdtAccess } from 'svelte-adapter-uws/plugins/crdt/replica';
-import { createCrdtWireCodec, CRDT_TOPIC_PREFIX } from 'svelte-adapter-uws/plugins/crdt';
+import { createCrdtWireCodec, CRDT_TOPIC_PREFIX, decodeCrdtIngressUpdate } from 'svelte-adapter-uws/plugins/crdt';
 
 const textEncoder = new TextEncoder();
 const toArrayBuffer = (obj) => textEncoder.encode(JSON.stringify(obj)).buffer;
@@ -156,7 +158,7 @@ function wirePlatform() {
 	p.wirePublished = [];
 	p.unsubscribed = [];
 	p.publishWire = (topic, event, data, codec, options) => {
-		p.wirePublished.push({ topic, event, data, options });
+		p.wirePublished.push({ topic, event, data, codec, options });
 		return true;
 	};
 	p.unsubscribe = (ws, topic) => {
@@ -394,6 +396,78 @@ describe('live.doc update path', () => {
 		expect(pub.event).toBe('crdt');
 		expect(pub.data).toEqual({ op: 'update', bytes: [5, 6, 7] });
 		expect(pub.options.excludeWs).toBe(ws);
+	});
+
+	it('checks bindings and active mounts, owns decoded bytes across awaits and rechecks the resolved route', async () => {
+		const registerIngress = vi.fn();
+		Object.assign(rt.mod, { features: { ingressBind: true }, registerIngress, CRDT_INGRESS_KIND: 'crdt.update:1', decodeCrdtIngressUpdate });
+		_setCrdtRuntime(rt.mod);
+		_setCrdtRuntime(rt.mod);
+		expect(registerIngress).toHaveBeenCalledTimes(1);
+		const [kind, ingress] = registerIngress.mock.calls[0];
+		expect(kind).toBe('crdt.update:1');
+		let gate = true;
+		const { name, topic } = declareBoard({ guard: () => gate });
+		const target = { path: name + '/board/__doc/update', room: ['r1'] };
+		const ws = mockWs({ id: 'editor' });
+		const platform = wirePlatform();
+		const beforeExecute = vi.fn(async () => {});
+		const hooks = realtime({ message: createMessage({ beforeExecute }) });
+		expect(ingress.bind(ws, target, platform)).toBe(false);
+		hooks.open(ws, { platform });
+		expect(ingress.bind(ws, target, platform)).toBe(true);
+		expect(ingress.bind(ws, { ...target, room: [] }, platform)).toBe(false);
+		expect(ingress.bind(ws, { ...target, path: name + '/board/__doc/sync' }, platform)).toBe(false);
+		for (const id of [3, 4]) await call(ws, platform, name + '/board/__doc/sync', ['r1', [], id]);
+		const payload = Uint8Array.of(3, 17, 18);
+		ingress.route(ws, target, ingress.decode(payload, 1), platform);
+		payload.fill(0);
+		await vi.advanceTimersByTimeAsync(1);
+		const bytes = Uint8Array.of(17, 18);
+		expect(beforeExecute).toHaveBeenCalledWith(ws, target.path, ['r1', bytes, 3]);
+		expect(rt.calls.apply).toEqual([{ topic: topic('r1'), bytes }]);
+
+		// Closing just one mount while its guard waits must stop that write.
+		const waiting = Promise.withResolvers();
+		gate = waiting.promise;
+		const route = (mountId) => ingress.route(ws, target, { mountId, bytes }, platform);
+		route(3);
+		await vi.advanceTimersByTimeAsync(1);
+		await fire(ws, platform, name + '/board/__doc/close', ['r1', 3]);
+		waiting.resolve(true);
+		gate = true;
+		await vi.advanceTimersByTimeAsync(1);
+		route(3);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(rt.calls.apply).toHaveLength(1);
+		route(4);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(rt.calls.apply).toHaveLength(2);
+		const replacement = vi.fn();
+		__register(target.path, live.volatile(replacement), name);
+		route(4);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(replacement).not.toHaveBeenCalled();
+		close(ws, { platform });
+	});
+
+	it('keeps raw bytes for binary peers and materializes ordinary JSON for text peers and worker relay', async () => {
+		const applied = Uint8Array.of(9, 8, 7);
+		rt.authority.applyUpdate = () => applied;
+		const encode = vi.fn((_event, data) => data.bytes);
+		rt.mod.createCrdtWireCodec = () => ({ capability: 'crdt.protocol:1', schemaVersion: 1, encode });
+		const { name } = declareBoard();
+		const ws = mockWs({ id: 'editor' });
+		const platform = wirePlatform();
+		await call(ws, platform, name + '/board/__doc/sync', ['r1', []]);
+		await fire(ws, platform, name + '/board/__doc/update', ['r1', [1, 2]]);
+		const { event, data, codec } = platform.wirePublished[0];
+		expect(codec.encode(event, data, null)).toBe(applied);
+		const fallback = { op: 'update', bytes: [9, 8, 7] };
+		expect(JSON.parse(JSON.stringify(data))).toEqual(fallback);
+		const relayed = structuredClone(data);
+		expect(relayed).toEqual(fallback);
+		expect(codec.encode(event, relayed, null)).toEqual(fallback.bytes);
 	});
 
 	it('refuses an update above the default server budget before reading or copying its bytes', async () => {

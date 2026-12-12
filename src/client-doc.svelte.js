@@ -33,6 +33,7 @@ import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, D
 /** @typedef {{ code: 'UPDATE_TOO_LARGE' | 'DOCUMENT_TOO_LARGE' | 'MALFORMED_UPDATE', message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
 /** @typedef {(topic: string, mountId: number, limits?: DocSendLimits) => void} BindDocMount */
 /** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
+/** @typedef {(length: number) => boolean} CanSendBinaryUpdate */
 const frameEncoder = new TextEncoder();
 
 /**
@@ -124,7 +125,7 @@ class SharedDoc {
 	#unsubs = [];
 	#healthFlagged = false;
 	#destroyed = false;
-	/** @type {(bindMount: BindDocMount, sendUpdate: SendDocUpdate) => any} */
+	/** @type {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} */
 	#makeChannel;
 	/** @type {{ topic: string, id: number, limits?: DocSendLimits } | null} */
 	#mount = null;
@@ -134,7 +135,7 @@ class SharedDoc {
 	#resetQueued = false;
 
 	/**
-	 * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate) => any} makeChannel
+	 * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} makeChannel
 	 * @param {import('svelte/store').Readable<string> | undefined} status
 	 */
 	constructor(makeChannel, status) {
@@ -159,6 +160,12 @@ class SharedDoc {
 				return;
 			}
 			send(...roomArgs, bytes, id);
+		}, (length) => {
+			if (this.#destroyed || this.#resetQueued || generation !== this.#generation || !this.#mount) return false;
+			const { maxUpdateBytes = DEFAULT_DOC_UPDATE_BYTES, maxFrameBytes = DEFAULT_DOC_FRAME_BYTES } = this.#mount.limits ?? {};
+			// Two tag bytes, an optional zero seq, up to eight bytes for the binding ID
+			// and five for its uint32 mount ID. Fallback retains the JSON refusal path.
+			return length <= maxUpdateBytes && length + 16 <= maxFrameBytes;
 		});
 		this.channel.onState(({ synced, degraded, access }) => {
 			if (this.#destroyed || generation !== this.#generation) return;
@@ -620,7 +627,7 @@ export function _resetDocCache() {
  *
  * @param {string} cacheKey - export path + serialized room args
  * @param {'doc' | 'map' | 'array'} kind
- * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate) => any} makeChannel
+ * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} makeChannel
  * @param {import('svelte/store').Readable<string>} [status]
  * @internal
  */

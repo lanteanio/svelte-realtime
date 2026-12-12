@@ -390,6 +390,14 @@ export function _registerSmoothSyncHandler(fn) {
 	_smoothSyncHandlers.add(fn);
 }
 
+/** Whether a transport binding can run calls under this connection's message hook. */
+export function _acceptsIngressRpcBinding(ws, platform, args) {
+	const lane = _rpcLanes.get(ws);
+	return !!(lane?.policy && lane.epoch === _rpcLaneEpoch && lane.platform === platform &&
+		!(_IS_DEV && _isRetiredLifecyclePlatform(platform)) &&
+		!_ingressArgsTooDeep(args, /** @type {any} */ (lane.policy.options).maxEnvelopeDepth || _DEFAULT_MAX_ENVELOPE_DEPTH));
+}
+
 function _matchesIngressRpcPolicy(ws, options) {
 	const lane = _rpcLanes.get(ws);
 	return lane?.policy && lane.epoch === _rpcLaneEpoch && lane.policy.options === options;
@@ -947,6 +955,7 @@ function _ingressArgsTooDeep(args, max) {
  */
 function _deeperThan(value, depth, max) {
 	if (depth > max) return true;
+	if (value instanceof Uint8Array) return false;
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			const v = value[i];

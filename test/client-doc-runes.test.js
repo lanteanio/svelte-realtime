@@ -376,15 +376,22 @@ describe('document runes: reactions that build what they read', () => {
 		const channels = [];
 		const sent = [];
 		const transport = (...frame) => sent.push(frame);
-		const handle = doc._acquireDoc('test-encoded-budget', 'doc', (bind, send) => {
-			channels.push({ bind, send });
+		const handle = doc._acquireDoc('test-encoded-budget', 'doc', (bind, send, canSendBinary) => {
+			channels.push({ bind, send, canSendBinary });
 			return fakeChannel();
 		});
 		try {
 			const first = channels[0];
+			expect(first.canSendBinary(1)).toBe(false);
+			first.bind('board:chat', id, { maxFrameBytes: 32 });
+			expect(first.canSendBinary(16)).toBe(true);
+			expect(first.canSendBinary(17)).toBe(false);
 			first.bind('board:chat', id, { maxUpdateBytes: 16, maxFrameBytes: limit });
+			expect(first.canSendBinary(16)).toBe(true);
+			expect(first.canSendBinary(17)).toBe(false);
 			first.send(path, args, update, id, transport);
 			first.send(path, args, [...update, 0], id, transport);
+			expect(first.canSendBinary(1)).toBe(false);
 			first.send(path, args, [1], id, transport);
 			expect(sent).toEqual([[...args, update, id]]);
 
@@ -397,6 +404,8 @@ describe('document runes: reactions that build what they read', () => {
 			first.send(path, args, [1], id, transport);
 			const next = channels[1];
 			next.bind('board:chat', id + 1, { maxUpdateBytes: 2, maxFrameBytes: limit });
+			expect(first.canSendBinary(1)).toBe(false);
+			expect(next.canSendBinary(1)).toBe(true);
 			next.send(path, args, [1, 2], id + 1, transport);
 			next.send(path, args, [1, 2, 3], id + 1, transport);
 			expect(sent).toEqual([[...args, update, id], [...args, [1, 2], id + 1]]);

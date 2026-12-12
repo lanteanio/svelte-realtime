@@ -239,10 +239,11 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			dLines.push(`  status: status,`);
 			dLines.push(`  ${kind}(...args) {`);
 			dLines.push('    const argsKey = JSON.stringify(args);');
-			dLines.push(`    return _acquireDoc(${JSON.stringify(modulePath + '/' + name)} + '\\u0000' + argsKey, ${JSON.stringify(kind)}, (bindMount, sendUpdate) => {`);
+			dLines.push(`    return _acquireDoc(${JSON.stringify(modulePath + '/' + name)} + '\\u0000' + argsKey, ${JSON.stringify(kind)}, (bindMount, sendUpdate, canSendBinaryUpdate) => {`);
 			dLines.push('      const roomArgs = JSON.parse(argsKey);');
 			dLines.push('      let mountId;');
 			dLines.push(`      return createCrdtChannel({ ${reconcileOption}transport: {`);
+			dLines.push(`        ingress: { path: ${updatePath}, room: roomArgs }, canSendBinaryUpdate,`);
 			dLines.push(`        sendUpdate: (bytes) => sendUpdate(${updatePath}, roomArgs, bytes, mountId, ${name}._update.send),`);
 			dLines.push('        sync: async (sv, id) => {');
 			dLines.push('          mountId = id;');

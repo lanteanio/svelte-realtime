@@ -86,6 +86,8 @@ export function exceedsEnvelopeDepth(root, max) {
 	while (stack.length > 0) {
 		const { obj, depth } = /** @type {{ obj: any, depth: number }} */ (stack.pop());
 		if (depth > max) return true;
+		// The ingress lane supplies decoded opaque bytes, whose elements are scalars.
+		if (obj instanceof Uint8Array) continue;
 		if (Array.isArray(obj)) {
 			for (let i = 0; i < obj.length; i++) {
 				const v = obj[i];
