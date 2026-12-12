@@ -364,12 +364,11 @@ HTTP/WebSocket runtime; `svelte-adapter-uws-extensions` supplies optional Redis
 and Postgres infrastructure. Use the exact package names when identifying an
 API or dependency so this visual hierarchy does not obscure ownership.
 
-The centered realtime README wordmark is intentional; infrastructure packages
-can retain plain package-name headings. Its [owned image](docs/assets/svelte-realtime.png)
-is versioned and packaged here, preserving the README's alt text, linked
-homepage and display width. It snapshots the image previously served at
-`https://svelte-realtime.dev/svelte_orange.png`. Review replacements as local
-asset changes so a remote update cannot silently change a released README.
+The README loads its centered wordmark from
+`https://svelte-realtime.dev/svelte_orange.png`. Keep the absolute URL so npm
+can display the logo even when the default GitHub branch lacks the image.
+Keep the [packaged copy](docs/assets/svelte-realtime.png) in sync with the
+website and preserve the alt text, homepage link and display width.
 
 ## Editing documentation
 
