@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Set `NODE_DEBUG=svelte-realtime` to see why Vite omitted the offline queue. A missing live directory warns once per build. The minimal scaffold now creates `src/live` for the first module.
 - Read `hasMore`, `cursor`, `canUndo` and `canRedo` directly in Svelte 5 templates and runes. Controls now update even when the displayed rows stay the same.
 - TypeScript consumers can import the three server topic warning thresholds, `MAX_OPTIMISTIC_QUEUE_DEPTH`, `assert` and `getAssertionCounters` from the same entry points as JavaScript consumers.
 - The example scaffold declares its shared counter public, so it starts without the missing-guard warning. The authentication reminder still applies.

@@ -202,9 +202,8 @@ if (template !== 'demo') {
 
 	writeFileSync(join(dest, 'src', 'hooks.ws.ts'), UPGRADE_HOOK_SCAFFOLD);
 
+	mkdirSync(join(dest, 'src', 'live'), { recursive: true });
 	if (template === 'example') {
-		mkdirSync(join(dest, 'src', 'live'), { recursive: true });
-
 		writeFileSync(
 			join(dest, 'src', 'live', 'counter.ts'),
 			`// Everyone connected to this example can read and increment the shared count.

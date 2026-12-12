@@ -253,7 +253,7 @@ function configured(root, options, env, context = {}) {
 	p.configResolved.call(context, Object.assign(config, {
 		root, command: env.command, isPreview: env.isPreview,
 		build: config.build ?? {}, plugins: (config.plugins ?? []).flat(Infinity),
-		logger: { info() {} }
+		logger: { info: vi.fn() }
 	}));
 	return { p, config };
 }
@@ -266,6 +266,43 @@ const MISC = '/app/node_modules/svelte-realtime/src/client/misc.js';
 /** What the plugin writes into a client module for the flag. */
 const written = (p, context = CLIENT, options = {}) => p.transform.call(context, GUARD, MISC, options).code.includes(FLAG_FALSE) ? 'left out' : 'kept';
 
+describe('missing live directory', () => {
+	const plugins = [{ name: 'vite-plugin-sveltekit-compile' }];
+	const warning = expect.stringContaining('Plugin loaded but no live modules found in src/live/');
+
+	it('reports once across separate Kit 2 server and client builds', () => {
+		const root = project({});
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		for (const ssr of [true, false]) {
+			const { p } = configured(root, {}, { command: 'build', config: { plugins, build: { ssr } } });
+			p.buildStart();
+		}
+		expect(warn).toHaveBeenCalledExactlyOnceWith(warning);
+	});
+
+	it('reports once across shared Kit environments and again on the next build', () => {
+		const root = project({});
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const { p } = configured(root, {}, { command: 'build', config: { plugins } });
+		const emitFile = vi.fn();
+		for (let build = 1; build <= 2; build++) {
+			if (build === 2) p.config({ root }, { command: 'build' });
+			for (const name of ['ssr', 'client']) p.buildStart.call({ environment: { name }, emitFile });
+			expect(warn).toHaveBeenCalledTimes(build);
+			expect(emitFile).toHaveBeenCalledTimes(build);
+		}
+		expect(warn).toHaveBeenCalledWith(warning);
+	});
+
+	it.each([['serve', plugins], ['build', []]])('keeps the warning for a custom directory in vite %s', (command, plugins) => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const { p } = configured(project({}), { dir: 'custom/live' }, { command, config: { plugins } });
+		p.buildStart();
+		p.buildStart();
+		expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('no live modules found in custom/live/'));
+	});
+});
+
 describe('when the client leaves the queue out', () => {
 	const unused = { 'src/routes/+page.svelte': "<script>import { configure } from 'svelte-realtime/client'; configure({ url: '/ws' });</script>" };
 	const used = { 'src/hooks.client.js': "import { configure } from 'svelte-realtime/client';\nconfigure({ offline: { queue: true } });" };
@@ -277,6 +314,7 @@ describe('when the client leaves the queue out', () => {
 	])('leaves it out for %s when nothing configures offline', (_name, env) => {
 		const { p, config } = configured(project(unused), {}, env);
 		expect(written(p)).toBe('left out');
+		expect(config.logger.info).not.toHaveBeenCalled();
 		expect(config.define).toBeUndefined();
 	});
 
@@ -343,7 +381,9 @@ describe('when the client leaves the queue out', () => {
 
 	it('leaves it out for realtime({ offline: false }) even when the source mentions offline, watch builds included', () => {
 		for (const env of [{ command: 'build' }, { command: 'serve' }, { command: 'build', config: { build: { watch: {} } } }]) {
-			expect(written(configured(project(used), { offline: false }, env).p)).toBe('left out');
+			const { p, config } = configured(project(used), { offline: false }, env);
+			expect(written(p)).toBe('left out');
+			expect(config.logger.info).not.toHaveBeenCalled();
 		}
 	});
 

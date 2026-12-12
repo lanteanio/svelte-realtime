@@ -1,6 +1,7 @@
 // @ts-check
 import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
 import { isAbsolute, resolve, relative, sep } from 'path';
+import { debuglog } from 'node:util';
 import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID } from './constants.js';
 import { _fileCache, _codeCache, _warnedExports, _readCached, _readChangedSource } from './source-cache.js';
 import { _writeTypeDeclarations } from './codegen-types.js';
@@ -18,6 +19,7 @@ import { _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline
 import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineBrowserInputs, _offlineDecision, _writeOfflineFlag } from './offline-flag.js';
 
 let _loadVite = () => import('vite');
+const debug = debuglog('svelte-realtime');
 
 /** @type {WeakSet<object>} */
 const _wrappedSsrHot = new WeakSet();
@@ -63,6 +65,8 @@ export default function svelteRealtime(options) {
 	/** @type {import('./offline-flag.js').OfflineDecision} */
 	let offline = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [], htmlEntries: [] };
 	let offlineReported = false;
+	let isKitBuild = false;
+	let missingDirReported = false;
 	/** @type {boolean} */
 	let isDev = false;
 	/** @type {{ major: number, minor: number, version: string } | null} */
@@ -293,6 +297,7 @@ export default function svelteRealtime(options) {
 			liveDir = resolve(root, dir);
 			isSsr = !!config.build?.ssr;
 			isDev = config.command === 'serve';
+			isKitBuild = config.command === 'build' && !!config.plugins?.some(plugin => plugin?.name === 'vite-plugin-sveltekit-compile');
 			const { outsideSource, htmlEntries, watch } = _offlineBrowserInputs(config, root, config.plugins ?? []);
 			offline = _offlineDecision({
 				option: offlineOption,
@@ -325,7 +330,7 @@ export default function svelteRealtime(options) {
 			// Vite resolves the configuration once per environment; say it once.
 			if (offline.leftOut && !isSsr && !offlineReported) {
 				offlineReported = true;
-				config.logger?.info('[svelte-realtime] Offline queue left out of the client: ' + (offline.reason === 'scan'
+				debug('Offline queue left out of the client: ' + (offline.reason === 'scan'
 					? 'no file under src/ or in a dependency that uses svelte-realtime configures it.'
 					: 'realtime({ offline: false }).'));
 			}
@@ -369,6 +374,10 @@ export default function svelteRealtime(options) {
 				_codeCache.clear();
 				_warnedExports.clear();
 			if (!existsSync(liveDir)) {
+				// Kit 2 creates a separate plugin for the client build. Report
+				// the missing directory in Kit's server build only.
+				if (missingDirReported || (isKitBuild && !isSsr && this.environment?.name !== 'ssr')) return;
+				missingDirReported = true;
 				console.warn(
 					`[svelte-realtime] Plugin loaded but no live modules found in ${dir}/\n  See: https://svti.me/start`
 				);
@@ -540,6 +549,7 @@ export default function svelteRealtime(options) {
 			// or the working directory, as the user spelled it.
 			configRoot = config.root ? resolve(config.root) : process.cwd();
 			offlineReported = false;
+			missingDirReported = false;
 			if (command === 'serve') {
 				// Keep the server's mutable registry on one Node instance. SSR
 				// optimization can change the version query of unbundled package
