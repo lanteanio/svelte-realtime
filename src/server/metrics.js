@@ -333,7 +333,7 @@ let _pollWarned = false;
  * stop via the returned function) - but reaching for it earns a one-time dev
  * nudge toward the push-shaped primitive that almost always fits better:
  * `live.stream` with `invalidateOn` (re-run a loader when a topic publishes),
- * `live.derived` (recompute on source publishes), or `live.alarm` (scheduled
+ * `live.derived` (recompute on source publishes), or `ctx.setAlarm()` (scheduled
  * per-room work). Polling burns CPU/DB on unchanged data and adds latency up
  * to a full interval; a publish costs nothing until something actually
  * changes. Production builds skip the warning.
@@ -354,7 +354,7 @@ const _livePoll = function poll(fn, intervalMs) {
 		console.warn(
 			'[svelte-realtime] live.poll: polling is an anti-pattern in a push system - it burns work on unchanged data ' +
 			'and adds up to a full interval of latency. Prefer live.stream with invalidateOn (loader re-runs when a topic ' +
-			'publishes), live.derived (recompute on source publishes), or live.alarm (scheduled per-room work). ' +
+			'publishes), live.derived (recompute on source publishes), or ctx.setAlarm() (scheduled per-room work). ' +
 			'This warning fires once per process.\n  See: https://svti.me/derived'
 		);
 	}

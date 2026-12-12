@@ -65,7 +65,7 @@ The fix awaits the predicate before the truthiness check. The matching adapter-s
 
 **How to migrate.**
 
-- Server-side `live.signal()` and the plugin-side broadcasts (`__presence:*`, `__group:*`, `__replay:*`) are unaffected - they go through `platform.publish()`, not `ctx.publish()`.
+- Server-side `ctx.signal()` and the plugin-side broadcasts (`__presence:*`, `__group:*`, `__replay:*`) are unaffected - they go through `platform.publish()`, not `ctx.publish()`.
 - Apps that genuinely need to broadcast on a `__`-prefixed topic should reach for `platform.publish(...)` directly so the intent is explicit at the call site.
 - Otherwise, rename the topic so it does not start with `__`.
 

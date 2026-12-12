@@ -613,7 +613,7 @@ export interface LiveContext<UserData = RegisteredUser> {
 	) => Promise<R>;
 
 	/**
-	 * Arm the room's single pending alarm (live.alarm). Available only inside a
+	 * Arm the room's single pending alarm. Available only inside a
 	 * `live.stream` (or `live.room`) declared with an `{ alarm: { onAlarm } }`
 	 * config; calling it elsewhere throws. `at` is an absolute epoch-ms time. When
 	 * it arrives the framework runs `onAlarm` with a fresh server ctx - even if
@@ -821,7 +821,7 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	/** Client pending indicator delay in integer milliseconds (0..2147483647). Default 100; 0 is immediate. Use a numeric literal. */
 	pendingDelay?: number;
 	/**
-	 * Per-room alarm (live.alarm). When set, a handler can call `ctx.setAlarm(at)`
+	 * Per-room alarm. When set, a handler can call `ctx.setAlarm(at)`
 	 * to schedule a one-shot wake-up that runs `onAlarm` at time `at`, even if the
 	 * room has gone idle. Exactly one pending alarm per room. Durable + cluster
 	 * single-fire when a store + leader are wired via `configureAlarm`.
@@ -3525,7 +3525,7 @@ export namespace live {
 	 * `intervalMs`; stop via the returned function) - but reaching for it
 	 * earns a one-time dev nudge toward the push-shaped primitive that
 	 * almost always fits better: `live.stream` with `invalidateOn`,
-	 * `live.derived`, or `live.alarm`. Polling burns CPU/DB on unchanged
+	 * `live.derived`, or a per-room alarm. Polling burns CPU/DB on unchanged
 	 * data and adds up to a full interval of latency; a publish costs
 	 * nothing until something actually changes.
 	 */
@@ -5336,7 +5336,7 @@ export interface AlarmExecution extends AlarmDue {
 }
 
 /**
- * A durable alarm store backing `live.alarm` across restarts + a cluster. The
+ * A durable alarm store backing per-room alarms across restarts + a cluster. The
  * in-memory default uses live process timers (an alarm survives the room going
  * idle within the process, but not a restart); a durable store persists
  * `{topic, at, meta, generation}` so an alarm survives a restart and each
@@ -5400,12 +5400,12 @@ export interface AlarmStore {
 }
 
 /**
- * Configure `live.alarm`. `store` plugs a durable cluster store into the seam so
+ * Configure per-room alarms. `store` plugs a durable cluster store into the seam so
  * alarms survive a restart; `leader` gates recovery polling while atomic store
  * claims arbitrate execution, mirroring `configureCron({ leader })`; `pollMs`
  * (default 15000) sets the recovery-poll cadence. All optional. Pass `null` to
  * clear store + leader and reset the cadence. With neither store nor leader,
- * `live.alarm` runs single-instance in-memory - correct for dev and a single box.
+ * the alarm scheduler runs in memory on a single instance - correct for dev and a single box.
  */
 export function configureAlarm(
 	config:

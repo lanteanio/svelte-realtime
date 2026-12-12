@@ -532,7 +532,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 		cause: 'A `live.poll` callback throws, or the promise it returns rejects, on one interval tick.',
 		consequence: 'The work of that tick is lost and anything it would have published is missing for that interval.',
 		automaticRecovery: 'The interval stays active and calls the callback again at the next tick.',
-		nextAction: 'Fix the callback error shown in the `error` attribute. If the data source supports it, replace polling with `live.stream` and `invalidateOn`, `live.derived` or `live.alarm`.'
+		nextAction: 'Fix the callback error shown in the `error` attribute. If the data source supports it, replace polling with `live.stream` and `invalidateOn`, `live.derived` or a per-room alarm scheduled with `ctx.setAlarm()`.'
 	}),
 	'reactive.derived.failed': Object.freeze({
 		cause: 'Recomputing a `live.derived` stream throws after a source event, in its compute function, its middleware or while publishing the result.',

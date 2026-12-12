@@ -1220,7 +1220,7 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Cause: A `live.poll` callback throws, or the promise it returns rejects, on one interval tick.
 - Consequence: The work of that tick is lost and anything it would have published is missing for that interval.
 - Automatic recovery: The interval stays active and calls the callback again at the next tick.
-- Next action: Fix the callback error shown in the `error` attribute. If the data source supports it, replace polling with `live.stream` and `invalidateOn`, `live.derived` or `live.alarm`.
+- Next action: Fix the callback error shown in the `error` attribute. If the data source supports it, replace polling with `live.stream` and `invalidateOn`, `live.derived` or a per-room alarm scheduled with `ctx.setAlarm()`.
 - Owning sources: [src/server/metrics.js](../src/server/metrics.js)
 
 <a id="diagnostic-reactive.aggregate.window-failed"></a>
@@ -2010,12 +2010,6 @@ Some development logs include the original error from an application hook, store
 - Message pattern: <code>[svelte-realtime] offline persistence &lt;operation&gt; failed; &lt;consequence&gt;. Cause: operation aborted</code>
 - [src/client/offline-store.js](../src/client/offline-store.js) (`console.warn`)
 
-<a id="diagnostic-console-7c265d84461ee437"></a>
-### <code>console-7c265d84461ee437</code>
-
-- Message pattern: <code>[svelte-realtime] live.poll: polling is an anti-pattern in a push system - it burns work on unchanged data and adds up to a full interval of latency. Prefer live.stream with invalidateOn (loader re-runs when a topic publishes), live.derived (recompute on source publishes), or live.alarm (scheduled per-room work). This warning fires once per process.\n  See: https://svti.me/derived</code>
-- [src/server/metrics.js](../src/server/metrics.js) (`console.warn`)
-
 <a id="diagnostic-console-7c3633bf6aabcf38"></a>
 ### <code>console-7c3633bf6aabcf38</code>
 
@@ -2148,6 +2142,12 @@ Some development logs include the original error from an application hook, store
 
 - Message pattern: <code>[svelte-realtime] &lt;dir&gt;/&lt;modulePath&gt; exports '&lt;name&gt;' which is not wrapped in live() - it won't be callable from the client. Did you forget live()?\n  See: https://svti.me/rpc</code>
 - [src/vite/codegen-client.js](../src/vite/codegen-client.js) (`console.warn`)
+
+<a id="diagnostic-console-ac1ebd28b9431520"></a>
+### <code>console-ac1ebd28b9431520</code>
+
+- Message pattern: <code>[svelte-realtime] live.poll: polling is an anti-pattern in a push system - it burns work on unchanged data and adds up to a full interval of latency. Prefer live.stream with invalidateOn (loader re-runs when a topic publishes), live.derived (recompute on source publishes), or ctx.setAlarm() (scheduled per-room work). This warning fires once per process.\n  See: https://svti.me/derived</code>
+- [src/server/metrics.js](../src/server/metrics.js) (`console.warn`)
 
 <a id="diagnostic-console-acd0f1ca200684fa"></a>
 ### <code>console-acd0f1ca200684fa</code>

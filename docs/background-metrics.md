@@ -30,7 +30,7 @@ Each series of a kind has exactly one producer. A producer registers the whole s
 | Kind | Producer | Item | Queue |
 |---|---|---|---|
 | `cron` | svelte-realtime | One `live.cron` tick | none |
-| `alarm` | svelte-realtime | One `live.alarm` firing, timer or recovery poll | none |
+| `alarm` | svelte-realtime | One per-room alarm firing, timer or recovery poll | none |
 | `poll` | svelte-realtime | One `live.poll` callback | none |
 | `derived` | svelte-realtime | One `live.derived` recompute | none |
 | `effect` | svelte-realtime | One `live.effect` call; a call released at its deadline stays in `inflight` until its handler settles | the effect's in-process queue |

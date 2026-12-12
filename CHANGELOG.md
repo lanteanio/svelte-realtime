@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The polling warning and guides now point to the room alarm option and `ctx.setAlarm()`. The guides also identify the context methods for signals and publish rate control.
 - Vite builds with adapter `0.6.0-next.97` no longer warn about a missing `features` export. Streams keep the older source-gap fallback on that adapter.
 - The testing reference now documents `TestClient.userData` and the `svelte-realtime/testing/client` import. The existing no-op `TestEnv.tick()` is deprecated. Use your test runner's fake timers.
 - `realtime({ bus })` now starts the cluster subscriber during initialization and stops it after the shutdown drain. Return or await `init(ctx)` in custom hooks. A failed activation rejects startup. Manual `setBus` users still manage activation and teardown.

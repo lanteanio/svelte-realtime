@@ -2651,7 +2651,7 @@ The [metrics reference](docs/metrics.md) lists every registered series, includin
 
 ### Push, not poll
 
-Polling burns CPU and database work re-reading unchanged data and adds up to a full interval of latency; a publish costs nothing until something actually changes. That principle is structural in this framework - loaders re-run on `invalidateOn` topic publishes, `live.derived` recomputes on source publishes, `live.alarm` schedules per-room work - so reaching for a poll loop almost always means a push primitive fits better. `live.poll(fn, intervalMs)` exists for the genuine leftovers (an external system with no change feed) and works exactly as named, but it nudges once per process (dev only) toward the push shapes before you build on it. It returns a stop function.
+Polling burns CPU and database work re-reading unchanged data and adds up to a full interval of latency; a publish costs nothing until something actually changes. That principle is structural in this framework - loaders re-run on `invalidateOn` topic publishes, `live.derived` recomputes on source publishes, `ctx.setAlarm()` schedules per-room work - so reaching for a poll loop almost always means a push primitive fits better. `live.poll(fn, intervalMs)` exists for the genuine leftovers (an external system with no change feed) and works exactly as named, but it nudges once per process (dev only) toward the push shapes before you build on it. It returns a stop function.
 
 ---
 
@@ -2896,7 +2896,7 @@ surface project both trace fields as `null`.
 
 ## Per-room alarms
 
-`live.alarm` is "wake this room once at time T, even if nobody is connected." Declare a stream (or room) with an `alarm` handler, then arm it imperatively from inside the room's handlers with `ctx.setAlarm(at)`:
+A per-room alarm wakes the room once at a scheduled time, even if nobody is connected. Declare a stream (or room) with an `alarm` handler, then arm it imperatively from inside the room's handlers with `ctx.setAlarm(at)`:
 <!-- doc-code: ambient names="live" -->
 ```js
 export const currentDoc = live.stream('doc:current', loadDoc, {
@@ -4155,7 +4155,7 @@ Choose by population: per-client `interest` (above) for a small-to-mid room wher
 
 Cells mode works single-instance and across the cluster. The topic's owner relays each cell frame - with its cell topic - over the smooth coordinator (the same in-order channel and per-owner sequence the base broadcasts ride), and every other instance republishes it natively to its own subscribed sockets through its own codec: no frame bytes or wire ids ever cross the bus. Each instance drives its OWN sockets' cell subscriptions - a joiner's block is placed at sync (on the owner from its ensured entity; on a non-owner from its own entry in the owner's reply), follows the subscriber's own entity via its acknowledgements and relayed updates, and honors a reported `view.reportCenter(x, y)` locally - and the join roster stays cell-scoped on every path. Two residuals to know: a command-less remote entity that `onMissing` teleports beyond its subscriber's block breaks the own-entity follow until a center report or resync, and a shot forwarded from a non-owning instance gates on the rewound-position radius rather than receipt-time cell membership (the same polarity per-client interest has on a cluster - the gate stays server-side either way).
 
-**Hit detection (lag-compensated shooting)** is the latency problem the [`live.action` lag compensation](#lag-compensation) section solves, applied to smoothed entities: by the time a player's shot reaches the server every target has moved on, so a hit that landed on the shooter's screen misses on the server. Declare `hitTest` and the server resolves each shot against the world *as the shooter saw it* - it rewinds every candidate entity to the instant the shooter rendered it, tests the shot against those historical positions, and applies the result authoritatively, with no bit-exact cross-host determinism contract. It builds on `interest` - the shooter's replicated set is the security gate, so `hitTest` requires `interest` (either mode: the per-client relevancy membership, or the shooter's cell subscription under `cells: true`):
+**Hit detection (lag-compensated shooting)** is the latency problem the [room action lag compensation](#lag-compensation) section solves, applied to smoothed entities: by the time a player's shot reaches the server every target has moved on, so a hit that landed on the shooter's screen misses on the server. Declare `hitTest` and the server resolves each shot against the world *as the shooter saw it* - it rewinds every candidate entity to the instant the shooter rendered it, tests the shot against those historical positions, and applies the result authoritatively, with no bit-exact cross-host determinism contract. It builds on `interest` - the shooter's replicated set is the security gate, so `hitTest` requires `interest` (either mode: the per-client relevancy membership, or the shooter's cell subscription under `cells: true`):
 <!-- doc-code: ambient names="live" -->
 ```js
 export const arena = live.smooth({
@@ -4935,7 +4935,7 @@ On reconnect the client sends its retained sequence and version when available. 
 
 ### Send buffer overflow
 
-Each WebSocket connection has a send buffer limit (default 1MB, configurable via `maxBackpressure` in the adapter). When the buffer is full, messages are silently dropped. In dev mode, `handleRpc` logs a warning when a response fails to deliver. For streams that produce high-frequency output, wrap the source with `live.breaker()` or use `live.throttle()` / `live.debounce()` to control the publish rate.
+Each WebSocket connection has a send buffer limit (default 1MB, configurable via `maxBackpressure` in the adapter). When the buffer is full, messages are silently dropped. In dev mode, `handleRpc` logs a warning when a response fails to deliver. For streams that produce high-frequency output, wrap the source with `live.breaker()` or use `ctx.publishThrottled()` or `ctx.publishDebounced()` to control the publish rate.
 
 ### Batch and queue limits
 
