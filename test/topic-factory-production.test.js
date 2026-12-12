@@ -35,7 +35,7 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		api.handleRpc(ws, toArrayBuffer(payload), platform);
 		await vi.waitFor(() => {
 			expect(platform.sent.find((f) => f.event === id && f.data?.attach !== true)).toBeDefined();
-		});
+		}, { interval: 5 });
 		return platform.sent.find((f) => f.event === id && f.data?.attach !== true).data;
 	}
 
@@ -120,6 +120,26 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		expect(await sendRpc(ws, platform, 'prod/roomload/__data', [])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(faultReports('prod/roomload/__data')).toHaveLength(1);
 		expect(faultReports('prod/roomload/__data')[0].attributes.error.message).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+	});
+
+	it.each(['presence', 'owner'])('preserves the WebSocket fault report after .load() runs the %s loader', async (part) => {
+		const room = api.live.room({
+			topic: ({ roomId }) => 'room:' + roomId,
+			init: async () => [],
+			presence: ctx => ({ id: ctx.user.id }),
+			owner: true
+		});
+		const path = 'load/__' + part;
+		api.__register(path, part === 'owner' ? room.__ownerStream : room.__presenceStream);
+		// Unlike cursors, these loaders need the actual data topic to read their snapshot.
+		await expect(api.__directCall(path, [], { user: { id: 'u1' } })).rejects.toThrow();
+		expect(faultReports(path)).toEqual([]);
+		const platform = mockPlatform(), ws = mockWs({ id: 'u1' });
+		for (let i = 0; i < 2; i++) {
+			expect(await sendRpc(ws, platform, path)).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		}
+		expect(faultReports(path)).toHaveLength(1);
+		expect(faultReports(path)[0].attributes.error.message).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
 	});
 
 	it('attributes rest/default ctx-first factories to client INVALID_REQUEST and 1-param factories with object args to server fault', async () => {
@@ -272,7 +292,7 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		expect(await sendRpc(ws, platform, 'text/pair', ['NaN-x', '7'])).toMatchObject({ ok: true, topic: 'NaN-x:7' });
 		// A loader-only argument after the carrier is not judged.
 		expect(await sendRpc(ws, platform, 'text/room', ['NaN-killer', 'newest'])).toMatchObject({ ok: true, topic: 'room:NaN-killer' });
-		// Only carriers that occur in the topic count toward the limit of four.
+		// Additional loader arguments never change the topic.
 		expect(await sendRpc(ws, platform, 'text/room', ['NaN-killer', 'NaN-a', 'NaN-b', 'NaN-c', 'NaN-d'])).toMatchObject({ ok: true, topic: 'room:NaN-killer' });
 
 		// A segment left outside the carriers gets the strict rules.
@@ -285,9 +305,187 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 		expect(faultReports()).toEqual([]);
 
 		// A missing context field next to client text is still the factory's fault.
-		expect(await sendRpc(ws, platform, 'text/org', ['undefined-x'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'text/org', ['undefined-x'])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(await sendRpc(ws, platform, 'text/org', ['lobby'])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 		expect(faultReports('text/org')).toHaveLength(1);
+	});
+
+	it('refuses converted NaN and missing fields even when an unused argument matches the suffix or entire topic', async () => {
+		const platform = mockPlatform(), ws = mockWs({ id: 'u1' });
+		const load = vi.fn(async () => []);
+		api.__register('carrier/number', api.live.stream((ctx, slug, id) => slug + ':' + Number(id), load));
+		api.__register('carrier/field', api.live.stream((ctx, slug, opts, unused) => `${slug}:${opts.id}`, async () => load()));
+		for (const args of [['NaN-x', 'abc', 'NaN-x:NaN'], ['NaN-x', 'abc', ':NaN'], ['home', 'abc', 'home:NaN']]) {
+			expect(await sendRpc(ws, platform, 'carrier/number', args), JSON.stringify(args)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		}
+		for (const text of ['undefined-x:undefined', ':undefined']) {
+			expect(await sendRpc(ws, platform, 'carrier/field', ['undefined-x', {}, text])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		}
+		expect(load).not.toHaveBeenCalled();
+		expect(ws.getTopics()).toEqual([]);
+		expect(faultReports()).toEqual([]);
+		expect(await sendRpc(ws, platform, 'carrier/number', ['NaN-x', '7', 'NaN-x:NaN'])).toMatchObject({ ok: true, topic: 'NaN-x:7' });
+		expect(load).toHaveBeenCalledTimes(1);
+	});
+
+	it('checks a computed suffix independently of a literal slug and loader-only arguments', async () => {
+		const platform = mockPlatform(), ws = mockWs({ id: 'u1' });
+		const load = vi.fn(async () => []);
+		api.__register('carrier/computed', api.live.stream((ctx, slug, opts, key) => slug + ':' + opts[key], load));
+		for (const args of [
+			['home', {}, 'id', 'home:undefined'],
+			['why-is-my-variable-undefined', {}, 'id', ':undefined']
+		]) {
+			expect(await sendRpc(ws, platform, 'carrier/computed', args), JSON.stringify(args)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		}
+		expect(load).not.toHaveBeenCalled();
+		expect(ws.getTopics()).toEqual([]);
+		expect(faultReports()).toEqual([]);
+		const valid = ['why-is-my-variable-undefined', { id: '42' }, 'id', ':undefined'];
+		expect(await sendRpc(ws, platform, 'carrier/computed', valid)).toMatchObject({ ok: true, topic: 'why-is-my-variable-undefined:42' });
+		expect(load).toHaveBeenCalledTimes(1);
+	});
+
+	it('preserves literal names across concatenation, template literals and destructured context', async () => {
+		const platform = mockPlatform(), ws = mockWs({ id: 'u1', name: 'NaN' });
+		api.__register('names/plain', api.live.stream(ctx => 'inbox:' + ctx.user.name, async () => []));
+		api.__register('names/template', api.live.stream((ctx) => `mail:${ctx.user.name}`, async () => []));
+		api.__register('names/binding', api.live.channel(({ user }) => 'user:' + user.name));
+		api.__register('names/function', api.live.channel(function inbox(c) { return `inbox:${c.user.name}:${c.user.name}`; }));
+		api.__register('names/slug', api.live.channel((ctx, slug) => `answers:${slug}`));
+		expect(await sendRpc(ws, platform, 'names/plain')).toMatchObject({ ok: true, topic: 'inbox:NaN' });
+		expect(await sendRpc(ws, platform, 'names/template')).toMatchObject({ ok: true, topic: 'mail:NaN' });
+		expect(await sendRpc(ws, platform, 'names/binding')).toMatchObject({ ok: true, topic: 'user:NaN' });
+		expect(await sendRpc(ws, platform, 'names/function')).toMatchObject({ ok: true, topic: 'inbox:NaN:NaN' });
+		for (const slug of ['why-is-my-variable-undefined', 'NaN-killer']) {
+			expect(await sendRpc(ws, platform, 'names/slug', [slug])).toMatchObject({ ok: true, topic: 'answers:' + slug });
+		}
+		expect(faultReports()).toEqual([]);
+	});
+
+	it('attributes invalid context fields and coerced ctx to the declaration regardless of client input', async () => {
+		const platform = mockPlatform(), ws = mockWs({ id: 'u1', orgId: null });
+		api.__register('context/plain', api.live.channel(ctx => 'org:' + ctx.user.orgId));
+		api.__register('context/template', api.live.channel(ctx => `org:${ctx.user.orgId}`));
+		api.__register('context/legacy', api.live.channel((roomId, view) => 'room:' + roomId));
+		for (const path of ['context/plain', 'context/template', 'context/legacy']) {
+			expect(await sendRpc(ws, platform, path, [{ id: 'x' }])).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+			const reports = faultReports(path);
+			expect(reports).toHaveLength(1);
+			const message = reports[0].attributes.error.message;
+			expect(message).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+			if (path !== 'context/legacy') {
+				expect(message).toContain('null');
+				expect(message).not.toContain('the first argument of a topic factory is ctx');
+			}
+		}
+		expect(ws.getTopics()).toEqual([]);
+	});
+
+	it('reports a null field independently of legitimate context text and reads accessor properties once', async () => {
+		const platform = mockPlatform();
+		const read = vi.fn(() => 'NaN');
+		const ws = mockWs({ id: 'u1', name: 'NaN', orgId: null, profile: { get slug() { return read(); } } });
+		api.__register('context/mixed', api.live.channel(ctx => `${ctx.user.name}:${ctx.user.orgId}`));
+		api.__register('context/accessor', api.live.channel(ctx => `user:${ctx.user.profile.slug}`));
+		expect(await sendRpc(ws, platform, 'context/mixed')).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(faultReports('context/mixed')[0].attributes.error.message).toContain('null');
+		expect(await sendRpc(ws, platform, 'context/accessor')).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		expect(read).toHaveBeenCalledTimes(1);
+	});
+
+	it('allows the same literal names on room data, presence, owner, cursors and multiplayer reactions', async () => {
+		const platform = mockPlatform(), ws = mockWs({ id: 'u1', name: 'NaN' });
+		const room = api.live.multiplayer({
+			topic: (ctx, slug) => `room:${ctx.user.name}:${slug}`,
+			topicArgs: 1, init: async () => [], presence: ctx => ({ id: ctx.user.id }),
+			cursors: true, owner: true, reactions: true
+		});
+		const streams = {
+			data: room.__dataStream, presence: room.__presenceStream, owner: room.__ownerStream,
+			cursors: room.__cursorStream, reactions: room.__reactionStream
+		};
+		for (const [part, stream] of Object.entries(streams)) api.__register('room/__' + part, stream);
+		for (const slug of ['NaN-killer', 'why-is-my-variable-undefined']) {
+			for (const part of Object.keys(streams)) {
+				const topic = 'room:NaN:' + slug + (part === 'data' ? '' : ':' + part);
+				expect(await sendRpc(ws, platform, 'room/__' + part, [slug])).toMatchObject({ ok: true, topic });
+				expect(ws.isSubscribed(topic)).toBe(true);
+			}
+		}
+		expect(faultReports()).toEqual([]);
+	});
+
+	it('checks tagged substitutions before conversion without rerunning the factory', async () => {
+		const platform = mockPlatform(), ws = mockWs({ id: 'u1', name: 'undefined' });
+		let calls = 0;
+		api.__register('tag/args', api.live.stream((ctx, slug, id) => {
+			calls++;
+			const name = ctx.user.name;
+			return api.live.topic`topics:${name}:${name}:${slug}:${Number(id)}:${false}`;
+		}, async () => []));
+		const before = calls;
+		expect(await sendRpc(ws, platform, 'tag/args', ['NaN-x', '7'])).toMatchObject({
+			ok: true, topic: 'topics:undefined:undefined:NaN-x:7:false'
+		});
+		expect(calls - before).toBe(1);
+		for (const args of [['NaN-x', 'abc', ':NaN'], ['slug', 'Infinity'], [{}, 7], [null, 7], []]) {
+			expect(await sendRpc(ws, platform, 'tag/args', args)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		}
+		expect(faultReports()).toEqual([]);
+		api.__register('tag/field', api.live.channel(ctx => api.live.topic`team:${ctx.user.name}:${ctx.user.team}`));
+		for (let i = 0; i < 2; i++) {
+			expect(await sendRpc(ws, platform, 'tag/field')).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+		}
+		const reports = faultReports('tag/field');
+		expect(reports).toHaveLength(1);
+		expect(reports[0].attributes.error.message).toContain('REALTIME-ERR-TOPIC-FACTORY-CTX');
+		expect(reports[0].attributes.error.message).not.toContain('the first argument of a topic factory is ctx');
+	});
+
+	it('keeps direct segments through method syntax, unused bindings and minified string literals', async () => {
+		const ws = mockWs({ id: 'u1', org: null }), platform = mockPlatform();
+		const forms = [
+			{ topic(ctx, slug) { return 'room:' + slug; } }.topic,
+			(e, t) => `room:` + t,
+			(ctx, slug = 'default') => 'room:' + slug,
+			(ctx, slug, ...other) => 'room:' + slug,
+			(ctx, slug, extra = 1) => 'room:' + slug
+		];
+		for (const [i, factory] of forms.entries()) {
+			const path = 'forms/' + i;
+			api.__register(path, api.live.channel(factory));
+			expect(await sendRpc(ws, platform, path, ['NaN-killer']), path).toMatchObject({ ok: true, topic: 'room:NaN-killer' });
+		}
+		const invalid = [
+			{ topic(ctx) { return 'room:' + ctx.user.org; } }.topic,
+			(e, t) => `room:` + t + `:` + e.user.org,
+			ctx => 'room:' + ctx.user['org'],
+			ctx => 'room:' + String(ctx.user.org),
+			(ctx, slug) => api.live.topic`room:${ctx.user.org}:${slug}`,
+			() => 'room:undefined'
+		];
+		for (const [i, factory] of invalid.entries()) {
+			const path = 'invalid/' + i;
+			api.__register(path, api.live.channel(factory));
+			expect(await sendRpc(ws, platform, path, ['ok']), path).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+			expect(faultReports(path)).toHaveLength(1);
+		}
+	});
+
+	it('shares a validated helper between topic factories and publishers', async () => {
+		const ws = mockWs({ id: 'u1' }), platform = mockPlatform();
+		const wrap = slug => 'room:' + slug;
+		const topics = api.defineTopics({ room: slug => api.live.topic`room:${slug}` });
+		api.__register('helper/plain', api.live.channel((ctx, slug) => wrap(slug)));
+		api.__register('helper/tag', api.live.channel((ctx, slug) => topics.room(slug)));
+		expect(await sendRpc(ws, platform, 'helper/plain', ['NaN-killer'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await sendRpc(ws, platform, 'helper/tag', ['NaN-killer'])).toMatchObject({ ok: true, topic: topics.room('NaN-killer').text });
+		expect(topics.__patterns.room).toBe('room:{arg0}');
+		expect(() => topics.room(null).text).toThrow(/Invalid live.topic/);
+		api.__register('helper/suffix', api.live.channel((ctx, id, slug) => `${Number(id)}:${slug}`));
+		expect(await sendRpc(ws, platform, 'helper/suffix', [7, 'NaN-killer'])).toMatchObject({ ok: true, topic: '7:NaN-killer' });
+		expect(await sendRpc(ws, platform, 'helper/suffix', ['bad', 'NaN-killer', 'NaN:NaN-killer'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
 	});
 
 	it('allows valid topics containing benign substrings like banana, my_undefined_stream, or NaN2', async () => {

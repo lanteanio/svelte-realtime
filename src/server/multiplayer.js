@@ -11,6 +11,8 @@ import { randomU32 } from '../shared/runtime.js';
 import { safeAssign } from '../shared/safe-assign.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS as _NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
 
+import { topicSuffix } from './topic-input.js';
+
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); multiplayer registration reaches it through this,
 // set at init (mirrors installSmooth).
@@ -499,7 +501,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 	// a burst never grows unbounded.
 	if (config.reactions) {
 		const reactionStream = live.stream(
-			(ctx, ...args) => _callTopicFn(topicFn, ctx, args) + ':reactions',
+			topicSuffix(_callTopicFn, topicFn, ':reactions'),
 			async (ctx, ...args) => {
 				if (/** @type {any} */ (ctx)._roomGuardRan !== true && _cursorGuard) await _cursorGuard(ctx, ...args);
 				return [];

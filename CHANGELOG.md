@@ -32,6 +32,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Smooth views can bundle commands at `cmdRate`, confirm relative input ids per binding, and send application actions through `sendAction` and `onAction`. Remounts start a fresh command sequence.
 - Smooth views support application state bytes with server `encodeBinary` and client `decodeBinary` for updates, cells and acknowledgements.
+- Topic factories can return a `live.topic` tagged template. Each substitution must be a string, a finite number or a boolean. See [topic factories](docs/0.6-upgrade.md#topic-factories).
+
 - External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
 
 ### Changed
@@ -49,6 +51,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - After a gap in live application sequence numbers, streams using `delta.fromSeq` request a fresh snapshot on reconnect. Sparse history returned by the application remains valid.
+- An unused client argument can no longer hide a failed conversion or a missing field in a topic name. Simple concatenations, template literals and room substreams preserve literal names such as `NaN-killer`.
+
 - The demo scaffolder installs extensions `0.6.0-next.65` for the pinned demo revision. This satisfies its alarm store contract and lets WebSocket clients connect.
 - Replay streams reload on a change of live generation, including a change during the initial load. A replay backend without atomic reads can still use an independent application version when no generation was supplied.
 - Built-in `piiRedact` now preserves dates and boxed scalars and sends the origin and path of HTTP(S) URL objects. It skips functions and custom `toJSON` methods. Use a custom projection for formatted values or sensitive paths. Field maps must have a plain or null prototype and can still be updated after declaration.

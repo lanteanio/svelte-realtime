@@ -19,6 +19,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
+import { taggedContextField, topicInput } from './server/topic-input.js';
 import { LiveError } from './server/live-error.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
@@ -305,26 +306,15 @@ let _suppressTopicFactoryReport = 0;
 const _UNDEFINED_SEGMENT_RE = /(^|[^\w$])undefined([^\w$]|$)/;
 const _NAN_SEGMENT_RE = /(^|[^\w$])NaN([^\w$]|$)/;
 
-/**
- * A client string can carry `undefined` or `NaN` as part of its text, such as a
- * room slug `'NaN-killer'`. Each argument that carries the word (not the bare
- * word) and occurs in the topic is masked out of it, and the segment test runs
- * on what is left: the segment is matching client input only when none remains.
- * More than four carriers keep the strict rules, so the work stays linear.
- * @param {any[]} args @param {string} result @param {string} marker @param {RegExp} segment
- * @returns {boolean}
- */
-function _segmentFromClientText(args, result, marker, segment) {
-	let masked = null;
-	let carriers = 0;
-	for (const arg of args) {
-		if (typeof arg !== 'string' || arg.trim() === marker || !arg.includes(marker) || !result.includes(arg)) continue;
-		if (++carriers > 4) return false;
-		// A non-word stand-in can expose a segment next to the argument, never hide one.
-		masked = (masked ?? result).split(arg).join(' ');
+const _topicNames = new WeakMap();
+const _topicProbeValues = new WeakMap();
+const _topicToken = Object.freeze({
+	get text() {
+		const name = _topicNames.get(this);
+		if (typeof name !== 'string') throw new TypeError('Invalid live.topic substitution');
+		return name;
 	}
-	return masked !== null && !segment.test(masked);
-}
+});
 
 /**
  * Skip a JS string, template literal, or comment starting at `i` in `src`.
@@ -489,7 +479,7 @@ function _throwTopicFactoryFault(fn, detail, report) {
  * topic factory.
  *
  * Returning `ctx` directly or resolving a topic with `"[object Object]"`, a
- * standalone `"undefined"` segment, or a standalone `"NaN"` segment is refused
+ * standalone unverified `"undefined"`, `"null"` or `"NaN"` segment is refused
  * in both development and production. When the bad segment comes from client
  * input (missing required argument, object/bad-value argument), the client
  * receives `INVALID_REQUEST` with no server fault report; otherwise the fault
@@ -506,9 +496,29 @@ function _callTopicFn(fn, ctx, args, report = true) {
 	let result;
 	if (!report) _suppressTopicFactoryReport++;
 	try {
-		result = fn(ctx, ...args);
+		switch (args.length) {
+			case 0: result = fn(ctx); break;
+			case 1: result = fn(ctx, args[0]); break;
+			case 2: result = fn(ctx, args[0], args[1]); break;
+			default: result = fn(ctx, ...args);
+		}
 	} finally {
 		if (!report) _suppressTopicFactoryReport--;
+	}
+	// Most topics need no provenance inspection. Scan for the two possible
+	// uppercase markers and the two lowercase coercions before resolving them.
+	if (typeof result === 'string' && !result.includes('N') && !result.includes('[') &&
+		!/undefined|null/.test(result)) return result;
+	return _checkTopicResult(fn, ctx, args, result, report);
+}
+
+/** @param {Function} fn @param {any} ctx @param {any[]} args @param {any} result @param {boolean} report */
+function _checkTopicResult(fn, ctx, args, result, report) {
+	if (typeof result === 'object' && result !== null && _topicNames.has(result)) {
+		const name = _topicNames.get(result);
+		if (typeof name === 'string') return name;
+		if (!taggedContextField(fn, name) && _inspectTopicFactory(fn).takesClientArgs) throw new LiveError('INVALID_REQUEST', 'A topic argument must resolve to a string, a finite number or a boolean');
+		_throwTopicFactoryFault(fn, '; a topic template substitution must be a string, a finite number or a boolean', report);
 	}
 	if (result === ctx && ctx !== null && typeof ctx === 'object') {
 		_throwTopicFactoryFault(fn, '; the factory returned ctx instead of a string; write it as (ctx, ...args) => topic', report);
@@ -518,7 +528,18 @@ function _callTopicFn(fn, ctx, args, report = true) {
 			'Topic function must return a string, got ' + (result && typeof result === 'object' && typeof result.then === 'function' ? 'Promise (topic functions must not be async)' : typeof result)
 		);
 	}
-	if (result.includes('[object Object]')) {
+	const objectMarker = result.includes('[object Object]');
+	const missing = result.includes('undefined') && _UNDEFINED_SEGMENT_RE.test(result);
+	const nan = result.includes('NaN') && _NAN_SEGMENT_RE.test(result);
+	if (!objectMarker && !missing && !nan && !result.includes('null')) return result;
+	const input = topicInput(fn, ctx, args, result);
+	if (input === 'valid') return result;
+	if (input === 'client') throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+	if (input !== 'unknown') {
+		const problem = input === 'object' ? '"[object Object]"' : input === 'undefined' ? 'an "undefined" segment' : input === 'NaN' ? 'a "NaN" segment' : 'a null field';
+		_throwTopicFactoryFault(fn, '; resolved topic contains ' + problem + '; check the context field used to build the topic', report);
+	}
+	if (objectMarker) {
 		const info = _inspectTopicFactory(fn);
 		if (info.takesClientArgs) {
 			for (let i = 0; i < args.length; i++) {
@@ -531,35 +552,26 @@ function _callTopicFn(fn, ctx, args, report = true) {
 		}
 		_throwTopicFactoryFault(fn, '; resolved topic contains "[object Object]"; write it as (ctx, ...args) => topic', report);
 	}
-	if (result.includes('undefined') && _UNDEFINED_SEGMENT_RE.test(result)) {
+	if (missing) {
 		const info = _inspectTopicFactory(fn);
 		if (info.takesClientArgs) {
 			if (args.length < info.requiredClientArgs || (info.hasRest && args.length === 0)) {
 				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 			}
-			if (!_segmentFromClientText(args, result, 'undefined', _UNDEFINED_SEGMENT_RE)) {
-				for (let i = 0; i < args.length; i++) {
-					const arg = args[i];
-					if (arg === undefined ||
-						arg === null ||
-						typeof arg === 'object' ||
-						(typeof arg === 'string' && arg.includes('undefined'))) {
-						throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
-					}
+			for (const arg of args) {
+				if (arg == null || typeof arg === 'object' || (typeof arg === 'string' && arg.includes('undefined'))) {
+					throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 				}
-				_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; check the context field or client argument used to build the topic', report);
 			}
-		} else {
-			_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; check the context field or client argument used to build the topic', report);
 		}
+		_throwTopicFactoryFault(fn, '; resolved topic contains an "undefined" segment; check the context field or client argument used to build the topic', report);
 	}
-	if (result.includes('NaN') && _NAN_SEGMENT_RE.test(result)) {
+	if (nan) {
 		const info = _inspectTopicFactory(fn);
 		if (info.takesClientArgs) {
 			if (args.length < info.requiredClientArgs || (info.hasRest && args.length === 0)) {
 				throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
 			}
-			if (_segmentFromClientText(args, result, 'NaN', _NAN_SEGMENT_RE)) return result;
 			for (let i = 0; i < args.length; i++) {
 				const arg = args[i];
 				if ((typeof arg === 'number' && Number.isNaN(arg)) ||
@@ -574,6 +586,12 @@ function _callTopicFn(fn, ctx, args, report = true) {
 			}
 		}
 		_throwTopicFactoryFault(fn, '; resolved topic contains a "NaN" segment; check the input to the numeric conversion used to build the topic', report);
+	}
+	if (/(^|[^\w$])null(?=[^\w$]|$)/.test(result)) {
+		if (_inspectTopicFactory(fn).takesClientArgs && args.includes(null)) {
+			throw new LiveError('INVALID_REQUEST', 'Topic arguments resolved to an invalid topic');
+		}
+		_throwTopicFactoryFault(fn, '; resolved topic contains an unverified null segment; check the input before converting it to text', report);
 	}
 	return result;
 }
@@ -1676,6 +1694,24 @@ export function live(fn, options) {
 	return fn;
 }
 
+// A tagged topic preserves the actual substitutions of arbitrary application
+// expressions until the factory returns. Tokens are local and unforgeable.
+live.topic = function topic(parts, ...values) {
+	if (!Array.isArray(parts) || !Array.isArray(parts.raw) || parts.length !== values.length + 1) {
+		throw new TypeError('live.topic must be used as a tagged template');
+	}
+	let name = parts[0];
+	if (parts.some(part => typeof part !== 'string')) throw new TypeError('Invalid live.topic template escape');
+	for (let i = 0; i < values.length; i++) {
+		const v = _topicProbeValues.get(values[i]) ?? values[i];
+		if (typeof v !== 'string' && typeof v !== 'boolean' && !Number.isFinite(v)) { name = i; break; }
+		name += v + parts[i + 1];
+	}
+	const token = Object.create(_topicToken);
+	_topicNames.set(token, name);
+	return token;
+};
+
 /**
  * Record a route's own admission options on its function.
  * @param {any} fn
@@ -1712,7 +1748,8 @@ function _deriveTopicPattern(value) {
 	for (let i = 0; i < arity; i++) args[i] = '{arg' + i + '}';
 	try {
 		const result = value(...args);
-		return typeof result === 'string' ? result : '<dynamic>';
+		const pattern = typeof result === 'string' ? result : _topicNames.get(result);
+		return typeof pattern === 'string' ? pattern : '<dynamic>';
 	} catch {
 		return '<dynamic>';
 	}
@@ -1729,9 +1766,11 @@ function _deriveCoalesceTopicPattern(factory, providedArgs) {
 	for (let index = 1; !providedArgs && index < args.length; index++) {
 		const marker = '{arg' + index + '}';
 		args[index] = new Proxy({}, { ...traps, get: (_target, key) => key === Symbol.toPrimitive ? (hint) => hint === 'number' ? deny() : marker : deny() });
+		_topicProbeValues.set(args[index], marker);
 	}
 	try {
-		const result = factory(...args);
+		const raw = factory(...args);
+		const result = typeof raw === 'string' ? raw : _topicNames.get(raw);
 		if (inspected || typeof result !== 'string') return '<dynamic>';
 		if (!providedArgs && factory.length > 1 && !/\{arg\d+\}/.test(result)) return '<dynamic>';
 		return result;
@@ -1856,7 +1895,7 @@ function _compileRedactPattern(pattern) {
  * out-of-band consumers (SQL triggers, Postgres NOTIFY shapes, doc
  * generation, devtools panels) reference one source of truth. Each
  * entry is either a string (a static topic) or a function returning a
- * string from one or more args (a dynamic topic).
+ * string or a live.topic token (a dynamic topic).
  *
  * Returned object exposes the same entries the input did, plus two
  * non-enumerable metadata properties:

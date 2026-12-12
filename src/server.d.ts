@@ -1762,18 +1762,18 @@ export const PUBLISH_RATE_WARN_DEDUP_MAX: number;
  */
 export const MAX_PRESENCE_REF: number;
 
-export type TopicEntry = string | ((...args: any[]) => string);
+export type TopicEntry<T extends string | ResolvedTopicName = string> = string | ((...args: any[]) => T);
 
 /**
  * The map type accepted by `defineTopics` - a record of name -> entry.
  */
-export type TopicMap = Record<string, TopicEntry>;
+export type TopicMap<T extends string | ResolvedTopicName = string> = Record<string, TopicEntry<T>>;
 
 /**
  * The map returned by `defineTopics` - the input map plus two
  * non-enumerable metadata properties used by tooling and docs.
  */
-export type DefinedTopics<M extends TopicMap> = M & {
+export type DefinedTopics<M extends TopicMap<string | ResolvedTopicName>> = M & {
 	readonly __patterns: Record<keyof M, string>;
 	readonly __definedTopics: true;
 };
@@ -1782,8 +1782,7 @@ export type DefinedTopics<M extends TopicMap> = M & {
  * Centralize topic patterns so stream definitions and any out-of-band
  * consumers (SQL triggers, NOTIFY shapes, doc generators, devtools)
  * reference one source of truth. Each entry is either a string (a
- * static topic) or a function returning a string from one or more
- * args (a dynamic topic).
+ * static topic) or a function returning a string or live.topic token.
  *
  * The returned object exposes the same entries the input did, plus
  * `__patterns` (a map of `name -> pattern string` derived by calling
@@ -1815,7 +1814,7 @@ export type DefinedTopics<M extends TopicMap> = M & {
  * //      feed: 'feed:{arg0}:{arg1}', systemNotices: 'system:notices' }
  * ```
  */
-export function defineTopics<M extends TopicMap>(map: M): DefinedTopics<M>;
+export function defineTopics<M extends TopicMap<string | ResolvedTopicName>>(map: M): DefinedTopics<M>;
 
 /**
  * Hook functions to wire from `hooks.ws.js` so `live.push({ userId })` can
@@ -2012,7 +2011,7 @@ export type LiveResult<T> = 0 extends (1 & T) ? any :
 
 type StreamOutput<S> = [ValidationTypes<S>] extends [never] ? any[] :
 	ValidationOutput<S> extends readonly any[] ? [...ValidationOutput<S>] : any[];
-type StreamTopic<S> = (ctx: LiveContext, ...args: StreamOutput<S>) => string;
+type StreamTopic<S> = (ctx: LiveContext, ...args: StreamOutput<S>) => string | ResolvedTopicName;
 type StreamHandler<T, Topic, S> = T & { readonly __streamTopic: Topic; readonly __streamArgs?: S };
 
 /** Subscription validation precedes topic resolution. Only the wire input is public. */
@@ -2022,7 +2021,17 @@ export type StreamClientArgs<T> = 0 extends (1 & T) ? any[] :
 			: ValidationTypes<S>['input'] extends readonly any[] ? [...ValidationTypes<S>['input']] : any[]
 		: T extends { __derivedSourceFactory: (...args: infer A) => any } ? A : any[];
 
+/** An opaque value returned by a tagged topic factory. */
+declare const topicNameBrand: unique symbol;
+export interface ResolvedTopicName {
+	readonly [topicNameBrand]: true;
+	/** Use this string with ctx.publish. Throws if any substitution was invalid. */
+	readonly text: string;
+}
+
 export namespace live {
+	/** Build a topic from literal strings and raw primitive substitutions. Return the token directly from a topic factory. */
+	export function topic(parts: TemplateStringsArray, ...values: (string | number | boolean)[]): ResolvedTopicName;
 	/**
 	 * Mark an RPC as intentionally public while preserving its handler type.
 	 * Suppresses the module's missing-guard build warning; existing module
@@ -3835,7 +3844,7 @@ export interface RoomConfig {
 	 */
 	alarm?: StreamAlarmConfig;
 	/** Function that computes the room topic from context and args. */
-	topic: (ctx: LiveContext, ...args: any[]) => string;
+	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Function that returns initial data for the room. */
 	init: (ctx: LiveContext, ...args: any[]) => Promise<any>;
 	/** Function that returns presence data for the connecting user. */
@@ -4037,7 +4046,7 @@ export interface MultiplayerConfig {
 	 */
 	alarm?: StreamAlarmConfig;
 	/** Function that computes the room topic from context and args. */
-	topic: (ctx: LiveContext, ...args: any[]) => string;
+	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Initial data for the room's data stream. Defaults to an empty list. */
 	init?: (ctx: LiveContext, ...args: any[]) => Promise<any>;
 	/** Presence payload for the connecting user. Drives the roster. */
@@ -4170,7 +4179,7 @@ export interface SmoothConfig {
 	 */
 	encodeBinary?: (packed: any) => Uint8Array | null;
 	/** Topic name, or a function computing it from context and room args. */
-	topic: string | ((ctx: LiveContext, ...args: any[]) => string);
+	topic: string | ((ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName);
 	/**
 	 * The shared simulation step: pure `(state, command, ctx) -> state`.
 	 * Reconciliation replays commands, so one-shot side effects must guard on
@@ -4678,7 +4687,7 @@ export interface SmoothExport {
  */
 export interface DocConfig {
 	/** Topic name, or a function computing it from context and room args. */
-	topic: string | ((ctx: LiveContext, ...args: any[]) => string);
+	topic: string | ((ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName);
 	/** Max bytes in one client update. Positive safe integer. Defaults to min(256 KiB, maxDocumentBytes). Overrides require an adapter with features.documentBudget. */
 	maxUpdateBytes?: number;
 	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget. */
