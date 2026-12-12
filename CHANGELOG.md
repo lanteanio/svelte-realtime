@@ -60,6 +60,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Smooth uses recent round trips even when they exceed the one-way rewind cap. Missing or stale echoes allow only the capped interpolation delay. Timing follows the player across quick reconnects and `detectionHook` reports `ackMissing`.
 - Smooth cell subscriptions now await individual grants, roll back refused placements, and release camera subscriptions independently for each tab on close.
 - Rate limits separate guest and signed-in capacity, reserve space for small tenants, and release socket-specific guest windows on close.
 - Subscription hooks now receive logical document, Smooth room and cell topics after the tenant check. Match `__crdt:board` in your gate or use `ctx.wireTopic` for the previous `__crdt:@t/acme/board` form.

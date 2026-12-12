@@ -4696,8 +4696,8 @@ export interface SmoothHitTestConfig {
 	 */
 	teleportThreshold?: number;
 	/**
-	 * Opt-in per-shot observability signal (anti-cheat). Called once per resolved
-	 * shot; a throwing hook never affects the shot. Off by default.
+	 * Optional latency observations when a render timestamp is available.
+	 * Missing echoes use only the capped interpolation delay and a throwing hook never affects the shot. Off by default.
 	 */
 	detectionHook?: (info: {
 		identity: string;
@@ -4706,6 +4706,8 @@ export interface SmoothHitTestConfig {
 		reach: number;
 		interpDelay: number;
 		divergence: number;
+		/** No usable server timestamp was echoed for this sample. */
+		ackMissing: boolean;
 	}) => void;
 	/**
 	 * Opt-in, off by default. A graded benefit-of-the-doubt for a defender that broke

@@ -307,16 +307,8 @@ export const _smoothLiteralTopics = new Map();
  */
 export const _smoothClosedWs = new WeakSet();
 
-/**
- * Per-connection lag-compensation latency state, keyed by socket. Holds the
- * server-anchored round-trip tracker (how far back this connection may rewind)
- * and `lastRt` (the last accepted render-time, for replay rejection). Latency is
- * a property of the connection, not the topic, so it lives here rather than on a
- * topic record. WeakMap: state is dropped when the socket is collected, no manual
- * teardown. `{ tracker, lastRt }`.
- * @type {WeakMap<object, { tracker: ReturnType<typeof createRttTracker>, lastRt: number }>}
- */
-const _lcRtt = new WeakMap();
+/** Bound the number of recently departed players retained for reconnects. */
+const _SMOOTH_LC_INACTIVE_CAP = 1024;
 
 /**
  * Window over which re-syncs are counted (see `_SMOOTH_SYNC_MAX_PER_WINDOW`).
@@ -549,10 +541,6 @@ export function _purgeSmoothUser(tenantId, identity) {
 		}
 		const ws = rec.registry.get(identity);
 		if (ws !== undefined) {
-			// Delete the RTT tracker FIRST (a measured-latency fingerprint):
-			// the registry entry is the last strong reference that makes the
-			// socket's WeakMap slot addressable by identity.
-			_lcRtt.delete(ws);
 			_smoothUnregisterSocket(rec, identity);
 			// Defensive like the interest/lagComp purges below: a record shape
 			// missing the throttle map must not abort the rest of the erasure.
@@ -570,7 +558,6 @@ export function _purgeSmoothUser(tenantId, identity) {
 			const c = rec.cells;
 			const tabs = c.tabs.get(identity);
 			if (tabs) for (const tab of tabs.values()) {
-				_lcRtt.delete(tab.ws);
 				// Count the bounds, subscription map and optional camera separately.
 				count += tab.bounds ? 2 : 1;
 				if (tab.center !== undefined) count++;
@@ -600,6 +587,8 @@ export function _purgeSmoothUser(tenantId, identity) {
 			rec.lagComp.remove(identity);
 			count += before - rec.lagComp.size;
 		}
+		if (rec.lcState?.delete(identity)) count++;
+		if (rec.lcDeparted?.delete(identity)) count++;
 	}
 	return count;
 }
@@ -1041,6 +1030,12 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// normal operation (the ring axis is the wall clock), so the OFF and the
 			// common path stay byte-identical. Paired with lagComp (same hitTest gate).
 			monoClock: cfg.hitTest ? createMonotonicClock() : null,
+			// Per-identity lag-comp RTT tracker & monotonic replay latch. Keyed by
+			// shooter identity (not ws) so a secondary socket or rapid reconnect
+			// cannot reset `lastRt` or erase RTT history; pruned once outside
+			// maxRewindMs and purged on live.forget. Null when hitTest is off.
+			lcState: cfg.hitTest ? new Map() : null,
+			lcDeparted: cfg.hitTest ? new Map() : null,
 			// The last tick this topic had live motion. A hitTest topic keeps ticking
 			// (recording the still board) for one rewind window past this, so the
 			// demand-armed idle never leaves a gap in the ring a rewind could span.
@@ -1577,6 +1572,7 @@ function _smoothPruneKey(rec, key, ws) {
 export function _smoothRegisterSocket(rec, key, ws) {
 	const previous = rec.registry.get(key);
 	rec.registry.set(key, ws);
+	if (rec.lcDeparted?.size) _smoothRejoinLc(rec, key);
 	if (rec.cells) {
 		rec.cells.wsKey.set(ws, key);
 		// A replacement with no resolvable position may have no block yet.
@@ -1589,11 +1585,13 @@ export function _smoothRegisterSocket(rec, key, ws) {
 function _smoothUnregisterSocket(rec, key) {
 	const previous = rec.registry.get(key);
 	rec.registry.delete(key);
+	if (rec.lcState) _smoothDepartLc(rec, key);
 	_smoothPruneKey(rec, key, previous);
 }
 
 function _smoothRemoveEntity(rec, key, ws) {
 	rec.authority.remove(key);
+	if (rec.lcState) _smoothDepartLc(rec, key);
 	_smoothPruneKey(rec, key, ws);
 }
 
@@ -1684,6 +1682,7 @@ function _smoothEnsureJoined(rec, key, ws, initial, view = undefined, order = 0)
 		rec.views.set(ws, { id: view, order });
 	}
 	const ensured = rec.authority.ensure(key, ws, initial);
+	if (rec.lcDeparted?.size) _smoothRejoinLc(rec, key);
 	_smoothTrack(rec, ws)?.keys.add(key);
 	if (previousWs !== ws) {
 		rec.pendingAcks.delete(key);
@@ -3554,6 +3553,8 @@ function _smoothAcquire(rec, cluster) {
 					}
 					rec.surrogates.clear();
 					if (rec.lagComp !== null) rec.lagComp.reset();
+					rec.lcState?.clear();
+					rec.lcDeparted?.clear();
 					if (rec.cells) _clearCellEntities(rec.cells);
 					if (rec.cfg.onTick) rec.world = _smoothWorld(rec);
 				}
@@ -4569,6 +4570,8 @@ function _smoothForget(rec) {
 	}
 	if (rec.packCache) rec.packCache.clear();
 	if (rec.lagComp !== null) rec.lagComp.reset();
+	rec.lcState?.clear();
+	rec.lcDeparted?.clear();
 	const removed = _smoothTopics.get(rec.name) === rec && _smoothTopics.delete(rec.name);
 	const cluster = rec.platform && rec.platform.smooth;
 	// Keep `_smoothReleases` and `_smoothAcquisitions` intact across record removal:
@@ -4700,6 +4703,10 @@ function _ensureSmoothCluster(smooth) {
 				const view = Number.isSafeInteger(order) && order > 0 ? suffix : undefined;
 				if (view && _staleSmoothView(rec, surrogate, view, order)) return;
 				ack = _smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity), view, order).lastAckedId;
+				// Even a rejoin from the same instance may have a fresh edge clock.
+				// Compare its first measured frame with the owner's prior frame.
+				const previous = rec.lcState?.get(identity);
+				if (previous) previous.lastOrigin = null;
 			} else {
 				_smoothRetirePlayer(rec, identity);
 				const local = rec.registry.get(identity);
@@ -4864,6 +4871,7 @@ function _ensureSmoothCluster(smooth) {
 			rec.surrogates.delete(originInstance + '\u0000' + identity);
 			const removed = rec.authority.removeWs(surrogate);
 			for (let i = 0; i < removed.length; i++) {
+				if (rec.lcState) _smoothDepartLc(rec, removed[i]);
 				_smoothRelayRemove(rec, removed[i]);
 			}
 			if (rec.authority.size === 0 && rec.registry.size === 0) _smoothForget(rec);
@@ -4880,14 +4888,30 @@ function _ensureSmoothCluster(smooth) {
 			if (!payload || typeof payload !== 'object' || _smoothObserver(rec.cfg, identity, rec.name) !== false) return;
 			const shooterEntity = rec.authority.get(identity);
 			if (shooterEntity === undefined) return; // no entity here: this shooter cannot aim
+			// Enforce owning-surrogate match: a stale edge that previously held
+			// this identity must not fire after the shooter re-bound on another
+			// instance (matching onCommand's surrogate ownership check).
+			const surrogate = rec.surrogates.get(originInstance + '\u0000' + identity);
+			if (surrogate === undefined || shooterEntity.ws !== surrogate) return;
 			const ht = rec.cfg.hitTest;
+			const nowWall = wallEpoch();
 			const reach = typeof payload.reach === 'number' && Number.isFinite(payload.reach)
 				? Math.max(0, Math.min(payload.reach, ht.maxRewindMs))
-				: ht.maxRewindMs;
+				: Math.min(ht.maxRewindMs, rec.aoi.interpDelayMs(identity, rec.tickMs * rec.broadcastEvery, nowWall));
 			const rewindAge =
 				typeof payload.rewindAge === 'number' && Number.isFinite(payload.rewindAge) && payload.rewindAge >= 0
 					? payload.rewindAge
 					: null;
+			const nowMono = rec.monoClock.mono(nowWall);
+			// Compare owner times at a handoff. Between syncs the edge has
+			// exact render times, unaffected by variation in the relay delay.
+			if (rewindAge !== null) {
+				const ownerRt = nowMono - rewindAge;
+				const st = _smoothGetLcState(rec, identity);
+				if (st.lastOrigin !== originInstance && ownerRt < st.lastRt) return;
+				st.lastOrigin = originInstance;
+				st.lastRt = Math.max(st.lastRt, ownerRt);
+			}
 			// The detection signal fires from the edge-measured picture the owner cannot
 			// recompute; a throwing hook never affects the shot.
 			if (ht.detectionHook !== undefined && payload.detect && typeof payload.detect === 'object') {
@@ -4899,7 +4923,6 @@ function _ensureSmoothCluster(smooth) {
 					/* observability only */
 				}
 			}
-			const nowMono = rec.monoClock.mono(wallEpoch());
 			const rewindAt = _smoothRewindAt(nowMono, reach, rewindAge);
 			_smoothResolveShot(rec, rec.name, identity, shooterEntity, rec.platform, payload.cmd, rewindAt, nowMono, { reach, detect: payload.detect }).catch(() => {});
 		}
@@ -5503,22 +5526,53 @@ function _smoothWorld(rec) {
 	};
 }
 
+// Retain a departing player's timing through a quick reconnect. Only
+// departed identities enter this FIFO; active players never need scanning.
+function _smoothDepartLc(rec, key) {
+	const st = rec.lcState.get(key);
+	if (!st || rec.registry.has(key) || rec.authority.get(key)) return;
+	rec.lcState.delete(key);
+	const departed = rec.lcDeparted;
+	const now = monotonicNow();
+	st.expiry = now + rec.cfg.hitTest.maxRewindMs;
+	departed.set(key, st);
+	for (const [id, entry] of departed) {
+		if (departed.size <= _SMOOTH_LC_INACTIVE_CAP && now < entry.expiry) break;
+		departed.delete(id);
+	}
+}
+
+function _smoothRejoinLc(rec, key) {
+	const st = rec.lcDeparted.get(key);
+	if (!st) return;
+	rec.lcDeparted.delete(key);
+	if (monotonicNow() < st.expiry) rec.lcState.set(key, st);
+}
+
+function _smoothGetLcState(rec, key) {
+	let st = rec.lcState.get(key);
+	if (!st) {
+		st = { tracker: null, lastRt: -Infinity, lastOrigin: null, expiry: 0 };
+		rec.lcState.set(key, st);
+	}
+	return st;
+}
+
 /**
  * Edge measurement for a shot: from the shot payload compute the favor-shooter
  * reach WIDTH and the rewind AGE (both durations, axis-free), run the per-
- * connection replay defense + latch, and - when a `detectionHook` is configured
- * - the latency detection picture. `now` is the wall time on the OWNER's axis:
- * `wallEpoch()` on the owner / single instance, the reconstructed owner clock on
- * a forwarding edge (null on edge cold start -> resolve at present). Both the
- * uplink sample and the replay latch live on this connection's `ws` (the edge
- * always holds the real shooter socket, so the WeakMap already keys on the
- * origin client, never the inter-instance hop). Returns the forwarded payload
- * shape `{ cmd, reach, rewindAge, detect, nowMono }`, or null when the shot is a
+ * shooter replay defense + latch, and - when a `detectionHook` or `resolveShot`
+ * is configured - the latency detection picture. `now` is the wall time on the
+ * OWNER's axis: `wallEpoch()` on the owner / single instance, the reconstructed
+ * owner clock on a forwarding edge (null on edge cold start -> resolve at
+ * present). Both the uplink sample and the replay latch live in `rec.lcState`
+ * keyed by `shooterKey`, so re-syncing preserves the player clock. Returns
+ * `{ cmd, reach, rewindAge, detect, nowMono }`, or null when the shot is a
  * replayed / older render-time the latch rejects.
- * @param {any} rec @param {any} ctx @param {any} payload @param {string} shooterKey @param {number | null} now
+ * @param {any} rec @param {any} _ctx @param {any} payload @param {string} shooterKey @param {number | null} now
  * @returns {{ cmd: any, reach: number, rewindAge: number | null, detect: any, nowMono: number | null } | null}
  */
-export function _smoothEdgeMeasure(rec, ctx, payload, shooterKey, now) {
+export function _smoothEdgeMeasure(rec, _ctx, payload, shooterKey, now) {
 	const ht = rec.cfg.hitTest;
 	const cmd = payload.cmd;
 	// No owner-clock basis yet (edge cold start): forward at the present.
@@ -5526,15 +5580,12 @@ export function _smoothEdgeMeasure(rec, ctx, payload, shooterKey, now) {
 	const nowMono = rec.monoClock.mono(now);
 	const monoCorr = nowMono - now;
 	const rtStamp = payload.rt;
-	let reach = ht.maxRewindMs;
+	const serverInterp = rec.aoi.interpDelayMs(shooterKey, rec.tickMs * rec.broadcastEvery, now);
+	let reach = Math.min(ht.maxRewindMs, serverInterp);
 	let rewindAge = null;
 	let detect = null;
 	if (typeof rtStamp === 'number' && Number.isFinite(rtStamp)) {
-		let st = ctx.ws ? _lcRtt.get(ctx.ws) : undefined;
-		if (ctx.ws && st === undefined) {
-			st = { tracker: createRttTracker(), lastRt: -Infinity };
-			_lcRtt.set(ctx.ws, st);
-		}
+		const st = _smoothGetLcState(rec, shooterKey);
 		// Map the wall-axis render-time onto the monotonic axis so the replay
 		// defense, the latch, and the age all live on one axis (a wall backstep
 		// then stays continuous). monoCorr is zero in normal operation.
@@ -5542,29 +5593,32 @@ export function _smoothEdgeMeasure(rec, ctx, payload, shooterKey, now) {
 		// Replay defense: a real rendered instant only advances, so a render-time
 		// strictly OLDER than the last accepted one (a captured shot resent to
 		// re-resolve an old lineup) is dropped before it can resolve or forward.
-		if (st && rtMono < st.lastRt) return null;
+		if (rtMono < st.lastRt) return null;
 		const ackT = payload.ackT;
-		if (st && typeof ackT === 'number' && Number.isFinite(ackT) && ackT <= now && now - ackT <= ht.maxRewindMs) {
-			st.tracker.sample((now - ackT) / 2, nowMono);
+		// The client echoes the last server frame. Its age includes a whole
+		// round trip plus time between frames, unlike the one-way rewind cap.
+		const maxAckAge = Math.max(1000, 2 * ht.maxRewindMs + rec.tickMs * rec.broadcastEvery);
+		const ackValid = Number.isFinite(ackT) && ackT > 0 && ackT <= now && now - ackT <= maxAckAge;
+		if (ackValid) {
+			st.tracker ??= createRttTracker();
+			st.tracker.sample(Math.min(ht.maxRewindMs, (now - ackT) / 2), nowMono);
 		}
-		// Favor-the-shooter reach width = measured uplink (max-of-recent) + the
-		// client's interpolation delay; both server-measured, clamped to the cap.
-		// The interpolation seed is the WIRE interval (tickMs widened by the
-		// broadcast gate) - the client renders behind the cadence it receives.
-		const maxUp = st ? st.tracker.maxUplink() : null;
-		const serverInterp = rec.aoi.interpDelayMs(shooterKey, rec.tickMs * rec.broadcastEvery, now);
-		reach = maxUp === null ? ht.maxRewindMs : Math.min(ht.maxRewindMs, maxUp + serverInterp);
+		// Missing or stale echoes never borrow an earlier uplink sample.
+		const maxUp = st.tracker?.maxUplink() ?? null;
+		if (ackValid && maxUp !== null) reach = Math.min(ht.maxRewindMs, maxUp + serverInterp);
 		// The rewind age is a pure duration the owner applies to its own present.
 		rewindAge = Math.max(0, now - rtStamp);
-		if (st) st.lastRt = Math.max(st.lastRt, Math.min(rtMono, nowMono));
-		if ((ht.detectionHook !== undefined || ht.resolveShot !== undefined) && st) {
-			const minUp = st.tracker.minUplink();
+		st.lastRt = Math.max(st.lastRt, Math.min(rtMono, nowMono));
+		st.lastOrigin = null;
+		if (ht.detectionHook !== undefined || ht.resolveShot !== undefined) {
+			const minUp = st.tracker?.minUplink() ?? null;
 			detect = {
 				minUplink: minUp,
 				maxUplink: maxUp,
 				reach,
 				interpDelay: serverInterp,
-				divergence: minUp !== null && maxUp !== null ? maxUp - minUp : 0
+				divergence: minUp !== null && maxUp !== null ? maxUp - minUp : 0,
+				ackMissing: !ackValid
 			};
 		}
 	}
@@ -6582,6 +6636,7 @@ export const _smoothRegister = function smooth(config) {
 			// coordinator predates relayShoot (an older extensions build): the shot
 			// stays a no-op, exactly as it did before forwarded shots existed.
 			if (typeof cluster.relayShoot !== 'function') return;
+			if (!ctx.ws || rec.registry.get(shooterKey) !== ctx.ws) return;
 			const fwd = _smoothEdgeMeasure(rec, ctx, payload, shooterKey, _edgeOwnerNow(rec));
 			if (fwd === null) return; // a replayed / older render-time, dropped at the edge
 			cluster.relayShoot(rec.wireTopic, shooterKey, cluster.instanceId, {
@@ -6596,6 +6651,7 @@ export const _smoothRegister = function smooth(config) {
 		// local wall clock and resolve the shot here.
 		const shooterEntity = rec.authority.get(shooterKey);
 		if (shooterEntity === undefined) return; // a shooter with no entity cannot aim
+		if (!ctx.ws || shooterEntity.ws !== ctx.ws) return;
 		const ht = rec.cfg.hitTest;
 		const m = _smoothEdgeMeasure(rec, ctx, payload, shooterKey, wallEpoch());
 		if (m === null) return;

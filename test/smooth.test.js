@@ -4504,10 +4504,182 @@ describe('live.smooth lag-compensated shoot', () => {
 		// A fresh ackT (echoing the latest server stamp) measures ~zero uplink, so the
 		// reach is just the server-derived interp (~40ms at tickMs 20) - far short of
 		// the ~84ms back where the target was on the ray. The renderTime is clamped to
-		// the tight window edge (off-ray) -> MISS. The same renderTime with no ackT
-		// (the prior test's full-window behaviour) would reach back and hit.
+		// the tight window edge (off-ray) -> MISS.
 		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: tOnRay, ackT: Date.now() }]);
 		expect(rt.calls.inject).toEqual([]);
+	});
+
+	// The shipped client echoes the last server frame. A 120ms round trip
+	// (plus up to a frame of age) needs 60ms uplink and 40ms interpolation.
+	it.each([120, 139, 1000])('honors an echoed frame aged %ims with the default 100ms rewind cap', async (age) => {
+		const signals = [];
+		const { name } = hitShape(baseOnHit, { detectionHook: (info) => signals.push(info) });
+		const p = paths(name);
+		const platform = wirePlatform();
+		const player = mockWs({ id: 'u1' });
+		const peer = mockWs({ id: 'u2' });
+		await call(player, platform, p.sync, ['r1']);
+		await call(peer, platform, p.sync, ['r1']);
+		const frame = await moveTick(platform, peer, p.cmd, 'u2', { x: 100, y: 0 });
+		for (const y of [0, 0, 300, 300, 300, 300]) {
+			await moveTick(platform, peer, p.cmd, 'u2', { x: 100, y });
+		}
+		// The peer has moved away at receipt. Only the earlier frame qualifies.
+		const now = Date.now();
+		expect(now - frame).toBeGreaterThan(100);
+		await call(player, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: now - 100, ackT: now - age }]);
+		expect(signals).toMatchObject([{ ackMissing: false, maxUplink: Math.min(100, age / 2), reach: 100 }]);
+		expect(rt.calls.inject).toEqual([{ key: 'u2', cmd: { damage: 25 } }]);
+	});
+
+	it('fails closed to serverInterp when ackT is omitted or out-of-window and flags ackMissing in detectionHook', async () => {
+		const detections = [];
+		const { name } = hitShape(baseOnHit, {
+			maxRewindMs: 300,
+			detectionHook: (info) => detections.push(info)
+		});
+		const p = paths(name);
+		const platform = wirePlatform();
+		const ws1 = mockWs({ id: 'u1' });
+		const ws2 = mockWs({ id: 'u2' });
+		await call(ws1, platform, p.sync, ['r1']);
+		await call(ws2, platform, p.sync, ['r1']);
+		const tOnRay = await moveTick(platform, ws2, p.cmd, 'u2', { x: 100, y: 0 });
+		await moveTick(platform, ws2, p.cmd, 'u2', { x: 100, y: 0 });
+		await moveTick(platform, ws2, p.cmd, 'u2', { x: 100, y: 300 });
+		await moveTick(platform, ws2, p.cmd, 'u2', { x: 100, y: 300 });
+		await moveTick(platform, ws2, p.cmd, 'u2', { x: 100, y: 300 });
+
+		// Omitting ackT must NOT grant maxRewindMs (300ms): reach fails closed to serverInterp (~40ms) -> MISS.
+		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: tOnRay }]);
+		expect(rt.calls.inject).toEqual([]);
+		expect(detections).toHaveLength(1);
+		expect(detections[0].ackMissing).toBe(true);
+		expect(detections[0].reach).toBeLessThan(100);
+
+		// Stale/zero ackT also fails closed and flags ackMissing.
+		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: tOnRay + 1, ackT: 0 }]);
+		expect(rt.calls.inject).toEqual([]);
+		expect(detections).toHaveLength(2);
+		expect(detections[1].ackMissing).toBe(true);
+
+		// A valid recent ackT clears ackMissing.
+		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: Date.now(), ackT: Date.now() }]);
+		expect(detections).toHaveLength(3);
+		expect(detections[2].ackMissing).toBe(false);
+
+		// Even after recording a high uplink sample (200ms RTT -> 100ms uplink),
+		// subsequent shots that omit ackT or send future/NaN/stale ackT still fail
+		// closed to serverInterp (~40ms) rather than reusing maxUplink + serverInterp.
+		const nowHigh = Date.now();
+		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: nowHigh, ackT: nowHigh - 200 }]);
+		expect(detections[3].ackMissing).toBe(false);
+		expect(detections[3].reach).toBeGreaterThanOrEqual(100);
+
+		for (const badPayload of [
+			{ cmd: { aim: 0 }, rt: nowHigh + 1 },
+			{ cmd: { aim: 0 }, rt: nowHigh + 2, ackT: nowHigh + 50 },
+			{ cmd: { aim: 0 }, rt: nowHigh + 3, ackT: Number.NaN },
+			{ cmd: { aim: 0 }, rt: nowHigh + 4, ackT: nowHigh - 1001 }
+		]) {
+			const before = detections.length;
+			await call(ws1, platform, p.shoot, ['r1', badPayload]);
+			expect(detections).toHaveLength(before + 1);
+			expect(detections[before].ackMissing).toBe(true);
+			expect(detections[before].reach).toBe(detections[before].interpDelay);
+			expect(detections[before].maxUplink).toBe(100);
+		}
+	});
+
+	it('uses the owning socket and preserves timing on takeover until explicitly purged', async () => {
+		const { name, shape } = hitShape();
+		const p = paths(name);
+		const platform = wirePlatform();
+		const ws1 = mockWs({ id: 'u1' });
+		const ws1Alt = mockWs({ id: 'u1' });
+		const ws2 = mockWs({ id: 'u2' });
+		await call(ws1, platform, p.sync, ['r1']);
+		await call(ws2, platform, p.sync, ['r1']);
+		await moveTick(platform, ws2, p.cmd, 'u2', { x: 100, y: 0 });
+
+		// Secondary unsynced socket and socket-less context for u1 cannot shoot while ws1 owns the entity.
+		const tNow = Date.now();
+		await call(ws1Alt, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: tNow, ackT: tNow }]);
+		await shape.__smoothShoot({ ws: null, user: { id: 'u1' }, platform }, 'r1', { cmd: { aim: 0 }, rt: tNow, ackT: tNow });
+		expect(rt.calls.inject).toEqual([]);
+
+		// Owning socket shoots and advances lastRt to tNow.
+		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: tNow, ackT: tNow }]);
+		expect(rt.calls.inject).toHaveLength(1);
+
+		// Even after ws1Alt legitimately takes over ownership via sync, replaying an older rt is still rejected.
+		await call(ws1Alt, platform, p.sync, ['r1']);
+		await call(ws1Alt, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: tNow - 20, ackT: tNow }]);
+		expect(rt.calls.inject).toHaveLength(1);
+
+		// Purging u1 clears lcState too.
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.lcState.has('u1')).toBe(true);
+		expect(_purgeSmoothUser(null, 'u1')).toBeGreaterThanOrEqual(1);
+		expect(rec.lcState.has('u1')).toBe(false);
+	});
+
+	it('preserves timing on immediate rejoin, then expires it and clears departed state on purge', async () => {
+		const signals = [];
+		const { name } = hitShape(baseOnHit, { detectionHook: (info) => signals.push(info) });
+		const p = paths(name);
+		const platform = wirePlatform();
+		const peer = mockWs({ id: 'u2' });
+		await call(peer, platform, p.sync, ['r1']);
+		const rec = _smoothTopics.get('shape:r1');
+		const join = async () => {
+			const ws = mockWs({ id: 'u1' });
+			await call(ws, platform, p.sync, ['r1']);
+			return ws;
+		};
+		const first = await join();
+		const now = Date.now();
+		await call(first, platform, p.shoot, ['r1', { cmd: {}, rt: now, ackT: now - 120 }]);
+		close(first, { platform });
+		const next = await join();
+		await call(next, platform, p.shoot, ['r1', { cmd: {}, rt: now - 20, ackT: now }]);
+		expect(signals).toHaveLength(1);
+		await call(next, platform, p.shoot, ['r1', { cmd: {}, rt: Date.now(), ackT: Date.now() }]);
+		expect(signals[1].maxUplink).toBe(60);
+		close(next, { platform });
+		await vi.advanceTimersByTimeAsync(101);
+		const later = await join();
+		await call(later, platform, p.shoot, ['r1', { cmd: {}, rt: Date.now(), ackT: Date.now() }]);
+		expect(signals[2].maxUplink).toBe(0);
+		close(later, { platform });
+		expect(rec.lcDeparted.has('u1')).toBe(true);
+		_purgeSmoothUser(null, 'u1');
+		expect(rec.lcDeparted.has('u1')).toBe(false);
+	});
+
+	it('limits departed timing records without evicting active players', async () => {
+		const { shape } = hitShape();
+		const platform = wirePlatform();
+		const join = async (id) => {
+			const ctx = { ws: mockWs({ id }), user: { id }, platform };
+			await shape.__smoothSync(ctx, 'r1');
+			await shape.__smoothShoot(ctx, 'r1', { cmd: {}, rt: Date.now(), ackT: Date.now() });
+			return ctx.ws;
+		};
+		const first = await join('first');
+		const rec = _smoothTopics.get('shape:r1');
+		const active = rec.lcState.get('first');
+		expect(active).toBeDefined();
+		// All departures occur on one clock tick.
+		for (let i = 0; i < 1100; i++) close(await join('g' + i), { platform });
+		expect(rec.lcState.size).toBe(1);
+		expect(rec.lcState.get('first')).toBe(active);
+		expect(rec.lcDeparted.size).toBe(1024);
+		expect(rec.lcDeparted.has('g0')).toBe(false);
+		expect(rec.lcDeparted.has('g1099')).toBe(true);
+		close(first, { platform });
+		expect(rec.lcState.size).toBe(0);
+		expect(rec.lcDeparted.size).toBe(0);
 	});
 
 	it('clamps a hostile far-past renderTime to the window (fails safe to current state)', async () => {
@@ -5417,7 +5589,8 @@ describe('live.smooth forwarded shot (cluster relayShoot / onShoot)', () => {
 		const { name } = declareShape({ tickMs: 20, interest: { radius: 1000, position: state => state }, hitTest: { resolveShot } });
 		const sc = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
 		const platform = clusterPlatform(sc);
-		await call(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(mockWs({ id: 'u0' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		sc.emit.sync(WT, 'u1', 'B', 'c1');
 		sc.emit.shoot(WT, 'u1', 'B', { cmd: { projectile: true }, reach: 25, rewindAge: 80, detect: { minUplink: 9999, maxUplink: 9999, interpDelay: 9999 } });
 		await vi.advanceTimersByTimeAsync(1);
 		expect(resolveShot).toHaveBeenCalledTimes(1);
@@ -5429,11 +5602,83 @@ describe('live.smooth forwarded shot (cluster relayShoot / onShoot)', () => {
 		const { name } = declareShape({ tickMs: 20, interest: { radius: 1000, position: state => state }, hitTest: { resolveShot } });
 		const sc = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
 		const platform = clusterPlatform(sc);
-		await call(mockWs({ id: 'u1' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(mockWs({ id: 'u0' }), platform, name + '/shape/__smooth/sync', ['r1']);
+		sc.emit.sync(WT, 'u1', 'B', 'c1');
 		sc.emit.shoot(WT, 'u1', 'B', { cmd: { projectile: true }, reach: 9999, rewindAge: 9999, detect: { minUplink: 30, maxUplink: 40, interpDelay: 50 } });
 		await vi.advanceTimersByTimeAsync(1);
 		expect(resolveShot).toHaveBeenCalledTimes(1);
 		expect(resolveShot.mock.calls[0][2]).toEqual({ rewindMs: 100, reach: 100, maxRewindMs: 100, minUplink: 30, maxUplink: 40, interpDelay: 50 });
+	});
+
+	it('cluster edge rejects non-owning secondary socket and forwards ackMissing to owner detectionHook', async () => {
+		const detections = [];
+		const { name } = hitShape({ maxRewindMs: 300, detectionHook: (info) => detections.push(info) });
+		const p = paths(name);
+		const scEdge = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
+		const edgePlatform = clusterPlatform(scEdge);
+		const ws1 = mockWs({ id: 'u1' });
+		const ws1Alt = mockWs({ id: 'u1' });
+		await edgeSync(scEdge, edgePlatform, ws1, p);
+		const ownerT = Date.now();
+		scEdge.emit.ack(WT, 'u1', { id: 1, state: { x: 0, y: 0 }, t: ownerT });
+
+		// Secondary unsynced socket for u1 is rejected at the edge.
+		await call(ws1Alt, edgePlatform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: ownerT, ackT: ownerT }]);
+		expect(scEdge.calls.relayShoot).toHaveLength(0);
+
+		// Owning socket omitting ackT forwards fail-closed reach and ackMissing: true.
+		await call(ws1, edgePlatform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: ownerT }]);
+		expect(scEdge.calls.relayShoot).toHaveLength(1);
+		const forwarded = scEdge.calls.relayShoot[0][3];
+		expect(forwarded.detect.ackMissing).toBe(true);
+		expect(forwarded.reach).toBeLessThan(100);
+
+		// Deliver forwarded shot to an owner and verify detectionHook observes ackMissing: true.
+		_resetSmooth();
+		const { name: ownerName } = hitShape({ maxRewindMs: 300, detectionHook: (info) => detections.push(info) });
+		const scOwner = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
+		const ownerPlatform = clusterPlatform(scOwner);
+		await call(mockWs({ id: 'u2' }), ownerPlatform, ownerName + '/shape/__smooth/sync', ['r1']);
+		scOwner.emit.sync(WT, 'u1', 'B', 'c1');
+		scOwner.emit.shoot(WT, 'u1', 'B', forwarded);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(detections).toHaveLength(1);
+		expect(detections[0]).toMatchObject({ identity: 'u1', ackMissing: true });
+	});
+
+	it.each(['B', 'C'])('owner preserves the player clock after a rejoin from B to %s', async (newEdge) => {
+		const { name } = hitShape({ maxRewindMs: 300 });
+		const p = paths(name);
+		const sc = scriptedSmoothCluster({ owner: true, instanceId: 'A' });
+		const platform = clusterPlatform(sc);
+		const target = mockWs({ id: 'u2' });
+		await call(target, platform, p.sync, ['r1']);
+		// u1 syncs via edge B before the tick records both entities into the lagComp ring.
+		sc.emit.sync(WT, 'u1', 'B', 'c1');
+		await call(target, platform, p.cmd, ['r1', [{ id: 1, cmd: {} }]]);
+		rt.queueDrain({ updates: [{ key: 'u2', state: { x: 100, y: 0 }, ws: target, commanded: true }], acks: [], idle: false });
+		await vi.advanceTimersByTimeAsync(20);
+
+		// u1 shoots at present (rewindAge 0) from edge B -> accepted.
+		sc.emit.shoot(WT, 'u1', 'B', { cmd: { aim: 0 }, reach: 100, rewindAge: 0 });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(rt.calls.inject).toHaveLength(1);
+
+		// The old edge may lose its local clock when the last socket leaves.
+		if (newEdge === 'B') sc.emit.leave(WT, 'u1', 'B');
+		sc.emit.sync(WT, 'u1', newEdge, 'c2');
+		if (newEdge !== 'B') {
+			sc.emit.shoot(WT, 'u1', 'B', { cmd: { aim: 0 }, reach: 100, rewindAge: 0 });
+			await vi.advanceTimersByTimeAsync(1);
+			expect(rt.calls.inject).toHaveLength(1);
+		}
+		sc.emit.shoot(WT, 'u1', newEdge, { cmd: { aim: 0 }, reach: 100, rewindAge: 50 });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(rt.calls.inject).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(20);
+		sc.emit.shoot(WT, 'u1', newEdge, { cmd: { aim: 0 }, reach: 100, rewindAge: 0 });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(rt.calls.inject).toHaveLength(2);
 	});
 
 });
