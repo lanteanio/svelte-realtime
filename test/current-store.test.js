@@ -215,6 +215,27 @@ const moduleClassObserver = moduleState ? watch(() => moduleState.value) : null;
 const chainedObserver = watch(() => chainedMapped.current);
 const whenStoreObserver = watch(() => whenPreStore.current);
 const whenGetterObserver = watch(() => whenPreGetter.current);
+// Module loading and socket setup may take longer than the pending delay.
+// Drive that deadline explicitly while leaving the socket on real timers.
+const { getRuntimeEnv, setRuntimeEnv, resetRuntimeEnv } = await import('../../src/client-runtime.js');
+const native = getRuntimeEnv();
+let now = native.clock.monotonic();
+let pendingTimer;
+setRuntimeEnv({
+	clock: { monotonic: () => now },
+	timers: {
+		set(fn, ms, ...args) {
+			if (ms !== 25) return native.timers.set(fn, ms, ...args);
+			assert.equal(pendingTimer, undefined);
+			pendingTimer = () => fn(...args);
+			return pendingTimer;
+		},
+		clear(handle) {
+			if (handle === pendingTimer) pendingTimer = undefined;
+			else native.timers.clear(handle);
+		}
+	}
+});
 const delayedStream = client.__stream('current/delayed', { merge: 'set', pendingDelay: 25 });
 ownedStreams.push(delayedStream);
 const delayedPendingObserver = watch(() => delayedStream.pending.current);
@@ -234,8 +255,13 @@ const v1Request = sentRequests.find(frame => frame.rpc === 'current/rows' && fra
 assert.ok(v1Request, 'subscribeAt effect attaches with schemaVersion');
 const delayedRequest = sentRequests.find(frame => frame.rpc === 'current/delayed');
 assert.ok(delayedRequest, 'delayed stream attaches');
+assert.equal(typeof pendingTimer, 'function');
+now += 24;
 assert.equal(delayedStream.pending.current, false, 'nonzero pendingDelay starts false');
-await new Promise(resolve => setTimeout(resolve, 40));
+assert.deepEqual(delayedPendingObserver.values, [false]);
+now += 1;
+pendingTimer();
+await tick();
 assert.ok(delayedPendingObserver.values.includes(true), 'nonzero pendingDelay reacts true after delay');
 assert.equal(delayedStream.pending.current, true);
 ws.receive({ topic: '__rpc', event: delayedRequest.id, data: { ok: true, data: 'ready', topic: 'current-delayed', merge: 'set' } });
@@ -256,6 +282,7 @@ assert.deepEqual(whenGetterObserver.values.at(-1), [{ id: 2, value: 3 }]);
 assert.deepEqual(v1Observer.values.at(-1), [{ id: 9, value: 99 }]);
 assert.equal(delayedPendingObserver.values.at(-1), false);
 assert.equal(delayedStream.pending.current, false);
+resetRuntimeEnv();
 preToggle.set(false);
 await tick();
 assert.equal(whenStoreObserver.values.at(-1), undefined, 'when(store) clears inside effect when store becomes false');
