@@ -47,12 +47,13 @@ async function measure(code, offlineLeftOut = false) {
 		const chunks = output.filter((item) => item.type === 'chunk');
 		const entry = chunks.find((chunk) => chunk.isEntry);
 		const bytes = Buffer.from(entry.code);
-		console.log(code.slice(0, 60), bytes.length, 'bytes,', brotliCompressSync(bytes).length, 'brotli');
+		const brotli = brotliCompressSync(bytes).length;
+		console.log(code.slice(0, 60), bytes.length, 'bytes,', brotli, 'brotli');
 		const modules = [...new Set(chunks.flatMap((chunk) => Object.entries(chunk.modules).filter(([, module]) => module.renderedLength > 0).map(([id]) => id)))]
 			.filter((id) => id !== ENTRY)
 			.map((id) => relative(root, id).split(sep).join('/'))
 			.sort();
-		return { modules, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')) };
+		return { modules, brotli, lazyChunks: chunks.length - 1, hasReplay: chunks.some((chunk) => chunk.code.includes('beforeReplay')) };
 	} finally {
 		await bundle.close();
 	}
@@ -63,6 +64,7 @@ describe('browser bundle composition', () => {
 		const source = "import { configure, empty, onSignal, __rpc, __stream } from '#/client.js'; console.log(configure, empty, onSignal, __rpc, __stream);";
 		const kept = await measure(source);
 		const leftOut = await measure(source, true);
+		console.log(`Offline replay (Brotli bytes): included ${kept.brotli}, omitted ${leftOut.brotli}, saved ${kept.brotli - leftOut.brotli}`);
 		for (const module of ['src/client/offline.js', 'src/client/offline-store.js']) {
 			expect(kept.modules).toContain(module);
 			expect(leftOut.modules).not.toContain(module);
