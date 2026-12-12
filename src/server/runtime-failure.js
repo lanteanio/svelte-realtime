@@ -8,6 +8,15 @@ import { randomBytes as runtimeRandomBytes } from '../shared/runtime.js';
 // table or exposing a stable identifier across deployments.
 const referenceKey = runtimeRandomBytes(32);
 
+/** @param {'onSubscribe' | 'onUnsubscribe'} hook @param {unknown} topic @param {unknown} error */
+export function reportObserverFailure(hook, topic, error) {
+	emitRuntimeFailure({
+		component: 'server.stream', event: 'stream.observer.failed', severity: 'error',
+		message: 'A stream observer hook failed. Subscription bookkeeping continued.',
+		attributes: { hook }
+	}, { error, topic });
+}
+
 /** @param {unknown} value @param {string} kind */
 function metadata(value, kind) {
 	const error = isNativeError(value);

@@ -642,6 +642,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None needed. The shipped client binds only command handlers with the declared room arguments and sends its JSON sync before its first binary command, so it never meets these refusals; later frames are judged one by one.',
 		nextAction: 'For `connection` or `options`, check that `open` and `message` come from the same realtime configuration. Pass the fixed `createMessage(options)` as its `message` option for binary commands, or keep the generated view on JSON. Reconnect after a development hook reload. For `platform`, check the configured platform transform.'
 	}),
+	'stream.observer.failed': Object.freeze({
+		cause: 'An onSubscribe or onUnsubscribe observer threw or rejected.',
+		consequence: 'Subscription handling continues. Application observer state may be out of date.',
+		automaticRecovery: 'The hook is not retried. Later attaches and releases run their own hooks.',
+		nextAction: 'Check the hook attribute, reconcile application demand and handle failures inside the observer.'
+	}),
 	'subscribe.hook-failed': Object.freeze({
 		cause: 'A `subscribe` or `subscribeBatch` hook passed to `createTestEnv({ hooks })` threw or rejected, or reading an entry from the `subscribeBatch` result threw.',
 		consequence: 'The test subscribe fails closed with INTERNAL_ERROR and the stream loader does not run.',

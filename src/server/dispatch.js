@@ -10,6 +10,7 @@ import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _assertRegistrationRevision } from './registration.js';
+import { reportObserverFailure } from './runtime-failure.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE } from './subscribe-gate.js';
@@ -1807,7 +1808,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		return { id, ..._contextFailure(path, requestId, err, options) };
 	}
 	_startCall(ctx, conn, route.ticks === 0 ? -1 : arrived + route.ticks);
-	/** @type {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} */
+	/** @type {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: (() => boolean) & { publicAttached?: boolean } }} */
 	const _subscribedRef = { topic: null };
 	// Only a middleware can answer while the chain still runs; the chain's
 	// subscribe bookkeeping is then released when it ends, not here.
@@ -1876,9 +1877,12 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (/** @type {any} */ (fn).__isStream && _result.ok === true && _subscribedRef.loaded && _subscribedRef.owner &&
 			_subscribedRef.isActive() && (/** @type {any} */ (fn).__onSubscribeSuccess || /** @type {any} */ (fn).__onUnsubscribePublic)) {
 			_subscribedRef.owner.publicAttached = (_subscribedRef.owner.publicAttached || 0) + 1;
+			// A later registration change can roll back just this attachment.
+			_subscribedRef.isActive.publicAttached = true;
 			const joining = { topic: _subscribedRef.topic, complete: null, promise: null, next: _pendingSubscribeHooks.get(ws) || null };
 			_pendingSubscribeHooks.set(ws, joining);
-			try { await /** @type {any} */ (fn).__onSubscribeSuccess?.(ctx, _subscribedRef.topic ?? _result.topic); } catch {}
+			try { await /** @type {any} */ (fn).__onSubscribeSuccess?.(ctx, _subscribedRef.topic ?? _result.topic); }
+			catch (error) { reportObserverFailure('onSubscribe', _subscribedRef.topic, error); }
 			finally {
 				joining.complete?.();
 				const head = _pendingSubscribeHooks.get(ws);

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { live, unsubscribe, close, __register, _prepareHmr, _resetMiddleware } from '../src/server.js';
+import { live, unsubscribe, close, __register, _prepareHmr, _resetMiddleware, configureCron, _tickCron, setOperationalEventSink } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 
 let env, peer;
@@ -19,6 +19,82 @@ function lifecycle() {
 }
 
 describe('aggregate and derived observer lifecycle', () => {
+	it.each(['window', 'static', 'dynamic'])('tracks local %s demand on a nonleader replica', async kind => {
+		const leader = vi.fn(() => false);
+		configureCron({ leader, bus: { wrap: platform => platform } });
+		try {
+			await _tickCron();
+			expect(leader).toHaveReturnedWith(false);
+			const hooks = lifecycle();
+			if (kind === 'window') {
+				const aggregate = live.aggregate('source', {
+					count: { init: () => 0, reduce: n => n + 1 }
+				}, { topic: 'stats:views', windows: { all: { type: 'lifetime' } }, ...hooks });
+				env.register('stats', { aggregate });
+				__register('stats/view', aggregate.__windowStreams.all);
+			} else {
+				const sources = kind === 'static' ? ['source'] : () => ['source'];
+				env.register('stats', { view: live.derived(sources, () => true, hooks) });
+			}
+			const other = env.connect({ id: 'other' });
+			await peer.subscribe('stats/view').waitFor(() => true);
+			await other.subscribe('stats/view').waitFor(() => true);
+			expect(hooks.onSubscribe).toHaveBeenCalledTimes(2);
+			const [[first, topic], [second, secondTopic]] = hooks.onSubscribe.mock.calls;
+			expect(first.ws).not.toBe(second.ws);
+			expect(topic).toBeTruthy();
+			if (kind === 'window') expect(topic).toBe('stats:views:all');
+			unsubscribe(first.ws, topic, { platform: env.platform });
+			peer.disconnect();
+			await flush();
+			expect(hooks.onUnsubscribe).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ ws: first.ws }), topic, topic === secondTopic ? 1 : 0);
+			other.disconnect();
+			await flush();
+			expect(hooks.onUnsubscribe).toHaveBeenCalledTimes(2);
+			expect(hooks.onUnsubscribe).toHaveBeenLastCalledWith(expect.objectContaining({ ws: second.ws }), secondTopic, 0);
+		} finally { configureCron({ leader: null, bus: null }); }
+	});
+
+	it('releases just the duplicate observer when a later call changes registration', async () => {
+		const hooks = lifecycle();
+		env.register('stats', {
+			view: live.derived(['source'], () => true, hooks),
+			reload: live(() => { __register('stats/new', live(() => 1)); })
+		});
+		await peer.subscribe('stats/view').waitFor(() => true);
+		const [[ctx, topic]] = hooks.onSubscribe.mock.calls;
+		const reply = Promise.withResolvers();
+		peer.onMessage(frame => { if (frame.event === '__batch') reply.resolve(frame.data.batch); });
+		peer.sendRaw(new TextEncoder().encode(JSON.stringify({ batch: [
+			{ id: 'a', rpc: 'stats/view', stream: true, args: [] },
+			{ id: 'b', rpc: 'stats/reload', args: [] }
+		], sequential: true })).buffer);
+		expect((await reply.promise)[0]).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		await flush();
+		expect(hooks.onSubscribe).toHaveBeenCalledTimes(2);
+		expect(hooks.onUnsubscribe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ws: ctx.ws }), topic, 0);
+		peer.disconnect();
+		await flush();
+		expect(hooks.onUnsubscribe).toHaveBeenCalledTimes(2);
+	});
+
+	it('reports observer errors while still attaching and releasing the subscription', async () => {
+		const events = [];
+		setOperationalEventSink(record => { if (record.event === 'stream.observer.failed') events.push(record); });
+		try {
+			env.register('stats', { view: live.derived(['source'], () => true, {
+				onSubscribe() { throw new Error('private observer'); },
+				async onUnsubscribe() { throw new Error('private teardown'); }
+			}) });
+			await peer.subscribe('stats/view').waitFor(() => true);
+			peer.disconnect();
+			await flush();
+			expect(events.map(e => e.attributes.hook)).toEqual(['onSubscribe', 'onUnsubscribe']);
+			expect(JSON.stringify(events)).not.toContain('private');
+		} finally { setOperationalEventSink(null); }
+	});
+
 	it('fires single-state aggregate hooks after attach and once at close', async () => {
 		const hooks = lifecycle();
 		env.register('stats', { single: live.aggregate('events', {

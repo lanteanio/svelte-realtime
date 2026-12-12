@@ -23,6 +23,7 @@ import { LiveError } from './server/live-error.js';
 import { LIVE_ERROR_BRAND, hasErrorBrand } from './shared/error-brand.js';
 import { reportDeploymentFault } from './server/deployment-error.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
+import { reportObserverFailure } from './server/runtime-failure.js';
 import { _subscribeTracked } from './server/membership.js';
 import { releaseSubscription } from 'svelte-adapter-uws/subscriptions';
 import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
@@ -1410,15 +1411,19 @@ function _releaseStreamMembership(ws, topic) {
 	}
 }
 
+function _releasePublicObserver(ws, topic, entry, ctx, remainingSubscribers) {
+	if (!(entry?.publicAttached > 0) || !entry.fn.__onUnsubscribePublic) return;
+	entry.publicAttached--;
+	_afterSubscribeHooks(ws, topic, (current) => entry.fn.__onUnsubscribePublic(ctx, topic, current ?? remainingSubscribers))
+		.catch(error => reportObserverFailure('onUnsubscribe', topic, error));
+}
+
 function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
 	if (isActive && !isActive()) return;
 	const topicMap = _wsStreamOwners.get(ws);
 	// A scope revoke can drain this pending subscription while its loader is
 	// awaiting. Its eventual failure must not unsubscribe or decrement twice.
 	if (!topicMap?.get(topic)?.some((owner) => owner.fn === fn && owner.count > 0)) return;
-	// Keep the owner after its last reference is removed from the map so a
-	// public subscribe hook that already attached receives its final cleanup.
-	const publicOwner = topicMap.get(topic).find((owner) => owner.fn === fn);
 	if (state.metricsInstruments) state.metricsInstruments.streamGauge.dec();
 	let removedFromTopic = false;
 	if (topicMap) {
@@ -1491,10 +1496,7 @@ function _rollbackStreamSubscribe(ws, topic, fn, ctx, isActive) {
 				});
 		}).catch(() => {});
 	}
-	if (publicOwner?.count === 0 && publicOwner.publicAttached > 0 && /** @type {any} */ (fn).__onUnsubscribePublic && ctx) {
-		publicOwner.publicAttached--;
-		_afterSubscribeHooks(ws, topic, (current) => /** @type {any} */ (fn).__onUnsubscribePublic(ctx, topic, current ?? remainingSubscribers)).catch(() => {});
-	}
+	if (isActive?.publicAttached && ctx) _releasePublicObserver(ws, topic, isActive.owner, ctx, remainingSubscribers);
 }
 
 /**
@@ -5413,10 +5415,7 @@ function _unsubscribeStream(ws, topic, platform, releasedDerived, releasedTenant
 			if (/** @type {any} */ (entry.fn).__onUnsubscribe) {
 				_afterSubscribeHooks(ws, topic, (current) => /** @type {any} */ (entry.fn).__onUnsubscribe(unsubCtx, topic, current ?? remainingSubscribers)).catch(() => {});
 			}
-			if (entry.publicAttached > 0 && /** @type {any} */ (entry.fn).__onUnsubscribePublic) {
-				entry.publicAttached--;
-				_afterSubscribeHooks(ws, topic, (current) => /** @type {any} */ (entry.fn).__onUnsubscribePublic(unsubCtx, topic, current ?? remainingSubscribers)).catch(() => {});
-			}
+			_releasePublicObserver(ws, topic, entry, unsubCtx, remainingSubscribers);
 		}
 	}
 	topicMap.delete(topic);
@@ -5514,10 +5513,7 @@ export function close(ws, ctx) {
 					if (/** @type {any} */ (entry.fn).__onUnsubscribe) {
 						_afterSubscribeHooks(ws, topic, (current) => /** @type {any} */ (entry.fn).__onUnsubscribe(closeCtx, topic, current ?? remainingSubscribers)).catch(() => {});
 					}
-					if (entry.publicAttached > 0 && /** @type {any} */ (entry.fn).__onUnsubscribePublic) {
-						entry.publicAttached--;
-						_afterSubscribeHooks(ws, topic, (current) => /** @type {any} */ (entry.fn).__onUnsubscribePublic(closeCtx, topic, current ?? remainingSubscribers)).catch(() => {});
-					}
+					_releasePublicObserver(ws, topic, entry, closeCtx, remainingSubscribers);
 				}
 				entry.count = 0;
 			}
