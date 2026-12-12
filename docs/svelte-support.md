@@ -1,13 +1,13 @@
 # Locked Svelte 4 support
 
-The [Svelte 4 fixture](../test/fixtures/svelte4/package.json) tests this
+The [Svelte 4 fixture](https://github.com/lanteanio/svelte-realtime/blob/dev/test/fixtures/svelte4/package.json) tests this
 checkout as an installed package. The fixture manifest pins the framework
-and tools. Its [lockfile](../test/fixtures/svelte4/package-lock.json) records
+and tools. Its [lockfile](https://github.com/lanteanio/svelte-realtime/blob/dev/test/fixtures/svelte4/package-lock.json) records
 the resolved dependencies. For Svelte 5 rune support, see
 [version compatibility](../README.md#version-compatibility).
 
 Use the Node version from the fixture's
-[.nvmrc](../test/fixtures/svelte4/.nvmrc). Run these commands from the
+[.nvmrc](https://github.com/lanteanio/svelte-realtime/blob/dev/test/fixtures/svelte4/.nvmrc). Run these commands from the
 repository root.
 
 ~~~sh

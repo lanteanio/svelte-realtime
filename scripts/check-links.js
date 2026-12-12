@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Validate documentation links against local anchors and tracked source routes.
 import { isScriptEntry } from './script-entry.js';
-import { readFileSync, writeFileSync, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, resolve, join, posix, relative as pathRelative, sep, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,14 +13,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const verbose = process.argv.includes('--verbose');
 const markdown = new MarkdownIt({ html: true });
 
-const MAIN_TREE_SNAPSHOT = 'docs/main-source-tree.v1.json';
-
-function gitLines(args) {
+function git(args) {
 	return execFileSync('git', ['-C', root, ...args], {
-		encoding: 'utf8',
-		windowsHide: true,
+		encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+		env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
 		stdio: ['ignore', 'pipe', 'ignore']
-	}).split('\n').map((line) => line.trim()).filter(Boolean);
+	});
 }
 
 /**
@@ -35,7 +33,7 @@ let gitUsableCache = null;
 export function gitUsable() {
 	if (gitUsableCache === null) {
 		try {
-			const top = gitLines(['rev-parse', '--show-toplevel'])[0] ?? '';
+			const top = git(['rev-parse', '--show-toplevel']).trim();
 			gitUsableCache = resolve(top).toLowerCase() === root.toLowerCase();
 		} catch {
 			gitUsableCache = false;
@@ -55,24 +53,9 @@ export function gitUsable() {
 let stagedTreeCache;
 export function stagedTree() {
 	if (stagedTreeCache === undefined) {
-		stagedTreeCache = gitUsable() ? new Set(execFileSync('git', ['-C', root, 'ls-files', '--cached', '-z'], { encoding: 'utf8' }).split('\0').filter(Boolean)) : null;
+		stagedTreeCache = gitUsable() ? new Set(git(['ls-files', '--cached', '-z']).split('\0').filter(Boolean)) : null;
 	}
 	return stagedTreeCache;
-}
-
-/**
- * The checked-in snapshot of origin/main's file list. Deterministic and
- * network-free (a shallow CI checkout has no origin/main ref); staleness
- * against a resolvable origin/main is enforced separately in main().
- * @returns {{ commit: string, paths: Set<string> }}
- */
-let mainTreeCache = null;
-export function mainTreeSnapshot() {
-	if (mainTreeCache === null) {
-		const raw = JSON.parse(readFileSync(join(root, MAIN_TREE_SNAPSHOT), 'utf8'));
-		mainTreeCache = { commit: raw.commit, paths: new Set(raw.paths), anchors: raw.anchors || {} };
-	}
-	return mainTreeCache;
 }
 
 /** Whether a tree's file list contains `path` as a file or as a directory. */
@@ -86,49 +69,41 @@ export function treeContains(paths, path) {
 	return false;
 }
 
-/** origin/main's commit, or null when the ref is unavailable (shallow CI). */
-export function resolvableMainCommit() {
+// Prefer the remote-tracking ref. A local main branch also works offline
+// in a checkout with no origin. Never substitute dev for an absent main.
+function mainSource() {
 	if (!gitUsable()) return null;
-	try {
-		return gitLines(['rev-parse', 'origin/main'])[0] ?? null;
-	} catch {
-		return null;
+	let head;
+	try { head = git(['symbolic-ref', '--short', '-q', 'HEAD']).trim(); }
+	catch (error) {
+		if (error.status !== 1) throw error;
+		head = 'HEAD'; // detached checkout
 	}
-}
-
-/**
- * Whether this checkout IS the main line: the `main` branch itself (checked
- * out locally while building a promotion, or by CI's push checkout), or a
- * detached HEAD sitting exactly on the published main tip (a release-tag
- * verify). In that state the tree `blob/main` names is the very tree being
- * checked, so main links validate against the staged tree directly and the
- * snapshot comparison is moot - a snapshot recording main's own commit from
- * inside main's tree would be a SHA self-reference no commit can satisfy.
- * Branch identity comes FIRST so a promotion commit is green on a local
- * main checkout BEFORE it is pushed; commit equality alone would only turn
- * true after the push, leaving the promotion with no green state anywhere.
- * A dev checkout never satisfies either arm, so a link only main will carry
- * stays red on dev - deliberately.
- */
-let onMainCache = null;
-export function onMainLine() {
-	if (onMainCache === null) {
-		onMainCache = false;
-		if (gitUsable()) {
-			try {
-				const branch = gitLines(['rev-parse', '--abbrev-ref', 'HEAD'])[0] ?? '';
-				if (branch === 'main') {
-					onMainCache = true;
-				} else if (branch === 'HEAD') {
-					const live = resolvableMainCommit();
-					onMainCache = live !== null && (gitLines(['rev-parse', 'HEAD'])[0] ?? '') === live;
-				}
-			} catch {
-				onMainCache = false;
-			}
+	if (head === 'main') return { name: 'staged main', revision: '', paths: stagedTree() };
+	for (const [name, ref] of [['origin/main', 'refs/remotes/origin/main'], ['local main', 'refs/heads/main']]) {
+		let revision;
+		try { revision = git(['rev-parse', '--verify', '--quiet', ref]).trim(); }
+		catch (error) {
+			if (error.status === 1) continue;
+			throw error;
+		}
+		if (head === 'HEAD' && git(['rev-parse', 'HEAD']).trim() === revision) {
+			return { name: 'staged main', revision: '', paths: stagedTree() };
+		}
+		try {
+			const paths = new Set(git(['ls-tree', '-r', '-z', '--name-only', revision]).split('\0').filter(Boolean));
+			return { name, revision, paths };
+		} catch {
+			throw new Error(`Cannot read ${name} tree ${revision.slice(0, 7)}. Fetch the missing Git objects and rerun.`);
 		}
 	}
-	return onMainCache;
+	return null;
+}
+
+let mainTree;
+function publishedTree() {
+	if (mainTree === undefined) mainTree = mainSource();
+	return mainTree;
 }
 
 const REPOSITORY_DOCS = [
@@ -153,21 +128,7 @@ function addFilesBeneath(relative, files) {
 }
 
 function trackedMarkdown() {
-	try {
-		const repositoryRoot = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], {
-			encoding: 'utf8',
-			windowsHide: true,
-			stdio: ['ignore', 'pipe', 'ignore']
-		}).trim();
-		if (resolve(repositoryRoot).toLowerCase() !== root.toLowerCase()) return [];
-		return execFileSync('git', ['-C', root, 'ls-files', '-z', '--', '*.md'], {
-			encoding: 'utf8',
-			windowsHide: true,
-			stdio: ['ignore', 'pipe', 'ignore']
-		}).split('\0').filter(Boolean);
-	} catch {
-		return [];
-	}
+	return [...(stagedTree() ?? [])].filter(path => path.endsWith('.md'));
 }
 
 /**
@@ -357,35 +318,34 @@ function loadDocs() {
 	return docs;
 }
 
-/**
- * Resolve one link against the document it appears in.
- *
- * @param {string} rel the document containing the link
- * @param {string} target the link target as written
- * @param {Map<string, { anchors: Set<string> }>} docs
- * @param {{ packagedDocs?: Set<string>, packagedFiles?: Set<string> }} [options]
- * @returns {string | null} the failure, or null when it resolves
- */
 const sourceAnchors = new Map();
-function checkSourceAnchor(ref, path, target) {
+function checkSourceLink(ref, path, target) {
+	const tree = ref === 'main' ? publishedTree() : { paths: stagedTree(), revision: '' };
+	if (tree?.paths && !treeContains(tree.paths, path)) {
+		const name = tree.revision ? 'published main tree' : 'staged tree (the git index)';
+		return `same-repo source link names a path absent from the ${name}: ${target}`;
+	}
 	const fragment = new URL(target).hash.slice(1);
 	if (!fragment || !/\.md$/i.test(path) || /^L\d+(?:-L\d+)?$/.test(fragment)) return null;
 	let decoded;
 	try { decoded = decodeURIComponent(fragment); } catch { return 'malformed source anchor'; }
-	let anchors;
-	if (ref === 'main' && !onMainLine()) {
-		anchors = mainTreeSnapshot().anchors[path];
-		if (!anchors) return `missing published Markdown anchor snapshot: ${path}`;
-	} else {
-		if (!sourceAnchors.has(path)) {
-			const source = execFileSync('git', ['-C', root, 'show', ':' + path], { encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
-			sourceAnchors.set(path, [...anchorsOf(source)]);
-		}
-		anchors = sourceAnchors.get(path);
+	if (!tree?.paths) return null; // No usable ref. The CLI reports this explicitly.
+	// An empty revision selects the index. Read only linked Markdown blobs.
+	const object = tree.revision + ':' + path;
+	if (!sourceAnchors.has(object)) {
+		try { sourceAnchors.set(object, anchorsOf(git(['show', object]))); }
+		catch { return `cannot read Markdown source for ${ref}/${path}`; }
 	}
-	return anchors.includes(decoded) ? null : `no source heading produces #${decoded} in ${ref}/${path}`;
+	return sourceAnchors.get(object).has(decoded) ? null : `no source heading produces #${decoded} in ${ref}/${path}`;
 }
 
+/**
+ * Resolve one link against the document it appears in.
+ * @param {string} rel
+ * @param {string} target
+ * @param {Map<string, { anchors: Set<string> }>} docs
+ * @param {{ packagedDocs?: Set<string>, packagedFiles?: Set<string> }} [options]
+ */
 export function checkLink(rel, target, docs, options = {}) {
 	// A single-slash scheme typo (https:/example.com) parses as a relative
 	// path in a browser but matches the scheme regex below, so it would be
@@ -393,12 +353,7 @@ export function checkLink(rel, target, docs, options = {}) {
 	if (/^https?:\/(?!\/)/i.test(target)) {
 		return `malformed scheme (single slash) in link: ${target}`;
 	}
-	// Same-repo GitHub source routes are validated against the tree the URL
-	// NAMES, never this working directory: a file can exist here and still
-	// 404 on GitHub today. `main` is the published stable tree (the checked-in
-	// snapshot, so the answer is about what is public NOW, not what a future
-	// promotion will make public); `dev` is this line's branch, validated
-	// against the staged git index the doc itself rides.
+	// Validate the named Git tree, even when the working directory differs.
 	const sameRepo = /^https:\/\/github\.com\/lanteanio\/svelte-realtime\/(blob|tree|raw)\/([^/#?]+)(?:\/([^#?]*))?/i.exec(target);
 	if (sameRepo) {
 		const [, , ref, blobPath = ''] = sameRepo;
@@ -408,21 +363,7 @@ export function checkLink(rel, target, docs, options = {}) {
 		let decoded;
 		try { decoded = decodeURIComponent(blobPath.replace(/\/+$/, '')); }
 		catch { return `malformed percent escape in path: ${target}`; }
-		const staged = stagedTree();
-		if (staged === null) return null; // no usable git context; noted in the summary
-		if (ref === 'main' && !onMainLine()) {
-			if (!treeContains(mainTreeSnapshot().paths, decoded)) {
-				return `same-repo source link names a path absent from the published main tree: ${target}` +
-					' (content that ships with this line links blob/dev until a stable promotion; after one, regenerate the snapshot with: node scripts/check-links.js --write-main-tree)';
-			}
-			return checkSourceAnchor(ref, decoded, target);
-		}
-		// The dev line's own tree - and main's too when this checkout IS the
-		// published main tip, where the snapshot would be a SHA self-reference.
-		if (!treeContains(staged, decoded)) {
-			return `same-repo source link names a path absent from the staged tree (the git index): ${target}`;
-		}
-		return checkSourceAnchor(ref, decoded, target);
+		return checkSourceLink(ref, decoded, target);
 	}
 	if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//')) return null; // external or mailto
 	if (target.startsWith('#')) {
@@ -463,51 +404,6 @@ export function checkLink(rel, target, docs, options = {}) {
 	return doc.anchors.has(decodedAnchor) ? null : `no heading in ${resolved} produces #${anchor}`;
 }
 
-function writeMainTree() {
-	const commit = resolvableMainCommit();
-	if (commit === null) {
-		console.error('check-links --write-main-tree FAILED: origin/main is not resolvable here; fetch it first (git fetch origin main).');
-		process.exit(1);
-	}
-	const { paths, anchors } = treeAt(commit);
-	const body = {
-		comment: 'File list of the published stable tree (origin/main), consumed by scripts/check-links.js to validate same-repo blob/main source links without network or a full clone. Regenerate after a stable promotion: node scripts/check-links.js --write-main-tree',
-		commit,
-		paths,
-		anchors
-	};
-	writeFileSync(join(root, MAIN_TREE_SNAPSHOT), JSON.stringify(body, null, '\t') + '\n');
-	console.log(`check-links: wrote ${MAIN_TREE_SNAPSHOT} at origin/main ${commit.slice(0, 7)} (${paths.length} paths).`);
-}
-
-/** The file list and Markdown anchors of a commit's tree, as the snapshot records them. */
-function treeAt(commit) {
-	const paths = gitLines(['ls-tree', '-r', '--name-only', commit]);
-	const anchors = Object.fromEntries(paths.filter((path) => /\.md$/i.test(path)).map((path) => [path, [...anchorsOf(execFileSync('git', ['-C', root, 'show', commit + ':' + path], { encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 }))]]));
-	return { paths, anchors };
-}
-
-/**
- * Whether the recorded main-tree snapshot answers for the origin/main that
- * exists. A main commit that leaves every path and Markdown anchor alone (a
- * lockfile update, for one) validates blob/main links exactly as the recorded
- * commit does, so only a change in that content makes the snapshot stale.
- * @param {{ commit: string, paths: string[], anchors: Record<string, string[]> }} recorded
- * @param {string | null} liveCommit origin/main, or null when unavailable
- * @param {(commit: string) => { paths: string[], anchors: Record<string, string[]> }} readTree
- */
-export function checkMainSnapshot(recorded, liveCommit, readTree = treeAt) {
-	if (liveCommit === null) return { ok: true, detail: 'origin/main unavailable here - drift-checked on full clones' };
-	if (liveCommit === recorded.commit) return { ok: true, detail: 'matches origin/main' };
-	let live;
-	try { live = readTree(liveCommit); }
-	catch { return { ok: false, detail: `origin/main tree ${liveCommit.slice(0, 7)} is unreadable here; fetch it (git fetch origin main) and rerun.` }; }
-	const same = JSON.stringify(live.paths) === JSON.stringify(recorded.paths) && JSON.stringify(live.anchors) === JSON.stringify(recorded.anchors);
-	return same
-		? { ok: true, detail: `same paths and anchors as origin/main ${liveCommit.slice(0, 7)}` }
-		: { ok: false, detail: `${MAIN_TREE_SNAPSHOT} records origin/main ${recorded.commit.slice(0, 7)} but origin/main is ${liveCommit.slice(0, 7)} with different paths or anchors.` };
-}
-
 function main() {
 	const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 	const docs = loadDocs();
@@ -515,26 +411,13 @@ function main() {
 	const packagedDocs = new Set([...packagedFiles].filter((relative) => relative.toLowerCase().endsWith('.md')));
 	console.log(`check-links: ${pkg.name}@${pkg.version}`);
 
-	// The main-tree snapshot must describe the origin/main that exists, or
-	// blob/main validation is answering for a tree nobody is looking at. A
-	// shallow checkout without the ref cannot make that comparison; every
-	// local clone can and does, so staleness cannot survive a release cycle.
-	// On the published main tip itself the comparison is skipped: main links
-	// validate against this very tree there, and a snapshot recording main's
-	// own commit from inside main's tree cannot exist.
+	const source = publishedTree();
 	if (!gitUsable()) {
-		console.log('  no usable git context: same-repo source routes unchecked here (repo clones and CI validate them).');
-	} else if (onMainLine()) {
-		console.log('  this checkout is the published main tip: blob/main validates against the staged tree.');
+		console.log('  no usable git context: same-repo source routes unchecked here.');
+	} else if (!source) {
+		console.log('  no origin/main or local main ref: main source paths and anchors unchecked. Fetch main to check them.');
 	} else {
-		const snapshot = mainTreeSnapshot();
-		const current = checkMainSnapshot(JSON.parse(readFileSync(join(root, MAIN_TREE_SNAPSHOT), 'utf8')), resolvableMainCommit());
-		if (!current.ok) {
-			console.error(`check-links FAILED: ${current.detail}`);
-			console.error('  Regenerate it with: node scripts/check-links.js --write-main-tree');
-			process.exit(1);
-		}
-		console.log(`  main tree snapshot @${snapshot.commit.slice(0, 7)} (${snapshot.paths.size} paths, ${current.detail}).`);
+		console.log('  main source links use ' + source.name + (source.revision ? ' @' + source.revision.slice(0, 7) : '') + '.');
 	}
 
 	let total = 0;
@@ -563,6 +446,6 @@ function main() {
 
 // Importable for its own test suite; only the CLI invocation reads the docs.
 if (isScriptEntry(import.meta.url)) {
-	if (process.argv.includes('--write-main-tree')) writeMainTree();
-	else main();
+	try { main(); }
+	catch (error) { console.error('check-links FAILED: ' + error.message); process.exitCode = 1; }
 }

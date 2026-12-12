@@ -1,8 +1,8 @@
 # Runtime and peer coverage
 
 Run `npm run check:ci-support` to validate the runtime and peer matrices used by
-[verification](../.github/workflows/verify.yml) and
-[recovery](../.github/workflows/chaos-recovery.yml).
+[verification](https://github.com/lanteanio/svelte-realtime/blob/dev/.github/workflows/verify.yml) and
+[recovery](https://github.com/lanteanio/svelte-realtime/blob/dev/.github/workflows/chaos-recovery.yml).
 [The support table](ci-support.v1.json) lists the exact Node baseline, the Node
 majors to test and the supported peer combinations. Change the table when
 coverage changes. The matrix stays the same across calendar dates.
