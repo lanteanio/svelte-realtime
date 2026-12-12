@@ -116,7 +116,6 @@
     "check:links": "node scripts/check-links.js",
     "check:links:external": "node scripts/check-external-links.js",
     "check:examples": "node scripts/check-doc-code.js",
-    "generate:examples": "node scripts/check-doc-code.js --write",
     "test:examples": "vitest run test/documentation-code.test.js test/packed-readme-examples.test.js",
     "test:scaffold": "vitest run --config vitest.scaffold.config.js",
     "test:kit": "node test/kit-compat/matrix.mjs",

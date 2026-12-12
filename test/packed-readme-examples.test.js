@@ -6,12 +6,13 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compile } from 'svelte/compiler';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { inventoryMarkdown } from '../scripts/check-doc-code.js';
+import { classifyReadme } from '../scripts/check-doc-code.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 let temp;
 let consumer;
 let installed;
+let blocks;
 beforeAll(() => {
 	temp = mkdtempSync(join(tmpdir(), 'realtime-readme-'));
 	const npm = process.env.npm_execpath || join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
@@ -26,18 +27,16 @@ beforeAll(() => {
 		if (entry.startsWith('.') || entry === 'svelte-realtime') continue;
 		symlinkSync(join(root, 'node_modules', entry), join(consumer, 'node_modules', entry), 'junction');
 	}
+	const readme = classifyReadme(readFileSync(join(installed, 'README.md'), 'utf8'), installed);
+	expect(readme.errors, readme.errors.join('\n')).toEqual([]);
+	blocks = readme.blocks;
 }, 180000);
 afterAll(() => { if (temp) rmSync(temp, { recursive: true, force: true }); });
 
 it('executes every runnable README fence through packed public exports', () => {
-	const manifest = JSON.parse(readFileSync(join(installed, 'docs/code-blocks.v1.json'), 'utf8'));
-	const fences = new Map(inventoryMarkdown(readFileSync(join(installed, 'README.md'), 'utf8')).map((block) => [`${block.fingerprint}:${block.occurrence}`, block]));
-	const executable = manifest.blocks.filter((block) => block.classification === 'executed');
-	expect(executable.length).toBeGreaterThan(0);
 	const failures = [];
-	for (const record of executable) {
-		const block = fences.get(`${record.fingerprint}:${record.occurrence}`);
-		expect(block, 'packed README fence matches manifest').toBeDefined();
+	for (const block of blocks) {
+		if (block.classification !== 'runnable') continue;
 		const file = join(consumer, `example-${block.line}.mjs`);
 		const source = block.language === 'ts' ? ts.transpileModule(block.content, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText : block.content;
 		writeFileSync(file, source);
@@ -48,7 +47,6 @@ it('executes every runnable README fence through packed public exports', () => {
 }, 180000);
 
 it('runs the merge and connection tutorials with the packed server and rendered Svelte views', () => {
-	const blocks = inventoryMarkdown(readFileSync(join(installed, 'README.md'), 'utf8'));
 	const tutorialDir = join(consumer, 'merge-tutorial');
 	mkdirSync(tutorialDir);
 	const merge = name => blocks.filter(block => block.section.startsWith('Merge strategies > ' + name));

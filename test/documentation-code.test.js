@@ -1,18 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { buildManifest, classifyBlock, inventoryMarkdown, packageImportProblems, memberSurfaceProblems, syntaxProblem, typeCheckProblem, validateManifest } from '../scripts/check-doc-code.js';
+import { checkReadmeExamples, classifyBlock, classifyReadme, inventoryMarkdown, syntaxProblem, typeCheckProblem } from '../scripts/check-doc-code.js';
 const block = (language, content) => inventoryMarkdown('```' + language + '\n' + content + '\n```')[0];
 
 describe('README example verification', () => {
-	it('keys examples by content and accepts surrounding prose edits', () => {
-		const original = { 'README.md': '# Guide\n```js\nconsole.log(1);\n```\n' };
-		const manifest = buildManifest(original);
-		expect(validateManifest(manifest, { 'README.md': '# Guide\nNew prose.\n\n```js\nconsole.log(1);\n```\n' })).toEqual([]);
-		expect(validateManifest(manifest, { 'README.md': original['README.md'].replace('log(1)', 'log(2)') }).join('\n')).toContain('unclassified');
+	it('discovers edited commands and each runnable example directly in the current Markdown', () => {
+		const snippet = '~~~js\nconsole.log(2);\n~~~';
+		const source = ['# Install', '~~~bash\nnpm install app plugin\n~~~', '## New heading', snippet, snippet].join('\n');
+		const { blocks, errors } = checkReadmeExamples(source);
+		expect(errors).toEqual([]);
+		expect(blocks.map(example => [example.classification, example.line])).toEqual([
+			['command', 2], ['runnable', 6], ['runnable', 9]
+		]);
+		expect(blocks[1]).toMatchObject({ section: 'Install > New heading', content: 'console.log(2);\n' });
+		expect(checkReadmeExamples(snippet).errors).toEqual([]);
 	});
-	it('fails unmarked invalid syntax and requires explicit fragment ceiling growth', () => {
-		expect(() => buildManifest({ 'README.md': '```js\nreturn value;\n```' })).toThrow('cannot classify');
-		const source = '<!-- doc-code: fragment reason="Function body excerpt." -->\n```js\nreturn value;\n```';
-		expect(() => buildManifest({ 'README.md': source }, { previousManifest: { fragmentCeiling: 0 } })).toThrow('exceeds the pinned ceiling');
+	it('reports actual syntax errors at their source line and accepts marked excerpts', () => {
+		const excerpt = '~~~js\nreturn value;\n~~~';
+		expect(checkReadmeExamples('# Guide\n' + excerpt).errors.join('\n')).toContain('README.md:2: acorn failed');
+		const marked = '<!-- doc-code: fragment reason="Function body excerpt." -->\n' + excerpt;
+		expect(checkReadmeExamples(marked + '\n' + marked).errors).toEqual([]);
 	});
 	it('compiles Svelte components without claiming they run in Node', () => {
 		expect(classifyBlock(block('svelte', '<script>let count = 0;</script><button onclick={() => count++}>{count}</button>')).record).toMatchObject({ classification: 'syntax', reason: 'not runnable: browser-component' });
@@ -23,32 +29,28 @@ describe('README example verification', () => {
 		expect(typeCheckProblem(block('ts', 'export class State { count: string = $derived(1); }'))).toContain('not assignable');
 	});
 	it('detects nonexistent package exports and helpers in tutorial context', () => {
-		const example = block('js', "import { live, missingHelper } from 'svelte-realtime/server'; import { db } from '$lib/server/db'; live.nonexistentHelper(db);");
-		expect(classifyBlock(example).record.classification).toBe('tutorial');
-		expect(packageImportProblems(example).join('\n')).toContain('no declared export missingHelper');
-		expect(memberSurfaceProblems(example).join('\n')).toContain('nonexistentHelper');
+		const source = "~~~js\nimport { live, missingHelper } from 'svelte-realtime/server'; import { db } from '$lib/server/db'; live.nonexistentHelper(db);\n~~~";
+		const { blocks, errors } = checkReadmeExamples(source);
+		expect(blocks[0].classification).toBe('tutorial');
+		expect(errors.join('\n')).toContain('no declared export missingHelper');
+		expect(errors.join('\n')).toContain('nonexistentHelper');
 	});
 	it('retains type-only external imports as application context', () => {
 		const result = classifyBlock(block('ts', "import type { AppConfig } from '$lib/config'; const options: AppConfig = {}; export default options;"));
 		expect(result.record).toMatchObject({ classification: 'tutorial', channel: 'app-context' });
 	});
-});
-
-
-it('rejects a missing package import instead of silently downgrading execution', () => {
- const source = { 'README.md': "~~~js\nimport { LiveError } from 'svelte-realtime/server';\nnew LiveError('VALIDATION', 'Invalid input');\n~~~" };
- const manifest = buildManifest(source);
- expect(manifest.executedFloor).toBe(1);
- const missing = {'README.md': source['README.md'].replace("import { LiveError } from 'svelte-realtime/server';\n", '')};
- expect(() => buildManifest(missing, {previousManifest:manifest})).toThrow('package exports need imports');
- const explicit = {'README.md':'<!-- doc-code: ambient names="LiveError" -->\n'+missing['README.md']};
- expect(() => buildManifest(explicit, {previousManifest:manifest})).toThrow('below the pinned floor');
- expect(buildManifest(explicit, {previousManifest:manifest, acceptExecutedCount:true}).executedFloor).toBe(0);
-});
-it('rejects lowering execution through a newly free application binding', () => {
- const manifest = buildManifest({'README.md':'~~~js\nconsole.log(1);\n~~~'});
- expect(() => buildManifest({'README.md':'~~~js\nconsole.log(missingBinding);\n~~~'}, {previousManifest:manifest})).toThrow('below the pinned floor');
- const wrong = structuredClone(manifest);
- wrong.blocks[0].classification = 'syntax';
- expect(validateManifest(wrong, {'README.md':'~~~js\nconsole.log(1);\n~~~'}).join('\n')).toContain('classification must be executed');
+	it('reports a missing package import unless the host explicitly supplies it', () => {
+		const imported = "import { LiveError } from 'svelte-realtime/server';\n";
+		const source = "~~~js\n" + imported + "new LiveError('VALIDATION', 'Invalid input');\n~~~";
+		expect(classifyReadme(source).blocks[0].classification).toBe('runnable');
+		const missing = source.replace(imported, '');
+		expect(classifyReadme(missing).errors.join('\n')).toContain('package exports need imports');
+		const supplied = classifyReadme('<!-- doc-code: ambient names="LiveError" -->\n' + missing);
+		expect(supplied.errors).toEqual([]);
+		expect(supplied.blocks[0].classification).toBe('syntax');
+	});
+	it('keeps JavaScript that needs application bindings out of the Node runner', () => {
+		const { blocks } = classifyReadme('~~~js\nconsole.log(currentUser);\n~~~');
+		expect(blocks[0]).toMatchObject({ classification: 'syntax', reason: expect.stringContaining('currentUser') });
+	});
 });

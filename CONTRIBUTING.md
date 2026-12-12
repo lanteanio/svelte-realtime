@@ -335,33 +335,23 @@ Chromium coverage in `coverage/scaffold`.
 
 ## README example coverage
 
-Every fenced README block has a content fingerprint and classification in
-[docs/code-blocks.v1.json](docs/code-blocks.v1.json). `npm run check:examples`
-requires complete coverage and compiles JavaScript, TypeScript, Svelte, JSON and
-YAML examples, checking this package's imports and documented member names.
-`npm run test:examples` extracts an actual npm tarball and executes every
-`executed/packed-runtime` block through its public exports. Dependencies come
-from the installed root tree; the tested package comes only from the tarball.
-The ordinary unit suite and `verify:docs` both run that execution harness.
+Edit examples directly in the README. `npm run check:examples` reads the current
+code blocks, checks JavaScript, TypeScript, Svelte, JSON and YAML, and verifies
+package imports and member names. Check shell commands, SQL and output manually.
 
-A Svelte browser component is compiled, never labelled Node-executed: it needs
-an application mount. Tutorial blocks compile and check package API references,
-but application imports and ambient values remain the host's responsibility.
-Commands, configuration/SQL and output blocks are explicitly inventoried as
-manual channels. Syntax-only blocks list the missing ambient identifiers or
-lifecycle reason instead of claiming standalone execution.
+`npm run test:examples` reads the README from a fresh npm tarball and runs each
+standalone Node example against the packed public exports. The test reuses the
+repository's installed dependencies. It also runs the merge and connection
+tutorials with application fixtures and renders their Svelte views. The unit
+suite and `npm run verify:docs` include these tests.
 
-After an intentional example change, run `npm run generate:examples`, review the
-classification diff, then `npm run verify:docs`. Prose inserted before a block
-does not change its identity. An invalid standalone excerpt needs an adjacent
-`<!-- doc-code: fragment reason="..." -->` marker. The fragment ceiling is pinned;
-growth additionally requires the reviewed `--accept-fragment-count` generator
-flag. The executed count is a floor: reducing it requires the reviewed
-`--accept-executed-count` flag. Package exports used without imports require an
-explicit `ambient` marker naming them. Fix runnable examples instead of weakening
-their classification. Browser
-or service-dependent examples may use a `doc-code: no-run` marker with the exact
-reason prefix `requires-browser`, `external-service`, or `app-context`.
+Put context markers immediately above the opening fence when needed.
+Use `<!-- doc-code: fragment reason="Function body excerpt." -->` for a partial
+snippet that cannot parse on its own. If surrounding code supplies a package
+export, name it with a marker such as `<!-- doc-code: ambient names="live" -->`.
+For examples requiring a browser, external service or application context,
+use `<!-- doc-code: no-run reason="requires-browser: uses the DOM." -->` with
+the appropriate prefix (`requires-browser`, `external-service` or `app-context`).
 
 ## Package identity
 
