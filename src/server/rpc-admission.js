@@ -354,6 +354,24 @@ function _blocked(conn, route) {
 	return null;
 }
 
+/** @param {RpcConn} conn @param {RpcRoute} route */
+function _takeRpcPermit(conn, route) {
+	if (conn.active >= _connCap || route.active >= route.cap || _active >= _globalCap) return false;
+	conn.active++;
+	route.active++;
+	_active++;
+	if (_ticker === null) _startTicker();
+	return true;
+}
+
+/** Attempt a previously opened socket without entering the admission queue.
+ * @param {any} ws @param {RpcRoute} route */
+export function _tryImmediateRpc(ws, route) {
+	const conn = _socketConnections.get(ws);
+	if (!conn || conn.ws !== ws || conn.closed) return null;
+	return _takeRpcPermit(conn, route) ? conn : null;
+}
+
 /**
  * Admit a call of `route` from `ws`, whose user data is `user`, that
  * arrived at deadline tick `arrived`. Returns the connection's record (the
@@ -375,13 +393,7 @@ export function _admitRpc(user, ws, route, arrived, opened) {
 		// its own admission lifetime, including its closed marker.
 		conn = _socketConnections.get(ws) || _openRpcConnection(user, ws, true);
 	}
-	if (conn.active < _connCap && route.active < route.cap && _active < _globalCap) {
-		conn.active++;
-		route.active++;
-		_active++;
-		if (_ticker === null) _startTicker();
-		return conn;
-	}
+	if (_takeRpcPermit(conn, route)) return conn;
 	if (conn.closed) {
 		// A late call of the socket that closed is refused. A record a closed
 		// socket left on user data now held by another socket is replaced.

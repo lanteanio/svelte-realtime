@@ -1,11 +1,10 @@
 // Binary smooth commands against a real adapter: a client that advertised
 // `wire.ingress:1` binds a destination with an `ingress-bind` control frame and
 // then sends `0x03` frames for it. The bind target is client input, so the route
-// may run only a smooth command handler, and a command it runs goes through the
-// chain a JSON fire-and-forget frame from the same socket goes through: the
-// message hook's platform transform, beforeExecute and onError, then middleware,
-// guards, admission and rate limits. Raw sockets send the frames byte for byte;
-// the last test drives the shipped clients.
+// invokes only registered Smooth commands. Policy-free local joins can enqueue
+// synchronously under the same occupancy limits. Hooks, middleware, guards,
+// rate limits and forwarding retain the full JSON fire-and-forget chain.
+// Raw sockets exercise the wire framing alongside the shipped clients.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
@@ -159,6 +158,21 @@ it.each([
 	if (expected !== undefined) expect(guardKey).toBe(expected);
 	c.ws.close();
 	expect(await until(() => closeKey, 'the close hook identity')).toBe(guardKey);
+});
+
+it('applies packed frames in order for a joined literal topic on the native adapter', async () => {
+	await start();
+	const shape = declare({
+		topic: 'native-literal', topicArgs: 0,
+		wire: { command: { pack: cmd => cmd.dx, unpack: dx => ({ dx }) } }
+	});
+	const c = await connect();
+	expect(await c.rpc(shape.sync)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+	await c.bind(1, { path: shape.command });
+	c.command(1, [{ id: 1, cmd: 4 }, { id: 2, cmd: 8 }]);
+	c.command(1, [{ id: 3, cmd: 16 }]);
+	await until(() => shape.applied.length >= 3, 'three packed commands');
+	expect(shape.applied).toEqual([{ dx: 4 }, { dx: 8 }, { dx: 16 }]);
 });
 
 describe('the binary command route runs only smooth command handlers', () => {

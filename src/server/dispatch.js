@@ -22,7 +22,7 @@ import { _getBus } from './bus.js';
 import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
-import { _checkRegistryRateLimit } from './rate-limit.js';
+import { _rateLimitConfig, _checkRegistryRateLimit } from './rate-limit.js';
 import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _rpcClosedSockets } from './metrics.js';
 import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
@@ -30,14 +30,14 @@ import { _bindAlarmCtx } from './alarm.js';
 import { _reserveReplayTopic } from './replay-routing.js';
 import { _reserveRedactTopic } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
-import { _resolveTenantTopic, _tenantKey, _resolveTenant } from './tenant.js';
+import { _resolveTenantTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
-import { RPC_ROUTE, rpcTick, _rpcRoute, _admitRpc, _releaseRpc } from './rpc-admission.js';
+import { RPC_ROUTE, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc } from './rpc-admission.js';
 
 const textDecoder = new TextDecoder();
 
@@ -154,7 +154,13 @@ function _withFailureRequestId(result, requestId) {
 
 // Seam: stateful staying machinery (subscription bookkeeping, registry/guard/lazy
 // resolvers, middleware, shared validators), injected once by server.js at init.
-let _isLazyResolved, _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _hasMiddleware, _validate, _callTopicFn, _applyInitTransform;
+let _isHmrReloading, _trackStreamSub, _rollbackStreamSubscribe, _streamReleaseGeneration, _registerStaleWatch, _registerInvalidationWatch, _resolveRegistryEntry, _resolveGuard, _resolveAllLazy, _runWithMiddleware, _validate, _callTopicFn, _applyInitTransform;
+/** @type {() => boolean} */
+let _isLazyResolved;
+/** @type {() => boolean} */
+let _hasMiddleware;
+/** @type {(modulePath: string) => boolean} */
+let _hasModuleGuard;
 export function installDispatch(seams) {
 	_isLazyResolved = seams.isLazyResolved;
 	_isHmrReloading = seams.isHmrReloading;
@@ -165,6 +171,7 @@ export function installDispatch(seams) {
 	_registerInvalidationWatch = seams.registerInvalidationWatch;
 	_resolveRegistryEntry = seams.resolveRegistryEntry;
 	_resolveGuard = seams.resolveGuard;
+	_hasModuleGuard = seams.hasModuleGuard;
 	_resolveAllLazy = seams.resolveAllLazy;
 	_runWithMiddleware = seams.runWithMiddleware;
 	_hasMiddleware = seams.hasMiddleware;
@@ -356,10 +363,13 @@ const _defaultMessagePolicy = { options: Object.freeze({}), transform: null };
 const _messagePolicies = new WeakMap();
 /** @type {WeakSet<Function>} */
 const _smoothSyncHandlers = new WeakSet();
+// Only framework-created functions may run without entering the asynchronous
+// handler chain. A path or opcode alone never authorizes a command.
+const _smoothCommands = new WeakMap();
 
 /**
  * An open hook fixes the binary policy before processing any client frames.
- * @type {WeakMap<object, { platform: any, policy: IngressRpcPolicy | null, epoch: number }>}
+ * @type {WeakMap<object, { platform: any, policy: IngressRpcPolicy | null, epoch: number, binding?: any }>}
  */
 const _rpcLanes = new WeakMap();
 /** Monotonic epoch bumped on dev hooks replacement so old lanes cannot outlive the hooks. */
@@ -385,9 +395,10 @@ export function _bindIngressRpcPolicy(ws, platform, hook) {
 	_rpcLanes.set(ws, { platform, policy, epoch: _rpcLaneEpoch });
 }
 
-/** @param {Function} fn */
-export function _registerSmoothSyncHandler(fn) {
+/** @param {Function} fn @param {{ command: Function, run: Function, contextual: boolean }} [immediate] */
+export function _registerSmoothSyncHandler(fn, immediate) {
 	_smoothSyncHandlers.add(fn);
+	if (immediate) _smoothCommands.set(fn, immediate);
 }
 
 /** Whether a transport binding can run calls under this connection's message hook. */
@@ -910,7 +921,11 @@ export function _executeIngressRpc(ws, platform, path, args, accepts) {
 	if (!policy) return 'options';
 	const maxEnvelopeDepth = /** @type {any} */ (policy.options).maxEnvelopeDepth || _DEFAULT_MAX_ENVELOPE_DEPTH;
 	if (_ingressArgsTooDeep(args, maxEnvelopeDepth)) return 'depth';
-	const msg = { rpc: path, args };
+	if (lane.binding && !policy.transform) {
+		try {
+			if (_trySmoothCommand(lane.binding, platform, path, args, policy.options, accepts)) return null;
+		} catch { _dispatchFailed(); return null; }
+	}
 	let p = platform;
 	if (policy.transform !== null) {
 		try {
@@ -925,8 +940,66 @@ export function _executeIngressRpc(ws, platform, path, args, accepts) {
 			return 'platform';
 		}
 	}
-	_executeVolatileRpc(ws, msg, p, policy.options, accepts).catch(_dispatchFailed);
+	_executeVolatileRpc(ws, { rpc: path, args }, p, policy.options, accepts).catch(_dispatchFailed);
 	return null;
+}
+
+/** @param {string} path @param {string} requestId @param {unknown} err */
+function _reportRpcError(path, requestId, err) {
+	emitOperationalEvent({
+		source: 'svelte-realtime',
+		component: 'server.rpc',
+		event: 'rpc.execution.non-live-error',
+		severity: 'warn',
+		dataClass: 'application',
+		message: 'An RPC handler threw a non-LiveError; raw errors are hidden from clients.',
+		attributes: {
+			path,
+			requestId,
+			error: diagnosticError(err),
+			help: 'https://svti.me/errors'
+		}
+	});
+}
+
+/**
+ * Only the latest successful local sync is cached on a connection. Anything
+ * that may need a hook, a policy decision or queueing uses ordinary dispatch.
+ * Dynamic room functions still receive a fresh, operation-scoped context.
+ * @param {any} binding @param {any} platform @param {string} path
+ * @param {any[]} args @param {any} options @param {Function} accepts
+ */
+function _trySmoothCommand(binding, platform, path, args, options, accepts) {
+	const { ws, handler, revision } = binding;
+	const fn = /** @type {any} */ (registry.get(path));
+	if (fn !== handler.command || revision !== state.registrationRevision ||
+		!_isLazyResolved() || _hasMiddleware() || _rateLimitConfig || _isTenancyEnabled() ||
+		options.beforeExecute || options.onError || platform.trace?.enabled || platform.smooth ||
+		state.serverProtocolPolicy || state.metricsInstruments || _isShuttingDown(platform)) return false;
+	const modulePath = fn.__modulePath || path.substring(0, path.lastIndexOf('/'));
+	if (_hasModuleGuard(modulePath)) return false;
+	const user = ws.getUserData();
+	if (user !== binding.user || binding.key !== _getIdentityKey(binding) || revision !== state.registrationRevision) return false;
+	if (!accepts(fn, args)) return true;
+	const route = fn[RPC_ROUTE] || _rpcRoute(path, fn);
+	const permit = _tryImmediateRpc(ws, route);
+	if (!permit) return false;
+	_enterInFlight();
+	let ctx;
+	try {
+		if (handler.contextual) {
+			ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, undefined, _operationRequestId(randomUuid()));
+			_startCall(ctx, permit, route.ticks === 0 ? -1 : rpcTick + route.ticks);
+		}
+		_assertRegistrationRevision(revision);
+		handler.run(ctx || binding, args);
+	} catch (error) {
+		if (!(error instanceof LiveError)) _reportRpcError(path, ctx?.requestId ?? _operationRequestId(randomUuid()), error);
+	} finally {
+		_releaseRpc(route, permit, ctx ? _endCall(ctx) : null);
+		_exitInFlight();
+	}
+	return true;
 }
 
 // Bounds up to this use the recursive walk below; a larger configured bound
@@ -1970,6 +2043,12 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		_assertRegistrationRevision(registrationRevision);
 		if (!isVolatile) {
 			if (_result.ok === true && _smoothSyncHandlers.has(fn) && _matchesIngressRpcPolicy(ws, options)) {
+				const handler = _smoothCommands.get(fn);
+				const lane = _rpcLanes.get(ws);
+				if (handler && lane && _result.data && !platform.smooth && !lane.policy?.transform &&
+					!options.beforeExecute && !options.onError) {
+					lane.binding = { handler, revision: registrationRevision, ws, user: ctx.user, key: _result.data.you, tenantId: null };
+				}
 				_result.data = { ..._result.data, commandIngress: 1 };
 			}
 			_bindResponseFence(ctx, _result, requestId);
@@ -2000,20 +2079,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		if (options?.onError) {
 			try { options.onError(path, err, ctx); } catch {}
 		}
-		emitOperationalEvent({
-				source: 'svelte-realtime',
-				component: 'server.rpc',
-				event: 'rpc.execution.non-live-error',
-				severity: 'warn',
-				dataClass: 'application',
-				message: 'An RPC handler threw a non-LiveError; raw errors are hidden from clients.',
-				attributes: {
-					path,
-					requestId,
-					error: diagnosticError(err),
-					help: 'https://svti.me/errors'
-				}
-			});
+		_reportRpcError(path, requestId, err);
 		return { id, ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' };
 	} finally {
 		if (!detached) _releaseRpc(route, conn, _endCall(ctx));

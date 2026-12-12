@@ -135,10 +135,10 @@ function _refuseCommandFrame(reason) {
  * runtime exposes the ingress surface (an adapter older than the ingress
  * feature simply lacks it, and the client then stays on the JSON command path -
  * no ack, no binary, no loss). Decode turns a `0x03` payload back into the
- * `Array<{id,cmd}>` batch. The route runs it as the fire-and-forget call a JSON
- * command frame from the same connection makes: the connection's message hook
- * options and platform, guards, middleware, rate limits, `wire.command.unpack`,
- * ownership, cross-node relay and `authority.enqueue(key, batch)`. The bind
+ * `Array<{id,cmd}>` batch. Joined local commands without hooks or application
+ * policies can enqueue synchronously under ordinary RPC occupancy limits.
+ * Delegated and guarded calls use the full volatile handler chain. Both paths
+ * check ownership and unpack commands before enqueueing. The bind
  * target is client input; anything but a smooth command handler runs nothing,
  * and no refusal is answered on the wire.
  * @param {any} rt - the loaded adapter smooth plugin module
@@ -5190,10 +5190,13 @@ export const _smoothRegister = function smooth(config) {
 		}
 	});
 
-	_registerSmoothSyncHandler(smoothExport.__smoothSync);
 	smoothExport.__smoothCommand = live.volatile(async (ctx, ...args) => {
-		const roomArgs = args.slice(0, argCount);
-		if (guard) await guard(ctx, ...roomArgs);
+		if (guard) await guard(ctx, ...args.slice(0, argCount));
+		command(ctx, args);
+	});
+
+	/** @param {any} ctx @param {any[]} args */
+	function command(ctx, args) {
 		let batch = args[argCount];
 		if (!Array.isArray(batch) || batch.length === 0) return;
 		// Wire view: commands arrive packed; unpack at the entry so everything
@@ -5217,7 +5220,7 @@ export const _smoothRegister = function smooth(config) {
 		}
 		if (batch.length === 0) return;
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) return;
-		const name = resolveName(ctx, roomArgs);
+		const name = resolveName(ctx, argCount ? args.slice(0, argCount) : []);
 		assertLiteralTopic(ctx, name);
 		const rec = _smoothTopics.get(name);
 		// Only a synced member of an active topic may submit commands; unsynced
@@ -5253,9 +5256,12 @@ export const _smoothRegister = function smooth(config) {
 			return;
 		}
 		if ((!cluster || _smoothOwnerValid(rec)) && rec.authority.enqueue(key, batch, ctx.ws)) _armSmoothTick(rec);
-	});
+	}
 	// The binary command route accepts this handler and validates its room arity.
 	_smoothCommandArity.set(smoothExport.__smoothCommand, argCount);
+	_registerSmoothSyncHandler(smoothExport.__smoothSync, guard ? undefined : {
+		command: smoothExport.__smoothCommand, run: command, contextual: typeof topicFn === 'function'
+	});
 
 	// Report (or clear) a subscriber's area-of-interest center - the optional
 	// `smooth-center` override for a spectator / free-cam whose view is not its own

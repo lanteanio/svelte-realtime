@@ -62,7 +62,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 
 	const refusals = (reason) => events.filter((e) => e.event === 'smooth.command.frame-refused' && (!reason || e.attributes.reason === reason));
 
-	function registerSmooth({ dynamic = true } = {}) {
+	function registerSmooth({ dynamic = true, ...extra } = {}) {
 		const id = 'sm' + ++serial;
 		const applied = [];
 		const exp = api.live.smooth({
@@ -70,7 +70,8 @@ describe('binary smooth command ingress security and diagnostics', () => {
 			...(dynamic ? { topicArgs: 1 } : {}),
 			tickMs: 50,
 			initial: { x: 0 },
-			apply: (state, cmd) => { applied.push(cmd); return { x: state.x + (cmd.dx || 0) }; }
+			apply: (state, cmd) => { applied.push(cmd); return { x: state.x + (cmd.dx || 0) }; },
+			...extra
 		});
 		const syncPath = `${id}/shape/__smooth/sync`;
 		const cmdPath = `${id}/shape/__smooth/command`;
@@ -85,6 +86,164 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		await vi.waitFor(() => expect(platform.sent.find((f) => f.event === id)).toBeDefined());
 		return platform.sent.find((f) => f.event === id).data;
 	}
+
+	async function joined(extra = {}, hook = api.message, moduleGuard) {
+		const shape = registerSmooth({ dynamic: false, ...extra });
+		if (moduleGuard) api.__registerGuard(shape.id, moduleGuard);
+		const ws = mockWs({ id: 'alice' });
+		const platform = mockPlatform();
+		api.realtime({ message: hook }).open(ws, { platform });
+		const room = extra.dynamic ? ['board'] : [];
+		const reply = await sendJsonRpc(ws, platform, shape.syncPath, room, hook);
+		expect(reply).toMatchObject({ ok: true, data: { commandIngress: 1 } });
+		const send = (id = 1, cmd = { dx: 1 }) => ingressRoute(ws, { path: shape.cmdPath, room }, [{ id, cmd }], platform);
+		return { ...shape, ws, platform, send };
+	}
+
+	it('enqueues a joined literal command before returning, including packed commands and a resolved missing dev guard', async () => {
+		const order = [];
+		const wire = { command: { pack: value => value, unpack(value) {
+			if (value === -1) throw Error('bad packet');
+			order.push(value);
+			return { dx: value };
+		} } };
+		const emptyGuard = Object.assign(async () => null, { __lazy: true });
+		const { send, applied } = await joined({ wire }, api.message, emptyGuard);
+		send(1, 5);
+		send(2, -1);
+		send(3, 7);
+		expect(order).toEqual([5, 7]);
+		expect(applied).toEqual([{ dx: 5 }, { dx: 7 }]);
+	});
+
+	it('resolves dynamic rooms synchronously with a fresh operation context', async () => {
+		const contexts = [];
+		const { send, applied } = await joined({ dynamic: true, topic(ctx, room) {
+			contexts.push(ctx);
+			return 'dynamic:' + room;
+		} });
+		send(); send(2);
+		expect(applied).toHaveLength(2);
+		expect(contexts).toHaveLength(3);
+		expect(new Set(contexts.map(ctx => ctx.requestId)).size).toBe(3);
+		for (const ctx of contexts) {
+			expect(ctx.platform.requestId).toBe(ctx.requestId);
+			expect(ctx.requestId).toBeTypeOf('string');
+			expect(ctx.abortSignal.aborted).toBe(false);
+		}
+	});
+
+	it('honors middleware installed after sync and resumes after its awaited next call', async () => {
+		const { send, applied } = await joined();
+		const calls = [];
+		api.live.middleware(async (ctx, next) => {
+			calls.push(['start', applied.length]);
+			await next();
+			calls.push(['end', applied.length]);
+		});
+		send();
+		expect(applied).toHaveLength(0);
+		await vi.waitFor(() => expect(calls).toEqual([['start', 0], ['end', 1]]));
+	});
+
+	it('applies live.rateLimits to a literal room even when enabled after sync', async () => {
+		const { send, applied, cmdPath } = await joined();
+		api.live.rateLimits({ overrides: { [cmdPath]: { points: 1, window: 60000 } } });
+		send(); send(2);
+		await new Promise(resolve => setImmediate(resolve));
+		expect(applied).toHaveLength(1);
+	});
+
+	it('checks the live identity and registration revision again before unpack or enqueue', async () => {
+		const unpack = vi.fn(value => value);
+		const { send, applied, ws, id } = await joined({ wire: { command: { pack: value => value, unpack } } });
+		ws.getUserData().id = 'other';
+		send();
+		expect(unpack).not.toHaveBeenCalled();
+		await new Promise(resolve => setImmediate(resolve));
+		expect(applied).toHaveLength(0);
+		ws.getUserData().id = 'alice';
+		const deny = vi.fn(() => { throw new api.LiveError('FORBIDDEN', 'denied'); });
+		api.__registerGuard(id, Object.assign(async () => deny, { __lazy: true }));
+		send(2);
+		await vi.waitFor(() => expect(deny).toHaveBeenCalledOnce());
+		expect(applied).toHaveLength(0);
+	});
+
+	it('runs a rejecting lazy module guard even when registration did not change since sync', async () => {
+		let deny = false;
+		const guard = vi.fn(() => { if (deny) throw new api.LiveError('FORBIDDEN', 'denied'); });
+		const { send, applied } = await joined({}, api.message, Object.assign(async () => guard, { __lazy: true }));
+		deny = true;
+		send();
+		await vi.waitFor(() => expect(guard).toHaveBeenCalledTimes(2));
+		expect(applied).toHaveLength(0);
+	});
+
+	it.each([0, 1])('honors occupied RPC admission with maxQueue=%i and releases the permit', async maxQueue => {
+		const { configureRpc } = await import('../src/server/rpc-admission.js');
+		configureRpc({ perConnectionConcurrent: 1, perConnectionQueue: 1, maxQueue });
+		let release, active = false;
+		const path = 'blocked/call';
+		api.__register(path, api.live(async () => {
+			active = true;
+			await new Promise(resolve => { release = resolve; });
+		}), 'blocked');
+		const { send, applied, ws, platform } = await joined();
+		const pending = sendJsonRpc(ws, platform, path);
+		await vi.waitFor(() => expect(active).toBe(true));
+		send();
+		await new Promise(resolve => setImmediate(resolve));
+		expect(applied).toHaveLength(0);
+		release();
+		await pending;
+		expect(applied).toHaveLength(maxQueue);
+		send(2);
+		expect(applied).toHaveLength(maxQueue + 1);
+	});
+
+	it('keeps the beforeExecute, middleware and guard order, including a rejected guard', async () => {
+		const order = [];
+		const hook = api.createMessage({
+			beforeExecute() { order.push('before'); },
+			onError(_path, error) { order.push(error.message); }
+		});
+		let fail = false;
+		const { send, applied } = await joined({ async guard() {
+			order.push('shape');
+			if (fail) throw Error('rejected');
+		} }, hook, () => { order.push('module'); });
+		api.live.middleware(async (_ctx, next) => {
+			order.push('start');
+			try { return await next(); } finally { order.push('end'); }
+		});
+		order.length = 0;
+		fail = true;
+		send();
+		await vi.waitFor(() => expect(order).toEqual(['start', 'module', 'before', 'shape', 'end', 'rejected']));
+		expect(applied).toHaveLength(0);
+		fail = false;
+		send(2);
+		await vi.waitFor(() => expect(applied).toHaveLength(1));
+	});
+
+	it('keeps delegated command forwarding behind the ordinary dispatcher', async () => {
+		const { send, platform, ws, applied } = await joined();
+		const calls = [];
+		platform.smooth = {
+			instanceId: 'edge',
+			relayCommand(_topic, key, instance, commands) { calls.push([key, instance, commands]); }
+		};
+		// A non-owner may forward only for this socket's retained sync.
+		const { _smoothTopics } = await import('../src/server/smooth.js');
+		const record = [..._smoothTopics.values()][0];
+		record.owned = false;
+		record.registry.set('alice', ws);
+		send();
+		expect(calls).toHaveLength(0);
+		await vi.waitFor(() => expect(calls).toEqual([['alice', 'edge', [{ id: 1, cmd: { dx: 1 } }]]]));
+		expect(applied).toHaveLength(0);
+	});
 
 	it('keeps the fixed message policy for binary commands alongside unrelated JSON work', async () => {
 		const configuredCalls = [];
