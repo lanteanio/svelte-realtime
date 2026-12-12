@@ -12,6 +12,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
 	live,
 	realtime,
+	setOperationalEventSink,
 	combineSum,
 	__registerAggregate,
 	_activateDerived,
@@ -257,7 +258,8 @@ describe('tumbling windows close on the exact clock', () => {
 	it('an init() that throws as a window closes is reported once per boundary and keeps the state', () => {
 		vi.useFakeTimers({ now: B0 - 500 });
 		installExactNow();
-		const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const reports = [];
+		const restore = setOperationalEventSink(record => reports.push(record));
 		try {
 			let failing = false;
 			let inits = 0;
@@ -275,7 +277,9 @@ describe('tumbling windows close on the exact clock', () => {
 			inits = 0;
 			vi.advanceTimersByTime(5000);
 			expect(inits).toBe(5);
-			expect(errors.mock.calls.filter((c) => /init\(\) threw/.test(String(c[0]))).length).toBe(5);
+			const failures = reports.filter(record => record.event === 'reactive.aggregate.window-failed');
+			expect(failures.map(record => record.attributes.phase)).toEqual(Array(5).fill('init'));
+			expect(JSON.stringify(failures)).not.toContain('init failed');
 			expect(out().map((p) => p.data.count)).toEqual([1, 1, 1, 1, 1, 1]);
 
 			// An event that closes the window is not failed by the error either.
@@ -283,7 +287,7 @@ describe('tumbling windows close on the exact clock', () => {
 			expect(() => platform.publish('tinit:src', 'inc', {})).not.toThrow();
 			expect(out().map((p) => p.data.count).slice(-2)).toEqual([1, 2]);
 		} finally {
-			errors.mockRestore();
+			restore();
 		}
 	});
 
