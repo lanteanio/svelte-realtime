@@ -1,6 +1,6 @@
 // @ts-check
 import { _roomRedis, _OWNER_KEY_PREFIX } from './room-redis.js';
-import { _presenceRef, state } from './state.js';
+import { _presenceByTopic, _presenceRef, state } from './state.js';
 import { clearTimer, setTimer } from '../shared/runtime.js';
 import { _topicInTenant } from './tenant.js';
 import { _ownerPurge, _ownerEmit } from './room-owner.js';
@@ -531,19 +531,19 @@ export function _presenceRosterEntry(key, data, isSticky) {
 
 /**
  * Return the cluster-wide presence roster for a topic as `[{key, data}, ...]`,
- * the payloads as stored. Falls through to the local _presenceRef iteration
+ * the payloads as stored. Falls through to the local topic roster
  * when platform.redis is missing.
  */
 export async function _clusterPresenceList(platform, topic) {
 	const store = _roomRedis(platform);
 	const redis = store?.redis;
 	if (!redis || typeof redis.hgetall !== 'function') {
-		const prefix = topic + '\0';
+		const roster = _presenceByTopic.get(topic);
 		const out = [];
-		for (const [refKey, ref] of _presenceRef) {
-			if (!refKey.startsWith(prefix)) continue;
-			if (ref.data == null) continue;
-			out.push({ key: refKey.slice(prefix.length), data: ref.data });
+		if (roster) {
+			for (const [key, ref] of roster) {
+				if (ref.data != null) out.push({ key, data: ref.data });
+			}
 		}
 		return out;
 	}

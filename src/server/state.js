@@ -253,6 +253,10 @@ export const _aggregateByTopic = new Map();
  */
 export const _lazyQueue = [];
 
+/** Topic-local roster order mirrors the global eviction map. Refs share in-place changes.
+ * @type {Map<string, Map<string, { data: any }>>} */
+export const _presenceByTopic = new Map();
+
 /**
  * Per topic+userId presence tracking.
  *  - `count`: number of active subscriptions for this user in this room.
@@ -284,6 +288,15 @@ export const _presenceRef = new (class PresenceRefs extends Map {
 		}
 		if (ref && ref !== prev && ref.cursorPublisher) this.cursorPublisherCount++;
 		if (ref) ref.gone = false;
+		// The first NUL separates the room from an opaque identity. A
+		// leading NUL is reserved for cursor-only control entries.
+		const sep = key.indexOf('\0');
+		if (sep > 0) {
+			const topic = key.slice(0, sep);
+			let roster = _presenceByTopic.get(topic);
+			if (!roster) _presenceByTopic.set(topic, roster = new Map());
+			roster.set(key.slice(sep + 1), ref);
+		}
 		return super.set(key, ref);
 	}
 	delete(key) {
@@ -291,12 +304,19 @@ export const _presenceRef = new (class PresenceRefs extends Map {
 		if (ref) {
 			ref.gone = true;
 			if (ref.cursorPublisher) this.cursorPublisherCount--;
+			const sep = key.indexOf('\0');
+			if (sep > 0) {
+				const topic = key.slice(0, sep);
+				const roster = _presenceByTopic.get(topic);
+				if (roster && roster.delete(key.slice(sep + 1)) && !roster.size) _presenceByTopic.delete(topic);
+			}
 		}
 		return super.delete(key);
 	}
 	clear() {
 		for (const ref of super.values()) if (ref) ref.gone = true;
 		this.cursorPublisherCount = 0;
+		_presenceByTopic.clear();
 		super.clear();
 	}
 })();

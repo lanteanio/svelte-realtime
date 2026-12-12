@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import { live, handleRpc, close, __register, onError, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
-import { _smoothTopics } from '../src/server/smooth.js';
+import { _smoothTopics, _smoothDropForReload, _smoothRestoreForReload } from '../src/server/smooth.js';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(check) {
@@ -376,6 +376,155 @@ describe('failed smooth sync against the installed adapter', () => {
 		const author = await connect(); await rpc(author, name + '/sync');
 		await move(name, author, pendingPeer, 1);
 	});
+
+	it('keeps unsynced commands on a forwarding edge from allocating rooms or leaving ghost members', async () => {
+		const client = await connect();
+		const acquireOwner = vi.fn(async () => null), relayCommand = vi.fn();
+		server.platform.smooth = {
+			ownershipVersion: 1, renewOwner: async () => null, releaseOwner() {}, instanceId: 'edge',
+			acquireOwner, relayCommand, onMessage() {}
+		};
+		const value = live.smooth({ topic: (_ctx, room) => 'unsynced:' + room, topicArgs: 1, initial: {}, apply: state => state });
+		const ctx = { ws: client.native, platform: server.platform, user: { id: 'early' } };
+		for (const room of ['one', 'two']) {
+			await value.__smoothCommand(ctx, room, [{ id: 1, cmd: {} }]);
+			expect(_smoothTopics.has('unsynced:' + room)).toBe(false);
+		}
+		close(client.native, { platform: server.platform });
+		expect(_smoothTopics.size).toBe(0);
+		expect(acquireOwner).not.toHaveBeenCalled();
+		expect(relayCommand).not.toHaveBeenCalled();
+	});
+
+	it('removes all native identities and visits only rooms joined by the closing socket', async () => {
+		const value = live.smooth({ topic: (_ctx, room) => 'indexed:' + room, topicArgs: 1, initial: {}, apply: state => state });
+		const closing = await connect(), survivor = await connect();
+		const join = (client, id, room) => value.__smoothSync({ ws: client.native, platform: server.platform, user: { id } }, room);
+		await join(closing, 'one', 'first');
+		await join(closing, 'two', 'first');
+		await join(closing, 'replaced', 'second');
+		await join(survivor, 'replaced', 'second');
+		await join(survivor, 'third', 'unrelated');
+		const unrelated = _smoothTopics.get('indexed:unrelated');
+		const probes = [vi.spyOn(unrelated.registry, Symbol.iterator), vi.spyOn(unrelated.pendingSync, Symbol.iterator),
+			vi.spyOn(unrelated.authority, 'removeWs'), vi.spyOn(unrelated.authority, 'get')];
+		close(closing.native, { platform: server.platform });
+		for (const probe of probes) { expect(probe).not.toHaveBeenCalled(); probe.mockRestore(); }
+		expect(_smoothTopics.has('indexed:first')).toBe(false);
+		expect(_smoothTopics.get('indexed:second').authority.get('replaced').ws).toBe(survivor.native);
+		expect(unrelated.authority.get('third').ws).toBe(survivor.native);
+	});
+
+	it('restores only live broadcast entities when a socket closes during hot reload', async () => {
+		const name = shape({ x: 0, y: 0 });
+		const closing = await connect(), survivor = await connect();
+		expect((await rpc(closing, name + '/sync')).ok).toBe(true);
+		expect((await rpc(survivor, name + '/sync')).ok).toBe(true);
+		const saved = new Map(_smoothTopics);
+		_smoothDropForReload();
+		close(closing.native, { platform: server.platform });
+		_smoothRestoreForReload(saved);
+		expect(_smoothTopics.get(topic).authority.size).toBe(1);
+		close(survivor.native, { platform: server.platform });
+		expect(_smoothTopics.has(topic)).toBe(false);
+	});
+
+	it.each([false, true])('releases pre-sync spectator cells and keeps a replacement during close (reload %s)', async reload => {
+		const room = live.smooth({
+			topic, initial: { x: 1, y: 1 }, apply: state => state,
+			interest: { cells: true, radius: 2, cell: 10, position: state => state }
+		});
+		const closing = await connect(), survivor = await connect();
+		const ctx = (client, id) => ({ ws: client.native, platform: server.platform, user: { id } });
+		await room.__smoothSync(ctx(survivor, 'member'));
+		await room.__smoothCenter(ctx(closing, 'viewer'), { x: 20, y: 20 });
+		await room.__smoothCenter(ctx(closing, 'replaced'), { x: 30, y: 30 });
+		await room.__smoothCenter(ctx(survivor, 'replaced'), { x: 40, y: 40 });
+		const rec = _smoothTopics.get(topic);
+		expect(rec.cells.subs.has('viewer')).toBe(true);
+		const saved = new Map(_smoothTopics);
+		if (reload) _smoothDropForReload();
+		close(closing.native, { platform: server.platform });
+		if (reload) _smoothRestoreForReload(saved);
+		expect(rec.cells.subs.has('viewer')).toBe(false);
+		expect(rec.cells.centers.has('viewer')).toBe(false);
+		expect(rec.cells.bounds.get('replaced')?.ws).toBe(survivor.native);
+		expect(rec.closeMembers.has(closing.native)).toBe(false);
+	});
+
+	it('relays one leave when the socket closes between a remote reply and registry commit', async () => {
+		let handlers;
+		const client = await connect(), relayLeave = vi.fn();
+		server.platform.smooth = {
+			ownershipVersion: 1, renewOwner: async () => null, releaseOwner() {}, instanceId: 'edge', acquireOwner: async () => null, relayLeave,
+			onMessage(value) { handlers = value; },
+			requestSync(wire, identity, origin, corr) {
+				handlers.onSyncReply(wire, corr, { ack: 0, states: [] }, '1');
+				close(client.native, { platform: server.platform });
+			}
+		};
+		const value = live.smooth({ topic, initial: {}, apply: state => state });
+		const ctx = { ws: client.native, platform: server.platform, user: { id: 'early' } };
+		await expect(value.__smoothSync(ctx)).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+		expect(relayLeave.mock.calls).toEqual([[wireTopic, 'early', 'edge']]);
+		expect(_smoothTopics.has(topic)).toBe(false);
+	});
+
+	it('releases all forwarded identities registered on a single socket', async () => {
+		let handlers;
+		const client = await connect(), relayLeave = vi.fn();
+		server.platform.smooth = {
+			ownershipVersion: 1, renewOwner: async () => null, releaseOwner() {}, instanceId: 'edge', acquireOwner: async () => null, relayLeave,
+			onMessage(value) { handlers = value; },
+			requestSync(wire, identity, origin, corr) { handlers.onSyncReply(wire, corr, { ack: 0, states: [] }, '1'); }
+		};
+		const value = live.smooth({ topic, initial: {}, apply: state => state });
+		for (const id of ['one', 'two']) await value.__smoothSync({ ws: client.native, platform: server.platform, user: { id } });
+		close(client.native, { platform: server.platform });
+		expect(relayLeave.mock.calls).toEqual([[wireTopic, 'one', 'edge'], [wireTopic, 'two', 'edge']]);
+		expect(_smoothTopics.has(topic)).toBe(false);
+	});
+
+	it('rolls back overlapping detached joins once if the socket closes during reload', async () => {
+		const client = await connect(), relayLeave = vi.fn(), requestSync = vi.fn();
+		server.platform.smooth = {
+			ownershipVersion: 1, renewOwner: async () => null, releaseOwner() {}, instanceId: 'edge', acquireOwner: async () => null,
+			relayLeave, requestSync, onMessage() {}
+		};
+		const value = live.smooth({ topic, initial: {}, apply: state => state });
+		const ctx = { ws: client.native, platform: server.platform, user: { id: 'parked' } };
+		const settled = Promise.allSettled([value.__smoothSync(ctx), value.__smoothSync(ctx)]);
+		await until(() => requestSync.mock.calls.length === 2);
+		_smoothDropForReload();
+		close(client.native, { platform: server.platform });
+		expect((await settled).map(outcome => outcome.reason.code)).toEqual(['UNAVAILABLE', 'UNAVAILABLE']);
+		expect(relayLeave.mock.calls).toEqual([[wireTopic, 'parked', 'edge']]);
+	});
+
+	it('relays one leave when a failed reply resumes before a closed same-identity join', async () => {
+		let handlers;
+		const relayLeave = vi.fn(), requestSync = vi.fn();
+		server.platform.smooth = {
+			ownershipVersion: 1, renewOwner: async () => null, releaseOwner() {}, instanceId: 'edge', acquireOwner: async () => null,
+			relayLeave, requestSync, onMessage(value) { handlers = value; }
+		};
+		const value = live.smooth({ topic, initial: {}, apply: state => state, wire: { state: {
+			pack() { throw Error('packing refused'); }, unpack: state => state
+		} } });
+		const closing = await connect(), refused = await connect();
+		const join = client => value.__smoothSync({ ws: client.native, platform: server.platform, user: { id: 'shared' } });
+		const settled = Promise.allSettled([join(closing), join(refused)]);
+		await until(() => requestSync.mock.calls.length === 2);
+		const corr = requestSync.mock.calls[1][3];
+		handlers.onSyncReply(wireTopic, corr, { ack: 0, states: [{ key: 'shared', state: {} }] }, '1');
+		close(closing.native, { platform: server.platform });
+		const [closed, failed] = await settled;
+		expect(closed.reason.code).toBe('CONNECTION_CLOSED');
+		expect(failed.reason.message).toContain('packing refused');
+		expect(relayLeave.mock.calls).toEqual([[wireTopic, 'shared', 'edge']]);
+		expect(_smoothTopics.has(topic)).toBe(false);
+	});
+
 	for (const sameIdentity of [false, true]) {
 	it(`settles only the closing non-owner join (same identity: ${sameIdentity})`, async () => {
 		let handlers;

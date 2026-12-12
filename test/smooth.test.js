@@ -1056,7 +1056,7 @@ describe('live.smooth close drain', () => {
 		expect(rt.entities.size).toBe(1);
 
 		close(ws, { platform });
-		expect(rt.calls.removeWs).toBeGreaterThan(0);
+		expect(rt.calls.removeWs).toBe(0);
 		expect(rt.entities.size).toBe(0);
 		const removeFrame = platform.wirePublished.find((p) => p.event === 'remove');
 		expect(removeFrame).toBeDefined();

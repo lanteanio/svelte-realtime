@@ -544,7 +544,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 			// the registry entry is the last strong reference that makes the
 			// socket's WeakMap slot addressable by identity.
 			_lcRtt.delete(ws);
-			rec.registry.delete(identity);
+			_smoothUnregisterSocket(rec, identity);
 			// Defensive like the interest/lagComp purges below: a record shape
 			// missing the throttle map must not abort the rest of the erasure.
 			if (rec.syncRate) rec.syncRate.delete(identity);
@@ -566,6 +566,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 					if (c.wsIdentity.get(bounds.ws) === identity) c.wsIdentity.delete(bounds.ws);
 				}
 				c.bounds.delete(identity);
+				_smoothPruneKey(rec, identity, bounds.ws);
 				count++;
 			}
 			if (c.subs.delete(identity)) count++;
@@ -601,6 +602,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 /** Test seam: clear every smooth record, pending sync, and armed tick. */
 export function _resetSmooth() {
 	for (const rec of _smoothTopics.values()) {
+		_smoothDetachSockets(rec);
 		if (rec.timer !== null) clearTimer(rec.timer);
 		if (rec.pendingSync) {
 			// Settle any suspended sync so its handler resumes (and does not orphan
@@ -635,6 +637,7 @@ export function _smoothDropForReload() {
 	_smoothTopics.clear();
 	for (let i = 0; i < dropped.length; i++) {
 		const rec = dropped[i];
+		_smoothDetachSockets(rec);
 		if (rec.timer !== null) { clearTimer(rec.timer); rec.timer = null; }
 		if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
 		for (const p of rec.pendingSync.values()) {
@@ -642,7 +645,7 @@ export function _smoothDropForReload() {
 			p.resolve(_SMOOTH_SYNC_DROPPED);
 		}
 		rec.pendingSync.clear();
-		rec.joiningSockets = null;
+		// Keep the identity reservations until all settled joins finish rollback.
 		const cluster = rec.platform && rec.platform.smooth;
 		if (rec.owned && cluster) {
 			rec._reloadOwned = true;
@@ -672,7 +675,7 @@ export function _smoothRestoreForReload(entries) {
 		// missed `_drainSmoothOnClose`; prune them before restoring.
 		for (const [key, ws] of [...rec.registry]) {
 			if (!_smoothClosedWs.has(ws)) continue;
-			rec.registry.delete(key);
+			_smoothUnregisterSocket(rec, key);
 			if (rec.syncRate) rec.syncRate.delete(key);
 			if (rec.interest) rec.interest.releaseSubscriber(key);
 			if (rec.cells) _releaseCellSubs(rec, key);
@@ -680,7 +683,26 @@ export function _smoothRestoreForReload(entries) {
 				cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
 			}
 		}
-		if (cluster && rec.registry.size === 0 && rec.syncPending === 0) continue;
+		if (rec.closeMembers) {
+			for (const [ws, member] of rec.closeMembers) {
+				if (_smoothClosedWs.has(ws)) {
+					for (const key of member.keys) {
+						if (rec.cells) _releaseSpectator(rec, ws, key);
+						if (rec.authority.get(key)?.ws === ws) {
+							_smoothRemoveEntity(rec, key, ws);
+							if (rec.syncRate) rec.syncRate.delete(key);
+							if (!cluster) _smoothRelayRemove(rec, key);
+						}
+					}
+				} else {
+					_smoothAttachSocket(rec, ws);
+				}
+			}
+		}
+		if ((cluster || rec.authority.size === 0) && rec.registry.size === 0 && rec.syncPending === 0) {
+			_smoothDetachSockets(rec);
+			continue;
+		}
 		rec.timer = null;
 		rec.ownerRenewing = false;
 		rec.lastRenew = now - _SMOOTH_RENEW_MS;
@@ -692,7 +714,7 @@ export function _smoothRestoreForReload(entries) {
 				if (!ok || _smoothTopics.get(name) !== rec || !_smoothOwnerValid(rec)) return;
 				for (const [key, ws] of [...rec.registry]) {
 					if (_smoothClosedWs.has(ws)) {
-						rec.registry.delete(key);
+						_smoothUnregisterSocket(rec, key);
 						if (rec.syncRate) rec.syncRate.delete(key);
 						if (rec.interest) rec.interest.releaseSubscriber(key);
 						if (rec.cells) _releaseCellSubs(rec, key);
@@ -1468,6 +1490,77 @@ function _runSmoothTicks(rec) {
 	}
 }
 
+// Native sockets may hold an authority entity, a local subscription, or a
+// remote join awaiting its continuation. Close visits only those memberships.
+// The room-side map lets reload detach and restore an entire record, including
+// broadcast-only entities that have no subscriber registry entry.
+const _smoothSocketRooms = new WeakMap();
+
+function _smoothAttachSocket(rec, ws) {
+	let rooms = _smoothSocketRooms.get(ws);
+	if (!rooms) _smoothSocketRooms.set(ws, rooms = new Set());
+	rooms.add(rec);
+}
+
+function _smoothTrack(rec, ws) {
+	if (!ws || _isSmoothSurrogate(ws) || ws.__smoothServer) return;
+	const members = rec.closeMembers ??= new Map();
+	let member = members.get(ws);
+	if (!member) {
+		member = { keys: new Set(), joins: null };
+		members.set(ws, member);
+		_smoothAttachSocket(rec, ws);
+	}
+	return member;
+}
+
+function _smoothUntrack(rec, ws, member) {
+	if (member.keys.size || member.joins?.size || rec.closeMembers.get(ws) !== member) return;
+	rec.closeMembers.delete(ws);
+	const rooms = _smoothSocketRooms.get(ws);
+	if (rooms && rooms.delete(rec) && !rooms.size) _smoothSocketRooms.delete(ws);
+}
+
+function _smoothPruneKey(rec, key, ws) {
+	const member = rec.closeMembers?.get(ws);
+	if (!member || rec.registry.get(key) === ws || rec.authority.get(key)?.ws === ws || rec.cells?.bounds.get(key)?.ws === ws) return;
+	member.keys.delete(key);
+	_smoothUntrack(rec, ws, member);
+}
+
+export function _smoothRegisterSocket(rec, key, ws) {
+	const previous = rec.registry.get(key);
+	rec.registry.set(key, ws);
+	if (rec.cells) rec.cells.wsKey.set(ws, key);
+	_smoothTrack(rec, ws)?.keys.add(key);
+	if (previous !== ws) _smoothPruneKey(rec, key, previous);
+}
+
+function _smoothUnregisterSocket(rec, key) {
+	const previous = rec.registry.get(key);
+	rec.registry.delete(key);
+	_smoothPruneKey(rec, key, previous);
+}
+
+function _smoothRemoveEntity(rec, key, ws) {
+	rec.authority.remove(key);
+	_smoothPruneKey(rec, key, ws);
+}
+
+function _smoothDetachSockets(rec) {
+	if (!rec.closeMembers) return;
+	for (const ws of rec.closeMembers.keys()) {
+		const rooms = _smoothSocketRooms.get(ws);
+		if (rooms && rooms.delete(rec) && !rooms.size) _smoothSocketRooms.delete(ws);
+	}
+}
+
+// The echo-exclusion array survives until each sync continuation runs. A
+// close may already have drained its reservation in the same event turn.
+function _smoothJoinPending(rec, key) {
+	return rec.joiningSockets?.get(key)?.some(ws => rec.closeMembers?.get(ws)?.joins?.size);
+}
+
 // An older sync may resume after a newer view has already joined. Never
 // let its delayed guard, subscription or remote reply steal ownership back.
 function _staleSmoothView(rec, ws, view, order) {
@@ -1478,7 +1571,7 @@ function _staleSmoothView(rec, ws, view, order) {
 /** A new entity owes peers one update even if its first drain stays idle. */
 function _smoothEnsureJoined(rec, key, ws, initial, view = undefined, order = 0) {
 	const existing = rec.authority.get(key);
-	const created = existing === undefined;
+	const previousWs = existing?.ws;
 	if (ws && view !== undefined && order >= (rec.views.get(ws)?.order ?? 0)) {
 		// A newly mounted predictor starts its ids at one, even if its socket
 		// survives. Rebind through the authority's public ownership boundary
@@ -1487,7 +1580,9 @@ function _smoothEnsureJoined(rec, key, ws, initial, view = undefined, order = 0)
 		rec.views.set(ws, { id: view, order });
 	}
 	const ensured = rec.authority.ensure(key, ws, initial);
-	if (created) {
+	_smoothTrack(rec, ws)?.keys.add(key);
+	if (previousWs !== ws) _smoothPruneKey(rec, key, previousWs);
+	if (existing === undefined) {
 		if (rec.cells) _trackCellEntity(rec.cells, key);
 		rec.pendingJoins.add(key);
 		_armSmoothTick(rec);
@@ -1852,12 +1947,6 @@ function _smoothRecordRemovedCell(rec, key, state) {
 		if (cells.tickRemovedCells === null) cells.tickRemovedCells = new Map();
 		cells.tickRemovedCells.set(key, entry);
 	}
-}
-
-/** Record local socket ownership in the registry (and cell reverse index when cells mode is active). */
-function _smoothRegisterSocket(rec, key, ws) {
-	rec.registry.set(key, ws);
-	if (rec.cells) rec.cells.wsKey.set(ws, key);
 }
 
 /** Resolve the emitting entity key for a drained event in cells mode. */
@@ -2329,9 +2418,8 @@ function _smoothCellFollow(rec, identity, ws, state, epoch) {
 
 /** Drop a departed subscriber's cell bookkeeping. The platform auto-unsubscribes
  * a closed socket, so this only frees the maps. */
-function _releaseSpectator(rec, ws) {
+function _releaseSpectator(rec, ws, identity) {
 	const cells = rec.cells;
-	const identity = cells.wsIdentity.get(ws);
 	if (identity === undefined || cells.bounds.get(identity)?.ws !== ws) return;
 	const active = rec.registry.get(identity);
 	if (active === undefined || active === ws) _releaseCellSubs(rec, identity);
@@ -2339,6 +2427,7 @@ function _releaseSpectator(rec, ws) {
 		cells.wsIdentity.delete(ws);
 		cells.subs.delete(identity);
 		cells.bounds.delete(identity);
+		_smoothPruneKey(rec, identity, ws);
 	}
 }
 
@@ -2351,6 +2440,7 @@ function _releaseCellSubs(rec, identity) {
 	rec.cells.bounds.delete(identity);
 	rec.cells.centers.delete(identity);
 	rec.cells.lastPos.delete(identity);
+	if (bounds) _smoothPruneKey(rec, identity, bounds.ws);
 }
 
 // Sync placement can invoke application position callbacks. Keep reservations
@@ -2370,7 +2460,10 @@ function _smoothSyncPlacement(rec, identity, ws, place, valid) {
 	try {
 		changed = place() === true;
 		if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
-		if (cells) _resetCellAssignments(cells, identity);
+		if (cells) {
+			_resetCellAssignments(cells, identity);
+			if (!sameSocket) _smoothPruneKey(rec, identity, priorSocket);
+		}
 	} catch (error) {
 		if (!changed && epoch !== rec.lastSeenEpoch) throw error;
 		if (cells) {
@@ -3046,6 +3139,11 @@ function _smoothAcquire(rec, cluster) {
 					rec.drainHolds = null;
 					rec.authority = rec.runtime.createSmoothAuthority({ apply: _smoothRecordingApply(rec.cfg.apply, rec.applySeen, Boolean(rec.cells)), onMissing: rec.cfg.onMissing,
 						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
+					if (rec.closeMembers) {
+						for (const [ws, member] of rec.closeMembers) {
+							for (const key of member.keys) _smoothPruneKey(rec, key, ws);
+						}
+					}
 					rec.surrogates.clear();
 					if (rec.lagComp !== null) rec.lagComp.reset();
 					if (rec.cells) _clearCellEntities(rec.cells);
@@ -3273,16 +3371,17 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				if (trackRemoved) _smoothRecordRemovedCell(rec, a.key, a.state);
 				const removed = rec.authority.removeWs(a.ws);
 				for (let j = 0; j < removed.length; j++) {
-					if (trackRemoved && removed[j] !== a.key) _smoothRecordRemovedCell(rec, removed[j], undefined);
-					if (rec.interest) {
-						rec.registry.delete(removed[j]);
-						rec.interest.releaseSubscriber(removed[j]);
+					const key = removed[j];
+					if (trackRemoved && key !== a.key) _smoothRecordRemovedCell(rec, key, undefined);
+					_smoothPruneKey(rec, key, a.ws);
+					// A replacement subscriber may already have claimed this identity.
+					if (!rec.registry.has(key) || rec.registry.get(key) === a.ws) {
+						_smoothUnregisterSocket(rec, key);
+						if (rec.syncRate) rec.syncRate.delete(key);
+						if (rec.interest) rec.interest.releaseSubscriber(key);
+						if (rec.cells) _releaseCellSubs(rec, key);
 					}
-					if (rec.cells) {
-						rec.registry.delete(removed[j]);
-						_releaseCellSubs(rec, removed[j]);
-					}
-					_smoothRelayRemove(rec, removed[j]);
+					_smoothRelayRemove(rec, key);
 				}
 				continue;
 			}
@@ -3730,85 +3829,49 @@ function _smoothReportFailure(rec, err, wrapped, phase) {
  * @param {any} ws
  */
 export function _drainSmoothOnClose(ws) {
-	if (_smoothTopics.size === 0) return;
-	for (const [name, rec] of _smoothTopics) {
+	const rooms = _smoothSocketRooms.get(ws);
+	if (!rooms) return;
+	for (const rec of rooms) {
+		const member = rec.closeMembers.get(ws);
+		if (!member || _smoothTopics.get(rec.name) !== rec) continue;
 		const cluster = rec.platform && rec.platform.smooth;
-		// Pending non-owner joins are not committed registry members yet, but
-		// their remote surrogate must leave and their waiter must settle on close.
-		for (const [corr, pending] of rec.pendingSync) {
-			if (pending.ws !== ws) continue;
-			rec.pendingSync.delete(corr);
-			if (pending.timer !== null) clearTimer(pending.timer);
-			pending.resolve(null);
-			if (cluster && !rec.registry.has(pending.identity) && typeof cluster.relayLeave === 'function') {
-				let stillJoining = false;
-				for (const other of rec.pendingSync.values()) {
-					if (other.identity === pending.identity) { stillJoining = true; break; }
-				}
-				if (stillJoining) continue;
-				cluster.relayLeave(rec.wireTopic, pending.identity, cluster.instanceId);
+		// Keep joins indexed until the awaiting handler commits, including the
+		// interval after its reply has removed the correlation from pendingSync.
+		const departures = cluster ? new Set() : null;
+		if (member.joins) for (const [corr, key] of member.joins) {
+			const pending = rec.pendingSync.get(corr);
+			if (pending) {
+				rec.pendingSync.delete(corr);
+				if (pending.timer !== null) clearTimer(pending.timer);
+				pending.resolve(null);
+			}
+			departures?.add(key);
+		}
+		member.joins = null;
+		for (const key of member.keys) {
+			if (rec.registry.get(key) === ws) {
+				_smoothUnregisterSocket(rec, key);
+				if (rec.syncRate) rec.syncRate.delete(key);
+				if (rec.interest) rec.interest.releaseSubscriber(key);
+				if (rec.cells) _releaseCellSubs(rec, key);
+				departures?.add(key);
+			}
+			if (rec.cells) _releaseSpectator(rec, ws, key);
+			if (rec.authority.get(key)?.ws === ws) {
+				_smoothRemoveEntity(rec, key, ws);
+				if (rec.syncRate) rec.syncRate.delete(key);
+				_smoothRelayRemove(rec, key);
 			}
 		}
-		if (cluster) {
-			// Unregister this socket as a local subscriber and, when this instance
-			// does not own the topic, tell the owner the client left so it drops
-			// the surrogate entity (the entity lives on the owner; the close fires
-			// here on the forwarder).
-			let identity;
-			for (const [id, sub] of rec.registry) {
-				if (sub === ws) { identity = id; break; }
-			}
-			if (identity !== undefined) {
-				rec.registry.delete(identity);
-				if (rec.syncRate) rec.syncRate.delete(identity);
-				if (rec.interest) rec.interest.releaseSubscriber(identity);
-				// Cells mode: free the departing subscriber's cell bookkeeping here
-				// too (the platform auto-unsubscribes the closed socket) - mirroring
-				// the single-instance branch below, so a churning cluster node does
-				// not accrete subs/centers entries until topic teardown.
-				if (rec.cells) _releaseCellSubs(rec, identity);
-				if (!_smoothOwnerValid(rec) && typeof cluster.relayLeave === 'function') {
-					cluster.relayLeave(rec.wireTopic, identity, cluster.instanceId);
+		_smoothUntrack(rec, ws, member);
+		if (departures && !_smoothOwnerValid(rec) && typeof cluster.relayLeave === 'function') {
+			for (const key of departures) {
+				if (!rec.registry.has(key) && !_smoothJoinPending(rec, key)) {
+					cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
 				}
 			}
-			if (rec.cells) _releaseSpectator(rec, ws);
-			// Owner: remove this socket's own (native) entities and broadcast.
-			const removed = rec.authority.removeWs(ws);
-			for (let i = 0; i < removed.length; i++) {
-				_smoothRelayRemove(rec, removed[i]);
-			}
-			// Drop the record when nothing local remains: an owner with no entity
-			// anywhere, a non-owner with no local subscriber left.
-			if (rec.owned ? rec.authority.size === 0 : rec.registry.size === 0) {
-				_smoothForget(rec);
-			}
-			continue;
 		}
-		const removed = rec.authority.removeWs(ws);
-		for (let i = 0; i < removed.length; i++) {
-			_smoothDropStash(rec, removed[i]);
-			// A departed identity's re-sync allowance goes with it.
-			if (rec.syncRate) rec.syncRate.delete(removed[i]);
-			// Interest topics carry an identity -> socket map and per-subscriber band
-			// state keyed by identity (the entity key IS the identity); drop both.
-			if (rec.interest) {
-				rec.registry.delete(removed[i]);
-				rec.interest.releaseSubscriber(removed[i]);
-			}
-			// Cells mode: drop the departing subscriber's identity map + cell
-			// bookkeeping (the platform auto-unsubscribes the closed socket).
-			if (rec.cells) {
-				rec.registry.delete(removed[i]);
-				_releaseCellSubs(rec, removed[i]);
-			}
-			if (rec.lagComp !== null) rec.lagComp.remove(removed[i]);
-			// The departure goes to the entity's cell topic in cells mode, else the
-			// base broadcast.
-			if (rec.cells) _smoothCellRemove(rec, removed[i]);
-			else _smoothPublish(rec, 'remove', { key: removed[i] }, undefined);
-		}
-		if (rec.cells) _releaseSpectator(rec, ws);
-		if (rec.authority.size === 0) _smoothForget(rec);
+		if (rec.registry.size === 0 && (cluster && !rec.owned || rec.authority.size === 0)) _smoothForget(rec);
 	}
 }
 
@@ -3845,6 +3908,7 @@ function _smoothForget(rec) {
 	// A parked join still owns this record. Its finalizer reclaims an empty
 	// record after all concurrent joins have settled.
 	if (rec.syncPending > 0) return;
+	_smoothDetachSockets(rec);
 	if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
 	// Settle every suspended sync so its awaiting handler resumes (and hits its
 	// CONNECTION_CLOSED liveness re-check) rather than hanging forever.
@@ -4702,15 +4766,10 @@ function _smoothWorld(rec) {
 					removedUpdate = true;
 				}
 			}
-			rec.authority.remove(key);
-			if (rec.interest) {
-				rec.registry.delete(key);
-				rec.interest.releaseSubscriber(key);
-			}
-			if (rec.cells) {
-				rec.registry.delete(key);
-				_releaseCellSubs(rec, key);
-			}
+			_smoothRemoveEntity(rec, key, existing.ws);
+			if (rec.interest || rec.cells) _smoothUnregisterSocket(rec, key);
+			if (rec.interest) rec.interest.releaseSubscriber(key);
+			if (rec.cells) _releaseCellSubs(rec, key);
 			_smoothRelayRemove(rec, key);
 			dirty = true;
 			return true;
@@ -5285,7 +5344,8 @@ export const _smoothRegister = function smooth(config) {
 		}
 		if (join) join.pending++;
 		rec.syncPending++;
-		let remoteSync = false;
+		let remoteCorr;
+		let remoteCommitted = false;
 		let joining = null;
 		try {
 			// Walk-visible membership for the reserved wire topic: the platform
@@ -5406,8 +5466,10 @@ export const _smoothRegister = function smooth(config) {
 				// The relay echoes this opaque correlation id unchanged. New owners
 				// also read the optional view suffix to detect same-socket remounts.
 				const corr = cluster.instanceId + ':' + order + (view ? ':view:' + view : '');
-				remoteSync = true;
+				remoteCorr = corr;
 				if (ctx.ws) {
+					const member = _smoothTrack(rec, ctx.ws);
+					(member.joins ??= new Map()).set(corr, key);
 					const joiningSockets = rec.joiningSockets ??= new Map();
 					joining = joiningSockets.get(key);
 					if (!joining) joiningSockets.set(key, joining = []);
@@ -5454,7 +5516,7 @@ export const _smoothRegister = function smooth(config) {
 					for (let i = 0; i < reply.states.length; i++) rec.shadow.set(reply.states[i].key, reply.states[i].state);
 				}
 				if (join) join.retained = true;
-				remoteSync = false;
+				remoteCommitted = true;
 				_setResponseFence(ctx, () => _smoothTopics.get(name) === rec && valid());
 				return {
 					topic: name,
@@ -5480,7 +5542,9 @@ export const _smoothRegister = function smooth(config) {
 			// full catalog below is the safe over-deliver on join; ongoing deltas are
 			// cell-scoped).
 			if (rec.cells && ctx.ws) {
+				const prior = rec.cells.bounds.get(key)?.ws;
 				_placeCellSubscriber(rec, key, ctx.ws);
+				if (prior && prior !== ctx.ws) _smoothPruneKey(rec, key, prior);
 				_resetCellAssignments(rec.cells, key);
 			}
 			// New entities already arm their announcement. An existing entity may
@@ -5502,7 +5566,11 @@ export const _smoothRegister = function smooth(config) {
 		} finally {
 			// Keep the socket available for echo exclusion until sync has committed
 			// or failed, even if a broadcast shares the turn with the owner's reply.
+			let joinDrained = false;
 			if (joining) {
+				const member = rec.closeMembers?.get(ctx.ws);
+				joinDrained = !member?.joins?.delete(remoteCorr);
+				if (member) _smoothUntrack(rec, ctx.ws, member);
 				const idx = joining.indexOf(ctx.ws);
 				if (idx !== -1) joining.splice(idx, 1);
 				if (joining.length === 0 && rec.joiningSockets !== null && rec.joiningSockets.get(key) === joining) {
@@ -5528,19 +5596,10 @@ export const _smoothRegister = function smooth(config) {
 				if (!join.retained && !rec.authority.get(key) && !rec.registry.has(key)) rec.syncRate.delete(key);
 			}
 			const cluster = rec.platform && rec.platform.smooth;
-			if (remoteSync && !rec.owned && cluster && !rec.registry.has(key) && !_smoothClosedWs.has(ctx.ws)) {
+			if (remoteCorr !== undefined && !remoteCommitted && !rec.owned && cluster && !rec.registry.has(key) && !joinDrained) {
 				const liveRec = _smoothTopics.get(name);
-				let stillJoining = liveRec !== undefined && liveRec !== rec && liveRec.registry.has(key);
-				if (!stillJoining) {
-					for (const pending of rec.pendingSync.values()) {
-						if (pending.identity === key) { stillJoining = true; break; }
-					}
-				}
-				if (!stillJoining && liveRec !== undefined && liveRec !== rec) {
-					for (const pending of liveRec.pendingSync.values()) {
-						if (pending.identity === key) { stillJoining = true; break; }
-					}
-				}
+				const stillJoining = _smoothJoinPending(rec, key) ||
+					(liveRec && liveRec !== rec && (liveRec.registry.has(key) || _smoothJoinPending(liveRec, key)));
 				if (!stillJoining && typeof cluster.relayLeave === 'function') cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
 			}
 			if (rec.syncPending === 0 && rec.registry.size === 0 && (!rec.owned && cluster || rec.authority.size === 0)) _smoothForget(rec);
@@ -5686,17 +5745,26 @@ export const _smoothRegister = function smooth(config) {
 		// is dropped and the block reverts to the own-entity center. Clearing (null)
 		// is allowed under every policy - reverting to the own entity is always safe.
 		if (rec.cells) {
-			if (center === null || center === undefined) {
-				rec.cells.centers.delete(key);
-				// Revert to following the own entity; re-place from its current position.
-				_placeCellSubscriber(rec, key, ctx.ws);
-			} else if (center && typeof center === 'object' && typeof center.x === 'number' && typeof center.y === 'number' && Number.isFinite(center.x) && Number.isFinite(center.y)) {
-				const applied = _smoothCenterPolicy(rec, ctx, key, center);
-				if (applied === null) {
-					if (rec.cells.centers.delete(key)) _placeCellSubscriber(rec, key, ctx.ws);
-					return;
+			const prior = rec.cells.bounds.get(key)?.ws;
+			try {
+				if (center === null || center === undefined) {
+					rec.cells.centers.delete(key);
+					// Revert to following the own entity; re-place from its current position.
+					_placeCellSubscriber(rec, key, ctx.ws);
+				} else if (center && typeof center === 'object' && typeof center.x === 'number' && typeof center.y === 'number' && Number.isFinite(center.x) && Number.isFinite(center.y)) {
+					const applied = _smoothCenterPolicy(rec, ctx, key, center);
+					if (applied === null) {
+						if (rec.cells.centers.delete(key)) _placeCellSubscriber(rec, key, ctx.ws);
+						return;
+					}
+					if (_updateCellSubs(rec, key, ctx.ws, applied.x, applied.y)) rec.cells.centers.set(key, applied);
 				}
-				if (_updateCellSubs(rec, key, ctx.ws, applied.x, applied.y)) rec.cells.centers.set(key, applied);
+			} finally {
+				// A pre-sync spectator owns a cell block without a registry entry.
+				if (ctx.ws && rec.cells.bounds.get(key)?.ws === ctx.ws && prior !== ctx.ws) {
+					_smoothTrack(rec, ctx.ws)?.keys.add(key);
+					if (prior) _smoothPruneKey(rec, key, prior);
+				}
 			}
 			return;
 		}

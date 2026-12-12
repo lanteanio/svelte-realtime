@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { live, configureForget, _resetForget } from '../src/server.js';
-import { _presenceRef, state } from '../src/server/state.js';
+import { _presenceByTopic, _presenceRef, state } from '../src/server/state.js';
 import { _resetOwnerForTests, _ownerGet } from '../src/server/room-owner.js';
 import { _clusterPresenceList } from '../src/server/presence.js';
 import { _tenantTopic } from '../src/server/tenant.js';
@@ -18,6 +18,34 @@ function fakeRedis() {
 	};
 }
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
+
+it('lists only local room members in eviction order through replacement, rejoin and teardown', async () => {
+	const add = (topic, key, data) => _presenceRef.set(topic + '\0' + key, { data });
+	const scan = vi.spyOn(_presenceRef, Symbol.iterator);
+	try {
+		add('room', 'a', 1);
+		add('room', 'b\0c', 2);
+		add('room', 'a', 3);
+		add('room-other', 'a', 4);
+		add('\0cursors:room', 'a', null);
+		expect(await _clusterPresenceList(null, 'room')).toEqual([{ key: 'a', data: 3 }, { key: 'b\0c', data: 2 }]);
+		_presenceRef.delete('room\0a');
+		add('room', 'a', 5);
+		expect(await _clusterPresenceList(null, 'room')).toEqual([{ key: 'b\0c', data: 2 }, { key: 'a', data: 5 }]);
+		_presenceRef.get('room\0a').data = null;
+		expect(await _clusterPresenceList(null, 'room')).toEqual([{ key: 'b\0c', data: 2 }]);
+		_presenceRef.delete('room\0b\0c');
+		_presenceRef.delete('room\0a');
+		expect([..._presenceByTopic.keys()]).toEqual(['room-other']);
+		expect(scan).not.toHaveBeenCalled();
+		_presenceRef.clear();
+		expect(await _clusterPresenceList(null, 'room-other')).toEqual([]);
+	} finally {
+		scan.mockRestore();
+		_presenceRef.clear();
+	}
+});
+
 function setup() {
 	const redis = fakeRedis();
 	const publish = vi.fn();

@@ -36,6 +36,7 @@ import { setRuntimeEnv, resetRuntimeEnv } from '../shared/runtime.js';
 import {
 	_smoothRegister,
 	_smoothRecord,
+	_smoothRegisterSocket,
 	_smoothEdgeMeasure,
 	_smoothRewindAt,
 	_smoothResolveShot,
@@ -245,7 +246,7 @@ export async function runSmoothSim(config = {}) {
 		// populated by the relevancy pass). A stable ws object across the whole run so
 		// the per-connection round-trip tracker (keyed by ws) accumulates shot to shot.
 		const shooterWs = { id: SHOOTER };
-		rec.registry.set(SHOOTER, shooterWs);
+		_smoothRegisterSocket(rec, SHOOTER, shooterWs);
 
 		// Spawn: the shooter holds station at the origin; targets scatter along +x near
 		// the y=0 ray (so an aimed shot can strike them) within the cull radius, each with
