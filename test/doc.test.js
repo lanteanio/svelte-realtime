@@ -918,7 +918,7 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 			expect(line[0]).toContain('"op":"store"');
 			expect(line[0]).not.toContain(topic);
 			expect(line[0]).not.toContain('disk full');
-			expect(line[0]).toContain('[' + definition.id + '] See: ' + definition.help);
+			expect(line[0]).toContain('[' + definition.id + '] See: https://github.com/lanteanio/svelte-realtime/blob/dev/' + definition.help);
 		} finally {
 			errSpy.mockRestore();
 		}
