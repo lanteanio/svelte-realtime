@@ -237,11 +237,24 @@ function projectionPlan(source, scan, file) {
 		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
 		for (const { id, init } of statement.declaration.declarations) {
 			if (id.type !== 'Identifier' || !names.delete(id.name)) continue;
-			if (init?.type !== 'CallExpression' || init.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
-			const method = init.callee.type === 'MemberExpression' && !init.callee.computed && init.callee.property.type === 'Identifier'
-				? init.callee.property.name : null;
+			// Inspect the declaration under inline wrappers too. A plain wrapped
+			// stream should stay as lazy as the equivalent direct declaration.
+			// A factory, alias or spread still needs startup evaluation.
+			let call = init;
+			let method;
+			for (;;) {
+				if (call?.type !== 'CallExpression' || call.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
+				method = call.callee.type === 'MemberExpression' && !call.callee.computed && call.callee.property.type === 'Identifier'
+					? call.callee.property.name : null;
+				const pipe = call.callee.type === 'Identifier' && call.callee.name === 'pipe';
+				const second = method === 'scoped' || method === 'gate' || method === 'breaker';
+				if (!pipe && !second && method !== 'public' && method !== 'volatile') break;
+				const inner = call.arguments[second ? 1 : 0];
+				if (inner?.type !== 'CallExpression') break;
+				call = inner;
+			}
 			if (method === 'stream' || method === 'channel') {
-				const [topic, , options] = init.arguments;
+				const [topic, , options] = call.arguments;
 				const plain = method === 'channel' || !options || (options.type === 'ObjectExpression' && options.properties.every(property => {
 					if (property.type === 'SpreadElement' || property.computed) return false;
 					const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
@@ -251,7 +264,8 @@ function projectionPlan(source, scan, file) {
 				else if (topic?.type === 'StringLiteral') plan = 'static';
 				else return 'dynamic';
 			} else {
-				const handler = init.arguments[method === 'scoped' ? 1 : 0];
+				if (call !== init) return 'dynamic';
+				const handler = call.arguments[method === 'scoped' ? 1 : 0];
 				if ((method && method !== 'public' && method !== 'volatile' && method !== 'scoped') || (handler?.type !== 'ArrowFunctionExpression' && handler?.type !== 'FunctionExpression')) return 'dynamic';
 			}
 		}

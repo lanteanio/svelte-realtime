@@ -153,6 +153,7 @@ describe('two-worker stream transforms', () => {
 	});
 
 	it.each([
+		['publish', 'export const rows = live.public(live.stream(name, () => [], options));'],
 		['publish', 'const feed = live.stream(name, () => [], options); export const rows = live.public(feed);'],
 		['batch', 'function makeFeed() { return live.stream(name, () => [], options); } export const rows = live.public(makeFeed());'],
 		['publishBatched', 'export const rows = live.stream(name, () => [], { ...options });'],
