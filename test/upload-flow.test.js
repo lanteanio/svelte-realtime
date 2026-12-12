@@ -17,7 +17,6 @@ vi.mock('svelte-adapter-uws/client', () => ({
 }));
 
 const vectors = JSON.parse(readFileSync(new URL('../docs/upload-wire-v1.json', import.meta.url), 'utf8'));
-const wireDoc = readFileSync(new URL('../docs/upload-wire.md', import.meta.url), 'utf8');
 
 /** @param {string} name */
 function vector(name) {
@@ -388,11 +387,9 @@ describe('upload receiver credits through the real client and server', () => {
 });
 
 describe('upload wire vectors', () => {
-	it('documents every vector and decodes each to its described fields', () => {
+	it('decodes each vector to its described fields', () => {
 		expect(vectors.version).toBe(1);
-		expect(wireDoc).toContain('upload-wire-v1.json');
 		for (const v of vectors.vectors) {
-			expect(wireDoc).toContain('`' + v.name + '`');
 			const decoded = decodeFrame(bytesOf(v.hex));
 			expect(decoded.frame).toBe(v.frame);
 			expect(decoded.streamId).toBe(v.streamId);

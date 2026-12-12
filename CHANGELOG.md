@@ -46,6 +46,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Short link checks can read the docs site redirect map directly. Package tests exercise hook examples, alarm handling, metrics and upload frames independently of Markdown layout.
+
 - With a tenant resolver, Realtime's init hook installs and verifies the native adapter subscription gate when available. Direct adapter hooks receive ordinary tenant names without the tenant prefix. Keep exporting the Realtime wrappers for policies configured on `realtime()` and for older adapters. [Tenant setup](README.md#multi-tenancy-livetenant) covers mixed scopes.
 
 - `live.gate()` must lead a stream, derived or room loader. A gate below `live.validated`, `live.rateLimit`, `live.idempotent`, `live.lock` or another non-gate wrapper, a non-function predicate or a gated room action now throws `VALIDATION` at declaration.

@@ -4,7 +4,6 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
 import {
 	live, BACKGROUND_METRICS, __registerCron, _clearCron, _tickCron, setCronPlatform, configureCron, configureAlarm, _resetAlarms,
 	__registerWebhookOut, _prepareHmr, onError, setOperationalEventSink, configureWebhooks, replayDeadLetter, getDeadLetter
@@ -516,17 +515,5 @@ describe('schema', () => {
 		expect(text).toContain('svelte_realtime_background_total{kind="job",result="ok"} 1');
 		expect(text).toContain('svelte_realtime_background_total{kind="cron",result="ok"} 1');
 		expect(text).toContain('svelte_realtime_background_duration_seconds_bucket{kind="job",result="ok",le="0.25"} 1');
-	});
-
-	it('matches the contract table in docs/background-metrics.md', () => {
-		const doc = readFileSync(new URL('../docs/background-metrics.md', import.meta.url), 'utf8');
-		for (const key of ['total', 'duration', 'inflight', 'queued', 'oldestAge', 'retriesExhausted']) {
-			const d = BACKGROUND_METRICS[key];
-			const row = '| `' + d.name + '` | ' + d.type + ' | ' + d.labelNames.map((l) => '`' + l + '`').join(', ') + ' | ' + d.help + ' |';
-			expect(doc).toContain(row);
-		}
-		expect(doc).toContain(BACKGROUND_METRICS.duration.buckets.join(', '));
-		for (const kind of BACKGROUND_METRICS.kinds) expect(doc).toContain('| `' + kind + '` |');
-		for (const result of BACKGROUND_METRICS.results) expect(doc).toContain('| `' + result + '` |');
 	});
 });

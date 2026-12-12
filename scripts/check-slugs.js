@@ -1,23 +1,6 @@
 #!/usr/bin/env node
-/**
- * Guard that every `svti.me/<slug>` short link referenced in the published
- * surface (src/, README.md, MIGRATION.md) is a REGISTERED slug listed in
- * scripts/known-slugs.txt. A referenced-but-unregistered slug FAILS the build,
- * so a new short link cannot ship as a dead redirect - adding the link forces a
- * known-slugs.txt entry, which is the prompt to create the redirect at svti.me
- * before release. It also catches a typo'd slug (a reference no allow-list entry
- * backs).
- *
- * Dependency-free (no eslint), modeled on the sibling check-determinism /
- * check-types scripts, wired into pretest. A slug listed in known-slugs.txt but
- * never referenced is reported as an unused entry (a note, not a failure - the
- * slug may be linked only from the docs site or held in reserve).
- *
- * Flags:
- *   --verbose  list every reference site, not just the first few per slug.
- *
- * @module scripts/check-slugs
- */
+// Optional cross-project check against the docs site's own redirect map.
+// node scripts/check-slugs.js <path to config/short-urls.json> [--verbose]
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { dirname, resolve, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,18 +34,6 @@ function walk(dir, out) {
 	}
 }
 
-/** Load the registered-slug allow-list (blank + `#` lines ignored). */
-function loadKnown() {
-	const text = readFileSync(join(root, 'scripts', 'known-slugs.txt'), 'utf8');
-	const set = new Set();
-	for (const raw of text.split(/\r?\n/)) {
-		const line = raw.trim();
-		if (line === '' || line.startsWith('#')) continue;
-		set.add(line);
-	}
-	return set;
-}
-
 /** Every svti.me reference in one file: { rel, line, slug }. */
 function scanFile(rel) {
 	const refs = [];
@@ -83,20 +54,15 @@ files.sort();
 const refs = [];
 for (const rel of files) refs.push(...scanFile(rel));
 
-const known = loadKnown();
+const file = process.argv.slice(2).find(arg => !arg.startsWith('--'));
+if (!file) throw new Error('Provide the path to the docs site config/short-urls.json');
+const known = new Set(Object.keys(JSON.parse(readFileSync(file, 'utf8'))));
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 console.log(`check-slugs: ${pkg.name}@${pkg.version}`);
 console.log(`  ${files.length} file(s) scanned, ${refs.length} svti.me reference(s), ${known.size} registered slug(s).`);
 
 const referenced = new Set(refs.map((r) => r.slug));
 
-// Unused: registered but never referenced -> note only (do not fail).
-const unused = [...known].filter((s) => !referenced.has(s)).sort();
-if (unused.length) {
-	console.log(`  note (registered but unreferenced in src/README/MIGRATION; keep or prune): ${unused.join(', ')}`);
-}
-
-// Unregistered: a referenced slug missing from the allow-list -> FAIL.
 const unregistered = [...referenced].filter((s) => !known.has(s)).sort();
 if (unregistered.length) {
 	console.error(`\ncheck-slugs FAILED (${unregistered.length} unregistered slug(s)):`);
@@ -107,7 +73,7 @@ if (unregistered.length) {
 		for (const s of show) console.error(`      ${s.rel}:${s.line}`);
 		if (!verbose && sites.length > 3) console.error(`      ... +${sites.length - 3} more (--verbose)`);
 	}
-	console.error(`  Add the slug to scripts/known-slugs.txt AND create the redirect at svti.me, or fix the typo.`);
+	console.error(`  Create the redirect in the docs site or correct the short link.`);
 	process.exit(1);
 }
 

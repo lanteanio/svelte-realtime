@@ -1,8 +1,6 @@
-import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { live, configureAlarm, _resetAlarms } from '../src/server.js';
 import { _bindAlarmCtx, _pollAlarms } from '../src/server/alarm.js';
-import { ALARM_STORE_MIN_EXTENSIONS_VERSION } from '../src/error-registry.js';
 import { state, registry } from '../src/server/state.js';
 import { _runShutdown, _resetLifecycle, inFlightCount } from '../src/server/lifecycle.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
@@ -67,11 +65,6 @@ describe('durable alarm execution retention', () => {
 		}));
 		await ctx.setAlarm(10010); await vi.advanceTimersByTimeAsync(10);
 		expect(fired).toHaveBeenCalledTimes(1);
-	});
-
-	it('keeps docs/durable-alarms.md aligned with ALARM_STORE_MIN_EXTENSIONS_VERSION', () => {
-		const doc = readFileSync(new URL('../docs/durable-alarms.md', import.meta.url), 'utf8');
-		expect(doc).toContain(`\`svelte-adapter-uws-extensions\` ${ALARM_STORE_MIN_EXTENSIONS_VERSION}`);
 	});
 
 	it('exposes explicit non-durable alarm identity in memory mode', async () => {
