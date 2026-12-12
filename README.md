@@ -4148,6 +4148,10 @@ And the component constructs the view with the same `apply` - the generated modu
 {/each}
 ```
 
+For a canvas or WebGL renderer with its own frame loop, pass `mode: 'pull'` in the same options object. For example, create `const view = shape.smooth(boardId, { apply, initial: { x: 0, y: 0 }, mode: 'pull' })`. Each frame, call `const frame = view.sample(drawRemote)` once to advance prediction, flush commands and visit interpolated peers. Reuse a visitor with the signature `drawRemote(key, x, y, state, freshness)`. Draw the local entity from `frame.local`. Use `view.forEachRemote(drawRemote)` to revisit the same sample without advancing time.
+
+The adapter reuses the frame and local record. Read them before the next sample or teardown, and copy any data your renderer needs to retain. Stop the loop before `view.destroy()`. The default push mode owns frame scheduling and provides the reactive `local` and `remote` snapshots used above. Choose one mode per view.
+
 How it behaves:
 
 - **The local entity is predicted.** `view.command(cmd)` applies your function immediately, so `view.local` moves this frame, and transmits the command (frame-batched, fire-and-forget - loss is recovered by reconciliation, never retransmission). The server applies the same commands through the same function on its authoritative tick and acknowledges each owner with the resulting state. When the acknowledged state disagrees with the prediction, the simulation adopts the server's answer immediately and the *rendered* position eases over a short window (`smoothTimeMs`, default 100) - unless the divergence is below `errorThreshold` (default 1), where easing would smear precision for nothing and the correction snaps silently.

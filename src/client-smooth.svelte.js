@@ -15,15 +15,14 @@ import { _devtoolsSmoothRegister } from './client/devtools-instrument.js';
 export const SMOOTH_FRESHNESS = Symbol.for('svelte-adapter-uws.smooth.freshness');
 
 /**
- * Reactive view over one smoothed entity channel.
+ * Shared events, health and command handling for a single smooth channel.
  *
  * The channel (constructed by the generated `smooth(...)` factory with the
  * app's shared `apply` and the generated send paths) runs prediction for the
  * local entity and render-in-the-past interpolation for remote entities on
- * its own frame loop; this class is the thin rune surface a component reads:
- * `local` is the rendered local state (instant input response, server
- * reconciled), `remote` maps entity keys to interpolated remote states, both
- * refreshed at display rate while anything moves and at rest otherwise.
+ * a single frame loop. In reactive mode a component reads `local` for the
+ * predicted entity and `remote` for interpolated peers. In pull mode the
+ * application's own loop calls `sample()` and visits each remote directly.
  *
  * `command(cmd)` submits one input sample: applied locally on the same
  * frame, transmitted on the next flush, corrected by the server's
@@ -35,24 +34,14 @@ export const SMOOTH_FRESHNESS = Symbol.for('svelte-adapter-uws.smooth.freshness'
  * until recovery): `overflowed` (the un-acked command window overflowed - the
  * server stopped acknowledging the local entity) and `stalled` (no inbound
  * authority frame past the channel's stall window - the remote world went quiet
- * on a still-open socket). Per remote entity, `freshness(key)` reports whether
- * its rendered position is live, coasting, or stale.
+ * on a still-open socket). The reactive view's `freshness(key)` and the pull
+ * visitor report whether a remote position is live, coasting, or stale.
  *
- * Teardown is explicit: `destroy()` stops the frame loop and releases the
- * channel's subscriptions - call it from the component's cleanup.
+ * Stop any application-driven loop and call `destroy()` from the component's
+ * cleanup to release the channel and its subscriptions.
  */
-export class SmoothEntity {
+class SmoothView {
 	#channel;
-	// local and remote hold RAW state: the channel replaces both wholesale on
-	// every frame (it never mutates them in place), so reassignment is the
-	// only signal a consumer needs - and a deep $state proxy here would be
-	// actively harmful. Reading a nested object through the proxy returns a
-	// fresh proxy wrapper, which breaks any app that compares state internals
-	// by reference (a frozen record looked up in an identity-keyed Map stops
-	// matching), and lazily proxying a large entity state on the render path
-	// costs allocations every frame for reactivity nothing consumes.
-	#local = $state.raw();
-	#remote = $state.raw(new Map());
 	#status = $state('idle');
 	#overflowed = $state(false);
 	#stalled = $state(false);
@@ -68,6 +57,7 @@ export class SmoothEntity {
 	#minIntervalMs;
 	#centerTimer = null;
 	#pendingCenterResend = false;
+	#waitForTopic;
 
 	/**
 	 * @param {any} channel - a smooth channel (the adapter's
@@ -82,8 +72,10 @@ export class SmoothEntity {
 	 * @param {{ subscribe: (fn: (ev: any) => void) => () => void }} [events]
 	 *   the connection's raw event stream, used to receive cell-scoped discrete
 	 *   events (`__smoothcell:<name>#<cellKey>`) when `interest.cells` is on.
+	 * @param {boolean} [waitForTopic] Hold a pull camera until the initial sync names its topic.
 	 */
-	constructor(channel, status, reportCenter, center, events) {
+	constructor(channel, status, reportCenter, center, events, waitForTopic = false) {
+		this.#waitForTopic = waitForTopic;
 		this.#minDelta = center?.minDelta ?? 0;
 		this.#minIntervalMs = center?.minIntervalMs ?? 0;
 		if (!Number.isFinite(this.#minDelta) || this.#minDelta < 0) throw new RangeError('center.minDelta must be finite and non-negative');
@@ -92,21 +84,6 @@ export class SmoothEntity {
 		}
 		this.#channel = channel;
 		this.#reportCenter = typeof reportCenter === 'function' ? reportCenter : null;
-		this.#local = channel.predicted;
-		channel.onFrame((local, remote) => {
-			this.#local = local;
-			this.#remote = remote;
-			// Re-establish a reported area-of-interest center after a (re)connect: the
-			// server resets per-topic interest state when the prior connection closed,
-			// so a free-cam center set once would otherwise be lost (and the client
-			// de-dupe would mask an identical re-report). Done on the first frame after
-			// the (re)connect - frame delivery means the resync has landed, so the
-			// re-report reaches a live record rather than racing it.
-			if (this.#pendingCenterResend && this.#status === 'open') {
-				this.#pendingCenterResend = false;
-				this.#flushCenter(true);
-			}
-		});
 		channel.onOverflow((overflowed) => {
 			this.#overflowed = overflowed;
 			this.#updateHealth();
@@ -181,27 +158,14 @@ export class SmoothEntity {
 		}
 	}
 
-	/** The rendered local state: predicted, with corrections eased in. */
-	get local() {
-		return this.#local;
-	}
-
-	/** Remote entities, keyed by entity key, positions interpolated. */
-	get remote() {
-		return this.#remote;
-	}
-
-	/**
-	 * The render freshness of remote entity `key` this frame: `'live'`,
-	 * `'coasting'` (dead-reckoned within the extrapolation cap), or `'stale'`
-	 * (frozen on stale data). `undefined` for an absent or non-positional entity.
-	 * The same tag rides each `remote` state under {@link SMOOTH_FRESHNESS}.
-	 * @param {string} key
-	 * @returns {'live' | 'coasting' | 'stale' | undefined}
-	 */
-	freshness(key) {
-		const s = this.#remote.get(key);
-		return s == null ? undefined : s[SMOOTH_FRESHNESS];
+	// A fresh connection lost the previous center. Resend once on the first
+	// delivered frame. A successful resync marks even an unchanged room dirty.
+	/** @protected */
+	_resendCenterAfterFrame() {
+		if (this.#pendingCenterResend && (this.#status === 'open' || this.#status === 'idle')) {
+			this.#pendingCenterResend = false;
+			this.#flushCenter(true);
+		}
 	}
 
 	/** The connection status passthrough. */
@@ -293,6 +257,15 @@ export class SmoothEntity {
 		const x = this.#lastCenterX;
 		const y = this.#lastCenterY;
 		if (this.#reportCenter === null || x === undefined) return;
+		// During a remount the socket can already be open, but the server
+		// drops centers before its first catalog sync creates a topic record.
+		if (this.#waitForTopic) {
+			if (this.#channel.topic === null) {
+				this.#pendingCenterResend = true;
+				return;
+			}
+			this.#waitForTopic = false;
+		}
 		if (this.#minIntervalMs && this.#status !== 'open' && this.#status !== 'idle') return;
 		if (!force && this.#sentCenterX !== undefined) {
 			if (x === this.#sentCenterX && y === this.#sentCenterY) return;
@@ -350,5 +323,103 @@ export class SmoothEntity {
 		this.#pendingCenterResend = false;
 		this.#reportCenter = null;
 		this.#channel.destroy();
+	}
+}
+
+/** Reactive positions for DOM rendering. */
+export class SmoothEntity extends SmoothView {
+	// local and remote hold RAW state: the channel replaces both wholesale on
+	// every frame (it never mutates them in place), so reassignment is the
+	// only signal a consumer needs - and a deep $state proxy here would be
+	// actively harmful. Reading a nested object through the proxy returns a
+	// fresh proxy wrapper, which breaks any app that compares state internals
+	// by reference (a frozen record looked up in an identity-keyed Map stops
+	// matching), and lazily proxying a large entity state on the render path
+	// costs allocations every frame for reactivity nothing consumes.
+	#local = $state.raw();
+	#remote = $state.raw(new Map());
+
+	/**
+	 * Bind a channel created with mode 'pull' to an application-driven render loop.
+	 * @param {any} channel
+	 * @param {any} [status]
+	 * @param {any} [reportCenter]
+	 * @param {any} [center]
+	 * @param {any} [events]
+	 */
+	static pull(channel, status, reportCenter, center, events) {
+		if (typeof channel.sample !== 'function' || typeof channel.forEachRemote !== 'function') {
+			throw new Error("smooth: mode 'pull' requires an adapter with sample() and forEachRemote()");
+		}
+		return new SmoothPullView(channel, status, reportCenter, center, events);
+	}
+
+	/** @param {any} channel @param {any} [status] @param {any} [reportCenter] @param {any} [center] @param {any} [events] */
+	constructor(channel, status, reportCenter, center, events) {
+		super(channel, status, reportCenter, center, events);
+		try {
+			this.#local = channel.predicted;
+			channel.onFrame((local, remote) => {
+				this.#local = local;
+				this.#remote = remote;
+				this._resendCenterAfterFrame();
+			});
+		} catch (error) {
+			// A mismatched pull channel rejects onFrame after the shared
+			// subscriptions have been acquired.
+			this.destroy();
+			throw error;
+		}
+	}
+
+	/** The rendered local state: predicted, with corrections eased in. */
+	get local() {
+		return this.#local;
+	}
+
+	/** Remote entities, keyed by entity key, positions interpolated. */
+	get remote() {
+		return this.#remote;
+	}
+
+	/**
+	 * The render freshness of remote entity `key` this frame: `'live'`,
+	 * `'coasting'` (dead-reckoned within the extrapolation cap), or `'stale'`
+	 * (frozen on stale data). `undefined` for an absent or non-positional entity.
+	 * The same tag rides each `remote` state under {@link SMOOTH_FRESHNESS}.
+	 * @param {string} key
+	 * @returns {'live' | 'coasting' | 'stale' | undefined}
+	 */
+	freshness(key) {
+		const s = this.#remote.get(key);
+		return s == null ? undefined : s[SMOOTH_FRESHNESS];
+	}
+}
+
+/** The application owns the render loop. No reactive position snapshots. */
+class SmoothPullView extends SmoothView {
+	#channel;
+
+	/** @param {any} channel @param {any} [status] @param {any} [reportCenter] @param {any} [center] @param {any} [events] */
+	constructor(channel, status, reportCenter, center, events) {
+		super(channel, status, reportCenter, center, events, true);
+		this.#channel = channel;
+	}
+
+	/** Advance prediction and flushing from the caller's frame loop. The adapter
+	 * owns the returned frame and reuses it on the next sample.
+	 * @param {import('./client-smooth.js').SmoothRemoteVisitor} [visitor]
+	 */
+	sample(visitor) {
+		const frame = this.#channel.sample(visitor);
+		if (frame.changed) this._resendCenterAfterFrame();
+		return frame;
+	}
+
+	/** Visit the most recent sample without advancing a second frame.
+	 * @param {import('./client-smooth.js').SmoothRemoteVisitor} visitor
+	 */
+	forEachRemote(visitor) {
+		this.#channel.forEachRemote(visitor);
 	}
 }

@@ -195,7 +195,11 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			// The area-of-interest center report rides its own volatile RPC, not the
 			// channel transport: it is a server-side culling hint, orthogonal to the
 			// prediction/reconciliation loop the channel runs.
-			smLines.push(`    try { return new SmoothEntity(channel, status, (point) => ${name}._center.fireAndForget(...roomArgs, point), center, __events); }`);
+			const viewArgs = `channel, status, (point) => ${name}._center.fireAndForget(...roomArgs, point), center, __events`;
+			smLines.push(`    try {`);
+			smLines.push(`      if (opts.mode === 'pull') return SmoothEntity.pull(${viewArgs});`);
+			smLines.push(`      return new SmoothEntity(${viewArgs});`);
+			smLines.push(`    }`);
 			smLines.push(`    catch (error) { channel.destroy(); throw error; }`);
 			smLines.push(`  },`);
 			smLines.push(`};`);

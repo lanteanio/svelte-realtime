@@ -34,6 +34,59 @@ export interface SmoothEvent<Data = any> {
 export type SmoothFreshness = 'live' | 'coasting' | 'stale';
 
 /**
+ * Coordinates are interpolated separately from the uncloned authoritative state.
+ * Before samples exist for a positional key, x and y are raw (NaN for a missing
+ * numeric y) and freshness is undefined. Non-positional states have two NaNs.
+ * Treat state as read-only.
+ */
+export type SmoothRemoteVisitor<State = any> = (
+	key: string, x: number, y: number, state: State, freshness: SmoothFreshness | undefined
+) => void;
+
+/** The channel reuses this view and its local record. Read them before the
+ * next sample or destroy. The predicted state is borrowed, never cloned. */
+export interface SmoothSample<State = any> {
+	readonly local: {
+		readonly state: State | null;
+		readonly x: number;
+		readonly y: number;
+		readonly positional: boolean;
+	};
+	readonly changed: boolean;
+	readonly remoteCount: number;
+	readonly renderTime: number;
+}
+
+/** The application owns the render loop and must sample to flush commands. */
+export interface SmoothPullView<State = any, Command = any>
+	extends Omit<SmoothEntity<State, Command>, 'local' | 'remote' | 'freshness'> {
+	/** Advance one frame using the channel clock. Reuse the optional visitor. */
+	sample(visitor?: SmoothRemoteVisitor<State>): SmoothSample<State>;
+	/** Visit remotes at the last sample time without advancing another frame. */
+	forEachRemote(visitor: SmoothRemoteVisitor<State>): void;
+}
+
+interface SmoothBaseOptions<State> {
+	initial?: State;
+	binaryCommands?: boolean;
+	center?: SmoothCenterOptions;
+	[option: string]: any;
+}
+
+export interface SmoothOptions<State = any> extends SmoothBaseOptions<State> {
+	mode?: 'push' | 'pull';
+}
+
+/** The generated smooth factory defaults to reactive push snapshots. */
+export interface SmoothFactory {
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode: 'pull' }]): SmoothPullView<State, Command>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode?: 'push' }]): SmoothEntity<State, Command>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State>]): SmoothEntity<State, Command> | SmoothPullView<State, Command>;
+	/** A separately declared options object's mode may widen to string. */
+	<Mode extends string, State = any>(...args: [...any[], options: SmoothBaseOptions<State> & { mode: Mode } & (string extends Mode ? unknown : never)]): SmoothEntity<State> | SmoothPullView<State>;
+}
+
+/**
  * Symbol key under which each remote frame state carries its {@link SmoothFreshness}.
  * A Symbol, so it never collides with an app field and stays invisible to JSON;
  * read `state[SMOOTH_FRESHNESS]` on a `remote` entry to dim or flag a coasted or
@@ -66,6 +119,8 @@ export const SMOOTH_FRESHNESS: unique symbol;
  * Requires Svelte 5 (the view is a rune class).
  */
 export class SmoothEntity<State = any, Command = any> {
+	/** Bind a channel created with mode 'pull' without registering onFrame. */
+	static pull<State = any, Command = any>(channel: any, status?: Readable<string>, reportCenter?: (center: { x: number; y: number } | null) => void, center?: SmoothCenterOptions, events?: Readable<{ topic: string; event: string; data: any } | null>): SmoothPullView<State, Command>;
 	constructor(channel: any, status?: Readable<string>, reportCenter?: (center: { x: number; y: number } | null) => void, center?: SmoothCenterOptions, events?: Readable<{ topic: string; event: string; data: any } | null>);
 	/** The rendered local state: predicted, with corrections eased in. */
 	readonly local: State;

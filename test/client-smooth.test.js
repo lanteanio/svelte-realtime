@@ -3,16 +3,16 @@
 // same probe harness multiplayer.test.js uses. Its imports (the shared health
 // flag from `./client/health.js` and the smooth devtools registrar from
 // `./client/devtools-instrument.js`) are repointed to local stubs so the probe
-// does not drag in the whole browser client. The adapter channel is mocked: it
-// exposes the
-// single-consumer onFrame/onOverflow/onEvent the rune wires in its constructor,
-// and the test fires the captured onEvent callback to simulate delivery.
+// does not drag in the whole browser client. The generated factory exercises a
+// real adapter channel. Smaller lifecycle tests drive the callbacks directly.
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'fs';
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { compileModule } from 'svelte/compiler';
+import { _generateClientStubs } from '../src/vite/codegen-client.js';
+import { _generateTypeDeclarations } from '../src/vite/codegen-types.js';
 
 const SHIPPED_RUNE_PATH = resolve(import.meta.dirname, '../src/client-smooth.svelte.js');
 const runeProbeRoot = resolve(import.meta.dirname, '__smooth_rune__');
@@ -87,7 +87,29 @@ const SMOOTH_FRESHNESS = Symbol.for('svelte-adapter-uws.smooth.freshness');
 // 'connected' - the vocabulary the earlier center-resend bug checked).
 const statusStore = { subscribe: (fn) => (fn('open'), () => {}) };
 
-describe('SmoothEntity onEvent fan-out', () => {
+// Execute the generated namespace with an in-memory RPC transport. The channel,
+// generated factory and compiled rune are the same ones a component receives.
+function boardSource() {
+	const dir = resolve(runeProbeDirs.at(-1), 'live');
+	mkdirSync(dir);
+	const file = resolve(dir, 'board.js');
+	writeFileSync(file, `// realtime-allow-public
+import { live } from 'svelte-realtime/server';
+export const shape = live.smooth({ topic: (ctx, id) => 'shape:' + id, apply, initial: { x: 0, y: 0 }, topicArgs: 1 });
+`);
+	return { file, dir };
+}
+
+function generatedFactory(SmoothEntity, channel, status, rpc) {
+	const { file } = boardSource();
+	const code = _generateClientStubs(file, 'board', 'src/live');
+	const executable = code.replace(/^(?:import |export \{).*;$/gm, '').replace(/^export const /gm, 'const ').replaceAll('import.meta.hot', 'undefined');
+	return new Function('__rpc', 'status', '__events', 'SmoothEntity', 'createSmoothChannel', executable + '\nreturn shape;')(
+		rpc, status, undefined, SmoothEntity, channel
+	);
+}
+
+describe('SmoothEntity generated views and event delivery', () => {
 	afterEach(() => {
 		for (const dir of runeProbeDirs) {
 			if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
@@ -97,6 +119,176 @@ describe('SmoothEntity onEvent fan-out', () => {
 			rmSync(runeProbeRoot, { recursive: true, force: true });
 		}
 	});
+
+	it('drives the real channel through the generated pull factory and remounts with one reactive driver', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const { connect, status } = await import('svelte-adapter-uws/client');
+		const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
+		const peer = { x: 10, y: 20, hp: 75 };
+		const send = vi.fn();
+		const sync = vi.fn(async room => ({ topic: room, t: Date.now(), you: 'me', states: [{ key: 'other', state: peer }] }));
+		const rpc = path => path.endsWith('/sync') ? sync : { fireAndForget: (...args) => send(path, ...args) };
+		const shape = generatedFactory(SmoothEntity, createSmoothChannel, status, rpc);
+		const server = await createTestServer({ handler: {} });
+		const schedule = vi.fn(() => 1);
+		const cancel = vi.fn();
+		vi.stubGlobal('requestAnimationFrame', schedule);
+		vi.stubGlobal('cancelAnimationFrame', cancel);
+		const opts = { initial: { x: 1, y: 2 }, apply: (state, cmd) => ({ ...state, x: state.x + cmd.dx }) };
+		let view, connection;
+		try {
+			connection = connect({ url: server.wsUrl });
+			view = shape.smooth('arena', { ...opts, mode: 'pull' });
+			expect('local' in view || 'remote' in view || 'freshness' in view).toBe(false);
+			await vi.waitFor(() => expect(view.self).toBe('me'));
+			expect(sync).toHaveBeenCalledWith('arena');
+			const visitor = vi.fn();
+			const frame = view.sample();
+			const local = frame.local;
+			expect(frame.remoteCount).toBe(1);
+			view.forEachRemote(visitor);
+			expect(visitor.mock.calls[0].slice(0, 3)).toEqual(['other', 10, 20]);
+			expect(visitor.mock.calls[0][3]).toBe(peer);
+			view.command({ dx: 4 });
+			expect(send).not.toHaveBeenCalled();
+			expect(view.sample(visitor)).toBe(frame);
+			expect(frame.local).toBe(local);
+			expect(local.state.x).toBe(5);
+			expect(visitor).toHaveBeenCalledTimes(2);
+			expect(send).toHaveBeenCalledWith('board/shape/__smooth/command', 'arena', [expect.objectContaining({ cmd: { dx: 4 } })]);
+			expect(schedule).not.toHaveBeenCalled();
+			view.destroy();
+			expect(frame.remoteCount).toBe(0);
+			expect(local.state).toBeNull();
+			view.forEachRemote(visitor);
+			expect(visitor).toHaveBeenCalledTimes(2);
+
+			// A remount on an already-open socket races the initial async sync.
+			// The first local frame can be dirty before the server record exists.
+			send.mockClear();
+			view = shape.smooth('arena', { ...opts, mode: 'pull' });
+			view.reportCenter(8, 9);
+			view.sample();
+			expect(send).not.toHaveBeenCalled();
+			await vi.waitFor(() => expect(view.self).toBe('me'));
+			view.sample();
+			view.sample();
+			expect(send.mock.calls).toEqual([['board/shape/__smooth/center', 'arena', { x: 8, y: 9 }]]);
+			expect(schedule).not.toHaveBeenCalled();
+			view.destroy();
+
+			view = shape.smooth('arena', opts);
+			expect(schedule).toHaveBeenCalledTimes(1);
+			await vi.waitFor(() => expect(view.self).toBe('me'));
+			expect('sample' in view || 'forEachRemote' in view).toBe(false);
+			schedule.mock.calls[0][0]();
+			expect(view.local.x).toBe(1);
+			expect(view.remote.get('other')).toMatchObject(peer);
+			view.destroy();
+			expect(cancel).toHaveBeenCalledWith(1);
+		} finally {
+			view?.destroy();
+			connection?.close();
+			vi.unstubAllGlobals();
+			await server.close();
+		}
+	});
+
+	it('releases incompatible channels before registering a frame consumer', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		const ch = mockChannel();
+		const shape = generatedFactory(SmoothEntity, () => ch, statusStore, () => ({}));
+		expect(() => shape.smooth({ mode: 'pull' })).toThrow(/sample.*forEachRemote/);
+		expect(ch.destroyed).toBe(true);
+		expect(ch.frame).toBeNull();
+	});
+
+	it('restores a pull center once after resync and drops pending reports across disposal and remount', async () => {
+		const SmoothEntity = await loadSmoothEntity();
+		const listeners = new Set();
+		const status = { subscribe(fn) { listeners.add(fn); fn('open'); return () => listeners.delete(fn); } };
+		const emit = value => listeners.forEach(fn => fn(value));
+		const send = vi.fn();
+		const frame = { changed: false };
+		const channel = () => ({ ...mockChannel(), sample: () => frame, forEachRemote() {} });
+		const shape = generatedFactory(SmoothEntity, channel, status, () => ({ fireAndForget: send }));
+		const mount = () => shape.smooth('arena', { mode: 'pull', center: { minIntervalMs: 100 } });
+		vi.useFakeTimers();
+		let view;
+		try {
+			view = mount();
+			view.reportCenter(1, 2);
+			view.reportCenter(3, 4);
+			emit('disconnected');
+			emit('open');
+			view.sample();
+			expect(send).toHaveBeenCalledTimes(1);
+			frame.changed = true;
+			view.sample();
+			view.sample();
+			expect(send.mock.calls).toEqual([['arena', { x: 1, y: 2 }], ['arena', { x: 3, y: 4 }]]);
+			view.reportCenter(5, 6);
+			emit('disconnected');
+			view.destroy();
+			expect(listeners.size).toBe(0);
+			emit('open');
+			view.sample();
+			view = mount();
+			view.reportCenter(3, 4);
+			vi.advanceTimersByTime(200);
+			expect(send.mock.calls.slice(2)).toEqual([['arena', { x: 3, y: 4 }]]);
+		} finally { view?.destroy(); vi.useRealTimers(); }
+	});
+
+	it('selects separate push and pull surfaces in strict generated consumer types', async () => {
+		const ts = await import('typescript');
+		await loadSmoothEntity();
+		const { dir } = boardSource();
+		const declarations = resolve(dir, 'live.d.ts');
+		const consumer = resolve(dir, 'app.ts');
+		writeFileSync(declarations, _generateTypeDeclarations(dir, 'src/live'));
+		writeFileSync(consumer, `
+import { shape } from '$live/board';
+import { SmoothEntity, type SmoothSample, type SmoothOptions } from 'svelte-realtime/smooth';
+const initial = { x: 0 };
+const opts = { initial, apply: (state: typeof initial) => state };
+const push = shape.smooth('room', opts);
+push.local.x.toFixed();
+// @ts-expect-error a push consumer already owns frame advancement
+push.sample();
+// @ts-expect-error no remote visitor on a reactive view
+shape.smooth({ ...opts, mode: 'push' }).forEachRemote(() => {});
+const pull = shape.smooth(7, { ...opts, mode: 'pull' });
+const frame: SmoothSample<typeof initial> = pull.sample();
+pull.forEachRemote((key, x, y, state, freshness) => [key.toUpperCase(), x + y, state.x, freshness]);
+// @ts-expect-error borrowed sample coordinates are read-only
+frame.local.x = 2;
+// @ts-expect-error the state is cleared on disposal
+frame.local.state.x;
+// @ts-expect-error local snapshots are push-only
+pull.local.x;
+// @ts-expect-error no reactive map in pull mode
+pull.remote.get('peer');
+// @ts-expect-error unknown literal mode
+shape.smooth({ ...opts, mode: 'sometimes' });
+const widened = { ...opts, mode: 'pull' };
+const unknownMode = shape.smooth(widened);
+if ('sample' in unknownMode) unknownMode.sample();
+declare const configured: SmoothOptions;
+shape.smooth(configured).destroy();
+declare const channel: any;
+// @ts-expect-error direct pull construction also excludes snapshots
+SmoothEntity.pull(channel).local;
+// @ts-expect-error push constructor does not expose a second frame driver
+new SmoothEntity(channel).sample();
+`);
+		const program = ts.createProgram([declarations, consumer], {
+			strict: true, noEmit: true, skipLibCheck: true, target: ts.ScriptTarget.ES2022,
+			module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler
+		});
+		expect(ts.getPreEmitDiagnostics(program).map(d => ts.flattenDiagnosticMessageText(d.messageText, ' '))).toEqual([]);
+	}, 30_000);
 
 	it('registers ONE channel consumer and fans out to every subscriber, passing the event through unchanged', async () => {
 		const SmoothEntity = await loadSmoothEntity();

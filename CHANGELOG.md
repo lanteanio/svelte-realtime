@@ -34,6 +34,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Smooth clients can opt into `mode: 'pull'` and call `sample()` from their own render loop. Reactive push views remain the default.
 - Smooth indexes world changes, cell rosters and hit-test candidates. Joins preserve entity order and use current positions between broadcasts. Ticks without a world hook can borrow the adapter drain view for one tick.
 - The three WebSocket adapter peers are individually optional. Choose one supported adapter in SvelteKit and use its matching Vite plugin. A pure JavaScript ws install can run without the native adapter. See [adapter startup checks](./README.md#adapter-startup-checks).
 - Smooth cells reuse placement and subscription bounds while a participant remains in the same cell. A replacement socket receives its full view. Closing a spectator or forgetting a user clears the corresponding placement records.
