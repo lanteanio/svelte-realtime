@@ -4732,15 +4732,26 @@ const redis = createRedisClient();
 const bus = createPubSubBus(redis);
 const leader = createLeader(redis);
 
-export const { open, close, message, unsubscribe, init, shutdown } = realtime({
+const hooks = realtime({
   bus,
   leader: leader.isLeader,
 });
+export const { open, close, message, unsubscribe, shutdown } = hooks;
+
+export function init(ctx) {
+  ctx.platform.redis = redis.redis;
+  return hooks.init(ctx);
+}
 
 export function upgrade({ cookies }) {
   return validateSession(cookies.session_id) || false;
 }
 ```
+
+This file exports a single `init`. It makes the Redis connection available
+to room coordination on `platform.redis` before delegating to Realtime.
+Keep `open` and delegate to `hooks.init(ctx)` so the framework can arm
+subscription authorization and start the subscriber.
 
 The returned `init(ctx)` awaits `bus.activate(ctx.platform)` when available.
 If you wrap `init`, return or await its result. A failed subscription rejects
