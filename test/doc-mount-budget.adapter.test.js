@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { afterEach, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { get } from 'svelte/store';
@@ -37,10 +36,14 @@ async function connect() {
 	await until(() => socket.readyState === WebSocket.OPEN);
 	return { socket, calls };
 }
-async function setup(guard = () => true, open = connect) {
+async function setup(guard = () => true, open = connect, afterClose) {
 	_resetLifecycle();
 	const board = live.doc({ topic: (_ctx, room) => 'mount-board:' + room, guard, persistOnEmpty: false });
-	for (const [suffix, handler] of [['sync', board.__docSync], ['update', board.__docUpdate], ['close', board.__docClose]]) {
+	const close = afterClose ? live.volatile(async (ctx, ...args) => {
+		await board.__docClose(ctx, ...args);
+		afterClose();
+	}) : board.__docClose;
+	for (const [suffix, handler] of [['sync', board.__docSync], ['update', board.__docUpdate], ['close', close]]) {
 		__register('mount-budget/' + suffix, live.public(handler));
 	}
 	server = await createTestServer({ handler: realtime() });
@@ -192,28 +195,56 @@ it('a cancelled pending mount keeps its budget until the admission work settles'
 	expect(server.platform.subscribers('__crdt:mount-board:one')).toBe(0);
 });
 
-// The published floor closes only channels that have already synced.
-const { version: adapterVersion } = JSON.parse(readFileSync(new URL(
-	'../../../package.json', import.meta.resolve('svelte-adapter-uws/plugins/crdt/channel')
-), 'utf8'));
+it('cancels only matching in-flight guards and leaves a new sync with the same ID usable', async () => {
+	const waiting = [];
+	let pause = true;
+	const peer = await setup(() => pause ? new Promise(resolve => waiting.push(resolve)) : true);
+	const other = await connect();
+	const first = call(peer, 'sync', 'one', 7);
+	const duplicate = call(peer, 'sync', 'one', 7);
+	const neighbor = call(peer, 'sync', 'two', 7);
+	const separate = call(other, 'sync', 'one', 7);
+	const sibling = call(peer, 'sync', 'one', 8);
+	try {
+		await until(() => waiting.length === 5);
+		expect((await call(peer, 'close', 'one', 7)).ok).toBe(true);
+		expect((await call(peer, 'close', 'one', 9)).ok).toBe(true);
+		pause = false;
+		expect((await call(peer, 'sync', 'one', 7)).ok).toBe(true);
+		expect((await call(peer, 'sync', 'one', 9)).ok).toBe(true);
+	} finally {
+		pause = false;
+		for (const resolve of waiting) resolve(true);
+	}
+	const replies = await Promise.all([first, duplicate, neighbor, separate, sibling]);
+	for (const reply of replies.slice(0, 2)) expect(reply).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+	for (const reply of replies.slice(2)) expect(reply.ok).toBe(true);
+	for (const mount of [8, 9]) await call(peer, 'close', 'one', mount);
+	expect(server.platform.subscribers('__crdt:mount-board:one')).toBe(2);
+	await call(peer, 'close', 'one', 7);
+	await call(other, 'close', 'one', 7);
+	await call(peer, 'close', 'two', 7);
+	expect(server.platform.subscribers('__crdt:mount-board:one')).toBe(0);
+	expect(server.platform.subscribers('__crdt:mount-board:two')).toBe(0);
+});
 
-it.skipIf(adapterVersion === '0.6.0-next.97').each(['before claim', 'after claim'])(
-	'releases document mounts when a channel is destroyed during sync (%s)', async order => {
+it.for(['before claim', 'after claim'])(
+	'releases document mounts when a channel is destroyed during sync (%s)', async (order, context) => {
 		let waitAtGuard;
+		let handled = 0;
 		const conn = await setup(() => {
 			const wait = waitAtGuard;
 			waitAtGuard = undefined;
 			return wait ? wait() : true;
-		}, () => connectClient({ url: server.wsUrl }));
+		}, () => connectClient({ url: server.wsUrl }), () => { handled++; });
 		const room = 'mid-sync';
 		const name = 'mount-board:' + room;
 		const topic = '__crdt:' + name;
 		const sync = __rpc('mount-budget/sync');
 		const update = __rpc('mount-budget/update');
 		const close = __rpc('mount-budget/close');
-		function mount(allowReply = Promise.resolve()) {
+		function mount() {
 			let reply, mountId;
-			const closes = [];
 			const channel = createCrdtChannel({
 				reconcileIntervalMs: 0,
 				transport: {
@@ -221,16 +252,13 @@ it.skipIf(adapterVersion === '0.6.0-next.97').each(['before claim', 'after claim
 					sync: (vector, id) => {
 						mountId = id;
 						reply = sync(room, vector, id);
-						return reply.then(async response => {
-							await allowReply;
-							return response;
-						});
+						return reply;
 					},
-					// Use the close RPC reply as a barrier before releasing the held sync.
-					close: id => { closes.push(close(room, id)); }
+					// Match the generated client: close is a reliable one-way send.
+					close: id => close.send(room, id)
 				}
 			});
-			return { channel, closes, reply: () => reply };
+			return { channel, reply: () => reply };
 		}
 		function hasAuthority() {
 			return [..._crdtDecls.values()].some(entry => entry.authority.has(name));
@@ -240,37 +268,33 @@ it.skipIf(adapterVersion === '0.6.0-next.97').each(['before claim', 'after claim
 		try {
 			await until(() => get(conn.status) === 'open');
 			stopTracking = conn.status.subscribe(status => connectionStates.push(status));
-			for (let cycle = 0; cycle <= 128; cycle++) {
+			// Older adapters close only after a successful sync. Probe the actual
+			// channel on this open connection without sending any server frames.
+			let closed = false, finish;
+			const probe = createCrdtChannel({ transport: {
+				sendUpdate() {},
+				sync: () => new Promise(resolve => { finish = resolve; }),
+				close: () => { closed = true; }
+			} });
+			try { await until(() => finish); } finally { probe.destroy(); finish?.(null); }
+			if (!closed) context.skip('Installed adapter does not close channels during initial sync');
+			const cycles = 129; // One more than the per-document mount limit.
+			for (let cycle = 0; cycle < cycles; cycle++) {
 				let resumeGuard;
 				if (order === 'before claim') waitAtGuard = () => new Promise(resolve => { resumeGuard = () => resolve(true); });
 				const subscribe = order === 'after claim' ? gateSubscriptions() : null;
-				let deliverReply;
-				const allowReply = new Promise(resolve => { deliverReply = resolve; });
-				const { channel, closes, reply } = mount(allowReply);
+				const { channel, reply } = mount();
 				try {
 					await until(() => resumeGuard || subscribe?.pending.length === 1);
 					expect(hasAuthority()).toBe(order === 'after claim');
 					channel.destroy();
-					expect(closes).toHaveLength(1);
-					await closes[0];
+					await until(() => handled === cycle + 1);
 					resumeGuard?.();
 					subscribe?.release();
 
-					if (order === 'before claim') {
-						// The early close preceded the mount. The server accepted
-						// the sync, then the channel releases its returned mount.
-						await expect(reply()).resolves.toMatchObject({ topic: name });
-						expect(hasAuthority()).toBe(true);
-						expect(server.platform.subscribers(topic)).toBe(1);
-						deliverReply();
-						await until(() => closes.length === 2);
-						await closes[1];
-					} else {
-						// The early close retired the pending claim before admission.
-						await expect(reply()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
-						// No follow-up close is needed for an unsuccessful sync.
-						expect(closes).toHaveLength(1);
-					}
+					// A successful reply would trigger an adapter follow-up close
+					// and conceal a server that ignored the first one.
+					await expect(reply()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
 					expect(channel.synced).toBe(false);
 					expect(hasAuthority()).toBe(false);
 					expect(server.platform.subscribers(topic)).toBe(0);
@@ -279,10 +303,9 @@ it.skipIf(adapterVersion === '0.6.0-next.97').each(['before claim', 'after claim
 					waitAtGuard = undefined;
 					resumeGuard?.();
 					subscribe?.release();
-					deliverReply();
 				}
 			}
-			const { channel, closes } = mount();
+			const { channel } = mount();
 			try {
 				await until(() => channel.synced);
 				expect(channel.topic).toBe(topic);
@@ -290,7 +313,7 @@ it.skipIf(adapterVersion === '0.6.0-next.97').each(['before claim', 'after claim
 				expect(server.platform.subscribers(topic)).toBe(1);
 			} finally {
 				channel.destroy();
-				await Promise.all(closes);
+				await until(() => handled === cycles + 1);
 			}
 			expect(hasAuthority()).toBe(false);
 			expect(server.platform.subscribers(topic)).toBe(0);

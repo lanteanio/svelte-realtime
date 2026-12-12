@@ -327,10 +327,11 @@ describe('a tenant-scoped stream subscribe the hooks never saw', () => {
 		try {
 			handleRpc(ws, toArrayBuffer({ rpc: docPath, id: 'd1', args: ['1', [], 1] }), platform);
 			handleRpc(ws, toArrayBuffer({ rpc: smPath, id: 'm1', args: ['1'] }), platform);
-			await flush();
-			await flush();
-			expect(platform.sent.find((f) => f.event === 'd1')?.data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
-			expect(platform.sent.find((f) => f.event === 'm1')?.data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+			// The first document sync also waits for the replica plugin to load.
+			await vi.waitFor(() => {
+				expect(platform.sent.find((f) => f.event === 'd1')?.data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+				expect(platform.sent.find((f) => f.event === 'm1')?.data).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+			}, { timeout: 3000, interval: 10 });
 			expect(ws.isSubscribed('__crdt:@t/acme/doc:1')).toBe(false);
 			expect(ws.isSubscribed('__smooth:@t/acme/sm:1')).toBe(false);
 		} finally {

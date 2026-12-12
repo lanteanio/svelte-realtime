@@ -1,4 +1,5 @@
 // @ts-check
+import { isDeepStrictEqual } from 'node:util';
 import { live } from '../server.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
@@ -183,6 +184,12 @@ function _unsubscribeCrdtTopic(ctx, rec, name) {
 const MAX_DOC_MOUNTS = 128;
 const MAX_CONNECTION_DOC_MOUNTS = 1024;
 
+// Until the guard admits a sync we cannot run the topic factory. Match the
+// generated client's original room arguments on this connection instead.
+// Only sync calls allocate entries. A close never reserves a future mount ID.
+/** @type {WeakMap<any, Set<{ config: any, tenantId: string | null, mountId: number, args: any[], closed: boolean }>>} */
+let _crdtAdmissions = new WeakMap();
+
 /**
  * Count distinct mounted stores, including every document on the socket.
  * @param {Map<string, { mounts: Set<number> }> | undefined} docs
@@ -251,6 +258,7 @@ export function _resetCrdt() {
 	_crdtLoadingTopics.clear();
 	_crdtCurrentConfigs.clear();
 	_crdtPendingSyncs = new WeakMap();
+	_crdtAdmissions = new WeakMap();
 }
 
 /** Release one socket's reference on one document and forget its access record. */
@@ -343,6 +351,7 @@ export function _purgeCrdtDocs(names, holders) {
  * @param {any} ws
  */
 export function _drainCrdtOnClose(ws) {
+	_crdtAdmissions.delete(ws);
 	_crdtPendingSyncs.delete(ws);
 	const docs = _crdtWsDocs.get(ws);
 	if (!docs || docs.size === 0) return;
@@ -727,21 +736,35 @@ export function _crdtRegister(kind, config) {
 		// the single-mount semantics.
 		const rawMount = args[argCount + 1];
 		const mountId = _normalizeCrdtMountId(rawMount);
-		let access;
-		if (guard) {
-			try {
-				const rt0 = await _loadCrdtRuntime();
-				access = rt0.normalizeCrdtAccess(await guard(ctx, ...roomArgs));
-			} catch (error) {
-				observeSyncRefusal(ctx);
-				throw error;
+		const ws = ctx.ws;
+		const admission = { config: cfg, tenantId: ctx.tenantId ?? null, mountId, args: roomArgs, closed: false };
+		let admissions;
+		if (ws) {
+			admissions = _crdtAdmissions.get(ws);
+			if (!admissions) { admissions = new Set(); _crdtAdmissions.set(ws, admissions); }
+			if (admissions.size >= MAX_CONNECTION_DOC_MOUNTS) {
+				throw new LiveError('RATE_LIMITED', 'Too many document syncs awaiting admission');
 			}
-		} else {
-			if (!warnedNoGuard && process.env.NODE_ENV === 'production') {
-				warnedNoGuard = true;
-				console.warn('[svelte-realtime] ' + label + ' has no guard: every connection can read AND write this document. Add a guard returning {read, write} to scope access.\n  See: https://svti.me/doc');
+			admissions.add(admission);
+		}
+		let rt, access;
+		try {
+			rt = await _loadCrdtRuntime();
+			if (guard) {
+				access = rt.normalizeCrdtAccess(await guard(ctx, ...roomArgs));
+			} else {
+				if (!warnedNoGuard && process.env.NODE_ENV === 'production') {
+					warnedNoGuard = true;
+					console.warn('[svelte-realtime] ' + label + ' has no guard: every connection can read AND write this document. Add a guard returning {read, write} to scope access.\n  See: https://svti.me/doc');
+				}
+				access = { read: true, write: true, comment: true };
 			}
-			access = { read: true, write: true, comment: true };
+		} catch (error) {
+			observeSyncRefusal(ctx);
+			throw error;
+		} finally {
+			admissions?.delete(admission);
+			if (admissions?.size === 0 && _crdtAdmissions.get(ws) === admissions) _crdtAdmissions.delete(ws);
 		}
 		if (!access.read) {
 			observeSyncRefusal(ctx);
@@ -754,6 +777,12 @@ export function _crdtRegister(kind, config) {
 				authed ? 'document read denied' : 'Authentication required'
 			);
 		}
+		// From here through _claimCrdtSync there must be no await: a close
+		// sees either this admission or the resolved document reservation.
+		if (admission.closed) {
+			if (!access.write) observeSyncRefusal(ctx);
+			throw new LiveError('UNAVAILABLE', 'Document mount closed during sync');
+		}
 		let name;
 		try { name = resolveName(ctx, roomArgs); }
 		catch (error) {
@@ -761,7 +790,6 @@ export function _crdtRegister(kind, config) {
 			throw error;
 		}
 		if (!access.write) observeSyncRefusal(ctx, name);
-		const rt = await _loadCrdtRuntime();
 		if (_crdtCurrentConfigs.get(declKey) !== cfg) throw new LiveError('UNAVAILABLE', 'Document declaration changed; retry sync');
 		if (ctx.ws && _crdtClosedWs.has(ctx.ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
 		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
@@ -1025,6 +1053,11 @@ export function _crdtRegister(kind, config) {
 		const rawMount = args[argCount];
 		const mountId = _normalizeCrdtMountId(rawMount);
 		if (!ctx.ws) return;
+		const admissions = _crdtAdmissions.get(ctx.ws);
+		if (admissions) for (const entry of admissions) {
+			if (entry.config === cfg && entry.mountId === mountId && entry.tenantId === (ctx.tenantId ?? null)
+				&& isDeepStrictEqual(entry.args, roomArgs)) entry.closed = true;
+		}
 		const rec = _crdtDecls.get(declKey);
 		if (!rec) return;
 		const name = resolveName(ctx, roomArgs);

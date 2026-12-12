@@ -4337,6 +4337,8 @@ Values are plain JSON values with replace-on-write semantics (`m.set(k, { ...m.g
 
 ### Running across a cluster
 
+Each socket can hold up to 128 mounts per document and 1,024 across documents. Up to 1,024 sync requests can wait for admission on a socket. The server rejects excess requests with `RATE_LIMITED`. Destroy a channel when the view closes, even during the first sync, to release the mount.
+
 Document channels reconcile in the background every 30 seconds so a dropped final update can converge without another edit or reconnect. Configure all generated `live.doc()`, `live.map()`, and `live.array()` channels in `vite.config.js` with `realtime({ crdt: { reconcileIntervalMs: 10000 } })`. Use `0` to disable background reconciliation; invalid values retain the adapter default. Finite intervals are capped at `2147483647` ms before reaching the adapter. Text views acquired from a document use that document's channel and cadence.
 
 On a single process, documents are correct out of the box. Behind a load balancer, two people editing one document land on different instances - so clustered deployments must wire the CRDT coordinator from the extensions package, or the instances will not converge and each will overwrite the others' persisted snapshot:

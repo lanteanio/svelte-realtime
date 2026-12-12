@@ -550,6 +550,56 @@ describe('live.doc mount counting (several stores, one connection, one document)
 		vi.useRealTimers();
 	});
 
+	it('matches pre-claim closes by room arguments and normalized mount without running the topic factory', async () => {
+		const ctx = { ws: mockWs({ id: 'editor' }), platform: wirePlatform() };
+		let resume;
+		const guard = vi.fn(() => new Promise(resolve => { resume = resolve; }));
+		const topic = vi.fn((_ctx, room) => 'pending:' + room.id);
+		const { board } = declareBoard({ topic, guard });
+		for (const allowed of [true, false]) {
+			const pending = board.__docSync(ctx, { id: 'one', nested: ['two'] }, [], -1);
+			await Promise.resolve();
+			await board.__docClose(ctx, { nested: ['two'], id: 'one' }, 0);
+			resume(allowed);
+			await expect(pending).rejects.toMatchObject({ code: allowed ? 'UNAVAILABLE' : 'UNAUTHENTICATED' });
+		}
+		expect(guard).toHaveBeenCalledTimes(2);
+		expect(topic).not.toHaveBeenCalled();
+		expect(rt.calls.acquire).toEqual([]);
+	});
+
+	it('does not let a close from another tenant or declaration cancel a pending guard', async () => {
+		const ctx = { ws: mockWs({ id: 'editor' }), platform: wirePlatform() };
+		let resume;
+		const pendingGuard = new Promise(resolve => { resume = resolve; });
+		const { board } = declareBoard({ guard: () => pendingGuard });
+		const other = live.doc({ topic: (_ctx, room) => 'other:' + room });
+		const pending = board.__docSync(ctx, 'one', [], 17);
+		await board.__docClose({ ...ctx, tenantId: 'other' }, 'one', 17);
+		await other.__docClose(ctx, 'one', 17);
+		resume(true);
+		await expect(pending).resolves.toMatchObject({ access: { read: true } });
+		await board.__docClose(ctx, 'one', 17);
+		expect(rt.calls.release).toEqual(rt.calls.acquire);
+	});
+
+	it('bounds unresolved admissions per socket and releases them on guard failures', async () => {
+		const ctx = { ws: mockWs({ id: 'editor' }), platform: wirePlatform() };
+		let reject;
+		const gate = new Promise((_resolve, fail) => { reject = fail; });
+		const { board } = declareBoard({ guard: caller => caller === ctx ? gate : true });
+		const requests = Promise.allSettled(Array.from({ length: 1024 }, (_, i) => board.__docSync(ctx, 'one', [], i)));
+		try {
+			await board.__docClose(ctx, 'one', 3);
+			await expect(board.__docSync(ctx, 'one', [], 1024)).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		} finally { reject(new Error('guard failed')); }
+		const failures = await requests;
+		expect(failures.every(result => result.status === 'rejected' && result.reason.message === 'guard failed')).toBe(true);
+		// A new request context on the same socket can reuse the released slot.
+		await expect(board.__docSync({ ...ctx }, 'one', [], 3)).resolves.toMatchObject({ access: { read: true } });
+		await board.__docClose(ctx, 'one', 3);
+	});
+
 	it('holds one reference across two mounts; the first close keeps the survivor live', async () => {
 		const { name, topic } = declareBoard();
 		const ws = mockWs({ id: 'u1' });
