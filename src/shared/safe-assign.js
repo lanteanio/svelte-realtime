@@ -4,21 +4,9 @@
  * Defense-in-depth helpers for sanitizing user-supplied object data
  * before it lands in framework-owned reactive state.
  *
- * Why: any property assignment `target.__proto__ = X` mutates the
- * target's [[Prototype]], and `Object.assign(target, src)` with
- * `src.__proto__` present moves the value onto `Object.prototype`,
- * polluting every plain object in the realm. The wire format
- * (`JSON.parse`) does NOT prototype-pollute on its own (it sets
- * `__proto__` as an own property), but any downstream code that does
- * `Object.assign({}, item)` or `for..in` over the items inherits the
- * pollution path.
- *
- * The framework's CRUD / presence / cursor merge paths store
- * user-supplied envelopes verbatim in reactive arrays. Today's code
- * neither spreads nor `Object.assign`s those items - the stored shape
- * goes back out on the wire and into user code. We strip danger keys
- * at envelope ingress so a future refactor that introduces a spread
- * or assign cannot accidentally pollute the host process.
+ * JSON can contain ordinary own properties named `__proto__`, `constructor`
+ * or `prototype`. Keep those names out of keyed rows and snapshot copies
+ * before application code uses the data in property assignments.
  *
  * @module svelte-realtime/shared/safe-assign
  */
@@ -44,63 +32,123 @@ export const PROTO_POLLUTION_KEYS = Object.freeze(['__proto__', 'constructor', '
  */
 export function safeAssign(dst, src) {
 	for (const k of Object.keys(src)) {
-		if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+		if (reserved(k)) continue;
 		/** @type {any} */ (dst)[k] = /** @type {any} */ (src)[k];
 	}
 	return dst;
 }
 
+/** @param {unknown} value */
+function rowContainer(value) {
+	if (!value || typeof value !== 'object') return false;
+	if (Array.isArray(value)) return true;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+/** @param {string} key */
+function reserved(key) {
+	return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+/** @param {object} value */
+function hasReserved(value) {
+	return Object.hasOwn(value, '__proto__') || Object.hasOwn(value, 'constructor') || Object.hasOwn(value, 'prototype');
+}
+
+// Inspect data properties without executing application getters. JSON payloads
+// always contain data properties. Store/hydrate callers can also pass accessors.
+const lookupGetter = /** @type {any} */ (Object.prototype).__lookupGetter__
+	?? /** @this {object} @param {PropertyKey} key */ function (key) {
+		const desc = Object.getOwnPropertyDescriptor(this, key);
+		return !desc || desc.get;
+	};
+
 /**
- * Return `data` with `__proto__` / `constructor` / `prototype` stripped
- * as own properties, when present. When `data` has none of the danger
- * keys, returns `data` unchanged (no allocation, reference identity
- * preserved). When at least one is present, returns a fresh shallow
- * clone with those keys removed. Date, Map, Set and other non-plain
- * objects pass through unchanged.
- *
- * Arrays are processed element-by-element. The returned array is the
- * same reference when every element is danger-key-free, or a fresh
- * array containing sanitized clones for the elements that needed it.
- *
- * Performance contract: the no-danger-key path is `hasOwnProperty` x3
- * (~30ns) for plain objects, one iteration for arrays. No allocation
- * in the common case. Negligible against the surrounding merge cost.
- *
+ * JSON trees need one scan and no bookkeeping objects. Bound recursion and
+ * container visits separately since hydration can supply cycles or repeated
+ * references to a subtree. A negative result selects the iterative graph walk.
+ * @param {any} value
+ * @param {number} depth
+ * @param {number} remaining
+ * @returns {number}
+ */
+function scan(value, depth, remaining) {
+	if (depth === 0 || --remaining < 0 || hasReserved(value)) return -1;
+	if (Array.isArray(value)) {
+		// Indexed iteration avoids building an enumeration of every page key.
+		for (let i = 0; i < value.length; i++) {
+			if (!Object.hasOwn(value, i) || lookupGetter.call(value, i)) continue;
+			const child = value[i];
+			if (!rowContainer(child)) continue;
+			remaining = scan(child, depth - 1, remaining);
+			if (remaining < 0) return -1;
+		}
+	} else {
+		for (const key in value) {
+			if (lookupGetter.call(value, key)) continue;
+			const child = value[key];
+			if (!rowContainer(child) || !Object.hasOwn(value, key)) continue;
+			remaining = scan(child, depth - 1, remaining);
+			if (remaining < 0) return -1;
+		}
+	}
+	return remaining;
+}
+
+/**
+ * Remove reserved own keys throughout plain row objects and array elements. Preserve
+ * untouched branches, shared references, cycles and non-plain values.
  * @template T
  * @param {T} data
  * @returns {T}
  */
 export function sanitizeRowData(data) {
-	if (!data || typeof data !== 'object') return data;
-	if (Array.isArray(data)) {
-		let cloned = null;
-		for (let i = 0; i < data.length; i++) {
-			const sanitized = sanitizeRowData(data[i]);
-			if (sanitized !== data[i]) {
-				if (cloned === null) cloned = data.slice();
-				cloned[i] = sanitized;
+	if (!rowContainer(data)) return data;
+	// Allow large pages proportionally more work than a single row.
+	const budget = Array.isArray(data) ? Math.max(65536, data.length * 64) : 65536;
+	if (scan(data, 64, budget) >= 0) return data;
+	return filterGraph(data);
+}
+
+/** @param {any} data */
+function filterGraph(data) {
+	const nodes = [data];
+	/** @type {Map<object, object[]>} */
+	const parents = new Map([[data, []]]);
+	const copies = new Map();
+	/** @param {any} value */
+	function copyNode(value) {
+		if (!copies.has(value)) copies.set(value, Array.isArray(value) ? new Array(value.length) : Object.create(Object.getPrototypeOf(value)));
+	}
+	for (const node of nodes) {
+		if (hasReserved(node)) copyNode(node);
+		for (const key of Object.keys(node)) {
+			if (reserved(key)) continue;
+			const child = Object.getOwnPropertyDescriptor(node, key)?.value;
+			if (!rowContainer(child)) continue;
+			let refs = parents.get(child);
+			if (!refs) {
+				parents.set(child, refs = []);
+				nodes.push(child);
 			}
+			refs.push(node);
 		}
-		return /** @type {any} */ (cloned ?? data);
 	}
-	// Non-plain object (Date, Map, Set, etc.) - leave alone.
-	if (Object.getPrototypeOf(data) !== Object.prototype && Object.getPrototypeOf(data) !== null) {
-		return data;
+	// Copy only affected ancestors. Map iteration includes newly added parents.
+	for (const node of copies.keys()) {
+		for (const parent of parents.get(node) ?? []) copyNode(parent);
 	}
-	const has = Object.prototype.hasOwnProperty;
-	if (
-		!has.call(data, '__proto__') &&
-		!has.call(data, 'constructor') &&
-		!has.call(data, 'prototype')
-	) {
-		return data;
+	for (const [node, copy] of copies) {
+		for (const key of Object.keys(node)) {
+			if (reserved(key)) continue;
+			const desc = Object.getOwnPropertyDescriptor(node, key);
+			if (!desc) continue;
+			if ('value' in desc) copy[key] = copies.get(desc.value) ?? desc.value;
+			else Object.defineProperty(copy, key, desc);
+		}
 	}
-	const clone = /** @type {any} */ ({});
-	for (const k of Object.keys(/** @type {any} */ (data))) {
-		if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-		clone[k] = /** @type {any} */ (data)[k];
-	}
-	return clone;
+	return copies.get(data) ?? data;
 }
 
 /**

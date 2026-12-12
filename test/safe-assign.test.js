@@ -90,6 +90,63 @@ describe('shared/safe-assign', () => {
 			expect(result.id).toBe('a');
 		});
 
+		it('keeps clean GeoJSON pages intact and only copies branches that need filtering', () => {
+			const rows = Array.from({ length: 1000 }, (_, id) => ({
+				id, geometry: { type: 'Polygon', coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] }
+			}));
+			expect(sanitizeRowData(rows)).toBe(rows);
+			// A later edit to the same page must still be inspected.
+			rows[500].attributes = [JSON.parse('{"name":"plot","prototype":1,"__proto__":2,"constructor":3}')];
+			const result = sanitizeRowData(rows);
+			expect(result).not.toBe(rows);
+			expect(result[499]).toBe(rows[499]);
+			expect(result[500].geometry).toBe(rows[500].geometry);
+			expect(result[500].attributes).toEqual([{ name: 'plot' }]);
+			expect(Object.keys(rows[500].attributes[0])).toHaveLength(4);
+		});
+
+		it('preserves array holes, null prototypes and accessors without running application getters', () => {
+			const get = () => { throw new Error('unexpected getter'); };
+			const detail = Object.create(null);
+			Object.defineProperty(detail, 'computed', { enumerable: true, get });
+			const list = new Array(3);
+			Object.defineProperty(list, '1', { enumerable: true, get });
+			list[2] = detail;
+			expect(sanitizeRowData(list)).toBe(list);
+			detail.constructor = 'reserved';
+			const filtered = sanitizeRowData(list);
+			expect(0 in filtered).toBe(false);
+			expect(Object.getOwnPropertyDescriptor(filtered, '1').get).toBe(get);
+			expect(Object.getPrototypeOf(filtered[2])).toBeNull();
+			expect(Object.getOwnPropertyDescriptor(filtered[2], 'computed').get).toBe(get);
+			expect(Object.hasOwn(filtered[2], 'constructor')).toBe(false);
+		});
+
+		it('keeps shared references, cycles and clean branches when filtering nested row metadata', () => {
+			const clean = { label: 'unchanged' }, detail = { label: 'detail' };
+			const row = { detail, other: [detail], clean };
+			detail.row = row;
+			expect(sanitizeRowData(row)).toBe(row);
+			detail.prototype = 'reserved';
+			const result = sanitizeRowData(row);
+			expect(result.clean).toBe(clean);
+			expect(result.detail).toBe(result.other[0]);
+			expect(result.detail.row).toBe(result);
+			expect(Object.hasOwn(result.detail, 'prototype')).toBe(false);
+			expect(detail.prototype).toBe('reserved');
+		});
+
+		it('handles deeply nested clean and filtered metadata without recursion limits', () => {
+			const root = {};
+			let leaf = root;
+			for (let i = 0; i < 12000; i++) leaf = leaf.next = {};
+			expect(sanitizeRowData(root)).toBe(root);
+			leaf.prototype = 'reserved';
+			let cleaned = sanitizeRowData(root);
+			for (let i = 0; i < 12000; i++) cleaned = cleaned.next;
+			expect(Object.hasOwn(cleaned, 'prototype')).toBe(false);
+		});
+
 		it('processes arrays element-by-element', () => {
 			const data = [
 				{ id: 'a' },

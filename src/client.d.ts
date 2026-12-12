@@ -258,8 +258,8 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	readonly phase: CurrentReadable<'initialized' | 'attaching' | 'attached' | 'detached' | 'failed'>;
 	/**
 	 * Explicitly attach the subscription; resolves once the server confirmed
-	 * it (`attached`), rejects when the attach fails. Holds an internal retain
-	 * so the stream stays attached with no UI subscriber, and the
+	 * it (`attached`). Rejects on failure or with `CANCELLED` when detached
+	 * while waiting. Holds a retain so the stream stays attached with no UI subscriber, and the
 	 * auto-reattach machinery re-attaches it across outages. The
 	 * "don't publish until fully attached" pattern: `await store.attach()`
 	 * before issuing the RPC that publishes - delivery is then guaranteed

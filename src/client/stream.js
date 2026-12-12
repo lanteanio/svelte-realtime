@@ -1287,7 +1287,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/** Validate array ingress without modifying the caller's snapshot. */
-	function _prepareRows(value) {
+	function _prepareRows(value, sanitized = false) {
+		if (!sanitized && (merge === 'crud' || merge === 'presence' || merge === 'cursor')) value = sanitizeRowData(value);
 		if (!Array.isArray(value)) return value;
 		if (merge !== 'set' && merge !== 'latest') {
 			const field = mergeKeyField(merge, key);
@@ -1345,6 +1346,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		let base = value;
 		let fresh = page;
 		if (merge !== 'set' && merge !== 'latest') {
+			page = sanitizeRowData(page);
 			const k = mergeKeyField(merge, key);
 			/** @type {Map<any, number>} key -> position in `fresh`, so a page that repeats a key keeps only its last row */
 			const pagePos = new Map();
@@ -1460,19 +1462,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _applyMergeFn(value, index, envelope, local = false, presenceDelta = null) {
 		const { event } = envelope;
-		// Defense-in-depth: strip prototype-pollution keys (`__proto__`,
-		// `constructor`, `prototype`) from envelope data at ingress for
-		// keyed merge strategies. The framework does not currently spread
-		// or `Object.assign` stored items, so the live exploit surface is
-		// host-app code that later iterates the array. The sanitizer is a
-		// no-op (zero allocation) when the danger keys are absent, which
-		// is every legitimate envelope.
+		// Keyed streams keep user-supplied rows in reactive state.
 		const data = (merge === 'crud' || merge === 'presence' || merge === 'cursor')
 			? sanitizeRowData(envelope.data)
 			: envelope.data;
 
 		if (event === 'refreshed') {
-			value = _prepareRows(data);
+			value = _prepareRows(data, true);
 			if (!local) _presenceSeeded.clear();
 			if (merge === 'crud' || merge === 'presence' || merge === 'cursor') {
 				_rebuildIndexFn(value, index);
@@ -1627,7 +1623,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					_presenceFieldOrder.clear();
 					_presenceSeeded.clear();
 				}
-				value = _prepareRows(data);
+				value = _prepareRows(data, true);
 				_rebuildIndexFn(value, index);
 				return { value, replaced: true, modified: true };
 			}
@@ -1660,7 +1656,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 			} else if (event === 'set') {
 				if (!local) _cursorOrder.clear();
-				value = _prepareRows(data);
+				value = _prepareRows(data, true);
 				_rebuildIndexFn(value, index);
 				return { value, replaced: true, modified: true };
 			}
@@ -1702,7 +1698,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			const isWhole = envelope.event === 'refreshed' || ((merge === 'presence' || merge === 'cursor') && envelope.event === 'set');
 			const sanitized = keyed ? sanitizeRowData(envelope.data) : envelope.data;
-			const data = isWhole ? _prepareRows(sanitized) : sanitized;
+			const data = isWhole ? _prepareRows(sanitized, true) : sanitized;
 			const change = { event: envelope.event, data };
 			const rowKey = keyed && !isWhole ? data?.[keyField] : undefined;
 			manual.owner = rollback;
@@ -3299,12 +3295,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (settled) return;
 					if (p === 'attached') {
 						settled = true;
-						microtask(un);
+						microtask(() => un());
 						resolve();
-					} else if (p === 'failed') {
+					} else if (p === 'detached' || p === 'failed') {
 						settled = true;
-						microtask(un);
-						reject(_error || new RpcError('STREAM_ERROR', `Stream '${path}' failed to attach`));
+						microtask(() => un());
+						if (p === 'detached') reject(new RpcError('CANCELLED', `Stream '${path}' detached during attach`));
+						else reject(_error || new RpcError('STREAM_ERROR', `Stream '${path}' failed to attach`));
 					}
 				});
 			});

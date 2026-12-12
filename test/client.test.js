@@ -4977,6 +4977,26 @@ describe('__stream() pagination', () => {
 		unsub();
 	});
 
+	it('keeps keyed snapshot and page rows sanitized without modifying the input', async () => {
+		const store = __stream('pag/nested', { merge: 'crud', key: 'id' });
+		const values = [];
+		const unsub = store.subscribe(value => values.push(value));
+		await flush();
+		const tags = [{ name: 'first', prototype: 'ignored' }];
+		simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, {
+			ok: true, data: [{ id: 1, tags }], topic: 'pag-nested', merge: 'crud', key: 'id', cursor: 'next', hasMore: true
+		});
+		expect(values.at(-1)).toEqual([{ id: 1, tags: [{ name: 'first' }] }]);
+		const more = store.loadMore();
+		simulateRpcResponse(sendQueuedFn.mock.calls[1][0].id, {
+			ok: true, data: [{ id: 2, tags }], hasMore: false
+		});
+		await more;
+		expect(values.at(-1)[1]).toEqual({ id: 2, tags: [{ name: 'first' }] });
+		expect(tags[0].prototype).toBe('ignored');
+		unsub();
+	});
+
 	it('loadMore returns false when no cursor or hasMore', async () => {
 		const store = __stream('pag/nocur', { merge: 'crud', key: 'id' });
 		const unsub = store.subscribe(() => {});
@@ -10879,6 +10899,20 @@ describe('stream .phase and attach()/detach()', () => {
 		await expect(p).resolves.toBeUndefined();
 		// Idempotent: an attached stream resolves immediately.
 		await expect(store.attach()).resolves.toBeUndefined();
+		store.detach();
+	});
+
+	it('settles every pending attach when detached and can attach again', async () => {
+		const store = __stream('phase/cancel', { merge: 'crud', key: 'id' });
+		const pending = Promise.allSettled([store.attach(), store.attach()]);
+		await flush();
+		store.detach();
+		expect((await pending).map(result => result.reason.code)).toEqual(['CANCELLED', 'CANCELLED']);
+		const retry = store.attach();
+		await flush();
+		const sent = sendQueuedFn.mock.calls.at(-1)[0];
+		simulateRpcResponse(sent.id, { ok: true, data: [], topic: 'phase-cancel', merge: 'crud', key: 'id' });
+		await expect(retry).resolves.toBeUndefined();
 		store.detach();
 	});
 
