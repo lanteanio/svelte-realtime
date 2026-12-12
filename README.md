@@ -2355,7 +2355,7 @@ Resolution order per call (JSON RPCs, binary RPCs, upload starts, and binary smo
 
 ### Global rate limiting with Redis
 
-Use the `beforeExecute` hook with the rate limit extension for global per-connection throttling. The JSON example below works with a standalone `createMessage` hook. To share its policy with binary smooth commands, pass the hook as `realtime({ message: createMessage(options) })` and export both `open` and `message` from that call. Generated smooth views use JSON by default. For the fixed hook configuration, pass `binaryCommands: true` to `smooth(...)`. Custom hooks using `handleRpc` use JSON. See [the smooth upgrade notes](docs/0.6-upgrade.md#collaborative-state).
+Use the `beforeExecute` hook with the rate limit extension for global per-connection throttling. The JSON example below works with a standalone `createMessage` hook. To share its policy with binary smooth commands, pass the hook as `realtime({ message: createMessage(options) })` and export both `open` and `message` from that call. Generated smooth views use JSON by default. For the fixed hook configuration, pass `binaryCommands: true` to `smooth(...)`. Pass the original context through any `open` wrapper. Generated clients use JSON when the adapter lacks binding support, the mounted hook is unknown, or a custom hook dispatches through `handleRpc`. See [the smooth upgrade notes](docs/0.6-upgrade.md#collaborative-state).
 
 ```js
 import { realtime, createMessage, LiveError } from 'svelte-realtime/server';

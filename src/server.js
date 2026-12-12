@@ -89,7 +89,7 @@ import { _getIdentityKey, _getAuthenticatedId, _isIdentityValue, _resetUnusableI
 export { getIdentityKey } from './server/identity.js';
 import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
-import { installPush, pushHooks, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
+import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
@@ -147,7 +147,7 @@ export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterSto
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
-import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy } from './server/dispatch.js';
+import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
 installDispatch({ isLazyResolved: _isLazyResolved, isHmrReloading: _isHmrReloading, trackStreamSub: _trackStreamSub, rollbackStreamSubscribe: _rollbackStreamSubscribe, streamReleaseGeneration: _streamReleaseGeneration, registerStaleWatch: _registerStaleWatch, registerInvalidationWatch: _registerInvalidationWatch, resolveRegistryEntry: _resolveRegistryEntry, resolveGuard: _resolveGuard, hasModuleGuard: (/** @type {string} */ path) => guards.has(path) && guards.get(path) !== _noModuleGuard, resolveAllLazy: _resolveAllLazy, runWithMiddleware: _runWithMiddleware, hasMiddleware: () => _globalMiddleware.length > 0, validate: _validate, callTopicFn: _callTopicFn, applyInitTransform: _applyInitTransform });
 export { _resetUploadAutoDiscovery };
@@ -6044,9 +6044,12 @@ export function realtime(config) {
 	}
 	/** @param {any} ws @param {any} ctx */
 	function open(ws, ctx) {
-		const result = pushHooks.open(ws, ctx);
-		_bindIngressRpcPolicy(ws, ctx?.platform, messageHook);
-		return result;
+		if (!_openPushConnection(ws, ctx)) return;
+		// Only the adapter knows which hook receives this socket's messages.
+		// A detached or wrapped open may have a completely different receiver.
+		let mounted;
+		try { mounted = ctx.message; } catch { /* Missing attestation leaves JSON available. */ }
+		_bindIngressRpcPolicy(ws, ctx.platform, mounted);
 	}
 	const hooks = {
 		open,
@@ -6108,6 +6111,8 @@ export function realtime(config) {
 		const policy = deliveryPolicy;
 		hooks.open = (ws, ctx) => { if (guardDeliveryAuthorization(ws, ctx?.platform, policy, true)) return open(ws, ctx); };
 		hooks.message = (ws, ctx) => { if (guardDeliveryAuthorization(ws, ctx?.platform, policy, false)) return messageHook(ws, ctx); };
+		_registerFixedMessageAlias(hooks.message, messageHook,
+			(ws, platform) => guardDeliveryAuthorization(ws, platform, policy, false));
 		hooks.unsubscribe = (ws, topic, ctx) => { guardDeliveryAuthorization(ws, ctx?.platform, policy, false); return unsubscribe(ws, topic, ctx); };
 		hooks.close = (ws, ctx) => { guardDeliveryAuthorization(ws, ctx?.platform, policy, false); return pushHooks.close(ws, ctx); };
 	}

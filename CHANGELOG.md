@@ -59,6 +59,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Binary Smooth commands use the message hook identified by the adapter at open. Generated clients stay on JSON when the hook or binding support cannot be verified. Custom binary-only clients need a capable adapter and an intact open context.
 - Smooth and multiplayer guards classify ordinary refusals as `UNAUTHENTICATED` or `FORBIDDEN`. Interest resets also clear pending centers and departures.
 - The in-memory idempotency store keeps the last tenth of global and tenant capacity available to eligible callers. Guest connections can still retry cached keys but cannot allocate reserved slots.
 - Empty RPC paths and reply IDs return `INVALID_REQUEST` for JSON, binary and batched calls. Volatile calls still omit the reply ID.

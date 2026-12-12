@@ -355,8 +355,9 @@ const _protocolSignaled = new WeakSet();
 const _protocolAdvertisement = new WeakMap();
 
 /**
- * @typedef {{ options: object, transform: ((p: any) => any) | null }} IngressRpcPolicy
+ * @typedef {{ options: object, transform: ((p: any) => any) | null, guard?: (ws: any, platform: any) => boolean }} IngressRpcPolicy
  */
+/** @type {IngressRpcPolicy} */
 const _defaultMessagePolicy = { options: Object.freeze({}), transform: null };
 /** @type {WeakMap<Function, IngressRpcPolicy>} */
 const _messagePolicies = new WeakMap();
@@ -388,6 +389,20 @@ let _rpcLaneEpoch = 0;
 /** Invalidate recorded connection lanes when the dev hooks platform is replaced. */
 export function _invalidateRpcLanes() {
 	_rpcLaneEpoch++;
+}
+
+/**
+ * Internal delivery wrappers preserve the mounted hook's fixed RPC policy.
+ * Recheck each wrapper in order before any binary work, including fast paths.
+ * @param {Function} wrapper
+ * @param {Function} target
+ * @param {(ws: any, platform: any) => boolean} guard
+ */
+export function _registerFixedMessageAlias(wrapper, target, guard) {
+	const policy = target === message ? _defaultMessagePolicy : _messagePolicies.get(target);
+	if (!policy) return;
+	const inner = policy.guard;
+	_messagePolicies.set(wrapper, { ...policy, guard: inner ? (ws, p) => guard(ws, p) && inner(ws, p) : guard });
 }
 
 /**
@@ -949,6 +964,10 @@ export function _executeIngressRpc(ws, platform, path, args, accepts, data) {
 	) return 'connection';
 	const policy = lane.policy;
 	if (!policy) return 'options';
+	if (policy.guard) {
+		try { if (!policy.guard(ws, platform)) return 'connection'; }
+		catch { return 'connection'; }
+	}
 	const maxEnvelopeDepth = /** @type {any} */ (policy.options).maxEnvelopeDepth || _DEFAULT_MAX_ENVELOPE_DEPTH;
 	if (exceedsEnvelopeDepth(args, maxEnvelopeDepth, 2)) return 'depth';
 	if (lane.binding && !policy.transform) {
@@ -1933,7 +1952,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		return { id, ..._contextFailure(path, requestId, err, options) };
 	}
 	if (accepts && _ingressData.has(msg)) _ingressData.set(ctx, _ingressData.get(msg));
-	if (_smoothSyncHandlers.has(fn)) _smoothSyncOrders.set(ctx, syncOrder || ++_smoothSequence);
+	const smoothVersion = _smoothSyncHandlers.get(fn);
+	if (smoothVersion) _smoothSyncOrders.set(ctx, syncOrder || ++_smoothSequence);
 	_startCall(ctx, conn, route.ticks === 0 ? -1 : arrived + route.ticks);
 	/** @type {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: (() => boolean) & { publicAttached?: boolean } }} */
 	const _subscribedRef = { topic: null };
@@ -2036,14 +2056,15 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		_recordRpcMetrics(path, (_result && _result.ok === false) ? (_result.code || 'UNKNOWN') : '', _metricsStart, ws);
 		_assertRegistrationRevision(registrationRevision);
 		if (!isVolatile) {
-			if (_result.ok === true && _smoothSyncHandlers.has(fn) && _matchesIngressRpcPolicy(ws, options)) {
+			const commandIngress = smoothVersion && _result.ok === true && _matchesIngressRpcPolicy(ws, options) && smoothVersion(args);
+			if (commandIngress) {
 				const handler = _smoothCommands.get(fn);
 				const lane = _rpcLanes.get(ws);
 				if (handler && lane && _result.data && !platform.smooth && !lane.policy?.transform &&
 					!options.beforeExecute && !options.onError) {
 					lane.binding = { handler, revision: registrationRevision, ws, user: ctx.user, key: _result.data.you, tenantId: null };
 				}
-				_result.data = { ..._result.data, commandIngress: _smoothSyncHandlers.get(fn)?.(args) ?? 1 };
+				_result.data = { ..._result.data, commandIngress };
 			}
 			_bindResponseFence(ctx, _result, requestId);
 		}

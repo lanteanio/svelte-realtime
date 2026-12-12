@@ -19,6 +19,7 @@ const lossy = installLossyWebSocket();
 const { createTestServer } = await import('svelte-adapter-uws/testing');
 const { connect } = await import('svelte-adapter-uws/client');
 const { createCrdtChannel } = await import('svelte-adapter-uws/plugins/crdt/channel');
+const codec = await import('svelte-adapter-uws/plugins/crdt');
 const replica = await import('svelte-adapter-uws/plugins/crdt/replica');
 const { live, realtime, __register, _prepareHmr, _resetCrdt } = await import('../src/server.js');
 const { __rpc, status } = await import('../src/client.js');
@@ -231,7 +232,8 @@ describe('document authority byte budgets', () => {
 		} finally { doc.destroy(); }
 	});
 
-	it('binds before the lazy update handler has ever run and fits raw bytes under the frame cap', async () => {
+	it('updates a lazy document across reconnect using negotiated bytes or ordinary JSON', async () => {
+		const binary = codec.features?.ingressBind === true;
 		const base = declare({}, true);
 		const binding = frame => frame.type === 'ingress-bind' && frame.target?.path === base + '/__doc/update';
 		const bound = new Set();
@@ -244,17 +246,19 @@ describe('document authority byte budgets', () => {
 			deliver();
 		};
 		const { view } = await mount(base, 0, true);
-		await until(() => bound.size === 1, 'the document update binding');
+		if (binary) await until(() => bound.size === 1, 'the document update binding');
 		const peer = await writer(base);
 		const shared = await mount(base, 0, true);
 		view.destroy();
-		const value = 'x'.repeat(660);
+		// The binary case exercises raw bytes beyond the JSON budget. On an
+		// adapter without binding support, use a legitimate JSON-sized edit.
+		const value = 'x'.repeat(binary ? 660 : 80);
 		shared.view.set('value', value);
-		await until(() => peer.updates.length === 1, 'the JSON subscriber to receive the binary edit');
+		await until(() => peer.updates.length === 1, 'the JSON subscriber to receive the edit');
 		conn.simulateOffline();
 		await until(() => !shared.view.synced, 'disconnect');
 		conn.resumeOnline();
-		await until(() => bound.size === 2 && shared.view.synced, 'the shared document to rebind');
+		await until(() => bound.size === (binary ? 2 : 0) && shared.view.synced, 'the shared document to rebind');
 		shared.view.set('second', value);
 		await until(() => peer.updates.length === 2, 'the next edit after reconnect');
 		const copy = new Y.Doc();
@@ -265,7 +269,13 @@ describe('document authority byte budgets', () => {
 			}
 			expect(copy.getMap('root').toJSON()).toEqual({ value, second: value });
 		} finally { copy.destroy(); }
-		expect(lossy.link.sent.some(frame => frame.rpc === base + '/__doc/update')).toBe(false);
+		const writes = lossy.link.sent.filter(frame => frame.rpc === base + '/__doc/update');
+		if (!binary) {
+			expect(writes).toHaveLength(2);
+			expect(bound.size).toBe(0);
+			return;
+		}
+		expect(writes).toHaveLength(0);
 		const ids = () => new Set(lossy.link.sent.filter(binding).map(frame => frame.id));
 		expect(ids().size).toBe(1);
 		shared.view.destroy();

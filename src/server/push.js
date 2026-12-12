@@ -227,6 +227,97 @@ const _liveConfigurePush = function configurePush(config) {
 };
 
 /**
+ * Open returns false when strict subscription admission closed the socket.
+ * Keep the public push hook void and bind ingress only for admitted sockets.
+ * @param {any} ws
+ * @param {{ platform: any }} ctx
+ */
+export function _openPushConnection(ws, ctx) {
+	if (!ctx || !ctx.platform) {
+		throw new Error('[svelte-realtime] pushHooks.open: missing platform on hook context');
+	}
+	if (!_armWireSubscribe(ctx.platform, ws, true)) return false;
+	// Declare the connection's RPC admission slot before any call reads it.
+	// A socket at open is new, so it never inherits a record.
+	_openRpcConnection(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined, ws, true);
+	const platform = ctx.platform;
+
+	// Resolve and validate every identity before changing either registry. A
+	// failed session or tenant lookup must not replace a working user route.
+	const userId = _getPushIdentify()(ws);
+	const sessionId = _getPushSessionIdentify()(ws);
+	if (userId != null && userId !== '') {
+		const reason = _validIdReason(userId, 'userId');
+		if (reason !== null) {
+			throw new Error('[svelte-realtime] pushHooks.open: ' + reason + '. identify(ws) must return a non-empty userId string that is safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for anonymous connections.');
+		}
+	}
+	if (sessionId != null && sessionId !== '') {
+		const reason = _validIdReason(sessionId, 'sessionId');
+		if (reason !== null) {
+			throw new Error('[svelte-realtime] pushHooks.open: ' + reason + '. sessionIdentify(ws) must return a non-empty sessionId string that is safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for connections without a session.');
+		}
+	}
+	if (!userId && !sessionId) return true;
+	const tenantId = _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
+
+	// Anonymous connections may still register a session below.
+	if (userId != null && userId !== '') {
+		if (!_pushRegistry.has(userId) && _pushRegistry.size >= state.maxPushRegistry) {
+			if (!_pushRegistryWarnFired) {
+				_pushRegistryWarnFired = true;
+				console.warn(
+					"[svelte-realtime] push registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
+					"; new userIds will not be registered for `live.push({ userId })` until existing entries clear.\n" +
+					"  This usually indicates push registrations are not being released on disconnect.\n" +
+					"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream identify(ws) is stable per-user.\n" +
+					"  See: https://svti.me/push-registry"
+				);
+			}
+		} else {
+			const previous = _pushRegistry.get(userId);
+			if (previous && previous.ws !== ws) {
+				if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('userId');
+				if (_wsToPushUserId.get(previous.ws) === userId) {
+					_wsToPushUserId.delete(previous.ws);
+				}
+			}
+			_pushRegistry.set(userId, { ws, platform, tenantId });
+			_wsToPushUserId.set(ws, userId);
+		}
+	}
+
+	// sessionId registration (independent of userId). Resume-aware by the same
+	// last-write-wins lifecycle: a session reconnecting with the same id re-runs
+	// open and the entry flips to the live socket.
+	if (sessionId != null && sessionId !== '') {
+		if (!_pushSessionRegistry.has(sessionId) && _pushSessionRegistry.size >= state.maxPushRegistry) {
+			if (!_pushSessionRegistryWarnFired) {
+				_pushSessionRegistryWarnFired = true;
+				console.warn(
+					"[svelte-realtime] push session registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
+					"; new sessionIds will not be registered for `live.push({ sessionId })` until existing entries clear.\n" +
+					"  This usually indicates push registrations are not being released on disconnect.\n" +
+					"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream sessionIdentify(ws) is stable per-session.\n" +
+					"  See: https://svti.me/push-registry"
+				);
+			}
+		} else {
+			const previous = _pushSessionRegistry.get(sessionId);
+			if (previous && previous.ws !== ws) {
+				if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('sessionId');
+				if (_wsToPushSessionId.get(previous.ws) === sessionId) {
+					_wsToPushSessionId.delete(previous.ws);
+				}
+			}
+			_pushSessionRegistry.set(sessionId, { ws, platform, tenantId, userId: userId || null });
+			_wsToPushSessionId.set(ws, sessionId);
+		}
+	}
+	return true;
+}
+
+/**
  * Hook functions to wire from `hooks.ws.js` so `live.push({ userId })` can
  * route to the right WebSocket. `open` registers the connection in the
  * push registry; `close` deregisters it.
@@ -254,87 +345,7 @@ export const pushHooks = {
 	 * @param {{ platform: any }} ctx
 	 */
 	open(ws, ctx) {
-		if (!ctx || !ctx.platform) {
-			throw new Error('[svelte-realtime] pushHooks.open: missing platform on hook context');
-		}
-		if (!_armWireSubscribe(ctx.platform, ws, true)) return;
-		// Declare the connection's RPC admission slot before any call reads it.
-		// A socket at open is new, so it never inherits a record.
-		_openRpcConnection(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined, ws, true);
-		const platform = ctx.platform;
-
-		// Resolve and validate every identity before changing either registry. A
-		// failed session or tenant lookup must not replace a working user route.
-		const userId = _getPushIdentify()(ws);
-		const sessionId = _getPushSessionIdentify()(ws);
-		if (userId != null && userId !== '') {
-			const reason = _validIdReason(userId, 'userId');
-			if (reason !== null) {
-				throw new Error('[svelte-realtime] pushHooks.open: ' + reason + '. identify(ws) must return a non-empty userId string that is safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for anonymous connections.');
-			}
-		}
-		if (sessionId != null && sessionId !== '') {
-			const reason = _validIdReason(sessionId, 'sessionId');
-			if (reason !== null) {
-				throw new Error('[svelte-realtime] pushHooks.open: ' + reason + '. sessionIdentify(ws) must return a non-empty sessionId string that is safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for connections without a session.');
-			}
-		}
-		if (!userId && !sessionId) return;
-		const tenantId = _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
-
-		// Anonymous connections may still register a session below.
-		if (userId != null && userId !== '') {
-			if (!_pushRegistry.has(userId) && _pushRegistry.size >= state.maxPushRegistry) {
-				if (!_pushRegistryWarnFired) {
-					_pushRegistryWarnFired = true;
-					console.warn(
-						"[svelte-realtime] push registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
-						"; new userIds will not be registered for `live.push({ userId })` until existing entries clear.\n" +
-						"  This usually indicates push registrations are not being released on disconnect.\n" +
-						"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream identify(ws) is stable per-user.\n" +
-						"  See: https://svti.me/push-registry"
-					);
-				}
-			} else {
-				const previous = _pushRegistry.get(userId);
-				if (previous && previous.ws !== ws) {
-					if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('userId');
-					if (_wsToPushUserId.get(previous.ws) === userId) {
-						_wsToPushUserId.delete(previous.ws);
-					}
-				}
-				_pushRegistry.set(userId, { ws, platform, tenantId });
-				_wsToPushUserId.set(ws, userId);
-			}
-		}
-
-		// sessionId registration (independent of userId). Resume-aware by the same
-		// last-write-wins lifecycle: a session reconnecting with the same id re-runs
-		// open and the entry flips to the live socket.
-		if (sessionId != null && sessionId !== '') {
-			if (!_pushSessionRegistry.has(sessionId) && _pushSessionRegistry.size >= state.maxPushRegistry) {
-				if (!_pushSessionRegistryWarnFired) {
-					_pushSessionRegistryWarnFired = true;
-					console.warn(
-						"[svelte-realtime] push session registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
-						"; new sessionIds will not be registered for `live.push({ sessionId })` until existing entries clear.\n" +
-						"  This usually indicates push registrations are not being released on disconnect.\n" +
-						"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream sessionIdentify(ws) is stable per-session.\n" +
-						"  See: https://svti.me/push-registry"
-					);
-				}
-			} else {
-				const previous = _pushSessionRegistry.get(sessionId);
-				if (previous && previous.ws !== ws) {
-					if (_isTenancyEnabled() && previous.tenantId !== tenantId) _warnCrossTenantPushCollision('sessionId');
-					if (_wsToPushSessionId.get(previous.ws) === sessionId) {
-						_wsToPushSessionId.delete(previous.ws);
-					}
-				}
-				_pushSessionRegistry.set(sessionId, { ws, platform, tenantId, userId: userId || null });
-				_wsToPushSessionId.set(ws, sessionId);
-			}
-		}
+		_openPushConnection(ws, ctx);
 	},
 	/**
 	 * Adapter close hook. Drains both the per-userId push registry AND

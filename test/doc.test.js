@@ -414,7 +414,7 @@ describe('live.doc update path', () => {
 		const beforeExecute = vi.fn(async () => {});
 		const hooks = realtime({ message: createMessage({ beforeExecute }) });
 		expect(ingress.bind(ws, target, platform)).toBe(false);
-		hooks.open(ws, { platform });
+		hooks.open(ws, { platform, message: hooks.message });
 		expect(ingress.bind(ws, target, platform)).toBe(true);
 		expect(ingress.bind(ws, { ...target, room: [] }, platform)).toBe(false);
 		expect(ingress.bind(ws, { ...target, path: name + '/board/__doc/sync' }, platform)).toBe(false);

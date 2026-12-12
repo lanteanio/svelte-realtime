@@ -6818,7 +6818,8 @@ export interface ShutdownDrainResult {
  * `upgrade` is present only when the caller passed one in the config.
  */
 export interface RealtimeHooks {
-	open(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform }): void;
+	/** Pass the adapter's original context through wrappers so binary commands can verify the mounted hook. */
+	open(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform; readonly message?: unknown }): void;
 	close(ws: WebSocket<RegisteredUser>, ctx: { platform: Platform; subscriptions?: Set<string> | string[]; code?: number; leave?: boolean }): void;
 	message(ws: WebSocket<RegisteredUser>, ctx: { data: ArrayBuffer; platform: Platform }): void;
 	/**

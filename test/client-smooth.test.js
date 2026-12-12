@@ -424,7 +424,11 @@ describe('SmoothEntity generated views and event delivery', () => {
 		}
 	});
 
-	it('routes generated commands and actions over a real socket and restarts ids on remount', async () => {
+	it.each([
+		['attested pull', false, { version: 2 }],
+		['v1 without attestation', true, true],
+		['v2 without attestation', true, { version: 2 }]
+	])('routes generated commands and actions across a socket remount (%s)', async (_, drop, binaryCommands) => {
 		const { createSmoothView } = await loadSmoothModule();
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const runtime = await import('svelte-adapter-uws/plugins/smooth');
@@ -433,9 +437,14 @@ describe('SmoothEntity generated views and event delivery', () => {
 		const client = await import('../src/client.js');
 		const api = await import('../src/server.js');
 		const applied = [], actions = [], receipts = [], bindings = [], frames = [];
-		const server = await createTestServer({ handler: { ...api.realtime(), upgrade: () => ({ id: 'alice' }) } });
+		const hooks = api.realtime();
+		const server = await createTestServer({ handler: {
+			...hooks, upgrade: () => ({ id: 'alice' }),
+			...(drop && { open(ws, { platform }) { hooks.open(ws, { platform }); } })
+		} });
+		const sent = vi.spyOn(WebSocket.prototype, 'send');
 		const wait = check => vi.waitFor(check, { timeout: 5000, interval: 10 });
-		const v2 = typeof adapter.CMD_OP_ACTION === 'number' && typeof runtime.CMD_OP_ACTION === 'number';
+		const v2 = !drop && typeof adapter.CMD_OP_ACTION === 'number' && typeof runtime.CMD_OP_ACTION === 'number';
 		let view, connection, stop;
 		try {
 			api._setSmoothRuntime(runtime);
@@ -466,7 +475,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 			const factory = generatedFactory(createSmoothView, adapter, client.status, client.__rpc, observed, client.__events);
 			const mount = async () => {
 				view = factory.smooth('arena', {
-					mode: 'pull', binaryCommands: { version: 2 }, cmdRate: 0,
+					...(!drop && { mode: 'pull' }), binaryCommands, cmdRate: 0,
 					initial: { x: 0, y: 0 }, apply: state => ({ ...state, x: state.x + 1 })
 				});
 				await wait(() => expect(view.self).toBeTruthy());
@@ -474,18 +483,18 @@ describe('SmoothEntity generated views and event delivery', () => {
 			};
 			await mount();
 			expect(view.command({ index: 1 })).toBe(1);
-			view.sample();
+			if (!drop) view.sample();
 			await wait(() => expect(applied).toEqual([1]));
 			if (v2) await wait(() => expect(receipts[0]?.id).toBe(1));
 			expect(view.command({ index: 2 })).toBe(2);
-			view.sample();
+			if (!drop) view.sample();
 			view.sendAction({ type: 'select' });
 			await wait(() => expect(applied).toEqual([1, 2]));
 			await wait(() => expect(actions).toEqual([{ room: 'arena', data: { type: 'select' } }]));
 			view.destroy();
 			await mount();
 			expect(view.command({ index: 3 })).toBe(1);
-			view.sample();
+			if (!drop) view.sample();
 			await wait(() => expect(applied).toEqual([1, 2, 3]));
 			if (v2) {
 				await wait(() => expect(receipts.map(r => r.id)).toEqual([1, 2, 1]));
@@ -495,7 +504,15 @@ describe('SmoothEntity generated views and event delivery', () => {
 				expect(frames[2][0]).toBe(adapter.CMD_OP_ACTION);
 				expect(frames[3][1] & adapter.CMD_FLAG_ABSOLUTE).toBeTruthy();
 			} else expect(frames).toEqual([]);
+			if (drop) {
+				const commands = sent.mock.calls.map(([payload]) => payload)
+					.filter(payload => typeof payload === 'string').map(payload => JSON.parse(payload))
+					.filter(frame => frame.rpc === 'board/shape/__smooth/command');
+				expect(commands.flatMap(frame => frame.args[1].map(item => item.cmd.index))).toEqual([1, 2, 3]);
+				expect(receipts).toEqual([]);
+			}
 		} finally {
+			sent.mockRestore();
 			view?.destroy();
 			stop?.();
 			connection?.close();

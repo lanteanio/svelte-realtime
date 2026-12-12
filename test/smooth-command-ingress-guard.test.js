@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockContractPlatform, mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
 describe('binary smooth command ingress security and diagnostics', () => {
-	let api, lifecycle, runtime, events, unsink, ingressRoute, v2, serial = 0;
+	let api, lifecycle, runtime, events, unsink, ingressRoute, bind, v2, serial = 0;
 
 	beforeEach(async () => {
 		vi.resetModules();
@@ -16,6 +16,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		ingressRoute = null;
 		api._setSmoothRuntime({
 			SMOOTH_TOPIC_PREFIX: '__smooth:',
+			features: { ingressBind: true },
 			SMOOTH_COMMAND_CAPABILITY: 'smooth.command:1',
 			decodeSmoothCommandBatch: (x) => x,
 			SMOOTH_COMMAND_V2_CAP: 'smooth.command:2',
@@ -23,7 +24,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 			smoothCommandV2IngressCodec: options => options,
 			registerIngress(cap, spec) {
 				if (cap === 'smooth.command:2') v2 = spec;
-				else ingressRoute = spec.route;
+				else { ingressRoute = spec.route; bind = spec.bind; }
 			},
 			createSmoothWireCodec: () => ({ encode: (v) => v, decode: (v) => v }),
 			createSmoothAuthority: ({ initial, apply }) => {
@@ -98,7 +99,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		if (moduleGuard) api.__registerGuard(shape.id, moduleGuard);
 		const ws = mockWs({ id: 'alice' });
 		const platform = mockPlatform();
-		api.realtime({ message: hook }).open(ws, { platform });
+		api.realtime({ message: hook }).open(ws, { platform, message: hook });
 		const room = extra.dynamic ? ['board'] : [];
 		const reply = await sendJsonRpc(ws, platform, shape.syncPath, room, hook);
 		expect(reply).toMatchObject({ ok: true, data: { commandIngress: 1 } });
@@ -125,7 +126,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 	it('keeps the newer synchronisation when the first lazy registry load completes last', async () => {
 		const ws = mockWs({ id: 'alice' });
 		const platform = mockPlatform();
-		api.realtime({ message: api.message }).open(ws, { platform });
+		api.realtime({ message: api.message }).open(ws, { platform, message: api.message });
 		const shape = api.live.smooth({ topic: 'lazy-board', initial: {}, apply: state => state });
 		const path = 'lazy/shape/__smooth/sync';
 		let release;
@@ -144,7 +145,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 	it('gates every v2 operation by the bound view and the exact operation handler', async () => {
 		const ws = mockWs({ id: 'alice' });
 		const platform = mockPlatform();
-		api.realtime({ message: api.message }).open(ws, { platform });
+		api.realtime({ message: api.message }).open(ws, { platform, message: api.message });
 		const shape = registerSmooth({ dynamic: false });
 		const view = crypto.randomUUID();
 		const target = { path: shape.cmdPath, room: [], binding: crypto.randomUUID(), view };
@@ -310,7 +311,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		api.__register('status/check', api.live(() => 'ok'));
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'alice' });
-		hooks.open(ws, { platform });
+		hooks.open(ws, { platform, message: hooks.message });
 		expect(await sendJsonRpc(ws, platform, 'status/check', [], other)).toMatchObject({ ok: true, data: 'ok' });
 		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], hooks.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 1 } }], platform);
@@ -331,7 +332,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 
 		const configured = mockWs({ id: 'configured' });
 		const hooks = api.realtime({ message: hook });
-		hooks.open(configured, { platform });
+		hooks.open(configured, { platform, message: hooks.message });
 		expect(await sendJsonRpc(configured, platform, shape.syncPath, ['r1'], hooks.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 	});
 
@@ -345,7 +346,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		first.processId = 'running-dev-server';
 		globalThis.__uws_dev_platform = first;
 		const oldSocket = mockWs({ id: 'alice' });
-		old.open(oldSocket, { platform: first });
+		old.open(oldSocket, { platform: first, message: old.message });
 		expect(await sendJsonRpc(oldSocket, first, shape.syncPath, ['r1'], old.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 
 		const next = mockPlatform();
@@ -356,7 +357,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		expect(oldSeen).toEqual([shape.syncPath]);
 
 		const fresh = mockWs({ id: 'alice' });
-		replacement.open(fresh, { platform: next });
+		replacement.open(fresh, { platform: next, message: replacement.message });
 		expect(await sendJsonRpc(fresh, next, shape.syncPath, ['r1'], replacement.message)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 		ingressRoute(fresh, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 2 } }], next);
 		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 2 }]));
@@ -369,7 +370,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'u1' });
 
-		api.realtime({ message: api.message }).open(ws, { platform });
+		api.realtime({ message: api.message }).open(ws, { platform, message: api.message });
 		expect(await sendJsonRpc(ws, platform, dyn.syncPath, ['r1'])).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 		expect(await sendJsonRpc(ws, platform, stat.syncPath, [])).toMatchObject({ ok: true });
 
@@ -407,7 +408,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		expect(refusals('connection')[0].attributes.refused).toBe(1);
 
 		// Open the fixed lane before testing refusal accounting.
-		api.realtime({ message: api.message }).open(ws, { platform });
+		api.realtime({ message: api.message }).open(ws, { platform, message: api.message });
 		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'])).toMatchObject({ ok: true });
 		for (let i = 0; i < 100; i++) ingressRoute(ws, { path: 'probe/plain', room: [] }, [], platform);
 		for (let i = 0; i < 50; i++) ingressRoute(ws, { path: shape.cmdPath, room: ['r1', 'extra'] }, [], platform);
@@ -447,7 +448,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		const p1 = Object.create(base1);
 
 		const ws = mockWs({ id: 'u1' });
-		api.realtime({ message: oldHook }).open(ws, { platform: p1 });
+		api.realtime({ message: oldHook }).open(ws, { platform: p1, message: oldHook });
 		oldHook(ws, { data: toArrayBuffer({ rpc: shape.syncPath, id: 'st1', args: ['r1'] }), platform: p1 });
 		await vi.waitFor(() => expect(base1.sent.find((f) => f.event === 'st1')).toBeDefined());
 		expect(oldSeen).toEqual([shape.syncPath]);
@@ -487,6 +488,8 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		expect(() => api.handleRpc(ws2, toArrayBuffer({ rpc: shape.syncPath, id: 'n3', args: ['r1'] }), null)).not.toThrow();
 		expect(() => api.handleRpc(ws2, toArrayBuffer({ rpc: shape.syncPath, id: 'n4', args: ['r1'] }), throwingProxy)).not.toThrow();
 		expect(() => ingressRoute(ws2, { path: shape.cmdPath, room: ['r1'] }, [{ id: 2, cmd: { dx: 2 } }], throwingProxy)).not.toThrow();
+		expect(shape.applied).toEqual([]);
+		expect(refusals('connection')).toHaveLength(1);
 		api.realtime({ authorizeWireSubscribe: true });
 	});
 
@@ -510,7 +513,7 @@ describe('binary smooth command ingress security and diagnostics', () => {
 
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'u1' });
-		api.realtime({ message: hook }).open(ws, { platform });
+		api.realtime({ message: hook }).open(ws, { platform, message: hook });
 		expect(await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], hook)).toMatchObject({ ok: true, data: { commandIngress: 1 } });
 		expect(await sendJsonRpc(ws, platform, 'z0/shape/__smooth/sync', [], hook)).toMatchObject({ ok: true });
 		guardCalls.length = 0;
@@ -529,5 +532,86 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		ingressRoute(ws, { path: 'z0/shape/__smooth/command' }, [{ id: 3, cmd: { dx: 7 } }], platform);
 		ingressRoute(ws, { path: 'z0/shape/__smooth/command', room: [] }, [{ id: 4, cmd: { dx: 8 } }], platform);
 		await vi.waitFor(() => expect(zeroApplied).toEqual([{ dx: 7 }, { dx: 8 }]));
+	});
+
+	it.each(['missing', 'detached', 'wrapper', 'getter'])('keeps unattested %s open on JSON for both schemas', async kind => {
+		const shape = registerSmooth(), rt = api.realtime(), platform = mockPlatform(), ws = mockWs({ id: kind });
+		const ctx = { platform };
+		if (kind === 'wrapper') Object.setPrototypeOf(ctx, { message: (peer, msg) => rt.message(peer, msg) });
+		if (kind === 'getter') Object.defineProperty(ctx, 'message', { get() { throw Error('unavailable'); } });
+		if (kind === 'detached') {
+			const { open } = rt;
+			open(ws, ctx);
+		} else rt.open(ws, ctx);
+		const view = crypto.randomUUID();
+		const offer = { __smoothView: view, commandIngress: 2 };
+		const target = { path: shape.cmdPath, room: ['r1'], view, binding: crypto.randomUUID() };
+		for (const metadata of [{ __smoothView: view }, offer]) {
+			const reply = await sendJsonRpc(ws, platform, shape.syncPath, ['r1', metadata]);
+			expect(reply.ok).toBe(true);
+			expect(reply.data).not.toHaveProperty('commandIngress');
+		}
+		expect(bind(ws, target, platform)).toBe(false);
+		expect(v2.bind(ws, target, platform)).toBe(false);
+		ingressRoute(ws, target, [{ id: 1, cmd: { dx: 1 } }], platform);
+		v2.onBatch(ws, target, { entries: [{ id: 2, input: { dx: 2 } }] }, platform);
+		expect(refusals('options')).toHaveLength(1);
+		await sendJsonRpc(ws, platform, shape.cmdPath, ['r1', [{ id: 3, cmd: { dx: 3 } }], offer]);
+		expect(shape.applied).toEqual([{ dx: 3 }]);
+	});
+
+	it('honors an attested delivery wrapper and rechecks it before synchronous enqueue', async () => {
+		const platform = mockContractPlatform(), ws = mockWs({ id: 'alice' });
+		ws.end = vi.fn();
+		const shape = registerSmooth();
+		const hooks = api.realtime({ authorizeDelivery: () => true });
+		hooks.open(ws, { platform, message: hooks.message });
+		const reply = await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], hooks.message);
+		expect(reply.data.commandIngress).toBe(1);
+		const target = { path: shape.cmdPath, room: ['r1'] };
+		ingressRoute(ws, target, [{ id: 1, cmd: { dx: 1 } }], platform);
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+		api.realtime({ authorizeDelivery: () => true }).init({ platform });
+		ingressRoute(ws, target, [{ id: 2, cmd: { dx: 2 } }], platform);
+		expect(ws.end).toHaveBeenCalledWith(1011, 'Delivery authorization unavailable');
+		expect(shape.applied).toEqual([{ dx: 1 }]);
+		expect(refusals('connection')).toHaveLength(1);
+	});
+
+	it('uses the attested custom hook inside delivery authorization even with a separate open', async () => {
+		const paths = [];
+		const custom = api.createMessage({ beforeExecute(_ws, path) { paths.push(path); } });
+		const rt = api.realtime({ message: custom, authorizeDelivery: () => true });
+		const { open } = api.realtime();
+		const platform = mockContractPlatform(), ws = mockWs({ id: 'alice' });
+		const shape = registerSmooth();
+		open(ws, Object.create({ platform, message: rt.message }));
+		const reply = await sendJsonRpc(ws, platform, shape.syncPath, ['r1'], rt.message);
+		expect(reply.data.commandIngress).toBe(1);
+		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 4 } }], platform);
+		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 4 }]));
+		expect(paths).toEqual([shape.syncPath, shape.cmdPath]);
+	});
+
+	it('honors delivery admission before a command when only the message hook wraps delivery', () => {
+		const rt = api.realtime({ authorizeDelivery: () => true });
+		const platform = mockPlatform(), ws = mockWs({ id: 'alice' });
+		const shape = registerSmooth();
+		ws.end = vi.fn();
+		api.realtime().open(ws, { platform, message: rt.message });
+		ingressRoute(ws, { path: shape.cmdPath, room: ['r1'] }, [{ id: 1, cmd: { dx: 4 } }], platform);
+		expect(ws.end).toHaveBeenCalledWith(1011, 'Delivery authorization unavailable');
+		expect(shape.applied).toEqual([]);
+		expect(refusals('connection')).toHaveLength(1);
+	});
+
+	it('refuses to bind a socket rejected by strict wire subscription admission', () => {
+		const platform = mockPlatform(), ws = mockWs({ id: 'alice' });
+		delete platform.authorizeWireSubscribe;
+		ws.end = vi.fn();
+		const rt = api.realtime({ authorizeWireSubscribe: true });
+		rt.open(ws, { platform, message: rt.message });
+		expect(ws.end).toHaveBeenCalledWith(1011, expect.any(String));
+		expect(bind(ws, { path: registerSmooth().cmdPath, room: ['r1'] }, platform)).toBe(false);
 	});
 });

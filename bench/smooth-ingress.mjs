@@ -59,7 +59,7 @@ async function measure() {
 			const get = ws.getUserData;
 			ws.getUserData = () => { reads++; return get(); };
 			const message = mode === 'hook' ? api.createMessage({ beforeExecute() { hooks++; } }) : api.message;
-			api.realtime({ message }).open(ws, { platform });
+			api.realtime({ message }).open(ws, { platform, message });
 			const room = dynamic ? [mode] : [];
 			message(ws, { data: new TextEncoder().encode(JSON.stringify({ rpc: sync, args: room, id: 'sync' })).buffer, platform });
 			await setImmediate();

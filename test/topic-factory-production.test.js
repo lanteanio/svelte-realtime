@@ -178,6 +178,7 @@ describe('topic factory production refusal, once-per-declaration reporting, and 
 	it('refuses invalid topic factories across channel, room, multiplayer, doc, and smooth with a surface-agnostic message', async () => {
 		api._setSmoothRuntime({
 			SMOOTH_TOPIC_PREFIX: '__smooth:',
+			features: { ingressBind: true },
 			SMOOTH_COMMAND_CAPABILITY: 'smooth.command:1',
 			decodeSmoothCommandBatch: (x) => x,
 			registerIngress() {},

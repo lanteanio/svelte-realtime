@@ -159,11 +159,16 @@ function _refuseCommandFrame(reason) {
  */
 function _registerSmoothIngress(rt) {
 	if (_ingressRouteRegistered || !rt) return;
-	if (typeof rt.registerIngress !== 'function' ||
+	if (rt.features?.ingressBind !== true || typeof rt.registerIngress !== 'function' ||
 		typeof rt.decodeSmoothCommandBatch !== 'function' ||
 		typeof rt.SMOOTH_COMMAND_CAPABILITY !== 'string') return;
 	_ingressRouteRegistered = true;
 	rt.registerIngress(rt.SMOOTH_COMMAND_CAPABILITY, {
+		bind(ws, target, platform) {
+			// Keep v1 target/arity diagnostics at dispatch, including lazy routes.
+			const room = Array.isArray(target?.room) ? target.room : [];
+			return _acceptsIngressRpcBinding(ws, platform, [...room, null]);
+		},
 		decode: (payload, schemaVersion) => rt.decodeSmoothCommandBatch(payload, schemaVersion),
 		route: (ws, target, batch, platform) => _routeSmoothIngress(ws, target, batch, platform, 'command')
 	});
@@ -6266,6 +6271,7 @@ export const _smoothRegister = function smooth(config) {
 	_smoothCenterArity.set(smoothExport.__smoothCenter, argCount);
 	if (onAction) _smoothActionArity.set(smoothExport.__smoothAction, argCount);
 	_registerSmoothSyncHandler(smoothExport.__smoothSync, args => {
+		if (!_ingressRouteRegistered) return 0;
 		const offer = args[argCount];
 		return _smoothV2 && offer?.commandIngress === 2 && _validView(offer.__smoothView) ? 2 : 1;
 	}, guard ? undefined : {
