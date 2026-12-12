@@ -3,7 +3,7 @@ import { workerData } from 'node:worker_threads';
 import { now as runtimeNow, microtask } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
-import { _canRelayCoalesced } from './bus.js';
+import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
@@ -322,6 +322,8 @@ export function _getCtxHelpers(platform) {
 		let pendingBatch = null;
 		const _hasBatched = hasPlatformCapability(platform, 'publishBatched');
 		const _hasBatch = hasPlatformCapability(platform, 'batch');
+		const _hasSendCoalesced = hasPlatformCapability(platform, 'sendCoalesced');
+		const _hasNativeRelay = hasPlatformCapability(platform, 'relayCoalesced');
 		const _flushBatch = () => {
 			const batch = pendingBatch;
 			pendingBatch = null;
@@ -421,13 +423,14 @@ export function _getCtxHelpers(platform) {
 			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if (pendingBatch !== null) _flushBatch();
 			const shouldRelay = finalOptions?.relay !== false;
-			const canRelay = shouldRelay && _canRelayCoalesced(platform);
+			const canRelay = shouldRelay && _canRelayCoalesced(platform, _hasNativeRelay);
+			const hasLocal = (c.ws.size ?? c.ws.length) > 0;
 			// Send through ordinary fan-out once. A custom bus may wrap
 			// publish without wrapping publishBatched.
-			if (shouldRelay && !canRelay) {
+			if ((shouldRelay && !canRelay) || (hasLocal && !_hasSendCoalesced)) {
 				return _publishApplicationEvent(platform, topic, event, wireData, finalOptions, logical);
 			}
-			if ((c.ws.size ?? c.ws.length) === 0) {
+			if (!hasLocal) {
 				if (canRelay && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
 				const res = logical !== undefined
 					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
@@ -461,7 +464,7 @@ export function _getCtxHelpers(platform) {
 			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
 			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
 			let c;
-			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
+			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
 				const res = _plainPublish(topic, event, data, finalOptions, first);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
@@ -486,7 +489,7 @@ export function _getCtxHelpers(platform) {
 			if (_topicStaleWatch.size > 0) _resetStaleTimer(topic);
 			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
 			let c;
-			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (platform.relayCoalesced ? _resolveCoalesce(topic) : null));
+			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
 				const res = _plainPublishScoped(topic, event, data, finalOptions, logical);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
@@ -611,7 +614,7 @@ export function _getCtxHelpers(platform) {
 				}
 				if (hasStale) _resetStaleTimer(wireTopic);
 				if (hasSilent) _observeSilentTopicPublish(wireTopic);
-				const c = hasCoalesce ? (_topicCoalesce.get(wireTopic) || (platform.relayCoalesced ? _resolveCoalesce(wireTopic) : null)) : null;
+				const c = hasCoalesce ? (_topicCoalesce.get(wireTopic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(wireTopic) : null)) : null;
 				let coalesceKey;
 				if (c) {
 					try {
@@ -646,12 +649,13 @@ export function _getCtxHelpers(platform) {
 				if (c) {
 					flushPlain();
 					const shouldRelay = entryOptions?.relay !== false;
-					const canRelay = shouldRelay && _canRelayCoalesced(platform);
-					if (shouldRelay && !canRelay) {
+					const canRelay = shouldRelay && _canRelayCoalesced(platform, _hasNativeRelay);
+					const hasLocal = (c.ws.size ?? c.ws.length) > 0;
+					if ((shouldRelay && !canRelay) || (hasLocal && !_hasSendCoalesced)) {
 						_publishApplicationEvent(platform, wireTopic, event, wireData, entryOptions, logicals?.[i]);
 						continue;
 					}
-					if ((c.ws.size ?? c.ws.length) === 0) {
+					if (!hasLocal) {
 						if (canRelay && platform.relayCoalesced(wireTopic, event, wireData, coalesceKey) !== false) {
 							if (hasInval) _afterPublish(wireTopic, event, undefined);
 							continue;

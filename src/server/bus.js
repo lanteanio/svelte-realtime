@@ -4,10 +4,16 @@ import { state } from './state.js';
 
 export const COALESCED_RELAY_AVAILABLE = Symbol();
 
-/** @param {{ relayCoalesced?: Function }} platform */
-export function _canRelayCoalesced(platform) {
+/**
+ * An alternate worker can omit native relay while a dynamically installed bus
+ * supplies its own relay. Only the bus shim can opt into that second path.
+ * @param {{ relayCoalesced?: Function }} platform
+ * @param {boolean} native
+ */
+export function _canRelayCoalesced(platform, native) {
+	if (!native && !state.bus) return false;
 	const relay = platform.relayCoalesced;
-	return typeof relay === 'function' && /** @type {any} */ (relay)[COALESCED_RELAY_AVAILABLE]?.() !== false;
+	return typeof relay === 'function' && (/** @type {any} */ (relay)[COALESCED_RELAY_AVAILABLE]?.() ?? native);
 }
 
 /**

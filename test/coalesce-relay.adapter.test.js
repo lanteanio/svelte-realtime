@@ -12,6 +12,7 @@ import {
 	_resetReplayRouting
 } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
+import { mockPlatformContractWithout } from './helpers/mock-platform.js';
 
 let seq = 0;
 
@@ -51,7 +52,7 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		}
 	};
 
-	async function startTwoWorkers({ tenant, workerBTopics = [], nativeRelay = true, nativePublish = true } = {}) {
+	async function startTwoWorkers({ tenant, workerBTopics = [], omitted, exposed = false, nativePublish = true } = {}) {
 		let workerA;
 		let workerB;
 		const forwardedFromA = [];
@@ -68,14 +69,18 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 			timers.push(setTimeout(() => workerA?.platform.__relayReceive(frame), 0));
 		};
 
-		const hooks = realtime(tenant ? { tenant } : {});
+		// A partial worker may still expose a method outside its declared surface.
+		const hooks = realtime({
+			tenant,
+			platformContract: omitted ? mockPlatformContractWithout(omitted) : undefined
+		});
 		workerA = await createTestServer({
 			...(nativePublish ? { __onPublish: relayFromA } : {}),
 			handler: {
 				...hooks,
-				...(nativeRelay ? {} : {
+				...(!omitted || exposed ? {} : {
 					init(ctx) {
-						delete ctx.platform.relayCoalesced;
+						delete ctx.platform[omitted];
 						return hooks.init(ctx);
 					}
 				}),
@@ -202,16 +207,21 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		}
 	);
 
-	it.each([
-		['publish', false], ['batch', false], ['publishBatched', false],
-		['publish', true], ['batch', true], ['publishBatched', true]
-	])('falls back to ordinary fan-out across both workers (%s, bus=%s)', async (method, withBus) => {
+	it.each(['publish', 'batch', 'publishBatched'].flatMap(method => [
+		[method, false, 'relayCoalesced', false],
+		[method, true, 'relayCoalesced', false],
+		[method, false, 'relayCoalesced', true],
+		[method, true, 'relayCoalesced', true],
+		[method, false, 'sendCoalesced', false],
+		[method, true, 'sendCoalesced', false],
+		[method, false, 'sendCoalesced', true]
+	]))('falls back to ordinary fan-out across both workers (%s, bus=%s, omitted=%s, exposed=%s)', async (method, withBus, omitted, exposed) => {
 		const topic = 'fallback-quotes-' + ++seq;
 		const streamRoute = topic + '/stream';
 		const writeRoute = topic + '/write';
 		const { workerA, workerB, forwardedFromA } = await startTwoWorkers({
 			workerBTopics: [topic],
-			nativeRelay: false,
+			omitted, exposed,
 			nativePublish: !withBus
 		});
 		const busPublishes = [];
@@ -228,7 +238,8 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 				};
 			}
 		});
-		const sendCoalesced = vi.spyOn(workerA.platform, 'sendCoalesced');
+		const sendCoalesced = workerA.platform.sendCoalesced && vi.spyOn(workerA.platform, 'sendCoalesced');
+		const excluded = exposed && (omitted === 'sendCoalesced' ? sendCoalesced : vi.spyOn(workerA.platform, omitted));
 		__register(streamRoute, live.public(live.stream(topic, () => null, {
 			merge: 'set',
 			coalesceBy: item => item.symbol,
@@ -249,14 +260,16 @@ describe('two-worker coalesced relay against real adapter relayCoalesced', () =>
 		await waitFor(() => delivered(clientB).length > 0, 'fallback relay frame');
 		expect(delivered(clientA).map(frame => frame.data)).toEqual([{ price: 215 }]);
 		expect(delivered(clientB).map(frame => frame.data)).toEqual([{ price: 215 }]);
-		expect(sendCoalesced).not.toHaveBeenCalled();
+		if (sendCoalesced) expect(sendCoalesced).not.toHaveBeenCalled();
 		expect(busPublishes).toEqual(withBus ? [topic] : []);
 		const forwarded = forwardedFromA.length;
 
 		await rpcCall(clientA, writeRoute, [{ symbol: 'AAPL', price: 216 }, false]);
-		await waitFor(() => delivered(clientA).length === 2, 'local coalesced frame');
+		await waitFor(() => delivered(clientA).length === 2, 'local-only frame');
 		expect(delivered(clientA)[1].data).toEqual({ price: 216 });
-		expect(sendCoalesced).toHaveBeenCalledOnce();
+		if (omitted !== 'sendCoalesced') expect(sendCoalesced).toHaveBeenCalledOnce();
+		if (excluded) expect(excluded).not.toHaveBeenCalled();
+		expect(busPublishes).toEqual(withBus ? [topic] : []);
 		expect(forwardedFromA).toHaveLength(forwarded);
 		expect(delivered(clientB)).toHaveLength(1);
 	});

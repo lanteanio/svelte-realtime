@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { _clearCron, _resetLifecycle, onShutdown, realtime, setBus } from '../src/server.js';
 import { _enterInFlight, _exitInFlight } from '../src/server/lifecycle.js';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockContractPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 
 const wrap = (platform) => platform;
@@ -17,7 +17,7 @@ it('rearms teardown when cached hooks initialize a replacement Vite platform', a
 	const bus = { wrap, activate: vi.fn(), deactivate: vi.fn() };
 	const hooks = realtime({ bus });
 	for (const i of [1, 2]) {
-		const ctx = { platform: mockPlatform() };
+		const ctx = { platform: mockContractPlatform() };
 		vi.stubGlobal('__uws_dev_platform', ctx.platform);
 		await hooks.init(ctx);
 		await hooks.shutdown(ctx);
@@ -29,8 +29,8 @@ it('rearms teardown when cached hooks initialize a replacement Vite platform', a
 
 it('does not stop a shared subscriber when an older platform finishes draining', async () => {
 	const bus = { wrap, activate: vi.fn(), deactivate: vi.fn() };
-	const first = { platform: mockPlatform() };
-	const second = { platform: mockPlatform() };
+	const first = { platform: mockContractPlatform() };
+	const second = { platform: mockContractPlatform() };
 	vi.stubGlobal('__uws_dev_platform', first.platform);
 	const old = realtime({ bus });
 	await old.init(first);
@@ -50,8 +50,8 @@ it('cleans up a timed-out init on late shutdown without draining the replacement
 	const pending = Promise.withResolvers();
 	const bus = { wrap, activate: () => pending.promise, deactivate: vi.fn() };
 	const newer = { wrap, activate: vi.fn(), deactivate: vi.fn() };
-	const first = { platform: mockPlatform() };
-	const second = { platform: mockPlatform() };
+	const first = { platform: mockContractPlatform() };
+	const second = { platform: mockContractPlatform() };
 	vi.stubGlobal('__uws_dev_platform', first.platform);
 	const old = realtime({ bus });
 	const init = old.init(first);
@@ -70,8 +70,8 @@ it('cleans up a timed-out init on late shutdown without draining the replacement
 it('ignores a stale activation failure after the same bus has moved to another platform', async () => {
 	const pending = Promise.withResolvers();
 	const bus = { wrap, activate: vi.fn().mockReturnValueOnce(pending.promise), deactivate: vi.fn() };
-	const first = { platform: mockPlatform() };
-	const second = { platform: mockPlatform() };
+	const first = { platform: mockContractPlatform() };
+	const second = { platform: mockContractPlatform() };
 	vi.stubGlobal('__uws_dev_platform', first.platform);
 	const old = realtime({ bus });
 	const init = old.init(first);
@@ -90,7 +90,7 @@ it('waits for the subscriber on the adapter platform and leaves health enrollmen
 	const ready = Promise.withResolvers();
 	const bus = { wrap, activate: vi.fn(() => ready.promise), hooks: { open: vi.fn() } };
 	const hooks = realtime({ bus });
-	const ctx = { platform: mockPlatform() };
+	const ctx = { platform: mockContractPlatform() };
 	const started = vi.fn();
 	const init = hooks.init(ctx).then(started);
 	expect(bus.activate).toHaveBeenCalledWith(ctx.platform);
@@ -107,14 +107,14 @@ it('waits for the subscriber on the adapter platform and leaves health enrollmen
 });
 
 it.each([null, { wrap }, { wrap, activate: false }])('keeps synchronous startup without an activation method (%j)', (bus) => {
-	expect(realtime({ bus }).init({ platform: mockPlatform() })).toBeUndefined();
+	expect(realtime({ bus }).init({ platform: mockContractPlatform() })).toBeUndefined();
 });
 
 it('leaves subscriber ownership with manual setBus wiring', async () => {
 	const bus = { wrap, activate: vi.fn(), deactivate: vi.fn() };
 	setBus(bus);
 	const hooks = realtime();
-	const ctx = { platform: mockPlatform() };
+	const ctx = { platform: mockContractPlatform() };
 	expect(hooks.init(ctx)).toBeUndefined();
 	await hooks.shutdown(ctx);
 	expect(bus.activate).not.toHaveBeenCalled();
@@ -125,7 +125,7 @@ it('reports failed activation and cancels retries even if no shutdown follows', 
 	const failure = new Error('Redis unavailable');
 	const bus = { wrap, activate: vi.fn().mockRejectedValue(failure), deactivate: vi.fn() };
 	const hooks = realtime({ bus });
-	const ctx = { platform: mockPlatform() };
+	const ctx = { platform: mockContractPlatform() };
 	await expect(hooks.init(ctx)).rejects.toBe(failure);
 	expect(bus.deactivate).toHaveBeenCalledOnce();
 	await hooks.shutdown(ctx);
@@ -136,7 +136,7 @@ it('keeps the bus live through the drain and awaits its teardown once', async ()
 	const stopped = Promise.withResolvers();
 	const bus = { wrap, activate: vi.fn(), deactivate: vi.fn(() => stopped.promise) };
 	const hooks = realtime({ bus });
-	const ctx = { platform: mockPlatform() };
+	const ctx = { platform: mockContractPlatform() };
 	await hooks.init(ctx);
 	const done = vi.fn();
 	onShutdown(done);
