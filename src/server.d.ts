@@ -3275,16 +3275,19 @@ export namespace live {
 	 * ```js
 	 * export const board = live.room({
 	 *   topic: (ctx, boardId) => 'board:' + boardId,
+	 *   topicArgs: 1,
 	 *   init: async (ctx, boardId) => db.boards.get(boardId),
 	 *   presence: (ctx) => ({ name: ctx.user.name }),
 	 *   cursors: true,
 	 *   actions: {
-	 *     addCard: async (ctx, title) => { ... }
+	 *     addCard: async (ctx, boardId, title) => { ... }
 	 *   }
 	 * });
 	 * ```
 	 */
-	function room(config: RoomConfig): RoomExport;
+	function room<Topic extends RoomConfig['topic'], Actions extends RoomActions>(
+		config: RoomConfig & { topic: Topic; actions?: Actions }
+	): RoomExport & RoomHandlers<Topic, Actions>;
 
 	/**
 	 * Bundle the collaborative surfaces (live cursors and presence) into one
@@ -3306,7 +3309,9 @@ export namespace live {
 	 * });
 	 * ```
 	 */
-	function multiplayer(config: MultiplayerConfig): MultiplayerExport;
+	function multiplayer<Topic extends MultiplayerConfig['topic'], Actions extends RoomActions>(
+		config: MultiplayerConfig & { topic: Topic; actions?: Actions }
+	): MultiplayerExport & RoomHandlers<Topic, Actions>;
 
 	/**
 	 * Declare a topic of smoothed (predicted / reconciled) entities. The app
@@ -3868,6 +3873,38 @@ export interface EnumeratedRoom {
 	/** The `meta(args)` card captured when the room opened (undefined without `meta`). */
 	meta: any;
 }
+
+type RoomActions = NonNullable<RoomConfig['actions']>;
+
+/** Preserve the topic and async action wrappers for generated client types. */
+type RoomHandlers<Topic, Actions extends RoomActions> = {
+	__topicFn: Topic;
+	__actions?: { [K in keyof Actions]: (...args: Parameters<Actions[K]>) => Promise<Awaited<ReturnType<Actions[K]>>> };
+};
+
+/** @internal The data loader and onJoin may accept extra arguments after the room identifiers. */
+export type RoomClientArgs<R extends RoomExport, Data extends boolean = false> =
+	R['__topicFn'] extends (ctx: any, ...args: infer Args) => unknown
+		? Data extends true ? [...Args, ...any[]] : Args
+		: any[];
+
+// Consume one handler parameter per required room identifier, even when
+// optional or defaulted. Keep a rest parameter for the remaining payload.
+type RoomActionArgs<Ids extends unknown[], Args extends unknown[]> =
+	Args extends [] ? Ids :
+	Ids extends [infer Id, ...infer More]
+		? '0' extends keyof Args
+			? Args extends [(infer Arg)?, ...infer Rest]
+				? [unknown extends Arg ? Id : Arg, ...RoomActionArgs<More, Rest>]
+				: never
+			: [Id, ...RoomActionArgs<More, Args>]
+		: Args;
+
+/** @internal Room actions already receive the room arguments before the payload. */
+export type RoomClientAction<R extends RoomExport, Name extends string> =
+	NonNullable<R['__actions']>[Name] extends (ctx: any, ...args: infer Args) => infer Result
+		? (...args: RoomActionArgs<RoomClientArgs<R>, Args>) => Result
+		: (...args: any[]) => Promise<any>;
 
 /**
  * Return type of `live.room()`.

@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Generated room and multiplayer clients expose the streams and actions you declare. TypeScript checks action arguments and results for rooms defined in TypeScript. You can call a declared `presence` stream directly without a non-null assertion.
 - Active streams now report `reconnecting` as soon as their connection drops. They retain the last data while waiting for the resubscribe response.
 - Development builds warn once when the first argument of `LiveError(code, message)` looks like a message or a non-string value. Neither argument is logged.
 - Wire `createMetrics()` from the Prometheus extension into `live.metrics()` under strict TypeScript. Gauge labels now match the strings Realtime supplies.

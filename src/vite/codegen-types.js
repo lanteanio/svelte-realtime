@@ -5,13 +5,59 @@ import { _readCached } from './source-cache.js';
 import { _findLiveFiles } from './codegen-registry.js';
 import { _warnUnsafeExports } from './scanner.js';
 import { _extractFunctionSignature, _extractFunctionSignatureFor, _extractErrorCodes, _isDynamicExport, _extractStreamReturnType, _extractDynamicFactoryParams } from './extract-types.js';
-import { _extractAggregateWindows, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
+import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
 import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE } from './patterns.js';
 
 // The `.load()` SSR-degradation options, shared across every generated stream
 // kind so the documented `fallback` / `onError` stay typed in one place
 // (mirrors the internal `__directCall` options type in server.d.ts).
 const LOAD_OPTS = "{ args?: any[]; user?: import('svelte-realtime/server').RegisteredUser; fallback?: any; onError?: (err: any) => void }";
+
+/**
+ * Use the same member selection as the client stubs. Type queries preserve
+ * module-local payload types without loading server code in the browser.
+ * @param {string} name
+ * @param {string | null} module
+ * @param {ReturnType<typeof _extractRoomInfo> | ReturnType<typeof _extractMultiplayerInfo>} info
+ */
+function roomDeclaration(name, module, info) {
+	const room = module && `typeof import(${JSON.stringify(module)}).${name}`;
+	const args = room ? `import('svelte-realtime/server').RoomClientArgs<${room}>` : 'any[]';
+	const dataArgs = room ? `import('svelte-realtime/server').RoomClientArgs<${room}, true>` : 'any[]';
+	const stream = `(...args: ${args}) => StreamStore<any>`;
+	const rpc = "ReturnType<typeof import('svelte-realtime/client').__rpc>";
+	const members = [`data: (...args: ${dataArgs}) => StreamStore<any>`];
+	if (info.hasPresence) members.push(`presence: ${stream}`);
+	if (info.hasCursors) members.push(`cursors: ${stream}`);
+	if (info.hasOwner) members.push(`owner: ${stream}`);
+	if ('isEnumerable' in info) {
+		if (info.isEnumerable) members.push("rooms: () => import('svelte-realtime/rooms').RoomsList");
+	} else {
+		const fields = info.typing || info.hasLocks || info.selections;
+		members.push("status: import('svelte-realtime/client').CurrentReadable<string>", `move: ${rpc}`, `reportViewport: ${rpc}`);
+		if (fields) members.push(`_setField: ${rpc}`);
+		if (info.reactions) members.push(`reactions: ${stream}`, `_emitReaction: ${rpc}`);
+		else members.push('reactions: any[]');
+		// __mpFields supplies empty views and no-op methods even without a roster.
+		members.push('typing: any[]', 'locks: Record<string, any>', 'selections: Record<string, any>');
+		for (const method of ['setTyping', 'acquireLock', 'releaseLock', 'setSelection', 'react']) {
+			members.push(`${method}: (...args: any[]) => void`);
+		}
+		if (info.hasPresence || info.hasCursors || fields || info.reactions || info.hasOwner) {
+			members.push("identify: (key: import('svelte-realtime/multiplayer').LocalKey) => void",
+				"room: (...args: any[]) => import('svelte-realtime/multiplayer').MultiplayerRoom",
+				"watch: (...args: any[]) => import('svelte-realtime/multiplayer').MultiplayerView");
+		}
+	}
+	for (const action of info.actions) {
+		// Keep the RPC helpers without adding back the catch-all call signature.
+		const signature = room
+			? `import('svelte-realtime/server').RoomClientAction<${room}, ${JSON.stringify(action)}> & Omit<${rpc}, never>`
+			: rpc;
+		members.push(`${action}: ${signature}`);
+	}
+	return `  export const ${name}: {\n    ${members.join(';\n    ')};\n  };`;
+}
 
 /**
  * Generate and write type declarations for all $live/ modules.
@@ -356,35 +402,15 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			}
 		}
 
-		// Detect live.multiplayer() exports - the room namespace plus the
-		// connection-status view and the cursor methods. Runs before the room
-		// branch and claims the name so the room branch skips it.
-		MULTIPLAYER_EXPORT_RE.lastIndex = 0;
-		while ((match = MULTIPLAYER_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
+		// Multiplayer and plain room namespaces share streams and scoped actions.
+		for (const [pattern, extract] of /** @type {const} */ ([[MULTIPLAYER_EXPORT_RE, _extractMultiplayerInfo], [ROOM_EXPORT_RE, _extractRoomInfo]])) {
+			pattern.lastIndex = 0;
+			while ((match = pattern.exec(scan)) !== null) {
+				const name = match[1];
+				if (handledNames.has(name)) continue;
+				handledNames.add(name);
 				needsStreamStore = true;
-				const mpInfo = _extractMultiplayerInfo(source, name);
-				// Mirrors the client stub's roster gate exactly (presence, cursors,
-				// any field surface, or owner), so identify()/room() are typed
-				// whenever they are generated.
-				const mpHasField = mpInfo.typing || mpInfo.hasLocks || mpInfo.selections || mpInfo.reactions;
-				const rosterMembers = (mpInfo.hasPresence || mpInfo.hasCursors || mpHasField || mpInfo.hasOwner)
-					? `, identify: (key: import('svelte-realtime/multiplayer').LocalKey) => void, room: (...args: any[]) => import('svelte-realtime/multiplayer').MultiplayerRoom, watch: (...args: any[]) => import('svelte-realtime/multiplayer').MultiplayerView`
-					: '';
-				exports.push(`  export const ${name}: { data: (...args: any[]) => StreamStore<any>, presence?: (...args: any[]) => StreamStore<any>, cursors?: (...args: any[]) => StreamStore<any>, owner?: (...args: any[]) => StreamStore<any>${mpInfo.reactions ? ', reactions: (...args: any[]) => StreamStore<any>' : ''}, status: import('svelte-realtime/client').CurrentReadable<string>, move: (...args: any[]) => void, reportViewport: (...args: any[]) => void${rosterMembers}, [action: string]: any };`);
-			}
-		}
-
-		// Detect live.room() exports
-		ROOM_EXPORT_RE.lastIndex = 0;
-		while ((match = ROOM_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				needsStreamStore = true;
-				exports.push(`  export const ${name}: { data: (...args: any[]) => StreamStore<any>, presence?: (...args: any[]) => StreamStore<any>, cursors?: (...args: any[]) => StreamStore<any>, owner?: (...args: any[]) => StreamStore<any>, [action: string]: (...args: any[]) => Promise<any> | ((...args: any[]) => StreamStore<any>) };`);
+				exports.push(roomDeclaration(name, isTS ? './' + rel + '.js' : null, extract(source, name)));
 			}
 		}
 
