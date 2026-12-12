@@ -9,7 +9,6 @@ import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chromium, expect as baseExpect } from '@playwright/test';
 import { waitForFixture } from './server-ready.mjs';
 import { matchKnown, RELOAD, SPLIT } from './known-failures.mjs';
 import { parseViteMajor } from './matrix.mjs';
@@ -57,6 +56,7 @@ const requireFixture = createRequire(path.join(fixture, 'package.json'));
 const installedVite = requireFixture('vite/package.json').version;
 const installedViteMajor = parseViteMajor(installedVite);
 assert.ok(!probeSsr || installedViteMajor >= 6, '--ssr-optimize requires Vite 6 or newer; fixture installs Vite ' + installedVite);
+const { chromium, expect: baseExpect } = await import('@playwright/test');
 const { WebSocket } = requireFixture('ws');
 // npm scripts start Vite under the same spelling as the working directory.
 const vite = path.join(workdir, 'node_modules', 'vite', 'bin', 'vite.js');
@@ -244,7 +244,9 @@ async function freshRpc(name, accepts, args = []) {
 	let lastError;
 	while (Date.now() < deadline) {
 		try {
-			await connectSocket(origin);
+			// While an import is pending the adapter can answer HTTP 503.
+			// Only completed upgrades can receive a WebSocket close frame.
+			await connectSocket(origin, { probe: true });
 			// Sockets opened while hooks are absent can remain silent even
 			// after the next generation starts accepting new connections.
 			result = name === 'connection' ? await rpc(name, args, false, 2500) : await rpc(name, args);
