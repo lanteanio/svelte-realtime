@@ -4447,6 +4447,15 @@ export interface SmoothInterestConfig {
 	 */
 	cells?: boolean;
 	/**
+	 * Cells mode only. A server-owned room role, evaluated with the same identity
+	 * as getIdentityKey(ctx) and the resolved wire topic (including @t/<tenant>/).
+	 * Return true to receive the camera's cells without creating a player entity.
+	 * The predicate must be synchronous and consistent across workers. Update
+	 * the role, then resync or reconnect to promote or demote a participant.
+	 * Throwing or returning a non-boolean rejects sync with UNAVAILABLE.
+	 */
+	observer?: (identity: string, topic: string) => boolean;
+	/**
 	 * Server-side gate on reported area-of-interest centers (`view.reportCenter`).
 	 * On a server-authoritative game topic an ungated report is a radar cheat: a
 	 * modified client can center replication anywhere on the map. `'any'`

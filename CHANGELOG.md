@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Smooth cells can assign observers with interest.observer(identity, topic). Observers follow a camera without a player entity. Resync to promote or demote a participant. A failed role lookup rejects sync with UNAVAILABLE.
 - Smooth views can bundle commands at `cmdRate`, confirm relative input ids per binding, and send application actions through `sendAction` and `onAction`. Remounts start a fresh command sequence.
 - Smooth views support application state bytes with server `encodeBinary` and client `decodeBinary` for updates, cells and acknowledgements.
 - Topic factories can return a `live.topic` tagged template. Each substitution must be a string, a finite number or a boolean. See [topic factories](docs/0.6-upgrade.md#topic-factories).

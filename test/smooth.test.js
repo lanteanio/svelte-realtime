@@ -193,6 +193,12 @@ function declareShape(extra = {}) {
 }
 
 describe('live.smooth config validation', () => {
+	it('requires a function and cells mode for observer roles', () => {
+		const interest = { radius: 100, position: state => state, observer: () => true };
+		expect(() => declareShape({ interest })).toThrow('interest.observer');
+		expect(() => declareShape({ interest: { ...interest, cells: true, observer: true } })).toThrow('interest.observer');
+	});
+
 	it('refuses duplicate literal topics and restores their reservations after a failed reload', () => {
 		const config = { topic: 'literal-smooth-declaration', apply: (state) => state, initial: {} };
 		live.smooth(config);
@@ -251,6 +257,18 @@ describe('live.smooth sync', () => {
 		_setSmoothRuntime(null);
 		_resetTenantResolver();
 		vi.useRealTimers();
+	});
+
+	it('passes the tenant wire name to the observer predicate', async () => {
+		_setTenantResolver(u => u.org);
+		const observer = vi.fn((_id, topic) => topic === '@t/a/shape:r1');
+		const { name } = declareShape({ interest: { cells: true, radius: 100, position: state => state, observer } });
+		for (const org of ['a', 'b']) {
+			const ws = mockWs({ id: 'pat', org });
+			const result = await call(ws, wirePlatform(), name + '/shape/__smooth/sync', ['r1']);
+			expect(observer).toHaveBeenCalledWith('pat', '@t/' + org + '/shape:r1');
+			expect(result.data.states.map(e => e.key)).toEqual(org === 'a' ? [] : ['pat']);
+		}
 	});
 
 	it('isolates the smooth record and wire topic per tenant', async () => {
@@ -2275,6 +2293,199 @@ describe('live.smooth cross-node cells (cluster relay of cell topics)', () => {
 		await vi.advanceTimersByTimeAsync(1);
 		return platform.sent[before]?.data;
 	}
+
+	function declareRoleRoom(roles) {
+		const initial = vi.fn(key => key === 'global' ? {} : { x: 500, y: 0 });
+		const observer = vi.fn((key, topic) => roles.get(topic)?.has(key) === true);
+		const { name } = declareShape({ initial, interest: { cells: true, radius: 100, cell: 256, position: state => state, observer } });
+		return { name, rpc: name + '/shape/__smooth/', initial, observer };
+	}
+
+	it('keeps a positioned player at its own entity when role lookup stops working', async () => {
+		let fail = false;
+		const { name } = declareShape({ interest: {
+			cells: true, radius: 100, cell: 256, position: state => state, centerPolicy: 'own-entity',
+			observer() { if (fail) throw Error('lookup'); return false; }
+		} });
+		const platform = wirePlatform();
+		const ws = mockWs({ id: 'player' });
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		fail = true;
+		await call(ws, platform, name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
+		expect(ws.isSubscribed(CT('39,39'))).toBe(false);
+		expect(ws.isSubscribed(CT('0,0'))).toBe(true);
+		expect((await call(ws, platform, name + '/shape/__smooth/sync', ['r1'])).code).toBe('UNAVAILABLE');
+	});
+
+	it.each([async () => true, () => undefined, () => Promise.reject(Error('lookup'))])('refuses non-boolean role results before creating a player', async observer => {
+		const { name } = declareShape({ interest: { cells: true, radius: 100, position: state => state, observer } });
+		const ws = mockWs({ id: 'pat' });
+		expect((await call(ws, wirePlatform(), name + '/shape/__smooth/sync', ['r1'])).code).toBe('UNAVAILABLE');
+		expect(_smoothTopics.has('shape:r1')).toBe(false);
+	});
+
+	it('binds a camera to the current view without creating a player', async () => {
+		const room = declareRoleRoom(new Map([['shape:r1', new Set(['pat'])]]));
+		const platform = wirePlatform();
+		const ws = mockWs({ id: 'pat' });
+		const view = { __smoothView: '6272b072-8612-4c12-b2e6-f044b22dd234' };
+		await call(ws, platform, room.rpc + 'sync', ['r1', view]);
+		await call(ws, platform, room.rpc + 'center', ['r1', { x: 500, y: 0 }, view]);
+		expect(ws.isSubscribed(CT('1,0'))).toBe(true);
+		expect(_smoothTopics.get('shape:r1').authority.size).toBe(0);
+	});
+
+	it('keeps observers out of the roster and tick and promotes a participant on reconnect', async () => {
+		const watchers = new Set(['pat', 'lee']);
+		const room = declareRoleRoom(new Map([['shape:r1', watchers]]));
+		const platform = wirePlatform();
+		const pat = mockWs({ id: 'pat' });
+		const lee = mockWs({ id: 'lee' });
+		const sync = ws => call(ws, platform, room.rpc + 'sync', ['r1']);
+		const center = point => call(pat, platform, room.rpc + 'center', ['r1', point]);
+		await call(pat, platform, room.rpc + 'command', ['r1', [{ id: 1, cmd: {} }]]);
+		expect(_smoothTopics.has('shape:r1')).toBe(false);
+		expect((await sync(pat)).data).toMatchObject({ you: 'pat', ack: 0, states: [] });
+		await sync(lee);
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.timer).toBeNull();
+		expect(room.initial).not.toHaveBeenCalled();
+		expect(room.observer).toHaveBeenCalledWith('pat', 'shape:r1');
+		expect([...rec.cells.subs.get('pat').keys()]).toEqual(['all']);
+		const player = mockWs({ id: 'alex' });
+		const global = mockWs({ id: 'global' });
+		await sync(player);
+		await sync(global);
+		await center({ x: 500, y: 0 });
+		expect(pat.isSubscribed(CT('1,0'))).toBe(true);
+		expect((await sync(pat)).data.states.map(e => e.key)).toEqual(['alex', 'global']);
+		await center(null);
+		expect([...rec.cells.subs.get('pat').keys()]).toEqual(['all']);
+		expect(pat.isSubscribed(CT('1,0'))).toBe(false);
+		await vi.advanceTimersByTimeAsync(150);
+		expect(rec.authority.catalog().map(e => e.key)).toEqual(['alex', 'global']);
+		expect(rec.cells.entityCell.get('global')).toBe('all');
+		expect(rec.cells.entityCell.get('pat')).toBeUndefined();
+		close(player, { platform });
+		close(global, { platform });
+		expect(_smoothTopics.get('shape:r1')).toBe(rec);
+		close(pat, { platform });
+		expect(rec.registry.has('pat')).toBe(false);
+		expect(rec.cells.subs.has('pat')).toBe(false);
+		watchers.delete('pat');
+		const promoted = mockWs({ id: 'pat' });
+		expect((await sync(promoted)).data.states.map(e => e.key)).toEqual(['pat']);
+		close(promoted, { platform });
+		watchers.add('pat');
+		const demoted = mockWs({ id: 'pat' });
+		expect((await sync(demoted)).data.states).toEqual([]);
+		close(demoted, { platform });
+		close(lee, { platform });
+		expect(_smoothTopics.has('shape:r1')).toBe(false);
+	});
+
+	it('retires a player during a live role change and moves camera subscriptions to a replacement socket', async () => {
+		const watchers = new Set();
+		const room = declareRoleRoom(new Map([['shape:r1', watchers]]));
+		const platform = wirePlatform();
+		const first = mockWs({ id: 'pat' });
+		const next = mockWs({ id: 'pat' });
+		const sync = ws => call(ws, platform, room.rpc + 'sync', ['r1']);
+		const center = (ws, point) => call(ws, platform, room.rpc + 'center', ['r1', point]);
+		await sync(first);
+		await vi.advanceTimersByTimeAsync(150);
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.cells.entityCell.get('pat')).toBe('1,0');
+		watchers.add('pat');
+		expect((await sync(first)).data.states).toEqual([]);
+		expect(rec.authority.get('pat')).toBeUndefined();
+		expect(rec.cells.entityCell.get('pat')).toBeUndefined();
+		expect(platform.published.some(p => p.event === 'remove' && p.data.key === 'pat')).toBe(true);
+		expect(first.isSubscribed(CT('1,0'))).toBe(false);
+		await center(first, { x: 5000, y: 0 });
+		expect(first.isSubscribed(CT('19,0'))).toBe(true);
+		await sync(next);
+		expect(next.isSubscribed(CT('19,0'))).toBe(true);
+		expect(first.isSubscribed(CT('19,0'))).toBe(false);
+		expect(first.isSubscribed(CT('all'))).toBe(false);
+		await center(first, { x: -3000, y: 0 });
+		expect(rec.cells.centers.get('pat')).toEqual({ x: 5000, y: 0 });
+		watchers.delete('pat');
+		await call(first, platform, room.rpc + 'command', ['r1', [{ id: 1, cmd: {} }]]);
+		expect(rec.authority.size).toBe(0);
+		expect((await sync(next)).data.states.map(e => e.key)).toEqual(['pat']);
+		expect(rec.authority.get('pat').ws).toBe(next);
+		close(first, { platform });
+		expect(rec.registry.get('pat')).toBe(next);
+		expect(rec.authority.get('pat').ws).toBe(next);
+	});
+
+	it('honors owner-forwarded role changes for remote and native players before either socket closes', async () => {
+		const watchers = new Set();
+		const room = declareRoleRoom(new Map([['shape:r1', watchers]]));
+		const sc = scriptedSmoothCluster({ owner: true });
+		const platform = clusterPlatform(sc);
+		const pat = mockWs({ id: 'pat' });
+		await call(pat, platform, room.rpc + 'sync', ['r1']);
+		sc.emit.sync(WT, 'lee', 'B', 'player');
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.authority.size).toBe(2);
+		watchers.add('lee');
+		sc.emit.sync(WT, 'lee', 'C', 'observer');
+		expect(sc.calls.sendSyncReply.at(-1)[3].states.map(e => e.key)).toEqual(['pat']);
+		expect(rec.surrogates.size).toBe(0);
+		watchers.add('pat');
+		sc.emit.sync(WT, 'pat', 'B', 'camera');
+		expect(sc.calls.sendSyncReply.at(-1)[3]).toEqual({ ack: 0, states: [] });
+		expect(pat.isSubscribed(CT('1,0'))).toBe(false);
+		expect(pat.isSubscribed(CT('all'))).toBe(true);
+		watchers.delete('lee');
+		sc.emit.sync(WT, 'lee', 'C', 'promoted');
+		sc.emit.leave(WT, 'lee', 'B');
+		expect(rec.authority.get('lee').ws.originInstance).toBe('C');
+	});
+
+	it('answers remote observers without creating surrogates, including on forwarded commands', async () => {
+		const room = declareRoleRoom(new Map([['shape:r1', new Set(['pat', 'lee'])]]));
+		const sc = scriptedSmoothCluster({ owner: true });
+		const platform = clusterPlatform(sc);
+		const pat = mockWs({ id: 'pat' });
+		await call(pat, platform, room.rpc + 'sync', ['r1']);
+		sc.emit.sync(WT, 'lee', 'B', 'watch');
+		sc.emit.command(WT, 'lee', 'B', [{ id: 1, cmd: {} }]);
+		const rec = _smoothTopics.get('shape:r1');
+		expect(sc.calls.sendSyncReply[0][3]).toEqual({ ack: 0, states: [] });
+		expect(rec.surrogates.size).toBe(0);
+		expect(rec.authority.size).toBe(0);
+		expect(room.initial).not.toHaveBeenCalled();
+		sc.emit.sync(WT, 'alex', 'B', 'play');
+		expect(rec.authority.size).toBe(1);
+		sc.emit.leave(WT, 'alex', 'B');
+		expect(_smoothTopics.get('shape:r1')).toBe(rec);
+		await vi.advanceTimersByTimeAsync(150);
+		expect(_smoothTopics.get('shape:r1')).toBe(rec);
+		expect(rec.timer).toBeNull();
+		expect(sc.calls.releaseOwner).toContain(WT);
+		expect(pat.isSubscribed(CT('all'))).toBe(true);
+	});
+
+	it('lets an observer on a non-owner follow its camera and suppresses input forwarding', async () => {
+		const room = declareRoleRoom(new Map([['shape:r1', new Set(['pat'])]]));
+		const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
+		const platform = clusterPlatform(sc);
+		const ws = mockWs({ id: 'pat' });
+		const catalog = [{ key: 'near', state: { x: 500, y: 0 } }, { key: 'far', state: { x: 5000, y: 0 } }];
+		await nonOwnerSync(sc, platform, room.name, ws, catalog);
+		expect(ws.isSubscribed(CT('all'))).toBe(true);
+		expect(ws.isSubscribed(CT('1,0'))).toBe(false);
+		await call(ws, platform, room.rpc + 'center', ['r1', { x: 500, y: 0 }]);
+		expect(ws.isSubscribed(CT('1,0'))).toBe(true);
+		const joined = await nonOwnerSync(sc, platform, room.name, ws, catalog);
+		expect(joined.data.states.map(e => e.key)).toEqual(['near']);
+		await call(ws, platform, room.rpc + 'command', ['r1', [{ id: 1, cmd: {} }]]);
+		expect(sc.calls.relayCommand).toHaveLength(0);
+		expect(room.initial).not.toHaveBeenCalled();
+	});
 
 	it('the owner relays cell updates and transition removes with the shared broadcast seq', async () => {
 		const { name } = declareCells();

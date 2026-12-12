@@ -57,7 +57,7 @@ function declareCells(extra = {}) {
 		topicArgs: 1,
 		apply: (state, cmd) => ({ x: state.x + (cmd.dx || 0), y: state.y + (cmd.dy || 0) }),
 		initial: { x: 0, y: 0 },
-		interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }) },
+		interest: { cells: true, radius: 100, cell: 256, position: (s) => ({ x: s.x, y: s.y }), observer: extra.observer },
 		...extra
 	});
 	__register(name + '/shape/__smooth/sync', shape.__smoothSync, name);
@@ -231,6 +231,34 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		};
 		await until(() => frames(b).some(f => f.data.entries.some(e => e.key === 'two' && e.event === 'remove')));
 		expect([...assignments(b).keys()].find(id => assignments(b).get(id) === 'three')).toBeGreaterThan(entries[1].entityId);
+	});
+
+	it('replicates player movement to a live observer camera without replicating the observer', async () => {
+		const players = new Set();
+		const name = declareCells({ observer: key => !players.has(key) });
+		const player = await connectClient(server.wsUrl);
+		const camera = await connectClient(server.wsUrl);
+		clients.push(player, camera);
+		const sync = async client => {
+			const req = client.rpc(name + '/shape/__smooth/sync', ['r1']);
+			return (await until(() => client.reply(req))).data.data;
+		};
+		const first = await sync(player);
+		expect(first.states).toEqual([]);
+		players.add(first.you);
+		expect((await sync(player)).states.map(e => e.key)).toEqual([first.you]);
+		const cameraJoin = await sync(camera);
+		expect(cameraJoin.states.map(e => e.key)).toEqual([first.you]);
+		camera.rpc(name + '/shape/__smooth/center', ['r1', { x: 0, y: 0 }]);
+		camera.rpc(name + '/shape/__smooth/command', ['r1', [{ id: 1, cmd: { dx: 8 } }]]);
+		let seq = 0;
+		const cellTopic = CELL_TOPIC_PREFIX + 'arena:r1#0,0';
+		await until(() => {
+			player.rpc(name + '/shape/__smooth/command', ['r1', [{ id: ++seq, cmd: { dx: 1 } }]]);
+			return camera.cellUpdates(cellTopic, first.you).some(frame => frame.data.data.x > 0);
+		}, 3000, 40);
+		expect((await sync(player)).states.map(e => e.key)).toEqual([first.you]);
+		expect(player.cellUpdates(cellTopic, cameraJoin.you)).toEqual([]);
 	});
 
 	it('does not deliver a near-cell update to a peer whose reported view is far away', async () => {

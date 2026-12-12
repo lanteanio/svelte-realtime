@@ -264,6 +264,101 @@ it('delivers multi-exclude broadcasts to superseded tabs of other identities, pa
 	await Promise.all([sync1, sync2]);
 });
 
+describe('smooth observer placement against the installed adapter', () => {
+	const all = '__smoothcell:' + topic + '#all';
+	const near = '__smoothcell:' + topic + '#0,0';
+	const view = { __smoothView: '6272b072-8612-4c12-b2e6-f044b22dd234' };
+	const ctx = (client, id = 'pat') => ({ ws: client.native, platform: server.platform, user: { id } });
+	function observerRoom(observer) {
+		return live.smooth({
+			topic, tickMs: 16, initial: { x: 5, y: 5 }, apply: (_, cmd) => cmd,
+			interest: { cells: true, radius: 2, cell: 10, position: state => state, observer }
+		});
+	}
+
+	it.each(['standalone', 'cluster owner', 'demotion'])('preserves the current player when a replacement cannot subscribe (%s)', async mode => {
+		if (mode === 'cluster owner') {
+			const lease = async () => ({ epoch: '1', leaseMs: 10000 });
+			server.platform.smooth = { ownershipVersion: 1, acquireOwner: lease, renewOwner: lease, releaseOwner() {} };
+		}
+		let spectator = false;
+		const room = observerRoom(() => spectator);
+		const first = await connect(), next = await connect();
+		await room.__smoothSync(ctx(first), view);
+		spectator = mode === 'demotion';
+		const rec = _smoothTopics.get(topic);
+		const subscribe = server.platform.subscribe;
+		server.platform.subscribe = (ws, name) => {
+			// A player's spatial grant can still be in flight when #all fails.
+			if (ws === next.native && name === all) throw Error('cell refused');
+			return subscribe.call(server.platform, ws, name);
+		};
+		try {
+			const replacement = { __smoothView: '9fcc633a-66e2-40c1-bc17-c53bc050dd61' };
+			await expect(room.__smoothSync(ctx(next), replacement)).rejects.toThrow('cell refused');
+		} finally { server.platform.subscribe = subscribe; }
+		await rpc(next, pingPath);
+		expect(next.native.isSubscribed(near)).toBe(false);
+		expect(first.native.isSubscribed(near)).toBe(true);
+		expect(rec.registry.get('pat')).toBe(first.native);
+		expect(rec.authority.get('pat')?.ws).toBe(first.native);
+		expect(rec.closeMembers.has(next.native)).toBe(false);
+		close(next.native, { platform: server.platform });
+		spectator = false;
+		await room.__smoothCommand(ctx(first), [{ id: 1, cmd: { x: 6, y: 5 } }], view);
+		await until(() => rec.authority.get('pat')?.state.x === 6);
+	});
+
+	it('uses the admitted observer role throughout a sync and evaluates it afresh on resync', async () => {
+		const lookup = vi.fn(() => { throw Error('lookup unavailable'); }).mockReturnValueOnce(true);
+		const room = observerRoom(lookup);
+		const viewer = await connect();
+		const basis = await room.__smoothSync(ctx(viewer), view);
+		await rpc(viewer, pingPath);
+		expect(basis.states).toEqual([]);
+		expect(viewer.native.isSubscribed(all)).toBe(true);
+		expect(lookup).toHaveBeenCalledTimes(1);
+		await expect(room.__smoothSync(ctx(viewer), view)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		expect(viewer.native.isSubscribed(all)).toBe(true);
+		expect(_smoothTopics.get(topic).authority.size).toBe(0);
+	});
+
+	it('transfers a pre-sync camera even when the previous tab has no registry entry', async () => {
+		const room = observerRoom(() => true);
+		const first = await connect(), next = await connect();
+		await room.__smoothSync(ctx(await connect(), 'kept'));
+		await room.__smoothCenter(ctx(first), { x: 5, y: 5 });
+		await rpc(first, pingPath);
+		expect(first.native.isSubscribed(near)).toBe(true);
+		await room.__smoothSync(ctx(next), view);
+		await rpc(next, pingPath);
+		for (const name of [near, all]) {
+			expect(first.native.isSubscribed(name)).toBe(false);
+			expect(next.native.isSubscribed(name)).toBe(true);
+		}
+		close(first.native, { platform: server.platform });
+		expect(_smoothTopics.get(topic).registry.get('pat')).toBe(next.native);
+	});
+
+	it('clears spatial subscriptions even if the role lookup fails after a camera report', async () => {
+		let fail = false;
+		const room = observerRoom(() => {
+			if (fail) throw Error('lookup unavailable');
+			return true;
+		});
+		const viewer = await connect();
+		await room.__smoothSync(ctx(viewer), view);
+		await room.__smoothCenter(ctx(viewer), { x: 5, y: 5 }, view);
+		await rpc(viewer, pingPath);
+		expect(viewer.native.isSubscribed(near)).toBe(true);
+		fail = true;
+		await room.__smoothCenter(ctx(viewer), null, view);
+		await rpc(viewer, pingPath);
+		expect(viewer.native.isSubscribed(near)).toBe(false);
+		expect(viewer.native.isSubscribed(all)).toBe(true);
+	});
+});
+
 describe('failed smooth sync against the installed adapter', () => {
 	for (const asyncSubscribe of [false, true]) {
 		it(`rolls back initial failure, excludes the refused peer, and permits retry (async subscribe: ${asyncSubscribe})`, async () => {
