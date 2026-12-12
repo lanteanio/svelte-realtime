@@ -16906,34 +16906,40 @@ describe('live.stream({ invalidateOn })', () => {
 		expect(seen[0].topic).toBe('boom');
 	});
 
-	it('dedupes concurrent invalidation triggers via the reloading flag', async () => {
-		let nthCall = 0;
-		// Slow loader so two triggers arrive before the first reload completes
+	it('coalesces overlapping invalidations into one trailing read without parallel loads', async () => {
+		let calls = 0;
+		let revision = 0;
+		const gate = Promise.withResolvers();
 		const fn = live.stream('slow', async () => {
-			nthCall++;
-			await new Promise((r) => setTimeout(r, 30));
-			return [nthCall];
+			const snapshot = revision;
+			if (++calls === 2) await gate.promise;
+			return [snapshot];
 		}, { merge: 'set', invalidateOn: 'slow:*' });
 		__register('inv/slow', fn);
-
-		const trigger = live(async (ctx) => { ctx.publish('slow:e', 'created', {}); return 'ok'; });
-		__register('inv/slow-trigger', trigger);
+		__register('inv/slow-trigger', live(async (ctx) => {
+			ctx.publish('slow:e', 'created', { revision: ++revision });
+		}));
 
 		const platform = mockPlatform();
 		const ws = mockWs({ user_id: 'u1' });
 		await subscribeStream(ws, platform, 'inv/slow');
-		await new Promise((r) => setTimeout(r, 35));
-		expect(nthCall).toBe(1);
-
-		// Two triggers in quick succession while the reload is in flight.
-		handleRpc(ws, toArrayBuffer({ rpc: 'inv/slow-trigger', id: 'p1', args: [] }), platform);
-		await new Promise((r) => setTimeout(r, 5));
-		handleRpc(ws, toArrayBuffer({ rpc: 'inv/slow-trigger', id: 'p2', args: [] }), platform);
-		await new Promise((r) => setTimeout(r, 50));
-
-		// First trigger started reload #2; second trigger during reload #2 was
-		// dropped (reloading flag). Total reload count: 2 (initial + 1 reload).
-		expect(nthCall).toBe(2);
+		expect(calls).toBe(1);
+		const trigger = id => handleRpc(ws, toArrayBuffer({ rpc: 'inv/slow-trigger', id, args: [] }), platform);
+		try {
+			trigger('p1');
+			await vi.waitFor(() => expect(calls).toBe(2));
+			trigger('p2');
+			trigger('p3');
+			await vi.waitFor(() => expect(revision).toBe(3));
+			expect(calls).toBe(2);
+		} finally {
+			gate.resolve();
+		}
+		await vi.waitFor(() => {
+			const snapshots = platform.published.filter(p => p.event === 'refreshed').map(p => p.data);
+			expect(snapshots).toEqual([[1], [3]]);
+		});
+		expect(calls).toBe(3);
 	});
 });
 
