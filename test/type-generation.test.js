@@ -62,7 +62,7 @@ export const feed = live.stream(
   async (ctx, id) => ({ id, label: id.toFixed() }), { args: tuple }
 );
 export const groups = live.stream((ctx, owner: Owner, page = 1) => owner.name + page, () => 1);
-export const paged = live.stream((ctx, id: string) => 'page:' + id, async (ctx, id: string, limit = 1) => [limit]);
+export const paged = live.stream((ctx, id: string) => 'page:' + id, async (ctx, id: string, limit: number = 1) => [limit]);
 export const rows = live.stream((ctx, id) => 'rows:' + id, async (ctx, id: string) => id);
 export const byTag = live.stream((ctx, team: string, tag) => team + tag, (ctx, team, tag: number) => tag);
 export const reports = live.stream((ctx, id: string, page = 0) => id + page, (ctx, id, page: number) => page);
@@ -109,6 +109,10 @@ await feed.load({}, { args: ['1'] });
 const page: number | undefined = groups(owner).current;
 paged('1'); paged('1', 2); rows('id'); byTag('staff', 2); reports('id', 0); edits('id', 'a', 'b');
 const limits: number[] = await paged.load({}, { args: ['1', 2] });
+// @ts-expect-error a loader-only limit has the declared type
+paged('1', 'two');
+// @ts-expect-error page results are numbers
+(await paged.load({}, { args: ['1'] }))[0].toUpperCase();
 search(); search('item', 2); tags('name', 'a', 'b');
 await search.load({}, { args: ['item', 2] });
 await stats.load({}, { args: [1] });
