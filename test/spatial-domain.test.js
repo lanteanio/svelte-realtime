@@ -217,7 +217,8 @@ describe('smooth spatial placement through the declared handlers', () => {
 		const { shape, context, platform } = declare({ cells: true }, { x: huge, y: 0 });
 		const owner = context('owner');
 		const snapshot = await cellWork(() => shape.__smoothSync(owner));
-		expect(snapshot.states).toEqual([{ key: 'owner', state: { x: huge, y: 0 } }]);
+		const assignment = smooth.createEntityIdRegistry ? { entityId: 0 } : {};
+		expect(snapshot.states).toEqual([{ key: 'owner', state: { x: huge, y: 0 }, ...assignment }]);
 		expect(owner.ws.getTopics().filter(topic => topic.startsWith('__smoothcell:'))).toEqual([]);
 		await shape.__smoothCommand(owner, [{ id: 1, cmd: { x: huge, y: 1 } }]);
 		await cellWork(() => vi.advanceTimersByTimeAsync(60));

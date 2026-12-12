@@ -28,6 +28,25 @@ function setup(authorize, options) {
 }
 
 describe('delivery authorization bridge', () => {
+	it('isolates retained policy contexts on the same connection', async () => {
+		const seen = [];
+		const { ws, gate } = setup(async (ctx, frame) => {
+			seen.push({ ctx, frame });
+			await Promise.resolve();
+			return ctx.user.id === frame.data;
+		});
+		const first = gate({ topic: 't', data: 'scanner' });
+		seen[0].ctx.platform.local = 'first';
+		seen[0].ctx.batch = null;
+		ws.getUserData = () => ({ id: 'next' });
+		const next = gate({ topic: 't', data: 'next' });
+		expect(await Promise.all([first, next])).toEqual([true, true]);
+		expect(seen[1].ctx.platform.local).toBeUndefined();
+		expect(seen[1].ctx.batch).toBeTypeOf('function');
+		expect(seen[0].frame.data).toBe('scanner');
+		expect(Object.isFrozen(seen[1].frame)).toBe(true);
+	});
+
 	it('fails startup when the adapter cannot enforce recipient authorization', () => {
 		expect(() => installDeliveryAuthorization({}, () => true, undefined)).toThrow('has no platform.authorizeDelivery');
 	});

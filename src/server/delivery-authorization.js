@@ -159,23 +159,25 @@ function _admit(args) {
 /**
  * The frozen descriptor a policy call receives. Arguments that need a fresh
  * copy are copied once, on first read.
- * @param {Record<string, unknown>} fields
+ * @param {string} kind
+ * @param {string | null} topic
+ * @param {string | null} event
+ * @param {unknown} data
+ * @param {boolean} binary
  * @param {Admission | undefined} source
  */
-function _descriptor(fields, source) {
-	const delivery = /** @type {any} */ (fields);
-	delivery.rpc = source?.rpc ?? null;
+function _descriptor(kind, topic, event, data, binary, source) {
+	const rpc = source?.rpc ?? null;
+	// Allocate the complete shape in one pass on the ordinary path.
 	if (source === undefined || !source.copy) {
-		delivery.args = source?.args ?? null;
-	} else {
-		/** @type {any} */
-		let copy;
-		Object.defineProperty(delivery, 'args', {
-			enumerable: true,
-			get() { return copy ??= _copy(source.args, new Map(), { mutable: false }); }
-		});
+		return Object.freeze({ kind, topic, event, data, binary, rpc, args: source?.args ?? null });
 	}
-	return Object.freeze(delivery);
+	/** @type {any} */
+	let copy;
+	return Object.freeze({
+		kind, topic, event, data, binary, rpc,
+		get args() { return copy ??= _copy(source.args, new Map(), { mutable: false }); }
+	});
 }
 
 /**
@@ -545,18 +547,21 @@ function _installBridge(platform, current, options) {
 			const ctx = _buildCtx(ws.getUserData(), ws, platform, helpers, null);
 			return _every((reply) => {
 				if (!_isStreamReply(reply)) return true;
-				return authorize(ctx, _descriptor({
-					kind: reply.replay === true ? 'replay' : 'snapshot',
-					topic: reply.topic, event: null, data: reply.data, binary: false
-				}, _admissionOf(ws, reply.topic)));
+				return authorize(ctx, _descriptor(
+					reply.replay === true ? 'replay' : 'snapshot',
+					reply.topic, null, reply.data, false, _admissionOf(ws, reply.topic)
+				));
 			}, replies, 0);
 		}
-		// A request is addressed to one socket and carries no topic.
+		// Direct requests may be unnamed. A named push retains its topic.
+		// Policies can retain a context or overlap on the same connection.
+		// Share the platform helpers, never another call's mutable view.
 		const named = typeof topic === 'string' ? topic : null;
 		const ctx = _buildCtx(ws.getUserData(), ws, platform, helpers, null);
-		return authorize(ctx, _descriptor({
-			kind, topic: named, event: frame.event ?? null, data: frame.data, binary: frame.binary === true
-		}, named === null ? undefined : _admissionOf(ws, named)));
+		return authorize(ctx, _descriptor(
+			kind, named, frame.event ?? null, frame.data, frame.binary === true,
+			named === null ? undefined : _admissionOf(ws, named)
+		));
 	}, options);
 	anyConfigured = true;
 }
