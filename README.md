@@ -627,7 +627,7 @@ Wrap a foreign Svelte store or subscribe function when it has no `.current` of i
 
 ### `empty` - bundled placeholder store
 
-Every generated `$live/<name>.js` re-exports an `empty` store that holds `undefined`. Use it as the fallback for conditional streams without importing `readable` from `svelte/store`:
+Generated client modules provide an `empty` store that holds `undefined` for conditional streams. If your module declares a client export named `empty`, that export takes precedence. You can always import the placeholder from `svelte-realtime/client`.
 
 ```svelte
 <script>
@@ -641,7 +641,7 @@ Every generated `$live/<name>.js` re-exports an `empty` store that holds `undefi
 {/each}
 ```
 
-Auto-imported alongside the stream itself; nothing extra to wire.
+Here, the fallback stays empty until a user is available.
 
 ---
 

@@ -403,12 +403,13 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 				if (needsUploadHandle) clientImports.push('UploadHandle');
 				declarations.push(`  import type { ${clientImports.join(', ')} } from 'svelte-realtime/client';`);
 			}
-			declarations.push(`  import type { CurrentReadable } from 'svelte-realtime/client';`);
+			const includePlaceholder = !handledNames.has('empty');
+			if (includePlaceholder) declarations.push(`  import type { CurrentReadable } from 'svelte-realtime/client';`);
 			if (needsStreamStore || needsRpcError || needsUploadHandle) {
 				declarations.push('');
 			}
 			declarations.push(...exports);
-			declarations.push(`  export const empty: CurrentReadable<undefined>;`);
+			if (includePlaceholder) declarations.push(`  export const empty: CurrentReadable<undefined>;`);
 			declarations.push('}');
 			declarations.push('');
 		}

@@ -470,27 +470,6 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		}
 	}
 
-	// Mark webhook exports as known (server-only, no client stub). Covers the
-	// flat live.webhook(), live.webhooks.inbound(), and live.webhooks.outbound().
-	for (const re of [WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE]) {
-		re.lastIndex = 0;
-		while ((match = re.exec(scan)) !== null) {
-			exportedNames.add(match[1]);
-		}
-	}
-
-	// Mark cron exports as known (they are server-only, no client stub needed)
-	CRON_EXPORT_RE.lastIndex = 0;
-	while ((match = CRON_EXPORT_RE.exec(scan)) !== null) {
-		exportedNames.add(match[1]);
-	}
-
-	// Mark effect exports as known (server-only, no client stub needed)
-	EFFECT_EXPORT_RE.lastIndex = 0;
-	while ((match = EFFECT_EXPORT_RE.exec(scan)) !== null) {
-		exportedNames.add(match[1]);
-	}
-
 	// Detect live.aggregate() exports (treated as streams on the client)
 	AGGREGATE_EXPORT_RE.lastIndex = 0;
 	while ((match = AGGREGATE_EXPORT_RE.exec(scan)) !== null) {
@@ -528,6 +507,16 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			exportedNames.add(name);
 			imports.add('__stream');
 			lines.push(`export const ${name} = __stream(${safeModulePath(name)}, ${JSON.stringify({ merge: 'set' })});`);
+		}
+	}
+
+	// Only a client binding can replace the bundled placeholder. Server-only
+	// exports count for the diagnostics below but supply no client stub.
+	const reexport = exportedNames.has('empty') ? '' : `export { empty } from 'svelte-realtime/client';\n`;
+	for (const re of [WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CRON_EXPORT_RE, EFFECT_EXPORT_RE]) {
+		re.lastIndex = 0;
+		while ((match = re.exec(scan)) !== null) {
+			exportedNames.add(match[1]);
 		}
 	}
 
@@ -591,8 +580,6 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	const importLine = imports.size > 0
 		? `import { ${[...imports].join(', ')} } from 'svelte-realtime/client';\n`
 		: '';
-
-	const reexport = `export { empty } from 'svelte-realtime/client';\n`;
 
 	// Self-accept HMR: when the source file changes, handleHotUpdate
 	// invalidates this virtual module and Vite re-executes it. The accept
