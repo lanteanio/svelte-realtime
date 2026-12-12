@@ -18,7 +18,11 @@ function fixture() {
 	const actual = join(temporary, 'actual'), linked = join(temporary, 'linked');
 	for (const dir of ['scripts', 'src', 'docs']) mkdirSync(join(actual, dir), { recursive: true });
 	writeFileSync(join(actual, 'package.json'), '{"type":"module"}\n');
-	writeFileSync(join(actual, 'src/error-registry.js'), 'export const REALTIME_ERROR_REGISTRY = []; export const REALTIME_ERROR_IDS = {};\n');
+	writeFileSync(join(actual, 'src/error-registry.js'), [
+		'export const REALTIME_ERROR_REGISTRY = [];',
+		'export const REALTIME_ERROR_IDS = {};',
+		'export const realtimeErrorLink = entry => entry.help;'
+	].join('\n'));
 	symlinkSync(join(repository, 'node_modules'), join(actual, 'node_modules'), 'junction');
 	writeFileSync(join(actual, 'src/example.js'), "throw new LiveError('UNDOCUMENTED', 'Guidance missing');\n");
 	writeFileSync(join(actual, 'scripts/error-guidance.js'), 'export const CODE_GUIDANCE = {}; export const EVENT_GUIDANCE = {};\n');
