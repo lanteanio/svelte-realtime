@@ -9980,7 +9980,7 @@ describe('empty store', () => {
 // - __rpc().with({ timeout }) ----------------------------------------------
 
 describe('__rpc().with({ timeout })', () => {
-	it.each([[300, '300ms'], [999, '999ms'], [1000, '1s'], [1250, '1.25s']])('reports the exact %i ms budget across transports', async (timeout, duration) => {
+	it.each([[300, '300ms'], [999, '999ms'], [1000, '1s'], [1250, '1.25s'], [120_000, '120s']])('reports the exact %i ms budget across transports', async (timeout, duration) => {
 		vi.useFakeTimers();
 		try {
 			configure({ timeout });

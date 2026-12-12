@@ -888,7 +888,7 @@ export function batch(fn, options) {
 	// Set a batch-level timeout (sleep-aware)
 	const _batchStartTime = now();
 	const batchTimer = setTimer(() => {
-		if (now() - _batchStartTime > 90000) {
+		if (now() - _batchStartTime > Math.max(effectiveTimeout * 3, 90000)) {
 			for (const call of collected) {
 				const entry = pending.get(call.id);
 				if (entry) {
