@@ -31,7 +31,8 @@ import { _purgeRateLimitUser } from './rate-limit.js';
 import { _purgeIdempotencyUser } from './idempotency.js';
 import { _purgeSmoothUser } from './smooth.js';
 import { _purgeAggregateCohorts } from './reactive.js';
-import { _readAggregateErasure } from './aggregate-generation.js';
+import { _coordinateForget, _startCluster } from './forget-cluster.js';
+import { _isForgetCluster, _readAggregateErasure } from './aggregate-generation.js';
 import { _authenticatedIdentityKey } from './identity.js';
 import { _purgeCrdtDocs } from './crdt.js';
 import { _ownerEmit } from './room-owner.js';
@@ -557,6 +558,44 @@ function _withJob(err, jobId) {
 	return err;
 }
 
+/** Await after configuring the local stores, before accepting traffic.
+ * @param {any} options */
+export function startForgetCluster(options) {
+	return _startCluster(options, _applyClusterIntent);
+}
+
+/** @param {any} intent @param {string} worker @param {any} progress */
+async function _applyClusterIntent(intent, worker, progress) {
+	const { shared, run, origin, id } = intent;
+	const { userId, tenantId } = run;
+	const expected = _sharedSteps();
+	if (typeof userId !== 'string' || !userId || _validIdReason(userId, 'userId') !== null ||
+		(tenantId !== null && _validTenantId(tenantId) !== tenantId) ||
+		(_forgetStore && _authenticatedIdentityKey(userId) !== userId) ||
+		!Array.isArray(shared) || shared.length !== expected.length ||
+		expected.some((name, i) => shared[i] !== name)) throw new Error('Invalid cluster erasure intent or store configuration');
+	const { problem, value: cascade } = _validateCascade(run.cascade, tenantId);
+	if (problem) throw new Error('Invalid cluster erasure cascade');
+	const token = _readAggregateErasure(run.aggregateErasure);
+	if (!progress.steps) {
+		progress.steps = new Set(_localSteps(cascade, shared));
+		if (origin === worker) for (const step of shared) progress.steps.add(step);
+		progress.holders = _newHolders();
+		progress.stores = { durable: _forgetStore, webhook: state.webhookDeadLetter };
+	}
+	const failure = { failedSurfaces: [], doneSurfaces: [], rowsAffected: 0, surfaces: {} };
+	_enterInFlight();
+	try {
+		await _erase(userId, tenantId, cascade, id, failure, progress.steps, progress.holders, undefined, undefined, token, progress.stores);
+	} finally {
+		_exitInFlight();
+		for (const step of failure.doneSurfaces) progress.steps.delete(step);
+		progress.rowsAffected += failure.rowsAffected;
+		Object.assign(progress.surfaces, failure.surfaces);
+	}
+	if (progress.steps.size) throw new Error('Unconfirmed erasure steps');
+}
+
 const _liveForget = async function forget(userId, opts) {
 	if (typeof userId !== 'string' || userId.length === 0) {
 		throw new LiveError('INVALID_REQUEST', 'live.forget(userId) requires a non-empty userId string');
@@ -616,11 +655,27 @@ const _liveForget = async function forget(userId, opts) {
 	if (_forgetStore && _authenticatedIdentityKey(userId) !== userId) {
 		throw new LiveError('FORGET_INCOMPLETE', 'live.forget: the durable store cannot erase a reserved identity key');
 	}
-	const aggregateErasure = _readAggregateErasure(o.aggregateErasure);
+	const coordinate = scope !== 'worker' && _isForgetCluster(_forgetPlatform);
+	const supplied = o.aggregateErasure;
+	if (coordinate && supplied !== undefined) {
+		throw new LiveError('INVALID_REQUEST', 'live.forget: cluster requests issue their own aggregateErasure. Use scope "worker" for application-managed tokens.');
+	}
+	const aggregateErasure = coordinate ? undefined : _readAggregateErasure(supplied);
 	// Capture before any purge or await; a concurrent key rotation cannot change
 	// the audit identifier of an erasure that has already started.
 	const jobs = _forgetJobs;
 	const userIdHash = onForget || jobs !== null ? _hashUserId(userId, hashKey) : null;
+	// Cluster requests use one durable intent. Worker jobs keep their own
+	// independent retry and abandonment semantics for explicit local calls.
+	if (coordinate) {
+		_enterInFlight();
+		try {
+			const result = await _coordinateForget({ userId, tenantId, cascade }, _sharedSteps());
+			const at = wallEpoch();
+			_notifyForget(onForget, userIdHash, tenantId, cascade, result, at);
+			return { ok: true, at, ...result };
+		} finally { _exitInFlight(); }
+	}
 	// Every call is its own job under a random reference: two workers erasing
 	// the same user each record their own outcome, and the reference reveals
 	// nothing about the user.
@@ -760,24 +815,25 @@ async function _runErasure(jobs, job, run, onForget) {
 		const { surfaces, rowsAffected } = /** @type {{ surfaces: Record<string, number>, rowsAffected: number }} */ (erased);
 		const at = wallEpoch();
 
-		// Optional erasure hook: receives a stable pseudonymous hash of the
-		// userId, the tenant, the cascade flag, and the counts.
-		// Caught-and-recorded: a throwing hook never aborts a completed erasure.
-		if (onForget) {
-			try {
-				// Shallow-copy surfaces so a hook that mutates the record cannot
-				// alter the value returned to the caller (the same object).
-				onForget({ userIdHash, tenantId, cascade, rowsAffected, surfaces: { ...surfaces }, at });
-			} catch (err) {
-				if (_IS_DEV) console.error('[svelte-realtime] live.forget onForget hook threw (erasure already completed):', err);
-			}
-		}
+		_notifyForget(onForget, userIdHash, tenantId, cascade, { rowsAffected, surfaces }, at);
 
 		return jobId === null ? { ok: true, at, rowsAffected, surfaces } : { ok: true, at, rowsAffected, surfaces, job: jobId };
 	} finally {
 		stopRenewing?.();
 		if (jobId !== null && _running.get(jobId)?.controller === controller) _running.delete(jobId);
 		_exitInFlight();
+	}
+}
+
+/** @param {Function | undefined} callback @param {string | null} userIdHash
+ * @param {string | null} tenantId @param {any} cascade
+ * @param {{rowsAffected: number, surfaces: Record<string,number>}} result @param {number} at */
+function _notifyForget(callback, userIdHash, tenantId, cascade, result, at) {
+	if (!callback) return;
+	try {
+		callback({ userIdHash, tenantId, cascade, rowsAffected: result.rowsAffected, surfaces: { ...result.surfaces }, at });
+	} catch (err) {
+		if (_IS_DEV) console.error('[svelte-realtime] live.forget onForget hook threw (erasure already completed):', err);
 	}
 }
 
@@ -1122,7 +1178,7 @@ function _noteBlocked(failure, step, holders) {
  * the surfaces that failed and of those that finished, and the rows removed.
  * @param {string} userId @param {string | null} tenantId @param {any} cascade
  * @param {string | null} jobId
- * @param {{ failedSurfaces: string[], doneSurfaces: string[], blockedSurfaces?: string[], rowsAffected: number }} failure
+ * @param {{ failedSurfaces: string[], doneSurfaces: string[], blockedSurfaces?: string[], rowsAffected: number, surfaces?: Record<string, number> }} failure
  * @param {ReadonlySet<string> | null} plan
  * @param {Map<string, { done: Set<string>, failed: Set<string>, never: Set<string>, known: Set<string>, scoped: boolean }> | null} [holders]
  *   per-holder progress of the steps that reach other users' data; holders
@@ -1132,12 +1188,13 @@ function _noteBlocked(failure, step, holders) {
  * @param {AbortSignal} [sharedSignal] fires when the run is cancelled or loses
  *   its lease: no further shared step starts, and their waits end
  * @param {any} [aggregateErasure]
+ * @param {{durable: any, webhook: any}} [clusterStores]
  * @returns {Promise<{ surfaces: Record<string, number>, rowsAffected: number }>}
  */
-async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders = null, signal = undefined, sharedSignal = signal, aggregateErasure = undefined) {
+async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders = null, signal = undefined, sharedSignal = signal, aggregateErasure = undefined, clusterStores = undefined) {
 	const crdtDocs = cascade !== null && typeof cascade === 'object' && Array.isArray(cascade.crdt) ? cascade.crdt : null;
 	/** @type {Record<string, number>} */
-	const surfaces = {};
+	const surfaces = failure.surfaces ?? {};
 	const { failedSurfaces, doneSurfaces } = failure;
 	let rowsAffected = 0;
 	const shared = sharedSignal === undefined ? null : new Set(_sharedSteps());
@@ -1163,10 +1220,11 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 		if (isShared && sharedSignal?.aborted) { sharedStopped = true; continue; }
 		let count = 0;
 		try {
-			const purged = d.run(tenantId, userId, cascade, holders?.get(d.name), aggregateErasure, value => _bounded(value, undefined, isShared ? sharedSignal : signal));
+			if (clusterStores && d.name === 'webhookDeadLetter' && clusterStores.webhook !== state.webhookDeadLetter) throw new Error('Webhook store changed');
+			const purged = d.run(tenantId, userId, cascade, holders?.get(d.name), aggregateErasure, value => clusterStores ? value : _bounded(value, undefined, isShared ? sharedSignal : signal));
 			// Aggregate advances fence their own store waits. A competing outer
 			// timer could report failure before that fence closes publication.
-			count = d.name === 'aggregateCohorts' ? await purged : await _bounded(purged, undefined, isShared ? sharedSignal : signal);
+			count = clusterStores || d.name === 'aggregateCohorts' ? await purged : await _bounded(purged, undefined, isShared ? sharedSignal : signal);
 			if (!Number.isSafeInteger(count) || count < 0) throw new Error('Purge method did not confirm a valid removal count');
 			doneSurfaces.push(d.name);
 		} catch {
@@ -1208,6 +1266,7 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 		if (sharedSignal?.aborted) throw stopReason();
 		let successions = null;
 		try {
+			if (clusterStores && clusterStores.durable !== _forgetStore) throw new Error('Durable store changed');
 			// An older job can also resume after this identity mapping changed.
 			if (_authenticatedIdentityKey(userId) !== userId) throw new Error('The durable store cannot erase a reserved identity key');
 			// A purge that commits after its timeout still announces the owner
@@ -1216,7 +1275,9 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 			const purge = sharedSignal === undefined
 				? _forgetStore.purgeUser(tenantId, userId, cascade)
 				: _forgetStore.purgeUser(tenantId, userId, cascade, { signal: sharedSignal });
-			const durable = await _bounded(purge, {
+			// A cluster waiter has its own deadline. Keep the actual operation
+			// in flight until settlement so a poll never starts a second purge.
+			const durable = clusterStores ? await purge : await _bounded(purge, {
 				resolved: (v) => {
 					if (v && typeof v === 'object' && Array.isArray(/** @type {any} */ (v).ownerSuccessions)) _publishOwnerSuccessions(tenantId, /** @type {any} */ (v).ownerSuccessions);
 				},

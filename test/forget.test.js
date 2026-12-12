@@ -78,12 +78,14 @@ describe('live.forget - worker erasure in a cluster', () => {
 		realtime({ aggregateGenerationStore: null });
 	});
 
-	it('erases on the calling worker with no options', async () => {
+	it('requires coordination by default and allows explicitly local erasure', async () => {
 		setBus(bus);
 		registerPush('u1');
 		await expect(live.forget('u1', { scope: 'cluster' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		expect(_pushRegistry.has('u1')).toBe(true);
-		await expect(live.forget('u1')).resolves.toEqual({
+		await expect(live.forget('u1')).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(_pushRegistry.has('u1')).toBe(true);
+		await expect(live.forget('u1', { scope: 'worker' })).resolves.toEqual({
 			ok: true, at: expect.any(Number), rowsAffected: 1, surfaces: expect.objectContaining({ push: 1 })
 		});
 		expect(_pushRegistry.has('u1')).toBe(false);
@@ -101,7 +103,10 @@ describe('live.forget - worker erasure in a cluster', () => {
 		registerPush('u1');
 		configure();
 
-		const result = await live.forget('u1', { tenantId: null, onForget });
+		await expect(live.forget('u1', { tenantId: null, onForget })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		expect(begin).not.toHaveBeenCalled();
+		expect(purgeUser).not.toHaveBeenCalled();
+		const result = await live.forget('u1', { scope: 'worker', tenantId: null, onForget });
 		expect(result).toEqual({
 			ok: true, at: expect.any(Number), rowsAffected: 2, job: expect.any(String),
 			surfaces: expect.objectContaining({ push: 1, durable: 1 })
@@ -112,7 +117,7 @@ describe('live.forget - worker erasure in a cluster', () => {
 		expect(_pushRegistry.has('u1')).toBe(false);
 	});
 
-	it.each([{}, { scope: 'worker' }])('requires a configured generation token with options %j', async (options) => {
+	it.each([{ scope: 'worker' }])('requires a configured generation token with options %j', async (options) => {
 		const token = { namespace: 'erasures', sequence: '1' };
 		const store = {
 			namespace: token.namespace,
@@ -129,7 +134,7 @@ describe('live.forget - worker erasure in a cluster', () => {
 		expect(_pushRegistry.has('u1')).toBe(false);
 	});
 
-	it('continues to admit jobs after a bus is installed', async () => {
+	it('finishes an admitted job and requires coordination for later calls', async () => {
 		const jobs = createForgetJobStore();
 		const purgeUser = vi.fn(async () => 1);
 		const onForget = vi.fn();
@@ -147,7 +152,8 @@ describe('live.forget - worker erasure in a cluster', () => {
 		setBus(bus);
 		releaseBegin();
 		await expect(erasure).resolves.toMatchObject({ ok: true, job: id });
-		await expect(live.forget('u2', { tenantId: null })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
+		await expect(live.forget('u2', { tenantId: null })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
+		await expect(live.forget('u2', { tenantId: null, scope: 'worker' })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
 		expect(purgeUser).toHaveBeenCalledTimes(2);
 		expect(onForget).toHaveBeenCalledTimes(1);
 		expect(_pushRegistry.has('u1')).toBe(false);

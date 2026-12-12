@@ -12,17 +12,33 @@ let original = null;
 
 const multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 let clusterCoordinator = false;
+let forgetClusterActive = false;
 const inspectedPlatforms = new WeakSet();
 let localWarningIssued = false;
 
 function clustered() {
-	return multiWorker || clusterCoordinator || !!state.bus || !!state.cronLeader || !!state.alarmLeader;
+	return multiWorker || clusterCoordinator || forgetClusterActive || !!state.bus || !!state.cronLeader || !!state.alarmLeader;
 }
 
 /** @param {any} platform */
 function hasCoordinator(platform) {
 	return typeof platform?.smooth?.acquireOwner === 'function' ||
 		typeof platform?.crdt?.relayUpdate === 'function' || typeof platform?.topicBroadcast?.broadcast === 'function';
+}
+
+/** Sample topology at admission, including a platform supplied only to configureForget.
+ * @param {any} [platform] */
+export function _isForgetCluster(platform) {
+	return clustered() || hasCoordinator(platform);
+}
+
+/** A fixed erasure roster also implies shared aggregate generations.
+ * @param {boolean} active */
+export function _setForgetClusterActive(active) {
+	if (active === forgetClusterActive) return;
+	if (active) _requireClusterGenerationStore();
+	forgetClusterActive = active;
+	_refreshAggregateTopology();
 }
 
 export function _missingAggregateGenerationStore() {
@@ -111,6 +127,7 @@ export function _configureAggregateGeneration(value) {
 			throw new Error('aggregateGenerationStore requires a namespace, issueErasure, readGeneration and advanceGeneration');
 		}
 		configured = Object.freeze({ namespace: value.namespace,
+			issueErasure: value.issueErasure.bind(value),
 			readGeneration: value.readGeneration.bind(value), advanceGeneration: value.advanceGeneration.bind(value) });
 		original = value;
 	}
@@ -129,6 +146,15 @@ function token(value, namespace, positive = false) {
 		!/^(0|[1-9][0-9]{0,38})$/.test(sequence) || BigInt(sequence) > MAX_SEQUENCE ||
 		(positive && sequence === '0')) throw new Error('Invalid aggregate generation');
 	return Object.freeze({ namespace, sequence });
+}
+
+/** Issue once at cluster admission. Every worker and retry uses the recorded token. */
+export async function _issueAggregateErasure() {
+	const store = configured;
+	if (!store) return undefined;
+	const issued = await store.issueErasure();
+	if (store !== configured) throw new Error('Aggregate generation store changed during erasure issuance');
+	return token(issued, store.namespace, true);
 }
 
 /** @param {any} value */
@@ -167,7 +193,7 @@ export function _bootstrapAggregateGeneration(entry) {
 	const store = configured;
 	const epoch = entry._generation;
 	/** @type {any} */
-	const generation = entry._persistedGeneration = { store, value: null, target: null, work: null, inflight: null, bootstrap: null, error: null };
+	const generation = entry._persistedGeneration = { store, value: null, target: null, work: null, inflight: null, bootstrap: null, error: null, discarded: false };
 	generation.bootstrap = Promise.resolve().then(() => store.readGeneration(entry.baseTopic || entry.topic)).then(value => {
 		const restored = token(value, store.namespace);
 		if (!current(entry) || entry._generation !== epoch) return;
@@ -234,7 +260,12 @@ export function _advanceAggregateGeneration(entry, next, discard, reset, wait) {
 	_invalidateAggregateGeneration(entry);
 	entry._hydrationPromise = null;
 	generation.error = null;
-	discard();
+	// No new inputs can land while blocked. A partial reset may already have
+	// initialized some windows, which a holder-scoped retry will skip.
+	if (!generation.discarded) {
+		discard();
+		generation.discarded = true;
+	}
 	const work = Promise.resolve().then(async () => {
 		for (;;) {
 			let inflight = generation.inflight;
@@ -258,6 +289,7 @@ export function _advanceAggregateGeneration(entry, next, discard, reset, wait) {
 			try { count = reset(); }
 			catch (error) { if (before !== generation.target) continue; throw error; }
 			if (before !== generation.target) continue;
+			generation.discarded = false;
 			entry._aggregateBlocked = false;
 			return count;
 		}

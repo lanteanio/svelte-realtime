@@ -14,12 +14,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
-- **Fixed: worker erasure in clusters.** Applications can once again omit the scope option when calling `live.forget` on a cluster, and the call clears the current worker's in-memory state and runs the configured durable erasure steps under the existing tenant and generation rules.
+- **Added: durable cluster erasure.** On a detected cluster, plain `live.forget` now waits for every configured worker and reports each outcome.
   - **Affects:** Applications using a bus, leader, cluster coordinator or multiple adapter workers.
-  - **Action:** Deliver erasure requests to every worker and track their results.
-  - **Requires:** No new options.
-  - **Compatibility:** Explicit `scope: 'worker'` remains supported.
-  - **Detail:** [Worker erasure](#fixed).
+  - **Action:** Await `startForgetCluster` on each worker before accepting traffic.
+  - **Requires:** A fixed roster and a durable store such as `createRedisForgetClusterStore`.
+  - **Compatibility:** Single-worker calls and explicit `scope: 'worker'` remain supported. Unconfirmed cluster calls reject with `FORGET_INCOMPLETE`.
+  - **Detail:** [Cluster erasure](docs/erasure-jobs.md#cluster-erasure).
 - **Fixed: lockfile diagnostics.** Contributors who run the test suite with silent npm output now see which dependencies are missing from a stale lockfile, so they can identify the affected package and regenerate its lock without repeating the check at a different log level.
   - **Affects:** Local and automated checks that run npm with `--silent`.
   - **Action:** Use the reported package path and install flags when updating a stale lock.
@@ -95,7 +95,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Client timeout errors show milliseconds below one second and preserve fractional seconds for longer budgets. A multi-call batch can time out after 90 seconds without being mistaken for device sleep.
 - Invalid arguments to `live`, `live.stream`, `live.breaker` and the test environment's `register` now identify the argument and its expected form.
 - `live.validated` rejects an unrecognized schema or missing handler at declaration. Asynchronous validators and malformed legacy results cannot pass unchecked input to a handler or circuit breaker.
-- In 0.6.0-next.93, plain `live.forget` refused erasure on a detected cluster with `FORGET_CLUSTER_UNAVAILABLE`. This release restores the call and its result shape. A successful call covers this worker and the wired durable stores.
+- A retry of a partial aggregate reset preserves the windows that already reset successfully.
 - `live.forget` reads `cascade.crdt` once, including document names supplied by a class getter or a non-enumerable property.
 - The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
 

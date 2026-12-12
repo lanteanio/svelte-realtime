@@ -5,6 +5,7 @@ import { aggregateRegistry, registry, state } from '../src/server/state.js';
 import { _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
 import { setOperationalEventSink } from '../src/server.js';
 import { _ensureWrap, _purgeAggregateCohorts } from '../src/server/reactive.js';
+import { _isForgetCluster, _issueAggregateErasure, _readAggregateErasure, _setForgetClusterActive } from '../src/server/aggregate-generation.js';
 import { mockContractPlatform, mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -120,6 +121,7 @@ describe('aggregate generation topology', () => {
 	}
 	afterEach(() => {
 		_resetAggregates();
+		_setForgetClusterActive(false);
 		configureCron(null);
 		configureAlarm(null);
 		_activateDerived(mockPlatform());
@@ -131,14 +133,25 @@ describe('aggregate generation topology', () => {
 		['realtime bus', () => realtime({ bus })],
 		['cron bus', () => configureCron({ bus })],
 		['realtime leader', () => realtime({ leader: () => true })],
-		['alarm leader', () => configureAlarm({ leader: () => true })]
+		['alarm leader', () => configureAlarm({ leader: () => true })],
+		['forget coordinator', () => _setForgetClusterActive(true)]
 	])('refuses %s with an existing reset aggregate and allows the shared configuration', async (_name, install) => {
 		register();
 		_activateDerived(mockPlatform());
 		expect(install).toThrow(required);
+		expect(_isForgetCluster()).toBe(false);
 		realtime({ aggregateGenerationStore: memoryStore() });
 		install();
+		expect(_isForgetCluster()).toBe(true);
 		expect(() => _activateDerived(mockPlatform())).not.toThrow();
+	});
+	it('holds newly registered reset aggregates until the forget coordinator has a generation store', async () => {
+		_setForgetClusterActive(true);
+		const load = register();
+		await expect(load()).rejects.toThrow(required);
+		_setForgetClusterActive(false);
+		expect(_isForgetCluster()).toBe(false);
+		await expect(load()).resolves.toEqual({ count: 0 });
 	});
 	it.each([
 		['smooth', { acquireOwner() {} }],
@@ -147,8 +160,11 @@ describe('aggregate generation topology', () => {
 	])('blocks existing and later aggregate loads and output on the %s coordinator', async (name, coordinator) => {
 		const platform = mockContractPlatform();
 		platform[name] = coordinator;
+		expect(_isForgetCluster(platform)).toBe(true);
+		expect(_isForgetCluster()).toBe(false);
 		const fn = register();
 		expect(() => realtime().init({ platform })).toThrow(required);
+		expect(_isForgetCluster()).toBe(true);
 		platform.publish('source', 'add', {});
 		expect(platform.published.some(item => item.topic === 'output')).toBe(false);
 		await expect(fn()).rejects.toThrow(required);
@@ -262,6 +278,59 @@ describe('aggregate generation topology', () => {
 });
 
 describe('aggregate reset generations', () => {
+	it('issues one validated token per intent while worker calls still require the supplied token', async () => {
+		await expect(_issueAggregateErasure()).resolves.toBeUndefined();
+		const store = memoryStore();
+		realtime({ aggregateGenerationStore: store });
+		const token = await _issueAggregateErasure();
+		expect(token).toEqual({ namespace: store.namespace, sequence: '1' });
+		expect(Object.isFrozen(token)).toBe(true);
+		expect(_readAggregateErasure(token)).toEqual(token);
+		await expect(live.forget('person', { scope: 'worker' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(live.forget('person', { scope: 'worker', aggregateErasure: token })).resolves.toMatchObject({ ok: true });
+		expect(store.issueErasure).toHaveBeenCalledOnce();
+		for (const bad of [{ namespace: 'other', sequence: '1' }, { namespace: store.namespace, sequence: '0' }]) {
+			store.issueErasure.mockResolvedValueOnce(bad);
+			await expect(_issueAggregateErasure()).rejects.toThrow();
+		}
+	});
+
+	it('rejects a late issuance from a replaced generation store even with the same namespace', async () => {
+		const previous = memoryStore();
+		const pending = deferred();
+		previous.issueErasure.mockReturnValueOnce(pending.promise);
+		realtime({ aggregateGenerationStore: previous });
+		const issued = _issueAggregateErasure();
+		realtime({ aggregateGenerationStore: memoryStore(previous.namespace) });
+		pending.resolve({ namespace: previous.namespace, sequence: '1' });
+		await expect(issued).rejects.toThrow('store changed');
+	});
+
+	it('keeps already reset windows intact when retrying a failed sibling window', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(10000);
+		const store = memoryStore();
+		realtime({ aggregateGenerationStore: store });
+		const init = vi.fn(() => 0);
+		const env = setup({ privacy: undefined, windows: {
+			lifetime: { type: 'lifetime' }, minute: { type: 'tumbling', durationMs: 60000 }
+		} }, { count: { ...fields.count, init } });
+		const load = () => Promise.all(env.loaders.map(fn => fn()));
+		await load();
+		env.add();
+		const holders = { done: new Set(), failed: new Set(), never: new Set(), known: new Set(), scoped: false };
+		const token = await store.issueErasure();
+		const purge = () => _purgeAggregateCohorts('person', env.platform, holders, token);
+		init.mockClear().mockReturnValueOnce(0).mockImplementationOnce(() => { throw new Error('retry'); });
+		await expect(purge()).rejects.toThrow('Aggregate erasure incomplete');
+		expect(holders.done.size).toBe(1);
+		expect(holders.failed.size).toBe(1);
+		await expect(purge()).resolves.toBe(1);
+		expect(init).toHaveBeenCalledTimes(3);
+		expect(await load()).toEqual([{ count: 0 }, { count: 0 }]);
+		env.add();
+		expect(await load()).toEqual([{ count: 1 }, { count: 1 }]);
+	});
 	it('shares a durable generation between independent workers and a newly joined worker', async () => {
 		const store = memoryStore(), workers = [];
 		function start() {

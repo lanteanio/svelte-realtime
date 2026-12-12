@@ -1594,8 +1594,9 @@ export interface AggregateErasureToken {
 /**
  * Durable aggregate reset generations. Configure before aggregates are used.
  * Every worker uses the same store namespace and persisted topic high-water marks.
- * The caller persists one issued token per logical erasure and passes that token
- * to live.forget on every worker and retry. The store does not fan out erasures.
+ * Coordinated erasure issues one token and records it for all workers and retries.
+ * When managing delivery yourself, issue and retain one token per erasure and
+ * pass it to every worker and retry.
  * See docs/aggregate-generations.md for ordering, bootstrap and capacity rules.
  */
 export interface AggregateGenerationStore {
@@ -2773,14 +2774,14 @@ export namespace live {
 	 * opaque cache key cannot be substring-matched). Durable cluster rows
 	 * (Redis / Postgres) are erased through the `store.purgeUser` seam wired via
 	 * `configureForget({ store })`; the promise resolves ONLY after the durable
-	 * store confirms (resolving early would be a compliance lie). A durable
-	 * failure rejects with `LiveError('FORGET_STORE_FAILED')` so the incomplete
+	 * store confirms. A worker-scope durable failure
+	 * rejects with `LiveError('FORGET_STORE_FAILED')` so the incomplete
 	 * erasure can be retried. In-memory or named-document failures reject with
 	 * FORGET_INCOMPLETE after attempting every independent surface and the
 	 * durable store. An enabled dead-letter store must provide purgeUser.
-	 * With `configureForget({ jobs })` every erasure is also a job: its intent
-	 * is recorded before any surface is touched (a failure to record it rejects
-	 * with FORGET_JOB_FAILED and erases nothing), its outcome afterwards, and
+	 * For a single worker or explicit `scope: 'worker'`, `configureForget({ jobs })`
+	 * records the erasure as a resumable job. A failure to record its intent
+	 * rejects with FORGET_JOB_FAILED before touching any surface.
 	 * `resumeForgetJobs()` runs unfinished jobs again. A run whose job is
 	 * abandoned while it works rejects with FORGET_CANCELLED. Each call is its own job;
 	 * the result carries its reference as `job`, and a rejection as a
@@ -2799,9 +2800,14 @@ export namespace live {
 	 * is required: omission rejects with `INVALID_REQUEST`, and an explicit
 	 * `null` selects the untenanted scope.
 	 *
-	 * On a cluster, run erasure on every worker and reconcile the results.
-	 * With or without `scope: 'worker'`, the result covers the calling
-	 * worker's in-memory steps and this call's shared steps.
+	 * On a detected cluster, start {@link startForgetCluster} on every worker.
+	 * The default call waits for durable confirmation from the entire roster.
+	 * A coordinated result includes a job ID and per-worker receipts. Missing
+	 * coordination, failed steps and unconfirmed workers reject with
+	 * `FORGET_INCOMPLETE`. Inspect the error's `job` and `workers` when available.
+	 * Check `status(job)` on the cluster handle before retrying an uncertain call.
+	 * Use `scope: 'worker'` only for application-managed delivery. It runs this
+	 * worker's local and shared steps and bypasses cluster coordination.
 	 *
 	 * `cascade` defaults to `true` (the standard purge surface). The object
 	 * form extends the cascade: `cascade: { crdt: ['doc-topic', ...] }` drops
@@ -2838,10 +2844,11 @@ export namespace live {
 		userId: string,
 		opts?: {
 			tenantId?: string | null;
-			/** Make the default worker scope explicit. */
+			/** Bypass cluster coordination and run this worker's local and shared steps. */
 			scope?: 'worker';
 			cascade?: boolean | { crdt?: string[] };
-			/** Required with aggregateGenerationStore: reuse one issued token on every worker and retry. */
+			/** Omit for coordinated erasure, which issues a fresh token automatically.
+			 * Otherwise supply the same issued token on every worker and retry. */
 			aggregateErasure?: AggregateErasureToken;
 			/**
 			 * Audit HMAC key: UTF-8 string or bytes, at least 32 bytes. Overrides
@@ -3236,8 +3243,8 @@ export namespace live {
 			 * workers must share an aggregateGenerationStore and erasure token.
 			 * init() must return non-personal serializable state (no functions or shared memory).
 			 * Missing policy or failed reset reports FORGET_INCOMPLETE.
-			 * Erasure acts on the calling worker's aggregates only; run live.forget
-			 * on every worker of a cluster.
+			 * Coordinated erasure resets the registered aggregates on each worker.
+			 * With explicit worker scope, deliver the same token to every worker.
 			 */
 			forget?: 'reset' | 'retain';
 			/**
@@ -5067,6 +5074,10 @@ export class LiveError extends Error {
 	readonly details?: ErrorJsonValue;
 	/** Milliseconds the caller should wait before retrying the failed operation. */
 	readonly retryAfter?: number;
+	/** Server-side erasure job reference, when available. */
+	readonly job?: string;
+	/** Last known worker outcomes for an incomplete coordinated erasure. */
+	readonly workers?: ForgetClusterWorkers;
 	code: string;
 	constructor(code: string, message?: string, metadata?: ErrorMetadata);
 }
@@ -5470,9 +5481,118 @@ export interface ForgetResult {
 	 * the durable store reported cluster-wide owner evictions).
 	 */
 	surfaces: Record<string, number>;
-	/** The erasure job reference; present only when a job store is configured. */
+	/** Job reference for a coordinated erasure or a configured worker job store. */
 	job?: string;
+	/** Durable worker confirmations for a completed coordinated erasure. */
+	workers?: Record<string, ForgetClusterReceipt & { status: 'completed'; incarnation: string }>;
 }
+
+/** A worker reports only counts and status. Keep identifying data in the open intent. */
+export interface ForgetClusterReceipt {
+	status: 'completed' | 'failed';
+	rowsAffected: number;
+	surfaces: Record<string, number>;
+}
+
+/** Outcomes keyed by the stable worker names in the roster. */
+export type ForgetClusterWorkers = Record<string,
+	| { status: 'pending' }
+	| (ForgetClusterReceipt & { incarnation: string })
+>;
+
+/** Safe to inspect from trusted server code without retrieving the erasure payload. */
+export interface ForgetClusterStatus {
+	id: string;
+	origin: string;
+	workers: ForgetClusterWorkers;
+}
+
+/** Sensitive input retained durably while any worker still owes erasure. */
+export interface ForgetClusterIntent {
+	id: string;
+	origin: string;
+	shared: string[];
+	run: {
+		userId: string;
+		tenantId: string | null;
+		cascade: boolean | { crdt?: string[] };
+		aggregateErasure?: AggregateErasureToken;
+	};
+}
+
+/**
+ * Durable inbox shared by every worker in a fixed roster. Check the current
+ * incarnation atomically with each worker operation. Reject storage failures
+ * and stale owners. Keep pending work through restarts and lost replies.
+ */
+export interface ForgetClusterStore {
+	readonly workers: readonly string[];
+	/** Current owner UUID, or null for a vacant worker slot. */
+	owner?(worker: string): Promise<string | null>;
+	/** Claim a vacant slot or explicitly replace its known previous incarnation. */
+	join(worker: string, incarnation: string, replace?: string): Promise<boolean>;
+	/** Release only a matching incarnation. */
+	leave(worker: string, incarnation: string): Promise<boolean>;
+	/** Atomically persist a unique intent and enqueue it for every worker. */
+	begin(worker: string, incarnation: string, intent: ForgetClusterIntent): Promise<boolean>;
+	/** Return outstanding work in admission order without consuming it. */
+	pending(worker: string, incarnation: string, limit: number): Promise<ForgetClusterIntent[]>;
+	/** A completed receipt is final. Failed work remains pending for retry. */
+	record(worker: string, incarnation: string, id: string, receipt: ForgetClusterReceipt): Promise<boolean>;
+	/** Return null for an unknown request or an expired receipt. */
+	get(id: string): Promise<ForgetClusterStatus | null>;
+}
+
+/** Redis exposes the current owner for explicit worker replacement. */
+export interface RedisForgetClusterStore extends ForgetClusterStore {
+	owner(worker: string): Promise<string | null>;
+}
+
+/** The current worker's participation in coordinated erasure. */
+export interface ForgetCluster {
+	readonly worker: string;
+	readonly incarnation: string;
+	/** Process outstanding requests for this worker or await the current pass. */
+	drain(): Promise<void>;
+	/** Look up a coordinated job, including any workers that still owe a confirmation. */
+	status(id: string): Promise<ForgetClusterStatus | null>;
+	/** Stop polling and release the slot after any active pass settles. */
+	close(): Promise<void>;
+}
+
+/**
+ * Join a fixed worker slot in a roster of at least two workers. Await startup
+ * and catch-up before serving requests.
+ * Replace a previous incarnation only after confirming that it has stopped.
+ */
+export function startForgetCluster(options: {
+	store: ForgetClusterStore;
+	worker: string;
+	/** UUID of the stopped process that previously held this slot. */
+	replace?: string;
+	/** Interval between inbox polls in milliseconds. Defaults to 250. */
+	pollIntervalMs?: number;
+	/** Wait limit for startup, drain, status and coordinated erasure in milliseconds. Defaults to 10000. */
+	timeoutMs?: number;
+}): Promise<ForgetCluster>;
+
+/**
+ * Use a Redis client with the ioredis EVAL calling convention. Enable persistence
+ * and disable eviction. Completed receipts expire, while request IDs stay reserved.
+ */
+export function createRedisForgetClusterStore(
+	redis: { eval(script: string, keyCount: number, ...args: (string | number)[]): Promise<unknown> },
+	options: {
+		/** A stable namespace of 1 to 64 ASCII letters, digits, underscores or hyphens. */
+		namespace: string;
+		/** 1 to 128 distinct stable names, each following the namespace character and length rules. */
+		workers: readonly string[];
+		/** Maximum open intents. Defaults to 1000. */
+		maxPending?: number;
+		/** Completed receipt retention in seconds. Defaults to 86400. */
+		receiptTtlSeconds?: number;
+	}
+): RedisForgetClusterStore;
 
 /** Lifecycle state of an erasure job. */
 export type ForgetJobStatus = 'pending' | 'failed' | 'exhausted' | 'completed' | 'abandoned';
@@ -5774,8 +5894,10 @@ export interface ForgetStore {
  * Keys need at least 32 bytes of random secret material. Keep them outside audit
  * logs; rotation changes future identifiers, so record your key version separately.
  * Keys are copied at configuration; active erasures retain their starting key.
- * `jobs` records every erasure as a resumable job: `true` for the in-memory
- * store (or to keep the store already configured), a `ForgetJobStore` that
+ * `jobs` records single-worker and explicit worker-scope erasures as resumable
+ * jobs. Coordinated requests use the store supplied to {@link startForgetCluster}.
+ * Pass `true` for the in-memory store (or to keep the store already configured),
+ * a `ForgetJobStore` that
  * survives restarts, or `null`/`false` for none (the default). With a job
  * store, `live.forget` requires `tenantId`, and a `hashKey` is strongly
  * recommended: an open job stores the audit hash, which without a key is an

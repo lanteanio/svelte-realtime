@@ -1,5 +1,39 @@
 # Erasure jobs
 
+## Cluster erasure
+
+Use a fixed roster of 2 to 128 stable worker names. Include every process that can hold user state, including replicas with no detectable cluster signal. Configure the same declarations, tenant rules, shared stores and [aggregate generations](aggregate-generations.md) on each one. The worker name comes from your supervisor. Start each consumer after configuration and before serving traffic.
+
+```js
+import { createRedisForgetClusterStore, live, startForgetCluster } from 'svelte-realtime/server';
+
+const store = createRedisForgetClusterStore(redis, {
+  namespace: 'accounts_prod',
+  workers: ['east_1', 'east_2']
+});
+const cluster = await startForgetCluster({ store, worker: process.env.WORKER_SLOT });
+
+// In a trusted handler, after stopping the user's access and writes.
+const result = await live.forget(userId, { tenantId });
+console.log(result.job, result.workers);
+```
+
+The Redis client must support the ioredis `eval` convention. Use private, access-controlled storage with durable writes, no eviction and backups managed under your retention policy. Configure persistence and failover to preserve acknowledged writes. The keys share one Redis Cluster hash slot. A pending intent contains the raw identity, tenant, JSON cascade, shared step names and optional generation token. Keep this namespace separate from application data and client-accessible topics. Never send its contents over the bus. The final confirmation removes that payload. Completed receipts expire after `receiptTtlSeconds` (default 86400). A permanent set retains one opaque UUID per request for deduplication. Budget for its growth. Admission stops at `maxPending` unfinished requests (default 1000).
+
+The origin commits the intent before any purge. Every slot has a durable queue. Workers catch up on startup and poll every `pollIntervalMs` (default 250). Call `await cluster.drain()` for an immediate pass after reconnect. The origin slot also handles the shared steps. A worker records completion only after all of its steps confirm. Failed steps remain queued. Use idempotent shared stores because a process can die between purging and recording its receipt. Keep the same store object if pausing and resuming a consumer in a live process so it retains per-document and per-window progress.
+
+Success includes `job`, combined counts and a `workers` object keyed by slot. Each completed receipt includes the incarnation UUID, counts and surface breakdown. The optional audit hook runs once on confirmed return. Missing coordination, an unavailable store, a failed step or a missing confirmation gives `FORGET_INCOMPLETE`. On the server, inspect `error.job` and `error.workers` when present. Receipts can be `pending`, `failed` or `completed`. A timeout limits the caller's wait and leaves outstanding operations running. The default `timeoutMs` is 10000 for startup, explicit drains, status and coordinated calls. Set transport deadlines for the underlying stores too.
+
+Check `await cluster.status(error.job)` before starting another job. A lost write reply can hide a committed intent. A null result means no receipt is available, including after expiry. It proves neither success nor cancellation. Investigate storage failures and restore unavailable workers. Background completion does not invoke an earlier caller's hook. Save the final receipts in your own audit system. Use a fresh job only for a new erasure.
+
+Stop serving and drain writers before `await cluster.close()`. A crashed worker's slot stays reserved. After the supervisor confirms the old process has stopped, obtain its incarnation with `await store.owner(slot)` and pass that UUID as `replace` to the new worker. Never replace a live or merely disconnected process. Startup rejects if catch-up cannot complete. Correct the cause before allowing traffic. Changing the roster requires quiescing the deployment, completing open work, retiring old processes and using a fresh namespace.
+
+Keep writes fenced until all confirmations arrive. Erase application data, including durable document and aggregate snapshots, before restoring state. Receipts cover the configured workers and framework surfaces. They cannot detect an omitted replica or prevent application code from restoring stale data. Supply a custom `ForgetClusterStore` only if it preserves the same durable admission, immutable roster, ownership checks, ordered pending reads, deduplication and receipt guarantees.
+
+## Worker jobs
+
+The remaining sections describe single-process calls and explicit `scope: 'worker'` calls. Coordinated calls use the cluster store for their own jobs. They are separate from `configureForget({ jobs })`, `listForgetJobs`, `resumeForgetJobs` and `abandonForgetJob`.
+
 A failed or interrupted erasure must not be forgotten, so `configureForget({ jobs: true })` (in-memory; passing it again keeps the configured store) or `configureForget({ jobs: store })` (a `ForgetJobStore` that survives restarts) records every admitted `live.forget` as a job. The job is recorded before any surface is touched - if that write fails the call rejects with `FORGET_JOB_FAILED` and erases nothing - and the outcome afterwards. With a job store configured, `tenantId` is required.
 
 Every call is its own job under a random UUID, so the reference reveals nothing about the user. The reference is `res.job` on success, the non-enumerable `job` property of a rejection (never part of `details`, so an error rethrown to a client does not carry it), and the `job` attribute of `forget.incomplete`.
@@ -13,7 +47,7 @@ An erasure has two kinds of steps.
 
 In-memory erasure is per process. When a job store is configured, the process that ran `live.forget` keeps the in-memory steps that failed, with what it needs to run them, and retries them by itself - after a delay that doubles from one second to an hour - whatever the store says about the job, and goes on doing so after the job store is cleared. Without a job store a failed in-memory step is only reported; call `live.forget` again. Progress is kept per holder where a step reaches other users' data: each aggregate (each window of one) and each document of each declaration. The first run records which holders exist (aggregates by output topic, documents by declaration and name); a retry runs only those of them that failed. It never runs one that succeeded, so an aggregate reset or a document dropped earlier, which holds other users' data by now, is left alone, and never one that appeared since (an aggregate registered or renamed after a reload, a declaration whose authority loaded later), which holds only data written after the erasure. A failed holder that has since gone away is set aside like one that can never succeed. A holder that can never succeed as configured - an aggregate without an erasure policy, a document declaration without `drop` - is reported once and set aside (`blocked`) without touching the others; the job's in-memory work is exhausted at once when nothing else is left. The other in-memory steps erase only the user's own entries and are safe to repeat. `listForgetJobs()` on that process shows the owed steps in each job's `local` field. A job the store has no record of is listed with `status: null` ahead of the store's rows, in the order this process recorded it, within the listing's `limit`; its times come from the process clock and the store's rows from the store clock, so the two are not sorted together. A process that exits takes its memory with it, and with it both the data and the steps it still owed.
 
-On a cluster, `live.forget(userId, { tenantId })` erases in-memory state on the calling worker and runs the shared steps. Passing `scope: 'worker'` makes this default explicit. A successful result says nothing about another worker's in-memory state.
+For application-managed fan-out, `live.forget(userId, { tenantId, scope: 'worker' })` erases in-memory state on the calling worker and runs the shared steps. Its result says nothing about another worker's in-memory state.
 
 Record each erasure intent durably before delivering it to workers. In your worker handler call `live.forget(userId, { tenantId, scope: 'worker' })`, passing the same `aggregateErasure` token everywhere when you configure a generation store. Record each worker's result and have workers reconcile the intent log at startup, after reconnect, and periodically. Realtime reports this call's shared and in-memory steps. The application owns the worker roster, receipts, and cluster-wide completion.
 
