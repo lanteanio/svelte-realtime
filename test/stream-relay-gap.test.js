@@ -134,6 +134,18 @@ const sourceGap = (ws, j) => ws.receive({
 });
 
 describe('relay gap markers', () => {
+	it('delivers numbered application rows with a request id before advancing the cursor', async () => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			const row = { id: 8, reqId: 'business-id' };
+			ws.receive({ topic: 'items', event: 'created', data: row, seq: 8, epoch: 17 });
+			ws.receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 9, epoch: 17 });
+			await tick();
+			expect(value()).toEqual([{ id: 1 }, row, { id: 9 }]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+		} finally { off(); }
+	});
+
 	it.each([17, undefined])('holds a broken live sequence until a full snapshot on the same socket (wire epoch %s)', async epoch => {
 		const { ws, off, value } = await loadedStream(17);
 		try {

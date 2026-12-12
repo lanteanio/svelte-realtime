@@ -2231,8 +2231,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 	}
 
-	/** @param {any} data A replay marker carries a reqId instead of stream data. */
-	function _finishReplayMarker(data) {
+	/** @param {{ event: string, data: any, seq?: number }} envelope */
+	function _finishReplayMarker(envelope) {
+		// Business rows can have their own request id, even on a numbered
+		// event called end. Only a replay terminator is a control message.
+		if (envelope.event !== 'end' || envelope.seq !== undefined) return false;
+		const data = envelope.data;
 		if (data === null || typeof data !== 'object' || data.reqId === undefined) return false;
 		_finishReplay(data);
 		return true;
@@ -2252,7 +2256,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @param {{ event: string, data: any }} envelope */
 	function applyEvent(envelope) {
-		if (_finishReplayMarker(envelope.data)) return;
+		if (_finishReplayMarker(envelope)) return;
 
 		_devtoolsStreamEvent(path, envelope.event, envelope.data);
 		if (_IS_DEV) _maybeHintPublishRate(path, options);
@@ -2263,7 +2267,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @param {{ event: string, data: any }} envelope */
 	function receiveFrame(envelope) {
-		if (!_finishReplayMarker(envelope.data)) _queueBrowserEvent(envelope);
+		if (!_finishReplayMarker(envelope)) _queueBrowserEvent(envelope);
 	}
 
 	/** @param {{ event: string, data: any }} envelope */

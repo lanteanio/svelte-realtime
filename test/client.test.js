@@ -12689,7 +12689,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		} finally { vi.unstubAllEnvs(); }
 	});
 
-	it('continues a production cursor burst after reading an application marker getter drains its queue', async () => {
+	it('does not read application request ids as replay markers during a production cursor burst', async () => {
 		vi.stubEnv('PROD', true);
 		try {
 			await withHeldFrames(async (mod, frames) => {
@@ -12697,10 +12697,9 @@ describe('__stream() received frames waiting for an animation frame', () => {
 				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'before' } });
 				const marker = vi.fn(() => { s.store.hydrate([{ key: 'hydrated' }]); });
 				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'after', get reqId() { return marker(); } } });
-				expect(marker).toHaveBeenCalledTimes(1);
-				expect(s.store.current.map(row => row.key)).toEqual(['hydrated']);
+				expect(marker).not.toHaveBeenCalled();
 				frames.run();
-				expect(s.last().map(row => row.key)).toEqual(['hydrated', 'after']);
+				expect(s.last().map(row => row.key)).toEqual(['before', 'after']);
 				s.unsub();
 			});
 		} finally { vi.unstubAllEnvs(); }
