@@ -954,6 +954,9 @@ export const _roomRegister = function room(config) {
 					ctx.publish = (event, data) => originalPublish(roomTopic, event, data, UNSEQUENCED);
 				} else if (publishWire) {
 					ctx.publish = (event, data) => publishWire.call(ctx, wireRoomTopic, event, data, UNSEQUENCED);
+				} else if (typeof ctx.shared?.publish === 'function') {
+					const publishShared = ctx.shared.publish.bind(ctx.shared, roomTopic);
+					ctx.publish = (event, data) => publishShared(event, data, UNSEQUENCED);
 				} else if (typeof ctx.platform?.publish === 'function') {
 					ctx.publish = (event, data) => _platformPublish(ctx.platform, wireRoomTopic, event, data, UNSEQUENCED);
 				} else {
