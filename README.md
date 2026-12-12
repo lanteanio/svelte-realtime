@@ -1474,6 +1474,8 @@ Declare client budgets with `live(fn, { timeout })`; per-call overrides win over
 
 ## Offline queue
 
+Import `createIndexedDbStore` or `createMemoryStore` from `svelte-realtime/client` and pass the result as `offline.persist` to select storage explicitly. `createIndexedDbStore()` opens IndexedDB lazily in the browser. `createMemoryStore()` keeps entries only for the life of that store, which is useful in tests. With `persist: true`, the queue picks IndexedDB when available and memory otherwise.
+
 Queue RPC calls when the WebSocket is disconnected and replay them on reconnect. The Vite plugin includes the queue when it sees offline configuration or cannot resolve the options it scans under `src/` and in dependencies that use this package. The scan covers standard SvelteKit 2 and 3 browser builds, including the source behind Kit's generated entries. It checks Vite's resolved browser inputs and keeps the queue when it cannot read the entry's source, when a browser build watches for changes, or when development file watching is disabled. Use `realtime({ offline: true })` in `vite.config.js` to guarantee inclusion when a build plugin, unscanned code, or a runtime-generated option enables the queue. Set `offline: false` to omit it explicitly. A bundle without the queue rejects `configure({ offline })` before applying the options in that call. Enable queuing at runtime with `configure({ offline })`:
 
 ```js
@@ -5308,6 +5310,10 @@ realtime({ devtools: false })
 ---
 
 ## Testing
+
+To share a random sequence between prediction and the server, import `createSharedRandom` from `svelte-realtime/client` or `svelte-realtime/server`. Call `createSharedRandom(seed)` with the same numeric seed on both sides. Draw values in the same order with `float()` (zero inclusive, one exclusive) or `u32()` (unsigned 32-bit integer). Call `reseed(seed)` to restart the sequence.
+
+For deterministic runs across seeds, see [Reproduce a live or smooth simulation](./docs/simulations.md). The examples use `svelte-realtime/sim` to replay a single result and compare runs across seeds.
 
 Use `createTestEnv()` from `svelte-realtime/testing` to test your live functions without a WebSocket server. Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv({ hooks })` to exercise subscription gates: the harness runs `subscribeBatch` (taking precedence over `subscribe`) and `unsubscribe` (on revoked or denied tracked-subscription cleanup), and ignores `open`, `close`, `message`, `init`, `shutdown`, and `upgrade` (plugin memberships created by a gate are not left through `hooks.close` on `disconnect()`). Pass `hooks: {}` to test a missing tenant hook export; omitting the option uses the built-in tenant guard.
 
