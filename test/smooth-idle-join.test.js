@@ -130,12 +130,8 @@ it.skipIf(!native)('keeps stalled and replacement owners from interleaving local
 }, 30000);
 
 const budgetRuntime = process.env.REALTIME_SMOOTH_BUDGET_RUNTIME;
-const installedSmooth = await import('svelte-adapter-uws/plugins/smooth');
-let installedHasBudget = false;
-try { installedSmooth.createSmoothAuthority({ apply: state => state, maxCommandsPerTick: 0 }); }
-catch { installedHasBudget = true; }
 
-for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native || (maxCommandsPerTick !== undefined && !budgetRuntime && !installedHasBudget))('paces local and relayed command bursts on the owner (budget=' + maxCommandsPerTick + ')', async () => {
+for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native)('paces local and relayed command bursts on the owner (budget=' + maxCommandsPerTick + ')', async () => {
 	const pairState = await pair(false, {
 		reportStates: true, maxCommandsPerTick,
 		...(budgetRuntime && { runtimeUrl: pathToFileURL(resolve(budgetRuntime)).href })
@@ -161,7 +157,7 @@ for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native || (maxCom
 	}
 }, 30000);
 
-it.skipIf(!native || (!budgetRuntime && !installedHasBudget))('keeps trusted server injections unpaced beside relayed client commands', async () => {
+it.skipIf(!native)('keeps trusted server injections unpaced beside relayed client commands', async () => {
 	const pairState = await pair(false, {
 		maxCommandsPerTick: 1, injectAfterCommand: true,
 		...(budgetRuntime && { runtimeUrl: pathToFileURL(resolve(budgetRuntime)).href })

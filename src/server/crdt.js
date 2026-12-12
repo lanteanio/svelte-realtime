@@ -597,13 +597,11 @@ function _ensureCrdtCluster(crdt) {
 function _mergeAndFanOut(rec, topic, bytes, persisting = false) {
 	const sv = rec.authority.stateVector(topic);
 	const before = rec.authority.diff(topic, sv);
-	if (rec.documentBudget) {
-		const admitted = rec.authority.admitUpdate(topic, bytes, { source: 'cluster' });
-		if (!admitted.ok && persisting) {
-			throw _docRefusalError(admitted.code, admitted.limit, admitted.actual);
-		}
-		if (!admitted.applied) return null;
-	} else if (!rec.authority.applyUpdate(topic, bytes, { source: 'cluster' })) return null;
+	const admitted = rec.authority.admitUpdate(topic, bytes, { source: 'cluster' });
+	if (!admitted.ok && persisting) {
+		throw _docRefusalError(admitted.code, admitted.limit, admitted.actual);
+	}
+	if (!admitted.applied) return null;
 	const after = rec.authority.diff(topic, sv);
 	if (after === null || (before !== null && _sameBytes(before, after))) return null;
 	_publishUpdate(rec, topic, after, undefined);
@@ -723,7 +721,6 @@ export function _crdtRegister(kind, config) {
 		typeof config.admissionStore?.compareAndSet !== 'function')) {
 		throw new TypeError(label + ' admissionStore requires load and compareAndSet instead of persist');
 	}
-	const requiresDocumentBudget = !!config.validate || !!config.admissionStore || config.maxUpdateBytes !== undefined || config.maxDocumentBytes !== undefined;
 	const maxDocumentBytes = config.maxDocumentBytes ?? DEFAULT_MAX_DOCUMENT_BYTES;
 	const maxUpdateBytes = config.maxUpdateBytes ?? Math.min(DEFAULT_DOC_UPDATE_BYTES, maxDocumentBytes);
 	const guard = config.guard;
@@ -767,7 +764,7 @@ export function _crdtRegister(kind, config) {
 
 	/** Attach (or re-attach after HMR) the declaration's live record. */
 	function _record(rt) {
-		if (requiresDocumentBudget && !rt.documentBudget) {
+		if (!rt.documentBudget) {
 			throw reportDeploymentFault('crdt-document-budget', new LiveError(
 				'INTERNAL',
 				label + ' byte limits require an adapter CRDT authority with features.documentBudget'
@@ -784,7 +781,6 @@ export function _crdtRegister(kind, config) {
 				caps: getPlatformCapabilities(null),
 				current: cfg,
 				maxUpdateBytes,
-				documentBudget: rt.documentBudget === true,
 				accessByWs: new WeakMap(),
 				// Topics whose persist lease this instance newly took and whose
 				// stored snapshot it has not merged into a successful write yet.
@@ -883,7 +879,8 @@ export function _crdtRegister(kind, config) {
 				snapshotEvery: cfg.snapshotEvery,
 				persistOnEmpty: cfg.persistOnEmpty,
 				gc: cfg.gc,
-				...(rec.documentBudget ? { maxDocumentBytes, maxUpdateBytes } : {}),
+				maxDocumentBytes,
+				maxUpdateBytes,
 				onError: (err, info) => {
 					const handler = rec.current.onError;
 					// Observe the original failure before the application can mutate info.
@@ -1317,18 +1314,12 @@ export function _crdtRegister(kind, config) {
 		if (bytes.length > rec.maxUpdateBytes) {
 			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
 		}
-		let out;
-		if (rec.documentBudget) {
-			const admitted = rec.authority.admitUpdate(name, bytes, { source: 'client' });
-			if (!admitted.ok && isDocRefusal(admitted.code)) {
-				_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError(admitted.code, admitted.limit, admitted.actual));
-			}
-			if (!admitted.applied) return;
-			out = admitted.bytes;
-		} else {
-			out = rec.authority.applyUpdate(name, bytes);
-			if (out === null) return; // A legacy authority cannot classify its refusal.
+		const admitted = rec.authority.admitUpdate(name, bytes, { source: 'client' });
+		if (!admitted.ok && isDocRefusal(admitted.code)) {
+			_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError(admitted.code, admitted.limit, admitted.actual));
 		}
+		if (!admitted.applied) return;
+		const out = admitted.bytes;
 		if (rec.platform !== ctx.platform) {
 			rec.platform = ctx.platform;
 			rec.caps = getPlatformCapabilities(_platformSource(ctx));

@@ -86,6 +86,10 @@ function fakeRuntime(overrides = {}) {
 		release(topic) {
 			calls.release.push(topic);
 		},
+		admitUpdate(topic, bytes) {
+			const out = this.applyUpdate(topic, bytes);
+			return { ok: out !== null, applied: out !== null, bytes: out };
+		},
 		applyUpdate(topic, bytes) {
 			calls.apply.push({ topic, bytes });
 			if (overrides.applyUpdate) return overrides.applyUpdate(topic, bytes);
@@ -110,6 +114,7 @@ function fakeRuntime(overrides = {}) {
 		calls,
 		authority,
 		mod: {
+			documentBudget: true,
 			CRDT_TOPIC_PREFIX: '__crdt:',
 			normalizeCrdtAccess: normalizeAccess,
 			createCrdtAuthority: (opts) => { persist = opts && opts.persist; return authority; },
@@ -490,7 +495,6 @@ describe('live.doc update path', () => {
 	});
 
 	it('checks the raw update length before handing an array to the authority', async () => {
-		rt.mod.documentBudget = true;
 		rt.authority.admitUpdate = vi.fn();
 		const createAuthority = vi.spyOn(rt.mod, 'createCrdtAuthority');
 		const { name } = declareBoard({ maxUpdateBytes: 3, maxDocumentBytes: 12 });
@@ -880,7 +884,6 @@ describe('live.doc cluster wiring (platform.crdt)', () => {
 	});
 
 	it('keeps a pending local snapshot dirty if a coordinator appears without atomic storage', async () => {
-		rt.mod.documentBudget = true;
 		rt.authority.admitUpdate = vi.fn();
 		const persist = { load: async () => null, store: vi.fn() };
 		const { name, topic } = declareStringBoard({ maxDocumentBytes: 160, persist });
@@ -931,7 +934,7 @@ describe('live.doc cluster wiring (platform.crdt)', () => {
 describe('live.doc cluster persistence and sync replies (real replica)', () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
-		_setCrdtRuntime({ createCrdtAuthority, normalizeCrdtAccess, createCrdtWireCodec, CRDT_TOPIC_PREFIX });
+		_setCrdtRuntime({ documentBudget: true, createCrdtAuthority, normalizeCrdtAccess, createCrdtWireCodec, CRDT_TOPIC_PREFIX });
 	});
 	afterEach(() => {
 		_resetCrdt();

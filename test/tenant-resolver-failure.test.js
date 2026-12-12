@@ -401,7 +401,7 @@ describe('tenant ownership during socket cleanup', () => {
 			const codec = await import('svelte-adapter-uws/plugins/crdt');
 			let authority;
 			api._setSmoothRuntime(smooth);
-			api._setCrdtRuntime({ ...replica, ...codec, createCrdtAuthority(options) { return authority = replica.createCrdtAuthority(options); } });
+			api._setCrdtRuntime({ ...replica, ...codec, documentBudget: replica.features.documentBudget, createCrdtAuthority(options) { return authority = replica.createCrdtAuthority(options); } });
 			const shape = api.live.smooth({ topic: 'entities', initial: { x: 0 }, apply: value => value });
 			const doc = api.live.doc({ topic: 'document', guard: () => true });
 			api.__register('tenant/smooth', shape.__smoothSync);
