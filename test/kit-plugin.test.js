@@ -113,15 +113,18 @@ describe('development server runtime configuration', () => {
 		p.config(config, { command: 'serve' });
 		expect(config.ssr.external).toEqual(['custom', 'svelte-realtime/server']);
 		expect(config.ssr.noExternal).toEqual(['svelte-realtime']);
-		expect(config.resolve.alias[0].replacement).toBe('/custom-server.js');
-		const fallback = config.resolve.alias.at(-1);
-		expect(fallback.find.test('svelte-realtime')).toBe(true);
-		expect(fallback.find.test('svelte-realtime/multiplayer')).toBe(false);
-		expect(fallback.replacement).toBe('svelte-realtime/server');
+		expect(config.resolve.alias).toEqual(alias);
+		const aliases = Array.isArray(alias) ? alias : Object.entries(alias).map(([find, replacement]) => ({ find, replacement }));
+		p.configResolved({ ...config, root, command: 'serve', build: {}, resolve: { alias: aliases } });
+		expect(aliases).toHaveLength(1);
+		expect(aliases[0].replacement).toBe('/custom-server.js');
 		const resolve = vi.fn(() => '/custom-subpath.js');
-		expect(fallback.customResolver.call({ resolve }, fallback.replacement, 'entry.js', { ssr: false })).toBe('/custom-subpath.js');
-		expect(resolve).toHaveBeenCalledWith('svelte-realtime/server', 'entry.js', { ssr: false, skipSelf: false });
-		expect(fallback.customResolver.call({ resolve }, fallback.replacement, 'entry.js', { ssr: true })).toBe('\0live-server');
+		const bare = options => p.resolveId.call({ resolve }, 'svelte-realtime', 'entry.js', options);
+		expect(bare({ ssr: false })).toBe('/custom-subpath.js');
+		expect(resolve).toHaveBeenCalledWith('svelte-realtime/server', 'entry.js', { ssr: false, skipSelf: true });
+		expect(bare({ ssr: true, scan: true })).toBe('/custom-subpath.js');
+		expect(bare({ ssr: true })).toBe('\0live-server');
+		expect(p.resolveId.call({ resolve }, 'svelte-realtime/multiplayer', 'entry.js', { ssr: false })).toBeNull();
 	});
 	it.each([
 		['exact package', ['svelte-realtime'], true],
