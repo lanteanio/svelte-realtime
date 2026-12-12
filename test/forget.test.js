@@ -755,6 +755,7 @@ describe('live.forget - shape + descriptors', () => {
 		/** file -> descriptor name that purges it, or 'exempt: <reason>' */
 		const classified = {
 			'push.js': 'push',
+			'revoke.js': 'push', // purged alongside push routes in _purgePushUser
 			'interest.js': 'smooth', // purged through the smooth descriptor (rec.interest.purgeIdentity)
 			'smooth.js': 'smooth',
 			'lagcomp.js': 'smooth', // purged through the smooth descriptor (rec.lagComp.remove)

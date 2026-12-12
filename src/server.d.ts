@@ -3030,6 +3030,45 @@ export namespace live {
 	): Promise<void>;
 
 	/**
+	 * Configure cross-instance revocation delivery. Same-process cluster workers
+	 * (`CLUSTER_WORKERS > 1`) receive revocations after init or open over a
+	 * `platform.processId`-scoped BroadcastChannel. Pass `{ transport }` to fan
+	 * revocations out across multiple processes or pods (for example over Redis
+	 * pub/sub or Postgres LISTEN/NOTIFY). Pass `null` (or `{ transport: null }`)
+	 * to clear.
+	 */
+	function configureRevocation(config: RevocationConfig | null): void;
+
+	/**
+	 * Close tracked connections only. Invalidate credentials separately and check
+	 * them on upgrade and open. A later open, including a pending handshake,
+	 * can still connect. There is no stored ban.
+	 *
+	 * Revoke and immediately close every tracked WebSocket connection matching
+	 * `target` with close code `4403` and a registered reason token
+	 * (`session_revoked`, `user_banned`, `tenant_suspended`, `replaced`, or
+	 * `policy`). Unlike `live.push`, which routes to one connection, revocation
+	 * closes every matching tab and device on this worker, broadcasts to sibling
+	 * workers in the same process, and publishes to any configured cross-process
+	 * revocation transport.
+	 *
+	 * The bundled client treats `4403` as terminal, stops reconnecting, and
+	 * exposes `{ code: 4403, reason }` on the `revoked` store. No free text or
+	 * personal data travels on the close frame.
+	 *
+	 * Connections are indexed using the same `identify` and `sessionIdentify`
+	 * extractors configured via `live.configurePush()` (defaulting to
+	 * `ws.getUserData()?.user_id ?? userId` and `session_id ?? sessionId`).
+	 * Under multi-tenancy, omitting `tenantId` on `{ userId }` or `{ sessionId }`
+	 * revokes matching sockets across all tenants; pass `tenantId` alongside
+	 * `userId` or `sessionId` to restrict eviction to one tenant.
+	 */
+	function revoke(
+		target: RevocationTarget,
+		options?: RevokeOptions
+	): Promise<RevokeResult>;
+
+	/**
 	 * Mark a function as RPC-callable with schema validation.
 	 * Validates args[0] against the schema before calling fn.
 	 * With typed Standard Schema metadata the RPC accepts the schema's input
@@ -6039,6 +6078,91 @@ export function configureForget(
 		| null
 ): void;
 
+/** Application close code sent for server-initiated connection revocation. */
+export const REVOCATION_CLOSE_CODE: 4403;
+
+/** Registered revocation reason tokens (PROTOCOL.md section 3.7). */
+export const REVOCATION_REASONS: readonly [
+	'session_revoked',
+	'user_banned',
+	'tenant_suspended',
+	'replaced',
+	'policy'
+];
+
+/** Registered revocation close reason token. */
+export type RevocationReason = (typeof REVOCATION_REASONS)[number];
+
+/** Target selector for `live.revoke()`. */
+export type RevocationTarget =
+	| { userId: string; sessionId?: never; tenantId?: string }
+	| { sessionId: string; userId?: never; tenantId?: string }
+	| { tenantId: string; userId?: never; sessionId?: never };
+
+/** Options for `live.revoke()`. */
+export interface RevokeOptions {
+	/**
+	 * Registered revocation close reason token sent with close code `4403`.
+	 * Defaults to `'tenant_suspended'` for `{ tenantId }` targets and
+	 * `'session_revoked'` for `{ userId }` / `{ sessionId }` targets.
+	 */
+	reason?: RevocationReason;
+	/**
+	 * Optional session id to keep open while revoking all other connections for
+	 * the target (for example signing out other devices or replacing a session).
+	 */
+	excludeSessionId?: string;
+}
+
+/** Result returned by `live.revoke()`. */
+export interface RevokeResult {
+	/** Number of live matching sockets closed on the calling worker. */
+	closed: number;
+	/** Whether the revocation command was published to a configured cross-process transport. */
+	relayed: boolean;
+	/** Validated reason token sent on the `4403` close frame. */
+	reason: RevocationReason;
+}
+
+/** Wire envelope exchanged over a pluggable cross-instance revocation transport. */
+export interface RevocationCommand {
+	readonly v: 1;
+	readonly id: string;
+	readonly originProcessId: string;
+	readonly target: Readonly<RevocationTarget>;
+	readonly reason: RevocationReason;
+	readonly excludeSessionId?: string;
+}
+
+/**
+ * Pluggable transport for cross-process / cross-pod connection revocation
+ * (for example backed by Redis pub/sub or Postgres LISTEN/NOTIFY).
+ */
+export interface RevocationTransport {
+	/** Broadcast a revocation command to peer processes. */
+	publish(command: RevocationCommand): void | Promise<void>;
+	/**
+	 * Subscribe to revocation commands from peer processes. May return an
+	 * unsubscribe function (synchronously or via Promise) called on shutdown or
+	 * reconfiguration.
+	 */
+	subscribe(
+		onCommand: (command: RevocationCommand) => void
+	): void | (() => void) | Promise<void | (() => void)>;
+}
+
+/** Configuration accepted by `configureRevocation()` and `realtime({ revocation })`. */
+export interface RevocationConfig {
+	/** Cross-process revocation transport, or `null` to clear. */
+	transport: RevocationTransport | null;
+}
+
+/**
+ * Configure cross-instance revocation delivery. Equivalent to
+ * `live.configureRevocation(config)`.
+ */
+export function configureRevocation(config: RevocationConfig | null): void;
+
 /**
  * Register a live function. Called by the Vite-generated registry module.
  * @internal
@@ -6499,6 +6623,13 @@ export interface RealtimeConfig {
 		budget?: boolean | RetryBudget | null;
 		breaker?: boolean | WebhookBreaker | null;
 	} | null;
+	/**
+	 * Cross-instance connection revocation configuration for `live.revoke()`.
+	 * Same-process workers receive revocations after init or open via
+	 * `platform.processId`; pass `{ transport }` to fan revocations out across
+	 * multiple processes or pods. Equivalent to `configureRevocation(revocation)`.
+	 */
+	revocation?: RevocationConfig | null;
 	/**
 	 * Protocol compatibility. A number retains the legacy one-way, notice-only
 	 * behavior. A range policy contains both deployment directions: clients below

@@ -618,6 +618,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. The call is answered with the refusal and not retried.',
 		nextAction: 'Check that the client and server builds match and that the module exporting the function is registered. Look for typos in the path or a renamed export.'
 	}),
+	'revocation.transport.subscribe-failed': Object.freeze({
+		cause: 'The cross-instance revocation transport passed to `configureRevocation({ transport })` or `realtime({ revocation: { transport } })` rejected its `subscribe()` promise.',
+		consequence: 'This worker still closes locally initiated revocations and same-process cluster worker broadcasts, but revocation commands published by peer processes will not reach this worker until the transport subscription is restored.',
+		automaticRecovery: 'None. The rejected subscription is not retried automatically.',
+		nextAction: 'Inspect the transport backend (Redis, Postgres, or custom pub/sub connectivity and permissions) from the logged error, then re-subscribe or call `configureRevocation({ transport })` once the backend recovers.'
+	}),
 	'rpc.response.large': Object.freeze({
 		cause: 'An RPC response carries an array of more than 5000 items or a string longer than 800000 characters. This is a development-only size estimate.',
 		consequence: 'The response is still sent unchanged; this check does not block or trim it. A payload that large risks exceeding the configured `maxPayloadLength` and slows clients.',

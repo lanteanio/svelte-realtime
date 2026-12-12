@@ -5,8 +5,39 @@ import { resolve } from 'node:path';
 it('accepts typed server options and rejects invalid values', () => {
 	const file = resolve(import.meta.dirname, 'smooth-config-consumer.ts').replaceAll('\\', '/');
 	const source = `
-import { configureForget, introspect, live, type SmoothConfig, type TenantConfig } from '../src/server.js';
+import { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, type RevocationConfig, type RevocationTarget, type RevocationTransport, configureForget, introspect, live, type SmoothConfig, type TenantConfig } from '../src/server.js';
 import { onError, onCronError, realtime, type ServerErrorHandler } from '../src/server.js';
+const revCode: 4403 = REVOCATION_CLOSE_CODE;
+const revReasons: readonly string[] = REVOCATION_REASONS;
+const revTransport: RevocationTransport = {
+  publish() {},
+  subscribe() { return () => {}; }
+};
+configureRevocation({ transport: revTransport });
+configureRevocation({ transport: null });
+configureRevocation(null);
+live.configureRevocation({ transport: revTransport });
+realtime({ revocation: { transport: revTransport } });
+realtime({ revocation: null });
+const tUser: RevocationTarget = { userId: 'u1', tenantId: 'acme' };
+const tSess: RevocationTarget = { sessionId: 's1' };
+const tTenant: RevocationTarget = { tenantId: 'acme' };
+void live.revoke(tUser, { reason: 'user_banned', excludeSessionId: 's2' });
+void live.revoke(tSess);
+void live.revoke(tTenant, { reason: 'tenant_suspended' });
+// @ts-expect-error transport is required in RevocationConfig
+const emptyRevCfg: RevocationConfig = {};
+// @ts-expect-error configureRevocation rejects empty object at runtime
+configureRevocation({});
+// @ts-expect-error realtime({ revocation: {} }) rejects empty object at runtime
+realtime({ revocation: {} });
+// @ts-expect-error target cannot combine userId and sessionId
+const mixedTarget: RevocationTarget = { userId: 'u1', sessionId: 's1' };
+// @ts-expect-error live.revoke rejects combining userId and sessionId
+void live.revoke({ userId: 'u1', sessionId: 's1' });
+// @ts-expect-error reason must be a registered revocation token
+void live.revoke({ userId: 'u1' }, { reason: 'reauthenticate' });
+void revCode; void revReasons; void emptyRevCfg; void mixedTarget;
 import type { StreamOptions } from '../src/server.js';
 const projection: StreamOptions = {
 	transform: row => ({ id: row.id }),

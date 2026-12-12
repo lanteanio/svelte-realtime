@@ -47,7 +47,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const serverRoot = join(root, 'src', 'server');
 const methods = new Set(['publish', 'batch']);
 const exemptReceivers = new Set(['ctx', 'helpers', 'scopedHelpers']);
-const fileExemptReceivers = new Map([['src/server/replay-routing.js', new Set(['replay'])]]);
+const fileExemptReceivers = new Map([
+	['src/server/replay-routing.js', new Set(['replay'])],
+	// Private server control messages never enter application topic routing.
+	['src/server/revoke.js', new Set(['_transport'])]
+]);
 const allowed = new Map([
 	['src/server/publish-helpers.js', new Set(['publish'])],
 	['src/server/ctx.js', new Set(['publish', 'batch'])],

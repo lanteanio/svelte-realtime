@@ -1,4 +1,5 @@
 // @ts-check
+import { _registerRevocationConnection, _deregisterRevocationConnection, _purgeRevocationUser, _resetRevocationSockets } from './revoke.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _openRpcConnection } from './rpc-admission.js';
@@ -258,12 +259,20 @@ export function _openPushConnection(ws, ctx) {
 			throw new Error('[svelte-realtime] pushHooks.open: ' + reason + '. sessionIdentify(ws) must return a non-empty sessionId string that is safe to embed in a topic name (no control chars / CR / LF / NUL / quotes / backslash, max ' + _MAX_USER_ID_LENGTH + ' chars), or null / undefined for connections without a session.');
 		}
 	}
-	if (!userId && !sessionId) return true;
+	if (!userId && !sessionId) {
+		let tenant = null;
+		if (_isTenancyEnabled()) {
+			try { tenant = _resolveTenant(ws.getUserData?.()); } catch { /* No route for an unresolved identity. */ }
+		}
+		_registerRevocationConnection(ws, platform, null, null, tenant);
+		return true;
+	}
 	const tenantId = _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
+	_registerRevocationConnection(ws, platform, userId || null, sessionId || null, tenantId);
 
 	// Anonymous connections may still register a session below.
 	if (userId != null && userId !== '') {
-		if (!_pushRegistry.has(userId) && _pushRegistry.size >= state.maxPushRegistry) {
+		if (_pushRegistry.size >= state.maxPushRegistry && !_pushRegistry.has(userId)) {
 			if (!_pushRegistryWarnFired) {
 				_pushRegistryWarnFired = true;
 				console.warn(
@@ -291,7 +300,7 @@ export function _openPushConnection(ws, ctx) {
 	// last-write-wins lifecycle: a session reconnecting with the same id re-runs
 	// open and the entry flips to the live socket.
 	if (sessionId != null && sessionId !== '') {
-		if (!_pushSessionRegistry.has(sessionId) && _pushSessionRegistry.size >= state.maxPushRegistry) {
+		if (_pushSessionRegistry.size >= state.maxPushRegistry && !_pushSessionRegistry.has(sessionId)) {
 			if (!_pushSessionRegistryWarnFired) {
 				_pushSessionRegistryWarnFired = true;
 				console.warn(
@@ -384,6 +393,7 @@ export const pushHooks = {
 			if (entry && entry.ws === ws) _pushRegistry.delete(userId);
 		}
 		_deregisterPushSession(ws);
+		_deregisterRevocationConnection(ws);
 	}
 };
 
@@ -405,6 +415,7 @@ export const pushHooks = {
  * @returns {number}
  */
 export function _purgePushUser(tenantId, userId) {
+	_purgeRevocationUser(tenantId, userId, readLiveIdentity);
 	let count = 0;
 	const entry = _pushRegistry.get(userId);
 	if (entry && entry.tenantId === tenantId) {
@@ -425,6 +436,14 @@ export function _purgePushUser(tenantId, userId) {
 		}
 	}
 	return count;
+}
+
+// Only for sockets still open after their indexed routes were erased.
+/** @param {any} ws @param {'userId' | 'sessionId' | 'tenantId'} field */
+function readLiveIdentity(ws, field) {
+	if (field === 'userId') return _getPushIdentify()(ws) || null;
+	if (field === 'sessionId') return _getPushSessionIdentify()(ws) || null;
+	return _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
 }
 
 /**
@@ -990,6 +1009,7 @@ const _liveNotify = function notify(target, event, data) {
  * @internal
  */
 export function _resetPushRegistry() {
+	_resetRevocationSockets();
 	_pushRegistry.clear();
 	_pushSessionRegistry.clear();
 	state.pushIdentify = null;

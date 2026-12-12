@@ -87,6 +87,9 @@ export { PRESSURE_REASONS } from './server/admission.js';
 export { BACKGROUND_METRICS } from './server/background-metrics.js';
 import { _getIdentityKey, _getAuthenticatedId, _isIdentityValue, _resetUnusableIdWarning } from './server/identity.js';
 export { getIdentityKey } from './server/identity.js';
+import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS,
+	_resumeRevocationChannels, _deregisterRevocationConnection, _resetRevocationRegistry } from './server/revoke.js';
+export { configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS, _resetRevocationRegistry };
 import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
@@ -2879,6 +2882,7 @@ export function _resetTopicWsCounts() {
 }
 
 installIdempotency(live);
+installRevoke(live);
 
 installPush(live);
 
@@ -5721,6 +5725,7 @@ export function close(ws, ctx) {
 	}
 	// Same drain for the sessionId push registry (independent of the userId one).
 	_deregisterPushSession(ws);
+	_deregisterRevocationConnection(ws);
 }
 
 /**
@@ -6043,8 +6048,17 @@ export function realtime(config) {
 			throw error;
 		}
 	}
+	// A failed module evaluation must not retire the running listener.
+	let revocation = cfg.revocation;
+	function activateRevocation() {
+		if (revocation === undefined) return;
+		const config = revocation;
+		revocation = undefined;
+		configureRevocation(config);
+	}
 	/** @param {any} ws @param {any} ctx */
 	function open(ws, ctx) {
+		if (revocation !== undefined) activateRevocation();
 		if (!_openPushConnection(ws, ctx)) return;
 		// Only the adapter knows which hook receives this socket's messages.
 		// A detached or wrapped open may have a completely different receiver.
@@ -6090,6 +6104,14 @@ export function realtime(config) {
 				setCronPlatform(ctx.platform);
 				_activateDerived(ctx.platform);
 				_activateLifecyclePlatform(ctx.platform, lifecycleGen);
+				activateRevocation();
+				const ready = _resumeRevocationChannels(ctx.platform);
+				if (ready) return ready.then(() => {
+					if (typeof bus?.activate === 'function') return startSubscriber(ctx.platform);
+				}, (error) => {
+					if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
+					throw error;
+				});
 				if (typeof bus?.activate === 'function') return startSubscriber(ctx.platform);
 			} catch (error) {
 				if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);

@@ -1,4 +1,5 @@
 // @ts-check
+import { _stopRevocationChannels } from './revoke.js';
 //
 // Process lifecycle: graceful-shutdown drain + in-flight accounting.
 //
@@ -579,6 +580,8 @@ async function _doShutdown(ctx, generation = 0) {
 			attributes: { ...drain }
 		});
 	} catch { /* Telemetry must not prevent teardown. */ }
+	// Peer requests can still disconnect sockets while handlers drain.
+	if (_shuttingDown) _stopRevocationChannels();
 	return _runTeardown(ctx, drain, claimedHandlers);
 }
 
