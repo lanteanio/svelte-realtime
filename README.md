@@ -634,6 +634,12 @@ Wrap a foreign Svelte store or subscribe function when it has no `.current` of i
 
 `todos.map(todo => todo.title).current` exposes the projected array. The mapped store keeps the store contract and supports chained `map()` calls. Null and undefined inputs yield `[]`; a non-array input also yields `[]` with a development warning. A projection subscribes to its source only while observed.
 
+### Smaller adapter imports
+
+With `svelte-adapter-uws` 0.6.0-next.99, standalone browser code that only sends messages and answers server requests can import `connectCore` from `svelte-adapter-uws/client/core`. A later `connect()` adds topic subscriptions to the same connection. Keep the generated `$live` imports for RPCs. They listen on the `__rpc` topic to match replies to calls.
+
+For adapter cursor positions without canvas rendering, import `cursor` from `svelte-adapter-uws/plugins/cursor/store`. Its store yields a `Map` keyed by participant. A generated room's `cursors(...)` stream yields an array and handles the room subscription itself.
+
 ### `empty` - bundled placeholder store
 
 Generated client modules provide an `empty` store that holds `undefined` for conditional streams. If your module declares a client export named `empty`, that export takes precedence. You can always import the placeholder from `svelte-realtime/client`.
