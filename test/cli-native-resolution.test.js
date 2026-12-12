@@ -4,7 +4,7 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PROCESS_TEST_TIMEOUT, removeFixture, spawnSync } from './process-fixtures.js';
-import { SCAFFOLD_UWS_SPEC, nativeInstallSpec, withNativeResolution, withNodeModulesLinker } from '../src/cli-utils.js';
+import { SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC, SCAFFOLD_UWS_SPEC, nativeInstallSpec, withNativeResolution, withNodeModulesLinker } from '../src/cli-utils.js';
 
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const PREFIX = 'realtime-cli-native-';
@@ -27,7 +27,7 @@ const yarnrc = existsSync('.yarnrc.yml') ? readFileSync('.yarnrc.yml', 'utf8') :
 appendFileSync(process.env.AGENT_LOG, JSON.stringify({ name, args, manifest, yarnrc }) + '\\n');
 if (name === 'git' && args[0] === 'clone') mkdirSync(join(args[args.length - 1], '.git'), { recursive: true });
 if (name === 'git' && args[0] === 'checkout') {
-	writeFileSync(join('.git', 'HEAD'), args[args.length - 1] + '\\n');
+	writeFileSync(join('.git', 'HEAD'), process.env.DEMO_MISMATCH || args[args.length - 1] + '\\n');
 	writeFileSync('package.json', JSON.stringify({ name: 'demo', private: true }));
 	if (process.env.DEMO_YARNRC) writeFileSync('.yarnrc.yml', process.env.DEMO_YARNRC);
 }
@@ -38,7 +38,7 @@ if (name === 'npx' && args.includes('create')) {
 }
 `;
 
-function scaffold(userAgent, { template = 'minimal', demoYarnrc = '' } = {}) {
+function scaffold(userAgent, { template = 'minimal', demoYarnrc = '', mismatch = false } = {}) {
 	const root = mkdtempSync(join(tmpdir(), PREFIX));
 	fixtures.push(root);
 	const bin = join(root, 'bin');
@@ -55,14 +55,14 @@ function scaffold(userAgent, { template = 'minimal', demoYarnrc = '' } = {}) {
 	}
 	const log = join(root, 'agent.log');
 	// Windows environment names ignore case; drop every spelling before setting one.
-	const replaced = new Set(['PATH', 'NPM_CONFIG_USER_AGENT', 'AGENT_LOG', 'DEMO_YARNRC']);
+	const replaced = new Set(['PATH', 'NPM_CONFIG_USER_AGENT', 'AGENT_LOG', 'DEMO_YARNRC', 'DEMO_MISMATCH']);
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !replaced.has(key.toUpperCase())));
 	const path = Object.entries(process.env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
 	const result = spawnSync(process.execPath, [cli, 'app', '--template', template], {
 		cwd: work,
 		input: '',
 		encoding: 'utf8',
-		env: { ...env, PATH: bin + delimiter + path, npm_config_user_agent: userAgent, AGENT_LOG: log, DEMO_YARNRC: demoYarnrc }
+		env: { ...env, PATH: bin + delimiter + path, npm_config_user_agent: userAgent, AGENT_LOG: log, DEMO_YARNRC: demoYarnrc, DEMO_MISMATCH: mismatch ? 'wrong-revision' : '' }
 	});
 	const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
 	const manifest = JSON.parse(readFileSync(join(work, 'app', 'package.json'), 'utf8'));
@@ -146,6 +146,24 @@ describe('yarn installs the release archive with the node-modules linker', () =>
 		expect(installs).toContainEqual(['install', 'svelte-adapter-uws@' + adapter.version, 'svelte-realtime@' + pkg.version]);
 		expect(installs).toContainEqual(['install', SCAFFOLD_UWS_SPEC]);
 		expect(yarnrc).toBeNull();
+	}, PROCESS_TEST_TIMEOUT);
+
+	it('stops before invoking a package manager when the demo checkout does not match', () => {
+		const { result, calls } = scaffold('npm', { template: 'demo', mismatch: true });
+		expect(result.status).not.toBe(0);
+		expect(calls.some(call => call.name === 'git' && call.args[0] === 'checkout')).toBe(true);
+		expect(calls.filter(call => call.name !== 'git')).toEqual([]);
+	}, PROCESS_TEST_TIMEOUT);
+
+	it('installs the full demo tuple after checkout, then runs the production build', () => {
+		const { result, calls } = scaffold('npm', { template: 'demo' });
+		expect(result.status, result.stderr).toBe(0);
+		const commands = calls.filter(call => call.name === 'npm').map(call => call.args);
+		expect(commands[0]).toEqual([
+			'install', SCAFFOLD_ADAPTER_SPEC, expect.stringMatching(/^svelte-adapter-uws-extensions@/), SCAFFOLD_REALTIME_SPEC
+		]);
+		expect(commands[1]).toEqual(['install', SCAFFOLD_UWS_SPEC]);
+		expect(commands.at(-1)).toEqual(['run', 'build']);
 	}, PROCESS_TEST_TIMEOUT);
 
 	it('applies the linker and the named archive to the demo template too', () => {

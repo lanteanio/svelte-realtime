@@ -34,6 +34,9 @@ const IS_WIN = process.platform === 'win32';
 
 const DEMO_REPO = 'https://github.com/lanteanio/svelte-realtime-demo.git';
 const DEMO_COMMIT = '796a3152286cedb96af228cbc58cbe1e26370415';
+// This demo revision needs the current alarm store contract but its
+// metrics bridge predates support for custom histogram buckets.
+const DEMO_EXTENSIONS_SPEC = 'svelte-adapter-uws-extensions@0.6.0-next.65';
 const DEFAULT_PROJECT_NAME = 'my-app';
 
 // The scaffolded upgrade() hook is intentionally permissive so the first
@@ -173,7 +176,7 @@ if (template === 'demo') {
 	}
 
 	p.log.step('Installing the audited dependency tuple');
-	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
+	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, DEMO_EXTENSIONS_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
 	run(agent, [add, nativeInstallSpec(agent)], dest);
 }
 

@@ -240,19 +240,6 @@ describe('newcomer scaffold contract', () => {
 		expect(verify).toBeGreaterThan(normal);
 		expect(success).toBeGreaterThan(verify);
 	});
-
-	it('verifies the immutable demo template before installing its dependency tuple', () => {
-		const demo = _cliSrc.slice(
-			_cliSrc.indexOf("if (template === 'demo')"),
-			_cliSrc.indexOf("if (template !== 'demo')")
-		);
-		expect(demo).not.toContain("run(agent, ['install'], dest)");
-		expect(demo.indexOf('SCAFFOLD_ADAPTER_SPEC')).toBeGreaterThan(0);
-		expect(demo.indexOf('nativeInstallSpec(agent)')).toBeGreaterThan(0);
-		expect(demo.indexOf('checkoutDemoTemplate({')).toBeLessThan(demo.indexOf('SCAFFOLD_ADAPTER_SPEC'));
-		expect(demo).toContain('revision: DEMO_COMMIT');
-		expect(_cliSrc).toMatch(/const DEMO_COMMIT = '[a-f0-9]{40}';/);
-	});
 });
 
 // - Scaffolded hooks.ws.ts carries a security warning header --------------

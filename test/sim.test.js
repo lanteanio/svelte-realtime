@@ -97,6 +97,84 @@ describe('runLiveSim', () => {
 		expect(r.invariantViolations).toEqual([]); // convergence holds under partial drop
 		expect((await replayLiveSim(r)).reproduced).toBe(true);
 	});
+
+	it('replays CRUD overwrites, accepted updates, accepted deletes, set scalars, and null state', async () => {
+		const { live } = await import('../src/server.js');
+		const module = () => ({
+			items: live.stream('items', async () => [], { merge: 'crud', key: 'id' }),
+			counter: live.stream('counter', async () => null, { merge: 'set' })
+		});
+		const scenario = async (api) => {
+			const c = api.connect({ userId: 'u0' });
+			c.subscribe('sim/items');
+			c.subscribe('sim/counter');
+			await api.flush();
+			api.publish('items', 'created', { id: 1, v: 1 });
+			api.publish('items', 'created', { id: 1, v: 2 });
+			api.publish('items', 'created', { id: 2, v: 1 });
+			api.publish('items', 'updated', { id: 2, v: 2 });
+			api.publish('items', 'deleted', { id: 1 });
+			api.publish('counter', 'set', 42);
+			api.publish('counter', 'set', null);
+			await api.flush();
+			api.authoritative('items', [{ id: 2, v: 2 }]);
+			api.authoritative('counter', null);
+		};
+		const r = await runLiveSim({ seed: 'crud-full', module, scenario });
+		expect(r.invariantViolations).toEqual([]);
+		expect(r.metrics.authoritativeChecks).toBe(2);
+		expect(r.metrics.completeSubscribers).toBe(2);
+		expect(r.finalState.perTopic.find((t) => t.topic === 'counter')?.authoritativeItems).toBe(0);
+	});
+
+	it('flags stream divergence when subscribers on the same topic observe different sequences', async () => {
+		const scenario = async (api) => {
+			const a = api.connect({ userId: 'u0' });
+			const b = api.connect({ userId: 'u1' });
+			a.subscribe('sim/feed');
+			b.subscribe('sim/feed');
+			await api.flush();
+			api.publish('feed', 'created', { id: 1 });
+			b.disconnect();
+			api.publish('feed', 'created', { id: 2 });
+			await api.flush();
+		};
+		const r = await runLiveSim({ seed: 'diverge-1', scenario });
+		expect(r.invariantViolations).toContainEqual({
+			category: 'live.stream-divergence',
+			context: { topic: 'feed', subscriber: 1 }
+		});
+	});
+
+	it('deduplicates identical invariant violations and exposes deterministic seam clock and rng', async () => {
+		const { now, monotonicNow, wallEpoch, randomFloat, randomU32, randomUuid, randomBytes } = await import('../src/shared/runtime.js');
+		const { live } = await import('../src/server.js');
+		const module = () => ({
+			probe: live(async () => ({
+				now: now(),
+				mono: monotonicNow(),
+				wall: wallEpoch(),
+				f: randomFloat(),
+				u: randomU32(),
+				id: randomUuid(),
+				bytes: Array.from(randomBytes(4))
+			}))
+		});
+		const observed = [];
+		const scenario = async (api) => {
+			const c = api.connect({ userId: 'u0' });
+			const res = await c.call('sim/probe');
+			observed.push({ apiNow: api.now(), apiDraw: api.rng(), res });
+			api.expect(1, 2, 'dup');
+			api.expect(1, 2, 'dup');
+		};
+		const first = await runLiveSim({ seed: 'seam-det', module, scenario });
+		const second = await runLiveSim({ seed: 'seam-det', module, scenario });
+		expect(first.invariantViolations).toHaveLength(1);
+		expect(observed[1]).toEqual(observed[0]);
+		expect(observed[0].res.id).toMatch(/^sim-[0-9a-f]{8}$/);
+		expect(second.metrics).toEqual(first.metrics);
+	});
 });
 
 describe('runLiveSimSwarm', () => {
@@ -140,5 +218,51 @@ describe('runLiveSimSwarm', () => {
 		expect(summary.determinismChecks).toBe(4);
 		expect(summary.determinismFailures).toBe(0);
 		expect(runs.every((r) => r.reproduced === true)).toBe(true);
+	});
+
+	it('supports explicit seeds, onResult callback, failing seeds, and determinism failures', async () => {
+		const callbacks = [];
+		const explicit = await runLiveSimSwarm({
+			seeds: ['alpha', 'beta'],
+			onResult: (run, index) => callbacks.push({ seed: run.seed, index })
+		});
+		expect(explicit.summary.ok).toBe(true);
+		expect(callbacks).toEqual([{ seed: 'alpha', index: 0 }, { seed: 'beta', index: 1 }]);
+
+		const failing = await runLiveSimSwarm({
+			seeds: ['fail-1', 'fail-2'],
+			base: {
+				scenario: async (api) => {
+					const c = api.connect({ userId: 'u0' });
+					const v = await c.call('sim/echo', 1);
+					api.expect(v, 2, 'forced-mismatch');
+				}
+			}
+		});
+		expect(failing.summary.ok).toBe(false);
+		expect(failing.summary.failed).toBe(2);
+		expect(failing.summary.firstFailingSeed).toBe('fail-1');
+		expect(failing.summary.failingSeeds).toEqual(['fail-1', 'fail-2']);
+		expect(failing.runs[0].violationCategories).toEqual(['live.rpc-mismatch']);
+
+		let counter = 0;
+		const nondet = await runLiveSimSwarm({
+			seeds: ['nd-1'],
+			checkRatio: 1,
+			base: {
+				scenario: async (api) => {
+					const c = api.connect({ userId: 'u0' });
+					c.subscribe('sim/feed');
+					await api.flush();
+					api.publish('feed', 'created', { id: ++counter });
+					await api.flush();
+				}
+			}
+		});
+		expect(nondet.summary.ok).toBe(false);
+		expect(nondet.summary.determinismChecks).toBe(1);
+		expect(nondet.summary.determinismFailures).toBe(1);
+		expect(nondet.summary.determinismFailingSeeds).toEqual(['nd-1']);
+		expect(nondet.runs[0].reproduced).toBe(false);
 	});
 });

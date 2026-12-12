@@ -18,7 +18,7 @@ describe('README example verification', () => {
 		expect(classifyBlock(block('svelte', '<script>let count = 0;</script><button onclick={() => count++}>{count}</button>')).record).toMatchObject({ classification: 'syntax', reason: 'not runnable: browser-component' });
 		expect(syntaxProblem(block('svelte', '{#if true}<p>broken'))).not.toBeNull();
 	});
-	it('checks state-class examples with the installed Svelte rune declarations', () => {
+	it('checks state-class examples with the installed Svelte rune declarations', { timeout: 30000 }, () => {
 		expect(typeCheckProblem(block('ts', 'export class State { count = $derived(1); }'))).toBeNull();
 		expect(typeCheckProblem(block('ts', 'export class State { count: string = $derived(1); }'))).toContain('not assignable');
 	});

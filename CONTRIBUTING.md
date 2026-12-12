@@ -324,6 +324,15 @@ workflow runs weekly and manually, separately from the deterministic PR gate.
 Network availability is therefore not a prerequisite for editing local docs.
 When a redirect is intentional, update the link to the final canonical route.
 
+## Coverage and onboarding
+
+Run `npm run test:coverage` for the V8 unit report in `coverage/unit`.
+Set `REALTIME_UNIT_COVERAGE=1` for the full suite to enforce the same minimum
+coverage as CI. Run `npm run test:coverage:sim` for a separate report on
+the simulation modules in `coverage/sim`. The [scaffold tests](test/kit-compat/README.md)
+exercise all three templates with a disposable Redis instance and collect
+Chromium coverage in `coverage/scaffold`.
+
 ## README example coverage
 
 Every fenced README block has a content fingerprint and classification in

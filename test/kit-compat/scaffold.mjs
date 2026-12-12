@@ -1,37 +1,63 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { basename, dirname, resolve, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
+import { basename, dirname, resolve, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
+import { resolveNpmCli } from '../../scripts/npm-cli.js';
 import { installedCut } from '../../scripts/realtime-siblings.js';
+import { inventoryMarkdown } from '../../scripts/check-doc-code.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const option = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
+const npm = resolveNpmCli();
+const directory = resolve(root, 'test-results', 'scaffold-' + Date.now());
+mkdirSync(directory, { recursive: true });
 const adapterPack = option('--adapter-pack') ?? installedCut(root)?.tarball;
-const realtimePack = option('--realtime-pack');
-assert(adapterPack && realtimePack, 'Pass --adapter-pack and --realtime-pack with local npm pack archives');
+const realtimePack = option('--realtime-pack') ?? join(directory, JSON.parse(execFileSync(process.execPath,
+	[npm, 'pack', '--json', '--ignore-scripts', '--pack-destination', directory],
+	{ cwd: root, encoding: 'utf8', windowsHide: true }))[0].filename);
+const demoRedisUrl = option('--demo-redis-url');
+const template = option('--template');
+const templates = template ? [template] : demoRedisUrl ? ['example', 'minimal', 'demo'] : ['example', 'minimal'];
+assert(!template || ['example', 'minimal', 'demo'].includes(template), 'Unknown template');
+assert(!(template === 'demo' || process.argv.includes('--demo-redis-url')) || demoRedisUrl, 'Pass a Redis URL with --demo-redis-url');
+if (demoRedisUrl !== undefined) {
+	const url = new URL(demoRedisUrl);
+	assert(url.protocol === 'redis:' && ['127.0.0.1', '[::1]'].includes(url.hostname) && url.port,
+		'Use a disposable Redis instance on an explicit loopback port');
+}
 const packages = new Map();
-for (const path of [adapterPack, realtimePack]) {
+for (const path of [adapterPack, realtimePack].filter(Boolean)) {
 	const bytes = readFileSync(resolve(path));
 	const archive = resolve(path);
 	const manifest = JSON.parse(execFileSync('tar', ['-xOf', basename(archive), 'package/package.json'], { cwd: dirname(archive), encoding: 'utf8', windowsHide: true }));
 	packages.set(manifest.name, { manifest, bytes, integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'), shasum: createHash('sha1').update(bytes).digest('hex') });
 }
-const adapterVersion = packages.get('svelte-adapter-uws')?.manifest.version;
-const realtimeVersion = packages.get('svelte-realtime')?.manifest.version;
-assert(adapterVersion && realtimeVersion, 'Pass one svelte-adapter-uws and one svelte-realtime archive');
-console.log('Scaffold: svelte-adapter-uws ' + adapterVersion + ' from ' + resolve(adapterPack));
-assert.equal(realtimeVersion, JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version, 'The svelte-realtime archive does not carry the version in package.json');
-const directory = resolve(root, 'test-results', 'scaffold-' + Date.now());
-mkdirSync(directory, { recursive: true });
+assert(packages.has('svelte-realtime'), 'Pass a svelte-realtime archive');
+if (adapterPack) assert(packages.has('svelte-adapter-uws'), 'Pass a svelte-adapter-uws archive');
+console.log('Scaffold: svelte-adapter-uws from ' + (adapterPack ? resolve(adapterPack) : 'npm'));
+const readme = execFileSync('tar', ['-xOf', basename(realtimePack), 'package/README.md'], {
+	cwd: dirname(resolve(realtimePack)), encoding: 'utf8', windowsHide: true
+});
+const snippets = inventoryMarkdown(readme);
+const quick = snippets.find(block => block.section === 'Quick start' && block.language === 'bash').content.trim().split(/\r?\n/);
+// Dispatch only the documented programs. Pass each argument through
+// directly, without running Markdown as a shell script.
+const [[launcher, cli, example, ...options], [cd, cwd], [manager, ...devCommand]] = quick.map(line => line.split(/\s+/));
+assert(launcher === 'npx' && cd === 'cd' && manager === 'npm', 'Unsupported Quick start program');
+const cliName = cli.split('@')[0];
+assert(cliName === packages.get('svelte-realtime').manifest.name, 'Quick start invokes the wrong package');
+assert(/^[a-zA-Z0-9_-]+$/.test(example) && cwd === example, 'Invalid Quick start project directory');
 writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'scaffold-smoke', private: true }));
 const npmrc = join(directory, 'npmrc');
 writeFileSync(npmrc, '');
-const npm = process.env.npm_execpath || resolve(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
 const results = [];
+const report = { passed: false, directory, results };
+if (!template && !demoRedisUrl) results.push({ name: 'demo', skipped: true, reason: 'Provide --demo-redis-url' });
 let registryUrl;
 const registry = createServer((req, res) => {
 	const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname).slice(1);
@@ -64,7 +90,10 @@ for (const key of Object.keys(env)) {
 }
 Object.assign(env, { npm_config_cache: join(directory, 'npm-cache'), npm_config_force: 'false', npm_config_legacy_peer_deps: 'false', npm_config_strict_peer_deps: 'true' });
 function start(args, cwd, extraEnv = {}) {
-	const child = spawn(process.execPath, args, { cwd, env: { ...env, ...extraEnv }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+	const child = spawn(process.execPath, args, {
+		cwd, env: { ...env, ...extraEnv }, detached: process.platform !== 'win32',
+		windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+	});
 	let output = '';
 	child.stdout.on('data', data => { output += data; });
 	child.stderr.on('data', data => { output += data; });
@@ -73,16 +102,20 @@ function start(args, cwd, extraEnv = {}) {
 	return child;
 }
 async function stop(child) {
-	if (child.exitCode !== null) return;
+	if (child.exitCode !== null || child.signalCode !== null) return;
 	if (process.platform === 'win32') {
 		const kill = spawn('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
 		await new Promise(resolve => kill.once('exit', resolve));
-	} else child.kill('SIGTERM');
+	} else {
+		try { process.kill(-child.pid, 'SIGTERM'); }
+		catch (error) { if (error.code !== 'ESRCH') throw error; }
+	}
 	await child.completion;
 }
-async function command(name, args, cwd) {
-	const child = start(args, cwd);
-	const timer = setTimeout(() => { void stop(child); }, 180000);
+async function command(name, args, cwd, extraEnv) {
+	console.log('Running ' + name);
+	const child = start(args, cwd, extraEnv);
+	const timer = setTimeout(() => { void stop(child); }, 360000);
 	try {
 		const code = await child.completion;
 		writeFileSync(join(directory, name + '.log'), child.output());
@@ -98,82 +131,154 @@ async function freePort() {
 	await new Promise(resolve => server.close(resolve));
 	return port;
 }
+function listening(port) {
+	return new Promise(resolve => {
+		const socket = createConnection({ port, host: '127.0.0.1' });
+		socket.once('connect', () => { socket.destroy(); resolve(true); });
+		socket.once('error', () => resolve(false));
+	});
+}
 async function waitFor(fn, timeout = 30000) {
 	const end = Date.now() + timeout;
-	let last;
 	while (Date.now() < end) {
-		try { const value = await fn(); if (value) return value; } catch (error) { last = error; }
+		const value = await fn();
+		if (value) return value;
 		await new Promise(resolve => setTimeout(resolve, 100));
 	}
-	throw last || new Error('Timed out');
+	throw new Error('Timed out waiting for ' + fn.name);
 }
-async function browserSmoke(app, dev) {
-	const mode = dev ? 'dev' : 'production';
+function unpack(payload) {
+	try {
+		const message = JSON.parse(payload);
+		return message?.type === 'batch' && Array.isArray(message.events) ? message.events : message?.batch ?? [message];
+	} catch { return []; }
+}
+async function counterSmoke(pages, demo, frames) {
+	if (demo) {
+		for (const page of pages) await page.locator('[data-testid="counter"][data-hydrated="true"]').waitFor();
+		const before = frames.length;
+		pages[0].once('dialog', dialog => dialog.accept());
+		await pages[0].getByTestId('reset-button').click();
+		const reset = await waitFor(function resetRequest() {
+			return frames.slice(before)
+				.filter(frame => frame.page === 0 && frame.direction === 'sent')
+				.flatMap(frame => unpack(frame.payload))
+				.find(message => message?.rpc?.endsWith('/reset'));
+		});
+		await waitFor(function resetConfirmation() {
+			return frames.slice(before)
+				.find(frame => frame.page === 0 && frame.direction === 'received' && unpack(frame.payload)
+					.some(message => message?.topic === '__rpc' && String(message.event) === String(reset.id) && message.data?.ok));
+		});
+		for (const [index, page] of pages.entries()) {
+			await waitFor(function counterTicks() {
+				const ticks = frames.slice(before)
+					.filter(frame => frame.page === index && frame.direction === 'received')
+					.flatMap(frame => unpack(frame.payload))
+					.filter(message => message?.topic === 'demos:counter:tick' && message.event === 'set')
+					.map(message => message.data);
+				const resetAt = ticks.indexOf(0);
+				return resetAt !== -1 && ticks.includes(1, resetAt + 1);
+			});
+			await page.locator('[data-testid="ledger-row"][data-value="1"]').first().waitFor();
+		}
+		return;
+	}
+	for (const page of pages) await page.getByText('Count: 0', { exact: true }).waitFor();
+	await pages[0].getByRole('button', { name: 'Increase count by one', exact: true }).click();
+	for (const page of pages) await page.getByText('Count: 1', { exact: true }).waitFor();
+	await pages[1].getByRole('button', { name: 'Increase count by one', exact: true }).click();
+	for (const page of pages) await page.getByText('Count: 2', { exact: true }).waitFor();
+	assert(frames.some(frame => frame.direction === 'sent' && unpack(frame.payload).some(message => message.rpc === 'counter/increment')), 'No real counter RPC WebSocket frame');
+}
+async function browserSmoke(template, app, mode, appEnv) {
+	const demo = template === 'demo';
+	const dev = mode !== 'production';
+	const name = template + '-' + mode;
+	console.log('Running ' + name);
 	const port = await freePort();
 	const url = 'http://127.0.0.1:' + port;
-	const args = dev ? [join(app, 'node_modules/vite/bin/vite.js'), 'dev', '--host', '127.0.0.1', '--port', String(port), '--strictPort'] : [join(app, 'build/index.js')];
-	const child = start(args, app, { PORT: String(port), HOST: '127.0.0.1', ORIGIN: url });
+	const pageUrl = new URL(demo ? '/demos/counter-resume' : '/', url).href;
+	const args = dev ? [npm, ...devCommand, '--', '--host', '127.0.0.1', '--port', String(port), '--strictPort'] : [join(app, 'build/index.js')];
+	const child = start(args, app, {
+		...appEnv, PORT: String(port), HOST: '127.0.0.1', ORIGIN: url,
+		NODE_ENV: dev ? 'development' : 'production'
+	});
 	let browser;
+	const errors = [];
 	try {
-		await waitFor(async () => {
+		await waitFor(function serverReady() {
 			assert.equal(child.exitCode, null, child.output());
-			return (await fetch(url, { signal: AbortSignal.timeout(1500) })).ok;
+			// A browser owns the first HTTP request, including its cold imports.
+			return listening(port);
 		}, 60000);
 		browser = await chromium.launch({ headless: true });
 		const context = await browser.newContext();
 		const pages = [await context.newPage(), await context.newPage()];
-		const errors = [];
+		await pages[0].coverage.startJSCoverage({ resetOnNavigation: false });
 		const frames = [];
 		const loads = pages.map(() => 0);
 		for (const [index, page] of pages.entries()) {
 			page.on('load', () => { loads[index]++; });
-			page.on('pageerror', error => errors.push(error.message));
+			page.on('pageerror', error => errors.push(error.toString()));
+			page.on('console', message => {
+				if (message.type() === 'error') errors.push(message.text());
+			});
 			page.on('websocket', socket => {
 				if (new URL(socket.url()).pathname !== '/ws') return;
-				socket.on('framesent', event => frames.push({ direction: 'sent', payload: String(event.payload) }));
-				socket.on('framereceived', event => frames.push({ direction: 'received', payload: String(event.payload) }));
+				socket.on('framesent', event => frames.push({ page: index, direction: 'sent', payload: String(event.payload) }));
+				socket.on('framereceived', event => frames.push({ page: index, direction: 'received', payload: String(event.payload) }));
 			});
-			await page.goto(url);
-			await page.getByText('Count: 0', { exact: true }).waitFor();
+			assert((await page.goto(pageUrl, { timeout: 90000 }))?.ok(), 'Scaffold page did not return HTTP success');
 		}
-		await pages[0].getByRole('button', { name: 'Increase count by one', exact: true }).click();
-		for (const page of pages) await page.getByText('Count: 1', { exact: true }).waitFor();
-		await pages[1].getByRole('button', { name: 'Increase count by one', exact: true }).click();
-		for (const page of pages) await page.getByText('Count: 2', { exact: true }).waitFor();
-		assert(frames.some(frame => frame.direction === 'sent' && frame.payload.includes('increment')), 'No real counter RPC WebSocket frame');
+		await counterSmoke(pages, demo, frames);
+		const scripts = await pages[0].coverage.stopJSCoverage();
+		const coverage = join(root, 'coverage/scaffold');
+		mkdirSync(coverage, { recursive: true });
+		const result = scripts.filter(script => script.url.startsWith(url + '/'))
+			.map(({ url, functions, scriptId }) => ({ url: new URL(url).pathname, functions, scriptId }));
+		writeFileSync(join(coverage, name + '.json'), JSON.stringify({ result }) + '\n');
+		const functions = result.flatMap(script => script.functions);
+		const called = functions.filter(fn => fn.ranges[0]?.count > 0).length;
+		console.log(name + ' browser coverage: ' + called + '/' + functions.length + ' functions called');
 		assert(frames.some(frame => frame.direction === 'received'), 'No real WebSocket delivery');
 		if (dev) {
 			await pages[0].waitForFunction(() => Boolean(window.__svelte_realtime_devtools));
 			await pages[0].locator('#svelte-realtime-devtools').waitFor({ state: 'attached' });
 			await pages[0].keyboard.press('Control+Shift+L');
 			await pages[0].locator('#svelte-realtime-devtools').waitFor({ state: 'visible' });
-			// The app's dependency cache starts empty here. Vite's scan skips the
-			// plugin's generated modules, so an entry point that only they import is
-			// met when the warmup or the browser loads them: Vite optimizes again and
-			// may reload every open page, possibly before either page has connected.
+			// Wait briefly after opening devtools so any late Vite dependency optimization
+			// or unexpected page reload surfaces in dev (both cold and warm runs).
 			await pages[0].waitForTimeout(3000);
 			const failures = [];
 			const late = child.output().match(/(?:new )?dependenc(?:y|ies) optimized:[^\n]*/g);
 			if (late) failures.push('dependencies optimized after startup: ' + late.join('; '));
 			if (/optimized dependencies changed/.test(child.output())) failures.push('dependency optimization reloaded the pages');
 			if (loads.some(count => count !== 1)) failures.push('page loads ' + JSON.stringify(loads));
-			assert.deepEqual(failures, [], 'First dev session: ' + failures.join(', '));
+			assert.deepEqual(failures, [], name + ': ' + failures.join(', '));
 		}
 		assert.deepEqual(errors, [], 'Browser errors');
+		assert(!/no such live function registered/i.test(child.output()) &&
+			!frames.some(frame => frame.direction === 'received' && /no such live function registered/i.test(frame.payload)),
+		'Counter handler was missing from the live registry');
+		const rpcErrors = frames
+			.filter(frame => frame.direction === 'received')
+			.flatMap(frame => unpack(frame.payload))
+			.filter(message => message?.topic === '__rpc' && message.data && (message.data.ok === false || message.data.error !== undefined));
+		assert.deepEqual(rpcErrors, [], 'Unexpected RPC error frames');
+		assert(!/\bRpcError\b/.test(child.output()), 'Unexpected RpcError in server output');
 		assert(!/transformIndexHtml.*not supported|transform_index_html_unsupported/.test(child.output()), 'Unsupported Vite hook warning');
-		results.push({ name: mode + ' counter RPC and live stores', passed: true, frames: frames.length });
+		results.push({ name: name + ' counter RPC and live stores', passed: true, frames: frames.length });
+	} catch (error) {
+		if (errors.length > 0) throw new Error(name + ' browser errors\n' + errors.join('\n'), { cause: error });
+		throw error;
 	} finally {
 		if (browser) await browser.close();
 		await stop(child);
-		writeFileSync(join(directory, mode + '.log'), child.output());
+		writeFileSync(join(directory, name + '.log'), child.output());
 	}
 }
-try {
-	const invoke = process.argv.includes('--explicit-package')
-		? [npm, 'exec', '--yes', '--package=' + resolve(realtimePack), '--', 'svelte-realtime']
-		: [npm, 'exec', '--yes', '--', 'svelte-realtime@' + realtimeVersion];
-	await command('scaffold', [...invoke, 'app', '--template', 'example'], directory);
-	const app = join(directory, 'app');
+function verifyPackageGraph(app, template) {
 	const manifest = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'));
 	assert(!manifest.dependencies?.['@sveltejs/adapter-auto'] && !manifest.devDependencies?.['@sveltejs/adapter-auto'], 'Scaffold kept adapter-auto in its manifest');
 	const graph = JSON.parse(execFileSync(process.execPath, [npm, 'ls', '--all', '--json'], { cwd: app, env, encoding: 'utf8', windowsHide: true }));
@@ -182,19 +287,52 @@ try {
 		for (const dependency of Object.values(node.dependencies || {})) assertNoAuto(dependency);
 	}
 	assertNoAuto(graph);
-	results.push({ name: 'installed graph excludes adapter-auto', passed: true });
-	assert(manifest.devDependencies['@sveltejs/kit'].startsWith('^3.'), 'Scaffold did not target Kit 3');
-	for (const [name, version] of [['svelte-realtime', realtimeVersion], ['svelte-adapter-uws', adapterVersion]]) {
-		assert.equal(JSON.parse(readFileSync(join(app, 'node_modules', name, 'package.json'), 'utf8')).version, version);
+	results.push({ name: template + ' installed graph excludes adapter-auto', passed: true });
+}
+function clearCache(app) {
+	const cache = join(app, 'node_modules', '.vite');
+	if (existsSync(cache)) {
+		assert(realpathSync(cache).startsWith(realpathSync(app) + sep), 'Vite cache is outside the scaffold project');
+		rmSync(cache, { force: true, recursive: true });
 	}
-	await command('build', [npm, 'run', 'build'], app);
-	await browserSmoke(app, false);
-	await browserSmoke(app, true);
-	console.log(JSON.stringify({ passed: true, directory, results }, null, 2));
+	return cache;
+}
+try {
+	// Substitute the candidate archive for the published package spec. The
+	// documented project and CLI arguments run against the package under test.
+	const invoke = [npm, 'exec', '--yes', '--package=' + resolve(realtimePack), '--', cliName];
+	for (const template of templates) {
+		const demo = template === 'demo';
+		const name = template === 'example' ? example : template;
+		const app = join(directory, name);
+		const appEnv = demo ? { DATABASE_URL: '', REDIS_URL: demoRedisUrl, DEMO_NEWS_WEBHOOK_SECRET: randomBytes(32).toString('hex') } : {};
+		await command(template + '-scaffold', [...invoke, name, ...(template === 'example' ? options : ['--template', template])], directory, appEnv);
+		verifyPackageGraph(app, template);
+		if (template === 'minimal') {
+			// Exercise the minimal wiring with the first counter module a reader
+			// adds. Minimal itself deliberately ships without an example.
+			assert(!existsSync(join(app, 'src/live/counter.js')) && !existsSync(join(app, 'src/live/counter.ts')));
+			mkdirSync(join(app, 'src/live'), { recursive: true });
+			for (const file of ['src/live/counter.js', 'src/routes/+page.svelte']) {
+				const block = snippets.find(row => row.section.startsWith('Manual setup > ') &&
+					(row.content.startsWith('// ' + file) || row.content.startsWith('<!-- ' + file)));
+				writeFileSync(join(app, file), block.content);
+			}
+		}
+		const cache = clearCache(app);
+		assert(!existsSync(cache), 'Cold dev starts without a Vite dependency cache');
+		await browserSmoke(template, app, 'dev-cold', appEnv);
+		assert(existsSync(join(cache, 'deps/_metadata.json')), 'Cold dev did not create an optimized dependency cache');
+		await browserSmoke(template, app, 'dev-warm', appEnv);
+		await command(template + '-build', [npm, 'run', 'build'], app, appEnv);
+		await browserSmoke(template, app, 'production', appEnv);
+	}
+	report.passed = results.some(result => result.skipped) ? null : true;
+	console.log(JSON.stringify(report, null, 2));
 } catch (error) {
 	results.push({ name: 'failure', passed: false, error: error.stack });
 	throw error;
 } finally {
-	writeFileSync(join(directory, 'result.json'), JSON.stringify({ results }, null, 2) + '\n');
+	writeFileSync(join(directory, 'result.json'), JSON.stringify(report, null, 2) + '\n');
 	await new Promise(resolve => registry.close(resolve));
 }

@@ -153,7 +153,9 @@ production and development. The development run starts with an empty Vite
 dependency cache. It fails if Vite reports dependencies optimized after its
 first optimization, reloads for changed dependencies, or loads either page
 more than once, and it names every condition that failed.
-The realtime archive must carry the version in the root package.json.
+By default the test packs this checkout and invokes the package through
+`npm exec --package=<archive>` with the README Quick start arguments.
+Pass explicit archives to check a particular install.
 
 ```sh
 npm pack --pack-destination test-results
@@ -161,7 +163,11 @@ npm pack svelte-adapter-uws@<adapter-version> --pack-destination test-results
 npm run test:kit-scaffold -- --adapter-pack test-results/svelte-adapter-uws-<adapter-version>.tgz --realtime-pack test-results/svelte-realtime-<version>.tgz
 ```
 
-Add `--explicit-package` to exercise the npm exec package-option form too.
+To include the demo alongside the minimal and example apps, provide a
+disposable loopback Redis instance. For example, run
+`npm run test:kit-scaffold -- --demo-redis-url redis://127.0.0.1:6379`.
+Without Redis the report marks the demo skipped. Each app runs in cold dev,
+restarted dev and production. Browser coverage is under `coverage/scaffold`.
 Scaffold logs and results are saved under `test-results/scaffold-<timestamp>/`.
 When running Playwright's other suites, use `--output=test-results/e2e-artifacts`
 so its cleanup preserves these reports.

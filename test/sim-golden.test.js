@@ -97,6 +97,15 @@ describe('buildSimGoldens', () => {
 		expect(corpus.entries.find((e) => e.seed === '2').weight).toBe(0);
 		expect(corpus.entries.find((e) => e.seed === '1').weight).toBe(1);
 	});
+
+	it('sorts numeric seeds before non-numeric seeds and orders drifts by weight then seed', () => {
+		const swarm = mkSwarm([mkRun('beta', '1111'), mkRun('10', '2222'), mkRun('alpha', '3333'), mkRun('2', '4444')]);
+		const corpus = buildSimGoldens(swarm, { weights: { alpha: 3, 2: 1, beta: 1, 10: 2 } });
+		expect(corpus.entries.map((e) => e.seed)).toEqual(['2', '10', 'alpha', 'beta']);
+		const drifted = checkSimGoldens(corpus, mkSwarm([mkRun('beta', 'xxxx'), mkRun('10', 'yyyy'), mkRun('alpha', 'zzzz'), mkRun('2', 'wwww')]));
+		expect(drifted.ok).toBe(false);
+		expect(drifted.drifts.map((d) => d.seed)).toEqual(['alpha', '10', '2', 'beta']);
+	});
 });
 
 // The real gate: run each committed corpus's config through its deterministic

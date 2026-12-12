@@ -34,6 +34,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The demo scaffolder installs extensions `0.6.0-next.65` for the pinned demo revision. This satisfies its alarm store contract and lets WebSocket clients connect.
 - Replay streams reload on a change of live generation, including a change during the initial load. A replay backend without atomic reads can still use an independent application version when no generation was supplied.
 - Built-in `piiRedact` now preserves dates and boxed scalars and sends the origin and path of HTTP(S) URL objects. It skips functions and custom `toJSON` methods. Use a custom projection for formatted values or sensitive paths. Field maps must have a plain or null prototype and can still be updated after declaration.
 - Aggregate and derived observers receive a matching release when a registry change rolls back a duplicate subscription. Observer hook failures emit `stream.observer.failed`.

@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.support.outputs.node) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -52,9 +52,47 @@ jobs:
       - run: npm exec -- svelte-adapter-uws-preflight
       - run: npm run verify:pr
         env:
+          REALTIME_UNIT_COVERAGE: ${{ strategy.job-index == 0 && '1' || '0' }}
           RELEASE_LEDGER_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && strategy.job-index == 0
+        with:
+          name: unit-coverage
+          path: coverage/unit
       - run: npm run verify:browser
       - run: npm run test:smooth-stack
+  onboarding:
+    needs: support
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ fromJSON(needs.support.outputs.node).include[0].node }}
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:coverage:sim
+      - name: Run every CLI template through cold dev, restarted dev and production
+        run: npm run test:kit-scaffold -- --demo-redis-url redis://127.0.0.1:6379
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: onboarding
+          path: |
+            coverage/sim
+            coverage/scaffold
+            test-results/scaffold-*/result.json
+            test-results/scaffold-*/*.log
   smoke:
     needs: support
     strategy:

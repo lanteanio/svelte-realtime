@@ -38,6 +38,25 @@ describe('runSmoothSim', () => {
 		expect(replay.finalState).toEqual(first.finalState);
 	});
 
+	it('replays the application clock and random draws without scheduling callbacks outside the simulation', async () => {
+		const runtime = await import('../src/shared/runtime.js');
+		let callbacks = 0;
+		const onHitTap = () => {
+			runtime.setImmediateTimer(() => callbacks++);
+			return {
+				time: [runtime.now(), runtime.monotonicNow(), runtime.wallEpoch()],
+				draws: [runtime.randomFloat(), runtime.randomU32(), runtime.randomUuid(), ...runtime.randomBytes(4)]
+			};
+		};
+		const first = await runSmoothSim({ seed: 'hit-1', onHitTap });
+		expect(first.hitLog.length).toBeGreaterThan(0);
+		const replay = await replaySmoothSim(first);
+		expect(replay.reproduced).toBe(true);
+		expect(replay.hitLog.map(record => record.tap)).toEqual(first.hitLog.map(record => record.tap));
+		await new Promise(resolve => setImmediate(resolve));
+		expect(callbacks).toBe(0);
+	});
+
 	it('two independent runs of one seed agree (no leaked global state)', async () => {
 		const a = await runSmoothSim({ seed: 'det-2' });
 		const b = await runSmoothSim({ seed: 'det-2' });
@@ -110,5 +129,32 @@ describe('runSmoothSimSwarm', () => {
 		const s = await runSmoothSimSwarm({ seeds: ['x', 'y', 'z'] });
 		expect(s.runs.map((r) => r.seed)).toEqual(['x', 'y', 'z']);
 		expect(s.summary.total).toBe(3);
+	});
+
+	it('supports faultMode=on, onResult callback, and flags swarm determinism failures', async () => {
+		const seen = [];
+		const faulted = await runSmoothSimSwarm({
+			seeds: ['s1', 's2'],
+			faultMode: 'on',
+			onResult: (run, index) => seen.push({ seed: run.seed, index, faulted: run.faulted })
+		});
+		expect(faulted.summary.ok).toBe(true);
+		expect(faulted.summary.faulted).toBe(2);
+		expect(seen).toEqual([
+			{ seed: 's1', index: 0, faulted: true },
+			{ seed: 's2', index: 1, faulted: true }
+		]);
+
+		let calls = 0;
+		const tainted = await runSmoothSimSwarm({
+			seeds: ['taint-1'],
+			checkRatio: 1,
+			base: { shots: 12, entities: 6, onHitTap: () => ++calls }
+		});
+		expect(tainted.summary.ok).toBe(false);
+		expect(tainted.summary.determinismChecks).toBe(1);
+		expect(tainted.summary.determinismFailures).toBe(1);
+		expect(tainted.summary.determinismFailingSeeds).toEqual(['taint-1']);
+		expect(tainted.runs[0].reproduced).toBe(false);
 	});
 });
