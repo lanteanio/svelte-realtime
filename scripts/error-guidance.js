@@ -333,12 +333,20 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Check election health and have the callback read the current lease state synchronously.'
 	}),
 	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
+	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),
+	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
 	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
 	'lazy.configuration.failed': Object.freeze({
 		cause: 'A configuration assertion failed after the lazy registration queue drained.',
 		consequence: 'Requests can continue. The privacy gate still rejects invalid publishes.',
 		automaticRecovery: 'The check runs again when new registrations finish loading.',
 		nextAction: 'Check aggregate privacy settings and provide `privacySecret` for policies that require it.'
+	}),
+	'reactive.aggregate.window-failed': Object.freeze({
+		cause: 'An aggregate window failed during publication (`phase` is `publish`) or reducer initialization (`phase` is `init`).',
+		consequence: 'A failed publish can leave subscribers with an old value. A failed initialization leaves the previous window state in use.',
+		automaticRecovery: 'The timer stays active. The next boundary can publish and initialize again.',
+		nextAction: 'Check the reducer initialization and combine functions. For perturb or hybrid privacy settings, check that `privacySecret` is configured.'
 	}),
 	'reactive.derived.empty-sources': Object.freeze({
 		cause: 'A dynamic derived source factory returned no source topics.',

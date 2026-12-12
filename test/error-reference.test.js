@@ -45,7 +45,10 @@ describe('runtime error reference', () => {
 		}
 		expect(generated).toContain('id="live-error-invalid-user-id"');
 		expect(generated).toContain('id="diagnostic-rpc.execution.non-live-error"');
-		expect(generated).toContain('printed through [`REALTIME-ERR-ROOM-HISTORY-CAPTURE`](#realtime-err-room-history-capture)');
+		for (const site of inventory.consoleSites.filter(site => site.registered)) {
+			const definition = realtimeErrorDefinition(site.registryId);
+			expect(generated).toContain('printed through [`' + definition.id + '`](#' + definition.anchor + ')');
+		}
 	});
 
 	it('validates the owning registry and rejects unknown ids', () => {

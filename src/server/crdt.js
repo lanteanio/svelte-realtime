@@ -676,14 +676,15 @@ export function _crdtRegister(kind, config) {
 				...(rec.documentBudget ? { maxDocumentBytes, maxUpdateBytes } : {}),
 				onError: (err, info) => {
 					const handler = rec.current.onError;
-					if (typeof handler === 'function') {
-						try { handler(err, info); } catch { /* the host's handler must not break the schedule */ }
-					}
+					// Observe the original failure before the application can mutate info.
 					emitRuntimeFailure({
 						component: 'server.crdt', event: 'doc.persist.failed', severity: 'error',
 						message: realtimeErrorMessage(REALTIME_ERROR_IDS.DOC_PERSIST, ' check the persistence hooks.'),
 						attributes: { op: info.op === 'load' ? 'load' : 'store' }
 					}, { error: err, topic: info.topic });
+					if (typeof handler === 'function') {
+						try { handler(err, info); } catch { /* the host's handler must not break the schedule */ }
+					}
 				}
 			});
 			_crdtDecls.set(declKey, rec);

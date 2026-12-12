@@ -1,9 +1,8 @@
-// A contained smooth callback failure in production: the line prints without
-// the thrown value, which only development output includes.
+// Production smooth callback failures use the operational sink.
 import { afterEach, expect, it, vi } from 'vitest';
 vi.mock('../src/server/env.js', () => ({ _IS_DEV: false }));
 import * as runtime from 'svelte-adapter-uws/plugins/smooth';
-import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
+import { live, handleRpc, __register, _setSmoothRuntime, _resetSmooth, setOperationalEventSink } from '../src/server.js';
 import { _smoothTopics } from '../src/server/smooth.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -12,7 +11,7 @@ import { mockWs } from './helpers/mock-ws.js';
 afterEach(() => { vi.restoreAllMocks(); _resetSmooth(); _setSmoothRuntime(null); resetRuntimeEnv(); });
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-it('prints the registry line without the thrown value outside development', async () => {
+it('reports a private smooth drain failure through the sink once without printing', async ({ onTestFinished }) => {
 	const timers = new Map();
 	setRuntimeEnv({ clock: { monotonic: () => 0 }, timers: {
 		set(fn, _delay, ...args) { const token = {}; timers.set(token, () => fn(...args)); return token; },
@@ -20,6 +19,8 @@ it('prints the registry line without the thrown value outside development', asyn
 	} });
 	_setSmoothRuntime(runtime);
 	const printed = vi.spyOn(console, 'error').mockImplementation(() => {});
+	const records = [];
+	onTestFinished(setOperationalEventSink(record => { records.push(record); }));
 	const shape = live.smooth({ topic: 'production-line', tickMs: 20, initial: { x: 0 }, apply: (state, cmd) => ({ x: state.x + cmd.dx }) });
 	__register('prod/sync', shape.__smoothSync, 'prod');
 	__register('prod/command', shape.__smoothCommand, 'prod');
@@ -34,8 +35,10 @@ it('prints the registry line without the thrown value outside development', asyn
 	for (let i = 0; i < 50 && !queued(); i++) await settle();
 	expect(queued()).toBe(true);
 	for (const [token, fire] of [...timers]) { timers.delete(token); fire(); }
-	const lines = printed.mock.calls.filter(call => String(call[0]).includes('REALTIME-ERR-SMOOTH-DRAIN'));
-	expect(lines).toHaveLength(1);
-	expect(lines[0]).toHaveLength(1);
-	expect(lines[0][0]).toContain('(apply, client command)');
+	expect(printed).not.toHaveBeenCalled();
+	expect(records).toMatchObject([{
+		event: 'smooth.tick.callback-failed', message: expect.stringContaining('REALTIME-ERR-SMOOTH-DRAIN'),
+		attributes: { phase: 'command', suppressed: 0, topic: { ref: expect.stringMatching(/^topic:/) }, error: { valueType: 'error' } }
+	}]);
+	expect(JSON.stringify(records)).not.toMatch(/production-line|player|TypeError|Cannot read/);
 });

@@ -65,6 +65,24 @@ it.each(['production', 'development'])('masks actual persistence errors and corr
 	expect(JSON.stringify(failures)).not.toMatch(/private-errors|private-backend-context-marker/);
 });
 
+it('reports the original persistence failure before onError can rewrite the operation or hide the topic', async () => {
+	const observation = await setup();
+	const cause = new Error(marker);
+	const getter = vi.fn(() => { throw new Error('topic must not be read again'); });
+	const onError = vi.fn((_error, info) => {
+		info.op = 'store';
+		Object.defineProperty(info, 'topic', { get: getter });
+	});
+	const doc = server.live.doc({ topic: 'private-original', guard: () => true, persistOnEmpty: false,
+		persist: { load: async () => { throw cause; } }, onError });
+	assertPrivate(await reply(doc.__docSync, observation), observation, cause);
+	expect(onError).toHaveBeenCalledOnce();
+	expect(getter).not.toHaveBeenCalled();
+	expect(observation.records.filter(record => record.event === 'doc.persist.failed')).toMatchObject([
+		{ attributes: { op: 'load', topic: { ref: expect.stringMatching(/^topic:/) } } }
+	]);
+});
+
 it('does not trust a LiveError thrown by document persistence as public policy', async () => {
 	const observation = await setup();
 	const cause = new server.LiveError('INTERNAL', marker, { params: { private: marker }, details: marker });

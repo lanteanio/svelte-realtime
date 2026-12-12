@@ -11,6 +11,7 @@ import {
 	_prepareHmr,
 	_resetAggregates,
 	setBus,
+	setOperationalEventSink,
 	setCronPlatform,
 	configureForget,
 	_resetForget
@@ -449,22 +450,29 @@ describe('aggregate cluster bus isolation and unchanged sliding-window suppressi
 
 		// Throwing combine and throwing init log errors, keep bucket state intact, and leave the timer armed.
 		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const records = [];
+		const restore = setOperationalEventSink(record => { records.push(record); });
 		try {
 			failCombine = true;
 			vi.advanceTimersByTime(250);
-			expect(errSpy).toHaveBeenCalledTimes(1);
-			expect(String(errSpy.mock.calls[0][0])).toContain('window publish failed');
+			expect(records).toMatchObject([{ event: 'reactive.aggregate.window-failed', attributes: { phase: 'publish' } }]);
 
 			failCombine = false;
 			failInit = true;
 			vi.advanceTimersByTime(250);
-			expect(errSpy).toHaveBeenCalledTimes(2);
-			expect(String(errSpy.mock.calls[1][0])).toContain('init() threw');
+			expect(records).toHaveLength(2);
+			expect(records[1]).toMatchObject({ event: 'reactive.aggregate.window-failed', attributes: { phase: 'init' } });
+			expect(records[0].attributes.topic.ref).toMatch(/^topic:/);
+			expect(records[1].attributes.topic).toEqual(records[0].attributes.topic);
+			expect(records[0].message).toBe(records[1].message);
+			expect(JSON.stringify(records)).not.toMatch(/events:edge|combine failure|init failure/);
+			expect(errSpy).not.toHaveBeenCalled();
 
 			failInit = false;
 			vi.advanceTimersByTime(250);
 			expect(platform.published.filter(p => p.topic === 'events:edge:agg:w')).toHaveLength(2);
 		} finally {
+			restore();
 			errSpy.mockRestore();
 		}
 	});

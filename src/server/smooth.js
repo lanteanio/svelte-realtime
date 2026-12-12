@@ -554,7 +554,7 @@ export function _resetSmooth() {
 	_smoothLiteralTopics.clear();
 	_smoothSeqFloor = 0;
 	_refusedByReason.clear();
-	_smoothFailurePrints = new WeakMap();
+	_smoothFailureReports = new WeakMap();
 }
 
 /**
@@ -2769,12 +2769,12 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 const _SMOOTH_FAILURE_HOLD_MAX_MS = 30000;
 /** A failure this long after the previous one starts the backoff over. */
 const _SMOOTH_FAILURE_RESET_MS = 60000;
-/** Shortest time between two printed failure lines of one declaration. */
-const _SMOOTH_FAILURE_PRINT_MS = 60000;
+/** Shortest time between two failure reports of one declaration. */
+const _SMOOTH_FAILURE_REPORT_MS = 60000;
 /** Matches the adapter authority's default per-entity queue cap. */
 const _SMOOTH_DEFAULT_QUEUE_CAP = 1024;
-/** Per declaration: when its last failure line printed, and how many failures went unprinted since. */
-let _smoothFailurePrints = new WeakMap();
+/** Per declaration, count failures suppressed since the previous report. */
+let _smoothFailureReports = new WeakMap();
 
 /**
  * The application's `apply`, recording the context object and command the
@@ -3087,11 +3087,8 @@ function _smoothValidCommands(batch) {
 
 /**
  * Report a contained failure. With a server error handler installed, it gets
- * every failure and nothing prints. Without one, the registry line prints at
- * most once a minute per declaration, counting the failures in between. The
- * line names no topic or entity key (both can name a user). Only in
- * development does it also print the thrown value, the value itself rather
- * than the wrapper, whose formatting would walk into the cause.
+ * every failure. Otherwise report at most once a minute per declaration,
+ * counting the failures in between. Never disclose a topic or entity key.
  * @param {any} rec @param {unknown} err @param {boolean} wrapped
  * @param {'command' | 'onMissing' | 'injection' | 'position' | 'pack' | null} phase
  */
@@ -3102,25 +3099,22 @@ function _smoothReportFailure(rec, err, wrapped, phase) {
 		return;
 	}
 	const now = monotonicNow();
-	const last = _smoothFailurePrints.get(rec.cfg);
-	if (last !== undefined && now - last.at < _SMOOTH_FAILURE_PRINT_MS) {
-		last.unprinted++;
+	const last = _smoothFailureReports.get(rec.cfg);
+	if (last !== undefined && now - last.at < _SMOOTH_FAILURE_REPORT_MS) {
+		last.suppressed++;
 		return;
 	}
-	const unprinted = last === undefined ? 0 : last.unprinted;
-	_smoothFailurePrints.set(rec.cfg, { at: now, unprinted: 0 });
-	const detail = (phase === 'command' ? ' (apply, client command)'
-		: phase === 'onMissing' ? ' (onMissing)'
-			: phase === 'injection' ? ' (apply, server-injected command)'
-				: phase === 'position' ? ' (interest.position)'
-					: phase === 'pack' ? ' (wire.state.pack)' : '')
-		+ (unprinted > 0 ? '; ' + unprinted + ' more since the previous line' : '');
-	try {
-		if (_IS_DEV) console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN, detail), wrapped ? /** @type {any} */ (err).cause : err);
-		else console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN, detail));
-	} catch {
-		try { console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN, detail)); } catch { /* nothing left to report through */ }
+	_smoothFailureReports.set(rec.cfg, { at: now, suppressed: 0 });
+	let error = err;
+	if (wrapped) {
+		try { error = Object.getOwnPropertyDescriptor(err, 'cause')?.value; }
+		catch { /* A custom runtime may supply an opaque wrapper. */ }
 	}
+	emitRuntimeFailure({
+		component: 'server.smooth', event: 'smooth.tick.callback-failed', severity: 'error',
+		message: realtimeErrorMessage(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
+		attributes: { phase: phase ?? 'unknown', suppressed: last?.suppressed ?? 0 }
+	}, { topic: rec.name, error });
 }
 
 /**

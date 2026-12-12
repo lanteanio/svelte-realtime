@@ -506,18 +506,19 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 		};
 		await fail(1);
 		expect(lines(printed)).toHaveLength(1);
-		const [line, thrown] = lines(printed)[0];
-		expect(line).toContain('(apply, client command)');
+		expect(lines(printed)[0]).toHaveLength(1);
+		const [line] = lines(printed)[0];
+		expect(line).toContain('"phase":"command"');
 		expect(line).not.toContain(room.name);
 		expect(line).not.toContain(client.you);
-		expect(thrown).toBeInstanceOf(TypeError);
+		expect(line).not.toContain('TypeError');
 		mono += 1000; // past the hold, within the same minute
 		await fail(2);
 		expect(lines(printed)).toHaveLength(1);
 		mono += 60_000;
 		await fail(3);
 		expect(lines(printed)).toHaveLength(2);
-		expect(lines(printed)[1][0]).toContain('; 1 more since the previous line');
+		expect(lines(printed)[1][0]).toContain('"suppressed":1');
 	});
 
 	const proxyTraps = [];
@@ -545,11 +546,11 @@ describe('a throwing smooth callback inside the authoritative tick', () => {
 			tick();
 			await until(() => other.acks().length === 1, 'the other entity');
 		};
-		// No handler: the development line prints the thrown value itself.
+		// No handler: even the development fallback contains only metadata.
 		await run(declare({ apply: raising }));
 		expect(lines(printed)).toHaveLength(1);
-		expect(lines(printed)[0]).toHaveLength(2);
-		expect(Object.is(lines(printed)[0][1], cause)).toBe(true);
+		expect(lines(printed)[0]).toHaveLength(1);
+		expect(lines(printed)[0][0]).not.toContain('frozen');
 		// A handler receives the adapter error with the exact cause.
 		const errors = [];
 		onError((path, error) => errors.push(error));
@@ -613,7 +614,7 @@ describe('throwing publish-step callbacks inside the authoritative tick', () => 
 		await room.command(failing, [{ id: 2, cmd: { pos: undefined } }]);
 		expect(() => tick()).not.toThrow();
 		expect(lines(printed)).toHaveLength(1);
-		expect(lines(printed)[0][0]).toContain('(interest.position)');
+		expect(lines(printed)[0][0]).toContain('"phase":"position"');
 	});
 
 	it.each([
@@ -693,7 +694,7 @@ describe('throwing publish-step callbacks inside the authoritative tick', () => 
 		await until(() => healthy.acks().length === 1, 'healthy partial ack despite badPack throw');
 		expect(healthy.acks()[0]).toMatchObject({ id: 1, state: [8, 1] });
 		expect(lines(printed)).toHaveLength(1);
-		expect(lines(printed)[0][0]).toContain('(wire.state.pack)');
+		expect(lines(printed)[0][0]).toContain('"phase":"pack"');
 
 		// With onError installed, both the publish-step pack throw and the drain SmoothDrainError report cleanly.
 		const errors = [];

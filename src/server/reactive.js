@@ -127,13 +127,11 @@ let _closingBoundary = Infinity;
  * @param {'publish' | 'init'} [what]
  */
 export function _warnAggregateWindowFailure(entry, err, what = 'publish') {
-	console.error(
-		"[svelte-realtime] live.aggregate '" + ((entry && (entry.baseTopic || entry.topic)) || 'unknown') + "': " +
-		(what === 'init'
-			? "a reducer's init() threw as a new window started; the window keeps its previous state until the next boundary.\n  "
-			: 'window publish failed; the window keeps tumbling and will retry on the next boundary.\n  ') +
-		((err && /** @type {any} */ (err).message) || String(err))
-	);
+	emitRuntimeFailure({
+		component: 'server.reactive', event: 'reactive.aggregate.window-failed', severity: 'error',
+		message: 'A live.aggregate window operation failed. The window timer remains active.',
+		attributes: { phase: what }
+	}, { topic: entry?.baseTopic || entry?.topic, error: err });
 }
 
 /**

@@ -5,7 +5,7 @@
 // the mocked Date - so every rewind window in here is deterministic.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { live, handleRpc, __register, LiveError } from '../src/server.js';
+import { live, handleRpc, __register, LiveError, setOperationalEventSink } from '../src/server.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { REALTIME_ERROR_IDS, realtimeErrorDefinition, realtimeErrorMessage } from '../src/error-registry.js';
@@ -392,22 +392,28 @@ describe('history ring + ctx.compensate', () => {
 
 	it('contains a throwing capture on record and warns once', async () => {
 		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const records = [];
+		const restore = setOperationalEventSink(record => { records.push(record); });
 		try {
 			let captureCalls = 0;
 			const path = makeRoom('rw13', {}, () => {
 				captureCalls++;
 				throw new Error('capture boom');
 			});
-			const first = await callAction(ws, platform, path('move'), ['r1', 1]);
+			const first = await callAction(ws, platform, path('move'), ['private-room', 1]);
 			expect(first.ok).toBe(true); // the action's own result survives
-			const second = await callAction(ws, platform, path('move'), ['r1', 2]);
+			const second = await callAction(ws, platform, path('move'), ['private-room', 2]);
 			expect(second.ok).toBe(true);
 			expect(captureCalls).toBe(2);
-			expect(errSpy).toHaveBeenCalledTimes(1);
+			expect(errSpy).not.toHaveBeenCalled();
 			const definition = realtimeErrorDefinition(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE);
-			expect(errSpy.mock.calls[0][0]).toBe(realtimeErrorMessage(definition.id));
-			expect(errSpy.mock.calls[0][1].message).toBe('capture boom');
+			expect(records).toMatchObject([{
+				event: definition.event, message: realtimeErrorMessage(definition.id),
+				attributes: { topic: { ref: expect.stringMatching(/^topic:/) }, error: { valueType: 'error' } }
+			}]);
+			expect(JSON.stringify(records)).not.toMatch(/capture boom|private-room/);
 		} finally {
+			restore();
 			errSpy.mockRestore();
 		}
 	});

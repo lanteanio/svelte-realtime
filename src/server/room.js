@@ -5,6 +5,7 @@ import { wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { _runGuard } from './dispatch.js';
 import { LiveError } from './live-error.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { emitRuntimeFailure } from './runtime-failure.js';
 import { _validSegmentRe } from './validate.js';
 import { _IS_DEV } from './env.js';
 import { state, _presenceRef } from './state.js';
@@ -986,7 +987,10 @@ export const _roomRegister = function room(config) {
 					} catch (err) {
 						if (!_captureWarned) {
 							_captureWarned = true;
-							console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE), err);
+							emitRuntimeFailure({
+								component: 'server.room', event: 'room.history.capture-failed', severity: 'error',
+								message: realtimeErrorMessage(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE)
+							}, { topic: wireRoomTopic, error: err });
 						}
 					}
 					return result;
