@@ -1501,7 +1501,10 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const clientVersion = msg.version;
 	const replay = replayOpts ? platform.replay : undefined;
 	const resumesFromBuffer = !!(replay && typeof clientSeq === 'number');
-	if (!olderSchema && !resumesFromBuffer && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
+	// A backend without atomic reads can still use an independent application
+	// version. A generation-bound cursor always requires a checked read.
+	const needsReplayCheck = resumesFromBuffer && (typeof replay.read === 'function' || clientEpoch !== undefined);
+	if (!olderSchema && !needsReplayCheck && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
 		try {
 			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);

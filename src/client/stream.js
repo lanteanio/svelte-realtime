@@ -883,6 +883,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let firstBufferedSeq;
 	/** @type {number | undefined} */
 	let lastBufferedSeq;
+	/** @type {number | undefined} */
+	let bufferedEpoch;
+	let mixedEpochs = false;
 	let consecutive = true;
 	/** @type {number[] | null} Weights of frames we might coalesce. */
 	let frameWeights = null;
@@ -896,6 +899,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		bufferWeight = 0;
 		folded = false;
 		firstBufferedSeq = lastBufferedSeq = undefined;
+		bufferedEpoch = undefined;
+		mixedEpochs = false;
 		consecutive = true;
 		frameWeights = null;
 		cursorSlots = null;
@@ -946,7 +951,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		batch.length = weights.length = indexedCursors = kept;
 	}
 
-	/** @param {{ event: string, data: any, seq?: number }} envelope */
+	/** @param {{ event: string, data: any, seq?: number, epoch?: number }} envelope */
 	function bufferBeforeAnswer(envelope) {
 		if (bufferWeight < 0) return;
 		const batch = buffer;
@@ -963,6 +968,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		measuring = true;
 		try {
 			const seq = envelope.seq;
+			if (envelope.epoch !== undefined) {
+				bufferedEpoch ??= envelope.epoch;
+				if (bufferedEpoch !== envelope.epoch) mixedEpochs = true;
+			}
 			if (i === 0) firstBufferedSeq = seq;
 			else if (lastBufferedSeq === undefined ? seq !== undefined : seq !== lastBufferedSeq + 1) consecutive = false;
 			if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) consecutive = false;
@@ -1793,8 +1802,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _applyMerge(envelope, frame = false, manual = null, checkedReplay = false) {
 		if (envelope.seq !== undefined) {
 			if (_lastReplayEpoch !== undefined) {
-				// The adapter sends a replay generation on the subscribe reply, but
-				// live frames only carry the sequence. The next number continues the
+				// The listener rejects conflicting generations before dispatch.
+				// On untagged frames the next number continues the
 				// generation the reply stated, and the server refuses a resume whose
 				// generation it no longer holds. Any other number means a reset or a
 				// gap, and a fresh snapshot replaces this live view on resume.
@@ -2326,6 +2335,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_lastSourceGap = null;
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
+			else if (_lastReplayEpoch !== undefined && envelope.epoch !== undefined && envelope.epoch !== _lastReplayEpoch) {
+				_onGapMarker(envelope);
+			}
+			else if (_resnapshotOwed) return;
 			else _jitter.dispatch(envelope);
 		});
 		initial = false;
@@ -2374,7 +2387,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
-	 * Listen for relay-gap markers on the bound topic (idempotent per topic).
+	 * Listen for lost frames and replay generation changes on the bound topic.
 	 * The adapter delivers them on the reserved `__replay:<topic>` store,
 	 * which has no wire subscription of its own.
 	 */
@@ -2387,8 +2400,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_gapUnsub = _conn().on('__replay:' + topic).subscribe((envelope) => {
 			// The store hands a new subscriber the last event it saw, which may
 			// be a marker an earlier listener already acted on.
-			if (initial || !envelope || envelope.event !== 'gap') return;
-			_onGapMarker(envelope);
+			if (initial || !envelope) return;
+			if (envelope.event === 'gap' || envelope.event === 'rehydrate') _onGapMarker(envelope);
 		});
 		initial = false;
 	}
@@ -2663,6 +2676,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_attachInstalledListener = false;
 				_attachAcquiredRef = false;
 				const replayAnswer = response.replay === true && response.fromSeq !== true;
+				// A coalesced sample can hide a generation change within its run.
+				// Compare before merging or advancing any cursor, using the same
+				// bounded retry policy as other incomplete early deliveries.
+				if (response.epoch !== undefined && bufferedEpoch !== undefined &&
+					(mixedEpochs || response.epoch !== bufferedEpoch)) _loseBuffer();
 				// Early attachment only knows the local declaration. If the
 				// server needs more history, retry under its actual settings.
 				if (folded) {

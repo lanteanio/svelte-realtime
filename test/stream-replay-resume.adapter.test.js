@@ -86,6 +86,43 @@ async function loadedThenOffline(d, frames = 1) {
 
 const ids = (rows) => rows.map((r) => r.id + (r.v ? ':' + r.v : '')).sort();
 
+it('uses an application version with a legacy replay buffer and keeps generation-bound resumes on the loader', async () => {
+	const path = 'legacyVersion/items';
+	const topic = 'legacy-version-items';
+	const loader = vi.fn(async () => [{ id: 'snapshot' }]);
+	const diff = vi.fn(async (version) => version === 1 ? [{ id: 'delta' }] : null);
+	__register(path, live.public(live.stream(topic, loader, {
+		replay: true, merge: 'crud', key: 'id',
+		delta: { version: () => 2, diff }
+	})));
+	const buffer = createReplay({ size: 2 });
+	server.platform.replay = { seq: buffer.seq, since: buffer.since };
+	const socket = new WebSocket(server.wsUrl);
+	const replies = new Map();
+	socket.addEventListener('message', ({ data }) => {
+		if (typeof data !== 'string') return;
+		const frame = JSON.parse(data);
+		if (frame.topic === '__rpc') replies.set(frame.event, frame.data);
+	});
+	let serial = 0;
+	async function resume(version, epoch) {
+		const id = 'legacy-version-' + ++serial;
+		socket.send(JSON.stringify({ rpc: path, id, stream: true, args: [], seq: 4, version, epoch }));
+		await until(() => replies.has(id), 'the versioned resume');
+		return replies.get(id);
+	}
+	try {
+		await until(() => socket.readyState === WebSocket.OPEN, 'an open socket');
+		expect(await resume(2)).toMatchObject({ ok: true, unchanged: true, version: 2 });
+		expect(await resume(1)).toMatchObject({ ok: true, delta: true, data: [{ id: 'delta' }], version: 2 });
+		expect(loader).not.toHaveBeenCalled();
+		expect(await resume(0)).toMatchObject({ ok: true, replay: false, data: [{ id: 'snapshot' }] });
+		expect(await resume(2, 87)).toMatchObject({ ok: true, replay: false, data: [{ id: 'snapshot' }] });
+		expect(diff.mock.calls.map(([version]) => version)).toEqual([1, 0]);
+		expect(loader).toHaveBeenCalledTimes(2);
+	} finally { socket.close(); }
+});
+
 describe('stream resume against a replay buffer that cannot fill the gap', () => {
 	it('a buffer trimmed past the cursor answers from the loader and the view is replaced', async () => {
 		const d = declare(3);
@@ -147,6 +184,25 @@ describe('stream resume against a replay buffer that cannot fill the gap', () =>
 		expect(loads).toBe(0);
 		off();
 	});
+});
+
+it('replaces a mounted view when the live replay generation restarts', async () => {
+	const d = declare(5);
+	d.write('created', { id: 1 });
+	const store = __stream(d.path, { merge: 'crud', key: 'id' });
+	const seen = [];
+	const off = store.subscribe(rows => { if (rows) seen.push(ids(rows)); });
+	try {
+		await until(() => seen.at(-1)?.[0] === '1', 'the original generation');
+		const before = server.platform.replay.currentEpoch(d.topic);
+		d.rows.clear();
+		server.platform.replay.clearTopic(d.topic);
+		d.write('created', { id: 2 });
+		expect(server.platform.replay.currentEpoch(d.topic)).not.toBe(before);
+		await until(() => seen.at(-1)?.includes('2'), 'the replacement generation');
+		expect(seen.at(-1)).toEqual(['2']);
+		expect(seen).not.toContainEqual(['1', '2']);
+	} finally { off(); }
 });
 
 it('applies live frames immediately and resumes from the buffer after them', async () => {
@@ -284,12 +340,15 @@ describe('a stream whose events each replace the whole value', () => {
 		await until(() => get(store) !== undefined, 'the snapshot');
 		set({ v: 1 });
 		await until(() => get(store).v === 1, 'the live set');
+		const epoch = server.platform.replay.currentEpoch(topic);
+		const read = vi.spyOn(server.platform.replay, 'read');
 		simulateOffline();
 		await sleep(20);
 		set({ v: 2 });
 		set({ v: 3 });
 		resumeOnline();
 		await until(() => get(store).v === 3, 'the resume');
+		expect(read).toHaveBeenCalledWith(topic, 1, epoch);
 		expect(loads).toBe(2);
 		off();
 	});

@@ -112,17 +112,17 @@ afterAll(() => {
 });
 
 /** Mount a stream on 'items' and load it with a resume cursor at seq 7. */
-async function loadedStream() {
+async function loadedStream(epoch) {
 	const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
 	let value;
 	const off = store.subscribe((v) => { value = v; });
 	await tick();
 	await tick();
 	const ws = MockWebSocket.sockets[0];
-	answer(ws, subscribes(ws, 'items/list')[0], { ok: true, data: [{ id: 1 }], topic: 'items', merge: 'crud', key: 'id', seq: 7 });
+	answer(ws, subscribes(ws, 'items/list')[0], { ok: true, data: [{ id: 1 }], topic: 'items', merge: 'crud', key: 'id', seq: 7, epoch });
 	await tick();
 	expect(value).toEqual([{ id: 1 }]);
-	return { ws, off, value: () => value };
+	return { ws, off, store, value: () => value };
 }
 
 const gap = (ws, j) => ws.receive(j === undefined
@@ -134,6 +134,47 @@ const sourceGap = (ws, j) => ws.receive({
 });
 
 describe('relay gap markers', () => {
+	it('discards a live frame from another generation even when its number follows the snapshot', async () => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8, epoch: 17 });
+			await tick();
+			expect(value()).toEqual([{ id: 1 }, { id: 2 }]);
+			ws.receive({ topic: 'items', event: 'created', data: { id: 3 }, seq: 9, epoch: 42 });
+			await tick();
+			expect(value()).toEqual([{ id: 1 }, { id: 2 }]);
+			const requests = subscribes(ws, 'items/list');
+			expect(requests).toHaveLength(2);
+			expect(requests[1].seq).toBeUndefined();
+			expect(requests[1].epoch).toBeUndefined();
+			answer(ws, requests[1], { ok: true, data: [{ id: 4 }], topic: 'items', seq: 9, epoch: 42 });
+			await tick();
+			expect(value()).toEqual([{ id: 4 }]);
+		} finally { off(); }
+	});
+
+	it('discards an early live frame whose generation differs from the later snapshot', async () => {
+		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+		const off = store.subscribe(() => {});
+		try {
+			await tick();
+			await tick();
+			const ws = MockWebSocket.sockets[0];
+			const first = subscribes(ws, 'items/list')[0];
+			answer(ws, first, { attach: true, topic: 'items' });
+			await tick();
+			ws.receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 8, epoch: 17 });
+			answer(ws, first, { ok: true, data: [{ id: 1 }], topic: 'items', seq: 7, epoch: 42 });
+			await tick();
+			const requests = subscribes(ws, 'items/list');
+			expect(requests).toHaveLength(2);
+			expect(requests[1].seq).toBeUndefined();
+			answer(ws, requests[1], { ok: true, data: [{ id: 4 }], topic: 'items', seq: 8, epoch: 42 });
+			await tick();
+			expect(store.current).toEqual([{ id: 4 }]);
+		} finally { off(); }
+	});
+
 	it('re-snapshot the topic without an application handler and converge on the server state', async () => {
 		const { ws, off, value } = await loadedStream();
 		expect(subscribes(ws, 'items/list')).toHaveLength(1);
@@ -495,25 +536,39 @@ describe('relay gap markers', () => {
 
 	// The frames a gap lost can be deletes as well as writes: the re-snapshot
 	// has to replace the view, not merge into it.
-	it('a re-snapshot replaces the view, so a row deleted inside the gap disappears', async () => {
-		const { ws, off, value } = await loadedStream();
-		ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8 });
+	it.each([
+		['gap', { lost: 1 }],
+		['rehydrate', { epoch: 42 }]
+	])('replaces stale rows with the authoritative snapshot after %s', async (event, data) => {
+		const { ws, off, store, value } = await loadedStream(17);
+		ws.receive({ topic: 'items', event: 'created', data: { id: 2 } });
 		await tick();
 		expect(value()).toEqual([{ id: 1 }, { id: 2 }]);
-		// Lost: seq 9 deleted 2, seq 10 created 3.
-		gap(ws);
+		ws.receive({ topic: '__replay:items', event, data });
 		await tick();
 		const again = subscribes(ws, 'items/list');
 		expect(again).toHaveLength(2);
 		expect(again[1].seq).toBeUndefined();
-		answer(ws, again[1], { ok: true, data: [{ id: 1 }, { id: 3 }], topic: 'items', merge: 'crud', key: 'id', seq: 10 });
+		expect(again[1].epoch).toBeUndefined();
+		const seq = event === 'rehydrate' ? 1 : 10;
+		const epoch = event === 'rehydrate' ? 42 : 17;
+		const snapshot = { ok: true, data: [{ id: 1 }, { id: 3 }], topic: 'items', merge: 'crud', key: 'id', seq, epoch };
+		answer(ws, again[1], snapshot);
 		await tick();
 		expect(value()).toEqual([{ id: 1 }, { id: 3 }]);
-		// The next resume gap-fills from the snapshot's cursor.
-		ws.receive({ topic: 'items', event: 'updated', data: { id: 3, v: 1 }, seq: 11 });
-		await tick();
-		expect(value()).toEqual([{ id: 1 }, { id: 3, v: 1 }]);
 		off();
+		await tick();
+		let resumedValue;
+		const stop = store.subscribe((v) => { resumedValue = v; });
+		await tick();
+		const resumed = subscribes(ws, 'items/list');
+		expect(resumed).toHaveLength(3);
+		expect(resumed[2]).toMatchObject({ seq, epoch });
+		answer(ws, resumed[2], snapshot);
+		ws.receive({ topic: 'items', event: 'updated', data: { id: 3, v: 1 }, seq: seq + 1 });
+		await tick();
+		expect(resumedValue).toEqual([{ id: 1 }, { id: 3, v: 1 }]);
+		stop();
 	});
 
 	it('a duplicated or reordered live frame leaves the keyed view intact', async () => {

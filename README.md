@@ -4682,7 +4682,7 @@ How it works:
 - On reconnect, the client sends its last known `version`
 - If versions match: server responds with `{ unchanged: true }` (nearly zero bytes)
 - If versions differ: server calls `diff(sinceVersion)` and sends only the changes
-- A sequence resume against an active replay buffer checks that buffer first and calls the loader if it cannot recover. For other resumes, if `diff` returns `null`, the server tries `delta.fromSeq` when available before calling the loader.
+- A sequence resume against an atomic replay buffer checks that buffer first and calls the loader if it cannot recover. A backend without `read()` can use an independent application version when the client has no replay generation. If that diff is unavailable, the loader supplies a snapshot.
 
 ### Sequence-based reconnect with `delta.fromSeq`
 <a id="three-tier-reconnect-with-deltafromseq"></a>
@@ -4711,7 +4711,7 @@ Resolution order on reconnect-with-seq: a stream with a replay buffer resumes fr
 
 ### Replay
 
-A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. Realtime still applies live frames as they arrive. A numbered live frame carrying the next sequence number moves the resume position within the confirmed generation, and the server refuses a resume in a generation it no longer holds; a frame with any other number makes the next subscribe load a full snapshot.
+A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. A live frame with the next sequence advances that cursor. A conflicting generation or a `rehydrate` notice triggers a fresh snapshot. Frames from another generation are discarded even if their sequence numbers appear consecutive. For a sequence gap within the same generation the next subscribe loads a full snapshot.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const feed = live.stream('feed', async (ctx) => {
@@ -4719,7 +4719,7 @@ export const feed = live.stream('feed', async (ctx) => {
 }, { merge: 'latest', max: 50, replay: true });
 ```
 
-Use the adapter's in-memory replay plugin or a durable backend implementing atomic `replay.read(topic, seq, epoch)`. A backend without that method, such as the extensions `0.6.0-next.65` stores, or a client without a paired cursor gets a full snapshot. A first read on an empty durable topic can create a generation record before any events exist.
+Use the adapter's in-memory replay plugin or a durable backend implementing atomic `replay.read(topic, seq, epoch)`. Incremental replay requires a paired cursor and a complete run in that generation. A first read on an empty durable topic can create a generation record before any events exist.
 
 With adapter 0.4.0+, the replay end marker sends `{ reqId }` (replay complete) or `{ reqId, truncated: true }` (cache miss). When truncated, the client automatically resets its sequence number and triggers a full refetch. The same happens when a clustered server proves it lost relayed frames for a topic and sends a `gap` marker: every mounted stream on that topic drops its sequence number and reloads in full on its own, after a random delay inside the window the marker carries, and markers that arrive before that reload goes out share it.
 
