@@ -1,0 +1,90 @@
+import { expect, it, vi } from 'vitest';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
+import { resolveNpmCli } from '../scripts/npm-cli.js';
+import { installFixtures, installedBuild, installedCut } from '../scripts/realtime-siblings.js';
+import { peerAdapter } from '../scripts/run-peer-compat.js';
+
+const adapter = 'svelte-adapter-uws';
+const extensions = 'svelte-adapter-uws-extensions';
+const version = '1.0.0';
+
+// Two archives at one version catch an install that left the old code in place.
+function pack(root, name, build) {
+	const dir = join(root, 'package');
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version }));
+	writeFileSync(join(dir, 'index.js'), build);
+	const tarball = join(root, name + '-' + build + '.tgz');
+	execFileSync('tar', ['-czf', tarball, 'package'], { cwd: root });
+	return tarball;
+}
+
+it('installs the selected cuts in linked and packed apps and restores each with npm ci', async () => {
+	const root = mkdtempSync(join(tmpdir(), 'realtime-siblings-'));
+	vi.stubEnv('npm_config_offline', 'true');
+	try {
+		const npm = (cwd, ...args) => execFileSync(process.execPath, [
+			resolveNpmCli(), ...args, '--ignore-scripts', '--no-audit', '--no-fund'
+		], { cwd });
+		const json = (file, value) => writeFileSync(file, JSON.stringify(value));
+		json(join(root, 'package.json'), { name: 'svelte-realtime', version, files: ['index.js'] });
+		writeFileSync(join(root, 'index.js'), 'before');
+		const cuts = {};
+		const previous = {};
+		for (const name of [adapter, extensions]) {
+			previous[name] = pack(root, name, 'old');
+			cuts[name] = { version, commit: 'a1234567890b', tarball: pack(root, name, 'new') };
+		}
+		mkdirSync(join(root, 'node_modules'));
+		json(join(root, 'node_modules', '.siblings.json'), cuts);
+		const modes = { linked: [], packed: ['--install-links'] };
+		const before = {};
+		for (const [app, flags] of Object.entries(modes)) {
+			const dir = join(root, app);
+			mkdirSync(dir);
+			const local = path => 'file:' + relative(dir, path).replaceAll('\\', '/');
+			const dependencies = { [adapter]: local(previous[adapter]), 'svelte-realtime': local(root) };
+			if (app === 'linked') dependencies[extensions] = local(previous[extensions]);
+			json(join(dir, 'package.json'), { name: app, dependencies });
+			npm(dir, 'install', ...flags);
+			before[app] = ['package.json', 'package-lock.json'].map(file => readFileSync(join(dir, file)));
+		}
+		writeFileSync(join(root, 'index.js'), 'after');
+		installFixtures(root, modes);
+		for (const [app, flags] of Object.entries(modes)) {
+			const dir = join(root, app);
+			const modules = join(dir, 'node_modules');
+			const installed = name => readFileSync(join(modules, name, 'index.js'), 'utf8');
+			expect(installed(adapter)).toBe('new');
+			expect(installed('svelte-realtime')).toBe('after');
+			expect(lstatSync(join(modules, 'svelte-realtime')).isSymbolicLink()).toBe(app === 'linked');
+			if (app === 'linked') expect(installed(extensions)).toBe('new');
+			else expect(existsSync(join(modules, extensions))).toBe(false);
+			expect(['package.json', 'package-lock.json'].map(file => readFileSync(join(dir, file)))).toEqual(before[app]);
+			expect(installedBuild(dir)).toContain(cuts[adapter].commit);
+			expect((await peerAdapter(dir, 'kit')).tarball).toBe(cuts[adapter].tarball);
+			expect(await peerAdapter(dir, 'adapter')).toBeNull();
+			if (app === 'linked') {
+				// With --only, npm may keep or restore the other dependency.
+				installFixtures(root, modes, { [extensions]: cuts[extensions] });
+				expect(installed(extensions)).toBe('new');
+				expect(Boolean(installedCut(dir))).toBe(installed(adapter) === 'new');
+			}
+			// A same-version reinstall can leave the old origin marker behind.
+			writeFileSync(join(modules, adapter, 'index.js'), 'old');
+			expect(installedCut(dir)).toBeNull();
+			expect(installedBuild(dir)).not.toContain(cuts[adapter].commit);
+			expect(await peerAdapter(dir, 'kit')).toBeNull();
+			npm(dir, 'ci', ...flags);
+			expect(installed(adapter)).toBe('old');
+			expect(installedCut(dir)).toBeNull();
+			expect(await peerAdapter(dir, 'kit')).toBeNull();
+		}
+	} finally {
+		vi.unstubAllEnvs();
+		removeFixture(root, 'realtime-siblings-');
+	}
+}, PROCESS_TEST_TIMEOUT);

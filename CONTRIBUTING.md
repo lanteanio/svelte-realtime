@@ -172,11 +172,20 @@ For isolated worktrees or non-sibling paths, add `--repo <absolute-path>` for ea
 selected checkout. Retain the reported SHAs, tarballs, dependency tree and results.
 This consumer check complements each repository's own required verification lanes.
 
-To run this repository's own tests against the siblings' committed heads, run
-`npm run siblings`. It packs the adapter and extensions heads and installs the
-tarballs over the registry versions, leaving `package.json` and the lockfile
-untouched; `npm ci` goes back to the registry versions, and
-`npm run siblings -- --status` shows which is installed.
+Run `npm run siblings` to test the adapter and extensions from their committed
+heads. It installs the same archives at the root and in each fixture that
+uses the corresponding package. The packed Kit and Svelte 4 fixtures also get
+a fresh copy of the current Realtime checkout. Manifests and locks stay intact.
+
+Run `npm run siblings -- --status` to see which build each app uses. Check
+the reported commit when a local build and a registry release have the same
+version. An explicit scaffold archive takes precedence. Peer runs targeting
+the adapter itself still test its published floor or latest release.
+
+To restore registry dependencies, run `npm ci` in the root and
+`npm ci --prefix test/fixture`. For each app under `test/fixtures`, use
+`npm ci --install-links --prefix test/fixtures/<app>`. The installer prints
+the command for each affected app.
 
 ## Trace a live module
 

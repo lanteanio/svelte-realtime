@@ -10,9 +10,19 @@ import semver from 'semver';
 import { readSupport, supportMatrices, validatePeerCoverage, combinationId, targetPackages } from './check-ci-support.js';
 import { isScriptEntry } from './script-entry.js';
 import { resolveNpmCli } from './npm-cli.js';
+import { installedBuild, installedCut } from './realtime-siblings.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const names = ['@sveltejs/kit', '@sveltejs/vite-plugin-svelte', 'vite', 'svelte', 'svelte-adapter-uws'];
+
+// Explicit adapter floor/latest rows exercise the published boundaries.
+// In every other row, resolve the framework peers against the actual cut.
+export async function peerAdapter(directory, target) {
+	const cut = installedCut(directory);
+	if (!cut || target === 'adapter') return null;
+	const manifest = JSON.parse(await readFile(resolve(directory, 'node_modules/svelte-adapter-uws/package.json'), 'utf8'));
+	return { manifest, tarball: cut.tarball };
+}
 
 function inRange(version, range) {
 	return semver.satisfies(version, range);
@@ -100,7 +110,10 @@ async function run() {
 	const reportPath = resolve(directory, 'result.json');
 	const report = { status: 'failed', node: process.versions.node, combination: row, target, edge, startedAt: new Date().toISOString() };
 	try {
+		const cut = await peerAdapter(root, target);
+		if (target === 'adapter') console.log('Testing the published adapter ' + edge + ' boundary');
 		const metadata = Object.fromEntries(await Promise.all(names.map(async name => {
+			if (cut && name === targetPackages.adapter) return [name, { versions: { [cut.manifest.version]: cut.manifest } }];
 			const response = await fetch('https://registry.npmjs.org/' + encodeURIComponent(name), {
 				headers: { Accept: 'application/vnd.npm.install-v1+json' }, signal: AbortSignal.timeout(30000)
 			});
@@ -115,11 +128,13 @@ async function run() {
 		await cp(source, fixture, { recursive: true, filter: path => !/(?:^|[\\/])(?:node_modules|build|\.svelte-kit|package-lock\.json)(?:[\\/]|$)/.test(path) });
 		const manifest = JSON.parse(await readFile(resolve(fixture, 'package.json'), 'utf8'));
 		manifest.dependencies = { ...manifest.dependencies, ...report.versions, 'svelte-realtime': 'file:' + root.replaceAll('\\', '/') };
+		if (cut) manifest.dependencies[targetPackages.adapter] = 'file:' + cut.tarball.replaceAll('\\', '/');
 		for (const name of names) if (manifest.devDependencies) delete manifest.devDependencies[name];
 		await writeFile(resolve(fixture, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 		const npm = resolveNpmCli();
 		await command([process.execPath, npm, 'install', '--install-links', '--strict-peer-deps', '--engine-strict', '--no-audit', '--no-fund'], fixture, resolve(directory, 'install.log'));
 		const installed = {};
+		console.log(runId + ': ' + installedBuild(fixture));
 		for (const name of names) installed[name] = JSON.parse(await readFile(resolve(fixture, 'node_modules', name, 'package.json'), 'utf8')).version;
 		assert.deepEqual(installed, report.versions, 'Installed peer versions differ from the requested tuple');
 		report.sourceHash = await sourceDigest(resolve(root, 'src'));

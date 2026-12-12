@@ -96,7 +96,7 @@
     "test:chaos": "playwright test --config test/chaos/playwright.config.js",
     "test:fuzz": "node test/fuzz-wire.mjs",
     "sim:golden": "node scripts/sim-golden.js",
-    "siblings": "node scripts/siblings.js",
+    "siblings": "node scripts/realtime-siblings.js",
     "check:format": "node scripts/check-formatting.js",
     "check:publish": "publint && npm exec --offline --yes=false --dry-run=false -- attw --pack . --profile esm-only",
     "check:verification": "node scripts/check-verification-inventory.js",

@@ -1,4 +1,5 @@
 import { isScriptEntry } from './script-entry.js';
+import { installedBuild } from './realtime-siblings.js';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -10,7 +11,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const defaultFixture = join(root, 'test', 'fixture');
 const vite = join(root, 'node_modules', 'vite', 'bin', 'vite.js');
 
-function installedPreflight(fixture) {
+function installedPreflight(fixture, log) {
 	const require = createRequire(join(fixture, 'package.json'));
 	let directory = dirname(require.resolve('svelte-adapter-uws'));
 	while (true) {
@@ -18,6 +19,7 @@ function installedPreflight(fixture) {
 		if (existsSync(manifest)) {
 			const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
 			if (pkg.name === 'svelte-adapter-uws') {
+				log('Scaffold: ' + installedBuild(dirname(dirname(directory))));
 				const bin = pkg.bin?.['svelte-adapter-uws-preflight'];
 				if (typeof bin !== 'string') throw new Error('The installed adapter has no native preflight command.');
 				return resolve(directory, bin);
@@ -37,7 +39,7 @@ export function checkScaffoldBuild({ fixture = defaultFixture, run = spawnSync, 
 	const config = join(fixture, '.scaffold-build-' + process.pid + '.mjs');
 	const output = join(fixture, 'build');
 	const entry = join(output, 'index.js');
-	const preflight = installedPreflight(fixture);
+	const preflight = installedPreflight(fixture, log);
 	const execute = (args, showOutput = false) => {
 		const result = run(process.execPath, args, {
 			cwd: fixture, encoding: 'utf8', env: { ...process.env, NODE_ENV: 'production' }

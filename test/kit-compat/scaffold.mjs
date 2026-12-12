@@ -6,10 +6,11 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
+import { installedCut } from '../../scripts/realtime-siblings.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const option = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
-const adapterPack = option('--adapter-pack');
+const adapterPack = option('--adapter-pack') ?? installedCut(root)?.tarball;
 const realtimePack = option('--realtime-pack');
 assert(adapterPack && realtimePack, 'Pass --adapter-pack and --realtime-pack with local npm pack archives');
 const packages = new Map();
@@ -22,6 +23,7 @@ for (const path of [adapterPack, realtimePack]) {
 const adapterVersion = packages.get('svelte-adapter-uws')?.manifest.version;
 const realtimeVersion = packages.get('svelte-realtime')?.manifest.version;
 assert(adapterVersion && realtimeVersion, 'Pass one svelte-adapter-uws and one svelte-realtime archive');
+console.log('Scaffold: svelte-adapter-uws ' + adapterVersion + ' from ' + resolve(adapterPack));
 assert.equal(realtimeVersion, JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version, 'The svelte-realtime archive does not carry the version in package.json');
 const directory = resolve(root, 'test-results', 'scaffold-' + Date.now());
 mkdirSync(directory, { recursive: true });
