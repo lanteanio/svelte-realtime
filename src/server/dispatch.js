@@ -418,7 +418,7 @@ export function _acceptsIngressRpcBinding(ws, platform, args) {
 	const lane = _rpcLanes.get(ws);
 	return !!(lane?.policy && lane.epoch === _rpcLaneEpoch && lane.platform === platform &&
 		!(_IS_DEV && _isRetiredLifecyclePlatform(platform)) &&
-		!_ingressArgsTooDeep(args, /** @type {any} */ (lane.policy.options).maxEnvelopeDepth || _DEFAULT_MAX_ENVELOPE_DEPTH));
+		!exceedsEnvelopeDepth(args, /** @type {any} */ (lane.policy.options).maxEnvelopeDepth || _DEFAULT_MAX_ENVELOPE_DEPTH, 2));
 }
 
 function _matchesIngressRpcPolicy(ws, options) {
@@ -738,7 +738,7 @@ function _handleRpc(ws, data, platform, options) {
 		const headerLen = (bytes[1] << 8) | bytes[2];
 		if (headerLen > 0 && 3 + headerLen <= data.byteLength) {
 			try {
-				const headerJson = textDecoder.decode(data.slice(3, 3 + headerLen));
+				const headerJson = textDecoder.decode(bytes.subarray(3, 3 + headerLen));
 				const header = JSON.parse(headerJson);
 				// Same post-parse depth cap as the text-RPC path below: the
 				// uint16 header budget (~64 KB) still admits ~30000 nesting
@@ -749,6 +749,7 @@ function _handleRpc(ws, data, platform, options) {
 					return false;
 				}
 				if (typeof header.rpc === 'string' && typeof header.id === 'string') {
+					// Only the payload outlives the adapter callback.
 					const payload = data.slice(3 + headerLen);
 					_executeBinaryRpc(ws, header, payload, platform, options).catch(_dispatchFailed);
 					return true;
@@ -933,7 +934,7 @@ export function _executeIngressRpc(ws, platform, path, args, accepts, data) {
 	const policy = lane.policy;
 	if (!policy) return 'options';
 	const maxEnvelopeDepth = /** @type {any} */ (policy.options).maxEnvelopeDepth || _DEFAULT_MAX_ENVELOPE_DEPTH;
-	if (_ingressArgsTooDeep(args, maxEnvelopeDepth)) return 'depth';
+	if (exceedsEnvelopeDepth(args, maxEnvelopeDepth, 2)) return 'depth';
 	if (lane.binding && !policy.transform) {
 		try {
 			if (_trySmoothCommand(lane.binding, platform, path, args, policy.options, accepts, data)) return null;
@@ -1016,50 +1017,6 @@ function _trySmoothCommand(binding, platform, path, args, options, accepts, data
 		_exitInFlight();
 	}
 	return true;
-}
-
-// Bounds up to this use the recursive walk below; a larger configured bound
-// takes the iterative one, so recursion never goes deeper than this.
-const _RECURSIVE_DEPTH_BOUND = 256;
-const _hasOwn = Object.prototype.hasOwnProperty;
-
-/**
- * exceedsEnvelopeDepth for the args of one ingress frame, counted inside the
- * `{ rpc, args }` envelope a JSON frame would carry them in (args at depth 2),
- * so both lanes refuse at the same depth. Allocates nothing, which keeps the
- * check affordable on every binary frame.
- * @param {any[]} args
- * @param {number} max
- */
-function _ingressArgsTooDeep(args, max) {
-	if (max > _RECURSIVE_DEPTH_BOUND) return exceedsEnvelopeDepth({ rpc: '', args }, max);
-	return _deeperThan(args, 2, max);
-}
-
-/**
- * @param {any} value - an array or object at `depth`
- * @param {number} depth
- * @param {number} max
- * @returns {boolean}
- */
-function _deeperThan(value, depth, max) {
-	if (depth > max) return true;
-	if (value instanceof Uint8Array) return false;
-	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) {
-			const v = value[i];
-			if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
-		}
-		return false;
-	}
-	// Own enumerable string keys, as Object.keys in exceedsEnvelopeDepth, without
-	// the key array it allocates.
-	for (const key in value) {
-		if (!_hasOwn.call(value, key)) continue;
-		const v = value[key];
-		if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
-	}
-	return false;
 }
 
 /**

@@ -70,19 +70,23 @@ export function _validUserIdReason(userId) {
  */
 export const _DEFAULT_MAX_ENVELOPE_DEPTH = 64;
 
+const _RECURSIVE_DEPTH_BOUND = 256;
+const _hasOwn = Object.prototype.hasOwnProperty;
+
 /**
- * Iterative depth walk over a parsed JSON value. Returns true when the
- * value (or any descendant) sits at a nesting depth greater than `max`.
- * Stack-based so a pathological depth cannot itself stack-overflow the
- * checker. Short-circuits on the first over-depth descendant found.
- *
+ * Count containers from their wire depth. Binary ingress supplies only
+ * the args array, at depth 2 inside the equivalent JSON envelope.
+ * Bounded recursion avoids allocating a work stack and key arrays for
+ * ordinary messages. Larger configured limits use the iterative walk.
  * @param {unknown} root
  * @param {number} max
+ * @param {number} [depth]
  */
-export function exceedsEnvelopeDepth(root, max) {
+export function exceedsEnvelopeDepth(root, max, depth = 1) {
 	if (root === null || typeof root !== 'object') return false;
+	if (max <= _RECURSIVE_DEPTH_BOUND) return _deeperThan(root, depth, max);
 	/** @type {Array<{ obj: any, depth: number }>} */
-	const stack = [{ obj: root, depth: 1 }];
+	const stack = [{ obj: root, depth }];
 	while (stack.length > 0) {
 		const { obj, depth } = /** @type {{ obj: any, depth: number }} */ (stack.pop());
 		if (depth > max) return true;
@@ -99,6 +103,31 @@ export function exceedsEnvelopeDepth(root, max) {
 				if (v !== null && typeof v === 'object') stack.push({ obj: v, depth: depth + 1 });
 			}
 		}
+	}
+	return false;
+}
+
+/**
+ * @param {any} value - an array or object at `depth`
+ * @param {number} depth
+ * @param {number} max
+ * @returns {boolean}
+ */
+function _deeperThan(value, depth, max) {
+	if (depth > max) return true;
+	if (value instanceof Uint8Array) return false;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) {
+			const v = value[i];
+			if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
+		}
+		return false;
+	}
+	// Match Object.keys without creating an array of keys for each object.
+	for (const key in value) {
+		if (!_hasOwn.call(value, key)) continue;
+		const v = value[key];
+		if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
 	}
 	return false;
 }
