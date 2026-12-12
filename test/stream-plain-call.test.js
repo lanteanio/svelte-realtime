@@ -36,6 +36,31 @@ function reply(conn, id) {
 	return hit ? hit.data : undefined;
 }
 
+function makeUploadFrame(path, streamId) {
+	const hdr = textEncoder.encode(JSON.stringify({ path, args: [] }));
+	const buf = new Uint8Array(12 + hdr.byteLength);
+	const view = new DataView(buf.buffer);
+	buf[0] = 0x01;
+	buf[1] = 0x03; // hasArgs | isLast
+	view.setUint32(2, streamId);
+	view.setUint32(6, 0);
+	view.setUint16(10, hdr.byteLength);
+	buf.set(hdr, 12);
+	return buf.buffer;
+}
+
+function uploadReply(client, path, streamId) {
+	const id = streamId.toString(16).padStart(8, '0');
+	return new Promise((resolve) => {
+		const off = client.onMessage(({ topic, event, data }) => {
+			if (topic !== '__upload' || event !== id || data.ok === undefined) return;
+			off();
+			resolve(data);
+		});
+		client.sendRaw(makeUploadFrame(path, streamId));
+	});
+}
+
 describe('plain RPC frames to stream paths', () => {
 	let env, loads;
 	const alice = { id: 'alice', role: 'admin' };
@@ -161,18 +186,6 @@ describe('plain RPC frames to stream paths', () => {
 			buf[1] = (hdr.byteLength >>> 8) & 0xff;
 			buf[2] = hdr.byteLength & 0xff;
 			buf.set(hdr, 3);
-			return buf.buffer;
-		};
-		const makeUploadFrame = (path, streamId) => {
-			const hdr = textEncoder.encode(JSON.stringify({ path, args: [] }));
-			const buf = new Uint8Array(12 + hdr.byteLength);
-			const view = new DataView(buf.buffer);
-			buf[0] = 0x01;
-			buf[1] = 0x03; // hasArgs | isLast
-			view.setUint32(2, streamId);
-			view.setUint32(6, 0);
-			view.setUint16(10, hdr.byteLength);
-			buf.set(hdr, 12);
 			return buf.buffer;
 		};
 		let nextStreamId = 10;
@@ -434,6 +447,56 @@ describe('RPC wrappers in stream declarations', () => {
 			expect(member.error).toBeNull();
 			expect(member.value).toEqual([{ id: 1 }]);
 			expect(calls).toBe(1);
+		});
+	}
+});
+
+describe('binary and upload frames to stream paths', () => {
+	let env, client, prevMask, prevUploadEndpoints, loads;
+
+	beforeEach(() => {
+		prevMask = state.maskNotFound;
+		prevUploadEndpoints = state.uploadEndpoints;
+		env = createTestEnv();
+		client = env.connect({ id: 'alice' });
+		loads = 0;
+	});
+
+	afterEach(() => {
+		client.disconnect();
+		env.cleanup();
+		state.maskNotFound = prevMask;
+		state.uploadEndpoints = prevUploadEndpoints;
+	});
+
+	// Declarations reject mixed markers. Model an already decorated export
+	// to verify dispatch independently, including real upload limits.
+	function feed() {
+		return live.stream('files:feed', async () => { loads++; return []; });
+	}
+
+	for (const mask of [false, true]) {
+		const code = mask ? 'FORBIDDEN' : 'INVALID_REQUEST';
+
+		it(`refuses a stream even with a binary marker (maskNotFound=${mask})`, async () => {
+			state.maskNotFound = mask;
+			const read = live.binary((_ctx, bytes) => bytes.byteLength);
+			const mixed = Object.assign(feed(), { __isBinary: true });
+			env.register('files', { read, mixed });
+			const bytes = new Uint8Array([1]);
+			await expect(client.binary('files/read', bytes)).resolves.toBe(1);
+			await expect(client.binary('files/mixed', bytes)).rejects.toMatchObject({ code });
+			expect(loads).toBe(0);
+		});
+
+		it(`refuses a stream even with an upload marker (maskNotFound=${mask})`, async () => {
+			state.maskNotFound = mask;
+			const write = live.upload(async () => 'saved');
+			const mixed = Object.assign(feed(), { __isUpload: true, __uploadOptions: write.__uploadOptions });
+			env.register('files', { write, mixed });
+			await expect(uploadReply(client, 'files/write', 1)).resolves.toMatchObject({ ok: true, data: 'saved' });
+			await expect(uploadReply(client, 'files/mixed', 2)).resolves.toMatchObject({ ok: false, code });
+			expect(loads).toBe(0);
 		});
 	}
 });
