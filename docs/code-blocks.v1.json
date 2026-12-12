@@ -175,7 +175,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "70cf3b07f2beae041298e3581fb6fef3ad54179490e154d1532a88f7104fdffd",
+			"fingerprint": "538ab18588756764ec89f6d179acc5a9e31db629c0d440d541fe90522607c903",
 			"occurrence": 1,
 			"language": "svelte",
 			"section": "Merge strategies > presence",
@@ -385,7 +385,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "227d896d838b3add9c1d218721bd06f0865885aa0bc13468096153724641f484",
+			"fingerprint": "b1435c380cb054a44938711b5985a787a247c30b2b3b393960b0030dbca3823d",
 			"occurrence": 1,
 			"language": "svelte",
 			"section": "Dynamic topics",
@@ -1721,7 +1721,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "356362b0eb2c652db600eebd643420af347692ff28c0082e9179a05f827ca383",
+			"fingerprint": "523ca4a83ecb64c857fb7cecd37341ac896c76b7d93ea45a9fb6b1d273ab328f",
 			"occurrence": 1,
 			"language": "svelte",
 			"section": "Rooms",
@@ -1851,7 +1851,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "f04c5958fbdd1b6dbc5504c3ab453104ffafa0435964e2a015737e7a706fa3be",
+			"fingerprint": "a6289460a2a012af3fc1cb7947373ef095d4147b1f6794a4dcd187e90c15671b",
 			"occurrence": 1,
 			"language": "svelte",
 			"section": "Multiplayer > Raw sub-streams",

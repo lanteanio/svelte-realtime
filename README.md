@@ -368,7 +368,8 @@ export const join = live(async (ctx, roomId) => {
 ```svelte
 <script>
   import { presence } from '$live/room';
-  const users = presence(data.roomId);
+  let { data } = $props();
+  const users = $derived(presence(data.roomId));
 </script>
 
 {#each users.current as user (user.key)}
@@ -877,8 +878,7 @@ export const sendToRoom = live(async (ctx, roomId, text) => {
   import { roomMessages, sendToRoom } from '$live/rooms';
   let { data } = $props();
 
-  // roomMessages is a function - call it with the room ID to get a store
-  const messages = roomMessages(data.roomId);
+  const messages = $derived(roomMessages(data.roomId));
 </script>
 
 {#each messages.current as msg (msg.id)}
@@ -886,7 +886,9 @@ export const sendToRoom = live(async (ctx, roomId, text) => {
 {/each}
 ```
 
-Same arguments return the same cached store instance. The cache is cleaned up when all subscribers unsubscribe.
+SvelteKit can reuse this page when the room ID changes. `$derived` switches
+to the new room's store on navigation. The same arguments return the same
+cached store until all subscribers unsubscribe.
 
 ---
 
@@ -3607,9 +3609,10 @@ The generated client exposes the streams and actions declared on the room. When 
 <script>
   import { board } from '$live/collab';
 
-  const data = board.data(boardId);         // main data stream
-  const users = board.presence(boardId);     // presence stream
-  const cursors = board.cursors(boardId);    // cursor stream
+  let { boardId } = $props();
+  const data = $derived(board.data(boardId));
+  const users = $derived(board.presence(boardId));
+  const cursors = $derived(board.cursors(boardId));
 </script>
 
 {#each data.current as card (card.id)}
@@ -3619,7 +3622,10 @@ The generated client exposes the streams and actions declared on the room. When 
 <button onclick={() => board.addCard(boardId, 'New card')}>Add</button>
 ```
 
-A plain room exposes `presence` as the raw stream you iterate yourself. The aggregated roster - `me` and `others` with the current user excluded, plus `identify(key)` - is what `live.multiplayer` adds on top of a room.
+Derive each store from `boardId` so they all follow the same board when the
+parent changes the prop. A plain room exposes `presence` as the raw stream
+you iterate yourself. `live.multiplayer` adds an aggregated roster with
+`me`, `others` excluding the current user, and `identify(key)`.
 
 ### How the config is read
 
@@ -3920,8 +3926,8 @@ The raw `data` / `presence` / `cursors` factory stores stay on the export for ba
   import { board } from '$live/collab';
   let { boardId } = $props();
 
-  const data = board.data(boardId);       // main data stream
-  const cursors = board.cursors(boardId); // raw cursor stream (uncolored, undeduped)
+  const data = $derived(board.data(boardId));
+  const cursors = $derived(board.cursors(boardId)); // raw cursor stream
   const status = board.status;            // connection status store
 </script>
 
