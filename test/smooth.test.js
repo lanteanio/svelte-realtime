@@ -667,6 +667,448 @@ describe('live.smooth commands and the authoritative tick', () => {
 		expect(ups[1].data).toEqual({ key: 'u2', data: { x: 10, y: 0 } });
 	});
 
+	it('phase-staggers movers across sub-ticks while coalescing each entity to its current state', async () => {
+		const { name } = declareShape({ tickMs: 20, stagger: true, broadcastHz: 25 });
+		const w1 = mockWs({ id: 'u1' });
+		const w2 = mockWs({ id: 'u2' });
+		const platform = wirePlatform();
+		// stride = 2: u1 takes phase 0 (flushes on tick 2), u2 takes phase 1
+		// (flushes on tick 1). u2 moves only on tick 1; u1 moves on both ticks.
+		rt.queueDrain({
+			updates: [
+				{ key: 'u1', state: { x: 1, y: 0 }, ws: w1, commanded: true },
+				{ key: 'u2', state: { x: 10, y: 0 }, ws: w2, commanded: false }
+			],
+			acks: [],
+			idle: false
+		});
+		rt.queueDrain({
+			updates: [{ key: 'u1', state: { x: 2, y: 0 }, ws: w1, commanded: true }],
+			acks: [],
+			idle: true
+		});
+		await call(w1, platform, name + '/shape/__smooth/sync', ['r1']);
+		// u2 needs an entity for the flush to read its current state from.
+		await call(w2, platform, name + '/shape/__smooth/sync', ['r1']);
+
+		// Tick 1 (slot 1): u2 publishes immediately; u1 stays buffered for slot 0.
+		await vi.advanceTimersByTimeAsync(20);
+		let ups = platform.wirePublished.filter((p) => p.event === 'update');
+		expect(ups).toHaveLength(1);
+		expect(ups[0].data).toEqual({ key: 'u2', data: { x: 10, y: 0 } });
+		expect(ups[0].options?.excludeWs).toBeUndefined();
+
+		// Tick 2 (slot 0): u1 publishes its coalesced current state; u2 is not resent.
+		await vi.advanceTimersByTimeAsync(20);
+		ups = platform.wirePublished.filter((p) => p.event === 'update');
+		expect(ups).toHaveLength(2);
+		expect(ups[1].data).toEqual({ key: 'u1', data: { x: 2, y: 0 } });
+		expect(ups[1].options).toEqual({ excludeWs: w1, seq: false });
+	});
+
+	function assertStaggerInvariants(rec) {
+		if (rec.pendingBuckets === null) return;
+		let total = 0;
+		if (rec.phaseCounts !== null) {
+			const expected = new Int32Array(rec.phaseCounts.length);
+			for (const p of rec.entityPhase.values()) expected[p]++;
+			expect([...rec.phaseCounts]).toEqual([...expected]);
+			for (const b of rec.pendingBuckets) total += b.size;
+		} else {
+			for (const b of rec.pendingBuckets.values()) {
+				expect(b.size).toBeGreaterThan(0);
+				total += b.size;
+			}
+		}
+		expect(rec.pendingWire.size).toBe(total);
+	}
+
+	it('distributes 60Hz/20Hz broadcast updates evenly across all 3 sub-ticks and flushes remaining buckets on idle', async () => {
+		const tickMs = 1000 / 60;
+		const { name } = declareShape({ tickMs, stagger: true, broadcastHz: 20 });
+		const platform = wirePlatform();
+		const batches = [];
+		platform.publishWireBatch = (topic, event, entries) => {
+			batches.push({ topic, event, entries });
+			for (const e of entries) platform.wirePublished.push({ topic, event, data: e.data, options: e.excludeWs ? { excludeWs: e.excludeWs, seq: false } : { seq: false } });
+			return true;
+		};
+		const sockets = Array.from({ length: 60 }, (_, i) => mockWs({ id: 'p' + i }));
+		// Dispatch all 60 joins within the same tick window before the first timer fires.
+		for (let i = 0; i < sockets.length; i++) {
+			handleRpc(sockets[i], toArrayBuffer({ rpc: name + '/shape/__smooth/sync', id: 'j' + i, args: ['r1'] }), platform);
+		}
+		await vi.advanceTimersByTimeAsync(1);
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.authority.size).toBe(60);
+		expect(rec.tickNo).toBe(0);
+
+		// Run 9 active ticks (3 full broadcast cycles) + 1 idle tick.
+		for (let t = 1; t <= 9; t++) {
+			rt.queueDrain({
+				updates: sockets.map((ws, i) => ({ key: 'p' + i, state: { x: t * 10 + i, y: 0 }, ws, commanded: true })),
+				acks: [],
+				idle: false
+			});
+		}
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+
+		const perTickCounts = [];
+		const seenTicksByKey = new Map();
+		for (let t = 1; t <= 9; t++) {
+			const before = platform.wirePublished.length;
+			const batchBefore = batches.length;
+			await vi.advanceTimersByTimeAsync(t === 1 ? 16 : 17);
+			assertStaggerInvariants(rec);
+			// One batched publishWireBatch call of 20 entities per sub-tick.
+			expect(batches.length - batchBefore).toBe(1);
+			const batch = platform.wirePublished.slice(before).filter((p) => p.event === 'update');
+			perTickCounts.push(batch.length);
+			for (const msg of batch) {
+				const key = msg.data.key;
+				const idx = Number(key.slice(1));
+				// Every published entity carries its CURRENT state at tick t.
+				expect(msg.data.data).toEqual({ x: t * 10 + idx, y: 0 });
+				let arr = seenTicksByKey.get(key);
+				if (!arr) { arr = []; seenTicksByKey.set(key, arr); }
+				arr.push(t);
+			}
+		}
+		// Zero 3x sawtooth: every tick publishes exactly 20 of the 60 entities.
+		expect(perTickCounts).toEqual([20, 20, 20, 20, 20, 20, 20, 20, 20]);
+		// Every entity broadcasts exactly once every 3 ticks (exact 20Hz cadence).
+		expect(seenTicksByKey.size).toBe(60);
+		for (const ticks of seenTicksByKey.values()) {
+			expect(ticks).toHaveLength(3);
+			expect(ticks[1] - ticks[0]).toBe(3);
+			expect(ticks[2] - ticks[1]).toBe(3);
+		}
+		// Idle tick flushes only the 40 entities whose latest tick-9 state was buffered
+		// in the other 2 buckets (the 20 flushed on tick 9 are not duplicated).
+		const beforeIdle = platform.wirePublished.length;
+		await vi.advanceTimersByTimeAsync(17);
+		const idleBatch = platform.wirePublished.slice(beforeIdle).filter((p) => p.event === 'update');
+		expect(idleBatch).toHaveLength(40);
+		expect(rec.pendingWire.size).toBe(0);
+		assertStaggerInvariants(rec);
+		for (const msg of idleBatch) {
+			const idx = Number(msg.data.key.slice(1));
+			expect(msg.data.data).toEqual({ x: 90 + idx, y: 0 });
+		}
+	});
+
+	it('rebalances phase buckets across join/leave churn and drops pending updates for removed entities', async () => {
+		const { name } = declareShape({ tickMs: 1000 / 60, stagger: true, broadcastHz: 20 });
+		const platform = wirePlatform();
+		const sockets = Array.from({ length: 9 }, (_, i) => mockWs({ id: 'c' + i }));
+		for (let i = 0; i < sockets.length; i++) {
+			await call(sockets[i], platform, name + '/shape/__smooth/sync', ['r1']);
+		}
+		// Tick 1 assigns phases 0,1,2,0,1,2,0,1,2 -> counts [3, 3, 3] and flushes phase 1.
+		rt.queueDrain({
+			updates: sockets.map((ws, i) => ({ key: 'c' + i, state: { x: i + 1, y: 0 }, ws, commanded: true })),
+			acks: [],
+			idle: false
+		});
+		await vi.advanceTimersByTimeAsync(17);
+		const rec = _smoothTopics.get('shape:r1');
+		expect([...rec.phaseCounts]).toEqual([3, 3, 3]);
+		expect(rec.pendingWire.size).toBe(6);
+		assertStaggerInvariants(rec);
+
+		// Disconnect all 3 phase-0 entities while their tick-1 updates are still pending.
+		close(sockets[0], { platform });
+		close(sockets[3], { platform });
+		close(sockets[6], { platform });
+		expect([...rec.phaseCounts]).toEqual([0, 3, 3]);
+		expect(rec.entityPhase.size).toBe(6);
+		expect(rec.pendingWire.size).toBe(3);
+		assertStaggerInvariants(rec);
+
+		// Join 3 new entities: min-load assignment fills phase 0 back to [3, 3, 3].
+		const newcomers = [mockWs({ id: 'n0' }), mockWs({ id: 'n1' }), mockWs({ id: 'n2' })];
+		for (let i = 0; i < newcomers.length; i++) {
+			await call(newcomers[i], platform, name + '/shape/__smooth/sync', ['r1']);
+		}
+		rt.queueDrain({
+			updates: newcomers.map((ws, i) => ({ key: 'n' + i, state: { x: 100 + i, y: 0 }, ws, commanded: true })),
+			acks: [],
+			idle: false
+		});
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+
+		const beforeTick2 = platform.wirePublished.length;
+		await vi.advanceTimersByTimeAsync(17); // tick 2 (slot 2): newcomers assigned to phase 0
+		expect([...rec.phaseCounts]).toEqual([3, 3, 3]);
+		expect(rec.pendingWire.size).toBe(3);
+		assertStaggerInvariants(rec);
+		const tick2Keys = platform.wirePublished.slice(beforeTick2).filter((p) => p.event === 'update').map((p) => p.data.key);
+		expect(tick2Keys.sort()).toEqual(['c2', 'c5', 'c8']);
+
+		// Disconnect all 3 pending newcomers BEFORE tick 3: pendingWire.size must drop to 0.
+		close(newcomers[0], { platform });
+		close(newcomers[1], { platform });
+		close(newcomers[2], { platform });
+		expect(rec.pendingWire.size).toBe(0);
+		assertStaggerInvariants(rec);
+
+		const beforeTick3 = platform.wirePublished.length;
+		await vi.advanceTimersByTimeAsync(17); // tick 3 (idle): nothing left buffered
+		expect(platform.wirePublished.slice(beforeTick3).filter((p) => p.event === 'update')).toHaveLength(0);
+		assertStaggerInvariants(rec);
+	});
+
+	it('rejects a non-boolean stagger option', () => {
+		expect(() => declareShape({ stagger: 'false' })).toThrow(/stagger/);
+	});
+
+	it('staggers same-cell motion and sends arrivals and cell transitions immediately', async () => {
+		const tickMs = 1000 / 60;
+		rt.mod.createCellWireCodec = () => ({ capability: 'cellsnap.protocol:1', schemaVersion: 1, encode: () => null, shared: true });
+		const { name } = declareShape({
+			tickMs,
+			stagger: true, broadcastHz: 20,
+			interest: { cells: true, radius: 100, cell: 100, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		const platform = wirePlatform();
+		const sockets = Array.from({ length: 6 }, (_, i) => mockWs({ id: 'cell' + i }));
+		for (let i = 0; i < sockets.length; i++) {
+			await call(sockets[i], platform, name + '/shape/__smooth/sync', ['r1']);
+		}
+		// All six arrive, then move in cell 0,0. On tick 4 two cross boundaries.
+		for (let t = 1; t <= 3; t++) {
+			rt.queueDrain({
+				updates: sockets.map((ws, i) => ({ key: 'cell' + i, state: { x: t * 10 + i, y: 0 }, ws, commanded: true })),
+				acks: [],
+				idle: false
+			});
+		}
+		rt.queueDrain({
+			updates: [
+				{ key: 'cell0', state: { x: 250, y: 0 }, ws: sockets[0], commanded: true },
+				{ key: 'cell1', state: { x: 350, y: 0 }, ws: sockets[1], commanded: true }
+			],
+			acks: [],
+			idle: false
+		});
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+
+		const rec = _smoothTopics.get('shape:r1');
+		const cellCounts = [];
+		for (let t = 1; t <= 3; t++) {
+			const before = platform.wirePublished.length;
+			await vi.advanceTimersByTimeAsync(17);
+			assertStaggerInvariants(rec);
+			const cellUpdates = platform.wirePublished
+				.slice(before)
+				.filter((p) => p.topic.startsWith('__smoothcell:') && p.event === 'update');
+			cellCounts.push(cellUpdates.length);
+		}
+		expect(cellCounts).toEqual([6, 2, 2]);
+
+		// Tick 4 sends cell1 and the off-phase cell0 together.
+		const beforeT4 = platform.wirePublished.length;
+		await vi.advanceTimersByTimeAsync(17);
+		const t4Frames = platform.wirePublished.slice(beforeT4);
+		expect(t4Frames.some((p) => p.topic.endsWith('#0,0') && p.event === 'remove' && p.data.key === 'cell1')).toBe(true);
+		expect(t4Frames.some((p) => p.topic.endsWith('#3,0') && p.event === 'update' && p.data.key === 'cell1')).toBe(true);
+		expect(t4Frames.some((p) => p.topic.endsWith('#0,0') && p.event === 'remove' && p.data.key === 'cell0')).toBe(true);
+		expect(t4Frames.some((p) => p.topic.endsWith('#2,0') && p.event === 'update' && p.data.key === 'cell0')).toBe(true);
+
+		// Tick 5 flushes other buffered movement without repeating transitions.
+		const beforeT5 = platform.wirePublished.length;
+		await vi.advanceTimersByTimeAsync(17);
+		const t5Frames = platform.wirePublished.slice(beforeT5);
+		expect(t5Frames.some((p) => p.data.key === 'cell0')).toBe(false);
+		expect(t5Frames.some((p) => p.data.key === 'cell2')).toBe(true);
+		expect(rec.pendingWire.size).toBe(0);
+		assertStaggerInvariants(rec);
+	});
+
+	it('keeps whole-tick broadcastHz gating for per-client interest topics so culling and LOD stay aligned', async () => {
+		const { name } = declareShape({
+			tickMs: 20,
+			stagger: true, broadcastHz: 25,
+			interest: { radius: 200, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		const platform = wirePlatform();
+		const w1 = mockWs({ id: 'i1' });
+		const w2 = mockWs({ id: 'i2' });
+		await call(w1, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(w2, platform, name + '/shape/__smooth/sync', ['r1']);
+		rt.queueDrain({
+			updates: [
+				{ key: 'i1', state: { x: 1, y: 0 }, ws: w1, commanded: true },
+				{ key: 'i2', state: { x: 2, y: 0 }, ws: w2, commanded: true }
+			],
+			acks: [],
+			idle: false
+		});
+		rt.queueDrain({
+			updates: [
+				{ key: 'i1', state: { x: 3, y: 0 }, ws: w1, commanded: true },
+				{ key: 'i2', state: { x: 4, y: 0 }, ws: w2, commanded: true }
+			],
+			acks: [],
+			idle: true
+		});
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.pendingBuckets).toBeNull();
+
+		// Tick 1 (skipped): no interest culling or updates on the wire.
+		await vi.advanceTimersByTimeAsync(20);
+		expect(rec.interestTick).toBe(0);
+		expect(platform.wireSent.filter((s) => s.event === 'update')).toHaveLength(0);
+
+		// Tick 2 (broadcast tick): single culled pass delivers both latest states.
+		await vi.advanceTimersByTimeAsync(20);
+		expect(rec.interestTick).toBe(1);
+		const sent = platform.wireSent.filter((s) => s.event === 'update');
+		expect(sent.find((s) => s.ws === w1)?.data).toEqual({ key: 'i2', data: { x: 4, y: 0 } });
+		expect(sent.find((s) => s.ws === w2)?.data).toEqual({ key: 'i1', data: { x: 3, y: 0 } });
+	});
+
+	it('keeps onTick server-entity motion staggered while rearming, releases phase on world.remove, and flushes once stopped', async () => {
+		let step = 0;
+		const { name } = declareShape({
+			tickMs: 20,
+			stagger: true, broadcastHz: 25,
+			onTick: (world) => {
+				step++;
+				if (step <= 2) {
+					for (let i = 0; i < 4; i++) {
+						const k = 'npc' + i;
+						world.ensure(k, { x: 0, y: 0 });
+						world.set(k, { x: step * 10 + i, y: 0 });
+					}
+					return true;
+				}
+				if (step === 3) {
+					// Remove a buffered entity (npc1, phase 1, buffered on tick 2) before idle flush.
+					world.remove('npc1');
+				}
+				return false;
+			}
+		});
+		const platform = wirePlatform();
+		const viewer = mockWs({ id: 'viewer' });
+		await call(viewer, platform, name + '/shape/__smooth/sync', ['r1']);
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+
+		const rec = _smoothTopics.get('shape:r1');
+		const counts = [];
+		for (let t = 1; t <= 3; t++) {
+			const before = platform.wirePublished.length;
+			await vi.advanceTimersByTimeAsync(20);
+			assertStaggerInvariants(rec);
+			const ups = platform.wirePublished.slice(before).filter((p) => p.event === 'update' && p.data.key.startsWith('npc'));
+			counts.push(ups.length);
+		}
+		// Ticks 1 & 2 stagger 2 NPCs each; tick 3 removes npc1 and flushes only the 1 remaining buffered NPC (npc3).
+		expect(counts).toEqual([2, 2, 1]);
+		expect(rec.entityPhase.has('npc1')).toBe(false);
+		expect(rec.pendingWire.size).toBe(0);
+	});
+
+	it('uses sparse bucket storage for large strides (> 64), flushes on idle, clamps tiny broadcastHz, and bypasses when broadcastHz >= tickHz', async () => {
+		// broadcastHz >= tickHz -> broadcastEvery === 1 bypass (no phase structures allocated).
+		const { name: fastName } = declareShape({ tickMs: 20, stagger: true, broadcastHz: 60 });
+		const fastPlatform = wirePlatform();
+		await call(mockWs({ id: 'f1' }), fastPlatform, fastName + '/shape/__smooth/sync', ['fast']);
+		const fastRec = _smoothTopics.get('shape:fast');
+		expect(fastRec.broadcastEvery).toBe(1);
+		expect(fastRec.pendingBuckets).toBeNull();
+		expect(fastRec.entityPhase).toBeNull();
+
+		// Degenerate tiny broadcastHz overflowing 1000 / tickMs / broadcastHz clamps to finite MAX_SAFE_INTEGER.
+		const { name: tinyName } = declareShape({ tickMs: 1, stagger: true, broadcastHz: 1e-308 });
+		await call(mockWs({ id: 't1' }), fastPlatform, tinyName + '/shape/__smooth/sync', ['tiny']);
+		const tinyRec = _smoothTopics.get('shape:tiny');
+		expect(Number.isFinite(tinyRec.broadcastEvery)).toBe(true);
+		expect(tinyRec.broadcastEvery).toBe(Number.MAX_SAFE_INTEGER);
+
+		const { name } = declareShape({ tickMs: 10, stagger: true, broadcastHz: 1 }); // stride = 100
+		const platform = wirePlatform();
+		const w1 = mockWs({ id: 's1' });
+		const w2 = mockWs({ id: 's2' });
+		const w3 = mockWs({ id: 's3' });
+		await call(w1, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(w2, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(w3, platform, name + '/shape/__smooth/sync', ['r1']);
+		rt.queueDrain({
+			updates: [
+				{ key: 's1', state: { x: 1, y: 0 }, ws: w1, commanded: true },
+				{ key: 's2', state: { x: 2, y: 0 }, ws: w2, commanded: true },
+				{ key: 's3', state: { x: 3, y: 0 }, ws: w3, commanded: true }
+			],
+			acks: [],
+			idle: false
+		});
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.broadcastEvery).toBe(100);
+		expect(rec.phaseCounts).toBeNull();
+		expect(rec.pendingBuckets).toBeInstanceOf(Map);
+
+		// Tick 1 (slot 1): s2 (phase 1) flushes; s1 (phase 0) and s3 (phase 2) stay buffered in 2 sparse buckets.
+		await vi.advanceTimersByTimeAsync(10);
+		expect(platform.wirePublished.filter((p) => p.event === 'update').map((p) => p.data.key)).toEqual(['s2']);
+		expect(rec.pendingBuckets.size).toBe(2);
+		expect(rec.pendingWire.size).toBe(2);
+		assertStaggerInvariants(rec);
+
+		// Framework cleanup leaves the application's live entity intact. Its
+		// last change must still reach viewers, with no extra erasure count.
+		expect(_purgeSmoothUser(null, 's1')).toBe(0);
+		expect(rec.entityPhase.has('s1')).toBe(true);
+		expect(rec.pendingBuckets.size).toBe(2);
+		expect(rec.pendingWire.size).toBe(2);
+		assertStaggerInvariants(rec);
+
+		// Tick 2 (idle) delivers both final positions.
+		await vi.advanceTimersByTimeAsync(10);
+		expect(platform.wirePublished.filter((p) => p.event === 'update').map((p) => p.data.key)).toEqual(['s2', 's1', 's3']);
+		expect(rec.pendingBuckets.size).toBe(0);
+		expect(rec.pendingWire.size).toBe(0);
+		assertStaggerInvariants(rec);
+	});
+
+	it('releases buffered phase state when a ghost socket self-heals during ack delivery', async () => {
+		const { name } = declareShape({ tickMs: 20, stagger: true, broadcastHz: 25 });
+		const platform = wirePlatform();
+		const ghost = mockWs({ id: 'g1' });
+		const alive = mockWs({ id: 'g2' });
+		await call(ghost, platform, name + '/shape/__smooth/sync', ['r1']);
+		await call(alive, platform, name + '/shape/__smooth/sync', ['r1']);
+		// Mark ghost as closed WITHOUT removing its authority entry (simulating mid-tick close before ack).
+		const rec = _smoothTopics.get('shape:r1');
+		const savedEntity = rt.entities.get('g1');
+		close(ghost, { platform });
+		rt.entities.set('g1', savedEntity);
+
+		rt.queueDrain({
+			updates: [
+				{ key: 'g1', state: { x: 1, y: 0 }, ws: ghost, commanded: true },
+				{ key: 'g2', state: { x: 2, y: 0 }, ws: alive, commanded: true }
+			],
+			acks: [{ key: 'g1', ws: ghost, id: 1, state: { x: 1, y: 0 } }],
+			idle: false
+		});
+		rt.queueDrain({ updates: [], acks: [], idle: true });
+
+		// Tick 1 (slot 1): g1 buffered in phase 0, then self-healed on ack -> phase 0 released immediately.
+		await vi.advanceTimersByTimeAsync(20);
+		expect(rec.entityPhase.has('g1')).toBe(false);
+		expect(rec.pendingWire.size).toBe(0);
+		assertStaggerInvariants(rec);
+		// Tick 2 (idle): departed ghost is never published.
+		await vi.advanceTimersByTimeAsync(20);
+		expect(platform.wirePublished.filter((p) => p.event === 'update').map((p) => p.data.key)).toEqual(['g2']);
+	});
+
 	it('the flush exclusion follows the LAST motion: trailing onMissing reaches the owner', async () => {
 		const { name } = declareShape({ tickMs: 20, broadcastHz: 25 });
 		const ws = mockWs({ id: 'u1' });
@@ -1399,6 +1841,64 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		// subscribers - see the non-owner receive-side cull tests below.
 		const relayed = sc.calls.relayBroadcast.filter((a) => a[1] === 'update').map((a) => a[2].key);
 		expect(relayed.sort()).toEqual(['A', 'B']);
+	});
+
+	it('releases phase assignments on remote onLeave and on owner demotion, and starts clean on reacquire', async () => {
+		const { name } = declareShape({ tickMs: 20, stagger: true, broadcastHz: 25 });
+		let renewOk = true;
+		const sc = scriptedSmoothCluster({ owner: true });
+		const origRenew = sc.cluster.renewOwner;
+		sc.cluster.renewOwner = async (t) => (renewOk ? origRenew(t) : null);
+		const platform = clusterPlatform(sc);
+		const localWs = mockWs({ id: 'u1' });
+		await call(localWs, platform, name + '/shape/__smooth/sync', ['r1']);
+		// Remote surrogates u2 and u3 join from instance B.
+		sc.emit.sync(WT, 'u2', 'B', 'corr-u2');
+		sc.emit.sync(WT, 'u3', 'B', 'corr-u3');
+		const rec = _smoothTopics.get('shape:r1');
+		const s2 = rec.authority.get('u2').ws;
+		const s3 = rec.authority.get('u3').ws;
+
+		rt.queueDrain({
+			updates: [
+				{ key: 'u1', state: { x: 1, y: 0 }, ws: localWs, commanded: true },
+				{ key: 'u2', state: { x: 2, y: 0 }, ws: s2, commanded: true },
+				{ key: 'u3', state: { x: 3, y: 0 }, ws: s3, commanded: true }
+			],
+			acks: [],
+			idle: false
+		});
+		// Tick 1 (slot 1): u2 (phase 1) flushes; u1 and u3 (phase 0) stay buffered.
+		await vi.advanceTimersByTimeAsync(20);
+		expect(rec.owned).toBe(true);
+		expect([...rec.phaseCounts]).toEqual([2, 1]);
+		expect(rec.entityPhase.size).toBe(3);
+		expect(rec.pendingWire.size).toBe(2);
+
+		// Remote u3 departs via onLeave: its buffered phase-0 entry drops cleanly.
+		sc.emit.leave(WT, 'u3', 'B');
+		expect(rec.entityPhase.has('u3')).toBe(false);
+		expect([...rec.phaseCounts]).toEqual([1, 1]);
+		expect(rec.pendingWire.size).toBe(1);
+
+		// Failed renewal demotes this owner while localWs remains in rec.registry:
+		// demotion must clear entityPhase, phaseCounts, and pendingWire.size (no stale surrogate leak).
+		renewOk = false;
+		await vi.advanceTimersByTimeAsync(3100);
+		expect(rec.owned).toBe(false);
+		expect(rec.registry.has('u1')).toBe(true);
+		expect(rec.entityPhase.size).toBe(0);
+		expect([...rec.phaseCounts]).toEqual([0, 0]);
+		expect(rec.pendingWire.size).toBe(0);
+
+		// Reacquiring ownership starts with clean phase state and staggers fresh entities.
+		renewOk = true;
+		sc.setOwner(true);
+		const localWs2 = mockWs({ id: 'u4' });
+		await call(localWs2, platform, name + '/shape/__smooth/sync', ['r1']);
+		expect(rec.owned).toBe(true);
+		expect(rec.entityPhase.size).toBe(0);
+		expect([...rec.phaseCounts]).toEqual([0, 0]);
 	});
 
 	it('non-owner sync forwards a request and resolves with the owner reply', async () => {

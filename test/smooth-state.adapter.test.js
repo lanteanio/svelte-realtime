@@ -24,6 +24,40 @@ it('validates the state encoder at declaration', () => {
 	expect(() => live.smooth({ topic: 'zone', initial: {}, apply: () => ({}), encodeBinary: 1 })).toThrow(/encodeBinary/);
 });
 
+it('keeps two samples of delay with aligned defaults and explicitly staggered 20 Hz motion', async () => {
+	const { connect } = await import('svelte-adapter-uws/client');
+	const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
+	let peer;
+	server = await createTestServer({ handler: { open(ws) { peer = ws; } } });
+	conn = connect({ url: server.wsUrl });
+	const start = Date.now();
+	for (const topic of ['aligned', 'automatic', 'fixed']) {
+		const spread = topic !== 'aligned';
+		const ch = createSmoothChannel({
+			apply: state => state, initial: {},
+			...(topic === 'fixed' && { interpolationMs: 100 }),
+			transport: {
+				sendCommand() {},
+				async sync() { return { topic, t: start, you: 'viewer', ack: 0, states: [] }; }
+			}
+		});
+		channels.push(ch);
+		let received = false;
+		ch.onEvent(() => { received = true; });
+		await expect.poll(() => ch.self).toBe('viewer');
+		const send = (event, data, t) => peer.send(JSON.stringify({ topic: smooth.SMOOTH_TOPIC_PREFIX + topic, event, data, t }));
+		for (let i = 0; i < 90; i++) {
+			const stamp = start + (spread ? Math.round(i * 1000 / 60) : Math.floor(i / 3) * 50);
+			send('update', { key: 'p' + i % 3, data: { x: i, y: 1 } }, stamp);
+		}
+		send('event', { key: 'done', type: 'done', id: 1 }, start + 1500);
+		await expect.poll(() => received).toBe(true);
+		expect(ch.stats().remoteCount).toBe(3);
+		if (topic === 'automatic') expect(ch.delay).toBeLessThan(50);
+		else expect(ch.delay).toBeGreaterThanOrEqual(100);
+	}
+});
+
 function record(encodeBinary) {
 	return _smoothRecord('test', {
 		apply: (s) => s, initial: {}, tickMs: 50, encodeBinary,

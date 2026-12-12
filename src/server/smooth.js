@@ -534,6 +534,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 	for (const [name, rec] of _smoothTopics) {
 		if (!_topicInTenant(tenantId, name)) continue;
 		if (rec.pendingJoins?.delete(identity)) count++;
+		if (rec.entityPhase && !rec.authority.get(identity)) _releasePhase(rec, identity);
 		if (rec.pendingAcks?.delete(identity)) count++;
 		if (rec.drainHolds && rec.drainHolds.delete(identity)) {
 			count++;
@@ -789,6 +790,12 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 				}
 			}
 		};
+		const broadcastEvery = cfg.broadcastHz
+			? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz)))
+			: 1;
+		// Personal interest uses a single catalog and cadence for all viewers.
+		const phased = cfg.stagger && broadcastEvery > 1 && (!cfg.interest || cfg.interest.cells);
+		const dense = phased && broadcastEvery <= 64;
 		rec = {
 			name,
 			views: new WeakMap(),
@@ -811,9 +818,11 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// tick's commanded flag, which decides the owner-echo exclusion at flush);
 			// the send tick re-reads each mover's CURRENT authoritative state, so
 			// skipped motion is coalesced, never lost.
-			broadcastEvery: cfg.broadcastHz
-				? Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz))
-				: 1,
+			broadcastEvery,
+			entityPhase: phased ? new Map() : null,
+			phaseCounts: dense ? new Uint32Array(broadcastEvery) : null,
+			phaseNext: 0,
+			pendingBuckets: phased ? (dense ? Array.from({ length: broadcastEvery }, () => new Set()) : new Map()) : null,
 			tickNo: 0,
 			ackEvery: cfg.ackHz ? Math.max(1, Math.round(1000 / cfg.tickMs / cfg.ackHz)) : 1,
 			ackTicks: 0,
@@ -2308,9 +2317,9 @@ function _flushCells(rec, t, cache, epoch) {
  * Returns the resolved finite position (or null) so the caller can drive
  * own-entity follow without invoking `cells.position` a second time.
  */
-function _smoothCellUpdate(rec, key, state, t, packCache = null) {
+function _smoothCellUpdate(rec, key, state, t, packCache = null, position = undefined) {
 	const cells = rec.cells;
-	const p = _smoothCellPosition(rec, state);
+	const p = position === undefined ? _smoothCellPosition(rec, state) : position;
 	const entry = p !== null ? _cellEntryAt(cells, p.x, p.y) : null;
 	const cellKey = entry !== null ? entry.key : 'all';
 	const topic = entry !== null ? entry.topic : cells.allTopic;
@@ -2970,7 +2979,7 @@ function _smoothDemote(rec) {
 	rec.ownerDeadline = 0;
 	rec.ownerGeneration++;
 	rec.ownerRenewing = false;
-	rec.pendingWire.clear();
+	_resetPhases(rec);
 	rec.pendingAcks.clear();
 	rec.ackTicks = 0;
 	rec.ackDue = false;
@@ -3267,7 +3276,7 @@ function _smoothAcquire(rec, cluster) {
 				rec.owned = false;
 				generation = ++rec.ownerGeneration;
 				rec.ownerRenewing = false;
-				rec.pendingWire.clear();
+				_resetPhases(rec);
 				rec.pendingAcks.clear();
 				rec.ackTicks = 0;
 				rec.ackDue = false;
@@ -3468,6 +3477,103 @@ function _smoothTick(rec, startedAt) {
 	return true;
 }
 
+// Phase slots affect publication only. The authority still advances all
+// entities on every tick. Keep the pending keys in one place so late joins,
+// event routing and an idle flush see the exact same set of movers.
+function _staggeredUpdates(rec, updates, flush) {
+	const pending = rec.pendingWire;
+	const counts = rec.phaseCounts;
+	const buckets = rec.pendingBuckets;
+	const phase = rec.tickNo % rec.broadcastEvery;
+	const out = [];
+	for (let i = 0; i < updates.length; i++) {
+		const { key, commanded } = updates[i];
+		let slot = rec.entityPhase.get(key);
+		if (slot === undefined) {
+			if (counts) {
+				slot = 0;
+				for (let j = 1; j < counts.length; j++) if (counts[j] < counts[slot]) slot = j;
+				counts[slot]++;
+			} else {
+				slot = rec.phaseNext;
+				rec.phaseNext = (slot + 1) % rec.broadcastEvery;
+			}
+			rec.entityPhase.set(key, slot);
+		}
+		// A snapshot can expose a new cell immediately. Move the subscription
+		// and deliver the departure in the same tick, even off phase, so the
+		// joiner cannot retain a ghost if this entity reverses or disappears.
+		if (rec.cells && !flush && slot !== phase) {
+			const state = updates[i].state;
+			const p = _smoothCellPosition(rec, state);
+			const prev = rec.cells.entityEntry.get(key);
+			// A position callback can synchronously close the player.
+			if (prev === undefined && !rec.entityPhase.has(key)) continue;
+			const same = p && prev
+				? prev.cx === Math.floor(p.x / rec.cells.size) && prev.cy === Math.floor(p.y / rec.cells.size)
+				: !p && prev === null;
+			if (!same) {
+				if (pending.delete(key)) _unqueuePhase(rec, key, slot);
+				out.push({ key, state, ws: updates[i].ws, commanded, position: p && { x: p.x, y: p.y } });
+				continue;
+			}
+		}
+		const size = pending.size;
+		pending.set(key, commanded);
+		if (size === pending.size) continue;
+		if (counts) buckets[slot].add(key);
+		else {
+			let bucket = buckets.get(slot);
+			if (!bucket) buckets.set(slot, bucket = new Set());
+			bucket.add(key);
+		}
+	}
+	if (!pending.size) return out;
+	const due = flush ? pending.keys() : counts ? buckets[phase] : buckets.get(phase);
+	if (!due) return out;
+	for (const key of due) {
+		const entity = rec.authority.get(key);
+		if (entity) out.push({ key, state: entity.state, ws: entity.ws, commanded: pending.get(key) });
+		else _releasePhase(rec, key);
+		pending.delete(key);
+	}
+	if (counts) {
+		if (flush) for (const bucket of buckets) bucket.clear();
+		else buckets[phase].clear();
+	} else if (flush) buckets.clear();
+	else buckets.delete(phase);
+	return out;
+}
+
+function _releasePhase(rec, key) {
+	const phase = rec.entityPhase.get(key);
+	if (phase === undefined) return;
+	rec.entityPhase.delete(key);
+	rec.pendingWire.delete(key);
+	if (rec.phaseCounts) rec.phaseCounts[phase]--;
+	_unqueuePhase(rec, key, phase);
+}
+
+function _unqueuePhase(rec, key, phase) {
+	if (rec.phaseCounts) {
+		rec.pendingBuckets[phase].delete(key);
+	} else {
+		const bucket = rec.pendingBuckets.get(phase);
+		if (bucket && bucket.delete(key) && !bucket.size) rec.pendingBuckets.delete(phase);
+	}
+}
+
+function _resetPhases(rec) {
+	rec.pendingWire.clear();
+	if (!rec.entityPhase) return;
+	rec.entityPhase.clear();
+	rec.phaseNext = 0;
+	if (rec.phaseCounts) {
+		rec.phaseCounts.fill(0);
+		for (const bucket of rec.pendingBuckets) bucket.clear();
+	} else rec.pendingBuckets.clear();
+}
+
 /**
  * Publish one drain result: the tick's updates, acknowledgements and events,
  * then the snapshot write and the rearm decision.
@@ -3511,7 +3617,10 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 			rec.pendingJoins.clear();
 		}
 		let wireUpdates = updates;
-		if (rec.broadcastEvery > 1) {
+		if (rec.pendingBuckets) {
+			rec.tickNo++;
+			wireUpdates = _staggeredUpdates(rec, updates, idle && !worldRun?.rearm);
+		} else if (rec.broadcastEvery > 1) {
 			for (let i = 0; i < updates.length; i++) {
 				rec.pendingWire.set(updates[i].key, updates[i].commanded);
 			}
@@ -3547,10 +3656,26 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		// Read it in place instead of allocating a second list before the acks.
 		const local = !cluster && !rec.cells && !relevancy;
 		let broadcastUpdates = local ? wireUpdates : null;
+		// Older adapters emit immediately. Move all followers before the
+		// first send so simultaneous crossings work in either phase order.
+		const followFirst = rec.pendingBuckets && rec.cells && !rec.cells.collecting;
+		if (followFirst) {
+			for (const u of wireUpdates) {
+				if (u.position === undefined) {
+					const p = _smoothCellPosition(rec, u.state);
+					u.position = p && { x: p.x, y: p.y };
+				}
+				const ws = rec.registry.get(u.key);
+				if (u.position && ws && (rec.cells.ownFirst || !rec.cells.centers.has(u.key))) {
+					_updateCellSubs(rec, u.key, ws, u.position.x, u.position.y);
+				}
+			}
+		}
 		for (let i = 0; !local && i < wireUpdates.length; i++) {
 			const u = wireUpdates[i];
 			if (rec.cells) {
-				const p = _smoothCellUpdate(rec, u.key, u.state, t, packCache);
+				const p = _smoothCellUpdate(rec, u.key, u.state, t, packCache, rec.pendingBuckets ? u.position : undefined);
+				if (followFirst) continue;
 				const ws = rec.registry.get(u.key);
 				if (p !== null && ws && (rec.cells.ownFirst || !rec.cells.centers.has(u.key))) {
 					_updateCellSubs(rec, u.key, ws, p.x, p.y);
@@ -4135,6 +4260,7 @@ function _smoothForget(rec) {
 	// A parked join still owns this record. Its finalizer reclaims an empty
 	// record after all concurrent joins have settled.
 	if (rec.syncPending > 0) return;
+	if (rec.entityPhase) _resetPhases(rec);
 	_smoothDetachSockets(rec);
 	if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
 	// Settle every suspended sync so its awaiting handler resumes (and hits its
@@ -4186,6 +4312,7 @@ function _smoothForget(rec) {
  * @param {any} rec @param {string} key
  */
 function _smoothRelayRemove(rec, key) {
+	if (rec.entityPhase) _releasePhase(rec, key);
 	rec.pendingAcks.delete(key);
 	_smoothDropStash(rec, key);
 	if (rec.lagComp !== null) rec.lagComp.remove(key);
@@ -5461,7 +5588,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
  * own client edge. The client channel must declare the SAME pairs (share the
  * module, like `apply`). Default off, byte-identical wire.
  *
- * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onAction?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, ackHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
+ * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onAction?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, stagger?: boolean, ackHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
  */
 export const _smoothRegister = function smooth(config) {
 	if (!config || typeof config !== 'object') {
@@ -5486,6 +5613,9 @@ export const _smoothRegister = function smooth(config) {
 	}
 	if (config.ackHz !== undefined && !(typeof config.ackHz === 'number' && Number.isFinite(config.ackHz) && config.ackHz >= 1)) {
 		throw new Error('[svelte-realtime] live.smooth() ackHz must be a finite number of at least 1');
+	}
+	if (config.stagger !== undefined && typeof config.stagger !== 'boolean') {
+		throw new TypeError('[svelte-realtime] live.smooth() stagger must be a boolean');
 	}
 	if (config.broadcastHz !== undefined && !(typeof config.broadcastHz === 'number' && Number.isFinite(config.broadcastHz) && config.broadcastHz > 0)) {
 		throw new Error('[svelte-realtime] live.smooth() broadcastHz must be a positive number');
@@ -5523,6 +5653,7 @@ export const _smoothRegister = function smooth(config) {
 		maxCommandsPerTick: config.maxCommandsPerTick,
 		tickMs,
 		broadcastHz: config.broadcastHz,
+		stagger: config.stagger,
 		ackHz: config.ackHz,
 		noEcho: config.noEcho !== false,
 		snapshot: config.snapshot === true,

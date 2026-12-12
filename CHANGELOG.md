@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Smooth can spread reduced-rate publications across ticks with `stagger: true` in broadcast and cells rooms. Cell arrivals and crossings publish immediately. Clients should set `interpolationMs` to twice the per-entity interval. The default cadence stays aligned.
 - Smooth cells can assign observers with interest.observer(identity, topic). Observers follow a camera without a player entity. Resync to promote or demote a participant. A failed role lookup rejects sync with UNAVAILABLE.
 - Smooth views can bundle commands at `cmdRate`, confirm relative input ids per binding, and send application actions through `sendAction` and `onAction`. Remounts start a fresh command sequence.
 - Smooth views support application state bytes with server `encodeBinary` and client `decodeBinary` for updates, cells and acknowledgements.

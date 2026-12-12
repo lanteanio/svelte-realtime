@@ -4249,6 +4249,14 @@ export interface SmoothConfig {
 	 */
 	broadcastHz?: number;
 	/**
+	 * Spread reduced-rate entity updates across ticks in broadcast and
+	 * cells rooms. Cell arrivals and crossings publish immediately.
+	 * Off by default. Per-viewer interest stays aligned.
+	 * Set the client's interpolationMs to twice the per-entity interval
+	 * (100 ms at 20 Hz) because auto observes the faster stream of frames.
+	 */
+	stagger?: boolean;
+	/**
 	 * Target acknowledgement rate for continuous inputs, at least 1 Hz.
 	 * Rounded to a whole number of simulation ticks. By default every
 	 * on-time tick acknowledges its commands. A catch-up callback sends
