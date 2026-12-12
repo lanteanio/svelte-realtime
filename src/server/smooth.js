@@ -1228,6 +1228,10 @@ function _releasePackCache(rec, cache) {
 	if (rec.packCache === null) rec.packCache = cache;
 }
 
+function _smoothPackKey(state) {
+	return state === 0 && 1 / state < 0 ? _SMOOTH_NEG_ZERO : state;
+}
+
 /**
  * Pack one entity state for the client wire, reusing a per-tick cache when
  * supplied so updates, culled deliveries and acknowledgements share one
@@ -1238,7 +1242,7 @@ function _releasePackCache(rec, cache) {
 function _smoothPackState(rec, state, packCache = null) {
 	const w = rec.cfg.wire;
 	if (w === undefined || w.state === undefined) return state;
-	const cacheKey = state === 0 && 1 / state < 0 ? _SMOOTH_NEG_ZERO : state;
+	const cacheKey = _smoothPackKey(state);
 	if (packCache !== null) {
 		const cached = packCache.get(cacheKey);
 		if (cached !== undefined || packCache.has(cacheKey)) return cached;
@@ -1353,9 +1357,13 @@ function _smoothPublishExcluding(rec, event, data, excluded, received = false) {
 }
 
 function _smoothSendTo(rec, ws, event, data, received = false, packCache = null) {
-	const platform = rec.platform;
 	data = _smoothWireFrame(rec, event, data, packCache);
 	if (data === _SMOOTH_PACK_FAILED) return;
+	_smoothSendPackedTo(rec, ws, event, data, received);
+}
+
+function _smoothSendPackedTo(rec, ws, event, data, received) {
+	const platform = rec.platform;
 	if (platform.smooth && (received ? received !== rec.lastSeenEpoch : !_smoothOwnerValid(rec))) return;
 	if (rec.codec && rec.caps.sendWire) {
 		platform.sendWire(ws, rec.wireTopic, event, data, rec.codec);
@@ -3768,12 +3776,24 @@ function _flushSmoothAck(rec, key, packCache, t) {
 	if (cluster && !_smoothOwnerValid(rec, a.epoch)) return;
 	// This is the latest committed state at flush time. An idle player's
 	// earlier input time would move the receiving worker's clock backwards.
-	_sendSmoothAck(rec, cluster, a, t ?? wallEpoch(), a.epoch, packCache);
+	if (a.packed !== _SMOOTH_PACK_FAILED && !(cluster && _isSmoothSurrogate(a.ws))) {
+		_smoothSendPackedTo(rec, a.ws, 'ack', { id: a.id, state: a.packed, t: t ?? wallEpoch() }, false);
+	} else _sendSmoothAck(rec, cluster, a, t ?? wallEpoch(), a.epoch, packCache);
 }
 
 function _flushSmoothAcks(rec, packCache = null, t = wallEpoch()) {
 	rec.ackDue = false;
 	for (const key of rec.pendingAcks.keys()) _flushSmoothAck(rec, key, packCache, t);
+}
+
+// Retain only the successful wire value for this commit. A newer commit
+// replaces it even if the authority reuses the same state object. Unpublished
+// states and failed packs take the normal packing path when the ack is due.
+function _pendingAckPack(cache, state) {
+	if (cache === null) return _SMOOTH_PACK_FAILED;
+	const key = _smoothPackKey(state);
+	const packed = cache.get(key);
+	return packed !== undefined || cache.has(key) ? packed : _SMOOTH_PACK_FAILED;
 }
 
 // The authority can lend arrays and recycle their entries on the next drain.
@@ -3782,7 +3802,10 @@ function _paceSmoothAcks(rec, cluster, epoch, t, updates, acks, idle, catchingUp
 	if (rec.pendingAcks.size) {
 		for (const u of updates) {
 			const pending = rec.pendingAcks.get(u.key);
-			if (pending && pending.ws === u.ws) pending.state = u.state;
+			if (pending && pending.ws === u.ws) {
+				pending.state = u.state;
+				pending.packed = _pendingAckPack(packCache, u.state);
+			}
 		}
 	}
 	for (const a of acks) {
@@ -3793,11 +3816,13 @@ function _paceSmoothAcks(rec, cluster, epoch, t, updates, acks, idle, catchingUp
 			continue;
 		}
 		const pending = rec.pendingAcks.get(a.key);
+		const packed = _pendingAckPack(packCache, a.state);
 		if (pending && pending.ws === a.ws) {
 			pending.id = a.id;
 			pending.state = a.state;
+			pending.packed = packed;
 		} else {
-			rec.pendingAcks.set(a.key, { key: a.key, id: a.id, ws: a.ws, state: a.state, epoch });
+			rec.pendingAcks.set(a.key, { key: a.key, id: a.id, ws: a.ws, state: a.state, epoch, packed });
 		}
 		if (a.worldSet) _flushSmoothAck(rec, a.key, packCache, t);
 	}

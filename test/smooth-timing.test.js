@@ -211,6 +211,49 @@ it('keeps only the final input per catch-up callback when the authority reuses i
 	expect(acks()).toEqual([[8, 8], [10, 10]]);
 });
 
+it.each([1, 2])('shares the last packed cell update with the owner after a slow pack (count=%i)', async count => {
+	const packed = [];
+	declare(20, {
+		onTick: undefined, maxCommandsPerTick: 1,
+		interest: { cells: true, radius: 2, cell: 10, position: state => state },
+		wire: { state: {
+			pack(state) {
+				if (state.x === 1 && !packed.length) mono += 60;
+				if (state.x) packed.push(state.x);
+				return [state.x, state.y];
+			},
+			unpack: ([x, y]) => ({ x, y })
+		} }
+	});
+	await rpc('sync');
+	const peer = ws;
+	ws = mockWs({ id: 'author' });
+	await rpc('sync');
+	const cell = '__smoothcell:' + path + '#0,0';
+	expect(peer.isSubscribed(cell)).toBe(true);
+	await rpc('command', [Array.from({ length: count }, (_, n) => ({ id: n + 1, cmd: { dx: 1 } }))]);
+	fire();
+	const updates = platform.published.filter(m => m.topic === cell)
+		.flatMap(m => m.event === 'cell-batch' ? m.data.entries : m.event === 'update' ? [m.data] : [])
+		.filter(entry => entry.key === 'author');
+	const acks = platform.sent.filter(m => m.event === 'ack' && m.ws === ws);
+	expect(updates.map(entry => entry.data)).toEqual(count === 1 ? [[1, 0]] : [[1, 0], [2, 0]]);
+	expect(acks.map(m => [m.data.id, m.data.state])).toEqual([[count, [count, 0]]]);
+	expect(packed).toEqual(count === 1 ? [1] : [1, 2]);
+});
+
+it('discards a packed update when a newer input commits between broadcasts', async () => {
+	declare(20, {
+		broadcastHz: 25, ackHz: 10, maxCommandsPerTick: 1,
+		wire: { state: { pack: ({ x }) => [x], unpack: ([x]) => ({ x, y: 0 }) } }
+	});
+	await rpc('sync');
+	await rpc('command', [[1, 2, 3, 4, 5].map(id => ({ id, cmd: { dx: 1 } }))]);
+	for (let i = 0; i < 5; i++) fire();
+	expect(platform.published.filter(m => m.event === 'update').map(m => m.data.data)).toEqual([[2], [4]]);
+	expect(platform.sent.filter(m => m.event === 'ack').map(m => m.data.state)).toEqual([[5]]);
+});
+
 it('drops pending inputs on a new view on the same socket', async () => {
 	declare(20, { ackHz: 5 });
 	const first = { __smoothView: '11111111-1111-1111-1111-111111111111' };
