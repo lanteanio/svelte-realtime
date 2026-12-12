@@ -847,8 +847,11 @@ const _liveIdempotent = function idempotent(config, fn) {
 		// callers their own colon-delimited segment ('a:') keeps anonymous keys
 		// structurally disjoint from authenticated slots (index 1 is ':' rather
 		// than hex) without introducing NUL bytes into single-tenant anonymous
-		// keys stored in PostgreSQL TEXT columns. Legacy entries (old key shape)
-		// cold-miss once and age out.
+		// keys stored in PostgreSQL TEXT columns (authenticated keys and
+		// tenant-scoped keys still embed NUL `\0` delimiters). Legacy entries
+		// (old anonymous, unstamped, cron keyFrom, alarm, and room init key
+		// shapes) cold-miss once in durable stores or across rolling deploys
+		// and age out.
 		// The caller's authenticated identity (null for anonymous). Folded into
 		// the envelope key for per-user slotting (below) and recorded under the
 		// user for `live.forget` right-to-erasure (further down).

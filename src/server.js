@@ -75,17 +75,17 @@ import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-g
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner } from './server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns } from './server/replay-routing.js';
 import { _configureTopicMetadata } from './server/topic-reservations.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
 export { PRESSURE_REASONS } from './server/admission.js';
 export { BACKGROUND_METRICS } from './server/background-metrics.js';
-import { _getIdentityKey, _getAuthenticatedId, _isIdentityValue, _resetUnusableIdWarning } from './server/identity.js';
+import { _getAuthenticatedId, _isIdentityValue, _resetUnusableIdWarning } from './server/identity.js';
 export { getIdentityKey } from './server/identity.js';
 import { installRevoke, configureRevocation, REVOCATION_CLOSE_CODE, REVOCATION_REASONS,
 	_resumeRevocationChannels, _deregisterRevocationConnection, _resetRevocationRegistry } from './server/revoke.js';
@@ -97,7 +97,7 @@ import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
-import { _publishApplicationEvent, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
+import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _pruneWatchedTopic, _stopDerivedEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
@@ -158,7 +158,7 @@ export { _armSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWar
 export { _crdtLoadError, _setCrdtRuntime, _resetCrdt };
 export { pushHooks, _resetPushRegistry };
 export { _resetIdempotencyStore, _resetLock };
-export { _getIdentityKey, _getAuthenticatedId, _resetUnusableIdWarning };
+export { _getAuthenticatedId, _resetUnusableIdWarning };
 export { _resetAdmission };
 export { WRAPPED_FOR_REPLAY, _resetReplayRouting };
 export { assert, fatal, setFatalSink, resetFatalSink, getAssertionCounters, _resetAssertCounters } from './shared/assert.js';
@@ -962,32 +962,44 @@ function _invalidationScope(topic) {
 async function _rerunStreamLoader(topic, bindings, kind) {
 	/** @type {{ err: any, ctx: any, fn: any } | null} */
 	let refused = null;
-	for (const [key, byFn] of bindings) {
-		// One run per subscriber: its first stream on this topic.
-		const binding = byFn.values().next().value;
-		const ws = binding.ctx.ws;
-		if (ws && !_topicWsCounts.get(topic)?.has(ws)) {
-			bindings.delete(key);
-			continue;
+	/** @type {Array<[any, any]>} */
+	const demoted = [];
+	try {
+		for (const [key, byFn] of bindings) {
+			// One run per subscriber: its first stream on this topic.
+			const binding = byFn.values().next().value;
+			const ws = binding.ctx.ws;
+			if (ws && !_topicWsCounts.get(topic)?.has(ws)) {
+				bindings.delete(key);
+				continue;
+			}
+			const ctx = _rerunCtx(binding.ctx, kind);
+			let entered = false;
+			try {
+				const result = await _runWithMiddleware(ctx, () => {
+					entered = true;
+					return binding.fn(ctx, ...binding.args);
+				});
+				if (!entered) return null;
+				return { result, ctx, platform: binding.platform, fn: binding.fn };
+			} catch (err) {
+				const isAuthRefusal = (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
+					&& (/** @type {any} */ (err).code === 'UNAUTHENTICATED' || /** @type {any} */ (err).code === 'FORBIDDEN');
+				if (entered && !isAuthRefusal) throw new _RerunFailure(err, ctx, binding.fn);
+				demoted.push([key, byFn]);
+				refused = { err, ctx, fn: binding.fn };
+			}
 		}
-		const ctx = _rerunCtx(binding.ctx, kind);
-		let entered = false;
-		try {
-			const result = await _runWithMiddleware(ctx, () => {
-				entered = true;
-				return binding.fn(ctx, ...binding.args);
-			});
-			if (!entered) return null;
-			return { result, ctx, platform: binding.platform, fn: binding.fn };
-		} catch (err) {
-			const isAuthRefusal = (err instanceof LiveError || hasErrorBrand(err, LIVE_ERROR_BRAND))
-				&& (/** @type {any} */ (err).code === 'UNAUTHENTICATED' || /** @type {any} */ (err).code === 'FORBIDDEN');
-			if (entered && !isAuthRefusal) throw new _RerunFailure(err, ctx, binding.fn);
-			refused = { err, ctx, fn: binding.fn };
+		if (refused) throw new _RerunFailure(refused.err, refused.ctx, refused.fn);
+		return null;
+	} finally {
+		for (const [key, byFn] of demoted) {
+			if (bindings.get(key) === byFn) {
+				bindings.delete(key);
+				bindings.set(key, byFn);
+			}
 		}
 	}
-	if (refused) throw new _RerunFailure(refused.err, refused.ctx, refused.fn);
-	return null;
 }
 
 /** Carries a re-run's error together with the ctx and stream it ran under. */
@@ -2208,7 +2220,7 @@ live.stream = function stream(topic, initFn, options) {
 		// wrapper: registration stamps the path through `__wrappedFn` onto the
 		// loader that actually reads it.
 		const w = /** @type {any} */ (initFn);
-		_copyLoaderGate(w, loader);
+		_copyLoaderGate(w, loader, 'live.stream()');
 		delete w.__isRateLimited;
 		delete w.__rateLimitPath;
 		delete w.__isIdempotent;
@@ -2230,15 +2242,15 @@ live.stream = function stream(topic, initFn, options) {
 		else if (transform) {
 			// Share one replay matcher across selectors, including factory closures
 			// with identical source. Look up the current owner after each reload.
-			_registerReplayPattern('transformTopic', () => ({
+			_registerReplayPattern(_resolveTransform, () => ({
 				pattern: '<transformTopic>', prefix: '', ownerVerified: true,
 				verify: logical => _resolveTransform(logical, logical)?.projectionReplay === true
 			}));
-		} else if (typeof topic === 'function') _registerReplayPattern(String(topic), () => _topicPatternOf(topic));
+		} else if (typeof topic === 'function') _registerReplayPattern(topic, () => _topicPatternOf(topic));
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
 		// pattern that also matches its topics does not claim them.
-		_registerFactoryOwner(String(topic), () => _topicPatternOf(topic));
+		_registerFactoryOwner(topic, () => _topicPatternOf(topic));
 	}
 	if (delta) /** @type {any} */ (initFn).__delta = delta;
 	if (classOfService) /** @type {any} */ (initFn).__classOfService = classOfService;
@@ -2415,7 +2427,7 @@ live.channel = function channel(topic, options) {
 	// explicit declaration, so a neighbouring piiRedact factory pattern must not
 	// claim it - the typing-indicator-beside-chat case is exactly this.
 	_installProjection(initFn);
-	if (typeof topic === 'function') _registerFactoryOwner(String(topic), () => _topicPatternOf(topic));
+	if (typeof topic === 'function') _registerFactoryOwner(topic, () => _topicPatternOf(topic));
 	return initFn;
 };
 
@@ -2870,6 +2882,7 @@ export function _resetCoalesceRegistry() {
 	_topicCoalesce.clear();
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
+	_clearPendingReplayPatterns();
 }
 
 /**
@@ -3987,7 +4000,7 @@ export function _resetAggregates() {
 live.gate = function gate(predicate, fn) {
 	if (typeof fn !== 'function') throw _gateRequiresStream();
 	if (typeof predicate !== 'function') {
-		throw new TypeError('[svelte-realtime] live.gate(predicate, fn) requires a predicate function');
+		throw new LiveError('VALIDATION', '[svelte-realtime] live.gate(predicate, fn) requires a predicate function');
 	}
 	const wrapper = async function gatedWrapper(ctx, ...args) {
 		return fn(ctx, ...args);
@@ -4036,9 +4049,39 @@ function _setStreamGate(fn, predicate) {
 	fn.__gatePredicate = predicate;
 }
 
-/** @param {Function} target @param {Function} loader */
-function _copyLoaderGate(target, loader) {
-	_setStreamGate(target, _streamGatePredicate(loader));
+/**
+ * Hoist only leading `live.gate()` layers of a stream loader chain (at the top
+ * or directly below leading `live.scoped()` layers). A `live.gate()` sitting
+ * below another wrapper (`live.validated`, `live.rateLimit`, `live.idempotent`,
+ * `live.lock`, `live.breaker`, etc.) would judge raw unvalidated args or bypass
+ * the outer wrapper if hoisted, so it is refused at declaration with `VALIDATION`.
+ *
+ * @param {Function} target
+ * @param {Function} loader
+ * @param {string} [primitive]
+ */
+function _copyLoaderGate(target, loader, primitive = 'live.stream()') {
+	let predicate = null;
+	let sawOther = false;
+	const seen = new Set();
+	for (let layer = /** @type {any} */ (loader); typeof layer === 'function' && !seen.has(layer); layer = layer.__wrappedFn) {
+		seen.add(layer);
+		if (layer.__isGated && typeof layer.__gatePredicate === 'function') {
+			if (sawOther) {
+				throw new LiveError(
+					'VALIDATION',
+					'[svelte-realtime] live.gate() cannot sit below another wrapper in a ' + primitive +
+					' loader: move live.gate() outside the wrapper (or wrap the stream declaration) so it does not judge raw args ahead of the outer wrapper.'
+				);
+			}
+			if (!predicate) predicate = layer.__gatePredicate;
+		} else if (layer.__isScoped === true) {
+			// Leading live.scoped layers run ahead of the gate and remain transparent.
+		} else {
+			sawOther = true;
+		}
+	}
+	_setStreamGate(target, predicate);
 }
 
 function _gateRequiresStream() {
@@ -4311,7 +4354,7 @@ function _hasPerSubscriberPipe(fn) {
 
 function _assertSharedDerivedPipe(perSubscriber) {
 	if (perSubscriber) {
-		throw new LiveError('VALIDATION', '[svelte-realtime] fixed-source live.derived() requires context-free pipe transforms. Its recomputed value is shared by every subscriber.');
+		throw new LiveError('VALIDATION', '[svelte-realtime] fixed-source live.derived() requires context-free pipe transforms (pipe.filter() and ctx-taking transformInit are always per-subscriber). Its recomputed value is shared by every subscriber.');
 	}
 }
 
@@ -4626,14 +4669,12 @@ function _transformInitTakesCtx(t) {
 	return false;
 }
 
-/** @param {string} body @param {string} name */
-function _bodyReadsViewerField(body, name) {
-	const clean = _stripBodyNoise(body);
-	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	const memberRe = new RegExp(`(?<![$_\\w.])${escaped}\\s*(?:\\?\\.\\s*|\\.\\s*)(?:user|ws)(?![$_\\w])|(?<![$_\\w.])${escaped}\\s*(?:\\?\\.\\s*)?\\[\\s*(?:'(?:user|ws)'|"(?:user|ws)"|\`(?:user|ws)\`)\\s*\\]`);
+/** @param {string} clean @param {string} expr */
+function _exprReadsViewerField(clean, expr) {
+	const memberRe = new RegExp(`(?<![$_\\w.])${expr}\\s*(?:\\?\\.\\s*|\\.\\s*)(?:user|ws)(?![$_\\w])|(?<![$_\\w.])${expr}\\s*(?:\\?\\.\\s*)?\\[\\s*(?:'(?:user|ws)'|"(?:user|ws)"|\`(?:user|ws)\`)\\s*\\]|(?<![$_\\w])getIdentityKey\\s*\\)?\\s*\\(\\s*${expr}\\s*\\)`);
 	if (memberRe.test(clean)) return true;
-	// Match balanced `{ ... } = ctx` (excluding sub-properties like `= ctx.meta` or `= ctx[k]`).
-	const assignRe = new RegExp(`\\}\\s*=\\s*${escaped}(?![$_\\w.\\[]|\\?\\.)`, 'g');
+	// Match balanced `{ ... } = ctx`, `{ ... } = (ctx)`, or `{ ... } = ctx || {}` (excluding sub-properties like `= ctx.meta`).
+	const assignRe = new RegExp(`\\}\\s*=\\s*\\(?\\s*${expr}\\s*\\)?(?:\\s*(?:\\|\\||\\?\\?)|(?![$_\\w.\\[]|\\?\\.))`, 'g');
 	let match;
 	while ((match = assignRe.exec(clean)) !== null) {
 		let pos = match.index;
@@ -4652,10 +4693,27 @@ function _bodyReadsViewerField(body, name) {
 	return false;
 }
 
+/** @param {string} body @param {string} name @param {Set<string>} [seen] */
+function _bodyReadsViewerField(body, name, seen) {
+	const clean = seen ? body : _stripBodyNoise(body);
+	const visited = seen || new Set();
+	if (visited.has(name)) return false;
+	visited.add(name);
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	if (_exprReadsViewerField(clean, escaped)) return true;
+	const aliasRe = new RegExp(`(?<![$_\\w.])(?:const|let|var)\\s+([$_a-zA-Z][$\\w]*)\\s*=\\s*${escaped}(?![$_\\w.\\[]|\\?\\.)`, 'g');
+	let aliasMatch;
+	while ((aliasMatch = aliasRe.exec(clean)) !== null) {
+		if (_bodyReadsViewerField(clean, aliasMatch[1], visited)) return true;
+	}
+	return false;
+}
+
 /**
- * Heuristic dev check: report whether a function reads per-connection
- * viewer identity (`ctx.user` or `ctx.ws`) from its first parameter.
- * Used only to emit a dev warning on reloadable shared-topic streams.
+ * Best-effort dev-only static heuristic: report whether a loader function
+ * directly reads per-connection viewer identity (`ctx.user`, `ctx.ws`, or
+ * `getIdentityKey(ctx)`) from its first parameter. Indirect helper calls are not
+ * traced. Used only to emit a dev warning on reloadable shared-topic streams.
  *
  * @param {any} fn
  * @returns {boolean}
@@ -4665,9 +4723,21 @@ function _fnReadsViewerCtx(fn) {
 	let src;
 	try { src = Function.prototype.toString.call(fn); } catch { return false; }
 	const sig = _parseFnSignature(src);
-	if (!sig || sig.params.length === 0) return false;
+	if (!sig) return false;
+	if (sig.params.length === 0) {
+		if (sig.isArrow) return false;
+		const clean = _stripBodyNoise(sig.body);
+		return _exprReadsViewerField(clean, 'arguments\\s*\\[\\s*0\\s*\\]');
+	}
 	const firstParam = _stripParamDefault(sig.params[0]);
-	if (!firstParam || firstParam.startsWith('...')) return false;
+	if (!firstParam) return false;
+	if (firstParam.startsWith('...')) {
+		const restName = firstParam.slice(3).trim();
+		if (!/^[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*$/u.test(restName)) return false;
+		const clean = _stripBodyNoise(sig.body);
+		const escaped = restName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+		return _exprReadsViewerField(clean, `${escaped}\\s*\\[\\s*0\\s*\\]`);
+	}
 	if (firstParam.startsWith('{')) {
 		return _destructPatternHasViewerKey(firstParam);
 	}
@@ -4815,6 +4885,7 @@ installRoom({
 	leadingScopedLoaderChecks: _leadingScopedLoaderChecks,
 	scopedStreamFilter: _scopedStreamFilter,
 	copyLoaderGate: _copyLoaderGate,
+	assertGateRoute: _assertGateRoute,
 	hasNestedStream: _hasNestedStream,
 	nestedStreamError: _nestedStreamError
 });
@@ -5115,12 +5186,10 @@ export function _activateDerived(platform) {
 	_assertPrivacySecretConfigured();
 }
 
-// Re-run the config assertion once the lazy queue has drained, so a
-// codegen-registered aggregate cannot slip past the init-time check.
-_setAfterLazyResolve(() => {
-	_assertAggregateGenerationConfiguration();
-	_assertPrivacySecretConfigured();
-});
+// Re-run each config assertion independently once the lazy queue has drained,
+// so one misconfiguration (such as a missing aggregateGenerationStore) never
+// masks another (such as a missing privacySecret).
+_setAfterLazyResolve(_assertAggregateGenerationConfiguration, _assertPrivacySecretConfigured);
 
 /**
  * Fail at INIT, not at the first noise draw. A `perturb` aggregate would throw
@@ -5199,6 +5268,7 @@ export function _prepareHmr() {
 		declaredTransform: new Map(_declaredTransform),
 		declaredTransformPatterns: new Set(_declaredTransformPatterns),
 		otherTransformOwners: new Set(_otherTransformOwners),
+		pendingReplayPatterns: _snapshotPendingReplayPatterns(),
 		crdtConfigs: new Map(_crdtCurrentConfigs),
 		smoothLiteralTopics: new Map(_smoothLiteralTopics),
 	};
@@ -5248,6 +5318,7 @@ export function _prepareHmr() {
 	_declaredTransformPatterns.clear();
 	_otherTransformOwners.clear();
 	_refreshProjectionCache();
+	_clearPendingReplayPatterns();
 	guards.clear();
 	derivedRegistry.clear();
 	effectRegistry.clear();
@@ -5296,6 +5367,7 @@ export function _restoreHmr(snap) {
 	_hasDynamicDerived = snap.hasDynamicDerived || false;
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
+	_clearPendingReplayPatterns();
 	for (const [key, value] of snap.declaredCoalesce || []) _declaredCoalesce.set(key, value);
 	for (const [key, value] of snap.declaredCoalescePattern || []) _declaredCoalescePattern.set(key, value);
 	for (const topic of snap.declaredStreamTopic || []) _declaredStreamTopic.add(topic);
@@ -5303,6 +5375,7 @@ export function _restoreHmr(snap) {
 	for (const entry of snap.declaredTransformPatterns || []) _declaredTransformPatterns.add(entry);
 	for (const owner of snap.otherTransformOwners || []) _otherTransformOwners.add(owner);
 	_refreshProjectionCache();
+	_restorePendingReplayPatterns(snap.pendingReplayPatterns);
 	for (const [key, value] of snap.crdtConfigs || []) _crdtCurrentConfigs.set(key, value);
 	for (const [key, value] of snap.smoothLiteralTopics || []) _smoothLiteralTopics.set(key, value);
 	for (const [k, v] of snap.registry) {
@@ -5853,9 +5926,7 @@ export function publish(topic, event, data, options) {
 	if (!platform) {
 		throw new Error('[svelte-realtime] publish: platform has not been captured yet. Wire `realtime({ ... }).init` (or `setCronPlatform` + `_activateDerived`) from your hooks.ws.js init({ platform }) hook before calling publish() at module scope.');
 	}
-	const wire = _projectAndRedactOrDrop(topic, data, false);
-	if (wire === REDACT_DROP) return false;
-	return _publishApplicationEvent(platform, topic, event, wire, options);
+	return _publishTransformedAndRedacted(platform, topic, event, data, options);
 }
 
 // ---------------------------------------------------------------------------

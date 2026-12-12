@@ -50,12 +50,14 @@ describe('stacked live.gate() predicates', () => {
 		expect(loads).toBe(0);
 	});
 
-	it('short-circuits outer-to-inner when outer gate denies', async () => {
+	it('short-circuits outer-to-inner when outer gate denies and still evaluates inner when outer allows', async () => {
+		let allowOuter = false;
+		let allowInner = false;
 		const order = [];
 		const stream = live.gate(
-			() => { order.push('outer'); return false; },
+			() => { order.push('outer'); return allowOuter; },
 			live.gate(
-				() => { order.push('inner'); return true; },
+				() => { order.push('inner'); return allowInner; },
 				live.stream('gate:short-circuit', async () => [{ id: 1 }])
 			)
 		);
@@ -63,6 +65,13 @@ describe('stacked live.gate() predicates', () => {
 
 		expect(await subscribe('gate/short')).toMatchObject({ ok: true, data: null, gated: true });
 		expect(order).toEqual(['outer']);
+		expect(ws.isSubscribed('gate:short-circuit')).toBe(false);
+
+		// Allowing the outer gate must still invoke the inner gate (proves stacking composed rather than overwrote).
+		order.length = 0;
+		allowOuter = true;
+		expect(await subscribe('gate/short')).toMatchObject({ ok: true, data: null, gated: true });
+		expect(order).toEqual(['outer', 'inner']);
 		expect(ws.isSubscribed('gate:short-circuit')).toBe(false);
 	});
 
@@ -98,10 +107,15 @@ describe('stacked live.gate() predicates', () => {
 		expect(ws.isSubscribed('gate:multi:open')).toBe(true);
 	});
 
-	it('preserves direct predicate reference without extra closure on single live.gate()', () => {
-		const pred = () => true;
+	it('preserves direct predicate reference on single live.gate() and composes into a new predicate when stacked', async () => {
+		const pred = () => false;
+		const outer = () => true;
 		const single = live.gate(pred, live.stream('gate:single', async () => []));
 		expect(/** @type {any} */ (single).__gatePredicate).toBe(pred);
+		const stacked = live.gate(outer, single);
+		expect(/** @type {any} */ (stacked).__gatePredicate).not.toBe(outer);
+		expect(/** @type {any} */ (stacked).__gatePredicate).not.toBe(pred);
+		expect(await /** @type {any} */ (stacked).__gatePredicate({ user: { id: 'u1' } })).toBe(false);
 	});
 
 	it.each([
@@ -187,5 +201,54 @@ describe('stacked live.gate() predicates', () => {
 		await expect(__directCall('gate/lazy-rpc', [], platform, { user: { id: 'u1' } }))
 			.rejects.toMatchObject({ code: 'VALIDATION', message: expect.stringContaining('[REALTIME-ERR-GATE-REQUIRES-STREAM]') });
 		expect(handler).not.toHaveBeenCalled();
+	});
+
+	it('refuses a non-function predicate with LiveError(VALIDATION)', () => {
+		const stream = live.stream('gate:bad-pred', async () => []);
+		for (const bad of [null, undefined, 'yes', 42]) {
+			expect(() => live.gate(/** @type {any} */ (bad), stream)).toThrow(LiveError);
+			try {
+				live.gate(/** @type {any} */ (bad), stream);
+			} catch (err) {
+				expect(err).toBeInstanceOf(LiveError);
+				expect(err.code).toBe('VALIDATION');
+			}
+		}
+	});
+
+	it('refuses live.gate() below validated/rateLimit/idempotent/lock in a stream, derived, or room loader at declaration', () => {
+		const gatedLoader = live.gate(() => true, async () => []);
+		const wrappers = [
+			['validated', live.validated({ safeParse: (data) => ({ success: true, data }) }, gatedLoader)],
+			['rateLimit', live.rateLimit({ points: 5, window: 1000 }, gatedLoader)],
+			['idempotent', live.idempotent({ ttl: 1000 }, gatedLoader)],
+			['lock', live.lock('gate-lock', gatedLoader)]
+		];
+		for (const [_name, wrapped] of wrappers) {
+			for (const attempt of [
+				() => live.stream('gate:buried', wrapped),
+				() => live.derived(['src'], wrapped),
+				() => live.room({ topic: () => 'gate:room-buried', init: wrapped })
+			]) {
+				try {
+					attempt();
+					expect.unreachable('should have thrown VALIDATION');
+				} catch (err) {
+					expect(err).toBeInstanceOf(LiveError);
+					expect(err.code).toBe('VALIDATION');
+				}
+			}
+		}
+	});
+
+	it('refuses a gated live.room() action at declaration time rather than deferring to lazy drain', () => {
+		expect(() => live.room({
+			topic: () => 'gate:room-action',
+			init: async () => [],
+			actions: {
+				good: live(async () => 'ok'),
+				bad: live.gate(() => true, live(async () => 'nope'))
+			}
+		})).toThrow('[REALTIME-ERR-GATE-REQUIRES-STREAM]');
 	});
 });

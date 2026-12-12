@@ -71,7 +71,7 @@ export function _setBus(bus) {
 	if (bus !== null && (typeof bus !== 'object' || typeof bus.wrap !== 'function')) {
 		throw new Error('[svelte-realtime] setBus: bus must expose a .wrap(platform) method or be null');
 	}
-	if (bus) _requireClusterGenerationStore();
+	if (bus) _requireClusterGenerationStore('bus');
 	state.bus = bus;
 	state.cronBus = bus;
 	state.busEpoch++;

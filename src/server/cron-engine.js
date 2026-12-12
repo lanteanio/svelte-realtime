@@ -252,7 +252,7 @@ export function configureCron(config) {
 		} else if (typeof config.leader !== 'function') {
 			throw new Error('[svelte-realtime] configureCron: leader must be a function or null');
 		} else {
-			_requireClusterGenerationStore();
+			_requireClusterGenerationStore('cron-leader');
 			state.cronLeader = config.leader;
 		}
 		_refreshAggregateTopology();
@@ -458,15 +458,10 @@ export async function _tickCron(_at, epoch) {
 		const schedule = entry.schedule;
 		const isSixField = schedule.length === 6;
 
+		const slot = scheduled ? Math.floor(evaluatedAt / (isSixField ? 1000 : 60000)) : -1;
 		if (scheduled) {
-			const slot = Math.floor(evaluatedAt / (isSixField ? 1000 : 60000));
 			if (slot <= entry.lastSlot) continue;
-			entry.lastSlot = slot;
-			_cronLastSlots.set(path, { slot, isSixField });
 		} else if (!isSixField && _cronAt1Hz && second !== 0) continue;
-		// Followers consume observed slots too, so gaining leadership cannot
-		// repeat a minute that the previous leader already had a chance to run.
-		if (!isLeader) continue;
 
 		let sf, mf, hf, df, monthf, wf;
 		if (isSixField) {
@@ -480,6 +475,14 @@ export async function _tickCron(_at, epoch) {
 		if (!_cronFieldMatch(df, day)) continue;
 		if (!_cronFieldMatch(monthf, month)) continue;
 		if (!_cronFieldMatch(wf, weekday)) continue;
+
+		if (scheduled) {
+			entry.lastSlot = slot;
+			_cronLastSlots.set(path, { slot, isSixField });
+		}
+		// Followers consume matched slots too, so gaining leadership cannot
+		// repeat a minute that the previous leader already had a chance to run.
+		if (!isLeader) continue;
 
 		// Single-flight: a tick that matches a job whose previous run is
 		// still in flight skips with a 'skipped' metric label instead of

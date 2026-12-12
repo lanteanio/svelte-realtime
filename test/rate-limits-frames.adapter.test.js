@@ -299,4 +299,26 @@ describe('live.rateLimits across JSON RPC, 0x00 binary RPC, and 0x01 upload fram
 		expect(second.frames).toHaveLength(1);
 		expect(runs).toBe(1);
 	});
+
+	it('shares one registry bucket when JSON and binary calls target the same path', async () => {
+		let runs = 0;
+		__register('rl/shared', live.binary(async (_ctx, buf) => {
+			runs++;
+			return buf ? buf.byteLength : 0;
+		}));
+
+		live.rateLimits({ default: { points: 2, window: 60_000 } });
+		await startServer();
+		const client = await connect({ id: 'shared-u1' });
+
+		// First call via 0x00 binary frame consumes point 1.
+		expect(await client.binaryRpc('rl/shared', new Uint8Array([1, 2]))).toMatchObject({ ok: true, data: 2 });
+		// Second call via JSON RPC to the same path consumes point 2 (even though binary handlers expect binary payloads, the bucket is charged per path+identity).
+		const second = await client.jsonRpc('rl/shared');
+		expect(second.code).not.toBe('RATE_LIMITED');
+		// Third call via binary frame hits the exhausted shared path bucket.
+		const third = await client.binaryRpc('rl/shared', new Uint8Array([3]));
+		expect(third).toMatchObject({ ok: false, code: 'RATE_LIMITED' });
+		expect(runs).toBe(2);
+	});
 });

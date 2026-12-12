@@ -89,28 +89,34 @@ const EXHAUSTED = BACKGROUND_METRICS.retriesExhausted.name;
 
 describe('cron', () => {
 	it('counts runs by result with a duration, and an overlapping tick as skipped', async () => {
-		const platform = mockPlatform();
-		setCronPlatform(platform);
-		let release;
-		let calls = 0;
-		__registerCron('jobs/slow', live.cron('* * * * *', 'cron:slow', () => { calls++; return new Promise((r) => { release = r; }); }));
-		__registerCron('jobs/bad', live.cron('* * * * *', 'cron:bad', async () => { throw new Error('nope'); }));
-		onError(() => {});
-		setOperationalEventSink(() => {});
-		await _tickCron();
-		await flush();
-		expect(gauge(INFLIGHT, 'cron')).toBe(1);
-		await _tickCron();
-		await flush();
-		expect(calls).toBe(1);
-		expect(total('cron', 'skipped')).toBe(1);
-		expect(total('cron', 'error')).toBe(2);
-		release(undefined);
-		await flush();
-		expect(total('cron', 'ok')).toBe(1);
-		expect(durations('cron', 'ok')).toHaveLength(1);
-		expect(durations('cron', 'error')).toHaveLength(2);
-		expect(gauge(INFLIGHT, 'cron')).toBe(0);
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-01-01T00:00:30.000Z'));
+		try {
+			const platform = mockPlatform();
+			setCronPlatform(platform);
+			let release;
+			let calls = 0;
+			__registerCron('jobs/slow', live.cron('* * * * *', 'cron:slow', () => { calls++; return new Promise((r) => { release = r; }); }));
+			__registerCron('jobs/bad', live.cron('* * * * *', 'cron:bad', async () => { throw new Error('nope'); }));
+			onError(() => {});
+			setOperationalEventSink(() => {});
+			await _tickCron();
+			await flush();
+			expect(gauge(INFLIGHT, 'cron')).toBe(1);
+			await _tickCron();
+			await flush();
+			expect(calls).toBe(1);
+			expect(total('cron', 'skipped')).toBe(1);
+			expect(total('cron', 'error')).toBe(2);
+			release(undefined);
+			await flush();
+			expect(total('cron', 'ok')).toBe(1);
+			expect(durations('cron', 'ok')).toHaveLength(1);
+			expect(durations('cron', 'error')).toHaveLength(2);
+			expect(gauge(INFLIGHT, 'cron')).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('counts a tick that finds no platform as skipped', async () => {

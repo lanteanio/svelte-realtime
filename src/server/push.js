@@ -931,8 +931,14 @@ const _liveNotify = function notify(target, event, data) {
 			} else if (platform && hasPlatformCapability(platform, 'requestTopic')) {
 				platform.requestTopic(/** @type {any} */ (target).topic, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS })
 					.catch(() => { /* discarded by design: notify never surfaces delivery state */ });
-			} else if (_IS_DEV) {
-				console.warn('[svelte-realtime] live.notify({ topic }): no topicBroadcast or requestTopic available; broadcast silently no-op.');
+			} else {
+				reportDeploymentFault('push-topic-platform', new LiveError(
+					'VALIDATION',
+					'[svelte-realtime] live.notify({ topic }): requires a captured platform with requestTopic (svelte-adapter-uws >= 0.6.0-next.39) or a cluster topicBroadcast coordinator. Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.'
+				));
+				if (_IS_DEV) {
+					console.warn('[svelte-realtime] live.notify({ topic }): no topicBroadcast or requestTopic available (requires svelte-adapter-uws >= 0.6.0-next.39); broadcast silently no-op.');
+				}
 			}
 		} catch { /* sync throw on a torn-down platform: silent, fire-and-forget */ }
 		return Promise.resolve();

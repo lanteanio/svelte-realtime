@@ -204,7 +204,10 @@ export function _getIdentityKey(ctx) {
  * @returns {string}
  */
 export function getIdentityKey(connection) {
-	if ('getUserData' in connection) {
+	if (!connection || typeof connection !== 'object') {
+		throw new TypeError('[svelte-realtime] getIdentityKey() requires a context or WebSocket');
+	}
+	if ('getUserData' in connection && typeof connection.getUserData === 'function') {
 		return _getIdentityKey({ user: connection.getUserData(), ws: connection });
 	}
 	return _getIdentityKey(connection);

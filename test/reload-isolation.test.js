@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRequire } from 'node:module';
-import { live, pipe, LiveError, _resetInvalidationWatch, _resetStaleWatch } from '../src/server.js';
+import { live, pipe, LiveError, getIdentityKey, _resetInvalidationWatch, _resetStaleWatch } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 
 const loadNative = createRequire(import.meta.url)('./helpers/native-import.cjs');
@@ -162,6 +162,18 @@ describe('background reload isolation and refusal fallback', () => {
 
 			live.stream('shared-template-expr', async (ctx) => `hi ${ctx.user.id}`, { staleAfterMs: 1000 });
 			expect(warn).toHaveBeenCalledTimes(12);
+
+			live.stream('shared-id-key', async (ctx) => getIdentityKey(ctx), { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(13);
+
+			live.stream('shared-alias', async (ctx) => { const c = ctx; return c.user.id; }, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(14);
+
+			live.stream('shared-rest', async (...args) => args[0].user.id, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(15);
+
+			live.stream('shared-arguments', async function () { return arguments[0].ws; }, { staleAfterMs: 1000 });
+			expect(warn).toHaveBeenCalledTimes(16);
 		});
 
 		it('stays quiet for per-viewer dynamic topics, tenant-only loaders, leading live.scoped predicates, and non-ctx accesses', () => {
@@ -218,6 +230,28 @@ describe('background reload isolation and refusal fallback', () => {
 			await sb.waitFor(v => v?.n === 3);
 			expect(loads).toEqual(['alice', 'bob', 'bob']);
 			expect(errors).toEqual([]);
+
+			// Demoted binding: on a subsequent reload, Bob runs first without re-invoking Alice's refused predicate.
+			const predCounts = { alice: 0, bob: 0 };
+			const allowed2 = new Set(['alice', 'bob']);
+			env.register('scoped2', {
+				feed: live.scoped(
+					(ctx) => { predCounts[ctx.user?.id] = (predCounts[ctx.user?.id] || 0) + 1; return allowed2.has(ctx.user?.id); },
+					live.stream('scoped2:inv', async () => ({ ok: Date.now() }), { merge: 'set', invalidateOn: 'scoped2:bump' })
+				),
+				bump: live(ctx => ctx.publish('scoped2:bump', 'changed', {}))
+			});
+			await env.connect({ id: 'alice' }).subscribe('scoped2/feed').waitFor(v => v !== undefined);
+			await env.connect({ id: 'bob' }).subscribe('scoped2/feed').waitFor(v => v !== undefined);
+			allowed2.delete('alice');
+			predCounts.alice = 0; predCounts.bob = 0;
+			await env.connect({ id: 'carol' }).call('scoped2/bump');
+			await vi.waitFor(() => expect(predCounts.bob).toBe(1));
+			expect(predCounts.alice).toBe(1);
+			// Second bump hits Bob directly (Alice stays demoted at the back of bindings).
+			await env.connect({ id: 'carol' }).call('scoped2/bump');
+			await vi.waitFor(() => expect(predCounts.bob).toBe(2));
+			expect(predCounts.alice).toBe(1);
 
 			// Revoke Bob too; all bindings refused -> onError receives FORBIDDEN and nothing publishes.
 			allowed.delete('bob');
@@ -335,10 +369,21 @@ describe('background reload isolation and refusal fallback', () => {
 			await sb.waitFor(v => v?.n === 4);
 			expect(loads.at(-1)).toBe('bob');
 
-			mode = 'branded';
-			await bob.call('brand/bump', 'brand:bump');
-			await sb.waitFor(v => v?.n === 6);
-			expect(loads.at(-1)).toBe('bob');
+			// Subscribe a fresh topic where the cross-realm branded refusal sits first.
+			const brandLoads = [];
+			env.register('brand2', {
+				feed: live.stream('brand2:inv', async (ctx) => {
+					brandLoads.push(ctx.user?.id ?? 'anon');
+					if (ctx.rerun && !ctx.user?.id) throw new OtherLiveError('FORBIDDEN', 'denied');
+					return { n: brandLoads.length };
+				}, { merge: 'set', invalidateOn: 'brand2:bump', onError: (err) => { errors.push(err.message); } })
+			});
+			await anon.subscribe('brand2/feed').waitFor(v => v?.n === 1);
+			const sb2 = bob.subscribe('brand2/feed');
+			await sb2.waitFor(v => v?.n === 2);
+			await bob.call('brand/bump', 'brand2:bump');
+			await sb2.waitFor(v => v?.n === 4);
+			expect(brandLoads).toEqual(['anon', 'bob', 'anon', 'bob']);
 			expect(errors).toEqual([]);
 
 			// A non-LiveError thrown by a live.scoped predicate aborts the reload immediately.

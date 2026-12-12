@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { live, realtime, close, __register, __registerGuard, __registerDerived, __registerEffect, __registerAggregate, __registerWebhookOut, __registerCron, setCronPlatform, _clearCron, __directCall, handleRpc, _activateDerived, _prepareHmr, _restoreHmr, _resetLifecycle } from '../src/server.js';
+import { live, realtime, close, __register, __registerGuard, __registerDerived, __registerEffect, __registerAggregate, __registerWebhookOut, __registerCron, setCronPlatform, _clearCron, _tickCron, __directCall, handleRpc, _activateDerived, _prepareHmr, _restoreHmr, _resetLifecycle } from '../src/server.js';
 import { _resolveAllLazy } from '../src/server/lazy.js';
 import { effectRegistry, _effectBySource, _derivedBySource, _aggregateBySource, _webhookOutBySource, _watchedTopics, cronRegistry } from '../src/server/state.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -436,29 +436,49 @@ it('duplicate and mid-slot HMR cron registrations fire at most once per slot', a
 		expect(minRuns).toBe(1);
 		expect(secRuns).toBe(1);
 
-		// Re-registering without _prepareHmr in the same slot must not reset lastSlot.
+		// Re-registering without _prepareHmr in the same minute must not reset lastSlot when the next 1s tick fires.
 		registerAll();
 		await _resolveAllLazy();
-		await vi.advanceTimersByTimeAsync(200);
-		expect(minRuns).toBe(1);
-		expect(secRuns).toBe(1);
-
-		// A full HMR reload mid-minute and mid-second must not re-fire the same slot.
-		_prepareHmr();
-		registerAll();
-		registerAll();
-		await vi.advanceTimersByTimeAsync(500);
-		expect(minRuns).toBe(1);
-		expect(secRuns).toBe(1);
-
-		// Advancing to the next second fires the 6-field job once, not the 5-field job.
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(minRuns).toBe(1);
 		expect(secRuns).toBe(2);
 
+		// A full HMR reload mid-second must not re-fire the 5-field job in the same minute,
+		// nor double-fire the 6-field job when both the startup timer and 1Hz boundary tick land in the same second.
+		await vi.advanceTimersByTimeAsync(200);
+		_prepareHmr();
+		registerAll();
+		registerAll();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(minRuns).toBe(1);
+		expect(secRuns).toBe(3);
+
+		// Eager 6-field registration at t=00:00:04.000 arms both boundary and startup timers at +1000ms (same slot 5);
+		// the slot ledger deduplicates them so secRuns advances by exactly 1.
+		await vi.advanceTimersByTimeAsync(800);
+		expect(minRuns).toBe(1);
+		expect(secRuns).toBe(4);
+		_prepareHmr();
+		__registerCron('reload/sec', live.cron('* * * * * *', 'reload:sec', () => { secRuns++; return secRuns; }));
+		__registerCron('reload/min', live.cron('* * * * *', 'reload:min', () => { minRuns++; return minRuns; }));
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(minRuns).toBe(1);
+		expect(secRuns).toBe(5);
+
 		// Advancing into the next minute fires the 5-field job once.
 		await vi.advanceTimersByTimeAsync(60000);
 		expect(minRuns).toBe(2);
+
+		// Non-matching minutes do not record into _cronLastSlots, so rescheduling a job into the current minute still fires.
+		let targetedRuns = 0;
+		_prepareHmr();
+		__registerCron('reload/target', Object.assign(async () => live.cron('59 23 * * *', 'reload:target', () => { targetedRuns++; }), { __lazy: true }));
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(targetedRuns).toBe(0);
+		_prepareHmr();
+		__registerCron('reload/target', Object.assign(async () => live.cron('* * * * *', 'reload:target', () => { targetedRuns++; }), { __lazy: true }));
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(targetedRuns).toBe(1);
 
 		// Removing a cron module stops its job while surviving jobs keep firing.
 		_prepareHmr();

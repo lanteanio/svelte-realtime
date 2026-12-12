@@ -6,9 +6,9 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
-import { live, realtime, handleRpc, close, __register, publish } from '../src/server.js';
+import { live, realtime, handleRpc, close, __register, publish, _prepareHmr, _restoreHmr } from '../src/server.js';
 import { state } from '../src/server/state.js';
-import { _confirmedReplayPublish, _registeredReplayTopicCount, _resetReplayRouting } from '../src/server/replay-routing.js';
+import { _confirmedReplayPublish, _registeredReplayTopicCount, _pendingReplayPatternCount, _resetReplayRouting } from '../src/server/replay-routing.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -422,6 +422,31 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		} finally {
 			warn.mockRestore();
 		}
+	});
+
+	it('clears and restores pending pattern resolvers across HMR reloads without a replay extension', () => {
+		const id = ++n;
+		const declareAll = () => {
+			live.stream((ctx, roomId) => 'hmr-rep-' + id + ':' + roomId, async () => [], { replay: true });
+			live.stream((ctx, roomId) => 'hmr-plain-' + id + ':' + roomId, async () => []);
+		};
+		declareAll();
+		const baseline = _pendingReplayPatternCount();
+		expect(baseline).toBeGreaterThanOrEqual(2);
+
+		// Repeated dev reloads without platform.replay must not grow pending pattern arrays.
+		for (let i = 0; i < 5; i++) {
+			_prepareHmr();
+			expect(_pendingReplayPatternCount()).toBe(0);
+			declareAll();
+			expect(_pendingReplayPatternCount()).toBe(2);
+		}
+
+		// A failed reload restored via _restoreHmr brings back the previous pending resolvers.
+		const snap = _prepareHmr();
+		expect(_pendingReplayPatternCount()).toBe(0);
+		_restoreHmr(snap);
+		expect(_pendingReplayPatternCount()).toBe(2);
 	});
 });
 

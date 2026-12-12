@@ -1,6 +1,7 @@
 // @ts-check
 import { workerData } from 'node:worker_threads';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
+import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { state, aggregateRegistry, _aggregateByTopic } from './state.js';
 import { LiveError } from './live-error.js';
 
@@ -13,17 +14,29 @@ let original = null;
 const multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
 let clusterCoordinator = false;
 let forgetClusterActive = false;
+/** @type {Set<string>} */
+const coordinatorSignals = new Set();
 const inspectedPlatforms = new WeakSet();
 let localWarningIssued = false;
+let storeRequiredReported = false;
 
 function clustered() {
 	return multiWorker || clusterCoordinator || forgetClusterActive || !!state.bus || !!state.cronLeader || !!state.alarmLeader;
 }
 
 /** @param {any} platform */
+function coordinatorNames(platform) {
+	/** @type {string[]} */
+	const names = [];
+	if (typeof platform?.smooth?.acquireOwner === 'function') names.push('smooth coordinator');
+	if (typeof platform?.crdt?.relayUpdate === 'function') names.push('crdt coordinator');
+	if (typeof platform?.topicBroadcast?.broadcast === 'function') names.push('topicBroadcast coordinator');
+	return names;
+}
+
+/** @param {any} platform */
 function hasCoordinator(platform) {
-	return typeof platform?.smooth?.acquireOwner === 'function' ||
-		typeof platform?.crdt?.relayUpdate === 'function' || typeof platform?.topicBroadcast?.broadcast === 'function';
+	return coordinatorNames(platform).length > 0;
 }
 
 /** Sample topology at admission, including a platform supplied only to configureForget.
@@ -36,13 +49,65 @@ export function _isForgetCluster(platform) {
  * @param {boolean} active */
 export function _setForgetClusterActive(active) {
 	if (active === forgetClusterActive) return;
-	if (active) _requireClusterGenerationStore();
+	if (active) _requireClusterGenerationStore('forget-cluster');
 	forgetClusterActive = active;
 	_refreshAggregateTopology();
 }
 
-export function _missingAggregateGenerationStore() {
-	return new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE));
+/** @param {string} [extraSignal] */
+function _clusterSignals(extraSignal) {
+	/** @type {string[]} */
+	const signals = [];
+	if (multiWorker) signals.push('multi-worker');
+	if (forgetClusterActive) signals.push('forget-cluster');
+	if (clusterCoordinator) {
+		if (coordinatorSignals.size > 0) signals.push(...coordinatorSignals);
+		else signals.push('cluster-coordinator');
+	}
+	if (state.bus) signals.push('bus');
+	if (state.cronLeader) signals.push('cron-leader');
+	if (state.alarmLeader) signals.push('alarm-leader');
+	if (extraSignal && !signals.includes(extraSignal)) signals.push(extraSignal);
+	return signals;
+}
+
+function _resetAggregateTopics() {
+	/** @type {string[]} */
+	const topics = [];
+	for (const [path, entry] of aggregateRegistry) {
+		if (entry?.forget === 'reset') topics.push(entry.baseTopic || entry.topic || path);
+	}
+	return topics;
+}
+
+/** @param {string} [extraSignal] */
+export function _missingAggregateGenerationStore(extraSignal) {
+	const signals = _clusterSignals(extraSignal);
+	const topics = _resetAggregateTopics();
+	const parts = [];
+	if (signals.length > 0) parts.push('cluster signal(s): ' + signals.join(', '));
+	if (topics.length > 0) parts.push('reset aggregate(s): ' + topics.join(', '));
+	const detail = parts.length > 0 ? ' (' + parts.join('; ') + ')' : '';
+	const message = realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE, detail);
+	if (!storeRequiredReported) {
+		storeRequiredReported = true;
+		try {
+			emitOperationalEvent({
+				source: 'svelte-realtime',
+				component: 'server.aggregate',
+				event: 'aggregate.generation.store-required',
+				severity: 'error',
+				dataClass: 'operational',
+				message: realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE),
+				attributes: {
+					errorId: REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE,
+					signals,
+					aggregateCount: topics.length
+				}
+			});
+		} catch { /* diagnostic delivery must not mask configuration enforcement */ }
+	}
+	return new Error(message);
 }
 
 function warnLocalGeneration() {
@@ -57,11 +122,12 @@ function hasResetAggregate() {
 }
 
 /** Refuse a running aggregate's transition before installing cluster configuration.
- * During startup, imports and topology may precede the store. Hold these entries closed. */
-export function _requireClusterGenerationStore() {
+ * During startup, imports and topology may precede the store. Hold these entries closed.
+ * @param {string} [signal] */
+export function _requireClusterGenerationStore(signal) {
 	if (configured) return;
 	for (const entry of aggregateRegistry.values()) {
-		if (entry.forget === 'reset' && (state.activateDerivedCalled || entry._aggregateUsed)) throw _missingAggregateGenerationStore();
+		if (entry.forget === 'reset' && (state.activateDerivedCalled || entry._aggregateUsed)) throw _missingAggregateGenerationStore(signal);
 	}
 }
 
@@ -83,7 +149,10 @@ export function _refreshAggregateTopology() {
 export function _captureAggregateCoordinator(platform, startup = false) {
 	if (!platform || !startup && (clusterCoordinator || inspectedPlatforms.has(platform))) return;
 	inspectedPlatforms.add(platform);
-	const installed = hasCoordinator(platform);
+	const names = coordinatorNames(platform);
+	const installed = names.length > 0;
+	if (startup) coordinatorSignals.clear();
+	for (const name of names) coordinatorSignals.add(name);
 	if (installed === clusterCoordinator || !installed && !startup) return;
 	clusterCoordinator = installed;
 	_refreshAggregateTopology();

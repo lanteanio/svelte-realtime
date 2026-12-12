@@ -186,18 +186,22 @@ export async function _resolveAllLazy() {
 		// termination under Node's default, i.e. a crash loop under a supervisor,
 		// with the triggering call never answered. The publish-time throw in
 		// the privacy gate remains the actual enforcement.
-		if (_afterResolve) {
+		for (const check of _afterResolve) {
 			try {
-				_afterResolve();
+				check();
 			} catch (err) {
 				if (generation !== _lazyGeneration) return;
-				// Only the registry's exact, fixed diagnostic is safe to repeat.
-				// Other configuration failures can include private topic names.
+				// Publish only fixed messages. Local errors may name private topics.
 				const required = realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE);
-				const known = isNativeError(err) && Object.getOwnPropertyDescriptor(err, 'message')?.value === required;
+				const detail = isNativeError(err) && Object.getOwnPropertyDescriptor(err, 'message')?.value;
+				const message = typeof detail === 'string' && detail.includes('[' + REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE + ']')
+					? required
+					: typeof detail === 'string' && detail.startsWith('[svelte-realtime] live.aggregate privacy:')
+						? 'Configure privacySecret for aggregates with keyed statistical noise.'
+						: 'Check aggregate privacy and generation settings after lazy registration.';
 				emitRuntimeFailure({
 					component: 'server.lazy', event: 'lazy.configuration.failed', severity: 'error',
-					message: known ? required : 'Check aggregate privacy and generation settings after lazy registration.'
+					message
 				}, { error: err });
 			}
 		}
@@ -207,15 +211,15 @@ export async function _resolveAllLazy() {
 	if (!_isLazyResolved()) return _resolveAllLazy();
 }
 
-/** @type {(() => void) | null} Hook run once the lazy queue has fully drained. */
-let _afterResolve = null;
+/** @type {Array<() => void>} Hooks run independently once the lazy queue has fully drained. */
+let _afterResolve = [];
 
 /**
- * Register a callback to run after the lazy queue drains (see `_resolveAllLazy`).
- * @param {() => void} fn
+ * Register one or more callbacks to run independently after the lazy queue drains (see `_resolveAllLazy`).
+ * @param {...(() => void)} fns
  */
-export function _setAfterLazyResolve(fn) {
-	_afterResolve = fn;
+export function _setAfterLazyResolve(...fns) {
+	_afterResolve = fns.filter((fn) => typeof fn === 'function');
 }
 
 /** Live read of the lazy-resolved flag - the staying RPC / cron paths gate on it. */

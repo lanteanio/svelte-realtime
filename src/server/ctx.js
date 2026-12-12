@@ -1,13 +1,14 @@
 // @ts-check
 import { workerData } from 'node:worker_threads';
-import { now as runtimeNow, microtask } from '../shared/runtime.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { now as runtimeNow, microtask, setImmediateTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
 import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
@@ -47,11 +48,11 @@ export function _contextFailure(path, requestId, err, options) {
  * so a tenant cannot reach a `__signal:*` / `__replay:*` channel either).
  * @param {any} topic
  */
-function _assertNotReservedTopic(topic) {
+function _assertNotReservedTopic(topic, surface = 'ctx.publish') {
 	if (typeof topic === 'string' && topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) {
 		throw new LiveError(
 			'INVALID_TOPIC',
-			"ctx.publish() refuses '__'-prefixed topics; those are reserved for " +
+			surface + "() refuses '__'-prefixed topics; those are reserved for " +
 			'framework-internal channels. Use platform.publish(...) directly if ' +
 			'you genuinely need to broadcast on a system channel.'
 		);
@@ -123,7 +124,7 @@ function _ctxTopic(tenantId, topic, surface) {
 	// leaving it off the unscoped one would make these surfaces the way to
 	// forge a framework-internal channel (e.g. '__signal:<victim>') that
 	// `ctx.publish` refuses.
-	_assertNotReservedTopic(topic);
+	_assertNotReservedTopic(topic, surface);
 	if (tenantId !== null) return _tenantTopic(tenantId, topic);
 	// Unconditional, NOT gated on a resolver being configured, so it matches the
 	// subscribe boundary (`_executeStreamRpc` refuses a resolved `@t/` topic
@@ -160,28 +161,29 @@ function _requireBatchArray(messages, surface) {
 	if (messages !== null && messages !== undefined && typeof messages !== 'string' && typeof messages[Symbol.iterator] === 'function') {
 		return Array.from(messages);
 	}
-	throw new TypeError(surface + '() expects an array or iterable of message objects');
+	throw new LiveError('VALIDATION', surface + '() expects an array or iterable of message objects');
 }
 
 /**
  * Snapshot a batch's entries into plain objects for deferred collection inside
  * `ctx.batch(fn)`, reading every array slot and entry property once so caller
  * mutations or stateful getters cannot alter entries across awaits.
- * @param {any[]} raw
+ * @param {any} messages
  * @param {string} surface
  * @returns {any[]}
  */
-function _snapshotCollectorEntries(raw, surface) {
+export function _snapshotCollectorEntries(messages, surface) {
+	const raw = _requireBatchArray(messages, surface);
 	const len = raw.length;
 	const snap = new Array(len);
 	for (let i = 0; i < len; i++) {
 		const m = raw[i];
 		if (m === null || typeof m !== 'object') {
-			throw new TypeError(surface + '() expects every batch entry to be an object');
+			throw new LiveError('VALIDATION', surface + '() expects every batch entry to be an object');
 		}
 		const topic = m.topic;
 		if (typeof topic !== 'string') {
-			throw new TypeError(surface + '() expects every batch entry to have a string topic');
+			throw new LiveError('VALIDATION', surface + '() expects every batch entry to have a string topic');
 		}
 		const event = m.event;
 		const data = m.data;
@@ -294,6 +296,21 @@ export function _publishApplicationEvent(platform, topic, event, data, options, 
 		? _maybeReplayPublish(platform, topic, event, data, options)
 		: _maybeReplayPublishScoped(platform, topic, event, data, logical, options));
 	return _afterPublish(topic, event, replayed || _platformPublish(platform, topic, event, data, options));
+}
+
+/**
+ * Apply the same stream projection, redaction, replay and invalidation to
+ * top-level publications and verified webhook events.
+ * @param {any} platform
+ * @param {string} topic
+ * @param {string} event
+ * @param {any} data
+ * @param {any} [options]
+ */
+export function _publishTransformedAndRedacted(platform, topic, event, data, options) {
+	const wire = _projectAndRedactOrDrop(topic, data, false);
+	if (wire === REDACT_DROP) return false;
+	return _publishApplicationEvent(platform, topic, event, wire, options);
 }
 
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
@@ -532,21 +549,21 @@ export function _getCtxHelpers(platform) {
 			for (let i = 0; i < len; i++) {
 				const m = raw[i];
 				if (m === null || typeof m !== 'object') {
-					throw new TypeError(surface + '() expects every batch entry to be an object');
+					throw new LiveError('VALIDATION', surface + '() expects every batch entry to be an object');
 				}
 				const rawTopic = m.topic;
 				if (typeof rawTopic !== 'string') {
-					throw new TypeError(surface + '() expects every batch entry to have a string topic');
+					throw new LiveError('VALIDATION', surface + '() expects every batch entry to have a string topic');
 				}
 				let wireTopic;
 				if (tenantId === null) {
 					const c0 = rawTopic.charCodeAt(0);
-					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic);
+					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic, surface);
 					else if (c0 === 64 && rawTopic.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, rawTopic, surface);
 					wireTopic = rawTopic;
 				} else {
 					const c0 = rawTopic.charCodeAt(0);
-					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic);
+					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic, surface);
 					wireTopic = _tenantTopic(tenantId, rawTopic);
 					if (logicals !== null) logicals[i] = rawTopic;
 				}
@@ -613,8 +630,6 @@ export function _getCtxHelpers(platform) {
 				if ((entryOptions && entryOptions.volatile) || (hasVol && _topicVolatile.has(wireTopic))) {
 					entryOptions = { ...(entryOptions || {}), seq: false };
 				}
-				if (hasStale) _resetStaleTimer(wireTopic);
-				if (hasSilent) _observeSilentTopicPublish(wireTopic);
 				const c = hasCoalesce ? (_topicCoalesce.get(wireTopic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(wireTopic) : null)) : null;
 				let coalesceKey;
 				if (c) {
@@ -646,6 +661,8 @@ export function _getCtxHelpers(platform) {
 					if (redacted === REDACT_DROP) continue;
 					wireData = redacted;
 				}
+				if (hasStale) _resetStaleTimer(wireTopic);
+				if (hasSilent) _observeSilentTopicPublish(wireTopic);
 				const jittered = !!(entryOptions && entryOptions.jitterMs > 0);
 				if (c) {
 					flushPlain();
@@ -809,6 +826,84 @@ function _alarmGetUnavailable() {
 }
 
 /**
+ * @typedef {{publish: (topic: string, event: string, data: any, options?: any) => boolean, batch: (arg: any) => any, publishBatched: (messages: any, options?: any) => any}} CollectorMethods
+ * @typedef {{base: CollectorMethods, collect: Omit<CollectorMethods, 'batch'>, active: number}} CollectorState
+ * @typedef {{owner: CollectorState | null, parent?: CollectorFrame, buffer: Array<{kind: 0 | 1 | 2, args: any[]}>}} CollectorFrame
+ */
+
+// One linked stack per async branch. Different contexts may nest, so a
+// publish looks up its own nearest active frame without copying a Map.
+/** @type {AsyncLocalStorage<CollectorFrame>} */
+const _collectorScope = new AsyncLocalStorage();
+const _batchOwner = Symbol('collectorOwner');
+let _activeBatches = 0;
+let _disablePending = false;
+
+// Node 22 enables process-wide promise hooks on the first run. Release
+// those hooks when idle, once per turn even for a burst of sync batches.
+function disableIdleCollector() {
+	_disablePending = false;
+	if (_activeBatches === 0) _collectorScope.disable();
+}
+
+/** @param {CollectorState} owner @param {CollectorFrame | undefined} frame */
+function findCollector(owner, frame) {
+	while (frame && frame.owner !== owner) frame = frame.parent;
+	return frame;
+}
+
+/**
+ * Keep the collector on the context's own batch closure. List-only callers
+ * never need to allocate collector state or consult async storage.
+ * @param {CollectorMethods} ctx
+ * @param {(messages: any) => any} list
+ */
+export function _makeBatch(ctx, list) {
+	/** @type {CollectorState | undefined} */
+	let owner;
+	return function batch(/** @type {any} */ arg) {
+		if (typeof arg !== 'function') {
+			const frame = owner?.active && findCollector(owner, _collectorScope.getStore());
+			if (!frame) return list(arg);
+			frame.buffer.push({ kind: 1, args: [_snapshotCollectorEntries(arg, 'ctx.batch')] });
+			return;
+		}
+		// Middleware and test helpers can replace a method between batches.
+		if (!owner || (!owner.active && (owner.base.publish !== ctx.publish || owner.base.publishBatched !== ctx.publishBatched))) {
+			owner = makeCollector(ctx, list);
+		}
+		return _collectBatch(ctx, arg, owner);
+	};
+}
+
+/** @param {CollectorMethods} ctx @param {(messages: any) => any} list */
+function makeCollector(ctx, list) {
+	const base = { publish: ctx.publish, batch: list, publishBatched: ctx.publishBatched };
+	/** @type {CollectorState} */
+	const owner = {
+		base,
+		active: 0,
+		collect: {
+			publish(topic, event, data, options) {
+				const frame = findCollector(owner, _collectorScope.getStore());
+				if (!frame) return base.publish(topic, event, data, options);
+				frame.buffer.push({ kind: 0, args: [topic, event, data, options] });
+				return true;
+			},
+			publishBatched(messages, options) {
+				const frame = findCollector(owner, _collectorScope.getStore());
+				if (!frame) return base.publishBatched(messages, options);
+				const snap = _snapshotCollectorEntries(messages, 'ctx.publishBatched');
+				const opts = options !== null && typeof options === 'object' ? { ...options } : options;
+				frame.buffer.push({ kind: 2, args: [snap, opts] });
+			}
+		}
+	};
+	/** @type {any} */ (owner.collect.publish)[_batchOwner] = owner;
+	return owner;
+}
+
+/**
  * The `ctx.batch(fn)` atomic collector: run `fn`, buffer every `ctx.publish`
  * it makes - across awaits - then publish them all when `fn` returns (or its
  * promise resolves), and drop them ALL when it throws (or rejects). A rejected
@@ -834,9 +929,8 @@ function _alarmGetUnavailable() {
  * Buffered messages flush through the REAL publish/batch closures, so tenant
  * scoping, redaction, transform, replay routing, coalescing, invalidation, and
  * wire batching all still apply - the collector only defers, it never bypasses.
- * Nesting composes: the inner collector's flush routes into the outer
- * collector's shadow. The shadow lives on the per-invocation ctx object, so
- * concurrent handlers can never observe each other's collector.
+ * A nested collector commits into its nearest active ancestor on this ctx.
+ * Siblings run independently, even when both close over the same ctx.
  *
  * Residual edge (accepted): a throw DURING flush (e.g. a transform throwing at
  * commit time) can leave earlier buffered messages already published - the
@@ -845,64 +939,60 @@ function _alarmGetUnavailable() {
  *
  * @param {any} ctx
  * @param {(ctx: any) => any} fn
+ * @param {CollectorState} owner
  */
-function _collectBatch(ctx, fn) {
-	// Capture the EXACT current publish/batch references: the tenant-scoped
-	// wrappers when the connection is tenant-resolved, or an outer collector's
-	// shadows when nested.
-	const realPublish = ctx.publish;
-	const realBatch = ctx.batch;
-	const realPublishBatched = ctx.publishBatched;
-	/** @type {Array<{ kind: 0 | 1 | 2, args: any[] }>} */
-	const buffer = [];
-	ctx.publish = (topic, event, data, options) => {
-		buffer.push({ kind: 0, args: [topic, event, data, options] });
-		return true;
-	};
-	ctx.publishBatched = (messages, options) => {
-		const raw = _requireBatchArray(messages, 'ctx.publishBatched');
-		const snap = _snapshotCollectorEntries(raw, 'ctx.publishBatched');
-		const optsSnap = options !== null && typeof options === 'object' ? { ...options } : options;
-		buffer.push({ kind: 2, args: [snap, optsSnap] });
-	};
-	ctx.batch = (arg) => {
-		if (typeof arg === 'function') return _collectBatch(ctx, arg);
-		const raw = _requireBatchArray(arg, 'ctx.batch');
-		const snap = _snapshotCollectorEntries(raw, 'ctx.batch');
-		buffer.push({ kind: 1, args: [snap] });
-	};
-	const restore = () => {
-		ctx.publish = realPublish;
-		ctx.batch = realBatch;
-		ctx.publishBatched = realPublishBatched;
-	};
-	const flush = () => {
-		restore();
-		for (let i = 0; i < buffer.length; i++) {
-			const entry = buffer[i];
-			if (entry.kind === 0) realPublish(entry.args[0], entry.args[1], entry.args[2], entry.args[3]);
-			else if (entry.kind === 1) realBatch(entry.args[0]);
-			else realPublishBatched(entry.args[0], entry.args[1]);
+function _collectBatch(ctx, fn, owner) {
+	const { base } = owner;
+	/** @type {CollectorFrame} */
+	const frame = { owner, parent: _collectorScope.getStore(), buffer: [] };
+	if (owner.active++ === 0) {
+		ctx.publish = owner.collect.publish;
+		ctx.publishBatched = owner.collect.publishBatched;
+	}
+	_activeBatches++;
+	const finish = (/** @type {boolean} */ commit) => {
+		// Release the request and its data even if the callback started
+		// background work that retains this branch's async context.
+		frame.owner = null;
+		if (--owner.active === 0) {
+			ctx.publish = base.publish;
+			ctx.publishBatched = base.publishBatched;
 		}
-	};
-	const drop = () => {
-		restore();
-		buffer.length = 0;
+		if (--_activeBatches === 0 && !_disablePending) {
+			_disablePending = true;
+			setImmediateTimer(disableIdleCollector)?.unref?.();
+		}
+		const buffer = frame.buffer;
+		try {
+			if (!commit) return;
+			const ancestor = findCollector(owner, frame.parent);
+			if (ancestor) {
+				for (const entry of buffer) ancestor.buffer.push(entry);
+				return;
+			}
+			for (const { kind, args } of buffer) {
+				if (kind === 0) base.publish(args[0], args[1], args[2], args[3]);
+				else if (kind === 1) base.batch(args[0]);
+				else base.publishBatched(args[0], args[1]);
+			}
+		} finally {
+			buffer.length = 0;
+		}
 	};
 	let result;
 	try {
-		result = fn(ctx);
+		result = _collectorScope.run(frame, fn, ctx);
+		if (result && typeof result.then === 'function') {
+			return Promise.resolve(result).then(
+				(value) => { finish(true); return value; },
+				(err) => { finish(false); throw err; }
+			);
+		}
 	} catch (err) {
-		drop();
+		finish(false);
 		throw err;
 	}
-	if (result && typeof result.then === 'function') {
-		return result.then(
-			(value) => { flush(); return value; },
-			(err) => { drop(); throw err; }
-		);
-	}
-	flush();
+	finish(true);
 	return result;
 }
 
@@ -918,8 +1008,18 @@ export function _rerunCtx(ctx, kind) {
 	// A re-run outlives the call that subscribed, so the call's deadline does
 	// not bound it.
 	const out = { ...ctx, rerun: kind, abortSignal: NEVER_ABORTED };
+	// A reload spawned by a collector must publish through the underlying
+	// helpers, even when it runs on that collector's async branch.
+	const owner = ctx.publish?.[_batchOwner];
+	if (owner?.active) {
+		out.publish = owner.base.publish;
+		out.publishBatched = owner.base.publishBatched;
+	}
 	const listBatch = ctx.batch;
-	out.batch = (arg) => (typeof arg === 'function' ? _collectBatch(out, arg) : listBatch(arg));
+	out.batch = _makeBatch(out, arg => {
+		const active = ctx.publish?.[_batchOwner];
+		return active ? active.base.batch(arg) : listBatch(arg);
+	});
 	return out;
 }
 
@@ -1151,6 +1251,6 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 	// collector shadows THIS invocation's ctx.publish - per-call by
 	// construction, so concurrent handlers never interfere); a value swap on
 	// an existing slot, so the hidden class is unchanged.
-	ctx.batch = (arg) => (typeof arg === 'function' ? _collectBatch(ctx, arg) : scopedHelpers.batch(arg));
+	ctx.batch = _makeBatch(ctx, scopedHelpers.batch);
 	return ctx;
 }

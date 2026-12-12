@@ -239,6 +239,44 @@ it('runs onTick with the installed smooth authority without a deployment fault',
 	expect(observation.records.filter(record => record.event === 'deployment.capability.missing')).toHaveLength(0);
 });
 
+it('reports crdt-document-budget once when the CRDT authority lacks documentBudget capability', async () => {
+	const observation = await setup();
+	server._setCrdtRuntime({
+		CRDT_TOPIC_PREFIX: '__crdt:',
+		normalizeCrdtAccess: (v) => (v === true ? { read: true, write: true, comment: true } : { read: false, write: false, comment: false }),
+		createCrdtWireCodec: () => ({ encode: (b) => b, decode: (b) => b }),
+		createCrdtAuthority: () => ({}),
+		documentBudget: false
+	});
+	const doc = server.live.doc({
+		topic: 'budget-fault-' + marker,
+		guard: () => true,
+		persistOnEmpty: false,
+		maxDocumentBytes: 1024
+	});
+	const message = 'live.doc() byte limits require an adapter CRDT authority with features.documentBudget';
+	for (let i = 0; i < 2; i++) {
+		const platform = mockPlatform();
+		expect(await reply(doc.__docSync, observation, platform)).toMatchObject({
+			ok: false, code: 'INTERNAL', error: message
+		});
+	}
+	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
+	expect(faults).toHaveLength(1);
+	assertExactDeploymentFault(faults[0], 'crdt-document-budget', message);
+});
+
+it('reports live.notify({ topic }) without requestTopic once in production while staying fire-and-forget', async () => {
+	const observation = await setup('production');
+	const message = '[svelte-realtime] live.notify({ topic }): requires a captured platform with requestTopic (svelte-adapter-uws >= 0.6.0-next.39) or a cluster topicBroadcast coordinator. Wire `realtime({ ... }).init` from your hooks.ws.js init({ platform }) hook.';
+	for (let i = 0; i < 2; i++) {
+		await expect(server.live.notify({ topic: 'alerts-' + marker }, 'ping', { secret: marker })).resolves.toBeUndefined();
+	}
+	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
+	expect(faults).toHaveLength(1);
+	assertExactDeploymentFault(faults[0], 'push-topic-platform', message);
+});
+
 it.each(['FORBIDDEN', 'VALIDATION', 'INTERNAL'])('preserves explicitly public application LiveErrors (%s)', async code => {
 	const observation = await setup();
 	const response = await reply(server.live(() => { throw new server.LiveError(code, 'Public refusal', { params: { action: 'read' } }); }), observation);

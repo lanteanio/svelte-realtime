@@ -299,7 +299,9 @@ describe('stream route options through live.breaker', () => {
 	it('still refuses live.breaker around a windowed aggregate wrapped in live.scoped', async () => {
 		const winAgg = api.live.aggregate('orders', { n: { init: () => 0, reduce: (n) => n + 1 } }, { topic: 'w-brk-scoped', windows: { all: { type: 'lifetime' } } });
 		const scopedWin = api.live.scoped((ctx) => Boolean(ctx.user), winAgg);
-		expect(() => api.live.breaker({ breaker: { isOpen: () => false } }, scopedWin)).toThrow(/REALTIME-ERR-BREAKER-AROUND-SCOPED|breaker/i);
+		const gatedScopedWin = api.live.gate(() => true, scopedWin);
+		expect(() => api.live.breaker({ breaker: { isOpen: () => false } }, scopedWin)).toThrow('[REALTIME-ERR-BREAKER-AROUND-SCOPED]');
+		expect(() => api.live.breaker({ breaker: { isOpen: () => false } }, gatedScopedWin)).toThrow('[REALTIME-ERR-BREAKER-AROUND-SCOPED]');
 	});
 
 	it('marks live.breaker(opts, plainCallback) as live so createTestEnv registers and calls it', async () => {

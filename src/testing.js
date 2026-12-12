@@ -1,4 +1,5 @@
 // @ts-check
+import { _makeBatch, _snapshotCollectorEntries } from './server/ctx.js';
 import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, handleRpc, LiveError, _clearCron, _activateDerived, close, unsubscribe } from './server.js';
 import { isStaleRow } from './shared/merge.js';
 import { sanitizeRowData } from './shared/safe-assign.js';
@@ -16,6 +17,29 @@ const WS_RELEASE_MEMBERSHIP = Symbol.for('adapter-uws.platform.release-membershi
 const REGISTRY_STATES = Symbol.for('adapter-uws.subscription-registry-states');
 const REGISTRY_UNACCOUNTED = 1;
 const REGISTRY_SETTLED = 2;
+const MAX_TEST_TOPIC_UNITS = 256;
+const MAX_TEST_SUBSCRIPTIONS_PER_CONNECTION = 65_536;
+const MAX_TEST_PENDING_SUBSCRIBES_PER_CONNECTION = 4096;
+/**
+ * Mirror svelte-adapter-uws `isValidWireTopic(topic, true)` for server-named
+ * platform subscribe / checkSubscribe / unsubscribe paths.
+ * @param {unknown} topic
+ * @returns {topic is string}
+ */
+function _isValidTestWireTopic(topic) {
+	if (typeof topic !== 'string' || topic.length === 0 || topic.length > MAX_TEST_TOPIC_UNITS) return false;
+	for (let i = 0; i < topic.length; i++) {
+		const c = topic.charCodeAt(i);
+		if (c < 32 || c === 34 || c === 92) return false;
+		if (c <= 126) continue;
+		if ((c & 0xf800) !== 0xd800) continue;
+		if (c > 0xdbff || i + 1 >= topic.length) return false;
+		const next = topic.charCodeAt(i + 1);
+		if (next < 0xdc00 || next > 0xdfff) return false;
+		i++;
+	}
+	return true;
+}
 
 function _registryStates() {
 	let states = /** @type {any} */ (globalThis)[REGISTRY_STATES];
@@ -39,14 +63,14 @@ function _defineSlot(target, key, value) {
  * predicates, or any function that takes `ctx` and synchronously
  * returns a value. The shape mirrors the production `_buildCtx` (user,
  * ws, platform, publish, cursor, throttle, debounce, signal, batch,
- * shed, connectionId, requestId, rerun) but every helper is a no-op so the context can be
- * exercised without spinning up a harness.
+ * shed, connectionId, requestId, rerun). Publishing defaults to a no-op.
+ * Batches validate lists and run collectors as in a production context.
  *
  * For full publish/subscribe round-trips, prefer `createTestEnv()` --
  * this helper is for direct invocation patterns like
  * `expect(myGuard(ctx)).toBe(false)`.
  *
- * @param {{ user?: any, ws?: any, platform?: any, connectionId?: string, requestId?: string, cursor?: any, rerun?: 'invalidateOn' | 'staleAfterMs' | 'derived' | null }} [options]
+ * @param {{ user?: any, ws?: any, platform?: any, connectionId?: string, requestId?: string, cursor?: any, traceContext?: any, abortSignal?: AbortSignal, rerun?: 'invalidateOn' | 'staleAfterMs' | 'derived' | null }} [options]
  * @returns {{
  *   user: any,
  *   ws: any,
@@ -56,8 +80,8 @@ function _defineSlot(target, key, value) {
  *   throttle: () => void,
  *   debounce: () => void,
  *   signal: () => boolean,
- *   publishBatched: import('svelte-adapter-uws').Platform['publishBatched'],
- *   batch: (arg: Array<{ topic: string, event: string, data?: any, options?: any }> | ((ctx: any) => any)) => any,
+ *   publishBatched: (messages: Iterable<Parameters<import('svelte-adapter-uws').Platform['publishBatched']>[0][number]>, options?: Parameters<import('svelte-adapter-uws').Platform['publishBatched']>[1]) => void,
+ *   batch: (arg: Iterable<{ topic: string, event: string, data?: any, options?: any }> | ((ctx: any) => any)) => any,
  *   shed: () => boolean,
  *   connectionId: string | undefined,
  *   requestId: string,
@@ -85,38 +109,18 @@ export function createTestContext(options) {
 		if (hasTraceContext) Object.defineProperty(contextPlatform, 'traceContext', { value: opts.traceContext ?? null, enumerable: true });
 	}
 	const traceContext = hasTraceContext ? (opts.traceContext ?? null) : (contextPlatform?.traceContext ?? null);
-	const _snapshotTestBatch = (messages, surface) => {
-		let raw;
-		if (Array.isArray(messages)) raw = messages;
-		else if (messages !== null && messages !== undefined && typeof messages !== 'string' && typeof messages[Symbol.iterator] === 'function') raw = Array.from(messages);
-		else throw new TypeError(surface + '() expects an array or iterable of message objects');
-		const out = new Array(raw.length);
-		for (let i = 0; i < raw.length; i++) {
-			const m = raw[i];
-			if (m === null || typeof m !== 'object') throw new TypeError(surface + '() expects every batch entry to be an object');
-			const topic = m.topic;
-			if (typeof topic !== 'string') throw new TypeError(surface + '() expects every batch entry to have a string topic');
-			const rawOpts = m.options;
-			const opts = rawOpts !== null && typeof rawOpts === 'object' ? { ...rawOpts } : rawOpts;
-			const coalesceKey = m.coalesceKey;
-			out[i] = coalesceKey !== undefined
-				? (opts !== undefined ? { topic, event: m.event, data: m.data, coalesceKey, options: opts } : { topic, event: m.event, data: m.data, coalesceKey })
-				: (opts !== undefined ? { topic, event: m.event, data: m.data, options: opts } : { topic, event: m.event, data: m.data });
-		}
-		return out;
-	};
 	const ctx = {
 		user: opts.user ?? null,
 		ws: opts.ws ?? null,
 		platform: contextPlatform,
-		publish: () => true,
+		publish: /** @type {(topic: string, event: string, data: any, opts?: any) => boolean} */ (() => true),
 		cursor: opts.cursor ?? null,
 		throttle: () => {},
 		debounce: () => {},
 		signal: () => true,
 		batch: /** @type {any} */ (() => {}),
-		publishBatched: (messages, options) => {
-			const snap = _snapshotTestBatch(messages, 'ctx.publishBatched');
+		publishBatched: (/** @type {Iterable<any>} */ messages, /** @type {any} */ options) => {
+			const snap = _snapshotCollectorEntries(messages, 'ctx.publishBatched');
 			if (typeof contextPlatform?.publishBatched === 'function') contextPlatform.publishBatched(snap, options);
 			else ctx.batch(snap);
 		},
@@ -134,58 +138,12 @@ export function createTestContext(options) {
 	// form runs the fn with ctx.publish / ctx.batch / ctx.publishBatched
 	// shadowed into a buffer, flushing on return/resolve and dropping everything
 	// on throw/reject.
-	ctx.batch = (arg) => {
-		if (arg === undefined) return;
-		if (typeof arg !== 'function') {
-			const snap = _snapshotTestBatch(arg, 'ctx.batch');
-			for (let i = 0; i < snap.length; i++) {
-				const m = snap[i];
-				ctx.publish(m.topic, m.event, m.data, m.options);
-			}
-			return;
+	ctx.batch = _makeBatch(ctx, arg => {
+		const snap = _snapshotCollectorEntries(arg, 'ctx.batch');
+		for (const m of snap) {
+			ctx.publish(m.topic, m.event, m.data, m.options);
 		}
-		const realPublish = ctx.publish;
-		const realBatch = ctx.batch;
-		const realPublishBatched = ctx.publishBatched;
-		/** @type {Array<[number, any[]]>} */
-		const buffer = [];
-		ctx.publish = (topic, event, data, o) => { buffer.push([0, [topic, event, data, o]]); return true; };
-		ctx.publishBatched = (messages, o) => {
-			const snap = _snapshotTestBatch(messages, 'ctx.publishBatched');
-			buffer.push([2, [snap, o !== null && typeof o === 'object' ? { ...o } : o]]);
-		};
-		ctx.batch = (inner) => {
-			if (inner === undefined) return;
-			if (typeof inner === 'function') return realBatch(inner);
-			const snap = _snapshotTestBatch(inner, 'ctx.batch');
-			buffer.push([1, [snap]]);
-		};
-		const restore = () => { ctx.publish = realPublish; ctx.batch = realBatch; ctx.publishBatched = realPublishBatched; };
-		const flush = () => {
-			restore();
-			for (const [kind, args] of buffer) {
-				if (kind === 0) realPublish(...args);
-				else if (kind === 1) realBatch(...args);
-				else realPublishBatched(...args);
-			}
-		};
-		const drop = () => { restore(); buffer.length = 0; };
-		let result;
-		try {
-			result = arg(ctx);
-		} catch (err) {
-			drop();
-			throw err;
-		}
-		if (result && typeof result.then === 'function') {
-			return result.then(
-				(value) => { flush(); return value; },
-				(err) => { drop(); throw err; }
-			);
-		}
-		flush();
-		return result;
-	};
+	});
 	return ctx;
 }
 
@@ -494,6 +452,8 @@ export function createTestEnv(options) {
 
 	/** @param {any} ws @param {string} topic */
 	async function checkSubscribe(ws, topic) {
+		if (!_isValidTestWireTopic(topic)) return 'INVALID_TOPIC';
+		if (ws?._connected === false) return 'CONNECTION_CLOSED';
 		if (hooks === undefined) return _scopeSubscribe(ws, topic);
 		let hookName = 'subscribe';
 		let phase = 'invoke';
@@ -521,7 +481,7 @@ export function createTestEnv(options) {
 				emitOperationalEvent({
 					source: 'svelte-realtime',
 					component: 'testing.subscribe',
-					event: 'subscribe.hook-failed',
+					event: 'testing.subscribe.hook-failed',
 					severity: 'error',
 					dataClass: 'operational',
 					message: 'A test subscribe hook failed; the subscribe was denied INTERNAL_ERROR.',
@@ -563,6 +523,8 @@ export function createTestEnv(options) {
 
 	/** @param {any} ws @param {string} topic */
 	async function subscribeWithHooks(ws, topic) {
+		if (!_isValidTestWireTopic(topic)) return 'INVALID_TOPIC';
+		if (ws?._connected === false) return 'CONNECTION_CLOSED';
 		let ud;
 		try { ud = ws.getUserData?.(); } catch { return 'CONNECTION_CLOSED'; }
 		const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);
@@ -570,6 +532,8 @@ export function createTestEnv(options) {
 		if (!(subs instanceof Set) || _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
 		const held = subs.has(topic);
 		if (held && !membershipUnconfirmed(carrier, topic)) return null;
+		if (!held && subs.size >= MAX_TEST_SUBSCRIPTIONS_PER_CONNECTION) return 'RATE_LIMITED';
+		if ((carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 0) >= MAX_TEST_PENDING_SUBSCRIBES_PER_CONNECTION) return 'RATE_LIMITED';
 		let pending = carrier[WS_PENDING_SUBSCRIBES];
 		if (!pending) pending = carrier[WS_PENDING_SUBSCRIBES] = new Map();
 		let entry = pending.get(topic);
@@ -585,47 +549,20 @@ export function createTestEnv(options) {
 		// must never change the next connection's membership.
 		const liveCarrier = wsSlots.get(ws) ?? carrier;
 		if (liveCarrier[WS_SUBSCRIPTIONS] !== subs || _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
-		if (denial !== null) {
-			const cur = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
-			if (cur) {
-				const granted = cur.granted === true;
-				const last = cur.inflight <= 1;
-				if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
-				carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
-				if (subs.has(topic) && !granted && last) {
-					unwindTrackedMembership(ws, topic, subs);
-				}
-			}
-			return denial;
-		}
-		const heldAfter = subs.has(topic);
-		if (heldAfter) {
-			const cur = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
-			if (!cur) return null;
-			if (cur.epoch === token) {
-				cur.granted = true;
-				if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
-				carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
-				return null;
-			}
-			const granted = cur.granted === true;
-			const last = cur.inflight <= 1;
-			if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
-			carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
-			if (granted) return null;
-			if (last) {
-				unwindTrackedMembership(ws, topic, subs);
-			}
-			return 'FORBIDDEN';
-		}
 		const cur = carrier[WS_PENDING_SUBSCRIBES]?.get(topic);
-		const survived = Boolean(cur) && cur.epoch === token;
-		if (cur) {
-			if (survived) cur.granted = true;
-			if (--cur.inflight <= 0) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
-			carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
-		}
+		const heldAfter = subs.has(topic);
+		if (!cur) return denial ?? (heldAfter ? null : 'FORBIDDEN');
+		const survived = cur.epoch === token;
+		const full = !heldAfter && subs.size >= MAX_TEST_SUBSCRIPTIONS_PER_CONNECTION;
+		if (denial === null && survived && !full) cur.granted = true;
+		const last = --cur.inflight <= 0;
+		if (last) carrier[WS_PENDING_SUBSCRIBES].delete(topic);
+		carrier[WS_PENDING_SUBSCRIBES_TOTAL] = Math.max(0, (carrier[WS_PENDING_SUBSCRIBES_TOTAL] ?? 1) - 1);
+		if (heldAfter && !cur.granted && last) unwindTrackedMembership(ws, topic, subs);
+		if (denial !== null) return denial;
+		if (heldAfter) return cur.granted ? null : 'FORBIDDEN';
 		if (!survived) return 'FORBIDDEN';
+		if (full) return 'RATE_LIMITED';
 		try { ws.subscribe(topic); } catch { return 'CONNECTION_CLOSED'; }
 		subs.add(topic);
 		return null;
@@ -665,6 +602,7 @@ export function createTestEnv(options) {
 		 * @param {any} data
 		 */
 		send(ws, topic, event, data) {
+			if (!ws || ws._connected === false) return 0;
 			const raw = ws._rawListeners;
 			if (raw && raw.size > 0) for (const listener of [...raw]) listener({ topic, event, data });
 			if (ws._onSend) ws._onSend(topic, event, data);
@@ -690,13 +628,16 @@ export function createTestEnv(options) {
 			return wireSubscribeMode;
 		},
 		async subscribe(ws, topic) {
+			if (!_isValidTestWireTopic(topic)) return 'INVALID_TOPIC';
 			if (hooks !== undefined) return subscribeWithHooks(ws, topic);
+			if (ws?._connected === false) return 'CONNECTION_CLOSED';
 			let ud;
 			try { ud = ws.getUserData?.(); } catch { return 'CONNECTION_CLOSED'; }
 			const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);
 			const subs = carrier?.[WS_SUBSCRIPTIONS];
 			if (subs instanceof Set && _registryStates().get(subs) === REGISTRY_SETTLED) return 'CONNECTION_CLOSED';
 			const held = subs instanceof Set ? subs.has(topic) : Boolean(ws.isSubscribed?.(topic));
+			if (!held && subs instanceof Set && subs.size >= MAX_TEST_SUBSCRIPTIONS_PER_CONNECTION) return 'RATE_LIMITED';
 			const denial = held ? null : _scopeSubscribe(ws, topic);
 			if (denial !== null) return denial;
 			try { ws.subscribe(topic); } catch { return 'CONNECTION_CLOSED'; }
@@ -704,6 +645,8 @@ export function createTestEnv(options) {
 			return null;
 		},
 		unsubscribe(ws, topic) {
+			if (!_isValidTestWireTopic(topic)) return false;
+			if (ws?._connected === false) return false;
 			let ud;
 			try { ud = ws.getUserData?.(); } catch { ud = undefined; }
 			const carrier = (ud !== null && typeof ud === 'object') ? ud : wsSlots.get(ws);
@@ -859,6 +802,7 @@ export function createTestEnv(options) {
 			_topicListeners: new Map(),
 			/** @type {Set<(message: { topic: string, event: string, data: any }) => void>} onMessage listeners */
 			_rawListeners: new Set(),
+			_connected: true,
 			_onSend: null,
 			_sendHandlers
 		};
@@ -1112,6 +1056,7 @@ export function createTestEnv(options) {
 
 		function disconnect() {
 			connected = false;
+			ws._connected = false;
 			const carrier = wsSlots.get(ws);
 			const subs = carrier?.[WS_SUBSCRIPTIONS];
 			if (subs instanceof Set) _registryStates().set(subs, REGISTRY_SETTLED);
@@ -1131,8 +1076,9 @@ export function createTestEnv(options) {
 			}
 			_sendHandlers.clear();
 			ws._onSend = null;
+			ws._rawListeners.clear();
 			close(ws, { platform, code: 1000, subscriptions: new Set(subs instanceof Set ? subs : subscribedTopics) });
-			for (const topic of subscribedTopics) {
+			for (const topic of new Set([...subscribedTopics, ...ws._topicListeners.keys()])) {
 				deactivateListeners(topic);
 				const sockets = topicSubscribers.get(topic);
 				sockets?.delete(ws);
@@ -1144,6 +1090,7 @@ export function createTestEnv(options) {
 
 		function reconnect() {
 			connected = true;
+			ws._connected = true;
 			initConnectionSlots();
 			platform.connections++;
 			// A reconnect is a new socket: fresh admission state.
@@ -1183,6 +1130,10 @@ export function createTestEnv(options) {
 
 	function cleanup() {
 		_clearCron();
+		for (const conn of allConnections) {
+			conn._rawListeners?.clear();
+			conn._topicListeners?.clear();
+		}
 		topicSubscribers.clear();
 		topicListeners.clear();
 		allConnections.length = 0;

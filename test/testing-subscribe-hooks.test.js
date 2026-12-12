@@ -147,11 +147,11 @@ it('rejects non-object hooks and non-function hook members at createTestEnv', ()
 	expect(() => createTestEnv({ hooks: {} })).not.toThrow();
 });
 
-it('emits subscribe.hook-failed operational event when a gate throws or batch result read throws', async () => {
+it('emits testing.subscribe.hook-failed operational event when a gate throws or batch result read throws', async () => {
 	env = createTestEnv({ hooks: { subscribe: async () => { throw new TypeError('gate blew up'); } } });
 	expect(await env.platform.checkSubscribe({}, 'room')).toBe('INTERNAL_ERROR');
 	expect(diagnostics).toContainEqual(expect.objectContaining({
-		event: 'subscribe.hook-failed',
+		event: 'testing.subscribe.hook-failed',
 		severity: 'error',
 		dataClass: 'operational',
 		attributes: { hook: 'subscribe', phase: 'invoke', errorName: 'TypeError' }
@@ -162,7 +162,7 @@ it('emits subscribe.hook-failed operational event when a gate throws or batch re
 	env = createTestEnv({ hooks: { subscribeBatch: () => ({ get room() { throw new RangeError('bad getter'); } }) } });
 	expect(await env.platform.checkSubscribe({}, 'room')).toBe('INTERNAL_ERROR');
 	expect(diagnostics).toContainEqual(expect.objectContaining({
-		event: 'subscribe.hook-failed',
+		event: 'testing.subscribe.hook-failed',
 		severity: 'error',
 		dataClass: 'operational',
 		attributes: { hook: 'subscribeBatch', phase: 'read-result', errorName: 'RangeError' }
@@ -239,7 +239,7 @@ it('normalizes missing and primitive data on accepted test connections', async (
 	}
 });
 
-it('snapshots hook functions once at createTestEnv construction and keeps emitting subscribe.hook-failed on throwing error.name', async () => {
+it('snapshots hook functions once at createTestEnv construction and keeps emitting testing.subscribe.hook-failed on throwing error.name', async () => {
 	let reads = 0;
 	const hooks = {
 		get subscribe() {
@@ -257,7 +257,7 @@ it('snapshots hook functions once at createTestEnv construction and keeps emitti
 	expect(await env.platform.checkSubscribe({}, 'room')).toBe('INTERNAL_ERROR');
 	expect(reads).toBe(1);
 	expect(diagnostics).toContainEqual(expect.objectContaining({
-		event: 'subscribe.hook-failed',
+		event: 'testing.subscribe.hook-failed',
 		severity: 'error',
 		dataClass: 'operational',
 		attributes: { hook: 'subscribe', phase: 'invoke', errorName: 'Error' }
@@ -304,8 +304,61 @@ it('handles platform.unsubscribe on live, in-flight, throwing-getUserData, and s
 	expect(seenWs.isSubscribed(wire)).toBe(false);
 	seenWs.getUserData = origGetUserData;
 
-	// Disconnected/settled socket returns false on unsubscribe and CONNECTION_CLOSED on subscribe.
+	// Disconnected/settled socket returns false on unsubscribe, 0 on send, and CONNECTION_CLOSED on subscribe/checkSubscribe.
+	const tapped = vi.fn();
+	client.onMessage(tapped);
 	client.disconnect();
 	expect(env.platform.unsubscribe(seenWs, wire)).toBe(false);
+	expect(env.platform.send(seenWs, wire, 'ping', {})).toBe(0);
+	expect(tapped).not.toHaveBeenCalled();
 	expect(await env.platform.subscribe(seenWs, wire)).toBe('CONNECTION_CLOSED');
+	expect(await env.platform.checkSubscribe(seenWs, wire)).toBe('CONNECTION_CLOSED');
+	// Taps registered before disconnect stay released after reconnect.
+	client.reconnect();
+	expect(env.platform.send(seenWs, wire, 'ping', {})).toBe(1);
+	expect(tapped).not.toHaveBeenCalled();
+});
+
+it('validates wire topics and enforces pending and landed per-socket subscription caps', async () => {
+	let seenWs = null;
+	const resolvers = [];
+	env = createTestEnv({
+		hooks: {
+			subscribe: (ws, topic) => {
+				seenWs = ws;
+				if (topic.startsWith('pending:')) return new Promise((resolve) => resolvers.push(resolve));
+				return true;
+			}
+		}
+	});
+	env.register('caps', { seed: live.stream('seed', () => 'ok', { merge: 'set' }) });
+	client = env.connect({ id: 'u1' });
+	await client.subscribe('caps/seed').waitFor((v) => v === 'ok');
+	expect(seenWs).not.toBeNull();
+
+	// Invalid wire topics are refused before hooks run.
+	for (const bad of ['', 'a'.repeat(257), 'bad\nline', 'bad"quote', 'bad\\slash', 'bad\uD800pair', 123]) {
+		expect(await env.platform.subscribe(seenWs, bad)).toBe('INVALID_TOPIC');
+		expect(await env.platform.checkSubscribe(seenWs, bad)).toBe('INVALID_TOPIC');
+		expect(env.platform.unsubscribe(seenWs, bad)).toBe(false);
+	}
+
+	// Pending subscribe cap (4096) returns RATE_LIMITED on the 4097th in-flight attempt.
+	const inflight = [];
+	for (let i = 0; i < 4096; i++) inflight.push(env.platform.subscribe(seenWs, 'pending:' + i));
+	expect(await env.platform.subscribe(seenWs, 'pending:overflow')).toBe('RATE_LIMITED');
+	for (const resolve of resolvers) resolve(false);
+	expect((await Promise.all(inflight)).every(result => result === 'FORBIDDEN')).toBe(true);
+
+	// Landed subscription cap (65536) returns RATE_LIMITED when at capacity.
+	const subs = seenWs.getUserData()[Symbol.for('adapter-uws.ws.subscriptions')];
+	const waiting = env.platform.subscribe(seenWs, 'pending:landing');
+	for (let i = subs.size; i < 65_536; i++) subs.add('fill:' + i);
+	resolvers.at(-1)(true);
+	expect(await waiting).toBe('RATE_LIMITED');
+	expect(seenWs.isSubscribed('pending:landing')).toBe(false);
+	expect(await env.platform.subscribe(seenWs, 'over-landed-cap')).toBe('RATE_LIMITED');
+	expect(await env.platform.subscribe(seenWs, 'seed')).toBeNull();
+	subs.delete('fill:65535');
+	expect(await env.platform.subscribe(seenWs, 'new-room')).toBeNull();
 });

@@ -219,7 +219,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		: fn;
 	if (typeof inner === 'function') {
 		const w = /** @type {any} */ (derivedFn);
-		_copyLoaderGate(w, inner);
+		_copyLoaderGate(w, inner, 'live.derived()');
 		delete w.__isRateLimited;
 		delete w.__rateLimitPath;
 		delete w.__isIdempotent;

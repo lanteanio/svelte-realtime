@@ -188,7 +188,7 @@ export function configureAlarm(config) {
 		if (leader !== null && typeof leader !== 'function') {
 			throw new Error('[svelte-realtime] configureAlarm: leader must be a function or null');
 		}
-		if (typeof leader === 'function') _requireClusterGenerationStore();
+		if (typeof leader === 'function') _requireClusterGenerationStore('alarm-leader');
 	}
 	if (pollMs !== undefined) _alarmPollMs = pollMs;
 	if (store !== undefined) _alarmStore = store;

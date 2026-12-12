@@ -32,14 +32,15 @@ let _hasAnyReplay = false;
 let _hasPlainSlow = false;
 
 /**
- * Replay streams whose topic is a factory. Pending resolvers are flushed lazily
- * on first use with a replay buffer and deduplicated by resolved pattern string
- * so multiple rooms or helper-built factories sharing source text never clobber
- * each other while HMR reloads of the same pattern stay idempotent.
+ * Replay streams whose topic is a factory. Pending resolvers are keyed by
+ * factory function reference (deduplicating repeated registrations of the same
+ * function while keeping distinct helper-built closures separate), flushed
+ * lazily on first use with a replay buffer, and deduplicated by resolved
+ * pattern string so HMR reloads stay idempotent.
  *
- * @type {Array<() => TopicPattern | null>}
+ * @type {Map<Function, () => TopicPattern | null>}
  */
-let _pendingReplayPatterns = [];
+const _pendingReplayPatterns = new Map();
 /** @type {Map<string, TopicPattern>} */
 const _resolvedReplayPatterns = new Map();
 /** Flat array mirror of `_resolvedReplayPatterns` values so pattern scans allocate zero Map iterators. */
@@ -174,15 +175,16 @@ export function _withReplayTopic(topic, publish) {
 /**
  * Register the topic pattern of a replay stream whose topic is a factory.
  * The pattern is resolved on first use with a replay buffer, so a factory is
- * never probed in an app without a buffer. Deduplicated by resolved pattern
- * rather than closure source so distinct helper-built factories and multiple
- * rooms with owner streams coexist while HMR reloads stay idempotent.
+ * never probed in an app without a buffer. Keyed by factory function reference
+ * before flush and deduplicated by resolved pattern after flush, so distinct
+ * helper-built factories coexist while repeated registrations and HMR reloads
+ * stay idempotent.
  *
- * @param {string} _key
+ * @param {Function} factory
  * @param {() => TopicPattern | null} resolve
  */
-export function _registerReplayPattern(_key, resolve) {
-	_pendingReplayPatterns.push(resolve);
+export function _registerReplayPattern(factory, resolve) {
+	_pendingReplayPatterns.set(factory, resolve);
 	_hasPlainSlow = true;
 	_hasAnyReplay = true;
 }
@@ -191,9 +193,9 @@ export function _registerReplayPattern(_key, resolve) {
  * Factory streams and channels without replay. A replay pattern does not
  * claim a topic one of them also produces under a different pattern:
  * `'room-' + id` would otherwise take `'room-' + id + '-typing'`.
- * @type {Array<() => TopicPattern | null>}
+ * @type {Map<Function, () => TopicPattern | null>}
  */
-let _pendingOtherPatterns = [];
+const _pendingOtherPatterns = new Map();
 /** @type {Map<string, TopicPattern>} */
 const _resolvedOtherPatterns = new Map();
 /** @type {TopicPattern[]} */
@@ -202,17 +204,17 @@ let _otherFactoryList = [];
 /**
  * Register a factory stream or channel without replay; resolved lazily like
  * `_registerReplayPattern`.
- * @param {string} _key
+ * @param {Function} factory
  * @param {() => TopicPattern | null} resolve
  */
-export function _registerFactoryOwner(_key, resolve) {
-	_pendingOtherPatterns.push(resolve);
+export function _registerFactoryOwner(factory, resolve) {
+	_pendingOtherPatterns.set(factory, resolve);
 }
 
 function _flushReplayPatterns() {
-	if (_pendingReplayPatterns.length === 0) return;
-	const pending = _pendingReplayPatterns;
-	_pendingReplayPatterns = [];
+	if (_pendingReplayPatterns.size === 0) return;
+	const pending = Array.from(_pendingReplayPatterns.values());
+	_pendingReplayPatterns.clear();
 	let changed = false;
 	for (let i = 0; i < pending.length; i++) {
 		let pat = null;
@@ -226,9 +228,9 @@ function _flushReplayPatterns() {
 }
 
 function _flushOtherPatterns() {
-	if (_pendingOtherPatterns.length === 0) return;
-	const pending = _pendingOtherPatterns;
-	_pendingOtherPatterns = [];
+	if (_pendingOtherPatterns.size === 0) return;
+	const pending = Array.from(_pendingOtherPatterns.values());
+	_pendingOtherPatterns.clear();
 	let changed = false;
 	for (let i = 0; i < pending.length; i++) {
 		let pat = null;
@@ -247,7 +249,7 @@ function _flushOtherPatterns() {
  * @param {string} replayPattern
  */
 function _producedByOtherFactory(logical, replayPattern) {
-	if (_pendingOtherPatterns.length !== 0) _flushOtherPatterns();
+	if (_pendingOtherPatterns.size !== 0) _flushOtherPatterns();
 	const len = _otherFactoryList.length;
 	for (let i = 0; i < len; i++) {
 		const other = _otherFactoryList[i];
@@ -279,12 +281,12 @@ export function _wouldReplayPublish(platform, topic, logical) {
 	if (!replay || typeof replay.publish !== 'function' || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	if (logical !== undefined) {
 		if (_replayEligibleTopics.has(logical) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return true;
-		return (_replayPatternList.length !== 0 || _pendingReplayPatterns.length !== 0) && _matchesReplayPattern(logical);
+		return (_replayPatternList.length !== 0 || _pendingReplayPatterns.size !== 0) && _matchesReplayPattern(logical);
 	}
 	if (_replayEligibleTopics.has(topic) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return true;
 	const resolved = _logicalForWire(topic);
 	if (resolved !== topic && _replayEligibleTopics.has(resolved)) return true;
-	return (_replayPatternList.length !== 0 || _pendingReplayPatterns.length !== 0) && _matchesReplayPattern(resolved);
+	return (_replayPatternList.length !== 0 || _pendingReplayPatterns.size !== 0) && _matchesReplayPattern(resolved);
 }
 
 /** @internal Number of retained replay topic entries. */
@@ -294,7 +296,7 @@ export function _registeredReplayTopicCount() {
 
 /** @param {string} logical */
 function _matchesReplayPattern(logical) {
-	if (_pendingReplayPatterns.length !== 0) _flushReplayPatterns();
+	if (_pendingReplayPatterns.size !== 0) _flushReplayPatterns();
 	const len = _replayPatternList.length;
 	if (len === 0 || typeof logical !== 'string') return false;
 	for (let i = 0; i < len; i++) {
@@ -381,7 +383,7 @@ function _maybeReplaySlow(platform, topic, event, data, options) {
 	if (typeof topic === 'string' && topic.charCodeAt(0) === 64) {
 		const logical = _stripAnyTenantTopic(topic);
 		const registered = logical !== topic && _replayEligibleTopics.has(logical);
-		if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.length === 0 && _replayUnbufferedTopics.size === 0) return false;
+		if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.size === 0 && _replayUnbufferedTopics.size === 0) return false;
 		return _publishReplayCandidate(platform, topic, event, data, logical, registered, options);
 	}
 	return _publishReplayCandidate(platform, topic, event, data, topic, false, options);
@@ -403,7 +405,7 @@ export function _maybeReplayPublishScoped(platform, topic, event, data, logical,
 	if (!_hasAnyReplay) return false;
 	const registered = _replayEligibleTopics.has(logical)
 		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
-	if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.length === 0 && _replayUnbufferedTopics.size === 0) return false;
+	if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.size === 0 && _replayUnbufferedTopics.size === 0) return false;
 	return _publishReplayCandidate(platform, topic, event, data, logical, registered, options);
 }
 
@@ -527,14 +529,60 @@ export function _resetReplayRouting() {
 	_replayWireTopics.clear();
 	_replayReservations.clear();
 	_replayUnbufferedTopics.clear();
-	_pendingReplayPatterns = [];
+	_pendingReplayPatterns.clear();
 	_resolvedReplayPatterns.clear();
 	_replayPatternList = [];
-	_pendingOtherPatterns = [];
+	_pendingOtherPatterns.clear();
 	_resolvedOtherPatterns.clear();
 	_otherFactoryList = [];
 	_replayMissingWarned.clear();
 	_implicitReplayTopics.clear();
 	_hasPlainSlow = false;
 	_hasAnyReplay = false;
+}
+
+function _recomputeReplayFlags() {
+	let hasPlainWire = false;
+	for (const topic of _replayWireTopics) {
+		if (topic.charCodeAt(0) !== 64) { hasPlainWire = true; break; }
+	}
+	let hasPlainUnbuffered = false;
+	for (const topic of _replayUnbufferedTopics) {
+		if (topic.charCodeAt(0) !== 64) { hasPlainUnbuffered = true; break; }
+	}
+	_hasPlainSlow = _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || hasPlainWire || hasPlainUnbuffered;
+	_hasAnyReplay = _replayEligibleTopics.size > 0 || _replayWireTopics.size > 0 || _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || _replayUnbufferedTopics.size > 0;
+}
+
+/** @internal Capture pending lazy pattern resolvers before a dev HMR reload. */
+export function _snapshotPendingReplayPatterns() {
+	return {
+		replay: new Map(_pendingReplayPatterns),
+		other: new Map(_pendingOtherPatterns)
+	};
+}
+
+/** @internal Drop un-flushed pending pattern resolvers during dev HMR teardown. */
+export function _clearPendingReplayPatterns() {
+	_pendingReplayPatterns.clear();
+	_pendingOtherPatterns.clear();
+	_recomputeReplayFlags();
+}
+
+/** @internal Restore pending pattern resolvers after a failed dev HMR reload. */
+export function _restorePendingReplayPatterns(saved) {
+	_pendingReplayPatterns.clear();
+	if (saved?.replay) {
+		for (const [k, v] of saved.replay) _pendingReplayPatterns.set(k, v);
+	}
+	_pendingOtherPatterns.clear();
+	if (saved?.other) {
+		for (const [k, v] of saved.other) _pendingOtherPatterns.set(k, v);
+	}
+	_recomputeReplayFlags();
+}
+
+/** @internal Count of pending (unflushed) pattern resolvers. Tests only. */
+export function _pendingReplayPatternCount() {
+	return _pendingReplayPatterns.size + _pendingOtherPatterns.size;
 }

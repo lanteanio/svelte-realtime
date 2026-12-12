@@ -1240,7 +1240,9 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 	}
 
 	// Whole-document CRDT drops (cascade.crdt): erase the named documents'
-	// loaded replicas. Deleting the durably persisted copies is the app's
+	// loaded replicas on this worker. `surfaces.crdtDocs` counts loaded
+	// in-memory replicas dropped here (0 when no matching replica is currently
+	// loaded in memory). Deleting the durably persisted copies is the app's
 	// half, in its own persist store.
 	if (crdtDocs !== null && (plan === null || plan.has('crdtDocs'))) {
 		stopIfCancelled();

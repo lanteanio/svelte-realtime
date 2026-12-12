@@ -144,6 +144,57 @@ describe('subscribe hooks from realtime()', () => {
 		expect(() => realtime({ subscribe: 'yes' })).toThrow(/realtime\(\{ subscribe \}\)/);
 		expect(() => realtime({ subscribeBatch: {} })).toThrow(/realtime\(\{ subscribeBatch \}\)/);
 	});
+
+	it('strips own-tenant inner prefix and refuses foreign or untenanted inner prefixes on __crdt:, __smooth:, and __smoothcell: topics', async () => {
+		const gate = vi.fn(() => true);
+		const hooks = realtime({ tenant: (user) => user.org ?? null, subscribe: gate });
+		const acme = mockWs({ id: 'a', org: 'acme' });
+		const anon = mockWs({ id: 'n' });
+
+		// Foreign tenant and untenanted inner prefixes are refused before the gate runs.
+		for (const topic of ['__crdt:@t/globex/doc:1', '__smooth:@t/globex/world:1', '__smoothcell:@t/globex/world:1#c0']) {
+			expect(await hooks.subscribe(acme, topic, ctx)).toBe('FORBIDDEN');
+		}
+		for (const topic of ['__crdt:@t/acme/doc:1', '__smooth:@t/acme/world:1', '__smoothcell:@t/acme/world:1#c0']) {
+			expect(await hooks.subscribe(anon, topic, ctx)).toBe('FORBIDDEN');
+		}
+		expect(gate).not.toHaveBeenCalled();
+
+		// Own tenant reaches the gate with logical carrier topic and full wireTopic on ctx.
+		expect(await hooks.subscribe(acme, '__crdt:@t/acme/doc:1', ctx)).toBe(true);
+		expect(await hooks.subscribe(acme, '__smooth:@t/acme/world:1', ctx)).toBe(true);
+		expect(await hooks.subscribe(acme, '__smoothcell:@t/acme/world:1#c0', ctx)).toBe(true);
+		expect(gate.mock.calls.map((c) => [c[1], c[2].wireTopic])).toEqual([
+			['__crdt:doc:1', '__crdt:@t/acme/doc:1'],
+			['__smooth:world:1', '__smooth:@t/acme/world:1'],
+			['__smoothcell:world:1#c0', '__smoothcell:@t/acme/world:1#c0']
+		]);
+	});
+
+	it('lets subscribeBatch distinguish tenant-prefixed and unprefixed topics sharing a logical name via ctx.wireTopics', async () => {
+		const batchGate = vi.fn((_ws, topics, gateCtx) => {
+			const out = {};
+			for (let i = 0; i < topics.length; i++) {
+				// Allow tenant-scoped wire topics, deny bare unprefixed topics.
+				out[gateCtx.wireTopics[i]] = gateCtx.wireTopics[i].startsWith('@t/') ? true : 'UNSCOPED_DENIED';
+			}
+			return out;
+		});
+		const hooks = realtime({ tenant: (user) => user.org ?? null, subscribeBatch: batchGate });
+		const acme = mockWs({ id: 'a', org: 'acme' });
+		const res = await hooks.subscribeBatch(acme, ['@t/acme/chat:1', 'chat:1'], ctx);
+		expect({ ...res }).toEqual({ 'chat:1': 'UNSCOPED_DENIED' });
+	});
+
+	it('ignores malformed WS_PENDING_SUBSCRIBES adapter entries safely without throwing or minting provenance', async () => {
+		const WS_SUBSCRIPTIONS = Symbol.for('adapter-uws.ws.subscriptions');
+		const WS_PENDING_SUBSCRIBES = Symbol.for('adapter-uws.ws.pending-subscribes');
+		const hooks = realtime({ tenant: (user) => user.org ?? null, subscribe: () => true });
+		const ws = mockWs({ id: 'a', org: 'acme' });
+		ws.getUserData()[WS_SUBSCRIPTIONS] = new Set();
+		ws.getUserData()[WS_PENDING_SUBSCRIBES] = new Map([['@t/acme/t1', { epoch: 'bad', inflight: null }]]);
+		expect(await hooks.subscribe(ws, '@t/acme/t1', ctx)).toBe(true);
+	});
 });
 
 describe('a tenant-scoped stream subscribe the hooks never saw', () => {
@@ -393,5 +444,35 @@ describe('a tenant-scoped stream subscribe the hooks never saw', () => {
 		await flush();
 		expect(platform.sent.find((f) => f.event === 'sa')?.data).toMatchObject({ ok: true, topic: '@t/acme/audit:acme' });
 		expect(ws.isSubscribed('@t/acme/audit:acme')).toBe(true);
+	});
+
+	it('hooks.subscribe delegating to subscribeBatch honors wire-topic denials and ignores inherited keys', async () => {
+		const acme = mockWs({ id: 'a', org: 'acme' });
+		const wireDenyHooks = realtime({
+			tenant: (user) => user.org ?? null,
+			subscribeBatch: (_ws, _topics, gateCtx) => ({ [gateCtx.wireTopics[0]]: 'WIRE_DENIED' })
+		});
+		expect(await wireDenyHooks.subscribe(acme, '@t/acme/audit:acme', ctx)).toBe('WIRE_DENIED');
+
+		const wireFalseHooks = realtime({
+			tenant: (user) => user.org ?? null,
+			subscribeBatch: (_ws, _topics, gateCtx) => ({ [gateCtx.wireTopics[0]]: false })
+		});
+		expect(await wireFalseHooks.subscribe(acme, '@t/acme/audit:acme', ctx)).toBe(false);
+
+		const wireOverrideLogicalHooks = realtime({
+			tenant: (user) => user.org ?? null,
+			subscribeBatch: (_ws, topics, gateCtx) => ({ [topics[0]]: false, [gateCtx.wireTopics[0]]: true })
+		});
+		expect(await wireOverrideLogicalHooks.subscribe(acme, '@t/acme/audit:acme', ctx)).toBe(undefined);
+
+		// Inherited prototype properties on a returned answer object must not deny subscriptions.
+		const protoAnswer = Object.create({ 'audit:acme': 'PROTO_DENY', '@t/acme/audit:acme': 'PROTO_WIRE' });
+		const protoHooks = realtime({
+			tenant: (user) => user.org ?? null,
+			subscribeBatch: () => protoAnswer
+		});
+		expect(await protoHooks.subscribe(acme, '@t/acme/audit:acme', ctx)).toBe(undefined);
+		expect({ ...await protoHooks.subscribeBatch(acme, ['@t/acme/audit:acme'], ctx) }).toEqual({});
 	});
 });

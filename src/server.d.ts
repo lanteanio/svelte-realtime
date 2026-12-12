@@ -371,8 +371,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	signal(userId: string, event: string, data: any): void;
 	/**
 	 * Publish a list or iterable of messages in one call, mapped into the
-	 * connection's tenant scope. Refuses non-iterable and array-like inputs
-	 * with `TypeError` before anything is published.
+	 * connection's tenant scope. Refuses non-iterable, array-like, and malformed
+	 * inputs with `LiveError('VALIDATION')` before anything is published.
 	 *
 	 * Honors every stream declaration on each member's topic: `replay`,
 	 * `transform`, `piiRedact` (a throwing redactor drops the member rather
@@ -380,14 +380,17 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `coalesceBy`, and the dev silent-topic watchdog. Members requiring
 	 * `replay`, `coalesceBy`, or `jitterMs` divert through those paths in
 	 * order while remaining contiguous members use the adapter's native
-	 * `platform.batch` (or per-message fallback when absent).
+	 * `platform.batch` (or per-message fallback when absent). If an unguarded
+	 * `transform` or `coalesceBy` callback throws on a later member after an
+	 * earlier member already diverted and flushed preceding entries, those
+	 * earlier members have already been delivered (partial batch result).
 	 */
 	batch(messages: Iterable<{ topic: string; event: string; data?: any; options?: any }>): void;
 	/**
 	 * Publish a list or iterable of messages on logical topics in the
 	 * connection's tenant scope using native wire batching (`platform.publishBatched`)
-	 * when supported. Refuses non-iterable and array-like inputs with `TypeError`
-	 * before anything is published.
+	 * when supported. Refuses non-iterable, array-like, and malformed inputs
+	 * with `LiveError('VALIDATION')` before anything is published.
 	 *
 	 * Honors every stream declaration on each member's topic: `replay`,
 	 * `transform`, `piiRedact` (a throwing redactor drops the member rather
@@ -396,7 +399,10 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * `replay`, `coalesceBy`, or `jitterMs` divert through those paths in
 	 * order while remaining contiguous members share one wire batch frame
 	 * when all interested local subscribers support batching and receive
-	 * the same events.
+	 * the same events. If an unguarded `transform` or `coalesceBy` callback
+	 * throws on a later member after an earlier member already diverted and
+	 * flushed preceding entries, those earlier members have already been
+	 * delivered (partial batch result).
 	 *
 	 * On a custom platform without `platform.publishBatched`, falls back to
 	 * `ctx.batch` / per-entry publish, dropping batch-level `compress` and
@@ -1241,9 +1247,14 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 * `pipe.filter` (refused with `VALIDATION` at declaration).
 	 *
 	 * Every publish to the topic resets the watchdog - a publish is
-	 * proof the topic is live. If the reload's loader throws, `onError`
-	 * fires (if configured) and the watchdog re-arms; transient
-	 * failures don't leave the topic permanently stale.
+	 * proof the topic is live. A dev-only static heuristic warns when the
+	 * loader's own source reads `ctx.user`, `ctx.ws`, or `getIdentityKey(ctx)`
+	 * on a shared topic (indirect helper calls are not traced). On reload,
+	 * `onError` fires for non-auth loader throws or when every bound
+	 * subscriber is refused (`UNAUTHENTICATED`/`FORBIDDEN`); if an earlier
+	 * refused binding is skipped and a later binding succeeds, `onError` does
+	 * not fire. The watchdog re-arms on failure so transient errors don't
+	 * leave the topic permanently stale.
 	 *
 	 * Useful for streams whose underlying source can quietly stop
 	 * emitting (a CDC connection drops, a polling loop stalls, an
@@ -1288,8 +1299,9 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 
 	/**
 	 * Per-stream error observer. Called when the loader throws, on
-	 * either the initial subscribe path, the staleness-driven reload
-	 * (if `staleAfterMs` is configured), or the `.load()` SSR path.
+	 * the initial subscribe path, the `.load()` SSR path, or a background
+	 * reload (`staleAfterMs` / `invalidateOn`) when a non-auth error occurs
+	 * or every bound subscriber is refused (`UNAUTHENTICATED`/`FORBIDDEN`).
 	 * Receives the thrown error, the `ctx` available at the call site,
 	 * and the resolved topic string when available.
 	 *
@@ -2331,6 +2343,11 @@ export namespace live {
 	 * Declarative per-function rate limiting.
 	 * Wraps a live() function with a sliding window rate limiter.
 	 *
+	 * Wrapping a completed stream, channel, derived, aggregate, flag, room,
+	 * multiplayer, document, or smooth declaration throws `VALIDATION`
+	 * (`REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`); wrap the stream's loader
+	 * function inside the stream declaration instead.
+	 *
 	 * @param config - Rate limit configuration
 	 * @param fn - Handler function (ctx, ...args)
 	 *
@@ -2375,9 +2392,10 @@ export namespace live {
 	 *   6. Otherwise -> no rate limit.
 	 *
 	 * Applies to JSON RPCs, `live.binary()` calls, `live.upload()` starts (once per
-	 * upload, not per chunk), and binary smooth commands. Stream subscribes are NOT
-	 * rate-limited by this primitive (subscribe-rate shaping is the adapter's
-	 * concern). Pass `null` to clear the registry.
+	 * upload, not per chunk), and binary smooth commands. Stream subscribes and
+	 * server-side `.load()` calls are NOT rate-limited by this primitive
+	 * (subscribe-rate shaping is the adapter's concern). Pass `null` to clear
+	 * the registry.
 	 *
 	 * @example
 	 * ```js
@@ -2540,6 +2558,11 @@ export namespace live {
 	 * Postgres twin from `svelte-adapter-uws-extensions/postgres/idempotency` -
 	 * same three-state `acquire` contract).
 	 *
+	 * Wrapping a completed stream, channel, derived, aggregate, flag, room,
+	 * multiplayer, document, or smooth declaration throws `VALIDATION`
+	 * (`REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`); wrap the stream's loader
+	 * function inside the stream declaration instead.
+	 *
 	 * @param config - Idempotency configuration
 	 * @param fn - Handler function (ctx, ...args)
 	 *
@@ -2620,6 +2643,11 @@ export namespace live {
 	 *
 	 * Use for cron-ish triggers, expensive recompute, single-flight cache
 	 * fills, and atomic read-modify-write on shared records.
+	 *
+	 * Wrapping a completed stream, channel, derived, aggregate, flag, room,
+	 * multiplayer, document, or smooth declaration throws `VALIDATION`
+	 * (`REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`); wrap the stream's loader
+	 * function inside the stream declaration instead.
 	 *
 	 * @example
 	 * ```js
@@ -3075,6 +3103,11 @@ export namespace live {
 	 * and the handler receives its parsed output.
 	 * Supports any [Standard Schema](https://standardschema.dev/)-compatible schema,
 	 * including Zod, ArkType, Valibot v1+, and others.
+	 *
+	 * Wrapping a completed stream, channel, derived, aggregate, flag, room,
+	 * multiplayer, document, or smooth declaration throws `VALIDATION`
+	 * (`REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER`); validate stream arguments with
+	 * `options.args` or wrap the stream's loader function instead.
 	 *
 	 * @param schema - Zod, ArkType, Valibot, or any Standard Schema-compatible schema
 	 * @param fn - Handler function (ctx, validatedInput, ...rest)
@@ -4465,7 +4498,7 @@ export interface SmoothTickHealth {
 	readonly peakLagMs: number;
 	/** Authoritative ticks that started at least one period late. */
 	readonly lateTicks: number;
-	/** Tick deadlines discarded by the debt cap or overrun backoff, capped at Number.MAX_SAFE_INTEGER. */
+	/** Whole tick deadlines discarded by the debt cap or overrun backoff, capped at Number.MAX_SAFE_INTEGER. Partial-tick debt overshoots below one period do not increment this count. */
 	readonly droppedTicks: number;
 	/** Number of times the scheduler skipped ahead and waited a full period. */
 	readonly overrunBackoffs: number;
@@ -4530,7 +4563,9 @@ export interface SmoothInterestConfig {
 	 * topics instead of a per-subscriber server-side cull. Each changed entity is
 	 * published once to its cell's topic and fans out natively (egress is
 	 * O(cells), not O(subscribers)); the server subscribes each socket to the
-	 * cell block covering its view.
+	 * cell block covering its view. The configured `radius` and `cell` must fit a
+	 * finite block of at most 4,096 cells including hysteresis (exceeding this
+	 * throws at declaration). Requires svelte-adapter-uws >= 0.6.0-next.46.
 	 * @default false
 	 */
 	cells?: boolean;
@@ -5629,8 +5664,10 @@ export interface ForgetResult {
 	rowsAffected: number;
 	/**
 	 * Per-surface removal counts (in-memory descriptors plus `durable`, plus
-	 * `crdtDocs` when the cascade named documents and `ownerSuccessions` when
-	 * the durable store reported cluster-wide owner evictions).
+	 * `crdtDocs` when the cascade named documents - counting loaded in-memory
+	 * replicas dropped on this worker, `0` when no matching replica is loaded -
+	 * and `ownerSuccessions` when the durable store reported cluster-wide owner
+	 * evictions).
 	 */
 	surfaces: Record<string, number>;
 	/** Job reference for a coordinated erasure or a configured worker job store. */
@@ -6579,17 +6616,23 @@ export interface RealtimeConfig {
 	tenant?: ((user: RegisteredUser) => string | null | undefined) | null;
 	/**
 	 * Your subscribe gate, run by the `subscribe` hook `realtime()` returns.
-	 * It receives the logical topic, without the connection's tenant prefix,
-	 * with `ctx.tenantId` and the subscribed `ctx.wireTopic`; a topic of
-	 * another tenant never reaches it. A plugin hook it calls that keys state
-	 * by topic, such as presence or cursors, gets `ctx.wireTopic`. Return
+	 * It receives the logical topic, without the connection's tenant prefix
+	 * (including inside `__crdt:`, `__smooth:`, and `__smoothcell:` wire
+	 * topics), with `ctx.tenantId` and the subscribed `ctx.wireTopic`; a topic
+	 * of another tenant never reaches it. An unprefixed wire topic on a
+	 * tenanted socket shares the same logical name as `@t/<tenant>/<topic>`;
+	 * compare `ctx.wireTopic` with `topic` if your gate must refuse unprefixed
+	 * topics on tenanted sockets. A plugin hook it calls that keys state by
+	 * topic, such as presence or cursors, gets `ctx.wireTopic`. Return
 	 * `false` or a reason string to refuse.
 	 */
 	subscribe?: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform; tenantId: string | null; wireTopic: string }) => boolean | string | void | Promise<boolean | string | void>;
 	/**
-	 * Batch form of `subscribe`, answered by logical topic; `ctx.wireTopics[i]`
-	 * is the wire topic of `topics[i]`. When given, `realtime()` also returns a
-	 * `subscribeBatch` hook, which the adapter then uses for single subscribes too.
+	 * Batch form of `subscribe`, answered by logical topic (or by `ctx.wireTopics[i]`
+	 * when distinguishing an unprefixed and tenant-prefixed topic with the same
+	 * logical name in one batch); `ctx.wireTopics[i]` is the wire topic of
+	 * `topics[i]`. When given, `realtime()` also returns a `subscribeBatch`
+	 * hook, which the adapter then uses for single subscribes too.
 	 */
 	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform; tenantId: string | null; wireTopics: string[] }) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
 	/**

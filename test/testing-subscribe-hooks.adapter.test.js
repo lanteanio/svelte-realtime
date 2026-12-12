@@ -194,7 +194,7 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		const testEnvOut = await runOnTestEnv(buildHooks, register, drive);
 		expect(adapterOut).toEqual(expected);
 		expect(testEnvOut).toEqual(adapterOut);
-		const hookFailed = diagnostics.filter((record) => record.event === 'subscribe.hook-failed');
+		const hookFailed = diagnostics.filter((record) => record.event === 'testing.subscribe.hook-failed');
 		expect(hookFailed).toHaveLength(expectHookFailed ? 1 : 0);
 	});
 

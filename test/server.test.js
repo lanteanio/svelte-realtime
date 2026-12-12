@@ -75,13 +75,13 @@ import {
 	getAssertionCounters,
 	_resetAssertCounters,
 	_resetMiddleware,
-	_getIdentityKey,
 	_getAuthenticatedId,
 	_resetUnusableIdWarning,
 	_resetOwnerAliasWarning,
 	_resetReplayRouting,
 	WRAPPED_FOR_REPLAY
 } from '../src/server.js';
+import { _getIdentityKey } from '../src/server/identity.js';
 import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 import http from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
@@ -7265,7 +7265,7 @@ describe('createTestContext()', () => {
 		expect(ctx.shed()).toBe(false);
 		expect(ctx.throttle()).toBeUndefined();
 		expect(ctx.debounce()).toBeUndefined();
-		expect(ctx.batch()).toBeUndefined();
+		expect(() => ctx.batch()).toThrow(expect.objectContaining({ code: 'VALIDATION' }));
 	});
 
 	it('user defaults to null for anonymous-context tests', () => {

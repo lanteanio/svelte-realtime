@@ -38,13 +38,14 @@ import { topicSuffix } from './topic-input.js';
 // path writes _rollingBack and the room onUnsubscribe reads it. Set at init
 // (mirrors installSmooth).
 let _callTopicFn, _isRollingBack;
-let _leadingScopedLoaderChecks, _scopedStreamFilter, _copyLoaderGate, _hasNestedStream, _nestedStreamError;
+let _leadingScopedLoaderChecks, _scopedStreamFilter, _copyLoaderGate, _assertGateRoute, _hasNestedStream, _nestedStreamError;
 export function installRoom(seams) {
 	_callTopicFn = seams.callTopicFn;
 	_isRollingBack = seams.isRollingBack;
 	_leadingScopedLoaderChecks = seams.leadingScopedLoaderChecks;
 	_scopedStreamFilter = seams.scopedStreamFilter;
 	_copyLoaderGate = seams.copyLoaderGate;
+	_assertGateRoute = seams.assertGateRoute;
 	_hasNestedStream = seams.hasNestedStream;
 	_nestedStreamError = seams.nestedStreamError;
 }
@@ -96,7 +97,10 @@ export const _roomRegister = function room(config) {
 	}
 	const actionEntries = actions ? Object.entries(actions) : [];
 	for (const [action, fn] of actionEntries) {
-		if (_validSegmentRe.test(action)) _assertRpcWrapperTarget('live.room() action ' + JSON.stringify(action), fn);
+		if (_validSegmentRe.test(action)) {
+			_assertRpcWrapperTarget('live.room() action ' + JSON.stringify(action), fn);
+			if (typeof fn === 'function') _assertGateRoute(fn);
+		}
 	}
 
 	if (alarmCfg !== undefined) {
@@ -653,7 +657,7 @@ export const _roomRegister = function room(config) {
 	} else if (roomGuardFilter) {
 		/** @type {any} */ (dataStream).__streamFilter = roomGuardFilter;
 	}
-	_copyLoaderGate(dataStream, initFn);
+	_copyLoaderGate(dataStream, initFn, 'live.room()');
 	// Expose initFn on roomInit after stream registration so wrapper path
 	// propagation (__idempotencyPath, __rateLimitPath) and breaker checks see it.
 	/** @type {any} */ (roomInit).__wrappedFn = initFn;

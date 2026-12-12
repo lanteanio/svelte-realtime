@@ -38,7 +38,8 @@ export function createTestEnv(options?: {
 /**
  * Build a `ctx`-shaped object for direct unit tests of guards, predicates,
  * or any function that takes `ctx` and synchronously returns a value.
- * Mirrors the production `_buildCtx` shape; helper methods are no-ops.
+ * Publishing defaults to a no-op. Batches validate lists and run collectors
+ * as in a production context.
  *
  * For full publish/subscribe round-trips, prefer `createTestEnv()`.
  *
@@ -74,8 +75,14 @@ export function createTestContext(options?: {
 	throttle: () => void;
 	debounce: () => void;
 	signal: () => boolean;
-	batch: () => void;
-	publishBatched: Platform['publishBatched'];
+	batch: {
+		(messages: Iterable<{ topic: string; event: string; data?: any; options?: any }>): void;
+		<T>(fn: (ctx: ReturnType<typeof createTestContext>) => T): T;
+	};
+	publishBatched: (
+		messages: Iterable<Parameters<Platform['publishBatched']>[0][number]>,
+		options?: Parameters<Platform['publishBatched']>[1]
+	) => ReturnType<Platform['publishBatched']>;
 	shed: () => boolean;
 	connectionId: string | undefined;
 	requestId: string;

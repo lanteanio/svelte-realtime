@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
+import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 
 // The adapter capability decides which half of this file runs: an adapter
 // with platform.authorizeDelivery enforces the policy natively, an adapter
@@ -58,13 +59,20 @@ async function start(authorize = policy, options, { init = true, open = true } =
 		reload(next) { hooks = next; },
 		/** @param {string} id */
 		async connect(id) {
+			const prev = sockets.get(id);
 			ids.push(id);
 			const ws = new WebSocket(server.wsUrl);
 			const client = { ws, frames: [], closeCode: null };
 			clients.push(ws);
+			const opened = new Promise((resolve, reject) => {
+				ws.addEventListener('open', resolve, { once: true });
+				ws.addEventListener('error', reject, { once: true });
+			});
 			ws.addEventListener('message', (event) => { if (typeof event.data === 'string') client.frames.push(JSON.parse(event.data)); });
 			ws.addEventListener('close', (event) => { client.closeCode = event.code; });
-			await vi.waitFor(() => expect(sockets.has(id)).toBe(true));
+			await opened;
+			await vi.waitFor(() => expect(sockets.get(id)).toBeDefined());
+			if (prev !== undefined) await vi.waitFor(() => expect(sockets.get(id)).not.toBe(prev));
 			return client;
 		}
 	};
@@ -425,5 +433,119 @@ describe.skipIf(!NATIVE)('delivery authorization on the adapter policy (requires
 	it('passes the adapter its own option validation', async () => {
 		const hooks = api.realtime({ authorizeDelivery: () => true, deliveryAuthorizationOptions: { unknownBound: 1 } });
 		await expect(createTestServer({ handler: hooks })).rejects.toThrow(/unknownBound/);
+	});
+
+	it('refuses a real replay: true resume after revocation when the subscribe guard still permits', async () => {
+		api.__register('scan/replay-log', api.live.stream(
+			(_ctx, eventId) => 'scans-r:' + eventId,
+			async (_ctx, eventId) => [{ id: 'seed-' + eventId }],
+			{ merge: 'crud', key: 'id', replay: true, access: () => true }
+		));
+		const { connect } = await start((ctx, delivery) => {
+			seen.push({ user: ctx.user.id, ...delivery });
+			if (delivery.rpc === 'scan/replay-log') return assigned.get(ctx.user.id)?.has(delivery.args[0]) === true;
+			return false;
+		});
+		server.platform.replay = createReplay({ size: 20 });
+		grant('victim', 'er1');
+		grant('control', 'er1');
+		const victim = await connect('victim');
+		const control = await connect('control');
+
+		const openReplay = async (client, id, extra = {}) => {
+			client.ws.send(JSON.stringify({ rpc: 'scan/replay-log', id, args: ['er1'], stream: true, ...extra }));
+			return vi.waitFor(() => {
+				const reply = client.frames.find((frame) => frame.topic === '__rpc' && frame.event === id && frame.data?.attach !== true);
+				expect(reply).toBeDefined();
+				return reply.data;
+			});
+		};
+		const firstVictim = await openReplay(victim, 'r-v1');
+		expect(firstVictim).toMatchObject({ ok: true });
+		const firstControl = await openReplay(control, 'r-c1');
+		expect(firstControl).toMatchObject({ ok: true });
+
+		api.publish('scans-r:er1', 'created', { id: 'before-gap' }, server.platform);
+		await vi.waitFor(() => {
+			expect(has(victim, 'before-gap')).toBe(true);
+			expect(has(control, 'before-gap')).toBe(true);
+		});
+		const beforeFrame = victim.frames.find((f) => f.topic === 'scans-r:er1' && f.data?.id === 'before-gap');
+		const lastSeq = beforeFrame?.seq ?? firstVictim.seq;
+		const replayEpoch = firstVictim.epoch;
+
+		victim.ws.close();
+		control.ws.close();
+		await vi.waitFor(() => {
+			expect(victim.closeCode).not.toBeNull();
+			expect(control.closeCode).not.toBeNull();
+		});
+
+		api.publish('scans-r:er1', 'created', { id: 'missed-secret' }, server.platform);
+		revoke('victim');
+
+		// Control reconnects with cursor and receives the missed replayed event.
+		const controlResume = await connect('control');
+		const controlRes = await openReplay(controlResume, 'r-c2', { seq: lastSeq, epoch: replayEpoch });
+		expect(controlRes).toMatchObject({ ok: true, replay: true });
+		expect(JSON.stringify(controlRes.data)).toContain('missed-secret');
+
+		// Revoked victim reconnects while the subscribe guard still permits: authorizeDelivery
+		// must refuse the replay delivery with 1013 and leak neither replay nor snapshot.
+		const victimResume = await connect('victim');
+		victimResume.ws.send(JSON.stringify({
+			rpc: 'scan/replay-log', id: 'r-v2', args: ['er1'], stream: true,
+			seq: lastSeq, epoch: replayEpoch
+		}));
+		await vi.waitFor(() => expect(victimResume.closeCode).toBe(REFUSED));
+		expect(has(victimResume, 'missed-secret')).toBe(false);
+		expect(has(victimResume, 'seed-er1')).toBe(false);
+		expect(seen.some((d) => d.user === 'victim' && d.kind === 'replay' && d.rpc === 'scan/replay-log' && d.topic === 'scans-r:er1')).toBe(true);
+	});
+
+	it('refuses reconnect delivery when the subscribe guard still permits after revocation', async () => {
+		api.__register('scan/stale-guard', api.live.stream(
+			(_ctx, eventId) => 'scans-g:' + eventId,
+			async (_ctx, eventId) => [{ id: 'seed-' + eventId }],
+			{ merge: 'crud', key: 'id', access: () => true }
+		));
+		const { connect } = await start((ctx, delivery) => {
+			seen.push({ user: ctx.user.id, ...delivery });
+			if (delivery.rpc === 'scan/stale-guard') return assigned.get(ctx.user.id)?.has(delivery.args[0]) === true;
+			return false;
+		});
+		grant('victim', 'eg1');
+		grant('control', 'eg1');
+		const victim = await connect('victim');
+		const control = await connect('control');
+
+		const openStale = (client, id) => {
+			client.ws.send(JSON.stringify({ rpc: 'scan/stale-guard', id, args: ['eg1'], stream: true }));
+		};
+		openStale(victim, 'sg-v1');
+		openStale(control, 'sg-c1');
+		await vi.waitFor(() => {
+			expect(has(victim, 'seed-eg1')).toBe(true);
+			expect(has(control, 'seed-eg1')).toBe(true);
+		});
+
+		revoke('victim');
+		server.platform.publish('scans-g:eg1', 'created', { id: 'live-after-revoke' });
+		await vi.waitFor(() => {
+			expect(victim.closeCode).toBe(REFUSED);
+			expect(has(control, 'live-after-revoke')).toBe(true);
+		});
+		expect(has(victim, 'live-after-revoke')).toBe(false);
+
+		// Reconnect succeeds at upgrade and passes access: () => true, but authorizeDelivery
+		// revokes the initial snapshot with 1013 and leaks neither snapshot nor subsequent live events.
+		const reconnect = await connect('victim');
+		openStale(reconnect, 'sg-v2');
+		await vi.waitFor(() => expect(reconnect.closeCode).toBe(REFUSED));
+		server.platform.publish('scans-g:eg1', 'created', { id: 'live-after-reconnect' });
+		await vi.waitFor(() => expect(has(control, 'live-after-reconnect')).toBe(true));
+		expect(has(reconnect, 'seed-eg1')).toBe(false);
+		expect(has(reconnect, 'live-after-reconnect')).toBe(false);
+		expect(seen.some((d) => d.user === 'victim' && d.kind === 'snapshot' && d.rpc === 'scan/stale-guard' && d.topic === 'scans-g:eg1')).toBe(true);
 	});
 });

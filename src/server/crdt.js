@@ -346,6 +346,8 @@ function _crdtRelease(rec, ws, name) {
  * no other holder, since one that appeared since (a declaration whose
  * authority loaded later) holds only data written after the erasure. A
  * failed holder whose declaration is gone moves to `never`.
+ * Returns the count of loaded in-memory replicas actually dropped on this
+ * worker (`0` when no matching replica is currently loaded in memory).
  * @param {string[]} names document topic keys (tenant-qualified when scoped)
  * @param {{ done: Set<string>, failed: Set<string>, never: Set<string>, known: Set<string>, scoped: boolean }} [holders]
  * @returns {number}

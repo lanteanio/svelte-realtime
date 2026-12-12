@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
 	live,
+	LiveError,
 	realtime,
 	handleRpc,
 	close,
@@ -14,10 +15,10 @@ import {
 	_resetRedactRegistry,
 	_resetSilentTopicWarning
 } from '../src/server.js';
-import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
+import { _buildCtx, _getCtxHelpers, _rerunCtx } from '../src/server/ctx.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { _armSilentTopicWatch } from '../src/server/dev-warnings.js';
-import { createTestContext } from '../src/testing.js';
+import { createTestContext, createTestEnv } from '../src/testing.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -124,6 +125,19 @@ describe('ctx.batch and ctx.publishBatched input validation and tenant safety', 
 	beforeEach(resetAll);
 	afterEach(resetAll);
 
+	it.each(['batch', 'publishBatched'])('returns VALIDATION to an RPC caller for an invalid %s list', async (method) => {
+		const env = createTestEnv();
+		env.register('updates', { post: live((ctx, list) => { ctx[method](list); return 'ok'; }) });
+		const client = env.connect({ id: 'alice' });
+		try {
+			await expect(client.call('updates/post', [null])).rejects.toMatchObject({ code: 'VALIDATION' });
+			await expect(client.call('updates/post', [{ topic: 'board', event: 'changed' }])).resolves.toBe('ok');
+		} finally {
+			client.disconnect();
+			env.cleanup();
+		}
+	});
+
 	it.each(['batch', 'publishBatched', 'publishBatched-fallback'])(
 		'refuses an array-like message list targeting another tenant or reserved topic with no redactor (%s)',
 		(mode) => {
@@ -144,18 +158,29 @@ describe('ctx.batch and ctx.publishBatched input validation and tenant safety', 
 				0: { topic: '__signal:victim', event: 'alert', data: { forged: true } }
 			};
 
-			expect(() => invoke(foreignArrayLike)).toThrow(TypeError);
-			expect(() => invoke(reservedArrayLike)).toThrow(TypeError);
-			expect(() => invoke(null)).toThrow(TypeError);
-			expect(() => invoke(undefined)).toThrow(TypeError);
-			expect(() => invoke('abc')).toThrow(TypeError);
-			expect(() => invoke(42)).toThrow(TypeError);
-			expect(() => invoke({})).toThrow(TypeError);
+			for (const bad of [foreignArrayLike, reservedArrayLike, null, undefined, 'abc', 42, {}]) {
+				try {
+					invoke(bad);
+					expect.unreachable('should have thrown LiveError(VALIDATION)');
+				} catch (err) {
+					expect(err).toBeInstanceOf(LiveError);
+					expect(err.code).toBe('VALIDATION');
+				}
+			}
 			expect(platform.published).toEqual([]);
 			expect(nativeBatchCalls).toEqual([]);
 			expect(nativeWireBatchCalls).toEqual([]);
 		}
 	);
+
+	it('names the calling publish surface in reserved-prefix errors', () => {
+		const { platform } = makeNativePlatform();
+		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+		expect(() => ctx.batch([{ topic: '__signal:victim', event: 'e', data: 1 }])).toThrow(/ctx\.batch\(\) refuses '__'-prefixed/);
+		expect(() => ctx.publishBatched([{ topic: '__signal:victim', event: 'e', data: 1 }])).toThrow(/ctx\.publishBatched\(\) refuses '__'-prefixed/);
+		expect(() => ctx.publishThrottled('__signal:victim', 'e', 1, 50)).toThrow(/ctx\.publishThrottled\(\) refuses '__'-prefixed/);
+		expect(() => ctx.publishDebounced('__signal:victim', 'e', 1, 50)).toThrow(/ctx\.publishDebounced\(\) refuses '__'-prefixed/);
+	});
 
 	it.each(['batch', 'publishBatched'])(
 		'refuses __ and unscoped @t/ topics atomically across arrays, Sets, and generators (%s)',
@@ -586,21 +611,169 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 		await Promise.resolve();
 		expect(platform.published).toEqual([]);
 
-		// Array-like inside collector throws TypeError immediately and retracts earlier publishes.
+		// Array-like inside collector throws LiveError(VALIDATION) immediately and retracts earlier publishes.
 		expect(() => ctx.batch(() => {
 			ctx.publish('retracted', 'e', 1);
 			ctx.publishBatched({ length: 1, 0: { topic: '@t/b/x', event: 'e', data: 1 } });
-		})).toThrow(TypeError);
+		})).toThrow(LiveError);
 		await Promise.resolve();
 		expect(platform.published).toEqual([]);
 	});
 
-	it('createTestContext().batch(fn) mirrors collecting ctx.publishBatched and preserves no-arg batch()', async () => {
+	it('picks up a replacement publisher between collectors and restores it on failure', () => {
+		const ctx = createTestContext();
+		const first = ctx.publish = vi.fn(() => true);
+		ctx.batch(() => ctx.publish('first', 'e', 1));
+		const second = ctx.publish = vi.fn(() => true);
+		expect(() => ctx.batch(() => {
+			ctx.publish('dropped', 'e', 2);
+			throw new Error('rollback');
+		})).toThrow('rollback');
+		expect(ctx.publish).toBe(second);
+		ctx.batch(() => ctx.publish('second', 'e', 3));
+		expect(first.mock.calls.map(args => args[0])).toEqual(['first']);
+		expect(second.mock.calls.map(args => args[0])).toEqual(['second']);
+	});
+
+	it('keeps unrelated publishes and background reloads independent of a suspended collector', async () => {
+		const { platform } = makeNativePlatform();
+		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+		let release;
+		const gate = new Promise(resolve => { release = resolve; });
+		const outer = ctx.batch(async () => {
+			ctx.publish('outer', 'e', 0);
+			const rerun = _rerunCtx(ctx, 'invalidateOn');
+			await rerun.batch(async () => {
+				await Promise.resolve();
+				ctx.publish('also-outer', 'e', 1);
+				rerun.publish('reload', 'e', 2);
+			});
+			await gate;
+			throw new Error('rollback');
+		});
+		ctx.publish('separate', 'e', 3);
+		ctx.batch([{ topic: 'separate-list', event: 'e', data: 4 }]);
+		ctx.publishBatched([{ topic: 'separate-wire', event: 'e', data: 5 }]);
+		await new Promise(resolve => setImmediate(resolve));
+		release();
+		await expect(outer).rejects.toThrow('rollback');
+		expect(platform.published.map(p => p.topic)).toEqual(['separate', 'separate-list', 'separate-wire', 'reload']);
+	});
+
+	it('supports concurrent overlapping async ctx.batch(fn) collectors settling out of order without losing batches', async () => {
+		const { platform } = makeNativePlatform();
+		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+		let finishFirst;
+		let finishSecond;
+		const p1 = ctx.batch(async () => {
+			ctx.publish('conc-1', 'e', 1);
+			await new Promise((r) => { finishFirst = r; });
+			return 'first';
+		});
+		const p2 = ctx.batch(async () => {
+			ctx.publishBatched([{ topic: 'conc-2', event: 'e', data: 2 }]);
+			await new Promise((r) => { finishSecond = r; });
+			return 'second';
+		});
+		// Resolve first collector BEFORE second collector settles.
+		finishFirst();
+		expect(await p1).toBe('first');
+		await Promise.resolve();
+		finishSecond();
+		expect(await p2).toBe('second');
+		await Promise.resolve();
+		expect(platform.published.map((p) => p.topic)).toEqual(['conc-1', 'conc-2']);
+		// After both settle, ctx.publish is restored to the base helper.
+		platform.published.length = 0;
+		ctx.publish('after-both', 'e', 3);
+		await Promise.resolve();
+		expect(platform.published.map((p) => p.topic)).toEqual(['after-both']);
+	});
+
+	it('isolates sibling async ctx.batch(fn) collectors across await boundaries and rollback when p2 resolves before p1 rejects', async () => {
+		const { platform } = makeNativePlatform();
+		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+		let release1;
+		let release2;
+		const p1 = ctx.batch(async () => {
+			ctx.publish('p1-before', 'e', 1);
+			await new Promise((r) => { release1 = r; });
+			ctx.publish('p1-after', 'e', 2);
+			throw new Error('p1-fail');
+		});
+		const p2 = ctx.batch(async () => {
+			ctx.publish('p2-before', 'e', 1);
+			await new Promise((r) => { release2 = r; });
+			ctx.publish('p2-after', 'e', 2);
+			return 'p2-ok';
+		});
+		// p2 resolves BEFORE p1 rejects; p2's publishes must commit immediately and NOT be swallowed or dropped by p1.
+		release2();
+		expect(await p2).toBe('p2-ok');
+		await Promise.resolve();
+		expect(platform.published.map((p) => p.topic)).toEqual(['p2-before', 'p2-after']);
+
+		release1();
+		await expect(p1).rejects.toThrow('p1-fail');
+		await Promise.resolve();
+		expect(platform.published.map((p) => p.topic)).toEqual(['p2-before', 'p2-after']);
+
+		// True async lexical nesting still folds inner commits into the outer transaction.
+		platform.published.length = 0;
+		await expect(ctx.batch(async () => {
+			ctx.publish('outer-pre', 'e', 1);
+			await Promise.resolve();
+			await ctx.batch(async () => {
+				ctx.publish('inner-pre', 'e', 2);
+				await Promise.resolve();
+				ctx.publish('inner-post', 'e', 3);
+			});
+			ctx.publish('outer-post', 'e', 4);
+			throw new Error('outer-abort');
+		})).rejects.toThrow('outer-abort');
+		await Promise.resolve();
+		expect(platform.published).toEqual([]);
+
+		// Same sibling isolation holds on createTestContext().batch(fn).
+		const testPublished = [];
+		const tctx = createTestContext();
+		tctx.publish = (topic, event, data) => { testPublished.push({ topic, event, data }); return true; };
+		let tRelease1;
+		let tRelease2;
+		const tp1 = tctx.batch(async () => {
+			tctx.publish('tp1-before', 'e', 1);
+			await new Promise((r) => { tRelease1 = r; });
+			tctx.publish('tp1-after', 'e', 2);
+			throw new Error('tp1-fail');
+		});
+		const tp2 = tctx.batch(async () => {
+			tctx.publish('tp2-before', 'e', 1);
+			await new Promise((r) => { tRelease2 = r; });
+			tctx.publish('tp2-after', 'e', 2);
+		});
+		tRelease2();
+		await tp2;
+		expect(testPublished.map((p) => p.topic)).toEqual(['tp2-before', 'tp2-after']);
+		tRelease1();
+		await expect(tp1).rejects.toThrow('tp1-fail');
+		expect(testPublished.map((p) => p.topic)).toEqual(['tp2-before', 'tp2-after']);
+	});
+
+	it('requires an argument on both real and test contexts, even within a collector', () => {
+		const { platform } = makeNativePlatform();
+		for (const ctx of [createTestContext(), _buildCtx(null, null, platform, _getCtxHelpers(platform), null)]) {
+			for (const call of [() => ctx.batch(), () => ctx.batch(undefined), () => ctx.publishBatched()]) {
+				expect(call).toThrow(expect.objectContaining({ code: 'VALIDATION' }));
+				expect(() => ctx.batch(call)).toThrow(expect.objectContaining({ code: 'VALIDATION' }));
+			}
+		}
+	});
+
+	it('createTestContext().batch(fn) mirrors collecting ctx.publishBatched and handles concurrent async collectors', async () => {
 		const calls = [];
 		const ctx = createTestContext({
 			platform: { publishBatched: (msgs, opts) => calls.push({ msgs, opts }) }
 		});
-		expect(ctx.batch()).toBeUndefined();
 		await expect(ctx.batch(async () => {
 			ctx.publishBatched([{ topic: 't', event: 'e', data: 1 }], { compress: true });
 			throw new Error('abort');
@@ -612,16 +785,34 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 		});
 		expect(calls).toEqual([{ msgs: [{ topic: 't', event: 'e', data: 2 }], opts: { compress: true } }]);
 
-		// Parity: strings and array-likes are refused directly and eagerly inside ctx.batch(fn).
-		expect(() => ctx.batch('abc')).toThrow(TypeError);
-		expect(() => ctx.batch({ length: 1, 0: { topic: 't', event: 'e', data: 1 } })).toThrow(TypeError);
-		expect(() => ctx.publishBatched({ length: 1, 0: { topic: 't', event: 'e', data: 1 } })).toThrow(TypeError);
+		// Parity: strings and array-likes are refused directly and eagerly inside ctx.batch(fn) with LiveError(VALIDATION).
+		for (const bad of ['abc', undefined, null, { length: 1, 0: { topic: 't', event: 'e', data: 1 } }]) {
+			expect(() => ctx.batch(bad)).toThrow(LiveError);
+			expect(() => ctx.publishBatched(bad)).toThrow(LiveError);
+		}
 		calls.length = 0;
 		expect(() => ctx.batch(() => {
 			ctx.publishBatched([{ topic: 'retracted', event: 'e', data: 1 }]);
 			ctx.publishBatched({ length: 1, 0: { topic: 't', event: 'e', data: 2 } });
-		})).toThrow(TypeError);
+		})).toThrow(LiveError);
 		expect(calls).toEqual([]);
+
+		// Concurrent overlapping async collectors on createTestContext settle out-of-order without losing batches.
+		let doneA;
+		let doneB;
+		const a = ctx.batch(async () => {
+			ctx.publishBatched([{ topic: 'test-a', event: 'e', data: 1 }]);
+			await new Promise((r) => { doneA = r; });
+		});
+		const b = ctx.batch(async () => {
+			ctx.publishBatched([{ topic: 'test-b', event: 'e', data: 2 }]);
+			await new Promise((r) => { doneB = r; });
+		});
+		doneA();
+		await a;
+		doneB();
+		await b;
+		expect(calls.map((c) => c.msgs[0].topic)).toEqual(['test-a', 'test-b']);
 	});
 
 	it('tenant-scoped ctx.batch(fn) collects and scopes ctx.publishBatched and ctx.batch(list) atomically', async () => {
@@ -701,7 +892,7 @@ describe('TOCTOU immunity, options:null, atomic entry validation, and edge cases
 		expect(jitterReads).toBe(1);
 		expect(platform.published[0].options).toEqual({ jitterMs: 0 });
 
-		// 4. Plain array mutated via push() inside a getter during Pass 1: pushed foreign element never published.
+		// 4. Plain array mutated via push() inside a getter during snapshot: pushed foreign element never published.
 		platform.published.length = 0;
 		const mutArr = [];
 		mutArr.push({
@@ -754,12 +945,17 @@ describe('TOCTOU immunity, options:null, atomic entry validation, and edge cases
 		ctx.publish('prior-queued', 'e', 0);
 		expect(platform.published).toEqual([]);
 
-		expect(() => ctx[method]([{ topic: 'good', event: 'e', data: 1 }, null])).toThrow(TypeError);
-		expect(() => ctx[method]([42])).toThrow(TypeError);
-		expect(() => ctx[method]([{ topic: 123, event: 'e', data: 1 }])).toThrow(TypeError);
-		expect(() => ctx[method]([{ topic: { toString: () => '@t/b/secret' }, event: 'e', data: 1 }])).toThrow(TypeError);
-		// Direct helpers also refuse array-likes.
-		expect(() => helpers[method]({ length: 1, 0: { topic: '@t/b/x', event: 'e', data: 1 } })).toThrow(TypeError);
+		for (const bad of [[{ topic: 'good', event: 'e', data: 1 }, null], [42], [{ topic: 123, event: 'e', data: 1 }], [{ topic: { toString: () => '@t/b/secret' }, event: 'e', data: 1 }]]) {
+			try {
+				ctx[method](bad);
+				expect.unreachable('should have thrown LiveError(VALIDATION)');
+			} catch (err) {
+				expect(err).toBeInstanceOf(LiveError);
+				expect(err.code).toBe('VALIDATION');
+			}
+		}
+		// Direct helpers also refuse array-likes with LiveError(VALIDATION).
+		expect(() => helpers[method]({ length: 1, 0: { topic: '@t/b/x', event: 'e', data: 1 } })).toThrow(LiveError);
 		// Nothing flushed synchronously yet.
 		expect(platform.published).toEqual([]);
 		await Promise.resolve();
@@ -825,6 +1021,51 @@ describe('TOCTOU immunity, options:null, atomic entry validation, and edge cases
 		]);
 		expect(replay.calls.map((c) => c.topic)).toEqual([prefix + 'r1', '@t/acme/' + prefix + 'r2']);
 		expect(platform.published.find((p) => p.topic === coalTopic)?.data).toEqual({ id: 9 });
+	});
+
+	it.each(['batch', 'publishBatched'])('does not reset staleAfterMs or trigger invalidateOn when a batch member is dropped by transform, coalesceBy, or piiRedact (%s)', async (method) => {
+		vi.useFakeTimers();
+		try {
+			const id = ++seq;
+			let staleLoads = 0;
+			let invalLoads = 0;
+			const srcTopic = 'batch-drop-src-' + id;
+			const sumTopic = 'batch-drop-sum-' + id;
+			__register('batch/drop-src-' + id, live.stream(srcTopic, async () => ({ n: ++staleLoads }), {
+				staleAfterMs: 100,
+				transform: (d) => { if (d.badTransform) throw new Error('bad transform'); return d; },
+				coalesceBy: (d) => { if (d.badCoalesce) throw new Error('bad coalesce'); return d.k; },
+				piiRedact: (d) => { if (d.secret) throw new Error('bad redact'); return d; },
+				onError: () => {}
+			}));
+			__register('batch/drop-sum-' + id, live.stream(sumTopic, async () => ({ n: ++invalLoads }), {
+				invalidateOn: srcTopic
+			}));
+			const { platform } = makeNativePlatform();
+			const ws = mockWs({ id: 'u1' });
+			handleRpc(ws, toArrayBuffer({ rpc: 'batch/drop-src-' + id, id: 's1', args: [], stream: true }), platform);
+			handleRpc(ws, toArrayBuffer({ rpc: 'batch/drop-sum-' + id, id: 's2', args: [], stream: true }), platform);
+			await vi.advanceTimersByTimeAsync(10);
+			expect(staleLoads).toBe(1);
+			expect(invalLoads).toBe(1);
+
+			const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+			// Advance 60ms, publish only dropped entries -> timer must NOT reset and invalidateOn must NOT fire.
+			await vi.advanceTimersByTimeAsync(60);
+			ctx[method]([
+				{ topic: srcTopic, event: 'updated', data: { badCoalesce: true } },
+				{ topic: srcTopic, event: 'updated', data: { k: 'a', badTransform: true } },
+				{ topic: srcTopic, event: 'updated', data: { k: 'b', secret: 'boom' } }
+			]);
+			await vi.advanceTimersByTimeAsync(45);
+			// Total elapsed 105ms > 100ms staleAfterMs -> stale reload fired once (was NOT reset by dropped members!).
+			expect(staleLoads).toBe(2);
+			// invalidateOn never fired for the dropped members.
+			expect(invalLoads).toBe(1);
+			close(ws, { platform });
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

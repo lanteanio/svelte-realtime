@@ -624,4 +624,48 @@ describe('aggregate reset generations', () => {
 	it('refuses changing the store after aggregate use', () => {
 		const env = setup(); env.add(); expect(() => realtime({ aggregateGenerationStore: memoryStore() })).toThrow(/before.*register/i);
 	});
+
+	it('names cluster signals and reset aggregate topics, emits aggregate.generation.store-required once, and does not mask missing privacySecret on lazy drain', async () => {
+		vi.resetModules();
+		const mod = await import('../src/server.js');
+		const { _queueLazy, _resolveAllLazy } = await import('../src/server/lazy.js');
+		const { setOperationalEventSink } = await import('../src/shared/diagnostic.js');
+		const events = [];
+		const restore = setOperationalEventSink((record) => { events.push(record); });
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const agg = mod.live.aggregate(
+				'orders',
+				{ count: { init: () => 0, reduce: (n) => n + 1 } },
+				{ topic: 'orders:totals', forget: 'reset', privacy: { strategy: 'perturb', epsilon: 1, sensitivity: 1 } }
+			);
+			mod.setBus({ wrap: (p) => p });
+			_queueLazy({ type: 'aggregate', path: 'orders/totals', loader: async () => agg });
+			await _resolveAllLazy();
+
+			// Both aggregateGenerationStore AND privacySecret configuration errors are reported independently.
+			const failures = events.filter(e => e.event === 'lazy.configuration.failed');
+			expect(failures.map(e => e.message)).toEqual([
+				expect.stringContaining('REALTIME-ERR-AGGREGATE-GENERATION-STORE'),
+				expect.stringContaining('privacySecret')
+			]);
+			expect(JSON.stringify(events)).not.toContain('orders:totals');
+			expect(errSpy).not.toHaveBeenCalled();
+
+			// Operational event emitted once per process with signal and aggregate attributes.
+			const genEvents = events.filter((e) => e.event === 'aggregate.generation.store-required');
+			expect(genEvents).toHaveLength(1);
+			expect(genEvents[0].attributes.signals).toContain('bus');
+			expect(genEvents[0].attributes.aggregateCount).toBe(1);
+
+			// Subsequent load refusal keeps reporting the error without duplicating the operational event.
+			await expect(agg()).rejects.toThrow(/bus.*orders:totals/);
+			expect(events.filter((e) => e.event === 'aggregate.generation.store-required')).toHaveLength(1);
+		} finally {
+			restore();
+			errSpy.mockRestore();
+			mod._resetAggregates();
+			mod.setBus(null);
+		}
+	});
 });

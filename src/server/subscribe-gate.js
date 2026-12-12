@@ -72,8 +72,10 @@ function _capturePendingAdapterSubscribe(ws, topic) {
 	let ud;
 	try { ud = ws.getUserData?.(); } catch { return null; }
 	if (!(ud?.[WS_SUBSCRIPTIONS] instanceof Set)) return null;
-	const entry = ud[WS_PENDING_SUBSCRIBES]?.get(topic);
-	if (!entry || entry.granted === true) return null;
+	const pending = ud[WS_PENDING_SUBSCRIBES];
+	if (!(pending instanceof Map)) return null;
+	const entry = pending.get(topic);
+	if (!entry || typeof entry !== 'object' || typeof entry.epoch !== 'number' || typeof entry.inflight !== 'number' || entry.granted === true) return null;
 	return { entry, epoch: entry.epoch };
 }
 
@@ -395,7 +397,13 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		if (appSubscribeBatch) {
 			const raw = appSubscribeBatch(ws, [scoped.logical], gateCtx(ctx, scoped.tenantId, { wireTopics: [topic] }));
 			const result = raw && typeof raw.then === 'function' ? await raw : raw;
-			const value = result && typeof result === 'object' ? result[scoped.logical] : undefined;
+			const value = result && typeof result === 'object'
+				? (Object.prototype.hasOwnProperty.call(result, topic)
+					? result[topic]
+					: Object.prototype.hasOwnProperty.call(result, scoped.logical)
+						? result[scoped.logical]
+						: undefined)
+				: undefined;
 			if (value === false || typeof value === 'string') return value;
 			_markGuarded(ws, topic, captured);
 			return undefined;
@@ -445,8 +453,13 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		/** @type {number[]} */
 		const allowed = [];
 		for (let i = 0; i < logicals.length; i++) {
-			const value = answer[logicals[i]];
-			if (value === false || typeof value === 'string') result[wires[i]] = value;
+			const wire = wires[i];
+			const value = Object.prototype.hasOwnProperty.call(answer, wire)
+				? answer[wire]
+				: Object.prototype.hasOwnProperty.call(answer, logicals[i])
+					? answer[logicals[i]]
+					: undefined;
+			if (value === false || typeof value === 'string') result[wire] = value;
 			else allowed.push(i);
 		}
 		for (let i = 0; i < allowed.length; i++) {
