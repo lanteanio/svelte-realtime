@@ -282,6 +282,37 @@ describe.skipIf(!NATIVE)('delivery authorization on the adapter policy (requires
 		expect(has(victim, 'replayed-after')).toBe(false);
 	});
 
+	it.each(['push', 'notify'])('decides live.%s by target topic even after a pending decision', async (method) => {
+		const gate = Promise.withResolvers();
+		const { connect } = await start((ctx, delivery) => {
+			if (delivery.kind === 'message' && delivery.data?.id === 'held') return gate.promise;
+			const allowed = policy(ctx, delivery);
+			return allowed && (delivery.kind !== 'request' || delivery.topic === 'scans:open');
+		});
+		grant('scanner', 'open');
+		grant('scanner', 'closed');
+		const client = await connect('scanner');
+		await subscribe(client, 'open');
+		await subscribe(client, 'closed');
+		client.ws.addEventListener('message', ({ data }) => {
+			const frame = JSON.parse(data);
+			if (frame.type === 'request') client.ws.send(JSON.stringify({ type: 'reply', ref: frame.ref, data: 'ok' }));
+		});
+		const send = (topic) => api.live[method]({ topic }, 'confirm', { step: topic });
+		const requests = () => seen.filter((d) => d.kind === 'request');
+		server.platform.publish('scans:open', 'created', { id: 'held' });
+		const pending = send('scans:open');
+		expect(requests()).toHaveLength(0);
+		gate.resolve(true);
+		await vi.waitFor(() => expect(client.frames.some((f) => f.type === 'request' && f.data.step === 'scans:open')).toBe(true));
+		if (method === 'push') expect(await pending).toMatchObject({ replies: ['ok'], delivered: 1 });
+		const refused = send('scans:closed');
+		await vi.waitFor(() => expect(client.closeCode).toBe(REFUSED));
+		if (method === 'push') expect(await refused).toMatchObject({ count: 1, delivered: 0 });
+		expect(client.frames.filter((f) => f.type === 'request')).toHaveLength(1);
+		expect(requests().map(({ topic, event }) => [topic, event])).toEqual([['scans:open', 'confirm'], ['scans:closed', 'confirm']]);
+	});
+
 	it('decides server requests without a topic and refuses them after revocation', async () => {
 		const { connect, sockets } = await start();
 		grant('victim', 'e4');

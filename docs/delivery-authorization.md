@@ -7,8 +7,8 @@ is demoted, an assignment is removed, a session is revoked), configure
 message to every recipient (RPC, upload and protocol responses excepted, see
 below) and can stop delivery to a connection that lost access.
 
-This option requires svelte-adapter-uws 0.6.0-next.97 or newer, which provides
-`platform.authorizeDelivery`. With an older adapter, the `init` hook throws and
+This option requires an adapter with `platform.authorizeDelivery`.
+When the capability is missing, the `init` hook throws and
 the server does not start, so a version mismatch cannot silently drop the
 check. Export `init`, or at least `open`, from the same `realtime()` call:
 without `init` the policy is installed by the first connection's `open` hook.
@@ -68,8 +68,8 @@ per-request view) and a frozen descriptor:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `message` (publishes and sends), `replay` (replayed frames and a stream's replay response), `snapshot` (a stream's initial data inside its RPC response), `request` (`platform.request`). Branch on it first. |
-| `topic` | Wire topic, including any tenant prefix. Replay is shown under the topic it replays. Adapter next.97 supplies `null` for requests, including those delivered to topic subscribers. |
+| `kind` | `message` (publishes and sends), `replay` (replayed frames and a stream's replay response), `snapshot` (a stream's initial data inside its RPC response), `request` (`platform.request` or `platform.requestTopic`). Branch on it first. |
+| `topic` | Wire topic, including any tenant prefix. Replay is shown under the topic it replays. Topic requests retain their logical target. Direct socket requests have `topic: null`. |
 | `event` | Event name, or `null` for a binary frame, a snapshot, or an envelope that names none. |
 | `data` | The parsed payload; `undefined` for a binary frame. A replayed frame carries the replay envelope (`{ seq, event, data }` for `msg`, `null` or `{ truncated: true }` for `end`, plus `reqId` when the client asked with one); a replay response carries the array of missed events. |
 | `binary` | Whether the frame is binary. |
@@ -79,12 +79,12 @@ Dynamic derived output topics are opaque hashes: identify their resource by
 `rpc` and `args` instead of parsing the topic. A topic the connection joined
 outside a stream RPC (a raw adapter subscription, signals, and channels a room
 or plugin joins itself, such as presence) has `rpc: null`; authorize it by its
-exact topic. With adapter next.97, `live.push({ topic })` and
+exact topic. Both `live.push({ topic })` and
 `live.notify({ topic })` address subscribers through `platform.requestTopic`.
-The adapter passes each delivery to the policy as `kind: 'request'` with
-`topic: null`, the same descriptor as a direct socket request. A policy that
-depends on the topic should refuse those requests unless an application-owned
-rule can authorize the recipient independently using `event` and `data`.
+The policy sees `kind: 'request'` and the target topic for each subscriber,
+even when the request waits behind an earlier decision. Check the recipient's
+current access to that topic. For a direct socket request (`topic: null`),
+use a separate rule that can authorize the recipient using `event` and `data`.
 Deny whatever the policy does not recognize.
 
 RPC results, upload responses and protocol frames are not shown to the
