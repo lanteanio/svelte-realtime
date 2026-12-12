@@ -50,8 +50,16 @@ export function installedCut(directory, name = adapter) {
 // An archive can be pruned while the root installation remains in use.
 // Compare both trees, including extra files that could affect resolution.
 // Installed dependencies may be hoisted differently in each app.
-function samePackage(left, right) {
-	const entries = dir => readdirSync(dir).filter(name => name !== 'node_modules');
+function samePackage(left, right, packageRoot = true) {
+	if (packageRoot) {
+		const pkg = read(join(left, 'package.json'));
+		for (const name of pkg.bundleDependencies ?? pkg.bundledDependencies ?? []) {
+			const a = join(left, 'node_modules', name);
+			const b = join(right, 'node_modules', name);
+			if (!existsSync(a) || !existsSync(b) || !samePackage(a, b, false)) return false;
+		}
+	}
+	const entries = dir => readdirSync(dir).filter(name => !packageRoot || name !== 'node_modules');
 	const files = entries(left);
 	const other = new Set(entries(right));
 	return files.length === other.size && files.every(name => {
@@ -59,7 +67,7 @@ function samePackage(left, right) {
 		const a = join(left, name);
 		const b = join(right, name);
 		return statSync(a).isDirectory()
-			? statSync(b).isDirectory() && samePackage(a, b)
+			? statSync(b).isDirectory() && samePackage(a, b, false)
 			: statSync(b).isFile() && readFileSync(a).equals(readFileSync(b));
 	});
 }

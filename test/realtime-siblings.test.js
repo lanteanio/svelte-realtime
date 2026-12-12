@@ -93,6 +93,20 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 		expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
 		writeFileSync(join(dir, 'node_modules', adapter, 'index.js'), 'new');
 		expect(matrixAdapter(root, dir)).toContain('no verified cut');
+		// npm hoists ordinary dependencies, but bundled files belong to
+		// the package and can change without an adapter version change.
+		for (const app of [root, dir]) {
+			const pkg = join(app, 'node_modules', adapter);
+			json(join(pkg, 'package.json'), { name: adapter, version, bundleDependencies: ['native'] });
+			const native = join(pkg, 'node_modules', 'native');
+			mkdirSync(native, { recursive: true });
+			writeFileSync(join(native, 'index.js'), 'new');
+		}
+		expect(matrixAdapter(root, dir)).toContain('no verified cut');
+		const binding = join(dir, 'node_modules', adapter, 'node_modules', 'native', 'index.js');
+		writeFileSync(binding, 'old');
+		expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
+		writeFileSync(binding, 'new');
 		writeFileSync(join(dir, 'node_modules', adapter, 'extra.js'), 'old');
 		expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
 	} finally {
