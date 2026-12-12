@@ -11,6 +11,21 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ## [Unreleased]
 
+<!-- consumer-release-summary:start -->
+### Consumer summary
+
+- **Fixed: lockfile diagnostics.** Contributors who run the test suite with silent npm output now see which dependencies are missing from a stale lockfile, so they can identify the affected package and regenerate its lock without repeating the check at a different log level.
+  - **Affects:** Local and automated checks that run npm with `--silent`.
+  - **Action:** Use the reported package path and install flags when updating a stale lock.
+  - **Requires:** No configuration changes.
+  - **Compatibility:** The same mismatched locks fail validation.
+  - **Detail:** [Lockfile diagnostics](#fixed).
+<!-- consumer-release-summary:end -->
+
+### Fixed
+
+- The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
+
 ## [0.6.0-next.93] - 2026-12-11
 
 <!-- consumer-release-summary:start -->

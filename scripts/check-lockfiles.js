@@ -95,7 +95,7 @@ export function npmCli(env = process.env) {
  * incomplete, which is the same failure.
  */
 export function checkLockSync(directory, flags = [], { npm = npmCli(), run = spawnSync, label = directory } = {}) {
-	const args = [npm, 'ci', '--dry-run', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', directory, ...flags];
+	const args = [npm, 'ci', '--dry-run', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error', '--prefix', directory, ...flags];
 	const result = run(process.execPath, args, { cwd: directory, encoding: 'utf8', windowsHide: true, env: process.env });
 	if (result.error) throw result.error;
 	if (result.status !== 0) {

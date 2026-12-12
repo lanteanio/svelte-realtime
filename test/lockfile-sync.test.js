@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,8 +56,13 @@ describe('committed lockfile sync guard', () => {
 			expect(() => checkLockSync(app, [], { npm })).not.toThrow();
 
 			writeLock(app, '--install-links');
-			expect(() => checkLockSync(app, ['--install-links'], { npm })).not.toThrow();
-			expect(() => checkLockSync(app, [], { npm, label: 'app' })).toThrow(/app\/package-lock\.json is out of sync[\s\S]*Missing: local-dep@1\.0\.0 from lock file/);
+			vi.stubEnv('npm_config_loglevel', 'silent');
+			try {
+				expect(() => checkLockSync(app, ['--install-links'], { npm })).not.toThrow();
+				expect(() => checkLockSync(app, [], { npm, label: 'app' })).toThrow(/app\/package-lock\.json is out of sync[\s\S]*Missing: local-dep@1\.0\.0 from lock file/);
+			} finally {
+				vi.unstubAllEnvs();
+			}
 
 			const local = join(directory, 'local', 'package.json');
 			writeFileSync(local, JSON.stringify({ name: 'local-dep', version: '1.0.1' }));
