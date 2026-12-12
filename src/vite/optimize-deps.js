@@ -7,8 +7,10 @@ import { _generateClientStubs } from './codegen-client.js';
 import { _runeSubpathError } from './svelte-version.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 
-export const CLIENT_DEP = 'svelte-realtime/client';
-export const DEVTOOLS_DEPS = [CLIENT_DEP, 'svelte-realtime/devtools'];
+const CLIENT_DEP = 'svelte-realtime/client';
+// Kit scans routes and can miss the shared hooks file until hydration.
+export const CLIENT_DEPS = [CLIENT_DEP, 'svelte-realtime/hooks'];
+export const DEVTOOLS_DEPS = [...CLIENT_DEPS, 'svelte-realtime/devtools'];
 /**
  * The svelte-adapter-uws entry points the realtime client modules import.
  * An optimized realtime client bundles them; a realtime served from source
@@ -240,7 +242,7 @@ function excluded(exclude, id) {
  * before that load instead of optimizing again and reloading every open page.
  *
  * An installed svelte-realtime gets the realtime entry points that only
- * generated modules import: Vite's dependency scan skips virtual modules.
+ * generated modules or shared hooks import. Vite can skip both during discovery.
  * A svelte-realtime that Vite serves from source (linked outside
  * node_modules) stays served from source: an optimized client next to source
  * modules that import `./client.js` directly would run two client instances.

@@ -7,7 +7,8 @@ import realtime from '../src/vite.js';
 import { ADAPTER_CLIENT_DEPS } from '../src/vite/optimize-deps.js';
 
 const CLIENT = 'svelte-realtime/client';
-const DEPS = [CLIENT, 'svelte-realtime/devtools'];
+const HOOKS = 'svelte-realtime/hooks';
+const DEPS = [CLIENT, HOOKS, 'svelte-realtime/devtools'];
 const ADAPTER = ['svelte-adapter-uws/client', 'svelte-adapter-uws/plugins/smooth/random'];
 const SMOOTH_CHANNEL = 'svelte-adapter-uws/plugins/smooth/client';
 const CRDT_CHANNEL = 'svelte-adapter-uws/plugins/crdt/channel';
@@ -81,14 +82,14 @@ describe('dependency optimization for generated modules', () => {
 		expect(resolveWith()).toEqual(DEPS);
 	});
 
-	it('optimizes the client entry point with devtools disabled', () => {
+	it('optimizes the client and shared hooks with devtools disabled', () => {
 		installed();
-		expect(resolveWith({ devtools: false })).toEqual([CLIENT]);
+		expect(resolveWith({ devtools: false })).toEqual([CLIENT, HOOKS]);
 	});
 
 	it('keeps the entries already listed and adds none twice', () => {
 		installed();
-		expect(resolveWith({}, { include: ['other', CLIENT] })).toEqual(['other', CLIENT, 'svelte-realtime/devtools']);
+		expect(resolveWith({}, { include: ['other', CLIENT, HOOKS] })).toEqual(['other', CLIENT, HOOKS, 'svelte-realtime/devtools']);
 	});
 
 	it('adds nothing to a build or a preview', () => {
@@ -432,7 +433,8 @@ describe('dependency optimization for generated modules', () => {
 		plugin.configResolved({ root: appRoot, build: {}, command: 'serve' });
 		const code = plugin.load('\0live-devtools', {});
 		const specifiers = [...code.matchAll(/\b(?:from|import)\s*\(?\s*(['"])([^'"]+)\1/g)].map(m => m[2]);
-		expect([...new Set(specifiers)].sort()).toEqual(DEPS);
+		expect(DEPS).toEqual(expect.arrayContaining(specifiers));
+		expect(specifiers).toContain(CLIENT);
 	});
 
 	it('adds nothing when the client entry point does not resolve', () => {
@@ -445,7 +447,9 @@ describe('dependency optimization for generated modules', () => {
 	it('keeps entry points the user excluded out of the list', () => {
 		installed();
 		expect(resolveWith({}, { exclude: ['svelte-realtime'] })).toEqual([]);
-		expect(resolveWith({}, { exclude: [CLIENT] })).toEqual(['svelte-realtime/devtools']);
+		expect(resolveWith({}, { exclude: [CLIENT] })).toEqual([HOOKS, 'svelte-realtime/devtools']);
+		expect(resolveWith({}, { exclude: [HOOKS] })).toEqual([CLIENT, 'svelte-realtime/devtools']);
+		expect(resolveWith({ devtools: false }, { exclude: [HOOKS] })).toEqual([CLIENT]);
 	});
 
 	it('adds nothing when dependency discovery is off in the resolved config', () => {

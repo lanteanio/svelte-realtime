@@ -12,7 +12,7 @@ import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModu
 import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
 import { _injectDevtools } from './devtools-inject.js';
 import { _createRegistryQueue } from './registry-queue.js';
-import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEP, DEVTOOLS_DEPS } from './optimize-deps.js';
+import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEPS, DEVTOOLS_DEPS } from './optimize-deps.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
 import { _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
@@ -321,7 +321,7 @@ export default function svelteRealtime(options) {
 			// first navigation. Runs before the caches below are cleared, so
 			// generating the client modules here leaves no warning recorded.
 			if (isDev && !config.isPreview && config.optimizeDeps) {
-				_includeGeneratedDeps(config.root, config.optimizeDeps, !!config.resolve?.preserveSymlinks, devtools ? DEVTOOLS_DEPS : [CLIENT_DEP],
+				_includeGeneratedDeps(config.root, config.optimizeDeps, !!config.resolve?.preserveSymlinks, devtools ? DEVTOOLS_DEPS : CLIENT_DEPS,
 					() => _generatedClientImports(liveDir, dir, reconcileIntervalMs, svelteVersion));
 			}
 			_fileCache.clear();
