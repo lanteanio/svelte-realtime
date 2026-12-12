@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- The testing reference now documents `TestClient.userData` and the `svelte-realtime/testing/client` import. The existing no-op `TestEnv.tick()` is deprecated. Use your test runner's fake timers.
 - `realtime({ bus })` now starts the cluster subscriber during initialization and stops it after the shutdown drain. Return or await `init(ctx)` in custom hooks. A failed activation rejects startup. Manual `setBus` users still manage activation and teardown.
 - Shutdown, lazy registration, document persistence, scheduling, dynamic source and smooth callback failures now reach the operational event sink with private references. Existing error callbacks still run.
 - `live.breaker` counts a stalled RPC once at its server deadline, even when the handler ignores `ctx.abortSignal`. A late result cannot reset the breaker or record another failure.

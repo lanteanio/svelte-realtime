@@ -4604,7 +4604,7 @@ const v1Messages = subscribeAt(messages('room-1'), { schemaVersion: 1 });
 
 **Faithful production semantics.** Migration is applied ONCE on the initial subscribe response, just as in production. Subsequent live publishes arrive as raw current-version events and merge into the migrated base, exactly as a real reconnected stale client would experience - the panel shows the migrated initial state, then forward-merges new events at the server's current shape.
 
-**Why this lives in `/test-client` and not the main client surface.** A public client-side API for "pin my schema version" would let production code chain through migrations on every fetch, which is wasteful and confusing. Schema migration is fundamentally about long-disconnected clients catching up, not opt-in version pinning. The `/test-client` import path makes the test/demo intent loud at every call site.
+Use `svelte-realtime/testing/client` to simulate an older client catching up after a long disconnect. Production clients negotiate their schema version automatically.
 
 ---
 
@@ -5347,11 +5347,13 @@ describe('chat module', () => {
 | `connect(userData)` | Create a fake connected client |
 | `cleanup()` | Clear all state (call in `afterEach`) |
 | `platform` | The mock platform object |
+| `tick(ms?)` | Deprecated no-op. In Vitest, call `vi.useFakeTimers()` before setup and `vi.advanceTimersByTime(ms)` to advance the clock. |
 
 **TestClient API:**
 
-| Method | Description |
+| Member | Description |
 |---|---|
+| `userData` | This socket's copy of the data passed to `connect()`. Change its fields to simulate an identity change on the same connection. |
 | `call(path, ...args)` | Call a `live()` function |
 | `subscribe(path, ...args)` | Subscribe to a `live.stream()` |
 | `binary(path, buffer, ...args)` | Call a `live.binary()` function |

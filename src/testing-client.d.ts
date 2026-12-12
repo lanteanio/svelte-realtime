@@ -27,12 +27,9 @@ import type { CurrentReadable } from './client.js';
  * publishes arrive as raw v2 events and merge into the migrated v1
  * base just as a real reconnected v1 client would experience.
  *
- * **Why this lives in `/test-client` and not the main client surface:**
- * a public client-side API for "pin my schema version" would let
- * production code chain through migrations on every fetch, which is
- * wasteful and confusing. Schema migration is fundamentally about
- * long-disconnected clients catching up, not opt-in version pinning.
- * The `/test-client` import path makes the test/demo intent loud.
+ * Use `svelte-realtime/testing/client` to simulate an older client catching
+ * up after a long disconnect. Production clients negotiate their schema
+ * version automatically.
  *
  * @example
  * ```svelte

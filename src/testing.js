@@ -1174,11 +1174,11 @@ export function createTestEnv(options) {
 	}
 
 	/**
-	 * Advance fake cron timers (not implemented - cron uses real timers).
+	 * @deprecated This method does nothing. Use your test runner's fake timers.
 	 * @param {number} [_ms]
 	 */
 	function tick(_ms) {
-		// Cron uses real setInterval; for testing, users should use vi.advanceTimersByTime()
+		// Retained for callers of the original testing API.
 	}
 
 	function cleanup() {

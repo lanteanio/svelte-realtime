@@ -143,7 +143,8 @@ export interface TestEnv {
 	connect(userData?: RegisteredUser | null): TestClient;
 
 	/**
-	 * Advance fake timers (cron uses real timers; use vi.advanceTimersByTime instead).
+	 * @deprecated This method does nothing. Install fake timers with vi.useFakeTimers()
+	 * before creating the environment, then call vi.advanceTimersByTime(ms).
 	 */
 	tick(ms?: number): void;
 

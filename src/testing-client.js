@@ -32,12 +32,9 @@ import { _createStreamAtSchemaVersion } from './client/stream.js';
  * panel shows the migrated initial state, then forward-merges new
  * events at the server's current shape.
  *
- * **Why this lives in `/test-client` and not the main client surface:**
- * a public client-side API for "pin my schema version" would let
- * production code chain through migrations on every fetch, which is
- * wasteful and confusing. Schema migration is fundamentally about
- * long-disconnected clients catching up, not opt-in version pinning.
- * The `/test-client` import path makes the test/demo intent loud.
+ * Use `svelte-realtime/testing/client` to simulate an older client catching
+ * up after a long disconnect. Production clients negotiate their schema
+ * version automatically.
  *
  * @example
  * ```svelte
