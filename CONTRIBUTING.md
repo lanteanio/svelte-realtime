@@ -362,7 +362,13 @@ asset changes so a remote update cannot silently change a released README.
 
 ## Editing documentation
 
-Keep the README quick start and topic index useful for newcomers. Update the
-[package exports](docs/package-exports.md) when adding public import paths.
-The documentation site lives in the separate `svelte-realtime-docs` repository.
-Run `npm run verify:docs` to check links, compatibility and runnable examples.
+This repository owns the npm README, package guides and
+[public import paths](docs/package-exports.md). Keep the quick start and
+first-run instructions consistent with the CLI. Run `npm run verify:docs`
+to check links, compatibility and runnable examples.
+
+The [svelte-realtime-docs repository](https://github.com/lanteanio/svelte-realtime-docs)
+owns the website. Its guides and tutorials live under `src/routes`. Package
+edits do not update those pages automatically. When a shared example or
+installation step changes, tell the site maintainer which page and package
+version it affects. Include the tested command and its expected result.
