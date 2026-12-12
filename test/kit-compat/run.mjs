@@ -113,11 +113,15 @@ async function probeInstance() {
 		return await answer;
 	} finally { probe.terminate(); }
 }
+// A cold HTTP route after a reload may compile on the first read.
+function readHttpState() {
+	return fetch(origin + '/state', { signal: AbortSignal.timeout(15000) });
+}
 async function sharedStateFailure(message, cause) {
 	let split = false;
 	let detail;
 	try {
-		const response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+		const response = await readHttpState();
 		const http = (await response.json()).instance;
 		const ws = await probeInstance();
 		split = typeof http === 'string' && typeof ws === 'string' && http !== ws;
@@ -207,10 +211,10 @@ async function connectSocket(origin, { probe = false } = {}) {
 }
 
 let requestId = 0;
-function rpc(name, args = [], stream = false) {
+function rpc(name, args = [], stream = false, timeoutMs = 10000) {
 	const id = 'compat-' + (++requestId);
 	return new Promise((resolve, reject) => {
-		const timer = setTimeout(() => finish(new Error('RPC timed out: ' + name)), 10000);
+		const timer = setTimeout(() => finish(new Error('RPC timed out: ' + name)), timeoutMs);
 		function finish(error, value) {
 			clearTimeout(timer);
 			socket.off('message', message);
@@ -240,7 +244,9 @@ async function freshRpc(name, accepts, args = []) {
 	while (Date.now() < deadline) {
 		try {
 			await connectSocket(origin);
-			result = await rpc(name, args);
+			// Sockets opened while hooks are absent can remain silent even
+			// after the next generation starts accepting new connections.
+			result = name === 'connection' ? await rpc(name, args, false, 2500) : await rpc(name, args);
 			if (accepts(result)) return result;
 		} catch (error) { lastError = error; }
 		await pause(200);
@@ -587,7 +593,7 @@ async function runFixture() {
 		for (const page of pages) await expect(page.getByTestId('counter')).toHaveText('2');
 	});
 	await check('HTTP and WebSocket share state', async () => {
-		const response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+		const response = await readHttpState();
 		assert.equal(response.status, 200);
 		await sameState((await response.json()).count, 2, 'HTTP reads another count');
 	});
@@ -651,7 +657,7 @@ async function runFixture() {
 		await check('live stores after HMR', async () => {
 			// A full SSR graph reload may recreate module-scoped state. All
 			// reconnected stores must agree with the actual server baseline.
-			const response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+			const response = await readHttpState();
 			assert.equal(response.status, 200);
 			const baseline = (await response.json()).count;
 			assert.equal(typeof baseline, 'number');
@@ -662,7 +668,7 @@ async function runFixture() {
 			const count = await pages[0].evaluate(() => window.compat.increment(3));
 			await sameState(count, baseline + 3, 'the RPC count differs from the HTTP count');
 			for (const page of pages) await expect(page.getByTestId('counter')).toHaveText(String(count));
-			const after = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+			const after = await readHttpState();
 			assert.equal(after.status, 200);
 			await sameState((await after.json()).count, count, 'HTTP reads another count');
 		});
@@ -684,7 +690,7 @@ async function runFixture() {
 			const deadline = Date.now() + 15000;
 			let response;
 			while (Date.now() < deadline) {
-				response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+				response = await readHttpState();
 				if (response.headers.get('x-route-version') === 'updated') break;
 				await response.arrayBuffer();
 				await pause(100);
@@ -697,7 +703,7 @@ async function runFixture() {
 			const echoed = await rpc('echo', ['route-reload']);
 			assert.equal(echoed.ok, true, RELOAD + ': ' + JSON.stringify(echoed));
 			assert.deepEqual(echoed.data, { value: 'route-reload', token: 'fixture-secret', label: 'updated' }, RELOAD + ': ' + JSON.stringify(echoed));
-			const baselineResponse = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+			const baselineResponse = await readHttpState();
 			assert.equal(baselineResponse.status, 200);
 			const baseline = (await baselineResponse.json()).count;
 			assert.equal(typeof baseline, 'number');
@@ -708,7 +714,7 @@ async function runFixture() {
 			const count = await pages[0].evaluate(() => window.compat.increment(5));
 			await sameState(count, baseline + 5, 'the RPC count differs from the HTTP count');
 			for (const page of pages) await expect(page.getByTestId('counter')).toHaveText(String(count));
-			const after = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+			const after = await readHttpState();
 			assert.equal(after.status, 200);
 			await sameState((await after.json()).count, count, 'HTTP reads another count');
 		});
@@ -741,7 +747,7 @@ async function runFixture() {
 		}
 		async function sharedStores(changedAt) {
 			await settledPages(changedAt);
-			const response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+			const response = await readHttpState();
 			assert.equal(response.status, 200);
 			const baseline = (await response.json()).count;
 			assert.equal(typeof baseline, 'number');
@@ -749,7 +755,7 @@ async function runFixture() {
 			const count = await pages[0].evaluate(() => window.compat.increment(1));
 			await sameState(count, baseline + 1, 'the RPC count differs from the HTTP count');
 			for (const page of pages) await expect(page.getByTestId('counter')).toHaveText(String(count));
-			const after = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+			const after = await readHttpState();
 			assert.equal(after.status, 200);
 			await sameState((await after.json()).count, count, 'HTTP reads another count');
 			return count;
@@ -950,7 +956,7 @@ async function runFixture() {
 		});
 		if (viteMajor === '5') await check('Vite 5 invalidates shared state after resolving a live handler', async () => {
 			async function httpInstance() {
-				const response = await fetch(origin + '/state', { signal: AbortSignal.timeout(5000) });
+				const response = await readHttpState();
 				assert.equal(response.status, 200);
 				return (await response.json()).instance;
 			}

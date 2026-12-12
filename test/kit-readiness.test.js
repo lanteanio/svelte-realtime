@@ -87,6 +87,23 @@ describe('Kit fixture readiness ownership', () => {
 			} finally { await server.close(); }
 		});
 	});
+	it('lets the first readiness request finish during a cold route compile', async () => {
+		await pendingChild(async child => {
+			const token = randomUUID();
+			let requests = 0;
+			const server = createHttpServer((req, res) => {
+				requests++;
+				setTimeout(() => res.end(JSON.stringify({ pid: child.pid, token })), 1200);
+			});
+			server.listen(0, '127.0.0.1');
+			await once(server, 'listening');
+			try {
+				await waitForFixture({ child, origin: 'http://127.0.0.1:' + server.address().port, token, timeoutMs: 3500 });
+				expect(requests).toBe(1);
+			} finally { await new Promise(resolve => server.close(resolve)); }
+		});
+	});
+
 	it('stops waiting when the spawned child exits', async () => {
 		const child = spawn(process.execPath, ['-e', ''], { windowsHide: true, stdio: 'ignore' });
 		await once(child, 'exit');
