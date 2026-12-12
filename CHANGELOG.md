@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Stable error IDs now include a clickable HTTPS link to the relevant guidance in build logs and RPC errors.
 - Vite reloads keep a replacement hooks module's cleanup separate from the retiring module. With the Realtime plugin and adapter `0.6.0-next.99` or later, failed or superseded hooks release their pending resources at a later drain or server close.
 - Kit 2 builds that select their SSR inputs late now include the live registry so a cold WebSocket RPC finds its handler.
 - Busy streams compact compatible updates while waiting for a subscribe answer. If recovery exhausts three retries, the stream reports `OVERLOADED` and retains its last accepted state.

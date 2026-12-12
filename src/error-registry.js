@@ -13,6 +13,7 @@
  * @property {ReadonlyArray<string>} sources Repository-relative owning source files.
  * @property {string} anchor Documentation anchor.
  * @property {string} help Package-local help route.
+ * @property {string} [link] Direct link to more specific guidance.
  */
 
 export const ALARM_STORE_MIN_EXTENSIONS_VERSION = '0.6.0-next.65';
@@ -275,6 +276,7 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		nextAction: 'Read the store directly with `inbox.current` or `$inbox`. To accept client arguments, declare the topic factory with `ctx` first, for example `(ctx, id) => "feed:" + id`.',
 		sources: Object.freeze(['src/vite/store-calls.js']),
 		anchor: 'realtime-err-store-called',
+		link: 'https://github.com/lanteanio/svelte-realtime/blob/dev/docs/0.6-upgrade.md#topic-factories',
 		help: 'docs/errors.md#realtime-err-store-called'
 	}),
 	Object.freeze({
@@ -344,6 +346,14 @@ export function realtimeErrorCode(id) {
 }
 
 /**
+ * A terminal or RPC client cannot resolve a package-relative path.
+ * @param {RealtimeErrorDefinition} definition
+ */
+export function realtimeErrorLink(definition) {
+	return definition.link ?? 'https://github.com/lanteanio/svelte-realtime/blob/dev/' + definition.help;
+}
+
+/**
  * Build an emitted message from its registry-owned exact prefix.
  * The caller owns any separator at the start of `detail`.
  * @param {string} id
@@ -351,5 +361,5 @@ export function realtimeErrorCode(id) {
  */
 export function realtimeErrorMessage(id, detail = '') {
 	const definition = realtimeErrorDefinition(id);
-	return definition.messagePrefix + detail + ' [' + definition.id + '] See: ' + definition.help;
+	return definition.messagePrefix + detail + ' [' + definition.id + '] See: ' + realtimeErrorLink(definition);
 }

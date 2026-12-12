@@ -96,6 +96,9 @@ describe('runtime error reference', () => {
 		expect(thrown.message.startsWith(definition.messagePrefix)).toBe(true);
 		expect(thrown.message).toContain('[' + definition.id + ']');
 		expect(thrown.message).toContain(definition.help);
+		const link = new URL(thrown.message.split(' See: ').at(-1));
+		expect(link.protocol).toBe('https:');
+		expect(link.hash).toBe('#' + definition.anchor);
 		expect(platform.published).toEqual([]);
 	});
 

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'acorn';
-import { REALTIME_ERROR_IDS, REALTIME_ERROR_REGISTRY } from '../src/error-registry.js';
+import { REALTIME_ERROR_IDS, REALTIME_ERROR_REGISTRY, realtimeErrorLink } from '../src/error-registry.js';
 import { CODE_GUIDANCE, EVENT_GUIDANCE } from './error-guidance.js';
 import { isInformational, scanRuntimeErrors } from './runtime-error-inventory.js';
 
@@ -198,7 +198,8 @@ export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, invento
 		'- Event: ' + code(entry.event),
 		'- Message prefix: ' + code(entry.messagePrefix),
 		...guidanceLines(entry),
-		'- Runtime help: ' + code(entry.help),
+		'- Runtime help: ' + code(realtimeErrorLink(entry)),
+		'- Packaged reference: ' + code(entry.help),
 		'- Runtime sources: ' + entry.sources.map((source) => '[' + code(source) + '](../' + source + ')').join(', ')
 	]);
 	const codeSections = inventory.errors.map((row) => {

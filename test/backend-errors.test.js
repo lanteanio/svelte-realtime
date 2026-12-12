@@ -123,7 +123,7 @@ function assertExactDeploymentFault(record, reason, detail) {
 		severity: 'error',
 		level: 'error',
 		dataClass: 'operational',
-		message: `[svelte-realtime] Required server capability is unavailable. ${detail} [REALTIME-ERR-DEPLOYMENT-CAPABILITY] See: docs/errors.md#realtime-err-deployment-capability`,
+		message: `[svelte-realtime] Required server capability is unavailable. ${detail} [REALTIME-ERR-DEPLOYMENT-CAPABILITY] See: https://github.com/lanteanio/svelte-realtime/blob/dev/docs/errors.md#realtime-err-deployment-capability`,
 		attributes: { reason, errorId: 'REALTIME-ERR-DEPLOYMENT-CAPABILITY' }
 	});
 }
