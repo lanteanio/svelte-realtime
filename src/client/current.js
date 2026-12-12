@@ -50,8 +50,12 @@ export function _sampleCurrent(store) {
 
 // Both exports are absent in Svelte 4. Reflect keeps the optional lookup
 // from becoming an unresolved named import in production builds.
-export const _fromStore = /* @__PURE__ */ Reflect.get(stores, 'fromStore');
-const toStore = /* @__PURE__ */ Reflect.get(stores, 'toStore');
+/** @param {'fromStore' | 'toStore'} name */
+function optionalStore(name) {
+	return name in stores && Reflect.get(stores, name);
+}
+export const _fromStore = /* @__PURE__ */ optionalStore('fromStore');
+const toStore = /* @__PURE__ */ optionalStore('toStore');
 
 // The Vite plugin supplies the client primitives synchronously for Svelte 5.
 // Svelte 4 and SSR must never resolve the client runtime.
