@@ -4875,7 +4875,9 @@ Once `platform.replay` is exposed (typically with `platform.replay = createRepla
 If an opaque factory reads `ctx`, publishers can still recognize an entire namespace. Configure the same policy in every publisher's startup hooks, including workers that never load the stream. This covers messages sent before the first subscription and while every reader is offline.
 
 ```js
-// Import the same functions on both sides of the declaration.
+import { live, realtime } from 'svelte-realtime/server';
+
+// Share the policy between the hooks and the stream declaration.
 const redact = ({ id, title }) => ({ id, title });
 const policy = { replay: true, piiRedact: redact };
 
