@@ -38,6 +38,8 @@ import { createSmoothChannel } from 'svelte-adapter-uws/plugins/smooth/client';
 connect({ url: ${JSON.stringify(adapter.wsUrl)} });
 let remoteCount = 1;
 const channel = createSmoothChannel({
+	// Keep the pending command alive through the panel refresh, even on a busy runner.
+	windowMaxAgeMs: 60000,
 	initial: { x: 0 }, apply: (state, command) => ({ x: state.x + command.dx }),
 	transport: {
 		sendCommand() {},
