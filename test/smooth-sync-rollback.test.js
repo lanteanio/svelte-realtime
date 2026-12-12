@@ -547,7 +547,7 @@ describe('failed smooth sync against the installed adapter', () => {
 		expect(rec.closeMembers.has(closing.native)).toBe(false);
 	});
 
-	it('releases displaced pre-sync tabs when movement returns the cell block to its owner', async () => {
+	it('keeps pre-sync cameras independent from a moving owner and releases them on clear', async () => {
 		const room = live.smooth({
 			topic, tickMs: 16, initial: { x: 1, y: 1 }, apply: (_, cmd) => cmd,
 			interest: { cells: true, radius: 2, cell: 10, position: state => state }
@@ -560,10 +560,16 @@ describe('failed smooth sync against the installed adapter', () => {
 		for (let id = 1; id <= 3; id++) {
 			const tab = await connect();
 			await room.__smoothCenter(ctx(tab), { x: 100, y: 1 });
-			await room.__smoothCenter(ctx(tab), null);
-			expect(rec.cells.bounds.get(you)?.ws).toBe(tab.native);
+			const camera = '__smoothcell:' + topic + '#10,0';
+			expect(tab.native.isSubscribed(camera)).toBe(true);
+			expect(owner.native.isSubscribed(camera)).toBe(false);
+			expect(rec.cells.bounds.get(you)?.ws).toBe(owner.native);
 			await room.__smoothCommand(ctx(owner), [{ id, cmd: { x: id * 10, y: 1 } }]);
-			await until(() => rec.cells.bounds.get(you)?.ws === owner.native);
+			await until(() => rec.authority.get(you)?.state.x === id * 10);
+			expect(tab.native.isSubscribed(camera)).toBe(true);
+			expect(owner.native.isSubscribed('__smoothcell:' + topic + '#' + id + ',0')).toBe(true);
+			await room.__smoothCenter(ctx(tab), null);
+			expect(tab.native.isSubscribed(camera)).toBe(false);
 			expect(rec.closeMembers.has(tab.native)).toBe(false);
 			close(tab.native, { platform: server.platform });
 			expect(rec.closeMembers.size).toBe(1);

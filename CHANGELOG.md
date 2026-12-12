@@ -60,6 +60,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Smooth cell subscriptions now await individual grants, roll back refused placements, and release camera subscriptions independently for each tab on close.
 - Rate limits separate guest and signed-in capacity, reserve space for small tenants, and release socket-specific guest windows on close.
 - Subscription hooks now receive logical document, Smooth room and cell topics after the tenant check. Match `__crdt:board` in your gate or use `ctx.wireTopic` for the previous `__crdt:@t/acme/board` form.
 - Keyed stream snapshots, pages and updates filter reserved object keys in nested rows without modifying the input. Detaching the last subscription during `attach()` rejects waiting calls with `CANCELLED`.

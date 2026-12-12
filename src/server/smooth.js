@@ -568,18 +568,14 @@ export function _purgeSmoothUser(tenantId, identity) {
 		if (rec.interest) count += rec.interest.purgeIdentity(identity);
 		if (rec.cells) {
 			const c = rec.cells;
-			const bounds = c.bounds.get(identity);
-			if (bounds !== undefined) {
-				if (bounds.ws) {
-					_lcRtt.delete(bounds.ws);
-					if (c.wsIdentity.get(bounds.ws) === identity) c.wsIdentity.delete(bounds.ws);
-				}
-				c.bounds.delete(identity);
-				_smoothPruneKey(rec, identity, bounds.ws);
-				count++;
+			const tabs = c.tabs.get(identity);
+			if (tabs) for (const tab of tabs.values()) {
+				_lcRtt.delete(tab.ws);
+				// Count the bounds, subscription map and optional camera separately.
+				count += tab.bounds ? 2 : 1;
+				if (tab.center !== undefined) count++;
+				_releaseCellTab(rec, tab);
 			}
-			if (c.subs.delete(identity)) count++;
-			if (c.centers.delete(identity)) count++;
 			if (c.lastPos.delete(identity)) count++;
 			if (!rec.authority || rec.authority.get(identity) === undefined) {
 				c.unplaced.delete(identity);
@@ -611,6 +607,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 /** Test seam: clear every smooth record, pending sync, and armed tick. */
 export function _resetSmooth() {
 	for (const rec of _smoothTopics.values()) {
+		_clearCellTabs(rec);
 		_smoothDetachSockets(rec);
 		if (rec.timer !== null) clearTimer(rec.timer);
 		if (rec.pendingSync) {
@@ -648,6 +645,7 @@ export function _smoothDropForReload() {
 	for (let i = 0; i < dropped.length; i++) {
 		const rec = dropped[i];
 		rec.rearm = false;
+		_clearCellTabs(rec, true);
 		_smoothDetachSockets(rec);
 		if (rec.timer !== null) { clearTimer(rec.timer); rec.timer = null; }
 		if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
@@ -967,6 +965,8 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					subs: new Map(),
 					bounds: new Map(),
 					wsIdentity: new WeakMap(),
+					tabs: new Map(),
+					tenantScoped: name.startsWith('@t/'),
 					centers: new Map(),
 					// Under centerPolicy 'own-entity' the precedence at every consumption
 					// site flips: a positioned own entity beats a stored center override,
@@ -1569,7 +1569,7 @@ function _smoothUntrack(rec, ws, member) {
 
 function _smoothPruneKey(rec, key, ws) {
 	const member = rec.closeMembers?.get(ws);
-	if (!member || rec.registry.get(key) === ws || rec.authority.get(key)?.ws === ws || rec.cells?.bounds.get(key)?.ws === ws) return;
+	if (!member || rec.registry.get(key) === ws || rec.authority.get(key)?.ws === ws || rec.cells?.tabs.get(key)?.has(ws)) return;
 	member.keys.delete(key);
 	_smoothUntrack(rec, ws, member);
 }
@@ -1577,7 +1577,11 @@ function _smoothPruneKey(rec, key, ws) {
 export function _smoothRegisterSocket(rec, key, ws) {
 	const previous = rec.registry.get(key);
 	rec.registry.set(key, ws);
-	if (rec.cells) rec.cells.wsKey.set(ws, key);
+	if (rec.cells) {
+		rec.cells.wsKey.set(ws, key);
+		// A replacement with no resolvable position may have no block yet.
+		if (previous && previous !== ws) _releaseSpectator(rec, previous, key);
+	}
 	_smoothTrack(rec, ws)?.keys.add(key);
 	if (previous !== ws) _smoothPruneKey(rec, key, previous);
 }
@@ -1657,17 +1661,8 @@ function _smoothRetirePlayer(rec, key) {
 
 // A failed subscription must leave the previous player's queue, view and
 // socket intact. Place using the proposed seed before transferring ownership.
-function _smoothCommitParticipant(rec, key, ws, initial, view, order, valid) {
+function _smoothCommitParticipant(rec, key, ws, initial, view, order) {
 	const observer = initial === _SMOOTH_OBSERVER;
-	if (rec.cells && ws) {
-		const place = tentative => _placeCellSubscriber(rec, key, ws, valid, tentative, observer, initial);
-		if (valid || rec.cfg.interest.observer) {
-			_smoothSyncPlacement(rec, key, ws, () => place(true), valid ?? (() => !_smoothClosedWs.has(ws)));
-		} else {
-			place(false);
-			_resetCellAssignments(rec.cells, key);
-		}
-	}
 	if (!observer) return _smoothEnsureJoined(rec, key, ws, initial, view, order).lastAckedId;
 	const ack = _smoothRetirePlayer(rec, key);
 	if (ws && view && order >= (rec.views.get(ws)?.order ?? 0)) rec.views.set(ws, { id: view, order });
@@ -1830,10 +1825,10 @@ function _clearCellEntities(cells) {
 
 /** Resolve only changes that have not yet reached a broadcast.
  * @param {any} rec @param {string} identity @param {any} initial */
-function _localCellSnapshot(rec, identity, initial) {
+function _localCellSnapshot(rec, identity, initial, ws) {
 	const { cells, authority } = rec;
 	const own = authority.get(identity);
-	const override = cells.centers.get(identity);
+	const override = _cellCenter(cells, identity, ws);
 	const observer = initial === _SMOOTH_OBSERVER;
 	const center = (!observer && (cells.ownFirst || !override) ? _smoothCellPosition(rec, own ? own.state : initial) : null) ?? override;
 	const range = { x: 0, y: 0, width: 0, height: 0 };
@@ -2385,16 +2380,265 @@ function _smoothCellRemove(rec, key) {
 	} else cells.ids?.release(key);
 }
 
-function _subscribeCell(rec, ws, topic) {
-	const result = rec.platform.subscribe(ws, topic);
-	const known = rec.cells.announced;
-	if (!known) return;
-	// A subscriber entering a populated cell needs even long-lived ids on
-	// their first subsequent update. The grant may complete after this tick.
-	if (known.size) known.delete(topic);
-	if (result && typeof result.then === 'function') {
-		result.then(reason => { if (!reason) known.delete(topic); }, () => {});
+// The registry tracks a single player. Spectator cameras belong to individual
+// sockets, including two tabs with the same identity and an in-flight takeover.
+function _cellTab(rec, identity, ws) {
+	const cells = rec.cells;
+	let tabs = cells.tabs.get(identity);
+	if (!tabs) cells.tabs.set(identity, tabs = new Map());
+	let tab = tabs.get(ws);
+	if (!tab) {
+		tab = { ws, identity, subs: new Map(), pending: new Map(), bounds: null, request: null, center: undefined, closed: false, syncOrder: 0 };
+		tabs.set(ws, tab);
+		_smoothTrack(rec, ws)?.keys.add(identity);
 	}
+	return tab;
+}
+
+function _selectCellTab(cells, tab) {
+	const { identity, ws } = tab;
+	cells.subs.set(identity, tab.subs);
+	cells.bounds.set(identity, tab.bounds);
+	cells.wsIdentity.set(ws, identity);
+	if (tab.center === undefined) cells.centers.delete(identity);
+	else cells.centers.set(identity, tab.center);
+}
+
+function _setCellCenter(cells, tab, applied) {
+	tab.center = applied;
+	if (cells.bounds.get(tab.identity) === tab.bounds) {
+		if (applied) cells.centers.set(tab.identity, applied);
+		else cells.centers.delete(tab.identity);
+	}
+}
+
+function _commitCellCenter(rec, placement, view, applied) {
+	const { tab, follow } = placement;
+	const { ws, identity } = tab;
+	if (_finishCellRequest(rec, placement, view === undefined || rec.views.get(ws)?.id === view)) {
+		_setCellCenter(rec.cells, tab, applied);
+	} else if (follow && rec.registry.get(identity) === ws && !rec.cells.centers.has(identity)) {
+		_updateCellSubs(rec, identity, ws, follow.x, follow.y);
+	}
+}
+
+async function _awaitCellCenter(rec, placement, view, applied) {
+	await placement.ready;
+	_commitCellCenter(rec, placement, view, applied);
+}
+
+function _cellCenter(cells, identity, ws) {
+	if (!ws || cells.bounds.get(identity)?.ws === ws) return cells.centers.get(identity);
+	return cells.tabs.get(identity)?.get(ws)?.center ?? cells.centers.get(identity);
+}
+
+function _unsubscribeCell(rec, ws, key, entry, late = false) {
+	// A late grant may overlap another pan or another identity on this socket.
+	const current = late ? (_smoothTopics.get(rec.name) ?? rec) : rec;
+	const keys = current.closeMembers?.get(ws)?.keys;
+	if (keys && (late || keys.size > 1) && current.cells) for (const id of keys) {
+		const tab = current.cells.tabs.get(id)?.get(ws);
+		if (tab && (tab.subs.has(key) || tab.pending.has(key))) return;
+	}
+	const topic = entry?.topic ?? rec.cells.allTopic;
+	_forgetGuardedTopic(ws, topic);
+	if (rec.caps.unsubscribe) {
+		try { rec.platform.unsubscribe(ws, topic); return; } catch { /* closing socket */ }
+	}
+	try { if (releaseSubscription(ws, topic)) return; } catch { /* freed handle */ }
+	try { ws.unsubscribe(topic); } catch { /* freed handle */ }
+}
+
+// Synchronous grants are appended to the existing Map. If a placement
+// aborts or has to yield, detach precisely that new suffix before any
+// suspension. No per-grant staging array is needed on synchronous pans.
+function _detachCellGrants(rec, tab, request, pending) {
+	if (tab.subs.size === request.before) return;
+	let left = request.before;
+	for (const entry of tab.subs.values()) {
+		if (left-- > 0) continue;
+		const key = entry?.key ?? 'all';
+		tab.subs.delete(key);
+		if (pending) tab.pending.set(key, { entry, topic: entry?.topic ?? rec.cells.allTopic });
+		else _unsubscribeCell(rec, tab.ws, key, entry);
+	}
+}
+
+function _cancelCellGrants(rec, tab) {
+	const request = tab.request;
+	tab.request = null;
+	if (request) {
+		if (request.restoreValid) tab.bounds.valid = true;
+		_detachCellGrants(rec, tab, request, false);
+		request.follow = undefined;
+		request.resolve?.();
+	}
+	for (const [key, grant] of tab.pending) {
+		tab.pending.delete(key);
+		if (grant.token) _cancelGuardedSubscribe(tab.ws, grant.topic, grant.token);
+		_unsubscribeCell(rec, tab.ws, key, grant.entry);
+	}
+}
+
+function _releaseCellTab(rec, tab) {
+	const { ws, identity } = tab;
+	const cells = rec.cells;
+	const tabs = cells.tabs.get(identity);
+	if (tabs?.get(ws) !== tab) return;
+	tabs.delete(ws);
+	tab.closed = true;
+	if (!tabs.size) cells.tabs.delete(identity);
+	_cancelCellGrants(rec, tab);
+	if (!_smoothClosedWs.has(ws)) {
+		for (const [key, entry] of tab.subs) _unsubscribeCell(rec, ws, key, entry);
+	}
+	if (cells.wsIdentity.get(ws) === identity) cells.wsIdentity.delete(ws);
+	if (cells.bounds.get(identity)?.ws === ws) {
+		cells.subs.delete(identity);
+		cells.bounds.delete(identity);
+		cells.centers.delete(identity);
+		const owner = rec.registry.get(identity);
+		for (const other of tabs.values()) {
+			if (other.bounds && (!owner || owner === other.ws)) { _selectCellTab(cells, other); break; }
+		}
+	}
+	_smoothPruneKey(rec, identity, ws);
+}
+
+function _clearCellTabs(rec, reload = false) {
+	if (!rec.cells) return;
+	for (const tabs of rec.cells.tabs.values()) for (const tab of tabs.values()) {
+		if (reload && tab.bounds) {
+			if (tab.pending.size && !tab.request) tab.bounds.valid = false;
+			_cancelCellGrants(rec, tab);
+		} else _releaseCellTab(rec, tab);
+	}
+}
+
+// A follow commits each admitted cell independently. Sync and explicit camera
+// changes reserve the new grants until the caller can commit the entire view.
+function _settleCellGrant(rec, tab, key, grant, denial, error) {
+	const { ws } = tab;
+	const { topic, entry, token } = grant;
+	if (tab.pending.get(key) !== grant) {
+		if (!denial) _unsubscribeCell(rec, ws, key, entry, true);
+		return;
+	}
+	if (token) {
+		if (error) _cancelGuardedSubscribe(ws, topic, token);
+		else if (_endGuardedSubscribe(ws, topic, token, denial) !== null) {
+			error = new LiveError('TENANT_GUARD_REQUIRED', 'Smooth cell subscribe requires tenant hooks');
+		}
+		grant.token = null;
+	}
+	if (denial) error = new LiveError(denial === 'UNAUTHENTICATED' ? denial : 'FORBIDDEN', 'Smooth cell subscribe denied');
+	if (_smoothClosedWs.has(ws) || _smoothTopics.get(rec.name) !== rec) {
+		_releaseCellTab(rec, tab);
+		return;
+	}
+	if (!error) rec.cells.announced?.delete(topic);
+	const request = tab.request;
+	if (request) {
+		if (error) request.error ??= error;
+		if (--request.waiting === 0 || error) request.resolve?.();
+	} else {
+		tab.pending.delete(key);
+		if (!error) tab.subs.set(key, entry);
+		else {
+			tab.bounds.valid = false;
+			if (!denial) _unsubscribeCell(rec, ws, key, entry);
+		}
+	}
+}
+
+function _reserveCellGrant(rec, tab, request, key, entry, topic, token, result, failure) {
+	const { ws } = tab;
+	const grant = { topic, entry, token };
+	if (!tab.closed && tab.request === request) {
+		tab.pending.set(key, grant);
+		if (request) request.waiting++;
+	} else if (token) _cancelGuardedSubscribe(ws, topic, token);
+	if (result && typeof result.then === 'function') {
+		Promise.resolve(result).then(
+			reason => _settleCellGrant(rec, tab, key, grant, reason),
+			err => _settleCellGrant(rec, tab, key, grant, null, err || new LiveError('FORBIDDEN', 'Smooth cell subscribe denied'))
+		);
+	} else _settleCellGrant(rec, tab, key, grant, result, failure);
+}
+
+function _subscribeCell(rec, tab, key, entry) {
+	const { ws, request } = tab;
+	const topic = entry?.topic ?? rec.cells.allTopic;
+	const token = rec.cells.tenantScoped ? _beginGuardedSubscribe(ws, topic) : null;
+	let result;
+	try { result = rec.platform.subscribe(ws, topic); }
+	catch (err) {
+		_reserveCellGrant(rec, tab, request, key, entry, topic, token, null,
+			err || new LiveError('FORBIDDEN', 'Smooth cell subscribe denied'));
+		return;
+	}
+	if (!result && !token && !tab.closed && tab.request === request) {
+		// A synchronous grant needs no reservation or promise handlers.
+		if (rec.cells.announced?.size) rec.cells.announced.delete(topic);
+		tab.subs.set(key, entry);
+	} else _reserveCellGrant(rec, tab, request, key, entry, topic, token, result);
+}
+
+// After a full block of consecutive single-axis moves every remaining
+// spatial key was appended as part of a leading edge, in travel order.
+// Only a prefix can then leave the block. Any jump, reversal, asynchronous
+// admission or camera change resets the proof and falls back to a full scan.
+function _orderedCellExit(old, x, y, x1, y1, kx0, kx1, ky0, ky1) {
+	const dx = x - old.wx0, dy = y - old.wy0;
+	if (Math.abs(dx) + Math.abs(dy) !== 1 || x1 - old.wx1 !== dx || y1 - old.wy1 !== dy
+		|| kx0 - old.kx0 !== dx || kx1 - old.kx1 !== dx || ky0 - old.ky0 !== dy || ky1 - old.ky1 !== dy) {
+		old.run = 0;
+		return false;
+	}
+	const direction = dx || dy * 2;
+	old.run = old.direction === direction ? old.run + 1 : 1;
+	old.direction = direction;
+	return old.run > (dx ? old.kx1 - old.kx0 + 1 : old.ky1 - old.ky0 + 1);
+}
+
+function _trimCellBlock(rec, tab, ordered = false, remaining = Infinity) {
+	const { kx0, kx1, ky0, ky1 } = tab.bounds;
+	const ws = tab.ws;
+	const direct = rec.caps.unsubscribe && rec.closeMembers?.get(ws)?.keys.size === 1;
+	for (const entry of tab.subs.values()) {
+		if (!remaining--) break;
+		if (entry && (entry.cx < kx0 || entry.cx > kx1 || entry.cy < ky0 || entry.cy > ky1)) {
+			tab.subs.delete(entry.key);
+			if (direct) {
+				if (rec.cells.tenantScoped) _forgetGuardedTopic(ws, entry.topic);
+				try { rec.platform.unsubscribe(ws, entry.topic); } catch { _unsubscribeCell(rec, ws, entry.key, entry); }
+			} else _unsubscribeCell(rec, ws, entry.key, entry);
+		} else if (ordered && entry) break;
+	}
+}
+
+function _finishCellRequest(rec, request, valid = true) {
+	const { tab, bounds } = request;
+	if (tab.request !== request) return false;
+	if (!valid || request.error || _smoothClosedWs.has(tab.ws) || _smoothTopics.get(rec.name) !== rec) {
+		_cancelCellGrants(rec, tab);
+		if (!tab.bounds) _releaseCellTab(rec, tab);
+		return false;
+	}
+	tab.request = null;
+	tab.bounds = bounds;
+	_trimCellBlock(rec, tab, false, request.before);
+	if (tab.pending.size) {
+		for (const [key, grant] of tab.pending) {
+			tab.subs.set(key, grant.entry);
+			rec.cells.announced?.delete(grant.topic);
+		}
+		tab.pending.clear();
+	}
+	const active = rec.registry.get(tab.identity) ?? rec.cells.bounds.get(tab.identity)?.ws;
+	if (!active || active === tab.ws) _selectCellTab(rec.cells, tab);
+	else rec.cells.wsIdentity.set(tab.ws, tab.identity);
+	return true;
 }
 
 // Sync replaces the client's id table. Retained subscriptions can extend
@@ -2405,6 +2649,17 @@ function _resetCellAssignments(cells, identity) {
 	if (subs) for (const cell of subs.values()) cells.announced.delete(cell?.topic ?? cells.allTopic);
 }
 
+function _sameCellBlock(cells, bounds, x, y) {
+	// A match to already validated integer endpoints also proves both
+	// rectangles valid. Use identical arithmetic at fractional boundaries.
+	const { radius, size } = cells;
+	const margin = radius + size;
+	return Math.floor((x - radius) / size) === bounds.wx0 && Math.floor((x + radius) / size) === bounds.wx1
+		&& Math.floor((y - radius) / size) === bounds.wy0 && Math.floor((y + radius) / size) === bounds.wy1
+		&& Math.floor((x - margin) / size) === bounds.kx0 && Math.floor((x + margin) / size) === bounds.kx1
+		&& Math.floor((y - margin) / size) === bounds.ky0 && Math.floor((y + margin) / size) === bounds.ky1;
+}
+
 /**
  * Server-driven cell subscription: subscribe `ws` to the cell block covering
  * (x, y) plus the always-visible `all` cell, and unsubscribe cells it left
@@ -2413,23 +2668,13 @@ function _resetCellAssignments(cells, identity) {
  * On boundary crossings, iterates integer coordinates and tests keep-membership
  * arithmetically without allocating temporary Sets or re-concatenating topics.
  */
-function _updateCellSubs(rec, identity, ws, x, y, tentative = false, globalOnly = false) {
-	if (!ws) return false;
+function _updateCellSubs(rec, identity, ws, x, y, tentative = false, globalOnly = false, existing) {
+	if (!ws || !rec.caps.subscribe) return false;
 	const cells = rec.cells;
-	const platform = rec.platform;
-	if (!rec.caps.subscribe) return false;
-	let bounds = cells.bounds.get(identity);
-	const same = bounds !== undefined && bounds.valid && bounds.ws === ws;
-	// A match to already validated integer endpoints also proves both
-	// rectangles valid. Use identical arithmetic at fractional boundaries.
-	if (same && !globalOnly) {
-		const { radius, size } = cells;
-		const margin = radius + size;
-		if (Math.floor((x - radius) / size) === bounds.wx0 && Math.floor((x + radius) / size) === bounds.wx1
-			&& Math.floor((y - radius) / size) === bounds.wy0 && Math.floor((y + radius) / size) === bounds.wy1
-			&& Math.floor((x - margin) / size) === bounds.kx0 && Math.floor((x + margin) / size) === bounds.kx1
-			&& Math.floor((y - margin) / size) === bounds.ky0 && Math.floor((y + margin) / size) === bounds.ky1) return true;
-	}
+	const camera = tentative && (existing || cells.tabs.get(identity)?.get(ws));
+	const bounds = tentative ? camera?.bounds : cells.bounds.get(identity);
+	const same = bounds != null && bounds.valid && bounds.ws === ws && (!camera || (!camera.pending.size && !camera.request));
+	if (same && !globalOnly && _sameCellBlock(cells, bounds, x, y)) return true;
 	// Evaluate the wider hysteresis block first so an out-of-range margin
 	// rejects in O(1) without touching subscriptions or bounds.
 	const keepRange = cells.keepRange;
@@ -2442,58 +2687,81 @@ function _updateCellSubs(rec, identity, ws, x, y, tentative = false, globalOnly 
 	const kx1 = globalOnly ? kx0 - 1 : kx0 + keepRange.width - 1, ky1 = ky0 + keepRange.height - 1;
 	const wx0 = wantRange.x, wy0 = wantRange.y;
 	const wx1 = wx0 + wantRange.width - 1, wy1 = globalOnly ? wy0 - 1 : wy0 + wantRange.height - 1;
-	let cur = cells.subs.get(identity);
-	const switchingSocket = bounds !== undefined && bounds.ws !== ws;
-	if (cur === undefined || switchingSocket) {
-		cur = new Map();
-		cells.subs.set(identity, cur);
-	}
-	if (bounds === undefined || switchingSocket) {
-		const prior = bounds?.ws;
-		if (switchingSocket && prior && cells.wsIdentity.get(prior) === identity) {
-			cells.wsIdentity.delete(prior);
+	if (_smoothClosedWs.has(ws) || _smoothTopics.get(rec.name) !== rec) return false;
+	const tab = camera || _cellTab(rec, identity, ws);
+	if (tab.request || (tentative && tab.pending.size)) {
+		if (!tentative) {
+			// A camera change takes precedence. Remember just the newest move
+			// so a refused camera cannot strand a player at an older position.
+			tab.request.follow = { x, y };
+			return false;
 		}
-		bounds = { ws, valid: false, wx0: 0, wx1: 0, wy0: 0, wy1: 0, kx0: 0, kx1: 0, ky0: 0, ky1: 0 };
-		cells.bounds.set(identity, bounds);
-		// Movement can displace a spectator even without a new sync. A
-		// tentative sync instead prunes at commit, after its ownership check.
-		if (switchingSocket && !tentative) _smoothPruneKey(rec, identity, prior);
-	} else {
-		bounds.valid = false;
+		if (tab.bounds && !tab.request) tab.bounds.valid = false;
+		_cancelCellGrants(rec, tab);
 	}
-	cells.wsIdentity.set(ws, identity);
-	for (let cy = wy0; cy <= wy1; cy++) {
+	const cur = tab.subs;
+	const pending = tab.pending.size ? tab.pending : null;
+	const target = (!tentative && tab.bounds) || { ws, valid: true, wx0, wx1, wy0, wy1, kx0, kx1, ky0, ky1, direction: 0, run: 0 };
+	const request = tentative ? { tab, bounds: target, waiting: 0, before: cur.size } : null;
+	if (request) tab.request = request;
+	else {
+		target.valid = true;
+		if (bounds !== target) {
+			tab.bounds = target;
+			_selectCellTab(cells, tab);
+		}
+		// Moving while a hook is pending must not reissue it every tick.
+		// Keep admissions still in the latest hysteresis block alive.
+		if (pending) for (const [key, grant] of pending) {
+			const e = grant.entry;
+			if (e && (e.cx < kx0 || e.cx > kx1 || e.cy < ky0 || e.cy > ky1)) {
+				tab.pending.delete(key);
+				if (grant.token) _cancelGuardedSubscribe(ws, grant.topic, grant.token);
+				_unsubscribeCell(rec, ws, key, e);
+			}
+		}
+	}
+	outer: for (let cy = wy0; cy <= wy1; cy++) {
 		const overlap = same && cy >= bounds.wy0 && cy <= bounds.wy1;
 		for (let cx = wx0; cx <= wx1; cx++) {
-			// The overlap was subscribed on the preceding placement.
 			if (overlap && cx >= bounds.wx0 && cx <= bounds.wx1) {
 				cx = bounds.wx1;
 				continue;
 			}
 			const entry = _internCell(cells, cx, cy);
-			if (!cur.has(entry.key)) {
-				_subscribeCell(rec, ws, entry.topic);
-				cur.set(entry.key, entry);
+			if (!cur.has(entry.key) && (!pending || !pending.has(entry.key))) {
+				_subscribeCell(rec, tab, entry.key, entry);
+				if (tab.closed || tab.request !== request || (request && request.error)) break outer;
 			}
 		}
 	}
-	if (!cur.has('all')) {
-		_subscribeCell(rec, ws, cells.allTopic);
-		cur.set('all', null);
+	if (!cur.has('all') && (!pending || !pending.has('all')) && !request?.error && tab.request === request && !tab.closed) {
+		_subscribeCell(rec, tab, 'all', null);
 	}
-	for (const entry of cur.values()) {
-		if (entry === null) continue;
-		if (entry.cx < kx0 || entry.cx > kx1 || entry.cy < ky0 || entry.cy > ky1) {
-			_forgetGuardedTopic(ws, entry.topic);
-			if (rec.caps.unsubscribe) platform.unsubscribe(ws, entry.topic);
-			cur.delete(entry.key);
+	if (request) {
+		if (!request.error && request.waiting && tab.request === request) {
+			// Mixed synchronous and asynchronous grants share the same ownership
+			// index while suspended, including during late cancellation cleanup.
+			_detachCellGrants(rec, tab, request, true);
+			// While the old block stays visible, collect even a return to
+			// those same bounds as the latest follow position.
+			if (tab.bounds?.valid) {
+				request.restoreValid = true;
+				tab.bounds.valid = false;
+			}
+			request.ready = new Promise(resolve => { request.resolve = resolve; });
 		}
+		return request;
 	}
-	bounds.valid = true;
-	bounds.wx0 = wx0; bounds.wx1 = wx1;
-	bounds.wy0 = wy0; bounds.wy1 = wy1;
-	bounds.kx0 = kx0; bounds.kx1 = kx1;
-	bounds.ky0 = ky0; bounds.ky1 = ky1;
+	if (tab.closed || tab.request) return false;
+	const sequential = same && !pending && !tab.pending.size && target.valid;
+	if (!sequential) target.run = 0;
+	const ordered = sequential && _orderedCellExit(target, wx0, wy0, wx1, wy1, kx0, kx1, ky0, ky1);
+	target.wx0 = wx0; target.wx1 = wx1;
+	target.wy0 = wy0; target.wy1 = wy1;
+	target.kx0 = kx0; target.kx1 = kx1;
+	target.ky0 = ky0; target.ky1 = ky1;
+	_trimCellBlock(rec, tab, ordered);
 	return true;
 }
 
@@ -2506,10 +2774,10 @@ function _updateCellSubs(rec, identity, ws, x, y, tentative = false, globalOnly 
  * precedence flips: a positioned own entity (or lastPos) beats the override, so
  * only a connection with no entity anywhere resolves through its report.
  */
-function _placeCellSubscriber(rec, identity, ws, valid, tentative = false, role, initial) {
+function _placeCellSubscriber(rec, identity, ws, valid, tentative = false, role, initial, clear = false) {
 	if (!ws || (valid && !valid())) return false;
 	const cells = rec.cells;
-	const center = cells.centers.get(identity);
+	const center = clear ? undefined : _cellCenter(cells, identity, ws);
 	const observer = role === undefined ? _smoothObserver(rec.cfg, identity, rec.name) : role;
 	if (observer === true) {
 		if (center !== undefined) return _updateCellSubs(rec, identity, ws, center.x, center.y, tentative);
@@ -2544,10 +2812,9 @@ function _placeCellSubscriber(rec, identity, ws, valid, tentative = false, role,
  * subscriber's cell block from it. The non-owner counterpart of the tick's
  * own-entity follow.
  */
-function _smoothCellFollow(rec, identity, ws, state, epoch, tentative = false) {
+function _smoothCellFollow(rec, identity, ws, state, epoch) {
 	if (!ws || (epoch !== undefined && epoch !== rec.lastSeenEpoch)) return false;
-	// Tentative placement follows an owner reply already checked at sync.
-	if (!tentative && _smoothObserver(rec.cfg, identity, rec.name) === true) return false;
+	if (_smoothObserver(rec.cfg, identity, rec.name) === true) return false;
 	const cells = rec.cells;
 	const p = _smoothCellPosition(rec, state);
 	if (epoch !== undefined && epoch !== rec.lastSeenEpoch) return false;
@@ -2558,107 +2825,65 @@ function _smoothCellFollow(rec, identity, ws, state, epoch, tentative = false) {
 	// Under 'own-entity' the entity always drives the block (a stored override is
 	// inert for an entity owner); otherwise a reported center wins. _updateCellSubs
 	// validates the safe grid domain before mutating subscriptions.
-	if (cells.ownFirst || !cells.centers.has(identity)) _updateCellSubs(rec, identity, ws, p.x, p.y, tentative);
+	if (cells.ownFirst || !cells.centers.has(identity)) _updateCellSubs(rec, identity, ws, p.x, p.y);
 	return true;
 }
 
-/** Drop a departed subscriber's cell bookkeeping. The platform auto-unsubscribes
- * a closed socket, so this only frees the maps. */
 function _releaseSpectator(rec, ws, identity) {
-	const cells = rec.cells;
-	if (identity === undefined || cells.bounds.get(identity)?.ws !== ws) return;
-	const active = rec.registry.get(identity);
-	if (active === undefined || active === ws) _releaseCellSubs(rec, identity);
-	else {
-		cells.wsIdentity.delete(ws);
-		cells.subs.delete(identity);
-		cells.bounds.delete(identity);
-		_smoothPruneKey(rec, identity, ws);
-	}
+	const tab = rec.cells.tabs.get(identity)?.get(ws);
+	if (tab) _releaseCellTab(rec, tab);
 }
 
 function _releaseCellSubs(rec, identity) {
-	const bounds = rec.cells.bounds.get(identity);
-	if (bounds && bounds.ws && rec.cells.wsIdentity.get(bounds.ws) === identity) {
-		rec.cells.wsIdentity.delete(bounds.ws);
-	}
-	rec.cells.subs.delete(identity);
-	rec.cells.bounds.delete(identity);
-	rec.cells.centers.delete(identity);
-	rec.cells.lastPos.delete(identity);
-	if (bounds) _smoothPruneKey(rec, identity, bounds.ws);
+	const cells = rec.cells;
+	const ws = cells.bounds.get(identity)?.ws;
+	if (ws) _releaseSpectator(rec, ws, identity);
+	cells.lastPos.delete(identity);
 }
 
-// Sync placement can invoke application position callbacks. Keep reservations
-// reversible until the caller's ownership basis has survived that work.
-function _smoothSyncPlacement(rec, identity, ws, place, valid) {
-	const epoch = rec.lastSeenEpoch;
-	let changed = false;
-	const cells = rec.cells;
-	const previous = cells && cells.subs.get(identity);
-	const before = previous && new Map(previous);
-	const prevBounds = cells && cells.bounds.get(identity);
-	const beforeBounds = prevBounds && { ...prevBounds };
-	const priorSocket = (beforeBounds && beforeBounds.ws) || rec.registry.get(identity) || ws;
-	const sameSocket = priorSocket === ws;
-	const last = cells && cells.lastPos.get(identity);
-	const previousPosition = last && { ...last };
+// An existing player may finish a command while a new socket waits for
+// admission. Keep the newly acknowledged state and its camera in step. A
+// failing application pack still happens before the ownership transfer.
+function _refreshCellPlayer(rec, key, initial, states, placement, before) {
+	if (initial === _SMOOTH_OBSERVER || placement.tab.request !== placement || placement.error) return;
+	const own = rec.authority.get(key);
+	const state = own ? own.state : initial;
+	if (Object.is(state, before)) return;
 	try {
-		changed = place() === true;
-		if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
-		if (cells && before && !sameSocket && cells.bounds.get(identity)?.ws === ws && rec.cfg.interest.observer) {
-			for (const entry of before.values()) {
-				const topic = entry ? entry.topic : cells.allTopic;
-				_forgetGuardedTopic(priorSocket, topic);
-				try { rec.platform.unsubscribe?.(priorSocket, topic); } catch { /* closing socket */ }
-			}
-		}
-		if (cells) {
-			_resetCellAssignments(cells, identity);
-			if (!sameSocket) _smoothPruneKey(rec, identity, priorSocket);
+		const entry = states.find(item => item.key === key);
+		const codec = rec.cfg.wire?.state;
+		if (entry) entry.state = codec ? codec.pack(state) : state;
+		if (rec.cells.ownFirst || !_cellCenter(rec.cells, key, placement.tab.ws)) {
+			placement.follow = _smoothCellPosition(rec, state);
 		}
 	} catch (error) {
-		if (!changed && epoch !== rec.lastSeenEpoch) throw error;
-		if (cells) {
-			const current = cells.subs.get(identity);
-			if (current && (sameSocket || current !== previous)) {
-				for (const [cell, entry] of current) {
-					if (sameSocket && before && before.has(cell)) continue;
-					const topic = entry !== null ? entry.topic : cells.allTopic;
-					_forgetGuardedTopic(ws, topic);
-					// These are tentative cell grants. A native release alone
-					// preserves a pending subscribe which could complete later.
-					if (rec.caps.unsubscribe) {
-						try { rec.platform.unsubscribe(ws, topic); continue; } catch { /* closing socket */ }
-					}
-					let released = false;
-					try { released = releaseSubscription(ws, topic); } catch { /* freed handle */ }
-					if (!released) try { ws.unsubscribe(topic); } catch { /* freed handle */ }
-				}
-			}
-			if (before) {
-				if (sameSocket) {
-					for (const [cell, entry] of before) {
-						if (current && current.has(cell)) continue;
-						const topic = entry !== null ? entry.topic : cells.allTopic;
-						try { rec.platform.subscribe(priorSocket, topic); } catch { /* closing connection */ }
-					}
-				}
-				cells.subs.set(identity, before);
-			} else cells.subs.delete(identity);
-			if (beforeBounds) {
-				if (!sameSocket && cells.wsIdentity.get(ws) === identity) cells.wsIdentity.delete(ws);
-				cells.bounds.set(identity, beforeBounds);
-				if (beforeBounds.ws) cells.wsIdentity.set(beforeBounds.ws, identity);
-			} else {
-				if (cells.wsIdentity.get(ws) === identity) cells.wsIdentity.delete(ws);
-				cells.bounds.delete(identity);
-			}
-			if (previousPosition) cells.lastPos.set(identity, previousPosition);
-			else cells.lastPos.delete(identity);
-		}
+		_finishCellRequest(rec, placement, false);
 		throw error;
 	}
+}
+
+// Admission runs before the registry or authority changes. Resolve and commit
+// in the sync handler's own continuation, with no await before the transfer.
+function _commitCellSync(rec, identity, ws, placement, order, valid) {
+	const cells = rec.cells;
+	const tabs = cells.tabs.get(identity);
+	const previous = rec.registry.get(identity) ?? cells.bounds.get(identity)?.ws;
+	const current = _smoothTopics.get(rec.name) === rec && !_smoothClosedWs.has(ws) && valid
+		&& (tabs?.get(previous)?.syncOrder ?? 0) <= order;
+	if (placement && placement !== true && !_finishCellRequest(rec, placement, current)) {
+		if (_smoothClosedWs.has(ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
+		if (placement.error) throw placement.error;
+		throw new LiveError('UNAVAILABLE', 'Smooth owner or view changed during sync; retry');
+	}
+	if (!current) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
+	const tab = tabs?.get(ws);
+	if (tab) tab.syncOrder = order;
+	if (tab && tab.center === undefined) tab.center = cells.centers.get(identity);
+	if (tab?.bounds && previous && previous !== ws) _releaseSpectator(rec, previous, identity);
+	if (tab?.bounds) _selectCellTab(cells, tab);
+	const follow = placement?.follow;
+	if (follow && (cells.ownFirst || !tab.center)) _updateCellSubs(rec, identity, ws, follow.x, follow.y);
+	_resetCellAssignments(cells, identity);
 }
 
 /**
@@ -2676,14 +2901,14 @@ function _smoothSyncPlacement(rec, identity, ws, place, valid) {
  * the roster source - a cluster non-owner scopes the owner's sync-reply catalog
  * with it (its own authority is empty there).
  */
-function _smoothCellSnapshot(rec, identity, catalog) {
+function _smoothCellSnapshot(rec, identity, catalog, ws) {
 	const cells = rec.cells;
 	const full = catalog !== undefined ? catalog : rec.authority.catalog();
 	// Resolve the joiner's center: reported override, else its own entity in the
 	// roster being scoped (not the local authority, which is empty on a cluster
 	// non-owner scoping the owner's reply). Under centerPolicy 'own-entity' the
 	// precedence flips - a positioned own entity beats the override.
-	const override = cells.centers.get(identity);
+	const override = _cellCenter(cells, identity, ws);
 	let center = cells.ownFirst ? undefined : override;
 	if (center === undefined) {
 		for (let i = 0; i < full.length; i++) {
@@ -2798,8 +3023,8 @@ function _smoothCenterPolicy(rec, ctx, key, center) {
  * reply that goes straight to the joiner - the cluster owner's cross-instance
  * sync reply stays the full catalog (see onSync).
  */
-function _smoothJoinSnapshot(rec, identity, catalog) {
-	if (rec.cells) return _smoothCellSnapshot(rec, identity, catalog);
+function _smoothJoinSnapshot(rec, identity, catalog, ws) {
+	if (rec.cells) return _smoothCellSnapshot(rec, identity, catalog, ws);
 	if (rec.interest !== null) return rec.interest.snapshotFor(identity, catalog);
 	return catalog;
 }
@@ -2822,8 +3047,8 @@ function _cellRoster(rec, states) {
 	return states.map(({ key, state }) => ({ key, state, entityId: ids.getOrAssign(key) }));
 }
 
-function _smoothSyncRoster(rec, identity, initial) {
-	if (rec.cells) return _cellRoster(rec, _smoothWireStates(rec, identity, _localCellSnapshot(rec, identity, initial)));
+function _smoothSyncRoster(rec, identity, initial, ws) {
+	if (rec.cells) return _cellRoster(rec, _smoothWireStates(rec, identity, _localCellSnapshot(rec, identity, initial, ws)));
 	// Pack before ensure transfers ownership and clears another socket's
 	// queued commands. A failed own entry must leave the current owner intact.
 	let catalog = rec.authority.catalog();
@@ -4318,6 +4543,7 @@ function _smoothForget(rec) {
 	// record after all concurrent joins have settled.
 	if (rec.syncPending > 0) return;
 	if (rec.entityPhase) _resetPhases(rec);
+	_clearCellTabs(rec);
 	_smoothDetachSockets(rec);
 	if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
 	// Settle every suspended sync so its awaiting handler resumes (and hits its
@@ -5910,9 +6136,20 @@ export const _smoothRegister = function smooth(config) {
 					// socket (seeded from the snapshot when one was recovered, else the
 					// declared initial - identical to single-instance when snapshot is off).
 					const initial = _smoothJoinRole(cfg, key, name) ? _SMOOTH_OBSERVER : _smoothSeed(rec, key, false);
-					const states = _smoothSyncRoster(rec, key, initial);
+					const states = _smoothSyncRoster(rec, key, initial, ctx.ws);
 					if (!_smoothOwnerValid(rec)) throw new LiveError('UNAVAILABLE', 'Smooth owner lease expired during sync; retry');
-					const ack = _smoothCommitParticipant(rec, key, ctx.ws, initial, view, order, () => _smoothOwnerValid(rec));
+					if (rec.cells && ctx.ws) {
+						const generation = rec.ownerGeneration, epoch = rec.ownerEpoch;
+						const current = () => rec.ownerGeneration === generation && _smoothOwnerValid(rec, epoch);
+						const placement = _placeCellSubscriber(rec, key, ctx.ws, current, true, initial === _SMOOTH_OBSERVER, initial);
+						if (placement?.ready) {
+							const before = rec.authority.get(key)?.state;
+							await placement.ready;
+							_refreshCellPlayer(rec, key, initial, states, placement, before);
+						}
+						_commitCellSync(rec, key, ctx.ws, placement, order, current() && !_staleSmoothView(rec, ctx.ws, view, order));
+					}
+					const ack = _smoothCommitParticipant(rec, key, ctx.ws, initial, view, order);
 					if (rec.pendingSnapshot !== null) rec.pendingSnapshot.delete(key);
 					// New entities already arm their announcement. An existing entity may
 					// rejoin an idle world, which must resume even without a new command.
@@ -5956,18 +6193,22 @@ export const _smoothRegister = function smooth(config) {
 					// A delayed reply or ack can still carry the previous player's identity.
 					if (catalog.some(entry => entry.key === key)) catalog = catalog.filter(entry => entry.key !== key);
 				}
-				const states = _smoothWireStates(rec, key, _smoothJoinSnapshot(rec, key, catalog));
+				const states = _smoothWireStates(rec, key, _smoothJoinSnapshot(rec, key, catalog, ctx.ws));
 				// Cells mode on a non-owner: the local authority is empty, so place the
 				// joiner's cell block from its own entry in the owner's reply (recorded
 				// into lastPos by the follow), and scope the client-facing roster to its
 				// cell block - the owner's reply is deliberately the FULL catalog (it is
 				// also the own-position source here), but the client gets O(block).
 				if (rec.cells && ctx.ws) {
-					_smoothSyncPlacement(rec, key, ctx.ws, () => {
-						const ownEntry = catalog.find((s) => s && s.key === key);
-						if (ownEntry !== undefined) return _smoothCellFollow(rec, key, ctx.ws, ownEntry.state, received && received.epoch, true);
-						return _placeCellSubscriber(rec, key, ctx.ws, valid, true, observer);
-					}, valid);
+					const ownEntry = catalog.find(s => s && s.key === key);
+					const p = ownEntry && _smoothCellPosition(rec, ownEntry.state);
+					const center = _cellCenter(rec.cells, key, ctx.ws);
+					const placement = p && (rec.cells.ownFirst || !center) && valid()
+						? _updateCellSubs(rec, key, ctx.ws, p.x, p.y, true)
+						: _placeCellSubscriber(rec, key, ctx.ws, valid, true, observer);
+					if (placement?.ready) await placement.ready;
+					_commitCellSync(rec, key, ctx.ws, placement, order, valid() && !_staleSmoothView(rec, ctx.ws, view, order));
+					if (p) rec.cells.lastPos.set(key, { x: p.x, y: p.y });
 				}
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
 				if (observer) rec.cells?.lastPos.delete(key);
@@ -5998,7 +6239,16 @@ export const _smoothRegister = function smooth(config) {
 				};
 			}
 			const initial = _smoothJoinRole(cfg, key, name) ? _SMOOTH_OBSERVER : _smoothResolveInitial(cfg, key);
-			const states = _smoothSyncRoster(rec, key, initial);
+			const states = _smoothSyncRoster(rec, key, initial, ctx.ws);
+			if (rec.cells && ctx.ws) {
+				const placement = _placeCellSubscriber(rec, key, ctx.ws, undefined, true, initial === _SMOOTH_OBSERVER, initial);
+				if (placement?.ready) {
+					const before = rec.authority.get(key)?.state;
+					await placement.ready;
+					_refreshCellPlayer(rec, key, initial, states, placement, before);
+				}
+				_commitCellSync(rec, key, ctx.ws, placement, order, !_staleSmoothView(rec, ctx.ws, view, order));
+			}
 			const ack = _smoothCommitParticipant(rec, key, ctx.ws, initial, view, order);
 			// Interest topics need the identity -> socket map even single-instance (the
 			// cluster path keeps it for ack routing; interest reuses it as the
@@ -6182,7 +6432,7 @@ export const _smoothRegister = function smooth(config) {
 	// (reverting to the own-entity center).
 	smoothExport.__smoothCenter = live.volatile(async (ctx, ...args) => {
 		if (guard) await _runGuard(guard, ctx, args.slice(0, argCount));
-		reportCenter(ctx, args, _readIngressData(ctx));
+		return reportCenter(ctx, args, _readIngressData(ctx));
 	});
 
 	/** @param {any} ctx @param {any[]} args @param {any} meta */
@@ -6210,26 +6460,36 @@ export const _smoothRegister = function smooth(config) {
 		// is dropped and the block reverts to the own-entity center. Clearing (null)
 		// is allowed under every policy - reverting to the own entity is always safe.
 		if (rec.cells) {
-			const prior = rec.cells.bounds.get(key)?.ws;
-			try {
-				if (center === null || center === undefined) {
-					rec.cells.centers.delete(key);
-					// Revert to following the own entity; re-place from its current position.
-					_placeCellSubscriber(rec, key, ctx.ws);
-				} else if (center && typeof center === 'object' && typeof center.x === 'number' && typeof center.y === 'number' && Number.isFinite(center.x) && Number.isFinite(center.y)) {
-					const applied = _smoothCenterPolicy(rec, ctx, key, center);
-					if (applied === null) {
-						if (rec.cells.centers.delete(key)) _placeCellSubscriber(rec, key, ctx.ws);
-						return;
-					}
-					if (_updateCellSubs(rec, key, ctx.ws, applied.x, applied.y)) rec.cells.centers.set(key, applied);
-				}
-			} finally {
-				// A pre-sync spectator owns a cell block without a registry entry.
-				if (ctx.ws && rec.cells.bounds.get(key)?.ws === ctx.ws && prior !== ctx.ws) {
-					_smoothTrack(rec, ctx.ws)?.keys.add(key);
-				}
+			const ws = ctx.ws, cells = rec.cells;
+			if (!ws) return;
+			let applied;
+			if (center != null) {
+				if (typeof center !== 'object' || !Number.isFinite(center.x) || !Number.isFinite(center.y)) return;
+				applied = _smoothCenterPolicy(rec, ctx, key, center) ?? undefined;
 			}
+			const tab = cells.tabs.get(key)?.get(ws);
+			if (applied && tab?.bounds?.valid && !tab.request && !tab.pending.size && _sameCellBlock(cells, tab.bounds, applied.x, applied.y)) {
+				_setCellCenter(cells, tab, applied);
+				return;
+			}
+			if (!applied && !tab) return;
+			if (!applied && registered !== ws) {
+				_releaseCellTab(rec, tab);
+				return;
+			}
+			const placement = applied
+				? _updateCellSubs(rec, key, ws, applied.x, applied.y, true, false, tab)
+				: _placeCellSubscriber(rec, key, ws, undefined, true, undefined, undefined, true);
+			if (placement === true) {
+				_setCellCenter(cells, tab, applied);
+				return;
+			}
+			if (!placement) {
+				if (!applied && tab) _releaseCellTab(rec, tab);
+				return;
+			}
+			if (placement.ready) return _awaitCellCenter(rec, placement, view, applied);
+			_commitCellCenter(rec, placement, view, applied);
 			return;
 		}
 		// Membership gate: only a live subscriber of this topic may steer

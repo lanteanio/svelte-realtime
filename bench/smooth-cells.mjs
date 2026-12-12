@@ -9,6 +9,7 @@
 // handlers, authority, real cell placements and in-memory socket memberships.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { mockWs } from '../test/helpers/mock-ws.js';
@@ -30,9 +31,13 @@ assert(Number.isSafeInteger(players) && players > 0);
 assert(Number.isSafeInteger(rounds) && rounds > 0);
 
 async function measure() {
-	if (base) {
+	if (base || process.argv.includes('--worktree')) {
 		const url = new URL('../src/server/smooth.js', import.meta.url).href;
-		const source = execFileSync('git', ['show', '--no-textconv', base + ':src/server/smooth.js'], { encoding: 'utf8' });
+		// Both arms must use the same loader. V8 can optimize an identical
+		// source differently when it is loaded directly from disk.
+		const source = base
+			? execFileSync('git', ['show', '--no-textconv', base + ':src/server/smooth.js'], { encoding: 'utf8' })
+			: readFileSync(new URL(url), 'utf8');
 		registerHooks({
 			load(id, context, next) {
 				return id === url ? { format: 'module', source, shortCircuit: true } : next(id, context);
@@ -156,6 +161,7 @@ if (process.argv.includes('--worker')) {
 		for (const variant of ['base', 'current', 'current', 'base']) {
 			const args = [fileURLToPath(import.meta.url), '--worker', '--players', String(players)];
 			if (variant === 'base') args.push('--base', base);
+			else args.push('--worktree');
 			if (only) args.push('--mode', only);
 			const rows = JSON.parse(execFileSync(process.execPath, args, { encoding: 'utf8' }));
 			runs[variant].push(rows);

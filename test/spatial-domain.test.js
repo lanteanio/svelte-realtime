@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as spatial from '../src/server/spatial.js';
 import { createInterestState } from '../src/server/interest.js';
-import { live, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
-import { _smoothTopics, _purgeSmoothUser, _drainSmoothOnClose } from '../src/server/smooth.js';
+import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
+import { createTestEnv } from '../src/testing.js';
+import { close, realtime, live, _setSmoothRuntime, _resetSmooth } from '../src/server.js';
+import { _smoothDropForReload, _smoothRestoreForReload, _smoothTopics, _purgeSmoothUser, _drainSmoothOnClose } from '../src/server/smooth.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
 import { mockPlatform } from './helpers/mock-platform.js';
@@ -136,9 +138,9 @@ describe('smooth spatial placement through the declared handlers', () => {
 		resetRuntimeEnv();
 		vi.useRealTimers();
 	});
-	function declare(interest = {}, initial = key => key === 'spectator' ? { global: true } : { x: 0, y: 0 }) {
+	function declare(interest = {}, initial = key => key === 'spectator' ? { global: true } : { x: 0, y: 0 }, { tickMs = 50, wire } = {}) {
 		const topic = 'numeric-domain:' + ++sequence;
-		const shape = live.smooth({ topic, initial, apply: (_state, command) => command, interest: { radius: 100, cell: 256, position, ...interest } });
+		const shape = live.smooth({ topic, tickMs, wire, initial, apply: (_state, command) => command, interest: { radius: 100, cell: 256, position, ...interest } });
 		const platform = mockPlatform();
 		const context = id => ({ user: { id }, ws: mockWs({ id }), platform });
 		return { shape, topic, context, platform };
@@ -298,16 +300,299 @@ describe('smooth spatial placement through the declared handlers', () => {
 		}
 	});
 
-	it('matches the ordered subscription changes of the original set-based walk', async () => {
+	it.each(['deny', 'async deny', 'throw', 'reject'])('keeps partially admitted cameras and syncs out of the roster (%s)', async mode => {
+		const { shape, context, topic, platform } = declare({ cells: true });
+		const player = context('player'), viewer = context('viewer'), other = context('player');
+		await shape.__smoothSync(player);
+		const rec = _smoothTopics.get(topic);
+		const subscribe = platform.subscribe.bind(platform);
+		const refused = '__smoothcell:' + topic + '#0,0';
+		platform.subscribe = (ws, name) => {
+			if (name !== refused) return subscribe(ws, name);
+			if (mode === 'throw') throw Error('refused');
+			if (mode === 'reject') return Promise.reject(Error('refused'));
+			return mode === 'deny' ? 'FORBIDDEN' : Promise.resolve('FORBIDDEN');
+		};
+		await shape.__smoothCenter(viewer, { x: 0, y: 0 });
+		expect(viewer.ws.getTopics()).toEqual([]);
+		expect(rec.cells.tabs.has('viewer')).toBe(false);
+		expect(rec.closeMembers.has(viewer.ws)).toBe(false);
+		await expect(shape.__smoothSync(other)).rejects.toThrow(/refused|denied/);
+		expect(other.ws.getTopics()).toEqual([]);
+		expect(rec.registry.get('player')).toBe(player.ws);
+		expect(rec.authority.get('player').ws).toBe(player.ws);
+		expect(player.ws.isSubscribed(refused)).toBe(true);
+		await shape.__smoothCenter(viewer, { x: 4000, y: 4000 });
+		const before = viewer.ws.getTopics();
+		await shape.__smoothCenter(viewer, { x: 0, y: 0 });
+		expect(viewer.ws.getTopics()).toEqual(before);
+		expect(rec.cells.centers.get('viewer')).toEqual({ x: 4000, y: 4000 });
+	});
+
+	it.each([null, 'FORBIDDEN'])('keeps synchronous grants provisional during a mixed pan (%s)', async denial => {
+		const { shape, context, topic, platform } = declare({ cells: true });
+		await shape.__smoothSync(context('owner'));
+		const viewer = context('viewer');
+		await shape.__smoothCenter(viewer, { x: 0, y: 0 });
+		const cells = _smoothTopics.get(topic).cells;
+		const before = [...cells.subs.get('viewer').keys()];
+		const held = viewer.ws.getTopics();
+		let finish;
+		platform.subscribe = (ws, name) => {
+			if (name.endsWith('#20,20')) return new Promise(resolve => {
+				finish = () => {
+					if (!denial) ws.subscribe(name);
+					resolve(denial);
+				};
+			});
+			ws.subscribe(name);
+			return null;
+		};
+		const pending = shape.__smoothCenter(viewer, { x: 5120, y: 5120 });
+		expect([...cells.subs.get('viewer').keys()]).toEqual(before);
+		expect(cells.centers.get('viewer')).toEqual({ x: 0, y: 0 });
+		finish();
+		await pending;
+		if (denial) {
+			expect(viewer.ws.getTopics()).toEqual(held);
+			expect([...cells.subs.get('viewer').keys()]).toEqual(before);
+		} else {
+			const expected = ['all', '19,19', '19,20', '20,19', '20,20'].sort();
+			expect([...cells.subs.get('viewer').keys()].sort()).toEqual(expected);
+			expect(viewer.ws.getTopics().sort()).toEqual(expected.map(k => cells.prefix + k));
+		}
+	});
+
+	it('checks tenant subscribe hooks on each cell topic, including pre-sync cameras', async () => {
+		_setTenantResolver(user => user?.org ?? null);
+		const checked = [];
+		const env = createTestEnv({ hooks: realtime({
+			subscribe(ws, topic) {
+				if (!topic.startsWith('__smoothcell:')) return true;
+				checked.push(topic);
+				return !topic.endsWith('#all') || ws.getUserData().id !== 'blocked';
+			}
+		}) });
+		try {
+			const { shape, topic } = declare({ cells: true });
+			env.register('camera', { sync: shape.__smoothSync, center: shape.__smoothCenter });
+			const member = env.connect({ id: 'member', org: 'acme' });
+			const blocked = env.connect({ id: 'blocked', org: 'acme' });
+			await member.call('camera/sync');
+			const rec = _smoothTopics.get('@t/acme/' + topic);
+			expect(rec.cells.subs.get('member').has('all')).toBe(true);
+			checked.length = 0;
+			await blocked.call('camera/center', { x: 0, y: 0 });
+			expect(checked).toContain('__smoothcell:' + topic + '#all');
+			expect(rec.cells.tabs.has('blocked')).toBe(false);
+
+			const user = { id: 'missing-hooks', org: 'acme' };
+			const ws = mockWs(user);
+			vi.spyOn(rec.platform, 'subscribe').mockImplementation((socket, name) => { socket.subscribe(name); return null; });
+			await shape.__smoothCenter({ user, ws, platform: rec.platform }, { x: 0, y: 0 });
+			expect(ws.getTopics()).toEqual([]);
+			expect(rec.cells.tabs.has(user.id)).toBe(false);
+		} finally {
+			env.cleanup();
+			_resetTenantResolver();
+		}
+	});
+
+	it.each(['close', 'purge', 'clear', 'pan', 'reload'])('discards late grants after %s, retaining only the latest camera', async action => {
+		const { shape, context, topic, platform } = declare({ cells: true });
+		const viewer = context('viewer');
+		await shape.__smoothSync(context('member'));
+		const rec = _smoothTopics.get(topic);
+		const subscribe = platform.subscribe.bind(platform);
+		const releases = [];
+		platform.subscribe = (ws, name) => new Promise(resolve => {
+			releases.push(() => { ws.subscribe(name); resolve(null); });
+		});
+		const pending = shape.__smoothCenter(viewer, { x: 0, y: 0 });
+		expect(releases.length).toBe(5);
+		expect(rec.cells.subs.has('viewer')).toBe(false);
+		platform.subscribe = subscribe;
+		if (action === 'close') close(viewer.ws, { platform });
+		if (action === 'purge') _purgeSmoothUser(null, 'viewer');
+		if (action === 'clear') await shape.__smoothCenter(viewer, null);
+		if (action === 'pan') await shape.__smoothCenter(viewer, { x: 256, y: 256 });
+		if (action === 'reload') {
+			const saved = new Map(_smoothTopics);
+			_smoothDropForReload();
+			_smoothRestoreForReload(saved);
+		}
+		const before = viewer.ws.getTopics().sort();
+		for (const release of releases) release();
+		await pending;
+		expect(viewer.ws.getTopics().sort()).toEqual(before);
+		if (action === 'pan') {
+			expect(rec.cells.centers.get('viewer')).toEqual({ x: 256, y: 256 });
+			expect(before).toHaveLength(5);
+			expect(viewer.ws.isSubscribed(rec.cells.allTopic)).toBe(true);
+		} else {
+			expect(before).toEqual([]);
+			expect(rec.cells.tabs.has('viewer')).toBe(false);
+			expect(rec.closeMembers.has(viewer.ws)).toBe(false);
+		}
+	});
+
+	it('serves two pre-sync cameras independently through pan, close and erasure', async () => {
+		const { shape, context, topic } = declare({ cells: true });
+		await shape.__smoothSync(context('member'));
+		const first = context('viewer'), second = context('viewer');
+		await shape.__smoothCenter(first, { x: 0, y: 0 });
+		const before = first.ws.getTopics();
+		await shape.__smoothCenter(second, { x: 3000, y: 3000 });
+		const after = second.ws.getTopics();
+		expect(after).toHaveLength(5);
+		expect(after.filter(name => before.includes(name))).toEqual(['__smoothcell:' + topic + '#all']);
+		expect(first.ws.getTopics()).toEqual(before);
+		await shape.__smoothCenter(first, { x: -3000, y: -3000 });
+		expect(second.ws.getTopics()).toEqual(after);
+		close(first.ws, { platform: first.platform });
+		expect(second.ws.getTopics()).toEqual(after);
+		_purgeSmoothUser(null, 'viewer');
+		expect(second.ws.getTopics()).toEqual([]);
+		expect(_smoothTopics.get(topic).closeMembers.has(second.ws)).toBe(false);
+	});
+
+	it.each(['close', 'newer sync'])('fences a delayed replacement after %s and releases its grants', async event => {
+		const { shape, context, topic, platform } = declare({ cells: true });
+		const current = context('player'), slow = context('player'), fresh = context('player');
+		await shape.__smoothSync(current);
+		const rec = _smoothTopics.get(topic);
+		const subscribe = platform.subscribe.bind(platform);
+		let release, entered;
+		const waiting = new Promise(resolve => { entered = resolve; });
+		platform.subscribe = (ws, name) => {
+			if (ws !== slow.ws || name !== rec.cells.allTopic) return subscribe(ws, name);
+			return new Promise(resolve => {
+				release = () => { ws.subscribe(name); resolve(null); };
+				entered();
+			});
+		};
+		const pending = shape.__smoothSync(slow);
+		await waiting;
+		expect(rec.registry.get('player')).toBe(current.ws);
+		expect(current.ws.isSubscribed(rec.cells.allTopic)).toBe(true);
+		if (event === 'close') close(slow.ws, { platform });
+		else await shape.__smoothSync(fresh);
+		const winner = event === 'close' ? current : fresh;
+		release();
+		await expect(pending).rejects.toMatchObject({ code: event === 'close' ? 'CONNECTION_CLOSED' : 'UNAVAILABLE' });
+		expect(slow.ws.getTopics().filter(name => name.startsWith('__smoothcell:'))).toEqual([]);
+		expect(rec.closeMembers.has(slow.ws)).toBe(false);
+		expect(rec.registry.get('player')).toBe(winner.ws);
+		expect(rec.authority.get('player')?.ws).toBe(winner.ws);
+		expect(winner.ws.isSubscribed(rec.cells.allTopic)).toBe(true);
+	});
+
+	it('commits individual grants delayed 30ms while the player crosses cells every 20ms', async () => {
+		const { shape, context, topic, platform } = declare({ cells: true, radius: 2, cell: 10 }, undefined, { tickMs: 20 });
+		const player = context('player');
+		await shape.__smoothSync(player);
+		const rec = _smoothTopics.get(topic);
+		const attempts = new Map();
+		let deny = true;
+		platform.checkSubscribe = async (ws, name) => {
+			attempts.set(name, (attempts.get(name) ?? 0) + 1);
+			await new Promise(resolve => setTimeout(resolve, 30));
+			if (deny && (name.endsWith('#2,-1') || name.endsWith('#6,-1'))) return 'FORBIDDEN';
+			return null;
+		};
+		const prefix = '__smoothcell:' + topic + '#';
+		const held = name => {
+			const subscribed = player.ws.isSubscribed(prefix + name);
+			expect(rec.cells.subs.get('player').has(name)).toBe(subscribed);
+			return subscribed;
+		};
+		for (let id = 1; id <= 6; id++) {
+			await shape.__smoothCommand(player, [{ id, cmd: { x: 10 * id + 5, y: 0 } }]);
+			await vi.advanceTimersByTimeAsync(id === 1 ? 35 : 20);
+			// The newest grant is pending, the previous column has landed,
+			// and anything older has left the one-cell hysteresis margin.
+			expect(held(id + ',0')).toBe(false);
+			if (id > 1) {
+				expect(held((id - 1) + ',0')).toBe(true);
+				expect(held((id - 1) + ',-1')).toBe(id !== 3);
+				expect(held((id - 2) + ',0')).toBe(false);
+			}
+			expect(held('all')).toBe(true);
+		}
+		await vi.advanceTimersByTimeAsync(20);
+		expect(held('6,0')).toBe(true);
+		expect(held('6,-1')).toBe(false);
+		expect(attempts.get(prefix + '6,0')).toBe(1);
+		deny = false;
+		await shape.__smoothCommand(player, [{ id: 7, cmd: { x: 66, y: 0 } }]);
+		await vi.advanceTimersByTimeAsync(55);
+		expect(held('6,-1')).toBe(true);
+		expect(attempts.get(prefix + '6,-1')).toBe(2);
+		expect(attempts.get(prefix + '6,0')).toBe(1);
+	});
+
+	it.each([false, true])('refreshes the moving player during a delayed sync, with repack failure %s', async fail => {
+		let refuse = false;
+		const wire = { state: {
+			pack(state) {
+				if (refuse) throw Error('repack refused');
+				return [state.x, state.y];
+			},
+			unpack: ([x, y]) => ({ x, y })
+		} };
+		const { shape, context, topic, platform } = declare({ cells: true }, undefined, { wire });
+		const current = context('player'), next = context('player');
+		await shape.__smoothSync(current);
+		const rec = _smoothTopics.get(topic);
+		const subscribe = platform.subscribe.bind(platform);
+		let release, entered;
+		const waiting = new Promise(resolve => { entered = resolve; });
+		platform.subscribe = (ws, name) => {
+			if (ws !== next.ws || name !== rec.cells.allTopic) return subscribe(ws, name);
+			return new Promise(resolve => {
+				release = () => { ws.subscribe(name); resolve(null); };
+				entered();
+			});
+		};
+		const pending = shape.__smoothSync(next);
+		await waiting;
+		await shape.__smoothCommand(current, [{ id: 1, cmd: { x: 2048, y: 0 } }]);
+		await vi.advanceTimersByTimeAsync(60);
+		const far = rec.cells.prefix + '8,0';
+		expect(current.ws.isSubscribed(far)).toBe(true);
+		refuse = fail;
+		release();
+		if (fail) {
+			await expect(pending).rejects.toThrow('repack refused');
+			expect(rec.registry.get('player')).toBe(current.ws);
+			expect(current.ws.isSubscribed(far)).toBe(true);
+			expect(next.ws.getTopics()).toEqual([]);
+		} else {
+			const result = await pending;
+			expect(result.states.find(s => s.key === 'player').state).toEqual([2048, 0]);
+			expect(next.ws.isSubscribed(far)).toBe(true);
+			expect(next.ws.isSubscribed(rec.cells.prefix + '0,0')).toBe(false);
+			expect(current.ws.isSubscribed(far)).toBe(false);
+			expect(rec.registry.get('player')).toBe(next.ws);
+		}
+	});
+
+	it.each(['pan', 'follow'])('matches the ordered subscription changes of the original set-based walk on %s', async mode => {
 		const radius = 97, cell = 64;
 		const { shape, context, topic, platform } = declare({ cells: true, radius, cell });
 		await shape.__smoothSync(context('owner'));
 		const viewer = context('walker');
+		if (mode === 'follow') await shape.__smoothSync(viewer);
 		const prefix = '__smoothcell:' + topic + '#';
 		const actual = [];
-		platform.subscribe = (ws, topic) => { actual.push('+' + topic); ws.subscribe(topic); };
+		let delayed = false;
+		platform.subscribe = (ws, topic) => {
+			actual.push('+' + topic);
+			ws.subscribe(topic);
+			if (delayed) return Promise.resolve(null);
+		};
 		platform.unsubscribe = (ws, topic) => { actual.push('-' + topic); ws.unsubscribe(topic); };
-		const held = new Set();
+		const held = new Set(viewer.ws.getTopics().filter(name => name.startsWith(prefix)));
 		let seed = 1234567;
 		function step() {
 			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -324,7 +609,15 @@ describe('smooth spatial placement through the declared handlers', () => {
 		}
 		let x = 0, y = 0;
 		for (let i = 0; i < 500; i++) {
-			if (i % 7 !== 0) { x += step(); y += step(); }
+			if (mode === 'follow') {
+				// Move longer than a full block before each reversal or turn.
+				const leg = i % 100;
+				if (leg < 25) x += cell;
+				else if (leg < 50) x -= cell;
+				else if (leg < 75) y += cell;
+				else y -= cell;
+				delayed = i % 41 === 0;
+			} else if (i % 7 !== 0) { x += step(); y += step(); }
 			if (i % 83 === 0) x = -x + (i % 2 ? 65536 : -65536) * cell;
 			const want = block(x, y, radius);
 			const keep = block(x, y, radius + cell);
@@ -337,10 +630,13 @@ describe('smooth spatial placement through the declared handlers', () => {
 				if (!keep.has(name)) { expected.push('-' + name); held.delete(name); }
 			}
 			actual.length = 0;
-			await shape.__smoothCenter(viewer, { x, y });
+			if (mode === 'follow') {
+				await shape.__smoothCommand(viewer, [{ id: i + 1, cmd: { x, y } }]);
+				await vi.advanceTimersByTimeAsync(50);
+			} else await shape.__smoothCenter(viewer, { x, y });
 			expect(actual).toEqual(expected);
 		}
-		expect(viewer.ws.getTopics()).toEqual([...held]);
+		expect(viewer.ws.getTopics().filter(name => name.startsWith(prefix))).toEqual([...held]);
 	});
 
 	it('hits the zero-allocation bounds fast path when moving within a cell and preserves exact hysteresis across crossings', async () => {
