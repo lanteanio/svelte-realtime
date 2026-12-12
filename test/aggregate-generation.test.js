@@ -3,6 +3,7 @@ import { fork } from 'node:child_process';
 import { live, realtime, __register, handleRpc, __directCall, __registerAggregate, _activateDerived, _resetAggregates, setBus, configureCron, configureAlarm, configureForget, _resetForget, setCronPlatform, _prepareHmr, _restoreHmr } from '../src/server.js';
 import { aggregateRegistry, registry, state } from '../src/server/state.js';
 import { _resetLazy, _resolveAllLazy } from '../src/server/lazy.js';
+import { setOperationalEventSink } from '../src/server.js';
 import { _ensureWrap, _purgeAggregateCohorts } from '../src/server/reactive.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -207,7 +208,8 @@ describe('aggregate generation topology', () => {
 		expect(reduce).not.toHaveBeenCalled();
 	});
 	it('keeps lazy registrations closed before hydration and while a request facade lacks the installed coordinator', async () => {
-		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const reports = [];
+		const restore = setOperationalEventSink(record => reports.push(record));
 		const snapshot = vi.fn(async () => ({ count: 4 }));
 		const fn = live.aggregate('source', fields, { topic: 'output', forget: 'reset', snapshot });
 		const platform = Object.assign(mockPlatform(), { crdt: { relayUpdate() {} } });
@@ -216,7 +218,9 @@ describe('aggregate generation topology', () => {
 		__registerAggregate('aggregate/lazy-generation', Object.assign(() => Promise.resolve(fn), { __lazy: true }));
 		try {
 			await _resolveAllLazy();
-			expect(log.mock.calls.some(args => args.some(value => required.test(String(value))))).toBe(true);
+			expect(reports.filter(record => record.event === 'lazy.configuration.failed')).toEqual([
+				expect.objectContaining({ severity: 'error', message: expect.stringMatching(required) })
+			]);
 			setCronPlatform(mockPlatform());
 			await expect(fn()).rejects.toThrow(required);
 			await expect(live.forget('person', { scope: 'worker' })).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
@@ -224,7 +228,7 @@ describe('aggregate generation topology', () => {
 			realtime({ aggregateGenerationStore: memoryStore() });
 			await expect(fn()).resolves.toEqual({ count: 4 });
 			expect(snapshot).toHaveBeenCalledOnce();
-		} finally { registry.delete('aggregate/lazy-generation'); _resetLazy(); }
+		} finally { restore(); registry.delete('aggregate/lazy-generation'); _resetLazy(); }
 	});
 	it('checks restored registrations against the cluster configuration selected while the registry was absent', async () => {
 		const snapshot = deferred();

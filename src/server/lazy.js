@@ -4,6 +4,7 @@ import { _validSegmentRe } from './validate.js';
 import { setTimer, clearTimer } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
+import { isNativeError } from 'node:util/types';
 
 // Seam: the register fns _resolveAllLazy dispatches to live in server.js (and
 // cron-engine for registerCron); injected at init.
@@ -190,9 +191,13 @@ export async function _resolveAllLazy() {
 				_afterResolve();
 			} catch (err) {
 				if (generation !== _lazyGeneration) return;
+				// Only the registry's exact, fixed diagnostic is safe to repeat.
+				// Other configuration failures can include private topic names.
+				const required = realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE);
+				const known = isNativeError(err) && Object.getOwnPropertyDescriptor(err, 'message')?.value === required;
 				emitRuntimeFailure({
 					component: 'server.lazy', event: 'lazy.configuration.failed', severity: 'error',
-					message: 'The configuration check after lazy registration failed.'
+					message: known ? required : 'Check aggregate privacy and generation settings after lazy registration.'
 				}, { error: err });
 			}
 		}
