@@ -71,17 +71,28 @@ describe('live.forget - input validation', () => {
 	});
 });
 
-describe('live.forget - cluster preflight', () => {
+describe('live.forget - worker erasure in a cluster', () => {
 	const bus = { wrap: platform => platform };
 	afterEach(() => {
 		setBus(null);
 		realtime({ aggregateGenerationStore: null });
 	});
 
+	it('erases on the calling worker with no options', async () => {
+		setBus(bus);
+		registerPush('u1');
+		await expect(live.forget('u1', { scope: 'cluster' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		expect(_pushRegistry.has('u1')).toBe(true);
+		await expect(live.forget('u1')).resolves.toEqual({
+			ok: true, at: expect.any(Number), rowsAffected: 1, surfaces: expect.objectContaining({ push: 1 })
+		});
+		expect(_pushRegistry.has('u1')).toBe(false);
+	});
+
 	it.each([
 		['configured bus', () => setBus(bus)],
 		['explicit forget platform coordinator', () => configureForget({ platform: { crdt: { relayUpdate() {} } } })]
-	])('refuses before job recording or erasure with a %s', async (_label, configure) => {
+	])('records the job and erases local and durable data with a %s', async (_label, configure) => {
 		const jobs = createForgetJobStore();
 		const begin = vi.spyOn(jobs, 'begin');
 		const purgeUser = vi.fn(async () => 1);
@@ -90,14 +101,18 @@ describe('live.forget - cluster preflight', () => {
 		registerPush('u1');
 		configure();
 
-		await expect(live.forget('u1', { tenantId: null, onForget })).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE' });
-		expect(begin).not.toHaveBeenCalled();
-		expect(purgeUser).not.toHaveBeenCalled();
-		expect(onForget).not.toHaveBeenCalled();
-		expect(_pushRegistry.has('u1')).toBe(true);
+		const result = await live.forget('u1', { tenantId: null, onForget });
+		expect(result).toEqual({
+			ok: true, at: expect.any(Number), rowsAffected: 2, job: expect.any(String),
+			surfaces: expect.objectContaining({ push: 1, durable: 1 })
+		});
+		expect(begin).toHaveBeenCalledWith(expect.objectContaining({ id: result.job }));
+		expect(purgeUser).toHaveBeenCalledTimes(1);
+		expect(onForget).toHaveBeenCalledTimes(1);
+		expect(_pushRegistry.has('u1')).toBe(false);
 	});
 
-	it('runs one worker with explicit scope and a generation token from the configured store', async () => {
+	it.each([{}, { scope: 'worker' }])('requires a configured generation token with options %j', async (options) => {
 		const token = { namespace: 'erasures', sequence: '1' };
 		const store = {
 			namespace: token.namespace,
@@ -108,14 +123,13 @@ describe('live.forget - cluster preflight', () => {
 		realtime({ aggregateGenerationStore: store, bus });
 		registerPush('u1');
 		const aggregateErasure = await store.issueErasure();
-		await expect(live.forget('u1', { aggregateErasure })).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE' });
-		await expect(live.forget('u1', { scope: 'worker' })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(live.forget('u1', options)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		expect(_pushRegistry.has('u1')).toBe(true);
-		await expect(live.forget('u1', { scope: 'worker', aggregateErasure })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
+		await expect(live.forget('u1', { ...options, aggregateErasure })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
 		expect(_pushRegistry.has('u1')).toBe(false);
 	});
 
-	it('checks cluster scope before admitting each erasure job', async () => {
+	it('continues to admit jobs after a bus is installed', async () => {
 		const jobs = createForgetJobStore();
 		const purgeUser = vi.fn(async () => 1);
 		const onForget = vi.fn();
@@ -131,13 +145,13 @@ describe('live.forget - cluster preflight', () => {
 		const erasure = live.forget('u1', { tenantId: null, onForget });
 		await vi.waitFor(() => expect(id).toBeDefined());
 		setBus(bus);
-		await expect(live.forget('u2', { tenantId: null })).rejects.toMatchObject({ code: 'FORGET_CLUSTER_UNAVAILABLE' });
 		releaseBegin();
 		await expect(erasure).resolves.toMatchObject({ ok: true, job: id });
-		expect(purgeUser).toHaveBeenCalledTimes(1);
+		await expect(live.forget('u2', { tenantId: null })).resolves.toMatchObject({ ok: true, surfaces: { push: 1 } });
+		expect(purgeUser).toHaveBeenCalledTimes(2);
 		expect(onForget).toHaveBeenCalledTimes(1);
 		expect(_pushRegistry.has('u1')).toBe(false);
-		expect(_pushRegistry.has('u2')).toBe(true);
+		expect(_pushRegistry.has('u2')).toBe(false);
 	});
 });
 
@@ -967,6 +981,25 @@ describe('live.forget - cascade.crdt whole-document drop', () => {
 		await expect(live.forget('u1', { cascade: { crdt: ['ok', ''] } })).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
 		await expect(live.forget('u1', { cascade: true })).resolves.toMatchObject({ ok: true });
 		await expect(live.forget('u1', { cascade: { crdt: [] } })).resolves.toMatchObject({ ok: true });
+	});
+
+	it('reads document names once from a cascade accessor for local and durable erasure', async () => {
+		const { _crdtDecls } = await import('../src/server/crdt.js');
+		const drop = vi.fn(() => true);
+		_crdtDecls.set('notes', { key: 'notes', authority: { drop } });
+		const purgeUser = vi.fn(async () => 1);
+		configureForget({ store: { purgeUser } });
+		const names = vi.fn(() => ['notes:42']);
+		class Cascade {
+			get crdt() { return names(); }
+		}
+		const getCascade = vi.fn(() => new Cascade());
+		const result = await live.forget('u1', { tenantId: 'team', get cascade() { return getCascade(); } });
+		expect(getCascade).toHaveBeenCalledOnce();
+		expect(names).toHaveBeenCalledOnce();
+		expect(drop).toHaveBeenCalledWith('@t/team/notes:42');
+		expect(purgeUser.mock.calls[0][2]).toEqual({ crdt: ['notes:42'] });
+		expect(result.surfaces.crdtDocs).toBe(1);
 	});
 
 	it('drops named documents through the authority and counts them', async () => {

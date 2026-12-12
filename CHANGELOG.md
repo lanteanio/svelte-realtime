@@ -14,6 +14,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 <!-- consumer-release-summary:start -->
 ### Consumer summary
 
+- **Fixed: worker erasure in clusters.** Applications can once again omit the scope option when calling `live.forget` on a cluster, and the call clears the current worker's in-memory state and runs the configured durable erasure steps under the existing tenant and generation rules.
+  - **Affects:** Applications using a bus, leader, cluster coordinator or multiple adapter workers.
+  - **Action:** Deliver erasure requests to every worker and track their results.
+  - **Requires:** No new options.
+  - **Compatibility:** Explicit `scope: 'worker'` remains supported.
+  - **Detail:** [Worker erasure](#fixed).
 - **Fixed: lockfile diagnostics.** Contributors who run the test suite with silent npm output now see which dependencies are missing from a stale lockfile, so they can identify the affected package and regenerate its lock without repeating the check at a different log level.
   - **Affects:** Local and automated checks that run npm with `--silent`.
   - **Action:** Use the reported package path and install flags when updating a stale lock.
@@ -24,6 +30,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- In 0.6.0-next.93, plain `live.forget` refused erasure on a detected cluster with `FORGET_CLUSTER_UNAVAILABLE`. This release restores the call and its result shape. A successful call covers this worker and the wired durable stores.
+- `live.forget` reads `cascade.crdt` once, including document names supplied by a class getter or a non-enumerable property.
 - The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
 
 ## [0.6.0-next.93] - 2026-12-11

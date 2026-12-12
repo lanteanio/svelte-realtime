@@ -25,11 +25,6 @@ function hasCoordinator(platform) {
 		typeof platform?.crdt?.relayUpdate === 'function' || typeof platform?.topicBroadcast?.broadcast === 'function';
 }
 
-/** Cluster configuration signals do not describe the active worker roster. @param {any} platform */
-export function _hasClusterSignal(platform) {
-	return clustered() || hasCoordinator(platform) || hasCoordinator(state.derivedPlatform) || hasCoordinator(state.cronPlatform);
-}
-
 export function _missingAggregateGenerationStore() {
 	return new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.AGGREGATE_GENERATION_STORE));
 }

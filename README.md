@@ -462,7 +462,7 @@ These shapes have exact-topic coverage after a local subscription resolves them.
 
 ### Right to erasure (`live.forget`)
 
-`live.forget(userId, opts)` erases the user's framework state on the calling worker and in wired durable stores. Call it from trusted server code after your authorization check. With a tenant resolver, a `configureForget` store, or an enabled webhook dead-letter store, supply `tenantId`. Use `tenantId: null` for untenanted state. When Realtime detects a cluster, the default call rejects with `FORGET_CLUSTER_UNAVAILABLE` before erasure. Applications that [record and reconcile erasure across workers](docs/erasure-jobs.md#shared-steps-and-in-memory-steps) call with `scope: 'worker'` from their worker handlers.
+`live.forget(userId, opts)` erases the user's framework state on the calling worker and in wired durable stores. Call it from trusted server code after your authorization check. With a tenant resolver, a `configureForget` store, or an enabled webhook dead-letter store, supply `tenantId`. Use `tenantId: null` for untenanted state. In a cluster, the default call and `scope: 'worker'` have the same effect. To erase in-memory state everywhere, [record the intent and reconcile results on every worker](docs/erasure-jobs.md#shared-steps-and-in-memory-steps).
 
 ```js
 import { live, PRESSURE_REASONS } from 'svelte-realtime/server';

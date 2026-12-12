@@ -31,7 +31,7 @@ import { _purgeRateLimitUser } from './rate-limit.js';
 import { _purgeIdempotencyUser } from './idempotency.js';
 import { _purgeSmoothUser } from './smooth.js';
 import { _purgeAggregateCohorts } from './reactive.js';
-import { _hasClusterSignal, _readAggregateErasure } from './aggregate-generation.js';
+import { _readAggregateErasure } from './aggregate-generation.js';
 import { _authenticatedIdentityKey } from './identity.js';
 import { _purgeCrdtDocs } from './crdt.js';
 import { _ownerEmit } from './room-owner.js';
@@ -510,7 +510,7 @@ function _reportJobUnrecorded(job, outcome) {
 }
 
 /**
- * Validate and snapshot a cascade option: a boolean, or a plain object whose
+ * Validate and snapshot a cascade option: a boolean, or an object whose
  * optional `crdt` is a dense array of non-empty logical document names.
  * The `@t/` prefix is reserved in the untenanted scope. Snapshotting once
  * prevents post-call mutation or repeated getter evaluation during retries.
@@ -523,8 +523,9 @@ function _validateCascade(cascade, tenantId) {
 	if (cascade === null || typeof cascade !== 'object' || Array.isArray(cascade)) {
 		return { problem: 'shape', value: false };
 	}
-	const copy = { .../** @type {Record<string, any>} */ (cascade) };
-	const crdt = copy.crdt;
+	// Read crdt before copying the remaining fields so class accessors and
+	// non-enumerable properties are included in the snapshot.
+	const { crdt, ...copy } = /** @type {Record<string, any>} */ (cascade);
 	if (crdt !== undefined) {
 		if (!Array.isArray(crdt)) return { problem: 'crdt', value: false };
 		/** @type {string[]} */
@@ -556,10 +557,6 @@ function _withJob(err, jobId) {
 	return err;
 }
 
-function _clusterErasureUnavailable() {
-	return new LiveError('FORGET_CLUSTER_UNAVAILABLE', 'live.forget: cluster-wide erasure cannot be confirmed. Use a durable application erasure log and run live.forget with scope: "worker" on every worker');
-}
-
 const _liveForget = async function forget(userId, opts) {
 	if (typeof userId !== 'string' || userId.length === 0) {
 		throw new LiveError('INVALID_REQUEST', 'live.forget(userId) requires a non-empty userId string');
@@ -576,7 +573,6 @@ const _liveForget = async function forget(userId, opts) {
 	if (scope !== undefined && scope !== 'worker') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: scope must be "worker" when supplied');
 	}
-	const workerScoped = scope === 'worker';
 	// tenantId is server-trusted: the app passes it from its own context
 	// (ctx.tenantId or its own logic), NEVER straight off the wire. Validated to
 	// the delimiter-safe charset so it cannot smuggle a `\0` into a scan match.
@@ -596,7 +592,8 @@ const _liveForget = async function forget(userId, opts) {
 	// the whole-document drop is the only true erasure; only the app knows
 	// which documents the user contributed to). The value is also threaded to
 	// every descriptor and the durable store unchanged.
-	const checkedCascade = _validateCascade(o.cascade === undefined ? true : o.cascade, tenantId);
+	const { cascade: requestedCascade = true } = o;
+	const checkedCascade = _validateCascade(requestedCascade, tenantId);
 	if (checkedCascade.problem === 'crdt') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt must be an array of non-empty document topic names');
 	}
@@ -616,7 +613,6 @@ const _liveForget = async function forget(userId, opts) {
 		try { hashKey = _readHashKey(o.hashKey); }
 		catch { throw new LiveError('INVALID_REQUEST', 'live.forget: hashKey must be a string or Uint8Array containing at least 32 bytes, or null'); }
 	}
-	if (!workerScoped && _hasClusterSignal(_forgetPlatform)) throw _clusterErasureUnavailable();
 	if (_forgetStore && _authenticatedIdentityKey(userId) !== userId) {
 		throw new LiveError('FORGET_INCOMPLETE', 'live.forget: the durable store cannot erase a reserved identity key');
 	}
