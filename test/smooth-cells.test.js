@@ -622,6 +622,8 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		const nSync = nearPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
 		const fSync = farPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
 		await until(() => nearPeer.reply(nSync) && farPeer.reply(fSync));
+		expect(nearPeer.reply(nSync).data.ok).toBe(true);
+		expect(farPeer.reply(fSync).data.ok).toBe(true);
 		const report = () => farPeer.rpc(name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
 		const center = report();
 		expect((await until(() => farPeer.reply(center))).data.ok).toBe(true);

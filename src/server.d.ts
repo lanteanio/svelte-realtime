@@ -4545,6 +4545,7 @@ export interface SmoothConfig {
 	 * the joiner's own state refuses its sync.
 	 */
 	wire?: {
+		/** Return stable packed values. A paced acknowledgement may reuse one on a later tick. */
 		state?: { pack: (state: any) => any; unpack: (packed: any) => any };
 		command?: { pack: (cmd: any) => any; unpack: (packed: any) => any };
 	};

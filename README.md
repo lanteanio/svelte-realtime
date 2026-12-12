@@ -4187,7 +4187,9 @@ Return a nonempty `Uint8Array` or return `null` to use the standard encoding.
 The decoder restores that packed value before `wire.state.unpack`. Copy input
 bytes if you retain them. An encoder exception is reported and uses standard
 encoding. A decoder exception drops that update or acknowledgement. Keep the
-packed form JSON-compatible for sync and JSON connections.
+packed form JSON-compatible for sync and JSON connections. A paced owner
+acknowledgement can reuse a packed value on a later tick. Return stable data
+from `wire.state.pack` and avoid mutating a shared scratch object.
 
 Use the generated `$live` factory for entities a user drives continuously, such as a dragged shape or an avatar. The server declares `live.smooth()`. The generated client imports `createSmoothView` from `svelte-realtime/smooth`. It returns a reactive `SmoothEntity` by default. With `mode: 'pull'`, it returns a pull view for reading state from your own render loop. The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
 
