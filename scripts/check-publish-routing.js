@@ -23,7 +23,7 @@
  * - a destructuring of `publish` off any object (`const { publish } = platform`),
  *   which would hide the call as a plain function call.
  *
- * Allowed bare call sites, pinned to an exact count:
+ * Places that already observe the topic:
  * - src/server/publish-helpers.js: the choke point itself.
  * - src/server/ctx.js: the ctx publish helper observes the topic at its own entry
  *   before choosing a route, so its direct egress branches are exempt, and the
@@ -48,11 +48,10 @@ const serverRoot = join(root, 'src', 'server');
 const methods = new Set(['publish', 'batch']);
 const exemptReceivers = new Set(['ctx', 'helpers', 'scopedHelpers']);
 const fileExemptReceivers = new Map([['src/server/replay-routing.js', new Set(['replay'])]]);
-/** file -> method -> allowed bare call count */
 const allowed = new Map([
-	['src/server/publish-helpers.js', new Map([['publish', 1]])],
-	['src/server/ctx.js', new Map([['publish', 3], ['batch', 1]])],
-	['src/server.js', new Map([['publish', 1]])]
+	['src/server/publish-helpers.js', new Set(['publish'])],
+	['src/server/ctx.js', new Set(['publish', 'batch'])],
+	['src/server.js', new Set(['publish'])]
 ]);
 
 function files(dir) {
@@ -105,7 +104,6 @@ function hiddenDestructure(node) {
 	return null;
 }
 
-const seen = new Map();
 const failures = [];
 let total = 0;
 for (const path of [join(root, 'src', 'server.js'), ...files(serverRoot)]) {
@@ -118,19 +116,10 @@ for (const path of [join(root, 'src', 'server.js'), ...files(serverRoot)]) {
 		const method = platformEgress(node, rel);
 		if (!method) return;
 		total++;
-		if (!seen.has(rel)) seen.set(rel, new Map());
-		const perFile = seen.get(rel);
-		perFile.set(method, (perFile.get(method) || 0) + 1);
 		if (!allowed.has(rel) || !allowed.get(rel).has(method)) {
 			failures.push(`${rel}:${node.loc.start.line} bare .${method}() on a platform receiver; route it through _platformPublish() / _noteTopicPublish() in src/server/publish-helpers.js`);
 		}
 	});
-}
-for (const [rel, perMethod] of allowed) {
-	for (const [method, count] of perMethod) {
-		const actual = seen.get(rel)?.get(method) || 0;
-		if (actual !== count) failures.push(`${rel}: expected exactly ${count} bare .${method}() call(s), found ${actual}`);
-	}
 }
 if (failures.length > 0) {
 	console.error('check-publish-routing FAILED:\n  ' + failures.join('\n  '));

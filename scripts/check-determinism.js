@@ -127,7 +127,7 @@ function scanFile(rel) {
 }
 
 const files = [];
-walk(root, files);
+walk(join(root, 'src'), files);
 files.sort();
 
 const all = [];

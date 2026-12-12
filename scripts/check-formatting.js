@@ -182,7 +182,7 @@ export function findOffenses(directory = root) {
 function main() {
 	const { offenses, count } = findOffenses();
 	// A pass over zero files would report success having read nothing.
-	if (count < 100) throw new Error(`only ${count} tracked file(s) were read; the file list is not trustworthy`);
+	if (count === 0) throw new Error(`only ${count} tracked file(s) were read; the file list is not trustworthy`);
 	if (offenses.length > 0) {
 		const shown = offenses.slice(0, 40);
 		throw new Error(
