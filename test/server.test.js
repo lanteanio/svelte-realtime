@@ -17193,12 +17193,35 @@ describe('assert() helper', () => {
 		expect(logged).not.toContain('"context"');
 	});
 
-	it('fires the realtime/handleRpc.envelope.non-empty assertion on empty rpc/id', () => {
+	it.each([true, false])('validates incomplete requests in a batch (sequential=%s)', async (sequential) => {
+		const platform = mockPlatform();
+		const batch = [{ rpc: '', id: 'one' }, { rpc: 'todo/list', id: '' }];
+		expect(handleRpc(mockWs({}), toArrayBuffer({ batch, sequential }), platform)).toBe(true);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+		expect(platform.sent[0].data.batch).toMatchObject([
+			{ id: 'one', code: 'INVALID_REQUEST' }, { id: '', code: 'INVALID_REQUEST' }
+		]);
+	});
+
+	it.each([{ rpc: '', id: 'one' }, { rpc: 'todo/list', id: '' }])('validates incomplete binary RPC headers', (header) => {
+		const platform = mockPlatform();
+		const bytes = new TextEncoder().encode(JSON.stringify(header));
+		const frame = new Uint8Array(3 + bytes.length);
+		new DataView(frame.buffer).setUint16(1, bytes.length);
+		frame.set(bytes, 3);
+		expect(handleRpc(mockWs({}), frame.buffer, platform)).toBe(true);
+		expect(platform.sent[0].data).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+	});
+
+	it('classifies incomplete RPC requests as ordinary validation errors', () => {
 		const ws = mockWs({});
 		const platform = mockPlatform();
 		const data = toArrayBuffer({ rpc: '', id: 'someid', args: [] });
-		expect(() => handleRpc(ws, data, platform)).toThrow(/realtime\/handleRpc\.envelope\.non-empty/);
-		expect(getAssertionCounters().get('realtime/handleRpc.envelope.non-empty')).toBe(1);
+		expect(handleRpc(ws, data, platform)).toBe(true);
+		expect(platform.sent).toMatchObject([{
+			ws, topic: '__rpc', event: 'someid', data: { ok: false, code: 'INVALID_REQUEST', requestId: 'someid' }
+		}]);
+		expect(getAssertionCounters().size).toBe(0);
 	});
 
 	it('does not fire any assertion under the existing 983 happy-path tests', () => {

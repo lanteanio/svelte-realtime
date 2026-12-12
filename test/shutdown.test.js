@@ -847,6 +847,16 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		const after = platform.sent.find((m) => m.event === 'r2');
 		expect(after.data.ok).toBe(false);
 		expect(after.data.code).toBe('UNAVAILABLE');
+
+		callRpc(ws, platform, '', 'empty-json', []);
+		const header = new TextEncoder().encode(JSON.stringify({ rpc: '', id: 'empty-binary' }));
+		const binary = new Uint8Array(3 + header.length);
+		new DataView(binary.buffer).setUint16(1, header.length);
+		binary.set(header, 3);
+		handleRpc(ws, binary.buffer, platform);
+		for (const event of ['empty-json', 'empty-binary']) {
+			expect(platform.sent.find(m => m.event === event)?.data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		}
 	});
 
 	it('waits for an in-flight unit to settle before resolving', async () => {

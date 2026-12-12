@@ -2806,7 +2806,6 @@ Categories are stable strings prefixed `realtime/<module>.<invariant>` (so the P
 
 | Category                                              | Where                                       |
 | ----------------------------------------------------- | ------------------------------------------- |
-| `realtime/handleRpc.envelope.non-empty`               | RPC frame has non-empty `rpc` and `id`      |
 | `realtime/subscription.bookkeeping.ws-was-tracked`    | Subscribe rollback: forward/reverse subscription indexes agree (**hard tier**: terminates the worker) |
 | `realtime/push-registry.entry-tracked`                | Close hook: registry entry exists for userId |
 | `realtime/lock.waiter.shape`                          | Dequeued lock waiter has resolve+reject     |
