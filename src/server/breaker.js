@@ -59,12 +59,13 @@ export function installBreaker(seams) {
  * @returns {Function}
  */
 export const _breakerRegister = function breaker(options, fn) {
-	const { breaker: cb, fallback } = options;
-	const name = typeof options.name === 'string' ? options.name.trim().slice(0, 120) || 'unnamed' : 'unnamed';
+	const { breaker: cb, fallback } = options ?? {};
 	const usesGuard = typeof cb?.guard === 'function';
 	if (!usesGuard && typeof cb?.isOpen !== 'function') {
-		throw new LiveError('VALIDATION', 'live.breaker requires a breaker with guard() or isOpen()');
+		throw new LiveError('VALIDATION', '[svelte-realtime] live.breaker({ breaker }, fn) expects an options object with a breaker that provides guard() or isOpen()');
 	}
+	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] live.breaker({ breaker }, fn) expects a function as the second argument');
+	const name = typeof options.name === 'string' ? options.name.trim().slice(0, 120) || 'unnamed' : 'unnamed';
 	if (
 		_scopedLoaderChecks(fn).length > 0 ||
 		(/** @type {any} */ (fn)?.__windowStreams && Object.values(/** @type {any} */ (fn).__windowStreams).some((w) => _scopedLoaderChecks(w).length > 0))

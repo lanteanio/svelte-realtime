@@ -1638,6 +1638,7 @@ async function _resolveGuard(modulePath) {
  * @returns {T}
  */
 export function live(fn, options) {
+	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] live(fn) expects a handler function');
 	validateFunctionTimeout(options?.timeout);
 	_markRoute(fn, options, 'live');
 	/** @type {any} */ (fn).__isLive = true;
@@ -1898,6 +1899,9 @@ export function defineTopics(map) {
  * @returns {Function}
  */
 live.stream = function stream(topic, initFn, options) {
+	if (typeof topic !== 'string' && typeof topic !== 'function') {
+		throw new TypeError('[svelte-realtime] live.stream(topic, initFn) expects a string or a synchronous function as the topic');
+	}
 	validateFunctionTimeout(options?.timeout);
 	if (typeof topic === 'string' && topic.startsWith('__')) {
 		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
@@ -2043,7 +2047,10 @@ live.stream = function stream(topic, initFn, options) {
 	let scopedLoaderChecks = [];
 	if (_hasNestedStream(initFn)) throw _nestedStreamError('live.stream()');
 	_assertStreamLoaderTransport('live.stream() loader', initFn);
-	if (typeof initFn === 'function') {
+	if (typeof initFn !== 'function') {
+		throw new TypeError('[svelte-realtime] live.stream(topic, initFn) expects a loader function as the second argument');
+	}
+	{
 		const loader = initFn;
 		scopedLoaderChecks = _leadingScopedLoaderChecks(loader, 'live.stream()');
 		initFn = Object.assign(function streamLoader(/** @type {any} */ ctx, /** @type {any[]} */ ...args) {
@@ -2082,7 +2089,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (classOfService) /** @type {any} */ (initFn).__classOfService = classOfService;
 	// Admission covers the subscribe only: the permit goes back once the
 	// loader answered, never for the life of the subscription.
-	if (typeof initFn === 'function') _markRoute(initFn, { timeout: options?.timeout, perRouteConcurrent }, 'live.stream');
+	_markRoute(initFn, { timeout: options?.timeout, perRouteConcurrent }, 'live.stream');
 	/** @type {any} */ (initFn).__isStream = true;
 	/** @type {any} */ (initFn).__isLive = true;
 	/** @type {any} */ (initFn).__streamTopic = topic;

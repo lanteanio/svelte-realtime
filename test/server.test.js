@@ -6964,6 +6964,19 @@ describe('createTestEnv()', () => {
 		env.cleanup();
 	});
 
+	it('reports invalid declarations at the public entry point', () => {
+		expect(() => live(42)).toThrow('[svelte-realtime] live(fn) expects a handler function');
+		expect(() => live.stream('t')).toThrow('[svelte-realtime] live.stream(topic, initFn) expects a loader function');
+		expect(() => live.stream(42, () => [])).toThrow('[svelte-realtime] live.stream(topic, initFn) expects a string or a synchronous function');
+		expect(() => env.register('n', null)).toThrow('[svelte-realtime] env.register(moduleName, moduleExports) expects an object');
+		expect(() => env.register(null, {})).toThrow('[svelte-realtime] env.register(moduleName, moduleExports) expects a module name');
+		const breaker = { guard() {} };
+		for (const bad of [breaker, null, undefined]) {
+			expect(() => live.breaker(bad, () => null)).toThrow('[svelte-realtime] live.breaker({ breaker }, fn)');
+		}
+		expect(() => live.breaker({ breaker })).toThrow('[svelte-realtime] live.breaker({ breaker }, fn) expects a function');
+	});
+
 	it('register + call a live function', async () => {
 		const greet = live(async (ctx, name) => `Hello, ${name}!`);
 		env.register('greet', { greet });

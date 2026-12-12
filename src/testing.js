@@ -742,6 +742,10 @@ export function createTestEnv(options) {
 	 * @param {Record<string, any>} moduleExports - The module's exports
 	 */
 	function register(moduleName, moduleExports) {
+		if (typeof moduleName !== 'string') throw new TypeError('[svelte-realtime] env.register(moduleName, moduleExports) expects a module name string');
+		if (moduleExports === null || typeof moduleExports !== 'object') {
+			throw new TypeError('[svelte-realtime] env.register(moduleName, moduleExports) expects an object containing the module exports');
+		}
 		for (const [name, fn] of Object.entries(moduleExports)) {
 			if (name === '_guard' && fn?.__isGuard) {
 				__registerGuard(moduleName, fn);
