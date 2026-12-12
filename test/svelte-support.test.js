@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parse } from 'yaml';
-import { readProfile, renderSupport, trackedArtifacts, validateProfile, validateWorkflow } from '../scripts/check-svelte-support.js';
+import { readProfile, trackedArtifacts, validateProfile, validateWorkflow } from '../scripts/check-svelte-support.js';
 
 const profile = readProfile();
 const workflow = parse(readFileSync(new URL('../.github/workflows/verify.yml', import.meta.url), 'utf8'));
@@ -13,8 +13,8 @@ describe('locked Svelte 4 compatibility profile', () => {
 	it('pins the actual installed dependency tuple and current packed package', () => {
 		expect(() => validateProfile(profile)).not.toThrow();
 		const floating = structuredClone(profile);
-		floating.pkg.dependencies.svelte = '^4.2.20';
-		floating.lock.packages[''].dependencies.svelte = '^4.2.20';
+		floating.pkg.dependencies.svelte = '^' + profile.pkg.dependencies.svelte;
+		floating.lock.packages[''].dependencies.svelte = '^' + profile.pkg.dependencies.svelte;
 		expect(() => validateProfile(floating)).toThrow(/exact version/);
 		const mismatch = structuredClone(profile);
 		mismatch.lock.packages['node_modules/svelte'].version = '5.0.0';
@@ -27,22 +27,31 @@ describe('locked Svelte 4 compatibility profile', () => {
 		expect(() => validateProfile(stale)).toThrow(/metadata drift/);
 	});
 
-	it('generates the published support row directly from checked metadata', () => {
-		expect(readFileSync(new URL('../docs/svelte-support.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n')).toBe(renderSupport(profile));
-		expect(renderSupport(profile)).toContain('| ' + profile.node + ' | ' + profile.pkg.dependencies.svelte + ' |');
+	it('rejects a linked checkout or incompatible fixture engines', () => {
+		const linked = structuredClone(profile);
+		linked.lock.packages['node_modules/svelte-realtime'].link = true;
+		expect(() => validateProfile(linked)).toThrow(/packed checkout/);
+		const incompatible = structuredClone(profile);
+		incompatible.pkg.engines.node = '1.x';
+		expect(() => validateProfile(incompatible)).toThrow(/engines/);
 	});
 
 	it('requires native preflight before building and checks types, stores and real browsers', () => {
-		expect(() => validateWorkflow(workflow)).not.toThrow();
+		const extra = structuredClone(workflow);
+		extra.jobs.svelte4.steps.splice(2, 0, { run: 'node --version' });
+		expect(() => validateWorkflow(extra)).not.toThrow();
+		const skipped = structuredClone(workflow);
+		skipped.jobs.svelte4.steps.find(step => step.run === 'npm run stores').if = false;
+		expect(() => validateWorkflow(skipped)).toThrow(/npm run stores/);
 		const missing = structuredClone(workflow);
 		missing.jobs.svelte4.steps = missing.jobs.svelte4.steps.filter((step) => step.run !== 'npm run smoke');
-		expect(() => validateWorkflow(missing)).toThrow(/CI gates drifted/);
+		expect(() => validateWorkflow(missing)).toThrow(/Svelte 4 CI command/);
 		const reversed = structuredClone(workflow);
 		const steps = reversed.jobs.svelte4.steps;
 		const preflight = steps.findIndex((step) => step.run === 'npm exec -- svelte-adapter-uws-preflight');
 		const build = steps.findIndex((step) => step.run === 'npm run build');
 		[steps[preflight], steps[build]] = [steps[build], steps[preflight]];
-		expect(() => validateWorkflow(reversed)).toThrow(/CI gates drifted/);
+		expect(() => validateWorkflow(reversed)).toThrow(/Svelte 4 CI command/);
 	});
 
 	it('ignores generated directories at any fixture depth and catches force-added artifacts', () => {

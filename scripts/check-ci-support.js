@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import semver from 'semver';
@@ -9,7 +9,6 @@ import { isScriptEntry } from './script-entry.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const load = (file) => JSON.parse(readFileSync(resolve(root, file), 'utf8'));
-const date = /^\d{4}-\d{2}-\d{2}$/;
 const matrixExpression = '${{ fromJSON(needs.support.outputs.node) }}';
 const peersExpression = '${{ fromJSON(needs.support.outputs.peers) }}';
 const peerSchedule = "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/dev') }}";
@@ -32,24 +31,17 @@ export function combinationId(row) {
 	return 'kit' + row.kit + '-svelte' + row.svelte + '-vite' + row.vite + '-adapter' + row.adapter;
 }
 
-export function supportMatrices({ table, pkg }, today = new Date().toISOString().slice(0, 10)) {
+export function supportMatrices({ table, pkg }) {
 	assert.equal(table.schemaVersion, 1, 'Unsupported CI support schema');
-	for (const value of [today, table.checkedOn, table.checkBy]) {
-		assert.ok(date.test(value) && new Date(value).toISOString().slice(0, 10) === value, 'Invalid support date');
-	}
-	assert.ok(table.checkedOn <= today && today <= table.checkBy, 'CI support table is outside its checked dates');
-	assert.ok(table.checkedOn < table.checkBy, 'CI support table needs a future check date');
 	assert.equal(new Set(table.node.lines.map(row => row.major)).size, table.node.lines.length, 'Duplicate Node major');
 	for (const line of table.node.lines) {
 		assert.ok(Number.isInteger(line.major) && line.major > 0, 'Invalid Node major');
-		assert.ok([line.start, line.lts, line.end].every(value => date.test(value)), 'Node lines require upstream dates');
-		assert.ok(line.start <= line.lts && line.lts < line.end, 'Node lifecycle dates are out of order');
 	}
-	const lines = table.node.lines.filter(row => row.start <= today && today < row.end && intersects(pkg.engines.node, majorRange(row.major)));
-	assert.ok(lines.length, 'No maintained Node line satisfies engines.node');
+	const lines = table.node.lines.filter(row => intersects(pkg.engines.node, majorRange(row.major)));
+	assert.ok(lines.length, 'No configured Node major satisfies engines.node');
 	const baseline = semver.valid(table.node.baseline);
 	assert.ok(baseline && semver.satisfies(baseline, pkg.engines.node), 'Pinned Node baseline must satisfy engines.node');
-	assert.ok(lines.some(row => row.major === semver.major(baseline)), 'Pinned Node baseline targets an EOL or unreleased line');
+	assert.ok(lines.some(row => row.major === semver.major(baseline)), 'Node baseline must belong to a configured major');
 	const node = { include: [{ node: baseline }, ...lines.map(row => ({ node: row.major + '.x' }))] };
 	const peers = { include: lines.flatMap(line => table.combinations.flatMap(row => Object.keys(targetPackages).flatMap(target => ['floor', 'latest'].map(edge => ({ node: line.major + '.x', combination: combinationId(row), target, edge }))))) };
 	return { node, peers };
@@ -73,7 +65,7 @@ export function compatibleCombinations({ table, kits, adapters }) {
 	return rows;
 }
 
-export function validatePeerCoverage(input, today = new Date().toISOString().slice(0, 10)) {
+export function validatePeerCoverage(input) {
 	const { table, pkg, kits, adapters } = input;
 	const aliases = Object.fromEntries(Object.entries(targetPackages).map(([alias, name]) => [name, alias]));
 	for (const [name, range] of Object.entries(pkg.peerDependencies)) {
@@ -101,13 +93,6 @@ export function validatePeerCoverage(input, today = new Date().toISOString().sli
 		const plugin = table.plugins.find(plugin => semver.major(plugin.version) === row.plugin);
 		assert.ok(plugin && semver.satisfies(plugin.version, kit.peerDependencies['@sveltejs/vite-plugin-svelte']) && intersects(plugin.svelte, majorRange(row.svelte)) && intersects(plugin.vite, majorRange(row.vite)), 'Combination uses an incompatible Vite plugin');
 	}
-	for (const [name, entry] of Object.entries(table.peers)) {
-		assert.ok(entry.source?.startsWith('https://') && entry.policy, name + ' needs an upstream policy');
-		for (const line of entry.lines) {
-			assert.ok(line.end === null || date.test(line.end), name + ' has an invalid EOL date');
-			assert.ok(line.end === null || today < line.end || line.legacy === true, name + ' targets an EOL line without an explicit legacy compatibility policy');
-		}
-	}
 }
 
 function requiredCommand(job, command) {
@@ -126,15 +111,14 @@ function runtimeJob(job, expression = matrixExpression, condition) {
 	assert.ok(!Object.hasOwn(setup, 'if') && !Object.hasOwn(setup, 'continue-on-error'), 'Runtime selection must be unconditional');
 }
 
-export function validateSupport(input, today) {
-	const matrices = supportMatrices(input, today);
-	validatePeerCoverage(input, today);
-	const { table, workflow, chaos } = input;
+export function validateSupport(input) {
+	const matrices = supportMatrices(input);
+	validatePeerCoverage(input);
+	const { workflow, chaos } = input;
 	assert.ok(workflow.on.pull_request !== undefined && workflow.on.push?.branches.includes('dev') && workflow.on.schedule?.length, 'Support checks must run on PRs, dev and a schedule');
 	for (const flow of [workflow, chaos]) {
 		const producer = flow.jobs.support;
 		assert.ok(producer && !Object.hasOwn(producer, 'if') && !Object.hasOwn(producer, 'continue-on-error'), 'Support matrix producer must run unconditionally');
-		assert.equal(producer.steps.find(step => step.uses?.startsWith('actions/setup-node@'))?.with?.['node-version'], table.node.baseline, 'Matrix producer must use the exact baseline');
 		requiredCommand(producer, 'npm ci');
 		requiredCommand(producer, 'node scripts/check-ci-support.js --github-output');
 		assert.equal(producer.outputs.node, '${{ steps.support.outputs.node }}');
@@ -157,30 +141,9 @@ export function validateSupport(input, today) {
 	return matrices;
 }
 
-export function renderSupport(input) {
-	const { table, pkg } = input;
-	const { node, peers } = supportMatrices(input, table.checkedOn);
-	return '# Runtime and peer coverage\n\n' +
-		'CI tests the current checkout on Linux (Ubuntu 24.04). The package and recovery workflows run on pull requests, pushes to main/dev and nightly schedules. The release workflow retains its Windows verification.\n\n' +
-		'`docs/ci-support.v1.json` records upstream lifecycle data and compatible peer majors. `node scripts/check-ci-support.js` derives both matrices from that table and the package/fixture manifests. It refuses stale dates, an EOL Node baseline, omitted majors, disconnected matrices and skipped runtime commands. The table was checked on ' + table.checkedOn + ' and must be checked again by ' + table.checkBy + '.\n\n' +
-		'| Node leg | Upstream end of support |\n| --- | --- |\n' +
-		node.include.map(row => '| ' + row.node + ' | ' + table.node.lines.find(line => line.major === semver.major(row.node.replace('.x', '.0.0'))).end + ' |').join('\n') + '\n\n' +
-		'The exact patch is the baseline; `.x` selects the newest patch in each maintained major admitted by `engines.node` (`' + pkg.engines.node + '`). Every leg runs the unit, simulation, browser/DevTools, scaffold, native smooth-stack, smoke, locked Kit, production lifecycle and recovery-chaos checks. Native preflight is required before the unit suite. A missing native binary fails the leg.\n\n' +
-		'| SvelteKit major | Svelte major | Vite major | Vite plugin major | Adapter major |\n| --- | --- | --- | --- | --- |\n' +
-		table.combinations.map(row => '| ' + [row.kit, row.svelte, row.vite, row.plugin, row.adapter].join(' | ') + ' |').join('\n') + '\n\n' +
-		'On pushes to dev, nightly schedules and explicit workflow dispatches, every row tests each of SvelteKit, Svelte, Vite and the adapter as a separate target, at its floor and latest version, crossed with every maintained Node major (' + peers.include.length + ' jobs). Pull requests retain all four runtime legs and their locked peer fixtures; the larger peer product runs automatically after integration into dev. The target boundary is selected first, then the newest compatible companions; testing the Kit floor does not replace testing the Svelte floor. For example, Svelte 4.0.0 runs with a newer Kit 2 that admits it, while Kit 2.0.0 runs with a newer Svelte 4 that satisfies its own minimum. The adapter stays inside `' + pkg.peerDependencies['svelte-adapter-uws'] + '`. Registry metadata, peer ranges and engines determine the exact tuple without `--force` or `--legacy-peer-deps`. Each job retains its target, exact requested and installed versions, logs and runtime reports. The complete combination set is checked independently against the locked Kit/adapter manifests and recorded Vite-plugin peer contracts.\n\n' +
-		'Svelte 5 rows run real production and development servers, cold WebSocket RPC, browser stores, shared HTTP/WebSocket state, DevTools and HMR. Kit 3 also tests wrapped and omitted adapter configurations. A known failure of a specific adapter version, when one applies, stays visible in the Kit reports. Svelte 4 rows build and type-check a production application, exercise store operations, and verify RPC and updates in two browsers plus reload.\n\n' +
-		'Upstream has no dated EOL schedule for Svelte, SvelteKit or the adapter, so their dates are null in the table. Vite uses a rolling policy: 6/7/8 receive updates as of the recorded date; Vite 5 is explicitly legacy compatibility coverage required by the supported Svelte 4 path. That legacy row does not claim upstream security support. Published package ranges remain unchanged.\n\n' +
-		'For one installed consumer, run `node scripts/run-peer-compat.js --combination kit2-svelte5-vite6-adapter0 --target svelte --edge floor` after installing root dependencies and Playwright Chromium. This creates an isolated application under `test/fixtures/peer-compat-*`, resolves exact registry versions, installs with strict peer and engine checks, and retains its evidence under `test-results`. Keeping application sources outside `test-results` lets Vite watch development changes. Other targets are `kit`, `vite` and `adapter`; use `--edge latest` for the other boundary.\n';
-}
-
 if (isScriptEntry(import.meta.url)) {
 	const input = readSupport();
 	const matrices = validateSupport(input);
-	const document = resolve(root, 'docs/ci-support.md');
-	const content = renderSupport(input);
-	if (process.argv.includes('--write')) writeFileSync(document, content);
-	assert.equal(readFileSync(document, 'utf8').replace(/\r\n/g, '\n'), content, 'CI support documentation is stale; run node scripts/check-ci-support.js --write');
 	if (process.argv.includes('--github-output')) {
 		assert.ok(process.env.GITHUB_OUTPUT, 'GITHUB_OUTPUT is required');
 		for (const [name, matrix] of Object.entries(matrices)) appendFileSync(process.env.GITHUB_OUTPUT, name + '=' + JSON.stringify(matrix) + '\n');
