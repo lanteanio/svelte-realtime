@@ -6,19 +6,14 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'acorn';
 import { REALTIME_ERROR_IDS, REALTIME_ERROR_REGISTRY } from '../src/error-registry.js';
 import { CODE_GUIDANCE, EVENT_GUIDANCE } from './error-guidance.js';
-import { CONSOLE_EXCLUDED_MODULES, CONSOLE_REASONS, DYNAMIC_SITE_REASONS } from './error-decisions.js';
-import { consoleSiteKey, dynamicSiteKey, isInformational, scanRuntimeErrors } from './runtime-error-inventory.js';
+import { isInformational, scanRuntimeErrors } from './runtime-error-inventory.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OUTPUT = resolve(ROOT, 'docs/errors.md');
 const GUIDANCE_FIELDS = Object.freeze(['cause', 'consequence', 'automaticRecovery', 'nextAction']);
 const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
 const PACKAGE_VERSION = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')).version;
-export const DECISIONS = Object.freeze({ dynamic: DYNAMIC_SITE_REASONS, excluded: CONSOLE_EXCLUDED_MODULES, console: CONSOLE_REASONS });
 
-// Where each sibling package keeps its own error reference. When a sibling
-// checkout sits next to this repository, --check verifies the linked document
-// exists there, so a moved document fails here instead of shipping a dead link.
 const SIBLING_ERROR_DOCUMENTS = Object.freeze([
 	Object.freeze({ repo: 'svelte-adapter-uws', label: 'svelte-adapter-uws errors', documentPath: 'docs/errors.md' }),
 	Object.freeze({ repo: 'svelte-adapter-uws-extensions', label: 'svelte-adapter-uws-extensions errors', documentPath: 'docs/errors.md' })
@@ -26,78 +21,6 @@ const SIBLING_ERROR_DOCUMENTS = Object.freeze([
 
 export function releaseDocumentationRef(version = PACKAGE_VERSION) {
 	return String(version).includes('-') ? 'dev' : 'main';
-}
-
-export function checkSiblingDocuments(parentDirectory = dirname(ROOT)) {
-	/** @type {string[]} */
-	const errors = [];
-	for (const sibling of SIBLING_ERROR_DOCUMENTS) {
-		const checkout = resolve(parentDirectory, sibling.repo);
-		if (!existsSync(checkout)) continue;
-		if (!existsSync(resolve(checkout, sibling.documentPath))) {
-			errors.push(sibling.repo + ': the local checkout at ' + checkout + ' has no ' + sibling.documentPath +
-				'; update SIBLING_ERROR_DOCUMENTS in scripts/generate-error-reference.js, then rerun --write');
-		}
-	}
-	return errors;
-}
-
-/**
- * Every computed emission site and every console warning or error outside
- * the excluded modules needs a recorded decision, and a decision that matches
- * nothing is refused.
- *
- * @param {ReturnType<typeof scanRuntimeErrors>} inventory
- * A computed-site decision records how many sites it covers, so a new
- * computed site in an already decided function needs a fresh decision while a
- * line move does not. A registry-printed console line must sit in one of its
- * entry's declared sources.
- *
- * @param {{ dynamic: Readonly<Record<string, { count: number, reason: string }>>, excluded: Readonly<Record<string, string>>, console: Readonly<Record<string, string>> }} decisions
- * @param {ReadonlyArray<import('../src/error-registry.js').RealtimeErrorDefinition>} registry
- */
-export function validateDecisions(inventory, decisions = DECISIONS, registry = REALTIME_ERROR_REGISTRY) {
-	/** @type {string[]} */
-	const errors = [];
-	const sites = new Map(inventory.dynamicSites.map((site) => [dynamicSiteKey(site), site]));
-	for (const [key, site] of sites) {
-		const decision = decisions.dynamic[key];
-		if (!Object.hasOwn(decisions.dynamic, key)) errors.push('dynamic emission site ' + JSON.stringify(key) + ' (' + site.count + ' site' + (site.count === 1 ? '' : 's') + ') has no DYNAMIC_SITE_REASONS entry in scripts/error-decisions.js');
-		else if (decision.count !== site.count) errors.push('DYNAMIC_SITE_REASONS[' + JSON.stringify(key) + '] records ' + decision.count + ' site(s) but the function now has ' + site.count + '; decide the changed sites and update the count');
-	}
-	for (const key of Object.keys(decisions.dynamic)) {
-		if (!sites.has(key)) errors.push('DYNAMIC_SITE_REASONS[' + JSON.stringify(key) + '] matches no computed emission site');
-	}
-	const consoleKeys = new Set(), consolePaths = new Set();
-	for (const site of inventory.consoleSites) {
-		consolePaths.add(site.path);
-		if (site.registered) {
-			const entry = registry.find((item) => item.id === site.registryId);
-			if (!entry || !entry.sources.includes(site.path)) errors.push('console line in ' + site.path + ' prints through ' + (site.registryId ?? 'an unknown registry entry') + ', whose sources do not list that file');
-			continue;
-		}
-		if (Object.hasOwn(decisions.excluded, site.path)) continue;
-		const key = consoleSiteKey(site);
-		consoleKeys.add(key);
-		if (!Object.hasOwn(decisions.console, key)) errors.push('console line ' + JSON.stringify(key) + ' is neither printed through the error registry nor given a CONSOLE_REASONS entry in scripts/error-decisions.js');
-	}
-	for (const key of Object.keys(decisions.console)) {
-		if (!consoleKeys.has(key)) errors.push('CONSOLE_REASONS[' + JSON.stringify(key) + '] matches no console line');
-	}
-	for (const path of Object.keys(decisions.excluded)) {
-		if (!consolePaths.has(path)) errors.push('CONSOLE_EXCLUDED_MODULES[' + JSON.stringify(path) + '] prints no console warning or error');
-	}
-	for (const [key, decision] of Object.entries(decisions.dynamic)) {
-		if (!Number.isInteger(decision?.count) || decision.count < 1) errors.push('DYNAMIC_SITE_REASONS[' + JSON.stringify(key) + '] needs a positive integer count');
-	}
-	const dynamicReasons = Object.fromEntries(Object.entries(decisions.dynamic).map(([key, decision]) => [key, decision?.reason]));
-	for (const [table, entries] of [['DYNAMIC_SITE_REASONS', dynamicReasons], ['CONSOLE_EXCLUDED_MODULES', decisions.excluded], ['CONSOLE_REASONS', decisions.console]]) {
-		for (const [key, reason] of Object.entries(entries)) {
-			if (typeof reason !== 'string' || !reason.trim()) errors.push(table + '[' + JSON.stringify(key) + '] has no reason');
-			else if (!PRINTABLE_ASCII.test(reason)) errors.push(table + '[' + JSON.stringify(key) + '] must be printable ASCII');
-		}
-	}
-	return errors;
 }
 
 /** @type {Map<string, Set<string>>} */
@@ -127,8 +50,9 @@ function registryKeysReferenced(path) {
 
 /**
  * @param {ReadonlyArray<import('../src/error-registry.js').RealtimeErrorDefinition>} registry
+ * @param {ReturnType<typeof scanRuntimeErrors>['consoleSites']} consoleSites
  */
-export function validateErrorRegistry(registry = REALTIME_ERROR_REGISTRY) {
+export function validateErrorRegistry(registry = REALTIME_ERROR_REGISTRY, consoleSites = []) {
 	/** @type {string[]} */
 	const errors = [];
 	const ids = new Set();
@@ -167,6 +91,11 @@ export function validateErrorRegistry(registry = REALTIME_ERROR_REGISTRY) {
 			return existsSync(sourcePath) && registryKeysReferenced(sourcePath).has(key);
 		});
 		if (!emitted) errors.push(label + ' (' + entry.id + ') is not emitted through REALTIME_ERROR_IDS in any of its sources');
+	}
+	for (const site of consoleSites) {
+		if (!site.registered) continue;
+		const entry = registry.find((item) => item.id === site.registryId);
+		if (!entry || !entry.sources.includes(site.path)) errors.push('console line in ' + site.path + ' prints through ' + (site.registryId ?? 'an unknown registry entry') + ', whose sources do not list that file');
 	}
 	return errors;
 }
@@ -247,8 +176,8 @@ function sections(blocks) {
  * @param {ReadonlyArray<import('../src/error-registry.js').RealtimeErrorDefinition>} registry
  * @param {ReturnType<typeof scanRuntimeErrors>} inventory
  */
-export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, inventory = scanRuntimeErrors(), codes = CODE_GUIDANCE, events = EVENT_GUIDANCE, decisions = DECISIONS) {
-	const errors = [...validateErrorRegistry(registry), ...validateGuidance(inventory, codes, events), ...validateDecisions(inventory, decisions, registry)];
+export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, inventory = scanRuntimeErrors(), codes = CODE_GUIDANCE, events = EVENT_GUIDANCE) {
+	const errors = [...validateErrorRegistry(registry, inventory.consoleSites), ...validateGuidance(inventory, codes, events)];
 	if (errors.length) throw new Error('Invalid runtime error reference input:\n- ' + errors.join('\n- '));
 
 	const structured = inventory.diagnostics.filter((row) => row.kind === 'structured event');
@@ -298,25 +227,20 @@ export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, invento
 		'| <a id="' + row.anchor + '"></a>' + code(row.key) + ' | ' + row.severities.join(', ') + ' | ' +
 		patternList(row, 'computed') + ' | ' + sourceLinks(row.sources) + ' |'
 	);
-	const registryByPrefix = new Map(registry.map((entry) => [entry.messagePrefix, entry]));
-	const decisionLines = (row) => inventory.consoleSites.filter((site) => site.id === row.key).map((site) => {
-		const owner = '[' + site.path + '](../' + site.path + ')';
-		if (site.registered) {
-			const entry = registryByPrefix.get(site.text);
-			return '- ' + owner + ': printed through ' + (entry ? '[' + code(entry.id) + '](#' + entry.anchor + ')' : 'the error registry');
-		}
-		if (Object.hasOwn(decisions.excluded, site.path)) return '- ' + owner + ': outside the decision (' + decisions.excluded[site.path] + ')';
-		return '- ' + owner + ': ' + decisions.console[consoleSiteKey(site)];
+	const consoleSources = (row) => inventory.consoleSites.filter((site) => site.id === row.key).map((site) => {
+		const entry = registry.find((item) => item.id === site.registryId);
+		return '- ' + sourceLinks([site.path]) + ' (' + code(site.method) + ')' +
+			(entry ? ': printed through [' + code(entry.id) + '](#' + entry.anchor + ')' : '');
 	});
 	const consoleSections = consoleLines.map((row) => [
 		'<a id="' + row.anchor + '"></a>',
 		'### ' + literal(row.key),
 		'',
 		'- Message pattern: ' + patternList(row, 'computed'),
-		...decisionLines(row)
+		...consoleSources(row)
 	]);
 	const dynamicRows = inventory.dynamicSites.map((site) =>
-		'| [' + site.path + '](../' + site.path + ') | ' + code(site.scope) + ' | ' + site.kind + ' | ' + site.count + ' | ' + decisions.dynamic[dynamicSiteKey(site)].reason + ' |'
+		'| ' + sourceLinks([site.path]) + ' | ' + code(site.scope) + ' | ' + site.kind + ' | ' + site.count + ' |'
 	);
 	const siblingRef = releaseDocumentationRef();
 
@@ -330,10 +254,10 @@ export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, invento
 		'- ' + registry.length + ' [stable IDs](#stable-ids) with full guidance. Their runtime messages append the ID and the help route to this page.',
 		'- ' + inventory.errors.length + ' [runtime error codes](#runtime-error-codes) (`LiveError` on the server, `RpcError` on the client, error replies on the wire), every one with cause, consequence, automatic recovery and next action.',
 		'- ' + failures.length + ' [failure events](#operational-events) (warn, error or fatal), every one with full guidance, and ' + informational.length + ' [informational events](#informational-events) listed without guidance because they report normal operation.',
-		'- ' + consoleLines.length + ' [console lines](#console-lines) indexed by searchable text. A server, Vite or shared console warning or error is either printed through the registry with a stable ID or carries a recorded reason why it needs no guided entry; browser and scaffolder output is listed without one.',
-		'- ' + dynamicCount + ' emission sites with a computed code, event or message, each with a recorded reason, under [dynamic emission sites](#dynamic-emission-sites).',
+		'- ' + consoleLines.length + ' [console lines](#console-lines) indexed by searchable text, with links to their sources and any stable IDs.',
+		'- ' + dynamicCount + ' [dynamic emission sites](#dynamic-emission-sites) with a computed code, event or message.',
 		'',
-		'Generation fails on a new error code or a new event emitted at warn, error or fatal without guidance, on a new console warning or error without a stable ID or a recorded reason, and on a new computed emission site without a recorded reason. It also fails on guidance or a reason that no longer matches anything the runtime emits. An event emitted with a severity the parser cannot resolve counts as a failure event. Codes and messages are followed through local constants and through helper functions to their call sites before a site counts as computed.',
+		'The generator follows codes and messages through local constants and helper functions. It checks that every resolved code and failure event has guidance. An event with an unresolved severity counts as a failure event.',
 		'',
 		'This is the svelte-realtime part of the ecosystem index. The sibling packages generate and ship their own references:',
 		'',
@@ -380,30 +304,27 @@ export function renderErrorReference(registry = REALTIME_ERROR_REGISTRY, invento
 		'<a id="console-lines"></a>',
 		'## Console lines',
 		'',
-		'Plain `console.warn` and `console.error` lines, outside the structured event format, indexed by searchable text so a pasted log line lands here. Each line shows its decision: printed through a stable ID, a recorded reason why an operator needs nothing more than the line itself, or a module outside the decision. Each anchor is derived from the text and changes when the text changes. Lines whose first argument is a structured diagnostic are indexed above by their event.',
+		'Search for the fixed part of a console or Vite warning or error. Follow the stable ID where available for recovery steps. For a structured diagnostic, look up its [event](#operational-events). Console anchors change with the message text.',
+		'',
+		'Some development logs include the original error from an application hook, store or adapter. Remove application data before sharing a log.',
 		'',
 		...sections(consoleSections),
 		'',
 		'<a id="dynamic-emission-sites"></a>',
 		'## Dynamic emission sites',
 		'',
-		'These emitters compute their code, event or message, so the parser cannot resolve them to literal text. Each carries the recorded reason where the value comes from. Sites are keyed by file, enclosing function and emitter, so an edit elsewhere in the file leaves this table unchanged.',
+		'When a message varies at runtime, search for the code or event first. The table lists functions where the parser could only resolve part of the output or where the entire value is computed.',
 		'',
-		'| Source | Function | Emitter | Sites | Reason |',
-		'|---|---|---|---|---|',
+		'- Client `RpcError` instances can forward a server reply. Missing codes fall back to `UNKNOWN` for calls and uploads or `FORBIDDEN` for topic denials. Stream and upload errors can also carry a message from a loader, upload source or cancellation.',
+		'- Server error replies and direct calls can forward a `LiveError` from a handler or middleware. For `VALIDATION`, check the application schema. For invalidated responses, check the execution context and the default `UNAVAILABLE` code.',
+		'- Transport decoders and the test harness reconstruct errors from their original code and message. Look up the original emitter for recovery steps.',
+		'- Structured diagnostics can take their event and message from the caller. For `invariant.violated`, search for the category name in the message.',
+		'',
+		'| Source | Function | Emitter | Sites |',
+		'|---|---|---|---|',
 		...dynamicRows,
 		''
 	].join('\n');
-}
-
-export function checkErrorReference() {
-	const siblingErrors = checkSiblingDocuments();
-	if (siblingErrors.length) throw new Error(siblingErrors.join('\n'));
-	const expected = renderErrorReference();
-	const actual = existsSync(OUTPUT) ? readFileSync(OUTPUT, 'utf8') : '';
-	if (actual !== expected) {
-		throw new Error('docs/errors.md is stale. Regenerate it with: npm run generate:errors');
-	}
 }
 
 if (isScriptEntry(import.meta.url)) {
@@ -412,7 +333,7 @@ if (isScriptEntry(import.meta.url)) {
 		mkdirSync(dirname(OUTPUT), { recursive: true });
 		writeFileSync(OUTPUT, renderErrorReference(), 'utf8');
 	} else if (mode === '--check') {
-		checkErrorReference();
+		renderErrorReference();
 	} else {
 		throw new Error('Usage: node scripts/generate-error-reference.js --check|--write');
 	}

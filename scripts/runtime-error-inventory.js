@@ -78,7 +78,7 @@ function hole(node) {
 // a template or a `+` chain yields one pattern per branch, so each phrase is
 // searchable and rewording one branch changes its pattern. Past this many
 // variants the overflowing part collapses into a placeholder and the message
-// counts as truncated, so its site needs a recorded decision.
+// counts as truncated, so its site appears in the dynamic emission index.
 const MAX_VARIANTS = 16;
 const PLACEHOLDER = Object.freeze([[{ hole: '<value>' }]]);
 const cross = (left, right) => left.length * right.length > MAX_VARIANTS ? undefined : left.flatMap(a => right.map(b => [...a, ...b]));
@@ -552,11 +552,6 @@ export function scanRuntimeErrors(files = runtimeSources()) {
 		.sort((a, b) => compare(a.path, b.path) || compare(a.text, b.text));
 	return { errors: finish(errors, 'live-error'), diagnostics: finish(diagnostics, 'diagnostic'), dynamicSites, consoleSites: uniqueConsole };
 }
-
-/** Stable decision key of a dynamic site: file, enclosing function and emitter. */
-export const dynamicSiteKey = site => site.path + '::' + site.scope + '::' + site.kind;
-/** Stable decision key of a console line: file and its whole printed pattern. */
-export const consoleSiteKey = site => site.path + '::' + site.text;
 
 /** True when every severity an event is emitted at reports normal operation. */
 export function isInformational(row) {

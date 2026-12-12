@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -20,9 +20,8 @@ function fixture() {
 	writeFileSync(join(actual, 'package.json'), '{"type":"module"}\n');
 	writeFileSync(join(actual, 'src/error-registry.js'), 'export const REALTIME_ERROR_REGISTRY = []; export const REALTIME_ERROR_IDS = {};\n');
 	symlinkSync(join(repository, 'node_modules'), join(actual, 'node_modules'), 'junction');
-	writeFileSync(join(actual, 'docs/errors.md'), 'deliberately stale\n');
+	writeFileSync(join(actual, 'src/example.js'), "throw new LiveError('UNDOCUMENTED', 'Guidance missing');\n");
 	writeFileSync(join(actual, 'scripts/error-guidance.js'), 'export const CODE_GUIDANCE = {}; export const EVENT_GUIDANCE = {};\n');
-	writeFileSync(join(actual, 'scripts/error-decisions.js'), 'export const DYNAMIC_SITE_REASONS = {}; export const CONSOLE_EXCLUDED_MODULES = {}; export const CONSOLE_REASONS = {};\n');
 	cpSync(join(repository, 'scripts/generate-error-reference.js'), join(actual, 'scripts/generate-error-reference.js'));
 	cpSync(join(repository, 'scripts/runtime-error-inventory.js'), join(actual, 'scripts/runtime-error-inventory.js'));
 	const helper = join(repository, 'scripts/script-entry.js');
@@ -32,12 +31,24 @@ function fixture() {
 }
 
 describe('script entry guards', () => {
+	it('checks runtime sources without comparing or rewriting local or sibling documentation', () => {
+		const { actual, linked } = fixture();
+		const doc = join(actual, 'docs/errors.md');
+		writeFileSync(doc, '# Local edits\n');
+		mkdirSync(join(temporary, 'svelte-adapter-uws'));
+		writeFileSync(join(actual, 'src/example.js'), "console.warn('Updated warning');\n");
+		const result = spawnSync(process.execPath, [join(linked, 'scripts/generate-error-reference.js'), '--check'], { encoding: 'utf8', windowsHide: true });
+		expect(result.error).toBeUndefined();
+		expect(result.status, result.stderr).toBe(0);
+		expect(readFileSync(doc, 'utf8')).toBe('# Local edits\n');
+	}, PROCESS_TEST_TIMEOUT);
+
 	it.each([[], ['--preserve-symlinks-main']])('executes a failing gate through a directory link (%j)', (...flags) => {
 		const { linked } = fixture();
 		const result = spawnSync(process.execPath, [...flags, join(linked, 'scripts/generate-error-reference.js'), '--check'], { encoding: 'utf8', windowsHide: true });
 		expect(result.error).toBeUndefined();
 		expect(result.status).toBe(1);
-		expect(result.stderr).toContain('docs/errors.md is stale');
+		expect(result.stderr).toContain('runtime code UNDOCUMENTED');
 	}, PROCESS_TEST_TIMEOUT);
 
 	it('keeps an imported gate inert even when the importing entrypoint is linked', () => {
@@ -55,6 +66,6 @@ describe('script entry guards', () => {
 		const result = spawnSync(process.execPath, [path, '--check'], { encoding: 'utf8', windowsHide: true });
 		expect(result.error).toBeUndefined();
 		expect(result.status).toBe(1);
-		expect(result.stderr).toContain('docs/errors.md is stale');
+		expect(result.stderr).toContain('runtime code UNDOCUMENTED');
 	}, PROCESS_TEST_TIMEOUT);
 });

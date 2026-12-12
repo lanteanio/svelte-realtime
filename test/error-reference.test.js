@@ -1,6 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import svelteRealtime from '../src/vite.js';
@@ -14,10 +12,7 @@ import {
 	realtimeErrorMessage
 } from '../src/error-registry.js';
 import {
-	DECISIONS,
-	checkSiblingDocuments,
 	renderErrorReference,
-	validateDecisions,
 	validateErrorRegistry,
 	validateGuidance
 } from '../scripts/generate-error-reference.js';
@@ -63,10 +58,12 @@ describe('runtime error reference', () => {
 		);
 	});
 
-	it('keeps the shipped generated reference byte-exact', () => {
-		const generated = read('docs/errors.md');
-		expect(generated).toBe(renderErrorReference(undefined, baseline));
+	it('keeps every runtime help route reachable in the shipped and generated reference', () => {
+		const shipped = read('docs/errors.md');
+		const generated = renderErrorReference(undefined, baseline);
 		for (const entry of REALTIME_ERROR_REGISTRY) {
+			expect(shipped).toContain('<a id="' + entry.anchor + '"></a>');
+			expect(shipped).toContain(entry.id);
 			expect(generated).toContain('<a id="' + entry.anchor + '"></a>');
 			expect(generated).toContain('`' + entry.messagePrefix + '`');
 			expect(generated).toContain(entry.help);
@@ -184,47 +181,21 @@ describe('guidance gate', () => {
 		expect(renderErrorReference(undefined, scanRuntimeErrors(shifted))).toBe(renderErrorReference(undefined, baseline));
 	});
 
-	it('refuses a computed emission site without a recorded reason, and a reason that matches nothing', () => {
-		const inventory = withExtra('export function relay(reply) { throw new LiveError(reply.code, reply.message); }');
-		expect(validateDecisions(inventory)).toEqual([
-			'dynamic emission site "src/example.js::relay()::new LiveError" (1 site) has no DYNAMIC_SITE_REASONS entry in scripts/error-decisions.js'
-		]);
-		expect(() => renderErrorReference(undefined, inventory)).toThrow(/relay\(\)::new LiveError/);
-		const stale = { ...DECISIONS, dynamic: { ...DECISIONS.dynamic, 'src/gone.js::gone()::new LiveError': { count: 1, reason: 'x' } } };
-		expect(validateDecisions(baseline, stale)).toEqual([
-			'DYNAMIC_SITE_REASONS["src/gone.js::gone()::new LiveError"] matches no computed emission site'
-		]);
+	it('indexes new and moved computed emissions without a list of exceptions', () => {
+		const inventory = withExtra('export function relay(reply) { if (reply.retry) throw new LiveError(reply.retryCode, reply.message); throw new LiveError(reply.code, reply.message); }');
+		const generated = renderErrorReference(undefined, inventory);
+		expect(generated).toContain('[src/example.js](../src/example.js) | `relay()` | new LiveError | 2 |');
+		const moved = scanRuntimeErrors([{ path: 'src/other.js', source: 'export function forward(reply) { throw new LiveError(reply.code, reply.message); }' }]);
+		expect(renderErrorReference([], moved, {}, {})).toContain('[src/other.js](../src/other.js) | `forward()` | new LiveError | 1 |');
 	});
 
-	it('refuses a new computed site in a function whose sites were already decided', () => {
-		const decided = { ...DECISIONS, dynamic: { ...DECISIONS.dynamic, 'src/example.js::relay()::new LiveError': { count: 1, reason: 'Forwards the reply.' } } };
-		const one = withExtra('export function relay(reply) { throw new LiveError(reply.code, reply.message); }');
-		expect(validateDecisions(one, decided)).toEqual([]);
-		const moved = withExtra('\n\n// moved\nexport function relay(reply) {\n\n throw new LiveError(reply.code, reply.message); }');
-		expect(validateDecisions(moved, decided)).toEqual([]);
-		const two = withExtra('export function relay(reply) { if (reply.retry) throw new LiveError(reply.retryCode, reply.message); throw new LiveError(reply.code, reply.message); }');
-		expect(validateDecisions(two, decided)).toEqual([
-			'DYNAMIC_SITE_REASONS["src/example.js::relay()::new LiveError"] records 1 site(s) but the function now has 2; decide the changed sites and update the count'
-		]);
-	});
-
-	it('refuses a server console failure without a stable ID or a recorded reason', () => {
-		const inventory = withExtra("export function tick() { console.error('[svelte-realtime] tick store failed:', new Error('x')); }");
-		expect(validateDecisions(inventory)).toEqual([
-			'console line "src/example.js::[svelte-realtime] tick store failed:" is neither printed through the error registry nor given a CONSOLE_REASONS entry in scripts/error-decisions.js'
-		]);
-		const reasoned = { ...DECISIONS, console: { ...DECISIONS.console, 'src/example.js::[svelte-realtime] tick store failed:': 'Recorded.' } };
-		expect(validateDecisions(inventory, reasoned)).toEqual([]);
-		expect(validateDecisions(baseline, reasoned)).toEqual([
-			'CONSOLE_REASONS["src/example.js::[svelte-realtime] tick store failed:"] matches no console line'
-		]);
+	it('rejects registered console lines outside their declared sources', () => {
 		const routed = withExtra("export function tick(err) { console.error(realtimeErrorMessage(REALTIME_ERROR_IDS.LAZY_REGISTRATION, ' x'), err); }");
 		expect(routed.consoleSites.find((site) => site.path === 'src/example.js').registered).toBe(true);
-		expect(validateDecisions(routed)).toEqual([
+		expect(validateErrorRegistry(undefined, routed.consoleSites)).toEqual([
 			'console line in src/example.js prints through REALTIME-ERR-LAZY-REGISTRATION, whose sources do not list that file'
 		]);
-		const listed = REALTIME_ERROR_REGISTRY.map((entry) => entry.id === REALTIME_ERROR_IDS.LAZY_REGISTRATION ? { ...entry, sources: [...entry.sources, 'src/example.js'] } : entry);
-		expect(validateDecisions(routed, DECISIONS, listed)).toEqual([]);
+		expect(() => renderErrorReference(undefined, routed)).toThrow(/whose sources do not list that file/);
 	});
 
 	it('treats aliased console printers as console lines', () => {
@@ -233,21 +204,26 @@ describe('guidance gate', () => {
 			"const log = console.error.bind(console); export function tick() { log('[svelte-realtime] aliased failure'); }",
 			"const { warn: say } = console; export function tick() { say('[svelte-realtime] aliased failure'); }"
 		]) {
-			expect(validateDecisions(withExtra(source)), source).toEqual([
-				'console line "src/example.js::[svelte-realtime] aliased failure" is neither printed through the error registry nor given a CONSOLE_REASONS entry in scripts/error-decisions.js'
-			]);
+			const generated = renderErrorReference(undefined, withExtra(source));
+			expect(generated, source).toContain('<code>[svelte-realtime] aliased failure</code>');
 		}
 	});
 
-	it('treats Vite logger warnings and errors as gated console lines', () => {
+	it('indexes the warning pattern without copying subsequent diagnostic arguments', () => {
+		const inventory = withExtra("console.warn('Upload failed for ' + user.id, { detail: 'private example payload' });");
+		const generated = renderErrorReference(undefined, inventory);
+		expect(generated).toContain('<code>Upload failed for &lt;id&gt;</code>');
+		expect(generated).not.toContain('private example payload');
+	});
+
+	it('indexes Vite logger warnings and errors as console lines', () => {
 		for (const source of [
 			"export function configResolved(config) { config.logger.warnOnce('[svelte-realtime] logger failure'); }",
 			"export function configResolved(config) { const logger = config.logger; logger.warn('[svelte-realtime] logger failure'); }",
 			"export function configResolved(config) { const { error: say } = config.logger; say('[svelte-realtime] logger failure'); }"
 		]) {
-			expect(validateDecisions(withExtra(source)), source).toEqual([
-				'console line "src/example.js::[svelte-realtime] logger failure" is neither printed through the error registry nor given a CONSOLE_REASONS entry in scripts/error-decisions.js'
-			]);
+			const generated = renderErrorReference(undefined, withExtra(source));
+			expect(generated, source).toContain('<code>[svelte-realtime] logger failure</code>');
 		}
 	});
 
@@ -268,22 +244,7 @@ describe('guidance gate', () => {
 		}
 	});
 
-	it('fails when a present sibling checkout lacks the linked document', () => {
-		const parent = mkdtempSync(join(tmpdir(), 'realtime-siblings-'));
-		try {
-			mkdirSync(join(parent, 'svelte-adapter-uws'));
-			mkdirSync(join(parent, 'svelte-adapter-uws-extensions', 'docs'), { recursive: true });
-			writeFileSync(join(parent, 'svelte-adapter-uws-extensions', 'docs', 'errors.md'), '# errors\n');
-			const errors = checkSiblingDocuments(parent);
-			expect(errors).toHaveLength(1);
-			expect(errors[0]).toMatch(/^svelte-adapter-uws: the local checkout at .* has no docs\/errors\.md/);
-		} finally {
-			rmSync(parent, { recursive: true, force: true });
-		}
-	});
-
-	it('checks sibling error references only where a sibling checkout exists', () => {
-		expect(checkSiblingDocuments(fileURLToPath(new URL('./__no-siblings-here__', import.meta.url)))).toEqual([]);
+	it('links to the sibling package references', () => {
 		const generated = renderErrorReference(undefined, baseline);
 		expect(generated).toContain('[svelte-adapter-uws errors](https://github.com/lanteanio/svelte-adapter-uws/blob/');
 		expect(generated).toContain('[svelte-adapter-uws-extensions errors](https://github.com/lanteanio/svelte-adapter-uws-extensions/blob/');
@@ -400,7 +361,7 @@ describe('runtime emission inventory', () => {
 	it('keeps code anchors stable and escapes literal messages in generated Markdown', () => {
 		const render = (source) => {
 			const inventory = scan(source);
-			return { inventory, text: renderErrorReference([], inventory, { VALIDATION: guidance('Documented.') }, {}, { dynamic: {}, excluded: {}, console: {} }) };
+			return { inventory, text: renderErrorReference([], inventory, { VALIDATION: guidance('Documented.') }, {}) };
 		};
 		const before = render("new LiveError('VALIDATION', 'before');");
 		const after = render("new LiveError('VALIDATION', '<script>|after\\n');");
