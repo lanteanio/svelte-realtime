@@ -860,6 +860,13 @@ describe('hooks.ws.js detection', () => {
 		withHooks('export const { init } = rt;'),
 		withHooks('export const init = async ctx => { await bus.init(ctx); await rt.init(ctx); startPresence(); };'),
 		withHooks('export function open(ws, ctx) { pushHooks.open(ws, ctx); }'),
+		withHooks(`export function open(ws, ctx) {
+			const { platform } = ctx;
+			bestEffort('bus', () => bus.hooks.open(ws, ctx));
+			bestEffort('join', () => presence.join(ws, 'global', platform));
+			pushHooks.open(ws, ctx);
+			bestEffort('registry', () => registry.hooks.open(ws, ctx));
+		}`),
 		withHooks('const onOpen = (socket, context) => rt.open(socket, context); export { onOpen as open };'),
 		"import { realtime } from 'svelte-realtime/server'; export const { init, message, close, unsubscribe } = realtime();",
 		"import { realtime as liveHooks } from 'svelte-realtime/server'; const hooks = liveHooks(); export const { open: hookOpen, message, close, unsubscribe } = hooks; export { hookOpen as open };",
@@ -887,6 +894,9 @@ describe('hooks.ws.js detection', () => {
 		withHooks('export async function init(ctx) { await bus.init(ctx); }'),
 		withHooks('export function init(rt) { return rt.init(rt); }'),
 		withHooks('export function open(ws, ctx) { if (!ctx.user) return; pushHooks.open(ws, ctx); }'),
+		withHooks('export function open(ws, ctx) { const { pushHooks } = ctx; pushHooks.open(ws, ctx); }'),
+		withHooks('export function open(ws, ctx) { const { platform } = ctx; if (!platform) return; pushHooks.open(ws, ctx); }'),
+		withHooks('export async function open(ws, ctx) { const client = await setup(ctx); pushHooks.open(ws, ctx); }'),
 		withHooks('export function open(ws, ctx) { schedule(() => pushHooks.open(ws, ctx)); }'),
 		withHooks('export function open(ws, ctx) { pushHooks.open(ctx, ws); }'),
 		withHooks('export function open(pushHooks, ctx) { pushHooks.open(pushHooks, ctx); }'),
