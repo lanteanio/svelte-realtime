@@ -93,7 +93,7 @@ it('uses an application version with a legacy replay buffer and keeps generation
 	const diff = vi.fn(async (version) => version === 1 ? [{ id: 'delta' }] : null);
 	__register(path, live.public(live.stream(topic, loader, {
 		replay: true, merge: 'crud', key: 'id',
-		delta: { version: () => 2, diff }
+		delta: { version: () => 2, diff, fromSeq: async () => [{ event: 'created', data: { id: 'foreign' }, seq: 5 }] }
 	})));
 	const buffer = createReplay({ size: 2 });
 	server.platform.replay = { seq: buffer.seq, since: buffer.since };
@@ -118,8 +118,11 @@ it('uses an application version with a legacy replay buffer and keeps generation
 		expect(loader).not.toHaveBeenCalled();
 		expect(await resume(0)).toMatchObject({ ok: true, replay: false, data: [{ id: 'snapshot' }] });
 		expect(await resume(2, 87)).toMatchObject({ ok: true, replay: false, data: [{ id: 'snapshot' }] });
+		server.platform.replay = undefined;
+		expect(await resume(2, 87)).toMatchObject({ ok: true, replay: false, data: [{ id: 'snapshot' }] });
+		expect(await resume(undefined, 87)).toMatchObject({ ok: true, replay: false, data: [{ id: 'snapshot' }] });
 		expect(diff.mock.calls.map(([version]) => version)).toEqual([1, 0]);
-		expect(loader).toHaveBeenCalledTimes(2);
+		expect(loader).toHaveBeenCalledTimes(4);
 	} finally { socket.close(); }
 });
 

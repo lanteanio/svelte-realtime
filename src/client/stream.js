@@ -1094,6 +1094,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _lastSeq = null;
 	/** @type {number | undefined} Generation paired with the replay sequence */
 	let _lastReplayEpoch;
+	// A snapshot can lack a head during a backend outage. Remember the
+	// generation seen on the wire without inventing a verified resume cursor.
+	/** @type {number | undefined} */
+	let _wireEpoch;
+	let _channel = false;
 	// A numbered live frame without a replay generation can update the view
 	// but cannot advance a checked cursor or be trusted as its replay baseline.
 	let _replayNeedsSnapshot = false;
@@ -2335,11 +2340,16 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_lastSourceGap = null;
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
-			else if (_lastReplayEpoch !== undefined && envelope.epoch !== undefined && envelope.epoch !== _lastReplayEpoch) {
-				_onGapMarker(envelope);
+			else {
+				if (!_channel && envelope.epoch !== undefined) {
+					_wireEpoch ??= envelope.epoch;
+					if (envelope.epoch !== _wireEpoch) {
+						_onGapMarker(envelope);
+						return;
+					}
+				}
+				_jitter.dispatch(envelope);
 			}
-			else if (_resnapshotOwed) return;
-			else _jitter.dispatch(envelope);
 		});
 		initial = false;
 	}
@@ -2356,6 +2366,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @param {any} envelope
 	 */
 	function _onGapMarker(envelope) {
+		// Freeze only generation-bound views. Channels have no replacement
+		// snapshot and must still deliver events during a delayed resubscribe.
+		if (_wireEpoch !== undefined) initialLoaded = false;
 		_dropResumeCursors();
 		_resnapshotOwed = true;
 		if (_gapTimer !== null) return;
@@ -2679,8 +2692,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// A coalesced sample can hide a generation change within its run.
 				// Compare before merging or advancing any cursor, using the same
 				// bounded retry policy as other incomplete early deliveries.
-				if (response.epoch !== undefined && bufferedEpoch !== undefined &&
-					(mixedEpochs || response.epoch !== bufferedEpoch)) _loseBuffer();
+				if (!response.channel && (mixedEpochs || (response.epoch !== undefined && bufferedEpoch !== undefined &&
+					response.epoch !== bufferedEpoch))) _loseBuffer();
 				// Early attachment only knows the local declaration. If the
 				// server needs more history, retry under its actual settings.
 				if (folded) {
@@ -2728,6 +2741,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					_replayNeedsSnapshot = false;
 				}
 
+				_channel = response.channel === true;
+				_wireEpoch = _channel ? undefined : _lastReplayEpoch ?? bufferedEpoch;
 				// A full reply after tentative live events replaces its version
 				// baseline too. Do not retain an older version when none is returned.
 				if (response.version !== undefined || snapshotFromLive || schemaChanged) {
@@ -2976,6 +2991,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _dropResumeCursors() {
 		_lastSeq = null;
+		_wireEpoch = undefined;
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
@@ -3010,6 +3026,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_reconnectAttempts = 0;
 		_resnapshotOwed = false;
 		_lastSeq = null;
+		_wireEpoch = undefined;
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;

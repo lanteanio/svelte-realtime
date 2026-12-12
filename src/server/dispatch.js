@@ -1503,7 +1503,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const resumesFromBuffer = !!(replay && typeof clientSeq === 'number');
 	// A backend without atomic reads can still use an independent application
 	// version. A generation-bound cursor always requires a checked read.
-	const needsReplayCheck = resumesFromBuffer && (typeof replay.read === 'function' || clientEpoch !== undefined);
+	const needsReplayCheck = clientEpoch !== undefined || (resumesFromBuffer && typeof replay.read === 'function');
 	if (!olderSchema && !needsReplayCheck && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
 		try {
 			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
@@ -1583,7 +1583,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 
 	// Consult the durable log when no replay buffer handles this resume.
-	if (!olderSchema && !resumesFromBuffer && deltaOpts && typeof deltaOpts.fromSeq === 'function' && typeof clientSeq === 'number') {
+	if (!olderSchema && !resumesFromBuffer && clientEpoch === undefined && deltaOpts && typeof deltaOpts.fromSeq === 'function' && typeof clientSeq === 'number') {
 		try {
 			let events = await deltaOpts.fromSeq(clientSeq, ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);

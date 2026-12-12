@@ -134,8 +134,8 @@ const sourceGap = (ws, j) => ws.receive({
 });
 
 describe('relay gap markers', () => {
-	it('discards a live frame from another generation even when its number follows the snapshot', async () => {
-		const { ws, off, value } = await loadedStream(17);
+	it.each([17, undefined])('discards a live frame from another generation after snapshot epoch %s', async epoch => {
+		const { ws, off, value } = await loadedStream(epoch);
 		try {
 			ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8, epoch: 17 });
 			await tick();
@@ -153,7 +153,7 @@ describe('relay gap markers', () => {
 		} finally { off(); }
 	});
 
-	it('discards an early live frame whose generation differs from the later snapshot', async () => {
+	it.each([42, undefined])('discards conflicting early generations with snapshot epoch %s', async epoch => {
 		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
 		const off = store.subscribe(() => {});
 		try {
@@ -164,7 +164,8 @@ describe('relay gap markers', () => {
 			answer(ws, first, { attach: true, topic: 'items' });
 			await tick();
 			ws.receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 8, epoch: 17 });
-			answer(ws, first, { ok: true, data: [{ id: 1 }], topic: 'items', seq: 7, epoch: 42 });
+			if (epoch === undefined) ws.receive({ topic: 'items', event: 'created', data: { id: 10 }, seq: 9, epoch: 42 });
+			answer(ws, first, { ok: true, data: [{ id: 1 }], topic: 'items', seq: 7, epoch });
 			await tick();
 			const requests = subscribes(ws, 'items/list');
 			expect(requests).toHaveLength(2);
@@ -172,6 +173,28 @@ describe('relay gap markers', () => {
 			answer(ws, requests[1], { ok: true, data: [{ id: 4 }], topic: 'items', seq: 8, epoch: 42 });
 			await tick();
 			expect(store.current).toEqual([{ id: 4 }]);
+		} finally { off(); }
+	});
+
+	it('keeps new channel events during a delayed resubscription', async () => {
+		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+		const off = store.subscribe(() => {});
+		try {
+			await tick();
+			await tick();
+			const ws = MockWebSocket.sockets[0];
+			const snapshot = { ok: true, data: [], topic: 'items', channel: true };
+			answer(ws, subscribes(ws, 'items/list')[0], snapshot);
+			ws.receive({ topic: 'items', event: 'created', data: { id: 1 } });
+			await tick();
+			runtime.setRuntimeEnv({ rng: { float: () => 0.5 } });
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			gap(ws, 100);
+			ws.receive({ topic: 'items', event: 'created', data: { id: 2 } });
+			await vi.advanceTimersByTimeAsync(50);
+			answer(ws, subscribes(ws, 'items/list')[1], snapshot);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(store.current).toEqual([{ id: 1 }, { id: 2 }]);
 		} finally { off(); }
 	});
 
