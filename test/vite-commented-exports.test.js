@@ -164,7 +164,7 @@ describe('commented and quoted live exports', () => {
 		expect(registry).toContain('__registerFlag("export default", 0)');
 		expect(client).toContain('"key":"export"');
 		expect(client).toContain('export const label = __rpc("values/label")');
-		expect(dts).toContain("'export' | 'import'");
+		expect(dts).toContain('Promise<$Server.LiveResult<__Live["mode"]>>');
 		for (const out of [client, registry, dts]) expect(out).not.toContain('_xport');
 	});
 

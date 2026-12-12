@@ -4,14 +4,18 @@ import { resolve, relative } from 'path';
 import { _readCached } from './source-cache.js';
 import { _findLiveFiles } from './codegen-registry.js';
 import { _warnUnsafeExports } from './scanner.js';
-import { _extractFunctionSignature, _extractFunctionSignatureFor, _extractErrorCodes, _isDynamicExport, _extractStreamReturnType, _extractDynamicFactoryParams } from './extract-types.js';
+import { _extractErrorCodes, _isDynamicExport } from './extract-types.js';
 import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
 import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE } from './patterns.js';
 
 // The `.load()` SSR-degradation options, shared across every generated stream
 // kind so the documented `fallback` / `onError` stay typed in one place
 // (mirrors the internal `__directCall` options type in server.d.ts).
-const LOAD_OPTS = "{ args?: any[]; user?: import('svelte-realtime/server').RegisteredUser; fallback?: any; onError?: (err: any) => void }";
+/** @param {string} [args] */
+function loadOptions(args = 'any[]') {
+	return `{ args?: ${args}; user?: import('svelte-realtime/server').RegisteredUser; fallback?: any; onError?: (err: any) => void }`;
+}
+const LOAD_OPTS = loadOptions();
 
 /**
  * Use the same member selection as the client stubs. Type queries preserve
@@ -24,9 +28,9 @@ function roomDeclaration(name, module, info) {
 	const room = module && `typeof import(${JSON.stringify(module)}).${name}`;
 	const args = room ? `import('svelte-realtime/server').RoomClientArgs<${room}>` : 'any[]';
 	const dataArgs = room ? `import('svelte-realtime/server').RoomClientArgs<${room}, true>` : 'any[]';
-	const stream = `(...args: ${args}) => StreamStore<any>`;
+	const stream = `(...args: ${args}) => $Client.StreamStore<any>`;
 	const rpc = "ReturnType<typeof import('svelte-realtime/client').__rpc>";
-	const members = [`data: (...args: ${dataArgs}) => StreamStore<any>`];
+	const members = [`data: (...args: ${dataArgs}) => $Client.StreamStore<any>`];
 	if (info.hasPresence) members.push(`presence: ${stream}`);
 	if (info.hasCursors) members.push(`cursors: ${stream}`);
 	if (info.hasOwner) members.push(`owner: ${stream}`);
@@ -86,8 +90,7 @@ export function _writeTypeDeclarations(liveDir, dir, readSource = _readCached) {
 
 /**
  * Generate ambient module declarations for all $live/ modules.
- * For TS files, attempts to extract real parameter/return types.
- * For JS files, falls back to `any`.
+ * Type queries let TypeScript resolve local aliases, inference, and JSDoc.
  * @param {string} liveDir
  * @param {string} dir
  * @param {(path: string) => string} [readSource]
@@ -115,55 +118,34 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 		const exports = [];
 		/** @type {Set<string>} */
 		const handledNames = new Set();
-		let needsStreamStore = false;
-		let needsRpcError = false;
-		let needsUploadHandle = false;
+		let needsModule = false;
 
-		// Detect live() exports
+		// The server wrapper already carries the handler signature (including
+		// schema input types). Don't reparse annotations outside their scope.
 		let match;
-		LIVE_EXPORT_RE.lastIndex = 0;
-		while ((match = LIVE_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (isTS) {
-				const sig = _extractFunctionSignature(source, name);
-				exports.push(`  export const ${name}: ${sig};`);
-			} else {
-				exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
-			}
-		}
-
-		// Public markers produce the same client RPC shape as live().
-		PUBLIC_EXPORT_RE.lastIndex = 0;
-		while ((match = PUBLIC_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			const sig = isTS
-				? _extractFunctionSignatureFor(source, name, 'live\\.public', 0)
-				: '(...args: any[]) => Promise<any>';
-			exports.push(`  export const ${name}: ${sig};`);
-		}
-
-		// Detect live.validated() exports - extract real types for TS
-		VALIDATED_EXPORT_RE.lastIndex = 0;
-		while ((match = VALIDATED_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			// Only add if not already detected by LIVE_EXPORT_RE
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				if (isTS) {
-					const sig = _extractFunctionSignatureFor(source, name, 'live\\.validated', 1);
-					exports.push(`  export const ${name}: ${sig};`);
-				} else {
-					exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
-				}
+		for (const pattern of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, RATE_LIMIT_EXPORT_RE,
+			LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE,
+			BINARY_EXPORT_RE, UPLOAD_EXPORT_RE]) {
+			pattern.lastIndex = 0;
+			while ((match = pattern.exec(scan)) !== null) {
+				const name = match[1];
+				if (handledNames.has(name)) continue;
+				handledNames.add(name);
+				needsModule = true;
+				const fn = `__Live[${JSON.stringify(name)}]`;
+				const binary = pattern === BINARY_EXPORT_RE;
+				const upload = pattern === UPLOAD_EXPORT_RE;
+				const prefix = binary ? 'buffer: ArrayBuffer | ArrayBufferView, ' :
+					upload ? 'source: Blob | ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array>, ' : '';
+				const args = `${prefix}...args: $Server.RpcClientArgs<${fn}${binary ? ', true' : ''}>`;
+				const result = `${upload ? '$Client.UploadHandle' : 'Promise'}<$Server.LiveResult<${fn}>>`;
+				exports.push(`  export const ${name}: (${args}) => ${result};`);
 			}
 		}
 
 		// Extract thrown LiveError codes for typed error unions
 		const errorCodes = _extractErrorCodes(source);
 		if (errorCodes.length > 0) {
-			needsRpcError = true;
 			// JSON.stringify, not a raw `'${c}'`: the extractor happens to restrict
 			// codes to \w+ today, so a raw interpolation is safe only by accident.
 			// Quoting here keeps the invariant (every generated string literal is
@@ -172,74 +154,24 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			exports.push(`  export type ErrorCode = ${union};`);
 		}
 
-		// Detect live.stream() exports
-		STREAM_EXPORT_RE.lastIndex = 0;
-		while ((match = STREAM_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			needsStreamStore = true;
-			const isDynamic = _isDynamicExport(source, name, 'live\\.stream');
-			if (isTS) {
-				const returnType = _extractStreamReturnType(source, name);
-				const storeType = `StreamStore<${returnType} | undefined>`;
-				const loadSig = `{ load(platform: any, options?: ${LOAD_OPTS}): Promise<${returnType}> }`;
-				if (isDynamic) {
-					const factoryParams = _extractDynamicFactoryParams(source, name, 'live\\.stream');
-					exports.push(`  export const ${name}: (${factoryParams} => ${storeType}) & ${loadSig};`);
-				} else {
-					exports.push(`  export const ${name}: ${storeType} & ${loadSig};`);
-				}
-			} else {
-				const loadSig = `{ load(platform: any, options?: ${LOAD_OPTS}): Promise<any> }`;
-				if (isDynamic) {
-					exports.push(`  export const ${name}: ((...args: any[]) => StreamStore<any>) & ${loadSig};`);
-				} else {
-					exports.push(`  export const ${name}: StreamStore<any> & ${loadSig};`);
-				}
-			}
-		}
-
-		// Detect live.channel() exports (same shape as streams)
-		CHANNEL_EXPORT_RE.lastIndex = 0;
-		while ((match = CHANNEL_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				needsStreamStore = true;
-				const isDynamic = _isDynamicExport(source, name, 'live\\.channel');
-				const loadSig = `{ load(platform: any, options?: ${LOAD_OPTS}): Promise<any> }`;
-				if (isDynamic) {
-					if (isTS) {
-						const factoryParams = _extractDynamicFactoryParams(source, name, 'live\\.channel');
-						exports.push(`  export const ${name}: (${factoryParams} => StreamStore<any>) & ${loadSig};`);
-					} else {
-						exports.push(`  export const ${name}: ((...args: any[]) => StreamStore<any>) & ${loadSig};`);
-					}
-				} else {
-					exports.push(`  export const ${name}: StreamStore<any> & ${loadSig};`);
-				}
-			}
-		}
-
-		// Detect live.derived() exports (read-only stream, static or dynamic)
-		DERIVED_EXPORT_RE.lastIndex = 0;
-		while ((match = DERIVED_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				needsStreamStore = true;
-				const isDynamic = _isDynamicExport(source, name, 'live\\.derived');
-				const loadSig = `{ load(platform: any, options?: ${LOAD_OPTS}): Promise<any> }`;
-				if (isDynamic) {
-					if (isTS) {
-						const factoryParams = _extractDynamicFactoryParams(source, name, 'live\\.derived');
-						exports.push(`  export const ${name}: (${factoryParams} => StreamStore<any>) & ${loadSig};`);
-					} else {
-						exports.push(`  export const ${name}: ((...args: any[]) => StreamStore<any>) & ${loadSig};`);
-					}
-				} else {
-					exports.push(`  export const ${name}: StreamStore<any> & ${loadSig};`);
-				}
+		// Match the runtime stub's factory/store choice. The topic (or derived
+		// source factory) can take arguments that its loader ignores.
+		for (const [pattern, api] of /** @type {const} */ ([
+			[STREAM_EXPORT_RE, 'live\\.stream'], [CHANNEL_EXPORT_RE, 'live\\.channel'], [DERIVED_EXPORT_RE, 'live\\.derived']
+		])) {
+			pattern.lastIndex = 0;
+			while ((match = pattern.exec(scan)) !== null) {
+				const name = match[1];
+				if (handledNames.has(name)) continue;
+				handledNames.add(name);
+				needsModule = true;
+				const fn = `__Live[${JSON.stringify(name)}]`;
+				const value = `$Server.LiveResult<${fn}>`;
+				const store = `$Client.StreamStore<${value} | undefined>`;
+				const dynamic = _isDynamicExport(source, name, api);
+				const args = `$Server.StreamClientArgs<${fn}>`;
+				const client = dynamic ? `((...args: ${args}) => ${store})` : store;
+				exports.push(`  export const ${name}: ${client} & { load(platform: any, options?: ${loadOptions(args)}): Promise<${value}> };`);
 			}
 		}
 
@@ -249,17 +181,16 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			const name = match[1];
 			handledNames.add(name);
 			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				needsStreamStore = true;
 				const windowKeys = _extractAggregateWindows(source, name);
 				if (windowKeys && windowKeys.length > 0) {
 					// Windowed: emit a namespace shape with one StreamStore
 					// per window. Each window has its own .load(platform).
 					const memberLines = windowKeys.map(wn =>
-						`    ${JSON.stringify(wn)}: StreamStore<any> & { load(platform: any, options?: ${LOAD_OPTS}): Promise<any> };`
+						`    ${JSON.stringify(wn)}: $Client.StreamStore<any> & { load(platform: any, options?: ${LOAD_OPTS}): Promise<any> };`
 					).join('\n');
 					exports.push(`  export const ${name}: {\n${memberLines}\n  };`);
 				} else {
-					exports.push(`  export const ${name}: StreamStore<any> & { load(platform: any, options?: ${LOAD_OPTS}): Promise<any> };`);
+					exports.push(`  export const ${name}: $Client.StreamStore<any> & { load(platform: any, options?: ${LOAD_OPTS}): Promise<any> };`);
 				}
 			}
 		}
@@ -270,111 +201,7 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			const name = match[1];
 			handledNames.add(name);
 			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				needsStreamStore = true;
-				exports.push(`  export const ${name}: StreamStore<any> & { load(platform: any, options?: ${LOAD_OPTS}): Promise<any> };`);
-			}
-		}
-
-		// Detect live.binary() exports
-		BINARY_EXPORT_RE.lastIndex = 0;
-		while ((match = BINARY_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				exports.push(`  export const ${name}: (buffer: ArrayBuffer | ArrayBufferView, ...args: any[]) => Promise<any>;`);
-			}
-		}
-
-		// Detect live.upload() exports
-		UPLOAD_EXPORT_RE.lastIndex = 0;
-		while ((match = UPLOAD_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				needsUploadHandle = true;
-				exports.push(`  export const ${name}: (source: Blob | ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array>, ...args: any[]) => UploadHandle<any>;`);
-			}
-		}
-
-		// Detect live.rateLimit() exports - extract real types for TS
-		RATE_LIMIT_EXPORT_RE.lastIndex = 0;
-		while ((match = RATE_LIMIT_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				if (isTS) {
-					const sig = _extractFunctionSignatureFor(source, name, 'live\\.rateLimit', 1);
-					exports.push(`  export const ${name}: ${sig};`);
-				} else {
-					exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
-				}
-			}
-		}
-
-		// Detect live.lock() exports - the inner handler is the second arg of
-		// live.lock(keyOrConfig, fn), so the function-signature extractor
-		// reads from arg index 1.
-		LOCK_EXPORT_RE.lastIndex = 0;
-		while ((match = LOCK_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				if (isTS) {
-					const sig = _extractFunctionSignatureFor(source, name, 'live\\.lock', 1);
-					exports.push(`  export const ${name}: ${sig};`);
-				} else {
-					exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
-				}
-			}
-		}
-
-		// Detect live.idempotent() exports - inner handler at arg index 1.
-		IDEMPOTENT_EXPORT_RE.lastIndex = 0;
-		while ((match = IDEMPOTENT_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				if (isTS) {
-					const sig = _extractFunctionSignatureFor(source, name, 'live\\.idempotent', 1);
-					exports.push(`  export const ${name}: ${sig};`);
-				} else {
-					exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
-				}
-			}
-		}
-
-		// Detect live.volatile() exports - inner handler at arg index 0
-		// (same shape as plain live()). The .fireAndForget(...) method is
-		// attached by the __rpc(...) factory itself, so the generated stub
-		// types as the plain RPC signature; users get the method at runtime.
-		VOLATILE_EXPORT_RE.lastIndex = 0;
-		while ((match = VOLATILE_EXPORT_RE.exec(scan)) !== null) {
-			const name = match[1];
-			handledNames.add(name);
-			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				if (isTS) {
-					const sig = _extractFunctionSignatureFor(source, name, 'live\\.volatile', 0);
-					exports.push(`  export const ${name}: ${sig};`);
-				} else {
-					exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
-				}
-			}
-		}
-
-		// Detect live.breaker() and live.scoped() RPC exports - inner handler at arg index 1.
-		for (const [re, apiName] of /** @type {const} */ ([[BREAKER_EXPORT_RE, 'live\\.breaker'], [SCOPED_EXPORT_RE, 'live\\.scoped']])) {
-			re.lastIndex = 0;
-			while ((match = re.exec(scan)) !== null) {
-				const name = match[1];
-				handledNames.add(name);
-				if (!exports.some(e => e.includes(`export const ${name}:`))) {
-					if (isTS) {
-						const sig = _extractFunctionSignatureFor(source, name, apiName, 1);
-						exports.push(`  export const ${name}: ${sig};`);
-					} else {
-						exports.push(`  export const ${name}: (...args: any[]) => Promise<any>;`);
-					}
-				}
+				exports.push(`  export const ${name}: $Client.StreamStore<any> & { load(platform: any, options?: ${LOAD_OPTS}): Promise<any> };`);
 			}
 		}
 
@@ -409,7 +236,6 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 				const name = match[1];
 				if (handledNames.has(name)) continue;
 				handledNames.add(name);
-				needsStreamStore = true;
 				exports.push(roomDeclaration(name, isTS ? './' + rel + '.js' : null, extract(source, name)));
 			}
 		}
@@ -422,20 +248,21 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			// interpolation: a crafted filename must not break out of
 			// the module-name string and inject declaration text.
 			declarations.push(`declare module ${JSON.stringify('$live/' + rel)} {`);
-			if (needsStreamStore || needsRpcError || needsUploadHandle) {
-				const clientImports = [];
-				if (needsStreamStore) clientImports.push('StreamStore');
-				if (needsRpcError) clientImports.push('RpcError');
-				if (needsUploadHandle) clientImports.push('UploadHandle');
-				declarations.push(`  import type { ${clientImports.join(', ')} } from 'svelte-realtime/client';`);
+			// A $-prefixed type namespace cannot collide with a handler name.
+			declarations.push("  import type * as $Client from 'svelte-realtime/client';");
+			if (needsModule) {
+				declarations.push("  import type * as $Server from 'svelte-realtime/server';");
+				// Ambient modules otherwise export even non-exported type aliases.
+				declarations.push('  export {};');
+				// Without allowJs (or a sibling declaration), TS7016 applies to
+				// the JS module query alone. Keep checking every client export.
+				if (!isTS) declarations.push('  // @ts-ignore - JavaScript can lack declarations when allowJs is disabled.');
+				declarations.push(`  type __Live = typeof import(${JSON.stringify('./' + rel + '.js')});`);
 			}
+			declarations.push('');
 			const includePlaceholder = !handledNames.has('empty');
-			if (includePlaceholder) declarations.push(`  import type { CurrentReadable } from 'svelte-realtime/client';`);
-			if (needsStreamStore || needsRpcError || needsUploadHandle) {
-				declarations.push('');
-			}
 			declarations.push(...exports);
-			if (includePlaceholder) declarations.push(`  export const empty: CurrentReadable<undefined>;`);
+			if (includePlaceholder) declarations.push(`  export const empty: $Client.CurrentReadable<undefined>;`);
 			declarations.push('}');
 			declarations.push('');
 		}

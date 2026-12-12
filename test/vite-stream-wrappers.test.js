@@ -132,7 +132,7 @@ describe('codegen for wrapped streams', () => {
 		const dts = _generateTypeDeclarations(liveDir, 'src/live');
 		const line = (mod) => dts.slice(dts.indexOf(`declare module "$live/${mod}"`)).split('\n').find((l) => /\bfeed\b/.test(l));
 		expect(line('typed')).toBe(line('typedplain'));
-		expect(line('typed')).toContain('Item');
+		expect(line('typed')).toContain('$Server.LiveResult<__Live["feed"]>');
 	});
 
 
@@ -269,9 +269,9 @@ describe('codegen for wrapped streams', () => {
 		expect(reg).toContain('__register("rpcs/validated"');
 		expect(reg).toContain('__register("rpcs/protectedOp"');
 		const dts = _generateTypeDeclarations(liveDir, 'src/live');
-		expect(dts).toContain('export const guarded: (orgId: string) => Promise<number>;');
-		expect(dts).toContain('export const validated: (orgId: string, patch: { name: string }) => Promise<boolean>;');
-		expect(dts).toContain('export const protectedOp: (x: string) => Promise<number>;');
+		expect(dts).toContain('export const guarded: (...args: $Server.RpcClientArgs<__Live["guarded"]>) => Promise<$Server.LiveResult<__Live["guarded"]>>;');
+		expect(dts).toContain('export const validated: (...args: $Server.RpcClientArgs<__Live["validated"]>) => Promise<$Server.LiveResult<__Live["validated"]>>;');
+		expect(dts).toContain('export const protectedOp: (...args: $Server.RpcClientArgs<__Live["protectedOp"]>) => Promise<$Server.LiveResult<__Live["protectedOp"]>>;');
 	});
 
 	it('handles arbitrary whitespace and newlines between wrapper name and opening paren', () => {

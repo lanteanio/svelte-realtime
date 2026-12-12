@@ -49,7 +49,7 @@ it('builds a client importing both a user-defined empty RPC and another module\'
 });
 
 it.each([
-	["live(() => 'mine')", '__rpc', 'Promise<any>'],
+	["live(() => 'mine')", '__rpc', 'Promise<$Server.LiveResult<__Live["empty"]>>'],
 	["live.stream('rows', () => [])", '__stream', 'StreamStore'],
 	["live.flag('flag:empty', false)", '__stream', 'StreamStore']
 ])('keeps only the generated client binding and type for empty = %s', (expr, helper, type) => {
@@ -69,5 +69,5 @@ it('retains the placeholder when empty is only a server-side effect', () => {
 		export const count = live(() => 1);
 	`);
 	expect(_generateClientStubs(file, 'jobs', 'src/live')).toContain("export { empty } from 'svelte-realtime/client'");
-	expect(_generateTypeDeclarations(liveDir, 'src/live')).toContain('export const empty: CurrentReadable<undefined>');
+	expect(_generateTypeDeclarations(liveDir, 'src/live')).toContain('export const empty: $Client.CurrentReadable<undefined>');
 });

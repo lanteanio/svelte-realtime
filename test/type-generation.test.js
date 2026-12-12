@@ -19,13 +19,15 @@ function source(root, name, content, dir = 'src/live') {
 	writeFileSync(path, content);
 	return path;
 }
-function diagnostics(root, dir = 'src/live') {
+function diagnostics(root, dir = 'src/live', overrides = {}) {
 	const options = { noEmit: true, strict: true, skipLibCheck: true, target: ts.ScriptTarget.ES2022,
-		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler };
+		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, ...overrides };
 	const declarations = join(root, dir, '$types.d.ts');
 	return ts.getPreEmitDiagnostics(ts.createProgram([
 		join(root, 'consumer.ts'), ...(existsSync(declarations) ? [declarations] : [])
-	], options)).map(d => ({ code: d.code, message: ts.flattenDiagnosticMessageText(d.messageText, ' ') }));
+	], options))
+		.map(d => ({ code: d.code, file: d.file?.fileName, line: d.file && d.file.getLineAndCharacterOfPosition(d.start).line + 1,
+			message: ts.flattenDiagnosticMessageText(d.messageText, ' ') }));
 }
 afterEach(() => {
 	for (const root of ownedRoots.splice(0)) {
@@ -35,6 +37,126 @@ afterEach(() => {
 });
 
 describe('standalone live declaration generation', () => {
+	it.each([true, false])('checks generated declarations and their consumers with allowJs=%s', allowJs => {
+		const root = fixture();
+		source(root, 'models.ts', 'export interface Owner { name: string }');
+		source(root, 'nested/todos.ts', `
+import { live } from 'svelte-realtime/server';
+import type { Owner } from '../models.js';
+import type { increment } from '$live/counter';
+type Todo = { title: string; count: Awaited<ReturnType<typeof increment>> };
+type Schema<Input, Output> = { '~standard': {
+  types?: { input: Input; output: Output };
+  version: 1; vendor: string; validate(value: unknown): { value: Output };
+} };
+declare const card: Schema<{ id: string }, { id: number }>;
+declare const tuple: Schema<[string], [number]>;
+export const addTodo = live(async (ctx, title: string, count = 0): Promise<Todo> => ({ title, count }));
+export const whoOwns = live.public((ctx, id: string): Owner => ({ name: id }));
+export const countTodos = live(() => 123);
+export const rename = live.scoped(() => true, live.validated(card, async (ctx, input) => input.id.toFixed()));
+export const save = live.upload(async (ctx, title: string) => title.length);
+export const write = live.binary((ctx, bytes, owner: Owner) => owner.name);
+export const feed = live.stream(
+  ({ user }, id) => 'feed:' + id.toFixed(),
+  async (ctx, id) => ({ id, label: id.toFixed() }), { args: tuple }
+);
+export const groups = live.stream((ctx, owner: Owner, page = 1) => owner.name + page, () => 1);
+export const derived = live.derived((ctx: string) => [ctx], () => true);
+export const alerts = live.channel((ctx, id: number) => 'alerts:' + id);
+`);
+		source(root, 'counter.ts', `
+import { live } from 'svelte-realtime/server';
+import type { whoOwns } from '$live/nested/todos';
+type Owner = Awaited<ReturnType<typeof whoOwns>>;
+export const increment = live(async () => 1);
+export const LiveResult = live(() => 1);
+export const StreamStore = live(() => 1);
+export const counter = live.stream('counter', async () => 1, { merge: 'set' });
+export const owners = live.public(live.stream('owners', async (): Promise<Owner[]> => []));
+export const mode = live(async (): Promise<'export' | 'import'> => 'export');
+`);
+		source(root, 'notes.js', `
+import { live } from 'svelte-realtime/server';
+/** @param {import('svelte-realtime/server').LiveContext} ctx
+ * @param {string} title */
+function add(ctx, title) { return { title }; }
+export const addNote = live(add);
+export const total = live.stream('total', () => 1);
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+import { addTodo, whoOwns, countTodos, rename, save, write, feed, groups, derived, alerts } from '$live/nested/todos';
+import { increment, counter, owners, mode } from '$live/counter';
+// @ts-expect-error the type alias for the server module is private
+import type { __Live } from '$live/counter';
+import { addNote, total } from '$live/notes';
+const todo = await addTodo('One');
+const owner = await whoOwns('id');
+const renamed: string = await rename({ id: '1' });
+const bytes: number = await save(new ArrayBuffer(4), 'title');
+const name: string = await write(new Uint8Array(0), owner);
+const count: number = await counter.load({}, { fallback: 0, onError: err => console.log(err) });
+const id: number | undefined = feed('1').current?.id;
+await feed.load({}, { args: ['1'] });
+const page: number | undefined = groups(owner).current;
+derived('room'); alerts(1); addNote('Title'); total.subscribe(n => n);
+// @ts-expect-error a local alias retains the real field names
+todo.titel;
+// @ts-expect-error imported types stay in scope
+owner.email;
+// @ts-expect-error context is absent
+addTodo({}, 'One');
+// @ts-expect-error no arguments
+countTodos(1);
+// @ts-expect-error inferred synchronous result
+(await countTodos()).toLowerCase();
+// @ts-expect-error inferred asynchronous result
+(await increment()).toLowerCase();
+// @ts-expect-error the schema transforms string input to a number on the server
+rename({ id: 1 });
+// @ts-expect-error schema fields are required
+rename({});
+// @ts-expect-error upload arguments follow the source
+save(new ArrayBuffer(4), 2);
+// @ts-expect-error binary arguments follow the buffer
+write(new Uint8Array(0), {});
+// @ts-expect-error inferred store data
+counter.current?.toLowerCase();
+// @ts-expect-error inferred load result
+(await counter.load({})).toLowerCase();
+// @ts-expect-error aliases from a second module still resolve through a type-only cycle
+owners.current?.[0].email;
+// @ts-expect-error literal unions containing reserved words are preserved
+const invalid: 'invalid' = await mode();
+// @ts-expect-error validation also applies to the whole stream argument tuple
+feed(1);
+// @ts-expect-error direct loads validate the same wire arguments
+feed.load({}, { args: [1] });
+// @ts-expect-error the server sees the coerced number
+feed('1').current?.id.toUpperCase();
+// @ts-expect-error the topic takes an Owner even when the loader ignores it
+groups('id');
+// @ts-expect-error derived factories keep their first parameter
+derived(1);
+// @ts-expect-error channel factories strip only context
+alerts('1');
+${allowJs ? `
+// @ts-expect-error JSDoc argument
+addNote(123);
+// @ts-expect-error JSDoc result
+(await addNote('title')).title.toFixed();
+// @ts-expect-error JS stream init
+total.current?.toUpperCase();
+` : ''}
+`);
+		realtime.generateTypes({ root });
+		const errors = diagnostics(root, 'src/live', { allowJs, checkJs: allowJs, skipLibCheck: false });
+		// The Kit peer references an untyped cookie dependency in this checkout.
+		// Keep every diagnostic from our declarations, server modules and consumer.
+		expect(errors.filter(d => !(d.file?.endsWith('/@sveltejs/kit/types/index.d.ts')
+			&& d.code === 7016 && d.message.includes("module 'cookie'")))).toEqual([]);
+	}, 60000);
+
 	it('types the streams and action calls that each room and multiplayer namespace exposes', () => {
 		const root = fixture();
 		source(root, 'collab.ts', `
@@ -218,10 +340,11 @@ void result;
 
 	it('regenerates changed and added modules in a long-lived process and removes deleted declarations', () => {
 		const root = fixture();
-		const original = source(root, 'widgets.ts', "export const makeWidget = live((ctx, name: string): number => 1);");
+		const header = "import { live } from 'svelte-realtime/server';\n";
+		const original = source(root, 'widgets.ts', header + "export const makeWidget = live((ctx, name: string): number => 1);");
 		realtime.generateTypes({ root });
-		writeFileSync(original, "export const makeWidget = live((ctx, count: number): string => 'value');");
-		const added = source(root, 'nested/new.ts', "export const added = live((ctx, value: boolean): boolean => value);");
+		writeFileSync(original, header + "export const makeWidget = live((ctx, count: number): string => 'value');");
+		const added = source(root, 'nested/new.ts', header + "export const added = live((ctx, value: boolean): boolean => value);");
 		realtime.generateTypes({ root });
 		writeFileSync(join(root, 'consumer.ts'), `
 import { makeWidget } from '$live/widgets';

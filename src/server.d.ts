@@ -817,7 +817,7 @@ export interface PiiRedactRules {
  */
 export type PiiRedactConfig = true | ((data: any) => any) | PiiRedactRules;
 
-export interface StreamOptions extends LiveOptions {
+export interface StreamOptions<Schema = any> extends LiveOptions {
 	/** Client pending indicator delay in integer milliseconds (0..2147483647). Default 100; 0 is immediate. Use a numeric literal. */
 	pendingDelay?: number;
 	/**
@@ -1028,7 +1028,7 @@ export interface StreamOptions extends LiveOptions {
 	 * );
 	 * ```
 	 */
-	args?: any;
+	args?: Schema;
 
 	/**
 	 * Class of service for pressure-aware shedding. Names a class registered
@@ -1963,6 +1963,28 @@ type ValidatedRpc<S, T, Input = ValidationTypes<S>['input']> = [ValidationTypes<
 			: (ctx: C, input: Input, ...args: A) => R
 		: never;
 
+/** Arguments sent by a generated RPC, excluding context and any binary payload. */
+export type RpcClientArgs<T, Binary extends boolean = false> = 0 extends (1 & T) ? any[] :
+	Binary extends true
+		? T extends (ctx: any, buffer: any, ...args: infer A) => any ? A : never
+		: T extends (ctx: any, ...args: infer A) => any ? A : never;
+
+/** Unwrapped result of a server handler or stream initializer. */
+export type LiveResult<T> = 0 extends (1 & T) ? any :
+	T extends (...args: any[]) => infer R ? Awaited<R> : never;
+
+type StreamOutput<S> = [ValidationTypes<S>] extends [never] ? any[] :
+	ValidationOutput<S> extends readonly any[] ? [...ValidationOutput<S>] : any[];
+type StreamTopic<S> = (ctx: LiveContext, ...args: StreamOutput<S>) => string;
+type StreamHandler<T, Topic, S> = T & { readonly __streamTopic: Topic; readonly __streamArgs?: S };
+
+/** Subscription validation precedes topic resolution. Only the wire input is public. */
+export type StreamClientArgs<T> = 0 extends (1 & T) ? any[] :
+	T extends { __streamArgs?: infer S; __streamTopic: infer Topic }
+		? [ValidationTypes<S>] extends [never] ? Topic extends string ? any[] : RpcClientArgs<Topic>
+			: ValidationTypes<S>['input'] extends readonly any[] ? [...ValidationTypes<S>['input']] : any[]
+		: T extends { __derivedSourceFactory: (...args: infer A) => any } ? A : any[];
+
 export namespace live {
 	/**
 	 * Mark an RPC as intentionally public while preserving its handler type.
@@ -1990,11 +2012,11 @@ export namespace live {
 	 * }, { merge: 'crud', key: 'id', prepend: true });
 	 * ```
 	 */
-	function stream<T extends (ctx: LiveContext, ...args: any[]) => any>(
+	function stream<T extends (ctx: LiveContext, ...args: StreamOutput<S>) => any, S = unknown>(
 		topic: string,
 		initFn: T,
-		options?: StreamOptions
-	): T;
+		options?: StreamOptions<S>
+	): StreamHandler<T, string, S>;
 
 	/**
 	 * Mark a function as a stream provider with a dynamic topic.
@@ -2018,11 +2040,14 @@ export namespace live {
 	 * );
 	 * ```
 	 */
-	function stream<T extends (ctx: LiveContext, ...args: any[]) => any>(
-		topicFn: (ctx: LiveContext, ...args: any[]) => string,
+	function stream<
+		T extends (ctx: LiveContext, ...args: StreamOutput<S>) => any,
+		S = unknown, Topic extends StreamTopic<S> = StreamTopic<S>
+	>(
+		topicFn: Topic,
 		initFn: T,
-		options?: StreamOptions
-	): T;
+		options?: StreamOptions<S>
+	): StreamHandler<T, Topic, S>;
 
 	/**
 	 * Create an ephemeral pub/sub channel with no database initialization.
@@ -2055,10 +2080,10 @@ export namespace live {
 	 * );
 	 * ```
 	 */
-	function channel(
-		topicFn: (ctx: LiveContext, ...args: any[]) => string,
+	function channel<Topic extends StreamTopic<unknown>>(
+		topicFn: Topic,
 		options?: { merge?: StreamOptions['merge']; key?: string; max?: number }
-	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
+	): ((ctx: LiveContext, ...args: any[]) => Promise<any>) & { readonly __streamTopic: Topic };
 
 	/**
 	 * Mark a function as a binary RPC handler.
@@ -3250,8 +3275,8 @@ export namespace live {
 	 * );
 	 * ```
 	 */
-	function derived<T extends (...args: any[]) => any>(
-		sources: (...args: any[]) => string[],
+	function derived<T extends (...args: any[]) => any, Sources extends (...args: any[]) => string[] = (...args: any[]) => string[]>(
+		sources: Sources,
 		fn: T,
 		options?: {
 			merge?: StreamOptions['merge'];
@@ -3266,7 +3291,7 @@ export namespace live {
 			 */
 			scopeKey?: (ctx: LiveContext, ...args: any[]) => string | number;
 		}
-	): T;
+	): T & { readonly __derivedSourceFactory: Sources };
 	function derived<T extends () => any>(
 		sources: string[],
 		fn: T,

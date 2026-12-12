@@ -1524,8 +1524,8 @@ export const inbox = live.stream(
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/inbox"');
 		// Static shape: bare StreamStore, no `(...) =>` factory wrapper before the &
-		expect(content).toMatch(/export const inbox: StreamStore<[^>]+> & \{ load\(/);
-		expect(content).not.toMatch(/export const inbox: \([^)]*\) => StreamStore/);
+		expect(content).toContain('export const inbox: $Client.StreamStore<$Server.LiveResult<__Live["inbox"]> | undefined> & { load(');
+		expect(content).not.toMatch(/export const inbox: \([^)]*\) => \$Client\.StreamStore/);
 	});
 
 	it('emits matching .d.ts and SSR stubs for function(c), destructured ctx, rest first param, and derived', () => {
@@ -1558,10 +1558,10 @@ export const byDerived = live.derived(
 		plugin.buildStart();
 
 		const dts = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(dts).toMatch(/export const byFn: StreamStore<[^>]+> & \{ load\(/);
-		expect(dts).toMatch(/export const byDestruct: StreamStore<[^>]+> & \{ load\(/);
-		expect(dts).toMatch(/export const byRest: \(\(\.\.\.args: any\[\]\) => StreamStore<[^>]+>\) & \{ load\(/);
-		expect(dts).toMatch(/export const byDerived: \(\(roomId: string\) => StreamStore<[^>]+>\) & \{ load\(/);
+		expect(dts).toContain('export const byFn: $Client.StreamStore<$Server.LiveResult<__Live["byFn"]> | undefined> & { load(');
+		expect(dts).toContain('export const byDestruct: $Client.StreamStore<$Server.LiveResult<__Live["byDestruct"]> | undefined> & { load(');
+		expect(dts).toContain('export const byRest: ((...args: $Server.StreamClientArgs<__Live["byRest"]>) => $Client.StreamStore<$Server.LiveResult<__Live["byRest"]> | undefined>) & { load(');
+		expect(dts).toContain('export const byDerived: ((...args: $Server.StreamClientArgs<__Live["byDerived"]>) => $Client.StreamStore<$Server.LiveResult<__Live["byDerived"]> | undefined>) & { load(');
 
 		const ssr = plugin.load('\0live:shapes', { ssr: true });
 		const ssrDecl = (name) => ssr.split('\n').find((l) => l.startsWith('const _' + name + ' ='));
@@ -1610,13 +1610,12 @@ export const repeat = live.public(${handler});` });
 		plugin.buildStart();
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/open"');
-		expect(content).toContain(extension === 'ts'
-			? 'export const repeat: (text: string, count: number) => Promise<string>;'
-			: 'export const repeat: (...args: any[]) => Promise<any>;');
+		expect(content).toContain('type __Live = typeof import("./open.js");');
+		expect(content).toContain('export const repeat: (...args: $Server.RpcClientArgs<__Live["repeat"]>) => Promise<$Server.LiveResult<__Live["repeat"]>>;');
 		expect(content).not.toContain('ctx:');
 	});
 
-	it('generates $types.d.ts on buildStart for JS files with any types', () => {
+	it('generates $types.d.ts on buildStart with type queries for JS exports', () => {
 		setup({
 			'chat.js': `
 import { live } from 'svelte-realtime/server';
@@ -1634,10 +1633,11 @@ export const messages = live.stream('messages', async (ctx) => [], { merge: 'cru
 		const content = readFileSync(typesPath, 'utf-8');
 		expect(content).toContain('declare module "$live/chat"');
 		expect(content).toContain('sendMessage');
-		expect(content).toContain('(...args: any[]) => Promise<any>');
+		expect(content).toContain('type __Live = typeof import("./chat.js");');
+		expect(content).toContain('$Server.RpcClientArgs<__Live["sendMessage"]>');
 		expect(content).toContain('messages');
-		expect(content).toContain('StreamStore<any>');
-		expect(content).toContain('export const empty: CurrentReadable<undefined>');
+		expect(content).toContain('$Client.StreamStore<$Server.LiveResult<__Live["messages"]> | undefined>');
+		expect(content).toContain('export const empty: $Client.CurrentReadable<undefined>');
 	});
 
 	it('does not rewrite $types.d.ts when the content is unchanged', () => {
@@ -1688,9 +1688,9 @@ export const avatar = live.upload(async (ctx, name) => ({ name }));
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/uploads"');
 		expect(content).toContain('UploadHandle');
-		expect(content).toContain("import type { UploadHandle } from 'svelte-realtime/client'");
+		expect(content).toContain("import type * as $Client from 'svelte-realtime/client'");
 		expect(content).toMatch(/avatar:\s*\(source:\s*Blob\s*\|\s*ArrayBuffer/);
-		expect(content).toContain('UploadHandle<any>');
+		expect(content).toContain('$Client.UploadHandle<$Server.LiveResult<__Live["avatar"]>>');
 	});
 
 	it('generates typed declarations for TS files (strips ctx param)', () => {
@@ -1711,11 +1711,10 @@ export const sendMessage = live(async (ctx: LiveContext, text: string, roomId: n
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/chat"');
 		expect(content).toContain('sendMessage');
-		expect(content).toContain('text: string');
-		expect(content).toContain('roomId: number');
+		expect(content).toContain('$Server.RpcClientArgs<__Live["sendMessage"]>');
 		// Should NOT contain ctx
 		expect(content).not.toContain('ctx:');
-		expect(content).toContain('Promise<{ id: number }>');
+		expect(content).toContain('Promise<$Server.LiveResult<__Live["sendMessage"]>>');
 	});
 
 	it('a destructured first parameter is ctx: the client args start at the second', () => {
@@ -1736,7 +1735,7 @@ export const feed = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/feed"');
-		expect(content).toMatch(/export const feed: \(\(roomId: string\) => StreamStore/);
+		expect(content).toContain('export const feed: ((...args: $Server.StreamClientArgs<__Live["feed"]>) => $Client.StreamStore<$Server.LiveResult<__Live["feed"]> | undefined>) & { load(');
 		expect(content).not.toContain('{ user }');
 	});
 
@@ -1758,7 +1757,7 @@ export const room = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/rooms"');
-		expect(content).toMatch(/export const room: StreamStore<[^>]+> & \{ load\(/);
+		expect(content).toContain('export const room: $Client.StreamStore<$Server.LiveResult<__Live["room"]> | undefined> & { load(');
 	});
 
 	it('a lone destructured parameter with ctx-like names is ctx', () => {
@@ -1779,7 +1778,7 @@ export const mixed = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/mixed"');
-		expect(content).toMatch(/export const mixed: StreamStore<[^>]+> & \{ load\(/);
+		expect(content).toContain('export const mixed: $Client.StreamStore<$Server.LiveResult<__Live["mixed"]> | undefined> & { load(');
 		expect(content).not.toContain('{ user');
 	});
 
@@ -1802,7 +1801,7 @@ export const feed = live.stream(
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/commas"');
 		expect(content).not.toContain("b')");
-		expect(content).toContain('roomId');
+		expect(content).toContain('$Server.StreamClientArgs<__Live["feed"]>');
 	});
 
 	it('comparison operator in default does not swallow later params', () => {
@@ -1823,7 +1822,7 @@ export const feed = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/cmp"');
-		expect(content).toContain('docId');
+		expect(content).toContain('$Server.StreamClientArgs<__Live["feed"]>');
 	});
 
 	it('generic type annotation is still handled correctly', () => {
@@ -1844,7 +1843,7 @@ export const feed = live.stream(
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/generic"');
-		expect(content).toContain('docId');
+		expect(content).toContain('$Server.StreamClientArgs<__Live["feed"]>');
 	});
 
 	it('extracts stream return types from TS files', () => {
@@ -1866,7 +1865,7 @@ export const items = live.stream('items', async (ctx: LiveContext): Promise<Item
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain('declare module "$live/items"');
-		expect(content).toContain('StreamStore<Item[] | undefined>');
+		expect(content).toContain('$Client.StreamStore<$Server.LiveResult<__Live["items"]> | undefined>');
 	});
 
 	it('handles mixed RPC and stream exports', () => {
@@ -1941,8 +1940,8 @@ export const messages = live.stream('messages', async (ctx) => [], { merge: 'cru
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(content).toContain("StreamStore");
 		expect(content).toContain("from 'svelte-realtime/client'");
-		expect(content).toContain("import type { CurrentReadable } from 'svelte-realtime/client'");
-		expect(content).toContain("export const empty: CurrentReadable<undefined>");
+		expect(content).toContain("import type * as $Client from 'svelte-realtime/client'");
+		expect(content).toContain("export const empty: $Client.CurrentReadable<undefined>");
 	});
 
 	it('generates .load() type on static stream declarations', () => {
@@ -1957,8 +1956,8 @@ export const items = live.stream('items', async (ctx): Promise<Item[]> => [], { 
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('StreamStore<Item[] | undefined>');
-		expect(content).toContain('load(platform: any, options?: { args?: any[]; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<Item[]>');
+		expect(content).toContain('$Client.StreamStore<$Server.LiveResult<__Live["items"]> | undefined>');
+		expect(content).toContain('load(platform: any, options?: { args?: $Server.StreamClientArgs<__Live["items"]>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<$Server.LiveResult<__Live["items"]>>');
 	});
 
 	it('generates .load() type on dynamic stream declarations', () => {
@@ -1977,8 +1976,8 @@ export const notes = live.stream(
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('(boardId: string) => StreamStore<Note[] | undefined>');
-		expect(content).toContain('load(platform: any, options?: { args?: any[]; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<Note[]>');
+		expect(content).toContain('(...args: $Server.StreamClientArgs<__Live["notes"]>) => $Client.StreamStore<$Server.LiveResult<__Live["notes"]> | undefined>');
+		expect(content).toContain('load(platform: any, options?: { args?: $Server.StreamClientArgs<__Live["notes"]>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<$Server.LiveResult<__Live["notes"]>>');
 	});
 
 	it('generates .load() type on JS stream declarations', () => {
@@ -1993,7 +1992,7 @@ export const feed = live.stream('feed', async (ctx) => [], { merge: 'latest' });
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('StreamStore<any> & { load(platform: any, options?: { args?: any[]; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<any> }');
+		expect(content).toContain('$Client.StreamStore<$Server.LiveResult<__Live["feed"]> | undefined> & { load(platform: any, options?: { args?: $Server.StreamClientArgs<__Live["feed"]>; user?: import(\'svelte-realtime/server\').RegisteredUser; fallback?: any; onError?: (err: any) => void }): Promise<$Server.LiveResult<__Live["feed"]>> }');
 	});
 
 	it('generates .load() type on channel declarations', () => {
@@ -2008,7 +2007,7 @@ export const notifications = live.channel('notifications');
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(content).toContain('StreamStore<any> & { load(platform: any');
+		expect(content).toContain('$Client.StreamStore<$Server.LiveResult<__Live["notifications"]> | undefined> & { load(platform: any');
 	});
 
 	it('types the .load() fallback and onError SSR-degradation options', () => {
@@ -2504,7 +2503,7 @@ export const summary = live.derived(['orders', 'inventory'], async () => {
 		expect(ssrCode).toContain('const _scoped = (...args) =>');
 
 		const dts = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		expect(dts).toMatch(/export const scoped: \(\(ctx: string\) => StreamStore<[^>]+>\) & \{ load\(/);
+		expect(dts).toContain('export const scoped: ((...args: $Server.StreamClientArgs<__Live["scoped"]>) => $Client.StreamStore<$Server.LiveResult<__Live["scoped"]> | undefined>) & { load(');
 	});
 });
 
@@ -3261,12 +3260,12 @@ export const b = live(async () => 1);
 		plugin.buildStart();
 
 		const content = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
-		// The payload appears exactly once, inside the quoted module name of
-		// a well-formed `declare module "..." {` opener - never at statement
-		// level.
+		// Both the ambient name and the type query quote the complete path.
 		const pwnedLines = content.split('\n').filter((l) => l.includes('PWNED'));
-		expect(pwnedLines).toHaveLength(1);
-		expect(pwnedLines[0]).toBe(`declare module "$live/x'; export type PWNED = 1; declare module 'y" {`);
+		expect(pwnedLines).toEqual([
+			`declare module "$live/x'; export type PWNED = 1; declare module 'y" {`,
+			`  type __Live = typeof import("./x'; export type PWNED = 1; declare module 'y.js");`
+		]);
 	});
 });
 
