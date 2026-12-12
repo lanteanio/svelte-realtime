@@ -11,8 +11,8 @@ if (!(nodeMajor >= 24 || (nodeMajor === 22 && nodeMinor >= 17))) {
 	process.exit(1);
 }
 
-const p = await import('@clack/prompts');
 const {
+	scaffoldPlatformError,
 	detectAgent,
 	parseArgs,
 	renderScaffoldAuthWarningStatement,
@@ -102,6 +102,16 @@ if ('error' in parsed) {
 	process.exit(1);
 }
 
+const platformError = scaffoldPlatformError(process.platform, process.arch, () => {
+	const { header } = /** @type {any} */ (process.report.getReport());
+	return header.glibcVersionRuntime;
+});
+if (platformError) {
+	console.error('[svelte-realtime]', platformError, 'No project was created.');
+	process.exit(1);
+}
+
+const p = await import('@clack/prompts');
 p.intro('svelte-realtime');
 
 const name =

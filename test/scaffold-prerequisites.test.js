@@ -1,11 +1,57 @@
 import { afterEach, expect, it } from 'vitest';
 import { spawnSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkScaffoldBuild } from '../scripts/check-scaffold-build.js';
+import { scaffoldPlatformError } from '../src/cli-utils.js';
 
 const fixtures = [];
+it('keeps npx independent of application peers', () => {
+	const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+	for (const name of ['svelte', '@sveltejs/kit', 'vite', 'svelte-adapter-uws', 'svelte-adapter-ws', 'svelte-adapter-bunserve']) {
+		expect(pkg.peerDependencies[name]).toBeTruthy();
+		expect(pkg.peerDependenciesMeta[name]?.optional).toBe(true);
+		expect(pkg.dependencies[name]).toBeUndefined();
+	}
+});
+
+it.each([
+	['linux', 'arm64', '2.38', null],
+	['linux', 'x64', '2.40', null],
+	['win32', 'x64', undefined, null],
+	['darwin', 'arm64', undefined, null],
+	['darwin', 'x64', undefined, null],
+	['win32', 'arm64', undefined, /win32\/arm64/],
+	['linux', 'ppc64', '2.39', /linux\/ppc64/],
+	['linux', 'arm64', undefined, /musl/],
+	['linux', 'x64', '2.9', /glibc 2\.9/]
+])('checks the native platform before installation on %s/%s %s', (platform, arch, version, expected) => {
+	const error = scaffoldPlatformError(platform, arch, () => version);
+	if (expected) expect(error).toMatch(expected);
+	else expect(error).toBeNull();
+});
+
+it.each(['minimal', 'example', 'demo'])('refuses unsupported libc before creating a %s project', template => {
+	const fixture = mkdtempSync(join(import.meta.dirname, '.scaffold-prerequisite-'));
+	fixtures.push(fixture);
+	const cli = new URL('../src/cli.js', import.meta.url).href;
+	const code = `
+		Object.defineProperty(process, 'platform', { value: 'linux' });
+		Object.defineProperty(process, 'arch', { value: 'x64' });
+		process.report.getReport = () => ({ header: { glibcVersionRuntime: '2.36' } });
+		process.argv = ['node', 'cli.js', 'target', '--template', '${template}'];
+		await import(${JSON.stringify(cli)});
+	`;
+	const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+		cwd: fixture, encoding: 'utf8', env: { ...process.env, PATH: '' }
+	});
+	expect(result.status).toBe(1);
+	expect(result.stderr).toContain('requires glibc >= 2.38');
+	expect(result.stderr).toContain('Found glibc 2.36');
+	expect(existsSync(join(fixture, 'target'))).toBe(false);
+}, PROCESS_TEST_TIMEOUT);
+
 afterEach(() => {
 	for (const fixture of fixtures.splice(0)) {
 		removeFixture(fixture, '.scaffold-prerequisite-', import.meta.dirname);

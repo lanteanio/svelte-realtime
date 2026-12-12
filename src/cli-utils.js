@@ -2,6 +2,29 @@
 import { win32, join } from 'path';
 import { readFileSync } from 'fs';
 
+// Keep this dependency-free. The installed adapter probes the actual addon
+// after installation, but its platform requirements apply before sv or git runs.
+/**
+ * @param {string} platform
+ * @param {string} arch
+ * @param {() => string | undefined} readGlibc
+ * @returns {string | null}
+ */
+export function scaffoldPlatformError(platform, arch, readGlibc) {
+	const desktop = platform === 'win32' && arch === 'x64';
+	const unix = (platform === 'linux' || platform === 'darwin') && (arch === 'x64' || arch === 'arm64');
+	if (!desktop && !unix) {
+		return 'The pinned native addon does not support ' + platform + '/' + arch + '. Use Windows x64, macOS x64 or arm64, or Linux x64 or arm64 with glibc >= 2.38.';
+	}
+	if (platform !== 'linux') return null;
+	let version;
+	try { version = readGlibc(); } catch {}
+	const match = /^(\d+)\.(\d+)(?:\.\d+)?$/.exec(version || '');
+	if (match && (+match[1] > 2 || (+match[1] === 2 && +match[2] >= 38))) return null;
+	const found = match ? 'glibc ' + version : 'musl or unknown libc';
+	return 'The pinned native addon requires glibc >= 2.38 on Linux. Found ' + found + '. Use Debian 13 or another supported glibc distribution.';
+}
+
 export const VALID_NAME_RE = /^[a-zA-Z0-9_-]+$/;
 const VALID_TEMPLATES = ['minimal', 'example', 'demo'];
 
