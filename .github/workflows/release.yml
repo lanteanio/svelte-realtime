@@ -28,7 +28,7 @@ concurrency:
 jobs:
   verify:
     name: verify tag identity and retain the exact tarball
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -106,7 +106,7 @@ jobs:
   publish:
     name: publish the retained tarball with trusted OIDC
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: npm-release
     permissions:
