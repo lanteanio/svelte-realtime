@@ -162,9 +162,9 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Retry with backoff. Reduce contention on hot keys, shorten the time the lock is held, or set `maxWaitMs` so waiters give up sooner.'
 	}),
 	LOCK_TIMEOUT: Object.freeze({
-		cause: 'A caller queued behind a `live.lock` key does not get the lock within the configured `maxWaitMs`. A custom Lock that throws its own LOCK_TIMEOUT is rewrapped the same way.',
-		consequence: 'The waiting call rejects with a LOCK_TIMEOUT LiveError and its handler never runs. Its `key` and `maxWaitMs` fields exist only on the server; the client receives an RpcError with the code and message. The current holder and later waiters continue undisturbed.',
-		automaticRecovery: 'None. The call is not retried and other waiters keep their queue order.',
+		cause: 'The caller exceeded the `live.lock` wait limit. When `maxWaitMs` is omitted, the custom lock sets the policy. `createDistributedLock` defaults to five seconds.',
+		consequence: 'The waiting handler never runs. The client receives LOCK_TIMEOUT when the lock reports LOCK_TIMEOUT or LOCK_ACQUIRE_TIMEOUT. For distributed timeouts, the key stays on the server and `params.maxWaitMs` carries the configured bound only when supplied to `live.lock`. Otherwise the message reports the elapsed wait.',
+		automaticRecovery: 'None. The holder continues. The default lock serves waiters in FIFO order. The distributed lock retries acquisition with jitter.',
 		nextAction: 'Find out why the lock is held so long, or raise `maxWaitMs`. Retry the call after a delay and watch the lock wait-timeout metric.'
 	}),
 	NOT_FOUND: Object.freeze({

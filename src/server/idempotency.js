@@ -656,7 +656,7 @@ function _createInMemoryLock() {
 
 // Rejecting a caller cannot release mutual exclusion around work that is still
 // running. The lock callback settles only with the handler, even after abort.
-function _withLockDeadline(lock, key, fn, ctx, args, opts, maxExecutionMs) {
+function _withLockDeadline(lock, key, invoke, ctx, opts, maxExecutionMs) {
 	return new Promise((resolve, reject) => {
 		const held = lock.withLock(key, async () => {
 			const controller = new AbortController();
@@ -675,7 +675,7 @@ function _withLockDeadline(lock, key, fn, ctx, args, opts, maxExecutionMs) {
 				[_RPC_DEADLINE]: { get: () => ctx[_RPC_DEADLINE] },
 				[_OPENED_RPC_SIGNAL]: { get: () => ctx[_OPENED_RPC_SIGNAL] }
 			});
-			try { return await fn(locked, ...args); }
+			try { return await invoke(locked); }
 			finally { clearTimer(timer); }
 		}, opts);
 		Promise.resolve(held).then(resolve, reject);
@@ -942,9 +942,9 @@ const _liveIdempotent = function idempotent(config, fn) {
 };
 
 /**
- * Wrap an RPC handler with per-key serialization. Concurrent calls that
- * resolve to the same lock key run one at a time in FIFO order; calls on
- * different keys run in parallel. Composes with `live()`,
+ * Wrap an RPC handler with per-key serialization. The default lock serves
+ * callers on the same key in FIFO order. Calls on different keys run in
+ * parallel. Composes with `live()`,
  * `live.validated()`, `live.idempotent()`, etc.
  *
  * The key is derived per-call: pass a string for a static lock, or a
@@ -963,8 +963,9 @@ const _liveIdempotent = function idempotent(config, fn) {
  * caller will wait before giving up. On timeout, the wrapper rejects with
  * `LiveError('LOCK_TIMEOUT', ...)` so the client receives a typed error
  * with `.code === 'LOCK_TIMEOUT'`. The current holder's handler is not
- * interrupted; only the waiting caller gives up. Subsequent waiters on
- * the same key are unaffected and continue in their original order.
+ * interrupted. A custom lock controls ordering and the wait limit when
+ * `maxWaitMs` is omitted. `createDistributedLock` retries with jitter
+ * and defaults to a five-second wait.
  *
  * Use for cron-ish triggers, expensive recompute, single-flight cache
  * fills, and atomic read-modify-write on shared records.
@@ -1068,12 +1069,32 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		// the isolation, not app discipline. Null tenant -> unchanged.
 		const key = _tenantKey(ctx.tenantId, rawKey);
 		const lockInst = customLock || _getDefaultLock();
+		// Once the handler starts, a timeout from a nested operation belongs
+		// to that operation, not to this lock's acquisition.
+		let entered = false;
+		const invoke = locked => {
+			entered = true;
+			return fn(locked, ...args);
+		};
 		try {
-			if (maxExecutionMs !== undefined) return await _withLockDeadline(lockInst, key, fn, ctx, args, lockOpts, maxExecutionMs);
-			return await lockInst.withLock(key, () => fn(ctx, ...args), lockOpts);
+			if (maxExecutionMs !== undefined) return await _withLockDeadline(lockInst, key, invoke, ctx, lockOpts, maxExecutionMs);
+			return await lockInst.withLock(key, () => invoke(ctx), lockOpts);
 		} catch (err) {
-			if (err && /** @type {any} */ (err).code === 'LOCK_TIMEOUT' && !(err instanceof LiveError)) {
-				const source = /** @type {any} */ (err);
+			if (err instanceof LiveError) throw err;
+			const source = /** @type {any} */ (err);
+			const code = source?.code;
+			if (!entered && code === 'LOCK_ACQUIRE_TIMEOUT') {
+				// The distributed lock includes the tenant-scoped key in its message.
+				// Only the elapsed time is known when its own wait policy applies.
+				const waited = source.waitedMs;
+				const ms = maxWaitMs ?? (Number.isFinite(waited) && waited >= 0 ? Math.round(waited) : undefined);
+				const message = ms === undefined ? 'lock: timed out waiting for the lock' : 'lock: timed out after ' + ms + 'ms waiting for the lock';
+				const wrapped = new LiveError('LOCK_TIMEOUT', message, maxWaitMs === undefined ? undefined : { params: { maxWaitMs } });
+				/** @type {any} */ (wrapped).key = key;
+				if (maxWaitMs !== undefined) /** @type {any} */ (wrapped).maxWaitMs = maxWaitMs;
+				throw wrapped;
+			}
+			if (code === 'LOCK_TIMEOUT') {
 				const wrapped = new LiveError('LOCK_TIMEOUT', source.message, { params: { key: source.key, maxWaitMs: source.maxWaitMs } });
 				/** @type {any} */ (wrapped).key = source.key;
 				/** @type {any} */ (wrapped).maxWaitMs = source.maxWaitMs;

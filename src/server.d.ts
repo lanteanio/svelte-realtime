@@ -2546,9 +2546,9 @@ export namespace live {
 	}
 
 	/**
-	 * Wrap an RPC handler with per-key serialization. Concurrent calls that
-	 * resolve to the same lock key run one at a time in FIFO order; calls on
-	 * different keys run in parallel. Composes with `live()`,
+	 * Wrap an RPC handler with per-key serialization. The default lock serves
+	 * callers on the same key in FIFO order. Calls on different keys run in
+	 * parallel. Composes with `live()`,
 	 * `live.validated()`, `live.idempotent()`, etc.
 	 *
 	 * The key is derived per-call: pass a string for a static lock, or a
@@ -2621,9 +2621,10 @@ export namespace live {
 				/**
 				 * When set, queued callers waiting for this lock are rejected
 				 * with `LiveError('LOCK_TIMEOUT', ...)` after this many
-				 * milliseconds. The current holder is not interrupted; only
-				 * the waiting caller gives up. Subsequent waiters on the same
-				 * key continue in their original order.
+				 * milliseconds. The current holder continues. A custom lock
+				 * controls ordering and the wait limit when this is omitted.
+				 * `createDistributedLock` retries with jitter and defaults to
+				 * a five-second wait.
 				 */
 				maxWaitMs?: number;
 				/** Maximum queued callers per key for the default lock (1000). Zero rejects contention. Configure custom lock capacity on that instance. */
