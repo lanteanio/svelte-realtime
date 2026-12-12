@@ -27,6 +27,7 @@
 | Choose a supported tuple | Compatibility | [Version compatibility](#version-compatibility) | README.md |
 | Learn by building | Tutorial | [Interactive lessons](https://svelte-realtime.dev/tutorial) | svelte-realtime.dev |
 | Add realtime to an existing app | How-to | [Manual setup guide](https://svelte-realtime.dev/docs/manual-setup) | svelte-realtime.dev |
+| Configure the WebSocket server | Reference | [Adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter) | svelte-realtime.dev |
 | Look up RPC behavior | Reference | [RPC reference](https://svelte-realtime.dev/docs/rpc) | svelte-realtime.dev |
 | Understand boundaries and flow | Explanation | [Architecture](https://svelte-realtime.dev/docs/architecture) | svelte-realtime.dev |
 | Deploy and operate a service | Operations | [Deployment guide](https://svelte-realtime.dev/guides/deployment) | svelte-realtime.dev |
@@ -112,6 +113,8 @@ Continue only after the last command prints `preflight OK`. A failure stops at t
 `svelte-adapter-uws` runs the SvelteKit server, `svelte-realtime` provides RPC and streams, `uWebSockets.js` supplies the native HTTP/WebSocket server, and the dev-only `ws` dependency supports `npm run dev`.
 
 ### Step 2: Configure the adapter and Vite plugins
+
+The example uses `svelte-adapter-uws`. Use one active adapter per app and import its matching Vite plugin. See the [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter) for [configuration](https://svelte-realtime.dev/docs/ecosystem/adapter/config), the [platform API](https://svelte-realtime.dev/docs/ecosystem/adapter/platform) and [plugin contracts](https://svelte-realtime.dev/docs/ecosystem/adapter/plugins).
 
 Current `sv` projects pass SvelteKit options directly in `vite.config.ts`.
 Keep the adapter and both realtime plugins in that one file:
