@@ -27,6 +27,7 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 
 	it.each([
 		[{ points: 1, interval: 60000 }, /interval.*window/],
+		[Object.assign(Object.create({ get store() { return 'redis'; } }), { points: 1, window: 60000 }), /store/],
 		[{ points: 1, window: 60000, store: 'redis' }, /store/],
 		[{ points: 1, window: 60000, key: 'id' }, /key/],
 		[{ points: 1 }, /window/],
@@ -37,7 +38,7 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 		])
 	])('rejects invalid limits before registration or bucket creation (%j)', async (rule, reason) => {
 		const handler = vi.fn(() => 'ok');
-		expect(() => env.register('limits', { write: live.rateLimit(rule, handler) })).toThrow(reason);
+		expect(() => live.rateLimit(rule, handler)).toThrow(reason);
 		const client = env.connect({ id: 'member' });
 		await expect(client.call('limits/write')).rejects.toMatchObject({ code: 'FORBIDDEN' });
 		expect(handler).not.toHaveBeenCalled();

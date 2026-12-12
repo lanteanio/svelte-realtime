@@ -145,7 +145,10 @@ function readRule(rule, label) {
 const _liveRateLimit = function rateLimit(config, fn) {
 	_assertRpcWrapperTarget('live.rateLimit()', fn);
 	if (config && typeof config === 'object') {
-		for (const name of Object.getOwnPropertyNames(config)) {
+		const names = new Set(Object.getOwnPropertyNames(config));
+		// Also catch inherited settings copied from adapter and extension limiters.
+		for (const name of ['interval', 'store']) if (name in config) names.add(name);
+		for (const name of names) {
 			if (name !== 'points' && name !== 'window' && name !== 'key') {
 				throw new TypeError('[svelte-realtime] live.rateLimit: unknown option ' + JSON.stringify(name) + '. Use points, window (milliseconds) and optional key.');
 			}
