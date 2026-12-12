@@ -4763,6 +4763,13 @@ startup and Realtime calls `deactivate` when available to cancel retries.
 The exported `shutdown` hook stops this subscriber after the drain. Existing
 explicit activation of the extensions bus on the same platform is idempotent.
 
+A bus that wraps values for serialization can expose `resolvePublishData(data)`
+to return the original value for local effects, derived streams, aggregates
+and room enumeration filters. Return unrelated values unchanged. The adapter
+still receives the wrapped data. With older buses that omit this method,
+observers receive whatever the bus passes to the platform, including any
+wrapper it uses for explicit commit callbacks.
+
 Health notifications are opt-in. To enroll a socket in the broadcast bus's
 system channel, keep the Realtime `open(ws, ctx)` call and also call
 `bus.hooks.open(ws, ctx)`. This uses a subscription slot. Ordinary

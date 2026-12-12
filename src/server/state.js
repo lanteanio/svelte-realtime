@@ -419,7 +419,7 @@ export const state = {
 	 * aggregate handlers on receiving instances see the cross-cluster
 	 * stream the same way they see local publishes.
 	 *
-	 * @type {{ wrap: (platform: any) => any } | null}
+	 * @type {{ wrap: (platform: any) => any, resolvePublishData?: (data: unknown) => unknown } | null}
 	 */
 	bus: null,
 

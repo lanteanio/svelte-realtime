@@ -357,14 +357,15 @@ export function _enumGateIntercept(platform, topic, event, data) {
 	return true;
 }
 
-/** @param {any} platform @param {Array<{topic: string, event: string, data: any, options?: any}>} batch */
-export function _enumGateInterceptBatch(platform, batch) {
+/** @param {any} platform @param {Array<{topic: string, event: string, data: any, options?: any}>} batch
+ * @param {((data: any) => any) | null} [resolve] */
+export function _enumGateInterceptBatch(platform, batch, resolve = null) {
 	let rest = null;
 	for (let i = 0; i < batch.length; i++) {
 		const item = batch[i];
 		if (item && typeof item.topic === 'string' && _enumGates.has(item.topic)) {
 			if (rest === null) rest = batch.slice(0, i);
-			_enumGateIntercept(platform, item.topic, item.event, item.data);
+			_enumGateIntercept(platform, item.topic, item.event, resolve ? resolve(item.data) : item.data);
 		} else if (rest !== null) rest.push(item);
 	}
 	return rest === null ? batch : rest;

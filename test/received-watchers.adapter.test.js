@@ -97,6 +97,37 @@ async function cluster(kind, order) {
 }
 
 for (const kind of ['pubsub', 'sharded']) {
+	it.each(['batch', 'publishBatched'])(`delivers local observer values once during ${kind} %s commit callbacks`, async method => {
+		const bus = createBus(kind, transport(kind));
+		buses.push(bus);
+		const topic = 'local-receipt-' + ++n;
+		const seen = [], committed = [];
+		__registerEffect('received/local' + n, live.effect([topic], (event, data) => { seen.push(data); }));
+		const server = await createTestServer({ handler: realtime({ bus }) });
+		servers.push(server);
+		const first = { toJSON: vi.fn(() => ({ projected: 1 })) };
+		const second = { toJSON: vi.fn(() => ({ projected: 2 })) };
+		server.platform[method]([{ topic, event: 'set', data: first }], {
+			onCommit(entry) {
+				committed.push(entry.data);
+				server.platform.publish(topic, 'set', second, { onCommit: () => committed.push('nested') });
+			}
+		});
+		await vi.waitFor(() => expect(seen).toHaveLength(2));
+		expect(committed).toHaveLength(2);
+		expect(committed[0]).toBe(first);
+		expect(committed[1]).toBe('nested');
+		if (typeof bus.resolvePublishData === 'function') {
+			expect(seen[0]).toBe(second);
+			expect(seen[1]).toBe(first);
+			if (method === 'batch') expect(first.toJSON).toHaveBeenCalledTimes(1);
+			expect(second.toJSON).toHaveBeenCalledTimes(1);
+		} else {
+			// Older buses expose only their JSON projections for explicit receipts.
+			expect(JSON.parse(JSON.stringify(seen))).toEqual([{ projected: 2 }, { projected: 1 }]);
+		}
+	});
+
 	for (const order of ['realtime-first', 'bus-first']) {
 		it(`fires effects, derived streams and aggregates for a ${kind} bus message from another instance (${order})`, async () => {
 			const { seen, runsBefore } = await cluster(kind, order);

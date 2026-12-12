@@ -5995,6 +5995,8 @@ export function close(
  */
 export interface ClusterBus {
 	wrap(platform: Platform): Platform;
+	/** Recover a logical value for local observers. Return other values unchanged. */
+	resolvePublishData?(data: unknown): unknown;
 	/** Start the inbound subscriber. A rejection fails adapter startup. */
 	activate?(platform: Platform): void | Promise<void>;
 	/** Stop the subscriber and cancel any pending activation. */

@@ -44,6 +44,80 @@ const publishOnlyBus = (relayed) => ({
 	}
 });
 
+it('keeps the original wrapping bus for observers across a nested publish and bus change', async () => {
+	const topic = 'receipt:' + ++n;
+	const seen = [];
+	const logical = { count: 1 };
+	const ticket = { toJSON: vi.fn(() => 'wire') };
+	const transformed = { toJSON: vi.fn(() => 'other') };
+	const platform = builtinBatchPlatform();
+	const other = {
+		wrap: p => ({ publish: (name, event, data, opts) => p.publish(name, event, transformed, opts) })
+	};
+	__registerEffect('receipt/nested' + n, live.effect([topic], (event, data) => { seen.push(data); }));
+	setBus({
+		ticket,
+		resolvePublishData(data) { return data === this.ticket ? logical : data; },
+		wrap: p => ({
+			publish: (name, event, data, opts) => p.publish(name, event, ticket, opts),
+			batch: (messages, options) => p.batch(messages.map(m => ({ ...m, data: ticket })), options)
+		})
+	});
+	_activateDerived(platform);
+	platform.batch([{ topic, event: 'set', data: logical }], { onCommit() {
+		setBus(other);
+		platform.publish(topic, 'set', 'nested');
+	} });
+	await vi.waitFor(() => expect(seen).toHaveLength(2));
+	expect(seen[0]).toBe(transformed);
+	expect(seen[1]).toBe(logical);
+	expect(platform.published).toHaveLength(2);
+	expect(platform.published[0].data).toBe(ticket);
+	expect(platform.published[1].data).toBe(transformed);
+	expect(ticket.toJSON).not.toHaveBeenCalled();
+	expect(transformed.toJSON).not.toHaveBeenCalled();
+});
+
+it('uses logical rows for gated room deltas and leaves ordinary entries on the adapter path', async () => {
+	const topic = 'receipt:rooms:' + ++n;
+	const ws = { isSubscribed: t => t === topic };
+	const received = [], seen = [], ordinary = [];
+	const platform = builtinBatchPlatform();
+	platform.forEachSubscriber = (key, visit) => visit(ws, { id: 'alice' });
+	platform.send = (socket, key, event, row) => { received.push(row); return 1; };
+	platform.publishBatched = messages => ordinary.push(...messages);
+	const inputs = new WeakMap();
+	const wrap = data => {
+		const ticket = {};
+		inputs.set(ticket, data);
+		return ticket;
+	};
+	const entries = messages => messages.map(m => ({ ...m, data: wrap(m.data) }));
+	setBus({
+		resolvePublishData: value => inputs.get(value) ?? value,
+		wrap: p => ({
+			publish: (key, event, data, opts) => p.publish(key, event, wrap(data), opts),
+			publishBatched: messages => p.publishBatched(entries(messages)),
+			batch: messages => p.batch(entries(messages))
+		})
+	});
+	__registerEffect('receipt/gate' + n, live.effect([topic], (event, row) => { seen.push(row); }));
+	_registerEnumGate(topic, () => true);
+	try {
+		_activateDerived(platform);
+		const rows = ['one', 'two', 'three'].map(id => ({ topic: 'room:' + id, args: [id], count: 1 }));
+		platform.publish(topic, 'created', rows[0]);
+		platform.publishBatched([{ topic, event: 'created', data: rows[1] }, { topic: 'public', event: 'set', data: 4 }]);
+		platform.batch([{ topic, event: 'created', data: rows[2] }]);
+		await vi.waitFor(() => expect(seen).toHaveLength(3));
+		rows.forEach((row, i) => expect(seen[i]).toBe(row));
+		expect(received).toEqual(rows);
+		expect(ordinary).toHaveLength(1);
+		expect(inputs.get(ordinary[0].data)).toBe(4);
+		expect(platform.published).toHaveLength(0);
+	} finally { _enumGates.delete(topic); }
+});
+
 /** Run ctx.batch(entries) from an RPC on the given platform. */
 async function batchFromRpc(platform, entries) {
 	const path = 'batchwatch' + ++n + '/send';

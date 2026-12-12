@@ -706,7 +706,7 @@ function _wrapPlatformPublish(platform) {
 	// An adapter that has deliverReceived (0.6.0-next.98 and later) publishes
 	// batch entries through its built-in publish; an older one calls
 	// platform.publish, which must be the raw publish while its batch runs.
-	const batchCallsPublish = originalBatch !== null && typeof /** @type {any} */ (platform).deliverReceived !== 'function';
+	const batchCallsPublish = typeof /** @type {any} */ (platform).deliverReceived !== 'function';
 	// A bus hands a message from another instance to deliverReceived when the
 	// adapter has it, where an older adapter got publish with relay: false.
 	const originalDeliverReceived = typeof /** @type {any} */ (platform).deliverReceived === 'function'
@@ -759,9 +759,18 @@ function _wrapPlatformPublish(platform) {
 		// identity, are read at publication instead of captured at wrap time.
 		/** @type {any} */
 		const surrogate = Object.create(platform);
-		surrogate.publish = derivedPublishLocal;
-		if (originalPublishBatched) surrogate.publishBatched = derivedPublishBatchedLocal;
-		if (originalBatch) surrogate.batch = derivedBatchLocal;
+		// A bus can reserve a JSON projection for the adapter. Only that bus
+		// knows how to recover the logical value, including when a commit
+		// callback publishes again or replaces the process-wide bus.
+		const resolve = typeof bus.resolvePublishData === 'function' ? bus.resolvePublishData.bind(bus) : null;
+		surrogate.publish = resolve
+			? (topic, event, data, opts) => derivedPublishLocal(topic, event, data, opts, resolve)
+			: derivedPublishLocal;
+		if (originalPublishBatched) surrogate.publishBatched = resolve
+			? (messages, opts) => derivedPublishBatchedLocal(messages, opts, resolve)
+			: derivedPublishBatchedLocal;
+		const localBatch = resolve ? (messages, opts) => derivedBatchLocal(messages, opts, resolve) : derivedBatchLocal;
+		if (originalBatch) surrogate.batch = localBatch;
 		const hasNativeRelay = originalRelayCoalesced !== null
 			&& (/** @type {any} */ (platform).relayCoalesced === originalRelayCoalescedRaw || _replacedRelay !== undefined);
 		surrogate.relayCoalesced = hasNativeRelay ? originalRelayCoalesced : undefined;
@@ -779,7 +788,7 @@ function _wrapPlatformPublish(platform) {
 			// A bus that does not wrap batch leaves the surrogate's local batch
 			// inherited; its entries then relay one publish at a time.
 			const wrappedBatch = /** @type {any} */ (wrapped).batch;
-			_busBatch = typeof wrappedBatch === 'function' && wrappedBatch !== derivedBatchLocal ? wrappedBatch.bind(wrapped) : null;
+			_busBatch = typeof wrappedBatch === 'function' && wrappedBatch !== localBatch ? wrappedBatch.bind(wrapped) : null;
 			_busPublish = publish;
 			_busPublishBatched = batched;
 			_busRelayCoalesced = relay;
@@ -791,7 +800,7 @@ function _wrapPlatformPublish(platform) {
 
 	let _publishDepth = 0;
 
-	function fireWatchers(topic, event, data) {
+	function fireWatchers(topic, event, data, resolve = null) {
 		if (!_watchedTopics.has(topic)) return;
 
 		// Guard against infinite recursion (aggregate publishes back through this wrapper)
@@ -804,7 +813,7 @@ function _wrapPlatformPublish(platform) {
 		// every derived stream, effect, flag cell and aggregate stops firing
 		// silently for the rest of the process lifetime.
 		try {
-			_fireWatchersInner(topic, event, data);
+			_fireWatchersInner(topic, event, resolve ? resolve(data) : data);
 		} finally {
 			_publishDepth--;
 		}
@@ -1000,17 +1009,18 @@ function _wrapPlatformPublish(platform) {
 	// the gate's per-subscriber walk always runs on the instance that holds
 	// the sockets. Watchers still fire on the raw delta - server-side derived
 	// / effect / aggregate code is trusted; only the wire is per-caller.
-	function derivedPublishLocal(topic, event, data, opts) {
+	function derivedPublishLocal(topic, event, data, opts, resolve = null) {
 		// Local delivery is also where a bus relay from another instance lands:
 		// an instance holding only subscribers receives every event this way, so
 		// the silent-topic watchdog must see it here, not only on the publisher.
 		_noteTopicPublish(topic);
-		if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
-			fireWatchers(topic, event, data);
+		const logical = resolve && _enumGates.has(topic) ? resolve(data) : data;
+		if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, logical)) {
+			fireWatchers(topic, event, logical);
 			return true;
 		}
 		const result = originalPublish(topic, event, data, opts);
-		fireWatchers(topic, event, data);
+		fireWatchers(topic, event, data, resolve);
 		return result;
 	}
 
@@ -1029,7 +1039,7 @@ function _wrapPlatformPublish(platform) {
 		};
 	}
 
-	function derivedPublishBatchedLocal(batch, opts) {
+	function derivedPublishBatchedLocal(batch, opts, resolve = null) {
 		if (_silentTopicWatch.size > 0 && Array.isArray(batch)) {
 			for (const item of batch) if (item && typeof item.topic === 'string') _noteTopicPublish(item.topic);
 		}
@@ -1038,21 +1048,25 @@ function _wrapPlatformPublish(platform) {
 			// Divert gated enumeration deltas to the per-subscriber walk; only
 			// the remainder broadcasts. Untouched batches come back as the same
 			// array, so the common case stays allocation-free.
-			rest = _enumGateInterceptBatch(platform, batch);
+			rest = _enumGateInterceptBatch(platform, batch, resolve);
 		}
 		let result;
 		if (originalPublishBatched && (!Array.isArray(rest) || rest.length > 0)) {
-			// Adapter fallbacks call platform.publish for clients without batching.
-			// The outer batch owns watcher delivery and the bus owns its relay.
-			const publish = platform.publish;
-			platform.publish = originalPublish;
-			try { result = originalPublishBatched(rest, opts); }
-			finally { platform.publish = publish; }
+			// Only older adapters re-enter platform.publish for the fallback.
+			// Keep nested publishes from onCommit on the wrapped platform.
+			if (batchCallsPublish) {
+				const publish = platform.publish;
+				platform.publish = originalPublish;
+				try { result = originalPublishBatched(rest, opts); }
+				finally { platform.publish = publish; }
+			} else {
+				result = originalPublishBatched(rest, opts);
+			}
 		}
 		if (Array.isArray(batch) && _watchedTopics.size > 0) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
-				fireWatchers(item.topic, item.event, item.data);
+				fireWatchers(item.topic, item.event, item.data, resolve);
 			}
 		}
 		return result;
@@ -1066,11 +1080,14 @@ function _wrapPlatformPublish(platform) {
 	 * entry a delivery policy defers is published after the swap ends, and its
 	 * watchers can fire a second time.
 	 * @param {any} messages @param {any} [options]
+	 * @param {((data: any) => any) | null} [resolve]
 	 */
-	function derivedBatchLocal(messages, options) {
+	function derivedBatchLocal(messages, options, resolve = null) {
 		if (!Array.isArray(messages)) return originalBatch(messages, options);
 		// Gated enumeration deltas need the per-subscriber walk of the single publish.
-		if (_enumGates.size !== 0) return _publishBatchEntries(messages, options, derivedPublishLocal);
+		if (_enumGates.size !== 0) return _publishBatchEntries(messages, options, resolve
+			? (topic, event, data, opts) => derivedPublishLocal(topic, event, data, opts, resolve)
+			: derivedPublishLocal);
 		if (_silentTopicWatch.size > 0) {
 			for (const m of messages) if (m && typeof m.topic === 'string') _noteTopicPublish(m.topic);
 		}
@@ -1084,7 +1101,7 @@ function _wrapPlatformPublish(platform) {
 			results = originalBatch(messages, options);
 		}
 		if (_watchedTopics.size > 0) {
-			for (const m of messages) if (m && typeof m.topic === 'string') fireWatchers(m.topic, m.event, m.data);
+			for (const m of messages) if (m && typeof m.topic === 'string') fireWatchers(m.topic, m.event, m.data, resolve);
 		}
 		return results;
 	}

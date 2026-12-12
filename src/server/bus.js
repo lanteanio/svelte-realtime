@@ -59,7 +59,7 @@ function _notifyBusRelaySyncers() {
  * canonical value without surgery. Bumps `state.busEpoch` so memoized
  * `bus.wrap(...)` caches (per-platform, computed lazily by the
  * reactive wrap and the RPC message hooks) invalidate on swap.
- * @param {{ wrap: (platform: any) => any } | null} bus
+ * @param {{ wrap: (platform: any) => any, resolvePublishData?: (data: unknown) => unknown } | null} bus
  */
 export function _setBus(bus) {
 	if (bus !== null && (typeof bus !== 'object' || typeof bus.wrap !== 'function')) {
