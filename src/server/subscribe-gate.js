@@ -421,9 +421,8 @@ function _decideNativeTenantGate(ws, topic, { lane, prefix }) {
 	return rewritten;
 }
 
-/** Install the native gate on adapters that support it. Older adapters use the wrapper hooks. */
+/** Install the native gate before accepting tenant subscriptions. */
 export function _installTenantSubscribeGate(requiresWrapper = false) {
-	if (registerPrefixGate === undefined && hasPrefixGate === undefined) return;
 	const installed = globals[NATIVE_TENANT_GATE];
 	if (!_isTenancyEnabled()) {
 		if (installed) installed.decide = _decideNativeTenantGate;

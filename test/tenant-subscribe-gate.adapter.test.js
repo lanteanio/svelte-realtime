@@ -12,7 +12,6 @@ import { live, realtime, __register, _prepareHmr, _resetCrdt, _resetLifecycle, _
 import { _resetTenantResolver } from '../src/server/tenant.js';
 
 const hasPrefixGate = Reflect.get(subscriptions, 'hasPrefixSubscribeGate');
-const nativeTenantGate = typeof hasPrefixGate === 'function';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, what) {
@@ -143,25 +142,19 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(await anonymous.wire('@t/acme/audit:acme')).toMatchObject({ type: 'subscribe-denied', reason: 'FORBIDDEN' });
 	});
 
-	it.skipIf(nativeTenantGate)('refuses pre-existing wire membership admitted under an overriding direct subscribe hook', async () => {
-		// Old hook configuration: app spreads realtime() hooks and overrides
-		// `subscribe` with its own logical-topic gate directly, so wire topics
-		// bypass realtime()'s prefix stripping.
+	it('refuses wire membership requested under an overriding direct subscribe hook', async () => {
 		await start({ subscribe: undefined, authorizeWireSubscribe: false }, { subscribe: auditGate });
 		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
-		// Under the overriding hook, /^audit:(acme|globex)$/ does not match the
-		// wire topic, so the raw wire subscribe establishes pre-existing membership.
-		expect(await alice.wire('@t/acme/audit:globex')).toMatchObject({ type: 'subscribed' });
+		expect(await alice.wire('@t/acme/audit:globex')).toMatchObject({ type: 'subscribe-denied' });
 		const denied = await alice.stream('auditlog/feed', 'globex');
-		expect(denied).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+		expect(denied).toMatchObject({ ok: false, code: 'FORBIDDEN' });
 		expect(JSON.stringify(alice.frames)).not.toContain('wire transfer');
-		// The unguarded membership was evicted synchronously on refusal.
 		server.platform.publish('@t/acme/audit:globex', 'created', { id: 'g2', org: 'globex', action: 'secret payout' });
 		await sleep(40);
 		expect(JSON.stringify(alice.frames)).not.toContain('secret payout');
 	});
 
-	it.skipIf(nativeTenantGate)('refuses pre-existing server membership admitted in open() under an overriding direct subscribe hook', async () => {
+	it('refuses server membership requested in open() under an overriding direct subscribe hook', async () => {
 		await start({ subscribe: undefined }, (hooks) => ({
 			subscribe: auditGate,
 			async open(ws, ctx) {
@@ -172,7 +165,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
 		await sleep(20);
 		const denied = await alice.stream('auditlog/feed', 'globex');
-		expect(denied).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
+		expect(denied).toMatchObject({ ok: false, code: 'FORBIDDEN' });
 		expect(JSON.stringify(alice.frames)).not.toContain('wire transfer');
 		server.platform.publish('@t/acme/audit:globex', 'created', { id: 'g3', org: 'globex', action: 'secret payout' });
 		await sleep(40);
@@ -192,13 +185,13 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(own).toMatchObject({ ok: true, topic: '@t/acme/audit:acme', data: [{ id: 'a1', org: 'acme', action: 'login' }] });
 	});
 
-	it.runIf(nativeTenantGate)('still requires a configured application policy to run on native adapters', async () => {
+	it('still requires a configured application policy to run on native adapters', async () => {
 		await start({ subscribe: () => false }, { subscribe: undefined });
 		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
 		expect(await alice.stream('auditlog/feed', 'acme')).toMatchObject({ ok: false, code: 'TENANT_GUARD_REQUIRED' });
 	});
 
-	it.runIf(nativeTenantGate)('installs the native gate at init and reuses a grant made by a direct subscribe hook', async () => {
+	it('installs the native gate at init and reuses a grant made by a direct subscribe hook', async () => {
 		const seen = [];
 		await start({ subscribe: undefined, authorizeWireSubscribe: false }, {
 			subscribe(ws, topic, ctx) {
@@ -213,7 +206,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(seen).toEqual([['audit:acme', '@t/acme/audit:acme']]);
 	});
 
-	it.runIf(nativeTenantGate)('checks tenant ownership before a direct application hook on every surface', async () => {
+	it('checks tenant ownership before a direct application hook on every surface', async () => {
 		const seen = [];
 		const opened = [];
 		await start({ subscribe: undefined, authorizeWireSubscribe: false }, hooks => ({
@@ -246,7 +239,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		}));
 	});
 
-	it.runIf(nativeTenantGate)('only passes the own logical topics to a direct batch hook', async () => {
+	it('only passes the own logical topics to a direct batch hook', async () => {
 		const seen = [];
 		await start({ subscribe: undefined, authorizeWireSubscribe: false }, {
 			subscribeBatch(_ws, topics, ctx) { seen.push([topics, ctx.wireTopics]); return { closed: false }; }
@@ -261,7 +254,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(seen).toEqual([[['notes', 'closed'], topics.slice(1)]]);
 	});
 
-	it.runIf(nativeTenantGate)('keeps shared names distinct on direct hooks and admits both tenant and guest readers', async () => {
+	it('keeps shared names distinct on direct hooks and admits both tenant and guest readers', async () => {
 		const seen = [];
 		await start({ subscribe: undefined, authorizeWireSubscribe: false }, {
 			subscribeBatch(_ws, topics, ctx) { seen.push([topics, ctx.wireTopics]); return { gallery: false }; }
@@ -282,7 +275,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		}
 	});
 
-	it.runIf(nativeTenantGate)('keeps logical and wire names aligned in an explicit batch wrapper', async () => {
+	it('keeps logical and wire names aligned in an explicit batch wrapper', async () => {
 		const seen = [];
 		await start({
 			subscribe: undefined,
@@ -318,7 +311,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(seen).toEqual([[logical, wire], ['__archive', '@t/acme/__archive']]);
 	});
 
-	it.runIf(nativeTenantGate)('keeps one prefix registration across a replacement module', async () => {
+	it('keeps one prefix registration across a replacement module', async () => {
 		await start();
 		const replacement = await import('../src/server/subscribe-gate.js?replacement');
 		expect(() => replacement._installTenantSubscribeGate()).not.toThrow();
@@ -326,7 +319,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		expect(await alice.stream('auditlog/feed', 'acme')).toMatchObject({ ok: true, topic: '@t/acme/audit:acme' });
 	});
 
-	it.runIf(nativeTenantGate)('admits document and smooth syncs without exported subscribe wrappers', async () => {
+	it('admits document and smooth syncs without exported subscribe wrappers', async () => {
 		const seen = [];
 		await start({ subscribe: undefined }, {
 			subscribe(_ws, topic, ctx) { seen.push([topic, ctx.wireTopic]); }
@@ -345,7 +338,7 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		]);
 	});
 
-	it.runIf(nativeTenantGate)('keeps an independent native admission pending when a sibling loader fails', async () => {
+	it('keeps an independent native admission pending when a sibling loader fails', async () => {
 		const decisions = [];
 		await start({ subscribe: undefined }, {
 			subscribe: () => new Promise(resolve => decisions.push(resolve))

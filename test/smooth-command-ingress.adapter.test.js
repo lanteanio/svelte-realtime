@@ -22,7 +22,6 @@ const smoothUrl = new URL(import.meta.resolve('svelte-adapter-uws/plugins/smooth
 const { buildBinaryFrame } = await import(new URL('../../runtime/wire.js', smoothUrl).href);
 const { encodeSmoothCommandBatch } = await import(new URL('./codec.js', smoothUrl).href);
 
-const canBind = smooth.features?.ingressBind === true;
 const REFUSED = 'smooth.command.frame-refused';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(check, what, timeout = 5000) {
@@ -184,12 +183,12 @@ it.each(['forward', 'drop', 'custom'])('uses only the mounted message policy wit
 	_setSmoothRuntime(smooth);
 	const shape = declare();
 	const client = await connect();
-	if (canBind) expect(attested).toBe(mounted);
+	expect(attested).toBe(mounted);
 	const view = crypto.randomUUID();
 	const offer = { __smoothView: view, commandIngress: 2 };
 	const snapshot = await client.rpc(shape.sync, ['a', offer]);
 	expect(snapshot.ok).toBe(true);
-	if (canBind && mode === 'forward') {
+	if (mode === 'forward') {
 		expect(snapshot.data.commandIngress).toBe(typeof smooth.CMD_OP_ACTION === 'number' ? 2 : 1);
 		await client.bind(1, { path: shape.command, room: ['a'], view });
 		client.command(1, [{ id: 1, cmd: { dx: 4 } }]);
@@ -204,13 +203,15 @@ it.each(['forward', 'drop', 'custom'])('uses only the mounted message policy wit
 	await until(() => shape.applied.length, 'the command');
 	expect(shape.applied).toEqual([{ dx: 4 }]);
 	expect(seen).toEqual([shape.sync, shape.command]);
-	if (!canBind || mode !== 'forward') {
+	if (mode !== 'forward') {
+		// The command was applied on the server. Its earlier bind refusal
+		// may still be in the socket's receive queue.
+		await until(() => client.json.some(m => m.type === 'ingress-refused' && m.id === 1), 'the bind refusal');
 		expect(client.json.filter(m => m.type === 'ingress-bound')).toEqual([]);
-		if (canBind) expect(client.json.filter(m => m.type === 'ingress-refused').map(m => m.id)).toContain(1);
 	}
 });
 
-it.runIf(canBind)('applies packed frames in order for a joined literal topic on the native adapter', async () => {
+it('applies packed frames in order for a joined literal topic on the native adapter', async () => {
 	await start();
 	const shape = declare({
 		topic: 'native-literal', topicArgs: 0,
@@ -225,7 +226,7 @@ it.runIf(canBind)('applies packed frames in order for a joined literal topic on 
 	expect(shape.applied).toEqual([{ dx: 4 }, { dx: 8 }, { dx: 16 }]);
 });
 
-describe.runIf(canBind)('the binary command route runs only smooth command handlers', () => {
+describe('the binary command route runs only smooth command handlers', () => {
 	it('does not run a plain RPC bound by the three-frame sequence', async () => {
 		await start();
 		const runs = [];
@@ -427,7 +428,7 @@ describe.runIf(canBind)('the binary command route runs only smooth command handl
 	});
 });
 
-describe.runIf(canBind)('a binary command runs the chain of a JSON fire-and-forget frame', () => {
+describe('a binary command runs the chain of a JSON fire-and-forget frame', () => {
 	it('stops at a refusing beforeExecute before anything is enqueued', async () => {
 		let refuse = true;
 		const seen = [];
@@ -630,7 +631,7 @@ describe.runIf(canBind)('a binary command runs the chain of a JSON fire-and-forg
 });
 
 describe('a correct client keeps its binary commands', () => {
-	it.runIf(canBind).each(['default realtime', 'message', 'createMessage'])('applies binary commands after the JSON sync with the %s hook', async (kind) => {
+	it.each(['default realtime', 'message', 'createMessage'])('applies binary commands after the JSON sync with the %s hook', async (kind) => {
 		const transform = (p) => { const t = Object.create(p); t.lane = 'transformed'; return t; };
 		const hook = kind === 'createMessage' ? createMessage({ platform: transform, onError() {} }) : message;
 		await start(hook, {}, kind !== 'default realtime');
@@ -652,7 +653,7 @@ describe('a correct client keeps its binary commands', () => {
 		else expect(base[1]).toBe(base[0]);
 	});
 
-	it.runIf(canBind)('keeps the fixed hook policy when live declarations reload on an open connection', async () => {
+	it('keeps the fixed hook policy when live declarations reload on an open connection', async () => {
 		await start(message, {}, false);
 		const initial = declare();
 		const client = await connect();
@@ -680,7 +681,7 @@ describe('a correct client keeps its binary commands', () => {
 		expect(shape.applied).toEqual([{ dx: 1 }]);
 	});
 
-	it.runIf(canBind)('drops binary commands from an unsynced socket without creating an entity', async () => {
+	it('drops binary commands from an unsynced socket without creating an entity', async () => {
 		await start(message, {}, false);
 		const shape = declare();
 		const synced = await connect();
@@ -784,16 +785,14 @@ describe('a correct client keeps its binary commands', () => {
 			await drive(40);
 			await until(() => shape.applied.length === 40, 'the first 40 commands');
 			const firstBinary = binarySends.filter((b) => b === 0x03).length;
-			if (canBind) expect(firstBinary).toBeGreaterThan(0);
-			else expect(firstBinary).toBe(0);
+			expect(firstBinary).toBeGreaterThan(0);
 			// The server drops the socket; the client reconnects on a new one.
 			serverSockets[0].end(1012, 'restart');
 			await until(() => serverSockets.length === 2 && syncs >= 2, 'the reconnect and its sync');
 			await drive(40);
 			await until(() => shape.applied.length === 80, 'the commands after the reconnect');
 			const afterReconnect = binarySends.filter((b) => b === 0x03).length;
-			if (canBind) expect(afterReconnect).toBeGreaterThan(firstBinary);
-			else expect(afterReconnect).toBe(0);
+			expect(afterReconnect).toBeGreaterThan(firstBinary);
 			expect(refusals()).toEqual([]);
 		} finally {
 			channel?.destroy();
@@ -834,10 +833,9 @@ it('keeps admitted ids and confirms only the matching binding across a real admi
 	const view = crypto.randomUUID();
 	const offer = { __smoothView: view, commandIngress: 2 };
 	const reply = await c.rpc(shape.sync, ['a', offer]);
-	if (!canBind || typeof smooth.CMD_OP_ACTION !== 'number') {
+	if (typeof smooth.CMD_OP_ACTION !== 'number') {
 		// An older experimental codec has no application action opcode.
-		if (canBind) expect(reply.data.commandIngress).toBe(1);
-		else expect(reply.data).not.toHaveProperty('commandIngress');
+		expect(reply.data.commandIngress).toBe(1);
 		c.fire(shape.command, ['a', [{ id: 1, cmd: { dx: 1 } }], offer]);
 		await until(() => shape.applied.length, 'JSON fallback');
 		expect(confirms(c)).toEqual([]);
@@ -871,7 +869,7 @@ it('keeps admitted ids and confirms only the matching binding across a real admi
 	b.encoder.destroy();
 });
 
-it.runIf(canBind)('resets the input watermark only on remount and rejects delayed v1 and JSON commands', async () => {
+it('resets the input watermark only on remount and rejects delayed v1 and JSON commands', async () => {
 	await start();
 	const shape = declare();
 	const c = await connect();
@@ -908,7 +906,7 @@ it('routes generic actions and rejects stale or guarded commands without confirm
 	c.fire(shape.action, ['a', payload, { __smoothView: view }]);
 	await until(() => acts.length, 'JSON action');
 	expect(acts).toEqual([{ data: payload, room: 'a', user: reply.data.you }]);
-	if (!canBind || typeof smooth.CMD_OP_ACTION !== 'number') return;
+	if (typeof smooth.CMD_OP_ACTION !== 'number') return;
 	const a = await bindV2(c, shape, 'a', view, 1);
 	a.encoder.sendAction({ data: payload });
 	a.batch(200, 200);
@@ -981,7 +979,7 @@ it('uses the joined center and clear handlers and never confirms a malformed fin
 	const rec = _smoothTopics.get(shape.name + ':a');
 	const report = vi.spyOn(rec.interest, 'reportCenter');
 	const clear = vi.spyOn(rec.interest, 'clearCenter');
-	const binary = canBind && typeof smooth.CMD_OP_ACTION === 'number';
+	const binary = typeof smooth.CMD_OP_ACTION === 'number';
 	const lane = binary ? await bindV2(c, shape, 'a', view, 1) : null;
 	if (lane) {
 		lane.encoder.sendCenter(2, 4);

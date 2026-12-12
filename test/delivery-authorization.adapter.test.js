@@ -2,13 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 
-// The adapter capability decides which half of this file runs: an adapter
-// with platform.authorizeDelivery enforces the policy natively, an adapter
-// without it must refuse to start an app that opted in.
-const probe = await createTestServer();
-const NATIVE = typeof probe.platform.authorizeDelivery === 'function';
-await probe.close();
-
 const REFUSED = 1013;
 let api, server, publisher;
 const clients = [];
@@ -111,11 +104,6 @@ describe('delivery authorization on any adapter', () => {
 		grant('victim', 'e8');
 		const client = await connect('victim');
 		client.ws.send(JSON.stringify({ rpc: 'scan/log', id: 'unguarded', args: ['e8'], stream: true }));
-		if (!NATIVE) {
-			await vi.waitFor(() => expect(client.closeCode).toBe(1011));
-			expect(client.frames.some((frame) => frame.event === 'unguarded')).toBe(false);
-			return;
-		}
 		await vi.waitFor(() => expect(client.frames.some((frame) => frame.event === 'unguarded' && frame.data?.ok === true)).toBe(true));
 		expect(client.closeCode).toBeNull();
 		expect(console.error).toHaveBeenCalledWith(expect.stringContaining('delivery-authorization.unguarded'));
@@ -127,35 +115,12 @@ describe('delivery authorization on any adapter', () => {
 	it('keeps the first policy when a later realtime() call configures none', async () => {
 		const first = api.realtime({ authorizeDelivery: policy });
 		api.realtime({});
-		if (!NATIVE) {
-			await expect(createTestServer({ handler: first })).rejects.toThrow('has no platform.authorizeDelivery');
-			return;
-		}
 		server = await createTestServer({ handler: first });
 		expect(() => server.platform.authorizeDelivery(() => true)).toThrow();
 	});
 });
 
-describe.skipIf(NATIVE)('delivery authorization with an adapter that lacks platform.authorizeDelivery', () => {
-	it('refuses to start an app that configured a delivery policy', async () => {
-		const hooks = api.realtime({ authorizeDelivery: () => true });
-		await expect(createTestServer({ handler: hooks })).rejects.toThrow('has no platform.authorizeDelivery');
-	});
-	it('closes every connection with 1011 when the app exports no init hook', async () => {
-		const { connect } = await start(policy, undefined, { init: false });
-		const client = await connect('victim');
-		client.ws.send(JSON.stringify({ rpc: 'scan/log', id: 'never', args: ['e1'], stream: true }));
-		await vi.waitFor(() => expect(client.closeCode).toBe(1011));
-		expect(client.frames.some((frame) => frame.event === 'never')).toBe(false);
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining('delivery-authorization.unavailable'));
-	});
-	it('starts an app without a delivery policy unchanged', async () => {
-		server = await createTestServer({ handler: api.realtime({}) });
-		expect(server.platform.authorizeDelivery).toBeUndefined();
-	});
-});
-
-describe.skipIf(!NATIVE)('delivery authorization on the adapter policy (requires platform.authorizeDelivery)', () => {
+describe('delivery authorization on the adapter policy (requires platform.authorizeDelivery)', () => {
 	it('stops live frames to a revoked scanner and keeps an assigned scanner', async () => {
 		const { connect } = await start();
 		grant('victim', 'e1'); grant('control', 'e1');

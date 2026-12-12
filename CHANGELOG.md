@@ -46,6 +46,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- The smooth socket tests exercise both delivery paths on the installed adapter without a separate historical download.
+
 - Use `svelte-adapter-uws` 0.6.0-next.99 or later for source-gap notices, caller-numbered replay, smooth drain failures and shared state during development reloads.
 
 - Release workflow validation checks the operations in order and allows display labels to change.
@@ -77,6 +79,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Stream publishers now apply declared projections before relay and replay even without local subscribers. For context-dependent or opaque topic factories, supply `transformTopic` on every worker. Existing replay entries keep their original values. See [stream projections](docs/0.6-upgrade.md#stream-projections).
 
 ### Fixed
+
+- Stream rows with a `reqId` property are delivered normally. Only an unnumbered replay terminator ends replay.
 
 - The room examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
 

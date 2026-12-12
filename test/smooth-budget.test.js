@@ -44,11 +44,8 @@ it('keeps the default compatible without probing or adding a drain budget', asyn
 
 const budgetModule = process.env.REALTIME_SMOOTH_BUDGET_RUNTIME
 	? await import(pathToFileURL(resolve(process.env.REALTIME_SMOOTH_BUDGET_RUNTIME)).href) : installed;
-let supportsBudget = false;
-try { budgetModule.createSmoothAuthority({ apply: state => state, maxCommandsPerTick: 0 }); }
-catch { supportsBudget = true; }
 
-it.skipIf(!supportsBudget)('forwards the budget while retaining the waiting tail under reentrant queue overflow', () => {
+it('forwards the budget while retaining the waiting tail under reentrant queue overflow', () => {
 	let record;
 	const shape = live.smooth({
 		topic: 'budget-reentrant', initial: 0, maxCommandsPerTick: 1, queueCap: 3,
@@ -65,7 +62,7 @@ it.skipIf(!supportsBudget)('forwards the budget while retaining the waiting tail
 	expect(results.map(ack => ack.state)).toEqual([1, 4, 8, 13]);
 });
 
-it.skipIf(!supportsBudget)('retains a failed prefix for explicit retry before its waiting tail', () => {
+it('retains a failed prefix for explicit retry before its waiting tail', () => {
 	let fail = true;
 	const shape = live.smooth({
 		topic: 'budget-retry', initial: 0, maxCommandsPerTick: 2,
@@ -89,7 +86,7 @@ it.skipIf(!supportsBudget)('retains a failed prefix for explicit retry before it
 	expect(record.authority.drain().acks[0]).toMatchObject({ id: 3, state: 6 });
 });
 
-it.skipIf(!supportsBudget)('probes a supported factory once without invoking application callbacks', () => {
+it('probes a supported factory once without invoking application callbacks', () => {
 	const factory = vi.fn(options => budgetModule.createSmoothAuthority(options));
 	const runtime = { ...budgetModule, createSmoothAuthority: factory };
 	const apply = vi.fn(state => state);

@@ -19,8 +19,6 @@ const lossy = installLossyWebSocket();
 const { createTestServer } = await import('svelte-adapter-uws/testing');
 const { connect } = await import('svelte-adapter-uws/client');
 const { createCrdtChannel } = await import('svelte-adapter-uws/plugins/crdt/channel');
-const codec = await import('svelte-adapter-uws/plugins/crdt');
-const replica = await import('svelte-adapter-uws/plugins/crdt/replica');
 const { live, LiveError, realtime, __register, _prepareHmr, _resetCrdt } = await import('../src/server.js');
 const { __rpc, status } = await import('../src/client.js');
 
@@ -208,7 +206,7 @@ describe.each(['JSON', 'negotiated'])('document validation over %s updates', mod
 		} finally { copy.destroy(); }
 	}
 
-	it.runIf(replica.features?.documentBudget === true).each(['VALIDATION', 'CARD_LOCKED', 'INTERNAL'])(
+	it.each(['VALIDATION', 'CARD_LOCKED', 'INTERNAL'])(
 		'replaces the only optimistic writer after %s and accepts the next edit', async code => {
 			const snapshots = [];
 			const candidates = [];
@@ -233,7 +231,7 @@ describe.each(['JSON', 'negotiated'])('document validation over %s updates', mod
 					throw new TypeError('Private validation detail');
 				}
 			});
-			const binary = mode === 'negotiated' && codec.features?.ingressBind === true;
+			const binary = mode === 'negotiated';
 			const { bound } = observeBindings(base);
 			const { view, synced } = await mount(base, 0, mode === 'negotiated', 'doc');
 			if (binary) await until(() => bound.size === 1, 'the writer to bind');
@@ -324,24 +322,22 @@ describe('document authority byte budgets', () => {
 		} finally { doc.destroy(); }
 	});
 
-	it('updates a lazy document across reconnect using negotiated bytes or ordinary JSON', async () => {
-		const binary = codec.features?.ingressBind === true;
+	it('updates a lazy document across reconnect using negotiated bytes', async () => {
 		const base = declare({}, true);
 		const { binding, bound } = observeBindings(base);
 		const { view } = await mount(base, 0, true);
-		if (binary) await until(() => bound.size === 1, 'the document update binding');
+		await until(() => bound.size === 1, 'the document update binding');
 		const peer = await writer(base);
 		const shared = await mount(base, 0, true);
 		view.destroy();
-		// The binary case exercises raw bytes beyond the JSON budget. On an
-		// adapter without binding support, use a legitimate JSON-sized edit.
-		const value = 'x'.repeat(binary ? 660 : 80);
+		// Exercise bytes beyond the JSON budget.
+		const value = 'x'.repeat(660);
 		shared.view.set('value', value);
 		await until(() => peer.updates.length === 1, 'the JSON subscriber to receive the edit');
 		conn.simulateOffline();
 		await until(() => !shared.view.synced, 'disconnect');
 		conn.resumeOnline();
-		await until(() => bound.size === (binary ? 2 : 0) && shared.view.synced, 'the shared document to rebind');
+		await until(() => bound.size === 2 && shared.view.synced, 'the shared document to rebind');
 		shared.view.set('second', value);
 		await until(() => peer.updates.length === 2, 'the next edit after reconnect');
 		const copy = new Y.Doc();
@@ -353,11 +349,6 @@ describe('document authority byte budgets', () => {
 			expect(copy.getMap('root').toJSON()).toEqual({ value, second: value });
 		} finally { copy.destroy(); }
 		const writes = lossy.link.sent.filter(frame => frame.rpc === base + '/__doc/update');
-		if (!binary) {
-			expect(writes).toHaveLength(2);
-			expect(bound.size).toBe(0);
-			return;
-		}
 		expect(writes).toHaveLength(0);
 		const ids = () => new Set(lossy.link.sent.filter(binding).map(frame => frame.id));
 		expect(ids().size).toBe(1);
@@ -411,12 +402,7 @@ describe('document authority byte budgets', () => {
 		} finally { doc.destroy(); }
 	});
 
-	it.skipIf(replica.features?.documentBudget === true)('refuses configurable budgets on an older authority', async () => {
-		const base = declare({ maxUpdateBytes: 128, maxDocumentBytes: 256 });
-		await expect(__rpc(base + '/__doc/sync')([], 1)).rejects.toMatchObject({ code: 'INTERNAL' });
-	});
-
-	it.runIf(replica.features?.documentBudget === true)('discards optimistic edits refused by the update or retained-state budget', async () => {
+	it('discards optimistic edits refused by the update or retained-state budget', async () => {
 		const base = declare({ maxUpdateBytes: 128, maxDocumentBytes: 128 });
 		const sync = __rpc(base + '/__doc/sync');
 		const { view, synced } = await mount(base, 0);
@@ -447,7 +433,7 @@ describe('document authority byte budgets', () => {
 		expect(view.toJSON()).toEqual({ committed, later: 1 });
 	});
 
-	it.runIf(replica.features?.documentBudget === true)('loads trusted snapshots against the document ceiling instead of the update ceiling', async () => {
+	it('loads trusted snapshots against the document ceiling instead of the update ceiling', async () => {
 		const doc = new Y.Doc();
 		doc.getMap('root').set('persisted', 'p'.repeat(85));
 		const snapshot = Y.encodeStateAsUpdate(doc);
