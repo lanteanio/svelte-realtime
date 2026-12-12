@@ -50,16 +50,14 @@ export function _sampleCurrent(store) {
 
 // Both exports are absent in Svelte 4. Reflect keeps the optional lookup
 // from becoming an unresolved named import in production builds.
-export const _fromStore = 'fromStore' in stores && Reflect.get(stores, 'fromStore');
-const toStore = 'toStore' in stores && Reflect.get(stores, 'toStore');
+export const _fromStore = /* @__PURE__ */ Reflect.get(stores, 'fromStore');
+const toStore = /* @__PURE__ */ Reflect.get(stores, 'toStore');
 
 // The Vite plugin supplies the client primitives synchronously for Svelte 5.
 // Svelte 4 and SSR must never resolve the client runtime.
 const _SVELTE5_CLIENT = null;
 /** @type {any} */
 let runtime;
-/** @type {Promise<void> | null} */
-let pending = null;
 let fallback = false;
 
 /**
@@ -85,7 +83,6 @@ function setup(rt) {
 		});
 		if (supported) runtime = rt;
 	} catch { /* Older Svelte versions may not expose these primitives. */ }
-	pending = null;
 	stopProbe?.();
 	stopProbe = undefined;
 	if (!runtime) {
@@ -117,17 +114,30 @@ function readOnlyContext() {
 	catch { return true; }
 }
 
-if (_SVELTE5_CLIENT) {
-	setup(_SVELTE5_CLIENT);
-} else if (_fromStore && toStore) {
+// A build without store readers has no need for the Svelte lifecycle probe.
+/** @type {Promise<void> | null} */
+let pending = /* @__PURE__ */ startRuntime();
+
+function startRuntime() {
+	if (_SVELTE5_CLIENT) {
+		setup(_SVELTE5_CLIENT);
+		return null;
+	}
+	if (!_fromStore || !toStore) return null;
 	// On the server toStore only takes a snapshot. The client also runs
 	// the getter in an effect when the first subscriber arrives.
 	let runs = 0;
 	toStore(() => ++runs).subscribe(() => {})();
 	if (runs > 1) {
 		const spec = 'svelte/internal/' + 'client';
-		pending = import(/* @vite-ignore */ spec).then(setup, () => setup(null));
+		/** @param {any} rt */
+		const ready = (rt) => {
+			pending = null;
+			setup(rt);
+		};
+		return import(/* @vite-ignore */ spec).then(ready, () => ready(null));
 	}
+	return null;
 }
 
 /** Notify detached reads, which have no subscription to relay the write. */

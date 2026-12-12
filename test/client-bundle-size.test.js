@@ -92,6 +92,12 @@ describe('browser bundle composition', () => {
 		}
 	});
 
+	it('leaves store tracking out of a client that calls only an RPC', async () => {
+		const result = await measure("import { __rpc } from '#/client.js'; export const ping = __rpc('chat/ping');", true);
+		expect(result.modules).toContain('src/client/rpc.js');
+		expect(result.modules).not.toContain('src/client/current.js');
+	});
+
 	it('keeps stream jitter and quiescence tracking without system health stores', async () => {
 		const result = await measure("import { __stream } from '#/client.js'; export const stream = __stream('todos');");
 		expect(result.modules).toContain('src/client/stream.js');

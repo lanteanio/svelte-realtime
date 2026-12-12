@@ -385,7 +385,7 @@ export function ensureDisconnectListener() {
 			clientState.terminated = false;
 			clientState.socketUp = false;
 		}
-		_notifyCurrent(status);
+		notifyStatus?.();
 		if (__devtools) _devtoolsConnectionStatus(s);
 		if (s === 'failed') {
 			// Before anything that can run app code: a call it makes must see it.
@@ -531,6 +531,12 @@ function _drainPendingUploadsOnDisconnect() {
 	for (const handle of snapshot) handle._onDisconnect();
 }
 
+// RPC-only applications observe socket transitions without reading a store.
+// Register the detached-reader notification on the first snapshot so that
+// these applications can leave the entire Svelte store bridge out.
+/** @type {(() => void) | undefined} */
+let notifyStatus;
+
 /**
  * The status store of the bound connection. Subscribing binds first, so the
  * client's own status listener runs before any subscriber made here (a call
@@ -538,11 +544,14 @@ function _drainPendingUploadsOnDisconnect() {
  * reports 'failed' instead of building a new connection.
  * @type {import('svelte/store').Readable<'connecting' | 'open' | 'suspended' | 'disconnected' | 'failed'>}
  */
-export const status = _withCurrent({
+export const status = /* @__PURE__ */ _withCurrent({
 	subscribe(fn) {
 		return _conn().status.subscribe(fn);
 	}
-}, () => _bound === null ? 'disconnected' : _localValue(_bound.status));
+}, () => {
+	notifyStatus ??= () => _notifyCurrent(status);
+	return _bound === null ? 'disconnected' : _localValue(_bound.status);
+});
 
 /**
  * Raw inbound topic-event stream of the bound connection, used by generated
@@ -603,7 +612,7 @@ export function resumeOnline() {
  * The failure store of the bound connection (see `status`).
  * @type {import('svelte/store').Readable<any>}
  */
-export const failure = _withCurrent({
+export const failure = /* @__PURE__ */ _withCurrent({
 	subscribe(fn) {
 		return _conn().failure.subscribe(fn);
 	}
@@ -613,7 +622,7 @@ export const failure = _withCurrent({
  * The revocation reported by the bound connection, or null until one arrives.
  * @type {import('svelte/store').Readable<import('svelte-adapter-uws/client').ConnectionRevocation | null>}
  */
-export const revoked = _withCurrent({
+export const revoked = /* @__PURE__ */ _withCurrent({
 	subscribe(fn) {
 		return _conn().revoked.subscribe(fn);
 	}

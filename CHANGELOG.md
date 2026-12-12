@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Production builds can omit Svelte store tracking in applications that only call RPCs. Reading a connection store still enables reactive updates.
 - Vite keeps the offline queue when a namespace re-export or a template literal import supplies the client configuration.
 - On supported Svelte 5 runtimes, reading a detached `$derived` no longer keeps Realtime subscriptions open. This also covers combinations with ordinary Svelte stores and multiplayer roster views.
 - Stable error IDs now include a clickable HTTPS link to the relevant guidance in build logs and RPC errors.

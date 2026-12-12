@@ -43,7 +43,7 @@ export const clientState = {
 };
 
 /** @type {import('svelte/store').Readable<undefined>} */
-export const empty = _withCurrent(readable(undefined), () => undefined);
+export const empty = /* @__PURE__ */ _withCurrent(/* @__PURE__ */ readable(undefined), () => undefined);
 
 const _textEncoder = new TextEncoder();
 
