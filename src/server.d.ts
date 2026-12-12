@@ -4451,9 +4451,29 @@ export interface SmoothInterestConfig {
 	/**
 	 * Ascending level-of-detail bands: within `within` units, send every `rate`
 	 * ticks (the outer band's edge is the cull radius). `rate` is an integer >= 1.
-	 * Does not apply in cells mode (cell fan-out has no per-subscriber cadence).
+	 * Shared cell delivery ignores these bands. With cells, set perViewer
+	 * to true to use the bands.
 	 */
 	lod?: Array<{ within: number; rate: number }>;
+	/**
+	 * With cells enabled, use the spatial index and per-viewer sends.
+	 * This gives up shared cell fan-out and enables lod, hotspot and budget.
+	 * Off by default. Without cells, delivery is already per viewer.
+	 */
+	perViewer?: boolean;
+	/**
+	 * Keep the nearest positioned peers at their normal band cadence.
+	 * Spread other moving peers across at least rate delivery passes.
+	 * First sight and transitions can exceed this target. With cells,
+	 * requires perViewer. Both numbers are integers, nearest >= 1, rate >= 2.
+	 */
+	hotspot?: { nearest: number; rate: number };
+	/**
+	 * Return a stable string or finite number for equivalent sleeping states,
+	 * or null when awake. Change the key whenever the wire state changes.
+	 * Simulation and acknowledgements continue while updates are suppressed.
+	 */
+	sleepKey?: (state: any) => string | number | null | undefined;
 	/**
 	 * Spatial-grid cell size, in position units (positive). Per-client mode: a
 	 * tuning knob for the internal cull index. Cells mode: the side length of the
@@ -4511,8 +4531,8 @@ export interface SmoothInterestConfig {
 	 * backpressured (read from the connection's outbound queue each tick), so
 	 * congestion sheds the fringe smoothly instead of letting the transport
 	 * drop arbitrary frames at its limit. Always-visible entities (a null
-	 * `position`) bypass the ceiling. Per-client interest mode only - combining
-	 * it with `cells` throws at declaration. Off by default (uncapped).
+	 * `position`) bypass the ceiling. With cells this requires perViewer.
+	 * Off by default (uncapped).
 	 */
 	budget?: number;
 }

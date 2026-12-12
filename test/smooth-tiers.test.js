@@ -1,0 +1,317 @@
+// Exercise the installed authority, server scheduler and relay handlers together.
+// Advancing RPCs by zero keeps command and idle ticks on a fixed 20 ms grid.
+import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import * as runtime from 'svelte-adapter-uws/plugins/smooth';
+import { live, __register, handleRpc, _resetSmooth, _setSmoothRuntime } from '../src/server.js';
+import { _smoothTopics } from '../src/server/smooth.js';
+import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
+import { mockContractPlatform } from './helpers/mock-platform.js';
+import { mockWs } from './helpers/mock-ws.js';
+import { toArrayBuffer } from './helpers/encode.js';
+
+beforeEach(() => {
+	vi.useFakeTimers();
+	vi.setSystemTime(10000);
+	setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
+	_setSmoothRuntime(runtime);
+});
+
+afterEach(() => {
+	_resetSmooth();
+	_setSmoothRuntime(null);
+	resetRuntimeEnv();
+	vi.useRealTimers();
+});
+
+let sequence = 0;
+const initial = key => ({ x: key === 'near' ? 10 : key === 'overflow' ? 70 : 0, y: 0 });
+const tick = () => vi.advanceTimersByTimeAsync(20);
+const lod = [{ within: 40, rate: 1 }, { within: 100, rate: 4 }];
+const hotspot = { nearest: 1, rate: 4 };
+
+function room({ observer = key => key === 'viewer', ...options }, edge = false, broadcastHz) {
+	const topic = 'tiers' + ++sequence;
+	const platform = mockContractPlatform();
+	const shape = live.smooth({
+		topic, tickMs: 20, broadcastHz, initial, apply: (state, command) => ({ ...state, ...command }),
+		interest: {
+			radius: 100, cell: 256, cells: true, position: state => state,
+			observer, ...options
+		}
+	});
+	const path = topic + '/shape/__smooth/';
+	__register(path + 'sync', shape.__smoothSync, topic);
+	__register(path + 'command', shape.__smoothCommand, topic);
+	__register(path + 'center', shape.__smoothCenter, topic);
+	const viewer = mockWs({ id: 'viewer' });
+	const near = mockWs({ id: 'near' });
+	const overflow = mockWs({ id: 'overflow' });
+	let handlers, seq = 0;
+	if (edge) {
+		platform.smooth = {
+			ownershipVersion: 1, instanceId: 'edge',
+			onMessage(h) { handlers = h; },
+			async acquireOwner() { return null; },
+			async renewOwner() { return null; },
+			async releaseOwner() { return true; },
+			relayLeave() {},
+			relayCommand() {},
+			requestSync(wireTopic, key, _origin, correlation) {
+				const states = ['near', 'overflow'].map(key => ({ key, state: initial(key) }));
+				if (!observer(key)) states.push({ key, state: initial(key) });
+				const epoch = platform.smooth.ownershipVersion === 1 ? '1' : undefined;
+				Promise.resolve().then(() => handlers.onSyncReply(wireTopic, correlation, { ack: 0, states }, epoch));
+			}
+		};
+	}
+	async function rpc(ws, action, ...args) {
+		const id = 'r' + ++sequence;
+		handleRpc(ws, toArrayBuffer({ rpc: path + action, id, args }), platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const reply = platform.sent.find(frame => frame.event === id)?.data;
+		expect(reply).toMatchObject({ ok: true });
+		return reply.data;
+	}
+	function relay(key, state, epoch = '1', exclude) {
+		const fence = platform.smooth.ownershipVersion === 1 ? epoch : undefined;
+		handlers.onBroadcast('__smooth:' + topic, 'update', { key, data: state }, exclude, ++seq, 'owner' + epoch, fence);
+	}
+	const sync = ws => rpc(ws, 'sync');
+	const command = (ws, id, cmd) => rpc(ws, 'command', [{ id, cmd }]);
+	async function start() {
+		if (!edge) {
+			await sync(near);
+			await sync(overflow);
+		}
+		const reply = await sync(viewer);
+		await rpc(viewer, 'center', { x: 0, y: 0 });
+		await tick();
+		// Let any budget-limited first sights finish before measuring motion.
+		if (options.budget) await vi.advanceTimersByTimeAsync(80);
+		platform.sent.length = platform.published.length = 0;
+		return reply;
+	}
+	const cell = '__smoothcell:' + topic + '#0,0';
+	function frames(key, shared = false) {
+		const updates = shared ? platform.published.filter(f => f.topic === cell) : platform.sent.filter(f => f.ws === viewer);
+		return updates.filter(f => f.event === 'update' && f.data.key === key).map(f => f.data.data);
+	}
+	return { platform, topic, cell, viewer, near, overflow, start, sync, command, frames, relay };
+}
+
+// First sight is tick 0. 'overflow' is due on ticks 3 (distance) or 4
+// (hotspot), so neither the last moving tick nor the first quiet one is due.
+it.each([
+	['hotspot', { hotspot }, false],
+	['distance', { lod }, false],
+	['edge hotspot', { hotspot }, true],
+	['edge distance', { lod }, true]
+])('paces %s updates and flushes the last off-slot position once on idle', async (_, policy, edge) => {
+	const { start, near, overflow, command, relay, frames } = room({ perViewer: true, ...policy }, edge);
+	await start();
+	for (let i = 1; i <= 5; i++) {
+		if (edge) {
+			relay('near', { x: 10 + i, y: 0 });
+			relay('overflow', { x: 70 + i, y: 0 });
+		} else {
+			await command(near, i, { x: 10 + i });
+			await command(overflow, i, { x: 70 + i });
+		}
+		await tick();
+	}
+	expect(frames('near').map(s => s.x)).toEqual([11, 12, 13, 14, 15]);
+	expect(frames('overflow')).toHaveLength(1);
+	expect(frames('overflow')[0].x).toBeLessThan(75);
+	await tick();
+	expect(frames('overflow').at(-1)).toEqual({ x: 75, y: 0 });
+	await vi.advanceTimersByTimeAsync(200);
+	expect(frames('overflow')).toHaveLength(2);
+	expect(frames('near')).toHaveLength(5);
+});
+
+it('waits a publication interval before declaring the edge quiet at a reduced broadcast rate', async () => {
+	const { start, relay, frames } = room({ perViewer: true, hotspot }, true, 10);
+	await start();
+	relay('overflow', { x: 71, y: 0 });
+	await tick();
+	await vi.advanceTimersByTimeAsync(80);
+	expect(frames('overflow')).toEqual([]);
+	relay('overflow', { x: 72, y: 0 });
+	await tick();
+	await vi.advanceTimersByTimeAsync(80);
+	expect(frames('overflow')).toEqual([]);
+	await tick();
+	expect(frames('overflow')).toEqual([{ x: 72, y: 0 }]);
+});
+
+it('keeps the existing shared cell delivery for cells with distance bands alone', async () => {
+	const { start, cell, viewer, overflow, command, frames } = room({ lod });
+	expect((await start()).cells).toBe(1);
+	expect(viewer.isSubscribed(cell)).toBe(true);
+	for (let i = 1; i <= 4; i++) {
+		await command(overflow, i, { x: 70 + i });
+		await tick();
+	}
+	expect(frames('overflow', true).map(state => state.x)).toEqual([71, 72, 73, 74]);
+	expect(frames('overflow')).toEqual([]);
+});
+
+const sleepKey = state => state.revision;
+
+it.each([false, true])('gives a late subscriber the latest sleeping state after elision (perViewer=%s)', async perViewer => {
+	const { start, sync, command, overflow, frames } = room({ perViewer, sleepKey, ...(perViewer && { hotspot }) });
+	await start();
+	for (let i = 1; i <= 3; i++) {
+		await command(overflow, i, { revision: 0, sample: i });
+		await tick();
+	}
+	await tick();
+	expect(frames('overflow', !perViewer).map(s => s.sample)).toEqual([1]);
+	const joined = await sync(mockWs({ id: 'late' }));
+	expect(joined.states.find(entry => entry.key === 'overflow').state).toEqual({ x: 70, y: 0, revision: 0, sample: 3 });
+});
+
+it('gives the nearest active peer the full rate when a closer peer sleeps', async () => {
+	const { start, near, overflow, command, frames } = room({ perViewer: true, hotspot, sleepKey });
+	await start();
+	for (let i = 1; i <= 3; i++) {
+		await command(near, i, { revision: 'still' });
+		await command(overflow, i, { x: 70 + i });
+		await tick();
+	}
+	expect(frames('near')).toHaveLength(1);
+	expect(frames('overflow').map(s => s.x)).toEqual([71, 72, 73]);
+});
+
+it.each([
+	['throws', () => { throw new Error('unavailable'); }],
+	['rejects', async () => { throw new Error('unavailable'); }],
+	['returns a non-finite key', () => Infinity],
+	['returns an object', () => ({})]
+])('resumes delivery when sleepKey %s', async (_, failure) => {
+	const { start, overflow, command, frames } = room({
+		perViewer: true, sleepKey: state => state.fail ? failure() : state.revision
+	});
+	await start();
+	for (const [i, fail] of [false, false, true, true, false, false].entries()) {
+		await command(overflow, i + 1, { revision: 'same', fail, sample: i });
+		await tick();
+	}
+	expect(frames('overflow').map(s => s.sample)).toEqual([0, 2, 3, 4]);
+});
+
+it('forgets sleep markers on owner change and accepts a reused revision', async () => {
+	const { start, topic, frames, relay } = room({ perViewer: true, sleepKey }, true);
+	await start();
+	relay('overflow', { x: 71, y: 0, revision: 1 });
+	await tick();
+	const sleeping = _smoothTopics.get(topic).sleeping;
+	expect(sleeping.has('overflow')).toBe(true);
+	relay('near', initial('near'), '2');
+	expect(sleeping.has('overflow')).toBe(false);
+	relay('overflow', { x: 72, y: 0, revision: 1 }, '2');
+	await tick();
+	relay('overflow', { x: 80, y: 0, revision: 2 }, '1');
+	await tick();
+	expect(frames('overflow').map(s => s.x)).toEqual([71, 72]);
+});
+
+it('clears local sleep markers when the owner loses its lease', async () => {
+	const { platform, topic, start, overflow, command } = room({ perViewer: true, sleepKey });
+	const lease = { epoch: '1', leaseMs: 180 };
+	let renew = true;
+	platform.smooth = {
+		ownershipVersion: 1, instanceId: 'owner',
+		async acquireOwner() { return lease; },
+		async renewOwner() { return renew ? lease : null; },
+		async releaseOwner() { return true; }
+	};
+	await start();
+	await command(overflow, 1, { revision: 1 });
+	await tick();
+	const rec = _smoothTopics.get(topic);
+	expect(rec.owned).toBe(true);
+	expect(rec.sleeping.has('overflow')).toBe(true);
+	renew = false;
+	await vi.advanceTimersByTimeAsync(80);
+	expect(rec.owned).toBe(false);
+	expect(rec.sleeping.size).toBe(0);
+});
+
+it('accepts a reused sleeping revision after a legacy owner change', async () => {
+	const { platform, start, frames, relay } = room({ perViewer: true, sleepKey }, true);
+	delete platform.smooth.ownershipVersion;
+	platform.smooth.acquireOwner = async () => false;
+	await start();
+	relay('overflow', { x: 71, y: 0, revision: 1 });
+	await tick();
+	relay('overflow', { x: 72, y: 0, revision: 1 }, '2');
+	await tick();
+	expect(frames('overflow').map(s => s.x)).toEqual([71, 72]);
+});
+
+it.each([false, true])('does not spend the only slot of a moving viewer on a suppressed echo (edge=%s)', async edge => {
+	const { start, viewer, near, command, frames, relay } = room({
+		perViewer: true, budget: 1, hotspot, observer: () => false
+	}, edge);
+	await start();
+	for (let i = 1; i <= 5; i++) {
+		if (edge) {
+			relay('viewer', { x: i, y: 0 }, '1', 'viewer');
+			relay('near', { x: 10 + i, y: 0 });
+		} else {
+			await command(viewer, i, { x: i });
+			await command(near, i, { x: 10 + i });
+		}
+		await tick();
+	}
+	expect(frames('near').map(s => s.x)).toEqual([11, 12, 13, 14, 15]);
+	expect(frames('viewer')).toEqual([]);
+});
+
+it('still counts an owner-driven update to the viewer against its edge budget', async () => {
+	const { start, frames, relay } = room({ perViewer: true, budget: 1, hotspot, observer: () => false }, true);
+	await start();
+	relay('viewer', { x: 1, y: 0 });
+	relay('near', { x: 11, y: 0 });
+	await tick();
+	expect(frames('viewer')).toEqual([{ x: 1, y: 0 }]);
+	expect(frames('near')).toEqual([]);
+	await tick();
+	expect(frames('near').at(-1)).toEqual({ x: 11, y: 0 });
+});
+
+it.each([false, true])('drains simultaneous sleeping transitions within budget even on idle (edge=%s)', async edge => {
+	const { start, command, near, overflow, frames, relay } = room({ perViewer: true, budget: 1, sleepKey }, edge);
+	await start();
+	const changed = key => frames(key).filter(s => s.revision === 1);
+	if (edge) {
+		relay('near', { ...initial('near'), revision: 1 });
+		relay('overflow', { ...initial('overflow'), revision: 1 });
+	} else {
+		await command(near, 1, { revision: 1 });
+		await command(overflow, 1, { revision: 1 });
+	}
+	await tick();
+	expect(changed('near')).toHaveLength(1);
+	expect(changed('overflow')).toHaveLength(0);
+	await tick();
+	expect(changed('overflow')).toHaveLength(1);
+	await vi.advanceTimersByTimeAsync(100);
+	expect(changed('near')).toHaveLength(1);
+	expect(changed('overflow')).toHaveLength(1);
+});
+
+it.each([
+	[{ perViewer: 'true' }, /perViewer/],
+	[{ hotspot }, /perViewer/],
+	[{ budget: 1 }, /budget/],
+	[{ perViewer: true, hotspot: null }, /hotspot/],
+	[{ perViewer: true, hotspot: { nearest: 0, rate: 4 } }, /nearest/],
+	[{ perViewer: true, hotspot: { nearest: 1.5, rate: 4 } }, /nearest/],
+	[{ perViewer: true, hotspot: { nearest: 1, rate: 1 } }, /rate/],
+	[{ perViewer: true, hotspot: { nearest: 1, rate: Infinity } }, /rate/],
+	[{ sleepKey: 'revision' }, /sleepKey/]
+])('rejects invalid cell options %j', (options, diagnostic) => {
+	expect(() => room(options)).toThrow(diagnostic);
+});

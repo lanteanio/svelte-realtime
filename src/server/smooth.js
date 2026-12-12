@@ -535,6 +535,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 		if (!_topicInTenant(tenantId, name)) continue;
 		if (rec.pendingJoins?.delete(identity)) count++;
 		if (rec.entityPhase && !rec.authority.get(identity)) _releasePhase(rec, identity);
+		if (rec.sleeping?.delete(identity)) count++;
 		if (rec.pendingAcks?.delete(identity)) count++;
 		if (rec.drainHolds && rec.drainHolds.delete(identity)) {
 			count++;
@@ -794,7 +795,8 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz)))
 			: 1;
 		// Personal interest uses a single catalog and cadence for all viewers.
-		const phased = cfg.stagger && broadcastEvery > 1 && (!cfg.interest || cfg.interest.cells);
+		const sharedCells = cfg.interest?.cells && !cfg.interest.perViewer;
+		const phased = cfg.stagger && broadcastEvery > 1 && (!cfg.interest || sharedCells);
 		const dense = phased && broadcastEvery <= 64;
 		rec = {
 			name,
@@ -903,9 +905,13 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// forces the next tick to run the relevancy pass even with no entity
 			// motion, so a reported area-of-interest center (the `smooth-center`
 			// frame) takes effect on a still board (a spectator panning the camera).
-			interest: cfg.interest && !cfg.interest.cells ? createInterestState(cfg.interest) : null,
+			interest: cfg.interest && !sharedCells
+				? createInterestState(cfg.interest, cfg.interest.observer ? key => _smoothObserver(cfg, key, name) !== false : undefined)
+				: null,
+			sleeping: cfg.interest?.sleepKey ? new Map() : null,
 			interestTick: 0,
 			interestDirty: false,
+			quietTicks: 0,
 			// Per-identity re-sync allowance (see _smoothSyncAdmit). Entries follow
 			// the registry's lifecycle (dropped on close / purge).
 			syncRate: new Map(),
@@ -925,7 +931,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// `centers` holds an explicit reported center override (else the
 			// subscriber's own entity position drives its block). `all` is the reserved
 			// cell key for always-visible (null-position) entities every subscriber sees.
-			cells: cfg.interest && cfg.interest.cells
+			cells: sharedCells
 				? {
 					size: cfg.interest.cell || 256,
 					radius: cfg.interest.radius,
@@ -1629,7 +1635,7 @@ function _smoothJoinRole(cfg, key, name) {
 // while preserving its camera center and any local viewer registration.
 function _smoothRetirePlayer(rec, key) {
 	rec.pendingSnapshot?.delete(key);
-	rec.cells.lastPos.delete(key);
+	rec.cells?.lastPos.delete(key);
 	const entity = rec.authority.get(key);
 	if (entity === undefined || entity.ws?.__smoothServer) return 0;
 	const ws = entity.ws;
@@ -2813,8 +2819,11 @@ function _smoothSyncRoster(rec, identity, initial) {
 	if (rec.cells) return _cellRoster(rec, _smoothWireStates(rec, identity, _localCellSnapshot(rec, identity, initial)));
 	// Pack before ensure transfers ownership and clears another socket's
 	// queued commands. A failed own entry must leave the current owner intact.
-	const catalog = rec.authority.catalog();
-	if (rec.authority.get(identity) === undefined) catalog.push({ key: identity, state: initial });
+	let catalog = rec.authority.catalog();
+	if (initial === _SMOOTH_OBSERVER) {
+		const previous = rec.authority.get(identity);
+		if (previous && !previous.ws?.__smoothServer) catalog = catalog.filter(e => e.key !== identity);
+	} else if (rec.authority.get(identity) === undefined) catalog.push({ key: identity, state: initial });
 	return _smoothWireStates(rec, identity, _smoothJoinSnapshot(rec, identity, catalog));
 }
 
@@ -2921,7 +2930,8 @@ function _smoothDeliverCulled(rec, relevancy, lookup, moved, t, received = false
  * local subscriber only the relayed updates inside its area of interest, computed
  * against the shadow catalog (seeded from the cold-join snapshot, updated from inbound
  * relays). Demand-armed - an inbound relay frame (`shadowDirty`) or a reported center
- * (`interestDirty`) arms it; it delivers once and does not re-arm. A no-op when there
+ * (`interestDirty`) arms it. A skipped change gets one last delivery pass
+ * after a quiet broadcast interval. A no-op when there
  * is nothing to cull (still board, no subscribers, or an empty shadow). Reached only
  * for an interest topic on a non-owner; with interest off the broadcast path stays
  * immediate and this never runs.
@@ -2930,10 +2940,19 @@ function _smoothDeliverCulled(rec, relevancy, lookup, moved, t, received = false
 function _smoothCullTick(rec) {
 	if (rec.interest === null) return;
 	const epoch = rec.lastSeenEpoch;
-	if (!(rec.shadowDirty || rec.interestDirty) || rec.registry.size === 0 || rec.shadow.size === 0) {
+	const waiting = rec.interest.owed && !rec.shadowDirty;
+	if (!(rec.shadowDirty || rec.interestDirty || waiting) || rec.registry.size === 0 || rec.shadow.size === 0) {
 		rec.shadowDirty = false;
 		rec.interestDirty = false;
 		rec.pendingRelay.clear();
+		return;
+	}
+	// No separate idle frame travels over the relay. Allow time for the
+	// next regular publication, bounding the wait at very low rates.
+	if (rec.shadowDirty) rec.quietTicks = 0;
+	const final = waiting && ++rec.quietTicks >= Math.min(rec.broadcastEvery, 60);
+	if (waiting && !final && !rec.interestDirty) {
+		_armSmoothTick(rec);
 		return;
 	}
 	// The send-cadence stamp must be on the SAME clock axis the forwarded-shot path
@@ -2944,7 +2963,7 @@ function _smoothCullTick(rec) {
 	const t = rec.lagComp !== null ? (_edgeOwnerNow(rec) ?? wallEpoch()) : 0;
 	const catalog = [];
 	for (const [key, state] of rec.shadow) catalog.push({ key, state });
-	const relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined);
+	const relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? rec.pendingRelay : undefined);
 	if (epoch !== rec.lastSeenEpoch) {
 		rec.interest.invalidateDelivery();
 		if (rec.shadowDirty) _armSmoothTick(rec);
@@ -2964,6 +2983,7 @@ function _smoothCullTick(rec) {
 	rec.pendingRelay.clear();
 	rec.shadowDirty = false;
 	rec.interestDirty = false;
+	if (rec.interest.owed) _armSmoothTick(rec);
 }
 
 function _smoothEpoch(value) {
@@ -2975,6 +2995,7 @@ function _smoothCompareEpoch(a, b) {
 }
 
 function _smoothDemote(rec) {
+	rec.sleeping?.clear();
 	rec.owned = false;
 	rec.ownerDeadline = 0;
 	rec.ownerGeneration++;
@@ -3028,6 +3049,7 @@ function _smoothAcceptEpoch(rec, epoch, owner) {
 		if (rec.ownerEpoch !== null && _smoothCompareEpoch(epoch, rec.ownerEpoch) > 0) _smoothDemote(rec);
 		rec.lastSeenEpoch = epoch;
 		rec.cells?.announced?.clear();
+		rec.sleeping?.clear();
 		rec.lastSeenOwner = owner ?? null;
 		rec.lastSeenSeq = -1;
 		rec.shadow.clear();
@@ -3099,6 +3121,7 @@ function _smoothPreV1Received(rec, owner) {
 	if (owner !== undefined && (rec.owned || rec.ownerLoading)) return null;
 	if (rec.lastSeenEpoch === null) rec.lastSeenEpoch = '1';
 	if (owner !== undefined && owner !== rec.lastSeenOwner) {
+		rec.sleeping?.clear();
 		rec.lastSeenOwner = owner;
 		rec.lastSeenSeq = -1;
 	}
@@ -3273,6 +3296,7 @@ function _smoothAcquire(rec, cluster) {
 				return false;
 			}
 			if (!continuing) {
+				rec.sleeping?.clear();
 				rec.owned = false;
 				generation = ++rec.ownerGeneration;
 				rec.ownerRenewing = false;
@@ -3574,6 +3598,23 @@ function _resetPhases(rec) {
 	} else rec.pendingBuckets.clear();
 }
 
+// A stable sleep key represents equivalent wire state. The authority still
+// drains every command, and acknowledgements and events follow their own paths.
+function _smoothWakeOrChange(rec, key, state) {
+	let token;
+	try {
+		token = rec.cfg.interest.sleepKey(state);
+		if (token?.then) Promise.resolve(token).catch(() => {});
+	} catch { token = null; }
+	if (typeof token !== 'string' && !Number.isFinite(token)) {
+		rec.sleeping.delete(key);
+		return true;
+	}
+	if (rec.sleeping.get(key)?.token === token) return false;
+	rec.sleeping.set(key, { token });
+	return true;
+}
+
 /**
  * Publish one drain result: the tick's updates, acknowledgements and events,
  * then the snapshot write and the rearm decision.
@@ -3637,16 +3678,30 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				wireUpdates = [];
 			}
 		}
-		const wantInterest = rec.interest !== null && (wireUpdates.length > 0 || rec.interestDirty);
+		if (rec.sleeping && wireUpdates.length) {
+			wireUpdates = wireUpdates.filter(u => _smoothWakeOrChange(rec, u.key, u.state));
+			if (cluster && !_smoothOwnerValid(rec, epoch)) return;
+		}
+		const final = (idle && !worldRun?.rearm) || (!wireUpdates.length && !rec.pendingWire.size);
+		const wantInterest = rec.interest !== null && (wireUpdates.length > 0 ||
+			(rec.interestDirty && !rec.pendingWire.size) || (final && rec.interest.owed));
 		const catalog = (rec.lagComp !== null || wantInterest) ? rec.authority.catalog() : null;
+		let moved;
+		if (wantInterest) {
+			moved = new Map();
+			for (let i = 0; i < wireUpdates.length; i++) {
+				const u = wireUpdates[i];
+				moved.set(u.key, { state: u.state, exclude: rec.noEcho && u.commanded ? u.key : undefined });
+			}
+		}
 		const relevancy = wantInterest
-			? rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined)
+			? rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? moved : undefined)
 			: null;
 		if (rec.lagComp !== null && catalog !== null) {
 			rec.lagComp.record(catalog, rec.monoClock.mono(t));
 			if (!idle || (worldRun !== null && worldRun.dirty)) rec.lagCompLastActive = t;
 		}
-		rec.interestDirty = false;
+		if (wantInterest) rec.interestDirty = false;
 		// Pack each distinct entity state at most once per tick across cell/broadcast/
 		// culled updates and owner acknowledgements, reusing the record's Map.
 		if (wireUpdates.length > 0 || acks.length > 0 || relevancy !== null) {
@@ -3697,11 +3752,6 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		if (rec.cells?.collecting) _flushCells(rec, t, packCache, epoch);
 		if (broadcastUpdates !== null) _smoothPublishUpdates(rec, broadcastUpdates, packCache, local);
 		if (relevancy) {
-			const moved = new Map();
-			for (let i = 0; i < wireUpdates.length; i++) {
-				const u = wireUpdates[i];
-				moved.set(u.key, { state: u.state, exclude: rec.noEcho && u.commanded ? u.key : undefined });
-			}
 			_smoothDeliverCulled(rec, relevancy, (key) => {
 				const e = rec.authority.get(key);
 				return e === undefined ? undefined : e.state;
@@ -3784,7 +3834,7 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 	// stay owned). Single-instance keeps the original demand-armed behavior.
 	if (cluster) {
 		_armSmoothTick(rec);
-	} else if (!idle || (worldRun !== null && worldRun.rearm)) {
+	} else if (!idle || (worldRun !== null && worldRun.rearm) || rec.interest?.owed) {
 		// World mutation, a pending world injection, or the hook returning true
 		// (its explicit heartbeat) sustains the tick like drained motion does.
 		_armSmoothTick(rec);
@@ -4313,6 +4363,7 @@ function _smoothForget(rec) {
  */
 function _smoothRelayRemove(rec, key) {
 	if (rec.entityPhase) _releasePhase(rec, key);
+	rec.sleeping?.delete(key);
 	rec.pendingAcks.delete(key);
 	_smoothDropStash(rec, key);
 	if (rec.lagComp !== null) rec.lagComp.remove(key);
@@ -4419,7 +4470,7 @@ function _ensureSmoothCluster(smooth) {
 			} else {
 				_smoothRetirePlayer(rec, identity);
 				const local = rec.registry.get(identity);
-				if (local) _placeCellSubscriber(rec, identity, local, () => _smoothOwnerValid(rec), false, true);
+				if (local && rec.cells) _placeCellSubscriber(rec, identity, local, () => _smoothOwnerValid(rec), false, true);
 			}
 			if (typeof smooth.sendSyncReply === 'function') {
 				if (_smoothOwnerValid(rec)) smooth.sendSyncReply(wireTopic, corr, originInstance, { ack, states: _cellRoster(rec, rec.authority.catalog()) }, rec.ownerEpoch);
@@ -4513,6 +4564,10 @@ function _ensureSmoothCluster(smooth) {
 					// Buffer into the shadow catalog (the non-owner's running view) and
 					// arm the cull tick; the relayed `excludeIdentity` is the author the
 					// owner stamped, carried through as the per-frame echo exclude.
+					if (rec.sleeping) {
+						_smoothWakeOrChange(rec, data.key, data.data);
+						if (accepted !== rec.lastSeenEpoch) return;
+					}
 					rec.shadow.set(data.key, data.data);
 					rec.pendingRelay.set(data.key, { state: data.data, exclude: excludeIdentity });
 					rec.shadowDirty = true;
@@ -4520,6 +4575,7 @@ function _ensureSmoothCluster(smooth) {
 					return;
 				}
 				if (event === 'remove' && data) {
+					rec.sleeping?.delete(data.key);
 					rec.shadow.delete(data.key);
 					rec.pendingRelay.delete(data.key);
 				}
@@ -4647,8 +4703,7 @@ function _validateWire(wire) {
  * of at least 1; `cell` tunes the spatial grid. `budget` is the per-subscriber
  * delivery ceiling (an integer of at least 1) the per-client cull enforces,
  * scaled down further for a backpressured socket; it applies to the per-client
- * interest mode only, so combining it with `cells` (which fans out per cell,
- * with no per-subscriber walk to bound) is a config contradiction and throws.
+ * interest mode only. With cells this requires explicit perViewer delivery.
  * @param {any} it
  */
 function _validateInterest(it) {
@@ -4680,11 +4735,28 @@ function _validateInterest(it) {
 			throw new Error('[svelte-realtime] live.smooth() interest.cells radius and cell must fit a finite block of at most ' + MAX_CELL_BLOCK + ' cells including hysteresis; increase interest.cell or reduce interest.radius');
 		}
 	}
+	if (it.perViewer !== undefined && typeof it.perViewer !== 'boolean') {
+		throw new TypeError('[svelte-realtime] live.smooth() interest.perViewer must be a boolean');
+	}
+	if (it.cells && it.hotspot !== undefined && !it.perViewer) {
+		throw new TypeError('[svelte-realtime] live.smooth() interest.hotspot with cells requires perViewer: true');
+	}
+	let hotspot;
+	if (it.hotspot !== undefined) {
+		const h = it.hotspot;
+		if (!h || !Number.isSafeInteger(h.nearest) || h.nearest < 1 || !Number.isSafeInteger(h.rate) || h.rate < 2) {
+			throw new Error('[svelte-realtime] live.smooth() interest.hotspot needs positive integer nearest and integer rate of at least 2');
+		}
+		hotspot = { nearest: h.nearest, rate: h.rate };
+	}
+	if (it.sleepKey !== undefined && typeof it.sleepKey !== 'function') {
+		throw new Error('[svelte-realtime] live.smooth() interest.sleepKey must be a function');
+	}
 	if (it.budget !== undefined) {
 		if (!(typeof it.budget === 'number' && Number.isInteger(it.budget) && it.budget >= 1)) {
 			throw new Error('[svelte-realtime] live.smooth() interest.budget must be an integer of at least 1');
 		}
-		if (it.cells === true) {
+		if (it.cells === true && !it.perViewer) {
 			throw new Error('[svelte-realtime] live.smooth() interest.budget applies to the per-client interest mode; cells mode fans out per cell and has no per-subscriber delivery walk to bound');
 		}
 	}
@@ -4721,7 +4793,7 @@ function _validateInterest(it) {
 			return { within: band.within, rate: band.rate };
 		});
 	}
-	return { radius: it.radius, position: it.position, lod, cell: it.cell, budget: it.budget, cells: it.cells === true, observer: it.observer, centerPolicy: it.centerPolicy };
+	return { radius: it.radius, position: it.position, lod, hotspot, perViewer: it.perViewer, sleepKey: it.sleepKey, cell: it.cell, budget: it.budget, cells: it.cells === true, observer: it.observer, centerPolicy: it.centerPolicy };
 }
 
 /**
@@ -5569,7 +5641,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
  * as soon as the budget frees, and the ceiling scales down automatically for a
  * subscriber whose socket is backpressured - congestion sheds the fringe
  * smoothly instead of letting the transport drop arbitrary frames. Per-client
- * interest mode only (with `cells` it throws). `interest.cells` switches to
+ * interest mode only (with cells, enable perViewer). By default `interest.cells` switches to
  * population-scale cell-topic mode: area-of-interest becomes SUBSCRIPTION to
  * grid-cell topics (one encode per cell, native fan-out) instead of a
  * per-subscriber cull. `interest.centerPolicy` gates reported centers
@@ -5887,7 +5959,7 @@ export const _smoothRegister = function smooth(config) {
 					}, valid);
 				}
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
-				if (observer) rec.cells.lastPos.delete(key);
+				if (observer) rec.cells?.lastPos.delete(key);
 				if (ctx.ws) {
 					_smoothRegisterSocket(rec, key, ctx.ws);
 					if (view && order >= (rec.views.get(ctx.ws)?.order ?? 0)) rec.views.set(ctx.ws, { id: view, order });

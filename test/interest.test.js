@@ -255,7 +255,68 @@ describe('interest relevancy', () => {
 	});
 });
 
+describe('hotspot priority', () => {
+	it('keeps the nearest peers per camera and spreads all overflow over a complete cycle', () => {
+		const interest = createInterestState({ radius: 300, position, hotspot: { nearest: 2, rate: 4 } });
+		interest.reportCenter('left', 0, 0);
+		interest.reportCenter('right', 120, 0);
+		const observed = { left: new Map(), right: new Map() };
+		for (let tick = 0; tick <= 8; tick++) {
+			const catalog = Array.from({ length: 10 }, (_, n) => at('p' + n, n * 10 + tick / 100, 0));
+			const views = interest.compute(catalog, ['left', 'right'], tick);
+			for (const [viewer, seen] of views) {
+				if (tick === 0) { expect(seen.size).toBe(10); continue; } // first sight
+				expect(seen.size).toBe(4); // 2 nearest + 8 overflow / 4 slots
+				for (const key of seen) observed[viewer].set(key, (observed[viewer].get(key) || 0) + 1);
+			}
+		}
+		for (let n = 0; n < 10; n++) {
+			expect(observed.left.get('p' + n)).toBe(n < 2 ? 8 : 2);
+			expect(observed.right.get('p' + n)).toBe(n >= 8 ? 8 : 2);
+		}
+	});
+
+	it('keeps overflow peers on stable slots when the candidate traversal changes', () => {
+		const interest = createInterestState({ radius: 300, position, hotspot: { nearest: 1, rate: 3 } });
+		interest.reportCenter('viewer', 0, 0);
+		const observed = new Map();
+		for (let tick = 0; tick <= 9; tick++) {
+			const peers = [at('a', 1, 0), at('b', 10, tick % 2), at('c', 14, tick % 2), at('d', 16, tick % 2)];
+			if (tick % 2) peers.reverse();
+			const sent = interest.compute(peers, ['viewer'], tick).get('viewer');
+			if (tick) for (const key of sent) observed.set(key, (observed.get(key) || 0) + 1);
+		}
+		expect(Object.fromEntries(observed)).toEqual({ a: 9, b: 3, c: 3, d: 3 });
+	});
+
+	it('uses stable key ties and one cadence when distance rings and overflow both apply', () => {
+		const interest = createInterestState({ radius: 1000, position, hotspot: { nearest: 1, rate: 4 },
+			lod: [{ within: 200, rate: 1 }, { within: 1000, rate: 2 }] });
+		const seen = new Map();
+		for (let tick = 0; tick <= 8; tick++) {
+			const catalog = [at('me', 0, 0), at('z', 10, tick % 2), at('a', -10, tick % 2), at('q', 400, tick % 2)];
+			const keys = interest.compute(catalog, ['me'], tick).get('me');
+			if (tick) for (const key of keys) seen.set(key, (seen.get(key) || 0) + 1);
+		}
+		expect(Object.fromEntries(seen)).toEqual({ me: 8, a: 8, z: 2, q: 2 });
+	});
+});
+
 describe('delivery budget (interest.budget via the compute budgetOf reader)', () => {
+	it('matches a full nearest-first sort at every cutoff, including ties and reordered input', () => {
+		const rows = Array.from({ length: 73 }, (_, i) => at('point' + i, (i * 13) % 17, 0));
+		const sorted = rows.slice().sort((a, b) => a.state.x - b.state.x || (a.key < b.key ? -1 : 1));
+		for (const catalog of [rows, sorted, sorted.slice().reverse()]) {
+			for (let cap = 1; cap <= catalog.length; cap++) {
+				const state = createInterestState({ position, radius: 25 });
+				state.reportCenter('viewer', 0, 0);
+				const sent = state.compute(catalog, ['viewer'], 0, () => cap).get('viewer');
+				expect(keysOf(sent)).toEqual(sorted.slice(0, cap).map(e => e.key).sort());
+				expect(state.owed).toBe(cap < catalog.length);
+			}
+		}
+	});
+
 	it('still reports range exits when a first sight is trimmed in the same pass', () => {
 		const state = createInterestState({ radius: 100, position });
 		const self = at('A', 0, 0), other = at('leaving', 10, 0);

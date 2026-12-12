@@ -2945,6 +2945,54 @@ describe('live.smooth cross-node cells (cluster relay of cell topics)', () => {
 		expect(rec.authority.get('lee').ws.originInstance).toBe('C');
 	});
 
+	it.each([false, true])('sends one sleeping transition per revision and continues acknowledging (viewer tiers=%s)', async tiers => {
+		const { name } = declareShape({ tickMs: 20, noEcho: false,
+			interest: { cells: true, radius: 100, cell: 256, position: state => state, sleepKey: state => state.resting ? state.rev : null,
+				...(tiers && { perViewer: true, lod: [{ within: 100, rate: 2 }], hotspot: { nearest: 1, rate: 4 } }) } });
+		const paths = name + '/shape/__smooth/';
+		const platform = wirePlatform();
+		const a = mockWs({ id: 'mover' }), viewer = mockWs({ id: 'viewer' });
+		await call(a, platform, paths + 'sync', ['r1']);
+		const sync = await call(viewer, platform, paths + 'sync', ['r1']);
+		expect(sync.data.cells === 1).toBe(!tiers);
+		await vi.advanceTimersByTimeAsync(20);
+		const frames = () => tiers ? platform.wireSent.filter(f => f.ws === viewer && f.event === 'update' && f.data.key === 'mover')
+			: platform.published.filter(f => f.topic === CT('0,0') && f.event === 'update' && f.data.key === 'mover');
+		const before = frames().length;
+		for (const [i, revision] of [1, 1, 1, 2, null].entries()) {
+			const state = { x: 1, y: 0, resting: revision !== null, rev: revision, physicsTick: i };
+			rt.queueDrain({ updates: [{ key: 'mover', ws: a, state, commanded: true }],
+				acks: [{ key: 'mover', ws: a, state, id: i + 1 }], idle: false });
+			await call(a, platform, paths + 'command', ['r1', [{ id: i + 1, cmd: {} }]]);
+			await vi.advanceTimersByTimeAsync(20);
+		}
+		expect(frames().slice(before).map(f => f.data.data.physicsTick)).toEqual([0, 3, 4]);
+		expect(platform.wireSent.filter(f => f.ws === a && f.event === 'ack').map(f => f.data.state.physicsTick)).toEqual([0, 1, 2, 3, 4]);
+	});
+
+	it('runs cells LOD at the cluster edge for an entity-free observer', async () => {
+		const { name } = declareShape({ tickMs: 20, interest: { cells: true, perViewer: true, radius: 300, cell: 256, position: s => s,
+			lod: [{ within: 100, rate: 1 }, { within: 300, rate: 2 }], observer: key => key === 'camera' } });
+		const sc = scriptedSmoothCluster({ owner: false, instanceId: 'B' });
+		const platform = clusterPlatform(sc), ws = mockWs({ id: 'camera' });
+		const catalog = [{ key: 'near', state: { x: 10, y: 0 } }, { key: 'far', state: { x: 200, y: 0 } }];
+		const reply = await nonOwnerSync(sc, platform, name, ws, catalog);
+		expect(reply.data.states).toEqual(catalog);
+		expect(reply.data.cells).toBeUndefined();
+		await call(ws, platform, name + '/shape/__smooth/center', ['r1', { x: 0, y: 0 }]);
+		await vi.advanceTimersByTimeAsync(20);
+		platform.wireSent.length = 0;
+		let seq = 0;
+		for (let tick = 0; tick < 4; tick++) {
+			for (const e of catalog) sc.emit.broadcast(WT, 'update', { key: e.key, data: { ...e.state, tick } }, undefined, ++seq, 'A');
+			await vi.advanceTimersByTimeAsync(20);
+		}
+		const frames = platform.wireSent.filter(f => f.ws === ws && f.event === 'update');
+		expect(frames.filter(f => f.data.key === 'near')).toHaveLength(4);
+		expect(frames.filter(f => f.data.key === 'far')).toHaveLength(2);
+		expect(_smoothTopics.get('shape:r1').authority.size).toBe(0);
+	});
+
 	it('answers remote observers without creating surrogates, including on forwarded commands', async () => {
 		const room = declareRoleRoom(new Map([['shape:r1', new Set(['pat', 'lee'])]]));
 		const sc = scriptedSmoothCluster({ owner: true });

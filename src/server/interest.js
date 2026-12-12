@@ -161,8 +161,9 @@ function slewApplied(applied, target, elapsedMs) {
  *   lod?: Array<{ within: number, rate: number }>,
  *   cell?: number
  * }} interest the (already-validated) interest config off `live.smooth`.
+ * @param {(identity: string) => boolean} [isObserver] a cells observer has only global ongoing updates until it reports a center
  */
-export function createInterestState(interest) {
+export function createInterestState(interest, isObserver) {
 	const positionFn = typeof interest.position === 'function' ? interest.position : null;
 	const radius = interest.radius;
 	const bands = normalizeBands(interest);
@@ -201,7 +202,7 @@ export function createInterestState(interest) {
 	 * @type {Map<string, string[]>}
 	 */
 	const exits = new Map();
-	/** @type {Map<string, Map<string, { band: number, sent: any, visit: number }>>} */
+	/** @type {Map<string, Map<string, { band: number, sent: any, visit: number, phase?: number }>>} per subscriber: entity key -> last LOD band + last-sent state */
 	const lod = new Map();
 	// Each subscriber pass has its own mark, even for a repeated caller tick.
 	let visit = 0;
@@ -271,6 +272,82 @@ export function createInterestState(interest) {
 	/** Nearest-first order for the trim: band, then distance, then key (deterministic). */
 	const dueCompare = (a, b) =>
 		dueBand[a] - dueBand[b] || dueD2[a] - dueD2[b] || (dueKeys[a] < dueKeys[b] ? -1 : 1);
+
+	// Only membership matters. Partition the nearest cap entries into the
+	// prefix without sorting either half. Bound skewed partitions by falling
+	// back to the full deterministic order.
+	function partitionDue(count, cap) {
+		dueOrder.length = count;
+		for (let i = 0; i < count; i++) dueOrder[i] = i;
+		let left = 0, right = count - 1, remaining = count * 4;
+		while (left < right) {
+			remaining -= right - left + 1;
+			if (remaining < 0) {
+				dueOrder.sort(dueCompare);
+				return;
+			}
+			const mid = (left + right) >>> 1;
+			const pivot = dueOrder[mid];
+			dueOrder[mid] = dueOrder[right];
+			let split = left;
+			for (let i = left; i < right; i++) {
+				const value = dueOrder[i];
+				if (dueCompare(value, pivot) < 0) {
+					dueOrder[i] = dueOrder[split];
+					dueOrder[split++] = value;
+				}
+			}
+			dueOrder[right] = dueOrder[split];
+			dueOrder[split] = pivot;
+			if (split === cap || split === cap - 1) return;
+			if (split < cap) left = split + 1;
+			else right = split - 1;
+		}
+	}
+
+	// Only the opt-in hotspot policy ranks candidates. Retain the nearest K in
+	// a bounded max-heap; use the entity key to resolve exact distance ties.
+	let owed = false;
+	const nearest = interest.hotspot ? new Set() : null;
+	const heap = interest.hotspot ? [] : null;
+	const distances = interest.hotspot ? [] : null;
+	const versions = interest.sleepKey ? [] : null;
+	const sleepMarkers = interest.sleepKey ? new WeakSet() : null;
+	function farther(a, b) {
+		return distances[a] > distances[b] || (distances[a] === distances[b] && keys[a] > keys[b]);
+	}
+	function selectNearest(candidates, center, limit) {
+		nearest.clear();
+		heap.length = 0;
+		for (const i of candidates) {
+			const p = positions[i];
+			if (!p || versions?.[i]) continue;
+			let dx = p.x - center.x, dy = p.y - center.y;
+			if (radius > 1e154) { dx /= radius; dy /= radius; }
+			distances[i] = dx * dx + dy * dy;
+			if (heap.length < limit) {
+				let child = heap.length;
+				while (child > 0) {
+					const parent = Math.floor((child - 1) / 2);
+					if (!farther(i, heap[parent])) break;
+					heap[child] = heap[parent];
+					child = parent;
+				}
+				heap[child] = i;
+			} else if (farther(heap[0], i)) {
+				let node = 0;
+				while (2 * node + 1 < limit) {
+					let child = 2 * node + 1;
+					if (child + 1 < limit && farther(heap[child + 1], heap[child])) child++;
+					if (!farther(heap[child], i)) break;
+					heap[node] = heap[child];
+					node = child;
+				}
+				heap[node] = i;
+			}
+		}
+		for (const i of heap) nearest.add(i);
+	}
 
 	/**
 	 * Record a subscriber's reported area-of-interest center (the optional
@@ -442,11 +519,16 @@ export function createInterestState(interest) {
 	 *   per-subscriber delivery budget for this tick (already scaled by whatever
 	 *   pressure signal the caller reads); a non-finite / undefined return means
 	 *   uncapped. Kept as an injected read so this pass stays clock- and I/O-free.
+	 * @param {Map<string, { token: any }> | null} [sleeping] immutable markers for equivalent wire states
+	 * @param {boolean} [flush] deliver final positions regardless of distance cadence
+	 * @param {Map<string, { exclude?: string }>} [echoes] updates with owner echo suppression
 	 * @returns {Map<string, Set<string>>} identity -> entity keys to deliver this tick
 	 */
-	function compute(catalog, subscribers, tick, budgetOf) {
+	function compute(catalog, subscribers, tick, budgetOf, sleeping, flush = false, echoes) {
+		owed = false;
 		const budgeted = typeof budgetOf === 'function';
 		const n = catalog.length;
+		if (sleeping) versions.length = n;
 
 		// 1. Resolve every entity's position once; collect the always-visible ones.
 		alwaysVisible.length = 0;
@@ -457,6 +539,11 @@ export function createInterestState(interest) {
 				rebuildKeys = true;
 				keys[i] = key;
 				if (stagger) hashes[i] = hashKey(key);
+			}
+			if (sleeping) {
+				const marker = sleeping.get(entry.key);
+				versions[i] = marker;
+				if (marker) sleepMarkers.add(marker);
 			}
 			positions[i] = resolvePosition(entry.state, i);
 			if (positions[i] === null) alwaysVisible.push(i);
@@ -477,6 +564,7 @@ export function createInterestState(interest) {
 		else index.release(); // drop any stale bins from a prior indexed tick; the flat path reads positions directly
 
 		const relevancy = new Map();
+		let lastX, lastY, lastCandidates;
 		// Per-subscriber range-exits for THIS pass, drained by the delivery layer.
 		// Rebuilt every pass, so it can never outgrow the live subscriber set.
 		exits.clear();
@@ -520,17 +608,37 @@ export function createInterestState(interest) {
 			// when whole-board. Each candidate is delivered only when its state changed
 			// since this subscriber last received it (or it is newly in range), and -
 			// for a fringe band - only on its throttled, id-staggered slot.
-			const cand = wholeBoard
-				? null
-				: (useIndex
+			const hotspot = interest.hotspot;
+			let cand;
+			if (wholeBoard) {
+				cand = isObserver && isObserver(identity) ? alwaysVisible : null;
+			} else if (hotspot && lastX === center.x && lastY === center.y) {
+				// Adjacent cameras on one point share geometry for this pass. The
+				// spatial index scratch remains live until the next different query.
+				cand = lastCandidates;
+			} else {
+				cand = useIndex
 					? index.cullIndexed(center.x, center.y, radius, positions, n, alwaysVisible)
-					: index.cullDirect(center.x, center.y, radius, positions, n, alwaysVisible));
-			const count = wholeBoard ? n : /** @type {number[]} */ (cand).length;
+					: index.cullDirect(center.x, center.y, radius, positions, n, alwaysVisible);
+				if (hotspot) {
+					lastX = center.x; lastY = center.y; lastCandidates = cand;
+					if (cand.length > hotspot.nearest) selectNearest(cand, center, hotspot.nearest + 1);
+				}
+			}
+			const count = cand === null ? n : cand.length;
+			const rankHotspot = !wholeBoard && hotspot !== undefined && count > hotspot.nearest;
+			// Reserve the K+1st peer for cameras whose own entity occupies a
+			// nearest slot. Each viewer's limit applies only to other entities.
+			const extra = rankHotspot && heap.length > hotspot.nearest ? heap[0] : undefined;
+			const own = rankHotspot ? indexByKey.get(identity) : undefined;
+			const omitExtra = extra !== undefined && (own === extra || !nearest.has(own));
+			let overflow = 0;
 			for (let c = 0; c < count; c++) {
-				const idx = wholeBoard ? c : /** @type {number[]} */ (cand)[c];
+				const idx = cand === null ? c : cand[c];
 				const key = keys[idx];
 				const pos = positions[idx];
-				const state = catalog[idx].state;
+				const asleep = sleeping && versions[idx];
+				const state = asleep || catalog[idx].state;
 				let prev = lodForS.get(key);
 				if (prev === undefined) {
 					prev = { band: -1, sent: undefined, visit: mark };
@@ -556,18 +664,29 @@ export function createInterestState(interest) {
 				const d2 = dx * dx + dy * dy;
 				const prevBand = prev.band;
 				const band = bandFor(bands, d2, prevBand);
-				const rate = bands.rate[band];
+				prev.band = band;
+				if (!changed && !rankHotspot) continue;
+				const distant = rankHotspot && !asleep && key !== identity && (!nearest.has(idx) || (omitExtra && idx === extra));
+				const rate = distant ? Math.max(bands.rate[band], hotspot.rate) : bands.rate[band];
+				// Keep a peer's overflow slot across movement. Recomputing it from
+				// the grid walk every tick can indefinitely miss a moving peer.
+				const phase = distant ? (prev.phase ?? overflow) : hashes[idx];
+				if (distant) overflow++;
 				// The cadence allows a send: on first sight, on a band crossing (deliver
 				// the transition promptly), every tick for the innermost band, else on
 				// the entity's id-staggered slot within the band's period. An entity is
 				// delivered only when the cadence allows AND its state actually changed,
 				// so a stationary in-range entity is never re-sent.
-				const cadence = prevBand < 0 || band !== prevBand || rate <= 1 || tick % rate === hashes[idx] % rate;
-				prev.band = band;
+				const cadence = flush || asleep || (sleeping && sleepMarkers.has(prevSent)) || prevBand < 0 || band !== prevBand || rate <= 1 || tick % rate === phase % rate;
+				if (distant) prev.phase = phase;
+				if (changed && !cadence) owed = true;
 				if (changed && cadence) {
 					prev.sent = state;
 					relevant.add(key);
-					if (capped) {
+					// The delivery pass omits commanded self echoes and own
+					// catch-up copies. Only charge an actual self delivery.
+					if (capped && (!echoes || key !== identity ||
+						(echoes.has(key) && echoes.get(key)?.exclude !== identity))) {
 						// Record what the trim below needs: the sort keys (band, d2)
 						// and the pre-tick LOD record to revert a trimmed entry to.
 						dueKeys[dueCount] = key;
@@ -587,9 +706,8 @@ export function createInterestState(interest) {
 			// keeps its old band, so a dropped band-crossing re-detects and delivers
 			// promptly once there is room.
 			if (capped && dueCount > cap) {
-				dueOrder.length = dueCount;
-				for (let i = 0; i < dueCount; i++) dueOrder[i] = i;
-				dueOrder.sort(dueCompare);
+				owed = true;
+				partitionDue(dueCount, cap);
 				for (let i = cap; i < dueCount; i++) {
 					const j = dueOrder[i];
 					const key = dueKeys[j];
@@ -656,6 +774,7 @@ export function createInterestState(interest) {
 		releaseSubscriber,
 		purgeIdentity,
 		compute,
+		get owed() { return owed; },
 		/**
 		 * Entity keys that left `identity`'s area of interest on the most recent
 		 * `compute`, or undefined when none did. The delivery layer turns these
@@ -826,6 +945,7 @@ export function createInterestState(interest) {
 		},
 		/** Forget delivered state after a handoff while preserving subscriber centers. */
 		invalidateDelivery() {
+			owed = false;
 			lod.clear();
 			sendCadence.clear();
 			last = new Map();
@@ -834,6 +954,7 @@ export function createInterestState(interest) {
 		},
 		/** Drop every center, band record, cadence, and the spatial scratch (topic teardown). */
 		reset() {
+			owed = false;
 			centers.clear();
 			lod.clear();
 			sendCadence.clear();

@@ -261,6 +261,24 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		expect(player.cellUpdates(cellTopic, cameraJoin.you)).toEqual([]);
 	});
 
+	it('delivers tiered movement over the negotiated per-viewer channel', async () => {
+		const name = declareCells({ interest: { cells: true, perViewer: true, radius: 100, cell: 256, position: s => s, lod: [{ within: 40, rate: 1 }, { within: 100, rate: 2 }], hotspot: { nearest: 1, rate: 2 } } });
+		const player = await connectClient(server.wsUrl);
+		const camera = await connectClient(server.wsUrl);
+		clients.push(player, camera);
+		const p = player.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const c = camera.rpc(name + '/shape/__smooth/sync', ['r1']);
+		const first = (await until(() => player.reply(p))).data.data;
+		expect((await until(() => camera.reply(c))).data.data.cells).toBeUndefined();
+		let seq = 0;
+		await until(() => {
+			player.rpc(name + '/shape/__smooth/command', ['r1', [{ id: ++seq, cmd: { dx: 1 } }]]);
+			return camera.frames.json.some(f => f.topic === SMOOTH_TOPIC_PREFIX + 'arena:r1' && f.event === 'update' &&
+				f.data.key === first.you && f.data.data.x > 0);
+		}, 3000, 40);
+		expect(camera.cellUpdates(CELL_TOPIC_PREFIX + 'arena:r1#0,0', first.you)).toEqual([]);
+	});
+
 	it('does not deliver a near-cell update to a peer whose reported view is far away', async () => {
 		const name = declareCells();
 		const cellTopic = CELL_TOPIC_PREFIX + 'arena:r1#0,0';
