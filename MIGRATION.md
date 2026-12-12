@@ -364,10 +364,12 @@ This is the primitive developers were reaching for when they wrote `ctx.throttle
 
 **What's new.** A callback on `createMessage` that receives the parsed envelope when a non-RPC text frame parses as a JSON object. Replaces the manual `TextDecoder + JSON.parse + dispatch` pattern that plugins like `cursor.hooks.message` previously required in user `hooks.ws.js`.
 
+Both handlers import your `src/lib/server/redis.js` module using the SvelteKit 3 starter's `#lib` mapping. In SvelteKit 2, use `$lib/server/redis.js` for either handler.
+
 ```js
 // Before
 import { createMessage } from 'svelte-realtime/server';
-import { cursor } from '$lib/server/redis';
+import { cursor } from '#lib/server/redis.js';
 
 export const message = createMessage({
   onUnhandled(ws, data, platform) {
@@ -380,8 +382,13 @@ export const message = createMessage({
     }
   }
 });
+```
 
+```js
 // After
+import { createMessage } from 'svelte-realtime/server';
+import { cursor } from '#lib/server/redis.js';
+
 export const message = createMessage({
   onJsonMessage(ws, msg, platform) {
     if (msg.type === 'cursor') cursor.hooks.message(ws, { data: msg, platform });

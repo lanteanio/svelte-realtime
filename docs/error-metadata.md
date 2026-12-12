@@ -19,9 +19,10 @@ caller. The framework never infers metadata from a message, a cause, or arbitrar
 error properties. Ordinary server errors remain masked as `INTERNAL_ERROR`.
 Authentication and authorization checks still decide who can receive a result.
 
-To localize, create this optional app-owned resolver and import it in
-components as `$lib/error-text`. Add your own codes and connect the locale argument to your
-application's locale store. The resolver validates parameters before formatting
+Save this optional resolver in `src/lib/error-text.js`. Import `errorText` from
+`#lib/error-text.js` in a SvelteKit 3 starter or `$lib/error-text.js` in SvelteKit 2.
+Add your own codes and connect the locale argument to your application's
+locale store. The resolver validates parameters before formatting
 and uses a generic localized message for unknown codes rather than displaying
 unexpected server text.
 

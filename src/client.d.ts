@@ -226,18 +226,23 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	 * ```svelte
 	 * <script>
 	 *   import { auditFeed } from '$live/audit';
-	 *   import { errorText } from '$lib/error-text';
-	 *   const err = auditFeed.error;
+	 *   import { errorText } from '#lib/error-text.js';
+	 *
+	 *   let { data } = $props();
+	 *   const feed = $derived(auditFeed(data.orgId));
+	 *   const err = $derived(feed.error.current);
 	 * </script>
 	 *
-	 * {#if err.current?.code === 'UNAUTHENTICATED'}
+	 * {#if feed.current !== undefined && !err}
+	 *   <p>{feed.current.length} audit entries</p>
+	 * {:else if err?.code === 'UNAUTHENTICATED'}
 	 *   <p>Please sign in to view audit history.</p>
-	 * {:else if err.current?.code === 'FORBIDDEN'}
+	 * {:else if err?.code === 'FORBIDDEN'}
 	 *   <p>You don't have access to this organization's audit log.</p>
-	 * {:else if err.current?.code === 'RATE_LIMITED'}
+	 * {:else if err?.code === 'RATE_LIMITED'}
 	 *   <p>Too many requests. Please wait a moment.</p>
-	 * {:else if err.current}
-	 *   <p>Audit feed unavailable: {errorText(err.current)}</p>
+	 * {:else if err}
+	 *   <p>Audit feed unavailable: {errorText(err)}</p>
 	 * {/if}
 	 * ```
 	 */

@@ -84,6 +84,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - The room examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
 
+- Application examples import files from `src/lib` using the SvelteKit 3 starter's `#lib` paths with file extensions. SvelteKit 2 apps can keep using `$lib`.
+
 - Windows peer tests run the full app when Vite preserves the drive letter casing. The locked fixture still exercises mixed casing.
 
 - Kit fixtures now check the installed adapter against the root even when the local package archive has been pruned.

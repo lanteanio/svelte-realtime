@@ -288,6 +288,8 @@ live()         -> RPC call over WebSocket (async function)
 live.stream()  -> Svelte store with initial data + live updates
 ```
 
+The examples use the SvelteKit 3 starter's `#lib/*` mapping for files in `src/lib`. Include the file extension, as in `#lib/error-text.js` or `#lib/StreamView.svelte`. In a SvelteKit 2 project, use `$lib/error-text.js` or `$lib/StreamView.svelte` instead. Keep `$live/chat` unchanged on both versions. The Realtime Vite plugin resolves it.
+
 The `ctx` object passed to every server function contains:
 
 | Field | Description |
@@ -734,11 +736,11 @@ For a spinner without fast-response flicker, subscribe to `store.pending`. It be
 
 See [client timing](docs/client-timing.md#loading-indicators) for a loading template.
 
-To show errors, subscribe to `.error`. `code` is the stable key and `message` is the source-English fallback, not a translation key: an English-only app can render `message` as the quickstart does, and an app that localizes resolves `code` plus `params` through an optional app-owned [error resolver](docs/error-metadata.md), which this and later examples import as `$lib/error-text`:
+Read the stream's `.current` value to subscribe and its `.error` store to show failures. An English-only app can render `message` as the quick start does. For localized messages, use the stable `code` and any `params`. This and later examples use an [error resolver](docs/error-metadata.md) that you save as `src/lib/error-text.js`.
 
 ```svelte
 <script>
-  import { errorText } from '$lib/error-text';
+  import { errorText } from '#lib/error-text.js';
   import { messages } from '$live/chat';
 
   const err = messages.error;
@@ -752,6 +754,10 @@ To show errors, subscribe to `.error`. `code` is the stable key and `message` is
 {#if status.current === 'reconnecting'}
   <p>Reconnecting...</p>
 {/if}
+
+{#each messages.current ?? [] as msg (msg.id)}
+  <p>{msg.text}</p>
+{/each}
 ```
 
 Defensive patterns like `(store.current ?? []).filter(...)` work correctly because `store.current` is always an array or `undefined`.
@@ -815,25 +821,25 @@ For Svelte 5, you can build a reusable boundary that handles loading and error s
 ```svelte
 <!-- src/lib/StreamView.svelte -->
 <script>
-  import { errorText } from '$lib/error-text';
+  import { errorText } from '#lib/error-text.js';
   /** @type {{ store: any, children: import('svelte').Snippet, loading?: import('svelte').Snippet, error?: import('svelte').Snippet<[any]> }} */
   let { store, children, loading, error } = $props();
 
-  let value = $derived(store.current);
-  const err = store.error;
+  const value = $derived(store.current);
+  const err = $derived(store.error.current);
 </script>
 
-{#if value === undefined}
+{#if value === undefined && !err}
   {#if loading}
     {@render loading()}
   {:else}
     <p>Loading...</p>
   {/if}
-{:else if err.current}
+{:else if err}
   {#if error}
-    {@render error(err.current)}
+    {@render error(err)}
   {:else}
-    <p>Error: {errorText(err.current)}</p>
+    <p>Error: {errorText(err)}</p>
   {/if}
 {:else}
   {@render children()}
@@ -844,9 +850,9 @@ Use it to wrap any stream:
 
 ```svelte
 <script>
-  import { errorText } from '$lib/error-text';
-  import StreamView from '$lib/StreamView.svelte';
-  import { messages, sendMessage } from '$live/chat';
+  import { errorText } from '#lib/error-text.js';
+  import StreamView from '#lib/StreamView.svelte';
+  import { messages } from '$live/chat';
 </script>
 
 <StreamView store={messages}>
@@ -871,7 +877,7 @@ With default slots, the minimal version is just:
 
 ```svelte
 <script>
-  import StreamView from '$lib/StreamView.svelte';
+  import StreamView from '#lib/StreamView.svelte';
   import { messages } from '$live/chat';
 </script>
 
@@ -972,7 +978,7 @@ cached store until all subscribers unsubscribe.
 ## Topic registry
 
 Centralize topic strings so the SQL trigger and the stream definition reference one source of truth. `defineTopics(map)` validates the map at boot and exposes `__patterns` for tooling.
-<!-- doc-code: ambient names="live" -->
+
 ```js
 // src/lib/topics.js
 import { defineTopics } from 'svelte-realtime/server';
@@ -983,12 +989,19 @@ export const TOPICS = defineTopics({
   systemNotices: 'system:notices'
 });
 
-// Stream definitions reference the registry
-live.stream((ctx, orgId) => TOPICS.audit(orgId), loadAudit, { merge: 'crud' });
-
 // Tooling reads __patterns to derive shapes
 TOPICS.__patterns;
 // => { audit: 'audit:{arg0}', security: 'security:{arg0}', systemNotices: 'system:notices' }
+```
+
+Import the registry in a live module. Here every connected client can read system notices.
+
+```js
+// src/live/notices.js
+import { live } from 'svelte-realtime/server';
+import { TOPICS } from '#lib/topics.js';
+
+export const notices = live.public(live.stream(TOPICS.systemNotices, () => []));
 ```
 
 Map values can be strings (static topics) or `(...args) => string` functions (dynamic topics). The helper validates non-empty strings and rejects reserved names (`__patterns`, `__definedTopics`). Pattern derivation calls each function with sentinel placeholders (`{arg0}`, `{arg1}`, ...) and falls back to `'<dynamic>'` if the function throws on placeholders or returns a non-string.
@@ -1878,12 +1891,12 @@ import { realtimeTransport } from 'svelte-realtime/hooks';
 export const transport = realtimeTransport();
 ```
 
-Compose with app-defined types via the optional `extras` parameter (user entries appear after defaults so they win on key conflict):
+Compose with app-defined types via the optional `extras` parameter. Your entries win on key conflicts. This example assumes your app exports a `Vector` class from `src/lib/geometry.js`.
 
 ```js
 // src/hooks.js
 import { realtimeTransport } from 'svelte-realtime/hooks';
-import { Vector } from '$lib/geometry';
+import { Vector } from '#lib/geometry.js';
 
 export const transport = realtimeTransport({
   Vector: {
@@ -2244,23 +2257,28 @@ Around a stream or a channel, `live.scoped` is a subscribe-time access check, th
 
 ### Subscribe-denial codes on stream stores
 
-When a server-side subscribe denial fires (guard rejection, access predicate, rate limit, invalid topic), the typed reason flows through the stream store's `error` slot as an `RpcError` with the canonical code:
+When a server denies a subscription, the stream store's `error` holds an `RpcError` with the denial code. This page subscribes to the audit feed for the `orgId` returned by its `load` function.
 
 ```svelte
 <script>
-  import { errorText } from '$lib/error-text';
+  import { errorText } from '#lib/error-text.js';
   import { auditFeed } from '$live/audit';
-  const err = auditFeed.error;
+
+  let { data } = $props();
+  const feed = $derived(auditFeed(data.orgId));
+  const err = $derived(feed.error.current);
 </script>
 
-{#if err.current?.code === 'UNAUTHENTICATED'}
+{#if feed.current !== undefined && !err}
+  <p>{feed.current.length} audit entries</p>
+{:else if err?.code === 'UNAUTHENTICATED'}
   <p>Please sign in to view audit history.</p>
-{:else if err.current?.code === 'FORBIDDEN'}
+{:else if err?.code === 'FORBIDDEN'}
   <p>You don't have access to this organization's audit log.</p>
-{:else if err.current?.code === 'RATE_LIMITED'}
+{:else if err?.code === 'RATE_LIMITED'}
   <p>Too many requests. Please wait a moment.</p>
-{:else if err.current}
-  <p>Audit feed unavailable: {errorText(err.current)}</p>
+{:else if err}
+  <p>Audit feed unavailable: {errorText(err)}</p>
 {/if}
 ```
 

@@ -1879,17 +1879,19 @@ export type DefinedTopics<M extends TopicMap<string | ResolvedTopicName>> = M & 
  *   systemNotices: 'system:notices'
  * });
  *
- * // Stream definition uses the same source of truth:
- * import { TOPICS } from '$lib/topics';
- * export const auditFeed = live.stream(
- *   (ctx, orgId) => TOPICS.audit(orgId),
- *   loadAudit
- * );
- *
  * // Documentation / SQL comment generation:
- * TOPICS.__patterns
+ * TOPICS.__patterns;
  * // => { audit: 'audit:{arg0}', security: 'security:{arg0}',
  * //      feed: 'feed:{arg0}:{arg1}', systemNotices: 'system:notices' }
+ * ```
+ *
+ * @example
+ * ```js
+ * // src/live/notices.js
+ * import { live } from 'svelte-realtime/server';
+ * import { TOPICS } from '#lib/topics.js';
+ *
+ * export const notices = live.public(live.stream(TOPICS.systemNotices, () => []));
  * ```
  */
 export function defineTopics<M extends TopicMap<string | ResolvedTopicName>>(map: M): DefinedTopics<M>;

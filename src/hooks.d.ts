@@ -43,7 +43,7 @@ export type TransportMap = Record<string, TransportEntry>;
  * ```js
  * // Compose with app-defined types (user entries win on key conflict):
  * import { realtimeTransport } from 'svelte-realtime/hooks';
- * import { Vector } from '$lib/geometry';
+ * import { Vector } from '#lib/geometry.js';
  *
  * export const transport = realtimeTransport({
  *   Vector: {
