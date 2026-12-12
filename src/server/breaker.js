@@ -5,7 +5,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _isQuotaRefusal } from './rate-limit.js';
-import { _isRpcDisconnect } from './rpc-admission.js';
+import { _isRpcDisconnect, _RPC_DEADLINE, _watchRpcDeadline, _unwatchRpcDeadline, rpcTick } from './rpc-admission.js';
 
 /**
  * Registered LiveError codes that indicate a caller-caused refusal rather than
@@ -30,6 +30,105 @@ function _isCallerRefusal(err) {
 	const refusal = /** @type {LiveError} */ (err);
 	const { code } = refusal;
 	return _CALLER_REFUSAL_CODES.has(code) || (code === 'RATE_LIMITED' && _isQuotaRefusal(refusal));
+}
+
+// A probeTimeout can close a probing window before the RPC deadline. A
+// later probe may already be running, so checking state at settlement alone
+// cannot distinguish them. Share one listener across the window's probes.
+const _probeWindows = new WeakMap();
+
+/** @param {any} cb */
+function _observeProbe(cb) {
+	try {
+		if (cb.state !== 'probing' || typeof cb.subscribe !== 'function') return null;
+		let window = _probeWindows.get(cb);
+		if (!window) {
+			window = { pending: 0, closed: false, stop: null };
+			window.stop = cb.subscribe((_from, to, key) => {
+				// Another probe's success leaves pending siblings accountable.
+				// Once broken, no old probe can affect the next probing window.
+				if (to !== 'broken' || key) return;
+				window.closed = true;
+				_probeWindows.delete(cb);
+				window.stop();
+			});
+			_probeWindows.set(cb, window);
+		}
+		window.pending++;
+		return window;
+	} catch { return null; } // State observation is optional for custom breakers.
+}
+
+// A signal reader may still reject with its driver's abort error this turn.
+// Admission must observe its deadline even inside a synchronous abort listener.
+/** @type {Map<object, Set<BreakerAttempt>>} */
+const _pending = new Map();
+/** @param {any} cb */
+function _flushDue(cb) {
+	if (!_pending.size) return;
+	const attempts = _pending.get(cb);
+	if (attempts) for (const attempt of attempts) attempt.expire();
+}
+
+class BreakerAttempt {
+	/** @param {{ tick: number, signalRead: boolean }} deadline @param {any} cb */
+	constructor(deadline, cb) {
+		this.deadline = deadline;
+		this.cb = cb;
+		this.probe = _observeProbe(cb);
+		this.done = false;
+		if (deadline.tick <= rpcTick) this.expire();
+		else _watchRpcDeadline(deadline.tick, this);
+	}
+
+	deferForAbort() {
+		if (!this.deadline.signalRead) return false;
+		let attempts = _pending.get(this.cb);
+		if (!attempts) _pending.set(this.cb, attempts = new Set());
+		attempts.add(this);
+		return true;
+	}
+
+	// Whichever path wins retires the attempt. A probe whose own window
+	// has already ended cannot deliver a verdict to a newer one.
+	take() {
+		if (this.done) return false;
+		this.done = true;
+		const probe = this.probe;
+		if (!probe) return true;
+		if (probe.closed) return false;
+		if (--probe.pending === 0) {
+			_probeWindows.delete(this.cb);
+			try { probe.stop(); } catch {}
+		}
+		return true;
+	}
+
+	/** @param {unknown} [err] */
+	expire(err) {
+		const attempts = _pending.get(this.cb);
+		if (attempts?.delete(this) && !attempts.size) _pending.delete(this.cb);
+		if (!this.take()) return;
+		try {
+			this.cb.failure?.(err ?? new LiveError('TIMEOUT', 'The call passed its deadline'));
+		} catch { /* A custom breaker must not interrupt the shared deadline tick. */ }
+	}
+
+	/** @param {unknown} [err] */
+	settle(err) {
+		if (this.deadline.tick <= rpcTick) {
+			this.expire(err);
+			return false;
+		}
+		_unwatchRpcDeadline(this.deadline.tick, this);
+		return this.take();
+	}
+}
+
+/** @param {any} ctx @param {any} cb */
+function _watchAttempt(ctx, cb) {
+	const deadline = ctx?.[_RPC_DEADLINE];
+	return deadline ? new BreakerAttempt(deadline, cb) : null;
 }
 
 // Seams: _copyStreamMeta (copies stream registration metadata onto a wrapper)
@@ -94,6 +193,7 @@ export const _breakerRegister = function breaker(options, fn) {
 	// Select the stable breaker API once, outside the operation hot path.
 	/** @param {Function} target */
 	const makeWrapper = (target) => usesGuard ? async function breakerWrapper(ctx, ...args) {
+		_flushDue(cb);
 		let release;
 		try { release = cb.guard(); }
 		catch (err) {
@@ -109,11 +209,14 @@ export const _breakerRegister = function breaker(options, fn) {
 			try { admittedHealthy = cb.isHealthy === true; } catch { admittedHealthy = false; }
 		}
 		openReported = false;
+		const attempt = _watchAttempt(ctx, cb);
 		try {
 			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
+			if (attempt && !attempt.settle()) return result;
 			if (cb.success) cb.success();
 			return result;
 		} catch (err) {
+			if (attempt && !attempt.settle(err)) throw err;
 			if (_isCallerRefusal(err) || _isRpcDisconnect(ctx)) {
 				if (typeof release === 'function') {
 					try { release(); } catch { /* neutral release must not mask the caller error */ }
@@ -129,13 +232,17 @@ export const _breakerRegister = function breaker(options, fn) {
 			throw err;
 		}
 	} : async function legacyBreakerWrapper(ctx, ...args) {
+		_flushDue(cb);
 		if (cb.isOpen && cb.isOpen()) return refused();
 		openReported = false;
+		const attempt = _watchAttempt(ctx, cb);
 		try {
 			const result = await (args.length === 0 ? target(ctx) : target(ctx, ...args));
+			if (attempt && !attempt.settle()) return result;
 			if (cb.success) cb.success();
 			return result;
 		} catch (err) {
+			if (attempt && !attempt.settle(err)) throw err;
 			if (cb.failure) cb.failure(err);
 			throw err;
 		}

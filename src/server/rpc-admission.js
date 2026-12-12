@@ -1,5 +1,5 @@
 // @ts-check
-import { setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { setImmediateTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { state } from './state.js';
 
@@ -194,6 +194,8 @@ const _CLOSED_COUNT = Infinity;
 const _socketConnections = new WeakMap();
 // A context can expose an existing signal without triggering lazy admission.
 export const _OPENED_RPC_SIGNAL = Symbol('svelte-realtime.openedRpcSignal');
+// Read the deadline without opening a signal or retaining the connection.
+export const _RPC_DEADLINE = Symbol('svelte-realtime.rpcDeadline');
 /** @type {WeakSet<AbortSignal>} */
 const _disconnectedCallSignals = new WeakSet();
 let _active = 0;
@@ -203,6 +205,10 @@ let _openSignals = 0;
 const _queue = [];
 /** Signal registrations by deadline tick. @type {Map<number, Set<RpcCallSignal>>} */
 const _buckets = new Map();
+/** @typedef {{ expire(): void, deferForAbort(): boolean }} DeadlineWatch */
+/** Breaker attempts share the signal clock but do not require a signal.
+ * @type {Map<number, Set<DeadlineWatch>>} */
+const _deadlineWatches = new Map();
 /** Empty deadline buckets reused within this tick. @type {Set<number>} */
 const _retiredDeadlines = new Set();
 /** The deadline clock, in ticks of RPC_DEADLINE_TICK_MS. Read it to stamp a call's arrival. */
@@ -429,6 +435,34 @@ export function _isRpcDisconnect(ctx) {
 }
 
 /**
+ * Register an observer until its protected operation settles or the tick
+ * arrives. The caller owns retirement even if an enclosing wrapper settles
+ * earlier and gives back the RPC permit.
+ * @param {number} deadline
+ * @param {DeadlineWatch} watch
+ */
+export function _watchRpcDeadline(deadline, watch) {
+	let bucket = _deadlineWatches.get(deadline);
+	if (!bucket) {
+		bucket = new Set();
+		_deadlineWatches.set(deadline, bucket);
+	}
+	bucket.add(watch);
+	if (_ticker === null) _startTicker();
+}
+
+/** @param {number} deadline @param {DeadlineWatch} watch */
+export function _unwatchRpcDeadline(deadline, watch) {
+	const bucket = _deadlineWatches.get(deadline);
+	if (bucket && bucket.delete(watch) && !bucket.size) _retiredDeadlines.add(deadline);
+}
+
+/** @param {Set<DeadlineWatch>} watches */
+function _expireWatches(watches) {
+	for (const watch of watches) watch.expire();
+}
+
+/**
  * A handler read `ctx.abortSignal` for the first time: create its
  * controller and register it for its deadline and its connection's close.
  * @param {RpcConn} conn
@@ -538,9 +572,22 @@ function _onTick() {
 	const tick = ++rpcTick;
 	for (const deadline of _retiredDeadlines) {
 		if (_buckets.get(deadline)?.size === 0) _buckets.delete(deadline);
+		if (_deadlineWatches.get(deadline)?.size === 0) _deadlineWatches.delete(deadline);
 	}
 	_retiredDeadlines.clear();
 	const bucket = _buckets.get(tick);
+	const watches = _deadlineWatches.get(tick);
+	if (watches) {
+		_deadlineWatches.delete(tick);
+		// Record deadlines before abort listeners can admit more calls.
+		// Only signal readers need a turn to supply a driver's abort error.
+		for (const watch of watches) {
+			if (bucket && watch.deferForAbort()) continue;
+			watches.delete(watch);
+			watch.expire();
+		}
+		if (watches.size) setImmediateTimer(_expireWatches, watches);
+	}
 	if (bucket !== undefined) {
 		_buckets.delete(tick);
 		for (const call of bucket) {
@@ -555,7 +602,7 @@ function _onTick() {
 		if (entry.deadline <= tick) _dropQueued(i, _EXPIRED[_blocked(entry.conn, entry.route) || entry.scope]);
 		else deadlines = true;
 	}
-	if (_buckets.size === 0 && !deadlines && _active === 0) {
+	if (_buckets.size === 0 && _deadlineWatches.size === 0 && !deadlines && _active === 0) {
 		clearIntervalTimer(_ticker);
 		_ticker = null;
 	}
@@ -634,6 +681,7 @@ export function _resetRpcAdmission() {
 	_active = 0;
 	_openSignals = 0;
 	_buckets.clear();
+	_deadlineWatches.clear();
 	_retiredDeadlines.clear();
 	_shown.clear();
 	if (_ticker !== null) clearIntervalTimer(_ticker);

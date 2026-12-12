@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
+import { createCircuitBreaker } from 'svelte-adapter-uws-extensions/breaker';
 
 /** A full collection, so heap readings compare what is still reachable. */
 function gc() {
@@ -302,6 +303,147 @@ describe('option validation', () => {
 });
 
 describe('deadline and abort signal', () => {
+	it.each(['guard', 'isOpen'])('counts mixed signal deadlines before another %s admission', async (method) => {
+		fakeTime();
+		const failure = vi.fn();
+		const cb = { failure, [method]() {
+			const broken = failure.mock.calls.length === 2;
+			if (method === 'isOpen') return broken;
+			if (broken) throw Object.assign(new Error(), { name: 'CircuitBrokenError' });
+		} };
+		let finish;
+		const gate = new Promise(resolve => { finish = resolve; });
+		const run = vi.fn(() => gate);
+		const options = { breaker: cb, fallback: 'cached' };
+		const enter = api.live.breaker(options, run);
+		let duringAbort, failuresAtAbort;
+		api.__register('deadline/without', api.live.breaker(options, api.live(run, { timeout: 250 })));
+		api.__register('deadline/with', api.live.breaker(options, api.live(ctx => {
+			ctx.abortSignal.addEventListener('abort', () => {
+				failuresAtAbort = failure.mock.calls.length;
+				duringAbort = enter({});
+			});
+			return gate;
+		}, { timeout: 250 })));
+		const ws = mockWs({ id: 'a' }), platform = mockPlatform();
+		for (const name of ['with', 'without']) api.handleRpc(ws, text('deadline/' + name, name), platform);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(failuresAtAbort).toBe(1);
+		expect(run).toHaveBeenCalledOnce();
+		expect(await duringAbort).toBe('cached');
+		expect(failure).toHaveBeenCalledTimes(2);
+		finish('late');
+		await vi.advanceTimersByTimeAsync(250);
+		expect(failure).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['reject', 'expire', 'outlive the window'])('handles a second probe that can %s after its sibling succeeded', async (outcome) => {
+		fakeTime();
+		const cb = createCircuitBreaker({ failureThreshold: 1, resetTimeout: 100, probeConcurrency: 2 });
+		try {
+			cb.failure();
+			await vi.advanceTimersByTimeAsync(100);
+			const pending = [];
+			const operation = api.live(() => new Promise((resolve, reject) => pending.push({ resolve, reject })), { timeout: 250 });
+			api.__register('deadline/probes', api.live.breaker({ breaker: cb }, operation));
+			const ws = mockWs({ id: 'a' }), platform = mockPlatform();
+			for (const id of ['one', 'two']) api.handleRpc(ws, text('deadline/probes', id), platform);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(pending).toHaveLength(2);
+			pending[0].resolve('first');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(cb.state).toBe('healthy');
+			if (outcome === 'reject') pending[1].reject(new Error('dependency'));
+			if (outcome === 'outlive the window') cb.failure(new Error('another call'));
+			await vi.advanceTimersByTimeAsync(outcome === 'expire' ? 500 : 0);
+			expect(cb.state).toBe('broken');
+			expect(cb.failures).toBe(1);
+			await vi.advanceTimersByTimeAsync(100);
+			pending[1].resolve('late');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(cb.state).toBe('probing');
+		} finally { cb.destroy(); }
+	});
+
+	it.each(['guard', 'isOpen'])('counts stalled %s calls at the shared deadline without opening signals or adding timers', async (method) => {
+		fakeTime();
+		const cb = { [method]: () => false, failure: vi.fn(), success: vi.fn() };
+		let finish;
+		const gate = new Promise(resolve => { finish = resolve; });
+		api.__register('deadline/breaker', api.live.breaker({ breaker: cb }, api.live(() => gate, { timeout: 250 })));
+		const ws = mockWs({ id: 'a' }), platform = mockPlatform();
+		api.handleRpc(ws, text('deadline/breaker', '0'), platform);
+		await vi.advanceTimersByTimeAsync(0);
+		const timers = vi.getTimerCount();
+		for (let i = 1; i < 10; i++) api.handleRpc(ws, text('deadline/breaker', String(i)), platform);
+		await vi.advanceTimersByTimeAsync(499);
+		expect(vi.getTimerCount()).toBe(timers);
+		expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 10, openSignals: 0, scheduledSignals: 0 });
+		expect(cb.failure).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(cb.failure).toHaveBeenCalledTimes(10);
+		expect(cb.failure).toHaveBeenCalledWith(expect.objectContaining({ code: 'TIMEOUT' }));
+		finish('late');
+		await vi.advanceTimersByTimeAsync(250);
+		expect(cb.success).not.toHaveBeenCalled();
+		expect(cb.failure).toHaveBeenCalledTimes(10);
+		expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 0, ticking: false });
+	});
+
+	it('retires early settlements, ignores timeout zero and counts stalled signal readers under a lock', async () => {
+		fakeTime();
+		api.configureRpc({ timeout: 0 });
+		const cb = { guard() {}, failure: vi.fn(), success: vi.fn() };
+		let finish;
+		const gate = new Promise(resolve => { finish = resolve; });
+		const wrap = (timeout, fn) => api.live.breaker({ breaker: cb }, api.live(fn, { timeout }));
+		api.__register('deadline/fast', wrap(60000, () => 1));
+		api.__register('deadline/disabled', wrap(undefined, () => gate));
+		const locked = wrap(250, ctx => { void ctx.abortSignal; return gate; });
+		api.__register('deadline/locked', api.live.lock({ key: 'lock', maxExecutionMs: 60000 }, locked));
+		const ws = mockWs({ id: 'a' }), platform = mockPlatform();
+		for (const name of ['fast', 'disabled', 'locked']) api.handleRpc(ws, text('deadline/' + name, name), platform);
+		await vi.advanceTimersByTimeAsync(499);
+		expect(cb.success).toHaveBeenCalledOnce();
+		expect(cb.failure).not.toHaveBeenCalled();
+		expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 2, openSignals: 1 });
+		await vi.advanceTimersByTimeAsync(2);
+		expect(cb.failure).toHaveBeenCalledOnce();
+		expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 2, openSignals: 0 });
+		finish(1);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(cb.success).toHaveBeenCalledTimes(2);
+		expect(cb.failure).toHaveBeenCalledOnce();
+		expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 0, ticking: false });
+	});
+
+	it.each([50, 700])('a probe with probeTimeout %i and an RPC deadline fails only once across probe windows', async (probeTimeout) => {
+		fakeTime();
+		const transitions = [];
+		const cb = createCircuitBreaker({
+			failureThreshold: 1, resetTimeout: 100, probeTimeout,
+			onStateChange: (_, to) => transitions.push(to)
+		});
+		try {
+			cb.failure();
+			await vi.advanceTimersByTimeAsync(100);
+			const failure = vi.spyOn(cb, 'failure');
+			const success = vi.spyOn(cb, 'success');
+			let finish;
+			const operation = api.live(() => new Promise(resolve => { finish = resolve; }), { timeout: 250 });
+			api.__register('deadline/probe', api.live.breaker({ breaker: cb }, operation));
+			api.handleRpc(mockWs({ id: 'a' }), text('deadline/probe', 'p'), mockPlatform());
+			await vi.advanceTimersByTimeAsync(501);
+			expect(failure).toHaveBeenCalledTimes(probeTimeout < 500 ? 0 : 1);
+			await vi.advanceTimersByTimeAsync(300);
+			expect(cb.state).toBe('probing');
+			finish('late');
+			await vi.advanceTimersByTimeAsync(1);
+			expect(success).not.toHaveBeenCalled();
+			expect(transitions).toEqual(['broken', 'probing', 'broken', 'probing']);
+		} finally { cb.destroy(); }
+	});
+
 	it('fires ctx.abortSignal at the route timeout and keeps the permit until the handler settles', async () => {
 		fakeTime();
 		let seen;

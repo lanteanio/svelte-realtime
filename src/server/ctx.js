@@ -9,7 +9,7 @@ import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScope
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
-import { NEVER_ABORTED, _OPENED_RPC_SIGNAL, _openCallSignal } from './rpc-admission.js';
+import { NEVER_ABORTED, _OPENED_RPC_SIGNAL, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
@@ -964,6 +964,8 @@ export class LiveCallContext {
 	#conn = null;
 	/** The call's deadline tick, -1 for none. */
 	#deadline = -1;
+	/** Shared by nested breaker attempts without retaining this context. */
+	#deadlineWatch = null;
 	/** The signal once read or set, else null. */
 	#signal = null;
 	/** @type {import('./rpc-admission.js').RpcCallSignal | null} */
@@ -1057,6 +1059,11 @@ export class LiveCallContext {
 		return this.#signal;
 	}
 
+	get [_RPC_DEADLINE]() {
+		if (this.#conn === null || this.#deadline < 0) return null;
+		return this.#deadlineWatch ??= { tick: this.#deadline, signalRead: this.#callSignal !== null };
+	}
+
 	/**
 	 * Fires at a wire call's deadline or when its connection closes. Work
 	 * outside a wire call, and a call that already settled, get a signal that
@@ -1066,6 +1073,7 @@ export class LiveCallContext {
 		if (this.#signal !== null) return this.#signal;
 		if (this.#conn === null) return NEVER_ABORTED;
 		this.#callSignal ??= _openCallSignal(this.#conn, this.#deadline);
+		if (this.#deadlineWatch) this.#deadlineWatch.signalRead = true;
 		return (this.#signal = this.#callSignal.ctrl.signal);
 	}
 

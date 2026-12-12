@@ -3,7 +3,7 @@ import { now as runtimeNow, monotonicNow, setTimer, clearTimer } from '../shared
 import { assert } from '../shared/assert.js';
 import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
-import { _OPENED_RPC_SIGNAL } from './rpc-admission.js';
+import { _OPENED_RPC_SIGNAL, _RPC_DEADLINE } from './rpc-admission.js';
 import { _assertRpcWrapperTarget } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
@@ -672,6 +672,7 @@ function _withLockDeadline(lock, key, fn, ctx, args, opts, maxExecutionMs) {
 			const locked = { ...ctx, lockSignal: signal };
 			Object.defineProperties(locked, {
 				abortSignal: { get: () => ctx.abortSignal, enumerable: true, configurable: true },
+				[_RPC_DEADLINE]: { get: () => ctx[_RPC_DEADLINE] },
 				[_OPENED_RPC_SIGNAL]: { get: () => ctx[_OPENED_RPC_SIGNAL] }
 			});
 			try { return await fn(locked, ...args); }

@@ -7,6 +7,7 @@
 // inner limiter so calls rejected above it stay bounded while admitted calls
 // are charged once. Driven through the adapter's real test server.
 
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
@@ -46,22 +47,36 @@ async function start(modules, identities = []) {
 
 async function connect() {
 	const ws = new WebSocket(server.wsUrl);
-	const client = { ws, replies: new Map() };
+	const client = { ws, replies: new Map(), pending: new Map() };
 	ws.addEventListener('message', (event) => {
 		const frame = JSON.parse(String(event.data));
-		if (frame.topic === '__rpc') client.replies.set(frame.event, frame.data);
+		if (frame.topic !== '__rpc') return;
+		const reply = client.pending.get(frame.event);
+		if (reply) reply(frame.data);
+		else client.replies.set(frame.event, frame.data);
 	});
 	sockets.push(ws);
-	await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.OPEN));
+	await once(ws, 'open', { signal: AbortSignal.timeout(1000) });
 	return client;
 }
 
 /** @param {any} client @param {string} rpc @param {Record<string, any>} [extra] */
 async function request(client, rpc, extra = {}) {
 	const id = 'r' + nextId++;
-	client.ws.send(JSON.stringify({ rpc, id, args: [], ...extra }));
-	await vi.waitFor(() => expect(client.replies.has(id)).toBe(true));
-	return client.replies.get(id);
+	let timer, closed;
+	try {
+		return await new Promise((resolve, reject) => {
+			closed = () => reject(new Error('Socket closed before reply to ' + rpc));
+			client.ws.addEventListener('close', closed);
+			timer = setTimeout(() => reject(new Error('No reply to ' + rpc + ' (' + id + ')')), 1000);
+			client.pending.set(id, resolve);
+			client.ws.send(JSON.stringify({ rpc, id, args: [], ...extra }));
+		});
+	} finally {
+		clearTimeout(timer);
+		client.ws.removeEventListener('close', closed);
+		client.pending.delete(id);
+	}
 }
 
 describe('live.breaker as a link in a wrapper chain', () => {
@@ -307,6 +322,46 @@ describe('live.breaker caller-refusal isolation over the real adapter', () => {
 			expect(cb.state).toBe('healthy');
 			expect(await request(await connect(), 'items/wait')).toMatchObject({ ok: true, data: 'available' });
 		} finally { cb.destroy(); }
+	});
+
+	it('opens on five stalled wire calls without a signal read and ignores both kinds of late settlement', async () => {
+		const cb = createCircuitBreaker({ failureThreshold: 5, resetTimeout: 60000 });
+		const failure = vi.spyOn(cb, 'failure');
+		const success = vi.spyOn(cb, 'success');
+		const pending = [];
+		const stalled = () => new Promise((resolve, reject) => pending.push({ resolve, reject }));
+		try {
+			await start({
+				'items/stalled': api.live.breaker({ breaker: cb, fallback: 'cached' }, api.live(stalled, { timeout: 250 }))
+			});
+			const client = await connect();
+			for (let i = 0; i < 5; i++) {
+				client.ws.send(JSON.stringify({ rpc: 'items/stalled', id: 'hang-' + i, args: [] }));
+			}
+			await vi.waitFor(() => expect(pending).toHaveLength(5));
+			expect(admission._rpcAdmissionSnapshot()).toMatchObject({ active: 5, openSignals: 0, scheduledSignals: 0 });
+			await vi.waitFor(() => expect(cb.state).toBe('broken'), { timeout: 3000 });
+			expect(failure).toHaveBeenCalledTimes(5);
+			for (const [err] of failure.mock.calls) expect(err).toMatchObject({ code: 'TIMEOUT' });
+			expect(client.replies.size).toBe(0);
+			expect(await request(client, 'items/stalled')).toMatchObject({ ok: true, data: 'cached' });
+			expect(pending).toHaveLength(5);
+			expect(admission._rpcAdmissionSnapshot().active).toBe(5);
+
+			// A stale verdict would now either add a failure or erase the next one.
+			cb.reset();
+			cb.failure(new Error('new failure'));
+			failure.mockClear();
+			pending[0].reject(new Error('late'));
+			for (const call of pending.slice(1)) call.resolve('late');
+			await vi.waitFor(() => expect(admission._rpcAdmissionSnapshot().active).toBe(0));
+			expect(success).not.toHaveBeenCalled();
+			expect(failure).not.toHaveBeenCalled();
+			expect(cb.failures).toBe(1);
+		} finally {
+			for (const call of pending) call.resolve();
+			cb.destroy();
+		}
 	});
 
 	it('records a Node timer abort when the running call reaches its deadline', async () => {

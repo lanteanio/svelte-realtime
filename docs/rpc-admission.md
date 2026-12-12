@@ -93,6 +93,8 @@ It never fires after the call settled, so a listener added for a rollback or a c
 
 The deadline does not answer the call by itself, and a handler's place goes back only when the handler settles, never when the signal fires. A handler that ignores its signal keeps holding its own place, so it bounds itself; it never holds anyone else's.
 
+If a dependency inside `live.breaker` is still running at the deadline, the breaker records one failure on the deadline tick. A late success or error leaves the verdict unchanged. A probe that already expired under the breaker's own `probeTimeout` gets no second verdict. This protection works without reading `ctx.abortSignal`. Use a driver timeout or pass the signal to the dependency so that stalled work can also release its place. With `timeout: 0` only the breaker's own probe timeout can expire a probe.
+
 The signal's controller is created when the handler first reads `ctx.abortSignal`, so a handler that never reads it allocates nothing for it. A handler that first reads it after its deadline or its connection's close gets a signal that has already fired. Deadlines are checked on a 250 ms tick that runs only while calls run, wait or hold a deadline.
 
 Work that is not a wire call gets a `ctx.abortSignal` that never fires, so code can pass it unconditionally. A loader that runs again for `invalidateOn` or `staleAfterMs` gets such a signal too, since the subscribe's deadline does not bound it.
