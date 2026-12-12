@@ -67,7 +67,9 @@ async function exercise({ label, workMs, drainMs, completes }) {
 			const output = logs(name);
 			if (docker('inspect', '--format', '{{.State.Running}}', name) !== 'true') throw new Error('Production server exited during startup:\n' + output);
 			return output.includes('lifecycle:init');
-		}, 'the built realtime init hook');
+		// Docker Desktop reads the cold build and dependencies across two
+		// Windows bind mounts. Keep this allowance separate from drain timing.
+		}, 'the built realtime init hook', process.platform === 'win32' ? 90_000 : 15_000);
 		const endpoint = dockerServiceUrl('ws', port, '/ws', serviceHost);
 		console.log('Production lifecycle Docker service endpoint: ' + endpoint);
 		socket = new WebSocket(endpoint, { handshakeTimeout: 5000 });
