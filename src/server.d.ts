@@ -3760,7 +3760,7 @@ export interface RoomConfig {
 	merge?: StreamOptions['merge'];
 	/** Key field for the data stream. @default 'id' */
 	key?: string;
-	/** Number of room-identifying args the topic function expects (excluding ctx). Required when topic uses rest params and actions are defined. @default topicFn.length - 1 */
+	/** Room argument count, excluding ctx and action payloads. Required whenever actions is supplied. Use zero for a fixed room. */
 	topicArgs?: number;
 	/**
 	 * Record a bounded history of app-captured state snapshots (one per
@@ -3930,7 +3930,7 @@ export interface MultiplayerConfig {
 	merge?: StreamOptions['merge'];
 	/** Key field for the data stream. @default 'id' */
 	key?: string;
-	/** Number of room-identifying args the topic function expects (excluding ctx). */
+	/** Room argument count, excluding ctx and action payloads. Required whenever actions is supplied. Use zero for a fixed room. */
 	topicArgs?: number;
 	/**
 	 * Record a bounded history of app-captured state snapshots (one per

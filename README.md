@@ -3578,9 +3578,9 @@ Bundle data, presence, cursors, and scoped actions into a single declaration. In
 ```js
 // src/live/collab.js
 import { live } from 'svelte-realtime/server';
-
 export const board = live.room({
   topic: (ctx, boardId) => 'board:' + boardId,
+  topicArgs: 1,
   init: async (ctx, boardId) => db.cards.forBoard(boardId),
   presence: (ctx) => ({ name: ctx.user.name, avatar: ctx.user.avatar }),
   cursors: true,
@@ -3597,7 +3597,7 @@ export const board = live.room({
 });
 ```
 
-Room actions may not be named `data`, `presence`, `cursors`, `owner` or `rooms`, whether or not the corresponding surface is enabled. `live.room()` throws at declaration for these names; rename a conflicting action.
+Whenever a room or multiplayer declaration includes `actions`, set `topicArgs` to the number of room arguments, excluding `ctx` and action payloads. Here only `boardId` identifies the room, so the count is one. Use zero for a fixed room. Room actions may not be named `data`, `presence`, `cursors`, `owner` or `rooms`, whether or not the corresponding surface is enabled. `live.room()` throws at declaration for these names; rename a conflicting action.
 
 On the client, the room export becomes an object with sub-streams and actions. Room actions receive the same leading arguments as the topic function (boardId in this case), followed by any action-specific arguments:
 

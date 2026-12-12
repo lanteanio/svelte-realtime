@@ -1711,7 +1711,7 @@
 		},
 		{
 			"document": "README.md",
-			"fingerprint": "dde457513d110a6017ea29e8ff31824be7629f9bbdf0daed365cc5b2d3eb2909",
+			"fingerprint": "280ce173fd85fa0ebe23444b60ce36c5f4fc0ddf0d19cfdc819a412dc40c45f8",
 			"occurrence": 1,
 			"language": "js",
 			"section": "Rooms",
