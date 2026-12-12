@@ -1,12 +1,12 @@
 // @ts-check
-import { UNSEQUENCED } from './publish-helpers.js';
+import { UNSEQUENCED, _platformPublish } from './publish-helpers.js';
 import { live } from '../server.js';
 import { _runGuard } from './dispatch.js';
 import { _assertMergeStrategy } from './stream-declaration.js';
-import { _getIdentityKey } from './identity.js';
+import { _getSurfaceIdentityKey } from './identity.js';
 import { _clusterPresenceMerge, _trackCursorPublisher } from './presence.js';
 import { _presenceRef } from './state.js';
-import { _assertLogicalTenantTopic, _tenantTopic } from './tenant.js';
+import { _validateScope, _resolveSurfaceTopic } from './tenant.js';
 import { _IS_DEV } from './env.js';
 import { randomU32 } from '../shared/runtime.js';
 import { safeAssign } from '../shared/safe-assign.js';
@@ -155,6 +155,8 @@ export const _multiplayerRegister = function multiplayer(config) {
 			`[svelte-realtime] live.multiplayer() requires a topic function (ctx, ...args) => string\n  See: https://svti.me/multiplayer`
 		);
 	}
+	const scope = _validateScope(config.scope);
+	const isShared = scope === 'shared';
 
 	// A presence field (typing / locks / selections) is stamped on a roster
 	// entry, and a roster entry only exists once presence has been set. Without
@@ -206,7 +208,8 @@ export const _multiplayerRegister = function multiplayer(config) {
 		owner: config.owner,
 		ownerOnly: config.ownerOnly,
 		onOwnerChange: config.onOwnerChange,
-		alarm: config.alarm
+		alarm: config.alarm,
+		scope
 	});
 
 	/** @type {any} */ (roomExport).__isMultiplayer = true;
@@ -238,16 +241,26 @@ export const _multiplayerRegister = function multiplayer(config) {
 		? config.topicArgs
 		: Math.max(0, topicFn.length - 1);
 
+	const _emitSubtopic = (ctx, topic, wireTopic, suffix, event, frame) => {
+		if (!isShared) return ctx.publish(topic + suffix, event, frame, UNSEQUENCED);
+		const wireSubtopic = wireTopic + suffix;
+		if (ctx._publishWire) return ctx._publishWire(wireSubtopic, event, frame, UNSEQUENCED);
+		const sharedPub = ctx.shared && typeof ctx.shared.publish === 'function' ? ctx.shared.publish : null;
+		if (sharedPub) return sharedPub.call(ctx.shared, topic + suffix, event, frame, UNSEQUENCED);
+		if (ctx.platform && typeof ctx.platform.publish === 'function') return _platformPublish(ctx.platform, wireSubtopic, event, frame, UNSEQUENCED);
+		return ctx.publish(wireSubtopic, event, frame, UNSEQUENCED);
+	};
+
 	/**
 	 * @param {any} ctx
 	 * @param {string} topic the room's topic
+	 * @param {string} wireTopic the room's wire topic
 	 * @param {string} key the caller's identity key
 	 * @param {any[]} args
 	 * @param {Record<string, any>} extra
 	 */
-	const _publishCursor = (ctx, topic, key, args, extra) => {
+	const _publishCursor = (ctx, topic, wireTopic, key, args, extra) => {
 		const payload = args.slice(_cursorArgCount);
-		const cursorTopic = topic + ':cursors';
 		const frame = { key, ...extra };
 		const cur = payload[0];
 		if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
@@ -261,7 +274,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 		// Without the token an out-of-order sample lands as the newest and the
 		// peer's cursor sits on a mid-gesture point until the next move.
 		_stampOrder(frame, ctx);
-		ctx.publish(cursorTopic, 'update', frame, UNSEQUENCED);
+		_emitSubtopic(ctx, topic, wireTopic, ':cursors', 'update', frame);
 	};
 
 	// A cursor sample, a field update or a reaction is published under the
@@ -291,29 +304,29 @@ export const _multiplayerRegister = function multiplayer(config) {
 		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 		const tenantId = ctx.tenantId ?? null;
-		_assertLogicalTenantTopic(tenantId, topic);
-		const key = _getIdentityKey(ctx);
+		const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
 		if (_isMember === null && config.cursors) {
-			const tracked = _trackCursorPublisher(ctx, _tenantTopic(tenantId, topic), key);
+			const tracked = _trackCursorPublisher(ctx, wireTopic, key);
 			if (tracked !== true && !(await tracked)) return;
 		}
-		_publishCursor(ctx, topic, key, args, {});
+		_publishCursor(ctx, topic, wireTopic, key, args, {});
 	});
 	/** @type {any} */ (roomExport).__cursorReportViewport = live.volatile(async (ctx, ...args) => {
 		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 		const tenantId = ctx.tenantId ?? null;
-		_assertLogicalTenantTopic(tenantId, topic);
-		const key = _getIdentityKey(ctx);
+		const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
 		if (_isMember === null && config.cursors) {
-			const tracked = _trackCursorPublisher(ctx, _tenantTopic(tenantId, topic), key);
+			const tracked = _trackCursorPublisher(ctx, wireTopic, key);
 			if (tracked !== true && !(await tracked)) return;
 		}
-		_publishCursor(ctx, topic, key, args, { viewport: true });
+		_publishCursor(ctx, topic, wireTopic, key, args, { viewport: true });
 	});
 
 	// Presence-field send path. The typing / selection / lock surfaces are
@@ -333,14 +346,14 @@ export const _multiplayerRegister = function multiplayer(config) {
 	/**
 	 * @param {any} ctx
 	 * @param {string} topic the room's topic
+	 * @param {string} wireTopic the room's wire topic
 	 * @param {string} key the caller's identity key
 	 * @param {any[]} args
 	 * @param {Set<string> | null} withheld selection / lock fields the roster
 	 *   refused; they are not sent either (see `__presenceUpdate`)
 	 */
-	const _publishPresenceField = (ctx, topic, key, args, withheld) => {
+	const _publishPresenceField = (ctx, topic, wireTopic, key, args, withheld) => {
 		const delta = args[_cursorArgCount];
-		const presenceTopic = topic + ':presence';
 		const frame = { key };
 		if (delta && typeof delta === 'object' && !Array.isArray(delta)) {
 			safeAssign(frame, delta);
@@ -361,15 +374,15 @@ export const _multiplayerRegister = function multiplayer(config) {
 		// cursor frames, with a stale flag (typing, a lock) as the visible
 		// damage.
 		_stampOrder(frame, ctx);
-		ctx.publish(presenceTopic, 'update', frame, UNSEQUENCED);
+		_emitSubtopic(ctx, topic, wireTopic, ':presence', 'update', frame);
 	};
 
 	/** @type {any} */ (roomExport).__presenceUpdate = live.volatile(async (ctx, ...args) => {
 		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
 		const tenantId = ctx.tenantId;
-		_assertLogicalTenantTopic(tenantId, topic);
-		const key = _getIdentityKey(ctx);
+		const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
 		// Decide once per field what the roster keeps. selection (when selections
@@ -443,7 +456,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 		if (persist) {
 			// The roster uses the data stream's wire topic. Ephemeral fields
 			// never need that key.
-			const dataTopic = _tenantTopic(tenantId, topic);
+			const dataTopic = wireTopic;
 			const refKey = dataTopic + '\0' + key;
 			const member = _presenceRef.get(refKey);
 			if (!member || member.gone) return;
@@ -459,7 +472,7 @@ export const _multiplayerRegister = function multiplayer(config) {
 				}
 			}
 		}
-		_publishPresenceField(ctx, topic, key, args, withheld);
+		_publishPresenceField(ctx, topic, wireTopic, key, args, withheld);
 	});
 
 	// Reactions are ephemeral events, not roster fields: a reaction is a one-off
@@ -470,12 +483,12 @@ export const _multiplayerRegister = function multiplayer(config) {
 	/**
 	 * @param {any} ctx
 	 * @param {string} topic the room's topic
+	 * @param {string} wireTopic the room's wire topic
 	 * @param {string} key the caller's identity key
 	 * @param {any[]} args
 	 */
-	const _publishReaction = (ctx, topic, key, args) => {
+	const _publishReaction = (ctx, topic, wireTopic, key, args) => {
 		const payload = args.slice(_cursorArgCount);
-		const reactionTopic = topic + ':reactions';
 		const frame = { key, token: payload[0] };
 		const at = payload[1];
 		if (at && typeof at === 'object' && !Array.isArray(at)) {
@@ -483,17 +496,17 @@ export const _multiplayerRegister = function multiplayer(config) {
 		}
 		// The point is the caller's, and so is the reaction (see the cursor path).
 		frame.key = key;
-		ctx.publish(reactionTopic, 'reaction', frame, UNSEQUENCED);
+		_emitSubtopic(ctx, topic, wireTopic, ':reactions', 'reaction', frame);
 	};
 
 	/** @type {any} */ (roomExport).__reactionEmit = live.volatile(async (ctx, ...args) => {
 		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
 		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		_assertLogicalTenantTopic(ctx.tenantId, topic);
-		const key = _getIdentityKey(ctx);
+		const wireTopic = _resolveSurfaceTopic(scope, ctx.tenantId, topic);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		const ok = _mayPublish(ctx, topic, key);
 		if (ok !== true && !(await ok)) return;
-		_publishReaction(ctx, topic, key, args);
+		_publishReaction(ctx, topic, wireTopic, key, args);
 	});
 
 	// Reactions sub-stream: a bounded append-only ring (merge 'latest') on the
@@ -507,8 +520,9 @@ export const _multiplayerRegister = function multiplayer(config) {
 				if (/** @type {any} */ (ctx)._roomGuardRan !== true && _cursorGuard) await _runGuard(_cursorGuard, ctx, args);
 				return [];
 			},
-			{ merge: 'latest' }
+			{ merge: 'latest', scope }
 		);
+		/** @type {any} */ (reactionStream).__roomSelf = true;
 		// The guard has to run before the wire subscribe, like every other
 		// sub-stream: a loader-only guard leaves a denied joiner subscribed to
 		// the reactions topic (and told its resolved name) for as long as the

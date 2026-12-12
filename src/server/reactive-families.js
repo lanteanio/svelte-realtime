@@ -11,16 +11,19 @@ import { _declareReplayTopic } from './replay-routing.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _assertMergeStrategy, _assertStreamLoaderTransport } from './stream-declaration.js';
 import { _validateLaneLimit, _validateLaneTimeout, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
+import { _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_NS } from './tenant.js';
+import { LiveError } from './live-error.js';
 
 // Seam: the flag cell/watcher, window-spec validator, and scoped-loader
 // helpers stay in server.js (shared with live.stream and live.room); the
 // reactive families reach them through this, set at init (mirrors installSmooth).
-let _flagCell, _installFlagWatcher, _validateWindowSpec;
+let _flagCell, _installFlagWatcher, _validateWindowSpec, _publishSharedTopic;
 let _leadingScopedLoaderChecks, _scopedStreamFilter, _copyLoaderGate, _hasNestedStream, _nestedStreamError;
 export function installReactiveFamilies(seams) {
 	_flagCell = seams.flagCell;
 	_installFlagWatcher = seams.installFlagWatcher;
 	_validateWindowSpec = seams.validateWindowSpec;
+	_publishSharedTopic = seams.publishShared;
 	_leadingScopedLoaderChecks = seams.leadingScopedLoaderChecks;
 	_scopedStreamFilter = seams.scopedStreamFilter;
 	_copyLoaderGate = seams.copyLoaderGate;
@@ -90,6 +93,8 @@ let _derivedIdCounter = 0;
  * ```
  */
 export const _flagRegister = function flag(topic, initialValue, options) {
+	const scope = _validateScope(options?.scope);
+	const isShared = scope === 'shared';
 	if (typeof topic !== 'string' || topic.length === 0) {
 		throw new Error('[svelte-realtime] live.flag topic must be a non-empty string');
 	}
@@ -99,13 +104,17 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	if (topic.startsWith('@t/')) {
 		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
 	}
+	if (topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new Error(`[svelte-realtime] live.flag topic '${topic}' uses reserved shared prefix '@s/' - pass the logical topic with { scope: 'shared' }\n  See: https://svti.me/streams`);
+	}
+	const wireTopic = isShared ? _sharedTopic(topic) : topic;
 	// The flag's value lives in a per-topic cell shared with the eager
 	// registry-load watcher (installed by `__registerFlag`). Binding to the
 	// cell instead of a private closure variable decouples the value from this
 	// module's import: a `set` that arrives before the module is first imported
 	// is captured into the cell by the eager watcher, so the first `.get()`
 	// after import reads the cluster-latest value rather than a stale init.
-	const cell = _flagCell(topic, initialValue);
+	const cell = _flagCell(wireTopic, initialValue);
 	const initFn = async function flagInit() { return cell.value; };
 	// Replay is ON by default with a single-entry buffer so the flag's
 	// topic is replay-eligible at declaration: `.set() -> publish() ->
@@ -115,14 +124,15 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	// custom `replay` object to override the buffer size, or `replay: false`
 	// to opt out (single-process apps lose nothing - the cached value is
 	// authoritative in one process).
-	const streamOpts = { merge: 'set' };
+	/** @type {any} */
+	const streamOpts = isShared ? { merge: 'set', scope: 'shared' } : { merge: 'set' };
 	let implicitReplay = false;
 	if (options && options.replay === false) {
 		// opt out: leave replay unset
 	} else if (options && options.replay) {
-		/** @type {any} */ (streamOpts).replay = options.replay;
+		streamOpts.replay = options.replay;
 	} else {
-		/** @type {any} */ (streamOpts).replay = { size: 1 };
+		streamOpts.replay = { size: 1 };
 		implicitReplay = true;
 	}
 	const stream = live.stream(topic, initFn, streamOpts);
@@ -135,7 +145,7 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	// re-registration only adds the implicit marker. A flag with an EXPLICIT
 	// `replay` is a real opt-in and stays un-marked, so it still warns.
 	if (implicitReplay) {
-		_declareReplayTopic(topic, true);
+		_declareReplayTopic(wireTopic, true);
 		/** @type {any} */ (stream).__implicitReplay = true;
 	}
 	/**
@@ -161,7 +171,7 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 		const replay = platform && /** @type {any} */ (platform).replay;
 		if (replay && typeof replay.since === 'function') {
 			try {
-				const buffered = await replay.since(topic, 0);
+				const buffered = await replay.since(wireTopic, 0);
 				if (Array.isArray(buffered) && buffered.length > 0) {
 					const last = buffered[buffered.length - 1];
 					if (last && 'data' in last) return last.data;
@@ -173,14 +183,16 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	/** Publish a new flag value to every subscriber. */
 	/** @type {any} */ (stream).set = function set(value) {
 		cell.value = value;
-		return publish(topic, 'set', value, UNSEQUENCED);
+		return isShared
+			? _publishSharedTopic(topic, 'set', value, UNSEQUENCED)
+			: publish(topic, 'set', value, UNSEQUENCED);
 	};
 	// Ensure the per-topic refresh watcher is installed. This is idempotent
 	// with the eager `__registerFlag` install the registry module emits, and
 	// covers the cases where a flag module is imported without a generated
 	// registry (the dev-mode direct-load fallback, or a flag declared inline
 	// in tests).
-	_installFlagWatcher(topic);
+	_installFlagWatcher(wireTopic);
 	return /** @type {any} */ (stream);
 };
 
@@ -196,6 +208,8 @@ export const _flagRegister = function flag(topic, initialValue, options) {
  * @returns {Function}
  */
 export const _derivedRegister = function derived(sources, fn, options) {
+	const scope = _validateScope(options?.scope);
+	const isShared = scope === 'shared';
 	if (_hasNestedStream(fn)) throw _nestedStreamError('live.derived()');
 	_assertStreamLoaderTransport('live.derived() loader', fn);
 	const scopedChecks = typeof fn === 'function' ? _leadingScopedLoaderChecks(fn, 'live.derived()') : [];
@@ -208,6 +222,21 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		throw new Error('[svelte-realtime] live.derived() scopeKey must be a function');
 	}
 	if (!dynamic && options?.scopeKey) throw new Error('[svelte-realtime] live.derived() scopeKey requires dynamic sources');
+	let normalizedSources = sources;
+	if (!dynamic && Array.isArray(sources)) {
+		if (isShared) {
+			normalizedSources = sources.map((s) => {
+				_assertLogicalSharedTopic(s);
+				return _sharedTopic(s);
+			});
+		} else {
+			for (const s of sources) {
+				if (typeof s === 'string' && s.startsWith(_SHARED_TOPIC_NS)) {
+					throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+				}
+			}
+		}
+	}
 
 	// Wrap a fresh function so tagging stream metadata never leaks back onto
 	// a shared compute function or scoped wrapper passed in by the caller.
@@ -235,8 +264,12 @@ export const _derivedRegister = function derived(sources, fn, options) {
 	/** @type {any} */ (derivedFn).__isDerived = true;
 	/** @type {any} */ (derivedFn).__isStream = true;
 	/** @type {any} */ (derivedFn).__isLive = true;
+	/** @type {any} */ (derivedFn).__streamScope = scope;
 	/** @type {any} */ (derivedFn).__streamOptions = merge === 'crud' ? { merge, key: 'id' } : { merge };
 	/** @type {any} */ (derivedFn).__derivedDebounce = debounce;
+	if (options?.replay) {
+		/** @type {any} */ (derivedFn).__replay = typeof options.replay === 'object' ? options.replay : {};
+	}
 	if (scopedChecks.length > 0) {
 		/** @type {any} */ (derivedFn).__streamFilter = _scopedStreamFilter(null, scopedChecks);
 	}
@@ -247,7 +280,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		_configureDynamicDerived(derivedFn, baseTopic);
 	} else {
 		/** @type {any} */ (derivedFn).__streamTopic = baseTopic;
-		/** @type {any} */ (derivedFn).__derivedSources = sources;
+		/** @type {any} */ (derivedFn).__derivedSources = normalizedSources;
 	}
 	/** @type {any} */ (derivedFn).__onSubscribeSuccess = options?.onSubscribe;
 	/** @type {any} */ (derivedFn).__onUnsubscribePublic = options?.onUnsubscribe;
@@ -257,7 +290,8 @@ export const _derivedRegister = function derived(sources, fn, options) {
 
 /** @param {any} fn @param {string} baseTopic */
 export function _configureDynamicDerived(fn, baseTopic) {
-	fn.__streamTopic = (ctx, ...args) => _derivedTopic(baseTopic, _derivedScope(ctx, args, fn.__derivedScopeKey), args);
+	const isShared = fn.__streamScope === 'shared';
+	fn.__streamTopic = (ctx, ...args) => _derivedTopic(baseTopic, _derivedScope(ctx, args, fn.__derivedScopeKey, isShared), args);
 	fn.__onSubscribe = (ctx, topic, args, resolvedSources) => _activateDynamicDerived(fn, topic, ctx, args, resolvedSources);
 	fn.__onUnsubscribe = (ctx, topic) => {
 		// A revoked scope already drained this lifetime synchronously.
@@ -284,6 +318,7 @@ export function _configureDynamicDerived(fn, baseTopic) {
  * @returns {Function}
  */
 export const _effectRegister = function effect(sources, fn, options) {
+	const scope = _validateScope(options?.scope);
 	const debounce = options?.debounce || 0;
 	_validateLaneLimit('live.effect()', 'maxConcurrent', options?.maxConcurrent, 1);
 	_validateLaneLimit('live.effect()', 'maxQueued', options?.maxQueued, 0);
@@ -295,8 +330,24 @@ export const _effectRegister = function effect(sources, fn, options) {
 	if (overflow === 'coalesce' && options?.maxQueued === 0) {
 		throw new Error("[svelte-realtime] live.effect(): overflow 'coalesce' needs a queue to coalesce into; use maxQueued >= 1");
 	}
+	let watchedSources = sources;
+	if (Array.isArray(sources)) {
+		if (scope === 'shared') {
+			watchedSources = sources.map((s) => {
+				_assertLogicalSharedTopic(s);
+				return _sharedTopic(s);
+			});
+		} else {
+			for (const s of sources) {
+				if (typeof s === 'string' && s.startsWith(_SHARED_TOPIC_NS)) {
+					throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+				}
+			}
+		}
+	}
 	/** @type {any} */ (fn).__isEffect = true;
-	/** @type {any} */ (fn).__effectSources = sources;
+	/** @type {any} */ (fn).__effectScope = scope;
+	/** @type {any} */ (fn).__effectSources = watchedSources;
 	/** @type {any} */ (fn).__effectDebounce = debounce;
 	/** @type {any} */ (fn).__effectLimits = {
 		maxConcurrent: options?.maxConcurrent ?? EFFECT_MAX_CONCURRENT,
@@ -343,7 +394,20 @@ export const _effectRegister = function effect(sources, fn, options) {
  * @returns {Function}
  */
 export const _aggregateRegister = function aggregate(source, reducers, options) {
+	const scope = _validateScope(options?.scope);
+	const isShared = scope === 'shared';
 	const topic = options.topic;
+	if (isShared) {
+		_assertLogicalSharedTopic(source);
+		_assertLogicalSharedTopic(topic);
+	} else {
+		if ((typeof source === 'string' && source.startsWith(_SHARED_TOPIC_NS))
+			|| (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS))) {
+			throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+		}
+	}
+	const wireSource = isShared ? _sharedTopic(source) : source;
+	const wireBaseTopic = isShared ? _sharedTopic(topic) : topic;
 	const debounce = options?.debounce || 0;
 	const windowsSpec = options?.windows || null;
 	if (options.relayOutput !== undefined && typeof options.relayOutput !== 'boolean') {
@@ -352,10 +416,23 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	const relayOutput = options.relayOutput !== false;
 	// k-anonymity + aggregate-noise config; validated + normalized here so a
 	// bad shape throws at declaration, not on the first publish. null when absent.
-	const privacy = _normalizeAggregatePrivacy(options?.privacy, topic);
+	const privacy = _normalizeAggregatePrivacy(options?.privacy, wireBaseTopic);
 
 	const forget = options?.forget;
 	if (forget !== undefined && forget !== 'reset' && forget !== 'retain') throw new Error("[svelte-realtime] live.aggregate: forget must be 'reset' or 'retain'");
+	const replayOpt = options?.replay;
+	if (replayOpt && !relayOutput) {
+		throw new LiveError(
+			'VALIDATION',
+			'[svelte-realtime] live.aggregate cannot combine relayOutput: false with replay - local-only aggregate outputs bypass replay buffering. Drop replay or enable relayOutput.'
+		);
+	}
+	if (replayOpt && forget === 'reset') {
+		throw new LiveError(
+			'VALIDATION',
+			"[svelte-realtime] live.aggregate cannot combine forget: 'reset' with replay - replay buffers retain pre-erasure aggregate values across resets. Drop replay or use forget: 'retain' for non-personal aggregates."
+		);
+	}
 
 	// ---- Windowed form ----
 	if (windowsSpec) {
@@ -377,10 +454,11 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 
 		/** @type {any} */ (root).__isAggregate = true;
 		/** @type {any} */ (root).__isLive = true;
-		/** @type {any} */ (root).__aggregateSource = source;
+		/** @type {any} */ (root).__streamScope = scope;
+		/** @type {any} */ (root).__aggregateSource = wireSource;
 		/** @type {any} */ (root).__aggregateReducers = reducers;
 		/** @type {any} */ (root).__aggregateForget = forget;
-		/** @type {any} */ (root).__aggregateBaseTopic = topic;
+		/** @type {any} */ (root).__aggregateBaseTopic = wireBaseTopic;
 		/** @type {any} */ (root).__aggregateSnapshot = options?.snapshot || null;
 		/** @type {any} */ (root).__aggregateSnapshots = options?.snapshots || null;
 		/** @type {any} */ (root).__aggregateDebounce = debounce;
@@ -388,6 +466,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 		/** @type {any} */ (root).__aggregateWindowKeys = windowKeys;
 		/** @type {any} */ (root).__aggregatePrivacy = privacy;
 		/** @type {any} */ (root).__aggregateRelayOutput = relayOutput;
+		if (replayOpt) /** @type {any} */ (root).__replay = typeof replayOpt === 'object' ? replayOpt : {};
 
 		// Build per-window stream functions. Each is registered separately
 		// via the Vite plugin's per-window registry lines and exposed on
@@ -395,8 +474,9 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 		const windowStreams = {};
 		for (const wn of windowKeys) {
 			const outputTopic = `${topic}:${wn}`;
+			const wireOutputTopic = isShared ? _sharedTopic(outputTopic) : outputTopic;
 			const perWindowInit = async function aggregatePerWindowInit(ctx) {
-				const entry = _aggregateByTopic.get(topic);
+				const entry = _aggregateByTopic.get(wireBaseTopic);
 				if (!entry || !entry.windowStates) {
 					return _computeAggregateState(_createAggregateState(reducers, forget), reducers);
 				}
@@ -412,7 +492,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 					// With privacy, serve the last gated window value (see aggregateInit).
 					const value = winState.privacy ? winState._lastWire : _computeWindowState(winState, reducers, entry._reducerEntries);
 					if (generation === entry._generation && !entry._aggregateBlocked && !entry._requiresGenerationStore) {
-						_fenceAggregateLoad(ctx, entry, topic, generation);
+						_fenceAggregateLoad(ctx, entry, wireBaseTopic, generation);
 						return value;
 					}
 				}
@@ -420,8 +500,13 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 			/** @type {any} */ (perWindowInit).__isStream = true;
 			/** @type {any} */ (perWindowInit).__isLive = true;
 			/** @type {any} */ (perWindowInit).__isAggregateWindow = true;
+			/** @type {any} */ (perWindowInit).__streamScope = scope;
 			/** @type {any} */ (perWindowInit).__streamTopic = outputTopic;
 			/** @type {any} */ (perWindowInit).__streamOptions = { merge: 'set' };
+			if (replayOpt) {
+				/** @type {any} */ (perWindowInit).__replay = typeof replayOpt === 'object' ? replayOpt : {};
+				_declareReplayTopic(wireOutputTopic);
+			}
 			/** @type {any} */ (perWindowInit).__aggregateRoot = root;
 			/** @type {any} */ (perWindowInit).__aggregateWindowName = wn;
 			/** @type {any} */ (perWindowInit).__onSubscribeSuccess = options?.onSubscribe;
@@ -435,7 +520,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 
 	// ---- Single-state form ----
 	const initFn = async function aggregateInit(ctx) {
-		const entry = _aggregateByTopic.get(topic);
+		const entry = _aggregateByTopic.get(wireBaseTopic);
 		if (entry) {
 			for (;;) {
 				await _awaitAggregateGeneration(entry);
@@ -443,7 +528,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 				// With privacy, serve the last gated value, never live below-k state.
 				const value = entry.privacy ? entry._lastWire : _computeAggregateState(entry.state, reducers, entry._reducerEntries);
 				if (generation === entry._generation && !entry._aggregateBlocked && !entry._requiresGenerationStore) {
-					_fenceAggregateLoad(ctx, entry, topic, generation);
+					_fenceAggregateLoad(ctx, entry, wireBaseTopic, generation);
 					return value;
 				}
 			}
@@ -454,9 +539,15 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	/** @type {any} */ (initFn).__isAggregate = true;
 	/** @type {any} */ (initFn).__isStream = true;
 	/** @type {any} */ (initFn).__isLive = true;
+	/** @type {any} */ (initFn).__streamScope = scope;
 	/** @type {any} */ (initFn).__streamTopic = topic;
 	/** @type {any} */ (initFn).__streamOptions = { merge: 'set' };
-	/** @type {any} */ (initFn).__aggregateSource = source;
+	if (replayOpt) {
+		/** @type {any} */ (initFn).__replay = typeof replayOpt === 'object' ? replayOpt : {};
+		_declareReplayTopic(wireBaseTopic);
+	}
+	/** @type {any} */ (initFn).__aggregateSource = wireSource;
+	/** @type {any} */ (initFn).__aggregateBaseTopic = wireBaseTopic;
 	/** @type {any} */ (initFn).__aggregateReducers = reducers;
 	/** @type {any} */ (initFn).__aggregateForget = forget;
 	/** @type {any} */ (initFn).__aggregateSnapshot = options?.snapshot || null;

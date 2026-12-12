@@ -1,10 +1,10 @@
 // @ts-check
 import { createHash } from 'node:crypto';
 import { LiveError } from './live-error.js';
-import { _getAuthenticatedId, _getIdentityKey } from './identity.js';
+import { _getAuthenticatedId, _getSurfaceIdentityKey, _sharedParticipantKey } from './identity.js';
 
-/** @param {any} ctx @param {any[]} args @param {Function | undefined} scopeKey */
-export function _derivedScope(ctx, args, scopeKey) {
+/** @param {any} ctx @param {any[]} args @param {Function | undefined} scopeKey @param {boolean} [shared] */
+export function _derivedScope(ctx, args, scopeKey, shared = false) {
 	if (scopeKey) {
 		const key = scopeKey(ctx, ...args);
 		if (typeof key !== 'string' && !(typeof key === 'number' && Number.isFinite(key))) {
@@ -14,7 +14,8 @@ export function _derivedScope(ctx, args, scopeKey) {
 		return ['custom', key];
 	}
 	const authenticated = _getAuthenticatedId(ctx);
-	return authenticated === null ? ['guest', _getIdentityKey(ctx)] : ['user', authenticated];
+	if (authenticated === null) return ['guest', _getSurfaceIdentityKey(ctx, shared)];
+	return ['user', shared ? _sharedParticipantKey(ctx?.tenantId ?? null, authenticated) : authenticated];
 }
 
 // Longest module path kept verbatim in a derived output topic. With the
@@ -38,13 +39,13 @@ export function _derivedTopic(base, scope, args) {
 }
 
 /** Compare an existing scope without allocating a tuple on the default hot path. */
-export function _matchesDerivedScope(ctx, args, scopeKey, scope) {
+export function _matchesDerivedScope(ctx, args, scopeKey, scope, shared = false) {
 	if (scopeKey) {
-		const current = _derivedScope(ctx, args, scopeKey);
+		const current = _derivedScope(ctx, args, scopeKey, shared);
 		return current[0] === scope[0] && current[1] === scope[1];
 	}
 	const authenticated = _getAuthenticatedId(ctx);
-	return authenticated === null
-		? scope[0] === 'guest' && _getIdentityKey(ctx) === scope[1]
-		: scope[0] === 'user' && authenticated === scope[1];
+	if (authenticated === null) return scope[0] === 'guest' && _getSurfaceIdentityKey(ctx, shared) === scope[1];
+	const expected = shared ? _sharedParticipantKey(ctx?.tenantId ?? null, authenticated) : authenticated;
+	return scope[0] === 'user' && expected === scope[1];
 }

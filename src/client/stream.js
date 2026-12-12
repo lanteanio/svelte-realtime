@@ -1199,6 +1199,17 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {any} Last known version for delta sync */
 	let _lastVersion = undefined;
 
+	/** @type {string | null} Server-assigned participant key on shared room streams */
+	let _self = null;
+	/** @type {Set<(v: string | null) => void> | null} */
+	let _selfSubs = null;
+	function _setSelf(next) {
+		const val = next == null ? null : String(next);
+		if (val === _self) return;
+		_self = val;
+		if (_selfSubs) for (const fn of _selfSubs) fn(_self);
+	}
+
 	/** @type {Map<any, number>} Key-to-index lookup for keyed merge strategies */
 	const _index = new Map();
 
@@ -2770,6 +2781,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (response.prepend !== undefined) prepend = response.prepend;
 				if (response.max !== undefined) max = response.max;
 				if (response.rowVersion) rowVersion = response.rowVersion;
+				if (response.self !== undefined) _setSelf(response.self);
 
 				// Handle unchanged response (delta sync - nothing changed)
 				if (response.unchanged === true) {
@@ -3053,6 +3065,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
+		_setSelf(null);
 		_schemaVersion = initialSchemaVersion;
 		_setPage(false, null);
 		_loadingMore = false;
@@ -3333,6 +3346,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				hold();
 			}
 			if (subCount > 0) _detachRequested = false;
+		},
+
+		/** @internal Observe the server-assigned participant key on shared room streams. */
+		__subscribeSelf(fn) {
+			if (!_selfSubs) _selfSubs = new Set();
+			_selfSubs.add(fn);
+			fn(_self);
+			return () => {
+				if (!_selfSubs) return;
+				_selfSubs.delete(fn);
+				if (_selfSubs.size === 0) _selfSubs = null;
+			};
 		},
 
 		subscribe(fn) {

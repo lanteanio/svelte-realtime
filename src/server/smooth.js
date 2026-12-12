@@ -7,8 +7,8 @@ import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, 
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { _setResponseFence } from './response-fence.js';
 import { _subscribeTracked, releaseSubscription } from './membership.js';
-import { _getIdentityKey } from './identity.js';
-import { _resolveTenantTopic, _stripTenantTopic, _topicInTenant } from './tenant.js';
+import { _getSurfaceIdentityKey, _sharedParticipantKeyFromAuthKey } from './identity.js';
+import { _resolveSurfaceTopic, _stripTenantTopic, _topicInTenant, _validateScope, _isSharedTopic, _sharedTopic, _assertLogicalSharedTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled } from './tenant.js';
 import { createInterestState, targetDelayMs } from './interest.js';
 import { cellRange, MAX_CELL_BLOCK } from './spatial.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
@@ -516,9 +516,8 @@ function _warnLegacyFanout() {
  * ring when the entity key IS the identity. Entity state in the app's own
  * catalog is app data the app removes through its own ops.
  *
- * Scoped to one tenant: a smooth record's name is its tenant-prefixed topic,
- * so only records inside the scope (`_topicInTenant`) are touched and an equal
- * identity in another tenant's smooth entity survives.
+ * The tenant is part of the world name in tenant worlds and part of the
+ * participant key in shared worlds. Equal IDs from other tenants survive.
  *
  * Returns the number of entries removed, for the forget cascade's per-surface
  * count. Called from the forget descriptor table.
@@ -528,23 +527,27 @@ function _warnLegacyFanout() {
  */
 export function _purgeSmoothUser(tenantId, identity) {
 	let count = 0;
-	const surrogateSuffix = '\u0000' + identity;
+	const sharedIdentity = _sharedParticipantKeyFromAuthKey(tenantId, identity);
 	for (const [name, rec] of _smoothTopics) {
-		if (!_topicInTenant(tenantId, name)) continue;
-		if (rec.pendingJoins?.delete(identity)) count++;
-		if (rec.entityPhase && !rec.authority.get(identity)) _releasePhase(rec, identity);
-		if (rec.sleeping?.delete(identity)) count++;
-		if (rec.pendingAcks?.delete(identity)) count++;
-		if (rec.drainHolds && rec.drainHolds.delete(identity)) {
+		let targetKey;
+		if (_isSharedTopic(name)) targetKey = sharedIdentity;
+		else if (_topicInTenant(tenantId, name)) targetKey = identity;
+		else continue;
+		const surrogateSuffix = '\u0000' + targetKey;
+		if (rec.pendingJoins?.delete(targetKey)) count++;
+		if (rec.entityPhase && !rec.authority.get(targetKey)) _releasePhase(rec, targetKey);
+		if (rec.sleeping?.delete(targetKey)) count++;
+		if (rec.pendingAcks?.delete(targetKey)) count++;
+		if (rec.drainHolds && rec.drainHolds.delete(targetKey)) {
 			count++;
 			if (rec.drainHolds.size === 0) rec.drainHolds = null;
 		}
-		const ws = rec.registry.get(identity);
+		const ws = rec.registry.get(targetKey);
 		if (ws !== undefined) {
-			_smoothUnregisterSocket(rec, identity);
+			_smoothUnregisterSocket(rec, targetKey);
 			// Defensive like the interest/lagComp purges below: a record shape
 			// missing the throttle map must not abort the rest of the erasure.
-			if (rec.syncRate) rec.syncRate.delete(identity);
+			if (rec.syncRate) rec.syncRate.delete(targetKey);
 			count++;
 		}
 		for (const key of rec.surrogates.keys()) {
@@ -553,42 +556,42 @@ export function _purgeSmoothUser(tenantId, identity) {
 				count++;
 			}
 		}
-		if (rec.interest) count += rec.interest.purgeIdentity(identity);
+		if (rec.interest) count += rec.interest.purgeIdentity(targetKey);
 		if (rec.cells) {
 			const c = rec.cells;
-			const tabs = c.tabs.get(identity);
+			const tabs = c.tabs.get(targetKey);
 			if (tabs) for (const tab of tabs.values()) {
 				// Count the bounds, subscription map and optional camera separately.
 				count += tab.bounds ? 2 : 1;
 				if (tab.center !== undefined) count++;
 				_releaseCellTab(rec, tab);
 			}
-			if (c.lastPos.delete(identity)) count++;
-			if (!rec.authority || rec.authority.get(identity) === undefined) {
-				c.unplaced.delete(identity);
-				c.currentCells.delete(identity);
-				c.ids?.release(identity);
+			if (c.lastPos.delete(targetKey)) count++;
+			if (!rec.authority || rec.authority.get(targetKey) === undefined) {
+				c.unplaced.delete(targetKey);
+				c.currentCells.delete(targetKey);
+				c.ids?.release(targetKey);
 				if (c.groups) for (const group of c.groups.values()) {
-					if (group.key === identity) { group.key = undefined; group.id = undefined; }
+					if (group.key === targetKey) { group.key = undefined; group.id = undefined; }
 				}
 				if (c.announced) {
 					for (const [topic, keys] of c.announced) {
-						keys.delete(identity);
+						keys.delete(targetKey);
 						if (!keys.size) c.announced.delete(topic);
 					}
 				}
-				const removedCell = c.entityCell.delete(identity);
-				const removedEntry = c.entityEntry.delete(identity);
+				const removedCell = c.entityCell.delete(targetKey);
+				const removedEntry = c.entityEntry.delete(targetKey);
 				if (removedCell || removedEntry) count++;
 			}
 		}
 		if (rec.lagComp) {
 			const before = rec.lagComp.size;
-			rec.lagComp.remove(identity);
+			rec.lagComp.remove(targetKey);
 			count += before - rec.lagComp.size;
 		}
-		if (rec.lcState?.delete(identity)) count++;
-		if (rec.lcDeparted?.delete(identity)) count++;
+		if (rec.lcState?.delete(targetKey)) count++;
+		if (rec.lcDeparted?.delete(targetKey)) count++;
 	}
 	return count;
 }
@@ -960,7 +963,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					bounds: new Map(),
 					wsIdentity: new WeakMap(),
 					tabs: new Map(),
-					tenantScoped: name.startsWith('@t/'),
+					tenantScoped: name.startsWith(_TENANT_TOPIC_NS) || (_isSharedTopic(name) && _isTenancyEnabled()),
 					centers: new Map(),
 					// Under centerPolicy 'own-entity' the precedence at every consumption
 					// site flips: a positioned own entity beats a stored center override,
@@ -6080,9 +6083,15 @@ export const _smoothRegister = function smooth(config) {
 	if (!config || typeof config !== 'object') {
 		throw new Error('[svelte-realtime] live.smooth() requires a config object\n  See: https://svti.me/smooth');
 	}
+	const scope = _validateScope(config.scope);
+	const isShared = scope === 'shared';
 	const topicFn = config.topic;
 	if (typeof topicFn !== 'function' && typeof topicFn !== 'string') {
 		throw new Error('[svelte-realtime] live.smooth() requires a topic (string or (ctx, ...args) => string)\n  See: https://svti.me/smooth');
+	}
+	if (typeof topicFn === 'string') {
+		if (isShared) _assertLogicalSharedTopic(topicFn);
+		else if (topicFn.startsWith(_SHARED_TOPIC_NS)) throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
 	}
 	if (typeof config.apply !== 'function') {
 		throw new Error('[svelte-realtime] live.smooth() requires an apply(state, command, ctx) function - the shared simulation step\n  See: https://svti.me/smooth');
@@ -6160,26 +6169,30 @@ export const _smoothRegister = function smooth(config) {
 		? config.topicArgs
 		: (typeof topicFn === 'function' ? Math.max(0, topicFn.length - 1) : 0);
 	if (typeof topicFn === 'string') {
-		if (_smoothLiteralTopics.has(topicFn)) {
+		const literalKey = isShared ? _sharedTopic(topicFn) : topicFn;
+		if (_smoothLiteralTopics.has(literalKey)) {
 			throw new Error('[svelte-realtime] live.smooth() duplicates a declaration for "' + topicFn + '". Declare one smooth world per topic.\n  See: https://svti.me/smooth');
 		}
-		_smoothLiteralTopics.set(topicFn, cfg);
+		_smoothLiteralTopics.set(literalKey, cfg);
 	}
 
-	// Prefix the resolved name ONCE with the connection's tenant: the wire topic
-	// (SMOOTH_TOPIC_PREFIX + name), the `_smoothTopics` map key, the cluster relay
-	// channel, and the reverse `_smoothRecByWire` lookup all derive from `name`, so
-	// scoping it here isolates an entire smooth entity per tenant. Null tenant ->
-	// unchanged (byte-identical single-tenant path).
+	// Prefix the resolved name ONCE with the connection's tenant or shared scope:
+	// the wire topic (SMOOTH_TOPIC_PREFIX + name), the `_smoothTopics` map key,
+	// the cluster relay channel, and the reverse `_smoothRecByWire` lookup all
+	// derive from `name`, so scoping it here isolates an entire smooth entity per
+	// tenant or unites it across tenants under `@s/`. Null tenant with default
+	// scope -> unchanged (byte-identical single-tenant path).
 	const assertLiteralTopic = (ctx, name) => {
-		const literal = _smoothLiteralTopics.get(_stripTenantTopic(ctx.tenantId, name));
+		const lookupKey = isShared ? name : _stripTenantTopic(ctx.tenantId, name);
+		const literal = _smoothLiteralTopics.get(lookupKey);
 		if (literal && literal !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 	};
 	const resolveName = (ctx, roomArgs) =>
-		_resolveTenantTopic(ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
+		_resolveSurfaceTopic(scope, ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
 
 	const smoothExport = /** @type {any} */ ({});
 	smoothExport.__isSmooth = true;
+	smoothExport.__smoothScope = scope;
 	// The normalized, validated config. The deterministic-netcode sim reads it to
 	// build a faithful record through the same `_smoothRecord` the handlers use,
 	// without re-validating. Set once at declaration time (not per tick or
@@ -6200,7 +6213,7 @@ export const _smoothRegister = function smooth(config) {
 		if (generation !== _smoothReloadGeneration) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 		assertLiteralTopic(ctx, name);
 		const rec = _smoothRecord(name, cfg, ctx.platform, rt, _platformSource(ctx));
-		const key = _getIdentityKey(ctx);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
 			if (rec.authority.size === 0 && rec.registry.size === 0) _smoothForget(rec);
 			throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
@@ -6228,8 +6241,8 @@ export const _smoothRegister = function smooth(config) {
 			// which is what the broadcast walk delivers by. Reserved-prefix
 			// topics never ride the client's own subscribe frames.
 			if (ctx.ws && ctx.platform && rec.caps.subscribe) {
-				// A tenant-scoped smooth topic must pass the hooks from realtime().
-				const tenantGuard = ctx.tenantId ? _beginGuardedSubscribe(ctx.ws, rec.wireTopic) : null;
+				// A tenant-scoped (or shared-under-tenancy) smooth topic must pass the hooks from realtime().
+				const tenantGuard = (ctx.tenantId || (_isTenancyEnabled() && isShared)) ? _beginGuardedSubscribe(ctx.ws, rec.wireTopic) : null;
 				let denial;
 				try {
 					const admission = ctx.platform.subscribe(ctx.ws, rec.wireTopic);
@@ -6534,7 +6547,7 @@ export const _smoothRegister = function smooth(config) {
 		// or spawn ghost entities on a cluster owner.
 		if (rec === undefined) return;
 		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
-		const key = _getIdentityKey(ctx);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		const view = meta?.view ?? args[argCount + 1]?.__smoothView;
 		if (view !== undefined && rec.views.get(ctx.ws)?.id !== view) return;
 		if (_smoothObserver(cfg, key, name) !== false) return;
@@ -6595,7 +6608,7 @@ export const _smoothRegister = function smooth(config) {
 		assertLiteralTopic(ctx, name);
 		const rec = _smoothTopics.get(name);
 		if (!rec || rec.cfg !== cfg) return;
-		const key = _getIdentityKey(ctx);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		const meta = _readIngressData(ctx);
 		const view = meta?.view ?? args[argCount + 1]?.__smoothView;
 		if (view !== undefined && rec.views.get(ctx.ws)?.id !== view) return;
@@ -6628,7 +6641,7 @@ export const _smoothRegister = function smooth(config) {
 		// moot, so it is dropped, not buffered.
 		if (rec === undefined || (!rec.interest && !rec.cells)) return;
 		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
-		const key = _getIdentityKey(ctx);
+		const key = _getSurfaceIdentityKey(ctx, isShared);
 		const view = meta?.view ?? args[argCount + 1]?.__smoothView;
 		if (view !== undefined && (rec.views.get(ctx.ws)?.id !== view || rec.registry.get(key) !== ctx.ws)) return;
 		const center = args[argCount];
@@ -6750,7 +6763,7 @@ export const _smoothRegister = function smooth(config) {
 		// the RPC is only registered when hitTest is configured.)
 		if (rec === undefined || rec.lagComp === null) return;
 		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
-		const shooterKey = _getIdentityKey(ctx);
+		const shooterKey = _getSurfaceIdentityKey(ctx, isShared);
 		if (_smoothObserver(cfg, shooterKey, name) !== false) return;
 		const cluster = ctx.platform && ctx.platform.smooth;
 		if (cluster && !_smoothOwnerValid(rec)) {

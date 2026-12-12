@@ -10,7 +10,8 @@
 
 import { createHash } from 'node:crypto';
 import { now, monotonicNow, randomUuid } from '../shared/runtime.js';
-import { _TENANT_TOPIC_NS, _topicInTenant } from './tenant.js';
+import { _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _topicInTenant, _isSharedTopic, _validTenantId } from './tenant.js';
+import { _sharedParticipantKey } from './identity.js';
 
 // A forget tombstone lives long enough to catch a webhook delivery that was
 // already in flight when `live.forget` ran and only fails (and would be
@@ -19,20 +20,24 @@ import { _TENANT_TOPIC_NS, _topicInTenant } from './tenant.js';
 // backoff) exceeds this is a narrow documented residual.
 const _DEAD_LETTER_TOMBSTONE_MS = 10 * 60 * 1000;
 
-// Tombstone map key for the untenanted scope. A valid tenant id is non-empty, so
-// the empty string can never collide with a real tenant.
+// Tombstone map keys for the untenanted and explicitly shared scopes. Neither
+// can collide with a valid tenant id ([a-zA-Z0-9_-], non-empty).
 const _NULL_SCOPE = '';
+const _SHARED_SCOPE = '@s';
 
 /**
- * The tenant scope a wire topic belongs to: the tenant id of an `@t/<id>/...`
- * topic, `_NULL_SCOPE` for an untenanted topic, or `undefined` for a malformed
- * `@t/` topic that no scope contains (the same partition `_topicInTenant`
- * draws, so a tombstone lookup and a purge scan always agree).
+ * The scope a wire topic belongs to: the tenant id of an `@t/<id>/...` topic,
+ * `_SHARED_SCOPE` for an `@s/...` topic, `_NULL_SCOPE` for an untenanted topic,
+ * or `undefined` for a malformed `@t/` topic that no scope contains (the same
+ * partition `_topicInTenant` / `_isSharedTopic` draw, so a tombstone lookup and
+ * a purge scan always agree).
  * @param {string} topic
  * @returns {string | undefined}
  */
 function _topicScope(topic) {
-	if (typeof topic !== 'string' || !topic.startsWith(_TENANT_TOPIC_NS)) return _NULL_SCOPE;
+	if (typeof topic !== 'string') return _NULL_SCOPE;
+	if (topic.startsWith(_SHARED_TOPIC_NS)) return _SHARED_SCOPE;
+	if (!topic.startsWith(_TENANT_TOPIC_NS)) return _NULL_SCOPE;
 	const slash = topic.indexOf('/', _TENANT_TOPIC_NS.length);
 	return slash > _TENANT_TOPIC_NS.length ? topic.slice(_TENANT_TOPIC_NS.length, slash) : undefined;
 }
@@ -227,6 +232,10 @@ export function createDeadLetterStore(options = {}) {
 	// records are not user-purgeable (same contract as the durable stores'
 	// forgetUserId option).
 	const forgetUserId = options.forgetUserId;
+	const forgetTenantId = options.forgetTenantId;
+	if (forgetTenantId !== undefined && typeof forgetTenantId !== 'function') {
+		throw new TypeError('dead-letter: forgetTenantId must be a function');
+	}
 	/** @type {Map<string, DeadLetterEntry>} insertion-ordered */
 	const records = new Map();
 	// Both indexes hold the entries themselves, ordered by (failedAt, id). A
@@ -323,6 +332,7 @@ export function createDeadLetterStore(options = {}) {
 	const store = {
 		/** `add` honors `key`, so a capture may repeat a write whose reply was lost. */
 		keyedAdd: true,
+		sharedParticipantKeys: !!forgetUserId && !!forgetTenantId,
 
 		/**
 		 * Retain an undeliverable event. Returns the record id (the receipt), or
@@ -347,7 +357,18 @@ export function createDeadLetterStore(options = {}) {
 			// already present, so a late-arriving in-flight capture would otherwise
 			// resurrect the forgotten user's event past a confirmed erasure.
 			let userId = null;
-			if (forgetUserId) {
+			if (_isSharedTopic(rec.topic)) {
+				// The leader may be receiving another worker's event. Only the
+				// application can identify its subject from the published data.
+				if (!forgetUserId || !forgetTenantId) throw new Error('Shared dead letters require forgetUserId and forgetTenantId');
+				const input = { topic: rec.topic, event: rec.event, data: rec.data };
+				const id = forgetUserId(input);
+				if (id !== null) {
+					if (typeof id !== 'string' || !id) throw new TypeError('Shared forgetUserId must return a user id or explicit null');
+					const tenant = forgetTenantId(input);
+					userId = _sharedParticipantKey(tenant === null ? null : _validTenantId(tenant), id);
+				}
+			} else if (forgetUserId) {
 				try {
 					const u = forgetUserId({ topic: rec.topic, event: rec.event, data: rec.data });
 					if (typeof u === 'string' && u.length > 0) userId = u;
@@ -449,14 +470,26 @@ export function createDeadLetterStore(options = {}) {
 			// ~1s-cached wall clock could stamp a purge and a genuinely-later new
 			// delivery identically and over-drop the new one. Monotonic time is
 			// step-immune and sub-ms, closing both.
+			const nowMono = monotonicNow();
 			const scope = tenantId === null ? _NULL_SCOPE : tenantId;
 			let users = purgedAt.get(scope);
 			if (users === undefined) purgedAt.set(scope, users = new Map());
-			users.set(userId, monotonicNow());
+			users.set(userId, nowMono);
+			// Also tombstone and purge the user's shared-surface participant key
+			// under `@s/`, so records from shared outbound webhooks keyed by the
+			// shared participant key are erased without affecting another tenant's
+			// equal userId.
+			const sharedKey = _sharedParticipantKey(tenantId, userId);
+			let sharedUsers = purgedAt.get(_SHARED_SCOPE);
+			if (sharedUsers === undefined) purgedAt.set(_SHARED_SCOPE, sharedUsers = new Map());
+			sharedUsers.set(sharedKey, nowMono);
 			_sweepTombstones();
 			const matched = [];
 			for (const rec of records.values()) {
-				if (rec.record.userId === userId && _topicInTenant(tenantId, rec.topic)) matched.push(rec);
+				if ((rec.record.userId === userId && _topicInTenant(tenantId, rec.topic))
+					|| (rec.record.userId === sharedKey && _isSharedTopic(rec.topic))) {
+					matched.push(rec);
+				}
 			}
 			if (matched.length > 0) _dropMany(matched);
 			return matched.length;

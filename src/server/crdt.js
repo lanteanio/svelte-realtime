@@ -12,7 +12,7 @@ import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, 
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _subscribeTracked, trackedUnsubscribe } from './membership.js';
-import { _resolveTenantTopic, _stripTenantTopic } from './tenant.js';
+import { _resolveSurfaceTopic, _stripTenantTopic, _validateScope, _isTenancyEnabled, _assertLogicalSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
@@ -659,6 +659,15 @@ export function _crdtRegister(kind, config) {
 	if (typeof topicFn !== 'function' && typeof topicFn !== 'string') {
 		throw new Error('[svelte-realtime] ' + label + ' requires a topic (string or (ctx, ...args) => string)\n  See: https://svti.me/doc');
 	}
+	const scope = _validateScope(config.scope);
+	const isShared = scope === 'shared';
+	if (typeof topicFn === 'string') {
+		if (isShared) {
+			_assertLogicalSharedTopic(topicFn);
+		} else if (topicFn.startsWith(_SHARED_TOPIC_NS)) {
+			throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+		}
+	}
 	if (config.guard !== undefined && typeof config.guard !== 'function') {
 		throw new Error('[svelte-realtime] ' + label + ' guard must be a function returning a boolean or a {read, write, comment} record');
 	}
@@ -689,7 +698,9 @@ export function _crdtRegister(kind, config) {
 	const argCount = config.topicArgs !== undefined
 		? config.topicArgs
 		: (typeof topicFn === 'function' ? Math.max(0, topicFn.length - 1) : 0);
-	const declKey = typeof topicFn === 'string' ? 'topic:' + topicFn : 'fn:' + topicFn.toString();
+	const declKey = isShared
+		? (typeof topicFn === 'string' ? 'topic:@s/' + topicFn : 'fn:@s/' + topicFn.toString())
+		: (typeof topicFn === 'string' ? 'topic:' + topicFn : 'fn:' + topicFn.toString());
 	if (_crdtCurrentConfigs.has(declKey)) {
 		throw new Error(
 			'[svelte-realtime] ' + label + ' duplicates a document declaration for ' +
@@ -711,11 +722,11 @@ export function _crdtRegister(kind, config) {
 	};
 	_crdtCurrentConfigs.set(declKey, cfg);
 
-	// Prefix the resolved name ONCE with the connection's tenant so the document's
-	// wire topic (rec.prefix + name), its record key, and every sub-stream / relay
-	// derivation agree per-tenant. Null tenant -> unchanged (byte-identical).
+	// Resolve the document name according to `scope` (`@s/<logical>` for shared
+	// docs, `@t/<tenantId>/<logical>` or bare for tenant docs) so the wire topic
+	// (rec.prefix + name), persist keys, and cluster relay all agree.
 	const resolveName = (ctx, roomArgs) =>
-		_resolveTenantTopic(ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
+		_resolveSurfaceTopic(scope, ctx.tenantId, typeof topicFn === 'function' ? _callTopicFn(topicFn, ctx, roomArgs) : topicFn);
 
 	let warnedNoGuard = false;
 
@@ -1020,8 +1031,8 @@ export function _crdtRegister(kind, config) {
 			// Walk-visible membership for the reserved wire topic, same as smooth:
 			// reserved-prefix topics never ride the client's own subscribe frames.
 			if (ctx.ws && ctx.platform && caps.subscribe) {
-				// A tenant-scoped document topic must pass the hooks from realtime().
-				const tenantGuard = ctx.tenantId ? _beginGuardedSubscribe(ctx.ws, wireTopic) : null;
+				// A tenant-scoped (or shared under tenancy) document topic must pass the hooks from realtime().
+				const tenantGuard = (ctx.tenantId || (_isTenancyEnabled() && isShared)) ? _beginGuardedSubscribe(ctx.ws, wireTopic) : null;
 				let denial;
 				try {
 					denial = await ctx.platform.subscribe(ctx.ws, wireTopic);

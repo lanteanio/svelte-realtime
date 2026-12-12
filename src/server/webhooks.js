@@ -7,6 +7,7 @@ import { createDeadLetterStore } from './dead-letter.js';
 import { UNSEQUENCED } from './publish-helpers.js';
 import { _publishTransformedAndRedacted } from './ctx.js';
 import { LiveError } from './live-error.js';
+import { _isSharedTopic, _validateScope, _sharedTopic, _assertLogicalSharedTopic, _SHARED_TOPIC_NS } from './tenant.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _validateLaneLimit } from './work-lane.js';
 import { _bgClock, _bgCount, _bgDone, _bgInflight, _bgDeadLetterChanged } from './background-metrics.js';
@@ -42,9 +43,18 @@ async function _handleInboundWebhook(req, config, topic) {
  * @returns {any}
  */
 export const _webhookRegister = function webhook(topic, config) {
+	const scope = _validateScope(config?.scope);
+	let wireTopic = topic;
+	if (scope === 'shared') {
+		_assertLogicalSharedTopic(topic);
+		wireTopic = _sharedTopic(topic);
+	} else if (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+	}
 	const handler = {
 		__isWebhook: true,
-		__webhookTopic: topic,
+		__webhookTopic: wireTopic,
+		__webhookScope: scope,
 		__verify: config.verify,
 		__transform: config.transform,
 
@@ -57,12 +67,12 @@ export const _webhookRegister = function webhook(topic, config) {
 		 */
 		async handle(req) {
 			const trace = req.platform?.trace;
-			if (!trace?.enabled) return _handleInboundWebhook(req, config, topic);
+			if (!trace?.enabled) return _handleInboundWebhook(req, config, wireTopic);
 			return trace.run('realtime.webhook.inbound', {
 				kind: 'server',
 				parent: trace.extract(req.headers),
 				attributes: { 'messaging.system': 'webhook', 'messaging.operation': 'receive' }
-			}, () => _handleInboundWebhook(req, config, topic));
+			}, () => _handleInboundWebhook(req, config, wireTopic));
 		}
 	};
 
@@ -84,6 +94,20 @@ export const _webhookRegister = function webhook(topic, config) {
 export const _webhooksOutboundRegister = function outbound(sources, config) {
 	if (!Array.isArray(sources) || sources.length === 0) {
 		throw new Error('[svelte-realtime] live.webhooks.outbound: sources must be a non-empty array of topic names');
+	}
+	const scope = _validateScope(config?.scope);
+	let watchedSources = sources;
+	if (scope === 'shared') {
+		watchedSources = sources.map((s) => {
+			_assertLogicalSharedTopic(s);
+			return _sharedTopic(s);
+		});
+	} else {
+		for (const s of sources) {
+			if (typeof s === 'string' && s.startsWith(_SHARED_TOPIC_NS)) {
+				throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+			}
+		}
 	}
 	if (!config || (typeof config.url !== 'string' && typeof config.url !== 'function')) {
 		throw new Error('[svelte-realtime] live.webhooks.outbound: config.url must be a string or a (event, data) => string function');
@@ -127,7 +151,8 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
 	}
 	return {
 		__isWebhookOut: true,
-		__webhookOutSources: sources,
+		__webhookOutScope: scope,
+		__webhookOutSources: watchedSources,
 		__webhookOutConfig: config
 	};
 };
@@ -167,6 +192,10 @@ let _defaultWebhookAdmission = null;
  * @param {{ deadLetter?: boolean | object | null, admission?: boolean | import('svelte-adapter-uws/plugins/webhooks').WebhookAdmission | null, budget?: boolean | object | null, breaker?: boolean | object | null }} [config]
  */
 export function configureWebhooks(config = {}) {
+	if (config.deadLetter && _webhookOutById.size) {
+		const next = config.deadLetter === true ? state.webhookDeadLetter ?? createDeadLetterStore() : config.deadLetter;
+		for (const entry of _webhookOutById.values()) _checkSharedDeadLetters(entry.sources, next);
+	}
 	if (config.deadLetter !== undefined) {
 		if (config.deadLetter === true) {
 			if (!state.webhookDeadLetter) state.webhookDeadLetter = createDeadLetterStore();
@@ -346,4 +375,12 @@ export async function replayDeadLetter(opts = {}) {
 		});
 	} catch { /* Diagnostics must not fail a replay that already ran. */ }
 	return { dryRun, total: records.length, replayed, removed, results };
+}
+
+/** A raw user id alone cannot distinguish subjects of relayed shared events. */
+export function _checkSharedDeadLetters(sources, store = state.webhookDeadLetter) {
+	if (store && sources.some(_isSharedTopic) &&
+		(store.sharedParticipantKeys !== true || typeof store.purgeUser !== 'function')) {
+		throw new LiveError('VALIDATION', 'Shared outbound webhooks need a tenant-aware dead-letter store. Configure forgetUserId and forgetTenantId on createDeadLetterStore or disable dead letters.');
+	}
 }

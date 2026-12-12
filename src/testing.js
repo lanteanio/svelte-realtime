@@ -109,11 +109,24 @@ export function createTestContext(options) {
 		if (hasTraceContext) Object.defineProperty(contextPlatform, 'traceContext', { value: opts.traceContext ?? null, enumerable: true });
 	}
 	const traceContext = hasTraceContext ? (opts.traceContext ?? null) : (contextPlatform?.traceContext ?? null);
+	const _sharedTestTopic = (topic, surface) => {
+		if (typeof topic !== 'string' || !topic || /^(?:__|@t\/|@s\/)/.test(topic)) {
+			throw new LiveError('INVALID_TOPIC', surface + '() requires a non-empty, non-reserved topic.');
+		}
+		return '@s/' + topic;
+	};
+	const _mapSharedBatch = (messages, surface) => {
+		const snap = _snapshotCollectorEntries(messages, surface);
+		for (const item of snap) item.topic = _sharedTestTopic(item.topic, surface);
+		return snap;
+	};
 	const ctx = {
 		user: opts.user ?? null,
 		ws: opts.ws ?? null,
 		platform: contextPlatform,
+		tenantId: opts.tenantId ?? null,
 		publish: /** @type {(topic: string, event: string, data: any, opts?: any) => boolean} */ (() => true),
+		get _publishWire() { return this.publish; },
 		cursor: opts.cursor ?? null,
 		throttle: () => {},
 		debounce: () => {},
@@ -124,6 +137,7 @@ export function createTestContext(options) {
 			if (typeof contextPlatform?.publishBatched === 'function') contextPlatform.publishBatched(snap, options);
 			else ctx.batch(snap);
 		},
+		shared: /** @type {any} */ (null),
 		shed: () => false,
 		connectionId,
 		requestId,
@@ -131,6 +145,30 @@ export function createTestContext(options) {
 		trace: contextPlatform?.trace ?? null,
 		rerun: opts.rerun ?? null,
 		abortSignal: opts.abortSignal ?? NEVER_ABORTED
+	};
+	ctx.shared = {
+		publish: (topic, event, data, o) => ctx.publish(_sharedTestTopic(topic, 'ctx.shared.publish'), event, data, o),
+		batch: (messages) => {
+			if (typeof messages === 'function') {
+				throw new TypeError('ctx.shared.batch() expects an array or iterable of message objects');
+			}
+			const snap = _mapSharedBatch(messages, 'ctx.shared.batch');
+			for (let i = 0; i < snap.length; i++) {
+				const m = snap[i];
+				ctx.publish(m.topic, m.event, m.data, m.options);
+			}
+		},
+		publishBatched: (messages, options) => {
+			const snap = _mapSharedBatch(messages, 'ctx.shared.publishBatched');
+			if (typeof contextPlatform?.publishBatched === 'function') contextPlatform.publishBatched(snap, options);
+			else ctx.batch(snap);
+		},
+		publishThrottled: (topic, event, data, ms, o) => {
+			ctx.throttle(_sharedTestTopic(topic, 'ctx.shared.publishThrottled'), event, data, ms, o);
+		},
+		publishDebounced: (topic, event, data, ms, o) => {
+			ctx.debounce(_sharedTestTopic(topic, 'ctx.shared.publishDebounced'), event, data, ms, o);
+		}
 	};
 	// Mirror the production ctx.batch semantics so handler code under test
 	// behaves like it will in production: the list form publishes each message

@@ -6,7 +6,7 @@ import { _readCached } from './source-cache.js';
 import { _canonicalLiveFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate } from './scanner.js';
-import { _extractAggregateWindows, _extractFlagDecl, _liveSource } from './extract-options.js';
+import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource } from './extract-options.js';
 import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE } from './patterns.js';
 
 /**
@@ -402,12 +402,19 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 						`[svelte-realtime] ${dir}/${rel} uses reserved topic '${topic}' - topics starting with __ are reserved for internal use\n  See: https://svti.me/streams`
 					);
 				}
-				if (seenTopics.has(topic)) {
+				if (topic.startsWith('@t/') || topic.startsWith('@s/')) {
+					throw new Error(
+						`[svelte-realtime] ${dir}/${rel} uses reserved topic '${topic}' - topics starting with @t/ or @s/ are reserved for framework namespaces\n  See: https://svti.me/streams`
+					);
+				}
+				const streamScope = _extractStreamScope(source, name);
+				const seenKey = streamScope === 'shared' ? '@s/' + topic : topic;
+				if (seenTopics.has(seenKey)) {
 					throw new Error(
 						`[svelte-realtime] Duplicate stream topic '${topic}' in ${dir}/${rel} - each topic must be unique across all modules\n  See: https://svti.me/streams`
 					);
 				}
-				seenTopics.add(topic);
+				seenTopics.add(seenKey);
 				_maybeWarnUnregistered(topic, rel, 'live.stream');
 			}
 		}
@@ -637,7 +644,9 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 				registered.add(name);
 				register('__register', rel + '/' + name, _lazy(name));
 				const decl = _extractFlagDecl(source, name);
-				if (decl) register('__registerFlag', decl.topic, decl.initialArg);
+				if (decl?.scope === 'shared') {
+					register('__registerFlag', decl.topic, `${decl.initialArg ?? 'undefined'}, { scope: 'shared' }`);
+				} else if (decl) register('__registerFlag', decl.topic, decl.initialArg);
 			}
 		}
 

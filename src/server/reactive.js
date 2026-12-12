@@ -8,8 +8,9 @@ import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
-import { _resolveTenant, _resolveTenantTopic, _isTenancyEnabled } from './tenant.js';
+import { _resolveTenant, _resolveSurfaceTopic, _isTenancyEnabled } from './tenant.js';
 import { _projectAndRedactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
+import { _maybeReplayPublish } from './replay-routing.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
@@ -167,6 +168,9 @@ let _localOnlyTopic = null;
 function _publishAggregateOutput(platform, entry, topic, event, data) {
 	if (!platform) return;
 	if (entry.relayOutput === false) return _publishLocalAggregateOutput(platform, topic, event, data);
+	// A second stream can register replay on this same name. Only an
+	// aggregate's own opt-in can authorize retaining its computed values.
+	if (entry.replay && _maybeReplayPublish(platform, topic, event, data)) return true;
 	return _platformPublish(platform, topic, event, data, UNSEQUENCED);
 }
 
@@ -1200,10 +1204,10 @@ function _wrapPlatformPublish(platform) {
  */
 function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 	let scopeKey = entry.fn.__derivedScopeKey;
+	const isShared = entry.fn?.__streamScope === 'shared';
 	// This scratch context is used only by internal identity helpers and never
 	// escapes to scope callbacks or compute functions.
-	const identityCtx = scopeKey ? null : { user: null, ws: null };
-	const unscoped = entry.tenantId === null && !_isTenancyEnabled();
+	const identityCtx = scopeKey ? null : { user: null, ws: null, tenantId: null };
 	if (scopeKey) {
 		try {
 			const now = platform?.now || runtimeNow;
@@ -1226,10 +1230,13 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 	// cursor where it stopped.
 	for (const subscriber of cursor || entry.subscribers.values()) {
 		const ws = subscriber.ctx.ws || null;
+		const subTenantId = subscriber.tenantId !== undefined ? subscriber.tenantId : entry.tenantId;
+		const subUnscoped = subTenantId === null && !_isTenancyEnabled();
 		let user, ctx, valid = false;
 		try {
 			user = ws?.getUserData ? ws.getUserData() : subscriber.ctx.user;
-			if (unscoped || _resolveTenant(user) === entry.tenantId) {
+			const resolvedTenant = subUnscoped ? null : _resolveTenant(user);
+			if (subUnscoped || resolvedTenant === subTenantId) {
 				// Default identity checks need only user/ws. Build the full public
 				// context only for a custom scope callback or the selected compute.
 				if (scopeKey) {
@@ -1246,8 +1253,8 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 					ctx.traceContext = platform?.traceContext ?? null;
 					ctx.trace = platform?.trace ?? null;
 				}
-				else { identityCtx.user = user; identityCtx.ws = ws; ctx = identityCtx; }
-				valid = _matchesDerivedScope(ctx, entry.args, scopeKey, entry.scope);
+				else { identityCtx.user = user; identityCtx.ws = ws; identityCtx.tenantId = resolvedTenant; ctx = identityCtx; }
+				valid = _matchesDerivedScope(ctx, entry.args, scopeKey, entry.scope, isShared);
 			}
 		} catch { valid = false; }
 		if (valid) {
@@ -1266,7 +1273,7 @@ function _currentDerivedContext(entry, platform, select = true, cursor = null) {
 		try {
 			if (ws) {
 				try { platform.send(ws, '__rpc', '__topic_error', { topic: entry.topic, code: 'FORBIDDEN', error: 'Stream access changed; subscribe again to refresh your view' }); } catch {}
-				try { _releaseStream(ws, entry.topic, platform, entry.fn, entry.tenantId); }
+				try { _releaseStream(ws, entry.topic, platform, entry.fn, subTenantId); }
 				finally {
 					// The adapter may synchronously invoke the public unsubscribe
 					// hook; ownership has already been drained with our lifetime mark.
@@ -1414,8 +1421,10 @@ async function _runDerived(entry, platform, run) {
 		if (entry.generation !== generation || !_mayFinishDerived(entry, run, generation)) return;
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
-		const wire = _projectAndRedactOrDrop(entry.topic, result);
-		if (wire !== REDACT_DROP) _platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
+		const wire = _projectAndRedactOrDrop(entry.topic, result, true, !!entry.subscribers);
+		if (wire !== REDACT_DROP && !(entry.replay && _maybeReplayPublish(platform, entry.topic, entry.snapshotEvent, wire))) {
+			_platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
+		}
 	} catch (err) {
 		if (entry.running !== run) return;
 		outcome = 'error';
@@ -1628,7 +1637,7 @@ export function _purgeAggregateCohorts(contributorId, platform = state.cronPlatf
  * @param {any} rawSources
  * @returns {string[] | null}
  */
-function _resolveDerivedSources(tenantId, rawSources) {
+function _resolveDerivedSources(scope, tenantId, rawSources) {
 	if (!Array.isArray(rawSources) || rawSources.length === 0) return null;
 	/** @type {string[]} */
 	const resolved = new Array(rawSources.length);
@@ -1640,7 +1649,7 @@ function _resolveDerivedSources(tenantId, rawSources) {
 		if (raw.startsWith('__')) {
 			throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
 		}
-		resolved[i] = _resolveTenantTopic(tenantId, raw);
+		resolved[i] = _resolveSurfaceTopic(scope, tenantId, raw);
 	}
 	return resolved;
 }
@@ -1661,7 +1670,7 @@ export function _prepareDynamicDerivedSources(fn, resolvedTopic, tenantId, args)
 	if (existing) return existing.resolvedSources;
 	const factory = entry ? entry.sourceFactory : fn.__derivedSourceFactory;
 	if (typeof factory !== 'function') return undefined;
-	return _resolveDerivedSources(tenantId, factory(...args));
+	return _resolveDerivedSources(fn.__streamScope, tenantId, factory(...args));
 }
 
 /**
@@ -1680,21 +1689,20 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 	if (!entry) return;
 
 	// The subscribe hook hands us the WIRE output topic (the dispatch chokepoint
-	// prefixed it under a tenant). Instances are keyed by that wire topic, so two
-	// tenants subscribing with the same args get independent derived instances and
-	// independent outputs. The topicArgs map is keyed by the un-prefixed topic the
-	// topicFn produced, so strip the tenant to look the args back up; and the
-	// watched sources are prefixed to the subscriber's tenant so the recompute
-	// fires on that tenant's writes only (its scoped ctx.publish lands on the same
-	// wire source). Null tenant -> all three are no-ops, byte-identical.
+	// prefixed it under a tenant or `@s/` for shared surfaces). Instances are
+	// keyed by that wire topic, and each subscriber retains its own trusted
+	// tenantId so shared derived instances verify each subscriber's tenant
+	// stability independently.
 	const tenantId = _resolveTenant(user);
+	const streamScope = /** @type {any} */ (fn).__streamScope;
+	const isShared = streamScope === 'shared';
 
 	const existing = entry.instances.get(resolvedTopic);
 	if (existing) {
 		existing.refCount++;
 		const subscriber = existing.subscribers.get(ctx.ws || null);
 		if (subscriber) subscriber.count++;
-		else existing.subscribers.set(ctx.ws || null, { ctx: { ws: ctx.ws, user: ctx.ws ? undefined : ctx.user }, count: 1 });
+		else existing.subscribers.set(ctx.ws || null, { ctx: { ws: ctx.ws, user: ctx.ws ? undefined : ctx.user }, tenantId, count: 1 });
 		return;
 	}
 
@@ -1709,7 +1717,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 
 	const resolvedSources = preResolvedSources !== undefined
 		? preResolvedSources
-		: _resolveDerivedSources(tenantId, entry.sourceFactory(...args));
+		: _resolveDerivedSources(streamScope, tenantId, entry.sourceFactory(...args));
 	if (!resolvedSources || resolvedSources.length === 0) {
 		emitRuntimeFailure({
 			component: 'server.reactive', event: 'reactive.derived.empty-sources', severity: 'warn',
@@ -1718,20 +1726,22 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 		return;
 	}
 
+	const scopeCtx = ctx.tenantId !== undefined ? ctx : { ...ctx, tenantId };
 	const instance = {
 		id: entry.id,
 		fn: entry.fn,
 		args,
 		topic: resolvedTopic,
 		snapshotEvent: entry.snapshotEvent,
+		replay: entry.replay,
 		resolvedSources,
 		debounce: entry.debounce,
 		timeoutMs: entry.timeoutMs,
 		timer: null,
 		refCount: 1,
 		active: true, generation: 0, running: null, abandoned: 0, pending: false,
-		subscribers: new Map([[ctx.ws || null, { ctx: { ws: ctx.ws, user: ctx.ws ? undefined : ctx.user }, count: 1 }]]),
-		scope: _derivedScope(ctx, args, fn.__derivedScopeKey),
+		subscribers: new Map([[ctx.ws || null, { ctx: { ws: ctx.ws, user: ctx.ws ? undefined : ctx.user }, tenantId, count: 1 }]]),
+		scope: _derivedScope(scopeCtx, args, /** @type {any} */ (fn).__derivedScopeKey, isShared),
 		tenantId
 	};
 

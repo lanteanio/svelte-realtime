@@ -72,6 +72,20 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		}
 	);
 
+	it('uses a separate receipt method once when replay.publish only reports delivery', async () => {
+		const topic = 'rscope-outcome-' + ++n;
+		__register(topic, live.stream(topic, async () => [], { replay: true }));
+		const { platform } = replayPlatform();
+		state.cronPlatform = platform;
+		platform.replay.publishOutcome = vi.fn(platform.replay.publish);
+		platform.replay.publish = vi.fn(() => false);
+		const receipt = await _confirmedReplayPublish(platform, topic, 'set', 'snapshot');
+		expect(receipt).toMatchObject({ outcome: 'committed', persisted: true });
+		expect(platform.replay.publishOutcome).toHaveBeenCalledExactlyOnceWith(platform, topic, 'set', 'snapshot');
+		expect(platform.replay.publish).not.toHaveBeenCalled();
+		expect(platform.published).toHaveLength(1);
+	});
+
 	it('observes a rejected transport from the in-memory buffer without retrying its fan-out', () => {
 		const topic = 'rscope-transport-' + ++n;
 		__register(topic, live.stream(topic, async () => [], { replay: true }));

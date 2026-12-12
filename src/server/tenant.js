@@ -34,6 +34,114 @@ export const _MAX_TENANT_ID_LEN = 64;
 // === prefix(X + ':presence')`) - the property the room sub-topic derivation relies on.
 export const _TENANT_TOPIC_NS = '@t/';
 
+// The reserved topic namespace for explicitly shared wire topics (`scope: 'shared'`).
+// Strictly disjoint from both bare topics and `@t/<id>/` tenant wire topics, and
+// commutes with suffixing (`@s/X + ':presence' === @s/(X + ':presence')`). Applied
+// unconditionally even when tenancy is disabled so turning tenancy on later never
+// renames persisted document, alarm, replay, or privacy keys.
+export const _SHARED_TOPIC_NS = '@s/';
+
+/**
+ * Validate a surface declaration `scope` option. Accepts only `undefined`,
+ * `'tenant'`, or `'shared'` (defaulting `undefined` to `'tenant'`) and throws
+ * a `LiveError('VALIDATION', ...)` on any other value.
+ * @param {unknown} scope
+ * @returns {'tenant' | 'shared'}
+ */
+export function _validateScope(scope) {
+	if (scope === undefined || scope === 'tenant') return 'tenant';
+	if (scope === 'shared') return 'shared';
+	throw new LiveError(
+		'VALIDATION',
+		"scope must be 'tenant' or 'shared'; got " + JSON.stringify(scope) + '.'
+	);
+}
+
+/**
+ * Whether a wire topic belongs to the explicitly shared `@s/` namespace.
+ * @param {unknown} topic
+ * @returns {boolean}
+ */
+export function _isSharedTopic(topic) {
+	return typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS);
+}
+
+/**
+ * Prefix a logical topic with the shared namespace `@s/`.
+ * @param {string} topic
+ * @returns {string}
+ */
+export function _sharedTopic(topic) {
+	return _SHARED_TOPIC_NS + topic;
+}
+
+/**
+ * Inverse of `_sharedTopic`: strip `@s/` from a shared wire topic back to its
+ * logical topic, or return unchanged when it does not carry the shared prefix.
+ * @param {string} topic
+ * @returns {string}
+ */
+export function _stripSharedTopic(topic) {
+	return typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)
+		? topic.slice(_SHARED_TOPIC_NS.length)
+		: topic;
+}
+
+/**
+ * Validate a logical topic targeting an explicitly shared surface at
+ * declaration or subscription time. Refuses non-strings, empty strings, and
+ * reserved prefixes (`__`, `@t/`, `@s/`).
+ * @param {unknown} topic
+ */
+export function _assertLogicalSharedTopic(topic) {
+	if (typeof topic !== 'string') {
+		throw new LiveError('INVALID_REQUEST', 'Topic function must return a string, got ' + typeof topic);
+	}
+	if (topic.length === 0) {
+		throw new LiveError('INVALID_REQUEST', 'Shared topic must be a non-empty string');
+	}
+	if (topic.startsWith('__') || topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+	}
+}
+
+/**
+ * Validate a logical topic passed to an explicit shared publisher
+ * (`ctx.shared.*` or `live.shared.*`). Refuses non-strings, empty strings, and
+ * reserved wire prefixes (`__`, `@t/`, `@s/`).
+ * @param {unknown} topic
+ * @param {string} surface
+ */
+export function _assertPublishSharedTopic(topic, surface) {
+	if (typeof topic !== 'string' || topic.length === 0) {
+		throw new LiveError('INVALID_TOPIC', surface + '() requires a non-empty string topic.');
+	}
+	if (topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) {
+		throw new LiveError('INVALID_TOPIC', surface + "() refuses '__'-prefixed topics (framework-internal channels).");
+	}
+	if (topic.startsWith(_TENANT_TOPIC_NS)) {
+		throw new LiveError('INVALID_TOPIC', surface + "() refuses '@t/'-prefixed topics (tenant wire channels); pass the logical topic.");
+	}
+	if (topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new LiveError('INVALID_TOPIC', surface + "() refuses '@s/'-prefixed topics; pass the logical topic without '@s/'.");
+	}
+}
+
+/**
+ * Refuse a manual `'@s/'`-prefixed wire topic on a logical-topic publish boundary.
+ * @param {unknown} topic
+ * @param {string} surface
+ */
+export function _assertNotSharedPrefix(topic, surface) {
+	if (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new LiveError(
+			'INVALID_TOPIC',
+			surface + "() refuses '@s/'-prefixed topics; those are reserved for explicitly shared wire channels. " +
+			'Use ctx.shared.publish(...) or live.shared.publish(...) with the logical topic.'
+		);
+	}
+}
+
 /**
  * Validate a tenant id and return it, or throw a loud error. A misconfigured
  * resolver returning a bad id must FAIL (a silently-dropped id would disable
@@ -139,7 +247,7 @@ export function _assertLogicalTenantTopic(tenantId, topic) {
 	if (typeof topic !== 'string') {
 		throw new LiveError('INVALID_REQUEST', 'Topic function must return a string, got ' + typeof topic);
 	}
-	if (!tenantId && topic.startsWith(_TENANT_TOPIC_NS)) {
+	if (topic.startsWith(_SHARED_TOPIC_NS) || (!tenantId && topic.startsWith(_TENANT_TOPIC_NS))) {
 		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
 	}
 }
@@ -149,7 +257,7 @@ export function _assertLogicalTenantTopic(tenantId, topic) {
  * Scoped connections wrap the whole logical name under `@t/<tenantId>/`; an
  * unscoped (null-tenant) connection refuses `@t/`-prefixed names with
  * `INVALID_REQUEST` so it cannot enter another tenant's wire namespace, while
- * ordinary names return unchanged.
+ * ordinary names return unchanged. `@s/` is refused unconditionally.
  * @param {string | null | undefined} tenantId
  * @param {string} topic
  * @returns {string}
@@ -157,6 +265,34 @@ export function _assertLogicalTenantTopic(tenantId, topic) {
 export function _resolveTenantTopic(tenantId, topic) {
 	_assertLogicalTenantTopic(tenantId, topic);
 	return _tenantTopic(tenantId, topic);
+}
+
+/**
+ * Resolve a logical topic into its wire topic according to the declared surface
+ * `scope`: `'shared'` always resolves to `@s/<logical>` (refusing reserved
+ * prefixes); `'tenant'` (or omitted) delegates to `_resolveTenantTopic`.
+ * @param {'tenant' | 'shared' | undefined} scope
+ * @param {string | null | undefined} tenantId
+ * @param {string} topic
+ * @returns {string}
+ */
+export function _resolveSurfaceTopic(scope, tenantId, topic) {
+	if (scope === 'shared') {
+		_assertLogicalSharedTopic(topic);
+		return _sharedTopic(topic);
+	}
+	return _resolveTenantTopic(tenantId, topic);
+}
+
+/**
+ * Strip a surface wire topic back to its logical name according to `scope`.
+ * @param {'tenant' | 'shared' | undefined} scope
+ * @param {string | null | undefined} tenantId
+ * @param {string} wireTopic
+ * @returns {string}
+ */
+export function _stripSurfaceTopic(scope, tenantId, wireTopic) {
+	return scope === 'shared' ? _stripSharedTopic(wireTopic) : _stripTenantTopic(tenantId, wireTopic);
 }
 
 /**
@@ -185,7 +321,7 @@ export function _tenantKey(tenantId, key) {
 export function _topicInTenant(tenantId, topic) {
 	if (typeof topic !== 'string') return false;
 	if (tenantId) return topic.startsWith(_TENANT_TOPIC_NS + tenantId + '/');
-	return !topic.startsWith(_TENANT_TOPIC_NS);
+	return !topic.startsWith(_TENANT_TOPIC_NS) && !topic.startsWith(_SHARED_TOPIC_NS);
 }
 
 /**
@@ -286,7 +422,26 @@ export function _makeTenantScope(publishWire, id) {
 			if (typeof topic === 'string' && topic.length >= 2 && topic.charCodeAt(0) === 95 && topic.charCodeAt(1) === 95) {
 				throw new LiveError('INVALID_TOPIC', "tenant.publish() refuses '__'-prefixed topics (framework-internal channels).");
 			}
+			_assertNotSharedPrefix(topic, 'tenant.publish');
 			return publishWire(_tenantTopic(tenantId, topic), event, data, options, topic);
 		}
 	};
+}
+
+/**
+ * Publish a logical topic into the explicitly shared `@s/` wire namespace via
+ * the framework's scoped wire publisher. Passing `wire` as both the wire topic
+ * and logical metadata key keeps shared replay/redaction/coalescing registries
+ * (`@s/<logical>`) strictly disjoint from tenant-scoped `<logical>`.
+ * @param {(topic: string, event: string, data: any, options?: any, logical?: string) => any} publishWire
+ * @param {string} topic
+ * @param {string} event
+ * @param {any} data
+ * @param {any} [options]
+ * @param {string} [surface]
+ */
+export function _publishShared(publishWire, topic, event, data, options, surface = 'shared.publish') {
+	_assertPublishSharedTopic(topic, surface);
+	const wire = _sharedTopic(topic);
+	return publishWire(wire, event, data, options, wire);
 }

@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { trackedSubscribe } from 'svelte-adapter-uws/subscriptions';
+import * as subscriptions from 'svelte-adapter-uws/subscriptions';
 import { live, realtime, __register, _prepareHmr, _resetLifecycle } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
@@ -20,6 +20,9 @@ async function until(check, what) {
 }
 
 const tenant = (user) => user.organization;
+const { trackedSubscribe } = subscriptions;
+const nativeTenantGate = typeof Reflect.get(subscriptions, 'hasPrefixSubscribeGate') === 'function';
+const missingWrapper = { res: { ok: false, code: 'TENANT_GUARD_REQUIRED' }, subscribers: 0 };
 const wire = '@t/acme/board';
 let seq = 0;
 
@@ -174,11 +177,13 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 			const base = realtime();
 			return { ...base, subscribe: undefined, subscribeBatch: () => ({ board: true, get extra() { throw new Error('getter'); } }) };
 		}, { res: { ok: false, code: 'INTERNAL_ERROR' }, subscribers: 0 }, true],
+		// The in-memory harness exercises exported hooks only. A real adapter
+		// with native prefix gates can verify the same grant without a wrapper.
 		['missing tenant subscribe export', true, () => {
 			const { subscribe: _s, subscribeBatch: _b, ...withoutSubscribe } = realtime({ tenant });
 			return withoutSubscribe;
-		}, { res: { ok: false, code: 'TENANT_GUARD_REQUIRED' }, subscribers: 0 }, false]
-	])('matches adapter decision for %s', async (_label, tenanted, buildHooks, expected, expectHookFailed) => {
+		}, nativeTenantGate ? { res: { ok: true, data: 'snapshot' }, subscribers: 1 } : missingWrapper, false, missingWrapper]
+	])('checks adapter and harness decisions for %s', async (_label, tenanted, buildHooks, expected, expectHookFailed, expectedHarness) => {
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
 		const targetTopic = tenanted ? wire : 'board';
 		const register = (add) => {
@@ -193,7 +198,7 @@ describe('createTestEnv({ hooks }) parity with svelte-adapter-uws createTestServ
 		diagnostics.length = 0;
 		const testEnvOut = await runOnTestEnv(buildHooks, register, drive);
 		expect(adapterOut).toEqual(expected);
-		expect(testEnvOut).toEqual(adapterOut);
+		expect(testEnvOut).toEqual(expectedHarness ?? adapterOut);
 		const hookFailed = diagnostics.filter((record) => record.event === 'testing.subscribe.hook-failed');
 		expect(hookFailed).toHaveLength(expectHookFailed ? 1 : 0);
 	});

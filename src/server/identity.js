@@ -1,11 +1,12 @@
 // @ts-check
 
 // Stable per-connection identity key (shared by rate-limit, presence, smooth,
-// multiplayer, and RPC dispatch). No platform or state dependencies; the only
-// import is the static dev flag, used for a one-shot diagnostic.
+// multiplayer, and RPC dispatch). Shared participants additionally carry
+// the tenant resolved by the server.
 
 import { _IS_DEV } from './env.js';
 import { randomU32 } from '../shared/runtime.js';
+import { _TENANT_TOPIC_NS, _resolveTenant, _validateScope } from './tenant.js';
 
 /** @type {WeakMap<object, string>} Stable guest ID per connection for anonymous users */
 const _guestIds = new WeakMap();
@@ -169,6 +170,58 @@ export function _authenticatedIdentityKey(id) {
 }
 
 /**
+ * Derive a collision-free shared-surface participant key from a normalized
+ * authenticated key (already passed through `_authenticatedIdentityKey`) and
+ * server-trusted tenant id.
+ * @param {string | null | undefined} tenantId
+ * @param {string} authKey
+ * @returns {string}
+ */
+export function _sharedParticipantKeyFromAuthKey(tenantId, authKey) {
+	if (tenantId) return _TENANT_TOPIC_NS + tenantId + '/' + authKey;
+	if (authKey.charCodeAt(0) === 64) return _authenticatedEscape + authKey;
+	return authKey;
+}
+
+/**
+ * Derive a collision-free shared-surface participant key from `(tenantId, authedId)`.
+ * Injective across `(string | null, string)` and strictly disjoint from guest
+ * (`__guest_*`) and socketless anonymous (`anon`, `@t/<id>/anon`) keys:
+ * - Tenanted callers map to `@t/<tenantId>/<escapedId>`.
+ * - Unscoped callers whose escaped id begins with `@` are escaped with `__auth_`
+ *   so an unscoped user literally named `@t/acme/1` cannot collide with tenant
+ *   `acme`'s user `1`. Ordinary unscoped ids pass through unchanged.
+ * @param {string | null | undefined} tenantId
+ * @param {string} authedId
+ * @returns {string}
+ */
+export function _sharedParticipantKey(tenantId, authedId) {
+	return _sharedParticipantKeyFromAuthKey(tenantId, _authenticatedIdentityKey(authedId));
+}
+
+/**
+ * Get a stable per-connection guest ID for an anonymous socket.
+ * @param {object} ws
+ * @returns {string}
+ */
+function _getGuestKey(ws) {
+	let guestId = _guestIds.get(ws);
+	if (!guestId) {
+		// Salted per process (64 random bits, so a fleet cannot collide). The
+		// counter alone restarts at 1 on every replica, so the first anonymous
+		// socket on each instance of a cluster would share one presence key:
+		// each side then filters the other out as itself and neither ever sees
+		// the other. The salt is drawn lazily from the runtime seam, so a
+		// simulation stays deterministic. It is visible to room members in
+		// each other's guest keys and carries nothing but process identity.
+		if (_guestSalt === null) _guestSalt = randomU32().toString(36) + randomU32().toString(36);
+		guestId = _guestPrefix + _guestSalt + '_' + (++_guestIdCounter).toString(36);
+		_guestIds.set(ws, guestId);
+	}
+	return guestId;
+}
+
+/**
  * Get a stable identity key for a connection. Uses the authenticated id when
  * present (see `_getAuthenticatedId`), otherwise assigns a unique guest ID that
  * persists for the connection lifetime. The id-key probe order mirrors
@@ -181,34 +234,49 @@ export function _getIdentityKey(ctx) {
 	const authed = _getAuthenticatedId(ctx);
 	if (authed !== null) return _authenticatedIdentityKey(authed);
 	if (!ctx.ws) return _SHARED_ANONYMOUS_KEY;
-	let guestId = _guestIds.get(ctx.ws);
-	if (!guestId) {
-		// Salted per process (64 random bits, so a fleet cannot collide). The
-		// counter alone restarts at 1 on every replica, so the first anonymous
-		// socket on each instance of a cluster would share one presence key:
-		// each side then filters the other out as itself and neither ever sees
-		// the other. The salt is drawn lazily from the runtime seam, so a
-		// simulation stays deterministic. It is visible to room members in
-		// each other's guest keys and carries nothing but process identity.
-		if (_guestSalt === null) _guestSalt = randomU32().toString(36) + randomU32().toString(36);
-		guestId = _guestPrefix + _guestSalt + '_' + (++_guestIdCounter).toString(36);
-		_guestIds.set(ctx.ws, guestId);
-	}
-	return guestId;
+	return _getGuestKey(ctx.ws);
 }
 
 /**
- * Read the identity used to key smooth entities. A WebSocket supplies its
- * upgrade user data directly, including during the synchronous close hook.
- * @param {{ user: unknown, ws: object } | { getUserData(): unknown }} connection
+ * Resolve the participant identity key for a surface of `shared` scope.
+ * Tenant-scoped surfaces keep `_getIdentityKey(ctx)` unchanged; explicitly
+ * shared surfaces qualify authenticated and socketless-anonymous callers with
+ * their server-trusted `ctx.tenantId` so users with identical IDs from
+ * different tenants never collide in presence, ownership, cursors, or smooth.
+ * @param {any} ctx
+ * @param {boolean} shared
  * @returns {string}
  */
-export function getIdentityKey(connection) {
+export function _getSurfaceIdentityKey(ctx, shared) {
+	if (!shared) return _getIdentityKey(ctx);
+	const authed = _getAuthenticatedId(ctx);
+	if (authed !== null) return _sharedParticipantKey(ctx?.tenantId ?? null, authed);
+	if (ctx?.ws) return _getGuestKey(ctx.ws);
+	return ctx?.tenantId ? _TENANT_TOPIC_NS + ctx.tenantId + '/' + _SHARED_ANONYMOUS_KEY : _SHARED_ANONYMOUS_KEY;
+}
+
+/**
+ * Read the identity used to key smooth entities and room participants. A
+ * WebSocket supplies its upgrade user data directly, including during the
+ * synchronous close hook. Pass `{ scope: 'shared' }` to compute the
+ * tenant-qualified participant key used on `scope: 'shared'` surfaces.
+ * @param {{ user: unknown, ws: object, tenantId?: string | null } | { getUserData(): unknown }} connection
+ * @param {{ scope?: 'tenant' | 'shared' }} [options]
+ * @returns {string}
+ */
+export function getIdentityKey(connection, options) {
 	if (!connection || typeof connection !== 'object') {
 		throw new TypeError('[svelte-realtime] getIdentityKey() requires a context or WebSocket');
 	}
+	const scope = _validateScope(options?.scope);
+	const isShared = scope === 'shared';
 	if ('getUserData' in connection && typeof connection.getUserData === 'function') {
-		return _getIdentityKey({ user: connection.getUserData(), ws: connection });
+		const user = connection.getUserData();
+		const tenantId = isShared ? _resolveTenant(user) : null;
+		return _getSurfaceIdentityKey({ user, ws: connection, tenantId }, isShared);
 	}
-	return _getIdentityKey(connection);
+	if (isShared && 'user' in connection && connection.tenantId === undefined) {
+		return _getSurfaceIdentityKey({ ...connection, tenantId: _resolveTenant(connection.user) }, true);
+	}
+	return _getSurfaceIdentityKey(connection, isShared);
 }

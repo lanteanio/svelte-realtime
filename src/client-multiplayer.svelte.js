@@ -548,6 +548,7 @@ export class MultiplayerRoom {
 	#cursors = $state([]);
 	#reactions = $state([]);
 	#owner = $state(null);
+	#serverSelf = $state(null);
 	#status = $state('idle');
 	#selectionMode;
 	#boundDoc = $state(null);
@@ -698,6 +699,7 @@ export class MultiplayerRoom {
 				this.#cursors = [];
 				this.#reactions = [];
 				this.#owner = null;
+				this.#serverSelf = null;
 			}
 			if (live) this.#start();
 		});
@@ -729,9 +731,22 @@ export class MultiplayerRoom {
 				});
 				_watchJoinStatus(join, deps.status);
 			}
+			const watchSelf = (s) => {
+				if (s && typeof s.__subscribeSelf === 'function') {
+					this.#unsubs.push(s.__subscribeSelf((v) => {
+						if (v != null) this.#serverSelf = v;
+					}));
+				}
+			};
 			// No room (a getter that names none) has no roster or cursor streams.
-			if (deps.presence) this.#unsubs.push(deps.presence.subscribe((v) => { this.#presence = v || []; }));
-			if (deps.cursors) this.#unsubs.push(deps.cursors.subscribe((v) => { this.#cursors = v || []; }));
+			if (deps.presence) {
+				watchSelf(deps.presence);
+				this.#unsubs.push(deps.presence.subscribe((v) => { this.#presence = v || []; }));
+			}
+			if (deps.cursors) {
+				watchSelf(deps.cursors);
+				this.#unsubs.push(deps.cursors.subscribe((v) => { this.#cursors = v || []; }));
+			}
 			this.#unsubs.push(deps.status.subscribe((v) => {
 				this.#status = v;
 			}));
@@ -741,12 +756,15 @@ export class MultiplayerRoom {
 			// built without it and only observes. It shares the subscribe batch
 			// with the presence stream above, which the server pairs the join with.
 			if (deps.membership) {
+				watchSelf(deps.membership);
 				this.#unsubs.push(deps.membership.subscribe(() => {}));
 			}
 			if (deps.reactions) {
+				watchSelf(deps.reactions);
 				this.#unsubs.push(deps.reactions.subscribe((v) => { this.#reactions = v || []; }));
 			}
 			if (deps.owner) {
+				watchSelf(deps.owner);
 				// The owner stream's value is { key, reason }; the view keeps the
 				// key (stringified like every roster key, so isOwner compares cleanly).
 				this.#unsubs.push(deps.owner.subscribe((v) => {
@@ -764,12 +782,16 @@ export class MultiplayerRoom {
 		const unsubs = this.#unsubs;
 		this.#unsubs = [];
 		this.#live = false;
+		this.#serverSelf = null;
 		for (const off of unsubs) off();
 	}
 
-	// Reads the reactive holder when one was injected (so identify(key) after
+	// Reads the server-assigned participant key on shared rooms when present,
+	// else the reactive holder when one was injected (so identify(key) after
 	// construction lights up self-exclusion), else the plain value, else null.
 	get me() {
+		if (!this.#held) this.#track();
+		if (this.#serverSelf !== null) return this.#serverSelf;
 		const m = this.#meSource;
 		const raw = (m && typeof m === 'object' && 'value' in m) ? m.value : m;
 		// The server stamps every presence/cursor key as String(id), so coerce

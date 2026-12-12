@@ -71,9 +71,9 @@ import {
 } from './server/state.js';
 import { _IS_DEV } from './server/env.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from './error-registry.js';
-import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
+import { _installTenantSubscribeGate, _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-gate.js';
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
-import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
+import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validateScope, _isSharedTopic, _sharedTopic, _assertLogicalSharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
 import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _installRedactFamilies, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
@@ -145,7 +145,7 @@ export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierF
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
 import { _breakerRegister, installBreaker } from './server/breaker.js';
-import { _webhookRegister, _webhooksOutboundRegister, configureWebhooks, getDeadLetter, replayDeadLetter } from './server/webhooks.js';
+import { _checkSharedDeadLetters, _webhookRegister, _webhooksOutboundRegister, configureWebhooks, getDeadLetter, replayDeadLetter } from './server/webhooks.js';
 import { createDeadLetterStore } from './server/dead-letter.js';
 export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterStore };
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
@@ -637,6 +637,8 @@ function _copyStreamMeta(target, source) {
 	if (source.__deprecated) target.__deprecated = source.__deprecated;
 	target.__streamTopic = source.__streamTopic;
 	target.__streamOptions = source.__streamOptions;
+	if (source.__streamScope) target.__streamScope = source.__streamScope;
+	if (source.__roomSelf) target.__roomSelf = source.__roomSelf;
 	if (source.__replay) target.__replay = source.__replay;
 	if (source.__delta) target.__delta = source.__delta;
 	if (source.__onSubscribe) target.__onSubscribe = source.__onSubscribe;
@@ -849,16 +851,19 @@ export function _resetVolatileRegistry() {
  * engine for the common `prefix*` shape.
  *
  * @param {string} pattern
- * @param {boolean} [unscoped] Exclude tenant wire topics from an unscoped watcher.
+ * @param {'none' | 'shared' | 'both'} [exclude] Exclude reserved wire namespaces from an unscoped watcher.
  * @returns {{ regex: RegExp, prefix: string, prefixOnly: boolean }}
  */
-function _compileInvalidatePattern(pattern, unscoped = false) {
+function _compileInvalidatePattern(pattern, exclude = 'none') {
 	const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.+');
-	const regex = new RegExp('^' + (unscoped ? '(?!@t/)' : '') + escaped + '$');
+	const guard = exclude === 'both' ? '(?!@(?:t|s)/)' : (exclude === 'shared' ? '(?!@s/)' : '');
+	const regex = new RegExp('^' + guard + escaped + '$');
 	const firstStar = pattern.indexOf('*');
 	const prefix = firstStar === -1 ? pattern : pattern.slice(0, firstStar);
 	const lastStar = pattern.lastIndexOf('*');
-	const prefixOnly = firstStar !== -1 && lastStar === pattern.length - 1 && firstStar === lastStar && !(unscoped && (prefix.startsWith(_TENANT_TOPIC_NS) || _TENANT_TOPIC_NS.startsWith(prefix)));
+	const overlapsExcluded = (exclude === 'both' && (prefix.startsWith(_TENANT_TOPIC_NS) || _TENANT_TOPIC_NS.startsWith(prefix)))
+		|| (exclude !== 'none' && (prefix.startsWith(_SHARED_TOPIC_NS) || _SHARED_TOPIC_NS.startsWith(prefix)));
+	const prefixOnly = firstStar !== -1 && lastStar === pattern.length - 1 && firstStar === lastStar && !overlapsExcluded;
 	return { regex, prefix, prefixOnly };
 }
 
@@ -941,6 +946,7 @@ function _invalidationKey(scope, pattern) {
 
 /** @param {string} topic */
 function _invalidationScope(topic) {
+	if (_isSharedTopic(topic)) return _SHARED_TOPIC_NS;
 	return _isTenancyEnabled() && topic.startsWith(_TENANT_TOPIC_NS) ? topic.slice(0, topic.indexOf('/', _TENANT_TOPIC_NS.length) + 1) : '';
 }
 
@@ -974,7 +980,11 @@ async function _rerunStreamLoader(topic, bindings, kind) {
 				bindings.delete(key);
 				continue;
 			}
-			const ctx = _rerunCtx(binding.ctx, kind);
+			// A shared refresh is broadcast to every tenant. Never select one
+			// subscriber's identity or scoped publisher to compute that snapshot.
+			const ctx = _isSharedTopic(topic)
+				? _rerunCtx(_buildCtx(null, null, binding.platform, _getCtxHelpers(binding.platform), null, undefined, undefined, null), kind)
+				: _rerunCtx(binding.ctx, kind);
 			let entered = false;
 			try {
 				const result = await _runWithMiddleware(ctx, () => {
@@ -1071,13 +1081,14 @@ function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
 	const patterns = fn.__streamInvalidateOn;
 	if (!patterns || patterns.length === 0) return;
 	// Compile the trusted scope once; publishing keeps its existing matcher path.
-	const scope = _tenantTopic(ctx.tenantId, '');
+	const scope = fn.__streamScope === 'shared' ? _SHARED_TOPIC_NS : _tenantTopic(ctx.tenantId, '');
+	const exclude = scope ? 'none' : (_isTenancyEnabled() ? 'both' : 'shared');
 	let watcher;
 	for (const p of patterns) {
 		const key = _invalidationKey(scope, p);
 		let entry = _topicInvalidationWatch.get(key);
 		if (!entry) {
-			const { regex, prefix, prefixOnly } = _compileInvalidatePattern(scope + p, !scope && _isTenancyEnabled());
+			const { regex, prefix, prefixOnly } = _compileInvalidatePattern(scope + p, exclude);
 			entry = { regex, prefix, prefixOnly, watchers: [] };
 			_topicInvalidationWatch.set(key, entry);
 		}
@@ -1816,12 +1827,26 @@ function _deriveCoalesceTopicPattern(factory, providedArgs) {
  * for a factory that reads its context, starts with an argument or returns a
  * constant: those yield no safe pattern.
  * @param {Function} factory
+ * @param {'tenant' | 'shared'} [scope]
  * @returns {{ pattern: string, prefix: string, verify: (topic: string) => boolean } | null}
  */
-function _topicPatternOf(factory) {
+function _topicPatternOf(factory, scope = 'tenant') {
 	const pattern = _deriveCoalesceTopicPattern(factory);
 	const compiled = _compileRedactPattern(pattern);
-	return compiled ? { pattern, prefix: compiled.prefix, verify: _coalesceTopicVerifier(factory, pattern) } : null;
+	if (!compiled) return null;
+	const baseVerify = _coalesceTopicVerifier(factory, pattern);
+	if (scope === 'shared') {
+		return {
+			pattern: _SHARED_TOPIC_NS + pattern,
+			prefix: _SHARED_TOPIC_NS + compiled.prefix,
+			verify: (t) => typeof t === 'string' && t.startsWith(_SHARED_TOPIC_NS) && baseVerify(t.slice(_SHARED_TOPIC_NS.length))
+		};
+	}
+	return {
+		pattern,
+		prefix: compiled.prefix,
+		verify: (t) => typeof t === 'string' && !t.startsWith(_SHARED_TOPIC_NS) && !t.startsWith(_TENANT_TOPIC_NS) && baseVerify(t)
+	};
 }
 
 function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
@@ -2015,6 +2040,21 @@ function _replaceStreamProjection(path, existing, fn) {
 /** Single interpolations have a unique middle between fixed literals. A
  * separator in that middle is part of the argument. Multiple interpolations
  * keep the existing one-segment rule. Verify by running the original factory. */
+function _scopePattern(pattern, shared) {
+	if (!pattern) return null;
+	const { verify, segment } = pattern;
+	if (!shared) {
+		return { ...pattern, verify: value => !_isSharedTopic(value) && verify(value) };
+	}
+	return {
+		...pattern,
+		pattern: _SHARED_TOPIC_NS + pattern.pattern,
+		prefix: _SHARED_TOPIC_NS + pattern.prefix,
+		segment: segment && new RegExp('^@s/' + segment.source.slice(1)),
+		verify: value => _isSharedTopic(value) && verify(value.slice(_SHARED_TOPIC_NS.length))
+	};
+}
+
 function _projectionPattern(topic) {
 	const shape = _deriveCoalesceTopicPattern(topic);
 	const compiled = _compileRedactPattern(shape);
@@ -2053,12 +2093,13 @@ function _registerStreamProjection(fn) {
 
 /** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] */
 function _installProjection(fn, projection, pattern, coalescing) {
-	const topic = fn.__streamTopic;
+	const shared = fn.__streamScope === 'shared';
+	const topic = shared && typeof fn.__streamTopic === 'string' ? _sharedTopic(fn.__streamTopic) : fn.__streamTopic;
 	if (typeof topic === 'function' && projection && !pattern) {
 		console.warn('[svelte-realtime] Cannot infer a topic family for live.stream transform. Supply transformTopic for publishers without a local subscription, including other workers.');
 	}
 	fn.__streamProjection = typeof topic === 'function' && !projection
-		? { topic, resolve: () => _projectionPattern(topic) }
+		? { topic, resolve: () => _scopePattern(_projectionPattern(topic), shared) }
 		: { topic, ...projection, ...pattern };
 	if (coalescing) fn.__streamProjection.coalescing = coalescing;
 	_registerStreamProjection(fn);
@@ -2084,13 +2125,21 @@ live.stream = function stream(topic, initFn, options) {
 	if (typeof topic === 'string' && topic.startsWith('@t/')) {
 		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
 	}
+	if (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved shared prefix '@s/'\n  See: https://svti.me/streams`);
+	}
 	if (typeof topic === 'function') {
 		if (topic.constructor?.name === 'AsyncFunction') {
 			throw new Error(`[svelte-realtime] live.stream topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
 	}
-	const { merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
+	const { scope: scopeOpt, merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
 	_assertMergeStrategy(merge, 'live.stream');
+	const scope = _validateScope(scopeOpt);
+	const isShared = scope === 'shared';
+	if (isShared && typeof topic !== 'function') _assertLogicalSharedTopic(topic);
+	const metaTopic = typeof topic === 'string' ? (isShared ? _sharedTopic(topic) : topic) : null;
+	const factoryKey = typeof topic === 'function' ? (isShared ? _SHARED_TOPIC_NS : '') + String(topic) : null;
 	_validateRouteConcurrent(perRouteConcurrent, 'live.stream');
 	if (coalesceBy !== undefined && typeof coalesceBy !== 'function') {
 		throw new Error('[svelte-realtime] live.stream coalesceBy must be a function (data) => key');
@@ -2241,7 +2290,7 @@ live.stream = function stream(topic, initFn, options) {
 		// subscriber of a resolved topic still writes the buffer; a factory
 		// that yields no safe pattern registers each resolved topic at
 		// subscribe time inside `_executeStreamRpc`.
-		if (typeof topic === 'string') _declareReplayTopic(topic);
+		if (metaTopic !== null) _declareReplayTopic(metaTopic);
 		else if (transform) {
 			// Share one replay matcher across selectors, including factory closures
 			// with identical source. Look up the current owner after each reload.
@@ -2249,11 +2298,11 @@ live.stream = function stream(topic, initFn, options) {
 				pattern: '<transformTopic>', prefix: '', ownerVerified: true,
 				verify: logical => _resolveTransform(logical, logical)?.projectionReplay === true
 			}));
-		} else if (typeof topic === 'function') _registerReplayPattern(topic, () => _topicPatternOf(topic));
+		} else if (typeof topic === 'function') _registerReplayPattern(isShared ? factoryKey : topic, () => _topicPatternOf(topic, scope));
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
 		// pattern that also matches its topics does not claim them.
-		_registerFactoryOwner(topic, () => _topicPatternOf(topic));
+		_registerFactoryOwner(isShared ? factoryKey : topic, () => _topicPatternOf(topic, scope));
 	}
 	if (delta) /** @type {any} */ (initFn).__delta = delta;
 	if (classOfService) /** @type {any} */ (initFn).__classOfService = classOfService;
@@ -2262,15 +2311,16 @@ live.stream = function stream(topic, initFn, options) {
 	_markRoute(initFn, { timeout: options?.timeout, perRouteConcurrent }, 'live.stream');
 	/** @type {any} */ (initFn).__isStream = true;
 	/** @type {any} */ (initFn).__isLive = true;
+	/** @type {any} */ (initFn).__streamScope = scope;
 	/** @type {any} */ (initFn).__streamTopic = topic;
 	/** @type {any} */ (initFn).__streamOptions = merged;
 	const projection = transform ? { transform, onError: streamOnError || null, projectionReplay: !!replay, redact: _piiRedactor } : null;
-	let pattern = typeof topic === 'function' && (coalesceBy || (transform && !transformTopic)) ? _projectionPattern(topic) : null;
+	let pattern = typeof topic === 'function' && (coalesceBy || (transform && !transformTopic)) ? _scopePattern(_projectionPattern(topic), isShared) : null;
 	let coalescing;
 	if (coalesceBy) {
 		/** @type {any} */ (initFn).__coalesceBy = coalesceBy;
 		const policy = { coalesceBy, onError: streamOnError || null, ws: [] };
-		if (typeof topic === 'string') coalescing = { key: topic, policy };
+		if (metaTopic !== null) coalescing = { key: metaTopic, policy };
 		else if (pattern) {
 			const { pattern: key, prefix, segment, verify } = pattern;
 			coalescing = { key, policy: segment ? { ...policy, prefix, verify: value => segment.test(value) && verify(value) } : policy };
@@ -2279,7 +2329,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (argsSchema) /** @type {any} */ (initFn).__streamArgs = argsSchema;
 	if (transform) /** @type {any} */ (initFn).__streamTransform = transform;
 	if (transformTopic) {
-		pattern = { prefix: '', verify: transformTopic, explicit: true };
+		pattern = _scopePattern({ prefix: '', verify: transformTopic, explicit: true }, isShared);
 	}
 	_installProjection(initFn, projection, pattern, coalescing);
 	if (_piiRedactor) {
@@ -2292,17 +2342,22 @@ live.stream = function stream(topic, initFn, options) {
 		// concrete topic at subscribe, the same moment their replay buffer arms)
 		// on THIS instance; the pattern registration below covers the resolved
 		// topics this instance never subscribed to (the cluster-transient case).
-		if (typeof topic === 'string') {
-			_declaredRedact.set(topic, { redact: _piiRedactor, onError: streamOnError || null });
+		if (metaTopic !== null) {
+			_declaredRedact.set(metaTopic, { redact: _piiRedactor, onError: streamOnError || null });
 		} else if (!transformTopic && typeof topic === 'function') {
 			// Dynamic (factory) topic: register the redactor keyed by the derived
 			// pattern so a publish to a resolved topic this instance never
 			// subscribed to still redacts send-side (before the wire, buffer, and
 			// cluster relay). The redactor is uniform per stream, so one pattern
 			// entry covers every resolved instance of this topic.
-			const _pattern = _deriveTopicPattern(topic);
-			const _compiled = _compileRedactPattern(_pattern);
+			const _rawPattern = _deriveTopicPattern(topic);
+			const _compiled = _compileRedactPattern(_rawPattern);
 			if (_compiled) {
+				const _pattern = isShared ? _SHARED_TOPIC_NS + _rawPattern : _rawPattern;
+				const _prefix = isShared ? _SHARED_TOPIC_NS + _compiled.prefix : _compiled.prefix;
+				const _regex = isShared
+					? new RegExp('^@s/' + _compiled.regex.source.slice(1))
+					: _compiled.regex;
 				// Two distinct factory streams that derive the SAME pattern claim the
 				// same topic space; only one redactor can key the pattern, so the
 				// later wins and the other stream's redaction is silently lost. That
@@ -2321,7 +2376,7 @@ live.stream = function stream(topic, initFn, options) {
 						'them distinct topic shapes. (A dev HMR reload of one stream also triggers this and is harmless.)'
 					);
 				}
-			_declareRedactPattern(_pattern, { regex: _compiled.regex, prefix: _compiled.prefix, redact: _piiRedactor, onError: streamOnError || null });
+				_declareRedactPattern(_pattern, { regex: _regex, prefix: _prefix, redact: _piiRedactor, onError: streamOnError || null, shared: isShared });
 			} else if (_IS_DEV) {
 				// The derived skeleton could not be compiled to a safe matcher: a
 				// ctx-reading or destructuring factory ('<dynamic>'), a constant, or a
@@ -2330,18 +2385,18 @@ live.stream = function stream(topic, initFn, options) {
 				// resolved topic it never subscribed to relays the RAW frame to the peer
 				// holding the subscriber, which never re-redacts. Warn once per distinct factory (keyed by source, so an
 				// unchanged HMR reload does not re-warn) so the gap is visible.
-				const _key = String(topic);
+				const _key = factoryKey || String(topic);
 				if (!_redactUncompilableWarned.has(_key)) {
 					_redactUncompilableWarned.add(_key);
-					const _firstPh = _pattern.search(/\{arg\d+\}/);
-					const _why = _pattern === '<dynamic>'
+					const _firstPh = _rawPattern.search(/\{arg\d+\}/);
+					const _why = _rawPattern === '<dynamic>'
 						? 'its topic reads ctx or destructures its args, so it cannot be reduced to a literal skeleton'
 						: _firstPh === -1
 							? 'its topic resolves to a constant (declare it as a static string topic instead)'
 							: 'its topic starts with a variable, so it has no leading literal namespace to anchor the match';
 					console.warn(
 						'[svelte-realtime] without a matching topicMetadata family, a piiRedact factory topic has NO cluster-transient redaction coverage - ' + _why +
-						' (derived skeleton: "' + _pattern + '"). In a cluster, an instance that publishes to a resolved ' +
+						' (derived skeleton: "' + _rawPattern + '"). In a cluster, an instance that publishes to a resolved ' +
 						'topic it never subscribed to relays the RAW, un-redacted frame to the peer holding the subscriber, ' +
 						'which never re-redacts. Give the topic a leading literal namespace and single-segment args - e.g. ' +
 						"(ctx, roomId) => 'chat:' + roomId - not a ctx-derived or variable-first topic. Publishing before " +
@@ -2407,11 +2462,17 @@ live.channel = function channel(topic, options) {
 	if (typeof topic === 'string' && topic.startsWith('@t/')) {
 		throw new Error(`[svelte-realtime] live.channel topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
 	}
+	if (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new Error(`[svelte-realtime] live.channel topic '${topic}' uses reserved shared prefix '@s/'\n  See: https://svti.me/streams`);
+	}
 	if (typeof topic === 'function') {
 		if (topic.constructor?.name === 'AsyncFunction') {
 			throw new Error(`[svelte-realtime] live.channel topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
 	}
+	const scope = _validateScope(options?.scope);
+	const isShared = scope === 'shared';
+	if (isShared && typeof topic !== 'function') _assertLogicalSharedTopic(topic);
 	const { merge = 'set' } = options || {};
 	_assertMergeStrategy(merge, 'live.channel');
 	/** @type {any} */
@@ -2425,13 +2486,14 @@ live.channel = function channel(topic, options) {
 	/** @type {any} */ (initFn).__isStream = true;
 	/** @type {any} */ (initFn).__isLive = true;
 	/** @type {any} */ (initFn).__isChannel = true;
+	/** @type {any} */ (initFn).__streamScope = scope;
 	/** @type {any} */ (initFn).__streamTopic = topic;
 	/** @type {any} */ (initFn).__streamOptions = merged;
 	// Ownership index (see `_declaredStreamTopic`): a static channel topic is an
 	// explicit declaration, so a neighbouring piiRedact factory pattern must not
 	// claim it - the typing-indicator-beside-chat case is exactly this.
 	_installProjection(initFn);
-	if (typeof topic === 'function') _registerFactoryOwner(topic, () => _topicPatternOf(topic));
+	if (typeof topic === 'function') _registerFactoryOwner(isShared ? _SHARED_TOPIC_NS + String(topic) : topic, () => _topicPatternOf(topic, scope));
 	return initFn;
 };
 
@@ -3045,19 +3107,46 @@ export function onError(handler) {
  * @param {string} schedule - Cron expression (5 fields: minute hour day month weekday)
  * @param {string} topic - Topic to publish results to
  * @param {Function} fn - Async function to run on schedule
+ * @param {{ scope?: 'tenant' | 'shared' }} [options]
  * @returns {Function}
  */
-live.cron = function cron(schedule, topic, fn) {
+live.cron = function cron(schedule, topic, fn, options) {
+	const scope = _validateScope(options?.scope);
+	let wireTopic = topic;
+	if (scope === 'shared') {
+		_assertLogicalSharedTopic(topic);
+		wireTopic = _sharedTopic(topic);
+	} else if (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)) {
+		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
+	}
 	/** @type {any} */ (fn).__isCron = true;
 	/** @type {any} */ (fn).__cronSchedule = schedule;
-	/** @type {any} */ (fn).__cronTopic = topic;
+	/** @type {any} */ (fn).__cronScope = scope;
+	/** @type {any} */ (fn).__cronTopic = wireTopic;
 	/** @type {any} */ (fn).__cronParsed = _parseCron(schedule);
 	return fn;
 };
 
+/**
+ * Publish to an explicitly shared surface (`@s/<logical>`) from server code
+ * outside a handler using the active server platform.
+ * @param {string} topic
+ * @param {string} event
+ * @param {any} data
+ * @param {any} [options]
+ */
+function _publishSharedFromPlatform(topic, event, data, options) {
+	const platform = state.derivedPlatform || state.cronPlatform;
+	if (!platform) {
+		throw reportDeploymentFault('shared-platform', new LiveError('INTERNAL', 'live.shared.publish requires an active server platform; call it after the realtime server is wired (inside a handler use ctx.shared.publish instead).'));
+	}
+	return _publishShared(_getCtxHelpers(platform).publishScoped, topic, event, data, options, 'live.shared.publish');
+}
+
 installReactiveFamilies({
 	flagCell: _flagCell,
 	installFlagWatcher: _installFlagWatcher,
+	publishShared: _publishSharedFromPlatform,
 	validateWindowSpec: _validateWindowSpec,
 	leadingScopedLoaderChecks: _leadingScopedLoaderChecks,
 	scopedStreamFilter: _scopedStreamFilter,
@@ -3163,6 +3252,7 @@ export function __registerWebhookOut(path, fn) {
 	const sources = /** @type {any} */ (fn).__webhookOutSources;
 	const config = /** @type {any} */ (fn).__webhookOutConfig;
 	if (!sources || !config) return;
+	_checkSharedDeadLetters(sources);
 	const prev = webhookOutRegistry.get(path);
 	if (prev) {
 		if (_webhookOutById.get(path) === prev) _webhookOutById.delete(path);
@@ -3277,10 +3367,12 @@ function _installFlagWatcher(topic) {
  * @param {string} topic
  * @param {any} [initialValue]
  */
-export function __registerFlag(topic, initialValue) {
+export function __registerFlag(topic, initialValue, options) {
 	if (typeof topic !== 'string' || topic.length === 0) return;
-	_flagCell(topic, initialValue);
-	_installFlagWatcher(topic);
+	const scope = _validateScope(options?.scope);
+	const wireTopic = scope === 'shared' ? _sharedTopic(topic) : topic;
+	_flagCell(wireTopic, initialValue);
+	_installFlagWatcher(wireTopic);
 }
 
 /** @type {Map<string, { sources: string[], config: any }>} path -> outbound webhook entry */
@@ -3597,16 +3689,18 @@ export function __registerAggregate(path, fn) {
 	}
 	const source = /** @type {any} */ (fn).__aggregateSource;
 	const reducers = /** @type {any} */ (fn).__aggregateReducers;
-	const topic = /** @type {any} */ (fn).__streamTopic;
+	const topic = /** @type {any} */ (fn).__aggregateBaseTopic || /** @type {any} */ (fn).__streamTopic;
 	const forget = /** @type {any} */ (fn).__aggregateForget;
 	const snapshot = /** @type {any} */ (fn).__aggregateSnapshot;
 	const debounce = /** @type {any} */ (fn).__aggregateDebounce || 0;
 	if (!source || !topic) return;
 	_removeAggregateRegistration(path);
+	_declaredStreamTopic.add(topic);
 	const privacy = /** @type {any} */ (fn).__aggregatePrivacy || null;
 	const initial = _createAggregateState(reducers, forget);
 	const entry = {
 		source, reducers, topic, state: initial, snapshot, debounce, timer: null, forget, _generation: 0, _declaration: fn,
+		replay: Boolean(/** @type {any} */ (fn).__replay),
 		relayOutput: /** @type {any} */ (fn).__aggregateRelayOutput !== false,
 		_reducerEntries: Object.entries(reducers), _hydrationPromise: null,
 		// k-anon / DP privacy state. `cohort` counts distinct contributors (only
@@ -3685,6 +3779,7 @@ function _registerWindowedAggregate(path, fn) {
 		_hydrationPromise: null,
 		windowed: true,
 		forget, _generation: 0, _declaration: fn,
+		replay: Boolean(/** @type {any} */ (fn).__replay),
 		relayOutput: /** @type {any} */ (fn).__aggregateRelayOutput !== false,
 		// The event fold checks for a passed boundary only when a window tumbles.
 		_tumbling: Object.values(windowsSpec).some((spec) => spec.type === 'tumbling'),
@@ -3697,6 +3792,7 @@ function _registerWindowedAggregate(path, fn) {
 	const wall = wallEpoch();
 	for (const [wn, spec] of Object.entries(windowsSpec)) {
 		const outputTopic = `${baseTopic}:${wn}`;
+		_declaredStreamTopic.add(outputTopic);
 		const winDebounce = (typeof spec.debounce === 'number' && spec.debounce >= 0) ? spec.debounce : debounce;
 		if (spec.type === 'lifetime') {
 			windowStates.set(wn, {
@@ -5073,6 +5169,20 @@ live.tenant = function tenant(id, config) {
 };
 
 /**
+ * Explicit publisher and wire-topic helper for `scope: 'shared'` surfaces
+ * (`@s/<logical>`) outside a request handler. Inside a handler prefer
+ * `ctx.shared`, which carries the connection's platform and participates in
+ * `ctx.batch(fn)`.
+ */
+live.shared = Object.freeze({
+	publish: _publishSharedFromPlatform,
+	topic(logical) {
+		_assertPublishSharedTopic(logical, 'live.shared.topic');
+		return _sharedTopic(logical);
+	}
+});
+
+/**
  * Register a derived stream. Called by the Vite-generated registry module.
  * @param {string} path
  * @param {Function} fn
@@ -5124,6 +5234,7 @@ export function __registerDerived(path, fn) {
 	// CRUD applies row events. A recomputation replaces all rows, including deletions.
 	const snapshotEvent = /** @type {any} */ (fn).__streamOptions?.merge === 'crud' ? 'refreshed' : 'set';
 	const timeoutMs = /** @type {any} */ (fn).__derivedTimeoutMs;
+	const replay = Boolean(/** @type {any} */ (fn).__replay);
 	if (/** @type {any} */ (fn).__derivedDynamic) {
 		_removeDerivedRegistration(path);
 		const sourceFactory = /** @type {any} */ (fn).__derivedSourceFactory;
@@ -5133,7 +5244,7 @@ export function __registerDerived(path, fn) {
 		const topicFn = /** @type {any} */ (fn).__streamTopic;
 
 		const entry = {
-			id: path, sources: null, sourceFactory, fn, topic: topicFn, snapshotEvent,
+			id: path, sources: null, sourceFactory, fn, topic: topicFn, snapshotEvent, replay,
 			debounce, timeoutMs, timer: null, dynamic: true, instances: new Map()
 		};
 		derivedRegistry.set(path, entry);
@@ -5143,15 +5254,19 @@ export function __registerDerived(path, fn) {
 	}
 
 	/** @type {any} */ (fn).__streamTopic = path;
+	const isShared = /** @type {any} */ (fn).__streamScope === 'shared';
+	const wireTopic = isShared ? _sharedTopic(path) : path;
+	if (replay) _declareReplayTopic(wireTopic);
 	const sources = /** @type {any} */ (fn).__derivedSources;
 	const debounce = /** @type {any} */ (fn).__derivedDebounce || 0;
 	if (!sources) return;
 	_removeDerivedRegistration(path);
+	_declaredStreamTopic.add(wireTopic);
 	// Static derived streams recompute globally without a subscriber ctx; skip
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	const entry = { id: path, sources, fn: computeFn, topic: path, snapshotEvent, debounce, timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
+	const entry = { id: path, sources, fn: computeFn, topic: wireTopic, snapshotEvent, replay, debounce, timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
 	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);
@@ -5742,9 +5857,10 @@ export function close(ws, ctx) {
 		for (const fn of [..._streamsWithUnsubscribe]) {
 			const rawTopic = /** @type {any} */ (fn).__streamTopic;
 			if (typeof rawTopic !== 'string') continue;
-			if (!subSet.has(rawTopic)) continue;
-			if (alreadyFired && alreadyFired.has(rawTopic)) continue;
-			if (topicMap && topicMap.has(rawTopic)) continue; // already handled above
+			const wireTopic = /** @type {any} */ (fn).__streamScope === 'shared' ? _sharedTopic(rawTopic) : rawTopic;
+			if (!subSet.has(wireTopic)) continue;
+			if (alreadyFired && alreadyFired.has(wireTopic)) continue;
+			if (topicMap && topicMap.has(wireTopic)) continue; // already handled above
 			if (!closeCtx) {
 				try {
 					if (!userAvailable) throw new Error('Closed socket user data is unavailable');
@@ -5765,9 +5881,9 @@ export function close(ws, ctx) {
 			}
 			// Static-topic streams that fell outside the tracked-RPC path:
 			// the ws-set may not include them, so remaining defaults to 0.
-			const staticWsSet = _topicWsCounts.get(rawTopic);
+			const staticWsSet = _topicWsCounts.get(wireTopic);
 			const staticRemaining = staticWsSet ? staticWsSet.size : 0;
-			_afterSubscribeHooks(ws, rawTopic, (current) => /** @type {any} */ (fn).__onUnsubscribe(closeCtx, rawTopic, current ?? staticRemaining)).catch(() => {});
+			_afterSubscribeHooks(ws, wireTopic, (current) => /** @type {any} */ (fn).__onUnsubscribe(closeCtx, wireTopic, current ?? staticRemaining)).catch(() => {});
 		}
 	}
 
@@ -5926,6 +6042,7 @@ export function getPlatform() {
  * ```
  */
 export function publish(topic, event, data, options) {
+	_assertNotSharedPrefix(topic, 'publish');
 	const platform = getPlatform();
 	if (!platform) {
 		throw new Error('[svelte-realtime] publish: platform has not been captured yet. Wire `realtime({ ... }).init` (or `setCronPlatform` + `_activateDerived`) from your hooks.ws.js init({ platform }) hook before calling publish() at module scope.');
@@ -6152,6 +6269,7 @@ export function realtime(config) {
 				throw new Error('[svelte-realtime] realtime().init: missing platform on hook context (expected adapter init({ platform }) signature)');
 			}
 			if (_isRetiredLifecycleInit(ctx.platform, lifecycleGen)) return;
+			_installTenantSubscribeGate(!!(appSubscribe || appSubscribeBatch));
 			platformCaps.assertWorker(ctx.platform);
 			if (state.authorizeWireSubscribe) {
 				let activePolicy;

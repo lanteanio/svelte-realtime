@@ -1,7 +1,8 @@
 // @ts-check
+import * as adapterSubscriptions from 'svelte-adapter-uws/subscriptions';
 import { _IS_DEV } from './env.js';
 import { microtask } from '../shared/runtime.js';
-import { _isTenancyEnabled, _resolveTenant, _TENANT_TOPIC_NS } from './tenant.js';
+import { _isTenancyEnabled, _resolveTenant, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS } from './tenant.js';
 import { _armWireSubscribeStatus } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
 
@@ -33,6 +34,19 @@ const _pendingGuards = new WeakMap();
  * @type {WeakMap<object, Map<string, true | { entry: { epoch: number, inflight: number, granted: boolean }, epoch: number }>>}
  */
 const _guardedTopics = new WeakMap();
+
+/** @typedef {{ entry: { epoch: number, inflight: number, granted: boolean }, epoch: number, policyRequired?: boolean, policyRan?: boolean }} GuardCandidate */
+/** @typedef {{ pending: Map<string, GuardCandidate>, admitted: Set<string>, sweepAt: number }} NativeMembership */
+/** @typedef {{ lane: string, prefix: string }} NativeGateContext */
+/** @typedef {(ws: any, topic: string, context: NativeGateContext) => string | boolean} NativeGate */
+/** @typedef {{ guard: NativeGate, decide: NativeGate, requiresWrapper?: boolean, memberships: WeakMap<object, NativeMembership> }} NativeGateState */
+
+// The adapter registry outlives hooks reloads and compares guard identity.
+const NATIVE_TENANT_GATE = Symbol.for('svelte-realtime.tenant-prefix-subscribe-gate');
+const globals = /** @type {typeof globalThis & { [NATIVE_TENANT_GATE]?: NativeGateState }} */ (globalThis);
+const registerPrefixGate = Reflect.get(adapterSubscriptions, 'registerPrefixSubscribeGate');
+const hasPrefixGate = Reflect.get(adapterSubscriptions, 'hasPrefixSubscribeGate');
+const observeRemovals = Reflect.get(adapterSubscriptions, 'observeSubscriptionRemovals');
 
 let _warnedGuardMissing = false;
 
@@ -79,8 +93,37 @@ function _capturePendingAdapterSubscribe(ws, topic) {
 	return { entry, epoch: entry.epoch };
 }
 
+/**
+ * Keep candidates only while the adapter still owns the pending attempt.
+ * A denied or revoked attempt never establishes reusable membership.
+ * @param {any} ws
+ * @param {NativeMembership} memberships
+ * @param {string} topic
+ * @param {GuardCandidate} candidate
+ */
+function _settleNativeGuard(ws, memberships, topic, { entry, epoch, policyRequired, policyRan }) {
+	if (entry.epoch === epoch) {
+		if (entry.granted && (!policyRequired || policyRan) && _holdsTopic(ws, topic)) memberships.admitted.add(topic);
+		if (entry.inflight > 0) return;
+	}
+	memberships.pending.delete(topic);
+}
+
+/** @param {any} ws @param {string} topic */
+function _hasNativeGuardedTopic(ws, topic) {
+	// Native admission proves namespace ownership only. An application
+	// policy passed to realtime() must also have run for this membership.
+	const native = globals[NATIVE_TENANT_GATE];
+	const memberships = native?.memberships.get(ws);
+	if (!memberships) return false;
+	const candidate = memberships.pending.get(topic);
+	if (candidate) _settleNativeGuard(ws, memberships, topic, candidate);
+	return memberships.admitted.has(topic);
+}
+
 /** @param {any} ws @param {string} topic */
 function _hasGuardedTopic(ws, topic) {
+	if (_hasNativeGuardedTopic(ws, topic)) return true;
 	const topics = _guardedTopics.get(ws);
 	const record = topics?.get(topic);
 	if (record === undefined) return false;
@@ -184,17 +227,17 @@ export function _endGuardedSubscribe(ws, topic, token, denial) {
 		if (!_holdsTopic(ws, topic)) _forgetGuardedTopic(ws, topic);
 		return null;
 	}
-	if (token.ran) {
-		if (_holdsTopic(ws, topic)) _recordGuardedTopic(ws, topic, true);
+	if (token.ran || _hasNativeGuardedTopic(ws, topic)) {
+		if (token.ran && _holdsTopic(ws, topic)) _recordGuardedTopic(ws, topic, true);
 		return null;
 	}
 	_forgetGuardedTopic(ws, topic);
 	if (!_warnedGuardMissing) {
 		_warnedGuardMissing = true;
 		console.warn(
-			'[svelte-realtime] Tenant-scoped subscribe refused: the subscribe hooks from realtime() are not in the subscribe path. ' +
-			'Export subscribe and subscribeBatch from the realtime() result in src/hooks.ws.js and pass your own ' +
-			'gate as realtime({ subscribe }), which then receives the logical topic and ctx.tenantId.'
+			'[svelte-realtime] Tenant-scoped subscribe refused: no verified tenant admission for this membership. ' +
+			'Export init from realtime() in src/hooks.ws.js to install the native tenant gate. ' +
+			'Export subscribe and subscribeBatch from the realtime() result on older adapters and pass your app gate as realtime({ subscribe }).'
 		);
 	}
 	return TENANT_GUARD_REQUIRED;
@@ -255,6 +298,12 @@ export const TENANT_GUARD_CLIENT_MESSAGE = 'Subscribe refused: the server does n
  * @param {{ entry: { epoch: number, inflight: number, granted: boolean }, epoch: number } | null} [capturedPending]
  */
 function _markGuarded(ws, topic, capturedPending = null) {
+	// With the native gate, only adapter settlement can finish this record.
+	const pending = globals[NATIVE_TENANT_GATE]?.memberships.get(ws)?.pending.get(topic);
+	if (pending) {
+		if (capturedPending?.entry === pending.entry && capturedPending.epoch === pending.epoch) pending.policyRan = true;
+		return;
+	}
 	const tokens = _pendingGuards.get(ws)?.get(topic);
 	if (tokens && tokens.size > 0) {
 		for (const token of tokens) token.ran = true;
@@ -281,15 +330,16 @@ function _connectionTenant(ws) {
 // These protocols put their type prefix before the tenant-scoped name.
 /** @internal Protocol prefixes that precede the tenant segment. */
 export const _scopedFrameworkPrefixes = Object.freeze(['__crdt:', '__smooth:', '__smoothcell:']);
+const NATIVE_TENANT_PREFIXES = [_TENANT_TOPIC_NS, _SHARED_TOPIC_NS, ..._scopedFrameworkPrefixes];
 
 /**
  * Scope a requested wire topic to the connection. A tenant-scoped topic of the
  * connection's own tenant yields its logical topic; one of another tenant, or
- * any tenant-scoped topic of an untenanted connection, is refused. Any other
- * topic is returned as is.
+ * any tenant-scoped topic of an untenanted connection, is refused. Shared
+ * surfaces keep the caller's tenant and expose a separate scope.
  * @param {string} topic
  * @param {string | null | undefined} tenantId - the resolved connection tenant
- * @returns {{ denial: string } | { denial: null, logical: string, tenantId: string | null }}
+ * @returns {{ denial: string } | { denial: null, logical: string, tenantId: string | null, scope: 'tenant' | 'shared' }}
  */
 function _scopeTopic(topic, tenantId) {
 	if (tenantId === undefined) return { denial: 'FORBIDDEN' };
@@ -300,9 +350,104 @@ function _scopeTopic(topic, tenantId) {
 		if (tenantId === null) return { denial: 'FORBIDDEN' };
 		const own = _TENANT_TOPIC_NS + tenantId + '/';
 		if (!topic.startsWith(own, prefix.length)) return { denial: 'FORBIDDEN' };
-		return { denial: null, logical: prefix + topic.slice(prefix.length + own.length), tenantId };
+		const logical = topic.slice(prefix.length + own.length);
+		if (!logical || logical.startsWith(_SHARED_TOPIC_NS)) return { denial: 'FORBIDDEN' };
+		return { denial: null, logical: prefix + logical, tenantId, scope: 'tenant' };
 	}
-	return { denial: null, logical: topic, tenantId };
+	if (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS, prefix.length)) {
+		const logical = topic.slice(prefix.length + _SHARED_TOPIC_NS.length);
+		if (!logical || logical.startsWith(_TENANT_TOPIC_NS) || logical.startsWith(_SHARED_TOPIC_NS) || logical.startsWith('__')) {
+			return { denial: 'FORBIDDEN' };
+		}
+		return { denial: null, logical: prefix + logical, tenantId, scope: 'shared' };
+	}
+	return { denial: null, logical: topic, tenantId, scope: 'tenant' };
+}
+
+/** @type {NativeGate} */
+function _decideNativeTenantGate(ws, topic, { lane, prefix }) {
+	if (prefix !== _TENANT_TOPIC_NS && prefix !== _SHARED_TOPIC_NS &&
+		!topic.startsWith(_TENANT_TOPIC_NS, prefix.length) && !topic.startsWith(_SHARED_TOPIC_NS, prefix.length)) return true;
+	const scoped = _scopeTopic(topic, _connectionTenant(ws));
+	if (scoped.denial !== null) return false;
+	// Shared names keep @s/ on direct adapter hooks so a mixed batch can
+	// decide separately for the shared and tenant forms of the same name.
+	/** @type {true | string} */
+	let rewritten = true;
+	if (prefix === _TENANT_TOPIC_NS) {
+		const logical = scoped.logical;
+		// The adapter forbids rewriting into system or already claimed namespaces.
+		// Keep the admitted wire name so a Realtime hook can still translate it.
+		const slash = logical.startsWith('@') ? logical.indexOf('/') : -1;
+		const reserved = logical.startsWith('__') || (slash > 0 && hasPrefixGate(logical.slice(0, slash + 1)));
+		if (!reserved) rewritten = logical;
+	}
+	if (lane === 'check' || lane === 'observer') return rewritten;
+
+	const candidate = _capturePendingAdapterSubscribe(ws, topic);
+	const state = globals[NATIVE_TENANT_GATE];
+	if (!candidate || !state) return rewritten;
+	let memberships = state.memberships.get(ws);
+	if (!memberships) {
+		/** @type {NativeMembership} */
+		const observed = { pending: new Map(), admitted: new Set(), sweepAt: 16 };
+		const stop = observeRemovals(ws, (/** @type {string | null} */ removed) => {
+			if (removed === null) {
+				state.memberships.delete(ws);
+			} else {
+				// Loader rollback removes membership without revoking a sibling's
+				// independent pending authorization.
+				const pending = observed.pending.get(removed);
+				if (pending && (pending.entry.inflight <= 0 || pending.entry.epoch !== pending.epoch)) {
+					observed.pending.delete(removed);
+				}
+				observed.admitted.delete(removed);
+			}
+		});
+		if (!stop) return false;
+		state.memberships.set(ws, observed);
+		memberships = observed;
+	}
+	// Most server requests settle on lookup. Reap denied or unused wire
+	// attempts periodically, without rescanning a whole batch per topic.
+	if (memberships.pending.size >= memberships.sweepAt) {
+		for (const [wireTopic, pending] of memberships.pending) {
+			_settleNativeGuard(ws, memberships, wireTopic, pending);
+		}
+		memberships.sweepAt = Math.max(16, 2 * memberships.pending.size);
+	}
+	candidate.policyRequired = state.requiresWrapper;
+	memberships.pending.set(topic, candidate);
+	return rewritten;
+}
+
+/** Install the native gate on adapters that support it. Older adapters use the wrapper hooks. */
+export function _installTenantSubscribeGate(requiresWrapper = false) {
+	if (registerPrefixGate === undefined && hasPrefixGate === undefined) return;
+	const installed = globals[NATIVE_TENANT_GATE];
+	if (!_isTenancyEnabled()) {
+		if (installed) installed.decide = _decideNativeTenantGate;
+		return;
+	}
+	if (typeof registerPrefixGate !== 'function' || typeof hasPrefixGate !== 'function' ||
+		typeof observeRemovals !== 'function') {
+		throw new Error('[svelte-realtime] The adapter does not provide the complete tenant subscribe gate contract.');
+	}
+	const state = installed ?? {
+		guard: (/** @type {any} */ ws, /** @type {string} */ topic, /** @type {NativeGateContext} */ ctx) =>
+			globals[NATIVE_TENANT_GATE]?.decide(ws, topic, ctx) ?? false,
+		decide: _decideNativeTenantGate,
+		memberships: new WeakMap()
+	};
+	for (const prefix of NATIVE_TENANT_PREFIXES) {
+		registerPrefixGate(prefix, state.guard);
+		if (!hasPrefixGate(prefix, state.guard)) {
+			throw new Error('[svelte-realtime] The adapter did not confirm the tenant subscribe gate for ' + prefix);
+		}
+	}
+	state.decide = _decideNativeTenantGate;
+	state.requiresWrapper = requiresWrapper;
+	globals[NATIVE_TENANT_GATE] = state;
 }
 
 /**
@@ -375,6 +520,13 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 	/** @param {any} ctx @param {string | null} tenantId @param {object} wire */
 	const gateCtx = (ctx, tenantId, wire) => Object.assign({}, ctx, { tenantId }, wire);
 
+	/** @param {any} result @param {string} wire @param {string} logical */
+	function batchVerdict(result, wire, logical) {
+		if (!result || typeof result !== 'object') return;
+		if (Object.hasOwn(result, wire)) return result[wire];
+		if (Object.hasOwn(result, logical)) return result[logical];
+	}
+
 	/**
 	 * @param {any} ws
 	 * @param {string} topic
@@ -384,31 +536,28 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		const armStatus = _armWireSubscribeStatus(ctx?.platform, ws, true);
 		if (armStatus === 0) return 'FORBIDDEN';
 		_noteSubscribeArm(ws, armStatus);
-		if (_isUngrantedPreArmSubscribe(ws, topic)) return 'FORBIDDEN';
-		const scoped = _scopeTopic(topic, _connectionTenant(ws));
+		const wire = typeof ctx?.wireTopic === 'string' ? ctx.wireTopic : topic;
+		if (_isUngrantedPreArmSubscribe(ws, wire)) return 'FORBIDDEN';
+		const scoped = _scopeTopic(wire, _connectionTenant(ws));
 		if (scoped.denial !== null) return scoped.denial;
-		const captured = _capturePendingAdapterSubscribe(ws, topic);
+		// Preserve a rewrite performed by another adapter prefix gate.
+		const logical = scoped.logical === wire ? topic : scoped.logical;
+		const captured = _capturePendingAdapterSubscribe(ws, wire);
 		if (appSubscribe) {
-			const raw = appSubscribe(ws, scoped.logical, gateCtx(ctx, scoped.tenantId, { wireTopic: topic }));
+			const raw = appSubscribe(ws, logical, gateCtx(ctx, scoped.tenantId, { wireTopic: wire, scope: scoped.scope }));
 			const answer = raw && typeof raw.then === 'function' ? await raw : raw;
-			if (answer !== false && typeof answer !== 'string') _markGuarded(ws, topic, captured);
+			if (answer !== false && typeof answer !== 'string') _markGuarded(ws, wire, captured);
 			return answer;
 		}
 		if (appSubscribeBatch) {
-			const raw = appSubscribeBatch(ws, [scoped.logical], gateCtx(ctx, scoped.tenantId, { wireTopics: [topic] }));
+			const raw = appSubscribeBatch(ws, [logical], gateCtx(ctx, scoped.tenantId, { wireTopics: [wire], scope: scoped.scope }));
 			const result = raw && typeof raw.then === 'function' ? await raw : raw;
-			const value = result && typeof result === 'object'
-				? (Object.prototype.hasOwnProperty.call(result, topic)
-					? result[topic]
-					: Object.prototype.hasOwnProperty.call(result, scoped.logical)
-						? result[scoped.logical]
-						: undefined)
-				: undefined;
+			const value = batchVerdict(result, wire, logical);
 			if (value === false || typeof value === 'string') return value;
-			_markGuarded(ws, topic, captured);
+			_markGuarded(ws, wire, captured);
 			return undefined;
 		}
-		_markGuarded(ws, topic, captured);
+		_markGuarded(ws, wire, captured);
 		return undefined;
 	}
 
@@ -426,45 +575,38 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 			return result;
 		}
 		_noteSubscribeArm(ws, armStatus);
-		/** @type {string[]} */
-		const logicals = [];
-		/** @type {string[]} */
-		const wires = [];
-		/** @type {Array<{ entry: { epoch: number, inflight: number, granted: boolean }, epoch: number } | null>} */
-		const captured = [];
+		// An application may decide differently for a shared and a tenant
+		// surface with the same logical name. Give it one batch per scope.
+		/** @type {Map<'tenant' | 'shared', Array<{ topic: string, wire: string, logical: string, captured: GuardCandidate | null }>>} */
+		const batches = new Map();
 		const connectionTenant = _connectionTenant(ws);
-		let tenantId = null;
-		for (const topic of topics) {
-			if (_isUngrantedPreArmSubscribe(ws, topic)) { result[topic] = 'FORBIDDEN'; continue; }
-			const scoped = _scopeTopic(topic, connectionTenant);
+		for (let i = 0; i < topics.length; i++) {
+			const topic = topics[i];
+			const original = ctx?.wireTopics?.[i];
+			const wire = typeof original === 'string' ? original : topic;
+			if (_isUngrantedPreArmSubscribe(ws, wire)) { result[topic] = 'FORBIDDEN'; continue; }
+			const scoped = _scopeTopic(wire, connectionTenant);
 			if (scoped.denial !== null) { result[topic] = scoped.denial; continue; }
-			tenantId = scoped.tenantId;
-			logicals.push(scoped.logical);
-			wires.push(topic);
-			captured.push(_capturePendingAdapterSubscribe(ws, topic));
+			let batch = batches.get(scoped.scope);
+			if (!batch) { batch = []; batches.set(scoped.scope, batch); }
+			batch.push({ topic, wire, logical: scoped.logical === wire ? topic : scoped.logical,
+				captured: _capturePendingAdapterSubscribe(ws, wire) });
 		}
-		if (logicals.length === 0) return result;
-		const raw = /** @type {(ws: any, topics: string[], ctx: any) => any} */ (appSubscribeBatch)(ws, logicals, gateCtx(ctx, tenantId, { wireTopics: wires }));
-		const answer = raw && typeof raw.then === 'function' ? await raw : raw;
-		if (!answer || typeof answer !== 'object') {
-			for (let i = 0; i < wires.length; i++) _markGuarded(ws, wires[i], captured[i]);
-			return result;
+		for (const [scope, batch] of batches) {
+			const raw = /** @type {Function} */ (appSubscribeBatch)(ws, batch.map(item => item.logical),
+				gateCtx(ctx, connectionTenant ?? null, { wireTopics: batch.map(item => item.wire), scope }));
+			const answer = raw && typeof raw.then === 'function' ? await raw : raw;
+			for (const { topic, wire, logical } of batch) {
+				const value = batchVerdict(answer, wire, logical);
+				// The adapter keys denials by the rewritten name. When several
+				// wires share it an allowance must not undo an earlier denial.
+				if (value === false || typeof value === 'string') result[topic] = value;
+			}
 		}
-		/** @type {number[]} */
-		const allowed = [];
-		for (let i = 0; i < logicals.length; i++) {
-			const wire = wires[i];
-			const value = Object.prototype.hasOwnProperty.call(answer, wire)
-				? answer[wire]
-				: Object.prototype.hasOwnProperty.call(answer, logicals[i])
-					? answer[logicals[i]]
-					: undefined;
-			if (value === false || typeof value === 'string') result[wire] = value;
-			else allowed.push(i);
-		}
-		for (let i = 0; i < allowed.length; i++) {
-			const idx = allowed[i];
-			_markGuarded(ws, wires[idx], captured[idx]);
+		for (const batch of batches.values()) {
+			for (const { topic, wire, captured } of batch) {
+				if (result[topic] === undefined) _markGuarded(ws, wire, captured);
+			}
 		}
 		return result;
 	}

@@ -22,7 +22,7 @@ import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { emitRuntimeFailure } from './runtime-failure.js';
 import { _bgClock, _bgCount, _bgDone, _bgInflight } from './background-metrics.js';
-import { _validTenantId, _topicInTenant } from './tenant.js';
+import { _validTenantId, _topicInTenant, _isSharedTopic } from './tenant.js';
 
 /**
  * @typedef {{ alarmId?: string, path?: string, tenantId?: string | null }} AlarmMeta
@@ -526,6 +526,12 @@ async function _settleAlarm(store, wireTopic, generation, attempt, succeeded) {
 
 function _alarmTenant(wireTopic, meta) {
 	const tenantId = meta?.tenantId == null ? null : _validTenantId(meta.tenantId);
+	if (_isSharedTopic(wireTopic)) {
+		if (tenantId !== null) {
+			throw new LiveError('VALIDATION', '[svelte-realtime] alarm tenant metadata must be null for a shared wire topic');
+		}
+		return null;
+	}
 	if (!_topicInTenant(tenantId, wireTopic)) {
 		throw new LiveError('VALIDATION', '[svelte-realtime] alarm tenant metadata must match its wire topic');
 	}

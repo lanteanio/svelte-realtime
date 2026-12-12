@@ -13,8 +13,8 @@ import { state, _presenceRef } from './state.js';
 import { _clusterPresenceAcquire, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceList, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
 import { _clusterRoomsAcquire, _clusterRoomsRelease, _clusterRoomsList, _stableEnumId, _ENUM_TOPIC_PREFIX } from './rooms-cluster.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './history-compensation.js';
-import { _getIdentityKey } from './identity.js';
-import { _tenantTopic, _resolveTenantTopic, _tenantKey, _stripTenantTopic, _TENANT_TOPIC_NS } from './tenant.js';
+import { _getSurfaceIdentityKey } from './identity.js';
+import { _tenantTopic, _resolveSurfaceTopic, _stripSurfaceTopic, _tenantKey, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _sharedTopic, _validateScope } from './tenant.js';
 import { _registerEnumGate, _filterEnumSnapshot } from './rooms-gate.js';
 import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
 import { _withReplayTopic } from './replay-routing.js';
@@ -24,9 +24,10 @@ import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTrans
 // Reserve optional surfaces too, so enabling one cannot change an action's meaning.
 const _NAMESPACE_MEMBERS = new Set(['data', 'presence', 'cursors', 'owner', 'rooms']);
 
-/** @param {any} ctx @param {string} topic @param {Parameters<typeof _ownerEmit>[2]} change */
-function _publishOwnerChange(ctx, topic, change) {
-	const publish = () => _ownerEmit(topic, ctx.tenantId, change, ctx._publishWire);
+/** @param {any} ctx @param {string} topic @param {Parameters<typeof _ownerEmit>[2]} change
+ * @param {Parameters<typeof _ownerEmit>[3]} [publishWire] */
+function _publishOwnerChange(ctx, topic, change, publishWire = ctx._publishWire) {
+	const publish = () => _ownerEmit(topic, ctx.tenantId, change, publishWire);
 	if (ctx.platform?.replay) _withReplayTopic(topic + ':owner', publish);
 	else publish();
 }
@@ -82,9 +83,12 @@ export const _roomRegister = function room(config) {
 		owner: ownerFlag,
 		ownerOnly,
 		onOwnerChange,
-		alarm: alarmCfg
+		alarm: alarmCfg,
+		scope: rawScope
 	} = config;
 	_assertMergeStrategy(mergeMode, 'live.room');
+	const scope = _validateScope(rawScope);
+	const isShared = scope === 'shared';
 
 	if (actions) {
 		for (const action of Object.keys(actions)) {
@@ -291,11 +295,13 @@ export const _roomRegister = function room(config) {
 	// whole cluster; these Maps are then unused.
 	const roomsIndexByTenant = new Map();
 	const _roomsIndexFor = (tenantId) => {
-		const key = tenantId || '';
+		const key = isShared ? _SHARED_TOPIC_NS : (tenantId || '');
 		let idx = roomsIndexByTenant.get(key);
 		if (!idx) { idx = new Map(); roomsIndexByTenant.set(key, idx); }
 		return idx;
 	};
+	const _enumRosterId = (tenantId) => (isShared ? _SHARED_TOPIC_NS + enumId : _tenantKey(tenantId, enumId));
+	const _enumChannel = (tenantId) => (isShared ? _sharedTopic(enumTopic) : _tenantTopic(tenantId, enumTopic));
 	// `enumId` is the stable per-export identity (the Redis roster key); `enumTopic`
 	// is the pub/sub channel the deltas ride and clients subscribe to. Both default
 	// to a process-local id and are re-bound by `__setEnumId` at registration so
@@ -334,9 +340,9 @@ export const _roomRegister = function room(config) {
 		// each other's rooms. All three reduce to the originals when there is no
 		// tenant. `_publishWire` is the raw, non-prefixing publish: the channel is
 		// already the wire topic here, so it must not be prefixed a second time.
-		const dataTopic = _stripTenantTopic(ctx.tenantId, topic);
-		const rosterId = _tenantKey(ctx.tenantId, enumId);
-		const channel = _tenantTopic(ctx.tenantId, enumTopic);
+		const dataTopic = _stripSurfaceTopic(scope, ctx.tenantId, topic);
+		const rosterId = _enumRosterId(ctx.tenantId);
+		const channel = _enumChannel(ctx.tenantId);
 		// A per-caller predicate gates the channel BEFORE this delta is
 		// published, so the origin instance can never broadcast it raw - even
 		// when no local lobby viewer has registered the gate via subscribe.
@@ -370,9 +376,9 @@ export const _roomRegister = function room(config) {
 		// the acquire bumped and the delta rides the SAME prefixed channel the
 		// lobby subscribed to. (server.js builds the unsub/close ctx with tenantId
 		// and _publishWire for exactly this.)
-		const dataTopic = _stripTenantTopic(ctx.tenantId, topic);
-		const rosterId = _tenantKey(ctx.tenantId, enumId);
-		const channel = _tenantTopic(ctx.tenantId, enumTopic);
+		const dataTopic = _stripSurfaceTopic(scope, ctx.tenantId, topic);
+		const rosterId = _enumRosterId(ctx.tenantId);
+		const channel = _enumChannel(ctx.tenantId);
 		// Same pre-publish gating as the subscribe hook (see _enumOnSub).
 		if (listPredicate) _registerEnumGate(channel, listPredicate);
 		if (_roomHashStore(ctx?.platform)) {
@@ -422,6 +428,7 @@ export const _roomRegister = function room(config) {
 		merge: mergeMode,
 		key: keyField,
 		alarm: alarmCfg,
+		scope,
 		onSubscribe: (presenceFn || isEnumerable || ownerEnabled) ? async (ctx, topic, args) => {
 			if (presenceFn || ownerEnabled) beginMember(ctx, topic);
 			// Enumeration is best-effort and must never suppress the presence join
@@ -430,7 +437,7 @@ export const _roomRegister = function room(config) {
 			// Membership tracking (the ref map below) serves both presence and
 			// ownership; a room with either keeps it, a room with neither skips it.
 			if (!presenceFn && !ownerEnabled) return;
-			const userId = _getIdentityKey(ctx);
+			const userId = _getSurfaceIdentityKey(ctx, isShared);
 			const refKey = topic + '\0' + userId;
 
 			// Recheck admission after every awaited departure: another subscribe
@@ -574,7 +581,7 @@ export const _roomRegister = function room(config) {
 			// not outlive the membership, or a later lone sub-stream subscribe
 			// on this socket would consume the stale claim.
 			_claimBarriersClear(ctx.ws, topic);
-			const userId = _getIdentityKey(ctx);
+			const userId = _getSurfaceIdentityKey(ctx, isShared);
 			const refKey = topic + '\0' + userId;
 
 			const ref = _presenceRef.get(refKey);
@@ -680,8 +687,14 @@ export const _roomRegister = function room(config) {
 		const isMember = (/** @type {string | null} */ tenantId, /** @type {string} */ topic, /** @type {string} */ key, /** @type {any} */ ws) => {
 			const hit = ws ? lastYes.get(ws) : undefined;
 			if (hit !== undefined && !hit.ref.gone && hit.topic === topic && hit.tenantId === tenantId && hit.key === key) return true;
-			if (typeof topic !== 'string' || (!tenantId && topic.startsWith(_TENANT_TOPIC_NS))) return false;
-			const ref = _presenceRef.get(_tenantTopic(tenantId, topic) + '\0' + key);
+			if (typeof topic !== 'string' || topic.length === 0) return false;
+			if (isShared) {
+				if (topic.startsWith('__') || topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS)) return false;
+			} else if (topic.startsWith(_SHARED_TOPIC_NS) || (!tenantId && topic.startsWith(_TENANT_TOPIC_NS))) {
+				return false;
+			}
+			const wireTopic = isShared ? _sharedTopic(topic) : _tenantTopic(tenantId, topic);
+			const ref = _presenceRef.get(wireTopic + '\0' + key);
 			if (ref === undefined) return false;
 			if (!ref.joining) {
 				if (ws) lastYes.set(ws, { tenantId, topic, key, ref });
@@ -693,6 +706,7 @@ export const _roomRegister = function room(config) {
 	}
 
 	/** @type {any} */ (roomExport).__isRoom = true;
+	/** @type {any} */ (roomExport).__roomScope = scope;
 	/** @type {any} */ (roomExport).__dataStream = dataStream;
 	/** @type {any} */ (roomExport).__topicFn = topicFn;
 	/** @type {any} */ (roomExport).__hasPresence = !!presenceFn;
@@ -709,6 +723,7 @@ export const _roomRegister = function room(config) {
 	// Same object-identity lesson for the presence self-delivery barrier:
 	// dispatch opens it off the DATA-stream handler's flag, not the export's.
 	/** @type {any} */ (dataStream).__hasPresence = !!presenceFn;
+	/** @type {any} */ (dataStream).__roomSelf = true;
 
 	// Enumeration stream (opt-in): one per-export stream whose snapshot is the
 	// active-rooms registry and whose live deltas (created/updated/deleted, fed by
@@ -719,11 +734,11 @@ export const _roomRegister = function room(config) {
 	// the publish bus cluster-wide for free, take over from there.
 	if (isEnumerable) {
 		const _roomsSnapshot = async (ctx, seed) => {
-			// Read only the requesting connection's tenant partition / roster key, so
-			// a lobby viewer enumerates its own tenant's rooms and never another's.
+			// Read only the requesting connection's tenant partition / roster key
+			// (or the shared partition when `scope: 'shared'`).
 			const readRooms = async () => {
 				if (_roomHashStore(ctx?.platform)) {
-					const list = await _clusterRoomsList(ctx.platform, _tenantKey(ctx.tenantId, enumId));
+					const list = await _clusterRoomsList(ctx.platform, _enumRosterId(ctx.tenantId));
 					if (list) return list;
 				}
 				const local = _roomsIndexFor(ctx.tenantId);
@@ -733,21 +748,21 @@ export const _roomRegister = function room(config) {
 			// The same bounded authorization pool serves live deltas and both
 			// snapshot paths. An incomplete snapshot fails instead of replacing
 			// the caller's lobby with a partially authorized list.
-			return _filterEnumSnapshot(ctx, readRooms, listPredicate, _tenantTopic(ctx.tenantId, enumTopic), seed);
+			return _filterEnumSnapshot(ctx, readRooms, listPredicate, _enumChannel(ctx.tenantId), seed);
 		};
 		const roomsStream = live.stream(
 			enumTopic,
 			(ctx) => _roomsSnapshot(ctx, true),
-			{ merge: 'crud', key: 'topic' }
+			{ merge: 'crud', key: 'topic', scope }
 		);
 		if (listPredicate) {
-			// Gate the subscriber's tenant channel BEFORE the wire subscribe
+			// Gate the subscriber's enum channel BEFORE the wire subscribe
 			// happens (the stream filter runs ahead of platform.subscribe in the
 			// dispatch path), so a delta can never race a brand-new subscriber
 			// onto a not-yet-gated channel. Always allows; it exists for the
 			// registration side effect.
 			/** @type {any} */ (roomsStream).__streamFilter = (ctx) => {
-				_registerEnumGate(_tenantTopic(ctx.tenantId, enumTopic), listPredicate);
+				_registerEnumGate(_enumChannel(ctx.tenantId), listPredicate);
 				return true;
 			};
 		}
@@ -793,10 +808,9 @@ export const _roomRegister = function room(config) {
 			async (ctx, ...args) => {
 				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
 				// The roster is keyed by the WIRE data topic (the data-stream's
-				// onSubscribe acquired it with the tenant-prefixed topic), so the
-				// loader must prefix the same way or a tenant would read an empty /
-				// wrong roster. Null tenant -> unchanged.
-				const dataTopic = _resolveTenantTopic(ctx.tenantId, _callTopicFn(topicFn, ctx, args, !!ctx.ws));
+				// onSubscribe acquired it with the resolved wire topic), so the
+				// loader must resolve the same way.
+				const dataTopic = _resolveSurfaceTopic(scope, ctx.tenantId, _callTopicFn(topicFn, ctx, args, !!ctx.ws));
 				// Cluster-shared roster when `platform.redis` is wired; falls
 				// back to the local _presenceRef iteration otherwise. The
 				// loader reconstructs the roster even when this user's join
@@ -821,8 +835,9 @@ export const _roomRegister = function room(config) {
 				}
 				return roster;
 			},
-			{ merge: 'presence' }
+			{ merge: 'presence', scope }
 		);
+		/** @type {any} */ (roomExport).__presenceStream.__roomSelf = true;
 	}
 
 	// Owner stream (if enabled): the room's current owner as a small live
@@ -838,9 +853,8 @@ export const _roomRegister = function room(config) {
 			async (ctx, ...args) => {
 				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
 				// The owner store is keyed by the WIRE data topic (the data
-				// stream's onSubscribe joined with the tenant-prefixed topic),
-				// so the loader must prefix the same way. Null tenant -> unchanged.
-				const dataTopic = _resolveTenantTopic(ctx.tenantId, _callTopicFn(topicFn, ctx, args, !!ctx.ws));
+				// stream's onSubscribe joined with the resolved wire topic).
+				const dataTopic = _resolveSurfaceTopic(scope, ctx.tenantId, _callTopicFn(topicFn, ctx, args, !!ctx.ws));
 				// First-joiner delivery: if this socket's paired data-join is claiming
 				// ownership in this same batch, return the CLAIMED owner as the snapshot -
 				// sequenced strictly after the claim, so it rides the very response the
@@ -857,10 +871,11 @@ export const _roomRegister = function room(config) {
 			// buffer engages only when the replay extension is wired; the __implicitReplay
 			// gate in dispatch keeps single-process apps from registering the topic or
 			// warning about a replay extension they never opted into.
-			{ merge: 'set', replay: { size: 1 } }
+			{ merge: 'set', replay: { size: 1 }, scope }
 		);
 		/** @type {any} */ (roomExport).__ownerStream.__isFlag = true;
 		/** @type {any} */ (roomExport).__ownerStream.__implicitReplay = true;
+		/** @type {any} */ (roomExport).__ownerStream.__roomSelf = true;
 	}
 
 	// Cursor stream (if enabled)
@@ -871,8 +886,9 @@ export const _roomRegister = function room(config) {
 				if (runRoomGuard && !(/** @type {any} */ (ctx))._roomGuardRan) await runRoomGuard(ctx, args);
 				return [];
 			},
-			{ merge: 'cursor' }
+			{ merge: 'cursor', scope }
 		);
+		/** @type {any} */ (roomExport).__cursorStream.__roomSelf = true;
 	}
 
 	// The same pre-subscribe guard on every sub-stream: a denied joiner must
@@ -903,12 +919,10 @@ export const _roomRegister = function room(config) {
 				if (runRoomGuard) await runRoomGuard(ctx, args);
 				const roomArgs = args.slice(0, _roomArgCount);
 				const roomTopic = _callTopicFn(topicFn, ctx, roomArgs);
-				// The publish shadow feeds the LOGICAL roomTopic to the (scoped) wrapper
-				// so it is prefixed exactly once. The lag-compensation history ring is a
-				// per-topic store, so its key must be the WIRE topic or two tenants on the
-				// same room id would share one ring (cross-tenant state read). Null tenant
-				// -> wireRoomTopic === roomTopic, byte-identical.
-				const wireRoomTopic = _resolveTenantTopic(ctx.tenantId, roomTopic);
+				// Resolve the room's wire topic according to `scope` (`@s/<logical>`
+				// for shared rooms, `@t/<tenantId>/<logical>` or bare for tenant rooms).
+				// The lag-compensation history ring and alarm are keyed by this wire topic.
+				const wireRoomTopic = _resolveSurfaceTopic(scope, ctx.tenantId, roomTopic);
 				if (alarmCfg) {
 					// ctx.setAlarm/getAlarm/deleteAlarm inside a room action arm the room's
 					// single pending alarm, keyed by the wire room topic. Durable recovery
@@ -919,7 +933,7 @@ export const _roomRegister = function room(config) {
 						wireTopic: wireRoomTopic,
 						onAlarm: alarmCfg.onAlarm,
 						path: roomBasePath ? roomBasePath + '/__data' : undefined,
-						tenantId: ctx.tenantId,
+						tenantId: isShared ? null : ctx.tenantId,
 						misfireMs: alarmCfg.misfireMs
 					});
 				}
@@ -928,12 +942,23 @@ export const _roomRegister = function room(config) {
 				// - fail closed, an owner-only action never runs ownerless.
 				if (ownerGatedActions && ownerGatedActions.has(name)) {
 					const currentOwner = await _ownerGet(ctx.platform, wireRoomTopic);
-					if (currentOwner === null || currentOwner !== _getIdentityKey(ctx)) {
+					if (currentOwner === null || currentOwner !== _getSurfaceIdentityKey(ctx, isShared)) {
 						throw new LiveError('FORBIDDEN', `Room action '${name}' is owner-only`);
 					}
 				}
+				// Capture both before installing the action's (event, data) publisher.
+				// A test context can expose its wire publisher through a getter.
 				const originalPublish = ctx.publish;
-				ctx.publish = (event, data) => originalPublish(roomTopic, event, data, UNSEQUENCED);
+				const publishWire = /** @type {any} */ (ctx)._publishWire;
+				if (!isShared) {
+					ctx.publish = (event, data) => originalPublish(roomTopic, event, data, UNSEQUENCED);
+				} else if (publishWire) {
+					ctx.publish = (event, data) => publishWire.call(ctx, wireRoomTopic, event, data, UNSEQUENCED);
+				} else if (typeof ctx.platform?.publish === 'function') {
+					ctx.publish = (event, data) => _platformPublish(ctx.platform, wireRoomTopic, event, data, UNSEQUENCED);
+				} else {
+					ctx.publish = (event, data) => originalPublish(wireRoomTopic, event, data, UNSEQUENCED);
+				}
 				const originalOwner = ctx.owner;
 				const originalIsOwner = ctx.isOwner;
 				const originalTransferOwner = ctx.transferOwner;
@@ -943,12 +968,12 @@ export const _roomRegister = function room(config) {
 					ctx.owner = () => _ownerGet(ctx.platform, wireRoomTopic);
 					ctx.isOwner = async () => {
 						const o = await _ownerGet(ctx.platform, wireRoomTopic);
-						return o !== null && o === _getIdentityKey(ctx);
+						return o !== null && o === _getSurfaceIdentityKey(ctx, isShared);
 					};
 					ctx.transferOwner = async (to) => {
 						if (typeof to !== 'string' || to.length === 0) return false;
-						const change = await _ownerTransfer(ctx.platform, wireRoomTopic, _getIdentityKey(ctx), to);
-						if (change) _publishOwnerChange(ctx, wireRoomTopic, change);
+						const change = await _ownerTransfer(ctx.platform, wireRoomTopic, _getSurfaceIdentityKey(ctx, isShared), to);
+						if (change) _publishOwnerChange(ctx, wireRoomTopic, change, publishWire);
 						return change !== null;
 					};
 				}

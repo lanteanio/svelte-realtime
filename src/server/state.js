@@ -168,7 +168,7 @@ export const _declaredRedact = new Map();
  * fail-closed errors. Distinct dynamic streams need distinct topic shapes;
  * singleton siblings declare string topics to establish their ownership.
  *
- * @type {Map<string, { regex: RegExp, prefix: string, redact: Function, onError: Function | null }>}
+ * @type {Map<string, { regex: RegExp, prefix: string, redact: Function, onError: Function | null, shared?: boolean }>}
  */
 export const _declaredRedactPattern = new Map();
 

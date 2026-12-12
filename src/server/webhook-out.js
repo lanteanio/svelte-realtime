@@ -308,6 +308,7 @@ function _retryAttempts(config) {
 function _captureDeadLetter(entry, slot, topic, event, data, attempts, err, startedAt, traceContext) {
 	const store = state.webhookDeadLetter;
 	if (!store) return undefined;
+	if (topic.startsWith('@s/') && store.sharedParticipantKeys !== true) throw new Error('Shared dead-letter storage unavailable');
 	/** @type {Record<string, unknown>} */
 	const rec = {
 		webhookId: entry.id,

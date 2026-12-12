@@ -58,6 +58,7 @@ export function createTestContext(options?: {
 	user?: RegisteredUser | null;
 	ws?: WebSocket<RegisteredUser> | null;
 	platform?: any;
+	tenantId?: string | null;
 	connectionId?: string;
 	requestId?: string;
 	traceContext?: import('./server.js').OperationTraceContext | null;
@@ -70,6 +71,7 @@ export function createTestContext(options?: {
 	user: RegisteredUser | null;
 	ws: WebSocket<RegisteredUser> | null;
 	platform: any;
+	tenantId: string | null;
 	publish: (topic: string, event: string, data: any, opts?: any) => boolean;
 	cursor: any;
 	throttle: () => void;
@@ -83,6 +85,7 @@ export function createTestContext(options?: {
 		messages: Iterable<Parameters<Platform['publishBatched']>[0][number]>,
 		options?: Parameters<Platform['publishBatched']>[1]
 	) => ReturnType<Platform['publishBatched']>;
+	shared: import('./server.js').SharedScope;
 	shed: () => boolean;
 	connectionId: string | undefined;
 	requestId: string;

@@ -189,6 +189,52 @@ export interface CronContext {
 	traceContext: OperationTraceContext | null;
 	/** Vendor-neutral span boundary projected by the adapter, or null on older platforms. */
 	trace: OperationTrace | null;
+	/** Explicit publisher targeting `scope: 'shared'` surfaces (`@s/<logical>`). */
+	shared: SharedScope;
+}
+
+/**
+ * Addressing scope for a realtime surface declaration:
+ * - `'tenant'` (default): isolated per caller tenant (`@t/<tenantId>/<logical>` when
+ *   a tenant resolver is configured, or bare `<logical>` for unscoped callers).
+ * - `'shared'`: explicitly shared across unscoped visitors and all tenants under
+ *   the disjoint `@s/<logical>` wire namespace while preserving `ctx.tenantId`
+ *   for guards, access checks, and accounting.
+ */
+export type SurfaceScope = 'tenant' | 'shared';
+
+/**
+ * Explicit publisher for `scope: 'shared'` surfaces (`@s/<logical>`), exposed
+ * as `ctx.shared`. Every method validates a logical topic (refusing `__`,
+ * `@t/`, and `@s/`) and routes into the shared wire namespace. `publish`,
+ * `batch`, and `publishBatched` participate atomically inside `ctx.batch(fn)`.
+ */
+export interface SharedScope {
+	/** Publish to an explicitly shared logical topic (`@s/<topic>`). */
+	publish: Platform['publish'];
+	/** Publish a list or iterable of messages to explicitly shared logical topics. */
+	batch(messages: Iterable<{ topic: string; event: string; data?: any; options?: any }>): void;
+	/** Publish a list or iterable of messages to explicitly shared logical topics using native wire batching when supported. */
+	publishBatched(
+		messages: Iterable<Parameters<Platform['publishBatched']>[0][number]>,
+		options?: Parameters<Platform['publishBatched']>[1]
+	): ReturnType<Platform['publishBatched']>;
+	/** Throttled publish to an explicitly shared logical topic (`@s/<topic>`). */
+	publishThrottled(topic: string, event: string, data: any, ms: number): void;
+	/** Debounced publish to an explicitly shared logical topic (`@s/<topic>`). */
+	publishDebounced(topic: string, event: string, data: any, ms: number): void;
+}
+
+/**
+ * Server-side handle exposed as `live.shared` for publishing to `scope: 'shared'`
+ * surfaces outside a request handler and building canonical `@s/<logical>` wire
+ * topic strings for low-level wire utilities such as `sourceGap` or `live.push`.
+ */
+export interface SharedHandle {
+	/** Publish to an explicitly shared logical topic (`@s/<topic>`) using the active server platform. */
+	publish(topic: string, event: string, data: any, options?: any): any;
+	/** Validate a logical topic and return its canonical shared wire topic (`@s/<logical>`). */
+	topic(logical: string): string;
 }
 
 /**
@@ -446,9 +492,15 @@ export interface LiveContext<UserData = RegisteredUser> {
 	/**
 	 * A publisher scoped to ANOTHER tenant - the explicit cross-tenant escape for
 	 * an admin / system handler that must publish into a different tenant. Validates
-	 * the target id; refuses `__`-prefixed (framework-internal) topics.
+	 * the target id; refuses `__`-prefixed (framework-internal) and `@s/`-prefixed topics.
 	 */
 	tenant(id: string): TenantScope;
+	/**
+	 * Explicit publisher targeting `scope: 'shared'` surfaces (`@s/<logical>`).
+	 * Refuses `__`, `@t/`, and `@s/` prefixes on logical topics; `publish`,
+	 * `batch`, and `publishBatched` participate atomically inside `ctx.batch(fn)`.
+	 */
+	shared: SharedScope;
 	/**
 	 * Per-key handler gate. Returns `true` to skip the call (key is within
 	 * its cooldown window), `false` to run it (no entry, or window elapsed).
@@ -856,6 +908,13 @@ export interface PiiRedactRules {
 export type PiiRedactConfig = true | ((data: any) => any) | PiiRedactRules;
 
 export interface StreamOptions<Schema = any> extends LiveOptions {
+	/**
+	 * Surface addressing scope. Defaults to `'tenant'` (isolated per caller tenant).
+	 * Set to `'shared'` to unite unscoped visitors and all tenants on one shared
+	 * `@s/<logical>` wire topic while keeping `ctx.tenantId` intact for authorization.
+	 * @default 'tenant'
+	 */
+	scope?: SurfaceScope;
 	/** Client pending indicator delay in integer milliseconds (0..2147483647). Default 100; 0 is immediate. Use a numeric literal. */
 	pendingDelay?: number;
 	/**
@@ -2129,7 +2188,7 @@ export namespace live {
 	 */
 	function channel(
 		topic: string,
-		options?: { merge?: StreamOptions['merge']; key?: string; max?: number }
+		options?: { merge?: StreamOptions['merge']; key?: string; max?: number; scope?: SurfaceScope }
 	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
 
 	/**
@@ -2148,7 +2207,7 @@ export namespace live {
 	 */
 	function channel<Topic extends StreamTopic<unknown>>(
 		topicFn: Topic,
-		options?: { merge?: StreamOptions['merge']; key?: string; max?: number }
+		options?: { merge?: StreamOptions['merge']; key?: string; max?: number; scope?: SurfaceScope }
 	): ((ctx: LiveContext, ...args: any[]) => Promise<any>) & { readonly __streamTopic: Topic };
 
 	/**
@@ -2893,7 +2952,7 @@ export namespace live {
 			tenantId?: string | null;
 			/** Bypass cluster coordination and run this worker's local and shared steps. */
 			scope?: 'worker';
-			cascade?: boolean | { crdt?: string[] };
+			cascade?: boolean | { crdt?: string[]; sharedCrdt?: string[] };
 			/** Omit for coordinated erasure, which issues a fresh token automatically.
 			 * Otherwise supply the same issued token on every worker and retry. */
 			aggregateErasure?: AggregateErasureToken;
@@ -2907,7 +2966,7 @@ export namespace live {
 				/** 32 hex characters: HMAC-SHA-256 with hashKey, otherwise unkeyed SHA-256. Stable per key, pseudonymous and linkable; unkeyed values are enumerable. */
 				userIdHash: string;
 				tenantId: string | null;
-				cascade: boolean | { crdt?: string[] };
+				cascade: boolean | { crdt?: string[]; sharedCrdt?: string[] };
 				rowsAffected: number;
 				surfaces: Record<string, number>;
 				at: number;
@@ -3166,7 +3225,8 @@ export namespace live {
 	function cron<T extends ((ctx: CronContext) => any) | (() => any)>(
 		schedule: string,
 		topic: string,
-		fn: T
+		fn: T,
+		options?: { scope?: SurfaceScope }
 	): T;
 
 	/**
@@ -3217,7 +3277,7 @@ export namespace live {
 	function flag<V = any>(
 		topic: string,
 		initialValue?: V,
-		options?: { replay?: boolean | { size?: number } }
+		options?: { replay?: boolean | { size?: number }; scope?: SurfaceScope }
 	): ((ctx: LiveContext, ...args: any[]) => Promise<V>) & { set(value: V): any; get(): V; getLatest(): Promise<V> };
 
 	/**
@@ -3351,6 +3411,15 @@ export namespace live {
 			 * AggregatePrivacyConfig for the limits.
 			 */
 			privacy?: AggregatePrivacyConfig;
+			/** Surface addressing scope (`'shared'` watches `@s/<source>` and emits `@s/<topic>`). @default 'tenant' */
+			scope?: SurfaceScope;
+			/**
+			 * Enable replay buffering on aggregate output topic(s). Cannot be combined
+			 * with `relayOutput: false` (local-only outputs bypass replay buffering) or
+			 * `forget: 'reset'` (replay buffers retain pre-erasure values across resets).
+			 * @default false
+			 */
+			replay?: boolean | { size?: number };
 		}
 	): (ctx: LiveContext, ...args: any[]) => Promise<any>;
 
@@ -3427,6 +3496,10 @@ export namespace live {
 			 * Include permissions in this key when sessions of the same identity can have different authorized views.
 			 */
 			scopeKey?: (ctx: LiveContext, ...args: any[]) => string | number;
+			/** Surface addressing scope (`'shared'` watches `@s/<source>` and emits under `@s/`). @default 'tenant' */
+			scope?: SurfaceScope;
+			/** Enable replay buffering on the derived output topic. @default false */
+			replay?: boolean | { size?: number };
 		}
 	): T & { readonly __derivedSourceFactory: Sources };
 	function derived<T extends () => any>(
@@ -3441,6 +3514,10 @@ export namespace live {
 			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
 			/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */
 			onUnsubscribe?(ctx: LiveContext, topic: string, remainingSubscribers: number): void | Promise<void>;
+			/** Surface addressing scope (`'shared'` watches `@s/<source>` and emits `@s/<path>`). @default 'tenant' */
+			scope?: SurfaceScope;
+			/** Enable replay buffering on the derived output topic. @default false */
+			replay?: boolean | { size?: number };
 		}
 	): T;
 
@@ -3789,6 +3866,14 @@ export namespace live {
 	function tenant(id: string, config?: TenantConfig): TenantHandle;
 
 	/**
+	 * Explicit publisher and wire-topic helper for `scope: 'shared'` surfaces
+	 * (`@s/<logical>`) outside a request handler. Inside a handler prefer
+	 * `ctx.shared`, which carries the connection's platform and participates in
+	 * `ctx.batch(fn)`.
+	 */
+	const shared: SharedHandle;
+
+	/**
 	 * Declarative access control helpers for subscribe-time gating.
 	 * For per-event filtering, use `pipe.filter()`.
 	 */
@@ -4017,6 +4102,8 @@ export interface RoomConfig {
 	 * `owner: true`.
 	 */
 	onOwnerChange?: (change: OwnerChange) => void;
+	/** Surface addressing scope (`'shared'` shares data, presence, cursors, owner, and enumeration under `@s/` with collision-free tenant-qualified participant keys). @default 'tenant' */
+	scope?: SurfaceScope;
 }
 
 /**
@@ -4184,6 +4271,8 @@ export interface MultiplayerConfig {
 	ownerOnly?: string[];
 	/** Called on every ownership change, exactly once cluster-wide. See `RoomConfig.onOwnerChange`. */
 	onOwnerChange?: (change: OwnerChange) => void;
+	/** Surface addressing scope (`'shared'` unites participants under `@s/` with collision-free tenant-qualified participant keys). @default 'tenant' */
+	scope?: SurfaceScope;
 }
 
 /**
@@ -4264,6 +4353,8 @@ export interface SmoothConfig {
 	 * uses that same fallback. Sync and JSON still use the packed value.
 	 */
 	encodeBinary?: (packed: any) => Uint8Array | null;
+	/** Surface addressing scope (`'shared'` shares the world under `__smooth:@s/<logical>` with collision-free tenant-qualified entity keys). @default 'tenant' */
+	scope?: SurfaceScope;
 	/** Topic name, or a function computing it from context and room args. */
 	topic: string | ((ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName);
 	/**
@@ -4917,6 +5008,8 @@ export interface DocConfig {
 	onError?: (err: unknown, info: { topic: string; op: 'load' | 'store' | 'validate' }) => void;
 	/** Number of room-identifying args the topic function expects (excluding ctx). @default topicFn.length - 1 */
 	topicArgs?: number;
+	/** Surface addressing scope (`'shared'` shares the document under `__crdt:@s/<logical>` and persists under `@s/<logical>`). @default 'tenant' */
+	scope?: SurfaceScope;
 }
 
 /**
@@ -4938,6 +5031,8 @@ export interface DocExport {
  * Webhook configuration for `live.webhook()`.
  */
 export interface WebhookConfig {
+	/** Surface addressing scope (`'shared'` publishes to `@s/<topic>`). @default 'tenant' */
+	scope?: SurfaceScope;
 	/** Verify the incoming request. Throw to reject. */
 	verify(req: { body: string; headers: Record<string, string> }): any;
 	/** Transform the verified event. Return null to ignore. */
@@ -4957,6 +5052,8 @@ export interface WebhookHandler {
  * Options for `live.effect()`.
  */
 export interface EffectOptions {
+	/** Surface addressing scope (`'shared'` watches `@s/<source>`). @default 'tenant' */
+	scope?: SurfaceScope;
 	/** Wait this many milliseconds after the last publish and run once with that publish. */
 	debounce?: number;
 	/**
@@ -5011,6 +5108,8 @@ export interface EffectOptions {
  * Configuration for `live.webhooks.outbound()`.
  */
 export interface OutboundWebhookConfig {
+	/** Surface addressing scope (`'shared'` watches `@s/<source>`). @default 'tenant' */
+	scope?: SurfaceScope;
 	/**
 	 * Destination URL, or a function computing it per event. SSRF-checked
 	 * (strict by default): a static url is validated at definition time, a
@@ -5872,7 +5971,7 @@ export interface ForgetJobIntent {
 	/** Raw user id, kept only until the job finishes. */
 	userId: string;
 	/** JSON-serializable cascade option to run again on resume. */
-	cascade: boolean | { crdt?: string[] };
+	cascade: boolean | { crdt?: string[]; sharedCrdt?: string[] };
 	/** The shared steps to finish: `durable`, and `webhookDeadLetter` for a dead-letter store other than the built-in one. */
 	shared: string[];
 }
@@ -5882,7 +5981,7 @@ export interface ForgetJobClaim {
 	userId: string;
 	userIdHash: string;
 	tenantId: string | null;
-	cascade: boolean | { crdt?: string[] };
+	cascade: boolean | { crdt?: string[]; sharedCrdt?: string[] };
 	/** `attempts` after the claim, counting the new run. */
 	attempts: number;
 	/** Shared steps still open. */
@@ -6050,7 +6149,7 @@ export function resumeForgetJobs(opts?: {
 	onForget?: (record: {
 		userIdHash: string;
 		tenantId: string | null;
-		cascade: boolean | { crdt?: string[] };
+		cascade: boolean | { crdt?: string[]; sharedCrdt?: string[] };
 		rowsAffected: number;
 		surfaces: Record<string, number>;
 		at: number;
@@ -6263,7 +6362,7 @@ export function __registerAggregate(path: string, fn: Function): void;
  * Vite-generated registry module.
  * @internal
  */
-export function __registerFlag(topic: string, initialValue?: any): void;
+export function __registerFlag(topic: string, initialValue?: any, options?: { scope?: SurfaceScope }): void;
 
 /**
  * Register room actions lazily. Called by the Vite-generated registry module.
@@ -6371,14 +6470,22 @@ export function onCronError(handler: ServerErrorHandler): void;
 export function enableSignals(ws: WebSocket<RegisteredUser>, options?: { idField?: string }): void;
 
 /**
- * Read the same string key that `live.smooth()` uses for this connection.
+ * Read the same string key that `live.smooth()` and `live.room()` use for this
+ * connection. Pass `{ scope: 'shared' }` to compute the collision-free
+ * tenant-qualified participant key used on `scope: 'shared'` surfaces.
  * A signed-in user shares a key across connections with the same upgrade ID.
  * A guest receives an opaque key scoped to the lifetime of its socket.
  * Socketless anonymous calls share a key. Upgrade IDs in the framework's
  * reserved key namespaces are escaped. Treat the returned key as opaque.
  * Pass the socket synchronously in a WebSocket close hook.
  */
-export function getIdentityKey(connection: Pick<LiveContext<unknown>, 'user' | 'ws'> | { user: unknown; ws: null } | Pick<WebSocket<unknown>, 'getUserData'>): string;
+export function getIdentityKey(
+	connection:
+		| (Pick<LiveContext<unknown>, 'user' | 'ws'> & { tenantId?: string | null })
+		| { user: unknown; ws: null; tenantId?: string | null }
+		| Pick<WebSocket<unknown>, 'getUserData'>,
+	options?: { scope?: SurfaceScope }
+): string;
 
 /**
  * Handle a real-time topic unsubscribe event. Fires onUnsubscribe lifecycle
@@ -6641,9 +6748,9 @@ export interface RealtimeConfig {
 	tenant?: ((user: RegisteredUser) => string | null | undefined) | null;
 	/**
 	 * Your subscribe gate, run by the `subscribe` hook `realtime()` returns.
-	 * It receives the logical topic, without the connection's tenant prefix
+	 * It receives the logical topic, without the connection's tenant or shared prefix
 	 * (including inside `__crdt:`, `__smooth:`, and `__smoothcell:` wire
-	 * topics), with `ctx.tenantId` and the subscribed `ctx.wireTopic`; a topic
+	 * topics), with `ctx.scope`, `ctx.tenantId` and the subscribed `ctx.wireTopic`; a topic
 	 * of another tenant never reaches it. An unprefixed wire topic on a
 	 * tenanted socket shares the same logical name as `@t/<tenant>/<topic>`;
 	 * compare `ctx.wireTopic` with `topic` if your gate must refuse unprefixed
@@ -6651,15 +6758,16 @@ export interface RealtimeConfig {
 	 * topic, such as presence or cursors, gets `ctx.wireTopic`. Return
 	 * `false` or a reason string to refuse.
 	 */
-	subscribe?: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform; tenantId: string | null; wireTopic: string }) => boolean | string | void | Promise<boolean | string | void>;
+	subscribe?: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform; tenantId: string | null; wireTopic: string; scope: SurfaceScope }) => boolean | string | void | Promise<boolean | string | void>;
 	/**
 	 * Batch form of `subscribe`, answered by logical topic (or by `ctx.wireTopics[i]`
 	 * when distinguishing an unprefixed and tenant-prefixed topic with the same
 	 * logical name in one batch); `ctx.wireTopics[i]` is the wire topic of
 	 * `topics[i]`. When given, `realtime()` also returns a `subscribeBatch`
 	 * hook, which the adapter then uses for single subscribes too.
+	 * Mixed shared and tenant batches are partitioned by ctx.scope.
 	 */
-	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform; tenantId: string | null; wireTopics: string[] }) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
+	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform; tenantId: string | null; wireTopics: string[]; scope: SurfaceScope }) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
 	/**
 	 * Opt-in admin / observability plane. When set, `realtime()` returns an
 	 * `admin(request)` handler (a Web `Request` -> `Response` router) for the
@@ -6852,6 +6960,8 @@ export interface DeadLetterPage {
 
 /** Storage interface for dead-lettered outbound-webhook events. */
 export interface DeadLetterStore {
+	/** Stores and purges shared webhook records by tenant-qualified participant key. */
+	readonly sharedParticipantKeys?: boolean;
 	/**
 	 * True when `add` honors `key` as described on `DeadLetterCapture`. Only
 	 * then does a capture pass a key and repeat a write whose outcome is
@@ -6946,6 +7056,9 @@ export function createDeadLetterStore(options?: {
 	 * holds and records are not user-purgeable.
 	 */
 	forgetUserId?: (event: { topic: string; event: string; data: unknown }) => string | null | undefined;
+	/** Required with forgetUserId for shared outbound events. Read the subject's
+	 * server-stamped tenant from the event. Return null only for unscoped users. */
+	forgetTenantId?: (event: { topic: string; event: string; data: unknown }) => string | null;
 }): MemoryDeadLetterStore;
 
 /**
@@ -7027,8 +7140,9 @@ export interface RealtimeHooks {
 	 * Subscribe hook to export from `hooks.ws`. Refuses a topic of another
 	 * tenant, and any tenant-scoped topic of an untenanted connection, with
 	 * `'FORBIDDEN'`, then runs the `subscribe` / `subscribeBatch` gate from the
-	 * config with the logical topic and `ctx.tenantId`. Required with a tenant
-	 * resolver: a tenant-scoped subscribe that does not pass it fails with
+	 * config with the logical topic and `ctx.tenantId`. Required when configuring an application
+	 * policy here or using an adapter without native prefix gates. Export init
+	 * to install the native gate. Unverified scoped membership fails with
 	 * `TENANT_GUARD_REQUIRED`.
 	 */
 	subscribe(ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform }): Promise<boolean | string | void>;

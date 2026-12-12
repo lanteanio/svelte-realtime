@@ -113,7 +113,7 @@ export interface MultiplayerView {
 	readonly others: RosterEntry[];
 	/** The cursor roster: deduped and colored (self not excluded). */
 	readonly cursors: CursorEntry[];
-	/** The local user's key, or `null` when unknown. */
+	/** The local user's key (the server-assigned participant key on `scope: 'shared'` rooms when subscribed, else the `identify()` value), or `null` when unknown. */
 	readonly me: string | null;
 	/** The connection status. */
 	readonly status: string;

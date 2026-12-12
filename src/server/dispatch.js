@@ -24,13 +24,13 @@ import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from
 import { _rateLimitConfig, _checkRegistryRateLimit } from './rate-limit.js';
 import { _recordRpcMetrics, _recordRpcDelivery, _recordRejectedRpc, _recordRpcOverload, _rpcClosedSockets } from './metrics.js';
 import { _shouldShed } from './admission.js';
-import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
+import { _getIdentityKey, _getSurfaceIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { topicFamily, beginTopicAdmission, endTopicAdmission } from './topic-reservations.js';
 import { _reserveReplayTopic } from './replay-routing.js';
 import { _checkProjectionOwner, _reserveRedactTopic } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
-import { _stripAnyTenantTopic, _resolveTenantTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
+import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
@@ -1317,6 +1317,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// streams, open a lightweight per-socket pre-topic gate synchronously first
 	// so paired `:owner` and `:presence` items in the same parallel batch wait
 	// until this item either opens its per-(ws, topic) claim barriers or exits.
+	const streamScope = /** @type {any} */ (fn).__streamScope;
+	const isShared = streamScope === 'shared';
 	const needsClaimBarrier = !!(/** @type {any} */ (fn).__hasOwner || /** @type {any} */ (fn).__hasPresence);
 	let _claimGate = needsClaimBarrier ? _claimGateBegin(ws) : null;
 	let rawTopic;
@@ -1343,25 +1345,28 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		rawTopic = /** @type {any} */ (fn).__streamTopic;
 		topic = typeof rawTopic === 'function' ? _callTopicFn(rawTopic, ctx, streamArgs) : rawTopic;
 		// The reserved-prefix guard runs on the LOGICAL topic (an app cannot subscribe
-		// to a `__` system channel) before the tenant prefix is applied.
+		// to a `__` system channel) before the tenant or shared prefix is applied.
 		if (typeof topic === 'string' && topic.startsWith('__')) {
 			return { id, ok: false, code: 'INVALID_REQUEST', error: 'Reserved topic prefix' };
 		}
-		// Same boundary for the tenant namespace on an UNSCOPED (null-tenant)
-		// connection: refuse `@t/`-prefixed logical topics so a client-influenced
-		// dynamic topic cannot land inside another tenant's wire channel, and apply
-		// the tenant prefix once for scoped connections.
-		if (typeof topic === 'string') _checkProjectionOwner(/** @type {any} */ (fn).__streamProjection, topic);
-		if (typeof topic === 'string') topic = _resolveTenantTopic(ctx.tenantId, topic);
+		// Resolve the logical topic according to the stream's declared scope:
+		// `scope: 'shared'` always resolves to `@s/<logical>` (refusing reserved
+		// prefixes); default `'tenant'` wraps under `@t/<tenantId>/` for tenanted
+		// connections and refuses `@t/` (on unscoped) and `@s/` (always).
+		if (typeof topic === 'string') {
+			const logical = topic;
+			topic = _resolveSurfaceTopic(streamScope, ctx.tenantId, topic);
+			_checkProjectionOwner(/** @type {any} */ (fn).__streamProjection, isShared ? topic : logical);
+		}
 		if (/** @type {any} */ (fn).__derivedDynamic) {
 			const scopeKey = /** @type {any} */ (fn).__derivedScopeKey;
-			const admittedScope = _derivedScope(ctx, streamArgs, scopeKey);
+			const admittedScope = _derivedScope(ctx, streamArgs, scopeKey, isShared);
 			subscribedRef.validate = () => {
 				try {
 					if (subscribedRef.isActive && !subscribedRef.isActive()) throw new Error('Subscription revoked');
 					const user = ws.getUserData();
 					const current = _buildCtx(user, ws, platform, _getCtxHelpers(platform), ctx.cursor);
-					const scope = _derivedScope(current, streamArgs, scopeKey);
+					const scope = _derivedScope(current, streamArgs, scopeKey, isShared);
 					if (_resolveTenant(user) === ctx.tenantId && scope[0] === admittedScope[0] && scope[1] === admittedScope[1]) return;
 				} catch {}
 				throw new LiveError('FORBIDDEN', 'Derived scope changed; resubscribe to receive the current view');
@@ -1387,7 +1392,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		// Pass the RPC path (`msg.rpc`, the registry key) + tenant as the durable row's
 		// resolver metadata so a cross-restart recovery poll can re-find onAlarm via
 		// registry.get(path) (the in-memory onAlarm closure is gone after a restart).
-		_bindAlarmCtx(ctx, { wireTopic: topic, onAlarm: streamOpts.alarm.onAlarm, alarmId: streamOpts.alarm.id, path: msg.rpc, tenantId: ctx.tenantId, misfireMs: streamOpts.alarm.misfireMs });
+		_bindAlarmCtx(ctx, { wireTopic: topic, onAlarm: streamOpts.alarm.onAlarm, alarmId: streamOpts.alarm.id, path: msg.rpc, tenantId: isShared ? null : ctx.tenantId, misfireMs: streamOpts.alarm.misfireMs });
 	}
 	const replayOpts = /** @type {any} */ (fn).__replay;
 
@@ -1465,7 +1470,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// topic it no longer holds through the subscribe hook.
 			for (;;) {
 				const releases = _streamReleaseGeneration(ws);
-				if (ctx.tenantId) _guard = _beginGuardedSubscribe(ws, topic);
+				if (ctx.tenantId || (_isTenancyEnabled() && isShared)) _guard = _beginGuardedSubscribe(ws, topic);
 				_subscribeDenial = await platform.subscribe(ws, topic);
 				if (_subscribeDenial || _streamReleaseGeneration(ws) === releases || state.registrationRevision !== registrationRevision) break;
 				if (_guard) {
@@ -1612,6 +1617,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const serverVersion = /** @type {any} */ (fn).__streamVersion;
 	const olderSchema = serverVersion !== undefined && Number.isInteger(clientSchemaVersion)
 		&& clientSchemaVersion >= 0 && clientSchemaVersion < serverVersion;
+	// Shared room/multiplayer streams report the connection's server-assigned
+	// participant key so `MultiplayerRoom` (`me`, `others`, `typing`,
+	// `selections`, `isOwner`) matches server keys on shared multi-tenant
+	// rooms without manual key formatting on the client. Default tenant rooms
+	// omit `self` so single-tenant wire frames stay byte-identical.
+	const roomSelf = (isShared && /** @type {any} */ (fn).__roomSelf) ? _getSurfaceIdentityKey(ctx, true) : undefined;
 
 	// Delta sync. Every delta hook receives, after its cursor, the ctx and
 	// arguments the loader receives, so a stream whose topic depends on them
@@ -1636,7 +1647,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			_assertRegistrationRevision(registrationRevision);
 			if (currentVersion === clientVersion) {
 				armReloads();
-				return { id, ok: true, data: [], topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, unchanged: true, version: currentVersion };
+				return { id, ok: true, data: [], topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, unchanged: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
 			}
 			let diff = await deltaOpts.diff(clientVersion, ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
@@ -1648,7 +1659,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				const _redact = /** @type {any} */ (fn).__streamPiiRedact;
 				if (_redact) diff = _redact(diff);
 				armReloads();
-				return { id, ok: true, data: diff, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, delta: true, version: currentVersion };
+				return { id, ok: true, data: diff, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, delta: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
 			}
 		} catch {}
 	}
@@ -1656,7 +1667,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	const sharedFlag = /** @type {any} */ (fn).__isFlag;
 	const replayReply = (data, cursor, incremental) => {
 		armReloads();
-		return { id, ok: true, data, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, ...cursor, replay: incremental };
+		return { id, ok: true, data, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, ...cursor, replay: incremental, ...(roomSelf !== undefined && { self: roomSelf }) };
 	};
 	let head;
 	if (applicationReplay) {
@@ -1753,7 +1764,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					prepend: streamOpts.prepend, max: streamOpts.max,
 					// The application numbers these events, not a replay buffer:
 					// the client applies them without checking their continuity.
-					replay: true, fromSeq: true, applicationSeq: true
+					replay: true, fromSeq: true, applicationSeq: true,
+					...(roomSelf !== undefined && { self: roomSelf })
 				};
 				if (respSeq !== undefined) deltaResp.seq = respSeq;
 				armReloads();
@@ -1830,6 +1842,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
 	}
 	if (serverVersion !== undefined) response.schemaVersion = serverVersion;
+	if (roomSelf !== undefined) /** @type {any} */ (response).self = roomSelf;
 
 	return response;
 }

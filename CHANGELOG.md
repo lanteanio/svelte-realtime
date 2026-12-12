@@ -30,6 +30,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Server declarations can opt into a shared topic with `scope: 'shared'`. Visitors and tenants then share one stream, document, world or room. Publish explicitly with `ctx.shared.publish`. Review the [routing and identity rules](docs/shared-surfaces.md) before enabling this option. The `@s/` prefix is now reserved.
+
 - `live.doc`, `live.map` and `live.array` support synchronous validation of isolated edits and atomic shared storage via `admissionStore`. `createRedisDocAdmissionStore` supplies the Redis implementation. Shared workers re-read approved snapshots on relay hints and sync. Validation with a cluster coordinator requires atomic storage.
 - `realtime({ topicMetadata: { families } })` gives dynamic namespaces a shared replay and redaction policy on every publisher. Equivalent idle exact reservations release their slots without clearing stored events. Conflicting subscriptions fail before joining.
 - `live.revoke()` closes tracked connections by session, user or tenant with a registered 4403 reason. Open and close hooks maintain a separate per-socket index and warn independently at `MAX_PUSH_REGISTRY`. Sibling workers share commands after init or open. Separate processes can use a private transport.
@@ -43,6 +45,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
 
 ### Changed
+
+- With a tenant resolver, Realtime's init hook installs and verifies the native adapter subscription gate when available. Direct adapter hooks receive ordinary tenant names without the tenant prefix. Keep exporting the Realtime wrappers for policies configured on `realtime()` and for older adapters. [Tenant setup](README.md#multi-tenancy-livetenant) covers mixed scopes.
 
 - `live.gate()` must lead a stream, derived or room loader. A gate below `live.validated`, `live.rateLimit`, `live.idempotent`, `live.lock` or another non-gate wrapper, a non-function predicate or a gated room action now throws `VALIDATION` at declaration.
 - Exported `live.breaker()` functions register as endpoints. Keep internal helpers private. The Vite plugin identifies the file and export for misplaced RPC wrappers, follows module-local aliases and excludes `svelte-realtime` subpaths from dev SSR dependency optimization.
@@ -67,6 +71,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Stream publishers now apply declared projections before relay and replay even without local subscribers. For context-dependent or opaque topic factories, supply `transformTopic` on every worker. Existing replay entries keep their original values. See [stream projections](docs/0.6-upgrade.md#stream-projections).
 
 ### Fixed
+
+- A syntax error in a live file during development no longer forces an eager registry import that prevents new WebSocket connections during a reload.
+- Replay uses the adapter's separate publication receipt when available, so confirmed deliveries no longer produce incomplete-storage diagnostics.
 
 - A document sync no longer resets the writer for an oversized deletion history that the server just sent. Local deletes still count against the update limit.
 - When a document update exceeds its byte limit, the client keeps the original mount until its replacement acquires the accepted state. A single view can recover without losing earlier edits in a non-persistent document.

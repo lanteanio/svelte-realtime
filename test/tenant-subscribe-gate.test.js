@@ -34,6 +34,24 @@ function auditGate() {
 }
 
 describe('subscribe hooks from realtime()', () => {
+	it('fails startup if the adapter cannot confirm the exact installed guard', async () => {
+		const register = vi.fn();
+		const verify = vi.fn(() => false);
+		vi.doMock('svelte-adapter-uws/subscriptions', async importOriginal => ({
+			...await importOriginal(), registerPrefixSubscribeGate: register,
+			hasPrefixSubscribeGate: verify, observeSubscriptionRemovals: vi.fn()
+		}));
+		try {
+			realtime({ tenant: user => user.org });
+			const fresh = await import('../src/server/subscribe-gate.js?unconfirmed');
+			expect(() => fresh._installTenantSubscribeGate()).toThrow(/did not confirm.*@t\//);
+			expect(register).toHaveBeenCalledWith('@t/', expect.any(Function));
+			expect(verify).toHaveBeenCalledWith('@t/', register.mock.calls[0][1]);
+		} finally {
+			vi.doUnmock('svelte-adapter-uws/subscriptions');
+		}
+	});
+
 	it('refuses another tenant\'s topic before the application gate runs', async () => {
 		const gate = auditGate();
 		const batchGate = vi.fn(() => ({}));
@@ -71,8 +89,8 @@ describe('subscribe hooks from realtime()', () => {
 		for (const call of gate.mock.calls) {
 			expect(call[0]).toBe(acme);
 		}
-		expect(gate.mock.calls[0][2]).toEqual({ platform: ctx.platform, tenantId: 'acme', wireTopic: '@t/acme/audit:globex' });
-		expect(gate.mock.calls[1][2]).toEqual({ platform: ctx.platform, tenantId: 'acme', wireTopic: '@t/acme/audit:acme' });
+		expect(gate.mock.calls[0][2]).toEqual({ platform: ctx.platform, tenantId: 'acme', scope: 'tenant', wireTopic: '@t/acme/audit:globex' });
+		expect(gate.mock.calls[1][2]).toEqual({ platform: ctx.platform, tenantId: 'acme', scope: 'tenant', wireTopic: '@t/acme/audit:acme' });
 	});
 
 	it('keeps document, smooth and cell topics logical for tenant gates', async () => {
@@ -89,12 +107,28 @@ describe('subscribe hooks from realtime()', () => {
 		];
 		for (const [wireTopic, logical] of entries) {
 			expect(await hooks.subscribe(ws, wireTopic, ctx)).toBe(true);
-			expect(single).toHaveBeenLastCalledWith(ws, logical, { ...ctx, tenantId: 'acme', wireTopic });
+			expect(single).toHaveBeenLastCalledWith(ws, logical, { ...ctx, tenantId: 'acme', scope: 'tenant', wireTopic });
 		}
 		const wires = entries.map(([wire]) => wire);
 		const decisions = await hooks.subscribeBatch(ws, wires, ctx);
-		expect(batch).toHaveBeenCalledWith(ws, entries.map(([, logical]) => logical), { ...ctx, tenantId: 'acme', wireTopics: wires });
+		expect(batch).toHaveBeenCalledWith(ws, entries.map(([, logical]) => logical), { ...ctx, tenantId: 'acme', scope: 'tenant', wireTopics: wires });
 		expect({ ...decisions }).toEqual(Object.fromEntries(wires.map(wire => [wire, 'PAUSED'])));
+	});
+
+	it('refuses empty and reserved shared names before either application hook runs', async () => {
+		const subscribe = vi.fn(() => true);
+		const subscribeBatch = vi.fn(() => ({}));
+		const hooks = realtime({ tenant: user => user.org, subscribe, subscribeBatch });
+		const acme = mockWs({ id: 'a', org: 'acme' });
+		const forbidden = [
+			'@t/acme/', '@t/acme/@s/gallery', '__crdt:@t/acme/', '__crdt:@t/acme/@s/gallery',
+			'__smoothcell:@t/acme/@s/arena#0,0', '@s/', '@s/__sys', '@s/@s/gallery', '__smooth:@s/@t/demo/arena'
+		];
+		for (const wire of forbidden) expect(await hooks.subscribe(acme, wire, ctx)).toBe('FORBIDDEN');
+		const result = await hooks.subscribeBatch(acme, forbidden, ctx);
+		for (const wire of forbidden) expect(result[wire]).toBe('FORBIDDEN');
+		expect(subscribe).not.toHaveBeenCalled();
+		expect(subscribeBatch).not.toHaveBeenCalled();
 	});
 
 	it('passes a bare topic of a tenanted connection through with its tenant on ctx', async () => {
@@ -102,7 +136,7 @@ describe('subscribe hooks from realtime()', () => {
 		const hooks = realtime({ tenant: (user) => user.org ?? null, subscribe: gate });
 		const acme = mockWs({ id: 'a', org: 'acme' });
 		expect(await hooks.subscribe(acme, 'notices', ctx)).toBe(true);
-		expect(gate).toHaveBeenCalledWith(acme, 'notices', { platform: ctx.platform, tenantId: 'acme', wireTopic: 'notices' });
+		expect(gate).toHaveBeenCalledWith(acme, 'notices', { platform: ctx.platform, tenantId: 'acme', scope: 'tenant', wireTopic: 'notices' });
 	});
 
 	it('returns no batch hook without a batch gate, so an application subscribe beside the hooks still decides', () => {
@@ -119,7 +153,7 @@ describe('subscribe hooks from realtime()', () => {
 		const result = await hooks.subscribeBatch(acme, ['@t/acme/audit:globex', '@t/acme/audit:acme', 'audit:globex', '@t/globex/notes'], ctx);
 		expect({ ...result }).toEqual({ '@t/acme/audit:globex': false, 'audit:globex': false, '@t/globex/notes': 'FORBIDDEN' });
 		expect(batchGate.mock.calls[0][1]).toEqual(['audit:globex', 'audit:acme', 'audit:globex']);
-		expect(batchGate.mock.calls[0][2]).toEqual({ platform: ctx.platform, tenantId: 'acme', wireTopics: ['@t/acme/audit:globex', '@t/acme/audit:acme', 'audit:globex'] });
+		expect(batchGate.mock.calls[0][2]).toEqual({ platform: ctx.platform, tenantId: 'acme', scope: 'tenant', wireTopics: ['@t/acme/audit:globex', '@t/acme/audit:acme', 'audit:globex'] });
 	});
 
 	it('hands a batch gate the logical topics and maps its answer back', async () => {

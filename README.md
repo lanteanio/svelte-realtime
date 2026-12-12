@@ -2261,9 +2261,7 @@ Guards decide at subscribe time. When a role, assignment or session can be revok
 
 ## Multi-tenancy (`live.tenant`)
 
-Tenant isolation is a platform concern, not something every handler has to remember. Configure one resolver and the framework derives a server-trusted tenant id for each connection and auto-scopes every topic and key, so two tenants can never share a stream, presence roster, cursor channel, room enumeration, smoothed entity, CRDT document, lag-compensation history, idempotency slot, lock, or rate-limit bucket.
-
-It is strictly opt-in. With no resolver configured every scoping helper is a single null-check that returns its input unchanged, so the single-tenant path is byte-identical and zero-cost.
+A tenant resolver assigns a trusted tenant to each connection. Streams, documents, worlds and rooms are isolated by default. To share a surface while retaining caller authorization, opt in on its server declaration. Rate limits, locks and idempotency keys still use the caller's own tenant.
 
 ```js
 // src/hooks.ws.js
@@ -2276,7 +2274,11 @@ export const { open, message, close, subscribe, subscribeBatch, unsubscribe, ini
 });
 ```
 
-The tenant id must be a delimiter-safe slug (`[a-zA-Z0-9_-]`, at most 64 chars - a UUID fits). A resolver that throws or returns a malformed id fails the network RPC with `INTERNAL_ERROR` before its middleware, guard or handler runs. The response and framework diagnostic omit the rejected tenant value. A direct `.load()` call rejects or returns its configured fallback. See [tenant cleanup](docs/tenant-cleanup.md) for admitted subscription scope and connection cleanup. Export `subscribe` (and `subscribeBatch`, returned when you pass a batch gate) from the `realtime()` result, as above: before any gate of yours runs, they refuse a subscribe to another tenant's topic, and any tenant-scoped topic of an untenanted connection, with `FORBIDDEN`, then hand the gate you pass as `realtime({ subscribe, subscribeBatch })` the logical topic in the same position, with `ctx.tenantId` and the subscribed `ctx.wireTopic` (`ctx.wireTopics[i]` for `topics[i]` in a batch gate). A plugin hook your gate calls that keys state by topic, such as presence or cursors, takes `ctx.wireTopic`, so its rosters stay per tenant; to keep such a hook of your own exported, call the returned `subscribe` first and run yours only when it allows. A gate exported directly would see the tenant-scoped wire topic (`@t/<tenant>/audit:acme`), which no pattern written against topic names matches, so a tenant-scoped subscribe that does not pass these hooks fails with `TENANT_GUARD_REQUIRED` instead of reaching such a gate.
+The tenant id must be a delimiter-safe slug (`[a-zA-Z0-9_-]`, at most 64 chars - a UUID fits). A resolver that throws or returns a malformed id fails the network RPC with `INTERNAL_ERROR` before its middleware, guard or handler runs. The response and framework diagnostic omit the rejected tenant value. A direct `.load()` call rejects or returns its configured fallback. See [tenant cleanup](docs/tenant-cleanup.md) for admitted subscription scope and connection cleanup, and [shared surfaces](docs/shared-surfaces.md) for opting specific surfaces into cross-tenant sharing with `scope: 'shared'`, `ctx.shared`, and `live.shared`.
+
+Export `init` so Realtime registers and verifies the adapter's subscription gates before accepting connections. On adapters with native prefix gates, a foreign tenant name or a tenant name on an unscoped connection is rejected before an application hook runs. Direct adapter hooks see the logical name for ordinary tenant topics. Shared, reserved and framework names retain their wire form. A batch that maps two wire names to the same decision key cannot grant them separately.
+
+Keep exporting the returned `subscribe` and `subscribeBatch` wrappers when you pass a policy to `realtime()`. They pass logical names, including inside document and smooth channels, with `ctx.tenantId`, `ctx.scope` and `ctx.wireTopic` or `ctx.wireTopics`. Use the wire name for plugin state such as presence. The wrappers split mixed tenant and shared batches by scope. On older adapters without native gates the wrappers are required even without a custom policy. An unverified scoped membership fails with `TENANT_GUARD_REQUIRED`.
 
 ### What you get
 
@@ -4929,7 +4931,7 @@ This applies to every sequenced framework publish surface - `ctx.publish`, `ctx.
 
 Realtime calls the replay buffer once. A synchronous return from `ctx.publish()` confirms routing only. The buffer controls whether a storage failure permits local delivery. Incomplete storage, retention or fan-out emits `replay.publish.incomplete` through the operational event sink, including in production. Realtime never repeats a possibly delivered event automatically. Older buffers returning a boolean cannot confirm storage and are reported as indeterminate.
 
-If you own the buffer and need a receipt, call `await platform.replay.publish(platform, wireTopic, event, safeData)` directly in place of the framework publish. Supply a tenant-scoped wire name and already projected and redacted data. This low-level call bypasses Realtime publication policies. Inspect `outcome`, `persisted` and `broadcasted` separately. A committed row with no listeners can report `broadcasted: false`. A failed fan-out can follow a committed write and partial delivery. Reconcile an indeterminate outcome against stored history before deciding whether to resend.
+If you own the buffer and need a receipt, call `await platform.replay.publishOutcome(platform, wireTopic, event, safeData)` on adapters exposing the separate receipt API or `await platform.replay.publish(platform, wireTopic, event, safeData)` on receipt-returning buffers in place of the framework publish. Supply a tenant-scoped wire name and already projected and redacted data. This low-level call bypasses Realtime publication policies. Inspect `outcome`, `persisted` and `broadcasted` separately. A committed row with no listeners can report `broadcasted: false`. A failed fan-out can follow a committed write and partial delivery. Reconcile an indeterminate outcome against stored history before deciding whether to resend.
 
 If you need to keep your own platform-wrapping proxy (custom topic patterns, additional intercepts), set `[WRAPPED_FOR_REPLAY] = true` on the proxy:
 

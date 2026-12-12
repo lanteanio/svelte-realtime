@@ -3,7 +3,7 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _IS_DEV } from './env.js';
 import { _noteTopicPublish, _resolveRedactor } from './publish-helpers.js';
 import { _declaredStreamTopic } from './state.js';
-import { _stripAnyTenantTopic } from './tenant.js';
+import { _stripAnyTenantTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { createTopicReservations, topicFamily } from './topic-reservations.js';
 
 /**
@@ -409,6 +409,8 @@ function _maybeReplaySlow(platform, topic, event, data, options) {
 	}
 	if (typeof topic === 'string' && topic.charCodeAt(0) === 64) {
 		const logical = _stripAnyTenantTopic(topic);
+		const isTenantStripped = logical !== topic;
+		if (isTenantStripped && (logical.startsWith(_SHARED_TOPIC_NS) || logical.startsWith(_TENANT_TOPIC_NS))) return false;
 		const registered = logical !== topic && _replayEligibleTopics.has(logical);
 		if (!registered && _replayPatternList.length === 0 && _pendingReplayPatterns.size === 0 && _replayUnbufferedTopics.size === 0) return false;
 		return _publishReplayCandidate(platform, topic, event, data, logical, registered, options);
@@ -507,9 +509,12 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 	try {
 		// Replay accepts only its own sequence option. Compression, relay and
 		// jitter settings belong to the adapter's direct publish surface.
+		// Some adapters expose the receipt separately from boolean publish.
+		// Choose once before delivery. A second attempt could duplicate it.
+		const deliver = typeof replay.publishOutcome === 'function' ? replay.publishOutcome : replay.publish;
 		result = seq === undefined || seq === false
-			? replay.publish(platform, topic, event, data)
-			: replay.publish(platform, topic, event, data, { seq });
+			? deliver.call(replay, platform, topic, event, data)
+			: deliver.call(replay, platform, topic, event, data, { seq });
 		if (result && typeof result.then === 'function') {
 			return Promise.resolve(result).then(_observeReplayOutcome, _unconfirmedReplay);
 		}

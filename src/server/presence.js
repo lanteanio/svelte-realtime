@@ -2,7 +2,8 @@
 import { _roomRedis, _OWNER_KEY_PREFIX } from './room-redis.js';
 import { _presenceByTopic, _presenceRef, state } from './state.js';
 import { clearTimer, setTimer } from '../shared/runtime.js';
-import { _topicInTenant } from './tenant.js';
+import { _topicInTenant, _isSharedTopic } from './tenant.js';
+import { _sharedParticipantKeyFromAuthKey } from './identity.js';
 import { _ownerPurge, _ownerEmit } from './room-owner.js';
 import { _maybeReplayPublish, _confirmedReplayPublish, _withReplayTopic } from './replay-routing.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
@@ -418,16 +419,21 @@ export function _retirePresenceRef(refKey, ref, release) {
  */
 export async function _purgePresenceUser(platform, tenantId, userId, publishLeave) {
 	if (typeof userId !== 'string' || userId.length === 0) return 0;
+	const sharedUserId = _sharedParticipantKeyFromAuthKey(tenantId, userId);
 	const targets = [];
 	// Mark every target synchronously: a later ref's grace timer must not erase
 	// its retry ownership while an earlier ref waits for Redis.
 	for (const [refKey, ref] of _presenceRef) {
 		const sep = refKey.lastIndexOf('\0');
-		if (sep < 0 || refKey.slice(sep + 1) !== userId) continue;
+		if (sep < 0) continue;
+		const entryKey = refKey.slice(sep + 1);
 		const storageTopic = refKey.slice(0, sep);
 		const cursorPublisher = !!ref.cursorPublisher;
 		const topic = cursorPublisher ? storageTopic.slice(_CURSOR_CONTROL_PREFIX.length) : storageTopic;
-		if (!_topicInTenant(tenantId, topic)) continue;
+		const isShared = _isSharedTopic(topic);
+		const matchKey = isShared ? sharedUserId : userId;
+		if (entryKey !== matchKey) continue;
+		if (!isShared && !_topicInTenant(tenantId, topic)) continue;
 		if (ref.timer) { clearTimer(ref.timer); ref.timer = null; }
 		ref.retire = null;
 		ref.gone = true;
@@ -437,11 +443,11 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 		ref.cursorKey = null;
 		ref.cursorTopic = null;
 		ref.erasure ??= { presenceDone: false, ownerDone: false, ownerUnconfirmed: false, pending: null };
-		targets.push({ refKey, ref, topic, storageTopic, cursorPublisher });
+		targets.push({ refKey, ref, topic, storageTopic, cursorPublisher, key: matchKey });
 	}
 	let removed = 0;
 	let failed = false;
-	for (const { refKey, ref, topic, storageTopic, cursorPublisher } of targets) {
+	for (const { refKey, ref, topic, storageTopic, cursorPublisher, key } of targets) {
 		const progress = ref.erasure;
 		if (!progress.pending) {
 			progress.pending = Promise.resolve().then(async () => {
@@ -463,18 +469,18 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
 						if (redis && typeof redis.hincrby === 'function') {
 							// HDEL is idempotent even if Redis applied a previous attempt
 							// whose response never reached this process.
-							const count = await redis.hdel(store.key(_PRESENCE_KEY_PREFIX + storageTopic), 'c:' + userId, 'd:' + userId);
+							const count = await redis.hdel(store.key(_PRESENCE_KEY_PREFIX + storageTopic), 'c:' + key, 'd:' + key);
 							if (!Number.isSafeInteger(count) || count < 0) throw new Error('Presence erasure was not confirmed');
 						}
-						if (!cursorPublisher) await publish(topic + ':presence', 'leave', { key: userId }, UNSEQUENCED);
-						await publish(topic + ':cursors', 'remove', { key: userId }, UNSEQUENCED);
+						if (!cursorPublisher) await publish(topic + ':presence', 'leave', { key }, UNSEQUENCED);
+						await publish(topic + ':cursors', 'remove', { key }, UNSEQUENCED);
 						progress.presenceDone = true;
 					} catch { incomplete = true; }
 				}
 				if (cursorPublisher) progress.ownerDone = true;
 				if (!progress.ownerDone) {
 					try {
-						const { owner, change } = await _ownerPurge(storagePlatform, topic, userId);
+						const { owner, change } = await _ownerPurge(storagePlatform, topic, key);
 						const announcement = change || (progress.ownerUnconfirmed ? {
 							owner, previous: null, reason: owner === null ? 'vacated' : 'succeeded', _hook: null
 						} : null);

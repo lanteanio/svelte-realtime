@@ -16,7 +16,7 @@ import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
 import { hasPlatformCapability } from './platform-contract.js';
-import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _isTenancyEnabled, _validTenantId } from './tenant.js';
+import { _resolveTenant, _tenantTopic, _makeTenantScope, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled, _validTenantId, _sharedTopic, _assertPublishSharedTopic, _assertNotSharedPrefix, _publishShared } from './tenant.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 
 const multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
@@ -75,6 +75,9 @@ function _getScopedPublish(rawPublish, tenantId) {
 	if (!scoped) {
 		scoped = function publish(topic, event, data, options) {
 			_assertNotReservedTopic(topic);
+			if (typeof topic === 'string' && topic.charCodeAt(0) === 64 && topic.startsWith(_SHARED_TOPIC_NS)) {
+				_assertNotSharedPrefix(topic, 'ctx.publish');
+			}
 			return rawPublish(_tenantTopic(tenantId, topic), event, data, options, topic);
 		};
 		byTenant.set(tenantId, scoped);
@@ -123,8 +126,13 @@ function _ctxTopic(tenantId, topic, surface) {
 	// Reserved-prefix guard on BOTH branches. The scoped branch always had it;
 	// leaving it off the unscoped one would make these surfaces the way to
 	// forge a framework-internal channel (e.g. '__signal:<victim>') that
-	// `ctx.publish` refuses.
+	// `ctx.publish` refuses. `@s/` is refused unconditionally on all logical
+	// surfaces so app code cannot bypass `ctx.shared` or smuggle `@s/` inside
+	// `@t/<id>/`.
 	_assertNotReservedTopic(topic, surface);
+	if (topic.charCodeAt(0) === 64 && topic.startsWith(_SHARED_TOPIC_NS)) {
+		_assertNotSharedPrefix(topic, surface);
+	}
 	if (tenantId !== null) return _tenantTopic(tenantId, topic);
 	// Unconditional, NOT gated on a resolver being configured, so it matches the
 	// subscribe boundary (`_executeStreamRpc` refuses a resolved `@t/` topic
@@ -199,6 +207,38 @@ export function _snapshotCollectorEntries(messages, surface) {
 
 const _scopedHelperCache = new WeakMap();
 const _unscopedHelperCache = new WeakMap();
+const _sharedHelperCache = new WeakMap();
+/** Sentinel passed to `_dispatchBatch` for `ctx.shared.batch` / `ctx.shared.publishBatched`. */
+const _SHARED_BATCH = Symbol('shared-batch');
+
+/**
+ * Cached explicit shared-surface publisher (`ctx.shared`), one frozen object
+ * per platform helper bag. Every method validates a logical topic (refusing
+ * `__`, `@t/`, and `@s/`) and routes into the `@s/` wire namespace while
+ * keeping replay, redaction, transform, coalescing, stale-watch, and
+ * invalidation keyed on `@s/<logical>`.
+ * @param {any} helpers
+ */
+function _getSharedHelpers(helpers) {
+	let shared = _sharedHelperCache.get(helpers);
+	if (!shared) {
+		const publishWire = helpers.publishScoped || helpers.publish;
+		const wrapSharedTopic = (fn, surface) => (...args) => {
+			_assertPublishSharedTopic(args[0], surface);
+			args[0] = _sharedTopic(args[0]);
+			return fn(...args);
+		};
+		shared = Object.freeze({
+			publish: (topic, event, data, options) => _publishShared(publishWire, topic, event, data, options, 'ctx.shared.publish'),
+			batch: (messages) => helpers._batchShared(messages, 'ctx.shared.batch'),
+			publishBatched: (messages, options) => helpers._publishBatchedShared(messages, options, 'ctx.shared.publishBatched'),
+			publishThrottled: wrapSharedTopic(helpers.publishThrottled, 'ctx.shared.publishThrottled'),
+			publishDebounced: wrapSharedTopic(helpers.publishDebounced, 'ctx.shared.publishDebounced')
+		});
+		_sharedHelperCache.set(helpers, shared);
+	}
+	return shared;
+}
 
 function _getScopedHelpers(helpers, tenantId) {
 	if (tenantId === null) {
@@ -322,7 +362,7 @@ let _debounceDeprecatedWarned = false;
  * Get cached ctx helper methods for a platform.
  * Avoids creating new closures on every RPC call.
  * @param {import('svelte-adapter-uws').Platform} platform
- * @returns {{ publish: Function, publishScoped: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, _batchScoped: Function, _publishBatchedScoped: Function, shed: Function, skip: Function }}
+ * @returns {{ shared: any, publishWire: Function, publish: Function, publishScoped: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, _batchScoped: Function, _publishBatchedScoped: Function, shed: Function, skip: Function }}
  */
 export function _getCtxHelpers(platform) {
 	let helpers = _ctxHelpersCache.get(platform);
@@ -467,6 +507,7 @@ export function _getCtxHelpers(platform) {
 		const publish = function publish(topic, event, data, options) {
 			const first = typeof topic === 'string' ? topic.charCodeAt(0) : -1;
 			if (first === 95 && topic.charCodeAt(1) === 95) _assertNotReservedTopic(topic);
+			if (first === 64 && topic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(topic, 'ctx.publish');
 			if (options && options.jitterMs !== undefined) {
 				const _j = options.jitterMs;
 				if (typeof _j !== 'number' || !Number.isFinite(_j) || _j < 0 || _j > 60000) {
@@ -544,7 +585,8 @@ export function _getCtxHelpers(platform) {
 			// rejects non-object entries, non-string topics, forbidden prefixes,
 			// and out-of-range jitterMs atomically.
 			const entries = new Array(len);
-			const logicals = hasFeatures && tenantId !== null ? new Array(len) : null;
+			const isSharedBatch = tenantId === _SHARED_BATCH;
+			const logicals = hasFeatures && (isSharedBatch || tenantId !== null) ? new Array(len) : null;
 			let needsSlow = false;
 			for (let i = 0; i < len; i++) {
 				const m = raw[i];
@@ -556,14 +598,22 @@ export function _getCtxHelpers(platform) {
 					throw new LiveError('VALIDATION', surface + '() expects every batch entry to have a string topic');
 				}
 				let wireTopic;
-				if (tenantId === null) {
+				if (isSharedBatch) {
+					_assertPublishSharedTopic(rawTopic, surface);
+					wireTopic = _sharedTopic(rawTopic);
+					if (logicals !== null) logicals[i] = wireTopic;
+				} else if (tenantId === null) {
 					const c0 = rawTopic.charCodeAt(0);
 					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic, surface);
-					else if (c0 === 64 && rawTopic.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, rawTopic, surface);
+					else if (c0 === 64) {
+						if (rawTopic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(rawTopic, surface);
+						else if (rawTopic.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, rawTopic, surface);
+					}
 					wireTopic = rawTopic;
 				} else {
 					const c0 = rawTopic.charCodeAt(0);
 					if (c0 === 95 && rawTopic.charCodeAt(1) === 95) _assertNotReservedTopic(rawTopic, surface);
+					else if (c0 === 64 && rawTopic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(rawTopic, surface);
 					wireTopic = _tenantTopic(tenantId, rawTopic);
 					if (logicals !== null) logicals[i] = rawTopic;
 				}
@@ -738,6 +788,9 @@ export function _getCtxHelpers(platform) {
 		helpers = {
 			publish,
 			publishScoped,
+			publishWire: (topic, event, data, options) => typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)
+				? publishScoped(topic, event, data, options, topic)
+				: publish(topic, event, data, options),
 			publishThrottled: (...args) => {
 				_checkPublishHelperArgs('publishThrottled', args);
 				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]));
@@ -788,9 +841,12 @@ export function _getCtxHelpers(platform) {
 			publishBatched: (messages, options) => _dispatchBatch(messages, null, 'ctx.publishBatched', true, options),
 			_batchScoped: (messages, tenantId, surface) => _dispatchBatch(messages, tenantId, surface, false, undefined),
 			_publishBatchedScoped: (messages, options, tenantId, surface) => _dispatchBatch(messages, tenantId, surface, true, options),
+			_batchShared: (messages, surface) => _dispatchBatch(messages, _SHARED_BATCH, surface, false, undefined),
+			_publishBatchedShared: (messages, options, surface) => _dispatchBatch(messages, _SHARED_BATCH, surface, true, options),
 			shed: (className) => _shouldShed(platform, className),
 			skip: (key, ms) => _skipGate(key, ms)
 		};
+		helpers.shared = _getSharedHelpers(helpers);
 		_ctxHelpersCache.set(platform, helpers);
 	}
 	return helpers;
@@ -826,9 +882,9 @@ function _alarmGetUnavailable() {
 }
 
 /**
- * @typedef {{publish: (topic: string, event: string, data: any, options?: any) => boolean, batch: (arg: any) => any, publishBatched: (messages: any, options?: any) => any}} CollectorMethods
+ * @typedef {{shared?: any, tenantId?: string | null, publish: (topic: string, event: string, data: any, options?: any) => boolean, batch: (arg: any) => any, publishBatched: (messages: any, options?: any) => any}} CollectorMethods
  * @typedef {{base: CollectorMethods, collect: Omit<CollectorMethods, 'batch'>, active: number}} CollectorState
- * @typedef {{owner: CollectorState | null, parent?: CollectorFrame, buffer: Array<{kind: 0 | 1 | 2, args: any[]}>}} CollectorFrame
+ * @typedef {{owner: CollectorState | null, parent?: CollectorFrame, buffer: Array<{kind: 0 | 1 | 2 | 3 | 4 | 5, args: any[]}>}} CollectorFrame
  */
 
 // One linked stack per async branch. Different contexts may nest, so a
@@ -865,7 +921,9 @@ export function _makeBatch(ctx, list) {
 		if (typeof arg !== 'function') {
 			const frame = owner?.active && findCollector(owner, _collectorScope.getStore());
 			if (!frame) return list(arg);
-			frame.buffer.push({ kind: 1, args: [_snapshotCollectorEntries(arg, 'ctx.batch')] });
+			const snap = _snapshotCollectorEntries(arg, 'ctx.batch');
+			for (const item of snap) validateCollectedTopic(ctx, item.topic, 'ctx.batch');
+			frame.buffer.push({ kind: 1, args: [snap] });
 			return;
 		}
 		// Middleware and test helpers can replace a method between batches.
@@ -876,9 +934,16 @@ export function _makeBatch(ctx, list) {
 	};
 }
 
+function validateCollectedTopic(ctx, topic, surface) {
+	if (typeof topic !== 'string') return;
+	if (topic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(topic, surface);
+	_assertNotReservedTopic(topic, surface);
+	if (ctx.tenantId === null && _isTenancyEnabled() && topic.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, topic, surface);
+}
+
 /** @param {CollectorMethods} ctx @param {(messages: any) => any} list */
 function makeCollector(ctx, list) {
-	const base = { publish: ctx.publish, batch: list, publishBatched: ctx.publishBatched };
+	const base = { shared: ctx.shared, publish: ctx.publish, batch: list, publishBatched: ctx.publishBatched };
 	/** @type {CollectorState} */
 	const owner = {
 		base,
@@ -887,6 +952,7 @@ function makeCollector(ctx, list) {
 			publish(topic, event, data, options) {
 				const frame = findCollector(owner, _collectorScope.getStore());
 				if (!frame) return base.publish(topic, event, data, options);
+				validateCollectedTopic(ctx, topic, 'ctx.publish');
 				frame.buffer.push({ kind: 0, args: [topic, event, data, options] });
 				return true;
 			},
@@ -894,11 +960,34 @@ function makeCollector(ctx, list) {
 				const frame = findCollector(owner, _collectorScope.getStore());
 				if (!frame) return base.publishBatched(messages, options);
 				const snap = _snapshotCollectorEntries(messages, 'ctx.publishBatched');
+				for (const item of snap) validateCollectedTopic(ctx, item.topic, 'ctx.publishBatched');
 				const opts = options !== null && typeof options === 'object' ? { ...options } : options;
 				frame.buffer.push({ kind: 2, args: [snap, opts] });
 			}
 		}
 	};
+	if (base.shared) {
+		const sharedList = (method, kind) => (messages, options) => {
+			const frame = findCollector(owner, _collectorScope.getStore());
+			if (!frame) return base.shared[method](messages, options);
+			const surface = 'ctx.shared.' + method;
+			const snap = _snapshotCollectorEntries(messages, surface);
+			for (const item of snap) _assertPublishSharedTopic(item.topic, surface);
+			frame.buffer.push({ kind, args: [snap, options && { ...options }] });
+		};
+		owner.collect.shared = Object.freeze({
+			...base.shared,
+			publish(topic, event, data, options) {
+				const frame = findCollector(owner, _collectorScope.getStore());
+				if (!frame) return base.shared.publish(topic, event, data, options);
+				_assertPublishSharedTopic(topic, 'ctx.shared.publish');
+				frame.buffer.push({ kind: 3, args: [topic, event, data, options] });
+				return true;
+			},
+			batch: sharedList('batch', 4),
+			publishBatched: sharedList('publishBatched', 5)
+		});
+	}
 	/** @type {any} */ (owner.collect.publish)[_batchOwner] = owner;
 	return owner;
 }
@@ -947,6 +1036,7 @@ function _collectBatch(ctx, fn, owner) {
 	const frame = { owner, parent: _collectorScope.getStore(), buffer: [] };
 	if (owner.active++ === 0) {
 		ctx.publish = owner.collect.publish;
+		if (base.shared) ctx.shared = owner.collect.shared;
 		ctx.publishBatched = owner.collect.publishBatched;
 	}
 	_activeBatches++;
@@ -956,6 +1046,7 @@ function _collectBatch(ctx, fn, owner) {
 		frame.owner = null;
 		if (--owner.active === 0) {
 			ctx.publish = base.publish;
+			if (base.shared) ctx.shared = base.shared;
 			ctx.publishBatched = base.publishBatched;
 		}
 		if (--_activeBatches === 0 && !_disablePending) {
@@ -973,7 +1064,10 @@ function _collectBatch(ctx, fn, owner) {
 			for (const { kind, args } of buffer) {
 				if (kind === 0) base.publish(args[0], args[1], args[2], args[3]);
 				else if (kind === 1) base.batch(args[0]);
-				else base.publishBatched(args[0], args[1]);
+				else if (kind === 2) base.publishBatched(args[0], args[1]);
+				else if (kind === 3) base.shared.publish(...args);
+				else if (kind === 4) base.shared.batch(args[0]);
+				else base.shared.publishBatched(...args);
 			}
 		} finally {
 			buffer.length = 0;
@@ -1013,6 +1107,7 @@ export function _rerunCtx(ctx, kind) {
 	const owner = ctx.publish?.[_batchOwner];
 	if (owner?.active) {
 		out.publish = owner.base.publish;
+		if (owner.base.shared) out.shared = owner.base.shared;
 		out.publishBatched = owner.base.publishBatched;
 	}
 	const listBatch = ctx.batch;
@@ -1101,7 +1196,7 @@ export class LiveCallContext {
 		};
 	}
 
-	constructor(user, ws, contextPlatform, publish, cursor, scopedHelpers, helpers, skip, connectionId, requestId, platform, idempotencyKey, tenantId) {
+	constructor(user, ws, contextPlatform, publish, cursor, scopedHelpers, sharedHelpers, helpers, skip, connectionId, requestId, platform, idempotencyKey, tenantId) {
 		this.user = user;
 		this.ws = ws;
 		this.platform = contextPlatform;
@@ -1165,8 +1260,9 @@ export class LiveCallContext {
 		// tenant - the explicit cross-tenant escape hatch. All three are present on
 		// every ctx (value swap, not shape change) to keep one hidden class.
 		this.tenantId = tenantId;
-		this._publishWire = helpers.publish;
+		this._publishWire = helpers.publishWire ?? helpers.publish;
 		this.tenant = (id) => _makeTenantScope(helpers.publishScoped || helpers.publish, id);
+		this.shared = sharedHelpers;
 		// Null on a client call. A loader the framework re-runs later on a
 		// subscriber's behalf carries 'invalidateOn', 'staleAfterMs' or 'derived'
 		// here, so middleware can tell it apart from the call it serves.
@@ -1217,6 +1313,7 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 	if (persistedTenantId === undefined) tenantId = tenancy ? _resolveTenant(user) : null;
 	else { tenancy = true; tenantId = persistedTenantId; }
 	const scopedHelpers = _getScopedHelpers(helpers, tenantId);
+	const sharedHelpers = helpers.shared ?? _getSharedHelpers(helpers);
 	const connectionId = ws && platform ? (platform.connectionId ?? platform.requestId) : undefined;
 	const requestId = operationRequestId ?? platform?.requestId;
 	// A WebSocket Platform is connection-scoped at the adapter boundary. Give
@@ -1231,11 +1328,13 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 		user,
 		ws,
 		contextPlatform,
-		// ctx.publish already guards `__` inside the raw helper closure, so the
-		// no-tenancy path can stay the bare reference here.
+		// Guard `@s/` even without tenancy so app code routes shared publishes
+		// explicitly through `ctx.shared.publish(...)`; `ctx._publishWire` stays
+		// the raw helper for framework-internal wire topics.
 		!tenancy ? helpers.publish : (tenantId ? _getScopedPublish(helpers.publishScoped || helpers.publish, tenantId) : _getUnscopedPublish(helpers.publish)),
 		cursor,
 		scopedHelpers,
+		sharedHelpers,
 		helpers,
 		// Background work forces tenancy on for publish scoping, but an app without
 		// a resolver keeps bare skip keys so alarms and RPC handlers share one gate.

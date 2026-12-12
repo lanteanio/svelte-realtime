@@ -1,6 +1,6 @@
 // @ts-check
 import { _roomHashStore, _OWNER_KEY_PREFIX } from './room-redis.js';
-import { _stripTenantTopic } from './tenant.js';
+import { _stripTenantTopic, _isSharedTopic, _stripSharedTopic } from './tenant.js';
 
 // Per-room owner role with deterministic succession.
 //
@@ -657,7 +657,7 @@ export function _ownerEmit(topic, tenantId, change, publishFn) {
 	try { publishFn(topic + ':owner', 'set', { key: change.owner, reason: change.reason }, { seq: false }); } catch { /* publish best-effort */ }
 	const hook = change._hook;
 	if (typeof hook === 'function') {
-		const logical = _stripTenantTopic(tenantId, topic);
+		const logical = _isSharedTopic(topic) ? _stripSharedTopic(topic) : _stripTenantTopic(tenantId, topic);
 		Promise.resolve().then(() => hook({ topic: logical, owner: change.owner, previous: change.previous, reason: change.reason })).catch(() => { /* app hook must not break the transition */ });
 	}
 }

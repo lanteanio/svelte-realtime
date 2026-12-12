@@ -505,6 +505,69 @@ export function _extractStreamOptions(source, name) {
 }
 
 /**
+ * Read the `index`-th top-level argument expression of a call from the slice
+ * starting right after the opening `(`. Returns null when fewer args exist.
+ * @param {string} afterOpen
+ * @param {number} index
+ * @returns {string | null}
+ */
+function _callArgAt(afterOpen, index) {
+	let pos = 0;
+	for (let argIdx = 0; argIdx <= index; argIdx++) {
+		pos = _skipBlank(afterOpen, pos);
+		if (pos >= afterOpen.length || afterOpen[pos] === ')') return null;
+		const end = _expressionEnd(afterOpen, pos);
+		if (argIdx === index) return afterOpen.slice(pos, end).trim();
+		if (afterOpen[end] !== ',') return null;
+		pos = end + 1;
+	}
+	return null;
+}
+
+/**
+ * Resolve `scope` (`'tenant' | 'shared'`) from an options argument expression
+ * (inline object literal, module-local `const opts = { ... }`, spread,
+ * `Object.freeze` / `Object.assign`, or a module-local string const).
+ * @param {string} source
+ * @param {string} expr
+ * @returns {'tenant' | 'shared'}
+ */
+function _extractScopeFromOptionsExpr(source, expr) {
+	const trimmed = expr.trim();
+	if (!trimmed || trimmed === 'undefined') return 'tenant';
+	const obj = _exactObject(source, trimmed, 0, false);
+	if (obj) {
+		const view = _readConfig(source, obj.body, 0);
+		return _stringValue(view, 'scope') === 'shared' ? 'shared' : 'tenant';
+	}
+	const body = _firstWrittenBody(trimmed);
+	if (body) {
+		const view = _readConfig(source, body, 0, { guessed: true });
+		return _stringValue(view, 'scope') === 'shared' ? 'shared' : 'tenant';
+	}
+	return 'tenant';
+}
+
+/**
+ * Extract the statically declared `scope` option (`'tenant' | 'shared'`) from a
+ * `live.stream()` export for registry duplicate-topic checks without leaking
+ * server-only options into client stubs.
+ * @param {string} source
+ * @param {string} name
+ * @returns {'tenant' | 'shared'}
+ */
+export function _extractStreamScope(source, name) {
+	const openPattern = new RegExp(
+		`export\\s+const\\s+${name}\\s*=\\s*live\\.stream\\s*\\(`
+	);
+	const openMatch = _locate(openPattern, source);
+	if (!openMatch) return 'tenant';
+	const optExpr = _callArgAt(source.slice(openMatch.index + openMatch[0].length), 2);
+	if (!optExpr) return 'tenant';
+	return _extractScopeFromOptionsExpr(source, optExpr);
+}
+
+/**
  * Extract the static declaration of a `live.flag(topic, initialValue)` export:
  * the required topic string literal, and the second argument's source text when
  * it is present. The topic is needed so the registry can install the flag's
@@ -516,7 +579,7 @@ export function _extractStreamOptions(source, name) {
  * string literal (dynamic-topic flags are not supported by the codegen).
  * @param {string} source
  * @param {string} name
- * @returns {{ topic: string, initialArg: string | null } | null}
+ * @returns {{ topic: string, initialArg: string | null, scope: 'tenant' | 'shared' } | null}
  */
 export function _extractFlagDecl(source, name) {
 	const openPattern = new RegExp(
@@ -532,7 +595,7 @@ export function _extractFlagDecl(source, name) {
 	const topic = topicLit.value;
 	i = topicLit.end + 1;
 	while (i < source.length && /\s/.test(source[i])) i++;
-	if (source[i] !== ',') return { topic, initialArg: null };
+	if (source[i] !== ',') return { topic, initialArg: null, scope: 'tenant' };
 	i++;
 	while (i < source.length && /\s/.test(source[i])) i++;
 	// Read the second argument up to the next top-level `,` or the closing `)`.
@@ -548,19 +611,27 @@ export function _extractFlagDecl(source, name) {
 		i++;
 	}
 	const rawArg = source.slice(argStart, i).trim();
-	if (rawArg === '') return { topic, initialArg: null };
-	// Only forward statically safe literals so the generated registry never
-	// evaluates user expressions. String literals are re-quoted via the parsed
-	// value; primitives pass through verbatim.
-	if (rawArg[0] === '\'' || rawArg[0] === '"' || rawArg[0] === '`') {
-		const lit = _readStringLiteral(rawArg, 0);
-		if (lit && lit.end === rawArg.length - 1) return { topic, initialArg: JSON.stringify(lit.value) };
-		return { topic, initialArg: null };
+	/** @type {string | null} */
+	let initialArg = null;
+	if (rawArg !== '') {
+		// Only forward statically safe literals so the generated registry never
+		// evaluates user expressions. String literals are re-quoted via the parsed
+		// value; primitives pass through verbatim.
+		if (rawArg[0] === '\'' || rawArg[0] === '"' || rawArg[0] === '`') {
+			const lit = _readStringLiteral(rawArg, 0);
+			if (lit && lit.end === rawArg.length - 1) initialArg = JSON.stringify(lit.value);
+		} else if (rawArg === 'true' || rawArg === 'false' || rawArg === 'null' || /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(rawArg)) {
+			initialArg = rawArg;
+		}
 	}
-	if (rawArg === 'true' || rawArg === 'false' || rawArg === 'null' || /^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(rawArg)) {
-		return { topic, initialArg: rawArg };
+	/** @type {'tenant' | 'shared'} */
+	let scope = 'tenant';
+	if (source[i] === ',') {
+		const optStart = _skipBlank(source, i + 1);
+		const optEnd = _expressionEnd(source, optStart);
+		scope = _extractScopeFromOptionsExpr(source, source.slice(optStart, optEnd));
 	}
-	return { topic, initialArg: null };
+	return { topic, initialArg, scope };
 }
 
 /**

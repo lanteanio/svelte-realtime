@@ -21,7 +21,7 @@ import { _IS_DEV } from './env.js';
 import { wallEpoch, monotonicNow, randomUuid, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { _enterInFlight, _exitInFlight } from './lifecycle.js';
-import { _validTenantId, _tenantKey, _resolveTenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './tenant.js';
+import { _validTenantId, _tenantKey, _resolveTenantTopic, _sharedTopic, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _isTenancyEnabled } from './tenant.js';
 import { _validIdReason, _MAX_USER_ID_LENGTH } from './validate.js';
 import { LiveError } from './live-error.js';
 import { createHash, createHmac, createSecretKey } from 'node:crypto';
@@ -177,7 +177,7 @@ function _sharedSteps() {
  */
 function _localSteps(cascade, shared) {
 	const steps = _descriptors.map((d) => d.name).filter((name) => !shared.includes(name));
-	if (cascade !== null && typeof cascade === 'object' && Array.isArray(cascade.crdt)) steps.push('crdtDocs');
+	if (cascade !== null && typeof cascade === 'object' && (Array.isArray(cascade.crdt) || Array.isArray(cascade.sharedCrdt))) steps.push('crdtDocs');
 	return steps;
 }
 
@@ -511,13 +511,15 @@ function _reportJobUnrecorded(job, outcome) {
 }
 
 /**
- * Validate and snapshot a cascade option: a boolean, or an object whose
- * optional `crdt` is a dense array of non-empty logical document names.
- * The `@t/` prefix is reserved in the untenanted scope. Snapshotting once
- * prevents post-call mutation or repeated getter evaluation during retries.
+ * Validate and snapshot a cascade option: a boolean, or a plain object whose
+ * optional `crdt` / `sharedCrdt` are dense arrays of non-empty logical document
+ * names. The `@s/` prefix is reserved on `crdt` (use `sharedCrdt`), `@t/` is
+ * reserved in the untenanted scope on `crdt`, and `__`, `@t/`, `@s/` are
+ * reserved on `sharedCrdt`. Snapshotting once prevents post-call mutation or
+ * repeated getter evaluation during retries.
  * @param {unknown} cascade
  * @param {string | null} tenantId
- * @returns {{ problem: 'crdt' | 'crdt-prefix' | 'shape' | null, value: boolean | { crdt?: string[], [k: string]: any } }}
+ * @returns {{ problem: 'crdt' | 'crdt-prefix' | 'crdt-shared-prefix' | 'shared-crdt' | 'shared-crdt-prefix' | 'shape' | null, value: boolean | { crdt?: string[], sharedCrdt?: string[], [k: string]: any } }}
  */
 function _validateCascade(cascade, tenantId) {
 	if (typeof cascade === 'boolean') return { problem: null, value: cascade };
@@ -531,16 +533,37 @@ function _validateCascade(cascade, tenantId) {
 		if (!Array.isArray(crdt)) return { problem: 'crdt', value: false };
 		/** @type {string[]} */
 		const names = [];
-		let hasPrefix = false;
+		let hasTenantPrefix = false;
+		let hasSharedPrefix = false;
 		for (let i = 0; i < crdt.length; i++) {
 			if (!(i in crdt)) return { problem: 'crdt', value: false };
 			const name = crdt[i];
 			if (typeof name !== 'string' || name.length === 0) return { problem: 'crdt', value: false };
-			if (tenantId === null && name.startsWith(_TENANT_TOPIC_NS)) hasPrefix = true;
+			if (name.startsWith(_SHARED_TOPIC_NS)) hasSharedPrefix = true;
+			else if (tenantId === null && name.startsWith(_TENANT_TOPIC_NS)) hasTenantPrefix = true;
 			names.push(name);
 		}
-		if (hasPrefix) return { problem: 'crdt-prefix', value: false };
+		if (hasSharedPrefix) return { problem: 'crdt-shared-prefix', value: false };
+		if (hasTenantPrefix) return { problem: 'crdt-prefix', value: false };
 		copy.crdt = names;
+	}
+	const sharedCrdt = copy.sharedCrdt;
+	if (sharedCrdt !== undefined) {
+		if (!Array.isArray(sharedCrdt)) return { problem: 'shared-crdt', value: false };
+		/** @type {string[]} */
+		const sharedNames = [];
+		let hasReservedPrefix = false;
+		for (let i = 0; i < sharedCrdt.length; i++) {
+			if (!(i in sharedCrdt)) return { problem: 'shared-crdt', value: false };
+			const name = sharedCrdt[i];
+			if (typeof name !== 'string' || name.length === 0) return { problem: 'shared-crdt', value: false };
+			if (name.startsWith('__') || name.startsWith(_TENANT_TOPIC_NS) || name.startsWith(_SHARED_TOPIC_NS)) {
+				hasReservedPrefix = true;
+			}
+			sharedNames.push(name);
+		}
+		if (hasReservedPrefix) return { problem: 'shared-crdt-prefix', value: false };
+		copy.sharedCrdt = sharedNames;
 	}
 	return { problem: null, value: copy };
 }
@@ -639,8 +662,17 @@ const _liveForget = async function forget(userId, opts) {
 	if (checkedCascade.problem === 'crdt-prefix') {
 		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt names cannot start with @t/ in the untenanted scope');
 	}
+	if (checkedCascade.problem === 'crdt-shared-prefix') {
+		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.crdt names cannot start with @s/; pass logical shared document names in cascade.sharedCrdt instead');
+	}
+	if (checkedCascade.problem === 'shared-crdt') {
+		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.sharedCrdt must be an array of non-empty logical document topic names');
+	}
+	if (checkedCascade.problem === 'shared-crdt-prefix') {
+		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade.sharedCrdt names cannot start with __, @t/, or @s/');
+	}
 	if (checkedCascade.problem === 'shape') {
-		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade must be a boolean or an object ({ crdt?: string[] })');
+		throw new LiveError('INVALID_REQUEST', 'live.forget: cascade must be a boolean or an object ({ crdt?: string[], sharedCrdt?: string[] })');
 	}
 	const cascade = checkedCascade.value;
 	const onForget = o.onForget;
@@ -1193,6 +1225,7 @@ function _noteBlocked(failure, step, holders) {
  */
 async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders = null, signal = undefined, sharedSignal = signal, aggregateErasure = undefined, clusterStores = undefined) {
 	const crdtDocs = cascade !== null && typeof cascade === 'object' && Array.isArray(cascade.crdt) ? cascade.crdt : null;
+	const sharedCrdtDocs = cascade !== null && typeof cascade === 'object' && Array.isArray(cascade.sharedCrdt) ? cascade.sharedCrdt : null;
 	/** @type {Record<string, number>} */
 	const surfaces = failure.surfaces ?? {};
 	const { failedSurfaces, doneSurfaces } = failure;
@@ -1239,16 +1272,21 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 		rowsAffected += n;
 	}
 
-	// Whole-document CRDT drops (cascade.crdt): erase the named documents'
-	// loaded replicas on this worker. `surfaces.crdtDocs` counts loaded
-	// in-memory replicas dropped here (0 when no matching replica is currently
-	// loaded in memory). Deleting the durably persisted copies is the app's
-	// half, in its own persist store.
-	if (crdtDocs !== null && (plan === null || plan.has('crdtDocs'))) {
+	// Whole-document CRDT drops (cascade.crdt / cascade.sharedCrdt): erase the
+	// named documents' loaded replicas. Deleting the durably persisted copies is
+	// the app's half, in its own persist store.
+	if ((crdtDocs !== null || sharedCrdtDocs !== null) && (plan === null || plan.has('crdtDocs'))) {
 		stopIfCancelled();
 		let dropped = 0;
 		try {
-			const scopedDocs = crdtDocs.map((name) => _resolveTenantTopic(tenantId, name));
+			/** @type {string[]} */
+			const scopedDocs = [];
+			if (crdtDocs !== null) {
+				for (const name of crdtDocs) scopedDocs.push(_resolveTenantTopic(tenantId, name));
+			}
+			if (sharedCrdtDocs !== null) {
+				for (const name of sharedCrdtDocs) scopedDocs.push(_sharedTopic(name));
+			}
 			dropped = _purgeCrdtDocs(scopedDocs, holders?.get('crdtDocs'));
 			doneSurfaces.push('crdtDocs');
 		} catch {
