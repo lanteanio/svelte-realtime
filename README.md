@@ -183,7 +183,7 @@ export const increment = live((ctx) => {
 export const counter = live.stream('count', () => count, { merge: 'set' });
 ```
 
-`live()` marks a function as callable over WebSocket. The first argument is always `ctx` (context), which contains the user data from `upgrade()`, the WebSocket connection, and a `publish` function for sending events to all subscribers.
+The counter is public to every connected client, so `// realtime-allow-public` suppresses the warning about a missing `_guard` without changing access. For restricted modules, use [per-module auth](#per-module-auth) instead. `live()` marks a function as callable over WebSocket. The first argument is always `ctx` (context), which contains the user data from `upgrade()`, the WebSocket connection, and a `publish` function for sending events to all subscribers.
 
 `live.stream()` creates a reactive subscription. When a client subscribes, it gets the initial data from the function, then receives live updates whenever someone publishes to that topic.
 
