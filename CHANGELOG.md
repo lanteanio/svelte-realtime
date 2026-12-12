@@ -2997,6 +2997,24 @@ Added cluster fan-out for `live.push({ topic })` and `live.notify({ topic })` th
   {#if $maintenance}<Banner />{/if}
   ```
 
+## [0.5.16] - 2026-10-29
+
+### Fixed
+
+- A derived stream accepts the server snapshot on subscribe, including after hydration and reconnect. This recovers changes published before subscription. Channels still retain their previous value when the server sends an empty placeholder.
+- On a cold development start with a linked Realtime package, Vite pre-bundles the installed adapter client and uses the application's copy. The linked package stays in source form.
+
+Both fixes are included in 0.6.0-next.92 under the derived subscription and linked-package development changes.
+
+## [0.5.15] - 2026-10-23
+
+### Fixed
+
+- Vite pre-bundles the installed Realtime client and enabled development tools so discovering them on a cold first page load no longer reloads the page.
+- On Windows, the scaffolder preserves version ranges passed through command shims and avoids the Node DEP0190 warning. The manual installation instructions quote both ranges.
+
+The development optimizer and Windows command handling fixes are included in 0.6.0-next.92. The 0.6 scaffold installs pinned prerelease versions.
+
 ## [0.5.14] - 2026-10-20
 
 Added SvelteKit 3 support alongside SvelteKit 2 on the 0.5 line; it requires svelte-adapter-uws 0.5.11 or later. New projects use sv 1.1.1 and SvelteKit 3 with adapter configuration in `vite.config.ts`. Live handlers register in the correct Vite SSR environment during SvelteKit 3 builds, development and hot reloads, including overlapping changes, newly added files and Windows working directories with a lowercase drive letter; a failure while handling an added or removed live file is logged instead of ending the dev server. The Vite plugin no longer declares `transformIndexHtml`, so development tools load through a Vite module and work with streamed HTML responses. The registry records no Git head; the source commit is listed under source reconstructions in the [release manifest](docs/release-manifest.md).
