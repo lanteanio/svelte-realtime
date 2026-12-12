@@ -50,6 +50,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- An interest budget that defers a newly visible entity no longer hides another entity leaving the visible area.
 - After a gap in live application sequence numbers, streams using `delta.fromSeq` request a fresh snapshot on reconnect. Sparse history returned by the application remains valid.
 - An unused client argument can no longer hide a failed conversion or a missing field in a topic name. Simple concatenations, template literals and room substreams preserve literal names such as `NaN-killer`.
 

@@ -166,6 +166,7 @@ export function createInterestState(interest) {
 	const positionFn = typeof interest.position === 'function' ? interest.position : null;
 	const radius = interest.radius;
 	const bands = normalizeBands(interest);
+	const stagger = bands.rate.some(rate => rate > 1);
 	const index = createSpatialIndex(interest.cell !== undefined ? { cell: interest.cell } : undefined);
 	const cell = interest.cell !== undefined ? interest.cell : 256;
 	const centerRange = { x: 0, y: 0, width: 0, height: 0 };
@@ -200,8 +201,10 @@ export function createInterestState(interest) {
 	 * @type {Map<string, string[]>}
 	 */
 	const exits = new Map();
-	/** @type {Map<string, Map<string, { band: number, sent: any }>>} per subscriber: entity key -> last LOD band + last-sent state */
+	/** @type {Map<string, Map<string, { band: number, sent: any, visit: number }>>} */
 	const lod = new Map();
+	// Each subscriber pass has its own mark, even for a repeated caller tick.
+	let visit = 0;
 	/**
 	 * Per subscriber: the EWMA of the interval (ms) between REMOTE frames the server
 	 * sends it (`ewma`), the last send stamp (`lastT`), and the slewed applied delay
@@ -230,16 +233,23 @@ export function createInterestState(interest) {
 	const posPool = [];
 	/** @type {string[]} entity key per catalog index */
 	const keys = [];
-	/** @type {number[]} stable key hash per catalog index (computed once, reused per subscriber) */
+	/** @type {number[]} stagger hash for the key at each catalog index */
 	const hashes = [];
 	/** @type {number[]} catalog indices with a null (always-visible) position */
 	const alwaysVisible = [];
 	/** @type {Map<string, number>} entity key -> catalog index, for own-center lookup */
 	const indexByKey = new Map();
-	/** @type {Set<string>} scratch: entities a subscriber saw this tick (for the LOD prune) */
-	const seen = new Set();
-	/** @type {Set<string>} scratch: current subscriber identities (for the departed-subscriber prune) */
-	const subSet = new Set();
+	let rebuildKeys = false;
+
+	function clearCatalog() {
+		indexByKey.clear();
+		keys.length = hashes.length = 0;
+		rebuildKeys = false;
+		lastN = 0;
+		lastUseIndex = false;
+		index.reset();
+	}
+
 	/** @type {number[]} empty always-visible list for candidatesAt (ring-less entities are never hit candidates) */
 	const noAlwaysVisible = [];
 	// Per-subscriber budget scratch (pooled; touched only when a delivery budget
@@ -440,14 +450,25 @@ export function createInterestState(interest) {
 
 		// 1. Resolve every entity's position once; collect the always-visible ones.
 		alwaysVisible.length = 0;
-		indexByKey.clear();
 		for (let i = 0; i < n; i++) {
 			const entry = catalog[i];
-			keys[i] = entry.key;
-			hashes[i] = hashKey(entry.key);
-			indexByKey.set(entry.key, i);
+			const key = entry.key;
+			if (keys[i] !== key) {
+				rebuildKeys = true;
+				keys[i] = key;
+				if (stagger) hashes[i] = hashKey(key);
+			}
 			positions[i] = resolvePosition(entry.state, i);
 			if (positions[i] === null) alwaysVisible.push(i);
+		}
+		// Moving entities usually retain catalog order. Rebuild only when a
+		// slot changes or the tail shrinks, including swaps of existing keys.
+		if (rebuildKeys || keys.length > n) {
+			keys.length = n;
+			if (stagger) hashes.length = n;
+			indexByKey.clear();
+			for (let i = 0; i < n; i++) indexByKey.set(keys[i], i);
+			rebuildKeys = false;
 		}
 
 		// 2. Build the index only past the crossover; below it a flat scan is cheaper.
@@ -459,10 +480,7 @@ export function createInterestState(interest) {
 		// Per-subscriber range-exits for THIS pass, drained by the delivery layer.
 		// Rebuilt every pass, so it can never outgrow the live subscriber set.
 		exits.clear();
-		subSet.clear();
 		for (const identity of subscribers) {
-			subSet.add(identity);
-
 			// 3. Resolve the area-of-interest center: a reported override wins; else
 			// the subscriber's own entity position (its entity key IS its identity). A
 			// null center is whole-board: every entity is a candidate, uncapped, so an
@@ -487,7 +505,8 @@ export function createInterestState(interest) {
 			let lodForS = lod.get(identity);
 			if (lodForS === undefined) { lodForS = new Map(); lod.set(identity, lodForS); }
 			const relevant = new Set();
-			seen.clear();
+			const mark = ++visit;
+			let unseen = lodForS.size;
 			// Resolve this subscriber's effective delivery budget once per tick.
 			let cap = Infinity;
 			if (budgeted) {
@@ -512,21 +531,30 @@ export function createInterestState(interest) {
 				const key = keys[idx];
 				const pos = positions[idx];
 				const state = catalog[idx].state;
-				const prev = lodForS.get(key);
-				const prevSent = prev === undefined ? undefined : prev.sent;
-				const changed = state !== prevSent; // undefined (first sight) => changed
-				seen.add(key);
+				let prev = lodForS.get(key);
+				if (prev === undefined) {
+					prev = { band: -1, sent: undefined, visit: mark };
+					lodForS.set(key, prev);
+				} else if (prev.visit !== mark) {
+					prev.visit = mark;
+					unseen--;
+				}
+				const prevSent = prev.sent;
+				const changed = state !== prevSent;
 				if (pos === null || wholeBoard) {
 					// Always-visible, or any entity for an uncentered subscriber: band 0,
 					// delivered on every change (no distance throttle).
-					if (changed) relevant.add(key);
-					lodForS.set(key, { band: 0, sent: changed ? state : prevSent });
+					prev.band = 0;
+					if (changed) {
+						relevant.add(key);
+						prev.sent = state;
+					}
 					continue;
 				}
 				const dx = pos.x - center.x;
 				const dy = pos.y - center.y;
 				const d2 = dx * dx + dy * dy;
-				const prevBand = prev === undefined ? -1 : prev.band;
+				const prevBand = prev.band;
 				const band = bandFor(bands, d2, prevBand);
 				const rate = bands.rate[band];
 				// The cadence allows a send: on first sight, on a band crossing (deliver
@@ -535,8 +563,9 @@ export function createInterestState(interest) {
 				// delivered only when the cadence allows AND its state actually changed,
 				// so a stationary in-range entity is never re-sent.
 				const cadence = prevBand < 0 || band !== prevBand || rate <= 1 || tick % rate === hashes[idx] % rate;
-				const due = changed && cadence;
-				if (due) {
+				prev.band = band;
+				if (changed && cadence) {
+					prev.sent = state;
 					relevant.add(key);
 					if (capped) {
 						// Record what the trim below needs: the sort keys (band, d2)
@@ -549,7 +578,6 @@ export function createInterestState(interest) {
 						dueCount++;
 					}
 				}
-				lodForS.set(key, { band, sent: due ? state : prevSent });
 			}
 			// Over budget: keep the `cap` nearest due entries (band, then distance,
 			// then key - fully deterministic) and revert the rest to their pre-tick
@@ -567,7 +595,12 @@ export function createInterestState(interest) {
 					const key = dueKeys[j];
 					relevant.delete(key);
 					if (duePrevBand[j] < 0) lodForS.delete(key);
-					else lodForS.set(key, { band: duePrevBand[j], sent: duePrevSent[j] });
+					else {
+						const record = lodForS.get(key);
+						if (record === undefined) continue;
+						record.band = duePrevBand[j];
+						record.sent = duePrevSent[j];
+					}
 				}
 			}
 			// Release the pooled state references so a departed entity's last state
@@ -583,10 +616,12 @@ export function createInterestState(interest) {
 			// a board kept accumulating entities it can no longer see, shedding them
 			// only once the sweep caught up. The caller turns these into per-subscriber
 			// `remove` frames so the release is immediate and deterministic.
-			if (lodForS.size > seen.size) {
+			// Count only existing records. Trimming a first sight above must
+			// never hide a simultaneous exit by shrinking the map.
+			if (unseen > 0) {
 				let exited;
 				for (const key of lodForS.keys()) {
-					if (seen.has(key)) continue;
+					if (lodForS.get(key)?.visit === mark) continue;
 					lodForS.delete(key);
 					// An entity that left the CATALOG (deleted, disconnected) already
 					// gets a broadcast remove; only range-exits need a targeted one.
@@ -599,11 +634,11 @@ export function createInterestState(interest) {
 
 		// 5. Forget state for subscribers that are gone - a backstop to the explicit
 		// releaseSubscriber on close, so a missed release can never leak.
-		for (const id of centers.keys()) if (!subSet.has(id)) centers.delete(id);
+		for (const id of centers.keys()) if (!relevancy.has(id)) centers.delete(id);
 		// Same sweep for the threshold memory, which outlives an override.
-		for (const id of passCenters.keys()) if (!subSet.has(id)) passCenters.delete(id);
-		for (const id of lod.keys()) if (!subSet.has(id)) lod.delete(id);
-		for (const id of sendCadence.keys()) if (!subSet.has(id)) sendCadence.delete(id);
+		for (const id of passCenters.keys()) if (!relevancy.has(id)) passCenters.delete(id);
+		for (const id of lod.keys()) if (!relevancy.has(id)) lod.delete(id);
+		for (const id of sendCadence.keys()) if (!relevancy.has(id)) sendCadence.delete(id);
 
 		// Keep the index + positions queryable between ticks for the lag-comp candidate
 		// broadphase (candidatesAt) - a shot resolves against this last-tick snapshot. The
@@ -794,10 +829,8 @@ export function createInterestState(interest) {
 			lod.clear();
 			sendCadence.clear();
 			last = new Map();
-			lastN = 0;
-			lastUseIndex = false;
 			exits.clear();
-			index.reset();
+			clearCatalog();
 		},
 		/** Drop every center, band record, cadence, and the spatial scratch (topic teardown). */
 		reset() {
@@ -805,9 +838,7 @@ export function createInterestState(interest) {
 			lod.clear();
 			sendCadence.clear();
 			last = new Map();
-			lastN = 0;
-			lastUseIndex = false;
-			index.reset();
+			clearCatalog();
 		}
 	};
 }

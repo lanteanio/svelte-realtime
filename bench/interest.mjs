@@ -15,6 +15,9 @@
 //      within noise of the ungated broadcast-all loop.
 
 import { createInterestState } from '../src/server/interest.js';
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+import { PerformanceObserver } from 'node:perf_hooks';
 
 function formatNs(ns) {
 	if (ns < 1000) return ns.toFixed(1) + 'ns';
@@ -152,9 +155,86 @@ function benchInterestOffGate() {
 	console.log();
 }
 
-console.log('svelte-realtime area-of-interest benchmark');
-console.log('='.repeat(72));
-console.log();
-benchCull();
-benchInterestOffGate();
-console.log('Done.');
+// Optional paired comparison. Copy the baseline interest.js and spatial.js
+// together, then run node --expose-gc --max-semi-space-size=32
+// bench/interest.mjs --compare path/to/baseline/interest.js
+/** @param {string} file */
+async function compare(file) {
+	const baseline = (await import(pathToFileURL(file).href)).createInterestState;
+	/** @param {number[]} rows */
+	const median = rows => rows.sort((a, b) => a - b)[rows.length >> 1];
+	const turn = () => new Promise(resolve => setImmediate(resolve));
+	let collections = 0;
+	const observer = new PerformanceObserver(list => { collections += list.getEntries().length; });
+	observer.observe({ entryTypes: ['gc'] });
+	const lod = [{ within: 150, rate: 1 }, { within: 320, rate: 3 }, { within: 500, rate: 8 }];
+	/** @type {[string, number, number][]} */
+	const scenarios = [
+		['small', 48, 1500], ['idle', 200, 1500], ['moving', 200, 1500],
+		['budget', 200, 1500], ['churn', 200, 1500], ['indexed', 1024, 7000], ['whole', 200, 1500]
+	];
+	for (const [mode, n, board] of scenarios) {
+		const frames = Array.from({ length: 16 }, (_, tick) => makeMovingCatalog(n, board, mode === 'budget' ? 0 : tick));
+		if (mode === 'churn') {
+			for (const [i, frame] of frames.entries()) {
+				for (let j = n / 2; j < n; j++) frame[j].key += '-' + i;
+			}
+		}
+		const subs = frames[0].map(row => mode === 'whole' ? 'viewer-' + row.key : row.key);
+		if (mode === 'churn') subs.length = n / 2;
+		/** @type {Parameters<typeof createInterestState>[0]} */
+		const config = { radius: 500, position: state => state, lod: mode === 'whole' ? undefined : lod };
+		const cap = mode === 'budget' ? () => 10 : undefined;
+		/** @type {Array<{ state: ReturnType<typeof createInterestState>, us: number[], bytes: number[], delta: number }>} */
+		const order = [baseline, createInterestState].map(create => ({ state: create(config), us: [], bytes: [], delta: 0 }));
+		const [before, after] = order;
+		/** @param {typeof before} run @param {number} tick */
+		const step = (run, tick) => run.state.compute(frames[mode === 'idle' ? 0 : tick % frames.length], subs, tick, cap);
+		let tick = 0;
+		for (; tick < 32; tick++) assert.deepEqual(step(after, tick), step(before, tick));
+		const visible = subs.reduce((sum, id) => sum + Array.from(before.state.getCandidates(id) ?? []).length, 0);
+		const count = n < 100 ? 100 : n > 500 ? 3 : 8;
+		// Interleave elapsed-time trials with normal GC, outside catalog creation.
+		for (let trial = 0; trial < 31; trial++) {
+			for (const run of order.reverse()) {
+				const start = performance.now();
+				for (let i = 0; i < count; i++) step(run, tick + i);
+				if (trial >= 6) run.us.push((performance.now() - start) * 1000 / count);
+			}
+			tick += count;
+		}
+		// Only compare heap deltas for a matched pair without a collection.
+		if (global.gc) {
+			for (let trial = 0; trial < 48 && before.bytes.length < 11; trial++) {
+				global.gc();
+				await turn(); await turn();
+				const start = collections;
+				for (const run of order.reverse()) {
+					const heap = process.memoryUsage().heapUsed;
+					step(run, tick);
+					run.delta = process.memoryUsage().heapUsed - heap;
+				}
+				tick++;
+				await turn(); await turn();
+				if (collections === start && before.delta >= 0 && after.delta >= 0) {
+					for (const run of order) run.bytes.push(run.delta);
+				}
+			}
+			assert.equal(before.bytes.length, 11);
+		}
+		const us = [before, after].map(run => +median(run.us).toFixed(2));
+		const bytes = global.gc ? [before, after].map(run => median(run.bytes)) : undefined;
+		console.log(JSON.stringify({ mode, n, visible, us, bytes, changePct: +((us[1] / us[0] - 1) * 100).toFixed(1) }));
+	}
+	observer.disconnect();
+}
+
+if (process.argv[2] === '--compare') await compare(process.argv[3]);
+else {
+	console.log('svelte-realtime area-of-interest benchmark');
+	console.log('='.repeat(72));
+	console.log();
+	benchCull();
+	benchInterestOffGate();
+	console.log('Done.');
+}

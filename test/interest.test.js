@@ -219,6 +219,24 @@ describe('interest relevancy', () => {
 		}
 	});
 
+	it('keeps stagger slots attached to the entity across reordering and repeated tick numbers', () => {
+		const rate = 11;
+		const state = createInterestState({ radius: 100, position, lod: [{ within: 100, rate }] });
+		const tick = staggerSlot('first', rate);
+		expect(staggerSlot('second', rate)).not.toBe(tick);
+		state.reportCenter('viewer', 0, 0);
+		state.compute([at('first', 10, 0), at('second', 20, 0)], ['viewer'], 0);
+		const next = [at('second', 21, 0), at('first', 11, 0)];
+		expect([...state.compute(next, ['viewer'], tick).get('viewer')]).toEqual(['first']);
+		next[1] = at('first', 101, 0);
+		state.compute(next, ['viewer'], tick);
+		expect(state.exitsFor('viewer')).toEqual(['first']);
+		expect([...state.getCandidates('viewer')]).toEqual(['second']);
+		state.compute([], ['viewer'], tick);
+		expect(state.exitsFor('viewer')).toBeUndefined();
+		expect([...state.getCandidates('viewer')]).toEqual([]);
+	});
+
 	it('matches the flat cull when the catalog crosses the index threshold', () => {
 		// Above INDEX_CROSSOVER (512) compute builds the spatial index; the relation
 		// must still be exactly the in-radius set (the grid test proves index==flat;
@@ -238,6 +256,20 @@ describe('interest relevancy', () => {
 });
 
 describe('delivery budget (interest.budget via the compute budgetOf reader)', () => {
+	it('still reports range exits when a first sight is trimmed in the same pass', () => {
+		const state = createInterestState({ radius: 100, position });
+		const self = at('A', 0, 0), other = at('leaving', 10, 0);
+		const first = state.compute([self, other], ['A'], 0);
+		const next = [self, at('leaving', 200, 0), at('near', 1, 0), at('far', 20, 0)];
+		expect([...state.compute(next, ['A'], 1, () => 1).get('A')]).toEqual(['near']);
+		expect(state.exitsFor('A')).toEqual(['leaving']);
+		expect([...state.getCandidates('A')]).toEqual(['A', 'near']);
+		expect([...first.get('A')]).toEqual(['A', 'leaving']);
+		// Re-entry with the original state object still owes a delivery.
+		next[1] = other;
+		expect(keysOf(state.compute(next, ['A'], 2).get('A'))).toEqual(['far', 'leaving']);
+	});
+
 	it('trims the due set farthest-first to the cap', () => {
 		const state = createInterestState({ radius: 100, position });
 		const catalog = [at('A', 0, 0), at('b', 10, 0), at('c', 50, 0), at('d', 90, 0)];
