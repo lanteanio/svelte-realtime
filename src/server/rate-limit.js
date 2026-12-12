@@ -2,15 +2,107 @@
 import { now as runtimeNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _assertRpcWrapperTarget } from './stream-declaration.js';
-import { _getIdentityKey } from './identity.js';
+import { _getIdentityKey, _getAuthenticatedId, _SHARED_ANONYMOUS_KEY } from './identity.js';
 import { _tenantKey } from './tenant.js';
 import { _rateLimits } from './state.js';
+import { _RPC_DISCONNECTED } from './rpc-admission.js';
 
 /** @type {number} */
 let _rateLimitLastSweep = runtimeNow();
 
-/** Hard cap on rate limit buckets to prevent memory exhaustion */
+// Separate budgets, one key space. A custom key shared across callers has
+// exactly one sliding window, charged to the pool of its first caller.
 const _RATE_LIMIT_MAX = 5000;
+const _RESERVE = 1000;
+const _TENANT_SHARE = 50;
+/** @type {Map<string | null, number>} */
+const _guestTenants = new Map();
+/** @type {Map<string | null, number>} */
+const _memberTenants = new Map();
+let _guestCount = 0;
+let _lastPressureSweep = -Infinity;
+/** @type {WeakMap<object, Set<string>>} */
+let _guestKeys = new WeakMap();
+
+/** @param {string} key @param {import('./state.js').RateLimitBucket} bucket */
+function removeBucket(key, bucket) {
+	_rateLimits.delete(key);
+	bucket.connectionKeys?.delete(key);
+	if (bucket.guest) _guestCount--;
+	const tenants = bucket.guest ? _guestTenants : _memberTenants;
+	const n = tenants.get(bucket.tenant) ?? 0;
+	if (n > 1) tenants.set(bucket.tenant, n - 1);
+	else tenants.delete(bucket.tenant);
+}
+
+/**
+ * Only the default guest identity belongs to a single socket. Custom keys
+ * and signed-in accounts must keep their windows after disconnect.
+ * @param {object} ws
+ */
+export function _closeRateLimitGuest(ws) {
+	const keys = _guestKeys.get(ws);
+	if (!keys) return;
+	_guestKeys.delete(ws);
+	for (const key of keys) {
+		const bucket = _rateLimits.get(key);
+		if (bucket?.connectionKeys === keys) removeBucket(key, bucket);
+	}
+}
+
+/** @param {number} now */
+function sweep(now) {
+	_rateLimitLastSweep = _lastPressureSweep = now;
+	for (const [key, bucket] of _rateLimits) {
+		if (now - bucket.windowStart >= bucket.windowMs * 2) removeBucket(key, bucket);
+	}
+}
+
+/**
+ * Charge capacity only on a miss. Default identity keys already disambiguate
+ * guest keys from signed-in IDs. A custom key needs the original caller.
+ * @param {string} key
+ * @param {number} now
+ * @param {number} windowMs
+ * @param {any} ctx
+ * @param {string | undefined} identity
+ * @returns {import('./state.js').RateLimitBucket}
+ */
+function createBucket(key, now, windowMs, ctx, identity) {
+	const tenant = ctx?.tenantId ?? null;
+	const guest = identity === undefined
+		? ctx != null && _getAuthenticatedId(ctx) === null
+		: identity === _SHARED_ANONYMOUS_KEY || identity.startsWith('__guest_');
+	const tenants = guest ? _guestTenants : _memberTenants;
+	let size = guest ? _guestCount : _rateLimits.size - _guestCount;
+	if (size >= _RATE_LIMIT_MAX) {
+		// Pressure and periodic pruning share a clock so a burst of new
+		// identities can trigger at most one full pass per second.
+		if (now - _lastPressureSweep >= 1000 || now < _lastPressureSweep) {
+			sweep(now);
+			size = guest ? _guestCount : _rateLimits.size - _guestCount;
+		}
+		// A lone tenant can use the whole shared budget. At capacity there
+		// is still room for small or new scopes, including unscoped callers.
+		const used = tenants.get(tenant) ?? (tenant === null && !tenants.size ? size : 0);
+		if (size >= _RATE_LIMIT_MAX + _RESERVE || (size >= _RATE_LIMIT_MAX && used >= _TENANT_SHARE)) {
+			throw new LiveError('RATE_LIMITED', 'Too many concurrent rate-limit identities');
+		}
+	}
+	let connectionKeys;
+	if (guest && identity !== undefined && ctx.ws) {
+		// A wrapper may have waited across close before reaching its limiter.
+		if (ctx[_RPC_DISCONNECTED]) throw new LiveError('CONNECTION_CLOSED', 'The connection closed');
+		connectionKeys = _guestKeys.get(ctx.ws);
+		if (!connectionKeys) _guestKeys.set(ctx.ws, connectionKeys = new Set());
+		connectionKeys.add(key);
+	}
+	const bucket = { prev: 0, curr: 0, windowStart: now, windowMs, guest, tenant, connectionKeys };
+	_rateLimits.set(key, bucket);
+	if (guest) _guestCount++;
+	tenants.set(tenant, (tenants.get(tenant) ?? 0) + 1);
+	return bucket;
+}
 
 /**
  * Per-call symbol carrying a pre-charged registry rate-limit slot when a
@@ -32,35 +124,25 @@ const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
  * @param {string} bucketKey
  * @param {number} points
  * @param {number} windowMs
+ * @param {any} [ctx]
+ * @param {string} [identity] Already resolved default identity. Omitted for custom keys.
  * @returns {{ ok: boolean, retryAfter?: number, bucket?: { prev: number, curr: number, windowStart: number, windowMs: number }, windowStart?: number }}
  */
-export function _consumeRateLimitBucket(bucketKey, points, windowMs) {
+export function _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, identity) {
 	const now = runtimeNow();
 
 	// Lazy sweep: prune stale entries every 30s, sweep all entries
-	if (now - _rateLimitLastSweep > 30000) {
-		_rateLimitLastSweep = now;
-		for (const [k, bucket] of _rateLimits) {
-			if (now - bucket.windowStart >= bucket.windowMs * 2) {
-				_rateLimits.delete(k);
-			}
-		}
-	}
+	if (now - _rateLimitLastSweep > 30000 || now < _rateLimitLastSweep) sweep(now);
 
 	let bucket = _rateLimits.get(bucketKey);
 
-	// Hard cap on new buckets only - existing identities always pass through
-	if (!bucket && _rateLimits.size >= _RATE_LIMIT_MAX) {
-		for (const [k, b] of _rateLimits) {
-			if (now - b.windowStart >= b.windowMs * 2) _rateLimits.delete(k);
-		}
-		if (_rateLimits.size >= _RATE_LIMIT_MAX) {
-			throw new LiveError('RATE_LIMITED', 'Too many concurrent rate-limit identities');
-		}
-	}
 	if (!bucket) {
-		bucket = { prev: 0, curr: 0, windowStart: now, windowMs };
-		_rateLimits.set(bucketKey, bucket);
+		bucket = createBucket(bucketKey, now, windowMs, ctx, identity);
+	} else if (identity === undefined && bucket.connectionKeys) {
+		// If a reload starts sharing a formerly socket-local key, retain
+		// its active window beyond the original socket's lifetime.
+		bucket.connectionKeys.delete(bucketKey);
+		bucket.connectionKeys = undefined;
 	}
 
 	// Rotate windows if needed
@@ -107,10 +189,10 @@ export function _purgeRateLimitUser(tenantId, userId) {
 	const suffix = '\0' + userId;
 	const prefix = tenantId ? tenantId + '\0' : null;
 	let n = 0;
-	for (const key of [..._rateLimits.keys()]) {
+	for (const [key, bucket] of _rateLimits) {
 		if (!key.endsWith(suffix)) continue;
 		if (prefix !== null && !key.startsWith(prefix)) continue;
-		_rateLimits.delete(key);
+		removeBucket(key, bucket);
 		n++;
 	}
 	return n;
@@ -169,11 +251,11 @@ const _liveRateLimit = function rateLimit(config, fn) {
 					pre.bucket.prev--;
 				}
 				if (pre.bucket.curr === 0 && pre.bucket.prev === 0 && _rateLimits.get(pre.bucketKey) === pre.bucket) {
-					_rateLimits.delete(pre.bucketKey);
+					removeBucket(pre.bucketKey, pre.bucket);
 				}
 			}
 		}
-		const result = _consumeRateLimitBucket(bucketKey, points, windowMs);
+		const result = _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, keyFn === _getIdentityKey ? userKey : undefined);
 		if (!result.ok) {
 			const err = new LiveError('RATE_LIMITED', 'Too many requests');
 			/** @type {any} */ (err).retryAfter = result.retryAfter;
@@ -296,7 +378,7 @@ export function _checkRegistryRateLimit(fn, path, ctx) {
 	const userKey = _getIdentityKey(ctx);
 	if (fn.__rateLimitedChain) {
 		const regKey = _tenantKey(ctx.tenantId, '@reg\0' + path + '\0' + userKey);
-		const result = _consumeRateLimitBucket(regKey, rule.points, rule.window);
+		const result = _consumeRateLimitBucket(regKey, rule.points, rule.window, ctx, userKey);
 		if (!result.ok) return result.retryAfter ?? 0;
 		if (ctx !== null && typeof ctx === 'object') {
 			/** @type {any} */ (ctx)[_REG_PRECHARGED] = {
@@ -310,7 +392,7 @@ export function _checkRegistryRateLimit(fn, path, ctx) {
 		return null;
 	}
 	// Tenant-scope the registry-level bucket too (null tenant -> unchanged).
-	const result = _consumeRateLimitBucket(_tenantKey(ctx.tenantId, path + '\0' + userKey), rule.points, rule.window);
+	const result = _consumeRateLimitBucket(_tenantKey(ctx.tenantId, path + '\0' + userKey), rule.points, rule.window, ctx, userKey);
 	return result.ok ? null : (result.retryAfter ?? 0);
 }
 
@@ -318,6 +400,12 @@ export function _checkRegistryRateLimit(fn, path, ctx) {
 export function _resetRateLimits() {
 	_rateLimitConfig = null;
 	_rateLimits.clear();
+	_memberTenants.clear();
+	_guestTenants.clear();
+	_guestKeys = new WeakMap();
+	_guestCount = 0;
+	_rateLimitLastSweep = runtimeNow();
+	_lastPressureSweep = -Infinity;
 }
 
 export function installRateLimit(live) {

@@ -231,7 +231,8 @@ export const _topicInvalidationWatch = new Map();
 /** @type {WeakMap<any, { publish: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function, skip: Function }>} */
 export const _ctxHelpersCache = new WeakMap();
 
-/** @type {Map<string, { prev: number, curr: number, windowStart: number, windowMs: number }>} */
+/** @typedef {{ prev: number, curr: number, windowStart: number, windowMs: number, guest: boolean, tenant: string | null, connectionKeys?: Set<string> }} RateLimitBucket */
+/** @type {Map<string, RateLimitBucket>} */
 export const _rateLimits = new Map();
 
 /** @type {Map<string, { schedule: number[], fn: Function, topic: string, lastSlot: number }>} */

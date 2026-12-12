@@ -90,7 +90,7 @@ export { getIdentityKey } from './server/identity.js';
 import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-admission.js';
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
-import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig } from './server/rate-limit.js';
+import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
@@ -5595,6 +5595,7 @@ export function close(ws, ctx) {
 	// and drop its queued calls; running calls keep their permits until their
 	// handlers settle.
 	_closeRpcConnection(user, ws);
+	_closeRateLimitGuest(ws);
 
 	_closeCursorPublishers(ws, platform, ctx);
 	// Mark the socket closed before any drain below runs: an in-flight smooth

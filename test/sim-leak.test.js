@@ -93,6 +93,7 @@ describe('realtime resource-leak harness - stream + presence-room churn', () => 
 		// registries are entered and must be evicted; a presence room, so the
 		// presence reference (and its leave grace timer) is exercised.
 		const module = () => ({
+			preview: live.rateLimit({ points: 1, window: 120_000 }, () => 'ok'),
 			ticker: live.stream((ctx, ch) => 'ticker:' + ch, async () => [], {
 				merge: 'crud',
 				key: 'id',
@@ -110,7 +111,7 @@ describe('realtime resource-leak harness - stream + presence-room churn', () => 
 		// Peak occupancy is read mid-cycle (the tracker samples only at cycle
 		// end, when a healthy run is back at baseline): a zero peak would mean
 		// the churn never touched the registry the probe watches.
-		const peak = { sockets: 0, presence: 0, transform: 0, volatile: 0 };
+		const peak = { sockets: 0, presence: 0, transform: 0, volatile: 0, guestWindows: 0 };
 		const scenario = async (api, opts) => {
 			for (let cycle = 0; cycle < 12; cycle++) {
 				// Fresh identities and fresh room/channel ids every cycle: a
@@ -119,6 +120,12 @@ describe('realtime resource-leak harness - stream + presence-room churn', () => 
 				for (let i = 0; i < opts.clients; i++) {
 					conns.push(api.connect({ id: 'user-' + cycle + '-' + i }));
 				}
+				const guest = api.connect({});
+				const before = _rateLimits.size;
+				await guest.call('sim/preview');
+				peak.guestWindows = Math.max(peak.guestWindows, _rateLimits.size - before);
+				guest.disconnect();
+				expect(_rateLimits.size).toBe(before);
 				const streams = [];
 				for (const c of conns) {
 					streams.push(c.subscribe('sim/ticker', 'ch' + cycle));
@@ -157,6 +164,7 @@ describe('realtime resource-leak harness - stream + presence-room churn', () => 
 		expect(peak.presence).toBeGreaterThan(0);
 		expect(peak.transform).toBeGreaterThan(0);
 		expect(peak.volatile).toBeGreaterThan(0);
+		expect(peak.guestWindows).toBe(1);
 	});
 
 	it('is non-vacuous: an app handler that retains a per-connection entry IS detected', async () => {

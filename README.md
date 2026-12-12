@@ -5152,7 +5152,7 @@ Each cap is one of three saturation behaviors:
 | `PUBLISH_RATE_WARN_DEDUP_MAX`        | 1,000,000   | FIFO-evict   | Dev-mode publish-rate warning dedup set.                            |
 | `MAX_PRESENCE_REF`                   | 1,000,000   | WARN+skip    | In-memory presence-ref map (single-instance dev / small-prod path). |
 | `MAX_OPTIMISTIC_QUEUE_DEPTH`         | 1,000       | REJECT       | Per-stream in-flight `mutate()` queue depth.                        |
-| Rate-limit identities                | 5,000       | REJECT       | Per-function `live.rateLimit()` buckets after stale-sweep.          |
+| Rate-limit identities                | 5,000 + 1,000 per pool | REJECT | Separate guest and signed-in pools with a small-tenant reserve. |
 | Throttle/debounce timers             | 5,000       | direct       | At cap, publishes immediately instead of dropping.                  |
 | Idempotency results                  | 10,000      | REJECT       | In-process `live.idempotent()` store; never evicts live results.    |
 | Per-stream history                   | 50          | FIFO         | `store.history` undo/redo ring; configurable via `enableHistory`.   |
@@ -5180,9 +5180,11 @@ Dev-mode set of topics that have already fired the high-frequency publish-rate w
 
 Per-stream upper bound on concurrent in-flight `store.mutate(asyncOp, change)` calls. When the queue depth equals the cap, the next `mutate()` rejects with `MAX_OPTIMISTIC_QUEUE_DEPTH=1000`. Hitting this means either the server is unresponsive (mutates are not settling), the call site is firing mutates faster than the server can confirm, or a bulk operation is being submitted as N individual mutates instead of one batch. For bulk actions over 1000 items, prefer `batch()` or a single bulk-RPC handler. The cap protects the worst-case display-recompute cost during slow-server scenarios; recompute walks the full queue on every server event so cost grows linearly.
 
-### Rate-limit identities (5,000)
+### Rate-limit identities (5,000 per pool plus reserve)
 
-Per-function rate limiting (`live.rateLimit()`) tracks sliding-window buckets in memory. When the bucket map reaches the cap, stale buckets are swept first. If still full, new identities are rejected with a `RATE_LIMITED` error. Existing identities are unaffected.
+Declared limits and `live.rateLimit()` share a worker-local table of sliding windows. Guests and signed-in callers each have 5,000 slots. Each pool also has 1,000 reserve slots shared by tenants with fewer than 50 windows in that pool (unscoped callers count as one tenant). At capacity, new keys get `RATE_LIMITED`. Pressure can trigger one stale-window sweep per second. Existing windows remain available.
+
+Closing a socket releases its default guest windows. Account windows and custom keys survive disconnects. A shared custom key counts once, against the pool of the first caller.
 
 ### Throttle/debounce timers (5,000)
 

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { live, LiveError, _resetRateLimits, _resetForget, _resetIdempotencyStore } from '../src/server.js';
+import { live, LiveError, introspect, _resetRateLimits, _resetForget, _resetIdempotencyStore } from '../src/server.js';
 import { _rateLimits } from '../src/server/state.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { _recordStreamAdmission, _takeStreamAdmission, _endStreamAdmissions } from '../src/server/stream-admission.js';
 import { createTestEnv } from '../src/testing.js';
+import { resetRuntimeEnv, setRuntimeEnv } from '../src/shared/runtime.js';
 
 describe('live.rateLimits with inner live.rateLimit below outer wrappers', () => {
 	let env;
@@ -17,6 +18,7 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 	});
 
 	afterEach(() => {
+		resetRuntimeEnv();
 		vi.useRealTimers();
 		env?.cleanup();
 		_resetRateLimits();
@@ -333,6 +335,121 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 		resolvers[1]();
 		await Promise.all([p1, p2]);
 		expect([..._rateLimits.keys()].some(k => k.includes('@reg\0rot/act\0u-rot'))).toBe(false);
+	});
+
+	it('keeps 5,000 active windows for one tenant and reserves room for smaller tenants without evicting anyone', async () => {
+		_setTenantResolver(user => user.org);
+		const read = live.rateLimit({ points: 2, window: 60_000 }, () => 'ok');
+		env.register('limits', { read });
+		const first = env.connect({ id: 'first', org: 'main' });
+		expect(await first.call('limits/read')).toBe('ok');
+		for (let i = 1; i < 5000; i++) await read({ user: { id: 'member' + i }, tenantId: 'main' });
+		const next = env.connect({ id: 'next', org: 'main' });
+		await expect(next.call('limits/read')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		const other = env.connect({ id: 'first', org: 'team0' });
+		expect(await other.call('limits/read')).toBe('ok');
+		for (let i = 1; i < 50; i++) await read({ user: { id: 'member' + i }, tenantId: 'team0' });
+		await expect(read({ user: { id: 'extra' }, tenantId: 'team0' })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		for (let i = 50; i < 1000; i++) await read({ user: { id: 'member' + i }, tenantId: 'team' + Math.floor(i / 50) });
+		expect(introspect().capacity.rateLimitBuckets).toBe(6000);
+		await expect(read({ user: { id: 'extra' }, tenantId: 'extra' })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		expect(await first.call('limits/read')).toBe('ok');
+		await expect(first.call('limits/read')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		await live.forget('member1', { tenantId: 'team0' });
+		expect(await env.connect({ id: 'replacement', org: 'team0' }).call('limits/read')).toBe('ok');
+	});
+
+	it('releases default guest windows on close, including refused pre-charges, while keeping active windows', async () => {
+		live.rateLimits({ default: { points: 1, window: 60_000 } });
+		const limited = () => live.rateLimit({ points: 1, window: 60_000 }, () => 'ok');
+		env.register('limits', {
+			plain: live(() => 'ok'),
+			inner: live.scoped(() => true, limited()),
+			refused: live.scoped(() => false, limited())
+		});
+		const active = env.connect({});
+		await active.call('limits/plain');
+		for (let i = 0; i < 10; i++) {
+			const guest = env.connect({});
+			await guest.call('limits/plain');
+			await guest.call('limits/inner');
+			await expect(guest.call('limits/refused')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+			expect(_rateLimits.size).toBe(4);
+			guest.disconnect();
+			expect(_rateLimits.size).toBe(1);
+		}
+		await expect(active.call('limits/plain')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		active.disconnect();
+		expect(_rateLimits.size).toBe(0);
+	});
+
+	it('does not recreate a guest window after a pending scope check outlives its connection', async () => {
+		vi.useFakeTimers();
+		let release;
+		const gate = new Promise(resolve => { release = resolve; });
+		live.rateLimits({ default: { points: 1, window: 60_000 } });
+		env.register('limits', {
+			read: live.scoped(() => gate, live.rateLimit({ points: 1, window: 60_000 }, () => 'ok'))
+		});
+		const guest = env.connect({});
+		const pending = guest.call('limits/read').catch(err => err.code);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(_rateLimits.size).toBe(1);
+		guest.disconnect();
+		expect(await pending).toBe('DISCONNECTED');
+		release(true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(_rateLimits.size).toBe(0);
+	});
+
+	it('isolates active guest capacity by tenant and from signed-in callers', async () => {
+		_setTenantResolver(user => user.org);
+		const read = live.rateLimit({ points: 1, window: 60_000 }, () => 'ok');
+		env.register('limits', { read });
+		const first = env.connect({ org: 'main' });
+		await first.call('limits/read');
+		for (let i = 1; i < 5000; i++) await read({ user: {}, ws: {}, tenantId: 'main' });
+		const next = env.connect({ org: 'main' });
+		await expect(next.call('limits/read')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		expect(await env.connect({ id: 'member', org: 'main' }).call('limits/read')).toBe('ok');
+		const other = env.connect({ org: 'other' });
+		expect(await other.call('limits/read')).toBe('ok');
+		await expect(first.call('limits/read')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		other.disconnect();
+		first.disconnect();
+		expect(await next.call('limits/read')).toBe('ok');
+	});
+
+	it('accounts for anonymous custom keys separately and keeps shared limits across disconnects in both directions', async () => {
+		const read = live.rateLimit({ points: 1, window: 60_000, key: ctx => ctx.user.team }, () => 'ok');
+		env.register('limits', { read });
+		const guest = env.connect({ team: 'shared' });
+		await guest.call('limits/read');
+		guest.disconnect();
+		await expect(env.connect({ id: 'member', team: 'shared' }).call('limits/read')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		for (let i = 1; i < 5000; i++) await read({ user: { team: 'group' + i } });
+		await expect(read({ user: { team: 'extra' } })).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		const owner = env.connect({ id: 'owner', team: 'another' });
+		expect(await owner.call('limits/read')).toBe('ok');
+		owner.disconnect();
+		await expect(env.connect({ team: 'another' }).call('limits/read')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		expect(introspect().capacity.rateLimitBuckets).toBe(5001);
+	});
+
+	it('bounds pressure sweeps to once a second and reclaims expired windows on the next pass', async () => {
+		let now = 0;
+		setRuntimeEnv({ clock: { now: () => now } });
+		const short = live.rateLimit({ points: 1, window: 100 }, () => 'ok');
+		const long = live.rateLimit({ points: 1, window: 60_000 }, () => 'ok');
+		await short({ user: { id: 'short' } });
+		for (let i = 1; i < 5000; i++) await long({ user: { id: 'member' + i } });
+		const next = { user: { id: 'next' } };
+		await expect(long(next)).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		now = 999;
+		await expect(long(next)).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		now = 1000;
+		expect(await long(next)).toBe('ok');
+		expect(_rateLimits.size).toBe(5000);
 	});
 
 	it('clears stream admission tracking immediately once all admissions for ctx are taken', () => {
