@@ -62,6 +62,14 @@ export const feed = live.stream(
   async (ctx, id) => ({ id, label: id.toFixed() }), { args: tuple }
 );
 export const groups = live.stream((ctx, owner: Owner, page = 1) => owner.name + page, () => 1);
+export const paged = live.stream((ctx, id: string) => 'page:' + id, async (ctx, id: string, limit = 1) => [limit]);
+export const rows = live.stream((ctx, id) => 'rows:' + id, async (ctx, id: string) => id);
+export const byTag = live.stream((ctx, team: string, tag) => team + tag, (ctx, team, tag: number) => tag);
+export const reports = live.stream((ctx, id: string, page = 0) => id + page, (ctx, id, page: number) => page);
+export const edits = live.stream((ctx, id: string) => 'edit:' + id, (ctx, id, ...notes: string[]) => notes);
+export const stats = live.stream('stats', (ctx, count: number) => count);
+export const search = live.stream((ctx, query?: string) => 'q:' + query, (ctx, query?: string, limit: number = 1) => limit);
+export const tags = live.stream((ctx, ...names: string[]) => names.join(':'), (ctx, name, ...more: ('a' | 'b')[]) => name);
 export const derived = live.derived((ctx: string) => [ctx], () => true);
 export const alerts = live.channel((ctx, id: number) => 'alerts:' + id);
 `);
@@ -85,7 +93,7 @@ export const addNote = live(add);
 export const total = live.stream('total', () => 1);
 `);
 		writeFileSync(join(root, 'consumer.ts'), `
-import { addTodo, whoOwns, countTodos, rename, save, write, feed, groups, derived, alerts } from '$live/nested/todos';
+import { addTodo, whoOwns, countTodos, rename, save, write, feed, groups, paged, rows, byTag, reports, edits, stats, search, tags, derived, alerts } from '$live/nested/todos';
 import { increment, counter, owners, mode } from '$live/counter';
 // @ts-expect-error the type alias for the server module is private
 import type { __Live } from '$live/counter';
@@ -99,6 +107,11 @@ const count: number = await counter.load({}, { fallback: 0, onError: err => cons
 const id: number | undefined = feed('1').current?.id;
 await feed.load({}, { args: ['1'] });
 const page: number | undefined = groups(owner).current;
+paged('1'); paged('1', 2); rows('id'); byTag('staff', 2); reports('id', 0); edits('id', 'a', 'b');
+const limits: number[] = await paged.load({}, { args: ['1', 2] });
+search(); search('item', 2); tags('name', 'a', 'b');
+await search.load({}, { args: ['item', 2] });
+await stats.load({}, { args: [1] });
 derived('room'); alerts(1); addNote('Title'); total.subscribe(n => n);
 // @ts-expect-error a local alias retains the real field names
 todo.titel;
@@ -136,10 +149,32 @@ feed.load({}, { args: [1] });
 feed('1').current?.id.toUpperCase();
 // @ts-expect-error the topic takes an Owner even when the loader ignores it
 groups('id');
+// @ts-expect-error the optional limit is declared only by the loader
+search.load({}, { args: ['item', '2'] });
+// @ts-expect-error the topic rest parameter covers the untyped first loader parameter
+tags(1);
+// @ts-expect-error the loader restricts every trailing tag
+tags('name', 'c');
+// @ts-expect-error a loader-only parameter is checked on direct loads
+edits.load({}, { args: ['1', 42] });
+// @ts-expect-error the loader supplies the type for the unannotated topic parameter
+rows(42);
+// @ts-expect-error each callback can type a different position
+byTag(1, 2);
+// @ts-expect-error the second position comes from the loader
+byTag('staff', '2');
+// @ts-expect-error only the topic defaults the page
+reports('id');
+// @ts-expect-error loader rest parameters stay typed
+edits('id', 1);
+// @ts-expect-error a static stream load still forwards arguments to its loader
+stats.load({}, { args: ['1'] });
 // @ts-expect-error derived factories keep their first parameter
 derived(1);
 // @ts-expect-error channel factories strip only context
 alerts('1');
+// @ts-expect-error channels have no loader arguments
+alerts(1, 'extra');
 ${allowJs ? `
 // @ts-expect-error JSDoc argument
 addNote(123);

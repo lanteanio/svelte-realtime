@@ -140,6 +140,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `live.breaker` counts a stalled RPC once at its server deadline, even when the handler ignores `ctx.abortSignal`. A late result cannot reset the breaker or record another failure.
 - The Vite plugin recognizes hooks that forward startup context to Realtime after awaited setup, including calls saved in local constants. The warning shows an async forwarding example.
 - The Vite plugin recognizes unconditional `open` delegation after unpacking the context in the demo template. Conditional or delayed connection setup can still warn.
+- Generated stream types check both topic and loader parameters, including extra loader arguments passed to `.load()`. A stream's `args` schema still determines the client input when present.
 - Generated `$live` RPC and stream types now follow inferred returns, local and imported aliases, typed schema inputs and JSDoc. TypeScript can flag incorrect calls and property reads previously accepted as `any`.
 - The Vite plugin now identifies default exports in live modules during SSR and client builds and shows how to use a named export and import. The per-room alarm examples use named streams.
 - Server error handlers receive the registered export path for failed effects and derived recomputations in an optional third argument. Existing two-argument handlers continue to work.

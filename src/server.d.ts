@@ -2093,10 +2093,27 @@ type StreamOutput<S> = [ValidationTypes<S>] extends [never] ? any[] :
 type StreamTopic<S> = (ctx: LiveContext, ...args: StreamOutput<S>) => string | ResolvedTopicName;
 type StreamHandler<T, Topic, S> = T & { readonly __streamTopic: Topic; readonly __streamArgs?: S };
 
+// Both callbacks receive the same arguments. A contextual any on one side
+// must not erase the annotation on the other.
+type SharedStreamArg<A, B> = 0 extends (1 & A) ? B : 0 extends (1 & B) ? A : A & B;
+type StreamTail<A extends any[]> = A extends [unknown?, ...infer Rest] ? Rest : A;
+type StreamArguments<A extends any[], B extends any[]> =
+	A extends [] ? B : B extends [] ? A :
+	'0' extends keyof A | keyof B
+		? [] extends A & B
+			? [SharedStreamArg<A[0], B[0]>?, ...StreamArguments<StreamTail<A>, StreamTail<B>>]
+			: [SharedStreamArg<A[0], B[0]>, ...StreamArguments<StreamTail<A>, StreamTail<B>>]
+		: SharedStreamArg<A[number], B[number]>[];
+
+// Channels carry only the topic type. Streams also carry their loader signature.
+type StreamCallbackArgs<T, Topic> = Topic extends string ? RpcClientArgs<T> :
+	'__streamArgs' extends keyof T ? StreamArguments<RpcClientArgs<Topic>, RpcClientArgs<T>> : RpcClientArgs<Topic>;
+
 /** Subscription validation precedes topic resolution. Only the wire input is public. */
 export type StreamClientArgs<T> = 0 extends (1 & T) ? any[] :
 	T extends { __streamArgs?: infer S; __streamTopic: infer Topic }
-		? [ValidationTypes<S>] extends [never] ? Topic extends string ? any[] : RpcClientArgs<Topic>
+		? [ValidationTypes<S>] extends [never]
+			? StreamCallbackArgs<T, Topic>
 			: ValidationTypes<S>['input'] extends readonly any[] ? [...ValidationTypes<S>['input']] : any[]
 		: T extends { __derivedSourceFactory: (...args: infer A) => any } ? A : any[];
 
