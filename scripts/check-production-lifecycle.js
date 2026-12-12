@@ -1,3 +1,4 @@
+import { resolveNpmCli } from './npm-cli.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +14,7 @@ const sourceFixture = path.join(repository, 'test/fixture');
 const dependencies = path.join(sourceFixture, 'node_modules');
 if (!existsSync(dependencies)) throw new Error('Install fixture dependencies first: npm ci --prefix test/fixture');
 const WebSocket = createRequire(path.join(sourceFixture, 'package.json'))('ws');
-const npm = process.env.npm_execpath || path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+const npm = resolveNpmCli();
 const temporary = mkdtempSync(path.join(tmpdir(), 'realtime-production-lifecycle-'));
 const fixture = path.join(temporary, 'fixture');
 const containers = new Set();

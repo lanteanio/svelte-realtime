@@ -1,7 +1,8 @@
+import { resolveNpmCli } from '../scripts/npm-cli.js';
 import { execFileSync } from 'node:child_process';
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
@@ -62,7 +63,7 @@ beforeAll(() => {
 	stable = join(temp, 'stable');
 	install(stable, released.filename);
 
-	const npm = process.env.npm_execpath || join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+	const npm = resolveNpmCli();
 	const [packed] = JSON.parse(execFileSync(process.execPath, [npm, 'pack', '--json', '--ignore-scripts', '--pack-destination', tarballs], { cwd: root, encoding: 'utf8', timeout: 120000 }));
 	candidate = join(temp, 'candidate');
 	install(candidate, join(tarballs, packed.filename));

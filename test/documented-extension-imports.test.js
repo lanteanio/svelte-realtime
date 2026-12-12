@@ -1,3 +1,4 @@
+import { resolveNpmCli } from '../scripts/npm-cli.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -82,7 +83,7 @@ let temp, packedRoot, packedFiles;
 beforeAll(() => {
 	// Scan the files npm actually ships, extracted from a real tarball.
 	temp = mkdtempSync(join(tmpdir(), 'realtime-extension-imports-'));
-	const npm = process.env.npm_execpath || join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+	const npm = resolveNpmCli();
 	const [packed] = JSON.parse(execFileSync(process.execPath, [npm, 'pack', '--json', '--ignore-scripts', '--pack-destination', temp], { cwd: root, encoding: 'utf8', timeout: 120000 }));
 	packedRoot = join(temp, 'package');
 	mkdirSync(packedRoot);

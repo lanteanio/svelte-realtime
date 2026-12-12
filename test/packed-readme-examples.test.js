@@ -1,7 +1,8 @@
+import { resolveNpmCli } from '../scripts/npm-cli.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compile } from 'svelte/compiler';
@@ -15,7 +16,7 @@ let installed;
 let blocks;
 beforeAll(() => {
 	temp = mkdtempSync(join(tmpdir(), 'realtime-readme-'));
-	const npm = process.env.npm_execpath || join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+	const npm = resolveNpmCli();
 	const packed = JSON.parse(execFileSync(process.execPath, [npm, 'pack', '--json', '--pack-destination', temp], { cwd: root, encoding: 'utf8', timeout: 120000 }));
 	consumer = join(temp, 'consumer');
 	installed = join(consumer, 'node_modules/svelte-realtime');
