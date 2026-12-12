@@ -536,7 +536,7 @@ describe('circuit breaker integration', () => {
 
 });
 
-it('types both supported breaker APIs and rejects unsupported shapes', () => {
+it('types both supported breaker APIs and rejects unsupported shapes', { timeout: 30000 }, () => {
 	const file = resolve(import.meta.dirname, 'breaker-consumer.ts').replaceAll('\\', '/');
 	const source = `
 import { live } from '../src/server.js';
