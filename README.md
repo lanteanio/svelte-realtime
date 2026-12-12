@@ -36,15 +36,15 @@
 
 After the scaffold's native preflight and production build pass, write server functions, import them in components, and call them over WebSocket. The runtime handles pub/sub and protocol wiring; platform, native-addon, authentication, and build prerequisites still apply.
 
-**Upgrading?** Read the [0.6 upgrade actions](./docs/0.6-upgrade.md), [release scope](./docs/releasing.md#realtime-package-scope), [0.6.0-next.93 release notes](./docs/releases/0.6.0-next.93.md), [release history](./CHANGELOG.md), [migration guide](./MIGRATION.md), and [companion adapter migration guide](https://github.com/lanteanio/svelte-adapter-uws/blob/main/MIGRATION.md).
+**Upgrading?** Read the [0.6 upgrade actions](./docs/0.6-upgrade.md), [release scope](./docs/releasing.md#realtime-package-scope), [0.6.0-next.93 release notes](./docs/releases/0.6.0-next.93.md), [release history](./CHANGELOG.md), [migration guide](./MIGRATION.md), and [companion adapter migration guide](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/MIGRATION.md).
 
-The shared [translation contract](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/translating.md) defines the English source locale, application-owned catalogs, stable machine fields, placeholders, and bidirectional text across all three ecosystem packages.
+The shared [translation contract](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/translating.md) defines the English source locale, application-owned catalogs, stable machine fields, placeholders, and bidirectional text across all three ecosystem packages.
 
-The canonical [privacy integration contract](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/privacy-integration.md) maps browser, in-process, Redis/Postgres, durable-work, telemetry, and application-owned data across all three packages. Its generated [host worksheet](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/privacy/v1/ropa-dpa-transfer-checklist.md) must be completed for the deployment; `live.forget` is one erasure leg and does not clear browsers, observability backends, backups, or unregistered stores.
+The canonical [privacy integration contract](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/privacy-integration.md) maps browser, in-process, Redis/Postgres, durable-work, telemetry, and application-owned data across all three packages. Its generated [host worksheet](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/privacy/v1/ropa-dpa-transfer-checklist.md) must be completed for the deployment; `live.forget` is one erasure leg and does not clear browsers, observability backends, backups, or unregistered stores.
 
-During an incident, start from the ecosystem's versioned [operations pack v1](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/operations/v1/README.md). It routes process, Redis, durable-work and state-delivery failures to cold runbooks with explicit stop conditions and recovery checks. Its [correlated resource-control response](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/operations/v1/resource-controls.md) keeps realtime `degraded` mitigation active through Redis repair, bounded rehydration, queue drain, and protection relaxation instead of treating a transport `recovered` event as complete application recovery.
+During an incident, start from the ecosystem's versioned [operations pack v1](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/operations/v1/README.md). It routes process, Redis, durable-work and state-delivery failures to cold runbooks with explicit stop conditions and recovery checks. Its [correlated resource-control response](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/operations/v1/resource-controls.md) keeps realtime `degraded` mitigation active through Redis repair, bounded rehydration, queue drain, and protection relaxation instead of treating a transport `recovered` event as complete application recovery.
 
-Before launch or a scaling-policy change, use the ecosystem's versioned [capacity kit v1](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/capacity/v1/README.md). Its open-arrival proof records the deployment's realtime traffic mix, exact topology and package identities, peak p50/p95/p99 and errors, the first shared or per-instance resource to saturate, and recovery under continuing traffic. The in-process benchmark suite is not a production capacity claim.
+Before launch or a scaling-policy change, use the ecosystem's versioned [capacity kit v1](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/capacity/v1/README.md). Its open-arrival proof records the deployment's realtime traffic mix, exact topology and package identities, peak p50/p95/p99 and errors, the first shared or per-instance resource to saturate, and recovery under continuing traffic. The in-process benchmark suite is not a production capacity claim.
 
 ---
 
@@ -1662,7 +1662,7 @@ cannot provide this rollback containment, so the policy-support release must
 be the rollback baseline before the first breaking cutover.
 
 The executable release/rollback matrix and abort criteria live in the adapter
-[coordinated release runbook](https://github.com/lanteanio/svelte-adapter-uws/blob/main/docs/operations/v1/coordinated-release.md).
+[coordinated release runbook](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/operations/v1/coordinated-release.md).
 
 ### Pause and resume without re-rehydrating
 
