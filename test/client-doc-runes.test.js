@@ -179,6 +179,19 @@ describe('document runes: reactions that build what they read', () => {
 		}
 	});
 
+	it('exposes DocView as the shared base of all four document views', async () => {
+		const { doc } = await loadRunes();
+		expect(() => new doc.DocView()).toThrow(/abstract base class/);
+		const handle = doc._acquireDoc('probe:views', 'doc', fakeChannel);
+		try {
+			for (const view of [handle, handle.map(), handle.array(), handle.text()]) {
+				expect(view).toBeInstanceOf(doc.DocView);
+			}
+		} finally {
+			handle.destroy();
+		}
+	});
+
 	it('an init-time effect that creates the text mirror by reading it re-runs on every change', async () => {
 		const { doc, probe } = await loadRunes();
 		const channel = fakeChannel();

@@ -22,6 +22,9 @@
  * broken. (This is exactly how a `UploadContext extends LiveContext` member
  * collision shipped.)
  *
+ * The typecheck also imports each public entry point and verifies that every
+ * value TypeScript exposes there is available to JavaScript consumers.
+ *
  * The structural checks stay dependency-free so they run anywhere `node` does.
  * The typecheck rung needs TypeScript; when it is not installed the rung SKIPS
  * with a notice rather than failing, so a clean install without the devDependency
@@ -151,6 +154,31 @@ if (ts) {
 		process.exit(1);
 	}
 	console.log(`  ${files.length} declaration file(s) typecheck clean (strict, skipLibCheck off).`);
+
+	// Use the value side of the module namespace. This includes implicit
+	// exports in ambient declarations and excludes type-only re-exports.
+	const checker = program.getTypeChecker();
+	for (const { label, target, ok } of declarations) {
+		if (!ok || !label.startsWith('.')) continue;
+		const specifier = pkg.name + label.slice(1);
+		const source = program.getSourceFile(resolve(root, target));
+		const symbol = source && checker.getSymbolAtLocation(source);
+		if (!symbol) {
+			errors.push(`${specifier}: ${target} is not a declaration module`);
+			continue;
+		}
+		const values = checker.getTypeOfSymbolAtLocation(symbol, source).getProperties();
+		try {
+			const runtime = await import(specifier);
+			for (const value of values) {
+				if (!Object.hasOwn(runtime, value.name)) {
+					errors.push(`${specifier}: ${target} declares "${value.name}" but the runtime has no such export`);
+				}
+			}
+		} catch (error) {
+			errors.push(`${specifier}: cannot load runtime exports: ${error.message}`);
+		}
+	}
 }
 
 if (errors.length) {

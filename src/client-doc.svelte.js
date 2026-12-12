@@ -321,7 +321,7 @@ class TextMirror {
 }
 
 /** Lifecycle surface every view forwards to its shared document. */
-class DocView {
+export class DocView {
 	/** @type {SharedDoc} */
 	_shared;
 	/** @type {() => void} */
@@ -333,6 +333,7 @@ class DocView {
 	 * @param {() => void} release
 	 */
 	constructor(shared, release) {
+		if (new.target === DocView) throw new TypeError('DocView is an abstract base class. Use a mounted document or container.');
 		this._shared = shared;
 		this.#release = release;
 	}

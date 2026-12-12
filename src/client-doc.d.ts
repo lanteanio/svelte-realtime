@@ -20,8 +20,8 @@ export interface DocRefusal {
 	readonly params?: { readonly limit?: number; readonly actual?: number };
 }
 
-/** Lifecycle surface every document view exposes. */
-declare class DocView {
+/** Shared lifecycle and `instanceof` check for mounted documents and their containers. */
+export abstract class DocView {
 	/** Connection status of the underlying realtime connection. */
 	readonly status: string;
 	/** True after a successful sync on the current connection. */

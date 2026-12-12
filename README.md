@@ -4296,7 +4296,7 @@ And the component mutates the store directly - no transaction objects, no flush,
 {/each}
 ```
 
-The three declarations differ only in what the component-side factory returns. `live.map` gives the keyed container directly (`get` / `set` / `delete` / `entries` / `keys` / `size`); `live.array` gives the ordered container (`at` / `push` / `insert` / `delete` / `length` - positions are stable under concurrent insert/delete because every element carries its own identity); `live.doc` gives the root handle for documents that mix shapes:
+The three declarations differ only in what the component-side factory returns. Import `DocView` from `svelte-realtime/doc` for an `instanceof` check shared by document handles, maps, lists and text views. `live.map` gives the keyed container directly (`get` / `set` / `delete` / `entries` / `keys` / `size`); `live.array` gives the ordered container (`at` / `push` / `insert` / `delete` / `length` - positions are stable under concurrent insert/delete because every element carries its own identity); `live.doc` gives the root handle for documents that mix shapes:
 
 ```js
 const doc = board.doc(boardId);
