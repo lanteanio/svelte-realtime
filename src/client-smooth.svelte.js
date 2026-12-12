@@ -1,5 +1,5 @@
 // @ts-check
-import { clearTimer, setTimer } from './client-runtime.js';
+import { clearTimer, randomUuid, setTimer } from './client-runtime.js';
 import { _setSmoothDegraded } from './client/health.js';
 import { _devtoolsSmoothRegister } from './client/devtools-instrument.js';
 
@@ -311,6 +311,13 @@ class SmoothView {
 		return () => { this.#eventHandlers = this.#eventHandlers.filter(current => current !== handler); };
 	}
 
+	/** @internal @param {() => void} release */
+	_ownTransport(release) {
+		// Generated reports carry a view id registered by the first sync.
+		this.#waitForTopic = true;
+		this.#unsubs.push(release);
+	}
+
 	destroy() {
 		for (const off of this.#unsubs) off();
 		this.#unsubs = [];
@@ -421,5 +428,152 @@ class SmoothPullView extends SmoothView {
 	 */
 	forEachRemote(visitor) {
 		this.#channel.forEachRemote(visitor);
+	}
+}
+
+// Each transport owns the encoder and the receipt for ONE live binding.
+// The predictor's reconciliation acknowledgement can cover other bindings,
+// so it cannot establish a relative encoding baseline.
+function bindCommands(adapter, network, target, status, events, options) {
+	const create = Reflect.get(adapter, 'createCommandBundler');
+	const kind = Reflect.get(adapter, 'SMOOTH_COMMAND_V2_CAP');
+	if (typeof create !== 'function' || typeof kind !== 'string' || typeof network.bindIngress !== 'function') return null;
+	let binding, nonce, awaiting, enabled = false, epoch = 0;
+	const encoder = create({
+		maxBatch: 4096, redundantCommands: options.redundantCommands, absolute: options.absolute,
+		send(bytes, version) {
+			// A volatile send can report success when the adapter drops the
+			// payload under pressure. Never commit such a send as a baseline.
+			if (!enabled || !binding?.live() || network.connect().bufferedAmount > 4 * 1024 * 1024) return false;
+			return binding.send(version, bytes, { volatile: false });
+		}
+	});
+	// Older implementations advertised the same kind without a binding-scoped
+	// confirmation method. Stay on JSON until both ends support this contract.
+	if (typeof encoder.acknowledge !== 'function' || typeof encoder.sendAction !== 'function') {
+		encoder.destroy();
+		return null;
+	}
+	function release() {
+		epoch++;
+		enabled = false;
+		nonce = undefined;
+		awaiting = undefined;
+		binding?.dispose();
+		binding = undefined;
+		encoder.reset();
+	}
+	const stop = status.subscribe(phase => {
+		if (phase !== 'open' && phase !== 'suspended') release();
+	});
+	const unlisten = events.subscribe(event => {
+		if (enabled && awaiting !== undefined && event?.topic === '__smoothIngress' && event.event === 'ack' &&
+			event.data?.binding === nonce && event.data.id === awaiting && binding.live()) {
+			encoder.acknowledge(awaiting);
+			awaiting = undefined;
+		}
+	});
+	return {
+		beforeSync() {
+			enabled = false;
+			awaiting = undefined;
+			encoder.reset();
+			return ++epoch;
+		},
+		afterSync(ticket, basis) {
+			if (ticket !== epoch || basis?.commandIngress !== 2) return;
+			if (!binding) {
+				nonce = randomUuid();
+				binding = network.bindIngress(kind, { ...target, binding: nonce });
+			} else if (!binding.live()) binding.reannounce();
+			enabled = true;
+		},
+		batch(entries) {
+			awaiting = undefined;
+			// cmdRate on the channel owns cadence. Keep the explicit flush below
+			// the bundler's auto-flush limit so its return value covers all ids.
+			if (enabled && binding.live() && entries.length < 4096) {
+				try {
+					for (const entry of entries) encoder.push(entry.id, entry.cmd);
+					if (encoder.flush()) {
+						awaiting = entries[entries.length - 1].id;
+						return true;
+					}
+				} catch { /* A compact command may exceed the codec limits. */ }
+			}
+			encoder.reset();
+			return false;
+		},
+		center(point) {
+			if (!enabled || !binding.live()) return false;
+			try { return point === null ? encoder.sendCenterClear() : encoder.sendCenter(point.x, point.y); }
+			catch { return false; }
+		},
+		action(data) {
+			if (!enabled || !binding.live()) return false;
+			try { return encoder.sendAction({ data }); }
+			catch { return false; }
+		},
+		destroy() {
+			stop();
+			unlisten();
+			release();
+			encoder.destroy();
+		}
+	};
+}
+
+/** @internal Construct the view used by a generated smooth factory. */
+export function createSmoothView(adapter, network, rpc, target, status, events, options) {
+	const { binaryCommands, center, ...opts } = options;
+	const { room } = target;
+	// A new predictor starts at one, even when the previous view used this
+	// same socket. Keep this identity across resyncs of the same view.
+	const view = randomUuid();
+	let disposed = false, channel;
+	const commands = binaryCommands?.version === 2
+		? bindCommands(adapter, network, { ...target, view }, status, events, binaryCommands)
+		: null;
+	const identity = { __smoothView: view };
+	const syncArgs = commands ? { ...identity, commandIngress: 2 } : identity;
+	const transport = {
+		async sync() {
+			if (disposed) return null;
+			const ticket = commands?.beforeSync();
+			const basis = await rpc._sync(...room, syncArgs);
+			if (!disposed) commands?.afterSync(ticket, basis);
+			return basis;
+		},
+		sendCommand(batch) {
+			if (!disposed && !commands?.batch(batch)) rpc._command.fireAndForget(...room, batch, identity);
+		},
+		sendShoot(payload) {
+			if (!disposed) rpc._shoot.fireAndForget(...room, payload);
+		},
+		...(binaryCommands === true && { ingress: { ...target, view } })
+	};
+	function report(point) {
+		if (!disposed && !commands?.center(point)) rpc._center.fireAndForget(...room, point, identity);
+	}
+	function dispose() {
+		if (disposed) return;
+		disposed = true;
+		commands?.destroy();
+	}
+	try {
+		channel = adapter.createSmoothChannel({ ...opts, transport });
+		const result = opts.mode === 'pull'
+			? SmoothEntity.pull(channel, status, report, center, events)
+			: new SmoothEntity(channel, status, report, center, events);
+		result._ownTransport(dispose);
+		return Object.assign(result, {
+			sendAction(data) {
+				if (!disposed && !commands?.action(data)) rpc._action.fireAndForget(...room, data, identity);
+			}
+		});
+	} catch (error) {
+		dispose();
+		channel?.destroy();
+		throw error;
 	}
 }

@@ -4160,6 +4160,9 @@ export interface SmoothCluster {
 
 /** Configuration for `live.smooth()`. */
 export interface SmoothConfig {
+	/** Handle a volatile application action from a synced member on its
+	 * connected server. This is separate from predictive command replay. */
+	onAction?: (ctx: LiveContext, data: unknown, ...roomArgs: any[]) => void | Promise<void>;
 	/**
 	 * Encode an update or acknowledgement after optional wire.state.pack.
 	 * Return null for the standard codec. A thrown error is reported and
@@ -4662,6 +4665,8 @@ export interface SmoothExport {
 	__smoothSync: any;
 	/** Command handler: enqueues an owner's command batch for the authoritative tick. */
 	__smoothCommand: any;
+	/** Volatile application action handler. */
+	__smoothAction: any;
 }
 
 /**

@@ -168,8 +168,9 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			imports.add('status');
 			imports.add('__events');
 			if (!smoothRuntimeImported) {
-				lines.push(`import { SmoothEntity } from 'svelte-realtime/smooth';`);
-				lines.push(`import { createSmoothChannel } from 'svelte-adapter-uws/plugins/smooth/client';`);
+				lines.push(`import { createSmoothView } from 'svelte-realtime/smooth';`);
+				lines.push(`import * as smoothAdapter from 'svelte-adapter-uws/plugins/smooth/client';`);
+				lines.push(`import * as smoothNetwork from 'svelte-adapter-uws/client';`);
 				smoothRuntimeImported = true;
 			}
 			const smLines = [];
@@ -177,30 +178,12 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			smLines.push(`  _command: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/command')}),`);
 			smLines.push(`  _sync: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/sync')}),`);
 			smLines.push(`  _center: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/center')}),`);
+			smLines.push(`  _action: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/action')}),`);
 			smLines.push(`  _shoot: __rpc(${JSON.stringify(modulePath + '/' + name + '/__smooth/shoot')}),`);
 			smLines.push(`  status: status,`);
 			smLines.push(`  smooth(...args) {`);
-			smLines.push(`    const { binaryCommands, center, ...opts } = args[args.length - 1] ?? {};`);
-			smLines.push(`    const roomArgs = args.slice(0, -1);`);
-			smLines.push(`    const channel = createSmoothChannel({ ...opts, transport: {`);
-			smLines.push(`      sendCommand: (batch) => ${name}._command.fireAndForget(...roomArgs, batch),`);
-			smLines.push(`      sendShoot: (payload) => ${name}._shoot.fireAndForget(...roomArgs, payload),`);
-			smLines.push(`      sync: () => ${name}._sync(...roomArgs),`);
-			// Binary ingress target: the command RPC path + this channel's room args.
-			// The channel binds it (kind `smooth.command:1`) and transmits each flush
-			// batch as a `0x03` frame once negotiated, falling back to `sendCommand`
-			// (the JSON volatile RPC) whenever the binding is not live.
-			smLines.push(`      ...(binaryCommands === true && { ingress: { path: ${JSON.stringify(modulePath + '/' + name + '/__smooth/command')}, room: roomArgs } })`);
-			smLines.push(`    } });`);
-			// The area-of-interest center report rides its own volatile RPC, not the
-			// channel transport: it is a server-side culling hint, orthogonal to the
-			// prediction/reconciliation loop the channel runs.
-			const viewArgs = `channel, status, (point) => ${name}._center.fireAndForget(...roomArgs, point), center, __events`;
-			smLines.push(`    try {`);
-			smLines.push(`      if (opts.mode === 'pull') return SmoothEntity.pull(${viewArgs});`);
-			smLines.push(`      return new SmoothEntity(${viewArgs});`);
-			smLines.push(`    }`);
-			smLines.push(`    catch (error) { channel.destroy(); throw error; }`);
+			smLines.push(`    const target = { path: ${JSON.stringify(modulePath + '/' + name + '/__smooth/command')}, room: args.slice(0, -1) };`);
+			smLines.push(`    return createSmoothView(smoothAdapter, smoothNetwork, ${name}, target, status, __events, args[args.length - 1] ?? {});`);
 			smLines.push(`  },`);
 			smLines.push(`};`);
 			lines.push(smLines.join('\n'));

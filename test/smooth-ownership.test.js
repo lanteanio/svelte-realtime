@@ -1861,3 +1861,41 @@ describe('heldEpoch on v1 acquireOwner', () => {
 		expect(directSent.filter((c) => c.event === 'event' && c.ws === ws)).toHaveLength(0);
 	});
 });
+
+it('tracks the relayed view across a same-edge remount without resetting a resync', async () => {
+	declare();
+	await rpc('sync');
+	const wire = '__smooth:' + topic;
+	const a = crypto.randomUUID(), b = crypto.randomUUID();
+	const command = (view, id) => handlers.onCommand(wire, 'remote', 'edge', [{ id, cmd: { dx: 1 }, __smoothView: view }]);
+	handlers.onSync(wire, 'remote', 'edge', 'edge:1:view:' + a);
+	command(a, 200);
+	fire(); await settle();
+	const entity = _smoothTopics.get(topic).authority.get('remote');
+	expect(entity.lastAckedId).toBe(200);
+	handlers.onSync(wire, 'remote', 'edge', 'edge:2:view:' + a);
+	expect(entity.lastAckedId).toBe(200);
+	handlers.onSync(wire, 'remote', 'edge', 'edge:3:view:' + b);
+	handlers.onSync(wire, 'remote', 'edge', 'edge:1:view:' + a);
+	command(a, 201);
+	command(b, 1);
+	fire(); await settle();
+	expect(entity.lastAckedId).toBe(1);
+	expect(entity.state.x).toBe(2);
+	expect(platform.smooth.relayAck.mock.calls.map(call => call[3].__smoothView)).toEqual([a, b]);
+});
+
+it('ignores a delayed acknowledgement from the previous view at the same owner epoch', async () => {
+	grant = null;
+	declare();
+	const wire = '__smooth:' + topic;
+	const a = crypto.randomUUID(), b = crypto.randomUUID();
+	await answerSync(rpc('sync', [{ __smoothView: a }]));
+	platform.smooth.requestSync.mockClear();
+	await answerSync(rpc('sync', [{ __smoothView: b }]));
+	const ack = { id: 1, state: { x: 1, y: 1 }, t: 1 };
+	handlers.onAck(wire, 'player', { ...ack, __smoothView: a }, '2');
+	expect(platform.sent.filter(m => m.event === 'ack')).toEqual([]);
+	handlers.onAck(wire, 'player', { ...ack, __smoothView: b }, '2');
+	expect(platform.sent.filter(m => m.event === 'ack').map(m => m.data)).toEqual([ack]);
+});

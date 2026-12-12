@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Smooth views can bundle commands at `cmdRate`, confirm relative input ids per binding, and send application actions through `sendAction` and `onAction`. Remounts start a fresh command sequence.
 - Smooth views support application state bytes with server `encodeBinary` and client `decodeBinary` for updates, cells and acknowledgements.
 - External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
 

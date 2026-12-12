@@ -66,11 +66,23 @@ export interface SmoothPullView<State = any, Command = any>
 	forEachRemote(visitor: SmoothRemoteVisitor<State>): void;
 }
 
+/** Opt in to acknowledged batches and application actions on a shared binding. */
+export interface SmoothBinaryCommands {
+	version: 2;
+	/** Include up to 16 previously sent commands. Positive values force absolute ids. */
+	redundantCommands?: number;
+	/** Always transmit the first command id in full. */
+	absolute?: boolean;
+}
+
 interface SmoothBaseOptions<State> {
 	initial?: State;
 	/** Decode application bytes before optional wire.state.unpack. Copy bytes to retain them. */
 	decodeBinary?: (bytes: Uint8Array) => any;
-	binaryCommands?: boolean;
+	/** Maximum command flushes per second. Prediction still runs for every input. */
+	cmdRate?: number;
+	/** True retains v1. A v2 request uses JSON until a compatible binding is live. */
+	binaryCommands?: boolean | SmoothBinaryCommands;
 	center?: SmoothCenterOptions;
 	[option: string]: any;
 }
@@ -79,13 +91,16 @@ export interface SmoothOptions<State = any> extends SmoothBaseOptions<State> {
 	mode?: 'push' | 'pull';
 }
 
+/** A generated view can also send an application-defined, unpredicted action. */
+export type SmoothGeneratedView<T> = T & { sendAction(data: unknown): void };
+
 /** The generated smooth factory defaults to reactive push snapshots. */
 export interface SmoothFactory {
-	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode: 'pull' }]): SmoothPullView<State, Command>;
-	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode?: 'push' }]): SmoothEntity<State, Command>;
-	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State>]): SmoothEntity<State, Command> | SmoothPullView<State, Command>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode: 'pull' }]): SmoothGeneratedView<SmoothPullView<State, Command>>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode?: 'push' }]): SmoothGeneratedView<SmoothEntity<State, Command>>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State>]): SmoothGeneratedView<SmoothEntity<State, Command> | SmoothPullView<State, Command>>;
 	/** A separately declared options object's mode may widen to string. */
-	<Mode extends string, State = any>(...args: [...any[], options: SmoothBaseOptions<State> & { mode: Mode } & (string extends Mode ? unknown : never)]): SmoothEntity<State> | SmoothPullView<State>;
+	<Mode extends string, State = any>(...args: [...any[], options: SmoothBaseOptions<State> & { mode: Mode } & (string extends Mode ? unknown : never)]): SmoothGeneratedView<SmoothEntity<State> | SmoothPullView<State>>;
 }
 
 /**

@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import * as smooth from 'svelte-adapter-uws/plugins/smooth';
+import { createCommandBundler } from 'svelte-adapter-uws/plugins/smooth/client';
 import {
 	live, message, createMessage, handleRpc, realtime, close, getIdentityKey, __register, _setSmoothRuntime, _resetSmooth,
 	LiveError, setOperationalEventSink, _prepareHmr
@@ -61,7 +62,7 @@ const refusals = () => events.filter((e) => e.event === REFUSED);
  * Start a real adapter test server. `hook` is a message hook, or 'handleRpc'
  * for a hook that hands JSON frames to handleRpc itself with the server platform.
  */
-async function start(hook = message, extra = {}, configured = true) {
+async function start(hook = message, extra = {}, configured = true, messageAdmission = undefined) {
 	const messageHook = hook === 'handleRpc'
 		? (ws, ctx) => { if (!ctx.isBinary && ctx.msg === undefined) handleRpc(ws, ctx.data, server.platform); }
 		: hook;
@@ -73,7 +74,7 @@ async function start(hook = message, extra = {}, configured = true) {
 			return extra.open?.(ws, ctx);
 		}
 	};
-	server = await createTestServer({ handler });
+	server = await createTestServer({ handler, messageAdmission });
 	_setSmoothRuntime(smooth);
 }
 
@@ -93,7 +94,11 @@ function declare(extra = {}) {
 	const command = name + '/shape/__smooth/command';
 	__register(sync, shape.__smoothSync, name);
 	__register(command, shape.__smoothCommand, name);
-	return { name, applied, sync, command };
+	const action = name + '/shape/__smooth/action';
+	const center = name + '/shape/__smooth/center';
+	__register(action, shape.__smoothAction, name);
+	__register(center, shape.__smoothCenter, name);
+	return { name, applied, sync, command, action, center };
 }
 
 /** A raw WebSocket client that speaks the frames by hand. */
@@ -125,8 +130,8 @@ async function connect({ ingress = true } = {}) {
 		fire(path, args = []) {
 			ws.send(JSON.stringify({ rpc: path, args }));
 		},
-		async bind(id, target) {
-			ws.send(JSON.stringify({ type: 'ingress-bind', id, kind: 'smooth.command:1', target }));
+		async bind(id, target, kind = 'smooth.command:1') {
+			ws.send(JSON.stringify({ type: 'ingress-bind', id, kind, target }));
 			await until(() => json.some((m) => m.type === 'ingress-bound' && m.id === id), 'ingress-bound ' + id);
 		},
 		command(id, batch) {
@@ -695,4 +700,199 @@ describe('a correct client keeps its binary commands', () => {
 			globalThis.WebSocket = Native;
 		}
 	}, 20000);
+});
+
+const confirms = c => c.json.filter(m => m.topic === '__smoothIngress' && m.event === 'ack').map(m => m.data);
+
+async function bindV2(c, shape, room, view, id) {
+	const binding = crypto.randomUUID();
+	await c.bind(id, { path: shape.command, room: [room], view, binding }, 'smooth.command:2');
+	const encoder = createCommandBundler({
+		send(bytes, version) {
+			c.ws.send(buildBinaryFrame(version, id, 0, bytes));
+			return true;
+		}
+	});
+	function batch(first, last) {
+		for (let n = first; n <= last; n++) encoder.push(n, { dx: n });
+		expect(encoder.flush()).toBe(true);
+	}
+	return { binding, encoder, batch };
+}
+
+it('keeps admitted ids and confirms only the matching binding across a real admission shed', async () => {
+	let release;
+	await start(message, {
+		message(ws, ctx) {
+			if (new TextDecoder().decode(ctx.data) === 'hold') return new Promise(resolve => { release = resolve; });
+			return message(ws, ctx);
+		}
+	}, true, { perConnectionConcurrent: 1 });
+	const shape = declare();
+	const c = await connect();
+	const view = crypto.randomUUID();
+	const offer = { __smoothView: view, commandIngress: 2 };
+	const reply = await c.rpc(shape.sync, ['a', offer]);
+	if (typeof smooth.CMD_OP_ACTION !== 'number') {
+		// An older experimental codec has no application action opcode.
+		expect(reply.data.commandIngress).toBe(1);
+		c.fire(shape.command, ['a', [{ id: 1, cmd: { dx: 1 } }], offer]);
+		await until(() => shape.applied.length, 'JSON fallback');
+		expect(confirms(c)).toEqual([]);
+		return;
+	}
+	expect(reply.data.commandIngress).toBe(2);
+	const a = await bindV2(c, shape, 'a', view, 1);
+	const b = await bindV2(c, shape, 'a', view, 2);
+	a.batch(1, 3);
+	await until(() => confirms(c).length, 'first command confirmation');
+	expect(confirms(c)).toEqual([{ binding: a.binding, id: 3 }]);
+	a.encoder.acknowledge(3);
+	c.ws.send('hold');
+	await until(() => release, 'held message');
+	try {
+		a.batch(4, 6);
+		await until(() => c.json.some(m => m.type === 'message-overloaded'), 'admission shed');
+	} finally { release(); }
+	await sleep(0);
+	a.batch(7, 9);
+	await until(() => confirms(c).length === 2, 'post-shed confirmation');
+	b.batch(10, 10);
+	await until(() => confirms(c).length === 3, 'second binding confirmation');
+	expect(confirms(c)).toEqual([{ binding: a.binding, id: 3 }, { binding: a.binding, id: 9 }, { binding: b.binding, id: 10 }]);
+	await until(() => shape.applied.length >= 7, 'drain');
+	expect(shape.applied.map(c => c.dx)).toEqual([1, 2, 3, 7, 8, 9, 10]);
+	const entity = _smoothTopics.get(shape.name + ':a').authority.get(reply.data.you);
+	expect(entity.lastAckedId).toBe(10);
+	a.encoder.destroy();
+	b.encoder.destroy();
+});
+
+it('resets the input watermark only on remount and rejects delayed v1 and JSON commands', async () => {
+	await start();
+	const shape = declare();
+	const c = await connect();
+	const view = crypto.randomUUID();
+	const first = { __smoothView: view };
+	const next = { __smoothView: crypto.randomUUID() };
+	const reply = await c.rpc(shape.sync, ['a', first]);
+	expect(reply.data.commandIngress).toBe(1);
+	await c.bind(1, { path: shape.command, room: ['a'], view });
+	c.command(1, [{ id: 200, cmd: { dx: 7 } }]);
+	await until(() => shape.applied.length, 'old command');
+	expect((await c.rpc(shape.sync, ['a', first])).data.ack).toBe(200);
+	expect((await c.rpc(shape.sync, ['a', next])).data.ack).toBe(0);
+	c.command(1, [{ id: 201, cmd: { dx: 101 } }]);
+	c.fire(shape.command, ['a', [{ id: 202, cmd: { dx: 102 } }], first]);
+	c.fire(shape.command, ['a', [{ id: 1, cmd: { dx: 3 } }], next]);
+	await until(() => shape.applied.length > 1, 'remounted command');
+	expect(shape.applied).toEqual([{ dx: 7 }, { dx: 3 }]);
+	expect(confirms(c)).toEqual([]);
+});
+
+it('routes generic actions and rejects stale or guarded commands without confirming them', async () => {
+	await start();
+	const acts = [];
+	let blocked = false, denied = 0;
+	const shape = declare({
+		guard: async () => { if (blocked) { denied++; throw new LiveError('FORBIDDEN', 'blocked'); } },
+		onAction: async (ctx, data, room) => { acts.push({ data, room, user: getIdentityKey(ctx.ws) }); }
+	});
+	const c = await connect();
+	const view = crypto.randomUUID();
+	const reply = await c.rpc(shape.sync, ['a', { __smoothView: view, commandIngress: 2 }]);
+	const payload = { select: 42 };
+	c.fire(shape.action, ['a', payload, { __smoothView: view }]);
+	await until(() => acts.length, 'JSON action');
+	expect(acts).toEqual([{ data: payload, room: 'a', user: reply.data.you }]);
+	if (typeof smooth.CMD_OP_ACTION !== 'number') return;
+	const a = await bindV2(c, shape, 'a', view, 1);
+	a.encoder.sendAction({ data: payload });
+	a.batch(200, 200);
+	await until(() => acts.length === 2 && confirms(c).length === 1, 'guarded dispatch');
+	expect(acts[1]).toEqual(acts[0]);
+	blocked = true;
+	a.encoder.sendAction({ data: 'blocked' });
+	a.batch(201, 201);
+	await until(() => denied === 2 && shape.applied.length, 'guard denials and old tick');
+	blocked = false;
+	const next = crypto.randomUUID();
+	await c.rpc(shape.sync, ['a', { __smoothView: next, commandIngress: 2 }]);
+	const b = await bindV2(c, shape, 'a', next, 2);
+	a.encoder.sendAction({ data: 'stale' });
+	a.batch(202, 202);
+	b.batch(1, 1);
+	await until(() => shape.applied.length > 1, 'new tick');
+	expect(acts).toHaveLength(2);
+	expect(shape.applied.map(c => c.dx)).toEqual([200, 1]);
+	expect(confirms(c)).toEqual([{ binding: a.binding, id: 200 }, { binding: b.binding, id: 1 }]);
+	a.encoder.destroy();
+	b.encoder.destroy();
+});
+
+it('fences a delayed guarded sync, action and center behind the latest accepted view', async () => {
+	await start();
+	const holds = [], actions = [], centers = [];
+	let hold = true;
+	const shape = declare({
+		guard: async () => { if (hold) await new Promise(resolve => holds.push(resolve)); },
+		onAction: (_ctx, data) => { actions.push(data); },
+		interest: {
+			radius: 32, position: state => ({ x: state.x, y: 0 }),
+			centerPolicy: (_ctx, point) => { centers.push(point); return true; }
+		}
+	});
+	const c = await connect();
+	const first = { __smoothView: crypto.randomUUID() };
+	const next = { __smoothView: crypto.randomUUID() };
+	const late = c.rpc(shape.sync, ['a', first]);
+	c.fire(shape.action, ['a', 'stale', first]);
+	c.fire(shape.center, ['a', { x: 2, y: 3 }, first]);
+	await until(() => holds.length === 3, 'guards');
+	hold = false;
+	const reply = await c.rpc(shape.sync, ['a', next]);
+	expect(reply.ok).toBe(true);
+	c.fire(shape.command, ['a', [{ id: 1, cmd: { dx: 1 } }], next]);
+	await until(() => shape.applied.length, 'new view tick');
+	for (const resolve of holds) resolve();
+	expect((await late).code).toBe('UNAVAILABLE');
+	c.fire(shape.command, ['a', [{ id: 2, cmd: { dx: 2 } }], next]);
+	c.fire(shape.action, ['a', 'current', next]);
+	c.fire(shape.center, ['a', { x: 7, y: 8 }, next]);
+	await until(() => shape.applied.length === 2 && actions.length && centers.length, 'new operations');
+	expect(actions).toEqual(['current']);
+	expect(centers).toEqual([{ x: 7, y: 8 }]);
+	expect(_smoothTopics.get(shape.name + ':a').authority.get(reply.data.you).lastAckedId).toBe(2);
+});
+
+it('uses the joined center and clear handlers and never confirms a malformed final entry', async () => {
+	await start();
+	const shape = declare({
+		interest: { radius: 32, position: state => ({ x: state.x, y: 0 }) },
+		wire: { command: { pack: c => c, unpack(c) { if (c.dx === 2) throw Error('bad input'); return c; } } }
+	});
+	const c = await connect();
+	const view = crypto.randomUUID();
+	const offer = { __smoothView: view, commandIngress: 2 };
+	const reply = await c.rpc(shape.sync, ['a', offer]);
+	const rec = _smoothTopics.get(shape.name + ':a');
+	const report = vi.spyOn(rec.interest, 'reportCenter');
+	const clear = vi.spyOn(rec.interest, 'clearCenter');
+	const binary = typeof smooth.CMD_OP_ACTION === 'number';
+	const lane = binary ? await bindV2(c, shape, 'a', view, 1) : null;
+	if (lane) {
+		lane.encoder.sendCenter(2, 4);
+		lane.encoder.sendCenterClear();
+		lane.batch(1, 2);
+	} else {
+		c.fire(shape.center, ['a', { x: 2, y: 4 }, offer]);
+		c.fire(shape.center, ['a', null, offer]);
+		c.fire(shape.command, ['a', [{ id: 1, cmd: { dx: 1 } }, { id: 2, cmd: { dx: 2 } }], offer]);
+	}
+	await until(() => shape.applied.length, 'partial batch');
+	expect(report).toHaveBeenCalledWith(reply.data.you, 2, 4);
+	expect(clear).toHaveBeenCalledWith(reply.data.you);
+	expect(shape.applied).toEqual([{ dx: 1 }]);
+	expect(confirms(c)).toEqual([]);
+	lane?.encoder.destroy();
 });

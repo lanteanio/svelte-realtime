@@ -4,7 +4,7 @@ import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
 describe('binary smooth command ingress security and diagnostics', () => {
-	let api, lifecycle, runtime, events, unsink, ingressRoute, serial = 0;
+	let api, lifecycle, runtime, events, unsink, ingressRoute, v2, serial = 0;
 
 	beforeEach(async () => {
 		vi.resetModules();
@@ -18,7 +18,13 @@ describe('binary smooth command ingress security and diagnostics', () => {
 			SMOOTH_TOPIC_PREFIX: '__smooth:',
 			SMOOTH_COMMAND_CAPABILITY: 'smooth.command:1',
 			decodeSmoothCommandBatch: (x) => x,
-			registerIngress(_cap, spec) { ingressRoute = spec.route; },
+			SMOOTH_COMMAND_V2_CAP: 'smooth.command:2',
+			CMD_OP_ACTION: 4,
+			smoothCommandV2IngressCodec: options => options,
+			registerIngress(cap, spec) {
+				if (cap === 'smooth.command:2') v2 = spec;
+				else ingressRoute = spec.route;
+			},
 			createSmoothWireCodec: () => ({ encode: (v) => v, decode: (v) => v }),
 			createSmoothAuthority: ({ initial, apply }) => {
 				const map = new Map();
@@ -114,6 +120,54 @@ describe('binary smooth command ingress security and diagnostics', () => {
 		send(3, 7);
 		expect(order).toEqual([5, 7]);
 		expect(applied).toEqual([{ dx: 5 }, { dx: 7 }]);
+	});
+
+	it('keeps the newer synchronisation when the first lazy registry load completes last', async () => {
+		const ws = mockWs({ id: 'alice' });
+		const platform = mockPlatform();
+		api.realtime({ message: api.message }).open(ws, { platform });
+		const shape = api.live.smooth({ topic: 'lazy-board', initial: {}, apply: state => state });
+		const path = 'lazy/shape/__smooth/sync';
+		let release;
+		api.__register(path, Object.assign(async () => {
+			if (!release) await new Promise(resolve => { release = resolve; });
+			return shape.__smoothSync;
+		}, { __lazy: true }), 'lazy');
+		const older = sendJsonRpc(ws, platform, path, [{ __smoothView: crypto.randomUUID() }]);
+		await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+		const newer = await sendJsonRpc(ws, platform, path, [{ __smoothView: crypto.randomUUID() }]);
+		expect(newer.ok).toBe(true);
+		release();
+		expect((await older).code).toBe('UNAVAILABLE');
+	});
+
+	it('gates every v2 operation by the bound view and the exact operation handler', async () => {
+		const ws = mockWs({ id: 'alice' });
+		const platform = mockPlatform();
+		api.realtime({ message: api.message }).open(ws, { platform });
+		const shape = registerSmooth({ dynamic: false });
+		const view = crypto.randomUUID();
+		const target = { path: shape.cmdPath, room: [], binding: crypto.randomUUID(), view };
+		const before = await sendJsonRpc(ws, platform, shape.syncPath, [{ __smoothView: view, commandIngress: 2 }]);
+		expect(before.data.commandIngress).toBe(2);
+		expect(v2.bind(ws, target, platform)).toBe(true);
+		expect(v2.bind(ws, { ...target, binding: '' }, platform)).toBe(false);
+		const unrelated = vi.fn();
+		api.__register(shape.cmdPath.replace('/command', '/action'), api.live.volatile(unrelated), shape.id);
+		api.__register(shape.cmdPath.replace('/command', '/center'), api.live.volatile(unrelated), shape.id);
+		const entries = [{ id: 1, input: { dx: 4 } }];
+		v2.onBatch(ws, { ...target, view: crypto.randomUUID() }, { entries }, platform);
+		v2.onBatch(ws, { ...target, room: ['extra'] }, { entries }, platform);
+		v2.onCenter(ws, target, { x: 1, y: 1 }, platform);
+		v2.onCenterClear(ws, target, {}, platform);
+		v2.onAction(ws, target, { data: 9 }, platform);
+		v2.onBatch(ws, target, { entries }, platform);
+		await vi.waitFor(() => expect(shape.applied).toEqual([{ dx: 4 }]));
+		expect(unrelated).not.toHaveBeenCalled();
+		expect(refusals('target')).toHaveLength(1);
+		expect(refusals('handler')).toHaveLength(1);
+		// This fixture's authority deliberately declines the enqueue.
+		expect(platform.sent.some(m => m.topic === '__smoothIngress')).toBe(false);
 	});
 
 	it('resolves dynamic rooms synchronously with a fresh operation context', async () => {

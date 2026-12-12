@@ -14,7 +14,7 @@ import { cellRange, MAX_CELL_BLOCK } from './spatial.js';
 import { createLagComp, rayCircleHit, rayAabbHit } from './lagcomp.js';
 import { createRttTracker } from './rtt.js';
 import { createMonotonicClock } from './monoclock.js';
-import { _executeIngressRpc, _registerSmoothSyncHandler } from './dispatch.js';
+import { _executeIngressRpc, _registerSmoothSyncHandler, _acceptsIngressRpcBinding, _readIngressData, _smoothSyncOrder } from './dispatch.js';
 import { _platformSource } from './ctx.js';
 import { adapterPackage, getPlatformCapabilities } from './platform-contract.js';
 import { _validPathRe } from './validate.js';
@@ -75,6 +75,12 @@ let _smoothSpecifier = _SMOOTH_PLUGIN_SPECIFIER;
 // warmed eagerly at declaration (see the export builder) so the route is armed
 // before any client binds.
 let _ingressRouteRegistered = false;
+let _smoothV2 = false;
+const _smoothViewId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+/** @param {any} value */
+function _validView(value) {
+	return typeof value === 'string' && _smoothViewId.test(value);
+}
 
 // The command handlers `live.smooth()` creates, mapped to their declared topic
 // argument arity (`argCount`). The binary command route runs a handler only
@@ -84,19 +90,27 @@ let _ingressRouteRegistered = false;
 /** @type {WeakMap<Function, number>} */
 const _smoothCommandArity = new WeakMap();
 
-/** @param {any} fn @param {any[]} args */
-function _acceptSmoothCommand(fn, args) {
-	const expectedArity = _smoothCommandArity.get(fn);
-	if (expectedArity === undefined) {
-		_refuseCommandFrame('handler');
-		return false;
-	}
-	if (args.length - 1 !== expectedArity) {
-		_refuseCommandFrame('target');
-		return false;
-	}
-	return true;
+const _smoothCenterArity = new WeakMap();
+const _smoothActionArity = new WeakMap();
+
+/** @param {WeakMap<Function, number>} handlers */
+function _acceptSmoothOperation(handlers) {
+	return (/** @type {any} */ fn, /** @type {any[]} */ args) => {
+		const expectedArity = handlers.get(fn);
+		if (expectedArity === undefined) {
+			_refuseCommandFrame('handler');
+			return false;
+		}
+		if (args.length - 1 !== expectedArity) {
+			_refuseCommandFrame('target');
+			return false;
+		}
+		return true;
+	};
 }
+const _acceptSmoothCommand = _acceptSmoothOperation(_smoothCommandArity);
+const _acceptSmoothCenter = _acceptSmoothOperation(_smoothCenterArity);
+const _acceptSmoothAction = _acceptSmoothOperation(_smoothActionArity);
 
 // Refused binary command frames are reported at most once a minute per reason
 // per process, with that reason's count since its previous report: a burst of
@@ -151,18 +165,45 @@ function _registerSmoothIngress(rt) {
 	_ingressRouteRegistered = true;
 	rt.registerIngress(rt.SMOOTH_COMMAND_CAPABILITY, {
 		decode: (payload, schemaVersion) => rt.decodeSmoothCommandBatch(payload, schemaVersion),
-		route: (ws, target, batch, platform) => {
-			// target = { path: '<module>/<name>/__smooth/command', room: [...roomArgs] }.
-			if (!ws || target === null || typeof target !== 'object' || typeof target.path !== 'string' ||
-				!_validPathRe.test(target.path) || (target.room !== undefined && !Array.isArray(target.room))) {
-				_refuseCommandFrame('target');
-				return;
-			}
-			const args = target.room === undefined ? [batch] : [...target.room, batch];
-			const refused = _executeIngressRpc(ws, platform, target.path, args, _acceptSmoothCommand);
-			if (refused !== null) _refuseCommandFrame(refused);
-		}
+		route: (ws, target, batch, platform) => _routeSmoothIngress(ws, target, batch, platform, 'command')
 	});
+	// The older experimental v2 codec lacks application-defined actions.
+	// Negotiate only the complete interface, never the older opcode set.
+	if (typeof rt.smoothCommandV2IngressCodec !== 'function' || typeof rt.SMOOTH_COMMAND_V2_CAP !== 'string' ||
+		typeof rt.CMD_OP_ACTION !== 'number') return;
+	rt.registerIngress(rt.SMOOTH_COMMAND_V2_CAP, rt.smoothCommandV2IngressCodec({
+		bind(ws, target, platform) {
+			return typeof target?.path === 'string' && _validPathRe.test(target.path) &&
+				target.path.endsWith('/__smooth/command') && Array.isArray(target.room) &&
+				_validView(target.binding) && _validView(target.view) &&
+				_acceptsIngressRpcBinding(ws, platform, [...target.room, null]);
+		},
+		onBatch: (ws, target, msg, platform) => _routeSmoothIngress(ws, target,
+			msg.entries.map(entry => ({ id: entry.id, cmd: entry.input })), platform, 'command', true),
+		onCenter: (ws, target, msg, platform) => _routeSmoothIngress(ws, target, { x: msg.x, y: msg.y }, platform, 'center', true),
+		onCenterClear: (ws, target, _msg, platform) => _routeSmoothIngress(ws, target, null, platform, 'center', true),
+		onAction: (ws, target, msg, platform) => _routeSmoothIngress(ws, target, msg.data, platform, 'action', true)
+	}));
+	_smoothV2 = true;
+}
+
+/** @param {any} ws @param {any} target @param {any} value @param {any} platform
+ * @param {'command' | 'center' | 'action'} op @param {boolean} [v2] */
+function _routeSmoothIngress(ws, target, value, platform, op, v2 = false) {
+	if (!ws || typeof target?.path !== 'string' || !_validPathRe.test(target.path) ||
+		(target.room !== undefined && !Array.isArray(target.room)) ||
+		(target.view !== undefined && !_validView(target.view)) ||
+		(v2 && (!target.path.endsWith('/__smooth/command') || !_validView(target.view) || !_validView(target.binding)))) {
+		_refuseCommandFrame('target');
+		return;
+	}
+	const path = op === 'command' ? target.path : target.path.slice(0, -'command'.length) + op;
+	const accepts = op === 'command' ? _acceptSmoothCommand : op === 'center' ? _acceptSmoothCenter : _acceptSmoothAction;
+	const args = target.room === undefined ? [value] : [...target.room, value];
+	const meta = v2 ? { view: target.view, binding: target.binding, platform, id: op === 'command' ? value.at(-1)?.id : null }
+		: target.view ? { view: target.view } : undefined;
+	const refused = _executeIngressRpc(ws, platform, path, args, accepts, meta);
+	if (refused !== null) _refuseCommandFrame(refused);
 }
 
 function _loadSmoothRuntime() {
@@ -345,9 +386,6 @@ function _smoothCellRecByWire(wireTopic) {
  * coordinator is collectable.
  */
 const _smoothClustersWired = new WeakSet();
-
-/** Monotonic correlation-id source for cluster sync requests (unique per instance). */
-let _smoothCorrSeq = 0;
 
 /** How long a non-owner waits for the owner's sync reply before degrading to a local-empty basis. */
 const _SMOOTH_SYNC_TIMEOUT_MS = 2000;
@@ -715,6 +753,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 		};
 		rec = {
 			name,
+			views: new WeakMap(),
 			wireTopic: rt.SMOOTH_TOPIC_PREFIX + name,
 			// The context and command the authority last passed to apply (see _smoothFailedEntity).
 			applySeen,
@@ -1398,9 +1437,24 @@ function _runSmoothTicks(rec) {
 	}
 }
 
+// An older sync may resume after a newer view has already joined. Never
+// let its delayed guard, subscription or remote reply steal ownership back.
+function _staleSmoothView(rec, ws, view, order) {
+	const current = rec.views.get(ws);
+	return current && current.order > order && current.id !== view;
+}
+
 /** A new entity owes peers one update even if its first drain stays idle. */
-function _smoothEnsureJoined(rec, key, ws, initial) {
-	const created = rec.authority.get(key) === undefined;
+function _smoothEnsureJoined(rec, key, ws, initial, view = undefined, order = 0) {
+	const existing = rec.authority.get(key);
+	const created = existing === undefined;
+	if (ws && view !== undefined && order >= (rec.views.get(ws)?.order ?? 0)) {
+		// A newly mounted predictor starts its ids at one, even if its socket
+		// survives. Rebind through the authority's public ownership boundary
+		// to discard the old input queue and watermark while keeping state.
+		if (existing?.ws === ws && rec.views.get(ws)?.id !== view) rec.authority.ensure(key, {}, initial);
+		rec.views.set(ws, { id: view, order });
+	}
 	const ensured = rec.authority.ensure(key, ws, initial);
 	if (created) {
 		if (rec.cells) _trackCellEntity(rec.cells, key);
@@ -2970,7 +3024,9 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 			const a = acks[i];
 			if (cluster && _isSmoothSurrogate(a.ws)) {
 				if (typeof cluster.relayAck === 'function') {
-					if (_smoothOwnerValid(rec, epoch)) cluster.relayAck(rec.wireTopic, a.key, a.ws.originInstance, { id: a.id, state: a.state, t }, epoch);
+					const view = rec.views.get(a.ws)?.id;
+					if (_smoothOwnerValid(rec, epoch)) cluster.relayAck(rec.wireTopic, a.key, a.ws.originInstance,
+						{ id: a.id, state: a.state, t, ...(view && { __smoothView: view }) }, epoch);
 				}
 				continue;
 			}
@@ -3671,11 +3727,13 @@ function _ensureSmoothCluster(smooth) {
 				// socket per entity, the same rule the local command path holds).
 				return;
 			}
+			const view = batch[0]?.__smoothView;
+			if (view !== undefined && (!_validView(view) || (existing && rec.views.get(surrogate)?.id !== view))) return;
 			const lastAcked = existing ? existing.lastAckedId : 0;
 			const fresh = batch.filter((c) => _smoothCommandEntry(c) && c.id > lastAcked);
 			if (fresh.length === 0) return;
 			if (existing === undefined) {
-				_smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity));
+				_smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity), view);
 			}
 			if (_smoothOwnerValid(rec) && rec.authority.enqueue(identity, fresh, surrogate)) _armSmoothTick(rec);
 		},
@@ -3689,7 +3747,11 @@ function _ensureSmoothCluster(smooth) {
 			const rec = _smoothRecByWire(wireTopic);
 			if (!rec || !_smoothOwnerValid(rec)) return;
 			const surrogate = _smoothSurrogate(rec, originInstance, identity);
-			const ensured = _smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity));
+			const suffix = typeof corr === 'string' && corr.startsWith(originInstance + ':') && corr.slice(-42, -36) === ':view:' ? corr.slice(-36) : undefined;
+			const order = _validView(suffix) ? Number(corr.slice(originInstance.length + 1, -42)) : 0;
+			const view = Number.isSafeInteger(order) && order > 0 ? suffix : undefined;
+			if (view && _staleSmoothView(rec, surrogate, view, order)) return;
+			const ensured = _smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity), view, order);
 			if (typeof smooth.sendSyncReply === 'function') {
 				if (_smoothOwnerValid(rec)) smooth.sendSyncReply(wireTopic, corr, originInstance, { ack: ensured.lastAckedId, states: rec.authority.catalog() }, rec.ownerEpoch);
 			}
@@ -3803,6 +3865,13 @@ function _ensureSmoothCluster(smooth) {
 			const rec = _smoothRecByWire(wireTopic);
 			const accepted = rec ? deliveredUnder(rec, epoch) : null;
 			if (accepted === null) return;
+			// The same identity can have a new predictor at id one on the
+			// same edge and epoch. Do not follow a previous view's state.
+			const ws = rec.registry.get(identity);
+			if (payload?.__smoothView !== undefined) {
+				if (rec.views.get(ws)?.id !== payload.__smoothView) return;
+				payload = { id: payload.id, state: payload.state, t: payload.t };
+			}
 			// Capture the owner's wall stamp (carried on every ack) so a non-owner can
 			// reconstruct the owner's clock for an edge-measured forwarded shot. Gated
 			// on hitTest so a non-lag-comp topic pays nothing.
@@ -3810,7 +3879,6 @@ function _ensureSmoothCluster(smooth) {
 				rec.lastOwnerT = payload.t;
 				rec.lastOwnerWall = wallEpoch();
 			}
-			const ws = rec.registry.get(identity);
 			if (ws !== undefined) {
 				_smoothSendTo(rec, ws, 'ack', payload, accepted);
 				// Cells mode: the ack carries the authoritative post-drain state, so a
@@ -4837,7 +4905,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
  * own client edge. The client channel must declare the SAME pairs (share the
  * module, like `apply`). Default off, byte-identical wire.
  *
- * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
+ * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onAction?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
  */
 export const _smoothRegister = function smooth(config) {
 	if (!config || typeof config !== 'object') {
@@ -4906,6 +4974,10 @@ export const _smoothRegister = function smooth(config) {
 		encodeBinary: config.encodeBinary,
 		wire
 	};
+	if (config.onAction !== undefined && typeof config.onAction !== 'function') {
+		throw new Error('live.smooth() onAction must be a function');
+	}
+	const onAction = config.onAction;
 	const guard = config.guard;
 	const argCount = config.topicArgs !== undefined
 		? config.topicArgs
@@ -4938,6 +5010,9 @@ export const _smoothRegister = function smooth(config) {
 	smoothExport.__smoothCfg = cfg;
 
 	smoothExport.__smoothSync = live(async (ctx, ...args) => {
+		const order = _smoothSyncOrder(ctx);
+		const view = args[argCount]?.__smoothView;
+		if (view !== undefined && !_validView(view)) throw new LiveError('INVALID_REQUEST', 'Invalid smooth view');
 		const roomArgs = args.slice(0, argCount);
 		if (guard) await guard(ctx, ...roomArgs);
 		const name = resolveName(ctx, roomArgs);
@@ -4949,6 +5024,10 @@ export const _smoothRegister = function smooth(config) {
 			if (rec.authority.size === 0 && rec.registry.size === 0) _smoothForget(rec);
 			throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
 		}
+		const assertCurrent = () => {
+			if (view && _staleSmoothView(rec, ctx.ws, view, order)) throw new LiveError('UNAVAILABLE', 'Smooth sync superseded by a newer view');
+		};
+		assertCurrent();
 		let join = rec.syncJoins.get(ctx.ws);
 		if (!join && rec.authority.get(key)?.ws !== ctx.ws && rec.registry.get(key) !== ctx.ws) {
 			const retained = !!(ctx.ws && typeof ctx.ws.isSubscribed === 'function' && ctx.ws.isSubscribed(rec.wireTopic));
@@ -5019,6 +5098,7 @@ export const _smoothRegister = function smooth(config) {
 				throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 			}
 			assertLiteralTopic(ctx, name);
+			assertCurrent();
 			if (!_smoothSyncAdmit(rec, key)) {
 				throw new LiveError(
 					'RATE_LIMITED',
@@ -5032,6 +5112,7 @@ export const _smoothRegister = function smooth(config) {
 				// replacement cannot displace a live socket with the same identity.
 				_ensureSmoothCluster(cluster);
 				const owned = await _smoothAcquire(rec, cluster);
+				assertCurrent();
 				// Became the ticking owner: the authoritative catalog supersedes any
 				// receive-side shadow built while this instance was a non-owner, so drop it
 				// (a later demotion rebuilds it from inbound relays). No-op when this
@@ -5056,7 +5137,7 @@ export const _smoothRegister = function smooth(config) {
 					const initial = _smoothSeed(rec, key, false);
 					const states = _smoothSyncRoster(rec, key, initial);
 					if (!_smoothOwnerValid(rec)) throw new LiveError('UNAVAILABLE', 'Smooth owner lease expired during sync; retry');
-					const ensured = _smoothEnsureJoined(rec, key, ctx.ws, initial);
+					const ensured = _smoothEnsureJoined(rec, key, ctx.ws, initial, view, order);
 					if (rec.pendingSnapshot !== null) rec.pendingSnapshot.delete(key);
 					// Cells mode: place the joiner's cell block now (from its just-ensured
 					// entity, or a retained reported center) - without this an owner-local
@@ -5075,7 +5156,9 @@ export const _smoothRegister = function smooth(config) {
 				}
 				// Non-owner: ask the owner for the catalog. On a timeout, return a
 				// local-empty basis - incoming broadcasts reconcile the client.
-				const corr = cluster.instanceId + ':' + (++_smoothCorrSeq);
+				// The relay echoes this opaque correlation id unchanged. New owners
+				// also read the optional view suffix to detect same-socket remounts.
+				const corr = cluster.instanceId + ':' + order + (view ? ':view:' + view : '');
 				remoteSync = true;
 				if (ctx.ws) {
 					const joiningSockets = rec.joiningSockets ??= new Map();
@@ -5084,6 +5167,7 @@ export const _smoothRegister = function smooth(config) {
 					joining.push(ctx.ws);
 				}
 				const received = await _smoothRequestSync(rec, cluster, key, corr, ctx.ws);
+				assertCurrent();
 				if (received === _SMOOTH_SYNC_DROPPED) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
 				assertLiteralTopic(ctx, name);
 				const reply = received && received.payload;
@@ -5109,7 +5193,10 @@ export const _smoothRegister = function smooth(config) {
 					}, valid);
 				}
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
-				if (ctx.ws) _smoothRegisterSocket(rec, key, ctx.ws);
+				if (ctx.ws) {
+					_smoothRegisterSocket(rec, key, ctx.ws);
+					if (view && order >= (rec.views.get(ctx.ws)?.order ?? 0)) rec.views.set(ctx.ws, { id: view, order });
+				}
 				// Seed the receive-side shadow catalog from the owner's snapshot so the cull
 				// can deliver a stationary in-range remote entity on first sight (an entity
 				// that has not moved since this client joined sends no relay frame, so without
@@ -5134,7 +5221,7 @@ export const _smoothRegister = function smooth(config) {
 			}
 			const initial = _smoothResolveInitial(cfg, key);
 			const states = _smoothSyncRoster(rec, key, initial);
-			const ensured = _smoothEnsureJoined(rec, key, ctx.ws, initial);
+			const ensured = _smoothEnsureJoined(rec, key, ctx.ws, initial, view, order);
 			// Interest topics need the identity -> socket map even single-instance (the
 			// cluster path keeps it for ack routing; interest reuses it as the
 			// per-subscriber relevancy and delivery set; cells mode reuses it to follow a
@@ -5212,11 +5299,11 @@ export const _smoothRegister = function smooth(config) {
 
 	smoothExport.__smoothCommand = live.volatile(async (ctx, ...args) => {
 		if (guard) await guard(ctx, ...args.slice(0, argCount));
-		command(ctx, args);
+		command(ctx, args, _readIngressData(ctx));
 	});
 
-	/** @param {any} ctx @param {any[]} args */
-	function command(ctx, args) {
+	/** @param {any} ctx @param {any[]} args @param {any} meta */
+	function command(ctx, args, meta) {
 		let batch = args[argCount];
 		if (!Array.isArray(batch) || batch.length === 0) return;
 		// Wire view: commands arrive packed; unpack at the entry so everything
@@ -5249,12 +5336,20 @@ export const _smoothRegister = function smooth(config) {
 		if (rec === undefined) return;
 		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 		const key = _getIdentityKey(ctx);
+		const view = meta?.view ?? args[argCount + 1]?.__smoothView;
+		if (view !== undefined && rec.views.get(ctx.ws)?.id !== view) return;
 		const cluster = ctx.platform && ctx.platform.smooth;
 		if (cluster && !_smoothOwnerValid(rec)) {
 			// Non-owner: require an established local sync for this socket before
 			// forwarding the batch to the topic's owner.
 			if (!ctx.ws || rec.registry.get(key) !== ctx.ws) return;
 			if (typeof cluster.relayCommand === 'function') {
+				// Keep the generation on the envelope, never on the user's
+				// command. A relay send cannot confirm admission at the owner.
+				if (view) {
+					batch = batch.slice();
+					batch[0] = { ...batch[0], __smoothView: view };
+				}
 				cluster.relayCommand(rec.wireTopic, key, cluster.instanceId, batch);
 			}
 			return;
@@ -5275,12 +5370,35 @@ export const _smoothRegister = function smooth(config) {
 			// by racing commands, and a socket-less context cannot steer an entity.
 			return;
 		}
-		if ((!cluster || _smoothOwnerValid(rec)) && rec.authority.enqueue(key, batch, ctx.ws)) _armSmoothTick(rec);
+		if ((cluster && !_smoothOwnerValid(rec)) || !rec.authority.enqueue(key, batch, ctx.ws)) return;
+		_armSmoothTick(rec);
+		// This confirms the codec baseline, not a simulation tick. A partial
+		// unpack, duplicate or unconfirmed forward must never advance it.
+		if (meta?.binding && batch[batch.length - 1].id === meta.id) {
+			const owner = rec.authority.get(key);
+			if (owner?.ws !== ctx.ws || owner.lastAcceptedCmdId !== meta.id) return;
+			try {
+				meta.platform.send(ctx.ws, '__smoothIngress', 'ack', { binding: meta.binding, id: meta.id }, { compress: false });
+			} catch { /* a lost confirmation keeps the client on absolute ids */ }
+		}
 	}
-	// The binary command route accepts this handler and validates its room arity.
-	_smoothCommandArity.set(smoothExport.__smoothCommand, argCount);
-	_registerSmoothSyncHandler(smoothExport.__smoothSync, guard ? undefined : {
-		command: smoothExport.__smoothCommand, run: command, contextual: typeof topicFn === 'function'
+
+	// One-shot application data never enters the predictor or command codec.
+	smoothExport.__smoothAction = live.volatile(async (ctx, ...args) => {
+		if (!onAction || !ctx.ws) return;
+		const roomArgs = args.slice(0, argCount);
+		if (guard) await guard(ctx, ...roomArgs);
+		if (_smoothClosedWs.has(ctx.ws)) return;
+		const name = resolveName(ctx, roomArgs);
+		assertLiteralTopic(ctx, name);
+		const rec = _smoothTopics.get(name);
+		if (!rec || rec.cfg !== cfg) return;
+		const key = _getIdentityKey(ctx);
+		const meta = _readIngressData(ctx);
+		const view = meta?.view ?? args[argCount + 1]?.__smoothView;
+		if (view !== undefined && rec.views.get(ctx.ws)?.id !== view) return;
+		const member = ctx.platform?.smooth && !_smoothOwnerValid(rec) ? rec.registry.get(key) : rec.authority.get(key)?.ws;
+		if (member === ctx.ws) await onAction(ctx, args[argCount], ...roomArgs);
 	});
 
 	// Report (or clear) a subscriber's area-of-interest center - the optional
@@ -5291,8 +5409,13 @@ export const _smoothRegister = function smooth(config) {
 	// now a non-owner via its receive-side cull tick. A null payload clears the override
 	// (reverting to the own-entity center).
 	smoothExport.__smoothCenter = live.volatile(async (ctx, ...args) => {
+		if (guard) await guard(ctx, ...args.slice(0, argCount));
+		reportCenter(ctx, args, _readIngressData(ctx));
+	});
+
+	/** @param {any} ctx @param {any[]} args @param {any} meta */
+	function reportCenter(ctx, args, meta) {
 		const roomArgs = args.slice(0, argCount);
-		if (guard) await guard(ctx, ...roomArgs);
 		if (ctx.ws && _smoothClosedWs.has(ctx.ws)) return;
 		const name = resolveName(ctx, roomArgs);
 		assertLiteralTopic(ctx, name);
@@ -5303,6 +5426,8 @@ export const _smoothRegister = function smooth(config) {
 		if (rec === undefined || (!rec.interest && !rec.cells)) return;
 		if (rec.cfg !== cfg) throw new LiveError('FORBIDDEN', 'Smooth topic belongs to another declaration');
 		const key = _getIdentityKey(ctx);
+		const view = meta?.view ?? args[argCount + 1]?.__smoothView;
+		if (view !== undefined && (rec.views.get(ctx.ws)?.id !== view || rec.registry.get(key) !== ctx.ws)) return;
 		const center = args[argCount];
 		// Cells mode: the reported center (or its clearing) drives which cell topics
 		// this subscriber is subscribed to - server-driven interest as SUBSCRIPTION.
@@ -5356,6 +5481,20 @@ export const _smoothRegister = function smooth(config) {
 		rec.interestDirty = true;
 		const cluster = ctx.platform && ctx.platform.smooth;
 		if (!cluster || rec.owned || rec.registry.size > 0) _armSmoothTick(rec);
+	}
+
+	// Match the exact handler and arity for each operation. Only commands
+	// and centers without application hooks can finish synchronously.
+	_smoothCommandArity.set(smoothExport.__smoothCommand, argCount);
+	_smoothCenterArity.set(smoothExport.__smoothCenter, argCount);
+	if (onAction) _smoothActionArity.set(smoothExport.__smoothAction, argCount);
+	_registerSmoothSyncHandler(smoothExport.__smoothSync, args => {
+		const offer = args[argCount];
+		return _smoothV2 && offer?.commandIngress === 2 && _validView(offer.__smoothView) ? 2 : 1;
+	}, guard ? undefined : {
+		command: smoothExport.__smoothCommand, run: command, contextual: typeof topicFn === 'function',
+		center: interest && typeof interest.centerPolicy !== 'function' ? smoothExport.__smoothCenter : undefined,
+		report: reportCenter
 	});
 
 	// Fire-and-forget shot resolution: rewind every candidate to the instant the

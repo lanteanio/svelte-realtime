@@ -1221,10 +1221,11 @@ describe('live.smooth() vite integration', () => {
 		expect(code).toContain('export const shape = {');
 		expect(code).toContain('_command: __rpc("board/shape/__smooth/command")');
 		expect(code).toContain('_sync: __rpc("board/shape/__smooth/sync")');
-		expect(code).toContain("import { SmoothEntity } from 'svelte-realtime/smooth';");
-		expect(code).toContain("import { createSmoothChannel } from 'svelte-adapter-uws/plugins/smooth/client';");
+		expect(code).toContain("import { createSmoothView } from 'svelte-realtime/smooth';");
+		expect(code).toContain("import * as smoothAdapter from 'svelte-adapter-uws/plugins/smooth/client';");
 		expect(code).toContain('smooth(...args)');
-		expect(code).toContain('_command.fireAndForget(...roomArgs, batch)');
+		expect(code).toContain('createSmoothView(smoothAdapter, smoothNetwork, shape, target');
+		expect(code).toContain('_action: __rpc("board/shape/__smooth/action")');
 		// The app apply travels at the factory call site, never through the
 		// generated module - the stub must not serialize functions.
 		expect(code).not.toContain('apply:');

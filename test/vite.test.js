@@ -132,16 +132,14 @@ export const shape = live.smooth({ topic: (ctx, id) => 'shape:' + id, apply, ini
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:board', { ssr: false });
 
-		expect(code).toContain("import { SmoothEntity } from 'svelte-realtime/smooth'");
+		expect(code).toContain("import { createSmoothView } from 'svelte-realtime/smooth'");
 		expect(code).toContain('_command: __rpc("board/shape/__smooth/command")');
 		expect(code).toContain('_sync: __rpc("board/shape/__smooth/sync")');
 		expect(code).toContain('_center: __rpc("board/shape/__smooth/center")');
 		expect(code).toContain('_shoot: __rpc("board/shape/__smooth/shoot")');
-		expect(code).toContain('const { binaryCommands, center, ...opts }');
-		expect(code).toContain('binaryCommands === true && { ingress:');
-		// The area-of-interest center wires the per-topic RPC into SmoothEntity's
-		// third argument (the report fn), bound to the room args.
-		expect(code).toContain('new SmoothEntity(channel, status, (point) => shape._center.fireAndForget(...roomArgs, point), center, __events)');
+		expect(code).toContain('_action: __rpc("board/shape/__smooth/action")');
+		expect(code).toContain('const target = { path: "board/shape/__smooth/command", room: args.slice(0, -1) }');
+		expect(code).toContain('createSmoothView(smoothAdapter, smoothNetwork, shape, target, status, __events');
 	});
 
 	it('generates mixed __rpc and __stream stubs', () => {

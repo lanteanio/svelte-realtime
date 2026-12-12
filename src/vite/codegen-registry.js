@@ -392,6 +392,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 				register('__register', rel + '/' + name + '/__smooth/command', `__L(() => import(${importPath}).then(m => m.${name}.__smoothCommand))`, rel);
 				register('__register', rel + '/' + name + '/__smooth/sync', `__L(() => import(${importPath}).then(m => m.${name}.__smoothSync))`, rel);
 				register('__register', rel + '/' + name + '/__smooth/center', `__L(() => import(${importPath}).then(m => m.${name}.__smoothCenter))`, rel);
+				register('__register', rel + '/' + name + '/__smooth/action', `__L(() => import(${importPath}).then(m => m.${name}.__smoothAction))`, rel);
 				register('__register', rel + '/' + name + '/__smooth/shoot', `__L(() => import(${importPath}).then(m => m.${name}.__smoothShoot))`, rel);
 			}
 		}

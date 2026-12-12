@@ -361,8 +361,19 @@ const _protocolAdvertisement = new WeakMap();
 const _defaultMessagePolicy = { options: Object.freeze({}), transform: null };
 /** @type {WeakMap<Function, IngressRpcPolicy>} */
 const _messagePolicies = new WeakMap();
-/** @type {WeakSet<Function>} */
-const _smoothSyncHandlers = new WeakSet();
+/** @type {WeakMap<Function, (args: any[]) => number>} */
+const _smoothSyncHandlers = new WeakMap();
+// Order syncs before asynchronous middleware and guards can finish out of
+// order. Direct invocations (including custom registries) get an order too.
+let _smoothSequence = 0;
+const _smoothSyncOrders = new WeakMap();
+/** @param {object} ctx */
+export function _smoothSyncOrder(ctx) { return _smoothSyncOrders.get(ctx) ?? ++_smoothSequence; }
+// Keep transport-only binding data off user-visible RPC arguments, even
+// across asynchronous admission, guard and middleware boundaries.
+const _ingressData = new WeakMap();
+/** @param {object} ctx */
+export function _readIngressData(ctx) { return _ingressData.get(ctx); }
 // Only framework-created functions may run without entering the asynchronous
 // handler chain. A path or opcode alone never authorizes a command.
 const _smoothCommands = new WeakMap();
@@ -395,9 +406,10 @@ export function _bindIngressRpcPolicy(ws, platform, hook) {
 	_rpcLanes.set(ws, { platform, policy, epoch: _rpcLaneEpoch });
 }
 
-/** @param {Function} fn @param {{ command: Function, run: Function, contextual: boolean }} [immediate] */
-export function _registerSmoothSyncHandler(fn, immediate) {
-	_smoothSyncHandlers.add(fn);
+/** @param {Function} fn @param {(args: any[]) => number} version
+ * @param {{ command: Function, run: Function, contextual: boolean, center?: Function, report?: Function }} [immediate] */
+export function _registerSmoothSyncHandler(fn, version, immediate) {
+	_smoothSyncHandlers.set(fn, version);
 	if (immediate) _smoothCommands.set(fn, immediate);
 }
 
@@ -906,10 +918,11 @@ async function _executeVolatileRpc(ws, msg, platform, options, accepts) {
  * @param {string} path
  * @param {any[]} args
  * @param {(fn: any, args: any[]) => boolean} accepts
+ * @param {any} [data]
  * @returns {'connection' | 'options' | 'depth' | 'platform' | null} why the frame was
  *   refused before dispatch, or null when it was dispatched
  */
-export function _executeIngressRpc(ws, platform, path, args, accepts) {
+export function _executeIngressRpc(ws, platform, path, args, accepts, data) {
 	if (_IS_DEV) _observeLifecyclePlatform(platform);
 	const lane = _rpcLanes.get(ws);
 	if (
@@ -923,7 +936,7 @@ export function _executeIngressRpc(ws, platform, path, args, accepts) {
 	if (_ingressArgsTooDeep(args, maxEnvelopeDepth)) return 'depth';
 	if (lane.binding && !policy.transform) {
 		try {
-			if (_trySmoothCommand(lane.binding, platform, path, args, policy.options, accepts)) return null;
+			if (_trySmoothCommand(lane.binding, platform, path, args, policy.options, accepts, data)) return null;
 		} catch { _dispatchFailed(); return null; }
 	}
 	let p = platform;
@@ -940,7 +953,9 @@ export function _executeIngressRpc(ws, platform, path, args, accepts) {
 			return 'platform';
 		}
 	}
-	_executeVolatileRpc(ws, { rpc: path, args }, p, policy.options, accepts).catch(_dispatchFailed);
+	const msg = { rpc: path, args };
+	if (data) _ingressData.set(msg, data);
+	_executeVolatileRpc(ws, msg, p, policy.options, accepts).catch(_dispatchFailed);
 	return null;
 }
 
@@ -967,12 +982,13 @@ function _reportRpcError(path, requestId, err) {
  * that may need a hook, a policy decision or queueing uses ordinary dispatch.
  * Dynamic room functions still receive a fresh, operation-scoped context.
  * @param {any} binding @param {any} platform @param {string} path
- * @param {any[]} args @param {any} options @param {Function} accepts
+ * @param {any[]} args @param {any} options @param {Function} accepts @param {any} data
  */
-function _trySmoothCommand(binding, platform, path, args, options, accepts) {
+function _trySmoothCommand(binding, platform, path, args, options, accepts, data) {
 	const { ws, handler, revision } = binding;
 	const fn = /** @type {any} */ (registry.get(path));
-	if (fn !== handler.command || revision !== state.registrationRevision ||
+	const run = fn === handler.command ? handler.run : fn && fn === handler.center ? handler.report : null;
+	if (!run || revision !== state.registrationRevision ||
 		!_isLazyResolved() || _hasMiddleware() || _rateLimitConfig || _isTenancyEnabled() ||
 		options.beforeExecute || options.onError || platform.trace?.enabled || platform.smooth ||
 		state.serverProtocolPolicy || state.metricsInstruments || _isShuttingDown(platform)) return false;
@@ -992,7 +1008,7 @@ function _trySmoothCommand(binding, platform, path, args, options, accepts) {
 			_startCall(ctx, permit, route.ticks === 0 ? -1 : rpcTick + route.ticks);
 		}
 		_assertRegistrationRevision(revision);
-		handler.run(ctx || binding, args);
+		run(ctx || binding, args, data);
 	} catch (error) {
 		if (!(error instanceof LiveError)) _reportRpcError(path, ctx?.requestId ?? _operationRequestId(randomUuid()), error);
 	} finally {
@@ -1872,6 +1888,9 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		return { id, ok: false, code: 'INVALID_REQUEST', error: 'args must be an array' };
 	}
 
+	// A cold registry can resolve the second sync first. Stamp the generated
+	// path before loading and apply the stamp only to genuine sync handlers.
+	const syncOrder = typeof path === 'string' && path.endsWith('/__smooth/sync') ? ++_smoothSequence : 0;
 	if (!_isLazyResolved()) {
 		await _resolveAllLazy();
 		if (_isHmrReloading && _isHmrReloading()) {
@@ -1939,6 +1958,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 		_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart, ws);
 		return { id, ..._contextFailure(path, requestId, err, options) };
 	}
+	if (accepts && _ingressData.has(msg)) _ingressData.set(ctx, _ingressData.get(msg));
+	if (_smoothSyncHandlers.has(fn)) _smoothSyncOrders.set(ctx, syncOrder || ++_smoothSequence);
 	_startCall(ctx, conn, route.ticks === 0 ? -1 : arrived + route.ticks);
 	/** @type {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: (() => boolean) & { publicAttached?: boolean } }} */
 	const _subscribedRef = { topic: null };
@@ -2048,7 +2069,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 					!options.beforeExecute && !options.onError) {
 					lane.binding = { handler, revision: registrationRevision, ws, user: ctx.user, key: _result.data.you, tenantId: null };
 				}
-				_result.data = { ..._result.data, commandIngress: 1 };
+				_result.data = { ..._result.data, commandIngress: _smoothSyncHandlers.get(fn)?.(args) ?? 1 };
 			}
 			_bindResponseFence(ctx, _result, requestId);
 		}

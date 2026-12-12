@@ -21,7 +21,7 @@ let runeProbeCounter = 0;
 
 /** Compile the shipped SmoothEntity rune with its health import stubbed,
  * import it, and return the class. */
-async function loadSmoothEntity() {
+async function loadSmoothModule() {
 	mkdirSync(runeProbeRoot, { recursive: true });
 	const probeDir = mkdtempSync(resolve(runeProbeRoot, 'probe-'));
 	runeProbeDirs.push(probeDir);
@@ -39,8 +39,11 @@ async function loadSmoothEntity() {
 	const out = resolve(probeDir, 'client-smooth.js');
 	writeFileSync(out, js.code.replace("'./client-runtime.js'", JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/client-runtime.js')).href)));
 
-	const mod = await import(pathToFileURL(out).href + '?t=' + ++runeProbeCounter);
-	return mod.SmoothEntity;
+	return import(pathToFileURL(out).href + '?t=' + ++runeProbeCounter);
+}
+
+async function loadSmoothEntity() {
+	return (await loadSmoothModule()).SmoothEntity;
 }
 
 /** A mock adapter smooth channel capturing the rune's single onEvent consumer. */
@@ -100,13 +103,55 @@ export const shape = live.smooth({ topic: (ctx, id) => 'shape:' + id, apply, ini
 	return { file, dir };
 }
 
-function generatedFactory(SmoothEntity, channel, status, rpc) {
+function generatedFactory(createSmoothView, adapter, status, rpc, network = {}, events = undefined) {
 	const { file } = boardSource();
 	const code = _generateClientStubs(file, 'board', 'src/live');
 	const executable = code.replace(/^(?:import |export \{).*;$/gm, '').replace(/^export const /gm, 'const ').replaceAll('import.meta.hot', 'undefined');
-	return new Function('__rpc', 'status', '__events', 'SmoothEntity', 'createSmoothChannel', executable + '\nreturn shape;')(
-		rpc, status, undefined, SmoothEntity, channel
+	return new Function('__rpc', 'status', '__events', 'createSmoothView', 'smoothAdapter', 'smoothNetwork', executable + '\nreturn shape;')(
+		rpc, status, events, createSmoothView, adapter, network
 	);
+}
+
+// Drive the generated transport independently of an adapter's prediction clock.
+// The spies observe ownership and binding decisions before codec compression.
+async function commandFixture() {
+	const { createSmoothView } = await loadSmoothModule();
+	const phases = new Set(), listeners = new Set();
+	const store = (set, initial) => ({ subscribe(fn) { set.add(fn); fn(initial); return () => set.delete(fn); } });
+	const sync = vi.fn(async () => ({ commandIngress: 2 }));
+	const send = vi.fn();
+	const rpc = path => path.endsWith('/sync') ? sync : { fireAndForget: (...args) => send(path, ...args) };
+	const bindings = [], encoders = [], transports = [];
+	const network = {
+		connect: () => ({ bufferedAmount: 0 }),
+		bindIngress(kind, target) {
+			const binding = { kind, target, send: vi.fn(() => true), live: vi.fn(() => true), dispose: vi.fn() };
+			bindings.push(binding);
+			return binding;
+		}
+	};
+	const adapter = {
+		SMOOTH_COMMAND_V2_CAP: 'smooth.command:2',
+		createSmoothChannel({ transport }) { transports.push(transport); return mockChannel(); },
+		createCommandBundler(opts) {
+			const encoder = {
+				opts, acknowledge: vi.fn(), reset: vi.fn(), destroy: vi.fn(), push: vi.fn(),
+				flush: () => opts.send('batch', 2),
+				sendCenter: (x, y) => opts.send([x, y], 2),
+				sendCenterClear: () => opts.send(null, 2),
+				sendAction: ({ data }) => opts.send({ data }, 2)
+			};
+			encoders.push(encoder);
+			return encoder;
+		}
+	};
+	const shape = generatedFactory(createSmoothView, adapter, store(phases, 'open'), rpc, network, store(listeners, null));
+	return {
+		adapter, sync, send, bindings, encoders, transports, listeners, phases,
+		mount: (binaryCommands = { version: 2 }) => shape.smooth('arena', { binaryCommands }),
+		ack(binding, id) { listeners.forEach(fn => fn({ topic: '__smoothIngress', event: 'ack', data: { binding, id } })); },
+		phase(value) { phases.forEach(fn => fn(value)); }
+	};
 }
 
 describe('SmoothEntity generated views and event delivery', () => {
@@ -121,15 +166,15 @@ describe('SmoothEntity generated views and event delivery', () => {
 	});
 
 	it('drives the real channel through the generated pull factory and remounts with one reactive driver', async () => {
-		const SmoothEntity = await loadSmoothEntity();
+		const { createSmoothView } = await loadSmoothModule();
 		const { createTestServer } = await import('svelte-adapter-uws/testing');
 		const { connect, status } = await import('svelte-adapter-uws/client');
-		const { createSmoothChannel } = await import('svelte-adapter-uws/plugins/smooth/client');
+		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
 		const peer = { x: 10, y: 20, hp: 75 };
 		const send = vi.fn();
 		const sync = vi.fn(async room => ({ topic: room, t: Date.now(), you: 'me', states: [{ key: 'other', state: peer }] }));
 		const rpc = path => path.endsWith('/sync') ? sync : { fireAndForget: (...args) => send(path, ...args) };
-		const shape = generatedFactory(SmoothEntity, createSmoothChannel, status, rpc);
+		const shape = generatedFactory(createSmoothView, adapter, status, rpc);
 		const server = await createTestServer({ handler: {} });
 		const schedule = vi.fn(() => 1);
 		const cancel = vi.fn();
@@ -142,7 +187,8 @@ describe('SmoothEntity generated views and event delivery', () => {
 			view = shape.smooth('arena', { ...opts, mode: 'pull' });
 			expect('local' in view || 'remote' in view || 'freshness' in view).toBe(false);
 			await vi.waitFor(() => expect(view.self).toBe('me'));
-			expect(sync).toHaveBeenCalledWith('arena');
+			const identity = sync.mock.calls[0][1];
+			expect(sync).toHaveBeenCalledWith('arena', { __smoothView: expect.any(String) });
 			const visitor = vi.fn();
 			const frame = view.sample();
 			const local = frame.local;
@@ -156,7 +202,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 			expect(frame.local).toBe(local);
 			expect(local.state.x).toBe(5);
 			expect(visitor).toHaveBeenCalledTimes(2);
-			expect(send).toHaveBeenCalledWith('board/shape/__smooth/command', 'arena', [expect.objectContaining({ cmd: { dx: 4 } })]);
+			expect(send).toHaveBeenCalledWith('board/shape/__smooth/command', 'arena', [expect.objectContaining({ cmd: { dx: 4 } })], identity);
 			expect(schedule).not.toHaveBeenCalled();
 			view.destroy();
 			expect(frame.remoteCount).toBe(0);
@@ -174,15 +220,20 @@ describe('SmoothEntity generated views and event delivery', () => {
 			await vi.waitFor(() => expect(view.self).toBe('me'));
 			view.sample();
 			view.sample();
-			expect(send.mock.calls).toEqual([['board/shape/__smooth/center', 'arena', { x: 8, y: 9 }]]);
+			expect(send.mock.calls).toEqual([['board/shape/__smooth/center', 'arena', { x: 8, y: 9 }, sync.mock.calls.at(-1)[1]]]);
+			expect(sync.mock.calls.at(-1)[1].__smoothView).not.toBe(identity.__smoothView);
 			expect(schedule).not.toHaveBeenCalled();
 			view.destroy();
 
+			send.mockClear();
 			view = shape.smooth('arena', opts);
 			expect(schedule).toHaveBeenCalledTimes(1);
+			view.reportCenter(3, 5);
+			expect(send).not.toHaveBeenCalled();
 			await vi.waitFor(() => expect(view.self).toBe('me'));
 			expect('sample' in view || 'forEachRemote' in view).toBe(false);
 			schedule.mock.calls[0][0]();
+			expect(send.mock.calls).toEqual([['board/shape/__smooth/center', 'arena', { x: 3, y: 5 }, sync.mock.calls.at(-1)[1]]]);
 			expect(view.local.x).toBe(1);
 			expect(view.remote.get('other')).toMatchObject(peer);
 			view.destroy();
@@ -196,23 +247,272 @@ describe('SmoothEntity generated views and event delivery', () => {
 	});
 
 	it('releases incompatible channels before registering a frame consumer', async () => {
-		const SmoothEntity = await loadSmoothEntity();
+		const { createSmoothView } = await loadSmoothModule();
 		const ch = mockChannel();
-		const shape = generatedFactory(SmoothEntity, () => ch, statusStore, () => ({}));
+		const shape = generatedFactory(createSmoothView, { createSmoothChannel: () => ch }, statusStore, () => ({}));
 		expect(() => shape.smooth({ mode: 'pull' })).toThrow(/sample.*forEachRemote/);
 		expect(ch.destroyed).toBe(true);
 		expect(ch.frame).toBeNull();
 	});
 
+	it('confirms only the last committed send for this view and socket binding', async () => {
+		const f = await commandFixture();
+		const a = f.mount({ version: 2, redundantCommands: 2 }), b = f.mount();
+		const [first, second] = f.transports;
+		try {
+			await first.sync();
+			await second.sync();
+			const [ba, bb] = f.bindings;
+			const [ea, eb] = f.encoders;
+			expect(ea.opts.redundantCommands).toBe(2);
+			expect(ba.kind).toBe('smooth.command:2');
+			expect(ba.target).toEqual({ path: 'board/shape/__smooth/command', room: ['arena'], view: expect.any(String), binding: expect.any(String) });
+			expect(f.sync).toHaveBeenCalledWith('arena', { __smoothView: ba.target.view, commandIngress: 2 });
+			expect(bb.target.binding).not.toBe(ba.target.binding);
+			expect(bb.target.view).not.toBe(ba.target.view);
+			first.sendCommand([{ id: 1, cmd: 'a' }, { id: 2, cmd: 'b' }]);
+			second.sendCommand([{ id: 2, cmd: 'c' }]);
+			expect(ea.push.mock.calls).toEqual([[1, 'a'], [2, 'b']]);
+			expect(ba.send).toHaveBeenCalledWith(2, 'batch', { volatile: false });
+			f.ack(bb.target.binding, 2);
+			f.ack(ba.target.binding, 1);
+			expect(ea.acknowledge).not.toHaveBeenCalled();
+			expect(eb.acknowledge).toHaveBeenCalledWith(2);
+			first.sendCommand([{ id: 3, cmd: 'd' }]);
+			f.ack(ba.target.binding, 2);
+			f.ack(ba.target.binding, 3);
+			f.ack(ba.target.binding, 3);
+			expect(ea.acknowledge.mock.calls).toEqual([[3]]);
+			ba.send.mockReturnValueOnce(false);
+			first.sendCommand([{ id: 4, cmd: 'e' }]);
+			expect(f.send).toHaveBeenCalledWith('board/shape/__smooth/command', 'arena', [{ id: 4, cmd: 'e' }], { __smoothView: ba.target.view });
+			f.ack(ba.target.binding, 4);
+			first.sendCommand([{ id: 5, cmd: 'f' }]);
+			f.phase('disconnected');
+			expect(ba.dispose).toHaveBeenCalledOnce();
+			f.phase('open');
+			await first.sync();
+			const rebound = f.bindings[2];
+			expect(rebound.target.binding).not.toBe(ba.target.binding);
+			expect(rebound.target.view).toBe(ba.target.view);
+			first.sendCommand([{ id: 6, cmd: 'g' }]);
+			f.ack(ba.target.binding, 6);
+			f.ack(rebound.target.binding, 6);
+			expect(ea.acknowledge.mock.calls).toEqual([[3], [6]]);
+			a.reportCenter(1, 2);
+			a.clearCenter();
+			a.sendAction({ type: 'select' });
+			expect(rebound.send.mock.calls.map(call => call[1])).toEqual(['batch', [1, 2], null, { data: { type: 'select' } }]);
+		} finally { a.destroy(); b.destroy(); }
+		expect(f.listeners.size + f.phases.size).toBe(0);
+		for (const encoder of f.encoders) expect(encoder.destroy).toHaveBeenCalledOnce();
+	});
+
+	it('keeps v1 opt-in and uses JSON when v2 is absent, refused or not negotiated', async () => {
+		const f = await commandFixture();
+		const legacy = f.mount(true);
+		await f.transports[0].sync();
+		expect(f.transports[0].ingress).toEqual({
+			path: 'board/shape/__smooth/command', room: ['arena'], view: f.sync.mock.calls[0][1].__smoothView
+		});
+		legacy.destroy();
+		for (const basis of [{}, { commandIngress: 1 }]) {
+			const view = f.mount();
+			f.sync.mockResolvedValueOnce(basis);
+			const transport = f.transports.at(-1);
+			await transport.sync();
+			expect(transport.ingress).toBeUndefined();
+			transport.sendCommand([{ id: 1, cmd: 'a' }]);
+			view.reportCenter(1, 2);
+			view.sendAction({ type: 'select' });
+			const identity = { __smoothView: f.sync.mock.calls.at(-1)[1].__smoothView };
+			expect(f.send.mock.calls.slice(-3)).toEqual([
+				['board/shape/__smooth/command', 'arena', [{ id: 1, cmd: 'a' }], identity],
+				['board/shape/__smooth/center', 'arena', { x: 1, y: 2 }, identity],
+				['board/shape/__smooth/action', 'arena', { type: 'select' }, identity]
+			]);
+			view.destroy();
+		}
+		delete f.adapter.createCommandBundler;
+		const old = f.mount();
+		await f.transports.at(-1).sync();
+		expect(f.sync.mock.calls.at(-1)[1]).not.toHaveProperty('commandIngress');
+		old.sendAction(7);
+		old.destroy();
+		old.sendAction(8);
+		expect(f.send).toHaveBeenLastCalledWith('board/shape/__smooth/action', 'arena', 7, f.sync.mock.calls.at(-1)[1]);
+		expect(f.bindings).toEqual([]);
+	});
+
+	it('drives the installed command encoder through the generated pull view across lost receipts and remount', async () => {
+		const { createSmoothView } = await loadSmoothModule();
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const { connect, status } = await import('svelte-adapter-uws/client');
+		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
+		const frames = [], listeners = new Set(), targets = [];
+		const events = { subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+		const network = {
+			connect,
+			bindIngress(kind, target) {
+				targets.push(target);
+				return {
+					live: () => true, dispose() {},
+					send(version, bytes) { frames.push({ kind, version, bytes }); return true; }
+				};
+			}
+		};
+		const fallback = vi.fn();
+		const sync = vi.fn(async () => ({ topic: 'board', you: 'me', t: Date.now(), states: [], commandIngress: 2 }));
+		const rpc = path => path.endsWith('/sync') ? sync : { fireAndForget: (...args) => fallback(path, ...args) };
+		const shape = generatedFactory(createSmoothView, adapter, status, rpc, network, events);
+		const mount = () => shape.smooth('board', {
+			mode: 'pull', binaryCommands: { version: 2 }, cmdRate: 0, windowCap: 256,
+			initial: { x: 0, y: 0 }, apply: state => ({ ...state, x: state.x + 1 })
+		});
+		const ack = (binding, id) => listeners.forEach(fn => fn({ topic: '__smoothIngress', event: 'ack', data: { binding, id } }));
+		const server = await createTestServer({ handler: {} });
+		let view, connection;
+		try {
+			connection = connect({ url: server.wsUrl });
+			view = mount();
+			await vi.waitFor(() => expect(view.self).toBe('me'));
+			for (let i = 1; i <= 200; i++) expect(view.command({ index: i })).toBe(i);
+			expect(view.sample().local.state.x).toBe(200);
+			if (typeof adapter.CMD_OP_ACTION !== 'number') {
+				// Earlier adapters also export a bundler, but cannot confirm sends.
+				expect(targets).toEqual([]);
+				expect(fallback.mock.calls[0][2]).toHaveLength(200);
+				view.sendAction({ type: 'select' });
+				expect(fallback).toHaveBeenLastCalledWith('board/shape/__smooth/action', 'board', { type: 'select' }, sync.mock.calls[0][1]);
+				return;
+			}
+			expect(frames).toHaveLength(1);
+			expect(frames[0]).toMatchObject({ kind: 'smooth.command:2', version: 2 });
+			const absolute = () => Boolean(frames.at(-1).bytes[1] & adapter.CMD_FLAG_ABSOLUTE);
+			expect(absolute()).toBe(true);
+			const first = targets[0];
+			ack(first.binding, 200);
+			view.command({ index: 201 });
+			view.sample();
+			expect(absolute()).toBe(false);
+			// A send accepted locally but shed before server decode has no receipt.
+			view.command({ index: 202 });
+			view.sample();
+			expect(absolute()).toBe(true);
+			ack(first.binding, 201);
+			view.command({ index: 203 });
+			view.sample();
+			expect(absolute()).toBe(true);
+			view.destroy();
+			view = mount();
+			await vi.waitFor(() => expect(view.self).toBe('me'));
+			expect(targets[1].view).not.toBe(first.view);
+			expect(view.command({ index: 1 })).toBe(1);
+			view.sample();
+			ack(first.binding, 1);
+			view.command({ index: 2 });
+			view.sample();
+			expect(absolute()).toBe(true);
+			view.sendAction({ type: 'select' });
+			expect(frames.at(-1).bytes[0]).toBe(adapter.CMD_OP_ACTION);
+			expect(fallback).not.toHaveBeenCalled();
+		} finally {
+			view?.destroy();
+			connection?.close();
+			await server.close();
+		}
+	});
+
+	it('routes generated commands and actions over a real socket and restarts ids on remount', async () => {
+		const { createSmoothView } = await loadSmoothModule();
+		const { createTestServer } = await import('svelte-adapter-uws/testing');
+		const runtime = await import('svelte-adapter-uws/plugins/smooth');
+		const adapter = await import('svelte-adapter-uws/plugins/smooth/client');
+		const network = await import('svelte-adapter-uws/client');
+		const client = await import('../src/client.js');
+		const api = await import('../src/server.js');
+		const applied = [], actions = [], receipts = [], bindings = [], frames = [];
+		const server = await createTestServer({ handler: { ...api.realtime(), upgrade: () => ({ id: 'alice' }) } });
+		const wait = check => vi.waitFor(check, { timeout: 5000, interval: 10 });
+		const v2 = typeof adapter.CMD_OP_ACTION === 'number' && typeof runtime.CMD_OP_ACTION === 'number';
+		let view, connection, stop;
+		try {
+			api._setSmoothRuntime(runtime);
+			const shape = api.live.smooth({
+				topic: (ctx, room) => 'board:' + room, topicArgs: 1, tickMs: 20,
+				initial: { x: 0, y: 0 },
+				apply(state, cmd) { applied.push(cmd.index); return { ...state, x: state.x + 1 }; },
+				onAction(ctx, data, room) { actions.push({ room, data }); }
+			});
+			for (const op of ['Sync', 'Command', 'Action', 'Center']) {
+				api.__register('board/shape/__smooth/' + op.toLowerCase(), shape['__smooth' + op], 'board');
+			}
+			connection = network.connect({ url: server.wsUrl });
+			stop = client.__events.subscribe(event => {
+				if (event?.topic === '__smoothIngress' && event.event === 'ack') receipts.push(event.data);
+			});
+			const observed = {
+				connect: network.connect,
+				bindIngress(kind, target) {
+					const handle = network.bindIngress(kind, target);
+					bindings.push(handle);
+					return { ...handle, send(version, bytes, opts) {
+						frames.push(bytes);
+						return handle.send(version, bytes, opts);
+					} };
+				}
+			};
+			const factory = generatedFactory(createSmoothView, adapter, client.status, client.__rpc, observed, client.__events);
+			const mount = async () => {
+				view = factory.smooth('arena', {
+					mode: 'pull', binaryCommands: { version: 2 }, cmdRate: 0,
+					initial: { x: 0, y: 0 }, apply: state => ({ ...state, x: state.x + 1 })
+				});
+				await wait(() => expect(view.self).toBeTruthy());
+				if (v2) await wait(() => expect(bindings.at(-1)?.live()).toBe(true));
+			};
+			await mount();
+			expect(view.command({ index: 1 })).toBe(1);
+			view.sample();
+			await wait(() => expect(applied).toEqual([1]));
+			if (v2) await wait(() => expect(receipts[0]?.id).toBe(1));
+			expect(view.command({ index: 2 })).toBe(2);
+			view.sample();
+			view.sendAction({ type: 'select' });
+			await wait(() => expect(applied).toEqual([1, 2]));
+			await wait(() => expect(actions).toEqual([{ room: 'arena', data: { type: 'select' } }]));
+			view.destroy();
+			await mount();
+			expect(view.command({ index: 3 })).toBe(1);
+			view.sample();
+			await wait(() => expect(applied).toEqual([1, 2, 3]));
+			if (v2) {
+				await wait(() => expect(receipts.map(r => r.id)).toEqual([1, 2, 1]));
+				expect(receipts[0].binding).not.toBe(receipts[2].binding);
+				expect(frames[0][1] & adapter.CMD_FLAG_ABSOLUTE).toBeTruthy();
+				expect(frames[1][1] & adapter.CMD_FLAG_ABSOLUTE).toBe(0);
+				expect(frames[2][0]).toBe(adapter.CMD_OP_ACTION);
+				expect(frames[3][1] & adapter.CMD_FLAG_ABSOLUTE).toBeTruthy();
+			} else expect(frames).toEqual([]);
+		} finally {
+			view?.destroy();
+			stop?.();
+			connection?.close();
+			await server.close();
+			api._resetSmooth();
+			api._setSmoothRuntime(null);
+		}
+	}, 20000);
+
 	it('restores a pull center once after resync and drops pending reports across disposal and remount', async () => {
-		const SmoothEntity = await loadSmoothEntity();
+		const { createSmoothView } = await loadSmoothModule();
 		const listeners = new Set();
 		const status = { subscribe(fn) { listeners.add(fn); fn('open'); return () => listeners.delete(fn); } };
 		const emit = value => listeners.forEach(fn => fn(value));
 		const send = vi.fn();
 		const frame = { changed: false };
 		const channel = () => ({ ...mockChannel(), sample: () => frame, forEachRemote() {} });
-		const shape = generatedFactory(SmoothEntity, channel, status, () => ({ fireAndForget: send }));
+		const shape = generatedFactory(createSmoothView, { createSmoothChannel: channel }, status, () => ({ fireAndForget: send }));
 		const mount = () => shape.smooth('arena', { mode: 'pull', center: { minIntervalMs: 100 } });
 		vi.useFakeTimers();
 		let view;
@@ -227,7 +527,8 @@ describe('SmoothEntity generated views and event delivery', () => {
 			frame.changed = true;
 			view.sample();
 			view.sample();
-			expect(send.mock.calls).toEqual([['arena', { x: 1, y: 2 }], ['arena', { x: 3, y: 4 }]]);
+			const identity = { __smoothView: expect.any(String) };
+			expect(send.mock.calls).toEqual([['arena', { x: 1, y: 2 }, identity], ['arena', { x: 3, y: 4 }, identity]]);
 			view.reportCenter(5, 6);
 			emit('disconnected');
 			view.destroy();
@@ -237,7 +538,7 @@ describe('SmoothEntity generated views and event delivery', () => {
 			view = mount();
 			view.reportCenter(3, 4);
 			vi.advanceTimersByTime(200);
-			expect(send.mock.calls.slice(2)).toEqual([['arena', { x: 3, y: 4 }]]);
+			expect(send.mock.calls.slice(2)).toEqual([['arena', { x: 3, y: 4 }, identity]]);
 		} finally { view?.destroy(); vi.useRealTimers(); }
 	});
 
@@ -255,11 +556,19 @@ const initial = { x: 0 };
 const opts = { initial, apply: (state: typeof initial) => state };
 const push = shape.smooth('room', opts);
 push.local.x.toFixed();
+push.sendAction({ type: 'select', index: 4 });
+shape.smooth('room', { ...opts, binaryCommands: true });
+shape.smooth('room', { ...opts, cmdRate: 15, binaryCommands: { version: 2, redundantCommands: 2 } }).sendAction('select');
+// @ts-expect-error unknown binary command version
+shape.smooth('room', { ...opts, binaryCommands: { version: 3 } });
+// @ts-expect-error redundancy is a count
+shape.smooth('room', { ...opts, binaryCommands: { version: 2, redundantCommands: 'yes' } });
 // @ts-expect-error a push consumer already owns frame advancement
 push.sample();
 // @ts-expect-error no remote visitor on a reactive view
 shape.smooth({ ...opts, mode: 'push' }).forEachRemote(() => {});
 const pull = shape.smooth(7, { ...opts, mode: 'pull' });
+pull.sendAction({ type: 'select' });
 const frame: SmoothSample<typeof initial> = pull.sample();
 pull.forEachRemote((key, x, y, state, freshness) => [key.toUpperCase(), x + y, state.x, freshness]);
 // @ts-expect-error borrowed sample coordinates are read-only
