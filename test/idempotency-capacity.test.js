@@ -119,24 +119,82 @@ describe('idempotency capacity preserves accepted effects', () => {
 		expect(await run(alice, '0')).toBe(2);
 	});
 
-	it.each([true, false])('refuses a new key and keeps a cached result when other callers fill the store (identified: %s)', async identified => {
+	it('refuses a new key and keeps a cached result when other signed-in callers fill the store', async () => {
 		env = createTestEnv();
 		const effects = new Map();
 		env.register('work', { run: live.idempotent({ keyFrom: (ctx, key) => key }, async (ctx, key) => {
 			const count = (effects.get(key) || 0) + 1; effects.set(key, count);
 			return count;
 		}) });
-		const bob = env.connect(identified ? { id: 'bob' } : {});
+		const bob = env.connect({ id: 'bob' });
 		expect(await bob.call('work/run', 'paid')).toBe(1);
 		let other;
 		for (let i = 0; i < GLOBAL - 1; i++) {
-			if (i % 99 === 0) other = env.connect(identified ? { id: 'other' + i } : {});
+			if (i % 99 === 0) other = env.connect({ id: 'other' + i });
 			await other.call('work/run', 'other' + i);
 		}
 		await expect(bob.call('work/run', 'fresh')).rejects.toMatchObject(capacityError);
 		expect(await bob.call('work/run', 'paid')).toBe(1);
 		expect(effects.get('paid')).toBe(1);
 		expect(effects.has('fresh')).toBe(false);
+	});
+
+	it('keeps the last tenth available to signed-in callers across guest sessions', async () => {
+		env = createTestEnv();
+		await fill(enveloped(live.idempotent({}, async () => true)), 8982);
+		const effects = [];
+		env.register('work', { run: live.idempotent({ keyFrom: (ctx, key) => key }, async (ctx, key) => {
+			effects.push(key);
+			return key;
+		}) });
+		for (let i = 0; i < 9; i++) {
+			const guest = env.connect({});
+			await guest.call('work/run', 'a' + i);
+			await guest.call('work/run', 'b' + i);
+			guest.disconnect();
+		}
+		const guest = env.connect({});
+		await expect(guest.call('work/run', 'fresh')).rejects.toMatchObject(capacityError);
+		await expect(guest.call('work/run', 'a0')).resolves.toBe('a0');
+		expect(effects).toHaveLength(18);
+		await expect(env.connect({ id: 'alice' }).call('work/run', 'invoice')).resolves.toBe('invoice');
+		await expect(env.connect({ id: 'bob' }).call('work/run', 'order')).resolves.toBe('order');
+		expect(effects.slice(18)).toEqual(['invoice', 'order']);
+	});
+
+	it('counts running guest calls at the global reserve across tenants and releases aborts', async () => {
+		_setTenantResolver(user => user.tenant);
+		const gate = deferred(); gates.push(gate);
+		const run = enveloped(live.idempotent({}, async (ctx, key) => {
+			if (key === 'pending') { await gate.promise; throw Error('cancelled'); }
+			return key;
+		}));
+		for (let i = 0; i < 9; i++) await fill(run, 900, { tenantId: 'group' + i });
+		await fill(run, 899, { tenantId: 'acme' });
+		const pending = run({ tenantId: 'other', ws: {} }, 'pending').catch(error => error);
+		await nextTurn();
+		const guest = { tenantId: 'third', ws: {} };
+		await expect(run(guest, 'next')).rejects.toMatchObject(capacityError);
+		gate.resolve();
+		expect((await pending).message).toBe('cancelled');
+		await expect(run(guest, 'next')).resolves.toBe('next');
+		await expect(run({ tenantId: 'third', user: { id: 'member' } }, 'signed')).resolves.toBe('signed');
+	});
+
+	it('reserves the last hundred tenant slots for identities holding fewer than ten', async () => {
+		_setTenantResolver(user => user.tenant);
+		const { effects, run } = counted();
+		const tenantId = 'acme';
+		const caller = { tenantId, user: { id: 'member' } };
+		await fill(run, 890, { tenantId });
+		for (let i = 0; i < 10; i++) await run(caller, 'item' + i);
+		await expect(run(caller, 'next')).rejects.toMatchObject(capacityError);
+		await expect(run(caller, 'item0')).resolves.toBe(1);
+		expect(effects.has('acme:member:next')).toBe(false);
+		await expect(run({ tenantId, ws: {} }, 'guest')).rejects.toMatchObject(capacityError);
+		await expect(run({ tenantId, user: { id: 'filler0' } }, 'tenth')).resolves.toBe(1);
+		await expect(run({ tenantId, user: { id: 'filler0' } }, 'eleventh')).rejects.toMatchObject(capacityError);
+		await expect(run({ tenantId: 'other', ws: {} }, 'guest')).resolves.toBe(1);
 	});
 
 	it('refuses a new key and keeps a cached result when the tenant is full', async () => {
@@ -377,11 +435,12 @@ describe('idempotency capacity preserves accepted effects', () => {
 		_setTenantResolver(user => user.tenant ?? null);
 		const run = live.idempotent({ keyFrom: (ctx, key) => key }, async (ctx, key) => key);
 		let anonymous;
-		for (let i = 0; i < TENANT; i++) {
+		for (let i = 0; i < TENANT - 100; i++) {
 			if (i % 9 === 0) anonymous = { user: null, ws: {} };
 			await run(anonymous, String(i));
 		}
 		await expect(run({ user: null, ws: {} }, 'overflow')).rejects.toMatchObject(capacityError);
+		await expect(run({ user: { id: 'member' } }, 'unscoped')).resolves.toBe('unscoped');
 		await expect(run({ user: { id: 'member' }, tenantId: 'paid' }, 'first')).resolves.toBe('first');
 	});
 
@@ -522,13 +581,13 @@ describe('idempotency capacity for alarms', () => {
 		expect(effects.get('acme')).toBe(1);
 	});
 
-	it('runs an alarm while anonymous connections fill the store without tenants', async () => {
+	it('runs an alarm while guest connections use all non-reserved slots without tenants', async () => {
 		_resetTenantResolver();
 		const effects = new Map();
 		const store = closingRoom(effects);
 		let ws;
-		for (let i = 0; i < GLOBAL; i++) {
-			if (i % 99 === 0) ws = {};
+		for (let i = 0; i < 9000; i++) {
+			if (i % 1000 === 0) ws = {};
 			await fillWith({ user: null, ws }, 'f' + i);
 		}
 		await expect(fillWith({ user: null, ws: {} }, 'x')).rejects.toMatchObject(capacityError);

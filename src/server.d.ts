@@ -2516,7 +2516,9 @@ export namespace live {
 	 * bucket. Inside that share each identity (each connection, for anonymous
 	 * callers) may hold a tenth of it: 100 per identity in a tenant, 1,000 without
 	 * tenants. The last tenth of each level admits only holders below a hundredth
-	 * of it. A caller holding its whole identity share replaces its own oldest
+	 * of it. New guest slots cannot use this reserve. They can be refused at
+	 * 9,000 slots overall or 900 within a tenant. Cached results remain readable.
+	 * A caller holding its whole identity share replaces its own oldest
 	 * result for a client envelope key, so a retry of that key runs again; a
 	 * `keyFrom` key may be shared by design and is never replaced. At every other
 	 * limit (the store, the tenant, a reserve), or with nothing of its own to give

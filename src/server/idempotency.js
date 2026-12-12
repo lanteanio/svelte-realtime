@@ -103,6 +103,8 @@ let _defaultIdempotencyStore = null;
  * anonymous caller, or one bucket for server-side calls with neither). A tenant
  * may hold a tenth of the store and a principal a tenth of its tenant's share,
  * and the last tenth of each level is kept for holders below a hundredth of it.
+ * Anonymous connections share the space before both reserves. A reconnect
+ * keeps access to existing results but cannot claim a new reserved slot.
  * Cron jobs and alarms are charged to pools of their own beside the store, so
  * callers cannot crowd them out. The alarm pool is divided between tenants the
  * same way, since rooms (and so alarms) follow visitor activity.
@@ -188,7 +190,7 @@ function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 
 	// Admission pressure: 0 admits, _OWN_SHARE means the principal holds its whole
 	// share, _SHARED_LIMIT means a store, tenant or reserve limit applies.
-	function _pressure(tenant, pkey, pool) {
+	function _pressure(tenant, pkey, pool, principal) {
 		// Without a tenant resolver there is no tenant boundary to divide the
 		// store by, so an app that never configures one keeps all of it. With a
 		// resolver, callers it leaves unscoped stay one capped bucket so they
@@ -209,12 +211,14 @@ function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 		const share = whole ? maxEntries : tenantLimit;
 		if (held >= Math.max(1, Math.floor(share / 10))) return _OWN_SHARE;
 		const used = results.size + inflight.size - pools.cron.count - pools.alarm.count;
-		if (used >= maxEntries) return _SHARED_LIMIT;
+		// A connection can replace one of its own results above without
+		// growing the store. A new guest slot must stay out of both reserves.
+		if (used >= maxEntries || (used >= maxEntries - reserve && principal[0] === 'c')) return _SHARED_LIMIT;
 		const count = tenantCounts.get(tenant) || 0;
 		const inReserve = used >= maxEntries - reserve && count >= reserveLimit;
 		if (whole ? inReserve && tenantCounts.size > (count > 0 ? 1 : 0) : count >= tenantLimit || inReserve) return _SHARED_LIMIT;
 		// The same reserve one level down: principals inside the tenant's share.
-		if (count >= share - Math.floor(share / 10) && held >= Math.max(1, Math.floor(share / 100))) return _SHARED_LIMIT;
+		if (count >= share - Math.floor(share / 10) && (principal[0] === 'c' || held >= Math.max(1, Math.floor(share / 100)))) return _SHARED_LIMIT;
 		return 0;
 	}
 
@@ -285,13 +289,13 @@ function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 		if (results.has(key)) { results.delete(key); _indexDrop(key); _releaseCapacity(key); }
 		// A validated tenant id has no NUL, so the first NUL ends it.
 		const pkey = (tenant ?? '') + '\0' + principal;
-		if (_pressure(tenant, pkey, pool)) {
+		if (_pressure(tenant, pkey, pool, principal)) {
 			const now = runtimeNow();
 			// Reclaim expired results on pressure, even before the periodic sweep.
 			// A full cache of live results rejects between expiries without walking
 			// it: a refusal reads at most one key per distinct TTL of the caller.
 			if (now >= nextExpiry) _sweepResults(now);
-			const pressure = _pressure(tenant, pkey, pool);
+			const pressure = _pressure(tenant, pkey, pool, principal);
 			if (pressure) {
 				// A caller at its own share swaps its own oldest result for the new
 				// key, which leaves every level exactly as full as before. Any other
@@ -773,6 +777,7 @@ function _assertConfigShape(helperName, cfg, allowed, hints) {
  * The default in-process store holds up to 10,000 running keys and cached
  * results, divided between tenants and, inside a tenant, between identities
  * (anonymous callers per connection), with separate pools for cron and alarms.
+ * New guest slots cannot use the last tenth of the store or a tenant's share.
  * A caller holding its whole identity share replaces its own oldest result for
  * a client envelope key; a `keyFrom` key may be shared and is never replaced.
  * At any other limit, or with nothing of its own to give up, a new key gets
