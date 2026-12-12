@@ -796,6 +796,64 @@ it('contains a failed asynchronous lease release while reclaiming the closed top
 	expect(_smoothTopics.has(topic)).toBe(false);
 });
 
+it('drops both cell indexes on handoff and places remote rejoins from the new snapshot', async () => {
+	const wire = '__smooth:' + topic;
+	const remote = x => [{ key: 'remote', state: { x, y: 1 } }];
+	grant = { epoch: '1', leaseMs: 10000 };
+	platform.smooth.readSnapshot.mockResolvedValueOnce(remote(513)).mockResolvedValueOnce(remote(1025));
+	declare({ snapshot: true, interest: { cells: true, radius: 100, cell: 256, position: state => state } });
+	expect((await rpc('sync')).ok).toBe(true);
+	handlers.onSync(wire, 'remote', 'edge', 'join');
+	fire(); await settle();
+	const rec = _smoothTopics.get(topic);
+	const { cells } = rec;
+	expect(cells.currentCells.get('remote')).toBe('2,0');
+	expect(cells.entityCell.get('remote')).toBe('2,0');
+	handlers.onCommand(wire, 'remote', 'edge', [{ id: 1, cmd: { dx: -512 } }]);
+	fire(); await settle();
+	expect((await rpc('sync')).data.states.map(e => e.key)).toEqual(['player', 'remote']);
+	handlers.onLeave(wire, 'remote', 'edge');
+	expect(cells.currentCells.entries.has('remote')).toBe(false);
+	expect(cells.entityCell.has('remote')).toBe(false);
+	handlers.onSync(wire, 'remote', 'edge', 'rejoin');
+	fire(); await settle();
+	expect(cells.currentCells.get('remote')).toBe('0,0');
+	handlers.onBroadcast(wire, 'event', { type: 'handoff' }, undefined, 0, 'other', '2');
+	grant = { epoch: '3', leaseMs: 10000 };
+	expect((await rpc('sync')).ok).toBe(true);
+	expect(cells.currentCells.entries.has('remote')).toBe(false);
+	expect(cells.entityCell.has('remote')).toBe(false);
+	handlers.onSync(wire, 'remote', 'edge', 'new-owner');
+	fire(); await settle();
+	expect(cells.currentCells.get('remote')).toBe('4,0');
+	expect(cells.entityCell.get('remote')).toBe('4,0');
+	expect((await rpc('sync')).data.states.map(e => e.key)).toEqual(['player']);
+});
+
+it('borrows only a synchronous read-only drain and preserves retained relay data across ticks', async () => {
+	grant = { epoch: '1', leaseMs: 10000 };
+	declare();
+	await rpc('sync');
+	const wire = '__smooth:' + topic;
+	handlers.onSync(wire, 'remote', 'edge', 'join');
+	const rec = _smoothTopics.get(topic);
+	const read = rec.authority.drain.bind(rec.authority);
+	const drain = vi.spyOn(rec.authority, 'drain').mockImplementation(options => {
+		const view = read(options);
+		// Enforce the borrowed contract even on adapters that return fresh arrays.
+		return Object.freeze({ ...view, updates: Object.freeze([...view.updates]), acks: Object.freeze([...view.acks]) });
+	});
+	fire(); await settle();
+	for (let id = 1; id <= 2; id++) {
+		handlers.onCommand(wire, 'remote', 'edge', [{ id, cmd: { dx: 2 } }]);
+		fire(); await settle();
+	}
+	expect(drain.mock.calls).toEqual([[{ reuse: true }], [{ reuse: true }], [{ reuse: true }]]);
+	expect(platform.smooth.relayAck.mock.calls.map(call => call[3].state.x)).toEqual([2, 4]);
+	const changes = platform.smooth.relayBroadcast.mock.calls.filter(call => call[1] === 'update' && call[2].key === 'remote');
+	expect(changes.map(call => call[2].data.x)).toEqual([0, 2, 4]);
+});
+
 it('stamps acknowledgements, snapshots, and releases with the current epoch', async () => {
 	grant = { epoch: '9007199254740993', leaseMs: 10000 }; declare({ snapshot: true }); await rpc('sync');
 	const wire = '__smooth:' + topic;

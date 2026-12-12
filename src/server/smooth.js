@@ -534,6 +534,8 @@ export function _purgeSmoothUser(tenantId, identity) {
 			if (c.centers.delete(identity)) count++;
 			if (c.lastPos.delete(identity)) count++;
 			if (!rec.authority || rec.authority.get(identity) === undefined) {
+				c.unplaced.delete(identity);
+				c.currentCells.delete(identity);
 				const removedCell = c.entityCell.delete(identity);
 				const removedEntry = c.entityEntry.delete(identity);
 				if (removedCell || removedEntry) count++;
@@ -824,7 +826,12 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					prefix: (rt.CELL_TOPIC_PREFIX || '__smoothcell:') + name + '#',
 					allTopic: (rt.CELL_TOPIC_PREFIX || '__smoothcell:') + name + '#all',
 					intern: new Map(),
-					entityCell: new Map(),
+					// Joins need simulation positions, while hit tests use the last
+					// published positions, potentially several ticks behind.
+					currentCells: new CellMembers(),
+					unplaced: new Set(),
+					previewTick: null,
+					entityCell: cfg.hitTest ? new CellMembers() : new Map(),
 					entityEntry: new Map(),
 					subs: new Map(),
 					bounds: new Map(),
@@ -1264,6 +1271,7 @@ const SMOOTH_TICKS_PER_CALLBACK = 8;
 /** Minimum duration of an achieved-rate sample. */
 const SMOOTH_RATE_SAMPLE_MS = 1000;
 const SMOOTH_METRIC_LABELS = Object.freeze({});
+const BORROW_DRAIN = Object.freeze({ reuse: true });
 
 function _observeSmoothTick(rec, startedAt, lagMs) {
 	const late = lagMs >= rec.tickMs;
@@ -1379,6 +1387,7 @@ function _smoothEnsureJoined(rec, key, ws, initial) {
 	const created = rec.authority.get(key) === undefined;
 	const ensured = rec.authority.ensure(key, ws, initial);
 	if (created) {
+		if (rec.cells) _trackCellEntity(rec.cells, key);
 		rec.pendingJoins.add(key);
 		_armSmoothTick(rec);
 	}
@@ -1389,6 +1398,158 @@ function _smoothEnsureJoined(rec, key, ws, initial) {
 // Reached only when a topic opted into `interest: { cells: true }`. On every
 // other path `rec.cells` is null and none of this runs, so the per-client
 // interest path and the OFF path stay byte-identical.
+
+/** @typedef {{ key: string, cell: string | undefined, order: number }} CellMembership */
+
+/** Reverse membership. Keep insertion order even across cell changes:
+ * it determines both roster order and the winner of a hit-test tie. */
+class CellMembers {
+	entries = new Map();
+	buckets = new Map();
+	nextOrder = 0;
+
+	/** @param {string} key */
+	get(key) {
+		return this.entries.get(key)?.cell;
+	}
+
+	/** @param {string} key @param {string | undefined} cell */
+	set(key, cell) {
+		let entry = this.entries.get(key);
+		if (entry) {
+			if (entry.cell === cell) return;
+			this.unlink(entry);
+			entry.cell = cell;
+		} else {
+			entry = { key, cell, order: this.nextOrder++ };
+			this.entries.set(key, entry);
+		}
+		// Unplaced entities have an insertion order before their first tick.
+		if (cell === undefined) return;
+		let bucket = this.buckets.get(cell);
+		if (!bucket) this.buckets.set(cell, bucket = new Set());
+		bucket.add(entry);
+	}
+
+	/** @param {CellMembership} entry */
+	unlink(entry) {
+		if (entry.cell === undefined) return;
+		const bucket = this.buckets.get(entry.cell);
+		bucket.delete(entry);
+		if (!bucket.size) this.buckets.delete(entry.cell);
+	}
+
+	/** @param {string} key */
+	delete(key) {
+		const entry = this.entries.get(key);
+		if (!entry) return false;
+		this.unlink(entry);
+		return this.entries.delete(key);
+	}
+
+	clear() {
+		this.entries.clear();
+		this.buckets.clear();
+		this.nextOrder = 0;
+	}
+
+	/** @param {CellMembership[]} found @param {string} cell */
+	collect(found, cell) {
+		const bucket = this.buckets.get(cell);
+		if (bucket) for (const entry of bucket) found.push(entry);
+	}
+
+	/** @param {CellMembership[]} found @returns {string[]} */
+	ordered(found) {
+		found.sort((a, b) => a.order - b.order);
+		return found.map(entry => entry.key);
+	}
+
+	/** @param {Map<string, unknown>} subs */
+	keysIn(subs) {
+		/** @type {CellMembership[]} */
+		const found = [];
+		for (const key of subs.keys()) this.collect(found, key);
+		return this.ordered(found);
+	}
+
+	/** @param {any} cells @param {{x:number,y:number,width:number,height:number} | null} range @param {string} [own] */
+	keysInRange(cells, range, own) {
+		if (range === null) {
+			const found = [];
+			// Outside the grid a shot may target any positioned entity.
+			for (const entry of this.entries.values()) if (entry.cell !== 'all') found.push(entry.key);
+			return found;
+		}
+		/** @type {CellMembership[]} */
+		const found = [];
+		for (let dx = 0; dx < range.width; dx++) {
+			for (let dy = 0; dy < range.height; dy++) {
+				this.collect(found, _internCell(cells, range.x + dx, range.y + dy).key);
+			}
+		}
+		if (own !== undefined) {
+			this.collect(found, 'all');
+			const entry = this.entries.get(own);
+			if (entry && !found.includes(entry)) found.push(entry);
+		}
+		return this.ordered(found);
+	}
+}
+
+/** @param {any} cells @param {string} key */
+function _trackCellEntity(cells, key) {
+	cells.currentCells.set(key, undefined);
+	cells.unplaced.add(key);
+}
+
+/** @param {any} cells */
+function _clearCellEntities(cells) {
+	cells.currentCells.clear();
+	cells.unplaced.clear();
+	cells.previewTick = null;
+	cells.entityCell.clear();
+	cells.entityEntry.clear();
+}
+
+/** Resolve only changes that have not yet reached a broadcast.
+ * @param {any} rec @param {string} identity @param {any} initial */
+function _localCellSnapshot(rec, identity, initial) {
+	const { cells, authority } = rec;
+	const own = authority.get(identity);
+	const override = cells.centers.get(identity);
+	const center = (cells.ownFirst || !override ? _smoothCellPosition(rec, own ? own.state : initial) : null) ?? override;
+	const range = { x: 0, y: 0, width: 0, height: 0 };
+	let out;
+	if (!center || !cellRange(center.x, center.y, cells.radius, cells.size, MAX_CELL_BLOCK, range)) {
+		out = authority.catalog();
+	} else {
+		// Coalesced changes already live in pendingWire. Only a join between
+		// broadcasts needs to resolve these positions ahead of publication.
+		if (rec.pendingWire.size && cells.previewTick !== rec.tickNo) {
+			for (const key of rec.pendingWire.keys()) cells.unplaced.add(key);
+			cells.previewTick = rec.tickNo;
+		}
+		for (const key of cells.unplaced) {
+			const entity = authority.get(key);
+			if (!entity) continue;
+			const state = entity.state;
+			const p = _smoothCellPosition(rec, state);
+			// A user callback may close, move or replace this entity.
+			if (authority !== rec.authority || authority.get(key) !== entity || !Object.is(entity.state, state)) continue;
+			const entry = p && _cellEntryAt(cells, p.x, p.y);
+			cells.currentCells.set(key, entry ? entry.key : 'all');
+			cells.unplaced.delete(key);
+		}
+		out = [];
+		for (const key of cells.currentCells.keysInRange(cells, range, identity)) {
+			const entity = authority.get(key);
+			if (entity) out.push({ key, state: entity.state });
+		}
+	}
+	if (own === undefined) out.push({ key: identity, state: initial });
+	return out;
+}
 
 /**
  * Keep a bounded, direct-mapped cache per topic. Replacing a slot avoids a
@@ -1700,6 +1861,13 @@ function _smoothCellUpdate(rec, key, state, t, packCache = null) {
 	const cellKey = entry !== null ? entry.key : 'all';
 	const topic = entry !== null ? entry.topic : cells.allTopic;
 	const prev = cells.entityCell.get(key);
+	// A join may have previewed a move that was reversed before broadcast.
+	if (prev !== cellKey || cells.previewTick !== null) {
+		// The position callback can synchronously close a socket.
+		if (!cells.currentCells.entries.has(key)) return null;
+		cells.currentCells.set(key, cellKey);
+		if (cells.unplaced.size) cells.unplaced.delete(key);
+	}
 	if (prev !== undefined && prev !== cellKey) {
 		const prevEntry = cells.entityEntry.get(key);
 		const prevTopic = prevEntry ? prevEntry.topic : cells.allTopic;
@@ -1718,6 +1886,10 @@ function _smoothCellUpdate(rec, key, state, t, packCache = null) {
 /** Publish an entity removal to its last-known cell and forget it. */
 function _smoothCellRemove(rec, key) {
 	const cells = rec.cells;
+	rec.pendingWire.delete(key);
+	rec.pendingJoins.delete(key);
+	cells.unplaced.delete(key);
+	cells.currentCells.delete(key);
 	const prev = cells.entityCell.get(key);
 	if (prev !== undefined) {
 		const prevEntry = cells.entityEntry.get(key);
@@ -2097,6 +2269,7 @@ function _smoothJoinSnapshot(rec, identity, catalog) {
  * serialization while returning fresh state on reconnect.
  */
 function _smoothSyncRoster(rec, identity, initial) {
+	if (rec.cells) return _smoothWireStates(rec, identity, _localCellSnapshot(rec, identity, initial));
 	// Pack before ensure transfers ownership and clears another socket's
 	// queued commands. A failed own entry must leave the current owner intact.
 	const catalog = rec.authority.catalog();
@@ -2572,7 +2745,7 @@ function _smoothAcquire(rec, cluster) {
 						queueCap: rec.cfg.queueCap, maxCommandsPerTick: rec.cfg.maxCommandsPerTick });
 					rec.surrogates.clear();
 					if (rec.lagComp !== null) rec.lagComp.reset();
-					if (rec.cells) { rec.cells.entityCell.clear(); rec.cells.entityEntry.clear(); }
+					if (rec.cells) _clearCellEntities(rec.cells);
 					if (rec.cfg.onTick) rec.world = _smoothWorld(rec);
 				}
 				_smoothClearSnapshotState(rec);
@@ -2654,7 +2827,11 @@ function _smoothTick(rec, startedAt) {
 	rec.applySeen.hasCommand = false;
 	let drained;
 	try {
-		drained = rec.authority.drain();
+		// Only the world hook edits updates and acknowledgements in place.
+		// Otherwise borrow the adapter's read-only view for this tick.
+		drained = rec.world === null
+			? rec.authority.drain(BORROW_DRAIN)
+			: rec.authority.drain();
 	} catch (err) {
 		_smoothTickFailed(rec, cluster, epoch, err);
 		return true;
@@ -2671,7 +2848,8 @@ function _smoothTick(rec, startedAt) {
  * @param {{ updates: any[], acks: any[], events?: any[], idle: boolean }} drained
  */
 function _smoothPublishTick(rec, cluster, epoch, drained) {
-	const { updates, acks, events = [], idle } = drained;
+	const { acks, events = [], idle } = drained;
+	let updates = drained.updates;
 	if (cluster && !_smoothOwnerValid(rec, epoch)) return;
 	const t = wallEpoch();
 	let packCache = null;
@@ -2694,6 +2872,8 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				// The sync snapshot is the joiner's own copy, so use the same echo
 				// suppression as acknowledged commands. Read the current authority:
 				// a departed joiner must not return, and a moved one must not rewind.
+				// Copy a borrowed array only when appending an announcement.
+				if (rec.world === null && updates === drained.updates) updates = updates.slice();
 				updates.push({ key, state: entity.state, ws: entity.ws, commanded: true });
 			}
 			rec.pendingJoins.clear();
@@ -2757,6 +2937,7 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				(broadcastUpdates ??= []).push({ key: u.key, state: u.state, excludeWs: rec.noEcho && u.commanded ? u.ws : undefined });
 			}
 		}
+		if (rec.cells && wireUpdates.length) rec.cells.previewTick = null;
 		if (broadcastUpdates !== null) _smoothPublishUpdates(rec, broadcastUpdates, packCache);
 		if (relevancy) {
 			const moved = new Map();
@@ -3363,8 +3544,7 @@ function _smoothForget(rec) {
 	rec.joiningSockets = null;
 	if (rec.interest) rec.interest.reset();
 	if (rec.cells) {
-		rec.cells.entityCell.clear();
-		rec.cells.entityEntry.clear();
+		_clearCellEntities(rec.cells);
 		rec.cells.intern.clear();
 		rec.cells.wsIdentity = new WeakMap();
 		rec.cells.wsKey = new WeakMap();
@@ -3997,11 +4177,7 @@ function _smoothAoi(rec) {
 			candidatesFor(identity) {
 				const subs = cells.subs.get(identity);
 				if (subs === undefined) return undefined;
-				const out = [];
-				for (const [key, cellKey] of cells.entityCell) {
-					if (subs.has(cellKey)) out.push(key);
-				}
-				return out;
+				return cells.entityCell.keysIn(subs);
 			},
 			broadphase(x, y) {
 				// 'all' is never a block key, so always-visible entities stay out of
@@ -4010,16 +4186,7 @@ function _smoothAoi(rec) {
 				// Twice the view radius needs at most four times its cell work.
 				const wantRange = cells.wantRange;
 				const bounded = cellRange(x, y, cells.radius + cells.radius, cells.size, 4 * MAX_CELL_BLOCK, wantRange);
-				const bx0 = wantRange.x, by0 = wantRange.y;
-				const bx1 = bx0 + wantRange.width - 1, by1 = by0 + wantRange.height - 1;
-				const out = [];
-				for (const [key, entry] of cells.entityEntry) {
-					if (entry === null) continue;
-					if (!bounded || (entry.cx >= bx0 && entry.cx <= bx1 && entry.cy >= by0 && entry.cy <= by1)) {
-						out.push(key);
-					}
-				}
-				return out;
+				return cells.entityCell.keysInRange(cells, bounded ? wantRange : null);
 			},
 			interpDelayMs(identity, seedMs, now) {
 				// The cell fan-out has no per-subscriber send walk to measure, and it
@@ -4070,6 +4237,30 @@ function _smoothWorld(rec) {
 	const sentinel = { __smoothServer: true };
 	let updates = null;
 	let acks = null;
+	/** @type {Map<string, number> | null} */
+	let updateIndex = null;
+	/** @type {Map<string, number> | null} */
+	let ackIndex = null;
+	let removedUpdate = false;
+	// A drain has at most one update and one ack per key. Tiny drains are
+	// cheaper to scan. Build each larger index only when the hook mutates it.
+	/** @param {{key: string}[]} entries @param {string} key @param {boolean} isAck */
+	function indexOfKey(entries, key, isAck) {
+		if (entries.length === 0) return -1;
+		if (entries.length === 1) return entries[0].key === key ? 0 : -1;
+		let index = isAck ? ackIndex : updateIndex;
+		if (index === null) {
+			if (entries.length <= 8) {
+				for (let i = 0; i < entries.length; i++) if (entries[i].key === key) return i;
+				return -1;
+			}
+			index = new Map();
+			for (let i = 0; i < entries.length; i++) index.set(entries[i].key, i);
+			if (isAck) ackIndex = index;
+			else updateIndex = index;
+		}
+		return index.get(key) ?? -1;
+	}
 	let dirty = false;
 	let armed = false;
 	// Merge one changed entity into THIS tick's updates: overwrite the drain's
@@ -4078,21 +4269,15 @@ function _smoothWorld(rec) {
 	// polarity onMissing/inject delivery holds). A pending ack for the entity is
 	// updated to the final state so the owner reconciles in one step.
 	function report(key, state, ws) {
-		let found = false;
-		for (let i = 0; i < updates.length; i++) {
-			if (updates[i].key === key) {
-				updates[i] = { key, state, ws: updates[i].ws, commanded: false };
-				found = true;
-				break;
-			}
+		const update = indexOfKey(updates, key, false);
+		if (update >= 0) {
+			updates[update] = { key, state, ws: updates[update].ws, commanded: false };
+		} else {
+			updateIndex?.set(key, updates.length);
+			updates.push({ key, state, ws, commanded: false });
 		}
-		if (!found) updates.push({ key, state, ws, commanded: false });
-		for (let i = 0; i < acks.length; i++) {
-			if (acks[i].key === key) {
-				acks[i].state = state;
-				break;
-			}
-		}
+		const ack = indexOfKey(acks, key, true);
+		if (ack >= 0) acks[ack].state = state;
 		dirty = true;
 	}
 	const world = {
@@ -4164,6 +4349,7 @@ function _smoothWorld(rec) {
 			}
 			const state = initialState !== undefined ? initialState : _smoothSeed(rec, key);
 			rec.authority.ensure(key, sentinel, state, { active: true });
+			if (rec.cells) _trackCellEntity(rec.cells, key);
 			report(key, state, sentinel);
 			return state;
 		},
@@ -4176,10 +4362,13 @@ function _smoothWorld(rec) {
 			const existing = rec.authority.get(key);
 			if (existing === undefined) return false;
 			if (rec.cells && rec.cells.recordRemoved) _smoothRecordRemovedCell(rec, key, existing.state);
-			for (let i = 0; i < updates.length; i++) {
-				if (updates[i].key === key) {
-					updates.splice(i, 1);
-					break;
+			const index = indexOfKey(updates, key, false);
+			if (index >= 0) {
+				if (updateIndex === null) updates.splice(index, 1);
+				else {
+					updateIndex.delete(key);
+					updates[index] = null;
+					removedUpdate = true;
 				}
 			}
 			rec.authority.remove(key);
@@ -4225,6 +4414,16 @@ function _smoothWorld(rec) {
 				}
 			}
 			const result = { dirty, rearm: dirty || armed || more };
+			if (removedUpdate) {
+				// Compact once so survivors keep their wire order and a rejoin
+				// of a removed key stays at the end of the tick's updates.
+				let write = 0;
+				for (const entry of updates) if (entry !== null) updates[write++] = entry;
+				updates.length = write;
+				removedUpdate = false;
+			}
+			updateIndex = null;
+			ackIndex = null;
 			updates = null;
 			acks = null;
 			return result;

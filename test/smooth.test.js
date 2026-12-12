@@ -2666,6 +2666,46 @@ describe('live.smooth onTick (the server world hook)', () => {
 		expect(acks[0].data.state).toEqual({ x: 50, y: 0 }); // the ack carries the FINAL state
 	});
 
+	it('matches large ack arrays by key independently of update order after a hook throws', async () => {
+		const { name } = declareWorld();
+		const platform = wirePlatform();
+		const sockets = Array.from({ length: 16 }, (_, i) => mockWs({ id: 'key' + i }));
+		const updates = sockets.map((ws, i) => ({ key: 'key' + i, ws, state: { x: 0, y: 0 }, commanded: true }));
+		for (const ws of sockets) await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		const acks = updates.map(({ key, ws, state }, i) => ({ key, ws, id: i + 1, state })).reverse();
+		tickFn = world => {
+			world.remove('key2');
+			for (let i = 3; i < sockets.length; i++) world.set('key' + i, { x: i, y: 1 });
+			throw Error('after world changes');
+		};
+		await runTick(platform, sockets[0], name, { updates, acks, events: [], idle: true });
+		const frames = platform.wirePublished.filter(entry => entry.event === 'update');
+		expect(frames.map(entry => entry.data.key)).toEqual(sockets.flatMap((_, i) => i === 2 ? [] : ['key' + i]));
+		const sent = platform.wireSent.filter(entry => entry.event === 'ack');
+		expect(sent.map(entry => entry.data.state.x)).toEqual([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 0, 0, 0]);
+	});
+
+	it('keeps tick updates ordered when the hook removes, replaces and re-adds entities', async () => {
+		const { name } = declareWorld();
+		const platform = wirePlatform();
+		const ws = mockWs({ id: 'u1' });
+		await call(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		const keys = Array.from({ length: 20 }, (_, i) => 'npc:' + i);
+		tickFn = world => { for (const key of keys) world.ensure(key, { x: 0, y: 0 }); };
+		await runTick(platform, ws, name);
+		platform.wirePublished.length = 0;
+		tickFn = world => {
+			for (const key of keys) world.set(key, { x: 1, y: 0 });
+			for (const key of keys.slice(0, 10)) world.remove(key);
+			world.ensure(keys[0], { x: 2, y: 0 });
+			world.set(keys[0], { x: 3, y: 0 });
+		};
+		await runTick(platform, ws, name);
+		const updates = platform.wirePublished.filter(entry => entry.event === 'update');
+		expect(updates.map(entry => entry.data.key)).toEqual([...keys.slice(10), keys[0]]);
+		expect(updates.at(-1).data.data.x).toBe(3);
+	});
+
 	it('world.ensure spawns an active server entity, broadcasts it, and is a read for existing keys', async () => {
 		const { name } = declareWorld();
 		const platform = wirePlatform();
@@ -4229,6 +4269,94 @@ describe('live.smooth lag-compensated shoot with cell-topic interest (cells mode
 		rt.calls.inject.length = 0;
 		await call(ws1, platform, p.shoot, ['r1', { cmd: { aim: 0 }, rt: Date.now() }]);
 		expect(rt.calls.inject).toEqual([]);
+	});
+
+	it('scopes a join before the first broadcast without reading the whole authority catalog', async () => {
+		const states = { alpha: { x: 30, y: 1 }, always: {}, beta: { x: -30, y: 1 }, viewer: { x: 0, y: 0 } };
+		const position = vi.fn(s => s);
+		const { name } = declareShape({
+			tickMs: 1000, initial: key => states[key] ?? { x: 50000, y: 0 },
+			interest: { cells: true, radius: 100, cell: 256, position }
+		});
+		const sync = paths(name).sync;
+		const platform = wirePlatform();
+		for (const key of ['alpha', 'always', 'beta', ...Array.from({ length: 30 }, (_, i) => 'far' + i)]) {
+			await call(mockWs({ id: key }), platform, sync, ['r1']);
+		}
+		const catalog = vi.spyOn(_smoothTopics.get('shape:r1').authority, 'catalog');
+		position.mockClear();
+		const reply = await call(mockWs({ id: 'viewer' }), platform, sync, ['r1']);
+		expect(reply.data.states.map(e => e.key)).toEqual(['alpha', 'always', 'beta', 'viewer']);
+		expect(catalog).not.toHaveBeenCalled();
+		expect(position.mock.calls.length).toBeLessThan(5);
+	});
+
+	it('reads the current cell for a join between broadcast ticks and drops a departed mover', async () => {
+		const { name } = declareShape({
+			tickMs: 20, broadcastHz: 1, initial: key => ({ x: key === 'mover' ? 10000 : 0, y: 0 }),
+			interest: { cells: true, radius: 100, cell: 256, position: state => state }
+		});
+		const p = paths(name);
+		const platform = wirePlatform();
+		const mover = mockWs({ id: 'mover' });
+		await call(mover, platform, p.sync, ['r1']);
+		await vi.advanceTimersByTimeAsync(25);
+		await moveTick(platform, mover, p.cmd, 'mover', { x: 8, y: 0 });
+		const viewer = mockWs({ id: 'viewer' });
+		const scoped = await call(viewer, platform, p.sync, ['r1']);
+		expect(scoped.data.states).toEqual([{ key: 'mover', state: { x: 8, y: 0 } }, { key: 'viewer', state: { x: 0, y: 0 } }]);
+		expect(_smoothTopics.get('shape:r1').cells.entityCell.get('mover')).toBe('39,0');
+		close(mover, { platform });
+		const { cells } = _smoothTopics.get('shape:r1');
+		expect(cells.currentCells.entries.has('mover')).toBe(false);
+		expect(cells.currentCells.buckets.has('39,0')).toBe(false);
+		expect(cells.currentCells.buckets.has('0,0')).toBe(false);
+		expect(cells.unplaced.has('mover')).toBe(false);
+		const after = await call(viewer, platform, p.sync, ['r1']);
+		expect(after.data.states.map(e => e.key)).toEqual(['viewer']);
+	});
+
+	it('preserves hit tie order across bucket moves and clears empty buckets on close', async () => {
+		const { name } = cellHitShape();
+		const p = paths(name);
+		const platform = wirePlatform();
+		const sockets = ['one', 'two', 'viewer'].map(id => mockWs({ id }));
+		for (const ws of sockets) await call(ws, platform, p.sync, ['r1']);
+		await vi.advanceTimersByTimeAsync(20);
+		const rec = _smoothTopics.get('shape:r1');
+		await moveTick(platform, sockets[0], p.cmd, 'one', { x: 8000, y: 0 });
+		expect(rec.aoi.candidatesFor('viewer')).toEqual(['two', 'viewer']);
+		expect(rec.aoi.broadphase(8000, 0)).toEqual(['one']);
+		await moveTick(platform, sockets[0], p.cmd, 'one', { x: 1, y: 0 });
+		expect(rec.aoi.candidatesFor('viewer')).toEqual(['one', 'two', 'viewer']);
+		expect(rec.aoi.broadphase(0, 0)).toEqual(['one', 'two', 'viewer']);
+		expect(rec.cells.entityCell.buckets.has('31,0')).toBe(false);
+		close(sockets[0], { platform });
+		expect(rec.aoi.broadphase(0, 0)).toEqual(['two', 'viewer']);
+		const rejoined = await call(mockWs({ id: 'one' }), platform, p.sync, ['r1']);
+		expect(rejoined.data.states.map(e => e.key)).toEqual(['two', 'viewer', 'one']);
+	});
+
+	it('resolves skipped moves on demand and corrects a preview when a move is reversed before broadcast', async () => {
+		const position = vi.fn(state => state);
+		const { name } = declareShape({ tickMs: 20, broadcastHz: 10, initial: { x: 0, y: 0 },
+			interest: { cells: true, radius: 100, cell: 256, position } });
+		const p = paths(name);
+		const platform = wirePlatform();
+		const mover = mockWs({ id: 'mover' });
+		await call(mover, platform, p.sync, ['r1']);
+		await vi.advanceTimersByTimeAsync(20);
+		position.mockClear();
+		await moveTick(platform, mover, p.cmd, 'mover', { x: 8000, y: 0 });
+		expect(position).not.toHaveBeenCalled();
+		const viewer = mockWs({ id: 'viewer' });
+		const preview = await call(viewer, platform, p.sync, ['r1']);
+		expect(preview.data.states.map(e => e.key)).toEqual(['viewer']);
+		position.mockClear();
+		for (let i = 0; i < 3; i++) await moveTick(platform, mover, p.cmd, 'mover', { x: 1, y: 0 });
+		expect(position.mock.calls.filter(([state]) => state.x === 1)).toHaveLength(1);
+		const after = await call(viewer, platform, p.sync, ['r1']);
+		expect(after.data.states.map(e => e.key)).toEqual(['mover', 'viewer']);
 	});
 
 	it('the cells join snapshot always includes the joiner own entity, even under a far reported center', async () => {
