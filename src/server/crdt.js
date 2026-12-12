@@ -270,6 +270,40 @@ export const _crdtClosedWs = new WeakSet();
 /** Current declarations by replica key, snapshotted with HMR registration state. */
 export const _crdtCurrentConfigs = new Map();
 
+const CLUSTER_DOCUMENT_LIMIT = 'Clustered maxDocumentBytes requires admissionStore';
+
+/** @param {any} cfg */
+function _localAdmissionOnly(cfg) {
+	return (cfg.explicitDocumentLimit || cfg.validate) && !cfg.admissionStore;
+}
+
+/** @param {any} cfg @param {any} platform */
+function _assertClusterMount(cfg, platform) {
+	if (platform?.crdt && _localAdmissionOnly(cfg)) {
+		throw new LiveError('UNAVAILABLE', cfg.explicitDocumentLimit ? CLUSTER_DOCUMENT_LIMIT : 'Clustered document validation requires admissionStore');
+	}
+}
+
+/** The relay is shared across declarations. A coordinator registered by a
+ * different document must leave local-only replicas alone.
+ * @param {string} key @param {string} topic */
+function _clusterRecord(key, topic) {
+	const rec = _crdtDecls.get(key);
+	if (!rec?.authority?.has(topic) || _localAdmissionOnly(rec.current)) return;
+	const current = _crdtCurrentConfigs.get(key);
+	if (current && _localAdmissionOnly(current)) return;
+	return rec;
+}
+
+/** Check declarations already loaded at startup. Lazy declarations also check on sync.
+ * @param {any} platform */
+export function _assertCrdtAdmission(platform) {
+	if (!platform.crdt) return;
+	for (const cfg of _crdtCurrentConfigs.values()) {
+		if (cfg.explicitDocumentLimit && !cfg.admissionStore) throw new TypeError(CLUSTER_DOCUMENT_LIMIT);
+	}
+}
+
 /** @type {Map<string, { key: string, count: number }>} */
 const _crdtLoadingTopics = new Map();
 
@@ -524,18 +558,17 @@ function _ensureCrdtCluster(crdt) {
 	if (!crdt || typeof crdt.onMessage !== 'function' || _crdtClustersWired.has(crdt)) return;
 	_crdtClustersWired.add(crdt);
 	crdt.onMessage({
-		hasTopic: (declKey, topic) => _crdtDecls.get(declKey)?.authority?.has(topic) === true,
+		hasTopic: (declKey, topic) => !!_clusterRecord(declKey, topic),
 		onUpdate: (declKey, topic, bytes) => {
-			const rec = _crdtDecls.get(declKey);
-			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
+			const rec = _clusterRecord(declKey, topic);
+			if (!rec) return;
 			if (rec.current.admissionStore) return _requestCanonical(rec, topic);
-			if (rec.current.validate) return;
 			const out = rec.authority.applyUpdate(topic, bytes, { source: 'cluster' });
 			if (out) _publishUpdate(rec, topic, out, undefined);
 		},
 		onSyncRequest: (declKey, topic, sv, fromInstance) => {
-			const rec = _crdtDecls.get(declKey);
-			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
+			const rec = _clusterRecord(declKey, topic);
+			if (!rec) return;
 			const typed = sv instanceof Uint8Array;
 			const diff = rec.authority.diff(topic, typed || Array.isArray(sv) ? sv : null);
 			if (diff && diff.length > 0 && typeof crdt.sendSyncReply === 'function') {
@@ -543,12 +576,11 @@ function _ensureCrdtCluster(crdt) {
 			}
 		},
 		onSyncReply: (declKey, topic, bytes) => {
-			const rec = _crdtDecls.get(declKey);
-			if (!rec || !rec.authority || !rec.authority.has(topic)) return;
+			const rec = _clusterRecord(declKey, topic);
+			if (!rec) return;
 			// A reply answers the state vector sent at cold load, so it often
 			// repeats what relayed updates or an earlier reply already brought.
 			if (rec.current.admissionStore) return _requestCanonical(rec, topic);
-			if (rec.current.validate) return;
 			_mergeAndFanOut(rec, topic, bytes);
 		}
 	});
@@ -711,6 +743,9 @@ export function _crdtRegister(kind, config) {
 	const cfg = {
 		guard,
 		validate: config.validate,
+		explicitDocumentLimit: config.maxDocumentBytes !== undefined,
+		maxDocumentBytes,
+		maxUpdateBytes,
 		admissionStore: config.admissionStore,
 		persist: config.persist,
 		debounceWait: config.debounceWait,
@@ -785,6 +820,7 @@ export function _crdtRegister(kind, config) {
 						// that instance persists the converged state). Single
 						// instance (no platform.crdt): always write.
 						const crdt = rec.platform && rec.platform.crdt;
+						if (crdt && _localAdmissionOnly(rec.current)) return false;
 						const detailed = crdt && typeof crdt.acquirePersistDetailed === 'function';
 						if (crdt && (detailed || typeof crdt.acquirePersist === 'function')) {
 							let mayWrite;
@@ -868,7 +904,7 @@ export function _crdtRegister(kind, config) {
 			// were captured at authority creation and keep their old values
 			// until restart - documented, and far cheaper than migrating
 			// live replicas.
-			if ((rec.current.validate || cfg.validate || rec.current.admissionStore || cfg.admissionStore) &&
+			if ((rec.current.validate || cfg.validate || rec.current.admissionStore || cfg.admissionStore || rec.current.explicitDocumentLimit || cfg.explicitDocumentLimit) &&
 				(rec.current.validate !== cfg.validate || rec.current.admissionStore !== cfg.admissionStore ||
 				 rec.limits.maxDocumentBytes !== maxDocumentBytes || rec.maxUpdateBytes !== maxUpdateBytes || rec.limits.gc !== cfg.gc)) {
 				throw new LiveError('UNAVAILABLE', 'Restart workers to change document admission policy');
@@ -964,9 +1000,7 @@ export function _crdtRegister(kind, config) {
 		if (ctx.ws && _crdtClosedWs.has(ctx.ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
 		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 		_assertCrdtTopicOwner(declKey, name);
-		if (cfg.validate && ctx.platform?.crdt && !cfg.admissionStore) {
-			throw new LiveError('UNAVAILABLE', 'Clustered document validation requires admissionStore');
-		}
+		_assertClusterMount(cfg, ctx.platform);
 		const rec = _record(rt);
 		// The record follows the caller's live platform (dev-server restarts
 		// and multi-platform test processes otherwise publish into a dead
@@ -988,6 +1022,7 @@ export function _crdtRegister(kind, config) {
 		const alreadyHeld = !!heldAtStart;
 		const wireTopic = rec.prefix + name;
 		function assertCurrent() {
+			_assertClusterMount(cfg, ctx.platform);
 			_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 			if (rec.generations.get(name) === generation && _crdtCurrentConfigs.get(declKey) === cfg && _crdtDecls.get(declKey) === rec
 				&& (!claim || claim.valid()) && (!alreadyHeld || _crdtWsDocs.get(ctx.ws)?.get(wsKey) === heldAtStart)) return;
@@ -1175,7 +1210,9 @@ export function _crdtRegister(kind, config) {
 		if (bytes instanceof Uint8Array && !mounts?.has(mountId)) return;
 		const current = _crdtCurrentConfigs.get(declKey);
 		if (!current) return;
-		if (rec.current !== current && (current.validate || current.admissionStore || rec.current.validate || rec.current.admissionStore)) {
+		if (rec.current !== current && (current.validate || current.admissionStore || rec.current.validate || rec.current.admissionStore ||
+			((current.explicitDocumentLimit || rec.current.explicitDocumentLimit) &&
+			 (current.maxDocumentBytes !== rec.limits.maxDocumentBytes || current.maxUpdateBytes !== rec.maxUpdateBytes)))) {
 			_refuseDocUpdate(ctx, rec, name, mountId, new LiveError('UNAVAILABLE', 'Resync after document policy changes'));
 		}
 		const permissionVersion = access.permissionVersion;
@@ -1269,6 +1306,10 @@ export function _crdtRegister(kind, config) {
 				return;
 			}
 			if ((acc.observationVersion || 0) === observationVersion) break;
+		}
+		// A coordinator may have appeared since sync or during an async guard.
+		if (current.explicitDocumentLimit && ctx.platform?.crdt) {
+			_refuseDocUpdate(ctx, rec, name, mountId, new LiveError('UNAVAILABLE', CLUSTER_DOCUMENT_LIMIT));
 		}
 		// Apply + fan-out is one synchronous unit from here (no awaits): an
 		// update arriving in the next task sees this one's applied state.

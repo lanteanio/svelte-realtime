@@ -101,7 +101,7 @@ import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, i
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _pruneWatchedTopic, _stopDerivedEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
-import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
+import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, _assertCrdtAdmission, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
 export { _isHmrReloading };
@@ -6269,6 +6269,7 @@ export function realtime(config) {
 				throw new Error('[svelte-realtime] realtime().init: missing platform on hook context (expected adapter init({ platform }) signature)');
 			}
 			if (_isRetiredLifecycleInit(ctx.platform, lifecycleGen)) return;
+			_assertCrdtAdmission(ctx.platform);
 			_installTenantSubscribeGate(!!(appSubscribe || appSubscribeBatch));
 			platformCaps.assertWorker(ctx.platform);
 			if (state.authorizeWireSubscribe) {

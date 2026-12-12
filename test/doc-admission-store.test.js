@@ -65,10 +65,13 @@ async function worker(user, options, clustered = true) {
 	vi.resetModules();
 	const api = await import('../src/server.js');
 	resets.push(api._resetCrdt);
-	const board = api.live.doc({ topic, guard: () => true, ...options });
 	const path = 'rooms/board/__doc/';
-	api.__register(path + 'sync', board.__docSync, 'rooms');
-	api.__register(path + 'update', board.__docUpdate, 'rooms');
+	function register() {
+		const board = api.live.doc({ topic, guard: () => true, ...options });
+		api.__register(path + 'sync', board.__docSync, 'rooms');
+		api.__register(path + 'update', board.__docUpdate, 'rooms');
+	}
+	register();
 	const platform = mockPlatform();
 	const ws = mockWs({ id: user });
 	const relay = { onMessage: vi.fn(), relayUpdate: vi.fn(), requestSync: vi.fn(), sendSyncReply: vi.fn() };
@@ -85,6 +88,16 @@ async function worker(user, options, clustered = true) {
 	const sync = () => call('sync', [[], mountId]);
 	return {
 		platform, relay, sync,
+		init: () => api.realtime().init({ platform }),
+		reload() {
+			api._prepareHmr();
+			register();
+		},
+		syncOther() {
+			const other = api.live.doc({ topic: 'other', guard: () => true });
+			api.__register(path + 'other', other.__docSync, 'rooms');
+			return call('other', [[], mountId]);
+		},
 		handlers: () => relay.onMessage.mock.calls[0][0],
 		update: bytes => call('update', [Array.from(bytes), mountId]),
 		async read() {
@@ -204,6 +217,49 @@ it('recovers a committed edit after the store loses its reply, without announcin
 	expect(await a.read()).toEqual({ saved: true });
 	expect(await b.read()).toEqual({ saved: true });
 	expect(admissionStore.commits).toHaveLength(1);
+});
+
+it('requires atomic storage for an explicit clustered document limit at startup and lazy mount', async () => {
+	const load = vi.fn();
+	const a = await worker('a', { maxDocumentBytes: 1024 * 1024, persist: { load } });
+	expect(a.init).toThrow(/maxDocumentBytes.*admissionStore/);
+	expect(await a.sync()).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+	expect(load).not.toHaveBeenCalled();
+	expect(a.relay.onMessage).not.toHaveBeenCalled();
+});
+
+it('retains the first edit across a hot reload of an unchanged local limit', async () => {
+	const a = await worker('a', { maxDocumentBytes: 160 }, false);
+	await a.read();
+	a.reload();
+	expect(await a.update(edit('local'))).toMatchObject({ ok: true });
+	expect(await a.read()).toEqual({ local: true });
+});
+
+it('preserves local limits and refuses a write if the coordinator appears after mount', async () => {
+	const a = await worker('a', { maxDocumentBytes: 160 }, false);
+	await a.read();
+	expect(await a.update(edit('local'))).toMatchObject({ ok: true });
+	a.platform.crdt = a.relay;
+	expect(await a.update(edit('cluster'))).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+	expect(a.relay.relayUpdate).not.toHaveBeenCalled();
+	expect(await a.syncOther()).toMatchObject({ ok: true });
+	const handlers = a.handlers();
+	const key = 'topic:' + topic;
+	expect(handlers.hasTopic(key, topic)).toBe(false);
+	handlers.onUpdate(key, topic, edit('relayed'));
+	handlers.onSyncReply(key, topic, edit('reply'));
+	handlers.onSyncRequest(key, topic, [], 'peer');
+	expect(a.relay.sendSyncReply).not.toHaveBeenCalled();
+	delete a.platform.crdt;
+	expect(await a.read()).toEqual({ local: true });
+});
+
+it.each([{}, { maxUpdateBytes: 128 }])('keeps clustered relay for default retained limits %j', async options => {
+	const a = await worker('a', options);
+	await a.read();
+	expect(await a.update(edit('local'))).toMatchObject({ ok: true });
+	expect(a.relay.relayUpdate).toHaveBeenCalledOnce();
 });
 
 it('refuses clustered validation without a shared store before admitting the mount', async () => {

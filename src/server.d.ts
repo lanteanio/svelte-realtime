@@ -4978,12 +4978,13 @@ export interface DocConfig {
 	topic: string | ((ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName);
 	/** Max bytes in one client update. Positive safe integer. Defaults to min(256 KiB, maxDocumentBytes). Overrides require an adapter with features.documentBudget. */
 	maxUpdateBytes?: number;
-	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget. */
+	/** Max retained and pending document bytes. Safe integer >= 2. Defaults to 1 MiB on an adapter with features.documentBudget.
+	 * An explicit limit with platform.crdt requires admissionStore. */
 	maxDocumentBytes?: number;
 	/** Decide synchronously on an isolated candidate before commit. Return false or throw a LiveError to refuse.
 	 * Ordinary persistence loads use null context. Shared snapshots are already approved. A conflict can re-run validation. */
 	validate?: (ctx: LiveContext | null, candidate: import('yjs').Doc, info: { topic: string; source: 'client' | 'load' }) => boolean | void;
-	/** Atomic persistence instead of persist. Required for validation with platform.crdt. */
+	/** Atomic persistence instead of persist. Required with platform.crdt for validation or explicit maxDocumentBytes. */
 	admissionStore?: DocAdmissionStore;
 	/**
 	 * Per-connection per-document access. Return a boolean (widened to all

@@ -4539,7 +4539,7 @@ Validation runs synchronously on an isolated Yjs document. Returning `false` ref
 
 Validation adds work proportional to the document size. On Windows x64, Node 24.13.1 with the next.99 adapter, six alternating rounds of `node bench/doc-admission.mjs --shared` measured median local write time of 9.87 to 244 microseconds with validation enabled on a 4 KiB map and 7.93 microseconds to 11.88 ms on a 1 MiB map. A 1 MiB shared snapshot with validation took about 25 ms before network or database latency. These are single-key edits with a 2 MiB limit. Prefer small documents and benchmark the actual policy at your write rate.
 
-For clustered validation and consistent retained limits, [configure atomic storage](docs/crdt-cluster.md#atomic-document-admission) on every worker.
+When `platform.crdt` is present and you set `validate` or `maxDocumentBytes`, you must [configure atomic storage](docs/crdt-cluster.md#atomic-document-admission) on every worker.
 
 ### Running across a cluster
 
