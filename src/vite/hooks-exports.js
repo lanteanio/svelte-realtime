@@ -110,8 +110,8 @@ function interruptsSetup(node, open) {
 }
 
 /**
- * Recognize straight-line delegation only. Branches, local bindings and
- * early returns need scope or control-flow analysis.
+ * Recognize straight-line delegation only. Track setup bindings so a local
+ * with the same name as the hook set cannot verify a different call.
  * @param {any} fn
  * @param {(node: any) => boolean} isHookObject
  * @param {Set<string>} pushHooks
@@ -125,6 +125,15 @@ function delegatedHook(fn, isHookObject, pushHooks) {
 	const statements = fn.body.type === 'BlockStatement' ? fn.body.body : [{ type: 'ReturnStatement', argument: fn.body }];
 	let delegated = false;
 	for (const [i, statement] of statements.entries()) {
+		if (hook === 'init' && !delegated && statement.type === 'VariableDeclaration' && statement.kind === 'const') {
+			if (interruptsSetup(statement, false)) return;
+			for (const { id, init } of statement.declarations) {
+				const setup = init?.type === 'AwaitExpression' ? init.argument : init;
+				if (setup?.type !== 'CallExpression') return;
+				collectBindings(id, locals);
+			}
+			continue;
+		}
 		const expression = statement.type === 'ExpressionStatement' ? statement.expression
 			: statement.type === 'ReturnStatement' && i === statements.length - 1 ? statement.argument : null;
 		const call = expression?.type === 'AwaitExpression' ? expression.argument : expression;

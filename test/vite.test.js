@@ -853,6 +853,8 @@ describe('hooks.ws.js detection', () => {
 	it.each([
 		withHooks('export function init(ctx) { setupA(ctx); setupB(); return rt.init(ctx); }'),
 		withHooks('export async function init(ctx) { await setupA(ctx); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { const client = await setup(ctx); return rt.init(ctx); }'),
+		withHooks('export async function init({ platform }) { const { client } = await setup(platform); connect(client); await rt.init({ platform }); }'),
 		withHooks('export async function init(ctx) { await setupA(ctx); await rt.init(ctx); }'),
 		withHooks('export async function init({ platform }) { await setupA(platform); rt.init({ platform }); }'),
 		withHooks('export const { init } = rt;'),
@@ -878,6 +880,9 @@ describe('hooks.ws.js detection', () => {
 		withHooks('export async function init(ctx) { await setup(ctx); if (ready) await rt.init(ctx); }'),
 		withHooks('export async function init(ctx) { await setup(ctx); await rt.init(other); }'),
 		withHooks('export async function init(ctx) { await setup(ctx = other); await rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { const client = await setup(ctx = other); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { const { hooks: rt } = await setup(ctx); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { const client = await setup(ctx); if (!client) return; return rt.init(ctx); }'),
 		withHooks('export async function init({ platform }) { await rt.init({ platform: other }); }'),
 		withHooks('export async function init(ctx) { await bus.init(ctx); }'),
 		withHooks('export function init(rt) { return rt.init(rt); }'),
@@ -904,6 +909,7 @@ describe('hooks.ws.js detection', () => {
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]).toContain('Cannot verify that the exported hooks arm strict wire-subscribe authorization');
 		expect(warnings[0]).toContain('Export init from realtime() to arm strict wire-subscribe authorization');
+		expect(warnings[0]).toContain('export async function init(ctx) { await setup(ctx); return hooks.init(ctx); }');
 	});
 
 	it.each([
