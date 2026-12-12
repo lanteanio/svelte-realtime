@@ -3684,7 +3684,7 @@ How it behaves:
 
 ### Room enumeration (lobby browser)
 
-A lobby browser needs to list the *active* rooms of a type - the open games, and how many players are in each. Opt in with a `meta` function (or `enumerable: true` for a count-only list) and the export gains a `rooms()` view:
+The generated client imports `RoomsList` from `svelte-realtime/rooms` for the lobby. In a component, list active rooms and player counts through the generated room export. Opt in with a `meta` function (or `enumerable: true` for a count-only list) and the export gains a `rooms()` view:
 <!-- doc-code: ambient names="live" -->
 ```js
 export const game = live.room({
@@ -4022,7 +4022,7 @@ const fill = colorForKey(user.id);
 
 ## Smoothed entities
 
-`live.smooth()` is the responsiveness primitive for entities a user drives continuously - a dragged shape, an avatar, a game character. The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
+Use the generated `$live` factory for entities a user drives continuously, such as a dragged shape or an avatar. The server declares `live.smooth()` and the generated client imports `SmoothEntity` from `svelte-realtime/smooth` for each entity's reactive view. The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
 
 The whole contract is one pure function the app writes once, in a plain module both sides import:
 
@@ -4296,7 +4296,7 @@ And the component mutates the store directly - no transaction objects, no flush,
 {/each}
 ```
 
-The three declarations differ only in what the component-side factory returns. Import `DocView` from `svelte-realtime/doc` for an `instanceof` check shared by document handles, maps, lists and text views. `live.map` gives the keyed container directly (`get` / `set` / `delete` / `entries` / `keys` / `size`); `live.array` gives the ordered container (`at` / `push` / `insert` / `delete` / `length` - positions are stable under concurrent insert/delete because every element carries its own identity); `live.doc` gives the root handle for documents that mix shapes:
+The three declarations differ only in what the component-side factory returns. The generated `$live` factory uses `svelte-realtime/doc` to acquire each view. In components, call the factory to mount a view and import `DocView` from that subpath for a shared `instanceof` check. `live.map` gives the keyed container directly (`get` / `set` / `delete` / `entries` / `keys` / `size`); `live.array` gives the ordered container (`at` / `push` / `insert` / `delete` / `length` - positions are stable under concurrent insert/delete because every element carries its own identity); `live.doc` gives the root handle for documents that mix shapes:
 
 ```js
 const doc = board.doc(boardId);
