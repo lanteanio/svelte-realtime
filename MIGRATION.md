@@ -1,5 +1,7 @@
 # Migration guides
 
+[Package overview](./README.md) | [Release history](./CHANGELOG.md)
+
 - **0.5.x to 0.6.x:** the [0.6 migration guide](./docs/0.6-upgrade.md) lists
   prerequisites, required source edits, default changes, wire and storage
   notes, rollback and the surfaces that need no action. The
