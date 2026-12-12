@@ -417,8 +417,8 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * Pair with an early `return` inside the handler body.
 	 *
 	 * State is per-replica - this is a CPU/DB shed, not a cluster-wide rate
-	 * limit. For cross-replica gating use `live.rateLimit({ store: 'redis' })`
-	 * or `redis/ratelimit` from svelte-adapter-uws-extensions.
+	 * limit. For cross-replica gating use
+	 * `svelte-adapter-uws-extensions/redis/ratelimit`.
 	 *
 	 * With a tenant resolver, keys are scoped to the caller's tenant: the same
 	 * key in two tenants (or a tenant and an unscoped caller) gates separately.

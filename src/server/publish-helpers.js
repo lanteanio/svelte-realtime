@@ -336,7 +336,7 @@ const _skipGates = new Map();
  * **Cluster:** state is per-replica. Each replica that received an RPC
  * call evaluates `ctx.skip` against its local map; the gate is a CPU/DB
  * shed, not a cluster-wide ratelimit. For cross-replica gating use
- * `live.rateLimit({ store: 'redis' })` or `redis/ratelimit`.
+ * `svelte-adapter-uws-extensions/redis/ratelimit`.
  *
  * @param {string} key
  * @param {number} ms

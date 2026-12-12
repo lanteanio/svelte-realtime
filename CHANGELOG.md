@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.rateLimit` rejects unknown options and invalid rules at declaration. Both per-handler and registry rules require positive finite numbers for `points` and `window` (milliseconds).
 - Scaffold verification now names the fixture install command when dependencies are missing.
 - The scaffolder reports unknown options and lists the supported flags before creating any files.
 - Client timeout errors show milliseconds below one second and preserve fractional seconds for longer budgets. A multi-call batch can time out after 90 seconds without being mistaken for device sleep.
@@ -3031,7 +3032,7 @@ Kept live functions registered through Vite's cold-start dependency optimization
   });
   ```
 
-  State is per-replica (CPU/DB shed, not cluster-wide rate limit; for cross-replica gating use `live.rateLimit({ store: 'redis' })`). Capped at `_THROTTLE_DEBOUNCE_MAX` (5000) entries; on overflow the gate fails open (returns `false`, dev-warns once) so a runaway dynamic-key generator cannot silently start blocking legitimate calls. Throws `LiveError('INVALID_ARG', ...)` on `key` not a string or `ms` not a positive finite number (matches `ctx.signal` / `ctx.shed` precedent of throw-on-misuse for new APIs with no back-compat exposure).
+  State is per-replica (CPU/DB shed, not cluster-wide rate limit; for cross-replica gating use `svelte-adapter-uws-extensions/redis/ratelimit`). Capped at `_THROTTLE_DEBOUNCE_MAX` (5000) entries; on overflow the gate fails open (returns `false`, dev-warns once) so a runaway dynamic-key generator cannot silently start blocking legitimate calls. Throws `LiveError('INVALID_ARG', ...)` on `key` not a string or `ms` not a positive finite number (matches `ctx.signal` / `ctx.shed` precedent of throw-on-misuse for new APIs with no back-compat exposure).
 
 - **`ctx.publishThrottled(topic, event, data, ms)` and `ctx.publishDebounced(topic, event, data, ms)` as canonical names for the existing `ctx.throttle` / `ctx.debounce` helpers.** Pre-change, the names "throttle" and "debounce" in JS-land typically mean "gate a function's execution" (lodash, RxJS, Underscore). The realtime helpers actually scheduled outbound publishes - misreading the name as a gate led to calls like `ctx.throttle('move:noteId', 50)` (intending to gate the handler) which silently published garbage at full rate to a topic nobody subscribed to. Renaming to `publishThrottled` / `publishDebounced` puts "publish" central in the name so the misread becomes structurally impossible. Behavior is identical to the old names; same 4-arg shape `(topic: string, event: string, data: any, ms: number)`.
 

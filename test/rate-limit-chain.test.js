@@ -25,6 +25,40 @@ describe('live.rateLimits with inner live.rateLimit below outer wrappers', () =>
 		_resetTenantResolver();
 	});
 
+	it.each([
+		[{ points: 1, interval: 60000 }, /interval.*window/],
+		[{ points: 1, window: 60000, store: 'redis' }, /store/],
+		[{ points: 1, window: 60000, key: 'id' }, /key/],
+		[{ points: 1 }, /window/],
+		[{ window: 60000 }, /points/],
+		...['60s', '60000', 0, -1, NaN, Infinity].flatMap(value => [
+			[{ points: 1, window: value }, /window/],
+			[{ points: value, window: 60000 }, /points/]
+		])
+	])('rejects invalid limits before registration or bucket creation (%j)', async (rule, reason) => {
+		const handler = vi.fn(() => 'ok');
+		expect(() => env.register('limits', { write: live.rateLimit(rule, handler) })).toThrow(reason);
+		const client = env.connect({ id: 'member' });
+		await expect(client.call('limits/write')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		expect(handler).not.toHaveBeenCalled();
+		expect(_rateLimits.size).toBe(0);
+	});
+
+	it('charges exactly one call under a valid rule and snapshots the validated values', async () => {
+		const rule = { points: 1, window: 60000 };
+		env.register('limits', { write: live.rateLimit(rule, () => 'ok') });
+		rule.window = NaN;
+		const client = env.connect({ id: 'member' });
+		await expect(client.call('limits/write')).resolves.toBe('ok');
+		await expect(client.call('limits/write')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		expect(_rateLimits.size).toBe(1);
+	});
+
+	it.each([NaN, Infinity])('rejects non-finite registry limits (%s)', value => {
+		expect(() => live.rateLimits({ default: { points: value, window: 100 } })).toThrow(/points/);
+		expect(() => live.rateLimits({ overrides: { 'items/get': { points: 1, window: value } } })).toThrow(/window/);
+	});
+
 	it('bounds calls refused by live.scoped above live.rateLimit while charging admitted calls once', async () => {
 		let predicateCalls = 0;
 		const isOrgAdmin = (ctx) => {

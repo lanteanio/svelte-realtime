@@ -2255,7 +2255,7 @@ Export `init` from `realtime()` or a room's `.hooks` to arm strict mode before w
 
 ### Per-function rate limiting
 
-Use `live.rateLimit()` to apply a sliding window rate limiter to a single function:
+Use `live.rateLimit()` for a per-worker sliding window. Set `points` and `window` (milliseconds) to positive finite numbers. The only other option is a `key(ctx)` function. Unknown options such as `interval` or `store` throw at declaration. For cross-replica limits use `svelte-adapter-uws-extensions/redis/ratelimit`.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const sendMessage = live.rateLimit({ points: 5, window: 10000 }, async (ctx, text) => {

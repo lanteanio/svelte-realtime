@@ -126,6 +126,15 @@ export function _purgeRateLimitUser(tenantId, userId) {
 	return n;
 }
 
+/** @param {{points:number, window:number}} rule @param {string} label */
+function readRule(rule, label) {
+	if (!rule || typeof rule !== 'object' || Array.isArray(rule)) throw new TypeError(label + ' must be an object');
+	const { points, window } = rule;
+	if (!Number.isFinite(points) || points <= 0) throw new TypeError(label + '.points must be a positive number (finite)');
+	if (!Number.isFinite(window) || window <= 0) throw new TypeError(label + '.window must be a positive number (finite milliseconds)');
+	return { points, window };
+}
+
 /**
  * Wraps a live() function with a sliding window rate limiter.
  *
@@ -135,8 +144,16 @@ export function _purgeRateLimitUser(tenantId, userId) {
  */
 const _liveRateLimit = function rateLimit(config, fn) {
 	_assertRpcWrapperTarget('live.rateLimit()', fn);
-	const { points, window: windowMs, key } = config;
-	const keyFn = key || _getIdentityKey;
+	if (config && typeof config === 'object') {
+		for (const name of Object.getOwnPropertyNames(config)) {
+			if (name !== 'points' && name !== 'window' && name !== 'key') {
+				throw new TypeError('[svelte-realtime] live.rateLimit: unknown option ' + JSON.stringify(name) + '. Use points, window (milliseconds) and optional key.');
+			}
+		}
+	}
+	const { points, window: windowMs } = readRule(config, '[svelte-realtime] live.rateLimit: config');
+	const { key: keyFn = _getIdentityKey } = config;
+	if (typeof keyFn !== 'function') throw new TypeError('[svelte-realtime] live.rateLimit: key must be a function');
 
 	const wrapper = async function rateLimitedWrapper(ctx, ...args) {
 		const userKey = keyFn(ctx);
@@ -227,19 +244,13 @@ const _liveRateLimits = function rateLimits(config) {
 	if (!config || typeof config !== 'object') {
 		throw new Error('[svelte-realtime] live.rateLimits: config must be an object or null');
 	}
-	const validateRule = (rule, label) => {
-		if (!rule || typeof rule !== 'object') throw new Error(`[svelte-realtime] live.rateLimits: ${label} must be an object`);
-		if (typeof rule.points !== 'number' || rule.points <= 0) throw new Error(`[svelte-realtime] live.rateLimits: ${label}.points must be a positive number`);
-		if (typeof rule.window !== 'number' || rule.window <= 0) throw new Error(`[svelte-realtime] live.rateLimits: ${label}.window must be a positive number (ms)`);
-	};
-	const def = config.default ? { points: config.default.points, window: config.default.window } : null;
-	if (def) validateRule(def, 'default');
+	const { default: defaultRule } = config;
+	const def = defaultRule == null ? null : readRule(defaultRule, '[svelte-realtime] live.rateLimits: default');
 	const overrides = new Map();
 	if (config.overrides) {
 		if (typeof config.overrides !== 'object') throw new Error('[svelte-realtime] live.rateLimits: overrides must be an object keyed by path');
 		for (const [path, rule] of Object.entries(config.overrides)) {
-			validateRule(rule, `overrides[${path}]`);
-			overrides.set(path, { points: rule.points, window: rule.window });
+			overrides.set(path, readRule(rule, `[svelte-realtime] live.rateLimits: overrides[${path}]`));
 		}
 	}
 	const exempt = new Set();
