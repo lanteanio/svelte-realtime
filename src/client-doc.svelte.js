@@ -133,6 +133,8 @@ class SharedDoc {
 	#offRefusal = null;
 	#generation = 0;
 	#resetQueued = false;
+	/** @type {any} */
+	#retiring = null;
 
 	/**
 	 * @param {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} makeChannel
@@ -150,6 +152,7 @@ class SharedDoc {
 		const generation = ++this.#generation;
 		this.channel = this.#makeChannel((topic, id, limits) => {
 			if (this.#destroyed || generation !== this.#generation || typeof topic !== 'string') return;
+			this.#releaseRetiring();
 			this.#mount = { topic, id, limits: { maxUpdateBytes: limits?.maxUpdateBytes, maxFrameBytes: limits?.maxFrameBytes } };
 			this.#listenForRefusal();
 		}, (path, roomArgs, bytes, id, send) => {
@@ -205,11 +208,22 @@ class SharedDoc {
 		});
 	}
 
+	#releaseRetiring() {
+		const previous = this.#retiring;
+		this.#retiring = null;
+		try { previous?.destroy(); } catch { /* a closing transport may already be gone */ }
+	}
+
 	#resetReplica() {
 		this.#generation++;
 		this.#mount = null;
 		for (const entry of this.#containers.values()) entry.off();
-		this.channel.destroy();
+		// A non-persistent server drops the document on the last close. Keep
+		// that mount until its replacement has acquired the accepted state.
+		// The retired generation can no longer send edits or change the view.
+		if (this.#retiring) this.channel.destroy();
+		else this.#retiring = this.channel;
+		this.synced = false;
 		this.#startChannel();
 		for (const [key, entry] of this.#containers) {
 			this.#containers.set(key, this.#mirror(entry.kind, entry.name, entry.holder));
@@ -297,6 +311,7 @@ class SharedDoc {
 	destroy() {
 		if (this.#destroyed) return;
 		this.#destroyed = true;
+		this.#releaseRetiring();
 		this.#offRefusal?.();
 		this.#offRefusal = null;
 		for (const off of this.#unsubs) off();

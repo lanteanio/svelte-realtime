@@ -67,6 +67,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- When a document update exceeds its byte limit, the client keeps the original mount until its replacement acquires the accepted state. A single view can recover without losing earlier edits in a non-persistent document.
 - The scaffolder checks the native platform before creating a project, including on Debian 12 and Alpine. Optional framework peers let `npx` run the CLI without installing SvelteKit or Svelte first. The generated project still installs its application dependencies and checks the native addon before building.
 - Confirming local creates in capped CRUD streams preserves the retained server window and eviction order. Presence and cursor updates append and trim older rows regardless of `prepend`.
 - Refused background reload bindings rotate so successful bindings can serve subsequent reloads. Per-subscriber pipes are invalid on reloadable streams and fixed-source shared derived values. Repeated development reloads replace pending replay factories and deduplicate only matching cron slots.

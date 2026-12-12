@@ -283,6 +283,28 @@ describe('document authority byte budgets', () => {
 		await until(() => ids().size === 2, 'a fresh binding after the last view was released');
 	});
 
+	it.each([false, true])('preserves the only mount through a 400 KiB refusal (negotiated %s)', async negotiated => {
+		const base = declare({ guard: () => true });
+		const { view, synced } = await mount(base, 0, negotiated);
+		const sockets = lossy.link.sockets.length;
+		view.set('accepted', 'first');
+		// An extra sync as a barrier would hold a second mount and hide
+		// loss of the server replica when the original channel closes.
+		view.set('draft', 'x'.repeat(400 * 1024));
+		await until(() => view.lastRefusal?.code === 'UPDATE_TOO_LARGE' && view.synced && synced() === 2, 'replacement after a 400 KiB edit');
+		expect(view.lastRefusal.params.limit).toBe(262144);
+		expect(view.lastRefusal.params.actual).toBeGreaterThan(400 * 1024);
+		expect(view.toJSON()).toEqual({ accepted: 'first' });
+		expect(lossy.link.sockets.length).toBe(sockets);
+		view.set('later', true);
+		const final = await __rpc(base + '/__doc/sync')([], 2);
+		const doc = new Y.Doc();
+		try {
+			Y.applyUpdate(doc, Uint8Array.from(final.diff));
+			expect(doc.getMap('root').toJSON()).toEqual({ accepted: 'first', later: true });
+		} finally { doc.destroy(); }
+	});
+
 	it.skipIf(replica.features?.documentBudget === true)('refuses configurable budgets on an older authority', async () => {
 		const base = declare({ maxUpdateBytes: 128, maxDocumentBytes: 256 });
 		await expect(__rpc(base + '/__doc/sync')([], 1)).rejects.toMatchObject({ code: 'INTERNAL' });
