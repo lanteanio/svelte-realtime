@@ -14,16 +14,17 @@ it.skipIf(!url).each(['sortedset', 'stream'])('resumes application sequences acr
 	const { createReplay } = await import('svelte-adapter-uws-extensions/redis/replay');
 	const keyPrefix = 'rt-replay-' + randomUUID() + ':';
 	const topic = 'orders:' + storage;
+	const userId = 'reader';
 	const clients = [0, 1].map(() => createRedisClient({ url, keyPrefix, autoShutdown: false }));
 	const [a, b] = clients.map(client => Object.assign(mockPlatform(), {
-		replay: createReplay(client, { storage, size: 2, ttl: 60 })
+		replay: createReplay(client, { storage, size: 2, forgetUserId: () => userId })
 	}));
 	const log = [];
 	const loader = vi.fn(() => log.map(event => event.data));
 	const fromSeq = vi.fn(async seq => log.filter(event => event.seq > seq));
 	let serial = 0;
 	async function call(platform, { rpc, args = [], ...options }) {
-		const ws = mockWs({ id: 'reader' });
+		const ws = mockWs({ id: userId });
 		const id = 'request-' + ++serial;
 		try {
 			expect(handleRpc(ws, toArrayBuffer({ rpc, id, args, ...options }), platform)).toBe(true);

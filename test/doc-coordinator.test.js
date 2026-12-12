@@ -145,41 +145,50 @@ it('checks current ownership without encoding and merges both byte formats witho
 
 // REDIS_URL points to a real Redis instance. Each test owns a unique channel.
 const url = process.env.REDIS_URL;
-it.skipIf(!url)('exchanges a differential sync and incremental edits via two Redis coordinators', async () => {
+it.skipIf(!url)('exchanges a differential sync and incremental edits via two Redis coordinators', async ({ onTestFinished }) => {
 	const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
 	const { createCrdtCluster } = await import('svelte-adapter-uws-extensions/redis/crdt');
 	const keyPrefix = 'rt-doc-' + randomUUID() + ':';
 	const clients = [0, 1].map(() => createRedisClient({ url, keyPrefix, autoShutdown: false }));
 	const [origin, peer] = clients.map(client => Object.assign(createCrdtCluster(client), { binaryBytes: true }));
-	try {
-		const replies = [], updates = [];
-		peer.onMessage({
-			onSyncReply: (_key, _topic, bytes) => replies.push(new Uint8Array(bytes)),
-			onUpdate: (_key, _topic, bytes) => updates.push(new Uint8Array(bytes))
-		});
-		const { base, vector, full, diff } = document();
-		const { topic, declKey, platform, call } = await mount(origin, full);
-		const channel = clients[0].key('crdt:events');
-		await expect.poll(async () => Number((await clients[0].redis.pubsub('NUMSUB', channel))[1])).toBe(2);
-		peer.requestSync(declKey, topic, vector);
-		await expect.poll(() => replies.length).toBeGreaterThan(0);
-		expect(replies[0].length).toBe(diff.length);
-		expect(replies[0]).toEqual(diff);
-		const reader = new Y.Doc();
-		Y.applyUpdate(reader, base);
-		Y.applyUpdate(reader, replies[0]);
-		expect(reader.getMap('fields').get('title')).toBe('draft');
-		const local = edit('local');
-		await call('update', [Array.from(local)]);
-		await expect.poll(() => updates.length).toBeGreaterThan(0);
-		expect(updates[0]).toEqual(local);
-		const remote = edit('remote');
-		peer.relayUpdate(declKey, topic, remote);
-		await expect.poll(() => platform.published.filter(m => m.event === 'crdt').length).toBe(2);
-		expect(platform.published.at(-1).data.bytes).toEqual(Array.from(remote));
-	} finally {
+	onTestFinished(async () => {
 		origin.destroy();
 		peer.destroy();
 		await Promise.all(clients.map(client => client.quit()));
-	}
+	});
+	const reply = Promise.withResolvers();
+	const update = Promise.withResolvers();
+	peer.onMessage({
+		onSyncReply: (_key, _topic, bytes) => reply.resolve(new Uint8Array(bytes)),
+		onUpdate: (_key, _topic, bytes) => update.resolve(new Uint8Array(bytes))
+	});
+	const { base, vector, full, diff } = document();
+	const { topic, declKey, platform, call } = await mount(origin, full);
+	const channel = clients[0].key('crdt:events');
+	await expect.poll(async () => Number((await clients[0].redis.pubsub('NUMSUB', channel))[1])).toBe(2);
+	peer.requestSync(declKey, topic, vector);
+	const received = await reply.promise;
+	expect(received.length).toBe(diff.length);
+	expect(received).toEqual(diff);
+	const reader = new Y.Doc();
+	Y.applyUpdate(reader, base);
+	Y.applyUpdate(reader, received);
+	expect(reader.getMap('fields').get('title')).toBe('draft');
+	const local = edit('local');
+	await call('update', [Array.from(local)]);
+	expect(await update.promise).toEqual(local);
+	// Wait for the actual publication under the test's overall deadline.
+	// An unrelated message must not count as receipt of the remote edit.
+	const publication = Promise.withResolvers();
+	const publish = platform.publish;
+	vi.spyOn(platform, 'publish').mockImplementation((...args) => {
+		const result = publish.apply(platform, args);
+		if (args[1] === 'crdt') publication.resolve();
+		return result;
+	});
+	const remote = edit('remote');
+	peer.relayUpdate(declKey, topic, remote);
+	await publication.promise;
+	expect(platform.published.filter(m => m.event === 'crdt')).toHaveLength(2);
+	expect(platform.published.at(-1).data.bytes).toEqual(Array.from(remote));
 }, 15000);
