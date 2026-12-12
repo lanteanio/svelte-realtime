@@ -4244,12 +4244,19 @@ export interface SmoothConfig {
 	 * ticks coalesced into the next frame (each entity's CURRENT state, never a
 	 * stale one) and the client interpolation covering the widened gap - the
 	 * simulation keeps ticking at `tickMs`, only the on-wire cadence drops.
-	 * Acknowledgements, discrete events, and removals stay per-tick, so the
-	 * owner's reconciliation and one-shot actions never lag, and the final rest
-	 * state always flushes when motion stops. Off by default: every tick
-	 * broadcasts, byte-identical.
+	 * Discrete events and removals stay per-tick. By default every tick
+	 * broadcasts. Acknowledgements have a separate cadence.
 	 */
 	broadcastHz?: number;
+	/**
+	 * Target acknowledgement rate for continuous inputs, at least 1 Hz.
+	 * Rounded to a whole number of simulation ticks. By default every
+	 * on-time tick acknowledges its commands. A catch-up callback sends
+	 * the last acknowledgement per player. Discrete events and world.set
+	 * corrections flush that player's pending acknowledgement immediately.
+	 * When the room goes idle, it flushes all remaining acknowledgements.
+	 */
+	ackHz?: number;
 	/**
 	 * Suppress echoing an owner's own commanded updates in broadcasts - the
 	 * acknowledgement carries the owner's copy. `onMissing` motion has no

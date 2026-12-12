@@ -39,6 +39,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Smooth catch-up callbacks combine regular acknowledgements per player and schedule one timer per callback. Set ackHz to reduce the rate for continuous inputs. Corrections and discrete events still flush immediately.
 - Smooth groups ordered changes per cell and shares compact room entity keys with compatible adapters. Deploy matching versions on clients and servers.
 - Joined local Smooth commands can run synchronously. Guarded, queued and delegated commands continue through normal RPC handling.
 - Generated document clients send binary updates when the adapter supports them. RPC middleware and `beforeExecute` receive a `Uint8Array` for binary document updates and a number array for JSON updates. Sync vectors and cluster relay keep their array format.

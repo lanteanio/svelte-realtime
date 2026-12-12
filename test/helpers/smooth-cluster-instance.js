@@ -73,6 +73,7 @@ server.platform.smooth = instance.preV1 ? {
 	relayLeave(...args) { relay('onLeave', args); }
 };
 const injected = new Set();
+const lastStates = new Map();
 const shape = live.smooth({
 	topic: (_ctx, room) => 'idle:' + room,
 	topicArgs: 1,
@@ -83,9 +84,13 @@ const shape = live.smooth({
 		if (instance.reportApply) process.send({ type: 'applied', instance: instance.instanceId, dx: cmd.dx });
 		return { x: state.x + (cmd.dx || 0), y: state.y };
 	},
-	...(instance.injectAfterCommand && { onTick(world) {
+	...((instance.injectAfterCommand || instance.reportStates) && { onTick(world) {
 		for (const entry of world.catalog()) {
-			if (entry.state.x < 1 || injected.has(entry.key)) continue;
+			if (entry.state.x > 0 && lastStates.get(entry.key) !== entry.state.x) {
+				lastStates.set(entry.key, entry.state.x);
+				process.send({ type: 'tickState', key: entry.key, x: entry.state.x });
+			}
+			if (!instance.injectAfterCommand || entry.state.x < 1 || injected.has(entry.key)) continue;
 			injected.add(entry.key);
 			world.applyTo(entry.key, { dx: 100 });
 			world.applyTo(entry.key, { dx: 200 });

@@ -534,6 +534,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 	for (const [name, rec] of _smoothTopics) {
 		if (!_topicInTenant(tenantId, name)) continue;
 		if (rec.pendingJoins?.delete(identity)) count++;
+		if (rec.pendingAcks?.delete(identity)) count++;
 		if (rec.drainHolds && rec.drainHolds.delete(identity)) {
 			count++;
 			if (rec.drainHolds.size === 0) rec.drainHolds = null;
@@ -637,6 +638,7 @@ export function _smoothDropForReload() {
 	_smoothTopics.clear();
 	for (let i = 0; i < dropped.length; i++) {
 		const rec = dropped[i];
+		rec.rearm = false;
 		_smoothDetachSockets(rec);
 		if (rec.timer !== null) { clearTimer(rec.timer); rec.timer = null; }
 		if (rec.eventSeq > _smoothSeqFloor) _smoothSeqFloor = rec.eventSeq;
@@ -709,6 +711,7 @@ export function _smoothRestoreForReload(entries) {
 		rec.ownerGeneration++;
 		if (rec.eventSeq < _smoothSeqFloor) rec.eventSeq = _smoothSeqFloor;
 		_smoothTopics.set(name, rec);
+		if (!cluster && rec.pendingAcks.size) _flushSmoothAcks(rec);
 		if (wasOwned && cluster && rec.registry.size > 0) {
 			_smoothAcquire(rec, cluster).then(ok => {
 				if (!ok || _smoothTopics.get(name) !== rec || !_smoothOwnerValid(rec)) return;
@@ -812,6 +815,12 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 				? Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz))
 				: 1,
 			tickNo: 0,
+			ackEvery: cfg.ackHz ? Math.max(1, Math.round(1000 / cfg.tickMs / cfg.ackHz)) : 1,
+			ackTicks: 0,
+			ackDue: false,
+			pendingAcks: new Map(),
+			sentRegularAcks: false,
+			rearm: false,
 			pendingWire: new Map(),
 			pendingJoins: new Set(),
 			noEcho: cfg.noEcho,
@@ -1015,6 +1024,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// demand-armed idle never leaves a gap in the ring a rewind could span.
 			lagCompLastActive: 0
 		};
+		rec.onTimer = () => _runSmoothTicks(rec);
 		// hitTest reads candidates / radius / interp-delay through one accessor so
 		// the shot handlers never branch on the interest mode (per-client vs cells).
 		if (cfg.hitTest) rec.aoi = _smoothAoi(rec);
@@ -1330,7 +1340,7 @@ function _smoothSendTo(rec, ws, event, data, received = false, packCache = null)
  * platform walk); a platform without batch support, a single update, or a codec-less record
  * take the per-entity path unchanged. Entries: { key, state, excludeWs? }.
  */
-function _smoothPublishUpdates(rec, list, packCache = null) {
+function _smoothPublishUpdates(rec, list, packCache, local) {
 	if (list.length === 0) return;
 	const platform = rec.platform;
 	if (rec.codec && list.length > 1 && rec.caps.publishWireBatch) {
@@ -1338,14 +1348,16 @@ function _smoothPublishUpdates(rec, list, packCache = null) {
 		for (let i = 0; i < list.length; i++) {
 			const frame = _smoothWireFrame(rec, 'update', { key: list[i].key, data: list[i].state }, packCache);
 			if (frame === _SMOOTH_PACK_FAILED) continue;
-			entries.push({ data: frame, excludeWs: list[i].excludeWs });
+			const excludeWs = local ? (rec.noEcho && list[i].commanded ? list[i].ws : undefined) : list[i].excludeWs;
+			entries.push({ data: frame, excludeWs });
 		}
 		if (entries.length === 0 || (platform.smooth && !_smoothOwnerValid(rec))) return;
 		platform.publishWireBatch(rec.wireTopic, 'update', entries, rec.codec, UNSEQUENCED);
 		return;
 	}
 	for (let i = 0; i < list.length; i++) {
-		_smoothPublish(rec, 'update', { key: list[i].key, data: list[i].state }, list[i].excludeWs, false, packCache);
+		const excludeWs = local ? (rec.noEcho && list[i].commanded ? list[i].ws : undefined) : list[i].excludeWs;
+		_smoothPublish(rec, 'update', { key: list[i].key, data: list[i].state }, excludeWs, false, packCache);
 	}
 }
 
@@ -1421,35 +1433,42 @@ function _observeSmoothDrop(rec, count, backoff = false) {
 	}
 }
 
+function _scheduleSmoothTick(rec) {
+	rec.timer = setTimer(rec.onTimer, Math.max(0, Math.round(rec.tickDue - monotonicNow())));
+}
+
 function _armSmoothTick(rec) {
+	if (rec.ticking) {
+		// During a callback reserve the next deadline once. The burst schedules
+		// one physical timer when it yields back to I/O.
+		if (!rec.rearm) { rec.rearm = true; rec.tickDue += rec.tickMs; }
+		return;
+	}
 	if (rec.timer !== null) return;
 	const now = monotonicNow();
-	// Continuing ticks advance the deadline, not the callback's finish time.
-	// A demand-armed wake starts fresh instead of replaying an idle interval,
-	// and forgets a burst that lost ground before the room went idle.
-	if (!rec.ticking) {
-		rec.overrunBursts = 0;
-		if (rec.tickHealth !== null) {
-			rec.tickHealth.windowStart = now;
-			rec.tickHealth.windowTicks = 0;
-			rec.tickHealth.achievedHz = null;
-		}
+	rec.overrunBursts = 0;
+	if (rec.tickHealth !== null) {
+		rec.tickHealth.windowStart = now;
+		rec.tickHealth.windowTicks = 0;
+		rec.tickHealth.achievedHz = null;
 	}
-	rec.tickDue = rec.ticking ? rec.tickDue + rec.tickMs : now + rec.tickMs;
-	rec.timer = setTimer(() => _runSmoothTicks(rec), Math.max(0, Math.ceil(rec.tickDue - now)));
+	rec.tickDue = now + rec.tickMs;
+	_scheduleSmoothTick(rec);
 }
 
 function _runSmoothTicks(rec) {
+	rec.timer = null;
 	rec.ticking = true;
 	const maxDebt = Math.min(SMOOTH_MAX_TICK_DEBT_MS, SMOOTH_MAX_TICK_DEBT_TICKS * rec.tickMs);
 	let now = monotonicNow();
 	const debtAtStart = now - rec.tickDue;
 	try {
 		for (let count = 1; ; count++) {
-			rec.timer = null;
+			rec.rearm = false;
+			rec.sentRegularAcks = false;
 			const authoritative = _smoothTick(rec, now);
 			// The tick owns rearming: idle, removal, and lost ownership stop here.
-			if (rec.timer === null) return;
+			if (!rec.rearm || _smoothTopics.get(rec.name) !== rec) return;
 			now = monotonicNow();
 			if (now < rec.tickDue) {
 				// Caught up: any earlier overrun was a hitch.
@@ -1465,7 +1484,9 @@ function _runSmoothTicks(rec) {
 				if (authoritative) _observeSmoothDrop(rec, Math.ceil((debt - maxDebt) / rec.tickMs));
 				rec.tickDue = now - maxDebt;
 			}
-			if (count === SMOOTH_TICKS_PER_CALLBACK) {
+			// If sending the regular acknowledgements itself consumed the
+			// remaining budget, continue on a new callback after yielding to I/O.
+			if (count === SMOOTH_TICKS_PER_CALLBACK || rec.sentRegularAcks) {
 				// A burst that ends owing more than it started lost ground. One
 				// such burst is a hitch (a GC pause, a slow tick) and keeps its
 				// debt. Two in a row mean ticks cost more than tickMs: drop the
@@ -1474,22 +1495,22 @@ function _runSmoothTicks(rec) {
 				if (now - rec.tickDue > debtAtStart) {
 					if (++rec.overrunBursts >= 2) {
 						if (authoritative) _observeSmoothDrop(rec, Math.floor((now - rec.tickDue) / rec.tickMs) + 1, true);
-						clearTimer(rec.timer);
-						rec.timer = null;
-						rec.tickDue = now;
-						_armSmoothTick(rec);
+						rec.tickDue = now + rec.tickMs;
 					}
 				} else {
 					rec.overrunBursts = 0;
 				}
-				// Unless the debt was dropped, the timer the tick armed is due
-				// now, so the rest continues in the next callback after I/O runs.
+				// Keep remaining debt due now for the next turn after I/O.
 				return;
 			}
-			clearTimer(rec.timer);
 		}
 	} finally {
-		rec.ticking = false;
+		try {
+			if ((rec.ackDue || !rec.rearm) && _smoothTopics.get(rec.name) === rec) _flushSmoothAcks(rec);
+		} finally {
+			rec.ticking = false;
+			if (rec.rearm && _smoothTopics.get(rec.name) === rec) _scheduleSmoothTick(rec);
+		}
 	}
 }
 
@@ -1639,12 +1660,18 @@ function _smoothEnsureJoined(rec, key, ws, initial, view = undefined, order = 0)
 		// A newly mounted predictor starts its ids at one, even if its socket
 		// survives. Rebind through the authority's public ownership boundary
 		// to discard the old input queue and watermark while keeping state.
-		if (existing?.ws === ws && rec.views.get(ws)?.id !== view) rec.authority.ensure(key, {}, initial);
+		if (existing?.ws === ws && rec.views.get(ws)?.id !== view) {
+			rec.pendingAcks.delete(key);
+			rec.authority.ensure(key, {}, initial);
+		}
 		rec.views.set(ws, { id: view, order });
 	}
 	const ensured = rec.authority.ensure(key, ws, initial);
 	_smoothTrack(rec, ws)?.keys.add(key);
-	if (previousWs !== ws) _smoothPruneKey(rec, key, previousWs);
+	if (previousWs !== ws) {
+		rec.pendingAcks.delete(key);
+		_smoothPruneKey(rec, key, previousWs);
+	}
 	if (existing === undefined) {
 		if (rec.cells) _trackCellEntity(rec.cells, key);
 		rec.pendingJoins.add(key);
@@ -2065,11 +2092,22 @@ function _smoothResolveEventCell(rec, fallbackEntityKey, opts) {
  * routing to the event's spatial cell topic when `interest.cells` is enabled
  * unless `opts.global` requests a room-wide base-topic broadcast.
  */
-function _smoothPublishEvent(rec, cluster, epoch, wire, opts, authorWs, authorKey, commanded, valid) {
+function _smoothPublishEvent(rec, cluster, epoch, wire, opts, authorWs, authorKey, commanded, valid, packCache = null) {
 	const isGlobal = !!(opts && opts.global);
 	const toAuthor = !!(opts && opts.toAuthor);
 	const authorIncluded = toAuthor || isGlobal;
 	const isSurrogate = authorWs ? _isSmoothSurrogate(authorWs) : false;
+	// A discrete event can also originate between ticks. Flush the author
+	// before publishing, even when the event key identifies something else.
+	if (rec.pendingAcks.size && authorWs) {
+		if (valid && !valid()) return;
+		if (isSurrogate) _flushSmoothAck(rec, authorWs.identity, packCache);
+		else {
+			const member = rec.closeMembers?.get(authorWs);
+			if (member) for (const key of member.keys) _flushSmoothAck(rec, key, packCache);
+		}
+		if (valid && !valid()) return;
+	}
 	const isServer = !!(authorWs && authorWs.__smoothServer);
 	const isLiveLocal = Boolean(authorWs && !isSurrogate && !isServer && !_smoothClosedWs.has(authorWs));
 	if (rec.cells !== null && !isGlobal) {
@@ -2933,6 +2971,9 @@ function _smoothDemote(rec) {
 	rec.ownerGeneration++;
 	rec.ownerRenewing = false;
 	rec.pendingWire.clear();
+	rec.pendingAcks.clear();
+	rec.ackTicks = 0;
+	rec.ackDue = false;
 	rec.pendingJoins.clear();
 	if (rec.tickHealth !== null) {
 		rec.tickHealth.windowStart = null;
@@ -3227,6 +3268,9 @@ function _smoothAcquire(rec, cluster) {
 				generation = ++rec.ownerGeneration;
 				rec.ownerRenewing = false;
 				rec.pendingWire.clear();
+				rec.pendingAcks.clear();
+				rec.ackTicks = 0;
+				rec.ackDue = false;
 				rec.pendingJoins.clear();
 				// A reacquisition starts with no queued commands or state from the old
 				// tenure. Reconnecting clients rebind from the persisted snapshot.
@@ -3294,6 +3338,89 @@ function _smoothAcquire(rec, cluster) {
 	const settled = () => { if (topics.get(rec.wireTopic) === operation) topics.delete(rec.wireTopic); };
 	pending.then(settled, settled);
 	return pending;
+}
+
+// Check closed sockets even if their acknowledgements would be deferred.
+function _smoothDropAckGhost(rec, ack) {
+	const { ws } = ack;
+	const track = rec.cells?.recordRemoved;
+	if (track && ack.key !== undefined) _smoothRecordRemovedCell(rec, ack.key, ack.state);
+	for (const key of rec.authority.removeWs(ws)) {
+		if (track && key !== ack.key) _smoothRecordRemovedCell(rec, key, undefined);
+		_smoothPruneKey(rec, key, ws);
+		if (!rec.registry.has(key) || rec.registry.get(key) === ws) {
+			_smoothUnregisterSocket(rec, key);
+			if (rec.syncRate) rec.syncRate.delete(key);
+			if (rec.interest) rec.interest.releaseSubscriber(key);
+			if (rec.cells) _releaseCellSubs(rec, key);
+		}
+		_smoothRelayRemove(rec, key);
+	}
+}
+
+function _sendSmoothAck(rec, cluster, a, t, epoch, packCache) {
+	if (cluster && _isSmoothSurrogate(a.ws)) {
+		if (typeof cluster.relayAck === 'function' && _smoothOwnerValid(rec, epoch)) {
+			const view = rec.views.get(a.ws)?.id;
+			cluster.relayAck(rec.wireTopic, a.key ?? a.ws.identity, a.ws.originInstance,
+				{ id: a.id, state: a.state, t, ...(view && { __smoothView: view }) }, epoch);
+		}
+	} else {
+		_smoothSendTo(rec, a.ws, 'ack', { id: a.id, state: a.state, t }, false, packCache);
+	}
+}
+
+function _flushSmoothAck(rec, key, packCache, t) {
+	const a = rec.pendingAcks.get(key);
+	if (!a) return;
+	rec.pendingAcks.delete(key);
+	if (a.ws && _smoothClosedWs.has(a.ws)) { _smoothDropAckGhost(rec, a); return; }
+	if (rec.authority.get(key)?.ws !== a.ws) return;
+	const cluster = rec.platform.smooth;
+	if (cluster && !_smoothOwnerValid(rec, a.epoch)) return;
+	// This is the latest committed state at flush time. An idle player's
+	// earlier input time would move the receiving worker's clock backwards.
+	_sendSmoothAck(rec, cluster, a, t ?? wallEpoch(), a.epoch, packCache);
+}
+
+function _flushSmoothAcks(rec, packCache = null, t = wallEpoch()) {
+	rec.ackDue = false;
+	for (const key of rec.pendingAcks.keys()) _flushSmoothAck(rec, key, packCache, t);
+}
+
+// The authority can lend arrays and recycle their entries on the next drain.
+// Store the latest committed values, never a borrowed acknowledgement object.
+function _paceSmoothAcks(rec, cluster, epoch, t, updates, acks, idle, catchingUp, packCache) {
+	if (rec.pendingAcks.size) {
+		for (const u of updates) {
+			const pending = rec.pendingAcks.get(u.key);
+			if (pending && pending.ws === u.ws) pending.state = u.state;
+		}
+	}
+	for (const a of acks) {
+		if (a.ws && _smoothClosedWs.has(a.ws)) { _smoothDropAckGhost(rec, a); continue; }
+		if (a.key === undefined) {
+			// A custom authority without keys cannot safely defer across a rebind.
+			if (!cluster || _smoothOwnerValid(rec, epoch)) _sendSmoothAck(rec, cluster, a, t, epoch, packCache);
+			continue;
+		}
+		const pending = rec.pendingAcks.get(a.key);
+		if (pending && pending.ws === a.ws) {
+			pending.id = a.id;
+			pending.state = a.state;
+		} else {
+			rec.pendingAcks.set(a.key, { key: a.key, id: a.id, ws: a.ws, state: a.state, epoch });
+		}
+		if (a.worldSet) _flushSmoothAck(rec, a.key, packCache, t);
+	}
+	if (++rec.ackTicks >= rec.ackEvery) {
+		rec.ackTicks = 0;
+		rec.ackDue = rec.pendingAcks.size > 0;
+	}
+	if (idle || (rec.ackDue && !catchingUp)) {
+		rec.sentRegularAcks = rec.pendingAcks.size > 0;
+		_flushSmoothAcks(rec, packCache, t);
+	}
 }
 
 function _smoothTick(rec, startedAt) {
@@ -3416,8 +3543,11 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		if (wireUpdates.length > 0 || acks.length > 0 || relevancy !== null) {
 			packCache = _acquirePackCache(rec);
 		}
-		let broadcastUpdates = null;
-		for (let i = 0; i < wireUpdates.length; i++) {
+		// In a local broadcast the drain already contains the author socket.
+		// Read it in place instead of allocating a second list before the acks.
+		const local = !cluster && !rec.cells && !relevancy;
+		let broadcastUpdates = local ? wireUpdates : null;
+		for (let i = 0; !local && i < wireUpdates.length; i++) {
 			const u = wireUpdates[i];
 			if (rec.cells) {
 				const p = _smoothCellUpdate(rec, u.key, u.state, t, packCache);
@@ -3436,15 +3566,11 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				if (typeof cluster.relayBroadcast === 'function') {
 					if (_smoothOwnerValid(rec, epoch)) cluster.relayBroadcast(rec.wireTopic, 'update', { key: u.key, data: u.state }, relayExclude, rec.eventSeq++, epoch);
 				}
-			} else if (relevancy) {
-				// Interest-on: updates fan out per subscriber below.
-			} else {
-				(broadcastUpdates ??= []).push({ key: u.key, state: u.state, excludeWs: rec.noEcho && u.commanded ? u.ws : undefined });
 			}
 		}
 		if (rec.cells && wireUpdates.length) rec.cells.previewTick = null;
 		if (rec.cells?.collecting) _flushCells(rec, t, packCache, epoch);
-		if (broadcastUpdates !== null) _smoothPublishUpdates(rec, broadcastUpdates, packCache);
+		if (broadcastUpdates !== null) _smoothPublishUpdates(rec, broadcastUpdates, packCache, local);
 		if (relevancy) {
 			const moved = new Map();
 			for (let i = 0; i < wireUpdates.length; i++) {
@@ -3456,35 +3582,22 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 				return e === undefined ? undefined : e.state;
 			}, moved, t, false, packCache);
 		}
-		for (let i = 0; i < acks.length; i++) {
-			const a = acks[i];
-			if (cluster && _isSmoothSurrogate(a.ws)) {
-				if (typeof cluster.relayAck === 'function') {
-					const view = rec.views.get(a.ws)?.id;
-					if (_smoothOwnerValid(rec, epoch)) cluster.relayAck(rec.wireTopic, a.key, a.ws.originInstance,
-						{ id: a.id, state: a.state, t, ...(view && { __smoothView: view }) }, epoch);
-				}
-				continue;
+		// In the ordinary one-tick callback send the authoritative drain in
+		// place. Only hold an acknowledgement for a real backlog or ackHz.
+		const catchingUp = !idle && (acks.length > 0 || rec.pendingAcks.size > 0)
+			&& monotonicNow() >= rec.tickDue + (rec.rearm ? 0 : rec.tickMs);
+		if (cluster && !_smoothOwnerValid(rec, epoch)) return;
+		if (rec.ackEvery === 1 && !catchingUp && !rec.pendingAcks.size) {
+			rec.sentRegularAcks = acks.length > 0;
+			const direct = !cluster && rec.codec && rec.caps.sendWire && !rec.cfg.wire?.state;
+			for (let i = 0; i < acks.length; i++) {
+				const a = acks[i];
+				if (a.ws && _smoothClosedWs.has(a.ws)) { _smoothDropAckGhost(rec, a); continue; }
+				if (direct) rec.platform.sendWire(a.ws, rec.wireTopic, 'ack', { id: a.id, state: a.state, t }, rec.codec);
+				else _sendSmoothAck(rec, cluster, a, t, epoch, packCache);
 			}
-			if (a.ws && _smoothClosedWs.has(a.ws)) {
-				if (trackRemoved) _smoothRecordRemovedCell(rec, a.key, a.state);
-				const removed = rec.authority.removeWs(a.ws);
-				for (let j = 0; j < removed.length; j++) {
-					const key = removed[j];
-					if (trackRemoved && key !== a.key) _smoothRecordRemovedCell(rec, key, undefined);
-					_smoothPruneKey(rec, key, a.ws);
-					// A replacement subscriber may already have claimed this identity.
-					if (!rec.registry.has(key) || rec.registry.get(key) === a.ws) {
-						_smoothUnregisterSocket(rec, key);
-						if (rec.syncRate) rec.syncRate.delete(key);
-						if (rec.interest) rec.interest.releaseSubscriber(key);
-						if (rec.cells) _releaseCellSubs(rec, key);
-					}
-					_smoothRelayRemove(rec, key);
-				}
-				continue;
-			}
-			_smoothSendTo(rec, a.ws, 'ack', { id: a.id, state: a.state, t }, false, packCache);
+		} else {
+			_paceSmoothAcks(rec, cluster, epoch, t, updates, acks, idle, catchingUp, packCache);
 		}
 		// Discrete one-shot events last (after the positions they happened at and
 		// the owner's authoritative copy). Author-exclude the owner's echo of an
@@ -3500,7 +3613,7 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 			const e = events[i];
 			const wire = { type: e.type, key: e.key, data: e.data, id: e.id };
 			const authorKey = rec.cells !== null ? _smoothEventEntityKey(rec, e) : undefined;
-			_smoothPublishEvent(rec, cluster, epoch, wire, e.opts, e.ws, authorKey, e.commanded, tickValid);
+			_smoothPublishEvent(rec, cluster, epoch, wire, e.opts, e.ws, authorKey, e.commanded, tickValid, packCache);
 		}
 	} finally {
 		if (rec.cells?.collecting) _resetCellGroups(rec.cells);
@@ -3640,6 +3753,7 @@ function _smoothTickFailed(rec, cluster, epoch, err) {
 	for (const f of failed) _smoothEvictFailed(rec, f.key, f.phase, f.commandId);
 	try {
 		_smoothPublishTick(rec, cluster, epoch, drained);
+		if (rec.pendingAcks.size) _flushSmoothAcks(rec);
 	} finally {
 		_smoothReportFailure(rec, err, partial !== null, failed.length === 0 ? null : failed[0].phase);
 	}
@@ -4016,6 +4130,7 @@ function _smoothSurrogate(rec, originInstance, identity) {
  * @param {any} rec
  */
 function _smoothForget(rec) {
+	rec.rearm = false;
 	if (rec.timer !== null) { clearTimer(rec.timer); rec.timer = null; }
 	// A parked join still owns this record. Its finalizer reclaims an empty
 	// record after all concurrent joins have settled.
@@ -4071,6 +4186,7 @@ function _smoothForget(rec) {
  * @param {any} rec @param {string} key
  */
 function _smoothRelayRemove(rec, key) {
+	rec.pendingAcks.delete(key);
 	_smoothDropStash(rec, key);
 	if (rec.lagComp !== null) rec.lagComp.remove(key);
 	// Cells mode: the removal goes to the entity's last-known cell topic, locally
@@ -4797,7 +4913,16 @@ function _smoothWorld(rec) {
 			updates.push({ key, state, ws, commanded: false });
 		}
 		const ack = indexOfKey(acks, key, true);
-		if (ack >= 0) acks[ack].state = state;
+		if (ack >= 0) {
+			acks[ack].state = state;
+			acks[ack].worldSet = true;
+		} else if (rec.pendingAcks.has(key)) {
+			const pending = rec.pendingAcks.get(key);
+			pending.state = state;
+			// Publish positions first; the ack loop flushes this correction before events.
+			ackIndex?.set(key, acks.length);
+			acks.push({ key, ws, id: pending.id, state, worldSet: true });
+		}
 		dirty = true;
 	}
 	const world = {
@@ -5336,7 +5461,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
  * own client edge. The client channel must declare the SAME pairs (share the
  * module, like `apply`). Default off, byte-identical wire.
  *
- * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onAction?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
+ * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onAction?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, ackHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
  */
 export const _smoothRegister = function smooth(config) {
 	if (!config || typeof config !== 'object') {
@@ -5358,6 +5483,9 @@ export const _smoothRegister = function smooth(config) {
 	const tickMs = config.tickMs === undefined ? 50 : config.tickMs;
 	if (!(typeof tickMs === 'number' && Number.isFinite(tickMs) && tickMs > 0)) {
 		throw new Error('[svelte-realtime] live.smooth() tickMs must be a positive number');
+	}
+	if (config.ackHz !== undefined && !(typeof config.ackHz === 'number' && Number.isFinite(config.ackHz) && config.ackHz >= 1)) {
+		throw new Error('[svelte-realtime] live.smooth() ackHz must be a finite number of at least 1');
 	}
 	if (config.broadcastHz !== undefined && !(typeof config.broadcastHz === 'number' && Number.isFinite(config.broadcastHz) && config.broadcastHz > 0)) {
 		throw new Error('[svelte-realtime] live.smooth() broadcastHz must be a positive number');
@@ -5395,6 +5523,7 @@ export const _smoothRegister = function smooth(config) {
 		maxCommandsPerTick: config.maxCommandsPerTick,
 		tickMs,
 		broadcastHz: config.broadcastHz,
+		ackHz: config.ackHz,
 		noEcho: config.noEcho !== false,
 		snapshot: config.snapshot === true,
 		snapshotDebounceMs,

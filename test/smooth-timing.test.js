@@ -9,13 +9,15 @@ import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 
 let mono, wallOffset, timers, stamps, workMs, hitchMs, keepAlive, platform, ws, path;
-let healthSnapshots, declared;
+let healthSnapshots, declared, timerInstalls, timerClears;
 let sequence = 0;
 beforeEach(() => {
 	mono = 0;
 	wallOffset = 100000;
 	timers = new Map();
 	stamps = [];
+	timerInstalls = [];
+	timerClears = 0;
 	healthSnapshots = null;
 	declared = false;
 	workMs = 0;
@@ -26,10 +28,11 @@ beforeEach(() => {
 		timers: {
 			set(fn, delay, ...args) {
 				const handle = {};
+				timerInstalls.push(fn);
 				timers.set(handle, { at: mono + delay, fn: () => fn(...args) });
 				return handle;
 			},
-			clear: handle => timers.delete(handle)
+			clear(handle) { timerClears++; timers.delete(handle); }
 		}
 	});
 	_setSmoothRuntime(runtime);
@@ -37,7 +40,7 @@ beforeEach(() => {
 	ws = mockWs({ id: 'player' });
 	path = 'timing' + ++sequence;
 });
-function declare(tickMs) {
+function declare(tickMs, options = {}) {
 	const shape = live.smooth({
 		topic: path, tickMs, initial: { x: 0, y: 0 },
 		apply: (state, command) => ({ ...state, x: state.x + command.dx }),
@@ -47,10 +50,12 @@ function declare(tickMs) {
 			mono += workMs + hitchMs;
 			hitchMs = 0;
 			return keepAlive;
-		}
+		},
+		...options
 	});
 	__register(path + '/sync', shape.__smoothSync, path);
 	__register(path + '/command', shape.__smoothCommand, path);
+	if (options.hitTest) __register(path + '/shoot', shape.__smoothShoot, path);
 	declared = true;
 }
 afterEach(() => {
@@ -168,6 +173,254 @@ it('catches up late timers using actual wall stamps and ignores wall-clock jumps
 	fire();
 	expect(stamps.at(-1)).toBe(160100);
 	expect(next()[1].at).toBe(120);
+});
+
+
+it('rounds each fractional delay against the original deadline grid', async () => {
+	declare(16.25);
+	await rpc('sync');
+	expect(next()[1].at).toBe(16);
+	fire();
+	expect(next()[1].at).toBe(33);
+	fire();
+	expect(next()[1].at).toBe(49);
+	fire();
+	expect(next()[1].at).toBe(65);
+});
+
+it('sends each on-time acknowledgement immediately at the default rate', async () => {
+	declare(20, { onTick: undefined, maxCommandsPerTick: 1, broadcastHz: 10 });
+	await rpc('sync');
+	await rpc('command', [[1, 2, 3].map(id => ({ id, cmd: { dx: 1 } }))]);
+	for (let id = 1; id <= 3; id++) {
+		fire();
+		const acks = platform.sent.filter(m => m.event === 'ack');
+		expect(acks).toHaveLength(id);
+		expect(acks.at(-1).data).toMatchObject({ id, state: { x: id }, t: 100000 + 20 * id });
+	}
+});
+
+it('keeps only the final input per catch-up callback when the authority reuses its drain arrays', async () => {
+	declare(20, { onTick: undefined, maxCommandsPerTick: 1 });
+	await rpc('sync');
+	await rpc('command', [Array.from({ length: 10 }, (_, i) => ({ id: i + 1, cmd: { dx: 1 } }))]);
+	fire(180);
+	const acks = () => platform.sent.filter(m => m.event === 'ack').map(m => [m.data.id, m.data.state.x]);
+	expect(acks()).toEqual([[8, 8]]);
+	fire();
+	expect(acks()).toEqual([[8, 8], [10, 10]]);
+});
+
+it('drops pending inputs on a new view on the same socket', async () => {
+	declare(20, { ackHz: 5 });
+	const first = { __smoothView: '11111111-1111-1111-1111-111111111111' };
+	const second = { __smoothView: '22222222-2222-2222-2222-222222222222' };
+	await rpc('sync', [first]);
+	await rpc('command', [[{ id: 1, cmd: { dx: 1 } }], first]);
+	fire();
+	await rpc('sync', [second]);
+	fire();
+	expect(platform.sent.some(m => m.event === 'ack')).toBe(false);
+	await rpc('command', [[{ id: 1, cmd: { dx: 2 } }], second]);
+	fire(); fire();
+	expect(platform.sent.filter(m => m.event === 'ack').map(m => m.data.state.x)).toEqual([3]);
+});
+
+it('flushes a pending acknowledgement on a later world correction without a new input', async () => {
+	let tick = 0;
+	declare(20, { ackHz: 1, onTick(world) {
+		if (++tick === 2) world.set('player', { x: 10, y: 1 });
+		return true;
+	} });
+	await rpc('sync');
+	await rpc('command', [[{ id: 1, cmd: { dx: 1 } }]]);
+	fire();
+	expect(platform.sent.some(m => m.event === 'ack')).toBe(false);
+	fire();
+	expect(platform.sent.filter(m => m.event === 'ack').map(m => m.data)).toEqual([
+		{ id: 1, state: { x: 10, y: 1 }, t: 100040 }
+	]);
+});
+
+it('flushes the pending author acknowledgement before a hitTest event between ticks', async () => {
+	declare(20, {
+		ackHz: 5,
+		interest: { cells: true, radius: 2, cell: 10, position: state => state },
+		hitTest: { resolveShot(ctx) { ctx.emitEvent('colour', {}, { global: true, key: 'effect' }); } }
+	});
+	const ackIds = () => platform.sent.filter(m => m.event === 'ack').map(m => m.data.id);
+	const observed = [];
+	const publish = platform.publish;
+	platform.publish = (topic, event, data, options) => {
+		if (event === 'event') observed.push([data.type, ackIds()]);
+		return publish(topic, event, data, options);
+	};
+	await rpc('sync');
+	await rpc('command', [[{ id: 1, cmd: { dx: 1 } }]]);
+	fire();
+	expect(ackIds()).toEqual([]);
+	await rpc('shoot', [{ cmd: {} }]);
+	expect(observed).toEqual([['colour', [1]]]);
+	fire();
+	expect(ackIds()).toEqual([1]);
+});
+
+function coordinator() {
+	const seen = [];
+	let handlers;
+	platform.smooth = {
+		instanceId: 'owner', ownershipVersion: 1,
+		onMessage(h) { handlers = h; },
+		async acquireOwner() { return { epoch: '1', leaseMs: 10000 }; },
+		async renewOwner() { return { epoch: '1', leaseMs: 10000 }; },
+		releaseOwner() {},
+		relayAck(...args) { seen.push(['ack', ...args]); },
+		relayBroadcast(_topic, kind) { if (kind === 'event') seen.push(['event']); }
+	};
+	return { seen, send(batch, key = 'remote') { handlers.onCommand(runtime.SMOOTH_TOPIC_PREFIX + path, key, 'edge', batch); } };
+}
+
+it('stamps a quiet remote player at flush so it cannot rewind the shared edge clock', async () => {
+	const remote = coordinator();
+	declare(20, { ackHz: 1 });
+	await rpc('sync');
+	for (let id = 1; id <= 50; id++) {
+		remote.send([{ id, cmd: { dx: 1 } }], 'busy');
+		if (id === 1) remote.send([{ id, cmd: { dx: 1 } }], 'quiet');
+		fire();
+	}
+	expect(remote.seen.map(([, , key, edge, payload]) => [key, edge, payload])).toEqual([
+		['busy', 'edge', { id: 50, state: { x: 50, y: 0 }, t: 101000 }],
+		['quiet', 'edge', { id: 1, state: { x: 1, y: 0 }, t: 101000 }]
+	]);
+});
+
+it('flushes the remote author before relaying a discrete event, preserving its view', async () => {
+	const remote = coordinator();
+	declare(20, {
+		ackHz: 1, maxCommandsPerTick: 1,
+		apply(state, cmd, ctx) {
+			if (cmd.fire) ctx.emitEvent('shot', {});
+			return { x: state.x + 1, y: 0 };
+		}
+	});
+	await rpc('sync');
+	const view = '11111111-1111-1111-1111-111111111111';
+	remote.send([{ id: 1, cmd: {}, __smoothView: view }, { id: 2, cmd: { fire: true } }]);
+	fire();
+	expect(remote.seen).toEqual([]);
+	fire();
+	expect(remote.seen).toEqual([
+		['ack', runtime.SMOOTH_TOPIC_PREFIX + path, 'remote', 'edge',
+			{ id: 2, state: { x: 2, y: 0 }, t: 100040, __smoothView: view }, '1'],
+		['event']
+	]);
+});
+
+it.each([undefined, 5])('routes a custom keyless surrogate acknowledgement to its edge (ackHz %s)', async ackHz => {
+	const remote = coordinator();
+	_setSmoothRuntime({ ...runtime, createSmoothAuthority(options) {
+		const authority = runtime.createSmoothAuthority(options);
+		const drain = authority.drain.bind(authority);
+		authority.drain = () => {
+			const result = drain();
+			return { ...result, acks: result.acks.map(({ id, state, ws }) => ({ id, state, ws })) };
+		};
+		return authority;
+	} });
+	declare(20, { ackHz });
+	await rpc('sync');
+	remote.send([{ id: 1, cmd: { dx: 2 } }]);
+	fire();
+	expect(remote.seen).toEqual([
+		['ack', runtime.SMOOTH_TOPIC_PREFIX + path, 'remote', 'edge', { id: 1, state: { x: 2, y: 0 }, t: 100020 }, '1']
+	]);
+	expect(platform.sent.some(m => m.event === 'ack')).toBe(false);
+});
+
+it('coalesces a catch-up burst to one final acknowledgement and one timer', async () => {
+	declare(20, { maxCommandsPerTick: 1 });
+	await rpc('sync');
+	await rpc('command', [Array.from({ length: 5 }, (_, i) => ({ id: i + 1, cmd: { dx: 1 } }))]);
+	const before = timerInstalls.length;
+	const beforeClears = timerClears;
+	fire(80);
+	expect(stamps).toHaveLength(5);
+	expect(_smoothTopics.get(path).authority.get('player').state.x).toBe(5);
+	expect(platform.sent.filter(m => m.event === 'ack').map(m => [m.data.id, m.data.state.x])).toEqual([[5, 5]]);
+	expect(timerInstalls.length - before).toBe(1);
+	expect(timerClears).toBe(beforeClears);
+	expect(new Set(timerInstalls)).toHaveLength(1);
+});
+
+it('paces continuous acknowledgements separately, flushes corrections and sends the last idle ack', async () => {
+	let corrected = false;
+	declare(20, {
+		ackHz: 10, maxCommandsPerTick: 1, broadcastHz: 12.5,
+		apply(state, cmd, ctx) {
+			if (cmd.discrete) ctx.emitEvent('action', {});
+			return { x: state.x + 1, y: 0 };
+		},
+		onTick(world) {
+			if (corrected) { corrected = false; world.set('player', { x: 50, y: 0 }); }
+		}
+	});
+	await rpc('sync');
+	await rpc('command', [Array.from({ length: 7 }, (_, i) => ({ id: i + 1, cmd: { discrete: i === 1 } }))]);
+	const ackIds = () => platform.sent.filter(m => m.event === 'ack').map(m => m.data.id);
+	fire();
+	expect(ackIds()).toEqual([]);
+	fire();
+	expect(ackIds()).toEqual([2]); // discrete event
+	corrected = true;
+	fire();
+	expect(ackIds()).toEqual([2, 3]);
+	expect(platform.sent.filter(m => m.event === 'ack').at(-1).data.state.x).toBe(50);
+	fire();
+	expect(ackIds()).toEqual([2, 3]);
+	fire();
+	expect(ackIds()).toEqual([2, 3, 5]); // cadence deadline
+	fire(); fire();
+	expect(ackIds()).toEqual([2, 3, 5]);
+	fire(); // idle after the last command
+	expect(ackIds()).toEqual([2, 3, 5, 7]);
+	expect(timers.size).toBe(0);
+});
+
+it('drops an old socket deferred acknowledgement when the identity is rebound', async () => {
+	declare(20, { ackHz: 5 });
+	await rpc('sync');
+	await rpc('command', [[{ id: 1, cmd: { dx: 1 } }]]);
+	fire();
+	expect(platform.sent.some(m => m.event === 'ack')).toBe(false);
+	ws = mockWs({ id: 'player' });
+	await rpc('sync');
+	fire();
+	expect(platform.sent.some(m => m.event === 'ack')).toBe(false);
+});
+
+it('discards deferred acknowledgements when the room loses its owner lease', async () => {
+	declare(20, { ackHz: 5 });
+	await rpc('sync');
+	const rec = _smoothTopics.get(path);
+	let fenced = false;
+	platform.smooth = { releaseOwner() {} };
+	platform.clockFence = { fenced: () => fenced };
+	rec.owned = true;
+	rec.ownerEpoch = '1';
+	rec.ownerDeadline = 10000;
+	rec.registry.set('player', ws);
+	await rpc('command', [[{ id: 1, cmd: { dx: 1 } }]]);
+	fire();
+	expect(rec.pendingAcks.size).toBe(1);
+	fenced = true;
+	fire();
+	expect(rec.pendingAcks.size).toBe(0);
+	expect(platform.sent.some(m => m.event === 'ack')).toBe(false);
+});
+
+it.each([0, 0.2, -1, NaN, Infinity, '20'])('rejects invalid acknowledgement rates (%s)', ackHz => {
+	expect(() => declare(20, { ackHz })).toThrow('ackHz');
 });
 
 it('runs every owed tick after a stall, eight per callback', async () => {

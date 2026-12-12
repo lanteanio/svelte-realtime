@@ -39,6 +39,7 @@ async function pair(interest, options = {}) {
 	const urls = [];
 	urls.controls = new Set();
 	urls.applied = [];
+	urls.tickStates = [];
 	const errors = [];
 	const local = ['A', 'B'].map(instanceId => fork(
 		fileURLToPath(new URL('./helpers/smooth-cluster-instance.js', import.meta.url)),
@@ -57,6 +58,7 @@ async function pair(interest, options = {}) {
 			if (message.type === 'ready') urls[i] = message.url;
 			else if (message.type === 'controlled') urls.controls.add(message.id);
 			else if (message.type === 'applied') urls.applied.push(message);
+			else if (message.type === 'tickState') urls.tickStates.push(message);
 			else if (message.type === 'relay' && local[1 - i].connected) local[1 - i].send(message);
 		});
 	});
@@ -134,12 +136,12 @@ try { installedSmooth.createSmoothAuthority({ apply: state => state, maxCommands
 catch { installedHasBudget = true; }
 
 for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native || (maxCommandsPerTick !== undefined && !budgetRuntime && !installedHasBudget))('paces local and relayed command bursts on the owner (budget=' + maxCommandsPerTick + ')', async () => {
-	const [ownerUrl, edgeUrl] = await pair(false, {
-		maxCommandsPerTick,
+	const pairState = await pair(false, {
+		reportStates: true, maxCommandsPerTick,
 		...(budgetRuntime && { runtimeUrl: pathToFileURL(resolve(budgetRuntime)).href })
 	});
-	const local = await join(ownerUrl);
-	const remote = await join(edgeUrl);
+	const local = await join(pairState[0]);
+	const remote = await join(pairState[1]);
 	const send = (client, count) => client.ws.send(JSON.stringify({
 		rpc: 'idle/shape/__smooth/command',
 		args: ['room', Array.from({ length: count }, (_, index) => ({ id: index + 1, cmd: { dx: 1 } }))]
@@ -151,26 +153,33 @@ for (const maxCommandsPerTick of [undefined, 1, 2]) it.skipIf(!native || (maxCom
 	for (const [client, count] of [[local, 5], [remote, 11]]) {
 		const expected = maxCommandsPerTick === undefined ? [count]
 			: Array.from({ length: Math.ceil(count / maxCommandsPerTick) }, (_, index) => Math.min(count, (index + 1) * maxCommandsPerTick));
-		expect(acks(client).map(ack => ack.id)).toEqual(expected);
-		expect(acks(client).map(ack => ack.state.x)).toEqual(expected);
+		await until(() => pairState.tickStates.some(e => e.key === client.you && e.x === count), 'owner tick states');
+		expect(pairState.tickStates.filter(e => e.key === client.you).map(e => e.x)).toEqual(expected);
+		const ids = acks(client).map(ack => ack.id);
+		expect(ids).toEqual(expected.filter(id => ids.includes(id)));
+		expect(acks(client).map(ack => ack.state.x)).toEqual(ids);
 	}
 }, 30000);
 
 it.skipIf(!native || (!budgetRuntime && !installedHasBudget))('keeps trusted server injections unpaced beside relayed client commands', async () => {
-	const [ownerUrl, edgeUrl] = await pair(false, {
+	const pairState = await pair(false, {
 		maxCommandsPerTick: 1, injectAfterCommand: true,
 		...(budgetRuntime && { runtimeUrl: pathToFileURL(resolve(budgetRuntime)).href })
 	});
-	await join(ownerUrl);
-	const remote = await join(edgeUrl);
+	await join(pairState[0]);
+	const remote = await join(pairState[1]);
 	remote.ws.send(JSON.stringify({
 		rpc: 'idle/shape/__smooth/command',
 		args: ['room', [1, 2, 3].map(id => ({ id, cmd: { dx: 1 } }))]
 	}));
 	const acks = () => remote.messages.filter(message => message.event === 'ack').map(message => message.data);
 	await until(() => acks().at(-1)?.id === 3, 'injected and client command states');
-	expect(acks().map(ack => ack.id)).toEqual([1, 2, 3]);
-	expect(acks().map(ack => ack.state.x)).toEqual([1, 302, 303]);
+	await until(() => pairState.tickStates.some(e => e.key === remote.you && e.x === 303), 'injected authority tick states');
+	const expected = [1, 302, 303];
+	expect(pairState.tickStates.filter(e => e.key === remote.you).map(e => e.x)).toEqual(expected);
+	const ids = acks().map(ack => ack.id);
+	expect(ids).toEqual([1, 2, 3].filter(id => ids.includes(id)));
+	expect(acks().map(ack => ack.state.x)).toEqual(ids.map(id => expected[id - 1]));
 }, 30000);
 
 it.skipIf(!native)('keeps an owner alive and acknowledging after a relayed command makes apply throw', async () => {
