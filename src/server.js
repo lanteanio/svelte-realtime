@@ -108,7 +108,7 @@ import { createForgetJobStore } from './server/forget-jobs.js';
 export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, createForgetJobStore };
 import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute } from './server/rpc-admission.js';
 export { configureRpc };
-import { onShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
+import { onShutdown, _onPlatformShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
 export { onShutdown, _resetLifecycle };
 import { introspect } from './server/introspect.js';
 export { introspect };
@@ -5630,22 +5630,29 @@ export function _resetManualPlatformCallbackWarn() {
  * field - they write the same backing state. Pick whichever reads more
  * naturally at the call site; the typical app uses
  * `realtime({ bus, leader })` instead and never calls either directly.
+ * Manual wiring must start and stop the subscriber separately. This
+ * setter has no adapter platform and only configures outgoing publishes.
  *
  * @param {{ wrap: (platform: any) => any } | null} bus
  *
  * @example
  * ```js
  * // hooks.ws.js (Layer 1 / expert wiring)
- * import { realtime } from 'svelte-realtime/server';
+ * import { realtime, setBus, onShutdown } from 'svelte-realtime/server';
  * import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
  * import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
  * import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';
  *
  * const redis = createRedisClient();
  * const bus = createPubSubBus(redis);
- * export const { init, open, message, close, unsubscribe, shutdown } = realtime({
- *   bus, leader: createLeader(redis).isLeader
- * });
+ * setBus(bus);
+ * const hooks = realtime({ leader: createLeader(redis).isLeader });
+ * export const { open, message, close, unsubscribe, shutdown } = hooks;
+ * export async function init(ctx) {
+ *   await bus.activate(ctx.platform);
+ *   await hooks.init(ctx);
+ * }
+ * onShutdown(() => bus.deactivate());
  * ```
  */
 export function setBus(bus) {
@@ -5760,6 +5767,11 @@ export function publish(topic, event, data, options) {
 // realtime() - Layer 2 convenience factory
 // ---------------------------------------------------------------------------
 
+// A bus can survive a Vite reload. Only the most recent activation owns
+// teardown, even if an earlier drain or failed init is still settling.
+/** @type {WeakMap<object, () => void>} */
+const subscriberOwners = new WeakMap();
+
 /**
  * One-call setup that wires every framework seam from a single
  * declaration of cluster intent. Returns the standard adapter hook
@@ -5800,9 +5812,13 @@ export function publish(topic, event, data, options) {
  * right order when the adapter's `init` hook fires. Mixing `realtime()`
  * with direct calls to those primitives is supported - the primitives
  * remain first-class and write the same backing state.
+ * With an activatable bus, return or await `init(ctx)` in any wrapper.
+ * Activation failure rejects startup. `shutdown` stops the subscriber
+ * after draining. Connection-level health and sharded topic subscriptions
+ * still require the corresponding bus hooks.
  *
  * @param {{
- *   bus?: { wrap: (platform: any) => any } | null,
+ *   bus?: import('./server.d.ts').ClusterBus | null,
  *   leader?: (() => boolean) | null,
  *   upgrade?: (...args: any[]) => any,
  *   onError?: import('./server.d.ts').ServerErrorHandler,
@@ -5908,6 +5924,28 @@ export function realtime(config) {
 	}
 
 	const lifecycleGen = _IS_DEV ? _beginLifecycleGeneration() : 0;
+	/** @param {any} platform */
+	async function startSubscriber(platform) {
+		if (!bus || typeof bus.activate !== 'function') return;
+		subscriberOwners.get(bus)?.();
+		const unregister = _onPlatformShutdown(platform, stopSubscriber);
+		subscriberOwners.set(bus, unregister);
+		async function stopSubscriber() {
+			if (!bus || subscriberOwners.get(bus) !== unregister) return;
+			subscriberOwners.delete(bus);
+			unregister();
+			await bus.deactivate?.();
+		}
+		try {
+			await bus.activate(platform);
+		} catch (error) {
+			// A rejected Redis activation can keep retrying. Do not retain a
+			// subscriber for a server whose init failed.
+			if (deliveryPolicy !== null) abandonDeliveryAuthorization(platform);
+			try { await stopSubscriber(); } catch { /* Preserve the startup error. */ }
+			throw error;
+		}
+	}
 	/** @param {any} ws @param {any} ctx */
 	function open(ws, ctx) {
 		const result = pushHooks.open(ws, ctx);
@@ -5959,6 +5997,7 @@ export function realtime(config) {
 				setCronPlatform(ctx.platform);
 				_activateDerived(ctx.platform);
 				_activateLifecyclePlatform(ctx.platform, lifecycleGen);
+				if (typeof bus?.activate === 'function') return startSubscriber(ctx.platform);
 			} catch (error) {
 				if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 				throw error;

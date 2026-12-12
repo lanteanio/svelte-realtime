@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { readContext } from './run-context.js';
 
 // Multi-instance chaos: two svelte-realtime instances connected to a shared
@@ -13,11 +14,32 @@ const _ctx = readContext();
 function urlA() { return 'http://127.0.0.1:' + _ctx.portA; }
 function urlB() { return 'http://127.0.0.1:' + _ctx.portB; }
 
-async function openOn(browser, baseURL, identity, route) {
+async function subscriberState() {
+	const client = createRedisClient({ url: _ctx.redisUrl });
+	try {
+		const [, count] = await client.redis.pubsub('NUMSUB', 'uws:pubsub');
+		const opened = await client.redis.smembers('chaos:bus-open');
+		return { count: Number(count), opened: opened.sort() };
+	} finally {
+		await client.quit();
+	}
+}
+
+async function openOn(browser, baseURL, identity, route, role = 'user') {
 	const u = new URL(baseURL);
 	const ctx = await browser.newContext({ baseURL });
-	await ctx.addCookies([{ name: 'user', value: identity, domain: u.hostname, path: '/' }]);
+	await ctx.addCookies([
+		{ name: 'user', value: identity, domain: u.hostname, path: '/' },
+		{ name: 'role', value: role, domain: u.hostname, path: '/' }
+	]);
 	const page = await ctx.newPage();
+	const deliveries = [];
+	if (role === 'bus-open') page.on('websocket', (socket) => {
+		socket.on('framereceived', ({ payload }) => {
+			// Count on the wire, before the keyed channel can merge duplicates.
+			deliveries.push(...(payload.toString().match(/explicit-(?:one|two)/g) || []));
+		});
+	});
 	for (let attempt = 0; attempt < 2; attempt++) {
 		await page.goto(route);
 		try {
@@ -28,10 +50,12 @@ async function openOn(browser, baseURL, identity, route) {
 		}
 	}
 	await page.evaluate(() => window.__test.ready ? window.__test.ready() : null);
-	return { ctx, page };
+	return { ctx, page, deliveries };
 }
 
 test('cross-instance channel publish: A on instance-A publishes; B on instance-B receives', async ({ browser }) => {
+	// No connected clients and no bus open hook: init alone must subscribe.
+	await expect.poll(async () => (await subscriberState()).count).toBe(2);
 	const a = await openOn(browser, urlA(), 'alice', '/channels');
 	const b = await openOn(browser, urlB(), 'bob', '/channels');
 	try {
@@ -50,6 +74,27 @@ test('cross-instance channel publish: A on instance-A publishes; B on instance-B
 				{ id: 'msg-1', text: 'hello-from-A-instance', by: 'alice' }
 			])
 		);
+	} finally {
+		await a.ctx.close();
+		await b.ctx.close();
+	}
+});
+
+test('also activating the bus in open keeps one subscriber and one delivery per instance', async ({ browser }) => {
+	const a = await openOn(browser, urlA(), 'alice', '/channels', 'bus-open');
+	const b = await openOn(browser, urlB(), 'bob', '/channels', 'bus-open');
+	try {
+		// Prove the optional hook really ran on each server.
+		await expect.poll(subscriberState).toEqual({ count: 2, opened: ['A', 'B'] });
+		await a.page.evaluate(() => window.__test.reset());
+		// The second ordered publication fences the first delivery.
+		await a.page.evaluate(() => window.__test.sendLobby('explicit-one'));
+		await a.page.evaluate(() => window.__test.sendLobby('explicit-two'));
+		await b.page.evaluate(() => window.__test.waitLobby([
+			{ id: 'msg-1', text: 'explicit-one', by: 'alice' },
+			{ id: 'msg-2', text: 'explicit-two', by: 'alice' }
+		]));
+		expect(b.deliveries).toEqual(['explicit-one', 'explicit-two']);
 	} finally {
 		await a.ctx.close();
 		await b.ctx.close();

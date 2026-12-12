@@ -5994,6 +5994,10 @@ export function close(
  */
 export interface ClusterBus {
 	wrap(platform: Platform): Platform;
+	/** Start the inbound subscriber. A rejection fails adapter startup. */
+	activate?(platform: Platform): void | Promise<void>;
+	/** Stop the subscriber and cancel any pending activation. */
+	deactivate?(): void | Promise<void>;
 }
 
 /**
@@ -6009,6 +6013,8 @@ export interface ClusterBus {
  * `configureCron({ bus })` is equivalent for the bus field - they
  * write the same backing state. Most apps reach for
  * `realtime({ bus, leader })` instead and never call this directly.
+ * With manual wiring, await `bus.activate?.(platform)` in `init` and stop
+ * the subscriber during shutdown. This setter only configures publishes.
  */
 export function setBus(bus: ClusterBus | null): void;
 
@@ -6144,8 +6150,10 @@ export interface RealtimeConfig {
 	topicMetadata?: TopicMetadataOptions;
 	/**
 	 * Cluster bus. Pass `createPubSubBus(redis)` or any object exposing
-	 * `wrap(platform)` to enable cluster fan-out. Omit (or pass `null`)
-	 * for single-replica.
+	 * `wrap(platform)` to enable cluster fan-out. The factory starts an
+	 * activatable bus in `init` and stops it after the shutdown drain.
+	 * Wire connection-level health and sharded topic hooks separately.
+	 * Omit (or pass `null`) for single-replica.
 	 */
 	bus?: ClusterBus | null;
 	/**
@@ -6549,7 +6557,8 @@ export interface RealtimeHooks {
 	 */
 	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform }) => Promise<Record<string, boolean | string>>;
 	unsubscribe: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform }) => void;
-	init(ctx: { platform: Platform }): void;
+	/** Await or return this hook when wrapping it. Bus activation can reject startup. */
+	init(ctx: { platform: Platform }): void | Promise<void>;
 	/**
 	 * Graceful shutdown. The adapter calls this once on SIGTERM, before it
 	 * closes the listen socket and flushes the open WebSockets. Drains
@@ -6595,8 +6604,9 @@ export interface RealtimeHooks {
  * export function upgrade({ cookies }) { return validate(cookies); }
  * ```
  *
- * Handler-level code is byte-identical between the two modes; the only
- * difference is whether `bus` and `leader` are passed at the top.
+ * The same handlers work in either mode. Return or await `init(ctx)` in
+ * any wrapper so the adapter sees activation failures. The `shutdown`
+ * hook deactivates the subscriber after the drain.
  */
 export function realtime(config?: RealtimeConfig): RealtimeHooks;
 
@@ -6605,14 +6615,14 @@ export function realtime(config?: RealtimeConfig): RealtimeHooks;
  * work has drained or exhausted its budget. Handlers run in registration order
  * and receive `{ platform, drain }`, with the immutable pre-teardown outcome. A throwing handler is
  * logged and ignored so one failure cannot abort the rest. Use this for
- * app-level teardown that the framework owns the timing of - releasing a
- * leader lease, deactivating a cluster bus, flushing a buffer:
+ * app-level teardown such as releasing a leader lease or flushing a buffer.
+ * The factory handles the bus it activated.
  *
  * ```js
  * // src/hooks.ws.js
  * import { realtime, onShutdown } from 'svelte-realtime/server';
  * export const { open, close, message, unsubscribe, init, shutdown } = realtime({ bus, leader: leader.isLeader });
- * onShutdown(async () => { await leader.stop(); await bus.deactivate(); }, { drainMs: 3000 });
+ * onShutdown(() => leader.stop(), { drainMs: 3000 });
  * ```
  *
  * `drainMs` is the in-flight drain budget before handlers run (the largest

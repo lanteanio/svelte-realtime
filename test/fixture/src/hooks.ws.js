@@ -1,11 +1,7 @@
-import { realtime, unsubscribe, setBus, onShutdown } from 'svelte-realtime/server';
-
-const hooks = realtime();
-export const { message, close, open, shutdown } = hooks;
-export { unsubscribe };
+import { realtime, onShutdown } from 'svelte-realtime/server';
 
 // Optional Redis pubsub bus. When REDIS_URL is set (the chaos harness
-// passes this via env), `setBus(bus)` wires the process-wide cluster
+// passes this via env), `realtime({ bus })` wires the process-wide cluster
 // bus and every framework publish surface (RPC `ctx.publish`, cron
 // tick, reactive watchers' publish wrap, `live.webhook`, the top-
 // level `publish()` helper) relays through it automatically - no
@@ -24,18 +20,28 @@ if (process.env.REDIS_URL) {
 	const { createPubSubBus } = await import('svelte-adapter-uws-extensions/redis/pubsub');
 	const _redis = createRedisClient({ url: process.env.REDIS_URL });
 	_bus = createPubSubBus(_redis);
-	setBus(_bus);
 	// The raw ioredis client backs the cluster-shared stores of live.room:
 	// the enumeration registry (`__live-rooms:*`), the presence roster
 	// (`__live-presence:*`), and the owner store (`__live-room-owner:*`).
 	_redisRaw = _redis.redis;
 }
 
+const hooks = realtime({ bus: _bus });
+export const { message, close, unsubscribe, shutdown } = hooks;
+
 export async function init(ctx) {
 	if (_redisRaw && !ctx.platform.redis) ctx.platform.redis = _redisRaw;
-	if (_bus) await _bus.activate(ctx.platform);
 	await hooks.init(ctx);
 	if (process.env.REALTIME_LIFECYCLE_TEST === '1') console.log('lifecycle:init');
+}
+
+export function open(ws, ctx) {
+	hooks.open(ws, ctx);
+	// Apps can still opt into the bus's health channel in open. That
+	// extension hook calls activate again on the same platform.
+	if (_bus && ws.getUserData().role === 'bus-open') {
+		return _bus.hooks.open(ws, ctx).then(() => _redisRaw.sadd('chaos:bus-open', process.env.CHAOS_INSTANCE_ID));
+	}
 }
 
 if (process.env.REALTIME_LIFECYCLE_TEST === '1') {

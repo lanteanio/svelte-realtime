@@ -42,6 +42,8 @@ let _shuttingDown = false;
 let _inFlight = 0;
 /** @type {Array<{ handler: (ctx: { platform: any, drain: ShutdownDrainResult }) => any, drainMs: number | undefined, generation: number, cancelled: boolean }>} */
 let _handlers = [];
+/** @type {WeakMap<object, () => Promise<void>>} */
+let _platformTeardowns = new WeakMap();
 /** @type {(() => void) | null} cron scheduler stop, wired once at init (no import cycle). */
 let _stopScheduler = null;
 /** @type {((platform: any) => void) | null} rearm retained work after a Vite drain. */
@@ -411,6 +413,27 @@ export function onShutdown(handler, options) {
 }
 
 /**
+ * Cached hooks can start on more than one Vite platform. A late shutdown
+ * after an init timeout must only tear down the platform it belongs to.
+ * @param {object} platform
+ * @param {() => Promise<void>} handler
+ */
+export function _onPlatformShutdown(platform, handler) {
+	_platformTeardowns.set(platform, handler);
+	return () => {
+		if (_platformTeardowns.get(platform) === handler) _platformTeardowns.delete(platform);
+	};
+}
+
+/** @param {unknown} err */
+function reportTeardownFailure(err) {
+	emitRuntimeFailure({
+		component: 'server.lifecycle', event: 'shutdown.handler.failed', severity: 'error',
+		message: 'An onShutdown handler failed. Teardown will continue.'
+	}, { error: err });
+}
+
+/**
  * Run the graceful shutdown sequence. Idempotent: a second call (or a
  * concurrent one) returns the first run's promise rather than draining twice.
  * Wired as the `realtime()` `shutdown` hook the adapter invokes on SIGTERM.
@@ -437,7 +460,12 @@ export function _runShutdown(ctx, generation = 0) {
 			}
 			let retired = _retiredDevPlatforms.get(platform);
 			if (!retired) {
+				const teardown = _platformTeardowns.get(platform);
 				retired = _drainInFlight(0);
+				if (teardown) retired = retired.then(async drain => {
+					await teardown().catch(reportTeardownFailure);
+					return drain;
+				});
 				_retiredDevPlatforms.set(platform, retired);
 				_verdictRevision++;
 			}
@@ -496,6 +524,8 @@ async function _doShutdown(ctx, generation = 0) {
 			attributes: { ...drain }
 		});
 	} catch { /* Telemetry must not prevent teardown. */ }
+	const teardown = _platformTeardowns.get(ctx.platform);
+	if (teardown) await teardown().catch(reportTeardownFailure);
 	const toRun = claimedHandlers ?? _handlers.slice();
 	for (const entry of toRun) {
 		if (entry.cancelled) continue;
@@ -504,10 +534,7 @@ async function _doShutdown(ctx, generation = 0) {
 			const { handler } = entry;
 			await handler(/** @type {any} */ ({ ...ctx, drain }));
 		} catch (err) {
-			emitRuntimeFailure({
-				component: 'server.lifecycle', event: 'shutdown.handler.failed', severity: 'error',
-				message: 'An onShutdown handler failed. Teardown will continue.'
-			}, { error: err });
+			reportTeardownFailure(err);
 		}
 	}
 	return drain;
@@ -560,5 +587,6 @@ export function _resetLifecycle() {
 	_shuttingDown = false;
 	_inFlight = 0;
 	_handlers = [];
+	_platformTeardowns = new WeakMap();
 	_shutdownPromise = null;
 }
