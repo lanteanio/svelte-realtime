@@ -2,7 +2,7 @@
 // The shared tool packs the sibling heads once. Reuse those exact archives in
 // the applications run by the Kit matrix, legacy Svelte and scaffold checks.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,12 +47,31 @@ export function installedCut(directory, name = adapter) {
 	return cut && matchesCut(directory, name, cut) ? cut : null;
 }
 
+// An archive can be pruned while the root installation remains in use.
+// Compare both trees, including extra files that could affect resolution.
+// Installed dependencies may be hoisted differently in each app.
+function samePackage(left, right) {
+	const entries = dir => readdirSync(dir).filter(name => name !== 'node_modules');
+	const files = entries(left);
+	const other = new Set(entries(right));
+	return files.length === other.size && files.every(name => {
+		if (!other.has(name)) return false;
+		const a = join(left, name);
+		const b = join(right, name);
+		return statSync(a).isDirectory()
+			? statSync(b).isDirectory() && samePackage(a, b)
+			: statSync(b).isFile() && readFileSync(a).equals(readFileSync(b));
+	});
+}
+
 // A peer-boundary run supplies its own fixture. The default matrix must
 // actually exercise the adapter selected by the local sibling install.
 export function matrixAdapter(root, fixture) {
-	const selected = installedCut(root);
+	const selected = cutsAt(root)[adapter];
 	if (!selected) return installedBuild(fixture);
-	if (!matchesCut(fixture, adapter, selected)) {
+	const installed = dir => join(dir, 'node_modules', adapter);
+	if (!existsSync(join(installed(root), 'package.json')) || !existsSync(join(installed(fixture), 'package.json')) ||
+		!samePackage(installed(root), installed(fixture))) {
 		throw new Error(fixture + ' resolves ' + installedBuild(fixture) +
 			' instead of the root adapter cut ' + selected.commit.slice(0, 12) + '. Run npm run siblings to reinstall the fixtures.');
 	}

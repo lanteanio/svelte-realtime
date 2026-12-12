@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
@@ -86,6 +86,15 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 			expect(installedCut(dir)).toBeNull();
 			expect(await peerAdapter(dir, 'kit')).toBeNull();
 		}
+		// The shared packer may prune the archive while the root still
+		// runs the selected build. A fresh npm ci installed older bytes.
+		unlinkSync(cuts[adapter].tarball);
+		const dir = join(root, 'packed');
+		expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
+		writeFileSync(join(dir, 'node_modules', adapter, 'index.js'), 'new');
+		expect(matrixAdapter(root, dir)).toContain('no verified cut');
+		writeFileSync(join(dir, 'node_modules', adapter, 'extra.js'), 'old');
+		expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
 	} finally {
 		vi.unstubAllEnvs();
 		removeFixture(root, 'realtime-siblings-');

@@ -72,6 +72,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Kit fixtures now check the installed adapter against the root even when the local package archive has been pruned.
+
 - A syntax error in a live file during development no longer forces an eager registry import that prevents new WebSocket connections during a reload.
 - Replay uses the adapter's separate publication receipt when available, so confirmed deliveries no longer produce incomplete-storage diagnostics.
 
