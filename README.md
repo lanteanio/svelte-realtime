@@ -2207,7 +2207,7 @@ access: live.access.org({ orgField: 'organizationId' })
 >
 > <!-- doc-code: fragment reason="Upgrade hook body; session is supplied by application authentication." -->
 > ```js
-> // svelte.config.js - upgrade hook
+> // src/hooks.ws.js, inside upgrade()
 > return session ? { id: session.user.sub, ...session.user } : null;
 > ```
 
@@ -2757,7 +2757,7 @@ live.metrics({
 export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 ```
 
-Mount the metrics endpoint on your uWS app (typically in `svelte.config.js` or wherever you build the app):
+Register the metrics endpoint where you configure routes on your uWS app.
 
 ```js
 app.get('/metrics', metrics.handler);
