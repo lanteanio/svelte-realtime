@@ -9,7 +9,7 @@ import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFF
 import { _bgClock, _bgDone, _bgInflight } from './background-metrics.js';
 import { LiveError } from './live-error.js';
 import { _resolveTenant, _resolveTenantTopic, _isTenancyEnabled } from './tenant.js';
-import { _redactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
+import { _projectAndRedactOrDrop, REDACT_DROP, _platformPublish, _noteTopicPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _gateAggregate, _cohortAdd } from './differential-privacy.js';
 import { _invalidateAggregateGeneration, _invalidateAggregatePublication, _advanceAggregateGeneration, _advanceLocalAggregateGeneration, _captureAggregateCoordinator, _missingAggregateGenerationStore } from './aggregate-generation.js';
 import { _enumGates, _enumGateIntercept, _enumGateInterceptBatch } from './rooms-gate.js';
@@ -207,7 +207,7 @@ export function _publishWindow(entry, win, platform = state.cronPlatform, precom
 	if (generation !== entry._generation) return;
 	const gated = _gateAggregate(win, computed, win.outputTopic);
 	if (!gated.publish) return; // below k: hold the last published value
-	const wire = _redactOrDrop(win.outputTopic, gated.value);
+	const wire = _projectAndRedactOrDrop(win.outputTopic, gated.value);
 	if (wire === REDACT_DROP || generation !== entry._generation) return;
 	_publishAggregateOutput(platform, entry, win.outputTopic, 'set', wire);
 }
@@ -941,7 +941,7 @@ function _wrapPlatformPublish(platform) {
 						if (generation !== entry._generation) break;
 						const _gw = _gateAggregate(winRef, raw, winRef.outputTopic);
 						if (!_gw.publish) continue; // below k: hold the last published value
-						const computed = _redactOrDrop(winRef.outputTopic, _gw.value);
+						const computed = _projectAndRedactOrDrop(winRef.outputTopic, _gw.value);
 						if (computed === REDACT_DROP || generation !== entry._generation) continue;
 						if (winRef.debounce > 0) {
 							if (winRef.timer) clearTimer(winRef.timer);
@@ -980,7 +980,7 @@ function _wrapPlatformPublish(platform) {
 				if (generation !== entry._generation) continue;
 				const _ga = _gateAggregate(entry, raw, entry.topic);
 				if (!_ga.publish) continue; // below k: hold the last published value
-				const computed = _redactOrDrop(entry.topic, _ga.value);
+				const computed = _projectAndRedactOrDrop(entry.topic, _ga.value);
 				if (computed === REDACT_DROP || generation !== entry._generation) continue;
 
 				if (entry.debounce > 0) {
@@ -1351,7 +1351,7 @@ async function _recomputeDerived(entry, platform) {
 		if (!entry.active || entry.generation !== generation) return;
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
-		const wire = _redactOrDrop(entry.topic, result);
+		const wire = _projectAndRedactOrDrop(entry.topic, result);
 		if (wire !== REDACT_DROP) _platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
 	} catch (err) {
 		outcome = 'error';
@@ -1490,7 +1490,7 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 				// A reset emits the clean initial value even below k, so clients
 				// discard the previously held value containing erased input. Only
 				// this worker's reset has completed, so do not replace peer output.
-				const wire = _redactOrDrop(topic, clean);
+				const wire = _projectAndRedactOrDrop(topic, clean);
 				if (wire === REDACT_DROP) throw new Error('Aggregate erasure reset was dropped by redaction');
 				if (entry._generation !== generation) throw new Error('Aggregate reset was superseded');
 				if (platform) _publishLocalAggregateOutput(platform, topic, 'set', wire);

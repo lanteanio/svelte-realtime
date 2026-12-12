@@ -7,7 +7,7 @@ import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _cronDateParts, _cronFieldMatch } from './cron.js';
 import { _getCtxHelpers, _buildCtx, _markWorkOrigin, _publishApplicationEvent } from './ctx.js';
 import { _ensureWrap } from './reactive.js';
-import { _redactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
+import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
@@ -534,12 +534,8 @@ export async function _tickCron(_at, epoch) {
 				const ctx = _markWorkOrigin(_buildCtx(null, null, cronPub, _h, null), 'cron');
 				const result = await entry.fn(ctx);
 				if (result !== undefined) {
-					// Uniform piiRedact: when the cron's topic is also a piiRedact
-					// stream, redact the tick BEFORE the replay buffer write and the
-					// broadcast, so raw PII never rests in the buffer (the same
-					// redact-before-buffer guarantee ctx.publish gives). A no-op for
-					// topics with no redactor; fail-closed drop on a redactor throw.
-					const wire = _redactOrDrop(entry.topic, result);
+					// Project and redact before replay and broadcast.
+					const wire = _projectAndRedactOrDrop(entry.topic, result);
 					if (wire !== REDACT_DROP) {
 						_publishApplicationEvent(cronPub, entry.topic, 'set', wire, UNSEQUENCED);
 					}

@@ -52,6 +52,10 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Streams with `replay` and `delta.fromSeq` can recover from a complete buffer, then their durable log, then the loader. Supply the same strictly increasing application sequence on every publish and keep the log and replay writer in order. A full snapshot clears an unverified cursor. Empty log answers preserve it. See [sequence-based reconnect](./README.md#sequence-based-reconnect-with-deltafromseq).
 - Realtime checks the worker platform at startup and reports missing capabilities together. Custom adapters must declare their worker surface with `platformContract`. Setting `authorizeWireSubscribe: false` alone still requires the standard platform. See [custom adapter migration](./MIGRATION.md#custom-adapters-in-06) for the new startup requirements.
 
+### Security
+
+- Stream publishers now apply declared projections before relay and replay even without local subscribers. For context-dependent or opaque topic factories, supply `transformTopic` on every worker. Existing replay entries keep their original values. See [stream projections](docs/0.6-upgrade.md#stream-projections).
+
 ### Fixed
 
 - A socket that joined a forwarded Smooth room under several identities now relays a departure for each of them when it closes. Presence lists and socket cleanup visit only the affected rooms.

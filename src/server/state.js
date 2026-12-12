@@ -100,15 +100,19 @@ export const _declaredCoalescePattern = new Map();
  * Refcounted by ws-topic contributions - evicted when the last
  * subscriber leaves so HMR-changed stream definitions can re-register.
  *
- * Each entry also carries the registering stream's `onError` reference
- * (if configured). The publish helper wraps the transform call in
- * try/catch and routes throws to that observer; without an observer,
- * the throw propagates as before. First subscriber-for-topic wins on
- * `onError` selection (same rule as for `transform` itself).
+ * The active topic points to the declaring route so an opaque family can
+ * resolve the current transform and observer across a development reload.
  *
- * @type {Map<string, { transform: Function, onError: Function | null, refcount: number }>}
+ * @type {Map<string, { route: string, refcount: number }>}
  */
 export const _topicTransform = new Map();
+
+// Publication must resolve the projection on every worker, before relay and
+// replay. Active wire topics still cover locally resolved opaque factories.
+export const _declaredTransform = new Map();
+export const _declaredTransformPatterns = new Set();
+export const _otherTransformOwners = new Set();
+export const _transformMatches = new Map();
 
 /**
  * Per-topic PII redaction registry. When a stream registered with `piiRedact`

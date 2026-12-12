@@ -2,9 +2,9 @@
 import { checkUrl } from 'svelte-adapter-uws/safe-url';
 import { createRetryBudget, createWebhookAdmission, createWebhookBreaker } from 'svelte-adapter-uws/plugins/webhooks';
 import { _redactUrl, _replayWebhookOut } from './webhook-out.js';
-import { state, _webhookOutById, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern } from './state.js';
+import { state, _webhookOutById } from './state.js';
 import { createDeadLetterStore } from './dead-letter.js';
-import { _redactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
+import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
 import { _publishApplicationEvent } from './ctx.js';
 import { LiveError } from './live-error.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
@@ -23,26 +23,8 @@ async function _handleInboundWebhook(req, config, topic) {
 	if (!mapped) return { status: 200, body: 'Ignored' };
 
 	if (req.platform) {
-		let data = mapped.data;
-		if (_topicTransform.size > 0) {
-			const t = _topicTransform.get(topic);
-			if (t) {
-				try {
-					data = t.transform(data);
-				} catch (err) {
-					if (t.onError) {
-						try { t.onError(err, null, topic); } catch {}
-						return { status: 200, body: 'OK' };
-					}
-					throw err;
-				}
-			}
-		}
-		if (_topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0) {
-			const redacted = _redactOrDrop(topic, data);
-			if (redacted === REDACT_DROP) return { status: 200, body: 'OK' };
-			data = redacted;
-		}
+		const data = _projectAndRedactOrDrop(topic, mapped.data, false);
+		if (data === REDACT_DROP) return { status: 200, body: 'OK' };
 		_publishApplicationEvent(req.platform, topic, mapped.event, data, UNSEQUENCED);
 	}
 	return { status: 200, body: 'OK' };

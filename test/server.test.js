@@ -13940,7 +13940,7 @@ describe('live.stream({ transform })', () => {
 		expect(c.key).toBe('tr/co\0a');
 	});
 
-	it('publishes go straight through (no transform) before any subscriber arrives', async () => {
+	it('publishes use the declared transform before any subscriber arrives', async () => {
 		const stream = live.stream('tr/cold', async () => [], {
 			merge: 'crud', key: 'id',
 			transform: (row) => ({ id: row.record_id })
@@ -13956,18 +13956,15 @@ describe('live.stream({ transform })', () => {
 		const ws = mockWs();
 		const platform = mockPlatform();
 
-		// Publish BEFORE any subscribe - transform isn't registered yet
+		// Publish BEFORE any subscribe
 		handleRpc(ws, toArrayBuffer({ rpc: 'tr/cold-pub', id: 'p0', args: [] }), platform);
 		await new Promise((r) => setTimeout(r, 10));
 
-		// Without registration, the transform doesn't apply - documented behavior
-		// (consistent with coalesceBy which also requires an active subscriber to
-		// know about the transform).
 		expect(platform.published).toHaveLength(1);
-		expect(platform.published[0].data).toEqual({ record_id: 'x', big: 'leak' });
+		expect(platform.published[0].data).toEqual({ id: 'x' });
 	});
 
-	it('lifecycle: registry evicts the topic when the last subscriber leaves', async () => {
+	it('lifecycle: declaration keeps projecting when the last subscriber leaves', async () => {
 		const stream = live.stream('tr/life', async () => [], {
 			merge: 'crud', key: 'id',
 			transform: (row) => ({ id: row.id })
@@ -14001,12 +13998,12 @@ describe('live.stream({ transform })', () => {
 		expect(platform.published[0].data).toEqual({ id: 1 });
 		platform.reset();
 
-		// Drop ws2; no subscribers left -> registry evicted, raw data flows
+		// Drop ws2. The declaration outlives the active registration.
 		close(ws2, { platform });
 		// A closed socket sends nothing more; publish from a third one.
 		handleRpc(mockWs({ id: 'u3' }), toArrayBuffer({ rpc: 'tr/life-pub', id: 'p3', args: [] }), platform);
 		await new Promise((r) => setTimeout(r, 10));
-		expect(platform.published[0].data).toEqual({ id: 1, big: 'no' });
+		expect(platform.published[0].data).toEqual({ id: 1 });
 	});
 
 	it('streams without transform are byte-identical to baseline (back-compat)', async () => {

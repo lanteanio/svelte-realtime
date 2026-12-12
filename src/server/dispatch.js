@@ -28,7 +28,7 @@ import { _shouldShed } from './admission.js';
 import { _getIdentityKey, _getAuthenticatedId } from './identity.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { _reserveReplayTopic } from './replay-routing.js';
-import { _reserveRedactTopic } from './publish-helpers.js';
+import { _checkProjectionOwner, _reserveRedactTopic } from './publish-helpers.js';
 import { hasPlatformCapability, linkPlatformCapabilities } from './platform-contract.js';
 import { _resolveTenantTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
@@ -1309,6 +1309,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		// connection: refuse `@t/`-prefixed logical topics so a client-influenced
 		// dynamic topic cannot land inside another tenant's wire channel, and apply
 		// the tenant prefix once for scoped connections.
+		if (typeof topic === 'string') _checkProjectionOwner(/** @type {any} */ (fn).__streamProjection, topic);
 		if (typeof topic === 'string') topic = _resolveTenantTopic(ctx.tenantId, topic);
 		if (/** @type {any} */ (fn).__derivedDynamic) {
 			const scopeKey = /** @type {any} */ (fn).__derivedScopeKey;
@@ -1452,7 +1453,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	endDeliveryAdmission(ws, topic, msg.rpc, streamArgs, !_subscribeDenial, _admission);
 	if (state.registrationRevision !== registrationRevision) {
 		if (!_subscribeDenial) {
-			subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx);
+			subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx, msg.rpc);
 			subscribedRef.topic = topic;
 		}
 		_assertRegistrationRevision(registrationRevision);
@@ -1466,7 +1467,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	if (subscribedRef.cancelled) {
 		// Answered by a middleware while the adapter admitted the subscribe:
 		// record it so the chain's end releases it, and run no loader.
-		subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx);
+		subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx, msg.rpc);
 		subscribedRef.topic = topic;
 		throw _CALL_ANSWERED;
 	}
@@ -1490,7 +1491,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	if (msg.attach === true && typeof topic === 'string') {
 		_respond(ws, platform, id, { attach: true, topic });
 	}
-	subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx);
+	subscribedRef.isActive = _trackStreamSub(ws, topic, fn, ctx, msg.rpc);
 	subscribedRef.topic = topic;
 	subscribedRef.owner = subscribedRef.isActive.owner;
 

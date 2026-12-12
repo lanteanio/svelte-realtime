@@ -5,9 +5,9 @@ import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
-import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicTransform, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
+import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
-import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _redactOrDrop, REDACT_DROP, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
+import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
 import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
@@ -365,8 +365,7 @@ export function _getCtxHelpers(platform) {
 			if (!_jittered && _maybeReplayPublishScoped(platform, topic, event, data, logical, finalOptions)) return true;
 			return _deliverPlain(topic, event, data, finalOptions, _jittered);
 		};
-		const _publishComplex = (topic, event, data, finalOptions, c, logical) => {
-			const t = _topicTransform.get(topic) || (c?.transform ? c : null);
+		const _publishComplex = (topic, event, data, finalOptions, c, logical, t) => {
 			// coalesceBy reads the ORIGINAL data (before transform) so the key
 			// extractor sees the un-projected fields it was written against.
 			let coalesceKey;
@@ -400,7 +399,7 @@ export function _getCtxHelpers(platform) {
 			// PII redaction runs immediately after transform and before BOTH
 			// the replay buffer and the fan-out, so raw PII never rests in
 			// the replay store. Fail-closed on throw.
-			const r = (_topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size) ? _resolveRedactor(topic) : null;
+			const r = t?.redact ? t : (_topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size) ? _resolveRedactor(topic) : null;
 			if (r) {
 				try {
 					wireData = r.redact(wireData);
@@ -465,12 +464,13 @@ export function _getCtxHelpers(platform) {
 			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
-			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
+			const t = _hasTransforms() ? _resolveTransform(topic) : null;
+			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
 				const res = _plainPublish(topic, event, data, finalOptions, first);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
-			return _publishComplex(topic, event, data, finalOptions, c, undefined);
+			return _publishComplex(topic, event, data, finalOptions, c, undefined, t);
 		};
 		// Framework-internal tenant-scoped variant: carries the already-known
 		// logical topic so replay routing avoids re-stripping `@t/<id>/`.
@@ -490,12 +490,13 @@ export function _getCtxHelpers(platform) {
 			if (_silentTopicWatch.size > 0) _observeSilentTopicPublish(topic);
 			let c;
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
-			if (noCoalesce && _topicTransform.size === 0 && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
+			const t = _hasTransforms() ? _resolveTransform(topic, logical) : null;
+			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
 				const res = _plainPublishScoped(topic, event, data, finalOptions, logical);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
-			return _publishComplex(topic, event, data, finalOptions, c, logical);
+			return _publishComplex(topic, event, data, finalOptions, c, logical, t);
 		};
 		// Single bare platform.batch choke point for scripts/check-publish-routing.js.
 		const _callNativeBatch = (list) => platform.batch(list);
@@ -509,7 +510,7 @@ export function _getCtxHelpers(platform) {
 				return;
 			}
 			const hasFeatures = _hasReplayRouting()
-				|| _topicTransform.size > 0
+				|| _hasTransforms()
 				|| _topicVolatile.size > 0
 				|| _topicStaleWatch.size > 0
 				|| _topicInvalidationWatch.size > 0
@@ -589,7 +590,7 @@ export function _getCtxHelpers(platform) {
 			const hasInval = _topicInvalidationWatch.size > 0;
 			const hasVol = _topicVolatile.size > 0;
 			const hasCoalesce = _topicCoalesce.size > 0 || _declaredCoalesce.size > 0 || _declaredCoalescePattern.size > 0;
-			const hasTransform = _topicTransform.size > 0;
+			const hasTransform = _hasTransforms();
 			const hasRedact = _topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0;
 			const hasReplay = _hasReplayRouting();
 			/** @type {any[] | null} */
@@ -627,7 +628,7 @@ export function _getCtxHelpers(platform) {
 						throw err;
 					}
 				}
-				const t = (hasTransform ? _topicTransform.get(wireTopic) : null) || (c?.transform ? c : null);
+				const t = hasTransform ? _resolveTransform(wireTopic, logicals !== null ? logicals[i] : undefined) : null;
 				let wireData = rawData;
 				if (t) {
 					try {
@@ -640,8 +641,8 @@ export function _getCtxHelpers(platform) {
 						throw err;
 					}
 				}
-				if (hasRedact) {
-					const redacted = _redactOrDrop(wireTopic, wireData);
+				if (hasRedact || t?.redact) {
+					const redacted = _redactOrDrop(wireTopic, wireData, t);
 					if (redacted === REDACT_DROP) continue;
 					wireData = redacted;
 				}

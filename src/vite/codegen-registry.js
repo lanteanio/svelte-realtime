@@ -1,6 +1,7 @@
 // @ts-check
 import { existsSync, readdirSync, statSync, readFileSync } from 'fs';
 import { resolve, relative, sep, posix } from 'path';
+import { parse } from '@babel/parser';
 import { _readCached } from './source-cache.js';
 import { _canonicalLiveFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
@@ -208,6 +209,56 @@ export function _resolveFile(liveDir, modulePath) {
 	return null;
 }
 
+const rpcForms = [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE, RATE_LIMIT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE];
+
+/**
+ * An exported handler may be an imported stream, an alias or the result of a
+ * factory. Only leave one lazy when the syntax proves it cannot carry a
+ * transform. A dynamic projection also needs the other topic owners loaded so
+ * a neighbouring plain stream/channel is never claimed by a broader pattern.
+ * @param {string} source
+ * @param {string} scan
+ * @param {string} file
+ */
+function projectionPlan(source, scan, file) {
+	const names = new Set();
+	// validated, lock, idempotent, rateLimit and breaker reject stream targets.
+	for (const form of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, STREAM_EXPORT_RE, CHANNEL_EXPORT_RE]) {
+		form.lastIndex = 0;
+		for (const match of scan.matchAll(form)) names.add(match[1]);
+	}
+	if (!names.size) return null;
+	let body;
+	try {
+		body = parse(source, { sourceType: 'module', plugins: file.endsWith('.ts') ? ['typescript'] : [], attachComment: false }).program.body;
+	} catch { return 'dynamic'; }
+	let plan = null;
+	for (const statement of body) {
+		if (statement.type !== 'ExportNamedDeclaration' || statement.declaration?.type !== 'VariableDeclaration') continue;
+		for (const { id, init } of statement.declaration.declarations) {
+			if (id.type !== 'Identifier' || !names.delete(id.name)) continue;
+			if (init?.type !== 'CallExpression' || init.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
+			const method = init.callee.type === 'MemberExpression' && !init.callee.computed && init.callee.property.type === 'Identifier'
+				? init.callee.property.name : null;
+			if (method === 'stream' || method === 'channel') {
+				const [topic, , options] = init.arguments;
+				const plain = method === 'channel' || !options || (options.type === 'ObjectExpression' && options.properties.every(property => {
+					if (property.type === 'SpreadElement' || property.computed) return false;
+					const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
+					return key !== null && key !== 'transform' && key !== '__proto__';
+				}));
+				if (plain) plan ??= 'owner';
+				else if (topic?.type === 'StringLiteral') plan = 'static';
+				else return 'dynamic';
+			} else {
+				const handler = init.arguments[method === 'scoped' ? 1 : 0];
+				if ((method && method !== 'public' && method !== 'volatile' && method !== 'scoped') || (handler?.type !== 'ArrowFunctionExpression' && handler?.type !== 'FunctionExpression')) return 'dynamic';
+			}
+		}
+	}
+	return names.size ? 'dynamic' : plan;
+}
+
 /**
  * Generate the registry module that imports all live functions.
  * @param {string} liveDir
@@ -269,15 +320,25 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		);
 	};
 
-	for (const filePath of files) {
+	const modules = files.map(filePath => {
 		const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
-		// Declarations are found in `scan` and read from `source` (see _liveSource).
-		const { scan, text: source } = _liveSource(_readCached(filePath), `${dir}/${rel}`);
+		const raw = _readCached(filePath);
+		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
+		return { filePath, rel, scan, source, plan: projectionPlan(raw, scan, filePath) };
+	});
+	const dynamic = modules.some(mod => mod.plan === 'dynamic');
+	const imports = [];
+	for (const { filePath, rel, scan, source, plan } of modules) {
 		const normalizedPath = filePath.split(sep).join(posix.sep);
-
 		const _importPath = JSON.stringify(normalizedPath);
+		const eager = plan && (dynamic || plan !== 'owner') ? '__streamModule' + imports.length : null;
+		if (eager) imports.push(development
+			? `const ${eager} = __present(${_importPath}) ? await import(${_importPath}) : null;`
+			: `import * as ${eager} from ${_importPath};`);
 		/** @param {string} name */
-		const _lazy = (name) => `__L(() => import(${_importPath}).then(m => m.${name}))`;
+		const _lazy = (name) => eager ? `__L(() => ${eager}.${name})` : `__L(() => import(${_importPath}).then(m => m.${name}))`;
+		/** @param {string} name */
+		const _handler = (name) => eager ? `${eager}.${name}` : _lazy(name);
 		// A cached development registry can run before Vite clears its SSR
 		// graph, after an unlink has already completed. Omit only absent files;
 		// a present module whose import fails must still fail as a load error.
@@ -289,14 +350,14 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		let match;
 		// live() and the wrappers that share the plain __register line
 		// (public/validated/lock/idempotent/rateLimit/volatile/breaker/scoped).
-		for (const re of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE, RATE_LIMIT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE]) {
+		for (const re of rpcForms) {
 			re.lastIndex = 0;
 			while ((match = re.exec(scan)) !== null) {
 				const name = match[1];
 				if (!/^\w+$/.test(name)) continue;
 				if (registered.has(name)) continue;
 				registered.add(name);
-				register('__register', rel + '/' + name, _lazy(name));
+				register('__register', rel + '/' + name, _handler(name));
 			}
 		}
 
@@ -305,7 +366,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		while ((match = STREAM_EXPORT_RE.exec(scan)) !== null) {
 			const name = match[1];
 			if (!/^\w+$/.test(name)) continue;
-			register('__register', rel + '/' + name, _lazy(name));
+			register('__register', rel + '/' + name, _handler(name));
 
 			// Check for duplicate stream topics
 			const topicPattern = new RegExp(
@@ -491,7 +552,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 			if (!/^\w+$/.test(name)) continue;
 			if (!registered.has(name)) {
 				registered.add(name);
-				register('__register', rel + '/' + name, _lazy(name));
+				register('__register', rel + '/' + name, _handler(name));
 			}
 			const channelTopicPattern = new RegExp(
 				`export\\s+const\\s+${name}\\s*=\\s*live\\.channel\\s*\\(\\s*['"\`]([^'"\`]+)['"\`]`
@@ -569,7 +630,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		header.push(`import { ${[...hooks].join(', ')} } from 'svelte-realtime/server';`);
 		header.push('const __L = fn => (fn.__lazy = true, fn);\n');
 	}
-	if (!development) return [...header, ...lines].join('\n') + '\n';
+	if (!development) return [...header, ...imports, ...lines].join('\n') + '\n';
 
 	// A runnable SSR environment clears every evaluated module on a route
 	// reload, even when the registry is not an affected entry point. Rebind
@@ -579,6 +640,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		"import { _prepareHmr, _restoreHmr } from 'svelte-realtime/server';",
 		...header,
 		"const __present = file => { try { __statSync(file); return true; } catch (error) { if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false; throw error; } };",
+		...imports,
 		'const __registerAll = () => {', ...lines, '};',
 		'__registerAll();',
 		"if (import.meta.hot) import.meta.hot.on('vite:beforeFullReload', () => { const previous = _prepareHmr(); try { __registerAll(); } catch (error) { _restoreHmr(previous); throw error; } });"

@@ -2,7 +2,7 @@
 import { now as runtimeNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _IS_DEV } from './env.js';
-import { _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
+import { registry, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic } from './tenant.js';
 import { _observeSilentTopicPublish } from './dev-warnings.js';
 import { createTopicReservations } from './topic-reservations.js';
@@ -106,6 +106,134 @@ export function _resolveCoalesce(topic) {
 	return null;
 }
 
+// A writer that already passed the RPC reload barrier can finish while the
+// registry is empty. Do not let its old projected topics escape unprotected.
+let heldTransforms = null;
+let hasProjectionDeclarations = false;
+
+// Recompute on declaration changes so ordinary publishing needs only the
+// active map and this flag, including while a dev reload is pending.
+export function _refreshProjectionCache() {
+	_transformMatches.clear();
+	hasProjectionDeclarations = !!(_declaredTransform.size || _declaredTransformPatterns.size || heldTransforms);
+}
+
+export function _holdTransforms(snapshot) {
+	if (!snapshot || !heldTransforms) heldTransforms = snapshot;
+	_refreshProjectionCache();
+}
+
+export function _hasTransforms() {
+	return hasProjectionDeclarations || _topicTransform.size !== 0;
+}
+
+function _checkHeldTransform(topic, logical) {
+	const snap = heldTransforms;
+	if (_topicTransform.has(topic) || snap.declaredTransform.has(logical) ||
+		(!snap.declaredStreamTopic.has(logical) && _matchTransform(logical, snap))) {
+		throw new LiveError('UNAVAILABLE', 'Stream projection is reloading');
+	}
+}
+
+/**
+ * The wire name identifies an active subscription. Declarations and application
+ * selectors use the logical name, which scoped callers already have.
+ * @param {string} topic
+ * @param {string} [logical]
+ */
+export function _resolveTransform(topic, logical) {
+	if (typeof topic !== 'string') return null;
+	if (logical === undefined) logical = topic.charCodeAt(0) === 64 ? _stripAnyTenantTopic(topic) : topic;
+	if (heldTransforms) _checkHeldTransform(topic, logical);
+	const exact = _declaredTransform.size && _declaredTransform.get(logical);
+	if (exact) return exact;
+	if (_declaredTransformPatterns.size && !_declaredStreamTopic.has(logical)) {
+		const cached = _transformMatches.get(logical);
+		const match = cached === undefined ? _matchTransform(logical) : cached;
+		if (match) return match;
+	}
+	const active = _topicTransform.size ? _topicTransform.get(topic) : null;
+	if (!active?.route) return active;
+	const registered = registry.get(active.route);
+	const entry = (registered?.__lazy ? registered.__loaded : registered)?.__streamProjection;
+	return entry?.transform && typeof entry.topic === 'function' && !entry.explicit ? entry : null;
+}
+
+/** @param {string} logical @param {any} [snapshot] */
+function _matchTransform(logical, snapshot) {
+	let match = null;
+	let checked = false;
+	for (const entry of snapshot?.declaredTransformPatterns ?? _declaredTransformPatterns) {
+		if (!logical.startsWith(entry.prefix)) continue;
+		checked = true;
+		const accepted = entry.verify(logical);
+		if (typeof accepted !== 'boolean') {
+			if (accepted?.then) Promise.resolve(accepted).catch(() => {});
+			throw new TypeError('[svelte-realtime] transformTopic must return a boolean synchronously');
+		}
+		if (!accepted) continue;
+		if (match && match !== entry) throw new Error('[svelte-realtime] Ambiguous stream transform topic. Give each stream a distinct transformTopic.');
+		match = entry;
+	}
+	if (!match) return checked && !snapshot ? _cacheTransform(logical, null) : null;
+	// A broad pattern such as room-{id} must not project a neighbouring
+	// room-{id}-typing channel. Only probe other owners for a positive match.
+	for (const owner of snapshot?.otherTransformOwners ?? _otherTransformOwners) {
+		const other = owner.pattern === undefined ? (owner.pattern = owner.resolve()) : owner.pattern;
+		if (other && logical.startsWith(other.prefix) && other.verify(logical)) {
+			if (match.explicit || match.pattern === other.pattern) throw new Error('[svelte-realtime] transformTopic overlaps another stream or channel');
+			return null;
+		}
+	}
+	return snapshot ? match : _cacheTransform(logical, match);
+}
+
+// Cache pure selector misses too. Replay can ask about the same logical
+// name immediately after a projection decision.
+function _cacheTransform(logical, match) {
+	if (_transformMatches.size === 1000) _transformMatches.delete(_transformMatches.keys().next().value);
+	_transformMatches.set(logical, match);
+	return match;
+}
+
+/**
+ * A selector that misses a real subscription would let a remote publisher
+ * send raw data. Check it before joining the underlying transport.
+ * @param {any} entry
+ * @param {string} logical
+ */
+export function _checkProjectionOwner(entry, logical) {
+	if (!entry?.transform || typeof entry.topic !== 'function') return;
+	const match = _resolveTransform(logical, logical);
+	if (match === entry) return;
+	if (entry.explicit || (match && match.transform !== entry.transform) || _declaredStreamTopic.has(logical) || (entry.verify && entry.verify(logical))) {
+		throw new Error('[svelte-realtime] transformTopic does not own the resolved stream topic');
+	}
+	if (entry.verify && !entry.warned) {
+		entry.warned = true;
+		console.warn('[svelte-realtime] A resolved stream topic falls outside its inferred transform family. Supply transformTopic for publishers without a local subscription, including other workers.');
+	}
+}
+
+/**
+ * Project once at the producer, before redaction, replay and relay. Deferred
+ * publications have no application caller to catch errors, so drop on error.
+ */
+export function _projectAndRedactOrDrop(topic, data, deferred = true) {
+	let entry;
+	if (_hasTransforms()) {
+		try {
+			entry = _resolveTransform(topic);
+			if (entry) data = entry.transform(data);
+		} catch (error) {
+			if (entry?.onError) { try { entry.onError(error, null, topic); } catch {} }
+			else if (!deferred) throw error;
+			return REDACT_DROP;
+		}
+	}
+	return entry?.redact || _topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size ? _redactOrDrop(topic, data, entry) : data;
+}
+
 /**
  * Resolve a topic's piiRedact redactor entry (or null) for a WIRE topic at a
  * publish chokepoint. Checks the subscribe-time `_topicRedact` then the
@@ -185,10 +313,11 @@ function _matchRedactPattern(topic) {
  *
  * @param {string} topic
  * @param {any} data
+ * @param {any} [projection]
  * @returns {any}
  */
-export function _redactOrDrop(topic, data) {
-	const e = _resolveRedactor(topic);
+export function _redactOrDrop(topic, data, projection) {
+	const e = projection?.redact ? projection : _resolveRedactor(topic);
 	if (!e) return data;
 	try {
 		return e.redact(data);
@@ -234,7 +363,7 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 	// the at-capacity path - and the stored lastData all carry redacted data.
 	// Fail-closed: a throwing redactor drops this publish entirely.
 	{
-		const d = _redactOrDrop(topic, data);
+		const d = _projectAndRedactOrDrop(topic, data);
 		if (d === REDACT_DROP) return;
 		data = d;
 	}
@@ -283,7 +412,7 @@ export function _debouncePublish(platform, topic, event, data, ms) {
 	const key = topic + '\0' + event + entityKey;
 	// Uniform PII redaction (see _throttlePublish): redact once, fail-closed.
 	{
-		const d = _redactOrDrop(topic, data);
+		const d = _projectAndRedactOrDrop(topic, data);
 		if (d === REDACT_DROP) return;
 		data = d;
 	}

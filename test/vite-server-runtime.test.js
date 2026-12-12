@@ -23,6 +23,13 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 	const file = join(root, 'src/live/count.js');
 	const source = name => `// realtime-allow-public\nimport { live } from 'svelte-realtime'; export const ${name} = live.public(() => '${name}');`;
 	writeFileSync(file, source('before'));
+	const rows = join(root, 'src/live/rows.js');
+	const project = revision => `import { live } from 'svelte-realtime/server';
+		const feed = live.stream('rows', () => [], { transform: row => ({ id: row.id, revision: ${revision} }) });
+		export const rows = live.public(feed);`;
+	writeFileSync(rows, project(1));
+	writeFileSync(join(root, 'src/live/writer.js'), `import { live } from 'svelte-realtime/server';
+		export const add = live.public(ctx => ctx.publish('rows', 'created', { id: 8, raw: true }));`);
 	writeFileSync(join(root, 'src/hooks.ws.js'), "export { message, close, unsubscribe, __directCall as call, __register as register } from 'svelte-realtime/server';");
 	writeFileSync(join(root, 'src/bare.js'), "export { __register as register } from 'svelte-realtime';");
 	const ssrDep = join(root, 'node_modules/ssr-bare-consumer');
@@ -66,11 +73,30 @@ it.each(['installed', 'linked'])('shares live handlers between %s Node and SSR i
 		const native = await nativeImport(pathToFileURL(join(installed, 'src/server.js')).href);
 		expect(await native.__directCall('count/before', [], { user: { id: 'test' } })).toBe('before');
 		expect((await server.ssrLoadModule('/src/rune.js')).transformed).toBe(true);
+		const writes = [];
+		const platform = { publish(topic, event, data) { writes.push(data); return true; } };
+		const projected = async () => {
+			await native.__directCall('writer/add', [], platform);
+			return writes.pop();
+		};
+		expect(await projected()).toEqual({ id: 8, revision: 1 });
 		writeFileSync(file, source('after'));
 		await plugin.handleHotUpdate({ file, server });
 		expect(await hooks.call('count/after', [], { user: { id: 'test' } })).toBe('after');
 		expect(await native.__directCall('count/after', [], { user: { id: 'test' } })).toBe('after');
 		await expect(hooks.call('count/before', [], { user: { id: 'test' } })).rejects.toThrow();
+		// The declaration module was cached across an unrelated update. A broken
+		// edit must restore its projection, even if it threw after declaration.
+		expect(await projected()).toEqual({ id: 8, revision: 1 });
+		writeFileSync(rows, project(2) + ' throw new Error("broken projection module");');
+		await plugin.handleHotUpdate({ file: rows, server });
+		expect(await projected()).toEqual({ id: 8, revision: 1 });
+		writeFileSync(rows, project(3));
+		await plugin.handleHotUpdate({ file: rows, server });
+		expect(await projected()).toEqual({ id: 8, revision: 3 });
+		unlinkSync(rows);
+		await plugin.handleHotUpdate({ file: rows, server });
+		expect(await projected()).toEqual({ id: 8, raw: true });
 		// A filesystem watcher can observe truncation before writeFile fills
 		// the file, then coalesce the completed write into the same event.
 		writeFileSync(file, '');

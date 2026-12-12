@@ -43,6 +43,9 @@ import {
 	_declaredCoalesce,
 	_declaredCoalescePattern,
 	_topicTransform,
+	_declaredTransform,
+	_declaredTransformPatterns,
+	_otherTransformOwners,
 	_topicRedact,
 	_declaredRedact,
 	_declaredRedactPattern,
@@ -72,7 +75,7 @@ import { _createSubscribeHooks, _forgetGuardedTopic } from './server/subscribe-g
 import { _presenceRefForTest, _clusterPresenceAcquire, _clusterPresenceRelease, _clusterPresenceList, _clusterPresenceMerge, _closeCursorPublishers, _releaseCursorPublisherTopic } from './server/presence.js';
 import { _setTenantResolver, _resolveTenant, _validTenantId, _validateTenantConfig, _tenantConfigRegistry, _makeTenantScope, _tenantTopic, _TENANT_TOPIC_NS, _isTenancyEnabled } from './server/tenant.js';
 import { _parseCron, _cronDateParts, _cronFieldMatch } from './server/cron.js';
-import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _redactOrDrop, REDACT_DROP, _resolveRedactor, _declareRedactPattern, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
+import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, _checkPublishHelperArgs, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _resolveTransform, _holdTransforms, _refreshProjectionCache, _resolveRedactor, _declareRedactPattern, _resetRedactReservations, _platformPublish, UNSEQUENCED } from './server/publish-helpers.js';
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
@@ -96,8 +99,15 @@ import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gat
 import { _pruneWatchedTopic, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
-import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
-export { _beginHmrReload, _isHmrReloading };
+import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
+export { _isHmrReloading };
+export function _beginHmrReload(timeoutMs) {
+	const finish = _beginReload(timeoutMs);
+	return () => {
+		finish();
+		if (!_isHmrReloading()) _holdTransforms(null);
+	};
+}
 import { validateFunctionTimeout } from './shared/function-timeout.js';
 import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
@@ -631,6 +641,7 @@ function _copyStreamMeta(target, source) {
 	if (source.__streamFilter) target.__streamFilter = source.__streamFilter;
 	if (source.__streamArgs) target.__streamArgs = source.__streamArgs;
 	if (source.__streamTransform) target.__streamTransform = source.__streamTransform;
+	if (source.__streamProjection) target.__streamProjection = source.__streamProjection;
 	if (source.__coalesceBy) target.__coalesceBy = source.__coalesceBy;
 	if (source.__classOfService) target.__classOfService = source.__classOfService;
 	if (source.__streamInvalidateOn) target.__streamInvalidateOn = source.__streamInvalidateOn;
@@ -704,16 +715,19 @@ function _unregisterCoalesce(ws, topic) {
  *  Lets the unregister side be idempotent and ws-aware. */
 const _wsTransformContrib = new WeakMap();
 
-function _registerTransform(ws, topic, transform, onError) {
+function _registerTransform(ws, topic, route) {
+	let contrib = _wsTransformContrib.get(ws);
+	if (contrib?.has(topic)) return;
+	if (!contrib) { contrib = new Set(); _wsTransformContrib.set(ws, contrib); }
+	contrib.add(topic);
+	// The membership survives dev reloads just like _wsStreamOwners. Keep
+	// the route, not a closure from a possibly superseded module instance.
 	let entry = _topicTransform.get(topic);
 	if (!entry) {
-		entry = { transform, onError: onError || null, refcount: 0 };
+		entry = { route, refcount: 0 };
 		_topicTransform.set(topic, entry);
 	}
 	entry.refcount++;
-	let contrib = _wsTransformContrib.get(ws);
-	if (!contrib) { contrib = new Set(); _wsTransformContrib.set(ws, contrib); }
-	contrib.add(topic);
 }
 
 function _unregisterTransform(ws, topic) {
@@ -732,6 +746,10 @@ function _unregisterTransform(ws, topic) {
  */
 export function _resetTransformRegistry() {
 	_topicTransform.clear();
+	_declaredTransform.clear();
+	_declaredTransformPatterns.clear();
+	_otherTransformOwners.clear();
+	_refreshProjectionCache();
 }
 
 /** Per-ws set of topics where this ws has contributed a redact refcount.
@@ -1299,8 +1317,9 @@ installCtx({
  * @param {string} topic
  * @param {Function} fn
  * @param {any} ctx
+ * @param {string} route
  */
-function _trackStreamSub(ws, topic, fn, ctx) {
+function _trackStreamSub(ws, topic, fn, ctx, route) {
 	let topicMap = _wsStreamOwners.get(ws);
 	if (!topicMap) { topicMap = new Map(); _wsStreamOwners.set(ws, topicMap); }
 	let owners = topicMap.get(topic);
@@ -1340,14 +1359,7 @@ function _trackStreamSub(ws, topic, fn, ctx) {
 			/** @type {any} */ (fn).__streamOnError || null
 		);
 	}
-	if (isFirstSubForTopic && /** @type {any} */ (fn).__streamTransform) {
-		_registerTransform(
-			ws,
-			topic,
-			/** @type {any} */ (fn).__streamTransform,
-			/** @type {any} */ (fn).__streamOnError || null
-		);
-	}
+	if (/** @type {any} */ (fn).__streamTransform) _registerTransform(ws, topic, route);
 	if (/** @type {any} */ (fn).__streamPiiRedact) {
 		_registerRedact(
 			ws,
@@ -1555,6 +1567,7 @@ export function __register(path, fn, modulePath) {
 	if (!/** @type {any} */ (fn).__lazy) _assertGateRoute(fn);
 	state.registrationRevision++;
 	if (/** @type {any} */ (fn).__lazy) _keepLoaded(registry.get(path), fn);
+	else _replaceStreamProjection(path, registry.get(path), fn);
 	registry.set(path, fn);
 	if (/** @type {any} */ (fn).__lazy) {
 		if (modulePath) /** @type {any} */ (fn).__modulePathHint = modulePath;
@@ -1564,6 +1577,7 @@ export function __register(path, fn, modulePath) {
 	/** @type {any} */ (fn).__modulePath = modulePath || path.substring(0, path.lastIndexOf('/'));
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
+	_registerStreamProjection(fn);
 	if (/** @type {any} */ (fn).__isStream && /** @type {any} */ (fn).__onUnsubscribe) {
 		_streamsWithUnsubscribe.add(fn);
 	}
@@ -1616,16 +1630,18 @@ async function _resolveRegistryEntry(path) {
 	const { fn, fallback } = await _loadLazy(entry);
 	if (registry.get(path) !== entry) return _resolveRegistryEntry(path);
 	// The module still fails to load: serve the loaded entry, keep the loader.
-	if (fallback) return fn;
+	if (fallback) { _registerStreamProjection(fn); return fn; }
 	if (!fn) {
 		registry.delete(path);
 		return null;
 	}
 	_assertGateRoute(fn);
+	_replaceStreamProjection(path, entry.__loaded, fn);
 	registry.set(path, fn);
 	/** @type {any} */ (fn).__modulePath = hint || path.substring(0, path.lastIndexOf('/'));
 	_propagateWrapperPath(fn, path);
 	_rpcRoute(path, fn);
+	_registerStreamProjection(fn);
 	if (/** @type {any} */ (fn).__isStream && /** @type {any} */ (fn).__onUnsubscribe) {
 		_streamsWithUnsubscribe.add(fn);
 	}
@@ -1790,11 +1806,11 @@ function _topicPatternOf(factory) {
 	return compiled ? { pattern, prefix: compiled.prefix, verify: _coalesceTopicVerifier(factory, pattern) } : null;
 }
 
-function _coalesceTopicVerifier(factory, pattern) {
+function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
 	const positions = [];
 	const source = pattern.split(/(\{arg\d+\})/).map(part => {
 		const token = /^\{arg(\d+)\}$/.exec(part);
-		if (token) { positions.push(Number(token[1])); return '([^/:]+)'; }
+		if (token) { positions.push(Number(token[1])); return wholeArgument ? '([\\s\\S]*)' : '([^/:]+)'; }
 		return part.replace(/[.*+?^$\{\}()|[\]\\]/g, '\\$&');
 	}).join('');
 	const matcher = new RegExp('^' + source + '$');
@@ -1960,6 +1976,75 @@ export function defineTopics(map) {
 	return /** @type {any} */ (map);
 }
 
+/** A second evaluation of a path can replace a loaded handler even without
+ * a full reload. Retire only that handler's projection, preserving aliases. */
+function _replaceStreamProjection(path, existing, fn) {
+	const entry = (existing?.__lazy ? existing.__loaded : existing)?.__streamProjection;
+	if (!entry || entry === fn.__streamProjection) return;
+	for (const [key, other] of registry) {
+		if (key !== path && (other.__lazy ? other.__loaded : other)?.__streamProjection === entry) return;
+	}
+	if (typeof entry.topic === 'string') {
+		if (_declaredTransform.get(entry.topic) === entry) _declaredTransform.delete(entry.topic);
+		_declaredStreamTopic.delete(entry.topic);
+	} else {
+		_declaredTransformPatterns.delete(entry);
+		_otherTransformOwners.delete(entry);
+	}
+	_refreshProjectionCache();
+}
+
+/** Single interpolations have a unique middle between fixed literals. A
+ * separator in that middle is part of the argument. Multiple interpolations
+ * keep the existing one-segment rule. Verify by running the original factory. */
+function _projectionPattern(topic) {
+	const shape = _deriveCoalesceTopicPattern(topic);
+	const compiled = _compileRedactPattern(shape);
+	if (compiled) {
+		const single = shape.match(/\{arg\d+\}/g)?.length === 1;
+		return { pattern: shape, prefix: compiled.prefix, verify: _coalesceTopicVerifier(topic, shape, single), segment: compiled.regex };
+	}
+	if (shape === '<dynamic>' || shape.includes('{arg')) return null;
+	return { pattern: shape, prefix: shape, verify: value => value === shape };
+}
+
+/**
+ * Reinstall the same descriptor when HMR reuses an evaluated module or a
+ * lazy handler. Never key a factory by source text: separate closures with
+ * identical text can own different topics.
+ * @param {any} fn
+ */
+function _registerStreamProjection(fn) {
+	const entry = fn.__streamProjection;
+	if (!entry) return;
+	if (entry.coalescing) {
+		const { key, policy } = entry.coalescing;
+		(policy.verify ? _declaredCoalescePattern : _declaredCoalesce).set(key, policy);
+	}
+	if (typeof entry.topic === 'string') {
+		_declaredStreamTopic.add(entry.topic);
+		if (entry.transform) _declaredTransform.set(entry.topic, entry);
+	} else if (entry.transform) {
+		if (entry.verify) _declaredTransformPatterns.add(entry);
+	} else {
+		_otherTransformOwners.add(entry);
+	}
+	_refreshProjectionCache();
+}
+
+/** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] */
+function _installProjection(fn, projection, pattern, coalescing) {
+	const topic = fn.__streamTopic;
+	if (typeof topic === 'function' && projection && !pattern) {
+		console.warn('[svelte-realtime] Cannot infer a topic family for live.stream transform. Supply transformTopic for publishers without a local subscription, including other workers.');
+	}
+	fn.__streamProjection = typeof topic === 'function' && !projection
+		? { topic, resolve: () => _projectionPattern(topic) }
+		: { topic, ...projection, ...pattern };
+	if (coalescing) fn.__streamProjection.coalescing = coalescing;
+	_registerStreamProjection(fn);
+}
+
 /**
  * Mark a function as a stream provider.
  * Topic can be a static string or a function of (ctx, ...args) => string for dynamic topics.
@@ -1984,7 +2069,7 @@ live.stream = function stream(topic, initFn, options) {
 			throw new Error(`[svelte-realtime] live.stream topic function must not be async - topic resolution is synchronous\n  See: https://svti.me/streams`);
 		}
 	}
-	const { merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
+	const { merge = 'crud', replay, onSubscribe, onUnsubscribe, filter, access, delta, version, migrate, coalesceBy, classOfService, args: argsSchema, transform, transformTopic, piiRedact, volatile: volatileOpt, staleAfterMs, onError: streamOnError, invalidateOn, perRouteConcurrent, ...rest } = options || {};
 	_assertMergeStrategy(merge, 'live.stream');
 	_validateRouteConcurrent(perRouteConcurrent, 'live.stream');
 	if (coalesceBy !== undefined && typeof coalesceBy !== 'function') {
@@ -1998,6 +2083,9 @@ live.stream = function stream(topic, initFn, options) {
 	}
 	if (transform !== undefined && typeof transform !== 'function') {
 		throw new Error('[svelte-realtime] live.stream transform must be a function (data) => projection');
+	}
+	if (transformTopic !== undefined && (typeof transformTopic !== 'function' || transformTopic.constructor?.name === 'AsyncFunction' || !transform || typeof topic !== 'function')) {
+		throw new TypeError('[svelte-realtime] live.stream transformTopic requires a synchronous selector, a topic factory and a transform');
 	}
 	// piiRedact builds its redactor at declaration time so a bad config throws
 	// here, not on the first publish. createPiiRedactor validates the shape
@@ -2134,7 +2222,14 @@ live.stream = function stream(topic, initFn, options) {
 		// that yields no safe pattern registers each resolved topic at
 		// subscribe time inside `_executeStreamRpc`.
 		if (typeof topic === 'string') _declareReplayTopic(topic);
-		else if (typeof topic === 'function') _registerReplayPattern(String(topic), () => _topicPatternOf(topic));
+		else if (transform) {
+			// Share one replay matcher across selectors, including factory closures
+			// with identical source. Look up the current owner after each reload.
+			_registerReplayPattern('transformTopic', () => ({
+				pattern: '<transformTopic>', prefix: '', ownerVerified: true,
+				verify: logical => _resolveTransform(logical, logical)?.projectionReplay === true
+			}));
+		} else if (typeof topic === 'function') _registerReplayPattern(String(topic), () => _topicPatternOf(topic));
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
 		// pattern that also matches its topics does not claim them.
@@ -2148,24 +2243,25 @@ live.stream = function stream(topic, initFn, options) {
 	/** @type {any} */ (initFn).__isStream = true;
 	/** @type {any} */ (initFn).__isLive = true;
 	/** @type {any} */ (initFn).__streamTopic = topic;
-	// Ownership index: record every STATIC topic (piiRedact or not) so a
-	// neighbouring piiRedact factory's derived pattern never claims a topic this
-	// stream declared explicitly. See `_declaredStreamTopic`.
-	if (typeof topic === 'string') _declaredStreamTopic.add(topic);
 	/** @type {any} */ (initFn).__streamOptions = merged;
-	if (coalesceBy) /** @type {any} */ (initFn).__coalesceBy = coalesceBy;
+	const projection = transform ? { transform, onError: streamOnError || null, projectionReplay: !!replay, redact: _piiRedactor } : null;
+	let pattern = typeof topic === 'function' && (coalesceBy || (transform && !transformTopic)) ? _projectionPattern(topic) : null;
+	let coalescing;
 	if (coalesceBy) {
-		const entry = { coalesceBy, transform: transform || null, onError: streamOnError || null, ws: [] };
-		if (typeof topic === 'string') _declaredCoalesce.set(topic, entry);
-		else {
-			const pattern = _deriveCoalesceTopicPattern(topic);
-			const compiled = _compileRedactPattern(pattern);
-			if (compiled) _declaredCoalescePattern.set(pattern, { ...entry, ...compiled, verify: _coalesceTopicVerifier(topic, pattern) });
-			else if (pattern !== '<dynamic>' && !pattern.includes('{arg')) _declaredCoalesce.set(pattern, entry);
+		/** @type {any} */ (initFn).__coalesceBy = coalesceBy;
+		const policy = { coalesceBy, onError: streamOnError || null, ws: [] };
+		if (typeof topic === 'string') coalescing = { key: topic, policy };
+		else if (pattern) {
+			const { pattern: key, prefix, segment, verify } = pattern;
+			coalescing = { key, policy: segment ? { ...policy, prefix, verify: value => segment.test(value) && verify(value) } : policy };
 		}
 	}
 	if (argsSchema) /** @type {any} */ (initFn).__streamArgs = argsSchema;
 	if (transform) /** @type {any} */ (initFn).__streamTransform = transform;
+	if (transformTopic) {
+		pattern = { prefix: '', verify: transformTopic, explicit: true };
+	}
+	_installProjection(initFn, projection, pattern, coalescing);
 	if (_piiRedactor) {
 		/** @type {any} */ (initFn).__streamPiiRedact = _piiRedactor;
 		// Register the redactor at DECLARATION time for static topics so a
@@ -2178,7 +2274,7 @@ live.stream = function stream(topic, initFn, options) {
 		// topics this instance never subscribed to (the cluster-transient case).
 		if (typeof topic === 'string') {
 			_declaredRedact.set(topic, { redact: _piiRedactor, onError: streamOnError || null });
-		} else if (typeof topic === 'function') {
+		} else if (!transformTopic && typeof topic === 'function') {
 			// Dynamic (factory) topic: register the redactor keyed by the derived
 			// pattern so a publish to a resolved topic this instance never
 			// subscribed to still redacts send-side (before the wire, buffer, and
@@ -2313,8 +2409,8 @@ live.channel = function channel(topic, options) {
 	// Ownership index (see `_declaredStreamTopic`): a static channel topic is an
 	// explicit declaration, so a neighbouring piiRedact factory pattern must not
 	// claim it - the typing-indicator-beside-chat case is exactly this.
-	if (typeof topic === 'string') _declaredStreamTopic.add(topic);
-	else if (typeof topic === 'function') _registerFactoryOwner(String(topic), () => _topicPatternOf(topic));
+	_installProjection(initFn);
+	if (typeof topic === 'function') _registerFactoryOwner(String(topic), () => _topicPatternOf(topic));
 	return initFn;
 };
 
@@ -5096,9 +5192,15 @@ export function _prepareHmr() {
 		hadCron: _cronTimerActive(),
 		declaredCoalesce: new Map(_declaredCoalesce),
 		declaredCoalescePattern: new Map(_declaredCoalescePattern),
+		declaredStreamTopic: new Set(_declaredStreamTopic),
+		declaredTransform: new Map(_declaredTransform),
+		declaredTransformPatterns: new Set(_declaredTransformPatterns),
+		otherTransformOwners: new Set(_otherTransformOwners),
 		crdtConfigs: new Map(_crdtCurrentConfigs),
 		smoothLiteralTopics: new Map(_smoothLiteralTopics),
 	};
+
+	if (_isHmrReloading()) _holdTransforms(snap);
 
 	// Clear debounce timers
 	for (const e of derivedRegistry.values()) {
@@ -5144,6 +5246,11 @@ export function _prepareHmr() {
 	registry.clear();
 	_declaredCoalesce.clear();
 	_declaredCoalescePattern.clear();
+	_declaredStreamTopic.clear();
+	_declaredTransform.clear();
+	_declaredTransformPatterns.clear();
+	_otherTransformOwners.clear();
+	_refreshProjectionCache();
 	guards.clear();
 	derivedRegistry.clear();
 	effectRegistry.clear();
@@ -5194,6 +5301,11 @@ export function _restoreHmr(snap) {
 	_declaredCoalescePattern.clear();
 	for (const [key, value] of snap.declaredCoalesce || []) _declaredCoalesce.set(key, value);
 	for (const [key, value] of snap.declaredCoalescePattern || []) _declaredCoalescePattern.set(key, value);
+	for (const topic of snap.declaredStreamTopic || []) _declaredStreamTopic.add(topic);
+	for (const [key, value] of snap.declaredTransform || []) _declaredTransform.set(key, value);
+	for (const entry of snap.declaredTransformPatterns || []) _declaredTransformPatterns.add(entry);
+	for (const owner of snap.otherTransformOwners || []) _otherTransformOwners.add(owner);
+	_refreshProjectionCache();
 	for (const [key, value] of snap.crdtConfigs || []) _crdtCurrentConfigs.set(key, value);
 	for (const [key, value] of snap.smoothLiteralTopics || []) _smoothLiteralTopics.set(key, value);
 	for (const [k, v] of snap.registry) {
@@ -5742,41 +5854,9 @@ export function publish(topic, event, data, options) {
 	if (!platform) {
 		throw new Error('[svelte-realtime] publish: platform has not been captured yet. Wire `realtime({ ... }).init` (or `setCronPlatform` + `_activateDerived`) from your hooks.ws.js init({ platform }) hook before calling publish() at module scope.');
 	}
-	// A topic registered with `transform` projects its wire shape once per
-	// publish, applied BEFORE redaction and BEFORE the replay buffer, exactly as
-	// ctx.publish does. Without this an out-of-band publish() (or a
-	// live.flag().set(), which routes here) to a `{ replay, transform }` topic
-	// wrote the RAW value to the buffer while a live subscriber saw the projected
-	// shape - so a resuming subscriber gap-filled a frame inconsistent with the
-	// live stream. Only the subscribe-time `_topicTransform` registry carries
-	// transforms (there is no declaration-time transform map), matching
-	// ctx.publish; a topic with no registered transform is untouched. onError
-	// parity with ctx.publish: a throwing transform with an observer drops the
-	// publish (return false), otherwise the throw propagates.
-	if (_topicTransform.size > 0) {
-		const t = _topicTransform.get(topic);
-		if (t) {
-			try {
-				data = t.transform(data);
-			} catch (err) {
-				if (t.onError) {
-					try { t.onError(err, null, topic); } catch {}
-					return false;
-				}
-				throw err;
-			}
-		}
-	}
-	// Out-of-band publish (SSR routes, webhooks, scripts) is a first-class wire
-	// egress, so it honors piiRedact uniformly. Fail-closed: a throwing redactor
-	// drops the publish rather than broadcasting raw PII. Topics with no
-	// redactor declared pass through untouched.
-	if (_topicRedact.size > 0 || _declaredRedact.size > 0 || _declaredRedactPattern.size > 0) {
-		const redacted = _redactOrDrop(topic, data);
-		if (redacted === REDACT_DROP) return false;
-		data = redacted;
-	}
-	return _publishApplicationEvent(platform, topic, event, data, options);
+	const wire = _projectAndRedactOrDrop(topic, data, false);
+	if (wire === REDACT_DROP) return false;
+	return _publishApplicationEvent(platform, topic, event, wire, options);
 }
 
 // ---------------------------------------------------------------------------

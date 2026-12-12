@@ -167,7 +167,7 @@ export function _withReplayTopic(topic, publish) {
 }
 
 /**
- * @typedef {{ pattern: string, prefix: string, verify: (topic: string) => boolean }} TopicPattern
+ * @typedef {{ pattern: string, prefix: string, verify: (topic: string) => boolean, ownerVerified?: boolean }} TopicPattern
  */
 
 /**
@@ -300,7 +300,9 @@ function _matchesReplayPattern(logical) {
 		const own = _replayPatternList[i];
 		if (logical.startsWith(own.prefix) && own.verify(logical)) {
 			if (_declaredStreamTopic.has(logical)) return false;
-			return !_producedByOtherFactory(logical, own.pattern);
+			// Projection selectors check all current owners themselves. A stale
+			// pre-reload non-replay pattern cannot veto that current decision.
+			return own.ownerVerified || !_producedByOtherFactory(logical, own.pattern);
 		}
 	}
 	return false;

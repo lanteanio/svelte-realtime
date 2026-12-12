@@ -7,6 +7,13 @@ it('accepts typed server options and rejects invalid values', () => {
 	const source = `
 import { configureForget, introspect, live, type SmoothConfig, type TenantConfig } from '../src/server.js';
 import { onError, onCronError, realtime, type ServerErrorHandler } from '../src/server.js';
+import type { StreamOptions } from '../src/server.js';
+const projection: StreamOptions = {
+	transform: row => ({ id: row.id }),
+	transformTopic: name => name.startsWith('audit:')
+};
+// @ts-expect-error a promise cannot decide a synchronous projection
+projection.transformTopic = async name => name.startsWith('audit:');
 const legacyHandler = (path: string, err: unknown) => {};
 onError(legacyHandler);
 const report: ServerErrorHandler = (path, err, source) => {

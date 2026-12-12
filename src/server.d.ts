@@ -144,9 +144,9 @@ export interface CronContext {
 	 * helper - does NOT gate handler execution. For per-key handler gating
 	 * use `ctx.skip(key, ms)`.
 	 *
-	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
-	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
-	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
+	 * `transform` then `piiRedact`, and notifies the dev silent-topic
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
 	 * stream through `publishThrottled`.
 	 */
@@ -156,9 +156,9 @@ export interface CronContext {
 	 * publish helper - does NOT gate handler execution. For per-key handler
 	 * gating use `ctx.skip(key, ms)`.
 	 *
-	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
-	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
-	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
+	 * `transform` then `piiRedact`, and notifies the dev silent-topic
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
 	 * stream through `publishDebounced`.
 	 */
@@ -329,9 +329,9 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * helper - does NOT gate handler execution. For per-key handler gating
 	 * use `ctx.skip(key, ms)`.
 	 *
-	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
-	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
-	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
+	 * `transform` then `piiRedact`, and notifies the dev silent-topic
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
 	 * stream through `publishThrottled`.
 	 */
@@ -341,9 +341,9 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 * publish helper - does NOT gate handler execution. For per-key handler
 	 * gating use `ctx.skip(key, ms)`.
 	 *
-	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping and
-	 * `piiRedact`, and notifies the dev silent-topic watchdog, while
-	 * intentionally bypassing `replay`, `transform`, `coalesceBy`,
+	 * Publishes unsequenced (`{ seq: false }`), applies tenant scoping,
+	 * `transform` then `piiRedact`, and notifies the dev silent-topic
+	 * watchdog, while intentionally bypassing `replay`, `coalesceBy`,
 	 * `invalidateOn`, and `staleAfterMs`. Do not feed a `replay: true`
 	 * stream through `publishDebounced`.
 	 */
@@ -1086,10 +1086,9 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 * data (covers `set` merge). Paginated loader responses
 	 * (`{ data, hasMore, cursor }`) transform `.data` only.
 	 *
-	 * Must be synchronous. Runs before `coalesceBy` reads the wire data
-	 * (note: `coalesceBy` itself reads the ORIGINAL pre-transform data,
-	 * so the key extractor sees the un-projected fields it was written
-	 * against).
+	 * Must be synchronous. `coalesceBy` reads the original value.
+	 * Register declarations on every publisher. Opaque factories need
+	 * `transformTopic` to cover publishes without a local subscription.
 	 *
 	 * @example
 	 * ```js
@@ -1108,6 +1107,15 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 * ```
 	 */
 	transform?(data: any): any;
+
+	/**
+	 * Pure synchronous selector for a transformed topic factory. Match its
+	 * entire family of names without the tenant prefix. Use it when the
+	 * factory depends on context or cannot be inferred from string arguments.
+	 * Replaces inference. Exact static names take priority. Other dynamic
+	 * families must be disjoint.
+	 */
+	transformTopic?: (logicalTopic: string) => boolean;
 
 	/**
 	 * PII / sensitive-field redaction applied to this stream's wire egress,
