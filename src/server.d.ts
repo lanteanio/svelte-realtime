@@ -1121,6 +1121,13 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 *   (token/secret/password/auth/session/cookie/jwt/credential), omit mode.
 	 * - `(data) => projection` - a custom redactor (use for scalar payloads).
 	 * - `{ fields, defaults?, hashSalt? }` - declarative per-field modes.
+	 *   Use a plain or null-prototype object. Own rules are read on each
+	 *   projection. Supply hashSalt up front for later hash rules.
+	 *
+	 * Built-in projections preserve dates, unbox scalar wrappers and skip
+	 * functions and custom toJSON methods. HTTP(S) URL objects retain only
+	 * the origin and path. Other URL objects become {}. URL strings pass
+	 * through unchanged unless a field rule applies.
 	 *
 	 * @example
 	 * ```js

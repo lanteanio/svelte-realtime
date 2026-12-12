@@ -89,9 +89,19 @@ describe('createPiiRedactor', () => {
 		expect(out.self).toBeUndefined();   // cycle collapses, no infinite loop
 	});
 
-	it('substitutes a placeholder for binary views', () => {
-		const out = createPiiRedactor(true)({ blob: new Uint8Array([1, 2, 3]) });
-		expect(out.blob).toBe('[bytes: 3]');
+	it('breaks mixed array and object cycles while keeping repeated rows', () => {
+		const rows = [];
+		const row = { id: 1, token: 'private', rows };
+		rows.push(row, row, rows);
+		const projected = createPiiRedactor(true)(rows);
+		expect(JSON.parse(JSON.stringify(projected))).toEqual([{ id: 1 }, { id: 1 }, null]);
+	});
+
+	it('substitutes a placeholder for binary views and buffers', () => {
+		const blob = new Uint8Array([1, 2, 3]);
+		expect(createPiiRedactor(true)({ blob, raw: blob.buffer })).toEqual({
+			blob: '[bytes: 3]', raw: '[bytes: 3]'
+		});
 	});
 
 	it('passes scalar payloads through unchanged', () => {
@@ -132,6 +142,106 @@ describe('piiRedact - live publish egress', () => {
 		expect(platform.published).toHaveLength(1);
 		expect(platform.published[0].data).toEqual({ name: 'Ann' });
 		expect(JSON.stringify(platform.published[0].data)).not.toContain('sekret');
+	});
+
+	it('publishes canonical dates, sanitized URLs and wrapped scalars without retaining mutable inputs', () => {
+		const platform = mockPlatform();
+		const createdAt = new Date('2026-03-01T10:00:00Z');
+		const page = new URL('https://user:pass@example.org/items?q=private#detail');
+		const pattern = Object.assign(/item/gi, { name: 'row', secret: 'private' });
+		pattern.lastIndex = 2;
+		const serializer = vi.fn(() => 'custom');
+		createdAt.toJSON = page.toJSON = pattern.toJSON = serializer;
+		__register('pii/rows', live.stream('rows', async () => [], { piiRedact: true }));
+		ctxFor(platform).publish('rows', 'set', [{
+			createdAt, page, pattern, invalid: new Date(NaN), token: 'private',
+			values: [Object(5), Object('ab'), Object(false)]
+		}]);
+		const row = platform.published[0].data[0];
+		expect(page.href).toBe('https://user:pass@example.org/items?q=private#detail');
+		createdAt.setUTCFullYear(2030);
+		page.pathname = '/other';
+		expect(row.pattern).not.toBe(pattern);
+		expect(row.pattern.source).toBe('item');
+		expect(row.pattern.flags).toBe('gi');
+		expect(row.pattern.lastIndex).toBe(2);
+		expect(JSON.parse(JSON.stringify(row))).toEqual({
+			createdAt: '2026-03-01T10:00:00.000Z', page: 'https://example.org/items',
+			pattern: { name: 'row' }, invalid: null, values: [5, 'ab', false]
+		});
+		expect(serializer).not.toHaveBeenCalled();
+	});
+
+	it('keeps non-web URLs opaque because the path itself can contain private data', () => {
+		const platform = mockPlatform();
+		__register('pii/links', live.stream('links', async () => [], { piiRedact: true }));
+		ctxFor(platform).publish('links', 'set', [
+			new URL('mailto:user@example.org'), new URL('data:text/plain,private'),
+			new URL('file:///home/private'), new URL('http://example.org:8080/items?lang=en')
+		]);
+		expect(JSON.parse(JSON.stringify(platform.published[0].data))).toEqual([{}, {}, {}, 'http://example.org:8080/items']);
+	});
+
+	it('publishes only projected enumerable data from containers and never invokes custom serializers', () => {
+		const platform = mockPlatform();
+		const serialize = vi.fn(() => 'custom');
+		class Row {
+			visible = { id: 1, password: 'private' };
+			toJSON() { return serialize(); }
+		}
+		const callback = Object.assign(() => {}, { toJSON: serialize });
+		const props = { name: 'row', email: 'private' };
+		const record = Object.assign(Object.create(null), props, { toJSON: serialize });
+		const error = Object.assign(new Error('private', { cause: props }), props);
+		const map = Object.assign(new Map([['k', props]]), props);
+		const set = Object.assign(new Set([props]), props);
+		const fields = { email: 'omit' };
+		__register('pii/containers', live.stream('containers', async () => [], { piiRedact: { fields } }));
+		ctxFor(platform).publish('containers', 'set', { record, error, map, set, row: new Row(), callback, values: [callback] });
+		const projected = { name: 'row' };
+		expect(JSON.parse(JSON.stringify(platform.published[0].data))).toEqual({
+			record: projected, error: projected, map: projected, set: projected, row: { visible: { id: 1 } }, values: [null]
+		});
+		expect(serialize).not.toHaveBeenCalled();
+	});
+
+	it('keeps own policy edits live and treats prototype-named payload fields as data', () => {
+		const platform = mockPlatform();
+		const fields = Object.create(null);
+		__register('pii/keys', live.stream('keys', async () => [], { piiRedact: { fields, hashSalt: 'stable' } }));
+		Object.assign(fields, { email: 'omit', constructor: 'mask', userId: 'hash' });
+		Object.defineProperty(fields, 'name', { value: 'mask' });
+		const ctx = ctxFor(platform);
+		ctx.publish('keys', 'set', {
+			name: 'Ann', email: 'private', constructor: 'private', userId: 1, ['__proto__']: { id: 1, password: 'private' }
+		});
+		const data = platform.published[0].data;
+		expect(Object.getPrototypeOf(data)).toBe(Object.prototype);
+		expect(Object.hasOwn(data, '__proto__')).toBe(true);
+		expect(JSON.parse(JSON.stringify(data))).toEqual({
+			name: '***', constructor: '***', userId: expect.stringMatching(/^[0-9a-f]{16}$/), ['__proto__']: { id: 1 }
+		});
+		fields.email = 'mask';
+		fields.__proto__ = 'omit';
+		ctx.publish('keys', 'set', { email: 'private', ['__proto__']: 'private' });
+		expect(platform.published[1].data).toEqual({ email: '***' });
+	});
+
+	it('rejects inherited policies at declaration and fails closed on invalid later rules', () => {
+		const inherited = Object.assign(Object.create({ email: 'omit' }), { userId: 'mask' });
+		expect(() => live.stream('inherited', async () => [], { piiRedact: { fields: inherited } })).toThrow(/piiRedact.*fields/);
+		const fields = {};
+		const platform = mockPlatform();
+		const ctx = ctxFor(platform);
+		__register('pii/edits', live.stream('edits', async () => [], { piiRedact: { fields } }));
+		Object.setPrototypeOf(fields, { email: 'omit' });
+		expect(() => ctx.publish('edits', 'set', { email: 'private' })).toThrow(/piiRedact.*fields/);
+		Object.setPrototypeOf(fields, Object.prototype);
+		fields.email = 'unsupported';
+		expect(() => ctx.publish('edits', 'set', { email: 'private' })).toThrow(/omit.*mask.*hash/);
+		fields.email = 'hash';
+		expect(() => ctx.publish('edits', 'set', { email: 'private' })).toThrow(/hashSalt/);
+		expect(platform.published).toEqual([]);
 	});
 
 	it('does not mutate the publisher-supplied object', () => {

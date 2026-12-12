@@ -450,6 +450,12 @@ export const tickets = live.stream('tickets', loadTickets, {
 export const feed = live.stream('feed', loadFeed, { piiRedact: (data) => projectForWire(data) });
 ```
 
+Use a plain object or a null-prototype object for `fields`. Only its own rules apply. You can update the same object after declaring the stream. Supply `hashSalt` at declaration if you may add a hash rule later. An inherited policy is rejected at declaration. An invalid rule encountered during projection fails closed.
+
+The built-in projection copies dates and unwraps boxed strings, numbers and booleans. HTTP and HTTPS URL objects keep the origin and path. Credentials, query and fragment are removed. Other URL objects become `{}`. URL strings are ordinary strings. Mask or omit the field if its path or string value contains private data.
+
+The projection skips functions and custom `toJSON` methods. For example, an object with a `value` of `5` and a formatter returning `"5 EUR"` sends `{"value":5}`. Classes, maps, sets and errors contribute only their own enumerable fields. Use a custom projection for formats such as decimal strings.
+
 Modes: `omit` deletes the key; `mask` replaces the value with `'***'`; `hash` replaces it with a short HMAC-SHA256 pseudonym (the same input always maps to the same token, so analytics can join on it without holding the identity - set a stable `hashSalt` so the pseudonym is consistent across restarts and cluster instances yet not reversible).
 
 The redactor is non-mutating (your published object is never altered) and **fail-closed**: if it throws, the publish is dropped (or the initial data is nulled) rather than broadcasting raw fields. This also applies to a dynamic topic matched by its declaration-time pattern, before any local subscriber resolves it. Redaction is UNIFORM by design, preserving native fan-out and keeping raw fields out of the replay buffer for covered topics. For per-audience differences (admins see a field, members do not), expose separate streams gated with [access control](#access-control) and give each the redaction it needs. Field-level redaction applies to object payloads; for a scalar payload, use the function form.
