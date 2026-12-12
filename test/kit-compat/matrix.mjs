@@ -5,7 +5,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isScriptEntry } from '../../scripts/script-entry.js';
-import { installedBuild } from '../../scripts/realtime-siblings.js';
+import { installedBuild, matrixAdapter } from '../../scripts/realtime-siblings.js';
 import { entriesFor, matchKnown } from './known-failures.mjs';
 import { probeSsrControl, ssrControlExpected } from './ssr-control.mjs';
 
@@ -64,7 +64,8 @@ async function main() {
 		const fixtureName = 'kit' + kit + (vite === '5' ? '-vite5' : '');
 		let viteMajor;
 		try {
-			console.log(fixtureName + ': ' + installedBuild(customFixture || path.join(root, 'test', 'fixtures', fixtureName)));
+			const build = customFixture ? installedBuild(customFixture) : matrixAdapter(root, path.join(root, 'test', 'fixtures', fixtureName));
+			console.log(fixtureName + ': ' + build);
 			viteMajor = parseViteMajor(await installedPackage(fixtureName, 'vite'));
 		} catch (error) {
 			const run = { name: fixtureName, status: 'failed', error: error.stack || String(error) };

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
 import { resolveNpmCli } from '../scripts/npm-cli.js';
-import { installFixtures, installedBuild, installedCut } from '../scripts/realtime-siblings.js';
+import { installFixtures, installedBuild, installedCut, matrixAdapter } from '../scripts/realtime-siblings.js';
 import { peerAdapter } from '../scripts/run-peer-compat.js';
 
 const adapter = 'svelte-adapter-uws';
@@ -38,7 +38,7 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 			previous[name] = pack(root, name, 'old');
 			cuts[name] = { version, commit: 'a1234567890b', tarball: pack(root, name, 'new') };
 		}
-		mkdirSync(join(root, 'node_modules'));
+		npm(root, 'install', '--no-save', cuts[adapter].tarball);
 		json(join(root, 'node_modules', '.siblings.json'), cuts);
 		const modes = { linked: [], packed: ['--install-links'] };
 		const before = {};
@@ -65,6 +65,7 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 			else expect(existsSync(join(modules, extensions))).toBe(false);
 			expect(['package.json', 'package-lock.json'].map(file => readFileSync(join(dir, file)))).toEqual(before[app]);
 			expect(installedBuild(dir)).toContain(cuts[adapter].commit);
+			expect(matrixAdapter(root, dir)).toContain(cuts[adapter].commit);
 			expect((await peerAdapter(dir, 'kit')).tarball).toBe(cuts[adapter].tarball);
 			expect(await peerAdapter(dir, 'adapter')).toBeNull();
 			if (app === 'linked') {
@@ -75,10 +76,12 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 			}
 			// A same-version reinstall can leave the old origin marker behind.
 			writeFileSync(join(modules, adapter, 'index.js'), 'old');
+			expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
 			expect(installedCut(dir)).toBeNull();
 			expect(installedBuild(dir)).not.toContain(cuts[adapter].commit);
 			expect(await peerAdapter(dir, 'kit')).toBeNull();
 			npm(dir, 'ci', ...flags);
+			expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
 			expect(installed(adapter)).toBe('old');
 			expect(installedCut(dir)).toBeNull();
 			expect(await peerAdapter(dir, 'kit')).toBeNull();

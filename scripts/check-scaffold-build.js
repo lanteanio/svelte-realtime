@@ -1,5 +1,5 @@
 import { isScriptEntry } from './script-entry.js';
-import { installedBuild } from './realtime-siblings.js';
+import { installedBuild, matrixAdapter } from './realtime-siblings.js';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -19,7 +19,8 @@ function installedPreflight(fixture, log) {
 		if (existsSync(manifest)) {
 			const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
 			if (pkg.name === 'svelte-adapter-uws') {
-				log('Scaffold: ' + installedBuild(dirname(dirname(directory))));
+				const app = dirname(dirname(directory));
+				log('Scaffold: ' + (fixture === defaultFixture ? matrixAdapter(root, app) : installedBuild(app)));
 				const bin = pkg.bin?.['svelte-adapter-uws-preflight'];
 				if (typeof bin !== 'string') throw new Error('The installed adapter has no native preflight command.');
 				return resolve(directory, bin);

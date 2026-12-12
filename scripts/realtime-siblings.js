@@ -47,6 +47,18 @@ export function installedCut(directory, name = adapter) {
 	return cut && matchesCut(directory, name, cut) ? cut : null;
 }
 
+// A peer-boundary run supplies its own fixture. The default matrix must
+// actually exercise the adapter selected by the local sibling install.
+export function matrixAdapter(root, fixture) {
+	const selected = installedCut(root);
+	if (!selected) return installedBuild(fixture);
+	if (!matchesCut(fixture, adapter, selected)) {
+		throw new Error(fixture + ' resolves ' + installedBuild(fixture) +
+			' instead of the root adapter cut ' + selected.commit.slice(0, 12) + '. Run npm run siblings to reinstall the fixtures.');
+	}
+	return installedBuild(root);
+}
+
 export function installedBuild(directory, name = adapter) {
 	const manifest = join(directory, 'node_modules', name, 'package.json');
 	if (!existsSync(manifest)) return name + ' not installed';

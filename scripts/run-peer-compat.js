@@ -10,7 +10,7 @@ import semver from 'semver';
 import { readSupport, supportMatrices, validatePeerCoverage, combinationId, targetPackages } from './check-ci-support.js';
 import { isScriptEntry } from './script-entry.js';
 import { resolveNpmCli } from './npm-cli.js';
-import { installedBuild, installedCut } from './realtime-siblings.js';
+import { installedBuild, installedCut, matrixAdapter } from './realtime-siblings.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const names = ['@sveltejs/kit', '@sveltejs/vite-plugin-svelte', 'vite', 'svelte', 'svelte-adapter-uws'];
@@ -134,7 +134,7 @@ async function run() {
 		const npm = resolveNpmCli();
 		await command([process.execPath, npm, 'install', '--install-links', '--strict-peer-deps', '--engine-strict', '--no-audit', '--no-fund'], fixture, resolve(directory, 'install.log'));
 		const installed = {};
-		console.log(runId + ': ' + installedBuild(fixture));
+		console.log(runId + ': ' + (cut ? matrixAdapter(root, fixture) : installedBuild(fixture)));
 		for (const name of names) installed[name] = JSON.parse(await readFile(resolve(fixture, 'node_modules', name, 'package.json'), 'utf8')).version;
 		assert.deepEqual(installed, report.versions, 'Installed peer versions differ from the requested tuple');
 		report.sourceHash = await sourceDigest(resolve(root, 'src'));
