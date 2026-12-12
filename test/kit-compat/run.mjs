@@ -113,9 +113,10 @@ async function probeInstance() {
 		return await answer;
 	} finally { probe.terminate(); }
 }
-// A cold HTTP route after a reload may compile on the first read.
-function readHttpState() {
-	return fetch(origin + '/state', { signal: AbortSignal.timeout(15000) });
+// The first HTTP read after invalidation can rebuild the server graph.
+// Give it the cold startup budget without retrying a failed response.
+function readHttpState({ cold = false } = {}) {
+	return fetch(origin + '/state', { signal: AbortSignal.timeout(cold ? 60000 : 15000) });
 }
 async function sharedStateFailure(message, cause) {
 	let split = false;
@@ -747,7 +748,7 @@ async function runFixture() {
 		}
 		async function sharedStores(changedAt) {
 			await settledPages(changedAt);
-			const response = await readHttpState();
+			const response = await readHttpState({ cold: true });
 			assert.equal(response.status, 200);
 			const baseline = (await response.json()).count;
 			assert.equal(typeof baseline, 'number');
