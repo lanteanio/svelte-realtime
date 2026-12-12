@@ -69,6 +69,14 @@ live(ctx => {
 	ctx.publish('created', card);
 });
 
+import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
+const metrics = createMetrics();
+live.metrics({
+  counter: ({ name, help, labelNames }) => metrics.counter(name, help, labelNames),
+  histogram: ({ name, help, labelNames, buckets }) => metrics.histogram(name, help, { labelNames, buckets }),
+  gauge: ({ name, help, labelNames }) => metrics.gauge(name, help, labelNames)
+});
+
 declare const coordinator: SmoothCluster;
 declare const handlers: SmoothClusterHandlers;
 const lease: SmoothOwnershipLease = { epoch: '9007199254740993', leaseMs: 10000 };

@@ -1409,11 +1409,11 @@ export interface MetricsRegistry {
 		/**
 		 * Write a value, labelled or not. The background work gauges, the lock
 		 * waiter gauge and the performance budget gauge are written this way;
-		 * a gauge without it leaves them empty.
+		 * a gauge without it leaves them empty. Realtime supplies string labels.
 		 */
 		set?: {
 			(value: number): void;
-			(labels: Record<string, string | number>, value: number): void;
+			(labels: Record<string, string>, value: number): void;
 		};
 	};
 }
