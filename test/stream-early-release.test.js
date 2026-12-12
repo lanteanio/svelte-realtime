@@ -1707,6 +1707,15 @@ describe('attach-window replay inclusion', () => {
   expect((await resumeReplay('set', [old, latest], [old])).result).toEqual({ owner: 'carol' });
  });
 
+ it('does not restore a deleted row from a live frame already covered by replay', async () => {
+  const created = { event: 'created', data: { id: 2 }, seq: 2 };
+  const deleted = { event: 'deleted', data: { id: 2 }, seq: 3 };
+  const next = { event: 'created', data: { id: 4 }, seq: 4 };
+  const { result, response } = await resumeReplay('crud', [created, deleted], [created, next]);
+  expect(response.replay).toBe(true);
+  expect(result).toEqual([{ id: 4 }]);
+ });
+
  it('keeps a live set published between the replay read and response watermark', async () => {
   const old = { event: 'set', data: { owner: 'bob' }, seq: 2 };
   const latest = { event: 'set', data: { owner: 'carol' }, seq: 3 };

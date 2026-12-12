@@ -134,6 +134,47 @@ const sourceGap = (ws, j) => ws.receive({
 });
 
 describe('relay gap markers', () => {
+	it.each([17, undefined])('holds a broken live sequence until a full snapshot on the same socket (wire epoch %s)', async epoch => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			const send = seq => ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch });
+			send(9);
+			send(10);
+			send(8);
+			await tick();
+			expect(value()).toEqual([{ id: 1 }]);
+			const requests = subscribes(ws, 'items/list');
+			expect(requests).toHaveLength(2);
+			expect(requests[1].seq).toBeUndefined();
+			expect(requests[1].epoch).toBeUndefined();
+			send(11);
+			expect(value()).toEqual([{ id: 1 }]);
+			answer(ws, requests[1], { ok: true, data: [{ id: 9 }, { id: 10 }], topic: 'items', seq: 10, epoch: 17 });
+			send(12);
+			await tick();
+			expect(value()).toEqual([{ id: 9 }, { id: 10 }, { id: 11 }, { id: 12 }]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
+		} finally { off(); }
+	});
+
+	it.each([9, 12])('retries a snapshot at 10 when the live sequence stops at %i during the loader', async seq => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			gap(ws);
+			await tick();
+			ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch: 17 });
+			answer(ws, subscribes(ws, 'items/list')[1], { ok: true, data: [{ id: 10 }], topic: 'items', seq: 10, epoch: 17 });
+			await tick();
+			expect(value()).toEqual([{ id: 1 }]);
+			const requests = subscribes(ws, 'items/list');
+			expect(requests).toHaveLength(3);
+			expect(requests[2].seq).toBeUndefined();
+			answer(ws, requests[2], { ok: true, data: [{ id: 11 }, { id: 12 }], topic: 'items', seq: 12, epoch: 17 });
+			await tick();
+			expect(value()).toEqual([{ id: 11 }, { id: 12 }]);
+		} finally { off(); }
+	});
+
 	it.each([17, undefined])('discards a live frame from another generation after snapshot epoch %s', async epoch => {
 		const { ws, off, value } = await loadedStream(epoch);
 		try {

@@ -111,6 +111,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A socket that joined a forwarded Smooth room under several identities now relays a departure for each of them when it closes. Presence lists and socket cleanup visit only the affected rooms.
 - Cluster document sync now honors typed state vectors when computing missing updates. Coordinators can opt into Uint8Array relays and check held topics without encoding snapshots.
 - An interest budget that defers a newly visible entity no longer hides another entity leaving the visible area.
+- A gap in a replay buffer's live sequence now triggers a full snapshot on the open socket. Later edits wait for a consistent baseline. A live frame already included in a replay can no longer restore a deleted row.
 - After a gap in live application sequence numbers, streams using `delta.fromSeq` request a fresh snapshot on reconnect. Sparse history returned by the application remains valid.
 - An unused client argument can no longer hide a failed conversion or a missing field in a topic name. Simple concatenations, template literals and room substreams preserve literal names such as `NaN-killer`.
 

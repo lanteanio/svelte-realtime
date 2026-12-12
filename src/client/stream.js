@@ -853,7 +853,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {string | null} */
 	let topic = null;
 
-	/** @type {Array<{ event: string, data: any }>} */
+	/** @type {Array<{ event: string, data: any, seq?: number }>} */
 	let buffer = [];
 	// A negative weight means the pending answer cannot cover an overflow.
 	let bufferWeight = 0;
@@ -989,16 +989,26 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		} finally { measuring = nested; }
 	}
 
-	// A validated replay may include an initial prefix of the live run.
-	// Preserve the original range even when the retained samples are sparse
-	// or cursor replacement put them in insertion order instead of seq order.
-	function _advanceFoldedSequence(/** @type {boolean} */ replay) {
-		if (!folded || lastBufferedSeq === undefined || _lastReplayEpoch === undefined) return false;
-		if (_lastSeq === null || firstBufferedSeq === undefined ||
-			(firstBufferedSeq !== _lastSeq + 1 && !(replay && firstBufferedSeq <= _lastSeq))) {
-			_replayNeedsSnapshot = true;
-		} else if (!_replayNeedsSnapshot) _lastSeq = Math.max(_lastSeq, lastBufferedSeq);
-		return true;
+	// A snapshot or validated replay can cover a prefix of the early live
+	// frames. Check the suffix before publishing anything. Folded frames keep
+	// their original range even when only a few samples are retained.
+	function _bufferedReplayHead(/** @type {number} */ head, /** @type {boolean} */ replay) {
+		let last = lastBufferedSeq;
+		if (consecutive) {
+			if (firstBufferedSeq !== undefined && firstBufferedSeq > head + 1) return null;
+		} else {
+			last = undefined;
+			for (const { seq } of buffer) {
+				if (seq === undefined || !Number.isSafeInteger(seq) || seq < 0 || (replay && seq <= head)) continue;
+				if (last === undefined ? seq > head + 1 : seq !== last + 1) return null;
+				last = seq;
+			}
+		}
+		// A loader cannot prove which early frames it included. Applying
+		// a run that ends before its head can undo a missing deletion.
+		if (last === undefined) return head;
+		if (!replay && last < head) return null;
+		return Math.max(head, last);
 	}
 
 	/** @type {boolean} */
@@ -1084,8 +1094,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {number | undefined} */
 	let _wireEpoch;
 	let _channel = false;
-	// A numbered live frame without a replay generation can update the view
-	// but cannot advance a checked cursor or be trusted as its replay baseline.
+	// A jump in application numbering needs a fresh baseline on resume.
 	let _replayNeedsSnapshot = false;
 
 	/**
@@ -1803,26 +1812,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 *   the display via `_recomputeDisplay()` instead.
 	 */
 	function _applyMerge(envelope, frame = false, manual = null, checkedReplay = false) {
-		if (envelope.seq !== undefined) {
-			if (_lastReplayEpoch !== undefined) {
-				// The listener rejects conflicting generations before dispatch.
-				// On untagged frames the next number continues the
-				// generation the reply stated, and the server refuses a resume whose
-				// generation it no longer holds. Any other number means a reset or a
-				// gap, and a fresh snapshot replaces this live view on resume.
-				if (!checkedReplay) {
-					if (!_replayNeedsSnapshot && _lastSeq !== null && envelope.seq === _lastSeq + 1) _lastSeq = envelope.seq;
-					else _replayNeedsSnapshot = true;
-				}
-			} else if (_lastSeq === null || envelope.seq > _lastSeq) {
-				// An application log can intentionally number entries sparsely.
-				// A live jump alone cannot prove that the intervening edits
-				// were absent. Display it, but require a snapshot on resume.
-				if (_applicationSeq !== undefined && !checkedReplay && _lastSeq !== null && envelope.seq !== _lastSeq + 1) {
-					_replayNeedsSnapshot = true;
-				}
-				_lastSeq = envelope.seq;
+		if (envelope.seq !== undefined && _lastReplayEpoch === undefined && (_lastSeq === null || envelope.seq > _lastSeq)) {
+			// An application log can intentionally number entries sparsely.
+			// A live jump alone cannot prove that the intervening edits
+			// were absent. Display it, but require a snapshot on resume.
+			if (_applicationSeq !== undefined && !checkedReplay && _lastSeq !== null && envelope.seq !== _lastSeq + 1) {
+				_replayNeedsSnapshot = true;
 			}
+			_lastSeq = envelope.seq;
 		}
 		if (manual || _manualRollbacks) {
 			const corrected = _trackManualMerge(envelope, manual, frame);
@@ -2351,6 +2348,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						return;
 					}
 				}
+				// Check the wire order before jitter or a browser frame can hold
+				// earlier edits. Only the buffer counter promises consecutive IDs.
+				if (_lastReplayEpoch !== undefined && envelope.seq !== undefined) {
+					if (_lastSeq === null || envelope.seq !== _lastSeq + 1) {
+						_onGapMarker(envelope);
+						return;
+					}
+					_lastSeq = envelope.seq;
+				}
 				if (_applicationSeq && _lastSeq !== null && envelope.seq <= _lastSeq) return;
 				_jitter.dispatch(envelope);
 			}
@@ -2723,6 +2729,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (replayAnswer && request.seq !== undefined && firstBufferedSeq !== undefined &&
 						firstBufferedSeq <= request.seq) _loseBuffer();
 				}
+				let head = response.seq;
+				if (buffer.length && Number.isSafeInteger(response.epoch) && Number.isSafeInteger(head)) {
+					head = _bufferedReplayHead(head, replayAnswer);
+					if (head === null) _loseBuffer();
+				}
 				if (bufferWeight < 0) { _recoverAnswerOverflow(); return; }
 				// A gap received after this request started can invalidate its
 				// answer before the jittered replacement has been sent.
@@ -2745,8 +2756,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					&& request.schemaVersion !== response.schemaVersion;
 				if (response.delta !== true && !response.unchanged) _applicationSeq = response.applicationSeq;
 				const replacesCursor = response.replay !== true || ticket.request.seq === undefined;
-				if (response.seq !== undefined && (replacesCursor || _lastSeq === null || response.seq > _lastSeq)) {
-					_lastSeq = response.seq;
+				if (head !== undefined && (replacesCursor || _lastSeq === null || head > _lastSeq)) {
+					_lastSeq = head;
 					_lastReplayEpoch = Number.isSafeInteger(response.epoch) ? response.epoch : undefined;
 					_replayNeedsSnapshot = false;
 				} else if (schemaChanged || ((response.replay === false || _replayNeedsSnapshot) && _lastReplayEpoch !== undefined)) {
@@ -2778,8 +2789,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					initialLoaded = true;
 					// Drain anything buffered between listener attach and now
 					if (buffer.length > 0) {
-						const checked = _advanceFoldedSequence(false);
-						for (const evt of buffer) _applyMerge(evt, false, null, checked);
+						for (const evt of buffer) _applyMerge(evt);
 						if (_optimisticQueue.length > 0) _recomputeDisplay();
 						else {
 							if (Array.isArray(currentValue)) currentValue = currentValue.slice();
@@ -2868,16 +2878,16 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					return;
 				}
 
-				// The loader's head is sampled before its snapshot. The early attach
-				// can also buffer live events during that read. For latest, skip a
-				// sequence explicitly included in the buffer replay.
-				// For set, the newest replay entry replaces every earlier value.
-				// An application replay or log answer covers the same numbered live prefix.
+				// A confirmed replay includes the numbered prefix through its
+				// own head. Reapplying an older create could undo a later delete.
+				// A loader samples its head before the snapshot, so keep its
+				// live frames even when their numbers overlap the snapshot.
 				if (buffer.length > 0) {
-					const covered = applicationAnswer && response.replay === true ? _lastSeq : null;
+					let covered = applicationAnswer && response.replay === true ? _lastSeq : null;
+					if (replayAnswer && request.seq !== undefined) covered = response.seq;
 					let included = null;
 					let replacedTo = -1;
-					if ((merge === 'latest' || merge === 'set') && response.replay === true && response.fromSeq !== true && Array.isArray(response.data)) {
+					if (covered === null && (merge === 'latest' || merge === 'set') && response.replay === true && response.fromSeq !== true && Array.isArray(response.data)) {
 						included = new Set();
 						for (const evt of response.data) {
 							if (Number.isSafeInteger(evt.seq) && evt.seq >= 0) {
@@ -2886,12 +2896,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							}
 						}
 					}
-					const checked = _advanceFoldedSequence(replayAnswer);
 					for (const evt of buffer) {
-						if (covered !== null && evt.seq <= covered) continue;
+						if (covered !== null && evt.seq !== undefined && evt.seq <= covered) continue;
 						if (included?.has(evt.seq)) continue;
 						if (replacedTo >= 0 && Number.isSafeInteger(evt.seq) && evt.seq <= replacedTo) continue;
-						_applyMerge(evt, false, null, checked);
+						_applyMerge(evt);
 					}
 					if (_optimisticQueue.length > 0) _recomputeDisplay();
 					else {

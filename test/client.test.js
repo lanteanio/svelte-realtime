@@ -8617,7 +8617,7 @@ describe('__stream() early attach frame', () => {
 		} finally { off(); vi.useRealTimers(); }
 	});
 
-	it.each(['merge', 'sequence'])('resnapshots rather than applying a fold made unsafe by the %s', async reason => {
+	it.each(['merge', 'sequence', 'missing prefix'])('resnapshots rather than applying a fold made unsafe by the %s', async reason => {
 		const wire = 'early:unsafe';
 		const stream = __stream('early/unsafe', { merge: 'set' });
 		const off = stream.subscribe(() => {});
@@ -8625,7 +8625,7 @@ describe('__stream() early attach frame', () => {
 			await flush();
 			const sent = sendQueuedFn.mock.calls[0][0];
 			simulateRpcResponse(sent.id, { attach: true, topic: wire });
-			for (let i = 1; i <= 1100; i++) {
+			for (let i = reason === 'missing prefix' ? 2 : 1; i <= 1100; i++) {
 				const seq = reason === 'sequence' && i === 1050 ? 1 : i;
 				simulateTopicMessage(wire, { event: 'created', data: { id: i }, seq });
 			}
