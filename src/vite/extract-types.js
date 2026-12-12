@@ -43,24 +43,35 @@ export function _extractErrorCodes(source) {
  * @returns {boolean}
  */
 export function _isDynamicExport(source, name, apiName) {
+	return _topicShape(source, name, apiName) === 'dynamic';
+}
+
+/**
+ * Keep the migration diagnostic on the same classifier as both generated
+ * stores and their declarations. Only a sole ctx parameter changed shape.
+ * @param {string} source
+ * @param {string} name
+ * @param {string} apiName
+ */
+export function _topicShape(source, name, apiName) {
 	const pattern = new RegExp(
 		`export\\s+const\\s+${name}\\s*=\\s*${apiName}\\s*\\(`
 	);
 	const m = _locate(pattern, source);
-	if (!m) return false;
+	if (!m) return 'static';
 	const afterOpen = m.index + m[0].length;
-	if (!_isFirstArgFunction(source, afterOpen)) return false;
+	if (!_isFirstArgFunction(source, afterOpen)) return 'static';
 
 	// Function-form first arg. Arity-classify to distinguish a topic
 	// derived purely from ctx (static) from a factory taking client args.
 	const argStart = _findNthArgStart(source, afterOpen, 0);
-	if (argStart < 0) return true;
+	if (argStart < 0) return 'dynamic';
 	const sig = _parseCallbackSignature(source, argStart);
-	if (!sig) return true;
+	if (!sig) return 'dynamic';
 	const params = _splitParams(sig.paramsStr);
-	if (params.length === 0) return false;
-	if (_isCtxFirstApi(apiName)) return params.length > 1 || _isRestParam(params[0]);
-	return true;
+	if (params.length === 0) return 'static';
+	if (_isCtxFirstApi(apiName) && params.length === 1 && !_isRestParam(params[0])) return 'ctx-only';
+	return 'dynamic';
 }
 
 /**

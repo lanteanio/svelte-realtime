@@ -8,6 +8,7 @@ import { _writeTypeDeclarations } from './codegen-types.js';
 import { _checkHooksFile, _buildTopicsRegistry, _generateRegistry, _resolveFile } from './codegen-registry.js';
 import { _generateSsrStubs } from './codegen-ssr.js';
 import { _generateClientStubs } from './codegen-client.js';
+import { _guardStoreCalls } from './store-calls.js';
 import { _loadRegistryDirect, _hmrReloadRegistry, _loadServerModule, _serverModuleGraph, _serverEnvironment } from './hmr.js';
 import { _respellUnder, _canonicalLiveFile, _externalizeRealtime } from './paths.js';
 import { _injectDevtools } from './devtools-inject.js';
@@ -535,6 +536,7 @@ export default function svelteRealtime(options) {
 			// a define or a global to decide.
 			const replaced = _writeOfflineFlag(code, serverGraph(this, options) || !offline.leftOut);
 			if (replaced !== null) return { code: replaced, map: null };
+			const guarded = _guardStoreCalls(code, id, liveDir);
 			// Co-locate the live registry with the WebSocket hooks module in
 			// dev. svelte-adapter-uws loads src/hooks.ws.* via ssrLoadModule and
 			// binds its `message` handler to whatever `svelte-realtime/server`
@@ -551,11 +553,11 @@ export default function svelteRealtime(options) {
 			// one after it. Production builds package the registry as its own
 			// SSR chunk (config() for Kit 2, buildStart() for Kit 3), so this
 			// dev-only seam never touches built output.
-			if (!isDev) return null;
+			if (!isDev) return guarded;
 			// Only the server (SSR) graph loads hooks.ws; gating on ssr keeps
 			// the server-side registry import out of any client bundle even if
 			// a client module ever pulled the hooks file in.
-			if (!serverGraph(this, options)) return null;
+			if (!serverGraph(this, options)) return guarded;
 			const clean = id.split('?')[0].split(sep).join('/');
 			// Scope to THIS project's src/hooks.ws.{js,ts,mjs} (root-anchored so a
 			// sibling package's hooks file in a monorepo is never rewritten with
@@ -563,11 +565,11 @@ export default function svelteRealtime(options) {
 			// Windows may report the root under another drive-letter case.
 			const rootNorm = root.split(sep).join('/');
 			const inRoot = _respellUnder(rootNorm, clean, '/');
-			if (!inRoot) return null;
+			if (!inRoot) return guarded;
 			const hooksPath = inRoot.slice(rootNorm.endsWith('/') ? rootNorm.length : rootNorm.length + 1);
-			if (!/^src\/hooks\.ws\.(?:js|ts|mjs)$/.test(hooksPath)) return null;
-			if (code.includes(REGISTRY_PUBLIC_ID)) return null;
-			return { code: `import '${REGISTRY_PUBLIC_ID}';\n` + code, map: null };
+			if (!/^src\/hooks\.ws\.(?:js|ts|mjs)$/.test(hooksPath)) return guarded;
+			if (code.includes(REGISTRY_PUBLIC_ID)) return guarded;
+			return { code: `import '${REGISTRY_PUBLIC_ID}';\n` + (guarded?.code ?? code), map: null };
 		},
 
 		config(config, { command, isPreview }) {

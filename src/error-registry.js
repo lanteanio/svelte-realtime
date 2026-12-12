@@ -34,6 +34,7 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 	SMOOTH_LEASE_ANSWER: 'REALTIME-ERR-SMOOTH-LEASE-ANSWER',
 	SMOOTH_DRAIN: 'REALTIME-ERR-SMOOTH-DRAIN',
 	TOPIC_FACTORY_CTX: 'REALTIME-ERR-TOPIC-FACTORY-CTX',
+	STORE_CALLED: 'REALTIME-ERR-STORE-CALLED',
 	NESTED_STREAM_LOADER: 'REALTIME-ERR-NESTED-STREAM-LOADER',
 	GATE_REQUIRES_STREAM: 'REALTIME-ERR-GATE-REQUIRES-STREAM',
 	SCOPED_BELOW_WRAPPER: 'REALTIME-ERR-SCOPED-BELOW-WRAPPER',
@@ -262,6 +263,19 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		sources: Object.freeze(['src/server/crdt.js']),
 		anchor: 'realtime-err-doc-persist',
 		help: 'docs/errors.md#realtime-err-doc-persist'
+	}),
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.STORE_CALLED,
+		code: null,
+		event: 'vite.store.called',
+		messagePrefix: '[svelte-realtime] Cannot call a store.',
+		cause: 'A caller invoked a stream or channel whose topic factory takes only the server context. Since 0.6 the first parameter receives `ctx` regardless of its name.',
+		consequence: 'Calling the imported store throws a TypeError in the browser or during server rendering.',
+		automaticRecovery: 'None. The call throws each time it runs.',
+		nextAction: 'Read the store directly with `inbox.current` or `$inbox`. To accept client arguments, declare the topic factory with `ctx` first, for example `(ctx, id) => "feed:" + id`.',
+		sources: Object.freeze(['src/vite/store-calls.js']),
+		anchor: 'realtime-err-store-called',
+		help: 'docs/errors.md#realtime-err-store-called'
 	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.TOPIC_FACTORY_CTX,

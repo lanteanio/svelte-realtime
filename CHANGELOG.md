@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Direct calls to ctx-only stream and channel imports now identify the store and show how to read it in the runtime error.
 - A timed-out waiter on `live.lock` with `createDistributedLock` receives `LOCK_TIMEOUT`, including when the distributed lock supplies the wait limit.
 - Closing a document during its initial sync cancels the pending mount even while the access guard is running. Repeated open and close cycles leave capacity for later mounts.
 - The polling warning and guides now point to the room alarm option and `ctx.setAlarm()`. The guides also identify the context methods for signals and publish rate control.
