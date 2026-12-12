@@ -1294,18 +1294,79 @@ function _reportReactiveError(kind, err, path) {
 	}
 }
 
+function _releaseDerivedRun(entry, run, outcome) {
+	entry.running = null;
+	if (run.deadline !== null) clearTimer(run.deadline);
+	_bgInflight('derived', -1);
+	_bgDone('derived', run.startedAt, outcome);
+}
+
+// HMR can restore the same entry. Invalidate the run itself, including delayed
+// middleware callbacks, before a restored entry is allowed to recompute.
+export function _stopDerivedEntry(entry) {
+	entry.active = false;
+	entry.generation++;
+	entry.pending = false;
+	entry.blockedPlatform = null;
+	if (entry.timer) clearTimer(entry.timer);
+	entry.timer = null;
+	if (entry.running) {
+		entry.abandoned++;
+		_releaseDerivedRun(entry, entry.running, 'skipped');
+	}
+}
+
+function _derivedTimedOut(entry, run, platform) {
+	if (entry.running !== run) return;
+	// The default is a stall detector. Existing slow queries can still supply
+	// their value if it remains current. Explicit deadlines discard it.
+	run.allowLate = entry.timeoutMs === undefined;
+	entry.abandoned++;
+	_releaseDerivedRun(entry, run, 'timeout');
+	const timeoutMs = entry.timeoutMs ?? EFFECT_TIMEOUT_MS;
+	const err = new LiveError('TIMEOUT', 'live.derived() recomputation exceeded timeoutMs ' + timeoutMs);
+	_reportReactiveError('derived', err, entry.id);
+	emitOperationalEvent({
+		source: 'svelte-realtime', component: 'server.reactive', event: 'reactive.derived.timeout',
+		severity: 'warn', dataClass: 'operational',
+		message: 'A derived recomputation exceeded its deadline and released its slot.',
+		attributes: { path: entry.id, timeoutMs }
+	});
+	if (entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, platform);
+}
+
+function _mayFinishDerived(entry, run, generation) {
+	return entry.running === run || (run.allowLate && entry.active && entry.generation === generation);
+}
+
 /**
  * Recompute a derived stream and publish the result.
  * For dynamic instances, entry.args holds the runtime args and a ctx is built from the platform.
- * @param {{ id: string, fn: Function, topic: string, snapshotEvent: string, args?: any[] }} entry
+ * @param {any} entry
  * @param {import('svelte-adapter-uws').Platform} platform
  */
-async function _recomputeDerived(entry, platform) {
+function _recomputeDerived(entry, platform) {
 	if (entry.running || !entry.active) return;
-	entry.running = true;
+	// A deadline frees the slot, but cannot cancel application work. Keep at
+	// most two calls alive per output, with one latest invalidation behind them.
+	if (entry.abandoned >= 2) {
+		entry.blockedPlatform = platform;
+		return;
+	}
+	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false };
 	entry.pending = false;
 	_bgInflight('derived', 1);
-	const startedAt = _bgClock();
+	_runDerived(entry, platform, run);
+	// The first await resumes before this microtask for synchronous and
+	// already-fulfilled values. Only genuinely pending calls need a timer.
+	if (entry.timeoutMs !== Infinity && entry.running === run) Promise.resolve().then(() => {
+		if (entry.running !== run) return;
+		run.deadline = setTimer(_derivedTimedOut, entry.timeoutMs ?? EFFECT_TIMEOUT_MS, entry, run, platform);
+		run.deadline?.unref?.();
+	});
+}
+
+async function _runDerived(entry, platform, run) {
 	/** @type {'ok' | 'error'} */
 	let outcome = 'ok';
 	let generation = entry.generation;
@@ -1321,7 +1382,7 @@ async function _recomputeDerived(entry, platform) {
 			let refused = null;
 			for (;;) {
 				const ctx = _currentDerivedContext(entry, platform, true, cursor);
-				if (!entry.active) return;
+				if (!_mayFinishDerived(entry, run, generation)) return;
 				if (!ctx) {
 					if (refused) throw refused.err;
 					return;
@@ -1332,12 +1393,14 @@ async function _recomputeDerived(entry, platform) {
 				let entered = false;
 				try {
 					result = await _runWithMiddleware(ctx, () => {
+						if (!_mayFinishDerived(entry, run, generation)) return;
 						entered = true;
 						return entry.fn(ctx, ...entry.args);
 					});
-					if (!entered) return;
+					if (!_mayFinishDerived(entry, run, generation) || !entered) return;
 					break;
 				} catch (err) {
+					if (entry.running !== run) return;
 					if (entered) throw err;
 					refused = { err };
 				}
@@ -1348,12 +1411,13 @@ async function _recomputeDerived(entry, platform) {
 		}
 		// A source change invalidates the result immediately, including while
 		// the next debounce timer is waiting. Only the current lifetime can emit.
-		if (!entry.active || entry.generation !== generation) return;
+		if (entry.generation !== generation || !_mayFinishDerived(entry, run, generation)) return;
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
 		const wire = _projectAndRedactOrDrop(entry.topic, result);
 		if (wire !== REDACT_DROP) _platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
 	} catch (err) {
+		if (entry.running !== run) return;
 		outcome = 'error';
 		_reportReactiveError('derived', err, entry.id);
 		emitOperationalEvent({
@@ -1366,10 +1430,17 @@ async function _recomputeDerived(entry, platform) {
 			attributes: { topic: entry.topic, error: diagnosticErrorMessage(err), help: 'https://svti.me/derived' }
 		});
 	} finally {
-		entry.running = false;
-		_bgInflight('derived', -1);
-		_bgDone('derived', startedAt, outcome);
-		if (entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, platform);
+		if (entry.running === run) {
+			_releaseDerivedRun(entry, run, outcome);
+			if (entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, platform);
+		} else {
+			// A stale settlement only frees capacity. It must not release a newer
+			// slot, report another outcome or run ahead of a pending debounce.
+			entry.abandoned--;
+			const blocked = entry.blockedPlatform;
+			entry.blockedPlatform = null;
+			if (blocked && entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, blocked);
+		}
 	}
 }
 
@@ -1655,9 +1726,10 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 		snapshotEvent: entry.snapshotEvent,
 		resolvedSources,
 		debounce: entry.debounce,
+		timeoutMs: entry.timeoutMs,
 		timer: null,
 		refCount: 1,
-		active: true, generation: 0, running: false, pending: false,
+		active: true, generation: 0, running: null, abandoned: 0, pending: false,
 		subscribers: new Map([[ctx.ws || null, { ctx: { ws: ctx.ws, user: ctx.ws ? undefined : ctx.user }, count: 1 }]]),
 		scope: _derivedScope(ctx, args, fn.__derivedScopeKey),
 		tenantId
@@ -1707,10 +1779,7 @@ export function _deactivateDynamicDerived(fn, resolvedTopic, ctx) {
 	}
 	instance.refCount--;
 	if (instance.refCount > 0) return;
-	instance.active = false;
-	instance.pending = false;
-
-	if (instance.timer) clearTimer(instance.timer);
+	_stopDerivedEntry(instance);
 
 	for (const src of instance.resolvedSources) {
 		const set = _derivedBySource.get(src);

@@ -540,6 +540,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The interval stays active and calls the callback again at the next tick.',
 		nextAction: 'Fix the callback error shown in the `error` attribute. If the data source supports it, replace polling with `live.stream` and `invalidateOn`, `live.derived` or a per-room alarm scheduled with `ctx.setAlarm()`.'
 	}),
+	'reactive.derived.timeout': Object.freeze({
+		cause: 'A background computation for the derived export at `path` remained pending for `timeoutMs` milliseconds.',
+		consequence: 'The run gives up its slot and reports TIMEOUT. The underlying work continues. An explicit deadline discards its late result. With the default deadline a still-current result can publish.',
+		automaticRecovery: 'The latest pending change runs when fewer than two calls remain unresolved for that output. Otherwise it waits for one to settle.',
+		nextAction: 'Check the query or remote call inside the computation and give it its own deadline. Set timeoutMs on live.derived to allow more time for slow reads.'
+	}),
 	'reactive.derived.failed': Object.freeze({
 		cause: 'Recomputing a `live.derived` stream throws after a source event, in its compute function, its middleware or while publishing the result.',
 		consequence: 'No new value is published for the `topic`. Subscribers keep the last value they received, which may now be out of date.',

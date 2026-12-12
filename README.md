@@ -3178,13 +3178,23 @@ const on = await maintenance.getLatest();
 
 ## Derived streams
 
-Each derived instance runs one recomputation at a time. Source changes during a
+Each derived instance normally runs one recomputation at a time. Source changes during a
 computation invalidate its result and schedule one fresh computation of the latest
 state. Debounced streams also discard stale results while the next timer is
 waiting. Closing the last dynamic subscriber or replacing its module discards
 pending results.
 
-Server-side computed streams that recompute when any source topic publishes.
+After 30 seconds a pending recomputation releases its slot and reports
+`TIMEOUT` to `onError('derived', error, { kind, path })`. A waiting update can
+then start. The original query keeps running and can still supply its result
+if nothing has invalidated it. To discard late results, set an explicit
+deadline, for example `live.derived(['orders'], recount, { timeoutMs: 5000 })`.
+Use an integer from 100 to 2147483647 ms or `Infinity` to wait indefinitely.
+This option applies to background recomputations only.
+
+At most two unresolved calls can overlap per output. If both stall, the
+latest update waits until one settles. Set a deadline on the database or
+remote call itself so it can release its resources.
 
 ```js
 import { live } from 'svelte-realtime/server';
@@ -3296,6 +3306,10 @@ Each effect runs at most `maxConcurrent` calls at once (default 32) and queues a
 A call still pending `timeoutMs` after it started (default 30000) gives its slot back, so a handler that never settles cannot stall the effect for good; the handler keeps running, its late result is ignored (a late rejection is still reported through `onError`), and the release reaches `onError('effect', err)` with code `TIMEOUT`. A released call no longer holds a slot, so the next call runs alongside it: past its deadline `maxConcurrent: 1` is no longer a mutex. Pass `timeoutMs: Infinity` to an effect whose calls must never overlap. Released calls count against a total of twice `maxConcurrent` calls alive: the effect starts a new call only while fewer than that are running, so an effect whose calls never settle stops starting calls until one settles. That shows as rising `svelte_realtime_background_queued` and `svelte_realtime_background_oldest_age_seconds` for `kind="effect"`, and as `OVERLOADED` rejections once `maxQueued` calls wait.
 
 Pass `Infinity` to lift a limit or the deadline, for example `live.effect(['orders'], sendReceipt, { maxConcurrent: 4, maxQueued: 500 })`.
+
+All tenants using the same effect share its queue and running slots. There
+is no per-tenant reservation. Each outbound webhook has its own queue and
+concurrency limit, independent of effects.
 
 ---
 

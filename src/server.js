@@ -96,7 +96,8 @@ export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishApplicationEvent, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
-import { _pruneWatchedTopic, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
+import { _pruneWatchedTopic, _stopDerivedEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
+import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
 import { _queueLazy, _resolveAllLazy, _isLazyResolved, _resetLazy, _snapshotLazyQueue, installLazy, _setAfterLazyResolve, _beginHmrReload as _beginReload, _isHmrReloading, _waitForHmrReload } from './server/lazy.js';
@@ -663,6 +664,7 @@ function _copyStreamMeta(target, source) {
 	if (source.__hasPresence) target.__hasPresence = source.__hasPresence;
 	if (source.__isDerived) target.__isDerived = source.__isDerived;
 	if (source.__derivedDebounce !== undefined) target.__derivedDebounce = source.__derivedDebounce;
+	if (source.__derivedTimeoutMs !== undefined) target.__derivedTimeoutMs = source.__derivedTimeoutMs;
 	if (source.__derivedDynamic) {
 		target.__derivedDynamic = source.__derivedDynamic;
 		target.__derivedSourceFactory = source.__derivedSourceFactory;
@@ -3050,7 +3052,11 @@ live.flag = function flag(...args) { return _flagRegister(...args); };
 // live.derived: registration body in src/server/reactive-families.js.
 live.derived = function derived(sources, fn, options) {
 	if (typeof sources !== 'function') _assertSharedDerivedPipe(_hasPerSubscriberPipe(fn));
-	return _derivedRegister(sources, fn, options);
+	const timeoutMs = options?.timeoutMs;
+	_validateLaneTimeout('live.derived()', timeoutMs);
+	const stream = _derivedRegister(sources, fn, options);
+	/** @type {any} */ (stream).__derivedTimeoutMs = timeoutMs;
+	return stream;
 };
 
 /** @type {boolean} Whether any dynamic derived streams have been registered */
@@ -4999,11 +5005,7 @@ function _removeDerivedRegistration(path) {
 		if (_dynamicDerivedByFn.get(prev.fn) === prev) _dynamicDerivedByFn.delete(prev.fn);
 		if (prev.instances) {
 			for (const inst of prev.instances.values()) {
-				inst.active = false;
-				inst.generation++;
-				inst.pending = false;
-				if (inst.timer) clearTimer(inst.timer);
-				inst.timer = null;
+				_stopDerivedEntry(inst);
 				for (const src of inst.resolvedSources || []) {
 					const set = _derivedBySource.get(src);
 					if (set) {
@@ -5017,11 +5019,7 @@ function _removeDerivedRegistration(path) {
 			}
 		}
 	} else {
-		prev.active = false;
-		prev.generation++;
-		prev.pending = false;
-		if (prev.timer) clearTimer(prev.timer);
-		prev.timer = null;
+		_stopDerivedEntry(prev);
 		for (const src of prev.sources || []) {
 			const set = _derivedBySource.get(src);
 			if (set) {
@@ -5046,6 +5044,7 @@ export function __registerDerived(path, fn) {
 
 	// CRUD applies row events. A recomputation replaces all rows, including deletions.
 	const snapshotEvent = /** @type {any} */ (fn).__streamOptions?.merge === 'crud' ? 'refreshed' : 'set';
+	const timeoutMs = /** @type {any} */ (fn).__derivedTimeoutMs;
 	if (/** @type {any} */ (fn).__derivedDynamic) {
 		_removeDerivedRegistration(path);
 		const sourceFactory = /** @type {any} */ (fn).__derivedSourceFactory;
@@ -5056,7 +5055,7 @@ export function __registerDerived(path, fn) {
 
 		const entry = {
 			id: path, sources: null, sourceFactory, fn, topic: topicFn, snapshotEvent,
-			debounce, timer: null, dynamic: true, instances: new Map()
+			debounce, timeoutMs, timer: null, dynamic: true, instances: new Map()
 		};
 		derivedRegistry.set(path, entry);
 		_dynamicDerivedByFn.set(fn, entry);
@@ -5073,7 +5072,7 @@ export function __registerDerived(path, fn) {
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	const entry = { id: path, sources, fn: computeFn, topic: path, snapshotEvent, debounce, timer: null, active: true, generation: 0, running: false, pending: false };
+	const entry = { id: path, sources, fn: computeFn, topic: path, snapshotEvent, debounce, timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
 	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);
@@ -5202,16 +5201,10 @@ export function _prepareHmr() {
 
 	if (_isHmrReloading()) _holdTransforms(snap);
 
-	// Clear debounce timers
+	// Retire in-flight recomputes and clear debounce timers.
 	for (const e of derivedRegistry.values()) {
 		const entries = e.instances ? e.instances.values() : [e];
-		for (const entry of entries) {
-			entry.active = false;
-			entry.generation++;
-			entry.pending = false;
-			if (entry.timer) clearTimer(entry.timer);
-			entry.timer = null;
-		}
+		for (const entry of entries) _stopDerivedEntry(entry);
 	}
 	for (const e of effectRegistry.values()) { if (e.timer) clearTimer(e.timer); }
 	for (const e of aggregateRegistry.values()) {

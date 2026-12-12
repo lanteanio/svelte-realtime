@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { live, onError, configureWebhooks, getDeadLetter, createDeadLetterStore, __registerWebhookOut, __registerFlag, _prepareHmr, setOperationalEventSink } from '../src/server.js';
+import { live, pipe, onError, configureWebhooks, getDeadLetter, createDeadLetterStore, __registerWebhookOut, __registerFlag, _prepareHmr, _restoreHmr, _resetMiddleware, setOperationalEventSink } from '../src/server.js';
 import { createTestEnv } from '../src/testing.js';
 import { state } from '../src/server/state.js';
 import { _resetBackgroundMetrics } from '../src/server/background-metrics.js';
@@ -556,6 +556,201 @@ describe('live.derived under a recompute storm', () => {
 		expect(values[values.length - 1]).toBe(1000);
 		// Never an older result after a newer one.
 		for (let i = 1; i < values.length; i++) expect(values[i]).toBeGreaterThan(values[i - 1]);
+	});
+});
+
+describe('derived recompute deadlines', () => {
+	afterEach(() => {
+		_resetMiddleware();
+		vi.useRealTimers();
+	});
+
+	async function start(compute, { dynamic = false, piped = false, ...options } = {}) {
+		const { errors, events } = captureErrors();
+		const derived = live.derived(dynamic ? () => ['source'] : ['source'], compute, options);
+		env = createTestEnv();
+		env.register('stats', { value: piped ? pipe(derived, { transformInit: value => value }) : derived });
+		const client = env.connect({ id: 'private-subscriber' });
+		const stream = client.subscribe('stats/value');
+		await stream.waitFor(value => value === 0);
+		vi.useFakeTimers();
+		return { errors, events, client, stream, publish: () => env.platform.publish('source', 'set', 1) };
+	}
+
+	it.each([false, true])('recovers from a hung compute and delivers two subsequent updates (dynamic: %s)', async dynamic => {
+		const registry = fakeRegistry();
+		live.metrics(registry);
+		let value = 0;
+		const output = await start(() => value === 1 ? new Promise(() => {}) : value, { dynamic });
+		value = 1;
+		output.publish();
+		await vi.advanceTimersByTimeAsync(29999);
+		expect(output.errors).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(output.errors).toMatchObject([{
+			path: 'derived', err: { code: 'TIMEOUT' }, source: { kind: 'derived', path: 'stats/value' }
+		}]);
+		const deadlines = output.events.filter(e => e.event === 'reactive.derived.timeout');
+		expect(deadlines).toHaveLength(1);
+		expect(deadlines[0].attributes).toEqual({ path: 'stats/value', timeoutMs: 30000 });
+		expect(JSON.stringify(deadlines)).not.toContain('private-subscriber');
+		for (value = 2; value <= 3; value++) {
+			output.publish();
+			await flush();
+			expect(output.stream.value).toBe(value);
+		}
+		expect(registry.counters.get('svelte_realtime_background_total{"kind":"derived","result":"timeout"}')).toBe(1);
+		expect(registry.counters.get('svelte_realtime_background_total{"kind":"derived","result":"ok"}')).toBe(2);
+		expect(registry.gauges.get('svelte_realtime_background_inflight{"kind":"derived"}')).toBe(0);
+	});
+
+	it.each(['resolve', 'reject'])('a late %s cannot release the replacement or publish an old value', async settle => {
+		const waiting = [];
+		let value = 0;
+		const { publish, stream, errors, events } = await start(() => value === 0 ? 0 :
+			new Promise((resolve, reject) => waiting.push({ resolve, reject, value })), { timeoutMs: 100 });
+		value = 1; publish();
+		value = 2; publish();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(waiting.map(w => w.value)).toEqual([1, 2]);
+		waiting[0][settle](settle === 'reject' ? new Error('private-late') : 1);
+		await flush();
+		value = 3; publish();
+		expect(waiting).toHaveLength(2);
+		waiting[1].resolve(2);
+		await flush();
+		expect(waiting.map(w => w.value)).toEqual([1, 2, 3]);
+		waiting[2].resolve(3);
+		await flush();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(stream.events.map(e => e.data)).toEqual([3]);
+		expect(errors.map(e => e.err.code)).toEqual(['TIMEOUT']);
+		expect(JSON.stringify(events)).not.toContain('private-late');
+	});
+
+	it.each([false, true])('preserves a still-current slow result after the default timeout (dynamic: %s)', async dynamic => {
+		let resolve, value = 0;
+		const { publish, stream, errors } = await start(() => value ? new Promise(r => { resolve = r; }) : 0, { dynamic });
+		value = 1; publish();
+		await vi.advanceTimersByTimeAsync(31000);
+		expect(errors.map(e => e.err.code)).toEqual(['TIMEOUT']);
+		expect(stream.events).toEqual([]);
+		resolve(1);
+		await flush();
+		expect(stream.events.map(e => e.data)).toEqual([1]);
+	});
+
+	it.each(['source', 'HMR', 'explicit'])('fences a late result after %s invalidation', async mode => {
+		let resolve, value = 0;
+		const { publish, stream, errors } = await start(() => value === 1 ? new Promise(r => { resolve = r; }) : value,
+			mode === 'explicit' ? { timeoutMs: 30000 } : {});
+		value = 1; publish();
+		await vi.advanceTimersByTimeAsync(31000);
+		expect(errors.map(e => e.err.code)).toEqual(['TIMEOUT']);
+		if (mode === 'HMR') _restoreHmr(_prepareHmr());
+		if (mode === 'source') { value = 2; publish(); }
+		resolve(1);
+		await flush();
+		expect(stream.events.map(e => e.data)).toEqual(mode === 'source' ? [2] : []);
+	});
+
+	it('bounds unresolved calls and drains only the latest invalidation when one settles', async () => {
+		const waiting = [];
+		let value = 0;
+		const { publish, stream, errors } = await start(() => value === 0 ? 0 :
+			new Promise(resolve => waiting.push({ value, resolve })), { timeoutMs: 100 });
+		for (value = 1; value <= 20000; value++) {
+			publish();
+			if (value % 1000 === 0) await vi.advanceTimersByTimeAsync(110);
+		}
+		expect(waiting.map(w => w.value)).toEqual([1, 1000]);
+		expect(errors.map(e => e.err.code)).toEqual(['TIMEOUT', 'TIMEOUT']);
+		value = 20000;
+		waiting[0].resolve(1);
+		await flush();
+		expect(waiting.map(w => w.value)).toEqual([1, 1000, 20000]);
+		waiting[2].resolve(20000);
+		waiting[1].resolve(1000);
+		await flush();
+		expect(stream.events.map(e => e.data)).toEqual([20000]);
+	});
+
+	it('waits for the new debounce window even when a previous compute times out', async () => {
+		let value = 0;
+		const compute = vi.fn(() => value === 1 ? new Promise(() => {}) : value);
+		const { publish, stream, errors } = await start(compute, { debounce: 50, timeoutMs: 100 });
+		value = 1; publish();
+		await vi.advanceTimersByTimeAsync(140);
+		value = 2; publish();
+		await vi.advanceTimersByTimeAsync(49);
+		expect(errors.map(e => e.err.code)).toEqual(['TIMEOUT']);
+		expect(compute).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(stream.events.map(e => e.data)).toEqual([2]);
+	});
+
+	it('does not start a late middleware continuation after the deadline', async () => {
+		let release, value = 0;
+		live.middleware((ctx, next) => {
+			if (ctx.rerun === 'derived' && value === 1) return new Promise(r => { release = r; }).then(next);
+			return next();
+		});
+		const compute = vi.fn(() => value);
+		const { publish, stream, errors } = await start(compute, { dynamic: true, timeoutMs: 100 });
+		value = 1; publish();
+		await vi.advanceTimersByTimeAsync(100);
+		value = 2; publish();
+		await flush();
+		release();
+		await flush();
+		expect(errors.map(e => e.err.code)).toEqual(['TIMEOUT']);
+		expect(compute).toHaveBeenCalledTimes(2);
+		expect(stream.events.map(e => e.data)).toEqual([2]);
+	});
+
+	it('preserves the custom deadline through pipes and HMR without reusing a retired slot', async () => {
+		let value = 0;
+		const { publish, stream, errors } = await start(() => value === 1 ? new Promise(() => {}) : value,
+			{ piped: true, timeoutMs: 125 });
+		value = 1; publish();
+		_restoreHmr(_prepareHmr());
+		await vi.advanceTimersByTimeAsync(500);
+		expect(errors).toHaveLength(0);
+		value = 2; publish();
+		await flush();
+		expect(stream.value).toBe(2);
+		value = 1; publish();
+		await vi.advanceTimersByTimeAsync(125);
+		expect(errors.map(e => e.err.code)).toEqual(['TIMEOUT']);
+	});
+
+	it('clears the deadline on the last dynamic disconnect and does not report it later', async () => {
+		let value = 0;
+		const { client, publish, errors } = await start(() => value ? new Promise(() => {}) : 0, { dynamic: true });
+		const before = vi.getTimerCount();
+		value = 1; publish();
+		await flush();
+		expect(vi.getTimerCount()).toBe(before + 1);
+		client.disconnect();
+		await vi.advanceTimersByTimeAsync(31000);
+		expect(errors).toHaveLength(0);
+	});
+
+	it('keeps synchronous values and an explicit infinite deadline off the timer path', async () => {
+		let value = 0;
+		const { publish } = await start(() => value);
+		const before = vi.getTimerCount();
+		value = { count: 2 }; publish();
+		expect(vi.getTimerCount()).toBe(before);
+		await flush();
+		env.register('slow', { value: live.derived(['slow'], () => new Promise(() => {}), { timeoutMs: Infinity }) });
+		env.platform.publish('slow', 'set', 1);
+		await flush();
+		expect(vi.getTimerCount()).toBe(before);
+	});
+
+	it.each([null, '100', 0, 99, 100.5, NaN, 2147483648])('rejects invalid timeoutMs %s', timeoutMs => {
+		expect(() => live.derived(['source'], () => 1, { timeoutMs })).toThrow(/timeoutMs/);
 	});
 });
 

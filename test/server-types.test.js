@@ -15,6 +15,10 @@ const projection: StreamOptions = {
 // @ts-expect-error a promise cannot decide a synchronous projection
 projection.transformTopic = async name => name.startsWith('audit:');
 const legacyHandler = (path: string, err: unknown) => {};
+live.derived(['orders'], () => 1, { timeoutMs: Infinity });
+live.derived((id: string) => ['orders:' + id], () => 1, { timeoutMs: 2000 });
+// @ts-expect-error a deadline must be a number of milliseconds
+live.derived(['orders'], () => 1, { timeoutMs: '1s' });
 onError(legacyHandler);
 const report: ServerErrorHandler = (path, err, source) => {
 	if (!source) return;

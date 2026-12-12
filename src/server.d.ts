@@ -3342,6 +3342,8 @@ export namespace live {
 		options?: {
 			merge?: StreamOptions['merge'];
 			debounce?: number;
+			/** Source-triggered recomputation deadline in ms. Default 30000. Infinity disables it. */
+			timeoutMs?: number;
 			/** Called after a client successfully attaches to the resolved derived output. */
 			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
 			/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */
@@ -3359,6 +3361,8 @@ export namespace live {
 		options?: {
 			merge?: StreamOptions['merge'];
 			debounce?: number;
+			/** Source-triggered recomputation deadline in ms. Default 30000. Infinity disables it. */
+			timeoutMs?: number;
 			/** Called after a client successfully attaches to the derived output. */
 			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
 			/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */
