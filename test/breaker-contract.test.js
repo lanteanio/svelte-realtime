@@ -19,6 +19,31 @@ function breaker() {
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 
 describe('circuit breaker integration', () => {
+	it('requires a handler and passes through parsed legacy values', async () => {
+		const schema = { _run: () => ({ typed: true, value: 42 }) };
+		expect(() => live.validated(schema, null)).toThrow(/live\.validated.*handler function/);
+		const read = (_ctx, value) => value;
+		expect(await live.validated(schema, read)({}, '42')).toBe(42);
+		expect(await live.validated({ _run: () => ({ output: null }) }, read)({}, 'raw')).toBeNull();
+	});
+
+	it.each([
+		{ _run: async () => ({ issues: [{ message: 'invalid' }] }) },
+		{ _run: () => ({}) },
+		{ _run: () => Promise.reject(new Error('schema failed')) },
+		{ safeParse: () => Promise.reject(new Error('schema failed')) },
+		{ '~standard': { validate: () => Promise.reject(new Error('schema failed')) } }
+	])('keeps unsupported validation results out of the breaker and handler', async schema => {
+		const guard = vi.fn();
+		const handler = vi.fn();
+		const validated = live.validated(schema, handler);
+		const guarded = live.breaker({ breaker: { guard } }, validated);
+		await expect(validated({}, 'input')).rejects.toMatchObject({ code: 'VALIDATION' });
+		await expect(guarded({}, 'input')).rejects.toMatchObject({ code: 'VALIDATION' });
+		expect(guard).not.toHaveBeenCalled();
+		expect(handler).not.toHaveBeenCalled();
+	});
+
 	it.each([undefined, null, {}, { state: 'broken' }, { guard: true }, { isOpen: false }])('rejects an unsupported breaker at registration: %j', (cb) => {
 		const operation = vi.fn();
 		expect(() => live.breaker({ breaker: cb, fallback: [] }, operation))

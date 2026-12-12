@@ -2757,6 +2757,7 @@ function _validatedInput(schema, input) {
  */
 live.validated = function validated(schema, fn) {
 	_assertRpcWrapperTarget('live.validated()', fn);
+	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] live.validated(schema, fn) expects a handler function');
 	if (typeof schema?.['~standard']?.validate !== 'function' &&
 		typeof schema?.safeParse !== 'function' && typeof schema?._run !== 'function') {
 		throw new TypeError('[svelte-realtime] live.validated(schema, fn) expects a Standard Schema validator, Zod safeParse() or Valibot _run()');
@@ -2774,6 +2775,17 @@ live.validated = function validated(schema, fn) {
 	return wrapper;
 };
 
+/** @param {PromiseLike<unknown>} result */
+function _asyncSchemaFailure(result) {
+	// Validation is synchronous. Observe a late rejection without exposing it.
+	Promise.resolve(result).catch(() => {});
+	return {
+		ok: /** @type {const} */ (false),
+		message: 'Async schemas are not supported in live.validated(). Use a synchronous schema.',
+		issues: [{ path: [], message: 'Async schema not supported' }]
+	};
+}
+
 /**
  * Validate input against a Standard Schema-compatible schema, with legacy Zod/Valibot fallbacks.
  * @param {any} schema
@@ -2784,13 +2796,7 @@ function _validate(schema, input) {
 	// Standard Schema: schema exposes `~standard.validate` (https://standardschema.dev/)
 	if (schema?.['~standard'] && typeof schema['~standard'].validate === 'function') {
 		const result = schema['~standard'].validate(input);
-		if (result instanceof Promise) {
-			return {
-				ok: false,
-				message: 'Async schemas are not supported in live.validated(). Use a synchronous schema.',
-				issues: [{ path: [], message: 'Async schema not supported' }]
-			};
-		}
+		if (typeof result?.then === 'function') return _asyncSchemaFailure(result);
 		if (result.issues == null) {
 			return { ok: true, data: result.value };
 		}
@@ -2807,6 +2813,7 @@ function _validate(schema, input) {
 	// Zod legacy fallback: schema has .safeParse method
 	if (typeof schema?.safeParse === 'function') {
 		const result = schema.safeParse(input);
+		if (typeof result?.then === 'function') return _asyncSchemaFailure(result);
 		if (result.success) {
 			return { ok: true, data: result.data };
 		}
@@ -2825,8 +2832,12 @@ function _validate(schema, input) {
 	if (typeof schema?._run === 'function') {
 		try {
 			const entries = schema._run({ typed: false, value: input }, {});
-			if (entries && !entries.issues) {
-				return { ok: true, data: entries.output ?? input };
+			if (typeof entries?.then === 'function') return _asyncSchemaFailure(entries);
+			if (entries && !entries.issues && Object.hasOwn(entries, 'output')) {
+				return { ok: true, data: entries.output };
+			}
+			if (entries?.typed === true && !entries.issues && Object.hasOwn(entries, 'value')) {
+				return { ok: true, data: entries.value };
 			}
 			if (entries?.issues) {
 				const issues = entries.issues.map((/** @type {any} */ i) => ({

@@ -32,7 +32,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Client timeout errors show milliseconds below one second and preserve fractional seconds for longer budgets. A multi-call batch can time out after 90 seconds without being mistaken for device sleep.
 - Invalid arguments to `live`, `live.stream`, `live.breaker` and the test environment's `register` now identify the argument and its expected form.
-- `live.validated` rejects an unrecognized schema at declaration, before any client can call the handler.
+- `live.validated` rejects an unrecognized schema or missing handler at declaration. Asynchronous validators and malformed legacy results cannot pass unchecked input to a handler or circuit breaker.
 - In 0.6.0-next.93, plain `live.forget` refused erasure on a detected cluster with `FORGET_CLUSTER_UNAVAILABLE`. This release restores the call and its result shape. A successful call covers this worker and the wired durable stores.
 - `live.forget` reads `cascade.crdt` once, including document names supplied by a class getter or a non-enumerable property.
 - The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
