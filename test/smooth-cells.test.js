@@ -595,6 +595,7 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 	});
 
 	it('handles server-entity emitEvent with toAuthor: true without throwing on sentinel ws', async () => {
+		let positioned = false;
 		let npcSpawned = false;
 		const name = declareCells({
 			tickMs: 25,
@@ -603,6 +604,7 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 				return state;
 			},
 			onTick(world) {
+				if (!positioned) return true;
 				if (!npcSpawned) {
 					npcSpawned = true;
 					world.ensure('npc:turret', { x: 10, y: 10 });
@@ -620,12 +622,14 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		const nSync = nearPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
 		const fSync = farPeer.rpc(name + '/shape/__smooth/sync', ['r1']);
 		await until(() => nearPeer.reply(nSync) && farPeer.reply(fSync));
-		farPeer.rpc(name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
-		await sleep(100);
-
-		// Wait for npc burst to arrive in cell 0,0 without erroring on sentinel ws.
+		const report = () => farPeer.rpc(name + '/shape/__smooth/center', ['r1', { x: 10000, y: 10000 }]);
+		const center = report();
+		expect((await until(() => farPeer.reply(center))).data.ok).toBe(true);
+		positioned = true;
 		await until(() => nearPeer.events(nearCell, 'npc_burst').some((f) => f.data.data.by === 'npc:turret'));
-		await sleep(60);
+		// A later reply on the far socket follows any copy sent by this tick.
+		const barrier = report();
+		expect((await until(() => farPeer.reply(barrier))).data.ok).toBe(true);
 		expect(farPeer.events(undefined, 'npc_burst')).toHaveLength(0);
 	});
 });
