@@ -1,5 +1,6 @@
 // @ts-check
 import { now, setTimer, clearTimer, microtask } from '../client-runtime.js';
+import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _textEncoder, _isDev, pendingUploads } from './internal-state.js';
 import { _conn, ensureDisconnectListener } from './connection.js';
 
@@ -585,7 +586,7 @@ class UploadHandle {
 			if (!clientState.terminated) {
 				try { _conn().sendQueued(_encodeUploadCancelFrame(this._streamId)); } catch { /* disconnected */ }
 			}
-			this._settle(false, new RpcError('TIMEOUT', `Upload '${path}' timed out after ${options.timeout / 1000}s`));
+			this._settle(false, new RpcError('TIMEOUT', `Upload '${path}' timed out after ${formatTimeout(options.timeout)}`));
 		}, options.timeout);
 
 		// Microtask-deferred start so users can attach listeners + set up

@@ -275,6 +275,7 @@ import { createJitterDispatch } from './jitter-dispatch.js';
 import { createManualRollbacks } from './manual-rollback.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
+import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './quiescence.js';
 import { _conn, _closedForGoodNow, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
@@ -2456,7 +2457,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_setError(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 				return;
 			}
-			_setError(new RpcError('TIMEOUT', `Stream '${path}' timed out after ${timeout / 1000}s`));
+			_setError(new RpcError('TIMEOUT', `Stream '${path}' timed out after ${formatTimeout(timeout)}`));
 		}, timeout);
 
 		pending.set(id, {
@@ -3513,7 +3514,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						reject(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 						return;
 					}
-					reject(new RpcError('TIMEOUT', `loadMore '${path}' timed out after ${timeout / 1000}s`));
+					reject(new RpcError('TIMEOUT', `loadMore '${path}' timed out after ${formatTimeout(timeout)}`));
 				}, timeout);
 
 				pending.set(id, {

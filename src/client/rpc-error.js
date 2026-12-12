@@ -2,6 +2,11 @@
 import { copyErrorMetadata } from '../shared/error-metadata.js';
 import { RPC_ERROR_BRAND } from '../shared/error-brand.js';
 
+/** @param {number} ms */
+export function formatTimeout(ms) {
+	return ms < 1000 ? ms + 'ms' : ms / 1000 + 's';
+}
+
 const _OVERLOAD_REASONS = new Set(['concurrency_limit', 'queue_full']);
 const _OVERLOAD_SCOPES = new Set(['connection', 'route', 'global']);
 

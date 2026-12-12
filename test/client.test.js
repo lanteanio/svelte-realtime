@@ -9980,6 +9980,32 @@ describe('empty store', () => {
 // - __rpc().with({ timeout }) ----------------------------------------------
 
 describe('__rpc().with({ timeout })', () => {
+	it.each([[300, '300ms'], [999, '999ms'], [1000, '1s'], [1250, '1.25s']])('reports the exact %i ms budget across transports', async (timeout, duration) => {
+		vi.useFakeTimers();
+		try {
+			configure({ timeout });
+			const rpc = __rpc('budget/direct');
+			const checks = [
+				[rpc(), "RPC 'budget/direct'"],
+				[__binaryRpc('budget/binary')(new ArrayBuffer(4)), "Binary RPC 'budget/binary'"],
+				[batch(() => [__rpc('budget/one')()]), "RPC 'budget/one'"],
+				[batch(() => [__rpc('budget/two')(), __rpc('budget/three')()]), 'Batch'],
+				[__upload('budget/file', { timeout })(new Uint8Array([1])), "Upload 'budget/file'"]
+			].map(([promise, label]) => Promise.resolve(promise).catch(error => ({ error, label })));
+			const stream = __stream('budget/stream', { timeout });
+			let streamError;
+			const stopError = stream.error.subscribe(error => { streamError = error; });
+			const stop = stream.subscribe(() => {});
+			try {
+				await vi.advanceTimersByTimeAsync(timeout);
+				for (const { error, label } of await Promise.all(checks)) {
+					expect(error).toMatchObject({ code: 'TIMEOUT', message: label + ' timed out after ' + duration });
+				}
+				expect(streamError).toMatchObject({ code: 'TIMEOUT', message: "Stream 'budget/stream' timed out after " + duration });
+			} finally { stop(); stopError(); }
+		} finally { vi.useRealTimers(); }
+	});
+
 	it('returns the base callable when no options are provided', () => {
 		const call = __rpc('t/none');
 		expect(call.with({})).toBe(call);
@@ -11206,10 +11232,10 @@ describe('function timeout defaults', () => {
 		} finally { vi.useRealTimers(); }
 	});
 
-	it('waits the declared stream budget for a loadMore page and names it in the timeout', async () => {
+	it.each([[300, '300ms'], [300_000, '300s']])('waits the declared %i ms budget for a loadMore page and names it in the timeout', async (timeout, duration) => {
 		vi.useFakeTimers();
 		try {
-			const store = __stream('budget/pages', { merge: 'crud', key: 'id', timeout: 300_000 });
+			const store = __stream('budget/pages', { merge: 'crud', key: 'id', timeout });
 			const stop = store.subscribe(() => {});
 			await vi.advanceTimersByTimeAsync(0);
 			const sent = sendQueuedFn.mock.calls[0][0];
@@ -11217,12 +11243,12 @@ describe('function timeout defaults', () => {
 			const more = store.loadMore();
 			let settled = false;
 			more.then(() => { settled = true; }, () => { settled = true; });
-			await vi.advanceTimersByTimeAsync(299_999);
+			await vi.advanceTimersByTimeAsync(timeout - 1);
 			expect(settled).toBe(false);
 			await vi.advanceTimersByTimeAsync(1);
 			const err = await more.catch((e) => e);
 			expect(err).toMatchObject({ code: 'TIMEOUT' });
-			expect(err.message).toContain('300s');
+			expect(err.message).toBe("loadMore 'budget/pages' timed out after " + duration);
 			stop();
 		} finally { vi.useRealTimers(); }
 	});

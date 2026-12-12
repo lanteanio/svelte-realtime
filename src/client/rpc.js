@@ -3,6 +3,7 @@ import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { now, microtask, setTimer, clearTimer } from '../client-runtime.js';
 import { __devtools, _devtoolsStart, _devtoolsEnd, _devtoolsVolatileSent } from './devtools-instrument.js';
 import { _conn, ensureListener, ensureDisconnectListener, _getTimeout, _connectionClosedError } from './connection.js';
+import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _connectionLost, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _isDev, _IS_DEV, _textEncoder, _getBinaryFrame, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
 import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped } from './offline.js';
 
@@ -639,7 +640,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 			}
 			pending.delete(id);
 			_devtoolsEnd(id, false, 'TIMEOUT');
-			reject(new RpcError('TIMEOUT', `RPC '${path}' timed out after ${Math.round(effectiveTimeout / 1000)}s`));
+			reject(new RpcError('TIMEOUT', `RPC '${path}' timed out after ${formatTimeout(effectiveTimeout)}`));
 		}, effectiveTimeout);
 
 		pending.set(id, {
@@ -702,7 +703,7 @@ export function __binaryRpc(path, defaults) {
 				}
 				pending.delete(id);
 				_devtoolsEnd(id, false, 'TIMEOUT');
-				reject(new RpcError('TIMEOUT', `Binary RPC '${path}' timed out after ${timeout / 1000}s`));
+				reject(new RpcError('TIMEOUT', `Binary RPC '${path}' timed out after ${formatTimeout(timeout)}`));
 			}, timeout);
 
 			pending.set(id, {
@@ -872,7 +873,7 @@ export function batch(fn, options) {
 			if (now() - _startTime > sleepThreshold) {
 				entry.reject(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 			} else {
-				entry.reject(new RpcError('TIMEOUT', `RPC '${call.rpc}' timed out after ${Math.round(effectiveTimeout / 1000)}s`));
+				entry.reject(new RpcError('TIMEOUT', `RPC '${call.rpc}' timed out after ${formatTimeout(effectiveTimeout)}`));
 			}
 		}, effectiveTimeout);
 		const existing = pending.get(call.id);
@@ -901,7 +902,7 @@ export function batch(fn, options) {
 			const entry = pending.get(call.id);
 			if (entry) {
 				pending.delete(call.id);
-				entry.reject(new RpcError('TIMEOUT', `Batch timed out after ${effectiveTimeout / 1000}s`));
+				entry.reject(new RpcError('TIMEOUT', `Batch timed out after ${formatTimeout(effectiveTimeout)}`));
 			}
 		}
 	}, effectiveTimeout);

@@ -511,8 +511,8 @@ describe('client and plain error coverage', () => {
 		expect(row('UNKNOWN').prefixes).toEqual(expect.arrayContaining(['Unknown error', 'Upload failed']));
 		expect(row('STREAM_ERROR').prefixes).toContain('Stream failed');
 		expect(row('LOAD_MORE_ERROR').prefixes).toContain('Load more failed');
-		expect(row('TIMEOUT').prefixes).toContain("RPC '<path>' timed out after <value>s");
-		expect(renderErrorReference()).toContain("<code>RPC '&lt;path&gt;' timed out after &lt;value&gt;s</code>");
+		expect(row('TIMEOUT').prefixes).toContain("RPC '<path>' timed out after <value>");
+		expect(renderErrorReference()).toContain("<code>RPC '&lt;path&gt;' timed out after &lt;value&gt;</code>");
 	});
 	it('resolves plain Error declarations only in their lexical scope', () => {
 		const inventory = scanRuntimeErrors([{path:'src/example.js', source: "{const err = new Error('first'); err.code='ONE';} {const err = new Error('second'); err.code='TWO';}"}]);
