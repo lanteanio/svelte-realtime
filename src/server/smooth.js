@@ -697,6 +697,22 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 		if (cfg.maxCommandsPerTick !== undefined) _requireSmoothBudget(rt);
 		const applySeen = { ctx: null, command: undefined, hasCommand: false, wrappedCtx: null };
 		const stampEventEntity = Boolean(cfg.interest && cfg.interest.cells);
+		// Encode at the client edge, after wire.state.pack. A broken optional
+		// encoder must leave the regular representation usable for this frame.
+		const encode = cfg.encodeBinary;
+		const codecOptions = encode === undefined ? undefined : {
+			encodeBinary(state) {
+				try {
+					const bytes = encode(state);
+					if (bytes === null || bytes instanceof Uint8Array) return bytes;
+					if (typeof bytes?.then === 'function') Promise.resolve(bytes).catch(() => {});
+					throw new TypeError('live.smooth() encodeBinary must return Uint8Array or null');
+				} catch (error) {
+					_smoothReportFailure(rec, error, false, 'encodeBinary');
+					return null;
+				}
+			}
+		};
 		rec = {
 			name,
 			wireTopic: rt.SMOOTH_TOPIC_PREFIX + name,
@@ -708,7 +724,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 				queueCap: cfg.queueCap,
 				maxCommandsPerTick: cfg.maxCommandsPerTick
 			}),
-			codec: rt.createSmoothWireCodec(),
+			codec: rt.createSmoothWireCodec(codecOptions),
 			platform,
 			tickMs: cfg.tickMs,
 			// Broadcast cadence gate (broadcastHz): entity updates go on the wire
@@ -822,7 +838,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					size: cfg.interest.cell || 256,
 					radius: cfg.interest.radius,
 					position: cfg.interest.position,
-					codec: typeof rt.createCellWireCodec === 'function' ? rt.createCellWireCodec() : null,
+					codec: typeof rt.createCellWireCodec === 'function' ? rt.createCellWireCodec(codecOptions) : null,
 					prefix: (rt.CELL_TOPIC_PREFIX || '__smoothcell:') + name + '#',
 					allTopic: (rt.CELL_TOPIC_PREFIX || '__smoothcell:') + name + '#all',
 					intern: new Map(),
@@ -4821,7 +4837,7 @@ export async function _smoothResolveShot(rec, name, shooterKey, shooterEntity, c
  * own client edge. The client channel must declare the SAME pairs (share the
  * module, like `apply`). Default off, byte-identical wire.
  *
- * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
+ * @param {{ topic: string | Function, apply: Function, initial: any, guard?: Function, onMissing?: Function, tickMs?: number, broadcastHz?: number, noEcho?: boolean, queueCap?: number, maxCommandsPerTick?: number, snapshot?: boolean, snapshotDebounceMs?: number, topicArgs?: number, encodeBinary?: (state: any) => Uint8Array | null, interest?: { radius: number, position: (state: any) => ({ x: number, y: number } | null), lod?: Array<{ within: number, rate: number }>, cell?: number, budget?: number }, wire?: { state?: { pack: (state: any) => any, unpack: (packed: any) => any }, command?: { pack: (cmd: any) => any, unpack: (packed: any) => any } } }} config
  */
 export const _smoothRegister = function smooth(config) {
 	if (!config || typeof config !== 'object') {
@@ -4866,6 +4882,9 @@ export const _smoothRegister = function smooth(config) {
 	if (config.onEmpty !== undefined && typeof config.onEmpty !== 'function') {
 		throw new Error('[svelte-realtime] live.smooth() onEmpty must be a function (topic) => void\n  See: https://svti.me/smooth');
 	}
+	if (config.encodeBinary !== undefined && typeof config.encodeBinary !== 'function') {
+		throw new TypeError('live.smooth() encodeBinary must be a function');
+	}
 	const wire = config.wire === undefined ? undefined : _validateWire(config.wire);
 	const interest = config.interest === undefined ? undefined : _validateInterest(config.interest);
 	const hitTest = config.hitTest === undefined ? undefined : _validateHitTest(config.hitTest, interest);
@@ -4884,6 +4903,7 @@ export const _smoothRegister = function smooth(config) {
 		hitTest,
 		onTick: config.onTick,
 		onEmpty: config.onEmpty,
+		encodeBinary: config.encodeBinary,
 		wire
 	};
 	const guard = config.guard;

@@ -4105,6 +4105,15 @@ const fill = colorForKey(user.id);
 
 ## Smoothed entities
 
+For application-specific binary state, pass a synchronous `encodeBinary(packed)`
+to `live.smooth` on the server and `decodeBinary(bytes)` to the corresponding
+client view. The encoder receives the result of `wire.state.pack` when configured.
+Return a nonempty `Uint8Array` or return `null` to use the standard encoding.
+The decoder restores that packed value before `wire.state.unpack`. Copy input
+bytes if you retain them. An encoder exception is reported and uses standard
+encoding. A decoder exception drops that update or acknowledgement. Keep the
+packed form JSON-compatible for sync and JSON connections.
+
 Use the generated `$live` factory for entities a user drives continuously, such as a dragged shape or an avatar. The server declares `live.smooth()` and the generated client imports `SmoothEntity` from `svelte-realtime/smooth` for each entity's reactive view. The local entity responds on the same frame as the input; remote entities animate between updates; clients send commands and the server owns state. Each resolved name identifies one smooth world in its tenant or untenanted scope. Give each declaration a disjoint topic range across workers and rollouts. Realtime refuses duplicate literal topics and overlaps it can detect on the worker.
 
 The whole contract is one pure function the app writes once, in a plain module both sides import:

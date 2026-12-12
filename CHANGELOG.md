@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Smooth views support application state bytes with server `encodeBinary` and client `decodeBinary` for updates, cells and acknowledgements.
 - External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
 
 ### Changed

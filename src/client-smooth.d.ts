@@ -68,6 +68,8 @@ export interface SmoothPullView<State = any, Command = any>
 
 interface SmoothBaseOptions<State> {
 	initial?: State;
+	/** Decode application bytes before optional wire.state.unpack. Copy bytes to retain them. */
+	decodeBinary?: (bytes: Uint8Array) => any;
 	binaryCommands?: boolean;
 	center?: SmoothCenterOptions;
 	[option: string]: any;

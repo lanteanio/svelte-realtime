@@ -4160,6 +4160,12 @@ export interface SmoothCluster {
 
 /** Configuration for `live.smooth()`. */
 export interface SmoothConfig {
+	/**
+	 * Encode an update or acknowledgement after optional wire.state.pack.
+	 * Return null for the standard codec. A thrown error is reported and
+	 * uses that same fallback. Sync and JSON still use the packed value.
+	 */
+	encodeBinary?: (packed: any) => Uint8Array | null;
 	/** Topic name, or a function computing it from context and room args. */
 	topic: string | ((ctx: LiveContext, ...args: any[]) => string);
 	/**
