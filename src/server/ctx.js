@@ -244,12 +244,22 @@ export function installCtx(seams) {
  * @param {string} topic Resolved wire topic, including its tenant namespace.
  */
 function _fireInvalidation(topic) {
+	// Overlapping patterns on one watcher are still one publication. Only
+	// multi-pattern watchers need tracking, scoped to this publish call.
+	let seen;
 	for (const entry of _topicInvalidationWatch.values()) {
 		if (entry.prefix && !topic.startsWith(entry.prefix)) continue;
 		if (entry.prefixOnly) {
 			if (topic.length <= entry.prefix.length) continue;
 		} else if (!entry.regex.test(topic)) continue;
-		for (const watcher of entry.watchers) _invalidationReload(watcher);
+		for (const watcher of entry.watchers) {
+			if (watcher.fn.__streamInvalidateOn.length > 1) {
+				seen ??= new Set();
+				if (seen.has(watcher)) continue;
+				seen.add(watcher);
+			}
+			_invalidationReload(watcher);
+		}
 	}
 }
 

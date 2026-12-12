@@ -1997,7 +1997,7 @@ ctx.publish('todos:bulk-imported', 'created', { count: 42 });
 
 The reload reuses the staleness machinery: it runs under a current subscriber's `ctx` + args (skipping subscribers refused with `UNAUTHENTICATED` or `FORBIDDEN`), applies any configured init `transform`, and publishes a `refreshed` event to the stream's own topic. The client merges `refreshed` as a full-state replacement.
 
-`refreshed` events are themselves excluded from the invalidation check, so a stream whose own topic happens to match its `invalidateOn` pattern (e.g., `'todos*'` matching topic `'todos:list'`) won't loop. Concurrent triggers while a reload is in flight are deduped via a per-watcher `reloading` flag.
+Each publication counts once per stream and topic, even when it matches several patterns. Matches during a reload trigger one more read after it finishes, even if it failed. No events are queued. The extra read is skipped during shutdown or after the last subscriber leaves. A reload cannot trigger itself through its own publications or a chain of reloads. The `refreshed` events themselves never trigger invalidation.
 
 Errors thrown by the loader during an `invalidateOn` reload route through the same `onError(err, ctx, topic)` observer as staleness-driven reloads.
 

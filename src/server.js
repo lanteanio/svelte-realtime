@@ -15,6 +15,7 @@ import {
 	effectiveTimeZone
 } from './shared/runtime.js';
 import { createHmac, createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { lookup as nodeDnsLookup } from 'node:dns';
@@ -1026,7 +1027,7 @@ function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
 		}
 		if (!watcher) {
 			watcher = entry.watchers.find(w => w.topic === topic && w.fn === fn)
-				|| { topic, fn, bindings: new Map(), reloading: false };
+				|| { topic, fn, bindings: new Map(), token: Symbol(), reloading: false, pending: null };
 			_addReloadBinding(watcher.bindings, ctx, args, platform, fn);
 		}
 		if (!entry.watchers.includes(watcher)) entry.watchers.push(watcher);
@@ -1050,7 +1051,12 @@ function _unregisterInvalidationWatch(topic, fn) {
 		const entry = _topicInvalidationWatch.get(key);
 		if (!entry) continue;
 		const idx = entry.watchers.findIndex(w => w.topic === topic && w.fn === fn);
-		if (idx >= 0) entry.watchers.splice(idx, 1);
+		if (idx >= 0) {
+			// A running reload still holds this object after the last socket
+			// leaves. A later subscribe gets a fresh watcher and bindings.
+			entry.watchers[idx].bindings.clear();
+			entry.watchers.splice(idx, 1);
+		}
 		if (entry.watchers.length === 0) _topicInvalidationWatch.delete(key);
 	}
 }
@@ -1078,36 +1084,58 @@ export function _resetInvalidationWatch() {
 	_topicInvalidationWatch.clear();
 }
 
+// Opaque watcher identities keep sockets, arguments and payloads out of the
+// async context. Each nested reload copies its path, so A -> B -> A stops
+// even if A finishes before B publishes back.
+/** @type {AsyncLocalStorage<{ path: symbol[] | null }>} */
+const _invalidationOrigin = new AsyncLocalStorage();
+/** @type {symbol[]} */
+const _independentPublish = [];
+
 /**
  * Re-run a stream's loader because an invalidation pattern matched, under
  * one current subscriber (see `_rerunStreamLoader`), and broadcast the
- * result as a `refreshed` event on the stream's own topic. Concurrent
- * triggers are deduped via the `reloading` flag (we never queue or merge
- * them; the next match after the in-flight reload completes will re-run
- * regardless).
+ * result as a `refreshed` event on the stream's own topic. Matches during
+ * one reload request a single follow-up read, even if the reload fails.
+ * Remember only one origin, never a queue of publications. An independent
+ * match takes precedence over a nested one, so it can refresh all dependents.
  *
- * @param {{ topic: string, fn: any, bindings: Map<any, any>, reloading: boolean }} watcher
+ * @param {import('./server/state.js').InvalidationWatcher} watcher
+ * @param {symbol[]} [pendingOrigin]
  */
-async function _invalidationReload(watcher) {
+function _invalidationReload(watcher, pendingOrigin) {
 	// Graceful shutdown: skip the publish-triggered reload during a drain
 	// (an uncounted background loader run; the socket is about to close).
-	if (_isShuttingDown()) return;
-	if (watcher.reloading) return;
-	watcher.reloading = true;
-	/** @type {any} */
-	let run = null;
-	try {
-		run = await _rerunStreamLoader(watcher.topic, watcher.bindings, 'invalidateOn');
-		if (run) _publishReload(run.fn, watcher.topic, run.platform, run.result);
-	} catch (failure) {
-		await _reportReloadFailure(failure, run, watcher.topic);
-	} finally {
-		watcher.reloading = false;
-		// Nobody left to reload for: drop this watcher rather than keep it. By
-		// identity, since a leave during the await may already have removed it
-		// and a new subscriber registered a fresh one for the same stream.
-		if (watcher.bindings.size === 0) _removeInvalidationWatcher(watcher);
+	if (watcher.pending === _independentPublish || _isShuttingDown()) return;
+	const origin = pendingOrigin ?? _invalidationOrigin.getStore()?.path ?? _independentPublish;
+	if (origin.includes(watcher.token)) return;
+	if (watcher.reloading) {
+		if (!watcher.pending || origin === _independentPublish) watcher.pending = origin;
+		return;
 	}
+	watcher.reloading = true;
+	/** @type {{ path: symbol[] | null }} */
+	const frame = { path: [...origin, watcher.token] };
+	_invalidationOrigin.run(frame, async () => {
+		/** @type {any} */
+		let run = null;
+		try {
+			run = await _rerunStreamLoader(watcher.topic, watcher.bindings, 'invalidateOn');
+			if (run) _publishReload(run.fn, watcher.topic, run.platform, run.result);
+		} catch (failure) {
+			await _reportReloadFailure(failure, run, watcher.topic);
+		} finally {
+			// A timer or listener created inside the loader can publish
+			// independently after the run that created it finishes.
+			frame.path = null;
+			watcher.reloading = false;
+			const pending = watcher.pending;
+			watcher.pending = null;
+			// Leave may already have replaced this watcher. Remove by identity.
+			if (watcher.bindings.size === 0) _removeInvalidationWatcher(watcher);
+			else if (pending) _invalidationReload(watcher, pending);
+		}
+	});
 }
 
 /**

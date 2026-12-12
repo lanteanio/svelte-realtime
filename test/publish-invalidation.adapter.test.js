@@ -1,10 +1,12 @@
 import { afterEach, expect, it } from 'vitest';
+import { AsyncResource } from 'node:async_hooks';
 import { get } from 'svelte/store';
 import { connect } from 'svelte-adapter-uws/client';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
 import { __rpc, __stream } from '../src/client.js';
 import { __register, __registerCron, _prepareHmr, _resetInvalidationWatch, _resetLifecycle, _tickCron, live, publish, realtime } from '../src/server.js';
+import { _topicInvalidationWatch } from '../src/server/state.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 
 let server;
@@ -24,8 +26,10 @@ afterEach(async () => {
 
 async function start() {
 	_resetLifecycle();
-	server = await createTestServer({ handler: realtime() });
+	const hooks = realtime();
+	server = await createTestServer({ handler: hooks });
 	connection = connect({ url: server.wsUrl });
+	return hooks;
 }
 
 function subscribe(path) {
@@ -33,6 +37,133 @@ function subscribe(path) {
 	stops.push(stream.subscribe(() => {}));
 	return stream;
 }
+
+async function gateReload(fail = false) {
+	const hooks = await start();
+	const read = Promise.withResolvers();
+	const gate = Promise.withResolvers();
+	const loads = [];
+	const errors = [];
+	const refreshed = [];
+	const send = server.platform.publish;
+	server.platform.publish = (topic, event, data, options) => {
+		if (topic === 'todos:list' && event === 'refreshed') refreshed.push(data);
+		return send(topic, event, data, options);
+	};
+	let version = 0;
+	__register('todos/list', live.public(live.stream('todos:list', async () => {
+		const snapshot = version;
+		loads.push(snapshot);
+		if (snapshot === 1) {
+			read.resolve();
+			await gate.promise;
+			if (fail) throw new Error('reload failed');
+		}
+		return snapshot;
+	}, { merge: 'set', invalidateOn: 'todos:*', onError: err => errors.push(err.message) })));
+	const feed = subscribe('todos/list');
+	await expect.poll(() => get(feed)).toBe(0);
+	const notify = () => publish('todos:a', 'changed', ++version);
+	notify();
+	await read.promise;
+	return { hooks, feed, loads, errors, refreshed, notify, release: gate.resolve };
+}
+
+it.each([[1, false], [10, false], [1, true]])('coalesces a burst of %i during a reload into one trailing refresh (failure: %s)', async (count, fail) => {
+	const { feed, loads, errors, refreshed, notify, release } = await gateReload(fail);
+	for (let i = 0; i < count; i++) notify();
+	expect(loads).toEqual([0, 1]);
+	release();
+	const latest = count + 1;
+	await expect.poll(() => get(feed)).toBe(latest);
+	expect(loads).toEqual([0, 1, latest]);
+	expect(refreshed).toEqual(fail ? [latest] : [1, latest]);
+	expect(errors).toEqual(fail ? ['reload failed'] : []);
+});
+
+it('ignores self-publishes across awaits but accepts independent and later callbacks', async () => {
+	await start();
+	const read = Promise.withResolvers();
+	const gate = Promise.withResolvers();
+	const notify = () => publish('feedback:source', 'changed', null);
+	let later;
+	let loads = 0;
+	__register('feedback/read', live.public(live.stream('feedback:feed', async ctx => {
+		const count = ++loads;
+		// Cap the feedback so a regression fails instead of starving the test runner.
+		if (ctx.rerun && count < 6) {
+			ctx.publish('feedback:source', 'changed', null);
+			await Promise.resolve();
+			notify();
+			if (count === 2) {
+				later = AsyncResource.bind(notify);
+				read.resolve();
+				await gate.promise;
+			}
+		}
+		return count;
+	}, { merge: 'set', invalidateOn: 'feedback:source' })));
+	const feed = subscribe('feedback/read');
+	await expect.poll(() => get(feed)).toBe(1);
+	notify();
+	await read.promise;
+	notify();
+	gate.resolve();
+	await expect.poll(() => get(feed)).toBe(3);
+	expect(loads).toBe(3);
+	later();
+	await expect.poll(() => get(feed)).toBe(4);
+	expect(loads).toBe(4);
+});
+
+it.each([false, true])('breaks feedback through a busy watcher on the same topic (independent match: %s)', async independent => {
+	await start();
+	const read = Promise.withResolvers();
+	const gate = Promise.withResolvers();
+	const order = [];
+	for (const name of ['a', 'b']) {
+		__register('cycle/' + name, live.public(live.stream('cycle:shared', async ctx => {
+			if (ctx.rerun) {
+				order.push(name);
+				if (order.length === 1) {
+					read.resolve();
+					await gate.promise;
+				} else if (order.length < 6) {
+					await Promise.resolve();
+					ctx.publish(name === 'a' ? 'cycle:b' : 'cycle:a', 'changed', null);
+				}
+			}
+			return order.length;
+		}, { merge: 'set', invalidateOn: 'cycle:' + name })));
+	}
+	const a = subscribe('cycle/a');
+	const b = subscribe('cycle/b');
+	await expect.poll(() => [get(a), get(b)]).toEqual([0, 0]);
+	publish('cycle:b', 'changed', null);
+	await read.promise;
+	publish('cycle:a', 'changed', null);
+	await expect.poll(() => get(a)).toBe(2);
+	// B has one pending reload from A. Only an independent request lets
+	// that reload invalidate A in turn.
+	if (independent) publish('cycle:b', 'changed', null);
+	gate.resolve();
+	await expect.poll(() => get(b)).toBe(independent ? 4 : 3);
+	expect(order).toEqual(independent ? ['b', 'a', 'b', 'a'] : ['b', 'a', 'b']);
+});
+
+it.each(['shutdown', 'unsubscribe'])('skips the pending reload after %s', async action => {
+	const { hooks, loads, notify, release } = await gateReload();
+	notify();
+	if (action === 'shutdown') {
+		await hooks.shutdown({ platform: server.platform });
+	} else {
+		stops.pop()();
+		await expect.poll(() => _topicInvalidationWatch.size).toBe(0);
+	}
+	release();
+	await new Promise(resolve => setImmediate(resolve));
+	expect(loads).toEqual([0, 1]);
+});
 
 it.each([false, true])('refreshes a live subscription after an exported publish (control topic subscribed: %s)', async controlSubscribed => {
 	await start();

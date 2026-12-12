@@ -208,28 +208,20 @@ export const _declaredStreamTopic = new Set();
 export const _topicVolatile = new Map();
 
 /**
- * Per-topic invalidation registry. When a stream is registered with
- * `invalidateOn: '<pattern>'`, an entry is created here keyed by the
- * pattern's compiled regex. The publish helper checks every publish
- * against these patterns and triggers a loader re-run for any stream
- * whose pattern matches the publish topic. Distinct from the stale
- * watchdog (timer-driven) - this one is event-driven.
+ * Invalidation registry keyed by tenant scope and pattern. All patterns
+ * for a stream and resolved topic share one watcher, its current subscriber
+ * bindings and at most one pending reload.
  *
- * Each watcher stores everything `_staleReload` needs to re-execute the
- * loader: stream topic, init fn (with stashed __streamTransform /
- * __streamOnError), captured ctx + args, and the platform reference
- * for the publish path.
- *
- * @type {Map<string, { regex: RegExp, watchers: Array<{
+ * @typedef {{
  *   topic: string,
  *   fn: any,
- *   ctx: any,
- *   args: any[],
- *   platform: any,
- *   onError: Function | null,
- *   reloading: boolean
- * }> }>}
+ *   bindings: Map<any, Map<any, { ctx: any, args: any[], platform: any, fn: any }>>,
+ *   token: symbol,
+ *   reloading: boolean,
+ *   pending: symbol[] | null
+ * }} InvalidationWatcher
  */
+/** @type {Map<string, { regex: RegExp, prefix: string, prefixOnly: boolean, watchers: InvalidationWatcher[] }>} */
 export const _topicInvalidationWatch = new Map();
 
 /** @type {WeakMap<any, { publish: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function, skip: Function }>} */

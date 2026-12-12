@@ -30,6 +30,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `invalidateOn` reloads the latest rows once more when matching changes arrive during a read, even if the read fails. Subscribers no longer need a later publication to see those changes.
 - Generated room and multiplayer clients expose the streams and actions you declare. TypeScript checks action arguments and results for rooms defined in TypeScript. You can call a declared `presence` stream directly without a non-null assertion.
 - Active streams now report `reconnecting` as soon as their connection drops. They retain the last data while waiting for the resubscribe response.
 - Development builds warn once when the first argument of `LiveError(code, message)` looks like a message or a non-string value. Neither argument is logged.
