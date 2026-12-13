@@ -3285,7 +3285,7 @@ export const handler = live(async (ctx) => 'ok');
 		// would break out of a single-quoted module-name string and inject
 		// arbitrary declaration text; JSON-quoted, it stays inside the string.
 		setup({
-			"x'; export type PWNED = 1; declare module 'y.ts": `
+			"x'; export type PWNED = 1; declare module 'other.ts": `
 import { live } from 'svelte-realtime/server';
 export const a = live(async () => 1);
 `,
@@ -3302,8 +3302,8 @@ export const b = live(async () => 1);
 		// Both the ambient name and the type query quote the complete path.
 		const pwnedLines = content.split('\n').filter((l) => l.includes('PWNED'));
 		expect(pwnedLines).toEqual([
-			`declare module "$live/x'; export type PWNED = 1; declare module 'y" {`,
-			`  type __Live = typeof import("./x'; export type PWNED = 1; declare module 'y.js");`
+			`declare module "$live/x'; export type PWNED = 1; declare module 'other" {`,
+			`  type __Live = typeof import("./x'; export type PWNED = 1; declare module 'other.js");`
 		]);
 	});
 });
