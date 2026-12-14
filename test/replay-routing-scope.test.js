@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
-import { live, realtime, handleRpc, close, __register, publish, _prepareHmr, _restoreHmr } from '../src/server.js';
+import { live, realtime, handleRpc, close, __register, publish, _prepareHmr, _restoreHmr, _resetInvalidationWatch, _resetRedactRegistry } from '../src/server.js';
 import { state } from '../src/server/state.js';
 import { _confirmedReplayPublish, _registeredReplayTopicCount, _pendingReplayPatternCount, _resetReplayRouting } from '../src/server/replay-routing.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
@@ -16,7 +16,6 @@ import { mockPlatform } from './helpers/mock-platform.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { monotonicNow, setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { INFERENCE_CALLS } from '../src/server/topic-inference.js';
-import { _resetRedactRegistry } from '../src/server.js';
 import { _getCtxHelpers } from '../src/server/ctx.js';
 
 let n = 0;
@@ -481,6 +480,173 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		} finally { _resetRedactRegistry(); }
 	});
 
+	it('redacts default-parameter, rest-parameter, and jittered replay publishes on a cold worker', () => {
+		const id = ++n;
+		try {
+			__register('rscope/def-red' + id, live.stream((_ctx, room = 'main') => 'def-' + id + ':' + room, () => [], {
+				replay: true, piiRedact: { fields: { ssn: 'omit' } }
+			}));
+			__register('rscope/rest-red' + id, live.stream((_ctx, ...parts) => 'rest-' + id + ':' + parts.join(':'), () => [], {
+				replay: true, piiRedact: { fields: { ssn: 'omit' } }
+			}));
+			__register('rscope/jit-red' + id, live.stream((_ctx, v) => 'jit-' + id + ':' + integer(v), () => [], {
+				replay: true, piiRedact: { fields: { ssn: 'omit' } }
+			}));
+			const { platform } = replayPlatform();
+			const write = vi.spyOn(platform.replay, 'publish');
+			state.cronPlatform = platform;
+			const helpers = _getCtxHelpers(platform);
+			publish('def-' + id + ':a', 'created', { id: 1, ssn: 'secret-def' });
+			publish('rest-' + id + ':a:b', 'created', { id: 2, ssn: 'secret-rest' });
+			publish('jit-' + id + ':7', 'created', { id: 3, ssn: 'secret-jit1' }, { jitterMs: 50 });
+			helpers.publish('jit-' + id + ':8', 'created', { id: 4, ssn: 'secret-jit2' }, { jitterMs: 50 });
+			helpers.publish('def-' + id + ':b', 'created', { id: 5, ssn: 'secret-def-jit' }, { jitterMs: 50 });
+			helpers.publishBatched([
+				{ topic: 'jit-' + id + ':9', event: 'created', data: { id: 6, ssn: 'secret-batch-jit' }, options: { jitterMs: 50 } }
+			]);
+			expect(write.mock.calls.map(call => call[3])).toEqual([{ id: 1 }, { id: 2 }]);
+			expect(platform.published.map(entry => entry.data)).toEqual([
+				{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }, { id: 6 }
+			]);
+			expect(JSON.stringify(platform.published)).not.toContain('secret-');
+		} finally { _resetRedactRegistry(); }
+	});
+
+	it('drops the event and skips invalidation when a replay-pattern redactor throws with onError', () => {
+		const id = ++n;
+		const onError = vi.fn();
+		try {
+			const watchTopic = 'inval-' + id + ':7';
+			__register('rscope/err-red' + id, live.stream((_ctx, v) => 'inval-' + id + ':' + integer(v), () => [], {
+				replay: true,
+				piiRedact: () => { throw new Error('redactor failed'); },
+				onError
+			}));
+			__register('rscope/watch' + id, live.stream('watch-' + id, () => [], { invalidateOn: [watchTopic] }));
+			const { platform, buffered } = replayPlatform();
+			state.cronPlatform = platform;
+			const helpers = _getCtxHelpers(platform);
+			expect(publish(watchTopic, 'created', { ssn: 'secret' })).toBe(false);
+			expect(helpers.publish(watchTopic, 'created', { ssn: 'secret' })).toBe(false);
+			expect(helpers.publish(watchTopic, 'created', { ssn: 'secret' }, { jitterMs: 50 })).toBe(false);
+			expect(publish(watchTopic, 'created', { ssn: 'secret' }, { jitterMs: 50 })).toBe(false);
+			helpers.publishBatched([
+				{ topic: watchTopic, event: 'created', data: { ssn: 'secret' } },
+				{ topic: watchTopic, event: 'created', data: { ssn: 'secret' }, options: { jitterMs: 50 } }
+			]);
+			expect(buffered).toEqual([]);
+			expect(platform.published).toEqual([]);
+			expect(onError).toHaveBeenCalledTimes(6);
+		} finally {
+			_resetRedactRegistry();
+			_resetInvalidationWatch();
+		}
+	});
+
+	it('does not claim unrelated topics for open leading-segment validators', () => {
+		const alpha = value => typeof value === 'string' && /^[a-z]+$/.test(value) ? value : fail();
+		const shortTag = value => typeof value === 'string' && /^[a-z-]{1,8}$/.test(value) ? value : fail();
+		const bounded = value => Number.isInteger(value) && value >= 1 && value <= 100000 ? value : fail();
+		__register('rscope/open-alpha', live.stream((_ctx, a, b) => alpha(a) + ':' + integer(b), () => [], { replay: true }));
+		__register('rscope/open-tag', live.stream((_ctx, a, b) => shortTag(a) + ':' + integer(b), () => [], { replay: true }));
+		__register('rscope/open-num', live.stream((_ctx, a, b) => bounded(a) + ':' + alpha(b), () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		for (const name of ['orders:42', 'chat:1', 'alerts:7', '5:chat', '99:room']) publish(name, 'set', 1);
+		expect(buffered).toEqual([]);
+	});
+
+	it('bounds inference cost for high-arity validating factories on long topics', () => {
+		const factory = vi.fn((_ctx, a, b, c, d, e, f, g, h) =>
+			'hi:' + [a, b, c, d, e, f, g, h].map(integer).join(':')
+		);
+		__register('rscope/high-arity', live.stream(factory, () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		const longTopic = 'hi:' + Array.from({ length: 40 }, (_, i) => 'seg' + i + '-' + (i * 10)).join(':');
+		const start = monotonicNow();
+		publish(longTopic, 'set', 1);
+		const elapsed = monotonicNow() - start;
+		expect(buffered).toEqual([]);
+		expect(factory.mock.calls.length).toBeLessThanOrEqual(2 * INFERENCE_CALLS);
+		expect(elapsed).toBeLessThan(100);
+	});
+
+	it('registers distinct shared-scope helper closures with identical source', () => {
+		const id = ++n;
+		const make = prefix => (_ctx, roomId) => prefix + roomId;
+		__register('rscope/shared-a' + id, live.stream(make('sh-a-' + id + ':'), () => [], { scope: 'shared', replay: true }));
+		__register('rscope/shared-b' + id, live.stream(make('sh-b-' + id + ':'), () => [], { scope: 'shared', replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		live.shared.publish('sh-a-' + id + ':1', 'set', 1);
+		live.shared.publish('sh-b-' + id + ':2', 'set', 2);
+		expect(buffered).toEqual(['@s/sh-a-' + id + ':1', '@s/sh-b-' + id + ':2']);
+	});
+
+	it('normalizes bigint application sequences and routes sync backend errors through the unconfirmed observer', () => {
+		const topic = 'rscope-seq-' + ++n;
+		__register('rscope/seq' + n, live.stream(topic, () => [], { replay: true }));
+		const { platform } = replayPlatform();
+		state.cronPlatform = platform;
+		const received = [];
+		platform.replay.publish = vi.fn((target, t, event, data, opts) => {
+			received.push(opts?.seq);
+			if (opts?.seq === 5) {
+				const err = Object.assign(new RangeError('out of order'), { code: 'REPLAY_SEQ_NOT_INCREASING' });
+				throw err;
+			}
+			if (opts?.seq === 9) {
+				throw new TypeError('internal driver bug: secret-token');
+			}
+			return { outcome: 'committed', persisted: true, broadcasted: target.publish(t, event, data, opts) };
+		});
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
+		try {
+			expect(publish(topic, 'created', { id: 1 }, { seq: 10n })).toBe(true);
+			expect(publish(topic, 'created', { id: 2 }, { seq: 5n })).toBe(true);
+			expect(received).toEqual([10, 5]);
+			expect(typeof platform.published[1].options.seq).toBe('number');
+			expect(() => JSON.stringify(platform.published[1])).not.toThrow();
+			expect(() => publish(topic, 'created', { id: 3 }, { seq: 9 })).toThrow('Replay publication was not confirmed');
+			expect(records.map(r => r.attributes)).toEqual([
+				{ outcome: 'storage-rejected', reason: 'REPLAY_SEQ_NOT_INCREASING' },
+				{ outcome: 'indeterminate' }
+			]);
+			expect(JSON.stringify(records)).not.toContain('secret-token');
+		} finally { restore(); }
+	});
+
+	it('reports an unresolved factory once its lazy module loads', async () => {
+		const id = ++n;
+		const route = 'rscope/lazy-unresolved' + id;
+		const ctxFactory = ctx => 'lazy-' + id + ':' + ctx.user.id;
+		const streamFn = live.stream(ctxFactory, () => [], { replay: true });
+		let loaded = false;
+		const lazyLoader = Object.assign(async () => { loaded = true; return streamFn; }, { __lazy: true });
+		__register(route, lazyLoader);
+		__register('rscope/lazy-trigger' + id, live.stream((_ctx, v) => 'lzt-' + id + ':' + integer(v), () => [], { replay: true }));
+		const { platform } = replayPlatform();
+		state.cronPlatform = platform;
+		const basePublish = platform.replay.publish;
+		platform.replay.publish = async (...args) => basePublish(...args);
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
+		const ws = mockWs({ id: 'bob' });
+		try {
+			// Flushing pending patterns via an async replay buffer before the lazy module loads notes ctxFactory without dropping it.
+			publish('lzt-' + id + ':7', 'set', 1);
+			await Promise.resolve();
+			expect(loaded).toBe(false);
+			expect(records).toEqual([]);
+			// Subscribing loads the lazy module and triggers reporting once.
+			handleRpc(ws, toArrayBuffer({ rpc: route, id: 'lazy1', args: [], stream: true, attach: true }), platform);
+			await vi.waitFor(() => expect(platform.sent.some(f => f.data?.ok && !f.data.attach)).toBe(true));
+			expect(records.map(r => r.attributes.stream)).toEqual([route]);
+		} finally { close(ws, { platform }); restore(); }
+	});
+
 	it('names every stream whose topics need a subscriber, once, when another process shares the buffer', async () => {
 		const route = 'rscope/unresolved' + ++n;
 		const byUser = ctx => 'mail:' + ctx.user.id;
@@ -632,6 +798,46 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		expect(_pendingReplayPatternCount()).toBe(0);
 		_restoreHmr(snap);
 		expect(_pendingReplayPatternCount()).toBe(2);
+	});
+
+	it('clears and restores resolved inferred patterns across HMR reloads while keeping topicMetadata families', async () => {
+		vi.resetModules();
+		try {
+			const srv = await import('../src/server.js');
+			const st = await import('../src/server/state.js');
+			const rr = await import('../src/server/replay-routing.js');
+			const { platform, buffered } = replayPlatform();
+			st.state.cronPlatform = platform;
+			srv.realtime({ topicMetadata: { families: [{ prefix: 'famhmr:', replay: true }] } });
+			srv.__register('rscope/hmr-inf', srv.live.stream((_ctx, v) => 'hmrinf:' + integer(v), () => [], {
+				replay: true, piiRedact: { fields: { ssn: 'omit' } }
+			}));
+			// Resolve the inferred pattern before HMR.
+			srv.publish('hmrinf:1', 'created', { id: 1, ssn: 'secret1' });
+			srv.publish('famhmr:1', 'created', { id: 1 });
+			expect(buffered).toEqual(['hmrinf:1', 'famhmr:1']);
+			expect(JSON.stringify(platform.published[0])).not.toContain('secret1');
+
+			// HMR removes replay from the stream: stale resolved pattern must not intercept publishes,
+			// while process-level topicMetadata families continue routing.
+			const snap = srv._prepareHmr();
+			buffered.length = 0;
+			srv.publish('hmrinf:2', 'created', { id: 2 });
+			srv.publish('famhmr:2', 'created', { id: 2 });
+			expect(buffered).toEqual(['famhmr:2']);
+
+			// Failed reload restored via _restoreHmr brings back the resolved inferred pattern and redactor.
+			srv._restoreHmr(snap);
+			buffered.length = 0;
+			platform.published.length = 0;
+			srv.publish('hmrinf:3', 'created', { id: 3, ssn: 'secret3' });
+			expect(buffered).toEqual(['hmrinf:3']);
+			expect(JSON.stringify(platform.published[0])).not.toContain('secret3');
+			rr._resetReplayRouting();
+			srv._resetRedactRegistry();
+		} finally {
+			vi.resetModules();
+		}
 	});
 });
 

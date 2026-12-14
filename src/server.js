@@ -1912,6 +1912,23 @@ function _topicPatternOf(factory, scope = 'tenant') {
 }
 
 /**
+ * Unique key for a `scope: 'shared'` factory closure in pending pattern maps
+ * so two helper-built closures with identical source never overwrite each
+ * other while the same function reference still deduplicates.
+ * @type {WeakMap<Function, symbol>}
+ */
+const _sharedPatternKeys = new WeakMap();
+/** @param {Function} factory */
+function _sharedPatternKey(factory) {
+	let key = _sharedPatternKeys.get(factory);
+	if (key === undefined) {
+		key = Symbol('shared:' + (factory.name || 'factory'));
+		_sharedPatternKeys.set(factory, key);
+	}
+	return key;
+}
+
+/**
  * Call a topic factory with ordinary values and a ctx that reports being read.
  * @param {Function} factory
  * @param {() => void} onContext
@@ -2430,11 +2447,11 @@ live.stream = function stream(topic, initFn, options) {
 				pattern: '<transformTopic>', prefix: '', ownerVerified: true,
 				verify: logical => _resolveTransform(logical, logical)?.projectionReplay === true
 			}));
-		} else if (typeof topic === 'function') _registerReplayPattern(isShared ? factoryKey : topic, onContext => _topicPatternsOf(topic, scope, onContext), topic, _piiRedactor && { redact: _piiRedactor, onError: streamOnError || null });
+		} else if (typeof topic === 'function') _registerReplayPattern(isShared ? _sharedPatternKey(topic) : topic, onContext => _topicPatternsOf(topic, scope, onContext), topic, _piiRedactor && { redact: _piiRedactor, onError: streamOnError || null });
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
 		// pattern that also matches its topics does not claim them.
-		_registerFactoryOwner(isShared ? factoryKey : topic, () => _topicPatternsOf(topic, scope));
+		_registerFactoryOwner(isShared ? _sharedPatternKey(topic) : topic, () => _topicPatternsOf(topic, scope));
 	}
 	if (delta) /** @type {any} */ (initFn).__delta = delta;
 	if (classOfService) /** @type {any} */ (initFn).__classOfService = classOfService;
@@ -2625,7 +2642,7 @@ live.channel = function channel(topic, options) {
 	// explicit declaration, so a neighbouring piiRedact factory pattern must not
 	// claim it - the typing-indicator-beside-chat case is exactly this.
 	_installProjection(initFn);
-	if (typeof topic === 'function') _registerFactoryOwner(isShared ? _SHARED_TOPIC_NS + String(topic) : topic, () => _topicPatternsOf(topic, scope));
+	if (typeof topic === 'function') _registerFactoryOwner(isShared ? _sharedPatternKey(topic) : topic, () => _topicPatternsOf(topic, scope));
 	return initFn;
 };
 

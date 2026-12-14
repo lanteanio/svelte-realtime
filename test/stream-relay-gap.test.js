@@ -1064,4 +1064,94 @@ describe('relay gap markers', () => {
 		expect(value).toEqual({ mode: 'c' });
 		off();
 	});
+
+	it('preserves application dedup history when an oversized frame exceeds the retention weight cap', async () => {
+		const store = client.__stream('items/list', { merge: 'latest', max: 20 });
+		const off = store.subscribe(() => {});
+		try {
+			await tick(); await tick();
+			const ws = MockWebSocket.sockets[0];
+			answer(ws, subscribes(ws, 'items/list')[0], { ok: true, data: [], topic: 'items', seq: 1, applicationSeq: true });
+			ws.receive({ topic: 'items', event: 'push', data: 'first', seq: 10 });
+			// Oversized payload (> 256 KB waiting weight cap) must be applied without poisoning or wiping remembered frames.
+			const huge = 'x'.repeat(300 * 1024);
+			ws.receive({ topic: 'items', event: 'push', data: huge, seq: 11 });
+			ws.receive({ topic: 'items', event: 'push', data: 'third', seq: 12 });
+			// Duplicate of seq 10 and seq 12 must still be suppressed.
+			ws.receive({ topic: 'items', event: 'push', data: 'first', seq: 10 });
+			ws.receive({ topic: 'items', event: 'push', data: 'third', seq: 12 });
+			await tick();
+			expect(store.current).toEqual(['first', huge, 'third']);
+		} finally { off(); }
+	});
+
+	it('clears pending foreign-epoch checks on an uncounted loader fallback and stops resume state on fatal rejection', async () => {
+		const { ws, off, store, value } = await loadedStream(17);
+		try {
+			vi.useFakeTimers();
+			// Trigger a foreign-epoch check (epoch 42 != 17) while an immediate gap forces an uncounted fallback response.
+			ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 2, epoch: 42 });
+			gap(ws);
+			await vi.advanceTimersByTimeAsync(0);
+			const reqs = subscribes(ws, 'items/list');
+			expect(reqs).toHaveLength(2);
+			// Server answers with an uncounted snapshot (no seq, no epoch).
+			answer(ws, reqs[1], { ok: true, data: [{ id: 10 }], topic: 'items' });
+			// Pending askTimer from epoch 42 must have been cancelled (no spurious third subscribe).
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
+			expect(value()).toEqual([{ id: 10 }]);
+
+			// Establish a counted cursor, trigger a hole resume that receives a non-retried FORBIDDEN,
+			// then recover cleanly via a gap resnapshot without stale pre-error buffered frames leaking through.
+			gap(ws);
+			await vi.advanceTimersByTimeAsync(0);
+			answer(ws, subscribes(ws, 'items/list')[2], { ok: true, data: [{ id: 10 }], topic: 'items', seq: 10, epoch: 17 });
+			ws.receive({ topic: 'items', event: 'created', data: { id: 12 }, seq: 12, epoch: 17 });
+			await vi.advanceTimersByTimeAsync(350);
+			expect(subscribes(ws, 'items/list')).toHaveLength(4);
+			// Buffer a live frame during the in-flight resume, then fail the resume fatally.
+			ws.receive({ topic: 'items', event: 'created', data: { id: 99 }, seq: 13, epoch: 17 });
+			answer(ws, subscribes(ws, 'items/list')[3], { ok: false, code: 'FORBIDDEN', error: 'denied' });
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(subscribes(ws, 'items/list')).toHaveLength(4);
+			expect(store.status.current).toBe('error');
+			// A subsequent full resnapshot starts clean (resuming was cleared so stale buffered id:99 is dropped).
+			gap(ws);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(subscribes(ws, 'items/list')).toHaveLength(5);
+			answer(ws, subscribes(ws, 'items/list')[4], { ok: true, data: [{ id: 20 }], topic: 'items', seq: 20, epoch: 17 });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(value()).toEqual([{ id: 20 }]);
+		} finally { off(); }
+	});
+
+	it('does not overwrite a fresh new-epoch set snapshot with a stale folded old-epoch waiting buffer', async () => {
+		const store = client.__stream('flag/state', { merge: 'set' });
+		let value;
+		const off = store.subscribe((v) => { value = v; });
+		try {
+			await tick(); await tick();
+			vi.useFakeTimers();
+			const ws = MockWebSocket.sockets[0];
+			answer(ws, subscribes(ws, 'flag/state')[0], { ok: true, data: { mode: 'old-1' }, topic: 'flag', merge: 'set', seq: 5, epoch: 17 });
+			// Trigger a hole resume so resuming=true; reject first attempt transiently so it schedules a retry.
+			ws.receive({ topic: 'flag', event: 'set', data: { mode: 'hole' }, seq: 7, epoch: 17 });
+			await vi.advanceTimersByTimeAsync(350);
+			expect(subscribes(ws, 'flag/state')).toHaveLength(2);
+			answer(ws, subscribes(ws, 'flag/state')[1], { ok: false, code: 'OVERLOADED', error: 'busy' });
+			// Before the retry fires, >1024 consecutive old-epoch frames arrive and fold into a single buffered entry.
+			for (let seq = 8; seq <= 1040; seq++) {
+				ws.receive({ topic: 'flag', event: 'set', data: { mode: 'stale-old-epoch-' + seq }, seq, epoch: 17 });
+			}
+			// Retry fires while resuming=true and waiting=1 (folded=true, buffer[0].epoch=17).
+			await vi.advanceTimersByTimeAsync(2500);
+			const reqs = subscribes(ws, 'flag/state');
+			expect(reqs).toHaveLength(3);
+			// Authoritative loader snapshot arrives on a NEW epoch (42): the stale folded old-epoch frame must be discarded.
+			answer(ws, reqs[2], { ok: true, data: { mode: 'fresh-new-epoch' }, topic: 'flag', merge: 'set', seq: 1, epoch: 42 });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(value).toEqual({ mode: 'fresh-new-epoch' });
+		} finally { off(); }
+	});
 });

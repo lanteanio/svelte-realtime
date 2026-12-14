@@ -1485,6 +1485,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @param {typeof buffer[number]} frame */
 	function _rememberApplication(frame) {
 		const weight = envelopeWeight(frame, WAITING_WEIGHT_MAX);
+		if (!(weight <= WAITING_WEIGHT_MAX)) return;
 		appRecent.push(frame);
 		appWeights.push(weight);
 		appWeight += weight;
@@ -3433,7 +3434,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				return;
 			}
 			const late = new RpcError('TIMEOUT', `Stream '${path}' timed out after ${formatTimeout(timeout)}`);
-			if (!_retryResume(late)) _setError(late);
+			if (!_retryResume(late)) {
+				_stopResume();
+				_setError(late);
+			}
 		}, timeout);
 
 		pending.set(id, {
@@ -3508,7 +3512,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				let earlyEpochs = null;
 				let events = response.data;
 				// The loader ran after the request and saw everything before it.
-				if (waiting && !folded && response.replay !== true) buffer.splice(0, waiting);
+				if (waiting && response.replay !== true) {
+					if (!folded) buffer.splice(0, waiting);
+					else if (!counted || !_counted(buffer[0], response.epoch)) resetBuffer();
+				}
 				if (counted && buffer.length) {
 					// Folding keeps only the end of a run. If the run itself began
 					// after a hole, nothing here can fill it.
@@ -3547,6 +3554,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (_applicationSeq !== undefined) appHigh = _lastSeq;
 				}
 				if (counted) _settleEpochs(response.epoch);
+				else clearAsking();
 				_channel = response.channel === true;
 				// A full reply after tentative live events replaces its version
 				// baseline too. Do not retain an older version when none is returned.
@@ -3721,6 +3729,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// A server can answer a subscribe with CONNECTION_CLOSED too, on a
 				// socket that stays open.
 				if (_retryResume(err)) return;
+				_stopResume();
 				if (lobbyRecovery && err?.code === 'UNAVAILABLE' && _lobbyRetries > 0 && subCount > 0 &&
 					clientState.socketUp && !_closedForGoodNow() && _gapTimer === null) {
 					const delay = 1000 * (1 << (3 - _lobbyRetries--));

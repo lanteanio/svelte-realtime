@@ -8,7 +8,7 @@ import { CALL_HANDLER, CALL_PATH } from './registration.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
-import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
+import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish, _replayRedactorFor } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
 import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _validUserIdReason } from './validate.js';
@@ -325,6 +325,25 @@ function _afterPublish(topic, event, result) {
 }
 
 /**
+ * Redact `data` using a replay-pattern redactor when no eager redactor matched
+ * `topic` yet (such as jittered publishes on a cold worker).
+ * @param {string} topic
+ * @param {string | undefined} logical
+ * @param {any} data
+ */
+function _redactReplayOrDrop(topic, logical, data) {
+	if (_resolveRedactor(topic)) return data;
+	const redactor = _replayRedactorFor(topic, logical);
+	if (!redactor) return data;
+	try { return redactor.redact(data); }
+	catch (err) {
+		if (!redactor.onError) throw err;
+		try { Promise.resolve(redactor.onError(err, null, topic)).catch(() => {}); } catch {}
+		return REDACT_DROP;
+	}
+}
+
+/**
  * Deliver an application publication after any projection and redaction.
  * @param {any} platform
  * @param {string} topic
@@ -338,7 +357,12 @@ export function _publishApplicationEvent(platform, topic, event, data, options, 
 	const replayed = !(options && options.jitterMs > 0) && (logical === undefined
 		? _maybeReplayPublish(platform, topic, event, data, options)
 		: _maybeReplayPublishScoped(platform, topic, event, data, logical, options));
-	if (options?.jitterMs > 0 && _wouldReplayPublish(platform, topic, logical)) options = { ...options, seq: false };
+	if (replayed === REDACT_DROP) return false;
+	if (options?.jitterMs > 0 && _wouldReplayPublish(platform, topic, logical)) {
+		data = _redactReplayOrDrop(topic, logical, data);
+		if (data === REDACT_DROP) return false;
+		options = { ...options, seq: false };
+	}
 	return _afterPublish(topic, event, replayed || _platformPublish(platform, topic, event, data, options));
 }
 
@@ -454,8 +478,12 @@ export function _getCtxHelpers(platform) {
 			if (batch === null || batch.length === 0) return;
 			try { _sendBatched(batch); } catch (err) { _sendRemaining(batch, err, _sendBatched); }
 		};
-		const _deliverPlain = (topic, event, data, finalOptions, jittered) => {
-			if (jittered && _wouldReplayPublish(platform, topic)) finalOptions = { ...finalOptions, seq: false };
+		const _deliverPlain = (topic, event, data, finalOptions, jittered, logical) => {
+			if (jittered && _wouldReplayPublish(platform, topic, logical)) {
+				data = _redactReplayOrDrop(topic, logical, data);
+				if (data === REDACT_DROP) return REDACT_DROP;
+				finalOptions = { ...finalOptions, seq: false };
+			}
 			if (jittered || !_hasBatched) {
 				try { return platform.publish(topic, event, data, finalOptions); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
@@ -491,13 +519,23 @@ export function _getCtxHelpers(platform) {
 			// internally, so the local broadcast still happens. Cannot
 			// batch through publishBatched in this case -- the extension's
 			// per-call write is what stamps the seq envelope.
-			if (!_jittered && (firstChar !== 64 ? _maybeReplayPublishPlain(platform, topic, event, data, finalOptions) : _maybeReplayPublish(platform, topic, event, data, finalOptions))) return true;
+			if (!_jittered) {
+				const r = firstChar !== 64
+					? _maybeReplayPublishPlain(platform, topic, event, data, finalOptions)
+					: _maybeReplayPublish(platform, topic, event, data, finalOptions);
+				if (r === REDACT_DROP) return REDACT_DROP;
+				if (r) return true;
+			}
 			return _deliverPlain(topic, event, data, finalOptions, _jittered);
 		};
 		const _plainPublishScoped = (topic, event, data, finalOptions, logical) => {
 			const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
-			if (!_jittered && _maybeReplayPublishScoped(platform, topic, event, data, logical, finalOptions)) return true;
-			return _deliverPlain(topic, event, data, finalOptions, _jittered);
+			if (!_jittered) {
+				const r = _maybeReplayPublishScoped(platform, topic, event, data, logical, finalOptions);
+				if (r === REDACT_DROP) return REDACT_DROP;
+				if (r) return true;
+			}
+			return _deliverPlain(topic, event, data, finalOptions, _jittered, logical);
 		};
 		const _publishComplex = (topic, event, data, finalOptions, c, logical, t) => {
 			// coalesceBy reads the ORIGINAL data (before transform) so the key
@@ -548,10 +586,16 @@ export function _getCtxHelpers(platform) {
 			}
 			if (!c) {
 				const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
-				if (!_jittered && (logical !== undefined
-					? _maybeReplayPublishScoped(platform, topic, event, wireData, logical, finalOptions)
-					: _maybeReplayPublish(platform, topic, event, wireData, finalOptions))) return _afterPublish(topic, event, true);
-				return _afterPublish(topic, event, _deliverPlain(topic, event, wireData, finalOptions, _jittered));
+				if (!_jittered) {
+					const r = logical !== undefined
+						? _maybeReplayPublishScoped(platform, topic, event, wireData, logical, finalOptions)
+						: _maybeReplayPublish(platform, topic, event, wireData, finalOptions);
+					if (r === REDACT_DROP) return false;
+					if (r) return _afterPublish(topic, event, true);
+				}
+				const delivered = _deliverPlain(topic, event, wireData, finalOptions, _jittered, logical);
+				if (delivered === REDACT_DROP) return false;
+				return _afterPublish(topic, event, delivered);
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
 			if (pendingBatch !== null) _flushBatch();
@@ -568,6 +612,7 @@ export function _getCtxHelpers(platform) {
 				const res = logical !== undefined
 					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
 					: _plainPublish(topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
+				if (res === REDACT_DROP) return false;
 				return _afterPublish(topic, event, res);
 			}
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
@@ -598,6 +643,7 @@ export function _getCtxHelpers(platform) {
 			const t = _hasTransforms() ? _resolveTransform(topic) : null;
 			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
 				const res = _plainPublish(topic, event, data, finalOptions, first);
+				if (res === REDACT_DROP) return false;
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
@@ -620,6 +666,7 @@ export function _getCtxHelpers(platform) {
 			const t = _hasTransforms() ? _resolveTransform(topic, logical) : null;
 			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0) {
 				const res = _plainPublishScoped(topic, event, data, finalOptions, logical);
+				if (res === REDACT_DROP) return false;
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
@@ -822,12 +869,13 @@ export function _getCtxHelpers(platform) {
 				}
 				if (jittered) {
 					flushPlain();
-					_deliverPlain(wireTopic, event, wireData, entryOptions, true);
-					if (hasInval) _afterPublish(wireTopic, event, undefined);
+					const res = _deliverPlain(wireTopic, event, wireData, entryOptions, true, logicals !== null ? logicals[i] : undefined);
+					if (res !== REDACT_DROP && hasInval) _afterPublish(wireTopic, event, undefined);
 					continue;
 				}
 				if (hasReplay) {
 					const logical = logicals !== null ? logicals[i] : undefined;
+					/** @type {boolean | symbol} */
 					let routed = false;
 					const hasPending = (plainRun !== null && plainRun.length > 0) || (pendingBatch !== null && pendingBatch.length > 0);
 					if (hasPending) {
@@ -850,6 +898,7 @@ export function _getCtxHelpers(platform) {
 								? _maybeReplayPublishPlain(platform, wireTopic, event, wireData, entryOptions)
 								: _maybeReplayPublish(platform, wireTopic, event, wireData, entryOptions));
 					}
+					if (routed === REDACT_DROP) continue;
 					if (routed) {
 						if (hasInval) _afterPublish(wireTopic, event, undefined);
 						continue;

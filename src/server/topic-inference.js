@@ -40,12 +40,12 @@ function cuts(segment) {
 	return at;
 }
 
-/** @param {string[]} segments @param {Slot} slot */
-function read(segments, { segment, left, right }) {
+/** @param {string[]} segments @param {[number, number][][]} segmentCuts @param {Slot} slot */
+function read(segments, segmentCuts, { segment, left, right }) {
 	const text = segments[segment];
 	if (!text) return undefined;
 	if (left === 0 && right === 0) return text;
-	const at = cuts(text);
+	const at = segmentCuts[segment];
 	if (left + right > at.length) return undefined;
 	const value = text.slice(left === 0 ? 0 : at[left - 1][1], right === 0 ? undefined : at[at.length - right][0]);
 	return value === '' ? undefined : value;
@@ -61,31 +61,61 @@ function argument(text, convert) {
 }
 
 /**
- * A synthetic value of the same syntactic class as a leading segment, used to
- * verify a function only matches a closed prefix rather than echoing any name.
+ * Shift ASCII letters and digits while preserving length, case and punctuation
+ * so same-shape open validators (such as `/^[a-z]{1,8}$/`) accept the probe.
  * @param {string} text
- * @param {any} value
+ * @param {number} letterShift
+ * @param {number} digitShift
  */
-function leadingProbe(text, value) {
-	if (typeof value === 'number') return value === 987654321 ? 987654322 : 987654321;
-	if (typeof value === 'boolean') return !value;
-	if (UUID_RE.test(text)) {
-		return text.toLowerCase() === '00000000-0000-4000-8000-000000000001'
-			? '00000000-0000-4000-8000-000000000002'
-			: '00000000-0000-4000-8000-000000000001';
+function shiftText(text, letterShift, digitShift) {
+	let out = '';
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code >= 97 && code <= 122) out += String.fromCharCode(97 + ((code - 97 + letterShift) % 26));
+		else if (code >= 65 && code <= 90) out += String.fromCharCode(65 + ((code - 65 + letterShift) % 26));
+		else if (code >= 48 && code <= 57) out += String.fromCharCode(48 + ((code - 48 + digitShift) % 10));
+		else out += text[i];
 	}
-	return text === 'z9k7q3m1x5' ? 'q4m8n2p6v0' : 'z9k7q3m1x5';
+	return out;
 }
 
-/** Whole segments first, then parts of segments, then closed leading prefixes. @param {string[]} segments */
-function slotsOf(segments) {
+/**
+ * Two synthetic probes of the same syntactic class and length as a leading
+ * segment. A function that echoes both accepts an open domain rather than a
+ * closed prefix allowlist and must not claim unrelated topics.
+ * @param {string} text
+ * @param {any} value
+ * @returns {any[]}
+ */
+function leadingProbes(text, value) {
+	if (typeof value === 'boolean') return [];
+	if (typeof value === 'number') {
+		if (!Number.isInteger(value)) return [value + 1, value + 2];
+		return value > 1 ? [value - 1, value + 1] : [value + 1, value + 2];
+	}
+	if (UUID_RE.test(text)) {
+		const lower = text.toLowerCase();
+		const candidates = [
+			'00000000-0000-4000-8000-000000000001',
+			'00000000-0000-4000-8000-000000000002',
+			'00000000-0000-4000-8000-000000000003'
+		];
+		return candidates.filter(c => c !== lower).slice(0, 2);
+	}
+	const a = shiftText(text, 13, 3);
+	const b = shiftText(text, 7, 7);
+	return [a === text ? 'z9k7q3m1x5' : a, b === text || b === a ? 'q4m8n2p6v0' : b];
+}
+
+/** Whole segments first, then parts of segments, then closed leading prefixes. @param {string[]} segments @param {[number, number][][]} segmentCuts */
+function slotsOf(segments, segmentCuts) {
 	/** @type {Slot[]} */
 	const whole = [];
 	/** @type {Slot[]} */
 	const inner = [];
 	for (let segment = 0; segment < segments.length; segment++) {
 		if (segments[segment] === '') continue;
-		const count = cuts(segments[segment]).length;
+		const count = segmentCuts[segment].length;
 		if (segment > 0) whole.push({ segment, left: 0, right: 0, last: count });
 		for (let right = 0; right <= count; right++) {
 			for (let left = right === 0 || segment === 0 ? 1 : 0; left + right <= count && inner.length < VALUES_MAX; left++) {
@@ -94,7 +124,7 @@ function slotsOf(segments) {
 		}
 	}
 	if (segments.length > 1 && segments[0] !== '' && inner.length < VALUES_MAX) {
-		inner.push({ segment: 0, left: 0, right: 0, last: cuts(segments[0]).length });
+		inner.push({ segment: 0, left: 0, right: 0, last: segmentCuts[0].length });
 	}
 	return { whole, inner };
 }
@@ -146,37 +176,48 @@ export function createTopicInference(call, arity) {
 	/** @type {Map<string, number>} */
 	const answers = new Map();
 
-	/** @param {string[]} segments @param {string} topic @param {Slot[]} slots @param {number} convert */
-	function attempt(segments, topic, slots, convert) {
+	/** @param {string} topic @param {Slot[]} slots @param {string[]} texts @param {any[]} args @param {number} size @param {number} leadingIdx */
+	function verifyHit(topic, slots, texts, args, size, leadingIdx) {
+		if (call(args) !== topic) return -1;
+		if (leadingIdx !== -1) {
+			const probes = leadingProbes(texts[leadingIdx], args[leadingIdx]);
+			if (probes.length > 0) {
+				let echoed = 0;
+				for (const sentinel of probes) {
+					const probed = args.slice();
+					for (let i = 0; i < slots.length; i++) {
+						if (slots[i].segment === 0 && slots[i].left === 0) probed[i] = sentinel;
+					}
+					const check = call(probed);
+					if (typeof check === 'string' && check.toLowerCase().startsWith(String(sentinel).toLowerCase())) echoed++;
+					else break;
+				}
+				if (echoed === probes.length) return -1;
+			}
+		}
+		return size;
+	}
+
+	/** @param {string[]} segments @param {[number, number][][]} segmentCuts @param {string} topic @param {Slot[]} slots @param {number} convert */
+	function attemptLayout(segments, segmentCuts, topic, slots, convert) {
+		const texts = [];
 		const args = [];
 		let size = 0;
 		let converted = 0;
 		let leadingIdx = -1;
 		for (let i = 0; i < slots.length; i++) {
 			const slot = slots[i];
-			const text = read(segments, slot);
+			const text = read(segments, segmentCuts, slot);
 			if (text === undefined) return -1;
 			if (slot.segment === 0 && slot.left === 0 && leadingIdx === -1) leadingIdx = i;
+			texts.push(text);
 			size += text.length;
 			const value = argument(text, (convert & (1 << i)) !== 0);
 			if (value !== text) converted |= 1 << i;
 			args.push(value);
 		}
-		// Converting text that has no other reading repeats an earlier call.
-		if (converted !== convert) return -2;
-		if (call(args) !== topic) return -1;
-		if (leadingIdx !== -1) {
-			// A function that echoes an arbitrary leading segment has no fixed
-			// namespace and must not claim unrelated topics.
-			const probed = args.slice();
-			const sentinel = leadingProbe(segments[0], args[leadingIdx]);
-			for (let i = 0; i < slots.length; i++) {
-				if (slots[i].segment === 0 && slots[i].left === 0) probed[i] = sentinel;
-			}
-			const check = call(probed);
-			if (typeof check === 'string' && check.toLowerCase().startsWith(String(sentinel).toLowerCase())) return -1;
-		}
-		return size;
+		if (converted !== convert) return -1;
+		return verifyHit(topic, slots, texts, args, size, leadingIdx);
 	}
 
 	/** @param {string} topic */
@@ -184,11 +225,12 @@ export function createTopicInference(call, arity) {
 		if (topic.length > NAME_MAX) return -1;
 		const segments = topic.split(/[/:]/);
 		if (segments.length > SEGMENTS_MAX) return -1;
+		const segmentCuts = segments.map(cuts);
 		for (const { slots, convert } of layouts) {
-			const size = attempt(segments, topic, slots, convert);
+			const size = attemptLayout(segments, segmentCuts, topic, slots, convert);
 			if (size >= 0) return size;
 		}
-		const { whole, inner } = slotsOf(segments);
+		const { whole, inner } = slotsOf(segments, segmentCuts);
 		// Default, optional and rest parameters do not always match a
 		// function's declared length. Cap total calls across all arities.
 		/** @type {number[]} */
@@ -205,18 +247,47 @@ export function createTopicInference(call, arity) {
 			for (const slots of [whole, whole.concat(inner)]) {
 				for (const chosen of assignments(slots, count)) {
 					if (slots !== whole && !chosen.some(slot => slot.left + slot.right > 0 || slot.segment === 0)) continue;
-					// Text first, then every argument as the number, boolean or
-					// decoded text it may have been, then the mixtures.
-					const all = (1 << count) - 1;
-					for (let i = 0; i <= all && left > 0; i++) {
-						const convert = i === 0 ? 0 : i === 1 ? all : i - 1;
-						const size = attempt(segments, topic, chosen, convert);
-						if (size === -2) continue;
+					// Pre-read slot texts and find which slots have a distinct
+					// converted reading so non-convertible slots iterate zero
+					// extra masks.
+					const texts = new Array(count);
+					const converted = new Array(count);
+					let size = 0;
+					let convertible = 0;
+					let leadingIdx = -1;
+					let valid = true;
+					for (let i = 0; i < count; i++) {
+						const slot = chosen[i];
+						const text = read(segments, segmentCuts, slot);
+						if (text === undefined) { valid = false; break; }
+						if (slot.segment === 0 && slot.left === 0 && leadingIdx === -1) leadingIdx = i;
+						texts[i] = text;
+						size += text.length;
+						const conv = argument(text, true);
+						converted[i] = conv;
+						if (conv !== text) convertible |= 1 << i;
+					}
+					if (!valid) continue;
+					// Text first, then all convertible slots converted, then
+					// proper non-empty submasks of convertible slots.
+					/** @type {number[]} */
+					const masks = [0];
+					if (convertible !== 0) {
+						masks.push(convertible);
+						for (let sub = (convertible - 1) & convertible; sub > 0; sub = (sub - 1) & convertible) {
+							masks.push(sub);
+						}
+					}
+					for (let m = 0; m < masks.length && left > 0; m++) {
+						const convert = masks[m];
+						const args = new Array(count);
+						for (let i = 0; i < count; i++) args[i] = (convert & (1 << i)) !== 0 ? converted[i] : texts[i];
 						left--;
 						if (count !== arity) extraLeft--;
-						if (size < 0) continue;
+						const hit = verifyHit(topic, chosen, texts, args, size, leadingIdx);
+						if (hit < 0) continue;
 						layouts = [{ slots: chosen, convert }, ...layouts].slice(0, LAYOUTS_MAX);
-						return size;
+						return hit;
 					}
 					if (left <= 0) break;
 				}

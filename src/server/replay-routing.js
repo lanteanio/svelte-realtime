@@ -2,7 +2,7 @@
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor } from './publish-helpers.js';
+import { REDACT_DROP, UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor } from './publish-helpers.js';
 import { workerData } from 'node:worker_threads';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
@@ -42,6 +42,7 @@ let _hasPlainSlow = false;
  * @property {(topic: string) => number} [literal] - characters of a matching name the factory supplies itself
  * @property {boolean} [inferred] - recognized from the name alone, see topic-inference.js
  * @property {boolean} [ownerVerified]
+ * @property {boolean} [family]
  * @property {{ redact: Function, onError: Function | null } | undefined} [redactor]
  */
 /** @typedef {TopicPattern | TopicPattern[] | null} Resolved */
@@ -53,7 +54,7 @@ let _hasPlainSlow = false;
  * lazily on first use with a replay buffer, and deduplicated by resolved
  * pattern string so HMR reloads stay idempotent.
  *
- * @type {Map<Function | string, () => Resolved>}
+ * @type {Map<Function | string | symbol, () => Resolved>}
  */
 const _pendingReplayPatterns = new Map();
 /** @type {Map<string | symbol, TopicPattern>} */
@@ -212,9 +213,12 @@ function _noteUnresolved(factory) {
 
 function _reportUnresolved() {
 	if (_unresolvedFactories.size === 0) return;
+	const matched = new Set();
 	for (const [path, entry] of registry) {
 		const fn = /** @type {any} */ (entry)?.__lazy ? /** @type {any} */ (entry).__loaded : entry;
-		if (!fn?.__replay || fn.__implicitReplay || !_unresolvedFactories.has(fn.__streamTopic) || _unresolvedReported.has(path)) continue;
+		if (!fn?.__replay || fn.__implicitReplay || !_unresolvedFactories.has(fn.__streamTopic)) continue;
+		matched.add(fn.__streamTopic);
+		if (_unresolvedReported.has(path)) continue;
 		_unresolvedReported.add(path);
 		emitOperationalEvent({
 			source: 'svelte-realtime', component: 'server.replay', event: 'replay.factory.unresolved',
@@ -223,7 +227,7 @@ function _reportUnresolved() {
 			attributes: { stream: path }
 		});
 	}
-	_unresolvedFactories.clear();
+	for (const factory of matched) _unresolvedFactories.delete(factory);
 }
 
 /**
@@ -234,7 +238,7 @@ function _reportUnresolved() {
  * helper-built factories coexist while repeated registrations and HMR reloads
  * stay idempotent.
  *
- * @param {Function | string} key
+ * @param {Function | string | symbol} key
  * @param {(onContext?: () => void) => Resolved} resolve
  * @param {Function} [factory]
  * @param {TopicPattern['redactor']} [redactor]
@@ -246,7 +250,7 @@ export function _registerReplayPattern(key, resolve, factory, redactor) {
 			// The next subscriber outside of one reports the factory instead.
 			if (!hasReplayFamilies()) _noteUnresolved(factory);
 		}));
-		for (const pattern of patterns) if (pattern.inferred) pattern.redactor = redactor;
+		for (const pattern of patterns) if (!pattern.ownerVerified) pattern.redactor = redactor;
 		return patterns;
 	});
 	_hasPlainSlow = true;
@@ -257,7 +261,7 @@ export function _registerReplayPattern(key, resolve, factory, redactor) {
  * Factory streams and channels without replay. A replay pattern does not
  * claim a topic one of them also produces under a different pattern:
  * `'room-' + id` would otherwise take `'room-' + id + '-typing'`.
- * @type {Map<Function | string, () => Resolved>}
+ * @type {Map<Function | string | symbol, () => Resolved>}
  */
 const _pendingOtherPatterns = new Map();
 /** @type {Map<string | symbol, TopicPattern>} */
@@ -268,7 +272,7 @@ let _otherFactoryList = [];
 /**
  * Register a factory stream or channel without replay; resolved lazily like
  * `_registerReplayPattern`.
- * @param {Function | string} key
+ * @param {Function | string | symbol} key
  * @param {() => Resolved} resolve
  */
 export function _registerFactoryOwner(key, resolve) {
@@ -293,7 +297,7 @@ export function _installReplayFamilies(families) {
 	for (const { prefix, replay } of families.values()) {
 		if (!replay) continue;
 		const pattern = '\0' + prefix;
-		_resolvedReplayPatterns.set(pattern, { pattern, prefix, ownerVerified: true, verify: () => true });
+		_resolvedReplayPatterns.set(pattern, { pattern, prefix, ownerVerified: true, family: true, verify: () => true });
 	}
 	_replayPatternList = Array.from(_resolvedReplayPatterns.values());
 	_replayReservations.promoteIdle((name, family) => !!family.replay && _replayWireTopics.delete(name));
@@ -302,7 +306,7 @@ export function _installReplayFamilies(families) {
 
 /**
  * Resolve the registrations made since the last look.
- * @param {Map<Function | string, () => Resolved>} waiting
+ * @param {Map<Function | string | symbol, () => Resolved>} waiting
  * @param {Map<string | symbol, TopicPattern>} resolved
  */
 function _flushPatterns(waiting, resolved) {
@@ -401,6 +405,26 @@ function _replayPatternFor(logical) {
 	return inferred === null || _declaredStreamTopic.has(logical) || _producedByOtherFactory(logical, inferred) ? null : inferred;
 }
 
+/**
+ * Redactor attached to a replay pattern matching `topic`, for publish paths
+ * that bypass replay routing (such as jittered delivery) before a local
+ * subscriber has resolved the topic.
+ *
+ * @param {string} topic
+ * @param {string} [logical]
+ */
+export function _replayRedactorFor(topic, logical) {
+	if (!_hasAnyReplay) return undefined;
+	let resolved = logical;
+	if (resolved === undefined) {
+		if (typeof topic !== 'string') return undefined;
+		resolved = _logicalForWire(topic);
+		if (resolved !== topic && (resolved.startsWith(_SHARED_TOPIC_NS) || resolved.startsWith(_TENANT_TOPIC_NS))) return undefined;
+	}
+	if (_replayEligibleTopics.has(resolved) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return undefined;
+	return _replayPatternFor(resolved)?.redactor;
+}
+
 /** @param {string} topic */
 function _logicalForWire(topic) {
 	return typeof topic === 'string' && topic.charCodeAt(0) === 64
@@ -419,7 +443,7 @@ function _logicalForWire(topic) {
  * @param {string} event
  * @param {any} data
  * @param {{seq?: number | bigint | false}} [options]
- * @returns {boolean}
+ * @returns {boolean | symbol}
  */
 export function _maybeReplayPublishPlain(platform, topic, event, data, options) {
 	if (!_hasPlainSlow) {
@@ -456,7 +480,7 @@ function _maybeReplayPlainSlow(platform, topic, event, data, options) {
  * @param {string} event
  * @param {any} data
  * @param {{seq?: number | bigint | false}} [options]
- * @returns {boolean} true if routed through replay, false if caller should fall back
+ * @returns {boolean | symbol} true if routed through replay, REDACT_DROP if dropped, false if caller should fall back
  */
 export function _maybeReplayPublish(platform, topic, event, data, options) {
 	if (!_hasAnyReplay) return false;
@@ -491,7 +515,7 @@ function _maybeReplaySlow(platform, topic, event, data, options) {
  * @param {any} data
  * @param {string} logical - unprefixed logical topic
  * @param {{seq?: number | bigint | false}} [options]
- * @returns {boolean}
+ * @returns {boolean | symbol}
  */
 export function _maybeReplayPublishScoped(platform, topic, event, data, logical, options) {
 	if (!_hasAnyReplay) return false;
@@ -612,7 +636,8 @@ function _deliverRefused(error, platform, replay, topic, event, data, seq) {
  * @param {any} seq
  */
 function _callerSeq(seq) {
-	if (typeof seq === 'bigint' ? seq >= 1n && seq <= Number.MAX_SAFE_INTEGER : Number.isSafeInteger(seq) && seq >= 1) return seq;
+	if (typeof seq === 'bigint') return seq >= 1n && seq <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(seq) : undefined;
+	if (Number.isSafeInteger(seq) && seq >= 1) return seq;
 }
 
 function _writeReplay(platform, replay, topic, event, data, options) {
@@ -635,7 +660,6 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 			return Promise.resolve(result).then(_observeReplayOutcome, err => _deliverRefused(err, platform, replay, topic, event, data, seq));
 		}
 	} catch (err) {
-		if (seq !== undefined && !REFUSALS.has(err?.code) && (err instanceof TypeError || err instanceof RangeError)) throw err;
 		return _deliverRefused(err, platform, replay, topic, event, data, seq);
 	}
 	return _observeReplayOutcome(result);
@@ -643,14 +667,15 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 
 function _dispatchReplay(platform, replay, topic, event, data, options, redactor) {
 	// The publisher redacts topics it can recognize by pattern or by an earlier
-	// subscriber. For an inferred one this is the first place that knows the
-	// stream, and personal data must not rest in the buffer.
+	// subscriber. For a factory pattern without an eager regex, this is the
+	// first place that knows the stream, and personal data must not rest in
+	// the buffer.
 	if (redactor !== undefined && !_resolveRedactor(topic)) {
 		try { data = redactor.redact(data); }
 		catch (err) {
 			if (!redactor.onError) throw err;
 			try { Promise.resolve(redactor.onError(err, null, topic)).catch(() => {}); } catch {}
-			return true;
+			return REDACT_DROP;
 		}
 	}
 	const result = _writeReplay(platform, replay, topic, event, data, options);
@@ -715,22 +740,40 @@ function _recomputeReplayFlags() {
 	_hasAnyReplay = _replayEligibleTopics.size > 0 || _replayWireTopics.size > 0 || _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || _replayUnbufferedTopics.size > 0;
 }
 
-/** @internal Capture pending lazy pattern resolvers before a dev HMR reload. */
+/** @internal Capture pending and resolved module pattern state before a dev HMR reload. */
 export function _snapshotPendingReplayPatterns() {
+	/** @type {Map<string | symbol, TopicPattern>} */
+	const resolvedReplay = new Map();
+	for (const [k, v] of _resolvedReplayPatterns) {
+		if (!v.family) resolvedReplay.set(k, v);
+	}
 	return {
 		replay: new Map(_pendingReplayPatterns),
-		other: new Map(_pendingOtherPatterns)
+		other: new Map(_pendingOtherPatterns),
+		resolvedReplay,
+		resolvedOther: new Map(_resolvedOtherPatterns),
+		unresolvedFactories: new Set(_unresolvedFactories),
+		unresolvedReported: new Set(_unresolvedReported)
 	};
 }
 
-/** @internal Drop un-flushed pending pattern resolvers during dev HMR teardown. */
+/** @internal Drop module-registered pattern resolvers and resolved patterns during dev HMR teardown. */
 export function _clearPendingReplayPatterns() {
 	_pendingReplayPatterns.clear();
 	_pendingOtherPatterns.clear();
+	for (const [k, v] of _resolvedReplayPatterns) {
+		if (!v.family) _resolvedReplayPatterns.delete(k);
+	}
+	_replayPatternList = Array.from(_resolvedReplayPatterns.values());
+	_resolvedOtherPatterns.clear();
+	_otherFactoryList = [];
+	_unresolvedFactories.clear();
+	_unresolvedReported.clear();
+	_notedStreams = new WeakSet();
 	_recomputeReplayFlags();
 }
 
-/** @internal Restore pending pattern resolvers after a failed dev HMR reload. */
+/** @internal Restore module pattern state after a failed dev HMR reload. */
 export function _restorePendingReplayPatterns(saved) {
 	_pendingReplayPatterns.clear();
 	if (saved?.replay) {
@@ -740,6 +783,27 @@ export function _restorePendingReplayPatterns(saved) {
 	if (saved?.other) {
 		for (const [k, v] of saved.other) _pendingOtherPatterns.set(k, v);
 	}
+	for (const [k, v] of _resolvedReplayPatterns) {
+		if (!v.family) _resolvedReplayPatterns.delete(k);
+	}
+	if (saved?.resolvedReplay) {
+		for (const [k, v] of saved.resolvedReplay) _resolvedReplayPatterns.set(k, v);
+	}
+	_replayPatternList = Array.from(_resolvedReplayPatterns.values());
+	_resolvedOtherPatterns.clear();
+	if (saved?.resolvedOther) {
+		for (const [k, v] of saved.resolvedOther) _resolvedOtherPatterns.set(k, v);
+	}
+	_otherFactoryList = Array.from(_resolvedOtherPatterns.values());
+	_unresolvedFactories.clear();
+	if (saved?.unresolvedFactories) {
+		for (const factory of saved.unresolvedFactories) _unresolvedFactories.add(factory);
+	}
+	_unresolvedReported.clear();
+	if (saved?.unresolvedReported) {
+		for (const path of saved.unresolvedReported) _unresolvedReported.add(path);
+	}
+	_notedStreams = new WeakSet();
 	_recomputeReplayFlags();
 }
 

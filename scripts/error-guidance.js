@@ -315,10 +315,10 @@ function registryGuidance(id) {
 /** @type {Readonly<Record<string, Readonly<Guidance>>>} */
 export const EVENT_GUIDANCE = Object.freeze({
 	'replay.publish.incomplete': Object.freeze({
-		cause: 'The replay buffer reported a storage, retention or live delivery failure, or the publication threw without confirming its outcome.',
-		consequence: 'The outcome identifies what the buffer could confirm. A degraded write may have reached local subscribers without a durable row. A fanout-failed write was stored but may have reached only some subscribers.',
-		automaticRecovery: 'Realtime does not repeat the write or broadcast. A durability-first backend can refuse the write, while an availability-first backend can perform its own local fallback.',
-		nextAction: 'Inspect the backing store. For retention-failed, repair retention. For an indeterminate result, reconcile the application event before retrying.'
+		cause: 'The replay buffer reported a storage, retention or live delivery failure, refused an application sequence (`reason` is `REPLAY_SEQ_NOT_INCREASING` or `REPLAY_SEQ_MODE`), or threw without confirming its outcome.',
+		consequence: 'The outcome identifies what the buffer could confirm. A sequence refusal is delivered live once per event and omitted from the buffer, with the event reported at most once per refusal streak. A degraded write may have reached local subscribers without a durable row. A fanout-failed write was stored but may have reached only some subscribers.',
+		automaticRecovery: 'For sequence refusals, Realtime delivers the event live and routes sparse or incomplete resumes to `delta.fromSeq`. For all other failures, Realtime does not repeat the write or broadcast; a durability-first backend can refuse the write, while an availability-first backend can perform its own local fallback.',
+		nextAction: 'For `REPLAY_SEQ_NOT_INCREASING`, concurrent writers are expected to route gaps through `delta.fromSeq`; for `REPLAY_SEQ_MODE`, retire or replace legacy counter-numbered replay buffers when convenient. For other outcomes, inspect the backing store, repair retention for `retention-failed`, or reconcile the application event before retrying an `indeterminate` result.'
 	}),
 	'replay.factory.unresolved': Object.freeze({
 		cause: 'The topic function of a replay stream reads the connection context or rejects every value taken from a published topic, so this worker cannot tell which topics belong to the stream.',
