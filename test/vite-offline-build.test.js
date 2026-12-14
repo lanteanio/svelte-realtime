@@ -223,6 +223,11 @@ describe('offline configuration in source', () => {
 		expect(_sourceUsesOffline('src/docs.svx', '<script>\nlet { opts } = $props();\n</script>\n\n{(() => {\n  let as = 1, style = 0;\n  as\n  { a: 1 } /}}/; 0\n<style>opts.offline && { d: 1 }</style>/\n})()}')).toBe(true);
 		expect(_sourceUsesOffline('src/docs.svx', '<script>\nlet { opts } = $props();\n</script>\n\n{(() => {\n  let style = 0;\n  1..\n  return / 2 + "/}}"; 0\n<style>opts.offline && { d: 1 }</style>/\n})()}')).toBe(true);
 		expect(_sourceUsesOffline('src/docs.svx', '<script lang="ts">\nlet { Base, opts }: any = $props();\n</script>\n\n{(() => {\n  let style = 0;\n  (class Foo<T extends { a: number }> extends Base {} / 2 + "/}}"); 0\n<style>opts.offline && { d: 1 }</style>/\n})()}')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '```html\n<script>\nimport {} from \'svelte-realtime\\/client\';\n/*\n```\n\n<script>\nimport { configure } from \'svelte-realtime/client\';\nconfigure(options);\n// */\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nimport { configure } from \'svelte-realtime\\/client\';\nconfigure(options);\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nimport { configure } from \'svelte-realtime\\x2fclient\';\nconfigure(options);\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nimport { configure } from \'svelte-realtime\\u002fclient\';\nconfigure(options);\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<button onclick={() => import(\'svelte-realtime\\/client\').then(m => m.configure(options))}>Go</button>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script lang="ts" generics="T extends Array<string>">' + imported + " setup({ url: '/ws' });</script><img src=\"x.png\"><style>.offline { color: red; } .offline:hover { --offline: blue; }</style>")).toBe(false);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>export let x = 1;</script><style>.offline { color: red; }</style>')).toBe(false);
 	});

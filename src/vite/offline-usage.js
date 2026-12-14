@@ -58,6 +58,27 @@ function _knownOptions(node) {
 }
 
 /**
+ * Decode JS string-literal escapes (`\/`, `\xNN`, `\uNNNN`, `\u{...}`, line
+ * continuations) when checking for the client package specifier so escaped
+ * imports cannot bypass the fast-path guard.
+ * @param {string | undefined} text
+ * @returns {string}
+ */
+function _decodeClientEscapes(text) {
+	if (!text || !text.includes('\\')) return text ?? '';
+	return text.replace(/\\(?:\r?\n|x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]+)\}|(.))/g,
+		(_, hex2, hex4, hexBrace, ch) => {
+			if (hex2) return String.fromCharCode(parseInt(hex2, 16));
+			if (hex4) return String.fromCharCode(parseInt(hex4, 16));
+			if (hexBrace) {
+				const cp = parseInt(hexBrace, 16);
+				return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+			}
+			return ch ?? '';
+		});
+}
+
+/**
  * Keep the queue when an imported configure binding escapes a direct
  * options-object call or when the options depend on runtime values.
  * @param {string} code
@@ -67,11 +88,14 @@ function _knownOptions(node) {
  */
 function _uncertainConfigure(code, file, markup, fullSource) {
 	// Markup expressions (or any unextracted script block) can load the client directly.
-	if (markup?.includes(CLIENT_PACKAGE) && (
-		/\b(?:import|require)\s*(?:\(|\/[/*])/.test(markup) ||
-		(/(['"`])svelte-realtime\/client\1/.test(markup) && (/\b(?:import|export|require)\b/.test(markup) || /\\u/i.test(markup)))
-	)) return true;
-	if (!code.includes(CLIENT_PACKAGE)) return false;
+	if (markup) {
+		const decodedMarkup = _decodeClientEscapes(markup);
+		if (decodedMarkup.includes(CLIENT_PACKAGE) && (
+			/\b(?:import|require)\s*(?:\(|\/[/*])/.test(decodedMarkup) ||
+			(/(['"`])svelte-realtime\/client\1/.test(decodedMarkup) && (/\b(?:import|export|require)\b/.test(decodedMarkup) || /\\u/i.test(markup)))
+		)) return true;
+	}
+	if (!code.includes(CLIENT_PACKAGE) && !_decodeClientEscapes(code).includes(CLIENT_PACKAGE)) return false;
 	/** @type {any} */
 	let program;
 	try {
@@ -91,6 +115,7 @@ function _uncertainConfigure(code, file, markup, fullSource) {
 	let parsedClientDecls = 0;
 	for (const node of program.body) {
 		if (node.source?.value !== CLIENT_PACKAGE) continue;
+		if (fullSource !== undefined && !/^(['"])svelte-realtime\/client\1$/.test(code.slice(node.source.start, node.source.end))) return true;
 		parsedClientDecls++;
 		if (node.type !== 'ImportDeclaration') {
 			if (node.type === 'ExportAllDeclaration' || node.specifiers?.some((/** @type {any} */ specifier) =>
