@@ -78,7 +78,13 @@ const wrongTransport: CrdtCluster = { ...legacy, binaryBytes: true };
 declare const provider: ReturnType<typeof createCrdtCluster>;
 const typed: CrdtCluster = Object.assign(provider, { binaryBytes: true });
 import { TOPIC_WS_COUNTS_WARN_THRESHOLD, SILENT_TOPIC_WARN_DEDUP_MAX, PUBLISH_RATE_WARN_DEDUP_MAX } from 'svelte-realtime/server';
-import { MAX_OPTIMISTIC_QUEUE_DEPTH, assert, getAssertionCounters } from 'svelte-realtime/client';
+import { configure as configureClient, MAX_OPTIMISTIC_QUEUE_DEPTH, assert, getAssertionCounters } from 'svelte-realtime/client';
+configureClient({ upload: { frameSize: 65536, highWaterMark: 4194304, lowWaterMark: 1048576 } });
+configureClient({ upload: { chunkSize: 16384 } });
+// @ts-expect-error a frame size is in bytes
+configureClient({ upload: { frameSize: '64kb' } });
+// @ts-expect-error keep nested option names checked
+configureClient({ upload: { highWatermark: 42 } });
 const thresholds: number[] = [TOPIC_WS_COUNTS_WARN_THRESHOLD, SILENT_TOPIC_WARN_DEDUP_MAX, PUBLISH_RATE_WARN_DEDUP_MAX];
 const depth: number = MAX_OPTIMISTIC_QUEUE_DEPTH;
 const counters: Map<string, number> = getAssertionCounters();
@@ -139,6 +145,13 @@ live(ctx => {
 
 import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 const metrics = createMetrics();
+live.metrics(metrics, { lifeline: true });
+function installMetrics(registry: Parameters<typeof live.metrics>[0]) {
+  live.metrics(registry);
+}
+declare const objectRegistry: import('../src/server.js').MetricsRegistry;
+installMetrics(objectRegistry);
+installMetrics(metrics);
 live.metrics({
   counter: ({ name, help, labelNames }) => metrics.counter(name, help, labelNames),
   histogram: ({ name, help, labelNames, buckets }) => metrics.histogram(name, help, { labelNames, buckets }),
@@ -365,6 +378,23 @@ live.scoped((ctx, orgId: number) => orgId > 0, async (ctx, orgId: string) => org
 live.scoped((ctx, orgId: string, extra: string) => orgId === extra, async (ctx, orgId: string) => orgId.length);
 const channelFn: Function = live.channel('admin:alerts');
 void scopedChannel; void scopedDynamicChannel; void scopedRpcResult; void channelFn;
+
+live.metrics({
+	counter: () => ({ inc() {} }),
+	histogram: () => ({ observe() {} }),
+	gauge: () => ({ inc() {}, dec() {} })
+});
+// @ts-expect-error positional registry without extensions markers does not match runtime detection
+live.metrics({
+	counter: (_name: string, _help: string) => ({ inc() {} }),
+	histogram: (_name: string, _help: string, _opts: { labelNames?: string[]; buckets?: number[] }) => ({ observe() {} }),
+	gauge: (_name: string, _help: string) => ({ inc() {}, dec() {} }),
+	serialize: () => ''
+});
+live.idempotent({ ttlSeconds: 60 }, async (_ctx) => 1);
+live.idempotent({ ttl: 60 }, async (_ctx) => 1);
+// @ts-expect-error ttlSeconds must be numeric
+live.idempotent({ ttlSeconds: '60' }, async (_ctx) => 1);
 
 `;
 	checkConsumer(file, source, {

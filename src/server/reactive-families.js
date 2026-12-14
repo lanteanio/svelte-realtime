@@ -18,7 +18,7 @@ import { LiveError } from './live-error.js';
 // helpers stay in server.js (shared with live.stream and live.room); the
 // reactive families reach them through this, set at init (mirrors installSmooth).
 let _flagCell, _installFlagWatcher, _validateWindowSpec, _publishSharedTopic;
-let _leadingScopedLoaderChecks, _scopedStreamFilter, _copyLoaderGate, _hasNestedStream, _nestedStreamError;
+let _leadingScopedLoaderChecks, _scopedStreamFilter, _copyLoaderGate, _handlerExport, _hasNestedStream, _nestedStreamError;
 export function installReactiveFamilies(seams) {
 	_flagCell = seams.flagCell;
 	_installFlagWatcher = seams.installFlagWatcher;
@@ -27,6 +27,7 @@ export function installReactiveFamilies(seams) {
 	_leadingScopedLoaderChecks = seams.leadingScopedLoaderChecks;
 	_scopedStreamFilter = seams.scopedStreamFilter;
 	_copyLoaderGate = seams.copyLoaderGate;
+	_handlerExport = seams.handlerExport;
 	_hasNestedStream = seams.hasNestedStream;
 	_nestedStreamError = seams.nestedStreamError;
 }
@@ -345,6 +346,10 @@ export const _effectRegister = function effect(sources, fn, options) {
 			}
 		}
 	}
+	fn = _handlerExport(fn);
+	delete /** @type {any} */ (fn).__isLive;
+	delete /** @type {any} */ (fn).__isBinary;
+	delete /** @type {any} */ (fn).__isUpload;
 	/** @type {any} */ (fn).__isEffect = true;
 	/** @type {any} */ (fn).__effectScope = scope;
 	/** @type {any} */ (fn).__effectSources = watchedSources;

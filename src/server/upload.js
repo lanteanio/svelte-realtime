@@ -2,7 +2,7 @@
 import { copyErrorMetadata } from '../shared/error-metadata.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
-import { _assertRegistrationRevision } from './registration.js';
+import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { state } from './state.js';
@@ -917,6 +917,8 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 		const requestId = _streamIdHex(streamId);
 		try {
 			ctx = _buildCtx(ws.getUserData(), ws, platform, _getCtxHelpers(platform), null, null, requestId);
+			ctx[CALL_PATH] = path;
+			ctx[CALL_HANDLER] = fn;
 		} catch (err) {
 			const failure = _contextFailure(path, requestId, err, options);
 			upload.fail(failure.code, failure.error);

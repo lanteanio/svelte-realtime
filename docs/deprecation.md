@@ -10,7 +10,7 @@ export const legacyFeed = live.deprecate(
 );
 ```
 
-The marker composes with the handler's other markers in any wrap order (rateLimit / validated / idempotency / lock / breaker, and the stream re-wrappers). The server attaches a one-shot `deprecation` signal to the first response each connection receives for the deprecated path; the client surfaces it as a single dev-mode `console.warn` naming the path, the replacement (`use`), and the removal target (`removeBy`).
+The marker composes with the handler's other markers in any wrap order (rateLimit / validated / idempotency / lock / breaker, and the stream re-wrappers), and leaves a plain handler unmarked so a replacement export built from the same function does not warn. The server attaches a one-shot `deprecation` signal to the first response each connection receives for the deprecated path; the client surfaces it as a single dev-mode `console.warn` naming the path, the replacement (`use`), and the removal target (`removeBy`).
 
 Cost is negligible - one small field, sent once per connection per path, with the warning itself dev-only on the client - and fire-and-forget calls never consume the one-shot. Every `options` field is optional. (Not wired for `live.upload` handlers.)
 

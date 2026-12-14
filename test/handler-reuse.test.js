@@ -1,0 +1,298 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { live, _clearCron, _tickCron, setCronPlatform } from '../src/server.js';
+import { createTestEnv } from '../src/testing.js';
+import { _generateRegistry } from '../src/vite/codegen-registry.js';
+
+afterEach(() => {
+	_clearCron();
+	setCronPlatform(null);
+});
+
+it('preserves wrapper metadata and a scoped loader consumes admission once', async () => {
+	const env = createTestEnv();
+	try {
+		const allow = vi.fn(() => true);
+		const loader = live(live.scoped(allow, async () => []));
+		const current = live.deprecate(live.volatile(() => 42), { use: 'latest' });
+		const copy = live(current);
+		expect(copy.__deprecated).toEqual({ use: 'latest' });
+		expect(copy.__volatileRpc).toBe(true);
+		expect(copy()).toBe(42);
+		env.register('feed', { rows: live.stream('rows', loader) });
+		const rows = env.connect({ id: 'user' }).subscribe('feed/rows');
+		await rows.waitFor(Array.isArray);
+		expect(allow).toHaveBeenCalledOnce();
+	} finally { env.cleanup(); }
+});
+
+it('keeps the binary size limit and transport local to each export', async () => {
+	const env = createTestEnv();
+	try {
+		const size = (ctx, bytes) => bytes.byteLength;
+		const small = live.binary(size, { maxSize: 10 });
+		const large = live.binary(size, { maxSize: 99999 });
+		const plain = live(size);
+		env.register('data', { small, large, plain });
+		const client = env.connect({ id: 'user' });
+		const bytes = new Uint8Array(100);
+		await expect(client.binary('data/small', bytes)).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+		await expect(client.binary('data/large', bytes)).resolves.toBe(100);
+		expect(plain.__isBinary).toBeUndefined();
+		expect(size.__isBinary).toBeUndefined();
+	} finally { env.cleanup(); }
+});
+
+it.each([
+	['direct', handler => handler],
+	['scoped', handler => live.scoped(() => true, handler)]
+])('gives each %s export its own idempotency key and rate limit scope', async (kind, wrap) => {
+	const env = createTestEnv();
+	try {
+		let runs = 0;
+		const operation = live.idempotent({ keyFrom: () => 'same' }, () => ++runs);
+		const limited = wrap(live.rateLimit({ points: 2, window: 60000 }, operation));
+		env.register(kind, { first: live(limited), second: live(limited), third: live(operation) });
+		const client = env.connect({ id: 'member' });
+		expect(await client.call(kind + '/first')).toBe(1);
+		expect(await client.call(kind + '/second')).toBe(2);
+		expect(await client.call(kind + '/third')).toBe(3);
+		expect(await client.call(kind + '/first')).toBe(1);
+		await expect(client.call(kind + '/first')).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+		expect(await client.call(kind + '/second')).toBe(2);
+	} finally { env.cleanup(); }
+});
+
+it('keeps the original call path while an outer wrapper awaits through a reload', async () => {
+	const env = createTestEnv();
+	const ready = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	try {
+		const operation = live.idempotent({ keyFrom: () => 'same' }, ctx => !!ctx.user.wait);
+		const shared = live.scoped(async ctx => {
+			if (ctx.user.wait) { ready.resolve(); await release.promise; }
+			return true;
+		}, operation);
+		env.register('reload', { first: live(shared), second: live(shared) });
+		const pending = env.connect({ id: 'm', wait: true }).call('reload/first');
+		await ready.promise;
+		env.register('reload', { first: live(() => 'new') });
+		release.resolve();
+		await expect(pending).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		await expect(env.connect({ id: 'm' }).call('reload/second')).resolves.toBe(false);
+	} finally { release.resolve(); env.cleanup(); }
+});
+
+it('serves a stream, a derived stream and a room passed through live() unchanged', async () => {
+	const env = createTestEnv();
+	try {
+		const loader = async () => [1];
+		const rows = live.stream('rows', loader);
+		const totals = live.derived(id => ['source:' + id], async (ctx, id) => id);
+		const board = live.room({ topic: (ctx, id) => 'board:' + id, init: loader });
+		expect(live(rows)).toBe(rows);
+		expect(live(totals)).toBe(totals);
+		expect(live(board)).toBe(board);
+		env.register('page', { rows, totals, board });
+		const client = env.connect({ id: 'user' });
+		await expect(client.subscribe('page/rows').waitFor(Array.isArray)).resolves.toEqual([1]);
+		await expect(client.subscribe('page/totals', 'a').waitFor(value => value === 'a')).resolves.toBe('a');
+		await expect(client.subscribe('page/board/__data', '1').waitFor(Array.isArray)).resolves.toEqual([1]);
+	} finally { env.cleanup(); }
+});
+
+it('shares application properties between the handler and its export', async () => {
+	const env = createTestEnv();
+	try {
+		const save = async () => ++save.calls;
+		save.calls = 0;
+		const exported = live(save);
+		const spy = vi.fn(() => 'spied');
+		const spied = live(spy);
+		env.register('props', { exported, spied });
+		const client = env.connect({ id: 'user' });
+		await client.call('props/exported');
+		expect(exported.calls).toBe(1);
+		exported.calls = 10;
+		await expect(client.call('props/exported')).resolves.toBe(11);
+		await client.call('props/spied');
+		expect(spied).toHaveBeenCalledOnce();
+		expect(spied.mock.calls).toHaveLength(1);
+		spied.mockReturnValue('changed');
+		await expect(client.call('props/spied')).resolves.toBe('changed');
+	} finally { env.cleanup(); }
+});
+
+it('registers a handler declared in place under its own name', async () => {
+	const env = createTestEnv();
+	try {
+		const save = async () => 'saved';
+		const read = async (ctx, bytes) => bytes.byteLength;
+		live(save);
+		live.binary(read, { maxSize: 4 });
+		env.register('inplace', { save, read });
+		const client = env.connect({ id: 'user' });
+		await expect(client.call('inplace/save')).resolves.toBe('saved');
+		await expect(client.binary('inplace/read', new Uint8Array(3))).resolves.toBe(3);
+		await expect(client.binary('inplace/read', new Uint8Array(5))).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+		const helper = async () => 'private';
+		env.register('paired', { helper, run: live(helper) });
+		await expect(client.call('paired/run')).resolves.toBe('private');
+		await expect(client.call('paired/helper')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		const wrappedHelper = async () => 'hidden';
+		const schema = { safeParse: data => ({ success: true, data }) };
+		env.register('wrapped', {
+			helper: wrappedHelper,
+			validated: live.validated(schema, live(wrappedHelper)),
+			limited: live.rateLimit({ points: 5, window: 60000 }, live(wrappedHelper))
+		});
+		await expect(client.call('wrapped/validated', {})).resolves.toBe('hidden');
+		await expect(client.call('wrapped/limited')).resolves.toBe('hidden');
+		await expect(client.call('wrapped/helper')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+	} finally { env.cleanup(); }
+});
+
+it('keeps effect, cron and RPC markers isolated when declarations wrap each other', async () => {
+	const env = createTestEnv();
+	try {
+		const seen = [];
+		const base = async (...args) => { seen.push(args.length); return 'ok'; };
+		const rpc = live(base);
+		const watchFromRpc = live.effect(['events'], rpc);
+		const rpcFromEffect = live(watchFromRpc);
+		const cronFromEffect = live.cron('* * * * *', 'cron-out', watchFromRpc);
+		const rpcFromCron = live(cronFromEffect);
+
+		expect(watchFromRpc.__isEffect).toBe(true);
+		expect(watchFromRpc.__isLive).toBeUndefined();
+		expect(watchFromRpc.__isBinary).toBeUndefined();
+		expect(watchFromRpc.__isUpload).toBeUndefined();
+
+		expect(rpcFromEffect.__isLive).toBe(true);
+		expect(rpcFromEffect.__isEffect).toBeUndefined();
+		expect(rpcFromEffect.__effectSources).toBeUndefined();
+		expect(rpcFromEffect.__effectScope).toBeUndefined();
+		expect(rpcFromEffect.__effectDebounce).toBeUndefined();
+		expect(rpcFromEffect.__effectLimits).toBeUndefined();
+
+		expect(cronFromEffect.__isCron).toBe(true);
+		expect(cronFromEffect.__isLive).toBeUndefined();
+		expect(cronFromEffect.__isEffect).toBeUndefined();
+		expect(cronFromEffect.__effectSources).toBeUndefined();
+
+		expect(rpcFromCron.__isLive).toBe(true);
+		expect(rpcFromCron.__isCron).toBeUndefined();
+		expect(rpcFromCron.__cronSchedule).toBeUndefined();
+		expect(rpcFromCron.__cronScope).toBeUndefined();
+		expect(rpcFromCron.__cronTopic).toBeUndefined();
+		expect(rpcFromCron.__cronParsed).toBeUndefined();
+
+		env.register('kinds', { watchFromRpc, rpcFromEffect, cronFromEffect, rpcFromCron });
+		const client = env.connect({ id: 'user' });
+		await expect(client.call('kinds/watchFromRpc')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(client.call('kinds/cronFromEffect')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+		await expect(client.call('kinds/rpcFromEffect')).resolves.toBe('ok');
+		await expect(client.call('kinds/rpcFromCron')).resolves.toBe('ok');
+		env.platform.publish('events', 'created', {});
+		await vi.waitFor(() => expect(seen.length).toBe(3));
+	} finally { env.cleanup(); }
+});
+
+it('keeps the sources of two effects and an RPC that share one handler', async () => {
+	const env = createTestEnv();
+	try {
+		const seen = [];
+		const log = async event => { seen.push(event); return 'called'; };
+		const orders = live.effect(['orders'], log);
+		const users = live.effect(['users'], log);
+		env.register('audit', { orders, users, run: live(log) });
+		env.platform.publish('orders', 'created', 1);
+		env.platform.publish('users', 'updated', 2);
+		await vi.waitFor(() => expect(seen).toEqual(['created', 'updated']));
+		await expect(env.connect({ id: 'user' }).call('audit/run')).resolves.toBe('called');
+	} finally { env.cleanup(); }
+});
+
+it('sends a durable store the same key for a handler with one export and separate keys when shared', async () => {
+	const env = createTestEnv();
+	try {
+		const keys = [];
+		const store = { acquire: async key => { keys.push(key); return { acquired: true, commit: async () => {}, abort: async () => {} }; } };
+		const order = () => live.idempotent({ keyFrom: () => 'k', store }, async () => 'ok');
+		const schema = { safeParse: data => ({ success: true, data }) };
+		const direct = order();
+		const shared = live.idempotent({ keyFrom: () => 'shared', store }, async () => 'ok');
+		env.register('orders', {
+			direct,
+			declared: live(order(), { timeout: 1000 }),
+			validated: live.validated(schema, order()),
+			limited: live.rateLimit({ points: 5, window: 60000 }, live.deprecate(order())),
+			nested: live(ctx => direct(ctx)),
+			sh1: shared,
+			sh2: shared
+		});
+		const client = env.connect({ id: 'user' });
+		for (const name of ['direct', 'declared', 'validated', 'limited', 'nested', 'sh1', 'sh2']) await client.call('orders/' + name);
+		expect(keys).toEqual([
+			'rpc:orders/direct:k', 'rpc:orders/declared:k', 'rpc:orders/validated:k', 'rpc:orders/limited:k', 'rpc:orders/direct:k',
+			'rpc:orders/sh1:shared', 'rpc:orders/sh2:shared'
+		]);
+	} finally { env.cleanup(); }
+});
+
+async function checkJobs(env, setPlatform, tick) {
+	const publish = vi.fn();
+	setPlatform({ publish, authorizeWireSubscribe: () => 'strict' });
+	await tick();
+	await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('feed', 'set', 'deleted', expect.anything()));
+	const client = env.connect({ id: 'user' });
+	await expect(client.call('feed/cleanup')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+	await expect(client.call('feed/runCleanupNow')).resolves.toBe('deleted');
+}
+
+it('registers a cron and an RPC separately in the test environment', async () => {
+	const env = createTestEnv();
+	try {
+		const clean = () => 'deleted';
+		const cleanup = live.cron('* * * * *', 'feed', clean);
+		const runCleanupNow = live(clean);
+		expect(cleanup).not.toBe(runCleanupNow);
+		expect(runCleanupNow.__isCron).toBeUndefined();
+		expect(cleanup.__isLive).toBeUndefined();
+		env.register('feed', { cleanup, runCleanupNow });
+		await checkJobs(env, setCronPlatform, _tickCron);
+	} finally { env.cleanup(); }
+});
+
+it('runs a shared cron and RPC through the generated registry', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'realtime-jobs-'));
+	try {
+		const server = new URL('../src/server.js', import.meta.url).href;
+		const testing = new URL('../src/testing.js', import.meta.url).href;
+		const file = join(dir, 'feed.js');
+		writeFileSync(file, `
+			import { live } from '${server}';
+			const clean = () => 'deleted';
+			export const runCleanupNow = live(clean);
+			export const cleanup = live.cron('* * * * *', 'feed', clean);
+			if (runCleanupNow.__isCron || cleanup.__isLive) throw new Error('conflicting handler kinds');
+		`);
+		// Native ESM needs file URLs for Vite's absolute Windows paths.
+		const registry = _generateRegistry(dir, 'src/live')
+			.replaceAll('svelte-realtime/server', server)
+			.replaceAll(file.replaceAll('\\', '/'), pathToFileURL(file).href);
+		const entry = registry + `\nexport * from '${server}';\nexport { createTestEnv } from '${testing}';`;
+		const runtime = await import('data:text/javascript;base64,' + Buffer.from(entry).toString('base64'));
+		const env = runtime.createTestEnv();
+		try {
+			await checkJobs(env, runtime.setCronPlatform, runtime._tickCron);
+		} finally {
+			env.cleanup();
+			runtime._clearCron();
+			runtime.setCronPlatform(null);
+		}
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});

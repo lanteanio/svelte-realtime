@@ -269,7 +269,9 @@ function _applyRoute(route) {
  */
 export function _rpcRoute(path, fn) {
 	const own = /** @type {any} */ (fn)[RPC_ROUTE];
-	if (own !== undefined) return own;
+	// A temporary replacement at the same path may have changed its options.
+	// Reapply the restored declaration without discarding in-flight counts.
+	if (own !== undefined && own.path !== path) return own;
 	let route = _routes.get(path);
 	if (route === undefined) {
 		// The same length fold as every other RPC series label.

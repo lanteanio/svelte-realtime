@@ -1,7 +1,8 @@
 // @ts-check
 import { now as runtimeNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
-import { _assertRpcWrapperTarget } from './stream-declaration.js';
+import { _wrapperPath } from './registration.js';
+import { _assertRpcWrapperTarget, ROUTE_WRAPPER } from './stream-declaration.js';
 import { _getIdentityKey, _getAuthenticatedId, _SHARED_ANONYMOUS_KEY } from './identity.js';
 import { _tenantKey } from './tenant.js';
 import { _rateLimits } from './state.js';
@@ -230,13 +231,14 @@ const _liveRateLimit = function rateLimit(config, fn) {
 	const { key: keyFn = _getIdentityKey } = config;
 	if (typeof keyFn !== 'function') throw new TypeError('[svelte-realtime] live.rateLimit: key must be a function');
 
-	const wrapper = async function rateLimitedWrapper(ctx, ...args) {
+	const bind = (/** @type {Function} */ target) => async function rateLimitedWrapper(ctx, ...args) {
 		const userKey = keyFn(ctx);
 		// Tenant-scope the bucket so a custom `key` resolver that returns a
 		// tenant-ambiguous value cannot let one tenant spend (or evade) another's
 		// limit. Null tenant -> unchanged. The default identity key is already
 		// per-user, so this is a fairness/consistency guard more than a leak fix.
-		const bucketKey = _tenantKey(ctx.tenantId, /** @type {any} */ (wrapper).__rateLimitPath + '\0' + userKey);
+		const path = _wrapperPath(ctx, rateLimitedWrapper, /** @type {any} */ (rateLimitedWrapper).__rateLimitPath);
+		const bucketKey = _tenantKey(ctx.tenantId, path + '\0' + userKey);
 		// Refund any registry pre-charge only after keyFn(ctx) succeeds (so a
 		// throwing custom key resolver keeps the pre-charge and stays bounded),
 		// and before consuming the inner bucket (so deleting an empty pre-charge
@@ -261,9 +263,11 @@ const _liveRateLimit = function rateLimit(config, fn) {
 			/** @type {any} */ (err).retryAfter = result.retryAfter;
 			throw err;
 		}
-		return fn(ctx, ...args);
+		return target(ctx, ...args);
 	};
 
+	const wrapper = bind(fn);
+	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: bind });
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isRateLimited = true;
 	/** @type {any} */ (wrapper).__rateLimitPath = '';

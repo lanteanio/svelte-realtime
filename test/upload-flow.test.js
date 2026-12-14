@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { writable } from 'svelte/store';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -52,6 +52,9 @@ function decodeFrame(buf) {
 }
 
 let env, peer;
+// The first load transforms the client and server sources. It must not count
+// against the first test's own time limit.
+beforeAll(() => Promise.all([import('../src/testing.js'), import('../src/client.js')]), 60_000);
 afterEach(() => {
 	peer?.disconnect();
 	env?.cleanup();
@@ -130,6 +133,21 @@ function counting(live, delayMs = 0, options) {
 }
 
 describe('upload receiver credits through the real client and server', () => {
+	it.each([true, false])('enforces separate caps for a shared upload handler (small first: %s)', async smallFirst => {
+		const { live, __upload } = await setup();
+		async function drain(ctx) {
+			let bytes = 0;
+			for await (const chunk of ctx.stream) bytes += chunk.byteLength;
+			return bytes;
+		}
+		const small = () => live.upload(drain, { maxSize: 1024 });
+		const big = () => live.upload(drain, { maxConcurrentPerSession: 1 });
+		env.register('files', smallFirst ? { small: small(), big: big() } : { big: big(), small: small() });
+		const bytes = new Uint8Array(4096);
+		await expect(__upload('files/big')(bytes)).resolves.toBe(4096);
+		await expect(__upload('files/small')(bytes)).rejects.toMatchObject({ code: 'PAYLOAD_TOO_LARGE' });
+	});
+
 	it('delivers 256 MiB to a 1 ms-per-chunk consumer with default options', async () => {
 		const ctx = await setup();
 		const total = 256 * 1024 * 1024;

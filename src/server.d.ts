@@ -1501,12 +1501,11 @@ export interface CreateMessageOptions {
 }
 
 /**
- * Shape accepted by `live.metrics()`. Any object matching this contract works
- * (hand-rolled, prom-client adapter, or the `createMetrics()` registry from
- * `svelte-adapter-uws-extensions/prometheus` wrapped to forward the options,
- * `buckets` included - see `docs/metrics.md`).
+ * Object-style metric factories. The extensions registry can also be passed
+ * directly to `live.metrics()` without an adapter (see `docs/metrics.md`).
  */
 export interface MetricsRegistry {
+	serialize?(): string | Promise<string>;
 	counter(opts: { name: string; help: string; labelNames?: string[] }): {
 		inc(labels?: Record<string, string | number>): void;
 	};
@@ -1526,6 +1525,16 @@ export interface MetricsRegistry {
 			(labels: Record<string, string>, value: number): void;
 		};
 	};
+}
+
+/** Positional factories returned by `createMetrics()` in the Prometheus extension. */
+interface PrometheusRegistry {
+	counter(name: string, help: string, labelNames?: string[]): ReturnType<MetricsRegistry['counter']>;
+	gauge(name: string, help: string, labelNames?: string[]): ReturnType<MetricsRegistry['gauge']>;
+	histogram(name: string, help: string, options: { labelNames?: string[]; buckets?: number[] }): ReturnType<MetricsRegistry['histogram']>;
+	serialize(): string;
+	tokenEquals(presented: unknown, expected: unknown): boolean;
+	mapTopic(topic: string): string;
 }
 
 /**
@@ -1602,7 +1611,8 @@ export function configureRpc(options: RpcAdmissionOptions | null): void;
  * Mark a function as RPC-callable over WebSocket.
  *
  * The first argument is always `ctx: LiveContext`. Additional arguments
- * come from the client call.
+ * come from the client call. Each declaration returns a separate callable
+ * so a shared handler can use different options on different routes.
  *
  * @example
  * ```js
@@ -2362,6 +2372,7 @@ export namespace live {
 	 * The server sends a one-shot `deprecation` signal on the first response to
 	 * each connection for the deprecated path; the client surfaces it as a single
 	 * dev-mode console warning (no per-call overhead, no production cost).
+	 * A plain handler stays unmarked, so `live(fn)` can serve the replacement.
 	 *
 	 * @param fn - the handler to mark (any live function)
 	 * @param options - `message` (why/what changed), `since` (version deprecated
@@ -2644,7 +2655,7 @@ export namespace live {
 	 * export const createOrder = live.idempotent(
 	 *   {
 	 *     keyFrom: (ctx, input) => `order:${ctx.user.id}:${input.clientOrderId}`,
-	 *     ttl: 24 * 3600
+	 *     ttlSeconds: 24 * 3600
 	 *   },
 	 *   live.validated(OrderSchema, async (ctx, input) => createOrder(ctx, input))
 	 * );
@@ -2671,7 +2682,9 @@ export namespace live {
 			keyFrom?(ctx: LiveContext, ...args: any[]): string | null | undefined;
 			/** Idempotency store. Defaults to a bounded in-process map. */
 			store?: IdempotencyStore;
-			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours); 0 skips cache writes. */
+			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
+			ttlSeconds?: number;
+			/** Alias in seconds. If both are set, this must equal `ttlSeconds`. */
 			ttl?: number;
 		},
 		fn: T
@@ -3692,15 +3705,12 @@ export namespace live {
 	 * ```js
 	 * import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 	 *
-	 * const metrics = createMetrics();
-	 * live.metrics({
-	 *   counter:   ({ name, help, labelNames }) => metrics.counter(name, help, labelNames),
-	 *   histogram: ({ name, help, labelNames, buckets }) => metrics.histogram(name, help, { labelNames, buckets }),
-	 *   gauge:     ({ name, help, labelNames }) => metrics.gauge(name, help, labelNames)
-	 * });
+	 * live.metrics(createMetrics(), { lifeline: true });
 	 * ```
 	 */
-	function metrics(registry: MetricsRegistry, options?: {
+	function metrics(registry: MetricsRegistry, options?: MetricsOptions): void;
+	function metrics(registry: MetricsRegistry | PrometheusRegistry, options?: MetricsOptions): void;
+	interface MetricsOptions {
 		/**
 		 * Stratify RPC execution series by client cohort (device class, network
 		 * class, region - whatever your upgrade hook stashed on the
@@ -3722,7 +3732,7 @@ export namespace live {
 		 * `realtime({ admin })` route for auth.
 		 */
 		lifeline?: boolean | { intervalMs?: number };
-	}): void;
+	}
 
 	/**
 	 * Per-subsystem performance budget with drift tracking: declare how long
@@ -6368,6 +6378,12 @@ export function __registerEffect(path: string, fn: Function): void;
  * @internal
  */
 export function __registerAggregate(path: string, fn: Function): void;
+
+/** Resolve a declared handler to the export its declaration made. @internal */
+export function _declaredExport(fn: any): any;
+
+/** Remove a single registry entry during test cleanup. @internal */
+export function _unregisterForTest(path: string, kind: 'live' | 'guard' | 'derived' | 'effect' | 'aggregate' | 'cron', previousAggregate?: unknown): void;
 
 /**
  * Install a flag's refresh watcher eagerly at registry-module load, keyed by

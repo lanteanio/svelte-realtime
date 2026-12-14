@@ -125,11 +125,19 @@ function useCronFakeClock(onTestFinished, now = Date.UTC(2026, 0, 1, 0, 0, 30, 0
 }
 
 describe('live()', () => {
-	it('returns the original function with __isLive = true', () => {
-		const fn = (ctx) => 'hello';
-		const result = live(fn);
-		expect(result).toBe(fn);
-		expect(result.__isLive).toBe(true);
+	it('marks each declaration independently and preserves the callable handler', () => {
+		const marker = Symbol('marker');
+		function greet(ctx, user) { return this.prefix + ctx.greeting + user; }
+		Object.defineProperty(greet, marker, { value: 'hello' });
+		const fast = live(greet, { timeout: 1000, perRouteConcurrent: 1 });
+		const slow = live(greet, { timeout: 60000, perRouteConcurrent: 10 });
+		expect(fast).not.toBe(slow);
+		expect(greet.__isLive).toBeUndefined();
+		expect({ ...fast }).toMatchObject({ __isLive: true, __rpcTimeout: 1000, __perRouteConcurrent: 1 });
+		expect({ ...slow }).toMatchObject({ __isLive: true, __rpcTimeout: 60000, __perRouteConcurrent: 10 });
+		expect(fast[marker]).toBe('hello');
+		expect(fast.length).toBe(greet.length);
+		expect(fast.call({ prefix: '!' }, { greeting: 'Hello ' }, 'Sam')).toBe('!Hello Sam');
 	});
 });
 

@@ -2,6 +2,10 @@
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../error-registry.js';
 import { LiveError } from './live-error.js';
 
+// Path-aware wrappers close over their own registration. A second export
+// needs its own callable even when both share one configured wrapper.
+export const ROUTE_WRAPPER = Symbol.for('svelte-realtime.route-wrapper');
+
 /** @param {unknown} merge @param {string} declaration */
 export function _assertMergeStrategy(merge, declaration) {
 	if (merge !== 'crud' && merge !== 'latest' && merge !== 'set' && merge !== 'presence' && merge !== 'cursor') {

@@ -8,7 +8,7 @@ import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
-import { _assertRegistrationRevision } from './registration.js';
+import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
 import { reportObserverFailure } from './runtime-failure.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
@@ -1972,6 +1972,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	let ctx;
 	try {
 		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId);
+		ctx[CALL_PATH] = path;
+		ctx[CALL_HANDLER] = fn;
 	} catch (err) {
 		_releaseRpc(route, conn, null);
 		_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart, ws);
@@ -2246,6 +2248,8 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 	let ctx;
 	try {
 		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), null, null, requestId);
+		ctx[CALL_PATH] = path;
+		ctx[CALL_HANDLER] = fn;
 	} catch (err) {
 		_releaseRpc(route, conn, null);
 		_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart, ws);
@@ -2537,6 +2541,8 @@ async function _runDirectCall(path, args, platform, options, execution) {
 
 	const _h = _getCtxHelpers(platform);
 	const ctx = _buildCtx(userValue, null, platform, _h, null);
+	ctx[CALL_PATH] = path;
+	ctx[CALL_HANDLER] = fn;
 	execution.ctx = ctx;
 
 	// Run global middleware chain, then guard, then execution

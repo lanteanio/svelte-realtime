@@ -25,12 +25,26 @@ describe('live.deprecate', () => {
 		expect(() => live.deprecate(() => {}, {})).not.toThrow();
 	});
 
-	it('marks the handler in place without altering its identity', () => {
-		const fn = async () => {};
-		const out = live.deprecate(fn, { since: '0.6', use: 'newThing', message: 'gone soon', removeBy: '0.7' });
-		expect(out).toBe(fn);
-		expect(/** @type {any} */ (fn).__isLive).toBe(true);
-		expect(/** @type {any} */ (fn).__deprecated).toEqual({ since: '0.6', use: 'newThing', message: 'gone soon', removeBy: '0.7' });
+	it('marks the export and keeps a deprecated stream in place', () => {
+		const out = live.deprecate(async () => {}, { since: '0.6', use: 'newThing', message: 'gone soon', removeBy: '0.7' });
+		expect(/** @type {any} */ (out).__isLive).toBe(true);
+		expect(/** @type {any} */ (out).__deprecated).toEqual({ since: '0.6', use: 'newThing', message: 'gone soon', removeBy: '0.7' });
+		const feed = live.stream('deprecate-test/feed', async () => []);
+		expect(live.deprecate(feed)).toBe(feed);
+	});
+
+	it.each([true, false])('does not warn for the replacement built from the same handler (old path first: %s)', async oldFirst => {
+		const load = async () => 'ok';
+		const old = () => __register('deprecate-shared/old', live.deprecate(load, { use: 'deprecate-shared/next' }));
+		const next = () => __register('deprecate-shared/next', live(load));
+		for (const declare of oldFirst ? [old, next] : [next, old]) declare();
+		const ws = mockWs({ id: 'u1' });
+		const platform = mockPlatform();
+		call(ws, platform, 'deprecate-shared/next', 'a');
+		call(ws, platform, 'deprecate-shared/old', 'b');
+		await flush();
+		expect(platform.sent.find((m) => m.event === 'a').data).toEqual({ id: 'a', ok: true, data: 'ok' });
+		expect(platform.sent.find((m) => m.event === 'b').data.deprecation).toEqual({ path: 'deprecate-shared/old', use: 'deprecate-shared/next' });
 	});
 
 	it('attaches a one-shot deprecation signal to the first response per connection', async () => {

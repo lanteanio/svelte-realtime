@@ -1,6 +1,9 @@
 // @ts-check
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { _makeBatch, _snapshotCollectorEntries } from './server/ctx.js';
-import { __register, __registerGuard, __registerCron, __registerDerived, __registerEffect, __registerAggregate, __registerRoomActions, handleRpc, LiveError, _clearCron, _activateDerived, close, unsubscribe } from './server.js';
+import { __register as registerLive, __registerGuard as registerGuard, __registerCron as registerCron, __registerDerived as registerDerived, __registerEffect as registerEffect, __registerAggregate as registerAggregate, handleRpc, LiveError, _unregisterForTest, _declaredExport, _activateDerived, close, unsubscribe } from './server.js';
+import { registry, guards, derivedRegistry, effectRegistry, aggregateRegistry, cronRegistry, state as serverState } from './server/state.js';
+import { _restoreCronEntry, _cronTimerActive, _ensureCronInterval } from './server/cron-engine.js';
 import { isStaleRow } from './shared/merge.js';
 import { sanitizeRowData } from './shared/safe-assign.js';
 import { _noteTopicPublish } from './server/publish-helpers.js';
@@ -20,6 +23,113 @@ const REGISTRY_SETTLED = 2;
 const MAX_TEST_TOPIC_UNITS = 256;
 const MAX_TEST_SUBSCRIPTIONS_PER_CONNECTION = 65_536;
 const MAX_TEST_PENDING_SUBSCRIBES_PER_CONNECTION = 4096;
+
+/**
+ * Registries are shared by all environments. Keep a stack of owners
+ * per slot so removing the latest one can restore a still-active predecessor.
+ * Two tests importing the same callback still own separate registrations. A
+ * registration the process made without an environment stays at the bottom.
+ * @typedef {'live' | 'guard' | 'derived' | 'effect' | 'aggregate' | 'cron'} TestKind
+ * @typedef {{ key: string, kind: TestKind, path: string, map: Map<string, any>, fn: any, modulePath?: string, install: () => void, value?: any, aggregate?: any, process?: boolean }} TestRegistration
+ */
+/** @type {Map<string, TestRegistration[]>} */
+const _activeRegistrations = new Map();
+// Hooks receive the public test platform. An async hook can still hold it
+// after cleanup and must not resume the environment by publishing.
+const _hookPlatform = new AsyncLocalStorage();
+
+/**
+ * Changing which environment owns a slot is not a development reload: calls
+ * that already run, in any environment, finish with the handler they started.
+ * @param {() => void} change
+ */
+function _withoutReload(change) {
+	const revision = serverState.registrationRevision;
+	try { change(); } finally { serverState.registrationRevision = revision; }
+}
+
+/** @param {TestRegistration} record @returns {TestRegistration[] | undefined} */
+function _currentOwners({ key, path, map }) {
+	const owners = _activeRegistrations.get(key);
+	// A registry reload or a direct registration replaced the test binding.
+	return owners && owners.at(-1)?.value === map.get(path) ? owners : undefined;
+}
+
+/**
+ * The registration already in a slot when the first environment claims it.
+ * @param {TestRegistration} record
+ * @returns {TestRegistration[]}
+ */
+function _processOwner({ key, kind, path, map }) {
+	const value = map.get(path);
+	if (value === undefined) return [];
+	const owner = { key, kind, path, map, value, process: true };
+	if (kind === 'cron') {
+		const active = _cronTimerActive();
+		return [{ ...owner, fn: value.fn, install: () => { _restoreCronEntry(path, value); if (active) _ensureCronInterval(); } }];
+	}
+	if (kind === 'live') {
+		const modulePath = value.__lazy ? value.__modulePathHint : value.__modulePath;
+		return [{ ...owner, fn: value, modulePath, install: () => registerLive(path, value, modulePath) }];
+	}
+	if (kind === 'guard') return [{ ...owner, fn: value, install: () => registerGuard(path, value) }];
+	const fn = value._declaration;
+	const add = kind === 'derived' ? registerDerived : kind === 'effect' ? registerEffect : registerAggregate;
+	return fn ? [{ ...owner, fn, install: () => add(path, fn) }] : [];
+}
+
+/** @param {TestRegistration} record @param {() => void} [install] */
+function _installRegistration(record, install = record.install) {
+	const { key, path, map } = record;
+	const owners = _currentOwners(record) ?? _processOwner(record);
+	install();
+	record.value = map.get(path);
+	_activeRegistrations.set(key, owners);
+	const index = owners.indexOf(record);
+	if (index !== -1) owners.splice(index, 1);
+	owners.push(record);
+}
+
+/**
+ * Bring back a registration of a cleaned environment. Another environment
+ * that claimed the slot in the meantime keeps answering it.
+ * @param {TestRegistration} record
+ */
+function _resumeRegistration(record) {
+	const owners = _currentOwners(record);
+	const { aggregate, kind, path } = record;
+	if (owners) owners.splice(owners[0].process ? 1 : 0, 0, record);
+	// An aggregate continues from the state it had before the cleanup.
+	else _installRegistration(record, aggregate && (() => _unregisterForTest(path, kind, aggregate)));
+}
+
+/** @param {TestRegistration} record */
+function _releaseRegistration(record) {
+	const { key, path, map, kind } = record;
+	const owners = _activeRegistrations.get(key);
+	const index = owners ? owners.indexOf(record) : -1;
+	if (!owners || index === -1) return;
+	owners.splice(index, 1);
+	const previous = owners.at(-1);
+	const installed = index === owners.length && map.get(path) === record.value;
+	// The process registration needs no stack once it answers for itself.
+	if (!owners.some(owner => !owner.process)) _activeRegistrations.delete(key);
+	if (!installed) return;
+	if (previous && previous.fn === record.fn && previous.modulePath === record.modulePath) {
+		// Both registered the same function. Its streams and timers carry on.
+		previous.value = record.value;
+		if (kind === 'aggregate') previous.aggregate = undefined;
+		return;
+	}
+	const restore = kind === 'aggregate' ? (previous?.value ?? previous?.aggregate) : undefined;
+	_unregisterForTest(path, kind, restore);
+	if (previous) {
+		if (!restore) previous.install();
+		previous.value = map.get(path);
+		if (restore) previous.aggregate = undefined;
+	}
+}
+
 /**
  * Mirror svelte-adapter-uws `isValidWireTopic(topic, true)` for server-named
  * platform subscribe / checkSubscribe / unsubscribe paths.
@@ -447,6 +557,38 @@ export function createTestEnv(options) {
 	/** @type {any[]} */
 	const allConnections = [];
 
+	/** @type {Map<string, TestRegistration>} */
+	const registrations = new Map();
+	let suspended = false;
+	/** @param {TestKind} kind @param {Map<string, any>} map @param {Function} add */
+	function track(kind, map, add) {
+		return (/** @type {string} */ path, /** @type {Function} */ fn, /** @type {string | undefined} */ modulePath = undefined) => {
+			const key = kind + ':' + path;
+			const install = () => add(path, fn, modulePath);
+			const record = registrations.get(key) || { key, kind, path, map, fn, modulePath, install };
+			_installRegistration(record, install);
+			Object.assign(record, { fn, modulePath, install, aggregate: undefined });
+			registrations.set(key, record);
+		};
+	}
+	const __register = track('live', registry, registerLive);
+	const __registerGuard = track('guard', guards, registerGuard);
+	const __registerCron = track('cron', cronRegistry, registerCron);
+	const __registerDerived = track('derived', derivedRegistry, registerDerived);
+	const __registerEffect = track('effect', effectRegistry, registerEffect);
+	const __registerAggregate = track('aggregate', aggregateRegistry, registerAggregate);
+
+	// Only an explicit test operation resumes the environment. The internal
+	// platform may still receive a publish from a call finishing after cleanup.
+	function resume() {
+		if (!suspended) return;
+		suspended = false;
+		_withoutReload(() => {
+			for (const record of registrations.values()) _resumeRegistration(record);
+		});
+		_activateDerived(platform);
+	}
+
 	/** @type {{ dropRate: number, seed: string | null } | null} Active chaos config; null disables. */
 	let chaosConfig = null;
 	/** @type {(() => number) | null} Seeded PRNG when seed is set; falls back to Math.random when null. */
@@ -499,7 +641,7 @@ export function createTestEnv(options) {
 			let decision;
 			if (subscribeBatchHook) {
 				hookName = 'subscribeBatch';
-				const result = await subscribeBatchHook.call(hooks, ws, [topic], { platform });
+				const result = await _hookPlatform.run(platform, () => subscribeBatchHook.call(hooks, ws, [topic], { platform: testPlatform }));
 				// The adapter normalizes all enumerable own entries and rejects
 				// the batch if reading any decision throws.
 				phase = 'read-result';
@@ -509,7 +651,7 @@ export function createTestEnv(options) {
 					}
 				}
 			} else {
-				decision = await subscribeHook?.call(hooks, ws, topic, { platform });
+				decision = await _hookPlatform.run(platform, () => subscribeHook?.call(hooks, ws, topic, { platform: testPlatform }));
 			}
 			return decision === false ? 'FORBIDDEN' : typeof decision === 'string' ? decision : null;
 		} catch (err) {
@@ -538,7 +680,7 @@ export function createTestEnv(options) {
 	function runUnsubscribeCleanup(ws, topic) {
 		const reportCleanupError = () => console.error('[svelte-realtime] The test environment reported an unsubscribe hook failure during subscription cleanup.');
 		try {
-			const cleanup = unsubscribeHook?.call(hooks, ws, topic, { platform });
+			const cleanup = _hookPlatform.run(platform, () => unsubscribeHook?.call(hooks, ws, topic, { platform: testPlatform }));
 			if (cleanup) Promise.resolve(cleanup).catch(reportCleanupError);
 		} catch { reportCleanupError(); }
 	}
@@ -727,7 +869,16 @@ export function createTestEnv(options) {
 		if (moduleExports === null || typeof moduleExports !== 'object') {
 			throw new TypeError('[svelte-realtime] env.register(moduleName, moduleExports) expects an object containing the module exports');
 		}
-		for (const [name, fn] of Object.entries(moduleExports)) {
+		resume();
+		const exported = new Set();
+		for (const value of Object.values(moduleExports)) {
+			for (let cur = value; typeof cur === 'function' && !exported.has(cur); cur = cur.__wrappedFn) {
+				exported.add(cur);
+			}
+		}
+		for (const [name, value] of Object.entries(moduleExports)) {
+			const declared = _declaredExport(value);
+			const fn = exported.has(declared) ? value : declared;
 			if (name === '_guard' && fn?.__isGuard) {
 				__registerGuard(moduleName, fn);
 			} else if (fn?.__isRoom) {
@@ -783,6 +934,7 @@ export function createTestEnv(options) {
 	 * @returns {TestClient}
 	 */
 	function connect(upgradeData) {
+		resume();
 		// Every socket gets its own user data, copied from what upgrade
 		// returned, as uWS and the adapter do. A test changes the connection's
 		// identity in place through `client.userData`.
@@ -869,6 +1021,7 @@ export function createTestEnv(options) {
 		 */
 		function call(path, ...args) {
 			if (!connected) return Promise.reject(new Error('Disconnected'));
+			resume();
 
 			return new Promise((resolve, reject) => {
 				const id = 'test-' + (idCounter++).toString(36);
@@ -910,6 +1063,7 @@ export function createTestEnv(options) {
 		 */
 		function subscribe(path, ...args) {
 			if (!connected) throw new Error('Disconnected');
+			resume();
 
 			/** @type {{ values: any[], events: any[], topic: string | null, error: any, hasMore: boolean, cursor: any }} */
 			const state = { values: [], events: [], topic: null, error: null, hasMore: false, cursor: null };
@@ -1046,6 +1200,7 @@ export function createTestEnv(options) {
 		 */
 		function binary(path, buffer, ...args) {
 			if (!connected) return Promise.reject(new Error('Disconnected'));
+			resume();
 
 			return new Promise((resolve, reject) => {
 				const id = 'test-' + (idCounter++).toString(36);
@@ -1127,6 +1282,7 @@ export function createTestEnv(options) {
 		}
 
 		function reconnect() {
+			resume();
 			connected = true;
 			ws._connected = true;
 			initConnectionSlots();
@@ -1142,6 +1298,7 @@ export function createTestEnv(options) {
 		 */
 		function sendRaw(data) {
 			if (!connected) throw new Error('Disconnected');
+			resume();
 			handleRpc(ws, data, platform);
 		}
 
@@ -1167,7 +1324,18 @@ export function createTestEnv(options) {
 	}
 
 	function cleanup() {
-		_clearCron();
+		if (!suspended) {
+			_withoutReload(() => {
+				for (const record of registrations.values()) {
+					_releaseRegistration(record);
+					if (record.kind === 'aggregate') record.aggregate = record.value ?? record.aggregate;
+					record.value = undefined;
+					// Scheduled jobs end here. The rest can be brought back.
+					if (record.kind === 'cron') registrations.delete(record.key);
+				}
+			});
+			suspended = registrations.size > 0;
+		}
 		for (const conn of allConnections) {
 			conn._rawListeners?.clear();
 			conn._topicListeners?.clear();
@@ -1186,7 +1354,24 @@ export function createTestEnv(options) {
 		resetCounter() { chaosDropped = 0; }
 	};
 
-	return { register, connect, tick, cleanup, platform, chaos };
+	// Give tests a stable view over the runtime platform. Even a saved view
+	// can publish after cleanup, while inspecting connections stays inert.
+	// Keep the base platform as the prototype for reactive publish wrapping.
+	const testPlatform = new Proxy(platform, {
+		getPrototypeOf: () => platform,
+		get(target, key) {
+			const value = Reflect.get(target, key);
+			if (!suspended || (key !== 'publish' && key !== 'batch' && key !== 'topic') || typeof value !== 'function' || _hookPlatform.getStore() === platform) return value;
+			// A proxy keeps the properties of a spy installed on the platform.
+			return new Proxy(value, {
+				apply(publish, _receiver, args) {
+					resume();
+					return Reflect.apply(publish, platform, args);
+				}
+			});
+		}
+	});
+	return { register, connect, tick, cleanup, platform: testPlatform, chaos };
 }
 
 /**

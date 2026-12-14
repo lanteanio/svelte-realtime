@@ -350,6 +350,17 @@ export function _cronIntrospect() {
 	return { schedulerActive: _cronInterval !== null, running: _cronRunning.size, secondResolution: _cronAt1Hz };
 }
 
+/** @param {string} path */
+export function _removeCronRegistration(path) {
+	cronRegistry.delete(path);
+	_cronLastSlots.delete(path);
+	if (!cronRegistry.size && !_lazyQueue.some(entry => entry.type === 'cron')) {
+		_stopCronScheduler();
+		_cronStopped = false;
+		_cronAt1Hz = false;
+	}
+}
+
 /**
  * @param {{ preserveSlots?: boolean }} [options]
  */

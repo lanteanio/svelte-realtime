@@ -7,7 +7,7 @@ Microtask deduplication only collapses calls within the same tick. For durable s
 import { live } from 'svelte-realtime/server';
 
 export const createOrder = live.idempotent(
-  { keyFrom: (ctx, input) => `order:${ctx.user.id}:${input.clientOrderId}`, ttl: 48 * 3600 },
+  { keyFrom: (ctx, input) => `order:${ctx.user.id}:${input.clientOrderId}`, ttlSeconds: 48 * 3600 },
   live.validated(OrderSchema, async (ctx, input) => {
     return db.orders.insert({ userId: ctx.user.id, ...input });
   })
@@ -54,14 +54,15 @@ Each RPC path and tenant gets separate slots.
 > **Choosing a key.** Use `keyFrom` for `live.idempotent` and `key` for `live.lock` (a string or a function). If you mix up the options, registration throws an error naming the right helper.
 >
 > ```
-> [svelte-realtime] live.idempotent: unknown config field 'key'. Allowed: keyFrom, store, ttl. Hint: live.lock uses 'key' but live.idempotent uses 'keyFrom' (the names diverged historically).
+> [svelte-realtime] live.idempotent: unknown config field 'key'. Allowed: keyFrom, store, ttlSeconds, ttl. Hint: live.lock uses 'key' but live.idempotent uses 'keyFrom' (the names diverged historically).
 > ```
 
 | Option | Default | Description |
 |---|---|---|
 | `keyFrom` | - | `(ctx, ...args) => string \| null \| undefined`. A `null`/`undefined` result runs the handler without the cache; the envelope key is used only when `keyFrom` is not set |
 | `store` | in-process | Any object exposing `acquire(key, ttlSec)` matching the extensions store contract |
-| `ttl` | `172800` (48h) | Non-negative integer TTL in seconds. `0` skips the cache write (concurrent waiters re-run after the first finishes) |
+| `ttlSeconds` | `172800` (48h) | Non-negative integer TTL in seconds. `0` skips the cache write (concurrent waiters re-run after the first finishes) |
+| `ttl` | - | Alias for `ttlSeconds` (in seconds). Setting both to different values throws at registration |
 
 `__rpc().with({ ... })` composes options on the same surface:
 

@@ -53,7 +53,7 @@ Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv(
 |---|---|
 | `register(moduleName, exports)` | Register a module's live functions |
 | `connect(userData)` | Create a fake connected client |
-| `cleanup()` | Clear all state (call in `afterEach`) |
+| `cleanup()` | Remove this environment's registrations and restore any it replaced, without interrupting other environments or calls in flight (call in `afterEach`) |
 | `platform` | The mock platform object |
 | `tick(ms?)` | Deprecated no-op. In Vitest, call `vi.useFakeTimers()` before setup and `vi.advanceTimersByTime(ms)` to advance the clock. |
 

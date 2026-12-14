@@ -3,8 +3,9 @@ import { now as runtimeNow, monotonicNow, setTimer, clearTimer } from '../shared
 import { assert } from '../shared/assert.js';
 import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
+import { _wrapperPath } from './registration.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE } from './rpc-admission.js';
-import { _assertRpcWrapperTarget } from './stream-declaration.js';
+import { _assertRpcWrapperTarget, ROUTE_WRAPPER } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
@@ -715,7 +716,7 @@ export function _resetLock() {
  * Either way the caller's intended one-per-key guarantee silently breaks.
  * The hint table converts a 20-min debug into a 2-second eye-scan.
  */
-const _IDEMPOTENT_CONFIG_FIELDS = ['keyFrom', 'store', 'ttl'];
+const _IDEMPOTENT_CONFIG_FIELDS = ['keyFrom', 'store', 'ttlSeconds', 'ttl'];
 const _IDEMPOTENT_CONFIG_HINTS = {
 	key: "live.lock uses 'key' but live.idempotent uses 'keyFrom' (the names diverged historically)"
 };
@@ -789,7 +790,7 @@ function _assertConfigShape(helperName, cfg, allowed, hints) {
  * For multi-instance deployments,
  * pass `store: createIdempotencyStore(redis)` from svelte-adapter-uws-extensions.
  *
- * @param {{ keyFrom?: (ctx: any, ...args: any[]) => string | null | undefined, store?: { acquire: (key: string, ttlSec: number) => Promise<any> }, ttl?: number }} config
+ * @param {{ keyFrom?: (ctx: any, ...args: any[]) => string | null | undefined, store?: { acquire: (key: string, ttlSec: number) => Promise<any> }, ttlSeconds?: number, ttl?: number }} config
  * @param {Function} fn Handler function (ctx, ...args)
  * @returns {Function}
  */
@@ -806,16 +807,23 @@ const _liveIdempotent = function idempotent(config, fn) {
 	if (cfg.store !== undefined && (cfg.store === null || typeof cfg.store.acquire !== 'function')) {
 		throw new Error('[svelte-realtime] live.idempotent: store must implement acquire(key, ttlSec)');
 	}
-	if (cfg.ttl !== undefined && (!Number.isInteger(cfg.ttl) || cfg.ttl < 0)) {
+	const { ttlSeconds, ttl } = cfg;
+	if (ttlSeconds !== undefined && (!Number.isInteger(ttlSeconds) || ttlSeconds < 0)) {
+		throw new Error('[svelte-realtime] live.idempotent: ttlSeconds must be a non-negative integer number of seconds');
+	}
+	if (ttl !== undefined && (!Number.isInteger(ttl) || ttl < 0)) {
 		throw new Error('[svelte-realtime] live.idempotent: ttl must be a non-negative integer number of seconds');
 	}
-	const ttlSec = typeof cfg.ttl === 'number' ? cfg.ttl : 172800;
+	if (ttlSeconds !== undefined && ttl !== undefined && ttlSeconds !== ttl) {
+		throw new Error('[svelte-realtime] live.idempotent: ttlSeconds and ttl must agree when both are set');
+	}
+	const ttlSec = ttlSeconds ?? ttl ?? 172800;
 	const keyFrom = cfg.keyFrom || null;
 	const customStore = cfg.store || null;
 
-	const wrapper = async function idempotentWrapper(ctx, ...args) {
+	const bind = (/** @type {Function} */ target) => async function idempotentWrapper(ctx, ...args) {
 		const userKey = keyFrom ? keyFrom(ctx, ...args) : ctx._idempotencyKey;
-		if (!userKey) return fn(ctx, ...args);
+		if (!userKey) return target(ctx, ...args);
 		// Cap key length at 256 bytes - matches isValidWireTopic and
 		// keeps the cache key from growing into a per-attacker memory
 		// pressure or a Redis/Postgres B-tree depth amplifier.
@@ -871,7 +879,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 		// keyFrom no longer has to encode the tenant. The tenant segment is first
 		// and `\0`-delimited (a validated tenant id has no `\0` or `:`), so it
 		// stays unambiguous. Null tenant -> unchanged.
-		const path = /** @type {any} */ (wrapper).__idempotencyPath;
+		const path = _wrapperPath(ctx, idempotentWrapper, /** @type {any} */ (idempotentWrapper).__idempotencyPath);
 		const key = _tenantKey(ctx.tenantId, (path ? 'rpc:' + path + ':' : 'rpc::') + scopedKey);
 		// Fingerprint the request payload so a replayed key carrying a DIFFERENT
 		// body is rejected, not silently answered with the first call's result.
@@ -892,7 +900,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 			if (slot && slot.acquired) {
 				let data;
 				try {
-					data = await fn(ctx, ...args);
+					data = await target(ctx, ...args);
 				} catch (err) {
 					// PRE-COMMIT handler failure: nothing was recorded, so release the
 					// slot and let a legitimate retry run the handler again.
@@ -942,6 +950,8 @@ const _liveIdempotent = function idempotent(config, fn) {
 		}
 	};
 
+	const wrapper = bind(fn);
+	Object.defineProperty(wrapper, ROUTE_WRAPPER, { value: bind });
 	/** @type {any} */ (wrapper).__isLive = true;
 	/** @type {any} */ (wrapper).__isIdempotent = true;
 	/** @type {any} */ (wrapper).__idempotency = { keyFrom, store: customStore, ttl: ttlSec };

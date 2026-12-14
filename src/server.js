@@ -94,7 +94,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream, ROUTE_WRAPPER } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
@@ -113,7 +113,7 @@ export function _beginHmrReload(timeoutMs) {
 	};
 }
 import { validateFunctionTimeout } from './shared/function-timeout.js';
-import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry } from './server/cron-engine.js';
+import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry, _removeCronRegistration } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
 export { setOperationalEventSink, emitOperationalEvent } from './shared/diagnostic.js';
 export { sourceGap } from './server/source-gap.js';
@@ -126,7 +126,7 @@ export { createRedisDocAdmissionStore } from './server/doc-admission.js';
 export { createRedisForgetClusterStore } from './server/forget-cluster-redis.js';
 import { createForgetJobStore } from './server/forget-jobs.js';
 export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, createForgetJobStore };
-import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute } from './server/rpc-admission.js';
+import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute, RPC_ROUTE } from './server/rpc-admission.js';
 export { configureRpc };
 import { onShutdown, _onPlatformShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
 export { onShutdown, _resetLifecycle };
@@ -1718,6 +1718,63 @@ async function _resolveGuard(modulePath) {
 	return fn;
 }
 
+// A scoped loader consumes admission under its own function identity.
+const _scopedExportOwners = new WeakMap();
+// The latest export declared from each handler.
+const _latestExport = new WeakMap();
+const _UNSHARED_HANDLER_KEYS = new Set([
+	'prototype', 'caller', 'arguments', RPC_ROUTE,
+	'__isCron', '__cronSchedule', '__cronScope', '__cronTopic', '__cronParsed',
+	'__isEffect', '__effectSources', '__effectScope', '__effectDebounce', '__effectLimits'
+]);
+
+/**
+ * Give each declaration a callable of its own. Preserve the handler's
+ * signature and metadata without running getters or inheriting a registered
+ * route's admission record. Properties the application assigned stay shared
+ * with the handler, so a counter or cache kept on it reads the same on both.
+ * @template {Function} T
+ * @param {T} fn
+ * @returns {T}
+ */
+function _handlerExport(fn) {
+	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] Expected a handler function');
+	const bind = /** @type {any} */ (fn)[ROUTE_WRAPPER];
+	const source = bind ? /** @type {any} */ (fn).__wrappedFn : fn;
+	const inner = bind && source?.[ROUTE_WRAPPER] ? _handlerExport(source) : source;
+	/** @type {any} */
+	const handler = bind ? bind(inner) : function (/** @type {any[]} */ ...args) {
+		return Reflect.apply(fn, this, args);
+	};
+	for (const key of Reflect.ownKeys(fn)) {
+		if (_UNSHARED_HANDLER_KEYS.has(key)) continue;
+		const property = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(fn, key));
+		Object.defineProperty(handler, key, property.writable && typeof key === 'string' && !key.startsWith('__')
+			? {
+				get: () => /** @type {any} */ (fn)[key],
+				set: value => { /** @type {any} */ (fn)[key] = value; },
+				enumerable: property.enumerable,
+				configurable: true
+			}
+			: property);
+	}
+	if (handler.__isScoped) _scopedExportOwners.set(handler, _scopedExportOwners.get(fn) || fn);
+	if (bind || !handler.__wrappedFn) handler.__wrappedFn = inner;
+	_latestExport.set(fn, handler);
+	return handler;
+}
+
+/**
+ * A handler declared for its side effect, `live(save)`, and then registered
+ * under its own name resolves to the export that declaration made.
+ * @param {any} fn
+ * @returns {any}
+ */
+export function _declaredExport(fn) {
+	if (typeof fn !== 'function' || fn.__isLive || fn.__isCron || fn.__isEffect) return fn;
+	return _latestExport.get(fn) ?? fn;
+}
+
 /**
  * Mark a function as RPC-callable.
  *
@@ -1732,8 +1789,11 @@ async function _resolveGuard(modulePath) {
  * @returns {T}
  */
 export function live(fn, options) {
-	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] live(fn) expects a handler function');
+	// Streams, rooms and documents hold their state under their own identity.
+	const primitive = _hasNestedStream(fn);
+	if (typeof fn !== 'function' && !primitive) throw new TypeError('[svelte-realtime] live(fn) expects a handler function');
 	validateFunctionTimeout(options?.timeout);
+	if (!primitive) fn = _handlerExport(fn);
 	_markRoute(fn, options, 'live');
 	/** @type {any} */ (fn).__isLive = true;
 	return fn;
@@ -2509,6 +2569,7 @@ live.channel = function channel(topic, options) {
 live.binary = function binary(fn, options) {
 	_assertRpcWrapperTarget('live.binary()', fn);
 	validateFunctionTimeout(options?.timeout);
+	fn = _handlerExport(fn);
 	_markRoute(fn, { timeout: options?.timeout, perRouteConcurrent: options?.perRouteConcurrent }, 'live.binary');
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__isBinary = true;
@@ -2538,6 +2599,7 @@ live.binary = function binary(fn, options) {
 live.upload = function upload(fn, options) {
 	_assertRpcWrapperTarget('live.upload()', fn);
 	validateFunctionTimeout(options?.timeout);
+	fn = _handlerExport(fn);
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__isUpload = true;
 	// reauthEvery (bytes): when >0, every N bytes received past the last
@@ -2900,7 +2962,8 @@ live.volatile = function volatileMarker(fn) {
  *   `message` (why / what changed), `since` (version it was deprecated in),
  *   `use` (the replacement path to point callers at), `removeBy` (when it will
  *   be removed). All optional and free-form strings.
- * @returns {Function} the same `fn`, marked.
+ * @returns {Function} the marked export. The handler itself stays unmarked, so a
+ *   replacement path built from the same function does not warn.
  *
  * @example
  * ```js
@@ -2932,6 +2995,7 @@ live.deprecate = function deprecateMarker(fn, options) {
 			}
 		}
 	}
+	if (!_hasNestedStream(fn)) fn = _handlerExport(fn);
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__deprecated = info;
 	return fn;
@@ -3120,6 +3184,10 @@ live.cron = function cron(schedule, topic, fn, options) {
 	} else if (typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)) {
 		throw new LiveError('INVALID_REQUEST', 'Reserved topic prefix');
 	}
+	fn = _handlerExport(fn);
+	delete /** @type {any} */ (fn).__isLive;
+	delete /** @type {any} */ (fn).__isBinary;
+	delete /** @type {any} */ (fn).__isUpload;
 	/** @type {any} */ (fn).__isCron = true;
 	/** @type {any} */ (fn).__cronSchedule = schedule;
 	/** @type {any} */ (fn).__cronScope = scope;
@@ -3152,6 +3220,7 @@ installReactiveFamilies({
 	leadingScopedLoaderChecks: _leadingScopedLoaderChecks,
 	scopedStreamFilter: _scopedStreamFilter,
 	copyLoaderGate: _copyLoaderGate,
+	handlerExport: _handlerExport,
 	hasNestedStream: _hasNestedStream,
 	nestedStreamError: _nestedStreamError
 });
@@ -3211,6 +3280,20 @@ export function __registerEffect(path, fn) {
 	const sources = /** @type {any} */ (fn).__effectSources;
 	const debounce = /** @type {any} */ (fn).__effectDebounce || 0;
 	if (!sources) return;
+	_removeEffectRegistration(path);
+	const entry = { id: path, sources, fn, debounce, timer: null, limits: /** @type {any} */ (fn).__effectLimits, _declaration: fn };
+	effectRegistry.set(path, entry);
+	for (const src of sources) {
+		let set = _effectBySource.get(src);
+		if (!set) { set = new Set(); _effectBySource.set(src, set); }
+		set.add(entry);
+		_watchedTopics.add(src);
+	}
+	_maybeLateActivate();
+}
+
+/** @param {string} path */
+function _removeEffectRegistration(path) {
 	const prev = effectRegistry.get(path);
 	if (prev) {
 		if (prev.timer) clearTimer(prev.timer);
@@ -3225,16 +3308,8 @@ export function __registerEffect(path, fn) {
 				}
 			}
 		}
+		effectRegistry.delete(path);
 	}
-	const entry = { id: path, sources, fn, debounce, timer: null, limits: /** @type {any} */ (fn).__effectLimits };
-	effectRegistry.set(path, entry);
-	for (const src of sources) {
-		let set = _effectBySource.get(src);
-		if (!set) { set = new Set(); _effectBySource.set(src, set); }
-		set.add(entry);
-		_watchedTopics.add(src);
-	}
-	_maybeLateActivate();
 }
 
 /**
@@ -3651,11 +3726,7 @@ export const combineMerge = (...buckets) => {
 // live.aggregate: registration body in src/server/reactive-families.js.
 live.aggregate = function aggregate(...args) { return _aggregateRegister(...args); };
 
-/**
- * Register an aggregate. Called by the Vite-generated registry module.
- * @param {string} path
- * @param {Function} fn
- */
+/** @param {string} path */
 function _removeAggregateRegistration(path) {
 	const prev = aggregateRegistry.get(path);
 	if (!prev) return;
@@ -3677,6 +3748,29 @@ function _removeAggregateRegistration(path) {
 	aggregateRegistry.delete(path);
 }
 
+/** @param {string} path @param {any} entry */
+function _restoreAggregateRegistration(path, entry) {
+	// A durable generation may have advanced while this entry was absent.
+	if (_recheckAggregateGenerationOnRestore(entry)) return __registerAggregate(path, entry._declaration);
+	entry.timer = null;
+	if (!entry._persistedGeneration) entry._aggregateBlocked = false;
+	aggregateRegistry.set(path, entry);
+	_aggregateByTopic.set(entry.baseTopic || entry.topic, entry);
+	let srcSet = _aggregateBySource.get(entry.source);
+	if (!srcSet) { srcSet = new Set(); _aggregateBySource.set(entry.source, srcSet); }
+	srcSet.add(entry);
+	_watchedTopics.add(entry.source);
+	if (entry.windowStates) for (const win of entry.windowStates.values()) {
+		if (win.type === 'tumbling') _scheduleNextBoundary(entry, win);
+		else if (win.type === 'sliding') _scheduleNextSlide(entry, win);
+	}
+}
+
+/**
+ * Register an aggregate. Called by the Vite-generated registry module.
+ * @param {string} path
+ * @param {Function} fn
+ */
 export function __registerAggregate(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'aggregate', path, loader: fn });
@@ -4370,7 +4464,7 @@ function _leadingScopedLoaderChecks(fn, primitive = 'live.stream()') {
 					realtimeErrorMessage(REALTIME_ERROR_IDS.SCOPED_BELOW_WRAPPER, hint)
 				);
 			}
-			leading.push({ owner: f, predicate: f.__scopedPredicate });
+			leading.push({ owner: _scopedExportOwners.get(f) || f, predicate: f.__scopedPredicate });
 		} else {
 			sawNonScoped = true;
 		}
@@ -5183,11 +5277,7 @@ live.shared = Object.freeze({
 	}
 });
 
-/**
- * Register a derived stream. Called by the Vite-generated registry module.
- * @param {string} path
- * @param {Function} fn
- */
+/** @param {string} path */
 function _removeDerivedRegistration(path) {
 	const prev = derivedRegistry.get(path);
 	if (!prev) return;
@@ -5222,8 +5312,19 @@ function _removeDerivedRegistration(path) {
 		}
 	}
 	derivedRegistry.delete(path);
+	// Another path can still own the same dynamic derived declaration.
+	if (prev.dynamic && !_dynamicDerivedByFn.has(prev.fn)) {
+		for (const held of derivedRegistry.values()) {
+			if (held.dynamic && held.fn === prev.fn) _dynamicDerivedByFn.set(prev.fn, held);
+		}
+	}
 }
 
+/**
+ * Register a derived stream. Called by the Vite-generated registry module.
+ * @param {string} path
+ * @param {Function} fn
+ */
 export function __registerDerived(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'derived', path, loader: fn });
@@ -5245,7 +5346,7 @@ export function __registerDerived(path, fn) {
 		const topicFn = /** @type {any} */ (fn).__streamTopic;
 
 		const entry = {
-			id: path, sources: null, sourceFactory, fn, topic: topicFn, snapshotEvent, replay,
+			id: path, sources: null, sourceFactory, fn, _declaration: fn, topic: topicFn, snapshotEvent, replay,
 			debounce, timeoutMs, timer: null, dynamic: true, instances: new Map()
 		};
 		derivedRegistry.set(path, entry);
@@ -5267,7 +5368,7 @@ export function __registerDerived(path, fn) {
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	const entry = { id: path, sources, fn: computeFn, topic: wireTopic, snapshotEvent, replay, debounce, timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
+	const entry = { id: path, sources, fn: computeFn, _declaration: fn, topic: wireTopic, snapshotEvent, replay, debounce, timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
 	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);
@@ -5276,6 +5377,48 @@ export function __registerDerived(path, fn) {
 		_watchedTopics.add(src);
 	}
 	_maybeLateActivate();
+}
+
+/**
+ * Remove a single test registration, including the indexes and timers
+ * maintained by the corresponding registration function.
+ * @internal
+ * @param {string} path
+ * @param {string} kind
+ * @param {any} [previousAggregate]
+ */
+export function _unregisterForTest(path, kind, previousAggregate) {
+	switch (kind) {
+		case 'cron': return _removeCronRegistration(path);
+		case 'derived': return _removeDerivedRegistration(path);
+		case 'effect': return _removeEffectRegistration(path);
+		case 'aggregate': {
+			const entry = aggregateRegistry.get(path);
+			const topic = entry?.baseTopic || entry?.topic;
+			_removeAggregateRegistration(path);
+			if (previousAggregate) _restoreAggregateRegistration(path, previousAggregate);
+			// A different path can still own the same output topic.
+			if (topic && !_aggregateByTopic.has(topic)) {
+				for (const held of aggregateRegistry.values()) {
+					if ((held.baseTopic || held.topic) === topic) _aggregateByTopic.set(topic, held);
+				}
+			}
+			return;
+		}
+		case 'guard':
+			if (guards.delete(path)) state.registrationRevision++;
+			return;
+		case 'live': {
+			const fn = registry.get(path);
+			if (!fn) return;
+			_replaceStreamProjection(path, fn, {});
+			registry.delete(path);
+			state.registrationRevision++;
+			if (_streamsWithUnsubscribe.has(fn) && !Array.from(registry.values()).includes(fn)) {
+				_streamsWithUnsubscribe.delete(fn);
+			}
+		}
+	}
 }
 
 /**
@@ -5566,21 +5709,7 @@ export function _restoreHmr(snap) {
 
 	// Restore aggregates
 	for (const [k, v] of snap.aggregates) {
-		// A durable generation may have advanced while the registration was
-		// absent. Re-register to read it before restoring snapshots or output.
-		if (_recheckAggregateGenerationOnRestore(v)) { __registerAggregate(k, v._declaration); continue; }
-		v.timer = null;
-		if (!v._persistedGeneration) v._aggregateBlocked = false;
-		aggregateRegistry.set(k, v);
-		_aggregateByTopic.set(v.baseTopic || v.topic, v);
-		let srcSet = _aggregateBySource.get(v.source);
-		if (!srcSet) { srcSet = new Set(); _aggregateBySource.set(v.source, srcSet); }
-		srcSet.add(v);
-		_watchedTopics.add(v.source);
-		if (v.windowStates) for (const win of v.windowStates.values()) {
-			if (win.type === 'tumbling') _scheduleNextBoundary(v, win);
-			else if (win.type === 'sliding') _scheduleNextSlide(v, win);
-		}
+		_restoreAggregateRegistration(k, v);
 	}
 
 	// Restore smooth topic records. Timers were cancelled in the snapshot

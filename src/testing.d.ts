@@ -159,7 +159,11 @@ export interface TestEnv {
 	tick(ms?: number): void;
 
 	/**
-	 * Clean up all state: clear registries, disconnect all clients, stop cron timers.
+	 * Clear local subscriptions and remove this environment's registrations.
+	 * Other live environments keep their handlers. Registering another module,
+	 * connecting, sending a new client request, or publishing through
+	 * `env.platform` restores the registrations, except cron jobs. Calls that
+	 * are still running finish.
 	 */
 	cleanup(): void;
 

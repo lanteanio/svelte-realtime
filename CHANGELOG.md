@@ -30,6 +30,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Added
 
+- Client `configure()` types include `upload.frameSize`, `upload.highWaterMark`, `upload.lowWaterMark` and the deprecated `upload.chunkSize` alias.
+- `live.idempotent` accepts `ttlSeconds`. The existing `ttl` alias still uses seconds; setting both to different values throws at registration.
+
 - Server declarations can opt into a shared topic with `scope: 'shared'`. Visitors and tenants then share one stream, document, world or room. Publish explicitly with `ctx.shared.publish`. Review the [routing and identity rules](docs/shared-surfaces.md) before enabling this option. The `@s/` prefix is now reserved.
 
 - `live.doc`, `live.map` and `live.array` support synchronous validation of isolated edits and atomic shared storage via `admissionStore`. `createRedisDocAdmissionStore` supplies the Redis implementation. Shared workers re-read approved snapshots on relay hints and sync. With a cluster coordinator, either validation or an explicit `maxDocumentBytes` requires atomic storage. [Migrate persisted snapshots](docs/0.6-upgrade.md#clustered-documents) before upgrading.
@@ -45,6 +48,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
 
 ### Changed
+
+- `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
+- `svelte_realtime_assertion_violations_total` carries a `severity` label (`soft` or `fatal`), matching the adapter and extensions counters. Queries on the exact label set need the new `severity` label, while sums such as `sum by (category)` keep working.
 
 - The README opens with the quick start and a working counter. Each feature has its own guide under `docs/`, which ships in the npm package.
 - The [security policy](https://github.com/lanteanio/svelte-realtime/blob/dev/SECURITY.md) explains which npm releases receive fixes and how to request a private reporting channel.
@@ -87,6 +93,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `TestEnv.tick()` is a no-op. Use your test runner's fake timers.
 
 ### Fixed
+
+- Generated stores and views provide every client method during server rendering, so `enableHistory`, `attach`, `optimistic`, `loadMore` or `subscribeAt` in a component script no longer fails with HTTP 500.
+- A `prom-client` registry wired as documented no longer fails at startup on metrics without labels.
+- Reusing a handler across `live()`, `live.binary()`, `live.upload()`, `live.cron()`, `live.effect()` and `live.deprecate()` exports keeps each export's options separate. Two exports of one rate-limited or idempotent function no longer share a rate-limit budget or cached results; stored durable idempotency keys of single-export handlers stay unchanged, while the first export of a previously shared idempotent handler now writes under its own RPC path and misses stored results once after upgrading.
+- `TestEnv.cleanup()` removes only the registrations owned by that environment and restores those it had replaced. Calls in flight and other environments are not affected.
 
 - **Correction to 0.6.0-next.92.** The notes said push routing stays within its tenant. [`live.push` and `live.notify`](docs/push.md) match the target ID as given, so user and session IDs must be globally unique or tenant-encoded.
 
