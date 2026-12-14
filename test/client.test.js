@@ -4785,6 +4785,135 @@ describe('__rpc() issues', () => {
 			expect(err.issues).toEqual([{ path: ['name'], message: 'Required' }]);
 		}
 	});
+
+	it('preserves issues array on RpcError returned inside batch()', async () => {
+		const call = __rpc('val/batched');
+		let p1, p2;
+		const batchPromise = batch(() => {
+			p1 = call({ name: '' });
+			p2 = call({ name: 'ok' });
+			return [p1, p2];
+		});
+		batchPromise.catch(() => {});
+
+		const sent = sendQueuedFn.mock.calls[0][0];
+		expect(sent.batch).toHaveLength(2);
+		simulateRpcResponse('__batch', {
+			batch: [
+				{
+					id: sent.batch[0].id,
+					ok: false,
+					code: 'VALIDATION',
+					error: 'Validation failed',
+					issues: [{ path: ['name'], message: 'Required' }]
+				},
+				{
+					id: sent.batch[1].id,
+					ok: true,
+					data: { saved: true }
+				}
+			]
+		});
+
+		await expect(p2).resolves.toEqual({ saved: true });
+		let caught;
+		try {
+			await p1;
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(RpcError);
+		expect(caught.code).toBe('VALIDATION');
+		expect(caught.issues).toEqual([{ path: ['name'], message: 'Required' }]);
+	});
+
+	it('forwards protocol metadata onto PROTOCOL_MISMATCH RpcError for single and batched calls', async () => {
+		const call = __rpc('proto/check');
+		const mismatch = {
+			code: 'PROTOCOL_MISMATCH',
+			reason: 'too-old',
+			server: { current: 4, minimum: 3 },
+			client: 2,
+			action: 'reject'
+		};
+
+		const single = call();
+		const sentSingle = sendQueuedFn.mock.calls[0][0];
+		simulateRpcResponse(sentSingle.id, {
+			ok: false,
+			code: 'PROTOCOL_MISMATCH',
+			error: 'Client protocol version is below the server minimum',
+			protocol: mismatch
+		});
+		let singleErr;
+		try {
+			await single;
+		} catch (err) {
+			singleErr = err;
+		}
+		expect(singleErr).toBeInstanceOf(RpcError);
+		expect(singleErr.code).toBe('PROTOCOL_MISMATCH');
+		expect(singleErr.protocol).toEqual(mismatch);
+		expect(Object.isFrozen(singleErr.protocol)).toBe(true);
+		expect(Object.isFrozen(singleErr.protocol.server)).toBe(true);
+
+		let b1, b2;
+		const batchPromise = batch(() => {
+			b1 = call();
+			b2 = call();
+			return [b1, b2];
+		});
+		batchPromise.catch(() => {});
+		b2.catch(() => {});
+		const sentBatch = sendQueuedFn.mock.calls[1][0];
+		simulateRpcResponse('__batch', {
+			batch: [
+				{
+					id: sentBatch.batch[0].id,
+					ok: false,
+					code: 'PROTOCOL_MISMATCH',
+					error: 'Client protocol version is below the server minimum',
+					protocol: mismatch
+				},
+				{
+					id: sentBatch.batch[1].id,
+					ok: false,
+					code: 'PROTOCOL_MISMATCH',
+					error: 'Client protocol version is below the server minimum',
+					protocol: mismatch
+				}
+			]
+		});
+		let batchErr;
+		try {
+			await b1;
+		} catch (err) {
+			batchErr = err;
+		}
+		expect(batchErr).toBeInstanceOf(RpcError);
+		expect(batchErr.code).toBe('PROTOCOL_MISMATCH');
+		expect(batchErr.protocol).toEqual(mismatch);
+
+		const pendingCall = call();
+		simulateRpcResponse('__batch', {
+			ok: false,
+			batchRejected: true,
+			code: 'PROTOCOL_MISMATCH',
+			error: 'Client protocol version is below the server minimum',
+			issues: [{ path: ['batch'], message: 'Unsupported batch version' }],
+			protocol: mismatch
+		});
+		let rejectedErr;
+		try {
+			await pendingCall;
+		} catch (err) {
+			rejectedErr = err;
+		}
+		expect(rejectedErr).toBeInstanceOf(RpcError);
+		expect(rejectedErr.code).toBe('PROTOCOL_MISMATCH');
+		expect(rejectedErr.issues).toEqual([{ path: ['batch'], message: 'Unsupported batch version' }]);
+		expect(rejectedErr.protocol).toEqual(mismatch);
+	});
 });
 
 // - Bug #4: Dynamic stream subscribe wrapper stability ---------------
@@ -5469,6 +5598,52 @@ describe('__upload()', () => {
 
 		simulateUploadResponse(handle.streamId, { ok: true, data: { url: '/u/cat.png' } });
 		await expect(handle).resolves.toEqual({ url: '/u/cat.png' });
+	});
+
+	it('preserves issues and protocol metadata on rejected upload RpcError', async () => {
+		const upload = __upload('uploads/validated');
+		const handle1 = upload(new Uint8Array([1, 2]).buffer);
+		await flushUpload();
+		simulateUploadResponse(handle1.streamId, {
+			ok: false,
+			code: 'VALIDATION',
+			error: 'Upload invalid',
+			issues: [{ path: ['file'], message: 'Too small' }]
+		});
+		let valErr;
+		try {
+			await handle1;
+		} catch (err) {
+			valErr = err;
+		}
+		expect(valErr).toBeInstanceOf(RpcError);
+		expect(valErr.code).toBe('VALIDATION');
+		expect(valErr.issues).toEqual([{ path: ['file'], message: 'Too small' }]);
+
+		const handle2 = upload(new Uint8Array([3, 4]).buffer);
+		await flushUpload();
+		const mismatch = {
+			code: 'PROTOCOL_MISMATCH',
+			reason: 'too-old',
+			server: { current: 3, minimum: 2 },
+			client: 1,
+			action: 'reject'
+		};
+		simulateUploadResponse(handle2.streamId, {
+			ok: false,
+			code: 'PROTOCOL_MISMATCH',
+			error: 'Client protocol version is below the server minimum',
+			protocol: mismatch
+		});
+		let protoErr;
+		try {
+			await handle2;
+		} catch (err) {
+			protoErr = err;
+		}
+		expect(protoErr).toBeInstanceOf(RpcError);
+		expect(protoErr.code).toBe('PROTOCOL_MISMATCH');
+		expect(protoErr.protocol).toEqual(mismatch);
 	});
 
 	it('streams a multi-chunk upload with sequential seq and isLast on the last frame', async () => {

@@ -9,5 +9,20 @@ export interface ErrorMetadata {
 	readonly retryAfter?: number;
 }
 
+/** Protocol compatibility metadata attached to strict PROTOCOL_MISMATCH errors. */
+export interface ProtocolMismatchMetadata {
+	readonly code: 'PROTOCOL_MISMATCH';
+	readonly reason: 'missing' | 'invalid' | 'too-old' | 'too-new';
+	readonly server: { readonly current: number; readonly minimum: number };
+	readonly client: number | null;
+	readonly action?: 'notify' | 'reject';
+}
+
 /** @internal */
 export function copyErrorMetadata(value: unknown): ErrorMetadata;
+
+/** @internal */
+export function copyErrorIssues(value: unknown): any[] | undefined;
+
+/** @internal */
+export function copyProtocolMismatch(value: unknown): ProtocolMismatchMetadata | undefined;

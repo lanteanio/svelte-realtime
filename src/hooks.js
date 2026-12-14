@@ -1,5 +1,5 @@
 // @ts-check
-import { copyErrorMetadata } from './shared/error-metadata.js';
+import { copyErrorIssues, copyErrorMetadata, copyProtocolMismatch } from './shared/error-metadata.js';
 import { hasErrorBrand, RPC_ERROR_BRAND, LIVE_ERROR_BRAND } from './shared/error-brand.js';
 // The shared hooks file runs in the browser too, so import the two error
 // classes directly rather than through the client and server entries.
@@ -49,7 +49,19 @@ import { LiveError } from './server/live-error.js';
 export function realtimeTransport(extras) {
 	const base = {
 		RpcError: {
-			encode: (value) => hasErrorBrand(value, RPC_ERROR_BRAND) && [value.code, value.message, /** @type {any} */ (value).issues, copyErrorMetadata(value)],
+			encode: (value) => {
+				if (!hasErrorBrand(value, RPC_ERROR_BRAND)) return false;
+				const meta = copyErrorMetadata(value);
+				let payloadMeta = meta;
+				if (value.code === 'PROTOCOL_MISMATCH') {
+					try {
+						const protoDesc = Object.getOwnPropertyDescriptor(value, 'protocol');
+						const protocol = protoDesc && 'value' in protoDesc ? copyProtocolMismatch(protoDesc.value) : undefined;
+						if (protocol) payloadMeta = { ...meta, protocol };
+					} catch { /* ignore invalid metadata */ }
+				}
+				return [value.code, value.message, copyErrorIssues(value), payloadMeta];
+			},
 			decode: ([code, message, issues, metadata]) => {
 				const err = new RpcError(code, message, metadata);
 				if (issues !== undefined) /** @type {any} */ (err).issues = issues;

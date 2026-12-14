@@ -306,9 +306,7 @@ export function ensureListener() {
 			entry.resolve(entry.stream ? data : data.data);
 			_warnDeprecation(data.deprecation);
 		} else if (data) {
-			const err = new RpcError(data.code || 'UNKNOWN', data.error || 'Unknown error', data);
-			if (data.issues) /** @type {any} */ (err).issues = data.issues;
-			entry.reject(err);
+			entry.reject(new RpcError(data.code || 'UNKNOWN', data.error || 'Unknown error', data));
 		}
 	});
 }

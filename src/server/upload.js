@@ -1,5 +1,5 @@
 // @ts-check
-import { copyErrorMetadata } from '../shared/error-metadata.js';
+import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
@@ -593,11 +593,18 @@ function _createUploadEntry(ws, perWs, streamId, platform, path) {
 			_releasePendingUploadBytes(upload);
 			upload.recordOutcome(code);
 			if (upload._diag) _uploadStreamEnded(upload, _uploadOutcomeFor(code), code);
+			const issues = copyErrorIssues(metadata);
 			if (upload.ctrl) {
-				try { upload.ctrl.abort(new LiveError(code, error, metadata)); } catch {}
+				try {
+					const abortErr = new LiveError(code, error, metadata);
+					if (issues !== undefined) /** @type {any} */ (abortErr).issues = issues;
+					upload.ctrl.abort(abortErr);
+				} catch {}
 			}
+			/** @type {any} */
 			const result = { ok: false, code, error };
 			if (metadata !== undefined) Object.assign(result, copyErrorMetadata(metadata));
+			if (issues !== undefined) result.issues = issues;
 			_respondUpload(ws, platform, streamId, result);
 			_cleanupUpload(ws, perWs, streamId, upload);
 		}
@@ -778,7 +785,7 @@ export function _handleUploadChunkFrame(ws, data, platform, options) {
 					if (upload.phase !== 'settled') {
 						const code = (err && /** @type {any} */ (err).code) || 'UNAUTHENTICATED';
 						const msg = (err && /** @type {any} */ (err).message) || 'reauth failed';
-						upload.fail(code, msg, err instanceof LiveError ? copyErrorMetadata(err) : undefined);
+						upload.fail(code, msg, err instanceof LiveError ? err : undefined);
 					}
 				} finally {
 					upload._reauthInflight = null;
@@ -1080,7 +1087,10 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			// that never called next() is a server bug.
 			if (middlewareResult && middlewareResult.ok === false && typeof middlewareResult.code === 'string') {
 				refusedByMiddleware = true;
-				throw new LiveError(middlewareResult.code, typeof middlewareResult.error === 'string' ? middlewareResult.error : middlewareResult.code, middlewareResult);
+				const err = new LiveError(middlewareResult.code, typeof middlewareResult.error === 'string' ? middlewareResult.error : middlewareResult.code, middlewareResult);
+				const issues = copyErrorIssues(middlewareResult);
+				if (issues !== undefined) /** @type {any} */ (err).issues = issues;
+				throw err;
 			}
 			if (!chainRun) throw new Error('middleware returned without calling next() and without a failure envelope');
 			await chainRun;
@@ -1107,6 +1117,8 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 				/** @type {any} */
 				const result = { ok: false, code: err.code, error: err.message };
 				if ('params' in err || 'details' in err || 'retryAfter' in err) Object.assign(result, copyErrorMetadata(err));
+				const issues = copyErrorIssues(err);
+				if (issues !== undefined) result.issues = issues;
 				_respondUpload(ws, platform, streamId, result);
 			} else {
 				if (options?.onError) {

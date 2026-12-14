@@ -40,6 +40,31 @@ describe('realtimeTransport()', () => {
 		expect(decoded.issues).toEqual(issues);
 	});
 
+	it('RpcError encode preserves frozen protocol metadata for PROTOCOL_MISMATCH', () => {
+		const transport = realtimeTransport();
+		const protocol = {
+			code: 'PROTOCOL_MISMATCH',
+			reason: 'too-old',
+			server: { current: 4, minimum: 2 },
+			client: 1,
+			action: 'reject'
+		};
+		const original = new RpcError('PROTOCOL_MISMATCH', 'Client protocol version is below the server minimum', {
+			params: { min: 2 },
+			protocol
+		});
+
+		const encoded = transport.RpcError.encode(original);
+		expect(encoded).toHaveLength(4);
+		const decoded = transport.RpcError.decode(encoded);
+		expect(decoded).toBeInstanceOf(RpcError);
+		expect(decoded.code).toBe('PROTOCOL_MISMATCH');
+		expect(decoded.params).toEqual({ min: 2 });
+		expect(decoded.protocol).toEqual(protocol);
+		expect(Object.isFrozen(decoded.protocol)).toBe(true);
+		expect(Object.isFrozen(decoded.protocol.server)).toBe(true);
+	});
+
 	it('RpcError encode returns false for non-RpcError values', () => {
 		const transport = realtimeTransport();
 		expect(transport.RpcError.encode(new Error('plain'))).toBe(false);

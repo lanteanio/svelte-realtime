@@ -13,7 +13,7 @@ import { reportObserverFailure } from './runtime-failure.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, TENANT_GUARD_REQUIRED, TENANT_GUARD_CLIENT_MESSAGE } from './subscribe-gate.js';
-import { copyErrorMetadata } from '../shared/error-metadata.js';
+import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
 import { _IS_DEV } from './env.js';
 import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from './validate.js';
 import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _topicWsCounts } from './state.js';
@@ -953,7 +953,8 @@ function _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, 
 		if (err instanceof LiveError) {
 			result = { id, ok: false, code: err.code, error: err.message };
 			if ('params' in err || 'details' in err || 'retryAfter' in err) Object.assign(result, copyErrorMetadata(err));
-			if (/** @type {any} */ (err).issues) result.issues = /** @type {any} */ (err).issues;
+			const issues = copyErrorIssues(err);
+			if (issues !== undefined) result.issues = issues;
 		} else {
 			if (options?.onError) {
 				try { options.onError(path, err, ctx); } catch {}
@@ -1406,7 +1407,11 @@ async function _rejectOversizedBatch(ws, platform, options, started) {
 		respond({ ok: false, code: 'INVALID_REQUEST', error: `Batch exceeds maximum of ${MAX_RPC_BATCH_CALLS} calls` });
 	} catch (err) {
 		if (err instanceof LiveError) {
-			respond({ ok: false, code: err.code, error: err.message, ...copyErrorMetadata(err) });
+			/** @type {any} */
+			const result = { ok: false, code: err.code, error: err.message, ...copyErrorMetadata(err) };
+			const issues = copyErrorIssues(err);
+			if (issues !== undefined) result.issues = issues;
+			respond(result);
 		} else {
 			if (options?.onError) { try { options.onError(path, err, null); } catch {} }
 			respond({ ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' });
@@ -2334,7 +2339,8 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 			/** @type {any} */
 			const result = { id, ok: false, code: err.code, error: err.message };
 			if ('params' in err || 'details' in err || 'retryAfter' in err) Object.assign(result, copyErrorMetadata(err));
-			if (/** @type {any} */ (err).issues) result.issues = /** @type {any} */ (err).issues;
+			const issues = copyErrorIssues(err);
+			if (issues !== undefined) result.issues = issues;
 			return result;
 		}
 		if (options?.onError) {
@@ -2518,8 +2524,11 @@ async function _executeBinaryRpcInner(ws, header, payload, platform, options, re
 	} catch (err) {
 		_recordRpcMetrics(path, err instanceof LiveError ? err.code : 'INTERNAL_ERROR', _metricsStart, ws);
 		if (err instanceof LiveError) {
+			/** @type {any} */
 			const result = { ok: false, code: err.code, error: err.message };
 			if ('params' in err || 'details' in err || 'retryAfter' in err) Object.assign(result, copyErrorMetadata(err));
+			const issues = copyErrorIssues(err);
+			if (issues !== undefined) result.issues = issues;
 			_respond(ws, platform, id, result, requestId, path);
 		} else {
 			if (options?.onError) {
@@ -2781,6 +2790,8 @@ async function _runDirectCall(path, args, platform, options, execution) {
 	if (_isEnvelope(_answer)) {
 		if (_answer.ok === true) return _answer.data;
 		const err = new LiveError(typeof _answer.code === 'string' ? _answer.code : 'INTERNAL_ERROR', typeof _answer.error === 'string' ? _answer.error : undefined, _answer);
+		const issues = copyErrorIssues(_answer);
+		if (issues !== undefined) /** @type {any} */ (err).issues = issues;
 		throw err;
 	}
 	return _answer;

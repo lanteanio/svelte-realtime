@@ -1,5 +1,5 @@
 // @ts-check
-import { copyErrorMetadata } from '../shared/error-metadata.js';
+import { copyErrorIssues, copyErrorMetadata, copyProtocolMismatch } from '../shared/error-metadata.js';
 import { RPC_ERROR_BRAND } from '../shared/error-brand.js';
 
 /** @param {number} ms */
@@ -24,12 +24,30 @@ export class RpcError extends Error {
 		this.code = code;
 		if (metadata !== undefined) {
 			Object.assign(this, copyErrorMetadata(metadata));
-			// Which admission limit refused an OVERLOADED call, as the server named it.
-			if (code === 'OVERLOADED' && metadata !== null && typeof metadata === 'object') {
-				const { reason, scope } = /** @type {any} */ (metadata);
-				if (_OVERLOAD_REASONS.has(reason) && _OVERLOAD_SCOPES.has(scope)) {
-					/** @type {any} */ (this).reason = reason;
-					/** @type {any} */ (this).scope = scope;
+			if (metadata !== null && typeof metadata === 'object') {
+				const issues = copyErrorIssues(metadata);
+				if (issues !== undefined) /** @type {any} */ (this).issues = issues;
+				// Which admission limit refused an OVERLOADED call, as the server named it.
+				if (code === 'OVERLOADED') {
+					try {
+						const reasonDesc = Object.getOwnPropertyDescriptor(metadata, 'reason');
+						const scopeDesc = Object.getOwnPropertyDescriptor(metadata, 'scope');
+						if (reasonDesc && 'value' in reasonDesc && scopeDesc && 'value' in scopeDesc
+							&& _OVERLOAD_REASONS.has(reasonDesc.value) && _OVERLOAD_SCOPES.has(scopeDesc.value)) {
+							/** @type {any} */ (this).reason = reasonDesc.value;
+							/** @type {any} */ (this).scope = scopeDesc.value;
+						}
+					} catch { /* ignore invalid metadata */ }
+				}
+				// Protocol compatibility details carried on a strict PROTOCOL_MISMATCH reply.
+				if (code === 'PROTOCOL_MISMATCH') {
+					try {
+						const protoDesc = Object.getOwnPropertyDescriptor(metadata, 'protocol');
+						if (protoDesc && 'value' in protoDesc && protoDesc.value !== undefined) {
+							const protocol = copyProtocolMismatch(protoDesc.value);
+							if (protocol) /** @type {any} */ (this).protocol = protocol;
+						}
+					} catch { /* ignore invalid metadata */ }
 				}
 			}
 		}

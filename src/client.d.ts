@@ -52,6 +52,14 @@ export class RpcError extends Error {
 	readonly reason?: 'concurrency_limit' | 'queue_full';
 	/** For `OVERLOADED` from RPC admission: where the limit sits; `client` is `rpc.maxPending`. */
 	readonly scope?: 'connection' | 'route' | 'global' | 'client';
+	/** For `PROTOCOL_MISMATCH`: the server's compatibility range and mismatch classification. */
+	readonly protocol?: {
+		readonly code: 'PROTOCOL_MISMATCH';
+		readonly reason: 'missing' | 'invalid' | 'too-old' | 'too-new';
+		readonly server: { readonly current: number; readonly minimum: number };
+		readonly client: number | null;
+		readonly action?: 'notify' | 'reject';
+	};
 	code: string;
 	/** Structured validation issues (present when code === 'VALIDATION'). */
 	issues?: Array<{ path: string[]; message: string }>;
