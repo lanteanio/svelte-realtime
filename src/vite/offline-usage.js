@@ -174,16 +174,73 @@ const OFFLINE_USAGE = new RegExp([
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx', '.json']);
 
 /**
+ * Validate structural CSS invariants on a candidate `<style>` body: balanced
+ * braces/parens/strings/comments, and every `{` must follow a non-empty CSS
+ * selector or at-rule prelude (never start-of-body, `{`, `}`, `;`, `(`, `,`,
+ * `:`, `?`, or `=`).
+ * @param {string} body
+ * @returns {boolean}
+ */
+function _hasValidCssStructure(body) {
+	let braceDepth = 0;
+	let parenDepth = 0;
+	let lastSig = '';
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i];
+		if (/\s/.test(ch)) continue;
+		if (ch === '/' && body[i + 1] === '*') {
+			const end = body.indexOf('*/', i + 2);
+			if (end < 0) return false;
+			i = end + 1;
+			continue;
+		}
+		if (ch === '"' || ch === '\'') {
+			let closed = false;
+			for (let j = i + 1; j < body.length; j++) {
+				if (body[j] === '\\') { j++; continue; }
+				if (body[j] === ch) { i = j; closed = true; break; }
+				if (body[j] === '\n') return false;
+			}
+			if (!closed) return false;
+			lastSig = ch;
+			continue;
+		}
+		if (ch === '{') {
+			if (!lastSig || '{};(,:=?&|'.includes(lastSig)) return false;
+			braceDepth++;
+			lastSig = ch;
+			continue;
+		}
+		if (ch === '}') {
+			if (--braceDepth < 0) return false;
+			lastSig = ch;
+			continue;
+		}
+		if (ch === '(') {
+			parenDepth++;
+			lastSig = ch;
+			continue;
+		}
+		if (ch === ')') {
+			if (--parenDepth < 0) return false;
+			lastSig = ch;
+			continue;
+		}
+		lastSig = ch;
+	}
+	return braceDepth === 0 && parenDepth === 0;
+}
+
+/**
  * Check whether a top-level `<style>` body looks like plain CSS and cannot
  * conceal HTML tags, comments, client imports, `configure`, arrow functions,
- * JS offline keys, or `.offline` inside JS expressions. Every `.offline`
- * occurrence must appear in a CSS selector context that reaches `{` before any
- * `;`, `}`, EOF, or JS operator/unmatched parenthesis.
+ * backticks, JS offline keys, or `.offline` inside JS expressions.
  * @param {string} body
  * @returns {boolean}
  */
 function _isSafeStyleBody(body) {
-	if (UNSAFE_STYLE_BODY.test(body) || body.includes(CLIENT_PACKAGE)) return false;
+	if (UNSAFE_STYLE_BODY.test(body) || body.includes(CLIENT_PACKAGE) || body.includes('`')) return false;
+	if (!_hasValidCssStructure(body)) return false;
 	const dotOffline = /\.offline(?![\w$-])/g;
 	let match;
 	while ((match = dotOffline.exec(body)) !== null) {
@@ -191,7 +248,7 @@ function _isSafeStyleBody(body) {
 		let start = match.index;
 		let bracketDepth = 0;
 		let parenBalance = 0;
-		let cssPseudoParen = false;
+		let cssPseudoParens = 0;
 		while (start > 0) {
 			const ch = body[start - 1];
 			if (ch === ']') { bracketDepth++; start--; continue; }
@@ -202,8 +259,8 @@ function _isSafeStyleBody(body) {
 				else if (ch === '(') {
 					if (parenBalance > 0) parenBalance--;
 					else {
-						if (!/:[a-z-]+\s*$/i.test(body.slice(Math.max(0, start - 24), start - 1))) return false;
-						cssPseudoParen = true;
+						if (!/(?:^|[\s,>+~(:]):(?:not|is|where|has|global)\s*$/i.test(body.slice(Math.max(0, start - 24), start - 1))) return false;
+						cssPseudoParens++;
 					}
 				} else if (ch === '=' || ch === '?' || ch === '&' || ch === '|') return false;
 			}
@@ -213,16 +270,16 @@ function _isSafeStyleBody(body) {
 		let pos = match.index + match[0].length;
 		let foundBrace = false;
 		bracketDepth = 0;
-		let openParens = cssPseudoParen ? 1 : 0;
+		let openParens = cssPseudoParens;
 		while (pos < body.length) {
 			const ch = body[pos];
 			if (ch === '[') { bracketDepth++; pos++; continue; }
 			if (ch === ']') { if (bracketDepth > 0) bracketDepth--; pos++; continue; }
 			if (bracketDepth === 0) {
-				if (ch === '{') { foundBrace = true; break; }
+				if (ch === '{') { if (openParens !== 0) return false; foundBrace = true; break; }
 				if (ch === '}' || ch === ';' || ch === '?' || ch === '=' || ch === '&' || ch === '|') return false;
 				if (ch === '(') {
-					if (!/:[a-z-]+\s*$/i.test(body.slice(Math.max(0, pos - 24), pos))) return false;
+					if (!/(?:^|[\s,>+~(:]):(?:not|is|where|has|global|nth-[a-z-]+)\s*$/i.test(body.slice(Math.max(0, pos - 24), pos))) return false;
 					openParens++;
 				} else if (ch === ')') {
 					if (openParens === 0) return false;
@@ -343,6 +400,8 @@ function _skipBraceTemplate(source, start) {
  * @param {number} start
  * @returns {number}
  */
+const BLOCK_AFTER_WORDS = new Set(['else', 'do']);
+
 function _skipSvelteBrace(source, start) {
 	let depth = 1;
 	let regexAllowed = true;
@@ -351,7 +410,10 @@ function _skipSvelteBrace(source, start) {
 	let prevHash = false;
 	let sawNewline = false;
 	let expectExprBrace = true;
+	let atStmtStart = false;
+	let lastWasStmtLabelCandidate = false;
 	let exprKeywordBrace = false;
+	let exprKeywordParenDepth = -1;
 	/** @type {boolean[]} */
 	const parenIsHead = [];
 	/** @type {boolean[]} */
@@ -386,6 +448,8 @@ function _skipSvelteBrace(source, start) {
 			if (!closed) return -1;
 			regexAllowed = false;
 			expectExprBrace = false;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -398,6 +462,8 @@ function _skipSvelteBrace(source, start) {
 			i = end;
 			regexAllowed = false;
 			expectExprBrace = false;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -420,6 +486,8 @@ function _skipSvelteBrace(source, start) {
 					while (i + 1 < source.length && /[a-z]/i.test(source[i + 1])) i++;
 					regexAllowed = false;
 					expectExprBrace = false;
+					atStmtStart = false;
+					lastWasStmtLabelCandidate = false;
 					lastWord = '';
 					prevDot = false;
 					prevHash = false;
@@ -429,6 +497,8 @@ function _skipSvelteBrace(source, start) {
 			}
 			regexAllowed = true;
 			expectExprBrace = true;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -437,10 +507,14 @@ function _skipSvelteBrace(source, start) {
 		}
 		if (ch === '{') {
 			depth++;
-			braceIsExpr.push(expectExprBrace || exprKeywordBrace);
-			exprKeywordBrace = false;
+			const keywordMatch = exprKeywordBrace && parenIsHead.length === exprKeywordParenDepth;
+			const isExpr = expectExprBrace || keywordMatch;
+			if (keywordMatch) { exprKeywordBrace = false; exprKeywordParenDepth = -1; }
+			braceIsExpr.push(isExpr);
 			regexAllowed = true;
 			expectExprBrace = false;
+			atStmtStart = !isExpr;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -452,7 +526,9 @@ function _skipSvelteBrace(source, start) {
 			const wasExpr = braceIsExpr.pop() ?? false;
 			regexAllowed = !wasExpr;
 			expectExprBrace = false;
-			exprKeywordBrace = false;
+			atStmtStart = !wasExpr;
+			lastWasStmtLabelCandidate = false;
+			if (parenIsHead.length === exprKeywordParenDepth) { exprKeywordBrace = false; exprKeywordParenDepth = -1; }
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -463,6 +539,8 @@ function _skipSvelteBrace(source, start) {
 			parenIsHead.push(!prevDot && !prevHash && STATEMENT_HEAD_WORDS.has(lastWord));
 			regexAllowed = true;
 			expectExprBrace = true;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -473,6 +551,8 @@ function _skipSvelteBrace(source, start) {
 			const isHead = parenIsHead.pop() ?? false;
 			regexAllowed = isHead;
 			expectExprBrace = false;
+			atStmtStart = isHead;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -482,6 +562,8 @@ function _skipSvelteBrace(source, start) {
 		if (ch === ']') {
 			regexAllowed = false;
 			expectExprBrace = false;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -492,6 +574,8 @@ function _skipSvelteBrace(source, start) {
 			i++;
 			if (sawNewline) regexAllowed = true;
 			expectExprBrace = false;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -499,8 +583,14 @@ function _skipSvelteBrace(source, start) {
 			continue;
 		}
 		if (ch === '!') {
-			if (source[i + 1] === '=' || sawNewline) { regexAllowed = true; expectExprBrace = true; }
-			else expectExprBrace = false;
+			if (source[i + 1] === '=' || sawNewline || regexAllowed) {
+				regexAllowed = true;
+				expectExprBrace = true;
+			} else {
+				expectExprBrace = false;
+			}
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -512,6 +602,9 @@ function _skipSvelteBrace(source, start) {
 			regexAllowed = true;
 			expectExprBrace = false;
 			exprKeywordBrace = false;
+			exprKeywordParenDepth = -1;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -522,6 +615,8 @@ function _skipSvelteBrace(source, start) {
 			while (i + 1 < source.length && /[\w.]/.test(source[i + 1])) i++;
 			regexAllowed = false;
 			expectExprBrace = false;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -533,11 +628,45 @@ function _skipSvelteBrace(source, start) {
 		if (ident) {
 			const word = ident[0];
 			i += word.length - 1;
-			if (!prevDot && (word === 'function' || word === 'class') && expectExprBrace) exprKeywordBrace = true;
+			if (!prevDot && word === 'async') {
+				regexAllowed = false;
+				lastWasStmtLabelCandidate = atStmtStart;
+				atStmtStart = false;
+				lastWord = word;
+				prevDot = false;
+				sawNewline = false;
+				continue;
+			}
+			if (!prevDot && (word === 'function' || word === 'class') && expectExprBrace) {
+				exprKeywordBrace = true;
+				exprKeywordParenDepth = parenIsHead.length;
+			}
+			if (!prevDot && word === 'await' && lastWord === 'for') {
+				regexAllowed = true;
+				expectExprBrace = false;
+				atStmtStart = false;
+				lastWasStmtLabelCandidate = false;
+				prevDot = false;
+				sawNewline = false;
+				continue;
+			}
+			lastWasStmtLabelCandidate = !prevDot && atStmtStart;
 			regexAllowed = !prevDot && REGEX_AFTER_WORDS.has(word);
-			expectExprBrace = regexAllowed;
+			expectExprBrace = regexAllowed && !BLOCK_AFTER_WORDS.has(word);
+			atStmtStart = !prevDot && BLOCK_AFTER_WORDS.has(word);
 			lastWord = word;
 			prevDot = false;
+			sawNewline = false;
+			continue;
+		}
+		if (ch === ':') {
+			regexAllowed = true;
+			expectExprBrace = !lastWasStmtLabelCandidate;
+			atStmtStart = lastWasStmtLabelCandidate;
+			lastWasStmtLabelCandidate = false;
+			lastWord = '';
+			prevDot = false;
+			prevHash = false;
 			sawNewline = false;
 			continue;
 		}
@@ -546,6 +675,8 @@ function _skipSvelteBrace(source, start) {
 			prevHash = false;
 			regexAllowed = true;
 			expectExprBrace = false;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			sawNewline = false;
 			continue;
@@ -555,13 +686,21 @@ function _skipSvelteBrace(source, start) {
 			prevDot = false;
 			regexAllowed = true;
 			expectExprBrace = true;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			sawNewline = false;
 			continue;
 		}
-		if (ch === ';') exprKeywordBrace = false;
+		if (ch === ';') {
+			if (parenIsHead.length === exprKeywordParenDepth) { exprKeywordBrace = false; exprKeywordParenDepth = -1; }
+			atStmtStart = true;
+		} else {
+			atStmtStart = false;
+		}
 		regexAllowed = true;
 		expectExprBrace = ch !== ';';
+		lastWasStmtLabelCandidate = false;
 		lastWord = '';
 		prevDot = false;
 		prevHash = false;
@@ -632,27 +771,105 @@ function _skipSvxFrontmatter(source) {
  * @param {number} start
  * @returns {number}
  */
+/**
+ * Linearly strip leading CommonMark blockquote markers (`[ ]{0,3}>[ \t]?`)
+ * from `line`, returning the blockquote nesting depth and remaining text.
+ * @param {string} line
+ * @param {number} [maxQuotes]
+ * @returns {{ quotes: number, rest: string }}
+ */
+function _stripBlockquotes(line, maxQuotes = Infinity) {
+	let pos = 0;
+	let quotes = 0;
+	while (quotes < maxQuotes) {
+		let spaces = 0;
+		while (spaces < 3 && line[pos + spaces] === ' ') spaces++;
+		if (line[pos + spaces] !== '>') break;
+		pos += spaces + 1;
+		if (line[pos] === ' ' || line[pos] === '\t') pos++;
+		quotes++;
+	}
+	return { quotes, rest: line.slice(pos) };
+}
+
+/**
+ * Check whether `text` starts with at least 4 columns of indentation (tab or spaces).
+ * @param {string} text
+ * @returns {boolean}
+ */
+function _isIndentedFourCols(text) {
+	let col = 0;
+	for (let i = 0; i < text.length; i++) {
+		if (text[i] === ' ') col++;
+		else if (text[i] === '\t') col += 4 - (col % 4);
+		else break;
+		if (col >= 4) return true;
+	}
+	return false;
+}
+
+/**
+ * Skip a closed markdown fenced code block (``` or ~~~, including inside `>`
+ * blockquotes or list items) in `.svx` starting at line start in linear time.
+ * Returns -1 if not a closed fence.
+ * @param {string} source
+ * @param {number} start
+ * @returns {number}
+ */
 function _skipSvxFence(source, start) {
 	const lineEnd = source.indexOf('\n', start);
-	const firstLine = lineEnd < 0 ? source.slice(start) : source.slice(start, lineEnd);
-	const open = /^((?:[ ]{0,3}>[ \t]?)*)(?:[ ]{0,3}(?:[-+*]|\d+[.)])(?:[ \t]+(?:[-+*]|\d+[.)]))*[ \t]+|[ ]{0,3})(`{3,}|~{3,})(.*)$/.exec(firstLine);
-	if (!open) return -1;
-	const quoteDepth = (open[1].match(/>/g) ?? []).length;
-	const marker = open[2];
-	const ch = marker[0];
-	if (ch === '`' && open[3].includes('`')) return -1;
 	if (lineEnd < 0) return -1;
-	const quotePrefix = quoteDepth ? `(?:[ ]{0,3}>[ \\t]?){${quoteDepth}}` : '';
-	const quoteLineRe = quoteDepth ? new RegExp(`^${quotePrefix}`) : null;
-	const closeRe = new RegExp(`^${quotePrefix}[ \\t]*${ch}{${marker.length},}[ \\t]*\\r?$`);
-	let pos = lineEnd + 1;
-	while (pos < source.length) {
-		const nextEnd = source.indexOf('\n', pos);
-		const line = nextEnd < 0 ? source.slice(pos) : source.slice(pos, nextEnd);
-		if (quoteLineRe && !quoteLineRe.test(line)) return -1;
-		if (closeRe.test(line)) return nextEnd < 0 ? source.length : nextEnd + 1;
+	const firstLine = source.slice(start, lineEnd);
+	const { quotes: quoteDepth, rest } = _stripBlockquotes(firstLine);
+	let pos = 0;
+	let inList = false;
+	// Linearly consume optional nested list item markers (`- `, `* `, `+ `, `1. `).
+	for (;;) {
+		let spaces = 0;
+		while (spaces < 3 && rest[pos + spaces] === ' ') spaces++;
+		let p = pos + spaces;
+		if (rest[p] === '-' || rest[p] === '+' || rest[p] === '*') {
+			p++;
+		} else {
+			const digitStart = p;
+			while (p < rest.length && rest[p] >= '0' && rest[p] <= '9') p++;
+			if (p === digitStart || (rest[p] !== '.' && rest[p] !== ')')) break;
+			p++;
+		}
+		if (rest[p] !== ' ' && rest[p] !== '\t') break;
+		while (rest[p] === ' ' || rest[p] === '\t') p++;
+		pos = p;
+		inList = true;
+	}
+	let indent = 0;
+	while (indent < 3 && rest[pos + indent] === ' ') indent++;
+	pos += indent;
+	const ch = rest[pos];
+	if (ch !== '`' && ch !== '~') return -1;
+	let len = 0;
+	while (rest[pos + len] === ch) len++;
+	if (len < 3) return -1;
+	if (ch === '`' && rest.slice(pos + len).includes('`')) return -1;
+	let cursor = lineEnd + 1;
+	while (cursor < source.length) {
+		const nextEnd = source.indexOf('\n', cursor);
+		const line = nextEnd < 0 ? source.slice(cursor) : source.slice(cursor, nextEnd);
+		const stripped = _stripBlockquotes(line, quoteDepth);
+		if (stripped.quotes < quoteDepth) return -1;
+		const body = stripped.rest;
+		let closePos = 0;
+		if (inList) {
+			while (body[closePos] === ' ' || body[closePos] === '\t') closePos++;
+		} else {
+			while (closePos < 3 && body[closePos] === ' ') closePos++;
+		}
+		let closeLen = 0;
+		while (body[closePos + closeLen] === ch) closeLen++;
+		if (closeLen >= len && /^[ \t]*\r?$/.test(body.slice(closePos + closeLen))) {
+			return nextEnd < 0 ? source.length : nextEnd + 1;
+		}
 		if (nextEnd < 0) return -1;
-		pos = nextEnd + 1;
+		cursor = nextEnd + 1;
 	}
 	return -1;
 }
@@ -718,6 +935,8 @@ function _scanComponentSource(source, isSvx) {
 	let markupStart = 0;
 	let tagDepth = 0;
 	let blockDepth = 0;
+	let svxAfterBlank = true;
+	let svxInIndented = false;
 	/** @type {string | null} */
 	let rcdataTag = null;
 	let i = 0;
@@ -747,15 +966,26 @@ function _scanComponentSource(source, isSvx) {
 			continue;
 		}
 		if (isSvx && (i === 0 || source[i - 1] === '\n')) {
-			const fenceEnd = _skipSvxFence(source, i);
-			if (fenceEnd > i) { i = fenceEnd; continue; }
-			// Skip CommonMark 4-space / tab indented code blocks after a blank line.
-			const precededByBlank = i === 0 || (i >= 2 && source[i - 2] === '\n') || (i >= 3 && source[i - 2] === '\r' && source[i - 3] === '\n');
-			if (precededByBlank && (source[i] === '\t' || source.startsWith('    ', i))) {
-				const nl = source.indexOf('\n', i);
+			const nl = source.indexOf('\n', i);
+			const line = nl < 0 ? source.slice(i) : source.slice(i, nl);
+			const { rest: lineRest } = _stripBlockquotes(line);
+			const isBlank = /^[ \t]*\r?$/.test(lineRest);
+			if (isBlank) {
+				svxAfterBlank = true;
 				i = nl < 0 ? source.length : nl + 1;
 				continue;
 			}
+			const isIndented = _isIndentedFourCols(lineRest);
+			if ((svxAfterBlank || svxInIndented) && isIndented) {
+				svxInIndented = true;
+				svxAfterBlank = false;
+				i = nl < 0 ? source.length : nl + 1;
+				continue;
+			}
+			svxInIndented = false;
+			svxAfterBlank = false;
+			const fenceEnd = _skipSvxFence(source, i);
+			if (fenceEnd > i) { i = fenceEnd; continue; }
 		}
 		if (isSvx && source[i] === '\\' && source[i + 1] === '`') {
 			i += 2;
@@ -802,26 +1032,30 @@ function _scanComponentSource(source, isSvx) {
 				const tagEnd = _skipOpeningTag(source, i);
 				if (tagEnd < 0) { i++; continue; }
 				const selfClosing = source[tagEnd - 1] === '/';
-				if (!selfClosing && rawTag === 'script') {
+				if (rawTag === 'script') {
 					const lineStart = source.lastIndexOf('\n', i - 1) + 1;
 					const validLinePrefix = !isSvx || /^[ ]{0,3}$/.test(source.slice(lineStart, i));
-					const close = validLinePrefix ? _findClosingTag(source, 'script', tagEnd + 1) : null;
 					if (tagDepth === 0 && blockDepth === 0 && validLinePrefix) {
-						if (/(?:^|[\s/])src(?:\s*=|[\s/>])/i.test(source.slice(i + 7, tagEnd))) {
+						if (/(?:^|[\s/])src(?:\s*=|[\s/>])/i.test(source.slice(i + 7, tagEnd + 1))) {
 							return { code: source, scripts: [], markup: source, unsafe: true };
 						}
-						markupParts.push(source.slice(markupStart, tagEnd + 1));
-						if (!close) {
-							scripts.push(source.slice(tagEnd + 1));
-							markupStart = source.length;
-							break;
+						if (!selfClosing) {
+							const close = _findClosingTag(source, 'script', tagEnd + 1);
+							markupParts.push(source.slice(markupStart, tagEnd + 1));
+							if (!close) {
+								scripts.push(source.slice(tagEnd + 1));
+								markupStart = source.length;
+								break;
+							}
+							scripts.push(source.slice(tagEnd + 1, close.start));
+							i = close.end;
+							markupStart = close.start;
+							continue;
 						}
-						scripts.push(source.slice(tagEnd + 1, close.start));
-						i = close.end;
-						markupStart = close.start;
-						continue;
+					} else if (!selfClosing && validLinePrefix) {
+						const close = _findClosingTag(source, 'script', tagEnd + 1);
+						if (close) { i = close.end; continue; }
 					}
-					if (close) { i = close.end; continue; }
 				}
 				if (!selfClosing && rawTag === 'style') {
 					const lineStart = source.lastIndexOf('\n', i - 1) + 1;
