@@ -71,8 +71,17 @@
     "./sim": {
       "types": "./src/sim.d.ts",
       "default": "./src/sim.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
+  "sideEffects": [
+    "./src/cli.js",
+    "./src/devtools.js",
+    "./src/server.js",
+    "./src/server/*.js",
+    "./src/shared/runtime.js",
+    "./src/client/misc.js"
+  ],
   "files": [
     "src",
     "docs",

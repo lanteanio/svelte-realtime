@@ -45,12 +45,19 @@ export const clientState = {
 /** @type {import('svelte/store').Readable<undefined>} */
 export const empty = /* @__PURE__ */ _withCurrent(/* @__PURE__ */ readable(undefined), () => undefined);
 
-const _textEncoder = new TextEncoder();
+const _textEncoder = /* @__PURE__ */ new TextEncoder();
 
-/** Dev-mode flag. True when not running under a Vite production build
- * (and true under vitest, where `import.meta.env.PROD` is undefined).
- * Gates dev-only warnings and devtools instrumentation. */
-const _IS_DEV = typeof import.meta === 'undefined' || !import.meta.env || !import.meta.env.PROD;
+/** Dev-mode flag. Statically folds to `false` under Vite/Rolldown production
+ * builds (`import.meta.env.PROD === true`) and evaluates to `false` under
+ * Rollup/esbuild `NODE_ENV=production` builds (and statically folds when
+ * `import.meta.env.PROD` is also defined), while staying `true` in Vite dev
+ * browsers and Vitest (unless a test sets `NODE_ENV=production`). Gates
+ * dev-only warnings and instrumentation. */
+const _IS_DEV = !(typeof import.meta !== 'undefined' && import.meta.env?.PROD) && (
+	typeof process !== 'undefined' && process.env
+		? process.env.NODE_ENV !== 'production'
+		: (typeof import.meta !== 'undefined' && import.meta.env?.DEV === true)
+);
 
 // - Bounded-by-default capacity caps (client side) -------------------------
 // Existing caps not re-declared (already enforced at their sites):
@@ -116,7 +123,7 @@ export { RpcError };
  * paths raise these codes unmarked.
  * @type {WeakSet<object>}
  */
-const _connectionLossErrors = new WeakSet();
+const _connectionLossErrors = /* @__PURE__ */ new WeakSet();
 
 /**
  * @param {string} code
@@ -142,7 +149,7 @@ export function _isConnectionLoss(err) {
 // response-routing bookkeeping, not a session token or any value that crosses a
 // trust boundary. Not security-relevant; routing it through the runtime RNG also
 // lets a seeded harness reproduce request ids exactly.
-const _idPrefix = randomFloat().toString(36).slice(2, 6);
+const _idPrefix = /* @__PURE__ */ (() => randomFloat().toString(36).slice(2, 6))();
 let idCounter = 0;
 
 /** Generate a unique correlation ID, wrapping the counter before exceeding safe integer range */
@@ -152,7 +159,7 @@ function _nextId() {
 }
 
 /** @type {Map<string, Promise<any>>} */
-const _dedupMap = new Map();
+const _dedupMap = /* @__PURE__ */ new Map();
 
 /**
  * Per-path "have we warned about microtask dedup coalescing this path
@@ -161,11 +168,11 @@ const _dedupMap = new Map();
  * ...rpc()])` and expecting N parallel wire requests gets a one-line
  * pointer to `rpc.fresh(...)`. Silent thereafter so a button-mash
  * double-click on the same path doesn't spam the console. Stripped
- * in production via the `_isDev()` gate at the call site.
+ * in production via the `_IS_DEV` gate at the call site.
  *
  * @type {Set<string>}
  */
-const _dedupCoalesceWarned = new Set();
+const _dedupCoalesceWarned = /* @__PURE__ */ new Set();
 
 // - Dev-mode publish-rate hint (client half) -------------------------------
 // Mirrors the server-side sampler in `svelte-realtime/server.js`, but the
@@ -188,23 +195,10 @@ const _PUBLISH_RATE_HINT_WINDOW_MS = 1000;
 const _PUBLISH_RATE_HINT_DEDUP_MAX = 1_000_000;
 
 /** @type {Map<string, { start: number, count: number }>} Per-topic fixed-window frame counter. */
-const _publishRateWindows = new Map();
+const _publishRateWindows = /* @__PURE__ */ new Map();
 
 /** @type {Set<string>} One-shot warned topics. FIFO-evicted at the dedup cap. */
-const _publishRateHintWarned = new Set();
-
-/**
- * Dev-mode check, mirrored from the `process.env.NODE_ENV` pattern
- * used elsewhere in this file. Cached once at first call so the hot
- * path is a single property read, not a chained typeof + env lookup.
- * @returns {boolean}
- */
-let _devGateCached = /** @type {boolean | null} */ (null);
-function _isDev() {
-	if (_devGateCached !== null) return _devGateCached;
-	_devGateCached = (typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production');
-	return _devGateCached;
-}
+const _publishRateHintWarned = /* @__PURE__ */ new Set();
 
 /**
  * Reset the dedup-coalesce warned set. Tests only.
@@ -212,7 +206,6 @@ function _isDev() {
  */
 export function _resetDedupCoalesceWarned() {
 	_dedupCoalesceWarned.clear();
-	_devGateCached = null;
 }
 
 /**
@@ -244,7 +237,7 @@ class PendingRequests extends Map {
 }
 
 /** @type {PendingRequests} */
-const pending = new PendingRequests();
+const pending = /* @__PURE__ */ new PendingRequests();
 
 /** The default `rpc.maxPending`: calls one connection may have awaiting a response. */
 export const DEFAULT_MAX_PENDING_CALLS = 256;
@@ -266,7 +259,7 @@ export function _clientOverloaded() {
  * when the socket disconnects or terminally closes.
  * @type {Map<number, any>}
  */
-export const pendingUploads = new Map();
+export const pendingUploads = /* @__PURE__ */ new Map();
 
 /**
  * Offline send queue. Cross-module: misc.js owns it (configure / _drainOfflineQueue
@@ -276,4 +269,4 @@ export const pendingUploads = new Map();
  */
 export const _offlineQueue = [];
 
-export { _textEncoder, _IS_DEV, _getBinaryFrame, _useRAF, _nextId, _dedupMap, _dedupCoalesceWarned, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX, _publishRateWindows, _publishRateHintWarned, _isDev, pending };
+export { _textEncoder, _IS_DEV, _getBinaryFrame, _useRAF, _nextId, _dedupMap, _dedupCoalesceWarned, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX, _publishRateWindows, _publishRateHintWarned, pending };

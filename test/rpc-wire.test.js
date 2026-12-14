@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { build } from 'vite';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,9 +16,12 @@ it('delivers JSON snapshots through the installed adapter and rejects invalid ar
 	let server, conn;
 	try {
 		await writeFile(entry, 'export { __rpc, __binaryRpc, batch } from ' + rpcPath + '; export { clientState, pending, _offlineQueue, RpcError } from ' + statePath + '; export { connect, ready } from ' + adapterPath + ';');
-		await build({ configFile: false, logLevel: 'error', define: { 'process.env.NODE_ENV': '"production"' },
+		await build({ configFile: false, logLevel: 'error', define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env.PROD': 'true' },
 			build: { lib: { entry, formats: ['es'], fileName: () => 'client.mjs' }, outDir: scratch, emptyOutDir: false, minify: true }
 		});
+		const bundled = await readFile(join(scratch, 'client.mjs'), 'utf8');
+		expect(bundled).not.toContain('svti.me/rpc');
+		expect(bundled).not.toContain('svti.me/dedup');
 		const frames = [];
 		const decoder = new TextDecoder();
 		server = await createTestServer({ handler: {

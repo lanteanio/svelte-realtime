@@ -11,7 +11,7 @@ import { now, setTimer, clearTimer } from '../client-runtime.js';
  * normalized to lowercase at the top of each redaction walk, so a mixed-case
  * entry like `'paymentMethod'` matches.
  */
-const _DEFAULT_REDACT_KEYS = new Set([
+const _DEFAULT_REDACT_KEYS = /* @__PURE__ */ new Set([
 	'password', 'token', 'apikey', 'api_key', 'secret', 'authorization',
 	'cookie', 'sessionid', 'session_id', 'csrf', 'csrftoken', 'csrf_token'
 ]);
@@ -20,7 +20,7 @@ const _MAX_STREAM_EVENTS = 20;
 
 const _DEVTOOLS_VOLATILE_MAX = 100;
 let _unsafeCapturePayloads = false;
-let _clearedEvents = new Map();
+let _clearedEvents = /* @__PURE__ */ new Map();
 let _clearExpiry = null;
 let _clearDeadline = 0;
 

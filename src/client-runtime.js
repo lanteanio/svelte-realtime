@@ -45,13 +45,13 @@ function _uuidFallback(rngFloat) {
 // `current === defaultEnv` for the whole page lifetime (no override ever
 // installs), so V8 sees a monomorphic shape and inlines the helpers to the
 // native primitives - zero measurable overhead on the hot path.
-const defaultEnv = Object.freeze({
-	clock: Object.freeze({
+const defaultEnv = /* @__PURE__ */ Object.freeze({
+	clock: /* @__PURE__ */ Object.freeze({
 		now: () => Date.now(),                                                  // wall, direct read
 		monotonic: _hasPerf ? () => _processStartEpoch + globalThis.performance.now() : () => Date.now(), // strictly-forward duration math
 		wallEpoch: () => Date.now()                                             // exact wall clock; identity baseline
 	}),
-	rng: Object.freeze({
+	rng: /* @__PURE__ */ Object.freeze({
 		float: () => Math.random(),
 		u32: () => (Math.random() * 0x100000000) >>> 0,
 		uuid: (_webcrypto && typeof _webcrypto.randomUUID === 'function')
@@ -61,7 +61,7 @@ const defaultEnv = Object.freeze({
 			? (n) => _webcrypto.getRandomValues(new Uint8Array(n))
 			: (n) => { const a = new Uint8Array(n); for (let i = 0; i < n; i++) a[i] = (Math.random() * 256) | 0; return a; }
 	}),
-	timers: Object.freeze({
+	timers: /* @__PURE__ */ Object.freeze({
 		set: (cb, ms, ...a) => setTimeout(cb, ms, ...a),
 		setInterval: (cb, ms, ...a) => setInterval(cb, ms, ...a),
 		// No setImmediate in the browser: a zero-delay macrotask is the closest.

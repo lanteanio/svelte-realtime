@@ -53,6 +53,7 @@ function exists(rel) {
 function isPublished(target) {
 	if (!Array.isArray(pkg.files) || filesHasGlob) return true;
 	const norm = target.replace(/^\.\//, '');
+	if (norm === 'package.json') return true;
 	return pkg.files.some((entry) => {
 		const e = entry.replace(/^\.\//, '').replace(/\/$/, '');
 		return norm === e || norm.startsWith(e + '/');

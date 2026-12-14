@@ -14,7 +14,7 @@ import { randomUuid, now } from '../client-runtime.js';
 import { _offlineQueue, RpcError, _IS_DEV, clientState } from './internal-state.js';
 import { resolveOfflineStore, _isDurableStore, _offlineStoreHealth, _markOfflineRowsErased, _offlineExpiry, DEFAULT_RETENTION_MS } from './offline-store.js';
 
-let _erasures = new WeakMap();
+let _erasures = /* @__PURE__ */ new WeakMap();
 
 /** A queue scope owns its counters and storage for its entire lifetime. */
 function _newScope(store = null, persistKey = 'default', persist = undefined) {
@@ -29,14 +29,14 @@ function _newScope(store = null, persistKey = 'default', persist = undefined) {
 }
 let _scope = /* @__PURE__ */ _newScope();
 /** Entry ownership stays private when a replay callback receives an entry copy. */
-const _entryScopes = new WeakMap();
+const _entryScopes = /* @__PURE__ */ new WeakMap();
 // Stored work from a closed session waits for a later page load.
-const _heldAfterClose = new WeakSet();
+const _heldAfterClose = /* @__PURE__ */ new WeakSet();
 export const _isHeldAfterClose = (entry) => _heldAfterClose.has(entry);
 // Only drains still awaiting work retain a retired scope. Its last response
 // can finish against a newer lifetime of the same namespace without replacing
 // that lifetime's checkpoint. Entries leave this set when their drain ends.
-const _retiredScopes = new Set();
+const _retiredScopes = /* @__PURE__ */ new Set();
 export function _startOfflineDrain(scope) { scope.draining = true; }
 /** Capture ownership only when calls leave the current queue for replay. */
 export function _ownOfflineReplay(scope, entries) {
@@ -48,7 +48,7 @@ export function _finishOfflineDrain(scope) { scope.draining = false; scope.entri
 export function _offlineScope() { return _scope; }
 
 /** Pending writes by store and key; unrelated entries persist independently. */
-let _writes = new WeakMap();
+let _writes = /* @__PURE__ */ new WeakMap();
 
 /**
  * A readable value for the consumer stores, set only by the queue logic. Not

@@ -1,7 +1,7 @@
 // @ts-check
 import { now, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { formatTimeout } from './rpc-error.js';
-import { clientState, RpcError, _textEncoder, _isDev, pendingUploads } from './internal-state.js';
+import { clientState, RpcError, _textEncoder, _IS_DEV, pendingUploads } from './internal-state.js';
 import { _conn, ensureDisconnectListener } from './connection.js';
 
 // - Streaming uploads (live.upload) -----------------------------------------
@@ -103,7 +103,7 @@ function _computeUploadFrameSize() {
 		userFrameSize = cfg.frameSize;
 	} else if (cfg && typeof cfg.chunkSize === 'number' && cfg.chunkSize > 0) {
 		userFrameSize = cfg.chunkSize;
-		if (_isDev() && !_uploadChunkSizeDeprecatedWarned) {
+		if (_IS_DEV && !_uploadChunkSizeDeprecatedWarned) {
 			_uploadChunkSizeDeprecatedWarned = true;
 			console.warn(
 				"[svelte-realtime] configure({ upload: { chunkSize } }) is deprecated -- " +
@@ -118,7 +118,7 @@ function _computeUploadFrameSize() {
 
 	if (userFrameSize !== undefined) {
 		if (userFrameSize > discoveredCap) {
-			if (_isDev() && !_uploadFrameSizeClampWarned) {
+			if (_IS_DEV && !_uploadFrameSizeClampWarned) {
 				_uploadFrameSizeClampWarned = true;
 				console.warn(
 					"[svelte-realtime] configure({ upload: { frameSize: " + userFrameSize + " } }) " +

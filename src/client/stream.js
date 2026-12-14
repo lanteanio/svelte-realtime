@@ -944,7 +944,7 @@ function _createMappedStore(source, fn) {
 	const project = (v) => {
 		if (v == null) return [];
 		if (Array.isArray(v)) return v.map(fn);
-		if (typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production') {
+		if (_IS_DEV) {
 			const tname = typeof v === 'object' ? (v.constructor?.name || 'object') : typeof v;
 			console.warn(
 				`[svelte-realtime] .map() expects an array source; got ${tname}.\n  See: https://svti.me/merge`
@@ -4737,7 +4737,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// unwrap, an object instead of an array, etc.), the failure surfaces
 			// downstream as a confusing TypeError. Warn early with the stream
 			// path and merge name so the fix is obvious. Stripped in production.
-			if (typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production') {
+			if (_IS_DEV) {
 				if (initialData != null && merge !== 'set' && !Array.isArray(initialData)) {
 					console.warn(
 						`[svelte-realtime] hydrate('${path}') merge='${merge}' expects an array, got ` +

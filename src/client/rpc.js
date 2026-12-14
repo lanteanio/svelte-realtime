@@ -4,7 +4,7 @@ import { now, microtask, setTimer, clearTimer } from '../client-runtime.js';
 import { __devtools, _devtoolsStart, _devtoolsEnd, _devtoolsVolatileSent } from './devtools-instrument.js';
 import { _conn, ensureListener, ensureDisconnectListener, _getTimeout, _connectionClosedError } from './connection.js';
 import { formatTimeout } from './rpc-error.js';
-import { clientState, RpcError, _connectionLost, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _isDev, _IS_DEV, _textEncoder, _getBinaryFrame, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
+import { clientState, RpcError, _connectionLost, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _IS_DEV, _textEncoder, _getBinaryFrame, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
 import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped } from './offline.js';
 
 // The plugin inlines this guard before bundling so dependency prebundles
@@ -24,7 +24,7 @@ const _OFFLINE_BUILD = typeof __SVELTE_REALTIME_OFFLINE__ === 'undefined' || __S
  * @param {string} path
  */
 function _warnCoalesceOnce(path) {
-	if (!_isDev()) return;
+	if (!_IS_DEV) return;
 	if (_dedupCoalesceWarned.has(path)) return;
 	_dedupCoalesceWarned.add(path);
 	console.warn(
@@ -141,7 +141,7 @@ let _batchArgsError = null;
 
 /** Capture object arguments as JSON once, before deduplication or queuing. */
 function _serializeArgs(args, path) {
-	if (typeof process === 'undefined' || (typeof import.meta !== 'undefined' && import.meta.env?.DEV)) _checkArgs(path, args);
+	if (_IS_DEV) _checkArgs(path, args);
 	for (const arg of args) {
 		const type = typeof arg;
 		if (arg !== null && type !== 'string' && type !== 'boolean' && !(type === 'number' && Number.isFinite(arg) && !Object.is(arg, -0))) {
