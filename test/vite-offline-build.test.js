@@ -167,6 +167,18 @@ describe('offline configuration in source', () => {
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet a = 1, options = {};\n</script>\n{a /* /* */ / 2 + "/}<script>/*"}\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet options = {};\n</script>\n{(() => { if ("(") /}}/; return "<script>/*"; })()}\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet { opts } = $props();\n</script>\n{"10" / 2 + "/}<style>"}\n{opts.offline.queue = true}\n{"</style>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet options = {};\n</script>\n<button onclick={() => \\u0073etup(options)}>Start</button>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nimport { "config\\u0075re" as configure } from "svelte-realtime/client";\nlet options = {};\n</script>\n<button onclick={() => configure(options)}>Start</button>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet { opts } = $props();\n</script>\n{#if true}\n{/* comment */ 1}\n<style>\n{opts.offline\n = { queue: true }}\n</style>\n{/if}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet { opts } = $props();\n</script>\n<svelte:head>\n<script>var s = "</a></a>";</script>\n<style>\n{Object.assign(opts.offline, { queue: true })}\n</style>\n</svelte:head>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nimport Title from "./Title.svelte";\nlet { opts } = $props();\n</script>\n<Title>\n<div title="</Title>"></div>\n<style>\n{Object.assign(opts.offline, { queue: true })}\n</style>\n</Title>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet { opts } = $props();\n</script>\n{({} / 2 + "/}<style>")}\n{Object.assign(opts.offline, { queue: true })}\n{"</style>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet { a, opts } = $props();\n</script>\n{#if (a) / 2 + "/}{/if}<style>"}\n{Object.assign(opts.offline, { queue: true })}\n{"</style>"}\n{/if}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet of = 10;\nlet { opts } = $props();\n</script>\n{of / 2 + "/}<style>"}\n{Object.assign(opts.offline, { queue: true })}\n{"</style>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet \u03c0 = 10;\nlet { opts } = $props();\n</script>\n{\u03c0 / 2 + "/}<style>"}\n{Object.assign(opts.offline, { queue: true })}\n{"</style>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '<script>\nlet { opts } = $props();\n</script>\n\n    ```\n<div>\n```\n<style>\n{Object.assign(opts.offline, { queue: true })}\n</style>\n</div>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '<script>\nlet { opts } = $props();\n</script>\n\n> ```html\n> example\n\n<div>\n> ```\n<style>\n{Object.assign(opts.offline, { queue: true })}\n</style>\n</div>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '<script>\nlet { opts } = $props();\n</script>\n\n- - ```html\n  <style>\n  ```\n{Object.assign(opts.offline, { queue: true })}\n`</style>`')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script lang="ts" generics="T extends Array<string>">' + imported + " setup({ url: '/ws' });</script><img src=\"x.png\"><style>.offline { color: red; } .offline:hover { --offline: blue; }</style>")).toBe(false);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>export let x = 1;</script><style>.offline { color: red; }</style>')).toBe(false);
 	});
