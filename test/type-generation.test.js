@@ -500,6 +500,15 @@ export const optTuple = live((): [number?, string?] => []);
 type Obj = { a: number; b: string };
 export const sObj = live.stream('obj', async (): Promise<Obj> => ({ a: 1, b: 'hi' }));
 export const roList = live.stream('ro', async (): Promise<readonly { id: string }[]> => []);
+export const nullableList = live.stream('nl', async (): Promise<{ id: string }[] | null> => null);
+type Author = { id: string; name: string };
+type Comment = { id: string; text: string; author: Author };
+type Card = { id: string; title: string; comments: Comment[] };
+type Column = { id: string; cards: Card[] };
+type Board = { id: string; columns: Column[] };
+export const deepBoards = live.stream('deep', async (): Promise<Board[]> => []);
+type Tree = { id: string; kids: Tree[] };
+export const deepTree = live.stream('tree', async (): Promise<Tree> => ({ id: 'root', kids: [] }));
 `);
 		source(root, 'js-narrow.js', `
 import { live } from 'svelte-realtime/server';
@@ -507,10 +516,15 @@ export const send = live(async (ctx, mode) => {
   if (mode === 1) return { ok: true, scheduled: true, fireAt: Date.now() };
   return { ok: true, ack: 'done' };
 });
+export const spreadState = live(async (ctx, active) => {
+  const base = { id: ctx.user?.id ?? null };
+  if (!active) return { ...base, running: false };
+  return { ...base, running: true, seed: 42, dropRate: 0.25 };
+});
 `);
 		writeFileSync(join(root, 'consumer.ts'), `
-import { branchy, df, getShape, callApi, paged, dt, optTuple, sObj, roList } from '$live/strict-shapes';
-import { send } from '$live/js-narrow';
+import { branchy, df, getShape, callApi, paged, dt, optTuple, sObj, roList, nullableList, deepBoards, deepTree } from '$live/strict-shapes';
+import { send, spreadState } from '$live/js-narrow';
 async function verify() {
   const br = await branchy(true);
   if (br.ok) {
@@ -569,11 +583,35 @@ async function verify() {
   const mapped = roList.map(item => item.id);
   const firstMapped: string = mapped.current[0];
   void firstMapped;
+  const nullableMapped = nullableList.map(item => item.id);
+  const firstNullableMapped: string = nullableMapped.current[0];
+  void firstNullableMapped;
+
+  // Deep object/array hierarchies and recursive trees stay typed past 4 levels
+  const db = deepBoards.current;
+  if (db && !('error' in db)) {
+    const authorName: string = db[0].columns[0].cards[0].comments[0].author.name;
+    // @ts-expect-error deep author stays typed, not any
+    db[0].columns[0].cards[0].comments[0].author.typo;
+    void authorName;
+  }
+  const tr = deepTree.current;
+  if (tr && !('error' in tr)) {
+    const deepId: string = tr.kids[0].kids[0].kids[0].kids[0].kids[0].id;
+    // @ts-expect-error recursive tree stays typed past 4 levels
+    const badDeepId: number = tr.kids[0].kids[0].kids[0].kids[0].id;
+    void deepId; void badDeepId;
+  }
+
+  // JS spread union stays assignable under exactOptionalPropertyTypes: true
+  const st = await spreadState(true);
+  const typedState: { id: any; running: boolean; seed?: number; dropRate?: number } = st;
+  void typedState;
 }
 void verify;
 `);
 		realtime.generateTypes({ root });
-		expect(diagnostics(root, 'src/live', { allowJs: true, checkJs: false, strict: true })).toEqual([]);
+		expect(diagnostics(root, 'src/live', { allowJs: true, checkJs: false, strict: true, exactOptionalPropertyTypes: true })).toEqual([]);
 	}, 60000);
 
 	it('types the streams and action calls that each room and multiplayer namespace exposes', () => {

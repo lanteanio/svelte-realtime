@@ -2138,9 +2138,7 @@ type IsGeneric<T> = keyof T extends never
  * the server only ever filled with null, [] or {}, because later events bring
  * the real shape. With Json = false the value has not crossed the wire yet.
  */
-type LiteralKeys<K> = K extends unknown
-	? (string extends K ? never : number extends K ? never : symbol extends K ? never : K)
-	: never;
+type LiteralKeys<K extends PropertyKey> = K extends unknown ? ({} extends { [P in K]: unknown } ? never : K) : never;
 type IsAnyArray<T> = 0 extends (1 & T) ? false : T extends readonly (infer Item)[] ? (0 extends (1 & Item) ? true : false) : false;
 type HasAnyArray<U> = true extends (U extends unknown ? IsAnyArray<U> : never) ? true : false;
 type PlainObjectKeys<U> = 0 extends (1 & U) ? never : U extends object
@@ -2179,15 +2177,15 @@ type HasMethod<T> = true extends {
 	[K in keyof T]: 0 extends (1 & T[K]) ? false : [T[K]] extends [null | undefined] ? false : T[K] extends Function ? true : false
 }[keyof T] ? true : false;
 type ReceivedFields<T, Json extends boolean, Js extends boolean = false, Depth extends unknown[] = []> =
-	{ [K in keyof T]: Received<T[K], Json, Js, T[K], [...Depth, 0]> };
+	{ [K in keyof T]: Received<T[K], Json, Js, T[K], Depth> };
 type ReceivedUnionFields<T, Json extends boolean, All, Depth extends unknown[] = []> =
 	Exclude<PlainObjectKeys<All>, keyof T> extends never
 		? ReceivedFields<T, Json, true, Depth>
-		: ReceivedFields<T, Json, true, Depth> & { [K in Exclude<PlainObjectKeys<All>, keyof T>]?: undefined };
+		: ReceivedFields<T, Json, true, Depth> & { [K in Exclude<PlainObjectKeys<All>, keyof T>]?: never };
 type ReceivedList<T, Json extends boolean, Js extends boolean, All, Depth extends unknown[] = []> = T extends readonly (infer Item)[]
 	? [Item] extends [never] ? (Json extends true ? ([All] extends [readonly never[] | null | undefined] ? any[] : T) : T) :
-		[Item[], T] extends [T, Item[]] ? Received<Item, Json, Js, Item, [...Depth, 0]>[] :
-		[readonly Item[], T] extends [T, readonly Item[]] ? readonly Received<Item, Json, Js, Item, [...Depth, 0]>[] :
+		[Item[], T] extends [T, Item[]] ? Received<Item, Json, Js, Item, Depth>[] :
+		[readonly Item[], T] extends [T, readonly Item[]] ? readonly Received<Item, Json, Js, Item, Depth>[] :
 		{ [K in keyof T]: Received<T[K], Json, Js, T[K], [...Depth, 0]> }
 	: never;
 
