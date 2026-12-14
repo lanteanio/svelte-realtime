@@ -125,7 +125,23 @@ describe('offline configuration in source', () => {
 		expect(_sourceUsesOffline('src/docs.svx', 'Use `<style>` here.\n<script>configure({ offline: { queue: true } });</script>\n<style>.x{}</style>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>const s = "<style>"; configure({ offline: true });</script ><style>.x{}</style>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>' + imported + ' setup(options);</script >')).toBe(true);
-		expect(_sourceUsesOffline('src/+page.svelte', '<script lang="ts" generics="T extends Array<string>">' + imported + " setup({ url: '/ws' });</script><style>.offline { color: red; }</style>")).toBe(false);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>' + imported + " setup({ url: '/ws' });</script><Foo.Bar title=\"<style>\" /><button onclick={() => setup({ offline: true })}>Go</button><!-- </style> -->")).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<Foo.Bar title="<!--" />\n<script>' + imported + ' setup(options);</script>\n<!-- footer -->')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<p>{a\n / b}</p>\n<script>' + imported + ' setup(options);</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<p>{a /* div */ / b}</p>\n<script>' + imported + ' setup(options);</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<textarea>{"</textarea><style>"}</textarea>\n<button onclick={() => configure({ offline: true })}>Go</button>\n<!-- </style> -->')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<svelte:head><title>{"</title><!--"}</title></svelte:head>\n<script>' + imported + ' setup(options);</script>\n<!-- end -->')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<!-->\n<script>' + imported + ' setup(options);</script>\n<!-- end -->')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<!--->\n<script>' + imported + ' setup(options);</script>\n<!-- end -->')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', 'Type \\` to start.\n<script>\n' + imported + '\nconst u = `/ws`;\nsetup(options);\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', 'Use `` then\n<script>\n' + imported + '\nsetup(options);\n</script>\nHere is `code`.')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', 'Lone ` backtick\n<script>\n' + imported + '\nconst u = `/ws`;\nsetup(options);\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '---\ntitle: "Use <!-- for comments"\n---\n<script>' + imported + ' setup(options);</script>\n<!-- footer -->')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '    <style>\n\n<button onclick={() => configure({ offline: true })}>Go</button>\n<!-- </style> -->')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '> ~~~html\n> <!--\n> ~~~\n\n<script>' + imported + ' setup(options);</script>\n<!-- footer -->')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', 'Check x <n and y <m\n\n<script>\n' + imported + '\nsetup(options);\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '<p>\n```\n</p>\n<script>\n' + imported + '\nsetup(options);\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script lang="ts" generics="T extends Array<string>">' + imported + " setup({ url: '/ws' });</script><style>.offline { color: red; } .offline:hover { --offline: blue; }</style>")).toBe(false);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>export let x = 1;</script><style>.offline { color: red; }</style>')).toBe(false);
 	});
 

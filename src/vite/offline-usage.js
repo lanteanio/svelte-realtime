@@ -65,8 +65,11 @@ function _knownOptions(node) {
  * @param {string} [markup] Svelte markup, where a script binding may be read
  */
 function _uncertainConfigure(code, file, markup) {
-	// Markup expressions can load their own client without a script binding.
-	if (markup?.includes(CLIENT_PACKAGE) && /\b(?:import|require)\s*(?:\(|\/[/*])/.test(markup)) return true;
+	// Markup expressions (or any unextracted script block) can load the client directly.
+	if (markup?.includes(CLIENT_PACKAGE) && (
+		/\b(?:import|require)\s*(?:\(|\/[/*])/.test(markup) ||
+		(/(['"`])svelte-realtime\/client\1/.test(markup) && /\b(?:import|export|require)\b/.test(markup))
+	)) return true;
 	if (!code.includes(CLIENT_PACKAGE)) return false;
 	/** @type {any} */
 	let program;
@@ -142,6 +145,54 @@ const OFFLINE_USAGE = new RegExp([
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx', '.json']);
 
 /**
+ * Only strip a `<style>` block when its body looks like plain CSS and cannot
+ * conceal HTML tags, comments, client imports, `configure`, or JS offline keys.
+ */
+const UNSAFE_STYLE_BODY = new RegExp([
+	/<[a-zA-Z!/]/.source,
+	/\bconfigure\b/.source,
+	/(?<![\w$.-])offline\s*:/.source,
+	/[{,]\s*offline\s*(?=[,}]|\/[/*])/.source,
+	/['"`]offline['"`]\s*:/.source,
+	/\[\s*['"`]offline['"`]\s*\]/.source,
+	/\bexport\s+(?:const|let|var|async\s+function|function\*?)\s*offline(?![\w$])/.source,
+	/\bexport\s*\{[^}]*(?<![\w$])offline(?![\w$])[^}]*\}/.source
+].join('|'));
+
+const TAG_OPEN_RE = /<([^\s"'=<>`/]+)(?=[\s/>])/y;
+const REGEX_AFTER_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await', 'default']);
+
+/**
+ * Check whether `/` at `pos` inside a Svelte `{...}` expression can start a
+ * regex literal, skipping whitespace, line breaks, and block comments backwards.
+ * @param {string} source
+ * @param {number} pos
+ * @param {number} floor
+ * @returns {boolean}
+ */
+function _braceRegexCanStart(source, pos, floor) {
+	let k = pos - 1;
+	while (k >= floor) {
+		if (/\s/.test(source[k])) { k--; continue; }
+		if (k > floor && source[k] === '/' && source[k - 1] === '*') {
+			const open = source.lastIndexOf('/*', k - 2);
+			if (open < floor) return false;
+			k = open - 1;
+			continue;
+		}
+		break;
+	}
+	if (k < floor) return true;
+	const prev = source[k];
+	if (prev === ')' || prev === ']') return false;
+	if (!/[\w$]/.test(prev)) return true;
+	let start = k;
+	while (start > floor && /[\w$]/.test(source[start - 1])) start--;
+	if (start > floor && source[start - 1] === '.') return false;
+	return REGEX_AFTER_WORDS.has(source.slice(start, k + 1));
+}
+
+/**
  * Skip a balanced JS `{...}` expression starting at `start` (`source[start] === '{'`).
  * Returns the index of the matching `}`, or -1 if unclosed.
  * @param {string} source
@@ -151,9 +202,22 @@ const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts',
 function _skipSvelteBrace(source, start) {
 	let depth = 1;
 	for (let i = start + 1; i < source.length; i++) {
+		const ch = source[i];
+		if (ch === '/' && source[i + 1] !== '/' && source[i + 1] !== '*') {
+			if (!_braceRegexCanStart(source, i, start + 1)) continue;
+			let inClass = false;
+			for (let j = i + 1; j < source.length; j++) {
+				const c = source[j];
+				if (c === '\\') { j++; continue; }
+				if (c === '\n') break;
+				if (inClass) { if (c === ']') inClass = false; continue; }
+				if (c === '[') inClass = true;
+				else if (c === '/') { i = j; break; }
+			}
+			continue;
+		}
 		const skipped = _skipNonCode(source, i);
 		if (skipped >= 0) { i = skipped; continue; }
-		const ch = source[i];
 		if (ch === '{') depth++;
 		else if (ch === '}' && --depth === 0) return i;
 	}
@@ -163,7 +227,7 @@ function _skipSvelteBrace(source, start) {
 /**
  * Scan from `<tagName` to its closing `>`, skipping quoted attributes and
  * `{...}` attribute expressions (including `{...}` inside quoted Svelte values).
- * Returns the index of `>`, or -1 if unclosed.
+ * Returns -1 if a bare `<` appears outside quotes/braces or the tag is unclosed.
  * @param {string} source
  * @param {number} start
  * @returns {number}
@@ -172,6 +236,7 @@ function _skipOpeningTag(source, start) {
 	for (let i = start + 1; i < source.length; i++) {
 		const ch = source[i];
 		if (ch === '>') return i;
+		if (ch === '<') return -1;
 		if (ch === '{') {
 			const end = _skipSvelteBrace(source, i);
 			if (end < 0) return -1;
@@ -194,8 +259,28 @@ function _skipOpeningTag(source, start) {
 }
 
 /**
- * Skip a markdown fenced code block (``` or ~~~) in `.svx` starting at line start.
- * Returns the index after the closing fence line (or EOF), or -1 if not a fence.
+ * Skip YAML frontmatter at the start of an `.svx` file.
+ * Returns the index after the closing `---` or `...` line, or -1 if absent/unclosed.
+ * @param {string} source
+ * @returns {number}
+ */
+function _skipSvxFrontmatter(source) {
+	const open = /^---[ \t]*\r?\n/.exec(source);
+	if (!open) return -1;
+	let pos = open[0].length;
+	while (pos < source.length) {
+		const nextEnd = source.indexOf('\n', pos);
+		const line = nextEnd < 0 ? source.slice(pos) : source.slice(pos, nextEnd);
+		if (/^(?:---|\.\.\.)[ \t]*\r?$/.test(line)) return nextEnd < 0 ? source.length : nextEnd + 1;
+		if (nextEnd < 0) return -1;
+		pos = nextEnd + 1;
+	}
+	return -1;
+}
+
+/**
+ * Skip a closed markdown fenced code block (``` or ~~~, including inside a `>`
+ * blockquote) in `.svx` starting at line start. Returns -1 if not a closed fence.
  * @param {string} source
  * @param {number} start
  * @returns {number}
@@ -203,37 +288,41 @@ function _skipOpeningTag(source, start) {
 function _skipSvxFence(source, start) {
 	const lineEnd = source.indexOf('\n', start);
 	const firstLine = lineEnd < 0 ? source.slice(start) : source.slice(start, lineEnd);
-	const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(firstLine);
+	const open = /^((?:[ \t]{0,3}>)*[ \t]{0,3})(`{3,}|~{3,})(.*)$/.exec(firstLine);
 	if (!open) return -1;
-	const marker = open[1];
+	const quoteDepth = (open[1].match(/>/g) ?? []).length;
+	const marker = open[2];
 	const ch = marker[0];
-	if (ch === '`' && open[2].includes('`')) return -1;
-	if (lineEnd < 0) return source.length;
-	const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${marker.length},}[ \\t]*\\r?$`);
+	if (ch === '`' && open[3].includes('`')) return -1;
+	if (lineEnd < 0) return -1;
+	const quotePrefix = quoteDepth ? `(?:[ \\t]{0,3}>){${quoteDepth}}` : '';
+	const closeRe = new RegExp(`^${quotePrefix}[ \\t]{0,3}${ch}{${marker.length},}[ \\t]*\\r?$`);
 	let pos = lineEnd + 1;
 	while (pos < source.length) {
 		const nextEnd = source.indexOf('\n', pos);
 		const line = nextEnd < 0 ? source.slice(pos) : source.slice(pos, nextEnd);
 		if (closeRe.test(line)) return nextEnd < 0 ? source.length : nextEnd + 1;
-		if (nextEnd < 0) return source.length;
+		if (nextEnd < 0) return -1;
 		pos = nextEnd + 1;
 	}
-	return source.length;
+	return -1;
 }
 
 /**
  * Skip an inline markdown backtick code span in `.svx`.
- * Returns the index after the closing backticks, or -1 if none closes on this paragraph.
+ * Stops at blank lines or HTML script/style block boundaries.
  * @param {string} source
  * @param {number} start
+ * @param {number} len
  * @returns {number}
  */
-function _skipSvxCodeSpan(source, start) {
-	let len = 0;
-	while (source[start + len] === '`') len++;
+function _skipSvxCodeSpan(source, start, len) {
 	let i = start + len;
 	while (i < source.length) {
-		if (source[i] === '\n' && (source[i + 1] === '\n' || (source[i + 1] === '\r' && source[i + 2] === '\n'))) return -1;
+		if (source[i] === '\n') {
+			if (source[i + 1] === '\n' || (source[i + 1] === '\r' && source[i + 2] === '\n')) return -1;
+			if (/^[ \t]{0,3}<(?:script|style)\b/i.test(source.slice(i + 1, i + 16))) return -1;
+		}
 		if (source[i] === '`') {
 			let run = 0;
 			while (source[i + run] === '`') run++;
@@ -263,9 +352,9 @@ function _findClosingTag(source, tagName, from) {
 /**
  * Partition a `.svelte` or `.svx` file into non-style `code`, extracted
  * `<script>` bodies, and non-script/non-style `markup`. HTML comments,
- * quoted attributes, Svelte `{...}` expressions, rawtext elements, and `.svx`
- * code blocks are kept intact so literals like `<style>` or `<!--` inside them
- * can never swallow real scripts or event handlers.
+ * quoted attributes, Svelte `{...}` expressions, and `.svx` code blocks are
+ * kept intact so literals like `<style>` or `<!--` inside them can never
+ * swallow real scripts or event handlers.
  * @param {string} source
  * @param {boolean} isSvx
  * @returns {{ code: string, scripts: string[], markup: string }}
@@ -286,16 +375,29 @@ function _scanComponentSource(source, isSvx) {
 			markupParts.push(chunk);
 		}
 	};
+	if (isSvx) {
+		const fmEnd = _skipSvxFrontmatter(source);
+		if (fmEnd > 0) i = fmEnd;
+	}
 	while (i < source.length) {
 		if (isSvx && (i === 0 || source[i - 1] === '\n')) {
 			const fenceEnd = _skipSvxFence(source, i);
 			if (fenceEnd > i) { i = fenceEnd; continue; }
 		}
+		if (isSvx && source[i] === '\\' && source[i + 1] === '`') {
+			i += 2;
+			continue;
+		}
 		if (isSvx && source[i] === '`') {
-			const spanEnd = _skipSvxCodeSpan(source, i);
-			if (spanEnd > i) { i = spanEnd; continue; }
+			let len = 0;
+			while (source[i + len] === '`') len++;
+			const spanEnd = _skipSvxCodeSpan(source, i, len);
+			i = spanEnd > i ? spanEnd : i + len;
+			continue;
 		}
 		if (source.startsWith('<!--', i)) {
+			if (source[i + 4] === '>') { i += 5; continue; }
+			if (source.startsWith('->', i + 4)) { i += 6; continue; }
 			const close = source.indexOf('-->', i + 4);
 			if (close < 0) break;
 			i = close + 3;
@@ -308,11 +410,12 @@ function _scanComponentSource(source, isSvx) {
 			continue;
 		}
 		if (source[i] === '<') {
-			const open = /^<([a-zA-Z][\w:-]*)(?=[\s/>])/.exec(source.slice(i, i + 64));
+			TAG_OPEN_RE.lastIndex = i;
+			const open = TAG_OPEN_RE.exec(source);
 			if (open) {
 				const tagName = open[1].toLowerCase();
 				const tagEnd = _skipOpeningTag(source, i);
-				if (tagEnd < 0) break;
+				if (tagEnd < 0) { i++; continue; }
 				const selfClosing = source[tagEnd - 1] === '/';
 				if (!selfClosing && tagName === 'script') {
 					flush(i);
@@ -330,21 +433,18 @@ function _scanComponentSource(source, isSvx) {
 					continue;
 				}
 				if (!selfClosing && tagName === 'style') {
-					const close = _findClosingTag(source, 'style', tagEnd + 1);
+					const lineStart = source.lastIndexOf('\n', i - 1) + 1;
+					const indentedCodeBlock = isSvx && /^(?: {4}|\t)/.test(source.slice(lineStart, i));
+					const close = indentedCodeBlock ? null : _findClosingTag(source, 'style', tagEnd + 1);
 					if (close) {
 						const body = source.slice(tagEnd + 1, close.start);
-						// Never strip an ambiguous style span that appears to contain tags or client imports.
-						if (!/<(?:style|script)\b|<\/script\b/i.test(body) && !body.includes(CLIENT_PACKAGE)) {
+						if (!UNSAFE_STYLE_BODY.test(body) && !body.includes(CLIENT_PACKAGE)) {
 							flush(i);
 							i = close.end;
 							plainStart = i;
 							continue;
 						}
 					}
-				}
-				if (!selfClosing && (tagName === 'textarea' || tagName === 'title' || tagName === 'xmp')) {
-					const close = _findClosingTag(source, tagName, tagEnd + 1);
-					if (close) { i = close.end; continue; }
 				}
 				i = tagEnd + 1;
 				continue;
