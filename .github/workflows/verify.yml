@@ -80,6 +80,10 @@ jobs:
           node-version: ${{ fromJSON(needs.support.outputs.node).include[0].node }}
           cache: npm
       - run: npm ci
+      - name: Run the tests that need a Redis
+        run: npx vitest run test/forget-cluster-redis.test.js test/forget-cluster-workers.test.js test/doc-admission-store.test.js test/doc-coordinator.test.js test/stream-replay-application.redis.test.js test/shared-surfaces.adapter.test.js
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
       - run: npx playwright install --with-deps chromium
       - run: npm run test:coverage:sim
       - name: Run every CLI template through cold dev, restarted dev and production
