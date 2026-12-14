@@ -425,46 +425,124 @@ describe('relay gap markers', () => {
 		} finally { off(); }
 	});
 
-	it.each([17, undefined])('discards a live frame from another generation after snapshot epoch %s', async epoch => {
-		const { ws, off, value } = await loadedStream(epoch);
+	it.each([true, false])('checks an unexpected live epoch before replacing the view (same buffer: %s)', async retained => {
+		const { ws, off, value } = await loadedStream(17);
 		try {
-			ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8, epoch: 17 });
-			await tick();
-			expect(value()).toEqual([{ id: 1 }, { id: 2 }]);
-			ws.receive({ topic: 'items', event: 'created', data: { id: 3 }, seq: 9, epoch: 42 });
-			await tick();
-			expect(value()).toEqual([{ id: 1 }, { id: 2 }]);
+			vi.useFakeTimers();
+			const send = id => ws.receive({ topic: 'items', event: 'created', data: { id }, seq: id, epoch: 42 });
+			send(2);
+			send(3);
+			await vi.advanceTimersByTimeAsync(300);
 			const requests = subscribes(ws, 'items/list');
 			expect(requests).toHaveLength(2);
-			expect(requests[1].seq).toBeUndefined();
-			expect(requests[1].epoch).toBeUndefined();
-			answer(ws, requests[1], { ok: true, data: [{ id: 4 }], topic: 'items', seq: 9, epoch: 42 });
-			await tick();
-			expect(value()).toEqual([{ id: 4 }]);
+			expect(requests[1]).toMatchObject({ seq: 7, epoch: 17 });
+			answer(ws, requests[1], retained
+				? { ok: true, data: [], topic: 'items', replay: true, seq: 7, epoch: 17 }
+				: { ok: true, data: [{ id: 4 }], topic: 'items', replay: false, seq: 2, epoch: 42 });
+			if (retained) send(5);
+			await vi.advanceTimersByTimeAsync(300);
+			expect(value().map(row => row.id)).toEqual(retained ? [1, 2, 3, 5] : [4]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
 		} finally { off(); }
 	});
 
-	it.each([42, undefined])('discards conflicting early generations with snapshot epoch %s', async epoch => {
-		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+	it('preserves the feed and cursor when an early event comes from a worker epoch', async () => {
+		const store = client.__stream('items/list', { merge: 'latest', max: 10 });
 		const off = store.subscribe(() => {});
 		try {
-			await tick();
-			await tick();
+			await tick(); await tick();
+			vi.useFakeTimers();
 			const ws = MockWebSocket.sockets[0];
 			const first = subscribes(ws, 'items/list')[0];
 			answer(ws, first, { attach: true, topic: 'items' });
-			await tick();
-			ws.receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 8, epoch: 17 });
-			if (epoch === undefined) ws.receive({ topic: 'items', event: 'created', data: { id: 10 }, seq: 9, epoch: 42 });
-			answer(ws, first, { ok: true, data: [{ id: 1 }], topic: 'items', seq: 7, epoch });
-			await tick();
+			const send = id => ws.receive({ topic: 'items', event: 'push', data: id, seq: id, epoch: 17 });
+			send(8);
+			answer(ws, first, { ok: true, data: [1], topic: 'items', seq: 7, epoch: 42 });
+			await vi.advanceTimersByTimeAsync(300);
+			expect(store.current).toEqual([1, 8]);
 			const requests = subscribes(ws, 'items/list');
 			expect(requests).toHaveLength(2);
-			expect(requests[1].seq).toBeUndefined();
-			answer(ws, requests[1], { ok: true, data: [{ id: 4 }], topic: 'items', seq: 8, epoch: 42 });
-			await tick();
-			expect(store.current).toEqual([{ id: 4 }]);
+			expect(requests[1]).toMatchObject({ seq: 7, epoch: 42 });
+			answer(ws, requests[1], { ok: true, data: [], topic: 'items', seq: 7, epoch: 42, replay: true });
+			send(9);
+			await vi.advanceTimersByTimeAsync(300);
+			expect(store.current).toEqual([1, 8, 9]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
 		} finally { off(); }
+	});
+
+	it.each(['live', 'early'])('applies %s frames of any generation to a view without a checked cursor', async when => {
+		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+		const off = store.subscribe(() => {});
+		try {
+			await tick(); await tick();
+			const ws = MockWebSocket.sockets[0];
+			const first = subscribes(ws, 'items/list')[0];
+			const loaded = { ok: true, data: [{ id: 1 }], topic: 'items', seq: 7 };
+			if (when === 'early') answer(ws, first, { attach: true, topic: 'items' });
+			else answer(ws, first, loaded);
+			vi.useFakeTimers();
+			ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 8, epoch: 17 });
+			ws.receive({ topic: 'items', event: 'created', data: { id: 3 }, seq: 3, epoch: 42 });
+			ws.receive({ topic: 'items', event: 'created', data: { id: 4 }, seq: 9, epoch: 17 });
+			if (when === 'early') answer(ws, first, loaded);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(store.current.map(row => row.id)).toEqual([1, 2, 3, 4]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+		} finally { off(); }
+	});
+
+	it.each([true, false])('applies frames of two generations in the order they arrived (resumed: %s)', async resumed => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			vi.useFakeTimers();
+			const send = (epoch, seq, event, id) => ws.receive({ topic: 'items', event, data: { id }, seq, epoch });
+			send(42, 900, 'created', 2);
+			send(17, 9, 'deleted', 2);
+			send(17, 8, 'created', 3);
+			send(42, 901, 'created', 4);
+			await vi.advanceTimersByTimeAsync(150);
+			const request = subscribes(ws, 'items/list')[1];
+			expect(request).toMatchObject({ seq: 7, epoch: 17 });
+			send(42, 902, 'created', 5);
+			send(17, 10, 'deleted', 5);
+			if (resumed) answer(ws, request, { ok: true, topic: 'items', replay: true, seq: 9, epoch: 17, data: [
+				{ event: 'created', data: { id: 3 }, seq: 8 }, { event: 'deleted', data: { id: 2 }, seq: 9 }
+			] });
+			else answer(ws, request, { ok: true, topic: 'items', replay: false, seq: 2, epoch: 99, data: [{ id: 6 }] });
+			await vi.advanceTimersByTimeAsync(0);
+			if (resumed) {
+				expect(value().map(row => row.id)).toEqual([1, 3, 4]);
+				await vi.advanceTimersByTimeAsync(500);
+				expect(subscribes(ws, 'items/list')).toHaveLength(2);
+				return;
+			}
+			// The buffer started over: rows of the old generation are gone, and
+			// what arrived after the request still applies on top.
+			await vi.advanceTimersByTimeAsync(150);
+			const again = subscribes(ws, 'items/list');
+			expect(again).toHaveLength(3);
+			expect(again[2]).toMatchObject({ seq: 2, epoch: 99 });
+			answer(ws, again[2], { ok: true, topic: 'items', replay: true, seq: 2, epoch: 99, data: [] });
+			expect(value().map(row => row.id)).toEqual([6]);
+		} finally { off(); }
+	});
+
+	it.each(['drop', 'release'])('keeps a row of another generation when a %s cuts off the question', async how => {
+		const { ws, off, store } = await loadedStream(17);
+		let stop = off;
+		try {
+			vi.useFakeTimers();
+			ws.receive({ topic: 'items', event: 'created', data: { id: 2 }, seq: 900, epoch: 42 });
+			if (how === 'drop') ws.serverClose(1006);
+			else { off(); await vi.advanceTimersByTimeAsync(0); stop = store.subscribe(() => {}); }
+			await vi.advanceTimersByTimeAsync(5000);
+			const next = MockWebSocket.sockets.at(-1);
+			const request = subscribes(next, 'items/list').at(-1);
+			expect(request).toMatchObject({ seq: 7, epoch: 17 });
+			answer(next, request, { ok: true, topic: 'items', replay: true, seq: 8, epoch: 17, data: [{ event: 'created', data: { id: 3 }, seq: 8 }] });
+			expect(store.current.map(row => row.id)).toEqual([1, 2, 3]);
+		} finally { stop(); }
 	});
 
 	it('keeps new channel events during a delayed resubscription', async () => {

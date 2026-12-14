@@ -1446,7 +1446,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 	const settleReplay = replayOpts && typeof topic === 'string' && (dynamic || ctx.tenantId) &&
 		!(/** @type {any} */ (fn).__implicitReplay)
-		? _reserveReplayTopic(topic, Boolean(platform.replay), ctx) : null;
+		? _reserveReplayTopic(topic, Boolean(platform.replay), ctx, dynamic ? fn : undefined) : null;
 	const settleRedact = settleReplay !== false && !family && dynamic && redact && typeof topic === 'string'
 		? _reserveRedactTopic(topic, redact, /** @type {any} */ (fn).__streamOnError || null, ctx) : null;
 	if (settleReplay === false || settleRedact === false) {

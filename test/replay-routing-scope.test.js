@@ -15,6 +15,9 @@ import { toArrayBuffer } from './helpers/encode.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
 import { monotonicNow, setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
+import { INFERENCE_CALLS } from '../src/server/topic-inference.js';
+import { _resetRedactRegistry } from '../src/server.js';
+import { _getCtxHelpers } from '../src/server/ctx.js';
 
 let n = 0;
 let saved;
@@ -373,6 +376,145 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		state.cronPlatform = platform;
 		publish(prefix + 'u1', 'created', { id: 1 });
 		expect(buffered).toEqual([]);
+	});
+
+	const fail = () => { throw new TypeError('Invalid argument'); };
+	const integer = value => Number.isInteger(value) ? value : fail();
+	const slug = value => typeof value === 'string' && /^[a-z][a-z0-9-]*$/.test(value) ? value : fail();
+	const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value) ? value : fail();
+	const id = '12345678-1234-4123-8123-123456789abc';
+
+	it.each([
+		['a string check', (_, v) => 'ns:' + (typeof v === 'string' ? v : fail()), ['ns:a', 'ns:7'], ['ns', 'other:a', 'ns:a:b']],
+		['a trimmed argument', (_, v) => 'ns:' + v.trim(), ['ns:a'], ['ns:a:b']],
+		['a lower-cased argument', (_, v) => 'ns:' + v.toLowerCase(), ['ns:a'], ['ns:A']],
+		['an integer', (_, v) => 'ns:' + integer(v), ['ns:7', 'ns:8'], ['ns:a', 'ns:7.5']],
+		['a padded integer', (_, v) => 'ns:' + String(integer(v)).padStart(4, '0'), ['ns:0007'], ['ns:7']],
+		['an encoded argument', (_, v) => 'ns/' + encodeURIComponent(typeof v === 'string' ? v : fail()), ['ns/a%20b', 'ns/a'], []],
+		['a token with a converted argument', (_, v) => live.topic`ns:${Number(v)}:end`, ['ns:7:end'], ['ns:a:end', 'ns:7']],
+		['a literal that repeats the argument', (_, v) => 'ns:' + slug(v) + ':ns', ['ns:ns:ns', 'ns:a:ns'], ['ns:a:a']],
+		['an argument used twice', (_, v) => 'ns:' + slug(v) + ':' + v, ['ns:a:a', 'ns:ns:ns'], ['ns:a:b']],
+		['reversed arguments', (_, a, b) => 'ns:' + integer(b) + ':' + slug(a), ['ns:7:a', 'ns:8:b'], ['ns:a:7', 'ns:a:a']],
+		['equal and sorted arguments', (_, a, b) => 'ns:' + [slug(a), slug(b)].sort().join(':'), ['ns:a:a', 'ns:a:b'], ['ns:b:a']],
+		['a checked prefix', (_, v) => (slug(v).startsWith('x') ? 'ext:' : 'int:') + v, ['ext:x1', 'int:a', 'ext:x2'], ['ext:a', 'int:x1']],
+		['a discriminated prefix', (_, kind, v) => (kind === 'vip' ? 'vip:' : 'std:') + slug(v), ['vip:a', 'std:b'], ['other:a', 'vip:7']],
+		['an optional prefix branch', (_, v, tag) => (tag === 'vip' ? 'vip:' : '') + 'ns:' + slug(v), ['ns:a', 'vip:ns:b'], ['other:ns:a']],
+		['an optional trailing argument without default', (_, v, tab) => tab ? 'ns:' + slug(v) + ':' + slug(tab) : 'ns:' + slug(v), ['ns:a', 'ns:a:open'], ['ns:7']],
+		['a prefix and a shape by argument type', (_, v) => typeof v === 'number' ? 'num:' + v + ':n' : 'str:' + slug(v), ['num:7:n', 'str:a'], ['num:a:n', 'str:7']],
+		['a type branch a template hides', (_, v) => typeof v === 'string' ? 'str:' + v : 'num:' + v, ['str:a', 'num:7'], ['num:a']],
+		['a default argument', (_, v, tab = 'all') => 'ns:' + slug(v) + ':' + tab, ['ns:a:all', 'ns:a:open'], ['ns:a']],
+		['rest arguments', (_, ...parts) => 'ns:' + parts.map(slug).join(':'), ['ns:a', 'ns:a:b'], ['ns:7']],
+		['other separators', (_, a, b) => 'room-' + integer(a) + '.' + uuid(b), ['room-7.' + id], ['room-a.' + id, 'room-7.' + id + '.x']],
+		['letters in front of a number', (_, v) => 'user' + integer(v), ['user42'], ['user', 'user42a']]
+	])('stores the topics of a factory with %s', (_label, factory, stored, plain) => {
+		__register('rscope/infer', live.stream(factory, () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		// The first name a process sees decides nothing for the next ones.
+		const names = [...plain, ...stored, ...stored.toReversed(), ...plain];
+		for (const name of names) { publish(name, 'set', 1); live.tenant('acme').publish(name, 'set', 1); }
+		expect(buffered).toEqual([...stored, ...stored.toReversed()].flatMap(name => [name, '@t/acme/' + name]));
+	});
+
+	it('sends jittered publishes past a known replay buffer without a counter sequence', () => {
+		const topic = 'rscope-jitter-' + ++n;
+		__register('rscope/jitter' + n, live.stream(topic, async () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		publish(topic, 'set', 1, { jitterMs: 50 });
+		const helpers = _getCtxHelpers(platform);
+		helpers.publish(topic, 'set', 2, { jitterMs: 50 });
+		expect(buffered).toEqual([]);
+		expect(platform.published.map(entry => entry.options)).toEqual([
+			{ jitterMs: 50, seq: false },
+			{ jitterMs: 50, seq: false }
+		]);
+	});
+
+	it('bounds the calls one unknown name costs and asks only once', () => {
+		const factory = vi.fn((_ctx, a, b) => 'ns:' + uuid(a) + ':' + uuid(b));
+		__register('rscope/bounded', live.stream(factory, () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		publish('warm:up', 'set', 1);
+		factory.mockClear();
+		const name = 'ns:1:2:3:4:5:6:7:8:9:10-11-12-13-14';
+		for (let i = 0; i < 3; i++) publish(name, 'set', 1);
+		expect(factory.mock.calls.length).toBeGreaterThan(0);
+		expect(factory.mock.calls.length).toBeLessThanOrEqual(2 * INFERENCE_CALLS);
+		expect(buffered).toEqual([]);
+	});
+
+	it('never claims the topics of a factory without a namespace', () => {
+		__register('rscope/identity', live.stream((_ctx, v) => typeof v === 'string' ? v : fail(), () => [], { replay: true }));
+		__register('rscope/leading', live.stream((_ctx, a, b) => slug(a) + ':' + slug(b), () => [], { replay: true }));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		for (const name of ['a', 'a:b', 'a:b:c', 'x-a:b']) publish(name, 'set', 1);
+		expect(buffered).toEqual([]);
+	});
+
+	it('leaves a topic to the factory that names more of it, whichever way both are written', () => {
+		const loose = (_ctx, v) => 'room-' + v.trim();
+		const typing = (_ctx, v) => 'room-' + integer(v) + '-typing';
+		__register('rscope/loose', live.stream(loose, () => [], { replay: true }));
+		__register('rscope/typing', live.channel(typing));
+		__register('rscope/any', live.stream((_ctx, v) => typeof v === 'string' ? v : fail(), () => []));
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		publish('room-5-typing', 'set', 1);
+		publish('room-5', 'set', 1);
+		publish('room-a-typing', 'set', 1);
+		expect(buffered).toEqual(['room-5', 'room-a-typing']);
+	});
+
+	it('redacts an inferred topic before its event rests in the buffer', () => {
+		try {
+			__register('rscope/redacted', live.stream((_ctx, v) => 'ns:' + integer(v), () => [], { replay: true, piiRedact: { fields: { ssn: 'omit' } } }));
+			const { platform } = replayPlatform();
+			const write = vi.spyOn(platform.replay, 'publish');
+			state.cronPlatform = platform;
+			publish('ns:7', 'created', { id: 7, ssn: 'private' });
+			live.tenant('acme').publish('ns:8', 'created', { id: 8, ssn: 'private' });
+			expect(write.mock.calls.map(call => call[3])).toEqual([{ id: 7 }, { id: 8 }]);
+			expect(JSON.stringify(platform.published)).not.toContain('private');
+		} finally { _resetRedactRegistry(); }
+	});
+
+	it('names every stream whose topics need a subscriber, once, when another process shares the buffer', async () => {
+		const route = 'rscope/unresolved' + ++n;
+		const byUser = ctx => 'mail:' + ctx.user.id;
+		__register(route + '/a', live.stream(byUser, () => [], { replay: true }));
+		__register(route + '/b', live.stream(byUser, () => [], { merge: 'set', replay: true }));
+		__register(route + '/object', live.stream((_ctx, { board }) => 'board:' + board, () => [], { replay: true }));
+		__register(route + '/fine', live.stream((_ctx, v) => 'ok:' + integer(v), () => [], { replay: true }));
+		const { platform } = replayPlatform();
+		state.cronPlatform = platform;
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
+		const ws = mockWs({ id: 'alice' });
+		const open = async (path, args) => {
+			const before = platform.sent.length;
+			handleRpc(ws, toArrayBuffer({ rpc: path, id: path + before, args, stream: true, attach: true }), platform);
+			await vi.waitFor(() => expect(platform.sent.slice(before).some(frame => frame.data?.ok && !frame.data.attach)).toBe(true));
+		};
+		try {
+			publish('ok:7', 'set', 1);
+			for (let i = 0; i < 2; i++) {
+				await open(route + '/a', []);
+				await open(route + '/object', [{ board: 5 + i }]);
+				await open(route + '/fine', [7 + i]);
+			}
+			// One process with its own buffer loses nothing.
+			expect(records).toEqual([]);
+			const write = platform.replay.publish;
+			platform.replay.publish = async (...args) => write(...args);
+			publish('ok:7', 'set', 1);
+			await open(route + '/a', []);
+			expect(records.map(record => record.attributes.stream).sort()).toEqual([route + '/a', route + '/b', route + '/object']);
+			expect(records.every(record => record.event === 'replay.factory.unresolved')).toBe(true);
+			expect(JSON.stringify(records)).not.toContain('alice');
+		} finally { close(ws, { platform }); restore(); }
 	});
 
 	it('warns about a missing replay extension only for a registered topic, not for a pattern match or an implicit flag', () => {

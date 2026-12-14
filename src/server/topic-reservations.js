@@ -21,6 +21,12 @@ let pendingAdmissions = 0;
 export function beginTopicAdmission() { pendingAdmissions++; }
 export function endTopicAdmission() { pendingAdmissions--; }
 
+/** Whether any declared namespace writes the replay buffer. */
+export function hasReplayFamilies() {
+	for (const family of families.values()) if (family.replay) return true;
+	return false;
+}
+
 /** @param {string} logical @param {Map<string, TopicFamily>} [policies] */
 export function topicFamily(logical, policies = families) {
 	if (!policies.size || typeof logical !== 'string') return;

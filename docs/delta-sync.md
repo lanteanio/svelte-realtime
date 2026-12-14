@@ -91,7 +91,7 @@ For an external history store, import `authorizeReplay` from `svelte-realtime/se
 
 The active adapter waits for confirmed membership and checks that the same subscription still holds when sending. The helper resolves to `null` on success or a denial reason. You can omit `requestId`. The adapter must expose `authorizeReplay` in its replay plugin.
 
-A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. A live frame with the next sequence advances that cursor. A conflicting generation, a break in the sequence or a `rehydrate` notice triggers a fresh snapshot on the open socket. The client keeps the last consistent view on screen and waits for the snapshot before applying further edits. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
+A checked replay buffer can resume a stream from a sequence and generation confirmed by a subscribe answer. A live frame with the next sequence advances that cursor. A live frame carrying another generation (such as an unbuffered worker publish) is checked with a single jittered cursor resume before replacing the view: if the buffer still holds the stream's generation, the existing view and cursor stay intact; if the buffer restarted, the loader replaces the view. A `rehydrate` notice or persistent sequence gap also recovers over the open socket. Application logs can number events sparsely, so a jump in their live numbers requests a snapshot on the next resume.
 <!-- doc-code: ambient names="live" -->
 ```js
 export const feed = live.stream('feed', async (ctx) => {
@@ -113,9 +113,10 @@ Set `platform.replay = createReplay(redisClient)` in your hooks. A worker that l
 | --- | --- |
 | `live.stream(topic, loader, { replay: true })` with a string | At declaration. |
 | Leading literal namespace and one argument per segment, e.g. `(ctx, roomId) => 'chat:' + roomId` | The pattern registers at declaration. |
-| Factory needing an exact registration, e.g. one reading `ctx` | When a local subscriber joins the resolved topic. Workers without this registration publish without buffering. |
+| Pure topic function that validates, converts or branches on its arguments, e.g. `validate(id)` or `live.topic` with `Number(id)` | Recognized on any worker from published topic names and verified by calling the function with segments of that name. Topic functions must be pure and free of side effects. |
+| Factory needing an exact registration, e.g. one reading `ctx` | When a local subscriber joins the resolved topic. On a shared buffer or multi-worker deployment, Realtime emits `replay.factory.unresolved` once per stream; declare a `topicMetadata` family so workers without subscribers also buffer it. |
 
-Prefer declaration-time coverage across replicas. Static and equivalent patterns use no exact-topic capacity.
+Prefer pure topic functions or `topicMetadata` families across replicas. Static, pattern-matched and inferred topics use no exact-topic capacity. Topic functions are called with segments of published topic names (without `ctx` access) to recognize topics on workers with no local subscribers, so they must be synchronous, deterministic and side-effect-free.
 
 ## Size exact-topic registries
 

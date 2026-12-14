@@ -79,6 +79,7 @@ import { _throttles, _debounces, _throttlePublish, _debouncePublish, _skipGate, 
 import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
+import { createTopicInference } from './server/topic-inference.js';
 import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns } from './server/replay-routing.js';
 import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
@@ -1910,6 +1911,75 @@ function _topicPatternOf(factory, scope = 'tenant') {
 	};
 }
 
+/**
+ * Call a topic factory with ordinary values and a ctx that reports being read.
+ * @param {Function} factory
+ * @param {() => void} onContext
+ */
+function _topicCaller(factory, onContext) {
+	let read = false;
+	const deny = () => { read = true; throw new Error('A topic function read its context'); };
+	const ctx = new Proxy({}, { get: deny, set: deny, has: deny, ownKeys: deny, getOwnPropertyDescriptor: deny, getPrototypeOf: deny, setPrototypeOf: deny, defineProperty: deny, deleteProperty: deny, isExtensible: deny, preventExtensions: deny });
+	return (/** @type {any[]} */ args) => {
+		read = false;
+		try {
+			const raw = factory(ctx, ...args);
+			const name = typeof raw === 'string' ? raw : _topicNames.get(raw);
+			if (!read) return typeof name === 'string' ? name : undefined;
+		} catch {}
+		if (read) onContext();
+	};
+}
+
+/**
+ * Everything a process can tell about a factory's topics without a
+ * subscriber. A plain template keeps its pattern. A factory that checks,
+ * converts or branches on its arguments is recognized from the names of
+ * published topics instead.
+ * @param {Function} factory
+ * @param {'tenant' | 'shared'} scope
+ * @param {(() => void) | undefined} [onContext] the topic depends on the subscriber
+ * @returns {import('./server/replay-routing.js').TopicPattern[]}
+ */
+function _topicPatternsOf(factory, scope, onContext) {
+	const arity = Math.max(0, factory.length - 1);
+	let contextual = false;
+	const call = _topicCaller(factory, () => { contextual = true; onContext?.(); });
+	const patterns = [];
+	const plain = _topicPatternOf(factory, scope);
+	if (plain) {
+		const fixed = plain.pattern.replace(/\{arg\d+\}/g, '').length;
+		patterns.push({ ...plain, literal: () => fixed });
+		const body = scope === 'shared' ? plain.pattern.slice(_SHARED_TOPIC_NS.length) : plain.pattern;
+		// Every declared parameter must appear in the template, and extra or
+		// varied arguments must not steer the function onto another branch.
+		let usesAll = true;
+		for (let i = 1; i <= arity; i++) {
+			if (!body.includes('{arg' + i + '}')) { usesAll = false; break; }
+		}
+		const agrees = usesAll && [i => String(7 + i), i => 7 + i, i => 'k' + i + 'x'].every(sample => {
+			const args = Array.from({ length: arity }, (_, i) => sample(i + 1));
+			const expected = body.replace(/\{arg(\d+)\}/g, (_, i) => String(args[i - 1]));
+			return call(args) === expected && call([...args, 'k9x']) === expected && call([...args, true]) === expected;
+		});
+		if (agrees) return patterns;
+	} else {
+		const name = call(Array.from({ length: arity }, (_, i) => '{arg' + (i + 1) + '}'));
+		// Without a namespace of its own it could claim any topic.
+		if (contextual || name?.startsWith('{arg')) return patterns;
+	}
+	const infer = createTopicInference(call, arity);
+	const prefix = scope === 'shared' ? _SHARED_TOPIC_NS : '';
+	const size = (/** @type {string} */ topic) => topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS) !== (prefix !== '')
+		? -1 : infer(topic.slice(prefix.length));
+	patterns.push({
+		pattern: Symbol(factory.name), prefix, inferred: true,
+		verify: (/** @type {string} */ topic) => size(topic) >= 0,
+		literal: (/** @type {string} */ topic) => topic.length - size(topic)
+	});
+	return patterns;
+}
+
 function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
 	const positions = [];
 	const source = pattern.split(/(\{arg\d+\})/).map(part => {
@@ -2360,11 +2430,11 @@ live.stream = function stream(topic, initFn, options) {
 				pattern: '<transformTopic>', prefix: '', ownerVerified: true,
 				verify: logical => _resolveTransform(logical, logical)?.projectionReplay === true
 			}));
-		} else if (typeof topic === 'function') _registerReplayPattern(isShared ? factoryKey : topic, () => _topicPatternOf(topic, scope));
+		} else if (typeof topic === 'function') _registerReplayPattern(isShared ? factoryKey : topic, onContext => _topicPatternsOf(topic, scope, onContext), topic, _piiRedactor && { redact: _piiRedactor, onError: streamOnError || null });
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
 		// pattern that also matches its topics does not claim them.
-		_registerFactoryOwner(isShared ? factoryKey : topic, () => _topicPatternOf(topic, scope));
+		_registerFactoryOwner(isShared ? factoryKey : topic, () => _topicPatternsOf(topic, scope));
 	}
 	if (delta) /** @type {any} */ (initFn).__delta = delta;
 	if (classOfService) /** @type {any} */ (initFn).__classOfService = classOfService;
@@ -2555,7 +2625,7 @@ live.channel = function channel(topic, options) {
 	// explicit declaration, so a neighbouring piiRedact factory pattern must not
 	// claim it - the typing-indicator-beside-chat case is exactly this.
 	_installProjection(initFn);
-	if (typeof topic === 'function') _registerFactoryOwner(isShared ? _SHARED_TOPIC_NS + String(topic) : topic, () => _topicPatternOf(topic, scope));
+	if (typeof topic === 'function') _registerFactoryOwner(isShared ? _SHARED_TOPIC_NS + String(topic) : topic, () => _topicPatternsOf(topic, scope));
 	return initFn;
 };
 

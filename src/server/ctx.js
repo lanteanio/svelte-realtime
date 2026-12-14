@@ -338,6 +338,7 @@ export function _publishApplicationEvent(platform, topic, event, data, options, 
 	const replayed = !(options && options.jitterMs > 0) && (logical === undefined
 		? _maybeReplayPublish(platform, topic, event, data, options)
 		: _maybeReplayPublishScoped(platform, topic, event, data, logical, options));
+	if (options?.jitterMs > 0 && _wouldReplayPublish(platform, topic, logical)) options = { ...options, seq: false };
 	return _afterPublish(topic, event, replayed || _platformPublish(platform, topic, event, data, options));
 }
 
@@ -454,6 +455,7 @@ export function _getCtxHelpers(platform) {
 			try { _sendBatched(batch); } catch (err) { _sendRemaining(batch, err, _sendBatched); }
 		};
 		const _deliverPlain = (topic, event, data, finalOptions, jittered) => {
+			if (jittered && _wouldReplayPublish(platform, topic)) finalOptions = { ...finalOptions, seq: false };
 			if (jittered || !_hasBatched) {
 				try { return platform.publish(topic, event, data, finalOptions); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }

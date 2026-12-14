@@ -1333,6 +1333,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	function _stopResume() {
 		clearHeld();
+		clearAsking();
 		if (resumeTimer !== null) clearTimer(resumeTimer);
 		resumeTimer = null;
 		resumeRetries = 0;
@@ -1394,14 +1395,53 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 	}
 
+	// A frame published past the replay buffer carries its worker's generation
+	// instead of the buffer's. It is displayed and leaves the cursor alone. The
+	// first one of a generation asks the server once whether the buffer itself
+	// started over: an incremental answer says no, a loader answer replaces the
+	// view. Known ones never ask again. Keyed rows wait for that answer, since
+	// rows of two generations must not meet in one view.
+	/** @type {Set<number> | null} */
+	let otherEpochs = null;
+	/** @type {Set<number> | null} */
+	let askingEpochs = null;
+	/** @type {any} */
+	let askTimer = null;
+
+	function clearAsking() {
+		if (askTimer !== null) clearTimer(askTimer);
+		askTimer = askingEpochs = null;
+	}
+
+	/** @param {number} epoch */
+	function _askEpoch(epoch) {
+		if (otherEpochs?.has(epoch) || askingEpochs?.has(epoch) || askingEpochs?.size === 8) return;
+		(askingEpochs ??= new Set()).add(epoch);
+		if (merge === 'crud') { initialLoaded = false; resuming = true; }
+		askTimer ??= setTimer(() => {
+			askTimer = null;
+			_resumeFromCursor();
+		}, randomFloat() * 150);
+	}
+
+	/** The server named the buffer's generation after these frames arrived. @param {number} current */
+	function _settleEpochs(current) {
+		const asked = askingEpochs;
+		clearAsking();
+		if (asked) for (const epoch of asked) {
+			if (otherEpochs?.size === 8) otherEpochs.delete(otherEpochs.values().next().value);
+			(otherEpochs ??= new Set()).add(epoch);
+		}
+		otherEpochs?.delete(current);
+	}
+
 	/** Receive a live frame of a stream whose cursor counts the replay buffer. @param {any} envelope */
 	function _receiveCounted(envelope) {
 		const { seq, epoch } = envelope;
 		if (epoch !== undefined && epoch !== _lastReplayEpoch) {
-			_onGapMarker(envelope);
-			return;
-		}
-		if (seq !== undefined) {
+			_askEpoch(epoch);
+			if (!initialLoaded) { bufferBeforeAnswer(envelope); return; }
+		} else if (seq !== undefined) {
 			if (_lastSeq === null || !Number.isSafeInteger(seq) || seq < 0) { _onGapMarker(envelope); return; }
 			// The checked prefix already contains it.
 			if (seq <= _lastSeq) {
@@ -1489,6 +1529,36 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @param {any} frame @param {number} epoch */
 	function _counted(frame, epoch) {
 		return (frame.epoch === undefined || frame.epoch === epoch) && Number.isSafeInteger(frame.seq) && frame.seq >= 0;
+	}
+
+	/**
+	 * A replay answer and the frames that arrived before it overlap. Apply each
+	 * event where it arrived, so one of another numbering stays between its
+	 * neighbours. Events that never arrived here come as early as their number
+	 * allows. Leaves the frames after the answer's head in the buffer.
+	 * @param {any[]} events
+	 * @param {number} head
+	 * @param {number} epoch
+	 */
+	function _interleave(events, head, epoch) {
+		const own = new Set();
+		for (const frame of buffer) if (_counted(frame, epoch)) own.add(frame.seq);
+		const merged = [];
+		let next = 0;
+		let i = 0;
+		const unseen = () => { while (next < events.length && !own.has(events[next].seq)) merged.push(events[next++]); };
+		unseen();
+		for (; i < buffer.length; i++) {
+			const frame = buffer[i];
+			if (!_counted(frame, epoch)) { merged.push(frame); continue; }
+			const seq = /** @type {number} */ (frame.seq);
+			if (seq > head) break;
+			while (next < events.length && events[next].seq <= seq) merged.push(events[next++]);
+			unseen();
+		}
+		while (next < events.length) merged.push(events[next++]);
+		buffer = buffer.slice(i);
+		return merged;
 	}
 
 	/**
@@ -1617,10 +1687,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _lastReplayEpoch;
 	/** @type {boolean | undefined} True for a proven application cursor, false until a live position is verified. */
 	let _applicationSeq;
-	// A snapshot can lack a head during a backend outage. Remember the
-	// generation seen on the wire without inventing a verified resume cursor.
-	/** @type {number | undefined} */
-	let _wireEpoch;
 	let _channel = false;
 	// A jump in application numbering needs a fresh baseline on resume.
 	let _replayNeedsSnapshot = false;
@@ -3055,18 +3121,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
 			else if (_lastReplayEpoch !== undefined) _receiveCounted(envelope);
-			else if (_applicationSeq !== undefined) {
-				if (envelope.seq === undefined || _acceptApplication(envelope)) _jitter.dispatch(envelope);
-			} else {
-				if (!_channel && envelope.epoch !== undefined) {
-					_wireEpoch ??= envelope.epoch;
-					if (envelope.epoch !== _wireEpoch) {
-						_onGapMarker(envelope);
-						return;
-					}
-				}
-				_jitter.dispatch(envelope);
-			}
+			else if (_applicationSeq === undefined || envelope.seq === undefined || _acceptApplication(envelope)) _jitter.dispatch(envelope);
 		});
 		initial = false;
 	}
@@ -3083,10 +3138,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @param {any} envelope
 	 */
 	function _onGapMarker(envelope, backoff = 0) {
-		// Freeze only generation-bound or application-numbered views. Channels
-		// have no replacement snapshot and must still deliver events during a
-		// delayed resubscribe.
-		if (_wireEpoch !== undefined || _applicationSeq !== undefined) initialLoaded = false;
+		// Freeze only numbered views. Channels have no replacement snapshot
+		// and must still deliver events during a delayed resubscribe.
+		if (_lastReplayEpoch !== undefined || _applicationSeq !== undefined) initialLoaded = false;
 		_dropResumeCursors();
 		_resnapshotOwed = true;
 		const targeted = envelope.event === 'gap' && envelope.data?.jitterMs > 0;
@@ -3420,12 +3474,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_attachAcquiredRef = false;
 				const applicationAnswer = response.applicationSeq === true;
 				const replayAnswer = !applicationAnswer && response.replay === true && response.fromSeq !== true;
-				// A coalesced sample can hide a generation change within its run.
-				// Compare before merging or advancing any cursor, using the same
-				// bounded retry policy as other incomplete early deliveries.
-				const answerEpoch = applicationAnswer ? undefined : response.epoch;
-				if (!response.channel && !applicationAnswer && (mixedEpochs || (answerEpoch !== undefined && bufferedEpoch !== undefined &&
-					answerEpoch !== bufferedEpoch))) _loseBuffer();
 				// Early attachment only knows the local declaration. If the
 				// server needs more history, retry under its actual settings.
 				if (folded) {
@@ -3456,6 +3504,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				let head = response.seq;
 				const counted = Number.isSafeInteger(response.epoch) && Number.isSafeInteger(head);
+				/** @type {Set<number> | null} */
+				let earlyEpochs = null;
+				let events = response.data;
 				// The loader ran after the request and saw everything before it.
 				if (waiting && !folded && response.replay !== true) buffer.splice(0, waiting);
 				if (counted && buffer.length) {
@@ -3465,6 +3516,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						retryFullSubscribe();
 						return;
 					}
+					for (const { epoch } of buffer) {
+						if (epoch !== undefined && epoch !== response.epoch) (earlyEpochs ??= new Set()).add(epoch);
+					}
+					if (earlyEpochs && replayAnswer && !folded && Array.isArray(events)) events = _interleave(events, head, response.epoch);
 					head = _orderBuffer(head, response.epoch, replayAnswer);
 				}
 				// A loader snapshot or a flag seeded without a resume cursor can
@@ -3491,8 +3546,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (!(applicationAnswer && response.replay === true)) resetApplication();
 					if (_applicationSeq !== undefined) appHigh = _lastSeq;
 				}
+				if (counted) _settleEpochs(response.epoch);
 				_channel = response.channel === true;
-				_wireEpoch = _channel || applicationAnswer ? undefined : answerEpoch ?? bufferedEpoch;
 				// A full reply after tentative live events replaces its version
 				// baseline too. Do not retain an older version when none is returned.
 				if (response.version !== undefined || snapshotFromLive || schemaChanged) {
@@ -3552,7 +3607,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 					}
 				} else if (response.replay === true && Array.isArray(response.data)) {
-					for (const evt of response.data) {
+					for (const evt of events) {
 						if (applicationAnswer && evt.seq !== undefined) _rememberApplication(evt);
 						_applyMerge(evt);
 					}
@@ -3642,6 +3697,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				resetBuffer();
 				if (initialLoaded) { resuming = false; resumeRetries = 0; }
+				if (earlyEpochs && initialLoaded) for (const epoch of earlyEpochs) _askEpoch(epoch);
 				_finishSubscribe();
 			},
 			reject(err) {
@@ -3758,7 +3814,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		resetApplication();
 		_lastSeq = null;
 		_applicationSeq = undefined;
-		_wireEpoch = undefined;
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
@@ -3775,6 +3830,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_stopResume();
 		holeWait = _HOLE_WAIT_MS;
 		askedAfter = Infinity;
+		otherEpochs = null;
 		resetApplication();
 		_replaceManualSnapshot();
 		_lastSourceGap = null;
@@ -3798,7 +3854,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_resnapshotOwed = false;
 		_lastSeq = null;
 		_applicationSeq = undefined;
-		_wireEpoch = undefined;
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;

@@ -320,6 +320,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'Realtime does not repeat the write or broadcast. A durability-first backend can refuse the write, while an availability-first backend can perform its own local fallback.',
 		nextAction: 'Inspect the backing store. For retention-failed, repair retention. For an indeterminate result, reconcile the application event before retrying.'
 	}),
+	'replay.factory.unresolved': Object.freeze({
+		cause: 'The topic function of a replay stream reads the connection context or rejects every value taken from a published topic, so this worker cannot tell which topics belong to the stream.',
+		consequence: 'A worker without a subscriber for a topic delivers its events live but does not store them for replay. A client that reconnects can miss those events.',
+		automaticRecovery: 'The worker stores events for a topic once one of its own clients has subscribed to it.',
+		nextAction: 'Build the topic from the stream arguments alone, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.'
+	}),
 	'alarm.due.failed': Object.freeze({
 		cause: 'The alarm store threw or rejected while listing due alarms.',
 		consequence: 'This recovery poll stops before claiming any rows. Local timers still run.',
