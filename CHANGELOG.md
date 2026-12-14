@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `ctx.publish` and the publish helpers (`ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.batch`, `ctx.signal`, and top-level `publish()`) now refuse an invalid topic or event name inside the call with `LiveError('INVALID_TOPIC')` or `LiveError('INVALID_EVENT')`, and post-call delivery failures in the batch flush, timers, reactive watchers, and RPC dispatch are contained and reported without losing sibling events.
+
 ## [0.5.16] - 2026-10-29
 
 ### Fixed

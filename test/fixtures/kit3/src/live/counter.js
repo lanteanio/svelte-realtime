@@ -9,5 +9,9 @@ export const increment = live((ctx, amount) => {
 	ctx.publish('compat:counter', 'set', state.count);
 	return state.count;
 });
+export const publishRoom = live((ctx, roomId) => {
+	ctx.publish('room:' + roomId, 'updated', { ok: true });
+	return 'sent';
+});
 
 export const removed = live(() => 'original');

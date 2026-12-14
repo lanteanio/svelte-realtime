@@ -2205,10 +2205,11 @@ export function guard(
  *   or `live.push({ userId })` cannot find an active connection.
  * - `TIMEOUT` - `live.push` did not receive a reply within `timeoutMs`.
  * - `INVALID_REQUEST` - malformed envelope or args.
- * - `INVALID_TOPIC` - `ctx.publish()` called with a `__`-prefixed topic
- *   (those are reserved for framework-internal channels; use
- *   `ctx.platform.publish` directly if you genuinely need to broadcast
- *   on one).
+ * - `INVALID_TOPIC` - publish called with an invalid topic name, or
+ *   `ctx.publish()` called with a `__`-prefixed topic (those are reserved
+ *   for framework-internal channels; use `ctx.platform.publish` directly
+ *   if you genuinely need to broadcast on one).
+ * - `INVALID_EVENT` - publish called with an invalid event name.
  * - `INTERNAL_ERROR` - non-LiveError throw from a handler (NOT a guard).
  *
  * Code strings are user-extensible - throw your own (e.g. `INSUFFICIENT_FUNDS`)

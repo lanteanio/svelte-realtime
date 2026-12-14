@@ -161,6 +161,15 @@ try {
 		assert.equal(response.ok, true, JSON.stringify(response));
 		assert.deepEqual(response.data, { value: 'cold-start', token: 'fixture-secret', label: 'initial' });
 	});
+	await check('invalid publish topic returns INVALID_TOPIC and keeps server alive', async () => {
+		const refused = await rpc('publishRoom', ['bad"id']);
+		assert.equal(refused.ok, false, JSON.stringify(refused));
+		assert.equal(refused.code, 'INVALID_TOPIC', JSON.stringify(refused));
+		assert.equal(child.exitCode, null, 'Server exited after refused topic');
+		const accepted = await rpc('publishRoom', ['good-room']);
+		assert.equal(accepted.ok, true, JSON.stringify(accepted));
+		assert.equal(accepted.data, 'sent');
+	});
 
 	browser = await chromium.launch({ headless: true });
 	const context = await browser.newContext();

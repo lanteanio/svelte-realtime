@@ -49,6 +49,255 @@ function _validUserIdReason(userId) {
 	return null;
 }
 
+const _WS_COALESCED_SYM = Symbol.for('adapter-uws.ws.coalesced');
+const _MAX_VALID_NAMES = 2048;
+const _MAX_CACHED_NAME_LEN = 256;
+/** @type {Set<string>} */
+const _validNames = new Set();
+let _lastValidTopic = '';
+let _lastValidEvent = '';
+const _INVALID_TOPIC_MSG = 'Invalid topic name';
+const _INVALID_EVENT_MSG = 'Invalid event name';
+
+/**
+ * Validate whether a topic or event name is accepted on the wire by the
+ * adapter without failing envelope serialization.
+ * @internal
+ * @param {any} name
+ * @returns {boolean}
+ */
+export function _isValidWireName(name) {
+	if (typeof name === 'string') {
+		for (let i = 0; i < name.length; i++) {
+			const c = name.charCodeAt(i);
+			if (c < 32 || c === 34 || c === 92) return false;
+		}
+		return true;
+	}
+	return typeof name === 'number' || typeof name === 'boolean';
+}
+
+/**
+ * Cache an accepted string name within bounded length and capacity limits.
+ * @param {string} name
+ * @returns {boolean}
+ */
+function _rememberValidName(name) {
+	if (name.length > _MAX_CACHED_NAME_LEN) return false;
+	if (_validNames.size >= _MAX_VALID_NAMES) _validNames.clear();
+	_validNames.add(name);
+	return true;
+}
+
+/**
+ * Validate a topic name and throw LiveError('INVALID_TOPIC') if refused.
+ * @param {any} topic
+ */
+function _assertValidTopic(topic) {
+	if (topic === _lastValidTopic) return;
+	if (typeof topic === 'string') {
+		if (_validNames.has(topic)) {
+			_lastValidTopic = topic;
+			return;
+		}
+		if (!_isValidWireName(topic)) {
+			throw new LiveError('INVALID_TOPIC', _INVALID_TOPIC_MSG);
+		}
+		if (_rememberValidName(topic)) _lastValidTopic = topic;
+		return;
+	}
+	if (typeof topic !== 'number' && typeof topic !== 'boolean') {
+		throw new LiveError('INVALID_TOPIC', _INVALID_TOPIC_MSG);
+	}
+}
+
+/**
+ * Validate an event name and throw LiveError('INVALID_EVENT') if refused.
+ * @param {any} event
+ */
+function _assertValidEvent(event) {
+	if (event === _lastValidEvent) return;
+	if (typeof event === 'string') {
+		if (_validNames.has(event)) {
+			_lastValidEvent = event;
+			return;
+		}
+		if (!_isValidWireName(event)) {
+			throw new LiveError('INVALID_EVENT', _INVALID_EVENT_MSG);
+		}
+		if (_rememberValidName(event)) _lastValidEvent = event;
+		return;
+	}
+	if (typeof event !== 'number' && typeof event !== 'boolean') {
+		throw new LiveError('INVALID_EVENT', _INVALID_EVENT_MSG);
+	}
+}
+
+/**
+ * Validate topic and event names inside the publish call using a 1-slot fast
+ * path backed by a bounded Set cache.
+ * @param {any} topic
+ * @param {any} event
+ */
+function _assertPublishNames(topic, event) {
+	if (topic !== _lastValidTopic) _assertValidTopic(topic);
+	if (event !== _lastValidEvent) _assertValidEvent(event);
+}
+
+/**
+ * Report a post-call server error through the registered `onError` handler
+ * (or `console.error` when none is set). Never throws.
+ * @param {string} path
+ * @param {unknown} err
+ */
+function _reportServerError(path, err) {
+	if (_serverErrorHandler) {
+		try { _serverErrorHandler(path, err); } catch {}
+	} else {
+		console.error(`[svelte-realtime] ${path} error:`, err);
+	}
+}
+
+/**
+ * Check whether `data` fails JSON serialization. Invoked only on the failure
+ * path of a deferred batch flush.
+ * @param {any} data
+ * @returns {unknown}
+ */
+function _dataSerializeError(data) {
+	try {
+		JSON.stringify(data ?? null);
+		return null;
+	} catch (err) {
+		return err;
+	}
+}
+
+// Lightweight per-flush progress tracking so a failed batch recovery knows how
+// many events were already delivered on a per-event fallback path without
+// duplicating or losing valid sibling events.
+let _inBatchFlush = false;
+let _flushDelivered = 0;
+let _watcherDepth = 0;
+
+/**
+ * Send remaining valid entries after a failed batch flush, falling back to
+ * per-entry delivery if the batch call fails again.
+ * @param {any} platform
+ * @param {Array<{ topic: string, event: string, data: any, options: any }>} entries
+ */
+function _resendValidBatch(platform, entries) {
+	if (entries.length === 0) return;
+	const prevInFlush = _inBatchFlush;
+	const prevDelivered = _flushDelivered;
+	_inBatchFlush = true;
+	_flushDelivered = 0;
+	try {
+		platform.publishBatched(entries);
+		_inBatchFlush = prevInFlush;
+		_flushDelivered = prevDelivered;
+		return;
+	} catch (retryErr) {
+		const retryDelivered = _flushDelivered;
+		_inBatchFlush = prevInFlush;
+		_flushDelivered = prevDelivered;
+		const start = retryDelivered > 0 ? retryDelivered : 0;
+		if (start >= entries.length) {
+			_reportServerError('publish', retryErr);
+			return;
+		}
+		if (start === entries.length - 1) {
+			_reportServerError('publish', retryErr);
+			return;
+		}
+		let reported = 0;
+		for (let i = start; i < entries.length; i++) {
+			try {
+				platform.publishBatched([entries[i]]);
+			} catch (entryErr) {
+				reported++;
+				_reportServerError('publish', entryErr);
+			}
+		}
+		if (reported === 0) _reportServerError('publish', retryErr);
+	}
+}
+
+/**
+ * Isolate failing entries from a batch flush and deliver any remaining valid
+ * events that were not yet sent. Never throws.
+ * @param {any} platform
+ * @param {Array<{ topic: string, event: string, data: any, options: any }>} batch
+ * @param {number} delivered
+ * @param {unknown} initialErr
+ */
+function _recoverFailedBatch(platform, batch, delivered, initialErr) {
+	const start = delivered > 0 ? delivered : 0;
+	if (start >= batch.length) {
+		_reportServerError('publish', initialErr);
+		return;
+	}
+	const remaining = start > 0 ? batch.slice(start) : batch;
+	if (remaining.length === 1) {
+		_reportServerError('publish', initialErr);
+		return;
+	}
+	/** @type {Array<{ topic: string, event: string, data: any, options: any }>} */
+	const valid = [];
+	for (let i = 0; i < remaining.length; i++) {
+		const entry = remaining[i];
+		const dataErr = _dataSerializeError(entry.data);
+		if (dataErr !== null) {
+			_reportServerError('publish', dataErr);
+		} else {
+			valid.push(entry);
+		}
+	}
+	if (valid.length < remaining.length) {
+		_resendValidBatch(platform, valid);
+		return;
+	}
+	if (start > 0) {
+		_reportServerError('publish', initialErr);
+		_resendValidBatch(platform, remaining.slice(1));
+		return;
+	}
+	let reported = 0;
+	for (let i = 0; i < remaining.length; i++) {
+		try {
+			platform.publishBatched([remaining[i]]);
+		} catch (entryErr) {
+			reported++;
+			_reportServerError('publish', entryErr);
+		}
+	}
+	if (reported === 0) _reportServerError('publish', initialErr);
+}
+
+/**
+ * Flush a microtask-queued batch safely, containing any delivery error and
+ * recovering undelivered sibling events.
+ * @param {any} platform
+ * @param {Array<{ topic: string, event: string, data: any, options: any }>} batch
+ */
+function _flushBatchPlatform(platform, batch) {
+	const prevInFlush = _inBatchFlush;
+	const prevDelivered = _flushDelivered;
+	_inBatchFlush = true;
+	_flushDelivered = 0;
+	try {
+		platform.publishBatched(batch);
+	} catch (err) {
+		const delivered = _flushDelivered;
+		_inBatchFlush = prevInFlush;
+		_flushDelivered = prevDelivered;
+		_recoverFailedBatch(platform, batch, delivered, err);
+		return;
+	}
+	_inBatchFlush = prevInFlush;
+	_flushDelivered = prevDelivered;
+}
+
 // - Bounded-by-default capacity caps (server side) -------------------------
 // Every per-process Map / Set with caller-driven growth is bounded. Numbers
 // are deliberately generous - far above any healthy single-instance workload
@@ -1113,7 +1362,7 @@ function _getCtxHelpers(platform) {
 		const _flushBatch = () => {
 			const batch = pendingBatch;
 			pendingBatch = null;
-			if (batch && batch.length > 0) /** @type {any} */ (platform).publishBatched(batch);
+			if (batch && batch.length > 0) _flushBatchPlatform(platform, batch);
 		};
 		const publish = function publish(topic, event, data, options) {
 			// Reserve the `__` prefix for framework-internal channels
@@ -1134,6 +1383,7 @@ function _getCtxHelpers(platform) {
 					'you genuinely need to broadcast on a system channel.'
 				);
 			}
+			_assertPublishNames(topic, event);
 			// Volatile option translation. Per-call `options.volatile` or a
 			// topic registered as volatile turns into `seq: false` on the wire
 			// so reconnect with `lastSeenSeq` won't try to backfill the gap.
@@ -1161,7 +1411,7 @@ function _getCtxHelpers(platform) {
 			// those are emitted BY the reload itself, so honoring them
 			// would loop. Size-zero short-circuit keeps this free for apps
 			// that don't use the feature.
-			if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') {
+			if (_topicInvalidationWatch.size > 0 && event !== 'refreshed' && typeof topic === 'string') {
 				for (const entry of _topicInvalidationWatch.values()) {
 					// Literal-prefix fast-fail: cheap startsWith filters the
 					// majority of unrelated patterns before we touch the
@@ -1258,7 +1508,15 @@ function _getCtxHelpers(platform) {
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
 			let last = true;
 			for (const ws of c.ws) {
-				last = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
+				try {
+					last = platform.sendCoalesced(ws, { key: fullKey, topic, event, data: wireData });
+				} catch (err) {
+					try {
+						const pending = ws?.getUserData?.()?.[_WS_COALESCED_SYM];
+						if (pending instanceof Map) pending.delete(fullKey);
+					} catch {}
+					throw err;
+				}
 			}
 			return last;
 		};
@@ -1303,9 +1561,22 @@ function _getCtxHelpers(platform) {
 			signal: (userId, event, data) => {
 				const reason = _validUserIdReason(userId);
 				if (reason !== null) throw new LiveError('INVALID_USER_ID', 'ctx.signal: ' + reason);
+				_assertValidEvent(event);
 				return platform.publish('__signal:' + userId, event, data);
 			},
-			batch: (messages) => platform.batch ? platform.batch(messages) : messages.forEach((m) => publish(m.topic, m.event, m.data, m.options)),
+			batch: (messages) => {
+				if (Array.isArray(messages)) {
+					for (let i = 0; i < messages.length; i++) {
+						const m = messages[i];
+						if (m && typeof m === 'object') {
+							_assertPublishNames(m.topic, m.event);
+						} else {
+							throw new LiveError('INVALID_TOPIC', _INVALID_TOPIC_MSG);
+						}
+					}
+				}
+				return platform.batch ? platform.batch(messages) : messages.forEach((m) => publish(m.topic, m.event, m.data, m.options));
+			},
 			shed: (className) => _shouldShed(platform, className),
 			skip: (key, ms) => _skipGate(key, ms)
 		};
@@ -4495,8 +4766,12 @@ function _scheduleNextSlide(entry, win) {
 function _publishWindow(entry, win) {
 	const platform = _cronPlatform;
 	if (!platform) return;
-	const computed = _computeWindowState(win, entry.reducers);
-	platform.publish(win.outputTopic, 'set', computed);
+	try {
+		const computed = _computeWindowState(win, entry.reducers);
+		platform.publish(win.outputTopic, 'set', computed);
+	} catch (err) {
+		_reportServerError('aggregate', err);
+	}
 }
 
 /**
@@ -5490,101 +5765,121 @@ function _wrapPlatformPublish(platform) {
 		// Guard against infinite recursion (aggregate publishes back through this wrapper)
 		if (_publishDepth > 8) return;
 		_publishDepth++;
+		_watcherDepth++;
 
-		// Check if any derived stream watches this topic
-		const derivedEntries = _derivedBySource.get(topic);
-		if (derivedEntries) {
-			for (const entry of derivedEntries) {
-				if (entry.debounce > 0) {
-					if (entry.timer) clearTimeout(entry.timer);
-					entry.timer = setTimeout(() => {
-						entry.timer = null;
+		try {
+			// Check if any derived stream watches this topic
+			const derivedEntries = _derivedBySource.get(topic);
+			if (derivedEntries) {
+				for (const entry of derivedEntries) {
+					if (entry.debounce > 0) {
+						if (entry.timer) clearTimeout(entry.timer);
+						entry.timer = setTimeout(() => {
+							entry.timer = null;
+							_recomputeDerived(entry, platform);
+						}, entry.debounce);
+					} else {
 						_recomputeDerived(entry, platform);
-					}, entry.debounce);
-				} else {
-					_recomputeDerived(entry, platform);
-				}
-			}
-		}
-
-		// Fire matching effects
-		const effectEntries = _effectBySource.get(topic);
-		if (effectEntries) {
-			for (const entry of effectEntries) {
-				if (entry.debounce > 0) {
-					if (entry.timer) clearTimeout(entry.timer);
-					entry.timer = setTimeout(() => {
-						entry.timer = null;
-						_fireEffect(entry, event, data, platform);
-					}, entry.debounce);
-				} else {
-					// Fire-and-forget: don't block the publish path
-					Promise.resolve().then(() => _fireEffect(entry, event, data, platform));
-				}
-			}
-		}
-
-		// Run matching aggregates
-		const aggregateEntries = _aggregateBySource.get(topic);
-		if (aggregateEntries) {
-			for (const entry of aggregateEntries) {
-				if (entry.windowed) {
-					// Windowed branch: each window holds its own state slice
-					// (or hop-bucket array for sliding) and publishes to its
-					// own output topic. Per-window debounce overrides the
-					// aggregate-level default.
-					for (const win of entry.windowStates.values()) {
-						if (win.type === 'sliding') {
-							const bucket = win.buckets[win.bucketIndex];
-							for (const [field, reducer] of entry._reducerEntries) {
-								if (reducer.reduce) {
-									bucket[field] = reducer.reduce(bucket[field], event, data);
-								}
-							}
-						} else {
-							for (const [field, reducer] of entry._reducerEntries) {
-								if (reducer.reduce) {
-									win.state[field] = reducer.reduce(win.state[field], event, data);
-								}
-							}
-						}
-						const computed = _computeWindowState(win, entry.reducers);
-						const winRef = win;
-						if (winRef.debounce > 0) {
-							if (winRef.timer) clearTimeout(winRef.timer);
-							winRef.timer = setTimeout(() => {
-								winRef.timer = null;
-								platform.publish(winRef.outputTopic, 'set', computed);
-							}, winRef.debounce);
-						} else {
-							platform.publish(winRef.outputTopic, 'set', computed);
-						}
-					}
-					continue;
-				}
-
-				// Apply reducers (single-state)
-				for (const [field, reducer] of entry._reducerEntries) {
-					if (reducer.reduce) {
-						entry.state[field] = reducer.reduce(entry.state[field], event, data);
 					}
 				}
+			}
 
-				const computed = _computeAggregateState(entry.state, entry.reducers);
-
-				if (entry.debounce > 0) {
-					if (entry.timer) clearTimeout(entry.timer);
-					entry.timer = setTimeout(() => {
-						entry.timer = null;
-						platform.publish(entry.topic, 'set', computed);
-					}, entry.debounce);
-				} else {
-					platform.publish(entry.topic, 'set', computed);
+			// Fire matching effects
+			const effectEntries = _effectBySource.get(topic);
+			if (effectEntries) {
+				for (const entry of effectEntries) {
+					if (entry.debounce > 0) {
+						if (entry.timer) clearTimeout(entry.timer);
+						entry.timer = setTimeout(() => {
+							entry.timer = null;
+							_fireEffect(entry, event, data, platform);
+						}, entry.debounce);
+					} else {
+						// Fire-and-forget: don't block the publish path
+						Promise.resolve().then(() => _fireEffect(entry, event, data, platform));
+					}
 				}
 			}
-		}
 
-		_publishDepth--;
+			// Run matching aggregates
+			const aggregateEntries = _aggregateBySource.get(topic);
+			if (aggregateEntries) {
+				for (const entry of aggregateEntries) {
+					if (entry.windowed) {
+						// Windowed branch: each window holds its own state slice
+						// (or hop-bucket array for sliding) and publishes to its
+						// own output topic. Per-window debounce overrides the
+						// aggregate-level default.
+						for (const win of entry.windowStates.values()) {
+							try {
+								if (win.type === 'sliding') {
+									const bucket = win.buckets[win.bucketIndex];
+									for (const [field, reducer] of entry._reducerEntries) {
+										if (reducer.reduce) {
+											bucket[field] = reducer.reduce(bucket[field], event, data);
+										}
+									}
+								} else {
+									for (const [field, reducer] of entry._reducerEntries) {
+										if (reducer.reduce) {
+											win.state[field] = reducer.reduce(win.state[field], event, data);
+										}
+									}
+								}
+								const computed = _computeWindowState(win, entry.reducers);
+								const winRef = win;
+								if (winRef.debounce > 0) {
+									if (winRef.timer) clearTimeout(winRef.timer);
+									winRef.timer = setTimeout(() => {
+										winRef.timer = null;
+										try {
+											platform.publish(winRef.outputTopic, 'set', computed);
+										} catch (err) {
+											_reportServerError('aggregate', err);
+										}
+									}, winRef.debounce);
+								} else {
+									platform.publish(winRef.outputTopic, 'set', computed);
+								}
+							} catch (err) {
+								_reportServerError('aggregate', err);
+							}
+						}
+						continue;
+					}
+
+					// Apply reducers (single-state)
+					try {
+						for (const [field, reducer] of entry._reducerEntries) {
+							if (reducer.reduce) {
+								entry.state[field] = reducer.reduce(entry.state[field], event, data);
+							}
+						}
+
+						const computed = _computeAggregateState(entry.state, entry.reducers);
+
+						if (entry.debounce > 0) {
+							if (entry.timer) clearTimeout(entry.timer);
+							entry.timer = setTimeout(() => {
+								entry.timer = null;
+								try {
+									platform.publish(entry.topic, 'set', computed);
+								} catch (err) {
+									_reportServerError('aggregate', err);
+								}
+							}, entry.debounce);
+						} else {
+							platform.publish(entry.topic, 'set', computed);
+						}
+					} catch (err) {
+						_reportServerError('aggregate', err);
+					}
+				}
+			}
+		} finally {
+			_watcherDepth--;
+			_publishDepth--;
+		}
 	}
 
 	// Inner publish used by the bus-wrap surrogate. Does the local
@@ -5595,6 +5890,7 @@ function _wrapPlatformPublish(platform) {
 	// aggregate watchers on the receiving instance.
 	function derivedPublishLocal(topic, event, data, opts) {
 		const result = originalPublish(topic, event, data, opts);
+		if (_inBatchFlush && _watcherDepth === 0) _flushDelivered++;
 		fireWatchers(topic, event, data);
 		return result;
 	}
@@ -6638,6 +6934,10 @@ function exceedsEnvelopeDepth(root, max) {
  * @param {{ beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void, maxEnvelopeDepth?: number }} [options]
  * @returns {boolean} true if the message was an RPC request
  */
+function _onRpcDispatchError(err) {
+	_reportServerError('rpc', err);
+}
+
 export function handleRpc(ws, data, platform, options) {
 	// Auto-capture platform for cron jobs
 	if (!_cronPlatform && cronRegistry.size > 0) _cronPlatform = platform;
@@ -6655,7 +6955,7 @@ export function handleRpc(ws, data, platform, options) {
 				const header = JSON.parse(headerJson);
 				if (typeof header.rpc === 'string' && typeof header.id === 'string') {
 					const payload = data.slice(3 + headerLen);
-					_executeBinaryRpc(ws, header, payload, platform, options);
+					_executeBinaryRpc(ws, header, payload, platform, options).catch(_onRpcDispatchError);
 					return true;
 				}
 			} catch (err) {
@@ -6706,7 +7006,7 @@ export function handleRpc(ws, data, platform, options) {
 
 	// Batch request: {"batch": [...]}
 	if (Array.isArray(msg.batch)) {
-		_executeBatch(ws, msg, platform, options);
+		_executeBatch(ws, msg, platform, options).catch(_onRpcDispatchError);
 		return true;
 	}
 
@@ -6719,7 +7019,7 @@ export function handleRpc(ws, data, platform, options) {
 	// `live.volatile()` server-side marker.
 	if (msg.id === undefined) {
 		if (msg.rpc.length === 0) return false;
-		_executeVolatileRpc(ws, msg, platform, options);
+		_executeVolatileRpc(ws, msg, platform, options).catch(_onRpcDispatchError);
 		return true;
 	}
 
@@ -6729,7 +7029,7 @@ export function handleRpc(ws, data, platform, options) {
 	assert(msg.rpc.length > 0 && msg.id.length > 0, 'realtime/handleRpc.envelope.non-empty', { rpcLen: msg.rpc.length, idLen: msg.id.length });
 
 	// Validated as RPC - handle asynchronously, return true synchronously
-	_executeRpc(ws, msg, platform, options);
+	_executeRpc(ws, msg, platform, options).catch(_onRpcDispatchError);
 	return true;
 }
 
@@ -6764,13 +7064,17 @@ async function _executeRpc(ws, msg, platform, options) {
 async function _executeVolatileRpc(ws, msg, platform, options) {
 	if (_IS_DEV) {
 		const path = msg.rpc;
-		const fn = await _resolveRegistryEntry(path);
-		if (fn && !_hasVolatileMarker(fn) && !_volatileWarnSet.has(path)) {
-			if (_volatileWarnSet.size < _VOLATILE_WARN_CAP) _volatileWarnSet.add(path);
-			console.warn(
-				`[svelte-realtime] handler '${path}' received a fire-and-forget call but is not marked live.volatile(). ` +
-				"Errors will be silently dropped (no reply is sent). Wrap the handler with live.volatile() to make this intent explicit.\n  See: https://svti.me/volatile"
-			);
+		try {
+			const fn = await _resolveRegistryEntry(path);
+			if (fn && !_hasVolatileMarker(fn) && !_volatileWarnSet.has(path)) {
+				if (_volatileWarnSet.size < _VOLATILE_WARN_CAP) _volatileWarnSet.add(path);
+				console.warn(
+					`[svelte-realtime] handler '${path}' received a fire-and-forget call but is not marked live.volatile(). ` +
+					"Errors will be silently dropped (no reply is sent). Wrap the handler with live.volatile() to make this intent explicit.\n  See: https://svti.me/volatile"
+				);
+			}
+		} catch {
+			// Deferred to _executeSingleRpc's try/catch below.
 		}
 	}
 	/** @type {any} */ (msg).id = '__volatile';
@@ -6816,7 +7120,22 @@ async function _executeBatch(ws, msg, platform, options) {
 		return;
 	}
 
-	if (!_lazyResolved) await _resolveAllLazy();
+	if (!_lazyResolved) {
+		try {
+			await _resolveAllLazy();
+		} catch (err) {
+			if (options?.onError) {
+				try { options.onError('__batch__', err, null); } catch {}
+			} else {
+				_reportServerError('rpc', err);
+			}
+			_recordRpcMetrics('__batch__', 'INTERNAL_ERROR', _batchMetricsStart);
+			_respond(ws, platform, '__batch', {
+				batch: batch.map((call) => ({ id: call?.id || '', ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' }))
+			});
+			return;
+		}
+	}
 
 	/** @type {Array<{ id: string, ok: boolean, data?: any, code?: string, error?: string }>} */
 	let results;
@@ -7118,23 +7437,28 @@ async function _executeSingleRpc(ws, msg, platform, options) {
 		return { id, ok: false, code: 'INVALID_REQUEST', error: 'args must be an array' };
 	}
 
-	if (!_lazyResolved) await _resolveAllLazy();
-
 	const args = rawArgs || [];
-	const fn = await _resolveRegistryEntry(path);
-	if (!fn) {
-		if (_IS_DEV) {
-			console.warn(`[svelte-realtime] RPC call to '${path}' - no such live function registered\n  See: https://svti.me/rpc`);
-		}
-		_recordRpcMetrics(path, 'NOT_FOUND', _metricsStart);
-		return { id, ok: false, code: 'NOT_FOUND', error: 'Not found' };
-	}
-
-	const _h = _getCtxHelpers(platform);
-	const ctx = _buildCtx(ws.getUserData(), ws, platform, _h, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey);
+	/** @type {any} */
+	let fn = null;
+	/** @type {any} */
+	let ctx = null;
 	const _subscribedRef = { topic: null };
 
 	try {
+		if (!_lazyResolved) await _resolveAllLazy();
+
+		fn = await _resolveRegistryEntry(path);
+		if (!fn) {
+			if (_IS_DEV) {
+				console.warn(`[svelte-realtime] RPC call to '${path}' - no such live function registered\n  See: https://svti.me/rpc`);
+			}
+			_recordRpcMetrics(path, 'NOT_FOUND', _metricsStart);
+			return { id, ok: false, code: 'NOT_FOUND', error: 'Not found' };
+		}
+
+		const _h = _getCtxHelpers(platform);
+		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey);
+
 		const _result = await _runWithMiddleware(ctx, async () => {
 		const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
 		const guardFn = await _resolveGuard(modulePath);
@@ -7219,31 +7543,34 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 		return;
 	}
 
-	if (!_lazyResolved) await _resolveAllLazy();
-	const fn = await _resolveRegistryEntry(path);
-	if (!fn) {
-		_recordRpcMetrics(path, 'NOT_FOUND', _metricsStart);
-		_respond(ws, platform, id, { ok: false, code: 'NOT_FOUND', error: 'Not found' });
-		return;
-	}
-
-	if (!/** @type {any} */ (fn).__isBinary) {
-		_recordRpcMetrics(path, 'INVALID_REQUEST', _metricsStart);
-		_respond(ws, platform, id, { ok: false, code: 'INVALID_REQUEST', error: 'Not a binary endpoint' });
-		return;
-	}
-
-	const maxBinarySize = /** @type {any} */ (fn).__maxBinarySize || 10485760;
-	if (payload.byteLength > maxBinarySize) {
-		_recordRpcMetrics(path, 'PAYLOAD_TOO_LARGE', _metricsStart);
-		_respond(ws, platform, id, { ok: false, code: 'PAYLOAD_TOO_LARGE', error: 'Binary payload exceeds size limit' });
-		return;
-	}
-
-	const _h = _getCtxHelpers(platform);
-	const ctx = _buildCtx(ws.getUserData(), ws, platform, _h, null);
+	/** @type {any} */
+	let ctx = null;
 
 	try {
+		if (!_lazyResolved) await _resolveAllLazy();
+		const fn = await _resolveRegistryEntry(path);
+		if (!fn) {
+			_recordRpcMetrics(path, 'NOT_FOUND', _metricsStart);
+			_respond(ws, platform, id, { ok: false, code: 'NOT_FOUND', error: 'Not found' });
+			return;
+		}
+
+		if (!/** @type {any} */ (fn).__isBinary) {
+			_recordRpcMetrics(path, 'INVALID_REQUEST', _metricsStart);
+			_respond(ws, platform, id, { ok: false, code: 'INVALID_REQUEST', error: 'Not a binary endpoint' });
+			return;
+		}
+
+		const maxBinarySize = /** @type {any} */ (fn).__maxBinarySize || 10485760;
+		if (payload.byteLength > maxBinarySize) {
+			_recordRpcMetrics(path, 'PAYLOAD_TOO_LARGE', _metricsStart);
+			_respond(ws, platform, id, { ok: false, code: 'PAYLOAD_TOO_LARGE', error: 'Binary payload exceeds size limit' });
+			return;
+		}
+
+		const _h = _getCtxHelpers(platform);
+		ctx = _buildCtx(ws.getUserData(), ws, platform, _h, null);
+
 		await _runWithMiddleware(ctx, async () => {
 			const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
 			const guardFn = await _resolveGuard(modulePath);
@@ -8002,6 +8329,7 @@ const _debounces = new Map();
  * @param {number} ms - Throttle interval in milliseconds
  */
 function _throttlePublish(platform, topic, event, data, ms) {
+	_assertPublishNames(topic, event);
 	const entityKey = data && typeof data === 'object' && data.key !== undefined ? '\0' + data.key : '';
 	const key = topic + '\0' + event + entityKey;
 	const existing = _throttles.get(key);
@@ -8018,10 +8346,14 @@ function _throttlePublish(platform, topic, event, data, ms) {
 		_throttles.set(key, {
 			timer: setTimeout(() => {
 				const entry = _throttles.get(key);
-				if (entry && entry.lastData !== undefined) {
-					platform.publish(topic, event, entry.lastData);
-				}
 				_throttles.delete(key);
+				if (entry && entry.lastData !== undefined) {
+					try {
+						platform.publish(topic, event, entry.lastData);
+					} catch (err) {
+						_reportServerError('publishThrottled', err);
+					}
+				}
 			}, ms),
 			lastData: undefined,
 			lastEvent: event,
@@ -8045,6 +8377,7 @@ function _throttlePublish(platform, topic, event, data, ms) {
  * @param {number} ms - Debounce interval in milliseconds
  */
 function _debouncePublish(platform, topic, event, data, ms) {
+	_assertPublishNames(topic, event);
 	const entityKey = data && typeof data === 'object' && data.key !== undefined ? '\0' + data.key : '';
 	const key = topic + '\0' + event + entityKey;
 	const existing = _debounces.get(key);
@@ -8058,7 +8391,11 @@ function _debouncePublish(platform, topic, event, data, ms) {
 
 	_debounces.set(key, setTimeout(() => {
 		_debounces.delete(key);
-		platform.publish(topic, event, data);
+		try {
+			platform.publish(topic, event, data);
+		} catch (err) {
+			_reportServerError('publishDebounced', err);
+		}
 	}, ms));
 }
 
@@ -8812,6 +9149,7 @@ export function publish(topic, event, data, options) {
 	if (!platform) {
 		throw new Error('[svelte-realtime] publish: platform has not been captured yet. Wire `realtime({ ... }).init` (or `setCronPlatform` + `_activateDerived`) from your hooks.ws.js init({ platform }) hook before calling publish() at module scope.');
 	}
+	_assertPublishNames(topic, event);
 	return platform.publish(topic, event, data, options);
 }
 
