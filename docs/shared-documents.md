@@ -99,7 +99,7 @@ Excess syncs fail with `RATE_LIMITED`. Close unused stores to free slots. Other 
 - **Persistence is two hooks on a framework schedule.** `load` runs once per cold document (simultaneous joiners coalesce onto one call); `store` receives the compacted full state - debounced 2s after the last edit, forced at least every 10s under sustained editing, compacted every 200 updates, and flushed once when the last subscriber leaves, so an edit-then-disconnect is never lost. Knobs: `debounceWait`, `debounceMaxWait`, `snapshotEvery`, `persistOnEmpty`, `onError`. Omit `persist` entirely for an in-memory document.
 
   Snapshot size or format refusals have typed codes on budget-aware authorities. For unexpected loading or adapter-plugin failures, inspect the server RPC `onError` cause and correlate the request ID with the operational event.
-- **Status is on the store**: `synced` (this connection completed its exchange), `degraded` (the exchange is failing and retrying - also folded into the shared `health` store), `access`, `readOnly`. Documents survive dev-server hot reloads with their unsaved edits intact.
+- **Status is on the store**: `synced` (this connection completed its exchange), `degraded` (the exchange is failing and retrying - also folded into the shared `health` store), `access`, `readOnly`. Documents survive dev-server hot reloads with their unsaved edits intact. An edited guard, validator, store or persistence hook applies at once. `maxUpdateBytes`, `maxDocumentBytes`, `gc` and the persistence schedule keep their values until the dev server restarts, and the console names the document when its limits changed.
 - **The wire is negotiated.** Document frames ride the binary wire per connection (`crdt.protocol:1`) and degrade transparently to JSON envelopes; updates ride a reliable no-reply send (never the volatile drop tier - a dropped edit would desync the document, a buffered one merely arrives late).
 
 Values are plain JSON values with replace-on-write semantics (`m.set(k, { ...m.get(k), title })`); nested collaborative structures are sibling named containers on the same document, not nested values. Presence (who is here, where their cursor is) stays a sibling concern - pair a document with `live.multiplayer()` / the cursor plugin; ephemeral state never belongs in the document.
@@ -137,7 +137,9 @@ Validation adds work proportional to the document size. On Windows x64, Node 24.
 
 A 1 MiB shared snapshot with validation took about 25 ms before network or database latency. These are single-key edits with a 2 MiB limit. Prefer small documents and benchmark the actual policy at your write rate.
 
-When `platform.crdt` is present and you set `validate` or `maxDocumentBytes`, you must [configure atomic storage](crdt-cluster.md#atomic-document-admission) on every worker.
+When `platform.crdt` is present, `validate` also needs [atomic storage](crdt-cluster.md#atomic-document-admission) on every worker. Without it the first sync fails with `UNAVAILABLE`, the server reports `deployment.capability.missing` with the declaration's name and `onError` receives the error.
+
+`maxDocumentBytes` works on a cluster with `persist` alone. Each worker then counts its own replica. Two edits accepted at the same moment on different workers can fit separately and exceed the limit together. Each worker refuses the other's edit and the replicas differ from then on. The receiving worker reports this as `doc.cluster.peer-refused` and counts it in `svelte_realtime_doc_peer_refusals_total`. Use atomic storage when all workers have to agree on one limit.
 
 ## Running across a cluster
 

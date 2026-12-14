@@ -239,6 +239,20 @@ it('runs onTick with the installed smooth authority without a deployment fault',
 	expect(observation.records.filter(record => record.event === 'deployment.capability.missing')).toHaveLength(0);
 });
 
+it('reports a missing clustered document store on the first lazy sync', async () => {
+	const observation = await setup();
+	const doc = server.live.doc({ topic: 'notes', guard: () => true, validate: () => true });
+	const message = 'live.doc() "notes": Clustered document validation requires admissionStore';
+	const platform = mockPlatform();
+	platform.crdt = {};
+	for (let i = 0; i < 2; i++) {
+		expect(await reply(doc.__docSync, observation, platform)).toMatchObject({ ok: false, code: 'UNAVAILABLE', error: message });
+	}
+	const faults = observation.records.filter(record => record.event === 'deployment.capability.missing');
+	expect(faults).toHaveLength(1);
+	assertExactDeploymentFault(faults[0], 'crdt-admission-store', message);
+});
+
 it('reports crdt-document-budget once when the CRDT authority lacks documentBudget capability', async () => {
 	const observation = await setup();
 	server._setCrdtRuntime({

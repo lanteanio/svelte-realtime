@@ -883,19 +883,15 @@ describe('live.doc cluster wiring (platform.crdt)', () => {
 		expect(crdt.calls.syncReplied).toHaveLength(1);
 	});
 
-	it('keeps a pending local snapshot dirty if a coordinator appears without atomic storage', async () => {
-		rt.authority.admitUpdate = vi.fn();
+	it('keeps using the persistence lease when a coordinator appears with a local byte limit', async () => {
 		const persist = { load: async () => null, store: vi.fn() };
 		const { name, topic } = declareStringBoard({ maxDocumentBytes: 160, persist });
 		const platform = wirePlatform();
 		await call(mockWs({ id: 'u1' }), platform, name + '/board/__doc/sync', []);
-		platform.crdt = fakeCrdtCluster();
-		expect(await rt.authority._persist().store(topic, new Uint8Array([1]))).toBe(false);
-		expect(platform.crdt.calls.acquirePersist).toEqual([]);
-		expect(persist.store).not.toHaveBeenCalled();
-		delete platform.crdt;
+		platform.crdt = fakeCrdtCluster({ acquirePersist: async () => true });
 		await rt.authority._persist().store(topic, new Uint8Array([1]));
-		expect(persist.store).toHaveBeenCalledOnce();
+		expect(platform.crdt.calls.acquirePersist).toEqual([topic]);
+		expect(persist.store).toHaveBeenCalledWith(topic, new Uint8Array([1, 2, 3]));
 	});
 
 	it('leader-gates the persist store: writes when it holds the lease, skips when it does not', async () => {

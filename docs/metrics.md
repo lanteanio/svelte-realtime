@@ -65,6 +65,7 @@ If you prefer `prom-client`, wire it the same way: `counter: ({ name, help, labe
 - `svelte_realtime_webhook_admission_denied_total` - outbound webhook deliveries and dead-letter replays refused before their first attempt. This counter has no labels.
 - `svelte_realtime_webhook_dead_letter_failures_total` - failed webhook deliveries the dead-letter store could not persist (see [Dead-letter queue](outbound-webhooks.md#dead-letter-queue))
 - `svelte_realtime_smooth_ticks_late_total`, `svelte_realtime_smooth_tick_dropped_debt_ticks`, `svelte_realtime_smooth_tick_overrun_backoffs_total` - worker-total authoritative `live.smooth()` tick lateness, discarded catch-up ticks (histogram), and overrun backoffs. Intentionally unlabeled (no per-room or channel label) so high room churn cannot explode metric cardinality; read per-room values from `world.tickHealth()` inside `onTick`.
+- `svelte_realtime_doc_peer_refusals_total{source}` - edits another worker accepted and this one refused by its own `maxDocumentBytes`, received as a relayed `update` or a `sync-reply`
 - `svelte_realtime_background_*` - cron, alarm, poll, derived, effect, outbound webhook and dead-letter work, one bounded schema described in [Background work metrics](background-metrics.md)
 
 ## Cohort-stratified metrics - never trust the aggregate

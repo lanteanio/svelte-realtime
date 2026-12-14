@@ -7,7 +7,7 @@ writes. For setup and persistence requirements, see [the document guide](shared-
 
 ## Atomic document admission
 
-Two individually valid edits can exceed a limit when combined. A snapshot writer lease coordinates persistence after admission. It cannot decide which concurrent edit is allowed. Use one shared `admissionStore` per document namespace on all workers for a global decision. When `platform.crdt` is present, both validation and an explicit `maxDocumentBytes` independently require this option. Declarations with an explicit retained limit and no store fail at `realtime().init` or, for lazy declarations, at first sync. Use it in place of `persist` and keep the coordinator for prompt delivery.
+Two individually valid edits can exceed a limit when combined. A snapshot writer lease coordinates persistence after admission. It cannot decide which concurrent edit is allowed. Use one shared `admissionStore` per document namespace on all workers for a global decision. It is optional for `maxDocumentBytes`. Without it every worker counts its own replica and reports an edit that another worker accepted and it cannot hold. `validate` requires it when `platform.crdt` is present. Use it in place of `persist` and keep the coordinator for prompt delivery.
 
 ```js
 import { createRedisDocAdmissionStore, live } from 'svelte-realtime/server';
@@ -26,7 +26,7 @@ Use a dedicated durable, non-evicting Redis primary with an ioredis-compatible c
 
 Each edit checks the current shared snapshot, applies size limits and validates the isolated result at the origin. A conflict repeats the decision up to four total attempts. The worker serializes up to 32 operations per document with a ten-second deadline per active operation. A timeout cannot undo a write already submitted. After an uncertain acknowledgement the writer resyncs to discover the outcome. Receivers read approved storage on relay hints, sync replies and each mount or resync. A lost final hint heals on the next sync. Keep background reconciliation enabled or explicitly call `resync()`. Readers never reauthorize the origin's accepted edit under their own context.
 
-Deploy identical validation rules, garbage collection settings, limits and storage on every worker. Restart workers to change policy. Only populate the store with approved full snapshots. For migration, pause writes, validate and import existing snapshots, then switch all workers together. The framework trusts these shared snapshots on read. Avoid running older writers against the same namespace. Workers using only the default retained limit still admit edits locally. Their replicas can diverge if concurrent edits together exceed that limit.
+Deploy identical validation rules, garbage collection settings, limits and storage on every worker. Restart workers to change policy. Only populate the store with approved full snapshots. For migration, pause writes, validate and import existing snapshots, then switch all workers together. The framework trusts these shared snapshots on read. Avoid running older writers against the same namespace.
 
 For erasure, fence new writes across the cluster and drain outstanding operations before deleting the durable snapshot. The application owns that deletion. The Redis store exposes `key(tenantQualifiedTopic)` for this purpose. Run the normal in-memory document erasure on every worker and reopen the affected views. Do not reuse the key while an earlier storage operation could still complete.
 

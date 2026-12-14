@@ -94,17 +94,46 @@ it('cannot report successful erasure while an already issued document commit is 
 	expect(await read(board, client('next', ctx.platform), 22)).toEqual({});
 });
 
-it('refuses writes through a held mount if hot reload removes its validator', async () => {
+it.each(['limits', 'validate', 'store'])('keeps unsaved state and accepts the first edit after a %s reload', async mode => {
+	const ctx = client('writer');
+	let bytes = null;
+	const load = () => bytes;
+	const calls = [];
+	function declare(revision) {
+		return live.doc({
+			topic, guard: () => true,
+			maxDocumentBytes: mode === 'limits' ? 1000 * revision : 2000,
+			...(mode === 'validate' && { validate() { calls.push(revision); return true; } }),
+			...(mode === 'store' && { admissionStore: { load, compareAndSet(_name, before, next) {
+				calls.push(revision);
+				if (before !== bytes) return false;
+				bytes = next;
+				return true;
+			} } })
+		});
+	}
+	const first = declare(1);
+	await read(first, ctx, 21);
+	await first.__docUpdate(ctx, edit('before'), 21);
+	_prepareHmr();
+	const next = declare(2);
+	await next.__docUpdate(ctx, edit('after'), 21);
+	expect(await read(next, ctx, 21)).toEqual({ before: true, after: true });
+	if (mode !== 'limits') expect(calls).toEqual([1, 2]);
+});
+
+it('follows a validator that hot reload removes and restores on a held mount', async () => {
 	const ctx = client('writer');
 	const board = live.doc({ topic, guard: () => true, validate: () => false });
 	await read(board, ctx, 21);
 	const original = _prepareHmr();
 	try {
 		const replaced = live.doc({ topic, guard: () => true });
-		await expect(read(replaced, ctx, 21)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
-		await expect(replaced.__docUpdate(ctx, edit('changed'), 21)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+		await replaced.__docUpdate(ctx, edit('changed'), 21);
+		expect(await read(replaced, ctx, 21)).toEqual({ changed: true });
 	} finally { _restoreHmr(original); }
-	expect(await read(board, ctx, 21)).toEqual({});
+	await expect(board.__docUpdate(ctx, edit('refused'), 21)).rejects.toMatchObject({ code: 'VALIDATION' });
+	expect(await read(board, ctx, 21)).toEqual({ changed: true });
 });
 
 it('keeps an authorized write in flight when another writable mount joins the same socket', async () => {

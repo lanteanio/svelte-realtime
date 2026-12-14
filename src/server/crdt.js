@@ -2,7 +2,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { live } from '../server.js';
 import { _acceptsIngressRpcBinding, _executeIngressRpc } from './dispatch.js';
-import { registry } from './state.js';
+import { registry, state } from './state.js';
 import { _validPathRe } from './validate.js';
 import { wallEpoch } from '../shared/runtime.js';
 import { cancelDocAdmissions, readCanonical, reportDocFailure, serializeDoc, stageDocWrite, validateLoadedDoc } from './doc-admission.js';
@@ -270,18 +270,38 @@ export const _crdtClosedWs = new WeakSet();
 /** Current declarations by replica key, snapshotted with HMR registration state. */
 export const _crdtCurrentConfigs = new Map();
 
-const CLUSTER_DOCUMENT_LIMIT = 'Clustered maxDocumentBytes requires admissionStore';
+/**
+ * Each worker counts maxDocumentBytes on its own replica, so two edits that
+ * both fit can exceed it together. The replicas then differ, which is never
+ * silent.
+ * @param {string} topic @param {'update' | 'sync-reply'} source @param {string} code
+ */
+function _reportPeerRefusal(topic, source, code) {
+	if (code !== 'DOCUMENT_TOO_LARGE' && code !== 'UPDATE_TOO_LARGE') return;
+	try { state.metricsInstruments?.docPeerRefusals?.inc({ source }); } catch { /* telemetry is optional */ }
+	emitRuntimeFailure({
+		component: 'server.crdt', event: 'doc.cluster.peer-refused', severity: 'warn',
+		message: 'An edit accepted by another worker exceeds maxDocumentBytes here. This worker kept its own state, so the replicas of this document differ.',
+		attributes: { source, code }
+	}, { topic });
+}
 
 /** @param {any} cfg */
 function _localAdmissionOnly(cfg) {
-	return (cfg.explicitDocumentLimit || cfg.validate) && !cfg.admissionStore;
+	return cfg.validate && !cfg.admissionStore;
 }
 
-/** @param {any} cfg @param {any} platform */
-function _assertClusterMount(cfg, platform) {
-	if (platform?.crdt && _localAdmissionOnly(cfg)) {
-		throw new LiveError('UNAVAILABLE', cfg.explicitDocumentLimit ? CLUSTER_DOCUMENT_LIMIT : 'Clustered document validation requires admissionStore');
+/** @param {any} cfg @param {any} platform @param {string} name */
+function _assertClusterMount(cfg, platform, name) {
+	if (!platform?.crdt || !_localAdmissionOnly(cfg)) return;
+	const error = reportDeploymentFault('crdt-admission-store', new LiveError('UNAVAILABLE', cfg.label + ': Clustered document validation requires admissionStore'));
+	if (!cfg.reported) {
+		cfg.reported = true;
+		if (cfg.onError) {
+			try { Promise.resolve(cfg.onError(error, { topic: name, op: 'load' })).catch(() => {}); } catch {}
+		}
 	}
+	throw error;
 }
 
 /** The relay is shared across declarations. A coordinator registered by a
@@ -293,15 +313,6 @@ function _clusterRecord(key, topic) {
 	const current = _crdtCurrentConfigs.get(key);
 	if (current && _localAdmissionOnly(current)) return;
 	return rec;
-}
-
-/** Check declarations already loaded at startup. Lazy declarations also check on sync.
- * @param {any} platform */
-export function _assertCrdtAdmission(platform) {
-	if (!platform.crdt) return;
-	for (const cfg of _crdtCurrentConfigs.values()) {
-		if (cfg.explicitDocumentLimit && !cfg.admissionStore) throw new TypeError(CLUSTER_DOCUMENT_LIMIT);
-	}
 }
 
 /** @type {Map<string, { key: string, count: number }>} */
@@ -563,8 +574,9 @@ function _ensureCrdtCluster(crdt) {
 			const rec = _clusterRecord(declKey, topic);
 			if (!rec) return;
 			if (rec.current.admissionStore) return _requestCanonical(rec, topic);
-			const out = rec.authority.applyUpdate(topic, bytes, { source: 'cluster' });
-			if (out) _publishUpdate(rec, topic, out, undefined);
+			const admitted = rec.authority.admitUpdate(topic, bytes, { source: 'cluster' });
+			if (admitted.applied) _publishUpdate(rec, topic, admitted.bytes, undefined);
+			else if (!admitted.ok) _reportPeerRefusal(topic, 'update', admitted.code);
 		},
 		onSyncRequest: (declKey, topic, sv, fromInstance) => {
 			const rec = _clusterRecord(declKey, topic);
@@ -598,8 +610,10 @@ function _mergeAndFanOut(rec, topic, bytes, persisting = false) {
 	const sv = rec.authority.stateVector(topic);
 	const before = rec.authority.diff(topic, sv);
 	const admitted = rec.authority.admitUpdate(topic, bytes, { source: 'cluster' });
-	if (!admitted.ok && persisting) {
-		throw _docRefusalError(admitted.code, admitted.limit, admitted.actual);
+	if (!admitted.ok) {
+		if (persisting) throw _docRefusalError(admitted.code, admitted.limit, admitted.actual);
+		_reportPeerRefusal(topic, 'sync-reply', admitted.code);
+		return null;
 	}
 	if (!admitted.applied) return null;
 	const after = rec.authority.diff(topic, sv);
@@ -680,6 +694,22 @@ function _normalizeCrdtMountId(rawMount) {
 	return typeof rawMount === 'number' && (rawMount >>> 0) === rawMount ? (rawMount >>> 0) : 0;
 }
 
+/**
+ * Re-attach a live record to the declaration a hot reload registered. Guards,
+ * hooks, validator and store are read through `current`, so their new versions
+ * apply at once. The limits, `gc` and the persistence schedule were captured
+ * with the replicas and keep their values until restart, which is far cheaper
+ * than migrating replicas that hold edits stored nowhere else.
+ * @param {any} rec @param {any} cfg
+ */
+function _adoptConfig(rec, cfg) {
+	if (rec.current === cfg) return;
+	if (_IS_DEV && (rec.limits.maxDocumentBytes !== cfg.maxDocumentBytes || rec.maxUpdateBytes !== cfg.maxUpdateBytes || rec.limits.gc !== cfg.gc)) {
+		console.warn('[svelte-realtime] ' + cfg.label + ' keeps its previous maxUpdateBytes, maxDocumentBytes and gc until the server restarts.');
+	}
+	rec.current = cfg;
+}
+
 export function _crdtRegister(kind, config) {
 	const label = 'live.' + kind + '()';
 	if (!config || typeof config !== 'object') {
@@ -738,9 +768,10 @@ export function _crdtRegister(kind, config) {
 		);
 	}
 	const cfg = {
+		// A diagnostic names the declaration without exposing a resolved tenant or room.
+		label: label + ' ' + (typeof topicFn === 'string' ? JSON.stringify(topicFn) : topicFn.name || 'topic factory'),
 		guard,
 		validate: config.validate,
-		explicitDocumentLimit: config.maxDocumentBytes !== undefined,
 		maxDocumentBytes,
 		maxUpdateBytes,
 		admissionStore: config.admissionStore,
@@ -896,17 +927,7 @@ export function _crdtRegister(kind, config) {
 			});
 			_crdtDecls.set(declKey, rec);
 		} else {
-			// Re-attach (HMR or duplicate declaration): adopt the edited
-			// hooks/knobs that route through `current`. Schedule-shape knobs
-			// were captured at authority creation and keep their old values
-			// until restart - documented, and far cheaper than migrating
-			// live replicas.
-			if ((rec.current.validate || cfg.validate || rec.current.admissionStore || cfg.admissionStore || rec.current.explicitDocumentLimit || cfg.explicitDocumentLimit) &&
-				(rec.current.validate !== cfg.validate || rec.current.admissionStore !== cfg.admissionStore ||
-				 rec.limits.maxDocumentBytes !== maxDocumentBytes || rec.maxUpdateBytes !== maxUpdateBytes || rec.limits.gc !== cfg.gc)) {
-				throw new LiveError('UNAVAILABLE', 'Restart workers to change document admission policy');
-			}
-			rec.current = cfg;
+			_adoptConfig(rec, cfg);
 		}
 		return rec;
 	}
@@ -997,7 +1018,7 @@ export function _crdtRegister(kind, config) {
 		if (ctx.ws && _crdtClosedWs.has(ctx.ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during document sync');
 		_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 		_assertCrdtTopicOwner(declKey, name);
-		_assertClusterMount(cfg, ctx.platform);
+		_assertClusterMount(cfg, ctx.platform, name);
 		const rec = _record(rt);
 		// The record follows the caller's live platform (dev-server restarts
 		// and multi-platform test processes otherwise publish into a dead
@@ -1019,7 +1040,7 @@ export function _crdtRegister(kind, config) {
 		const alreadyHeld = !!heldAtStart;
 		const wireTopic = rec.prefix + name;
 		function assertCurrent() {
-			_assertClusterMount(cfg, ctx.platform);
+			_assertClusterMount(cfg, ctx.platform, name);
 			_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
 			if (rec.generations.get(name) === generation && _crdtCurrentConfigs.get(declKey) === cfg && _crdtDecls.get(declKey) === rec
 				&& (!claim || claim.valid()) && (!alreadyHeld || _crdtWsDocs.get(ctx.ws)?.get(wsKey) === heldAtStart)) return;
@@ -1207,11 +1228,8 @@ export function _crdtRegister(kind, config) {
 		if (bytes instanceof Uint8Array && !mounts?.has(mountId)) return;
 		const current = _crdtCurrentConfigs.get(declKey);
 		if (!current) return;
-		if (rec.current !== current && (current.validate || current.admissionStore || rec.current.validate || rec.current.admissionStore ||
-			((current.explicitDocumentLimit || rec.current.explicitDocumentLimit) &&
-			 (current.maxDocumentBytes !== rec.limits.maxDocumentBytes || current.maxUpdateBytes !== rec.maxUpdateBytes)))) {
-			_refuseDocUpdate(ctx, rec, name, mountId, new LiveError('UNAVAILABLE', 'Resync after document policy changes'));
-		}
+		// A mounted editor can write before its first sync after a reload.
+		_adoptConfig(rec, current);
 		const permissionVersion = access.permissionVersion;
 		if (current.validate || current.admissionStore) {
 			if (mountId !== undefined && !mounts?.has(mountId)) return;
@@ -1303,10 +1321,6 @@ export function _crdtRegister(kind, config) {
 				return;
 			}
 			if ((acc.observationVersion || 0) === observationVersion) break;
-		}
-		// A coordinator may have appeared since sync or during an async guard.
-		if (current.explicitDocumentLimit && ctx.platform?.crdt) {
-			_refuseDocUpdate(ctx, rec, name, mountId, new LiveError('UNAVAILABLE', CLUSTER_DOCUMENT_LIMIT));
 		}
 		// Apply + fan-out is one synchronous unit from here (no awaits): an
 		// update arriving in the next task sees this one's applied state.

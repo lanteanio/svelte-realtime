@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { mockWs } from './helpers/mock-ws.js';
-import { mockPlatform } from './helpers/mock-platform.js';
+import { mockContractPlatform } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
 const topic = 'board';
@@ -72,7 +72,7 @@ async function worker(user, options, clustered = true) {
 		api.__register(path + 'update', board.__docUpdate, 'rooms');
 	}
 	register();
-	const platform = mockPlatform();
+	const platform = mockContractPlatform();
 	const ws = mockWs({ id: user });
 	const relay = { onMessage: vi.fn(), relayUpdate: vi.fn(), requestSync: vi.fn(), sendSyncReply: vi.fn() };
 	if (clustered) platform.crdt = relay;
@@ -219,13 +219,40 @@ it('recovers a committed edit after the store loses its reply, without announcin
 	expect(admissionStore.commits).toHaveLength(1);
 });
 
-it('requires atomic storage for an explicit clustered document limit at startup and lazy mount', async () => {
-	const load = vi.fn();
-	const a = await worker('a', { maxDocumentBytes: 1024 * 1024, persist: { load } });
-	expect(a.init).toThrow(/maxDocumentBytes.*admissionStore/);
-	expect(await a.sync()).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
-	expect(load).not.toHaveBeenCalled();
-	expect(a.relay.onMessage).not.toHaveBeenCalled();
+it('preserves persistence and reports local peer refusals with a fixed set of metric labels', async () => {
+	const load = vi.fn(async () => null);
+	const a = await worker('a', { maxDocumentBytes: 160, persist: { load } });
+	const { setOperationalEventSink } = await import('../src/shared/diagnostic.js');
+	const { state } = await import('../src/server/state.js');
+	const inc = vi.fn();
+	const events = [];
+	const restore = setOperationalEventSink(event => events.push(event));
+	try {
+		a.init();
+		expect(events).toHaveLength(0);
+		await a.read();
+		expect(load).toHaveBeenCalledOnce();
+		expect(await a.update(edit('local', 'x'.repeat(80)))).toMatchObject({ ok: true });
+		state.metricsInstruments = { docPeerRefusals: { inc } };
+		const handlers = a.handlers();
+		const peer = edit('remote', 'y'.repeat(80));
+		handlers.onUpdate('topic:' + topic, topic, peer);
+		handlers.onSyncReply('topic:' + topic, topic, peer);
+		expect(inc.mock.calls).toEqual([[{ source: 'update' }], [{ source: 'sync-reply' }]]);
+		const refused = events.filter(e => e.event === 'doc.cluster.peer-refused');
+		expect(refused).toHaveLength(2);
+		expect(JSON.stringify(refused)).not.toContain(topic);
+		expect(refused[0].attributes).toMatchObject({ code: 'DOCUMENT_TOO_LARGE', source: 'update' });
+		const larger = edit('remote', 'z'.repeat(160));
+		handlers.onUpdate('topic:' + topic, topic, larger);
+		handlers.onSyncReply('topic:' + topic, topic, larger);
+		expect(inc).toHaveBeenCalledTimes(4);
+		expect(events.at(-1).attributes).toMatchObject({ code: 'UPDATE_TOO_LARGE', source: 'sync-reply' });
+	} finally {
+		state.metricsInstruments = null;
+		restore();
+	}
+	expect(await a.read()).toEqual({ local: 'x'.repeat(80) });
 });
 
 it('retains the first edit across a hot reload of an unchanged local limit', async () => {
@@ -236,23 +263,23 @@ it('retains the first edit across a hot reload of an unchanged local limit', asy
 	expect(await a.read()).toEqual({ local: true });
 });
 
-it('preserves local limits and refuses a write if the coordinator appears after mount', async () => {
+it('preserves local limits and relays writes if the coordinator appears after mount', async () => {
 	const a = await worker('a', { maxDocumentBytes: 160 }, false);
 	await a.read();
 	expect(await a.update(edit('local'))).toMatchObject({ ok: true });
 	a.platform.crdt = a.relay;
-	expect(await a.update(edit('cluster'))).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
-	expect(a.relay.relayUpdate).not.toHaveBeenCalled();
+	expect(await a.update(edit('cluster'))).toMatchObject({ ok: true });
+	expect(a.relay.relayUpdate).toHaveBeenCalledOnce();
 	expect(await a.syncOther()).toMatchObject({ ok: true });
 	const handlers = a.handlers();
 	const key = 'topic:' + topic;
-	expect(handlers.hasTopic(key, topic)).toBe(false);
+	expect(handlers.hasTopic(key, topic)).toBe(true);
 	handlers.onUpdate(key, topic, edit('relayed'));
 	handlers.onSyncReply(key, topic, edit('reply'));
 	handlers.onSyncRequest(key, topic, [], 'peer');
-	expect(a.relay.sendSyncReply).not.toHaveBeenCalled();
+	expect(a.relay.sendSyncReply).toHaveBeenCalledOnce();
 	delete a.platform.crdt;
-	expect(await a.read()).toEqual({ local: true });
+	expect(await a.read()).toEqual({ local: true, cluster: true, relayed: true, reply: true });
 });
 
 it.each([{}, { maxUpdateBytes: 128 }])('keeps clustered relay for default retained limits %j', async options => {
@@ -264,8 +291,10 @@ it.each([{}, { maxUpdateBytes: 128 }])('keeps clustered relay for default retain
 
 it('refuses clustered validation without a shared store before admitting the mount', async () => {
 	const validate = vi.fn(() => true);
-	const a = await worker('a', { validate });
-	expect(await a.sync()).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+	const onError = vi.fn();
+	const a = await worker('a', { validate, onError });
+	expect(await a.sync()).toMatchObject({ ok: false, code: 'UNAVAILABLE', error: expect.stringContaining('board') });
+	expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'UNAVAILABLE' }), { topic, op: 'load' });
 	expect(validate).not.toHaveBeenCalled();
 	expect(a.relay.onMessage).not.toHaveBeenCalled();
 });

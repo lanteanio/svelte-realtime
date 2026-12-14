@@ -362,6 +362,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The writer reloads after a reported refusal. A shared document reads the canonical snapshot on every successful sync.',
 		nextAction: 'Inspect the original error with onError. Check shared storage and the validator before retrying. Resync to confirm the committed state.'
 	}),
+	'doc.cluster.peer-refused': Object.freeze({
+		cause: 'Workers without an admissionStore count maxDocumentBytes on their own replica. Edits accepted on different workers fit separately and exceed the limit together, or the workers use different limits.',
+		consequence: 'The receiving worker keeps its own state, so people connected to different workers see different documents. The snapshot of the worker that holds the persist lease is the one stored.',
+		automaticRecovery: 'A later sync applies the peer state once the combined document fits the limit, for example after content was deleted on both sides.',
+		nextAction: 'Raise maxDocumentBytes or keep documents well below it, and use the same limits on every worker. Use admissionStore when all workers have to agree on one limit. svelte_realtime_doc_peer_refusals_total counts these refusals by source.'
+	}),
 	'doc.persist.failed': registryGuidance(REALTIME_ERROR_IDS.DOC_PERSIST),
 	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
@@ -583,8 +589,8 @@ export const EVENT_GUIDANCE = Object.freeze({
 		nextAction: 'Configure `realtime({ aggregateGenerationStore: store })` with the same namespace and backing store on every worker before aggregate use, as described in `docs/aggregate-generations.md`.'
 	}),
 	'deployment.capability.missing': Object.freeze({
-		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, push-topic-platform, crdt-plugin, crdt-document-budget, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.',
-		consequence: 'The operation returns its typed error (INTERNAL, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). Requests with the same configuration fault share one operator report in this runtime.',
+		cause: 'The server encountered a framework configuration whose required capability is missing. The reason is one of tenant-platform, push-topic-platform, crdt-plugin, crdt-document-budget, crdt-admission-store, smooth-plugin, smooth-command-drain, smooth-server-entities or smooth-cluster-ownership.',
+		consequence: 'The operation returns its typed error (INTERNAL, UNAVAILABLE for clustered document validation without admissionStore, or VALIDATION for live.push({ topic }) without requestTopic; fire-and-forget live.notify({ topic }) resolves without delivering). Requests with the same configuration fault share one operator report in this runtime.',
 		automaticRecovery: 'After fixing the configuration, retry the operation. Restart the server when changing an installed dependency or a cached authority factory.',
 		nextAction: 'Read the capability and version requirement in the message and update the named component, or initialize the server platform before publishing or pushing.'
 	}),

@@ -239,6 +239,7 @@ const _liveMetrics = function metrics(registry, options = {}) {
 		cronCount: registry.counter({ name: 'svelte_realtime_cron_total', help: 'Total cron executions', labelNames: ['path', 'status'] }),
 		lockWaiters: registry.gauge({ name: 'svelte_realtime_lock_waiters', help: 'Queued in-process lock callers', labelNames: [] }),
 		lockEvents: registry.counter({ name: 'svelte_realtime_lock_events_total', help: 'Lock queue and execution events', labelNames: ['status'] }),
+		docPeerRefusals: registry.counter({ name: 'svelte_realtime_doc_peer_refusals_total', help: 'Peer document merges refused by the local retained byte limit', labelNames: ['source'] }),
 		uploadLimits: registry.counter({ name: 'svelte_realtime_upload_limits_total', help: 'Upload starts and chunks refused by a concurrency or buffer limit', labelNames: ['limit'] }),
 		idempotencyCapacity: registry.counter({ name: 'svelte_realtime_idempotency_capacity_total', help: 'In-process idempotency admissions at a capacity limit, replaced or rejected', labelNames: ['outcome'] }),
 		cronErrors: registry.counter({ name: 'svelte_realtime_cron_errors_total', help: 'Total cron errors', labelNames: ['path'] }),
