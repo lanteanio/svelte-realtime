@@ -211,11 +211,11 @@ const JS_KEYWORD_SELECTORS = new Set([
  * @returns {boolean}
  */
 function _isSafeStyleBody(body, file) {
-	if (UNSAFE_STYLE_BODY.test(body) || body.includes(CLIENT_PACKAGE) || body.includes('`')) return false;
-	for (const comment of body.matchAll(/\/\*[\s\S]*?\*\//g)) {
-		const text = comment[0];
-		if (OFFLINE_USAGE.test(text) || /\bconfigure\b/.test(text) || text.includes(CLIENT_PACKAGE)) return false;
-	}
+	// Reject quotes and comments in fallback-stripped styles so a `<style>`
+	// inside a JS string literal can never close its quote or comment out syntax
+	// while still looking like plain CSS. Valid `.svelte` files use
+	// `_parseSvelteComponent` directly and never rely on this fallback.
+	if (/["'`]|\/\*|\*\//.test(body) || UNSAFE_STYLE_BODY.test(body) || body.includes(CLIENT_PACKAGE)) return false;
 	const svelteParse = _getSvelteParse(file);
 	if (!svelteParse) return false;
 	const wrapped = '<style>' + body + '</style>';
@@ -353,6 +353,7 @@ function _skipBraceTemplate(source, start) {
 }
 
 const BLOCK_AFTER_WORDS = new Set(['else', 'do']);
+const NO_LINE_TERMINATOR_WORDS = new Set(['return', 'yield', 'throw']);
 
 /**
  * Skip a balanced JS `{...}` expression starting at `start` (`source[start] === '{'`).
@@ -367,14 +368,18 @@ function _skipSvelteBrace(source, start) {
 	let depth = 1;
 	let regexAllowed = true;
 	let lastWord = '';
+	let lastWordAfterDot = false;
+	let lastWordAfterHash = false;
 	let prevDot = false;
 	let prevHash = false;
 	let sawNewline = false;
 	let expectExprBrace = true;
 	let atStmtStart = false;
 	let lastWasStmtLabelCandidate = false;
-	let switchCaseDepth = -1;
-	let ternaryDepth = 0;
+	let afterNoNewlineWord = false;
+	let inTsTypeAnnotation = false;
+	/** @type {{ depth: number, ternary: number }[]} */
+	const switchCaseStack = [];
 	/** @type {number[]} */
 	const exprKeywordContainerStack = [];
 	/** @type {boolean[]} */
@@ -382,26 +387,47 @@ function _skipSvelteBrace(source, start) {
 	/** @type {('(' | '[' | '{' | 'block')[]} */
 	const containers = [];
 	const inBlockContext = () => containers[containers.length - 1] === 'block';
+	const topSwitchCase = () => switchCaseStack[switchCaseStack.length - 1];
 	for (let i = start + 1; i < source.length; i++) {
 		const ch = source[i];
 		if (/\s/.test(ch)) {
-			if (ch === '\n' || ch === '\r') sawNewline = true;
+			if (ch === '\n' || ch === '\r') {
+				sawNewline = true;
+				if (afterNoNewlineWord) {
+					expectExprBrace = false;
+					atStmtStart = true;
+					afterNoNewlineWord = false;
+				}
+			}
 			continue;
 		}
 		if (ch === '/' && source[i + 1] === '/') {
 			const nl = source.indexOf('\n', i + 2);
 			if (nl < 0) return -1;
 			sawNewline = true;
+			if (afterNoNewlineWord) {
+				expectExprBrace = false;
+				atStmtStart = true;
+				afterNoNewlineWord = false;
+			}
 			i = nl;
 			continue;
 		}
 		if (ch === '/' && source[i + 1] === '*') {
 			const end = source.indexOf('*/', i + 2);
 			if (end < 0) return -1;
-			if (source.slice(i + 2, end).includes('\n')) sawNewline = true;
+			if (source.slice(i + 2, end).includes('\n')) {
+				sawNewline = true;
+				if (afterNoNewlineWord) {
+					expectExprBrace = false;
+					atStmtStart = true;
+					afterNoNewlineWord = false;
+				}
+			}
 			i = end + 1;
 			continue;
 		}
+		afterNoNewlineWord = false;
 		if (ch === '\'' || ch === '"') {
 			let closed = false;
 			for (let j = i + 1; j < source.length; j++) {
@@ -415,6 +441,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -429,6 +457,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -453,6 +483,8 @@ function _skipSvelteBrace(source, start) {
 					atStmtStart = false;
 					lastWasStmtLabelCandidate = false;
 					lastWord = '';
+					lastWordAfterDot = false;
+					lastWordAfterHash = false;
 					prevDot = false;
 					prevHash = false;
 					sawNewline = false;
@@ -464,6 +496,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -471,15 +505,18 @@ function _skipSvelteBrace(source, start) {
 		}
 		if (ch === '{') {
 			depth++;
-			const keywordMatch = exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length;
+			const keywordMatch = !inTsTypeAnnotation && exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length;
 			const isExpr = expectExprBrace || keywordMatch;
 			if (keywordMatch) exprKeywordContainerStack.pop();
+			inTsTypeAnnotation = false;
 			containers.push(isExpr ? '{' : 'block');
 			regexAllowed = true;
 			expectExprBrace = false;
 			atStmtStart = !isExpr;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -493,22 +530,27 @@ function _skipSvelteBrace(source, start) {
 			expectExprBrace = false;
 			atStmtStart = !wasExpr;
 			lastWasStmtLabelCandidate = false;
-			if (switchCaseDepth > containers.length) { switchCaseDepth = -1; ternaryDepth = 0; }
-			if (exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length) exprKeywordContainerStack.pop();
+			inTsTypeAnnotation = false;
+			while (switchCaseStack.length && topSwitchCase().depth > containers.length) switchCaseStack.pop();
+			if (exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length && !wasExpr) exprKeywordContainerStack.pop();
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
 			continue;
 		}
 		if (ch === '(') {
-			parenIsHead.push(!prevDot && !prevHash && STATEMENT_HEAD_WORDS.has(lastWord));
+			parenIsHead.push(!lastWordAfterDot && !lastWordAfterHash && STATEMENT_HEAD_WORDS.has(lastWord));
 			containers.push('(');
 			regexAllowed = true;
 			expectExprBrace = true;
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -522,6 +564,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = isHead;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -534,6 +578,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -546,6 +592,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -558,6 +606,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -573,6 +623,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -582,10 +634,13 @@ function _skipSvelteBrace(source, start) {
 			i++;
 			regexAllowed = true;
 			expectExprBrace = false;
+			inTsTypeAnnotation = false;
 			if (exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length) exprKeywordContainerStack.pop();
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -598,6 +653,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -609,68 +666,87 @@ function _skipSvelteBrace(source, start) {
 			const word = ident[0];
 			i += word.length - 1;
 			const stmtStartHere = atStmtStart || (sawNewline && !regexAllowed && inBlockContext());
-			if (!prevDot && word === 'async') {
+			const wasAfterDot = prevDot;
+			const wasAfterHash = prevHash;
+			prevDot = false;
+			prevHash = false;
+			sawNewline = false;
+			if (!wasAfterDot && !wasAfterHash && word === 'async') {
 				regexAllowed = false;
 				lastWasStmtLabelCandidate = stmtStartHere;
 				atStmtStart = false;
 				lastWord = word;
-				prevDot = false;
-				sawNewline = false;
+				lastWordAfterDot = false;
+				lastWordAfterHash = false;
 				continue;
 			}
-			if (!prevDot && (word === 'function' || word === 'class') && expectExprBrace) {
+			if (!wasAfterDot && !wasAfterHash && (word === 'function' || word === 'class') && expectExprBrace) {
 				exprKeywordContainerStack.push(containers.length);
 			}
-			if (!prevDot && (word === 'case' || word === 'default')) {
-				switchCaseDepth = containers.length;
-				ternaryDepth = 0;
+			if (!wasAfterDot && !wasAfterHash && (word === 'case' || word === 'default') && inBlockContext()) {
+				switchCaseStack.push({ depth: containers.length, ternary: 0 });
 			}
-			if (!prevDot && word === 'await' && lastWord === 'for') {
+			if (!wasAfterDot && !wasAfterHash && word === 'await' && lastWord === 'for' && !lastWordAfterDot && !lastWordAfterHash) {
 				regexAllowed = true;
 				expectExprBrace = false;
 				atStmtStart = false;
 				lastWasStmtLabelCandidate = false;
-				prevDot = false;
-				sawNewline = false;
 				continue;
 			}
-			lastWasStmtLabelCandidate = !prevDot && stmtStartHere;
-			regexAllowed = !prevDot && REGEX_AFTER_WORDS.has(word);
-			expectExprBrace = (!prevDot && (word === 'as' || word === 'satisfies')) || (regexAllowed && !BLOCK_AFTER_WORDS.has(word));
-			atStmtStart = !prevDot && BLOCK_AFTER_WORDS.has(word);
+			lastWasStmtLabelCandidate = !wasAfterDot && !wasAfterHash && stmtStartHere;
+			regexAllowed = !wasAfterDot && !wasAfterHash && REGEX_AFTER_WORDS.has(word);
+			expectExprBrace = (!wasAfterDot && !wasAfterHash && (word === 'as' || word === 'satisfies')) || (regexAllowed && !BLOCK_AFTER_WORDS.has(word));
+			atStmtStart = !wasAfterDot && !wasAfterHash && BLOCK_AFTER_WORDS.has(word);
+			afterNoNewlineWord = !wasAfterDot && !wasAfterHash && NO_LINE_TERMINATOR_WORDS.has(word);
 			lastWord = word;
-			prevDot = false;
-			sawNewline = false;
+			lastWordAfterDot = wasAfterDot;
+			lastWordAfterHash = wasAfterHash;
 			continue;
 		}
 		if (ch === '?') {
-			if (source[i + 1] !== '.' && source[i + 1] !== '?' && switchCaseDepth === containers.length) ternaryDepth++;
+			if (source[i + 1] === '?') {
+				i++;
+				if (source[i + 1] === '=') i++;
+			} else if (source[i + 1] === '.') {
+				i++;
+			} else {
+				const topCase = topSwitchCase();
+				if (topCase && topCase.depth === containers.length) topCase.ternary++;
+			}
 			regexAllowed = true;
 			expectExprBrace = true;
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
 			continue;
 		}
 		if (ch === ':') {
-			if (switchCaseDepth === containers.length && ternaryDepth > 0) {
-				ternaryDepth--;
+			const topCase = topSwitchCase();
+			if (topCase && topCase.depth === containers.length && topCase.ternary > 0) {
+				topCase.ternary--;
 				regexAllowed = true;
 				expectExprBrace = true;
 				atStmtStart = false;
 			} else {
-				const isCaseColon = switchCaseDepth === containers.length && ternaryDepth === 0;
-				if (isCaseColon) switchCaseDepth = -1;
+				const isCaseColon = Boolean(topCase && topCase.depth === containers.length && topCase.ternary === 0);
+				if (isCaseColon) switchCaseStack.pop();
 				const stmtColon = lastWasStmtLabelCandidate || isCaseColon;
+				if (!stmtColon && exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length) {
+					inTsTypeAnnotation = true;
+				}
 				regexAllowed = true;
 				expectExprBrace = !stmtColon;
 				atStmtStart = stmtColon;
 			}
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			prevDot = false;
 			prevHash = false;
 			sawNewline = false;
@@ -684,6 +760,8 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			sawNewline = false;
 			continue;
 		}
@@ -695,13 +773,16 @@ function _skipSvelteBrace(source, start) {
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
+			lastWordAfterDot = false;
+			lastWordAfterHash = false;
 			sawNewline = false;
 			continue;
 		}
 		if (ch === ';') {
 			if (exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length) exprKeywordContainerStack.pop();
 			atStmtStart = true;
-			if (switchCaseDepth === containers.length) { switchCaseDepth = -1; ternaryDepth = 0; }
+			inTsTypeAnnotation = false;
+			while (switchCaseStack.length && topSwitchCase().depth === containers.length) switchCaseStack.pop();
 		} else {
 			atStmtStart = false;
 		}
@@ -709,6 +790,8 @@ function _skipSvelteBrace(source, start) {
 		expectExprBrace = ch !== ';';
 		lastWasStmtLabelCandidate = false;
 		lastWord = '';
+		lastWordAfterDot = false;
+		lastWordAfterHash = false;
 		prevDot = false;
 		prevHash = false;
 		sawNewline = false;
