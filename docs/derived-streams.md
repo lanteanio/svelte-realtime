@@ -98,7 +98,7 @@ The `init` hook from [`realtime()`](manual-setup.md#step-3-create-the-websocket-
 ```js
 import { _activateDerived } from 'svelte-realtime/server';
 
-export function open(ws, { platform }) {
+export function init({ platform }) {
   _activateDerived(platform);
 }
 ```

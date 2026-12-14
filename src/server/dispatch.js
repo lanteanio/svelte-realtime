@@ -1589,7 +1589,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	if (/** @type {any} */ (fn).__isDerived && !state.activateDerivedCalled && !state.warnedActivateDerived) {
 		if (_IS_DEV) {
 			state.warnedActivateDerived = true;
-			console.warn('[svelte-realtime] live.derived() subscribed but _activateDerived(platform) was never called. Derived streams will not receive live updates.\n  Call _activateDerived(platform) in your WebSocket open hook.\n  See: https://svti.me/derived');
+			console.warn('[svelte-realtime] live.derived() subscribed before a platform was activated. Derived streams will not receive live updates.\n  Export the init hook of realtime() from src/hooks.ws.js, or call _activateDerived(platform) in your own init hook.\n  See: https://svti.me/derived');
 		}
 	}
 

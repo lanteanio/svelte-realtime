@@ -2869,9 +2869,11 @@ live.access = {
 
 /**
  * Marker wrapper that declares an RPC is intentionally public (no
- * `_guard` required). Returns the inner handler unchanged at runtime;
- * the vite codegen detects `live.public(...)` in source and
- * suppresses the build-time "no _guard" warning for that module.
+ * `_guard` required). Returns a marked handler unchanged; wraps a plain
+ * function as callable so it needs no inner `live()` without mutating a
+ * function that may also be exported raw. The vite codegen detects
+ * `live.public(...)` in source and suppresses the build-time "no _guard"
+ * warning for that module.
  *
  * Use per-export to flag intentionally open handlers (e.g. server-time or
  * public health probes). Existing guards and transport authorization still
@@ -2894,7 +2896,16 @@ live.public = function publicMarker(fn) {
 	if (typeof fn !== 'function') {
 		throw new Error('[svelte-realtime] live.public(fn) requires a handler function');
 	}
-	return fn;
+	const f = /** @type {any} */ (fn);
+	if (f.__isLive || f.__isStream || f.__isDerived || f.__isEffect || f.__isAggregate || f.__isCron || f.__isPiped || f.__isGated || f.__isScoped) {
+		return fn;
+	}
+	const wrapper = function publicHandler(...args) {
+		return fn.apply(this, args);
+	};
+	/** @type {any} */ (wrapper).__isLive = true;
+	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	return wrapper;
 };
 
 /**
@@ -2994,6 +3005,10 @@ live.deprecate = function deprecateMarker(fn, options) {
 				info[key] = v;
 			}
 		}
+	}
+	if (/** @type {any} */ (fn).__isCron || /** @type {any} */ (fn).__isEffect) {
+		/** @type {any} */ (fn).__deprecated = info;
+		return fn;
 	}
 	if (!_hasNestedStream(fn)) fn = _handlerExport(fn);
 	/** @type {any} */ (fn).__isLive = true;
