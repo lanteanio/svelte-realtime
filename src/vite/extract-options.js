@@ -1348,14 +1348,46 @@ export function _extractAggregateWindows(source, name) {
 }
 
 /**
+ * Does a room or multiplayer config statically declare an unconditional `guard`?
+ * Rejects open/guessed configs, falsy literals (including parenthesized), and
+ * top-level conditional/logical expressions (`cond ? fn : undefined`, `on && fn`),
+ * while accepting functions, arrow functions (including `&&` / `?` inside their
+ * body), method shorthands, and imported identifiers.
+ * @param {ConfigView} view
+ * @returns {boolean}
+ */
+function _hasActiveGuard(view) {
+	if (view.options || view.open || !view.stable.has('guard') || !view.values.has('guard')) return false;
+	const raw = view.values.get('guard');
+	if (raw == null) return true;
+	const v = _unwrap(raw);
+	if (_FALSY_VALUES.has(v)) return false;
+	if (/^(?:async\s+)?function\b/.test(v)) return true;
+	let depth = 0;
+	for (let i = 0; i < v.length; i++) {
+		const skip = _skipNonCode(v, i);
+		if (skip >= 0) { i = skip; continue; }
+		const ch = v[i];
+		if (ch === '(' || ch === '{' || ch === '[') depth++;
+		else if (ch === ')' || ch === '}' || ch === ']') depth--;
+		else if (depth === 0) {
+			if (ch === '=' && v[i + 1] === '>') return true;
+			if (ch === '?') return false;
+			if ((ch === '&' && v[i + 1] === '&') || (ch === '|' && v[i + 1] === '|')) return false;
+		}
+	}
+	return true;
+}
+
+/**
  * Extract room configuration info from source code for client stub generation.
  * @param {string} source
  * @param {string} name
- * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, actions: string[], isEnumerable: boolean, hasOwner: boolean }}
+ * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, actions: string[], isEnumerable: boolean, hasOwner: boolean, hasGuard: boolean }}
  */
 export function _extractRoomInfo(source, name) {
-	/** @type {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, actions: string[], isEnumerable: boolean, hasOwner: boolean }} */
-	const info = { dataOpts: { merge: 'crud' }, hasPresence: false, hasCursors: false, actions: [], isEnumerable: false, hasOwner: false };
+	/** @type {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, actions: string[], isEnumerable: boolean, hasOwner: boolean, hasGuard: boolean }} */
+	const info = { dataOpts: { merge: 'crud' }, hasPresence: false, hasCursors: false, actions: [], isEnumerable: false, hasOwner: false, hasGuard: false };
 
 	// Find the start of live.room({ ... }) call
 	const startPattern = new RegExp(
@@ -1371,6 +1403,9 @@ export function _extractRoomInfo(source, name) {
 	info.isEnumerable = _flagOn(view, 'enumerable') || _flagOn(view, 'meta');
 	// Room ownership is opt-in via `owner: true`.
 	info.hasOwner = _flagOn(view, 'owner');
+	// A room guard gates every room sub-stream and action, but not a lobby list;
+	// an open config may enable a lobby list or override guard dynamically.
+	info.hasGuard = _hasActiveGuard(view);
 
 	const mergeVal = _stringValue(view, 'merge');
 	if (mergeVal) info.dataOpts.merge = mergeVal;
@@ -1396,7 +1431,7 @@ export function _extractRoomInfo(source, name) {
  * a config the build cannot fully see may declare either.
  * @param {string} source
  * @param {string} name
- * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, actions: string[], typing: boolean, hasLocks: boolean, reactions: boolean, selections: string | null, hasOwner: boolean, joins: boolean }}
+ * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, actions: string[], typing: boolean, hasLocks: boolean, reactions: boolean, selections: string | null, hasOwner: boolean, joins: boolean, hasGuard: boolean, isEnumerable: boolean }}
  */
 export function _extractMultiplayerInfo(source, name) {
 	const startPattern = new RegExp(
@@ -1414,7 +1449,9 @@ export function _extractMultiplayerInfo(source, name) {
 		reactions: false,
 		selections: /** @type {string | null} */ (null),
 		hasOwner: false,
-		joins: false
+		joins: false,
+		hasGuard: false,
+		isEnumerable: false
 	};
 	if (!startMatch) return info;
 
@@ -1426,6 +1463,8 @@ export function _extractMultiplayerInfo(source, name) {
 	info.reactions = _flagOn(view, 'reactions');
 	info.selections = _stringValue(view, 'selections') || null;
 	info.hasOwner = _flagOn(view, 'owner');
+	info.isEnumerable = _flagOn(view, 'enumerable') || _flagOn(view, 'meta');
+	info.hasGuard = _hasActiveGuard(view);
 
 	const mergeVal = _stringValue(view, 'merge');
 	if (mergeVal) info.dataOpts.merge = mergeVal;

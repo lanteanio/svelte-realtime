@@ -672,6 +672,240 @@ export const send = live(async (ctx, msg) => {});
 			const warns = captureWarns(() => plugin.load('\0live:mixed', { ssr: false }));
 			expect(warns.some(w => w.includes('but no _guard'))).toBe(false);
 		});
+
+		it('does not warn when every callable export is a guarded live.room or live.multiplayer without a lobby list', () => {
+			setup({
+				'guarded-room.js': `
+import { live } from 'svelte-realtime/server';
+export const board = live.room({
+	topic: (ctx, id) => 'board:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user) && ctx.user.active ? true : false
+});
+export const table = live.room({
+	topic: (ctx, id) => 'table:' + id,
+	init: async () => [],
+	guard: function (ctx) { return Boolean(ctx.user); }
+});
+`,
+				'guarded-multiplayer.js': `
+import { live } from 'svelte-realtime/server';
+export const canvas = live.multiplayer({
+	topic: (ctx, id) => 'canvas:' + id,
+	init: async () => [],
+	presence: (ctx) => ({ name: ctx.user.name }),
+	guard(ctx) { return Boolean(ctx.user); }
+});
+`,
+				'guarded-room-with-server-only.js': `
+import { live } from 'svelte-realtime/server';
+import { requireMember } from './auth.js';
+const config = {
+	topic: (ctx, id) => 'room:' + id,
+	init: async () => [],
+	guard: requireMember,
+	enumerable: false
+};
+export const room = live.room(config);
+export const cleanup = live.cron('0 * * * *', async () => {});
+export const audit = live.effect('room:*', async () => {});
+export const hook = live.webhook(async () => {});
+`
+			});
+
+			const plugin = createPlugin();
+			for (const id of ['\0live:guarded-room', '\0live:guarded-multiplayer', '\0live:guarded-room-with-server-only']) {
+				const warns = captureWarns(() => plugin.load(id, { ssr: false }));
+				expect(warns.some(w => w.includes('but no _guard'))).toBe(false);
+			}
+		});
+
+		it('still warns when a guarded room or multiplayer turns on a lobby list with enumerable or meta', () => {
+			setup({
+				'room-enumerable.js': `
+import { live } from 'svelte-realtime/server';
+export const game = live.room({
+	topic: (ctx, id) => 'game:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user),
+	enumerable: true
+});
+`,
+				'room-enumerable-fn.js': `
+import { live } from 'svelte-realtime/server';
+export const game = live.room({
+	topic: (ctx, id) => 'game:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user),
+	enumerable: (ctx) => Boolean(ctx.user)
+});
+`,
+				'room-meta.js': `
+import { live } from 'svelte-realtime/server';
+export const game = live.room({
+	topic: (ctx, id) => 'game:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user),
+	meta: (args) => ({ id: args[0] })
+});
+`,
+				'mp-enumerable.js': `
+import { live } from 'svelte-realtime/server';
+export const canvas = live.multiplayer({
+	topic: (ctx, id) => 'canvas:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user),
+	enumerable: true
+});
+`,
+				'mp-meta.js': `
+import { live } from 'svelte-realtime/server';
+export const canvas = live.multiplayer({
+	topic: (ctx, id) => 'canvas:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user),
+	meta: (args) => ({ id: args[0] })
+});
+`
+			});
+
+			const plugin = createPlugin();
+			for (const id of ['\0live:room-enumerable', '\0live:room-enumerable-fn', '\0live:room-meta', '\0live:mp-enumerable', '\0live:mp-meta']) {
+				const warns = captureWarns(() => plugin.load(id, { ssr: false }));
+				expect(warns.some(w => w.includes('but no _guard'))).toBe(true);
+			}
+		});
+
+		it('still warns when a guarded room shares a file with an unguarded handler or has no unconditional guard', () => {
+			setup({
+				'room-plus-rpc.js': `
+import { live } from 'svelte-realtime/server';
+export const board = live.room({
+	topic: (ctx, id) => 'board:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user)
+});
+export const ping = live(async () => 'pong');
+`,
+				'room-plus-stream.js': `
+import { live } from 'svelte-realtime/server';
+export const board = live.room({
+	topic: (ctx, id) => 'board:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user)
+});
+export const feed = live.stream('feed', async () => []);
+`,
+				'room-plus-unguarded-room.js': `
+import { live } from 'svelte-realtime/server';
+export const board = live.room({
+	topic: (ctx, id) => 'board:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user)
+});
+export const openBoard = live.room({
+	topic: (ctx, id) => 'open:' + id,
+	init: async () => []
+});
+`,
+				'room-no-guard.js': `
+import { live } from 'svelte-realtime/server';
+export const board = live.room({
+	topic: (ctx, id) => 'board:' + id,
+	init: async () => []
+});
+`,
+				'mp-no-guard.js': `
+import { live } from 'svelte-realtime/server';
+export const canvas = live.multiplayer({
+	topic: (ctx, id) => 'canvas:' + id,
+	init: async () => []
+});
+`,
+				'room-falsy-guards.js': `
+import { live } from 'svelte-realtime/server';
+export const a = live.room({ topic: (ctx, id) => 'a:' + id, init: async () => [], guard: undefined });
+`,
+				'room-false-guard.js': `
+import { live } from 'svelte-realtime/server';
+export const a = live.room({ topic: (ctx, id) => 'a:' + id, init: async () => [], guard: false });
+`,
+				'room-null-guard.js': `
+import { live } from 'svelte-realtime/server';
+export const a = live.room({ topic: (ctx, id) => 'a:' + id, init: async () => [], guard: (null) });
+`,
+				'room-conditional-guard.js': `
+import { live } from 'svelte-realtime/server';
+const enabled = true;
+const check = (ctx) => Boolean(ctx.user);
+export const a = live.room({ topic: (ctx, id) => 'a:' + id, init: async () => [], guard: enabled ? check : undefined });
+`,
+				'room-optional-chain-guard.js': `
+import { live } from 'svelte-realtime/server';
+import { auth } from './auth.js';
+export const a = live.room({ topic: (ctx, id) => 'a:' + id, init: async () => [], guard: auth?.requireMember });
+`,
+				'room-and-guard.js': `
+import { live } from 'svelte-realtime/server';
+const enabled = true;
+const check = (ctx) => Boolean(ctx.user);
+export const a = live.room({ topic: (ctx, id) => 'a:' + id, init: async () => [], guard: enabled && check });
+`,
+				'room-or-guard.js': `
+import { live } from 'svelte-realtime/server';
+import { fallback, check } from './auth.js';
+export const a = live.room({ topic: (ctx, id) => 'a:' + id, init: async () => [], guard: fallback || check });
+`,
+				'room-open-spread.js': `
+import { live } from 'svelte-realtime/server';
+import { baseConfig } from './base.js';
+export const board = live.room({
+	...baseConfig,
+	topic: (ctx, id) => 'board:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user)
+});
+`,
+				'mp-open-spread.js': `
+import { live } from 'svelte-realtime/server';
+import { baseConfig } from './base.js';
+export const canvas = live.multiplayer({
+	...baseConfig,
+	topic: (ctx, id) => 'canvas:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user)
+});
+`,
+				'mp-wrapper.js': `
+import { live } from 'svelte-realtime/server';
+import { withDefaults } from './base.js';
+export const canvas = live.multiplayer(withDefaults({
+	topic: (ctx, id) => 'canvas:' + id,
+	init: async () => [],
+	guard: (ctx) => Boolean(ctx.user)
+}));
+`,
+				'mp-ternary.js': `
+import { live } from 'svelte-realtime/server';
+const strict = false;
+export const canvas = live.multiplayer(strict
+	? { topic: (ctx, id) => 'canvas:' + id, init: async () => [], guard: (ctx) => Boolean(ctx.user) }
+	: { topic: (ctx, id) => 'canvas:' + id, init: async () => [] });
+`
+			});
+
+			const plugin = createPlugin();
+			for (const id of [
+				'\0live:room-plus-rpc', '\0live:room-plus-stream', '\0live:room-plus-unguarded-room',
+				'\0live:room-no-guard', '\0live:mp-no-guard', '\0live:room-falsy-guards',
+				'\0live:room-false-guard', '\0live:room-null-guard', '\0live:room-conditional-guard',
+				'\0live:room-optional-chain-guard', '\0live:room-and-guard', '\0live:room-or-guard',
+				'\0live:room-open-spread', '\0live:mp-open-spread', '\0live:mp-wrapper', '\0live:mp-ternary'
+			]) {
+				const warns = captureWarns(() => plugin.load(id, { ssr: false }));
+				expect(warns.some(w => w.includes('but no _guard'))).toBe(true);
+			}
+		});
 	});
 });
 

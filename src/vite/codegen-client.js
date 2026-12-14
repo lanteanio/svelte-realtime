@@ -25,6 +25,8 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	const exportedNames = new Set();
 	/** @type {boolean} */
 	let hasGuard = false;
+	/** Count of live.room / live.multiplayer exports gated by their own guard (without a lobby list). */
+	let selfGuardedRooms = 0;
 
 	// Quote `modulePath/name` paths via JSON.stringify so an embedded `'`
 	// or `"` in modulePath cannot break out of the generated single- /
@@ -263,6 +265,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			imports.add('status');
 			imports.add('__mpFields');
 			const mpInfo = _extractMultiplayerInfo(source, name);
+			if (mpInfo.hasGuard && !mpInfo.isEnumerable) selfGuardedRooms++;
 			// `others` / `cursors` / `me` aggregation needs the rune-class. It
 			// composes the generated presence / cursor / status sub-streams, so
 			// it is only constructed when a roster surface exists (presence or
@@ -427,6 +430,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			// Room generates a namespace object with data, presence, cursors, and actions
 			// Extract room config to determine which sub-streams exist
 			const roomInfo = _extractRoomInfo(source, name);
+			if (roomInfo.hasGuard && !roomInfo.isEnumerable) selfGuardedRooms++;
 			if (roomInfo.isEnumerable && !roomsRuntimeImported) {
 				lines.push(`import { RoomsList } from 'svelte-realtime/rooms';`);
 				roomsRuntimeImported = true;
@@ -500,6 +504,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 
 	// Only a client binding can replace the bundled placeholder. Server-only
 	// exports count for the diagnostics below but supply no client stub.
+	const callableExportCount = exportedNames.size;
 	const reexport = exportedNames.has('empty') ? '' : `export { empty } from 'svelte-realtime/client';\n`;
 	for (const re of [WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CRON_EXPORT_RE, EFFECT_EXPORT_RE]) {
 		re.lastIndex = 0;
@@ -551,10 +556,13 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	//   - export at least one `live.public(...)` (per-export intent, recommended)
 	//   - add `// realtime-allow-public` anywhere in the source (module-wide opt-out)
 	//   - export `_guard = guard(...)` (the framework auth gate)
+	//   - every callable export is a `live.room` or `live.multiplayer` with its own
+	//     `guard` and no lobby list (`meta` or `enumerable: true`)
 	//
 	// The warning is a soft nudge, not a hard error - runtime semantics
 	// are unchanged.
-	if (exportedNames.size > 0 && !hasGuard && !hasPublicExport && !hasPublicComment) {
+	const allExportsSelfGuarded = callableExportCount > 0 && selfGuardedRooms === callableExportCount;
+	if (exportedNames.size > 0 && !hasGuard && !hasPublicExport && !hasPublicComment && !allExportsSelfGuarded) {
 		console.warn(
 			`[svelte-realtime] ${dir}/${modulePath} has live() / live.stream() exports but no _guard. ` +
 			`Every authenticated WS can invoke any handler in this module. ` +

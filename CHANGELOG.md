@@ -95,6 +95,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Modules whose callable exports are all `live.room()` or `live.multiplayer()` declarations with a `guard` and no lobby list (`meta` or `enumerable`) no longer emit the missing-`_guard` build warning.
 - `live.aggregate()` sliding windows pass buckets to `combine` in oldest-to-newest order across ring wraps and restored window state.
 - `live.public(fn)` can wrap a plain handler directly without an inner `live()`, leaving the original function untouched, and `createTestEnv()` registers it the same way as the built app. The development warning for missing derived-stream activation points to `realtime().init` or `init({ platform })`.
 - Generated stores and views provide every client method during server rendering, so `enableHistory`, `attach`, `optimistic`, `loadMore` or `subscribeAt` in a component script no longer fails with HTTP 500.
