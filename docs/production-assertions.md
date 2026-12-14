@@ -2,12 +2,12 @@
 
 `svelte-realtime` instruments each internal invariant with `assert(cond, category, context)`. Behavior:
 
-- **In production**, a violation increments an in-memory per-category counter, fires the Prometheus counter `svelte_realtime_assertion_violations_total{category}` (when `live.metrics(...)` is wired), and logs one `[lantean/diagnostic source=svelte-realtime component=runtime.assertion event=invariant.violated severity=warn]` line at `console.error`. The assert does NOT throw - a thrown exception inside a publish hot-path microtask or a subscribe callback could leave a half-applied bookkeeping update or a corrupted index. Counter + log give observability without the corruption risk.
+- **In production**, a violation increments an in-memory per-category counter, fires the Prometheus counter `svelte_realtime_assertion_violations_total{category,severity}` with `severity="soft"` (when `live.metrics(...)` is wired), and logs one `[lantean/diagnostic source=svelte-realtime component=runtime.assertion event=invariant.violated severity=warn]` line at `console.error`. The assert does NOT throw - a thrown exception inside a publish hot-path microtask or a subscribe callback could leave a half-applied bookkeeping update or a corrupted index. Counter + log give observability without the corruption risk.
 - **In test mode** (`process.env.VITEST` or `NODE_ENV === 'test'`) the assert THROWS so vitest surfaces the failure as a normal test error.
 
 There is also a **hard tier**, `fatal(cond, category, context)`, for genuinely unrecoverable server state where continuing risks silent misdelivery.
 
-It records the same per-category counter and Prometheus series as `assert` (the canonical diagnostic carries `severity=fatal`), but in production it schedules a deferred worker termination with exit code 78 once the current callback frame unwinds, so the supervisor restarts the worker from clean state rather than letting it mis-route publishes; in test mode it throws. On the client it degrades to the log + counter only (there is no worker to terminate).
+It records the same per-category counter and Prometheus series with `severity="fatal"` (matching the canonical diagnostic's `severity=fatal`; use `sum by (category)` to aggregate both severities), but in production it schedules a deferred worker termination with exit code 78 once the current callback frame unwinds, so the supervisor restarts the worker from clean state rather than letting it mis-route publishes; in test mode it throws. On the client it degrades to the log + counter only (there is no worker to terminate).
 
 Collectors should normalize these lines with `parseDiagnostic()` from
 `svelte-adapter-uws/observability`. During the 0.6 compatibility window it
@@ -22,7 +22,7 @@ escapes for controls, bidirectional formatting characters, and non-ASCII text;
 parsing restores the exact attribute values. HTML dashboards must escape each
 decoded value and wrap it in `<bdi dir="auto">` before display.
 
-Categories are stable strings prefixed `realtime/<module>.<invariant>` (so the Prometheus label cardinality is bounded and won't collide with the adapter's `extensions_assertion_violations_total`). Today's categories:
+Categories are stable strings prefixed `realtime/<module>.<invariant>` (so the Prometheus label cardinality is bounded and stays separate from the adapter's `framework_assertion_violations_total` and `svelte-adapter-uws-extensions`'s `extensions_assertion_violations_total`). Today's categories:
 
 | Category                                              | Where                                       |
 | ----------------------------------------------------- | ------------------------------------------- |

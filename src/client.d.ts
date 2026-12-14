@@ -378,7 +378,7 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	readonly hasMore: boolean;
 	/** Opaque server cursor for the next page, or null when none was supplied. */
 	readonly cursor: any;
-	/** Enable history tracking for undo/redo. */
+	/** Enable undo/redo on the client. During SSR history methods do nothing and both controls stay disabled. */
 	enableHistory(maxSize?: number): void;
 	/** Undo the last change. */
 	undo(): void;
@@ -659,6 +659,17 @@ export interface OfflineEntry {
 }
 
 export function configure(config: {
+	/** Upload framing and backpressure, in bytes. */
+	upload?: {
+		/** Maximum wire frame size. Defaults to the adapter's maxPayloadLength (12 KiB until discovered) and cannot exceed it. */
+		frameSize?: number;
+		/** Pause sending above this many buffered bytes. Defaults to 4 MiB. */
+		highWaterMark?: number;
+		/** Resume sending at or below this many buffered bytes. Defaults to 1 MiB. */
+		lowWaterMark?: number;
+		/** @deprecated Use frameSize. This alias has the same units and default. */
+		chunkSize?: number;
+	};
 	/**
 	 * Full WebSocket URL to connect to. Enables cross-origin and native app usage
 	 * (Svelte Native, React Native, standalone clients). When set, the default

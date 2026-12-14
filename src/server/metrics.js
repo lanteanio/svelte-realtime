@@ -199,8 +199,8 @@ export const DURATION_BUCKETS_SECONDS = Object.freeze([
  *   Requires a registry with `serialize()` (the extensions `createMetrics()`
  *   has one) and the `realtime({ admin })` route for auth.
  *
- * See docs/metrics.md for a working example that
- * pairs this with `createMetrics()` from `svelte-adapter-uws-extensions/prometheus`.
+ * See `docs/metrics.md` for a working example that pairs this with
+ * `createMetrics()` from `svelte-adapter-uws-extensions/prometheus`.
  *
  * @param {any} registry - Object with counter, histogram, and gauge factories
  * @param {{ cohort?: (userData: any) => string, lifeline?: boolean | { intervalMs?: number } }} [options]
@@ -208,6 +208,20 @@ export const DURATION_BUCKETS_SECONDS = Object.freeze([
 const _liveMetrics = function metrics(registry, options = {}) {
 	if (options.cohort !== undefined && typeof options.cohort !== 'function') {
 		throw new Error('[svelte-realtime] live.metrics: cohort must be a function (userData) => string');
+	}
+	// The extensions factories take name and help separately. Adapt them
+	// once, including registrations made later by live.perfBudget. Never
+	// retry a failed registration, which could already have created a series.
+	if (typeof registry.serialize === 'function' && typeof registry.tokenEquals === 'function' &&
+		typeof registry.mapTopic === 'function' && registry.counter.length >= 2 &&
+		registry.histogram.length >= 2 && registry.gauge.length >= 2) {
+		const source = registry;
+		registry = {
+			counter: ({ name, help, labelNames }) => source.counter(name, help, labelNames),
+			gauge: ({ name, help, labelNames }) => source.gauge(name, help, labelNames),
+			histogram: ({ name, help, labelNames, buckets }) => source.histogram(name, help, { labelNames, buckets }),
+			serialize: () => source.serialize()
+		};
 	}
 	const cohortFn = options.cohort || null;
 	const rpcLabels = cohortFn ? ['path', 'status', 'cohort'] : ['path', 'status'];
@@ -221,25 +235,25 @@ const _liveMetrics = function metrics(registry, options = {}) {
 		rpcInflight: registry.gauge({ name: 'svelte_realtime_rpc_inflight', help: 'RPC calls running in this process', labelNames: ['path'] }),
 		rpcQueued: registry.gauge({ name: 'svelte_realtime_rpc_queued', help: 'RPC calls waiting for admission in this process', labelNames: ['path'] }),
 		rpcDelivery: registry.counter({ name: 'svelte_realtime_rpc_delivery_total', help: 'RPC reply transport outcomes', labelNames: ['path', 'outcome'] }),
-		streamGauge: registry.gauge({ name: 'svelte_realtime_stream_subscriptions', help: 'Active stream subscriptions' }),
+		streamGauge: registry.gauge({ name: 'svelte_realtime_stream_subscriptions', help: 'Active stream subscriptions', labelNames: [] }),
 		cronCount: registry.counter({ name: 'svelte_realtime_cron_total', help: 'Total cron executions', labelNames: ['path', 'status'] }),
-		lockWaiters: registry.gauge({ name: 'svelte_realtime_lock_waiters', help: 'Queued in-process lock callers' }),
+		lockWaiters: registry.gauge({ name: 'svelte_realtime_lock_waiters', help: 'Queued in-process lock callers', labelNames: [] }),
 		lockEvents: registry.counter({ name: 'svelte_realtime_lock_events_total', help: 'Lock queue and execution events', labelNames: ['status'] }),
 		uploadLimits: registry.counter({ name: 'svelte_realtime_upload_limits_total', help: 'Upload starts and chunks refused by a concurrency or buffer limit', labelNames: ['limit'] }),
 		idempotencyCapacity: registry.counter({ name: 'svelte_realtime_idempotency_capacity_total', help: 'In-process idempotency admissions at a capacity limit, replaced or rejected', labelNames: ['outcome'] }),
 		cronErrors: registry.counter({ name: 'svelte_realtime_cron_errors_total', help: 'Total cron errors', labelNames: ['path'] }),
-		assertions: registry.counter({ name: 'svelte_realtime_assertion_violations_total', help: 'Production-assertion violations by category', labelNames: ['category'] }),
-		webhookAdmissionDenied: registry.counter({ name: 'svelte_realtime_webhook_admission_denied_total', help: 'Outbound webhook deliveries refused before their first attempt' }),
-		deadLetterFailures: registry.counter({ name: 'svelte_realtime_webhook_dead_letter_failures_total', help: 'Failed webhook deliveries the dead-letter store could not persist' }),
-		smoothLateTicks: registry.counter({ name: 'svelte_realtime_smooth_ticks_late_total', help: 'Authoritative smooth ticks at least one period late' }),
-		smoothDroppedDebt: registry.histogram({ name: 'svelte_realtime_smooth_tick_dropped_debt_ticks', help: 'Authoritative tick deadlines discarded in a smooth debt drop', buckets: [1, 8, 32, 120, 512, 2048] }),
-		smoothOverrunBackoffs: registry.counter({ name: 'svelte_realtime_smooth_tick_overrun_backoffs_total', help: 'Authoritative smooth timer bursts that discarded debt and backed off' }),
+		assertions: registry.counter({ name: 'svelte_realtime_assertion_violations_total', help: 'Production-assertion violations by category and severity', labelNames: ['category', 'severity'] }),
+		webhookAdmissionDenied: registry.counter({ name: 'svelte_realtime_webhook_admission_denied_total', help: 'Outbound webhook deliveries refused before their first attempt', labelNames: [] }),
+		deadLetterFailures: registry.counter({ name: 'svelte_realtime_webhook_dead_letter_failures_total', help: 'Failed webhook deliveries the dead-letter store could not persist', labelNames: [] }),
+		smoothLateTicks: registry.counter({ name: 'svelte_realtime_smooth_ticks_late_total', help: 'Authoritative smooth ticks at least one period late', labelNames: [] }),
+		smoothDroppedDebt: registry.histogram({ name: 'svelte_realtime_smooth_tick_dropped_debt_ticks', help: 'Authoritative tick deadlines discarded in a smooth debt drop', labelNames: [], buckets: [1, 8, 32, 120, 512, 2048] }),
+		smoothOverrunBackoffs: registry.counter({ name: 'svelte_realtime_smooth_tick_overrun_backoffs_total', help: 'Authoritative smooth timer bursts that discarded debt and backed off', labelNames: [] }),
 		..._registerBackgroundMetrics(registry)
 	};
 	state.metricsInstruments.lockWaiters.set?.(state.lockWaiterCount);
 	_publishBackgroundGauges();
 	_publishRpcGauges();
-	wireAssertionMetrics((category) => state.metricsInstruments.assertions.inc({ category }));
+	wireAssertionMetrics((category, severity) => state.metricsInstruments.assertions.inc({ category, severity }));
 
 	if (options.lifeline) {
 		if (typeof registry.serialize !== 'function') {

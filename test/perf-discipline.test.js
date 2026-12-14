@@ -5,6 +5,8 @@
 // admin route, and the recorded-response test fixtures.
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { live } from '../src/server.js';
+import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
+import { assert, fatal, _resetAssertCounters } from '../src/shared/assert.js';
 import { state } from '../src/server/state.js';
 import { _recordRpcMetrics } from '../src/server/metrics.js';
 import { _createAdminHandler } from '../src/server/admin.js';
@@ -37,6 +39,58 @@ afterEach(() => {
 	state.metricsLifeline = undefined;
 	clearRecordedResponses();
 	vi.useRealTimers();
+});
+
+it('keeps object-style metric factories with optional additional arguments', () => {
+	const registry = fakeRegistry();
+	const seen = [];
+	function factory(opts, extra) {
+		seen.push([opts.name, extra]);
+		return { inc() {}, dec() {}, set() {}, observe() {} };
+	}
+	live.metrics({ ...registry, counter: factory, histogram: factory, gauge: factory });
+	expect(seen).toContainEqual(['svelte_realtime_rpc_total', undefined]);
+	expect(seen).toContainEqual(['svelte_realtime_rpc_duration_seconds', undefined]);
+	expect(seen).toContainEqual(['svelte_realtime_rpc_inflight', undefined]);
+});
+
+it('names the labels of every series for factories that read the list', () => {
+	const registry = fakeRegistry();
+	const declared = [];
+	const strict = factory => opts => {
+		declared.push([opts.name, opts.labelNames.length]);
+		return factory(opts);
+	};
+	live.metrics({ ...registry, counter: strict(registry.counter), histogram: strict(registry.histogram), gauge: strict(registry.gauge) });
+	expect(declared).toContainEqual(['svelte_realtime_stream_subscriptions', 0]);
+	expect(declared).toContainEqual(['svelte_realtime_smooth_tick_dropped_debt_ticks', 0]);
+	expect(declared).toContainEqual(['svelte_realtime_assertion_violations_total', 2]);
+});
+
+it('registers the extensions registry directly, including budget histograms and lifeline', async () => {
+	vi.useFakeTimers();
+	const metrics = createMetrics();
+	live.metrics(metrics, { lifeline: { intervalMs: 100 } });
+	_recordRpcMetrics('todos/add', '', 1, fakeWs({}));
+	live.perfBudget('index', 5);
+	await vi.advanceTimersByTimeAsync(100);
+	const text = metrics.serialize();
+	expect(text).toContain('svelte_realtime_rpc_total{path="todos/add",status="ok"} 1');
+	expect(text).toContain('svelte_realtime_rpc_duration_seconds_bucket{path="todos/add",le=');
+	expect(text).toContain('svelte_realtime_perf_budget_seconds{subsystem="index"}');
+	expect(state.metricsLifeline.text).toBe(text);
+});
+
+it('separates soft and fatal events for the same assertion category', () => {
+	const metrics = createMetrics();
+	live.metrics(metrics);
+	try {
+		expect(() => assert(false, 'realtime/example')).toThrow(/assertion failed/);
+		expect(() => fatal(false, 'realtime/example')).toThrow(/realtime fatal/);
+		for (const severity of ['soft', 'fatal']) {
+			expect(metrics.serialize()).toContain('svelte_realtime_assertion_violations_total{category="realtime/example",severity="' + severity + '"} 1');
+		}
+	} finally { _resetAssertCounters(); }
 });
 
 describe('cohort-stratified metrics', () => {

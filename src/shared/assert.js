@@ -3,10 +3,10 @@
 /**
  * Production-safe invariant check shared by `server.js` and `client.js`.
  *
- * Mirrors the adapter / extensions assert shape from 0.5.0-next.8.
- * Categories use the `realtime/` prefix so the Prometheus counter
- * `svelte_realtime_assertion_violations_total{category}` does not collide
- * with the adapter's `extensions_assertion_violations_total{category}`.
+ * Realtime counts soft and fatal violations under
+ * svelte_realtime_assertion_violations_total{category,severity}.
+ * The adapter uses framework_assertion_violations_total and
+ * svelte-adapter-uws-extensions uses extensions_assertion_violations_total.
  *
  * Behavior:
  *   - On violation: increments the per-category counter on the module-level
@@ -29,7 +29,7 @@ const _IS_TEST_MODE = !!(typeof process !== 'undefined' && process && process.en
 /** @type {Map<string, number>} Per-category violation counts; survives the lifetime of the process. */
 const counters = new Map();
 
-/** @type {((category: string) => void) | null} */
+/** @type {((category: string, severity: 'soft' | 'fatal') => void) | null} */
 let onViolation = null;
 
 // Process exit code for a hard-tier invariant violation. Matches the adapter's
@@ -69,7 +69,7 @@ export function assert(cond, category, context) {
 	if (cond) return;
 	counters.set(category, (counters.get(category) || 0) + 1);
 	if (onViolation) {
-		try { onViolation(category); } catch { /* hook best-effort */ }
+		try { onViolation(category, 'soft'); } catch { /* hook best-effort */ }
 	}
 	const payload = JSON.stringify(context === undefined ? { category } : { category, context });
 	console.error(formatDiagnostic({
@@ -89,8 +89,7 @@ export function assert(cond, category, context) {
  * Hard-tier invariant check, for genuinely unrecoverable server state where
  * continuing risks silent misdelivery (e.g. the forward and reverse
  * subscription indexes have diverged). On violation it records the SAME
- * per-category counter and fires the SAME metrics hook as `assert` (one
- * namespace; the severity rides the structured log as `severity: 'fatal'`),
+ * per-category counter, reports fatal severity to the metrics hook,
  * logs a fatal package-attributed diagnostic line, and then:
  *   - In test mode (VITEST or NODE_ENV=test) it THROWS so vitest surfaces the
  *     failure as a test error.
@@ -114,7 +113,7 @@ export function fatal(cond, category, context) {
 	if (cond) return;
 	counters.set(category, (counters.get(category) || 0) + 1);
 	if (onViolation) {
-		try { onViolation(category); } catch { /* hook best-effort */ }
+		try { onViolation(category, 'fatal'); } catch { /* hook best-effort */ }
 	}
 	const payload = JSON.stringify(context === undefined ? { category, severity: 'fatal' } : { category, context, severity: 'fatal' });
 	console.error(formatDiagnostic({
@@ -171,7 +170,7 @@ export function getAssertionCounters() {
  * (e.g. server.js wires its Prometheus counter through this). Calling twice
  * replaces the binding. Pass `null` to unwire.
  *
- * @param {((category: string) => void) | null} hook
+ * @param {((category: string, severity: 'soft' | 'fatal') => void) | null} hook
  */
 export function wireAssertionMetrics(hook) {
 	onViolation = hook;

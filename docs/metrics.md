@@ -2,7 +2,7 @@
 
 Opt-in instrumentation for RPC calls, stream subscriptions, and background work. Zero overhead if not called.
 
-`live.metrics(registry)` is a one-time setup call. The top of `src/hooks.ws.{js,ts}` is a natural place, since it loads once when the server boots. Pair it with the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus`:
+`live.metrics(registry)` is a one-time setup call. The top of `src/hooks.ws.{js,ts}` is a natural place, since it loads once when the server boots. Pass the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly (including with `{ lifeline: true }`):
 
 ```js
 // src/hooks.ws.js
@@ -10,12 +10,7 @@ import { live, realtime } from 'svelte-realtime/server';
 import { createMetrics } from 'svelte-adapter-uws-extensions/prometheus';
 
 const metrics = createMetrics();
-
-live.metrics({
-  counter:   ({ name, help, labelNames }) => metrics.counter(name, help, labelNames),
-  histogram: ({ name, help, labelNames, buckets }) => metrics.histogram(name, help, { labelNames, buckets }),
-  gauge:     ({ name, help, labelNames }) => metrics.gauge(name, help, labelNames)
-});
+live.metrics(metrics);
 
 export const { open, close, message, unsubscribe, init, shutdown } = realtime();
 ```
@@ -26,7 +21,7 @@ Register the metrics endpoint where you configure routes on your uWS app.
 app.get('/metrics', metrics.handler);
 ```
 
-The six-line shim adapts realtime's options-object call shape to the extensions registry's create methods. The histogram line forwards `buckets` through the registry's options form: realtime's duration histograms declare seconds-valued bounds from 1 ms to 10 s, preserving that range independently of the extensions registry's configured defaults. The registry's generic default uses fractional seconds through 1 s. Once a metric is registered, every increment, observation, and gauge update flows directly to the extensions registry, so the emitted Prometheus output is exactly what `metrics.serialize()` produces.
+Realtime adapts the extensions registry's positional create methods automatically and forwards its own explicit duration histogram `buckets` (seconds-valued bounds from 1 ms to 10 s, preserving that range independently of the registry's generic 1 s default). Once a metric is registered, every increment, observation, and gauge update flows directly to the extensions registry, so the emitted Prometheus output is exactly what `metrics.serialize()` produces.
 
 See the [registered series](#registered-metrics) for per-function `svelte_realtime_rpc_inflight` and `svelte_realtime_rpc_queued` admission gauges, cohorts, `live.perfBudget` and `lifeline`. Cron, alarms, polls, derived streams, effects, outbound webhooks and dead-letter replays share the [background metrics](background-metrics.md) exported as `BACKGROUND_METRICS`.
 
@@ -38,11 +33,13 @@ Polling burns CPU and database work re-reading unchanged data and adds up to a f
 
 ## Registry shape
 
-`live.metrics()` accepts any object exposing:
+`live.metrics()` accepts the extensions `createMetrics()` registry directly, or any custom object exposing:
 
 - `counter({ name, help, labelNames }) -> { inc(labels?) }`
 - `histogram({ name, help, labelNames, buckets }) -> { observe(labels, value) }`
-- `gauge({ name, help }) -> { inc(), dec() }`
+- `gauge({ name, help, labelNames }) -> { inc(), dec(), set?(labels, value) }`
+
+Every registered descriptor includes `labelNames` (as `[]` when unlabeled), so a `prom-client` registry adapter works without special-casing unlabeled metrics.
 
 Durations are seconds with fractional bucket bounds. Realtime passes an explicit `buckets` list (1 ms through 10 s) to every duration histogram. Forward `buckets` when adapting a registry so it records the intended distributions. For smooth rooms, use `svelte_realtime_smooth_ticks_late_total` for late ticks, `svelte_realtime_smooth_tick_dropped_debt_ticks_sum` for discarded deadlines, and `svelte_realtime_smooth_tick_overrun_backoffs_total` for backoff events. These series aggregate authoritative rooms on the worker without room, topic or tenant labels.
 
@@ -64,7 +61,7 @@ If you prefer `prom-client`, wire it the same way: `counter: ({ name, help, labe
 - `svelte_realtime_stream_subscriptions` - active stream subscription gauge
 - `svelte_realtime_cron_total` - cron execution count by path and status
 - `svelte_realtime_cron_errors_total` - cron errors by path
-- `svelte_realtime_assertion_violations_total` - production-assertion violations by category (see [Production assertions](production-assertions.md))
+- `svelte_realtime_assertion_violations_total` - assertion violations by `category` and `severity` (`soft` or `fatal`) (see [Production assertions](production-assertions.md)). Use `sum by (category)` for one series per category.
 - `svelte_realtime_webhook_admission_denied_total` - outbound webhook deliveries and dead-letter replays refused before their first attempt. This counter has no labels.
 - `svelte_realtime_webhook_dead_letter_failures_total` - failed webhook deliveries the dead-letter store could not persist (see [Dead-letter queue](outbound-webhooks.md#dead-letter-queue))
 - `svelte_realtime_smooth_ticks_late_total`, `svelte_realtime_smooth_tick_dropped_debt_ticks`, `svelte_realtime_smooth_tick_overrun_backoffs_total` - worker-total authoritative `live.smooth()` tick lateness, discarded catch-up ticks (histogram), and overrun backoffs. Intentionally unlabeled (no per-room or channel label) so high room churn cannot explode metric cardinality; read per-room values from `world.tickHealth()` inside `onTick`.
