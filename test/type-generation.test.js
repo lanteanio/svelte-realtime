@@ -476,6 +476,106 @@ void check;
 		expect(diagnostics(root, 'src/live', { allowJs: true, checkJs: false, strict })).toEqual([]);
 	}, 60000);
 
+	it('preserves strict TS narrowing, paginated .load() types, recursive/optional tuples, and Record compatibility', () => {
+		const root = fixture();
+		source(root, 'strict-shapes.ts', `
+import { live } from 'svelte-realtime/server';
+export const branchy = live(async (ctx, ok: boolean) => {
+  if (ok) return { ok: true as const, id: 123 };
+  return { ok: false as const, error: 'failed' };
+});
+type DictOrFixed = { kind: 'dict'; [k: string]: string } | { kind: 'fixed'; id: number };
+export const df = live.stream('df', async (): Promise<DictOrFixed> => ({ kind: 'fixed', id: 1 }));
+type Shape = { radius: number } | { width: number; height: number };
+export const getShape = live((): Shape => ({ radius: 1 }));
+type ApiRes = { ok: true; data: string } | { ok: false; error: string };
+export const callApi = live((): ApiRes => ({ ok: true, data: 'hi' }));
+export const paged = live.stream('pc', async (ctx) => {
+  if (ctx.cursor) return { data: [{ id: '1', at: new Date() }], hasMore: true, cursor: 'next' };
+  return { data: [], hasMore: false, cursor: null };
+});
+type DeepTuple = [number, DeepTuple?];
+export const dt = live.stream('dt', (): DeepTuple => [1]);
+export const optTuple = live((): [number?, string?] => []);
+type Obj = { a: number; b: string };
+export const sObj = live.stream('obj', async (): Promise<Obj> => ({ a: 1, b: 'hi' }));
+export const roList = live.stream('ro', async (): Promise<readonly { id: string }[]> => []);
+`);
+		source(root, 'js-narrow.js', `
+import { live } from 'svelte-realtime/server';
+export const send = live(async (ctx, mode) => {
+  if (mode === 1) return { ok: true, scheduled: true, fireAt: Date.now() };
+  return { ok: true, ack: 'done' };
+});
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+import { branchy, df, getShape, callApi, paged, dt, optTuple, sObj, roList } from '$live/strict-shapes';
+import { send } from '$live/js-narrow';
+async function verify() {
+  const br = await branchy(true);
+  if (br.ok) {
+    const id: number = br.id;
+    const err: undefined = br.error;
+    // @ts-expect-error synthesized undefined stays undefined, not any
+    const bad: string = br.error;
+    void id; void err; void bad;
+  } else {
+    const err: string = br.error;
+    const id: undefined = br.id;
+    void err; void id;
+  }
+  const jsRes = await send(1);
+  // @ts-expect-error JS union field keeps its number | undefined type instead of any
+  const bogus: string = jsRes.fireAt;
+  void bogus;
+
+  df.hydrate({ kind: 'fixed', id: 1 });
+  const dfv = df.current;
+  if (dfv && !('error' in dfv) && dfv.kind === 'fixed') {
+    const id: number = dfv.id;
+    // @ts-expect-error fixed branch does not inherit sibling index signature
+    dfv.missing;
+    void id;
+  }
+
+  const shape = await getShape();
+  if ('radius' in shape) { const r: number = shape.radius; void r; }
+  const apiRes = await callApi();
+  if ('error' in apiRes) { const e: string = apiRes.error; void e; }
+
+  const loaded = await paged.load({});
+  const firstId: string = loaded.data[0].id;
+  const firstTime: number = loaded.data[0].at.getTime();
+  // @ts-expect-error loaded.data keeps row shape instead of collapsing to any[]
+  loaded.data[0].missing;
+  // @ts-expect-error loaded.cursor stays string | null instead of any
+  const badCursor: number = loaded.cursor;
+  void firstId; void firstTime; void badCursor;
+
+  const dtv = dt.current;
+  if (dtv && !('error' in dtv)) { const n: number = dtv[0]; void n; }
+  const ot = await optTuple();
+  const n0: number | undefined = ot[0];
+  // @ts-expect-error optional tuple element keeps number | undefined
+  const badOt: string = ot[0];
+  void n0; void badOt;
+
+  const objVal = sObj.current;
+  if (objVal) { const rec: Record<string, unknown> = objVal; void rec; }
+
+  const loadedRo = await roList.load({});
+  // @ts-expect-error readonly array stays readonly on .load()
+  loadedRo.push({ id: '2' });
+  const mapped = roList.map(item => item.id);
+  const firstMapped: string = mapped.current[0];
+  void firstMapped;
+}
+void verify;
+`);
+		realtime.generateTypes({ root });
+		expect(diagnostics(root, 'src/live', { allowJs: true, checkJs: false, strict: true })).toEqual([]);
+	}, 60000);
+
 	it('types the streams and action calls that each room and multiplayer namespace exposes', () => {
 		const root = fixture();
 		source(root, 'collab.ts', `

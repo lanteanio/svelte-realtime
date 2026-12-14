@@ -137,7 +137,7 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 					upload ? 'source: Blob | ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array>, ' : '';
 				const params = `$Server.RpcClientArgs<${fn}${binary ? ', true' : ''}>`;
 				const args = `${prefix}...args: ${isTS ? params : `$Server.JsClientArgs<${params}>`}`;
-				const result = `${upload ? '$Client.UploadHandle' : 'Promise'}<$Server.LiveResult<${fn}>>`;
+				const result = `${upload ? '$Client.UploadHandle' : 'Promise'}<$Server.LiveResult<${fn}${isTS ? '' : ', true'}>>`;
 				// An unresolved JavaScript module is `any`, which would absorb the signature.
 				const overloads = binary || upload || !isTS ? '' : `$Server.RpcOverloads<${fn}> & `;
 				exports.push(`  export const ${name}: ${overloads ? `${overloads}((${args}) => ${result})` : `(${args}) => ${result}`};`);
@@ -167,13 +167,14 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 				handledNames.add(name);
 				needsModule = true;
 				const fn = `__Live[${JSON.stringify(name)}]`;
-				const value = `$Server.StreamValue<${fn}>`;
+				const jsFlag = isTS ? '' : ', true';
+				const value = `$Server.StreamValue<${fn}${jsFlag}>`;
 				const store = `$Client.StreamStore<${value} | undefined>`;
 				const dynamic = _isDynamicExport(source, name, api);
 				const params = `$Server.StreamClientArgs<${fn}>`;
 				const args = isTS ? params : `$Server.JsClientArgs<${params}>`;
 				const client = dynamic ? `((...args: ${args}) => ${store})` : store;
-				exports.push(`  export const ${name}: ${client} & { load<Args extends any[] | []>(platform: any, options?: ${loadOptions(`$Server.StreamLoadArgs<Args, ${args}>`)}): Promise<$Server.StreamLoadResult<${fn}>> };`);
+				exports.push(`  export const ${name}: ${client} & { load<Args extends any[] | []>(platform: any, options?: ${loadOptions(`$Server.StreamLoadArgs<Args, ${args}>`)}): Promise<$Server.StreamLoadResult<${fn}${jsFlag}>> };`);
 			}
 		}
 

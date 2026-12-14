@@ -49,7 +49,7 @@ it('builds a client importing both a user-defined empty RPC and another module\'
 });
 
 it.each([
-	["live(() => 'mine')", '__rpc', 'Promise<$Server.LiveResult<__Live["empty"]>>'],
+	["live(() => 'mine')", '__rpc', 'Promise<$Server.LiveResult<__Live["empty"], true>>'],
 	["live.stream('rows', () => [])", '__stream', 'StreamStore'],
 	["live.flag('flag:empty', false)", '__stream', 'StreamStore']
 ])('keeps only the generated client binding and type for empty = %s', (expr, helper, type) => {

@@ -2138,50 +2138,64 @@ type IsGeneric<T> = keyof T extends never
  * the server only ever filled with null, [] or {}, because later events bring
  * the real shape. With Json = false the value has not crossed the wire yet.
  */
+type LiteralKeys<K> = K extends unknown
+	? (string extends K ? never : number extends K ? never : symbol extends K ? never : K)
+	: never;
 type IsAnyArray<T> = 0 extends (1 & T) ? false : T extends readonly (infer Item)[] ? (0 extends (1 & Item) ? true : false) : false;
 type HasAnyArray<U> = true extends (U extends unknown ? IsAnyArray<U> : never) ? true : false;
 type PlainObjectKeys<U> = 0 extends (1 & U) ? never : U extends object
 	? U extends readonly unknown[] | Function ? never
-		: [HasMethod<U>, { [K in keyof U]: U[K] }] extends [false, U] ? keyof U : never
+		: [HasMethod<U>, { [K in keyof U]: U[K] }] extends [false, U] ? LiteralKeys<keyof U> : never
 	: never;
 type HasPlainObject<U> = [PlainObjectKeys<U>] extends [never] ? false : true;
-type Received<T, Json extends boolean = true> = 0 extends (1 & T) ? any : unknown extends T ? any :
-	[T] extends [null | undefined] ? any :
-	[HasAnyArray<T>, HasPlainObject<T>] extends [true, true] ? any :
-	[NonNullable<T>] extends [readonly unknown[]]
-		? [HasAnyArray<NonNullable<T>[number]>, HasPlainObject<NonNullable<T>[number]>] extends [true, true]
-			? any[] | Extract<T, null | undefined>
-			: ReceivedPart<T, Json>
-		: ReceivedPart<T, Json>;
-type ReceivedPart<T, Json extends boolean, All = T> =
+type Received<T, Json extends boolean = true, Js extends boolean = false, All = T, Depth extends unknown[] = []> =
+	0 extends (1 & T) ? any : unknown extends T ? any :
+	[T] extends [never] ? never :
+	Depth['length'] extends 8 ? (Json extends true ? any : T) :
+	Json extends true
+		? ([T] extends [null] ? any :
+			Js extends true
+				? ([HasAnyArray<T>, HasPlainObject<T>] extends [true, true] ? any :
+					[NonNullable<T>] extends [readonly unknown[]]
+						? number extends NonNullable<T>['length']
+							? ([HasAnyArray<NonNullable<T>[number]>, HasPlainObject<NonNullable<T>[number]>] extends [true, true]
+								? any[] | Extract<T, null | undefined>
+								: ReceivedPart<T, Json, Js, All, Depth>)
+							: ReceivedPart<T, Json, Js, All, Depth>
+						: ReceivedPart<T, Json, Js, All, Depth>)
+				: ReceivedPart<T, Json, Js, All, Depth>)
+		: ReceivedPart<T, Json, Js, All, Depth>;
+type ReceivedPart<T, Json extends boolean, Js extends boolean, All = T, Depth extends unknown[] = []> =
 	T extends string | number | boolean | null | undefined ? T :
 	T extends void ? undefined :
 	T extends bigint | symbol | Function ? Json extends true ? any : T :
-	T extends readonly unknown[] ? ReceivedList<T, Json, All> :
-	[Extract<keyof T, string | number>] extends [never] ? any :
+	T extends readonly unknown[] ? ReceivedList<T, Json, Js, All, Depth> :
+	[Extract<keyof T, string | number>] extends [never] ? (Json extends true ? any : T) :
 	// Private members make a class differ from a copy of its own fields.
-	[HasMethod<T>, { [K in keyof T]: T[K] }] extends [false, T] ? ReceivedUnionFields<T, Json, All> :
-	Json extends true ? any : T;
+	[HasMethod<T>, { [K in keyof T]: T[K] }] extends [false, T]
+		? (Js extends true ? ReceivedUnionFields<T, Json, All, Depth> : ReceivedFields<T, Json, Js, Depth>)
+		: Json extends true ? any : T;
 type HasMethod<T> = true extends {
 	[K in keyof T]: 0 extends (1 & T[K]) ? false : [T[K]] extends [null | undefined] ? false : T[K] extends Function ? true : false
 }[keyof T] ? true : false;
-type ReceivedFields<T, Json extends boolean> = { [K in keyof T]: Received<T[K], Json> };
-type ReceivedUnionFields<T, Json extends boolean, All> =
+type ReceivedFields<T, Json extends boolean, Js extends boolean = false, Depth extends unknown[] = []> =
+	{ [K in keyof T]: Received<T[K], Json, Js, T[K], [...Depth, 0]> };
+type ReceivedUnionFields<T, Json extends boolean, All, Depth extends unknown[] = []> =
 	Exclude<PlainObjectKeys<All>, keyof T> extends never
-		? ReceivedFields<T, Json>
-		: ReceivedFields<T, Json> & { [K in Exclude<PlainObjectKeys<All>, keyof T>]?: undefined };
-type ReceivedList<T, Json extends boolean, All> = T extends readonly (infer Item)[]
-	? [Item] extends [never] ? [All] extends [readonly never[] | null | undefined] ? any[] : T :
-		Item[] extends T ? Received<Item, Json>[] :
-		T extends readonly [any?] | readonly [any, ...any[]] | readonly [...any[], any] ? ReceivedFields<T, Json> :
-		Json extends true ? any : T
+		? ReceivedFields<T, Json, true, Depth>
+		: ReceivedFields<T, Json, true, Depth> & { [K in Exclude<PlainObjectKeys<All>, keyof T>]?: undefined };
+type ReceivedList<T, Json extends boolean, Js extends boolean, All, Depth extends unknown[] = []> = T extends readonly (infer Item)[]
+	? [Item] extends [never] ? (Json extends true ? ([All] extends [readonly never[] | null | undefined] ? any[] : T) : T) :
+		[Item[], T] extends [T, Item[]] ? Received<Item, Json, Js, Item, [...Depth, 0]>[] :
+		[readonly Item[], T] extends [T, readonly Item[]] ? readonly Received<Item, Json, Js, Item, [...Depth, 0]>[] :
+		{ [K in keyof T]: Received<T[K], Json, Js, T[K], [...Depth, 0]> }
 	: never;
 
 type HandlerResult<T> = T extends (...args: any[]) => infer R ? Awaited<R> : never;
-type RpcResult<R, Result = Awaited<R>> = 0 extends (1 & Result) ? any : [Result] extends [void] ? undefined : Received<Result>;
+type RpcResult<R, Js extends boolean = false, Result = Awaited<R>> = 0 extends (1 & Result) ? any : [Result] extends [void] ? undefined : Received<Result, true, Js>;
 
 /** The result a client receives from a generated RPC. */
-export type LiveResult<T> = 0 extends (1 & T) ? any : IsGeneric<T> extends true ? any : RpcResult<HandlerResult<T>>;
+export type LiveResult<T, Js extends boolean = false> = 0 extends (1 & T) ? any : IsGeneric<T> extends true ? any : RpcResult<HandlerResult<T>, Js>;
 
 // What happens to a loader's rows on the way out: pipe steps, then the
 // transform, then redaction. A step the types cannot follow leaves `any`.
@@ -2209,19 +2223,19 @@ type JoinedRow<Row, As, V> = 0 extends (1 & Row) ? any : string extends As ? any
 type PageData<R> = R extends { data: infer D; hasMore: unknown } ? D : R;
 
 /** A direct load answers on the server, with the page metadata around the rows. */
-export type StreamLoadResult<T> = 0 extends (1 & T) ? any : LoadedPage<T, HandlerResult<T>>;
-type LoadedPage<T, R, Rows = Exclude<R, { data: unknown; hasMore: unknown }>> = 0 extends (1 & R) ? any : [R] extends [void] ? any :
+export type StreamLoadResult<T, Js extends boolean = false> = 0 extends (1 & T) ? any : LoadedPage<T, HandlerResult<T>, Js>;
+type LoadedPage<T, R, Js extends boolean = false, Rows = Exclude<R, { data: unknown; hasMore: unknown }>, AllData = PageData<R>> = 0 extends (1 & R) ? any : [R] extends [void] ? any :
 	| (R extends { data: infer D; hasMore: unknown }
-		? { [K in keyof R]: K extends 'data' ? Received<Shaped<T, D>, false> : Received<R[K], false> } : never)
-	| ([Rows] extends [never] ? never : Received<Shaped<T, Rows>, false>);
+		? { [K in keyof R]: K extends 'data' ? Received<Shaped<T, D>, false, Js, Shaped<T, AllData>> : Received<R[K], false, Js> } : never)
+	| ([Rows] extends [never] ? never : Received<Shaped<T, Rows>, false, Js>);
 
 /** The value a client reads from a generated stream store. */
-export type StreamValue<T> = 0 extends (1 & T) ? any : [HandlerResult<T>] extends [void] ? any :
-	WithErrorMember<Received<Shaped<T, PageData<HandlerResult<T>>>>>;
-interface StreamErrorMember {
+export type StreamValue<T, Js extends boolean = false> = 0 extends (1 & T) ? any : [HandlerResult<T>] extends [void] ? any :
+	WithErrorMember<Received<Shaped<T, PageData<HandlerResult<T>>>, true, Js>>;
+type StreamErrorMember = {
 	/** @deprecated Never set. Errors arrive on `store.error`; this keeps an `'error' in value` test compiling. */
 	error: import('./client.js').RpcError;
-}
+};
 type WithErrorMember<D> = 0 extends (1 & D) ? any :
 	'error' extends (D extends object ? keyof D : never) ? D :
 	D | (Extract<D, object> & StreamErrorMember);

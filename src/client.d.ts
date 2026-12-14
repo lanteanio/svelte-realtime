@@ -422,7 +422,7 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 	 * {#each titles.current as title}<li>{title}</li>{/each}
 	 * ```
 	 */
-	map<U>(fn: (item: T extends (infer Item)[] ? Item : any) => U): MappedStore<U>;
+	map<U>(fn: (item: Exclude<T, undefined> extends readonly (infer Item)[] ? Item : any) => U): MappedStore<U>;
 }
 
 /**
