@@ -74,5 +74,13 @@ export const IDEMPOTENT_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.idempote
 export const VOLATILE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.volatile\s*\(/g;
 export const BREAKER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.breaker\s*\(/g;
 export const SCOPED_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.scoped\s*\(/g;
+// A schedule, an effect or a namespace is not callable from a client, marked or not.
+export const DEPRECATE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.deprecate\s*\((?!\s*live\.(?:cron|effect|webhooks?|room|multiplayer|smooth|doc|map|array)\b)/g;
+
+// _liveSource unwraps stream declarations before these RPC patterns run.
+export const RPC_EXPORT_PATTERNS = [
+	LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE,
+	RATE_LIMIT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE
+];
 
 export const _validSegmentReVite = /^[a-zA-Z0-9_]+$/;

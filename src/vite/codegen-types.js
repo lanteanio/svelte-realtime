@@ -6,7 +6,7 @@ import { _findLiveFiles } from './codegen-registry.js';
 import { _warnUnsafeExports } from './scanner.js';
 import { _extractErrorCodes, _isDynamicExport } from './extract-types.js';
 import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
-import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE } from './patterns.js';
+import { RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, CHANNEL_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE } from './patterns.js';
 
 // The `.load()` SSR-degradation options, shared across every generated stream
 // kind so the documented `fallback` / `onError` stay typed in one place
@@ -123,9 +123,7 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 		// The server wrapper already carries the handler signature (including
 		// schema input types). Don't reparse annotations outside their scope.
 		let match;
-		for (const pattern of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, RATE_LIMIT_EXPORT_RE,
-			LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE,
-			BINARY_EXPORT_RE, UPLOAD_EXPORT_RE]) {
+		for (const pattern of [...RPC_EXPORT_PATTERNS, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE]) {
 			pattern.lastIndex = 0;
 			while ((match = pattern.exec(scan)) !== null) {
 				const name = match[1];

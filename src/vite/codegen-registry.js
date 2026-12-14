@@ -7,7 +7,7 @@ import { _canonicalLiveFile, _respellUnder } from './paths.js';
 import { _runtimeExports } from './hooks-exports.js';
 import { _readStringLiteral, _skipStringContent, _findMatchingBrace, _extractTemplatePattern, _parseArrowReturnTemplate, _warnUnsafeExports, _locate } from './scanner.js';
 import { _extractAggregateWindows, _extractFlagDecl, _extractStreamScope, _liveSource } from './extract-options.js';
-import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE } from './patterns.js';
+import { RPC_EXPORT_PATTERNS, LIVE_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, DEPRECATE_EXPORT_RE } from './patterns.js';
 
 /**
  * Parse the body of a defineTopics({...}) call, returning an array of
@@ -209,7 +209,8 @@ export function _resolveFile(liveDir, modulePath) {
 	return null;
 }
 
-const rpcForms = [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE, RATE_LIMIT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE];
+// These reject a stream, so a handler they wrap carries no transform.
+const RPC_ONLY_WRAPPERS = new Set(['validated', 'lock', 'idempotent', 'rateLimit']);
 
 /**
  * An exported handler may be an imported stream, an alias or the result of a
@@ -223,8 +224,7 @@ const rpcForms = [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EX
  */
 function projectionPlan(source, scan, file, development) {
 	const names = new Set();
-	// validated, lock, idempotent, rateLimit and breaker reject stream targets.
-	for (const form of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, SCOPED_EXPORT_RE, STREAM_EXPORT_RE, CHANNEL_EXPORT_RE]) {
+	for (const form of [LIVE_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, DEPRECATE_EXPORT_RE, SCOPED_EXPORT_RE, STREAM_EXPORT_RE, CHANNEL_EXPORT_RE]) {
 		form.lastIndex = 0;
 		for (const match of scan.matchAll(form)) names.add(match[1]);
 	}
@@ -248,7 +248,12 @@ function projectionPlan(source, scan, file, development) {
 			// Inspect the declaration under inline wrappers too. A plain wrapped
 			// stream should stay as lazy as the equivalent direct declaration.
 			// A factory, alias or spread still needs startup evaluation.
-			let call = init;
+			let declared = init;
+			// The deprecation marker returns the handler it was given.
+			while (declared?.type === 'CallExpression' && declared.callee.type === 'MemberExpression' && !declared.callee.computed
+				&& declared.callee.property.type === 'Identifier' && declared.callee.property.name === 'deprecate'
+				&& declared.arguments[0]?.type === 'CallExpression') declared = declared.arguments[0];
+			let call = declared;
 			let method;
 			for (;;) {
 				if (call?.type !== 'CallExpression' || call.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
@@ -256,7 +261,7 @@ function projectionPlan(source, scan, file, development) {
 					? call.callee.property.name : null;
 				const pipe = call.callee.type === 'Identifier' && call.callee.name === 'pipe';
 				const second = method === 'scoped' || method === 'gate' || method === 'breaker';
-				if (!pipe && !second && method !== 'public' && method !== 'volatile') break;
+				if (!pipe && !second && method !== 'public' && method !== 'volatile' && method !== 'deprecate') break;
 				const inner = call.arguments[second ? 1 : 0];
 				if (inner?.type !== 'CallExpression') break;
 				call = inner;
@@ -271,10 +276,11 @@ function projectionPlan(source, scan, file, development) {
 				if (plain) plan ??= 'owner';
 				else if (topic?.type === 'StringLiteral') plan = 'static';
 				else return 'dynamic';
-			} else {
-				if (call !== init) return 'dynamic';
-				const handler = call.arguments[method === 'scoped' ? 1 : 0];
-				if ((method && method !== 'public' && method !== 'volatile' && method !== 'scoped') || (handler?.type !== 'ArrowFunctionExpression' && handler?.type !== 'FunctionExpression')) return 'dynamic';
+			} else if (call !== declared) {
+				return 'dynamic';
+			} else if (declared === init || !method || !RPC_ONLY_WRAPPERS.has(method)) {
+				const handler = call.arguments[method === 'scoped' || method === 'breaker' ? 1 : 0];
+				if ((method && method !== 'public' && method !== 'volatile' && method !== 'deprecate' && method !== 'scoped' && method !== 'breaker') || (handler?.type !== 'ArrowFunctionExpression' && handler?.type !== 'FunctionExpression')) return 'dynamic';
 			}
 		}
 	}
@@ -370,9 +376,7 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		/** @type {Set<string>} */
 		const registered = new Set();
 		let match;
-		// live() and the wrappers that share the plain __register line
-		// (public/validated/lock/idempotent/rateLimit/volatile/breaker/scoped).
-		for (const re of rpcForms) {
+		for (const re of RPC_EXPORT_PATTERNS) {
 			re.lastIndex = 0;
 			while ((match = re.exec(scan)) !== null) {
 				const name = match[1];

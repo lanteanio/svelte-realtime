@@ -1531,10 +1531,10 @@ export function _extractBraceContent(str) {
 // Codegen reads declarations as `export const name = live.<stream kind>(...)`,
 // so a wrapped stream is read as the stream it wraps.
 
-const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/g;
+const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/g;
 const _STREAM_KIND_RE = /live\.(stream|channel|derived|aggregate|flag)\s*\(/y;
 const _STREAM_NAMESPACE_RE = /live\.(?:room|multiplayer|doc|map|array|smooth)\s*\(/y;
-const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/y;
+const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/y;
 const _RPC_WRAPPER_KINDS = new Set(['validated', 'rateLimit', 'idempotent', 'lock']);
 
 /**
@@ -1570,8 +1570,8 @@ function _streamWrapperCuts(scan, file) {
 			let innerStart = _skipBlank(scan, open);
 			let innerEnd;
 			let close;
-			if (kindName === 'pipe') {
-				// pipe(stream, ...transforms) wraps argument 0.
+			if (kindName === 'pipe' || kindName === 'deprecate') {
+				// Both take the stream first, followed by optional arguments.
 				innerEnd = _expressionEnd(scan, innerStart);
 				close = innerEnd;
 				while (scan[close] === ',') {
@@ -1714,7 +1714,7 @@ function _inlineObjectProperties(expression) {
  */
 function _inspectExports(source, file) {
 	const wrapped = /\b(?:live\s*\.\s*(?:public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|pipe)\b/.test(source)
-		&& /\blive\s*\.\s*(?:stream|derived|channel|aggregate|flag|doc|map|array|smooth)\b/.test(source);
+		&& /\blive\s*\.\s*(?:stream|derived|channel|aggregate|flag|doc|map|array|smooth|public)\b/.test(source);
 	if (!wrapped && !source.includes('default') && !/\blive\s*\.\s*(?:binary|upload|room|multiplayer)\b/.test(source)) return;
 	let body;
 	try {
@@ -1767,6 +1767,9 @@ function _inspectExports(source, file) {
 			const wrappers = [];
 			const call = _unwrapInlineHandler(init, bindings, wrappers);
 			const kind = _inlineLiveCallName(call);
+			if (wrappers.includes('public') && (!kind || _STREAM_KINDS.has(kind) || kind === 'binary' || kind === 'upload' || kind === 'live')) {
+				publicMarked = true;
+			}
 			if (kind && _COMPLETED_DECLARATIONS.has(kind)) {
 				const rpc = wrappers.findLast(name => _RPC_WRAPPER_KINDS.has(name));
 				if (rpc) throw new Error(realtimeErrorMessage(REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
@@ -1776,6 +1779,12 @@ function _inspectExports(source, file) {
 					if (wrappers.includes('public')) publicMarked = true;
 					edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
 				}
+			}
+			// These markers return the handler itself, so the client still needs its transport.
+			if ((kind === 'binary' || kind === 'upload') && wrappers.length && wrappers.every(name => name === 'public' || name === 'deprecate')
+				&& init?.start != null && init.end != null) {
+				if (wrappers.includes('public')) publicMarked = true;
+				edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
 			}
 			if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + id.name);
 			else if (kind === 'stream' || kind === 'derived') assertLoaderTransport(call.arguments[1], 'live.' + kind + '() loader, export ' + id.name);

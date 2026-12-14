@@ -3,7 +3,7 @@ import { _readCached } from './source-cache.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _liveSource, _extractFunctionTimeout, _extractStreamOptions, _extractChannelOptions, _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo } from './extract-options.js';
 import { _warnUnsafeExports } from './scanner.js';
-import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE } from './patterns.js';
+import { RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, GUARD_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_COMMENT_RE } from './patterns.js';
 
 /**
  * Generate client stubs for a live module.
@@ -52,11 +52,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 		hasPublicExport = true;
 	}
 	const hasPublicComment = PUBLIC_COMMENT_RE.test(source);
-	// live() and the wrappers that pass through unchanged on the client
-	// (validated/lock/idempotent/rateLimit/public/volatile/breaker/scoped) all
-	// emit the same __rpc line. Streams wrapped in public/gate/scoped/breaker/pipe
-	// are unwrapped first by _liveSource and matched by the stream loops below.
-	for (const re of [LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, LOCK_EXPORT_RE, IDEMPOTENT_EXPORT_RE, RATE_LIMIT_EXPORT_RE, PUBLIC_EXPORT_RE, VOLATILE_EXPORT_RE, BREAKER_EXPORT_RE, SCOPED_EXPORT_RE]) {
+	for (const re of RPC_EXPORT_PATTERNS) {
 		re.lastIndex = 0;
 		while ((match = re.exec(scan)) !== null) {
 			const name = match[1];

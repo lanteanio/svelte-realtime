@@ -190,6 +190,9 @@ describe('codegen for wrapped streams', () => {
 			"const read = live.stream('other', async () => []).load;",
 			"export const feed = live.breaker({ breaker: cb }, gated);",
 			"export const legacy = live.deprecate(live.stream('old', async () => [], { merge: 'latest' }), { use: 'feed' });",
+			"export const readOld = live.deprecate(async (ctx, id: number) => id, { use: 'onDemand' });",
+			"export const timed = live.deprecate(live(async () => 1, { timeout: 9000 }));",
+			"export const limited = live.deprecate(live.rateLimit({ points: 1, window: 1000 }, async () => 1));",
 			"export const inline = live.public((live.stream('more', async () => []) as AnyStream));",
 			"export const paged = pipe(live.stream((ctx, key) => 'p:' + key, async () => []) satisfies AnyStream, pipe.limit(1));",
 			"export const onDemand = live.lock('read', read);"
@@ -199,8 +202,23 @@ describe('codegen for wrapped streams', () => {
 		expect(_extractStreamOptions(text, 'feed')).toMatchObject({ merge: 'set' });
 		expect(_extractFunctionTimeout(text, 'feed')).toBe(9000);
 		expect(_extractStreamOptions(text, 'legacy')).toMatchObject({ merge: 'latest' });
+		const plugin = createPlugin();
+		const warnings = captureWarns(() => {
+			const client = code(plugin.load('\0live:aliases', { ssr: false }));
+			const ssr = code(plugin.load('\0live:aliases', { ssr: true }));
+			const registry = code(plugin.load('\0live:__registry', { ssr: true }));
+			const types = _generateTypeDeclarations(liveDir, 'src/live');
+			expect(ssr).toMatch(/export \* from ".*\/aliases\.ts"/);
+			expect(client).toContain('export const timed = __rpc("aliases/timed", {"timeout":9000})');
+			for (const name of ['readOld', 'timed', 'limited']) {
+				expect(client).toContain(`export const ${name} = __rpc("aliases/${name}"`);
+				expect(registry).toContain(`__register("aliases/${name}"`);
+				expect(types).toContain(`export const ${name}: (...args: $Server.RpcClientArgs<__Live["${name}"]>) => Promise<$Server.LiveResult<__Live["${name}"]>>;`);
+			}
+		});
+		expect(warnings.filter(w => w.includes('not wrapped in live()'))).toEqual([]);
 		const entry = resolve(testRoot, 'src/main.js');
-		writeFileSync(entry, "export { feed, legacy, inline, paged, onDemand } from '$live/aliases';");
+		writeFileSync(entry, "export { feed, legacy, inline, paged, onDemand, readOld, timed, limited } from '$live/aliases';");
 		const output = await build({
 			root: testRoot, configFile: false, logLevel: 'silent',
 			resolve: { alias: { 'svelte-realtime/client': resolve(import.meta.dirname, '../src/client.js') } },
@@ -213,6 +231,84 @@ describe('codegen for wrapped streams', () => {
 			expect(store.subscribe).toBeTypeOf('function');
 		}
 		expect(client.onDemand).toBeTypeOf('function');
+		for (const rpc of [client.readOld, client.timed, client.limited]) expect(rpc).toBeTypeOf('function');
+	});
+
+	const deprecated = handler => `live.deprecate(${handler}, { use: 'next', message: 'a, (b)' })`;
+	const handler = 'async (ctx, id) => id';
+	it.each([
+		['a live handler', mark => mark(`live(${handler}, { timeout: 9000 })`)],
+		['live.validated', mark => mark(`live.validated(schema, ${handler})`)],
+		['live.rateLimit', mark => mark(`live.rateLimit({ points: 1, window: 1000 }, ${handler})`)],
+		['live.idempotent', mark => mark(`live.idempotent({ ttl: 5 }, ${handler})`)],
+		['live.lock', mark => mark(`live.lock('key', ${handler})`)],
+		['live.breaker', mark => mark(`live.breaker({ breaker }, ${handler})`)],
+		['live.scoped', mark => mark(`live.scoped(() => true, ${handler})`)],
+		['live.public', mark => mark(`live.public(${handler})`)],
+		['live.volatile', mark => mark(`live.volatile(${handler})`)],
+		['live.binary', mark => mark('live.binary(async (ctx, bytes, name) => name, { maxSize: 10 })')],
+		['live.upload', mark => mark('live.upload(async (ctx, name) => name)')],
+		['a public binary handler', mark => mark('live.public(live.binary(async (ctx, bytes, name) => name, { maxSize: 10 }))')],
+		['a public upload handler', mark => mark('live.public(live.upload(async (ctx, name) => name))')],
+		['a stream', mark => mark("live.stream('feed', async () => [], { merge: 'latest' })")],
+		['a stream factory', mark => mark("live.stream((ctx, id) => 'feed:' + id, async () => [])")],
+		['a channel', mark => mark("live.channel((ctx, id) => 'feed:' + id)")],
+		['a derived stream', mark => mark("live.derived(['feed'], async () => 1)")],
+		['a piped stream', mark => mark("pipe(live.stream('feed', async () => []), pipe.limit(1))")],
+		['a handler inside a rate limit', mark => `live.rateLimit({ points: 1, window: 1000 }, ${mark(`live(${handler})`)})`],
+		['a handler inside a guard chain', mark => `live.scoped(() => true, live.validated(schema, ${mark(`live(${handler})`)}))`],
+		['a stream inside a guard chain', mark => `live.scoped(() => true, live.gate(() => true, ${mark("live.stream('feed', async () => [])")}))`],
+		['a public stream', mark => `live.public(${mark("live.stream('feed', async () => [])")})`]
+	])('generates the same client, SSR, registry and type code for %s marked deprecated', (_name, write) => {
+		const generate = (mark) => {
+			setup({ 'old.ts': header + 'export const old = ' + write(mark) + ';\n' });
+			const plugin = createPlugin();
+			let generated;
+			const warnings = captureWarns(() => {
+				generated = [
+					code(plugin.load('\0live:old', { ssr: false })), code(plugin.load('\0live:old', { ssr: true })),
+					code(plugin.load('\0live:__registry', { ssr: true })),
+					_generateTypeDeclarations(liveDir, 'src/live')
+				].join('\n').replaceAll(testRoot.replaceAll('\\', '/'), '');
+			});
+			rmSync(testRoot, { recursive: true, force: true });
+			return { generated, warnings };
+		};
+		const marked = generate(deprecated);
+		expect(marked).toEqual(generate(inner => inner));
+		expect(marked.generated).toContain('export const old');
+	});
+
+	it('generates binary and upload transport stubs for live.public() wrappers without missing-guard warnings', () => {
+		setup({
+			'files.ts': [
+				"import { live } from 'svelte-realtime/server';",
+				"export const bin = live.public(live.binary(async (ctx, bytes: Uint8Array) => bytes.length, { maxSize: 1024 }));",
+				"export const up = live.public(live.upload(async (ctx, name: string) => name));"
+			].join('\n') + '\n'
+		});
+		const plugin = createPlugin();
+		let client;
+		let registry;
+		const warnings = captureWarns(() => {
+			client = code(plugin.load('\0live:files', { ssr: false }));
+			registry = code(plugin.load('\0live:__registry', { ssr: true }));
+		});
+		expect(client).toContain('export const bin = __binaryRpc("files/bin"');
+		expect(client).toContain('export const up = __upload("files/up"');
+		expect(registry).toContain('__register("files/bin"');
+		expect(registry).toContain('__register("files/up"');
+		expect(warnings).toEqual([]);
+	});
+
+	it('does not offer a deprecated schedule to clients', () => {
+		setup({ 'old.ts': header + "export const tick = live.deprecate(live.cron('* * * * *', 'tick', async () => 1));\n" });
+		const plugin = createPlugin();
+		const warnings = captureWarns(() => {
+			expect(code(plugin.load('\0live:old', { ssr: false }))).not.toContain('tick');
+			expect(code(plugin.load('\0live:__registry', { ssr: true }))).not.toContain('old/tick');
+		});
+		expect(warnings.join()).toContain("exports 'tick' which is not wrapped in live()");
 	});
 
 	it.each([
