@@ -230,7 +230,7 @@ export function _createAdminHandler(adminConfig) {
 				return _listing({ enabled: true, topic, count, next: page.next }, page.records);
 			}
 			const lim = parseInt(url.searchParams.get('limit') || '', 10);
-			const limit = Number.isInteger(lim) && lim > 0 ? lim : 100;
+			const limit = Number.isInteger(lim) && lim > 0 ? Math.min(lim, _PAGE_MAX_LIMIT) : 100;
 			return _listing({ enabled: true, topic, count: await store.count({ topic }) }, await store.list({ topic, limit }));
 		}
 		if (pathname.endsWith('/dlq')) {

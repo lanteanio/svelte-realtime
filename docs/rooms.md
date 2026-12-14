@@ -184,7 +184,7 @@ export const game = live.room({
 How it behaves:
 
 - **A room is "active" while it has a subscriber.** The first client to subscribe to a topic (`game:7`) opens that room in the enumeration; the last to leave closes it. `count` is the live subscriber count and moves as players join and leave. The view is a snapshot on subscribe, then live deltas - no polling.
-- **`lobby.rooms` is a reactive `Map` keyed by the room args** - the single arg (a `gameId`) when the room takes one, else the joined args. Each value is `{ args, count, meta }`. `lobby.list()` returns a one-shot snapshot array without opening a live subscription (a refresh button, a one-off fetch).
+- **`lobby.rooms` is a reactive `Map` keyed by the room args** - the single arg (a `gameId`) when the room takes one, else a JSON-encoded arg tuple. Each value is `{ args, count, meta }`. `lobby.list()` returns a one-shot snapshot array without opening a live subscription (a refresh button, a one-off fetch).
 - **Both are browser reads.** The server render gets an empty view: `rooms` is an empty `Map` and `list()` resolves to `[]`, and the client takes over on hydration. A `+page.server` load has no roster read, and a universal `+page.js` load that calls `list()` gets `[]` on the server render, so call it in the browser (`$effect`, an event handler, or behind `browser` from `$app/environment`).
 - **This is the lobby occupancy read.** A room that is missing from the view has no subscribers (or, with a predicate, is hidden from this caller), so show it as 0. `count` counts connections subscribed to the room's data stream, so two tabs of one user count twice.
 

@@ -12,11 +12,16 @@ import { _workOrigin } from './ctx.js';
 import { createHash } from 'node:crypto';
 
 // Reserved keys for the cached-value envelope that carries the request
-// fingerprint. The read path detects the envelope by `_FP` being a string, so
-// the key is deliberately namespaced and uncommon; a user result that uses this
-// exact key would be treated as the envelope.
+// fingerprint. Every committed entry is wrapped with `_ENV: 1` so user results
+// that happen to carry these keys are wrapped rather than mistaken for the
+// envelope. Legacy two-key entries without `_ENV` are still recognized on read.
+const _ENV = '__srk_idem_env';
 const _FP = '__srk_idem_fp';
 const _VAL = '__srk_idem_v';
+
+const _FINGERPRINT_MAX_DEPTH = 64;
+const _FINGERPRINT_MAX_NODES = 100000;
+const _FINGERPRINT_MAX_BYTES = 16 * 1024 * 1024;
 
 // Forget-tombstone grace window (ms). A commit is dropped when its slot was
 // acquired at-or-before the user's last purge PLUS this window - not merely
@@ -31,47 +36,149 @@ const _OWN_SHARE = 1;
 const _SHARED_LIMIT = 2;
 
 /**
- * Deterministic stable serialization: object keys sorted recursively so two
- * payloads differing only in key order fingerprint identically. Wire args are
- * JSON values, so only JSON types appear.
- * @param {any} v
+ * Stream a deterministic canonical representation of `root` directly into a
+ * SHA-256 hash: object keys are sorted so payloads differing only in key order
+ * fingerprint identically. Uses an explicit stack with bounded nesting depth,
+ * node budget, and byte budget, and rejects circular references and detached
+ * binary buffers.
+ * @param {any} root
  * @returns {string}
  */
-function _stableStringify(v) {
-	if (v === null || typeof v !== 'object') {
-		const s = JSON.stringify(v);
-		return s === undefined ? 'null' : s;
+function _hashStable(root) {
+	let nodes = 0;
+	let bytes = 0;
+	const hash = createHash('sha256');
+	/** @type {Set<object>} */
+	const active = new Set();
+	/** @type {Array<{ kind: 0, obj: any[], index: number } | { kind: 1, obj: Record<string, any>, keys: string[], index: number }>} */
+	const stack = [];
+
+	/** @param {string} chunk */
+	const writeStr = (chunk) => {
+		bytes += chunk.length;
+		if (bytes > _FINGERPRINT_MAX_BYTES) throw new Error('maximum byte budget exceeded');
+		hash.update(chunk);
+	};
+
+	/**
+	 * @param {string} tag
+	 * @param {Uint8Array} view
+	 */
+	const writeBytes = (tag, view) => {
+		bytes += tag.length + view.byteLength + 16;
+		if (bytes > _FINGERPRINT_MAX_BYTES) throw new Error('maximum byte budget exceeded');
+		hash.update(tag);
+		hash.update(String(view.byteLength));
+		hash.update(':');
+		hash.update(view);
+		hash.update(';');
+	};
+
+	/** @param {any} v */
+	const emit = (v) => {
+		if (++nodes > _FINGERPRINT_MAX_NODES) throw new Error('maximum node count exceeded');
+		if (v === null || typeof v !== 'object') {
+			if (typeof v === 'symbol' || typeof v === 'function') throw new Error('unsupported value type');
+			const s = JSON.stringify(v);
+			writeStr(s === undefined ? 'null' : s);
+			return;
+		}
+		if (v instanceof ArrayBuffer) {
+			if (v.detached) throw new Error('detached ArrayBuffer');
+			writeBytes('#ab:', new Uint8Array(v));
+			return;
+		}
+		if (ArrayBuffer.isView(v)) {
+			if (v.buffer instanceof ArrayBuffer && v.buffer.detached) throw new Error('detached buffer view');
+			const tag = v instanceof Uint8Array ? '#u8:' : '#view:' + (v.constructor?.name || 'View') + ':';
+			writeBytes(tag, new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+			return;
+		}
+		if (v instanceof Date) {
+			writeStr('#date:' + (Number.isNaN(v.getTime()) ? 'NaN' : v.toISOString()) + ';');
+			return;
+		}
+		if (v instanceof Map || v instanceof Set || v instanceof RegExp) {
+			throw new Error('unsupported object type');
+		}
+		if (stack.length >= _FINGERPRINT_MAX_DEPTH) throw new Error('maximum nesting depth exceeded');
+		if (active.has(v)) throw new Error('circular reference');
+		if (Array.isArray(v)) {
+			if (nodes + v.length > _FINGERPRINT_MAX_NODES) throw new Error('maximum node count exceeded');
+			active.add(v);
+			writeStr('[');
+			stack.push({ kind: 0, obj: v, index: 0 });
+			return;
+		}
+		const keys = Object.keys(v);
+		if (nodes + keys.length > _FINGERPRINT_MAX_NODES) throw new Error('maximum node count exceeded');
+		keys.sort();
+		active.add(v);
+		writeStr('{');
+		stack.push({ kind: 1, obj: v, keys, index: 0 });
+	};
+
+	emit(root);
+	while (stack.length > 0) {
+		const frame = stack[stack.length - 1];
+		if (frame.kind === 0) {
+			if (frame.index >= frame.obj.length) {
+				writeStr(']');
+				active.delete(frame.obj);
+				stack.pop();
+				continue;
+			}
+			if (frame.index > 0) writeStr(',');
+			emit(frame.obj[frame.index++]);
+		} else {
+			if (frame.index >= frame.keys.length) {
+				writeStr('}');
+				active.delete(frame.obj);
+				stack.pop();
+				continue;
+			}
+			if (frame.index > 0) writeStr(',');
+			const key = frame.keys[frame.index++];
+			writeStr(JSON.stringify(key) + ':');
+			emit(frame.obj[key]);
+		}
 	}
-	if (Array.isArray(v)) {
-		let out = '[';
-		for (let i = 0; i < v.length; i++) out += (i ? ',' : '') + _stableStringify(v[i]);
-		return out + ']';
+	return hash.digest('hex').slice(0, 32);
+}
+
+/**
+ * Detect whether a cached store value is an internal fingerprint envelope.
+ * New entries carry strictly `{ _ENV: 1, _FP, _VAL? }`; legacy pre-tag entries
+ * carry strictly `{ _FP, _VAL? }`. Validating against `Object.keys(cached)`
+ * ensures only own enumerable keys are accepted and extra/non-enumerable keys
+ * cannot forge or collide with an envelope.
+ * @param {any} cached
+ * @returns {boolean}
+ */
+function _isIdempotencyEnvelope(cached) {
+	if (cached === null || typeof cached !== 'object' || Array.isArray(cached)) return false;
+	const keys = Object.keys(cached);
+	if (!keys.includes(_FP) || typeof cached[_FP] !== 'string') return false;
+	if (keys.includes(_ENV)) {
+		return cached[_ENV] === 1 && (keys.length === 2 || (keys.length === 3 && keys.includes(_VAL)));
 	}
-	const keys = Object.keys(v).sort();
-	let out = '{';
-	for (let i = 0; i < keys.length; i++) {
-		if (i) out += ',';
-		out += JSON.stringify(keys[i]) + ':' + _stableStringify(v[keys[i]]);
-	}
-	return out + '}';
+	return keys.length === 1 || (keys.length === 2 && keys.includes(_VAL));
 }
 
 /**
  * Fingerprint the request args so a replayed idempotency key carrying a
  * DIFFERENT payload is caught (a typed error) instead of silently returning the
- * first request's cached result. A correctness guard, not a security boundary:
- * the slot key is already namespaced by RPC path + tenant, plus the caller's
- * authenticated identity on the envelope path (see the key construction below).
- * Best-effort - an args shape that cannot be canonically serialized returns null
- * and the check is skipped.
+ * first request's cached result. Fails closed with `INVALID_REQUEST` when args
+ * cannot be canonically serialized (for example, excessive nesting depth,
+ * circular references, or unsupported values).
  * @param {any[]} args
- * @returns {string | null}
+ * @returns {string}
  */
 function _fingerprintArgs(args) {
 	try {
-		return createHash('sha256').update(_stableStringify(args)).digest('hex').slice(0, 32);
+		return _hashStable(args);
 	} catch {
-		return null;
+		throw new LiveError('INVALID_REQUEST', 'idempotency request arguments could not be fingerprinted');
 	}
 }
 
@@ -1020,10 +1127,10 @@ const _liveIdempotent = function idempotent(config, fn) {
 				// the store to reconcile, and the caller gets a typed
 				// IDEMPOTENCY_COMMIT_UNKNOWN so it reconciles rather than blindly retrying.
 				try {
-					// Wrap the result with its request fingerprint (skipped only when the
-					// args could not be serialized). The envelope is opaque to the store
-					// and is unwrapped before it ever reaches the caller.
-					await slot.commit(fp != null ? { [_FP]: fp, [_VAL]: data } : data);
+					// Always wrap the result in a tagged internal envelope carrying its
+					// request fingerprint so user-controlled return objects can never
+					// masquerade as the envelope on replay.
+					await slot.commit({ [_ENV]: 1, [_FP]: fp, [_VAL]: data });
 				} catch (err) {
 					const unknown = new LiveError(
 						'IDEMPOTENCY_COMMIT_UNKNOWN',
@@ -1039,17 +1146,17 @@ const _liveIdempotent = function idempotent(config, fn) {
 				continue;
 			}
 			const cached = slot.result;
-			if (cached !== null && typeof cached === 'object' && typeof (/** @type {any} */ (cached)[_FP]) === 'string') {
-				if (fp != null && /** @type {any} */ (cached)[_FP] !== fp) {
+			if (_isIdempotencyEnvelope(cached)) {
+				if (/** @type {any} */ (cached)[_FP] !== fp) {
 					throw new LiveError(
 						'IDEMPOTENCY_KEY_REUSED',
 						'idempotency key reused with a different request payload; the same key must always carry the same request'
 					);
 				}
-				return (/** @type {any} */ (cached))[_VAL];
+				return Object.hasOwn(cached, _VAL) ? (/** @type {any} */ (cached))[_VAL] : undefined;
 			}
-			// Legacy/raw cached value (a pre-upgrade entry, a store that does not
-			// round-trip the envelope, or unserializable args): return as-is.
+			// Legacy/raw cached value (a pre-upgrade entry or a store that does not
+			// round-trip the envelope): return as-is.
 			return cached;
 		}
 	};

@@ -2,16 +2,26 @@
 
 /**
  * A stable per-room key for the lobby Map: the single room arg (a gameId) when
- * the room takes exactly one, the joined args when it takes several, else the
- * wire topic. Each rendered value keeps the raw `args` so an app addresses a
- * room however it declared it.
+ * the room takes exactly one, a JSON-encoded arg tuple when it takes several
+ * (so args containing `:` or other delimiters cannot collide), else the wire
+ * topic. Each rendered value keeps the raw `args` so an app addresses a room
+ * however it declared it.
  * @param {{ topic?: string, args?: any[] }} e
  * @returns {string}
  */
 function _roomKey(e) {
 	const args = Array.isArray(e.args) ? e.args : [];
 	if (args.length === 1) return String(args[0]);
-	if (args.length > 1) return args.map(String).join(':');
+	if (args.length > 1) {
+		try {
+			return JSON.stringify(args);
+		} catch {
+			return JSON.stringify(args.map((a) => {
+				try { return String(a); }
+				catch { return ''; }
+			}));
+		}
+	}
 	return /** @type {string} */ (e.topic);
 }
 
@@ -37,7 +47,7 @@ function _roomEntry(e) {
 function _roomsMap(entries) {
 	const m = new Map();
 	for (const e of entries) {
-		if (e && (e.topic !== undefined || Array.isArray(e.args))) m.set(_roomKey(e), _roomEntry(e));
+		if (e && ((typeof e.topic === 'string' && e.topic.length > 0) || (Array.isArray(e.args) && e.args.length > 0))) m.set(_roomKey(e), _roomEntry(e));
 	}
 	return m;
 }

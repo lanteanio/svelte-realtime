@@ -491,6 +491,27 @@ describe('admin /dlq commands', () => {
 		expect(lenient.records).toHaveLength(3);
 	});
 
+	it('GET /dlq/<topic> clamps excessive limit values on stores without page', async () => {
+		const seenLimits = [];
+		const inner = createDeadLetterStore();
+		const { page: _page, ...unpaged } = inner;
+		configureWebhooks({
+			deadLetter: {
+				...unpaged,
+				list(filter) {
+					seenLimits.push(filter.limit);
+					return unpaged.list(filter);
+				}
+			}
+		});
+		const admin = adminFor(() => true);
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=999999999'))).status).toBe(200);
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=1001'))).status).toBe(200);
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=25'))).status).toBe(200);
+		expect((await admin(new Request('http://x/__realtime/dlq/orders?limit=abc'))).status).toBe(200);
+		expect(seenLimits).toEqual([1000, 1000, 25, 100]);
+	});
+
 	it('GET /dlq/<topic> pages through an asynchronous store and passes a store failure on', async () => {
 		const inner = createDeadLetterStore();
 		for (const failedAt of [1, 2, 3]) inner.add({ webhookId: 'w', topic: 'orders', event: 'e', data: failedAt, attempts: 3, error: 'x', failedAt });

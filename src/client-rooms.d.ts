@@ -25,7 +25,7 @@ export class RoomsList<Meta = any> {
 		status?: { subscribe: (fn: (v: string) => void) => () => void };
 		list?: (...args: any[]) => Promise<any>;
 	});
-	/** Reactive map of active rooms, keyed by room args (the single arg when there is one, else joined). */
+	/** Reactive map of active rooms, keyed by room args (the single arg when there is one, else a JSON-encoded arg tuple). */
 	readonly rooms: Map<string, RoomEntry<Meta>>;
 	/** The connection-status passthrough. */
 	readonly status: string;

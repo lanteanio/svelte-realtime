@@ -282,3 +282,211 @@ describe('envelope idempotencyKey isolation and control-character rejection', ()
 		expect(keyFromCalls).toBe(1);
 	});
 });
+
+describe('idempotency argument fingerprinting and envelope integrity', () => {
+	function makeDeepArray(depth) {
+		let cur = 1;
+		for (let i = 0; i < depth; i++) cur = [cur];
+		return cur;
+	}
+
+	it('fails closed on deeply nested args and never bypasses IDEMPOTENCY_KEY_REUSED', async () => {
+		let calls = 0;
+		const handler = live.idempotent({ keyFrom: () => 'deep-k' }, async (_ctx, payload) => {
+			calls++;
+			return { calls, kind: typeof payload };
+		});
+		__register('idem/deep', handler);
+
+		const ws = mockWs({ id: 'u1' });
+		const platform = mockPlatform();
+
+		// Prime the slot with a normal call.
+		const first = await rpcCall(ws, platform, 'idem/deep', [{ ok: true }]);
+		expect(first).toMatchObject({ ok: true, data: { calls: 1, kind: 'object' } });
+
+		// Even with raised ingress depth, deeply nested args fail closed instead of
+		// returning the cached result or overflowing the call stack.
+		const rawDeepJson = `{"rpc":"idem/deep","id":"deep-replay","args":[${'['.repeat(5000)}1${']'.repeat(5000)}]}`;
+		const rawBuf = new TextEncoder().encode(rawDeepJson).buffer;
+		handleRpc(ws, rawBuf, platform, { maxEnvelopeDepth: 10000 });
+		await flush();
+		const replay = platform.sent.find((f) => f.topic === '__rpc' && f.event === 'deep-replay')?.data;
+		expect(replay).toMatchObject({
+			ok: false,
+			code: 'INVALID_REQUEST',
+			error: 'idempotency request arguments could not be fingerprinted'
+		});
+		expect(replay.data).toBeUndefined();
+		expect(calls).toBe(1);
+
+		// Initial call with deeply nested args also fails closed before running handler.
+		const deep = makeDeepArray(5000);
+		const fresh = live.idempotent({ keyFrom: () => 'deep-fresh' }, async () => {
+			calls++;
+			return 'should-not-run';
+		});
+		await expect(fresh({ user: { id: 'u1' }, ws, platform }, deep)).rejects.toMatchObject({
+			code: 'INVALID_REQUEST',
+			message: 'idempotency request arguments could not be fingerprinted'
+		});
+		expect(calls).toBe(1);
+	});
+
+	it('fails closed on circular references, BigInt args, and exponential DAG payloads', async () => {
+		let calls = 0;
+		const handler = live.idempotent({ keyFrom: () => 'unserializable' }, async () => {
+			calls++;
+			return 'ok';
+		});
+		const ctx = { user: { id: 'u1' }, ws: mockWs({ id: 'u1' }), platform: mockPlatform() };
+
+		const cyclic = {};
+		cyclic.self = cyclic;
+		await expect(handler(ctx, cyclic)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+		await expect(handler(ctx, 42n)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+		// Shared DAG doubling 30 times stays at depth 30 (<64) but expands to >1B nodes.
+		let dag = [1, 2];
+		for (let i = 0; i < 30; i++) dag = [dag, dag];
+		await expect(handler(ctx, dag)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		expect(calls).toBe(0);
+	});
+
+	it('wraps user payloads carrying reserved envelope keys without spoofing', async () => {
+		const entries = new Map();
+		const store = {
+			async acquire(key) {
+				if (entries.has(key)) return { result: JSON.parse(entries.get(key)) };
+				return {
+					acquired: true,
+					commit: async (val) => { entries.set(key, JSON.stringify(val)); },
+					abort: async () => {}
+				};
+			}
+		};
+		const forged = { __srk_idem_env: 1, __srk_idem_fp: 'forged-fp', __srk_idem_v: 'spoofed' };
+		const legacyForged = { __srk_idem_fp: 'forged-fp', __srk_idem_v: 'spoofed' };
+		let calls = 0;
+		const handler = live.idempotent({ store, keyFrom: (_ctx, k) => k }, async (_ctx, k) => {
+			calls++;
+			return k === 'env' ? forged : legacyForged;
+		});
+		__register('idem/spoof', handler);
+
+		const ws = mockWs({ id: 'u1' });
+		const platform = mockPlatform();
+
+		const r1 = await rpcCall(ws, platform, 'idem/spoof', ['env', 1]);
+		expect(r1).toMatchObject({ ok: true, data: forged });
+		const r2 = await rpcCall(ws, platform, 'idem/spoof', ['env', 1]);
+		expect(r2).toMatchObject({ ok: true, data: forged });
+		const r3 = await rpcCall(ws, platform, 'idem/spoof', ['env', 2]);
+		expect(r3).toMatchObject({ ok: false, code: 'IDEMPOTENCY_KEY_REUSED' });
+
+		const l1 = await rpcCall(ws, platform, 'idem/spoof', ['legacy', 1]);
+		expect(l1).toMatchObject({ ok: true, data: legacyForged });
+		const l2 = await rpcCall(ws, platform, 'idem/spoof', ['legacy', 1]);
+		expect(l2).toMatchObject({ ok: true, data: legacyForged });
+		const l3 = await rpcCall(ws, platform, 'idem/spoof', ['legacy', 2]);
+		expect(l3).toMatchObject({ ok: false, code: 'IDEMPOTENCY_KEY_REUSED' });
+		expect(calls).toBe(2);
+	});
+
+	it('preserves undefined results through JSON stores and supports legacy two-key envelopes safely', async () => {
+		const entries = new Map();
+		const jsonStore = {
+			async acquire(key) {
+				if (entries.has(key)) return { result: JSON.parse(entries.get(key)) };
+				return {
+					acquired: true,
+					commit: async (val) => { entries.set(key, JSON.stringify(val)); },
+					abort: async () => {}
+				};
+			}
+		};
+		let calls = 0;
+		const voidHandler = live.idempotent({ store: jsonStore, keyFrom: () => 'void-k' }, async () => {
+			calls++;
+			return undefined;
+		});
+		const ctx = { user: { id: 'u1' }, ws: mockWs({ id: 'u1' }), platform: mockPlatform() };
+
+		expect(await voidHandler(ctx, { a: 1 })).toBeUndefined();
+		expect(await voidHandler(ctx, { a: 1 })).toBeUndefined();
+		await expect(voidHandler(ctx, { a: 2 })).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+		expect(calls).toBe(1);
+
+		// Legacy two-key envelope without __srk_idem_env still enforces fingerprint and unwraps.
+		const legacyStore = {
+			async acquire() {
+				return { result: { __srk_idem_fp: 'mismatch-fp', __srk_idem_v: 'legacy-val' } };
+			}
+		};
+		const legacyHandler = live.idempotent({ store: legacyStore, keyFrom: () => 'k' }, async () => 'fresh');
+		await expect(legacyHandler(ctx, 'x')).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+
+		// Inherited prototype __srk_idem_fp is not treated as an envelope.
+		const inherited = Object.create({ __srk_idem_fp: 'forged', __srk_idem_v: 'spoofed' });
+		inherited.real = true;
+		const protoStore = { async acquire() { return { result: inherited }; } };
+		const protoHandler = live.idempotent({ store: protoStore, keyFrom: () => 'k' }, async () => 'fresh');
+		expect(await protoHandler(ctx, 'x')).toBe(inherited);
+	});
+
+	it('fingerprints ArrayBuffer, Uint8Array, and TypedArray arguments without collisions and bounds byte amplification', async () => {
+		let calls = 0;
+		const handler = live.idempotent({ keyFrom: (_ctx, label) => label }, async (_ctx, _label, buf) => {
+			calls++;
+			return buf instanceof ArrayBuffer ? buf.byteLength : buf?.byteLength ?? -1;
+		});
+		const ctx = { user: { id: 'u1' }, ws: mockWs({ id: 'u1' }), platform: mockPlatform() };
+
+		// ArrayBuffer payloads (used by live.binary) must not collapse to '{}'.
+		const ab1 = new Uint8Array([1, 2, 3, 4]).buffer;
+		const ab2 = new Uint8Array([1, 2, 3, 4]).buffer;
+		const ab3 = new Uint8Array([1, 2, 3, 5]).buffer;
+		expect(await handler(ctx, 'ab-k', ab1)).toBe(4);
+		expect(await handler(ctx, 'ab-k', ab2)).toBe(4);
+		await expect(handler(ctx, 'ab-k', ab3)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+		await expect(handler(ctx, 'ab-k', {})).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+
+		// Uint8Array and other TypedArrays / DataView hash distinct content and types.
+		const u8 = new Uint8Array([1, 2, 3, 4]);
+		const dv = new DataView(new Uint8Array([1, 2, 3, 4]).buffer);
+		const i16 = new Int16Array([258, 772]);
+		expect(await handler(ctx, 'u8-k', u8)).toBe(4);
+		expect(await handler(ctx, 'u8-k', new Uint8Array([1, 2, 3, 4]))).toBe(4);
+		await expect(handler(ctx, 'u8-k', new Uint8Array([1, 2, 3, 5]))).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+		await expect(handler(ctx, 'u8-k', dv)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+		await expect(handler(ctx, 'u8-k', i16)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+
+		// Shared DAG of large strings or binary buffers fails closed on byte budget (no OOM/hang).
+		let strDag = 'x'.repeat(65536);
+		for (let i = 0; i < 12; i++) strDag = [strDag, strDag];
+		await expect(handler(ctx, 'dag-str', strDag)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+		let binDag = new Uint8Array(65536);
+		for (let i = 0; i < 12; i++) binDag = [binDag, binDag];
+		await expect(handler(ctx, 'dag-bin', binDag)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+		// Unsupported objects (Map, Set, RegExp, Symbol, function) fail closed.
+		await expect(handler(ctx, 'bad-map', new Map())).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(handler(ctx, 'bad-set', new Set())).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(handler(ctx, 'bad-re', /abc/)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(handler(ctx, 'bad-sym', Symbol('s'))).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+		await expect(handler(ctx, 'bad-fn', () => {})).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+
+		// Extra keys or non-enumerable _FP do not falsely match an envelope; missing _VAL ignores prototype.
+		const extraKeys = { __srk_idem_env: 1, __srk_idem_fp: 'x', userField: 'y' };
+		const nonEnum = { other: 1 };
+		Object.defineProperty(nonEnum, '__srk_idem_fp', { value: 'x', enumerable: false });
+		for (const raw of [extraKeys, nonEnum]) {
+			const rawStore = { async acquire() { return { result: raw }; } };
+			const rawHandler = live.idempotent({ store: rawStore, keyFrom: () => 'k' }, async () => 'fresh');
+			expect(await rawHandler(ctx, 'k')).toBe(raw);
+		}
+		expect(calls).toBe(2);
+	});
+});
