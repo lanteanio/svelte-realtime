@@ -958,7 +958,7 @@ describe('live.multiplayer()', () => {
 		expect(published.every((p) => p.event === 'reaction' && p.topic === 'board:b1:reactions')).toBe(true);
 	});
 
-	it('omits the reactions sub-stream when reactions are not enabled', () => {
+	it('omits disabled sub-streams and send handlers when features are not enabled', () => {
 		const room = live.multiplayer({
 			topic: (ctx, boardId) => 'board:' + boardId,
 			init: async () => [],
@@ -967,10 +967,10 @@ describe('live.multiplayer()', () => {
 		});
 
 		expect(room.__reactionStream).toBeUndefined();
-		// The send handlers are always present (a no-field multiplayer export
-		// simply never wires the client methods that call them).
-		expect(room.__presenceUpdate).toBeDefined();
-		expect(room.__reactionEmit).toBeDefined();
+		expect(room.__cursorMove).toBeUndefined();
+		expect(room.__cursorReportViewport).toBeUndefined();
+		expect(room.__presenceUpdate).toBeUndefined();
+		expect(room.__reactionEmit).toBeUndefined();
 	});
 
 	it('presence-field and reaction handlers run the configured guard before publishing', async () => {
@@ -1561,10 +1561,10 @@ describe('live.multiplayer() sticky presence fields', () => {
 		joinAs('board:b1', 'alice');
 		await room.__presenceUpdate(ctx, 'b1', { 'lock:body': null });
 		expect(published).toEqual([{ key: 'alice', 'lock:body': null }]);
-		// An empty delta is still published.
+		// An empty delta publishes nothing.
 		published.length = 0;
 		await room.__presenceUpdate(ctx, 'b1', {});
-		expect(published).toEqual([{ key: 'alice' }]);
+		expect(published).toEqual([]);
 	});
 
 	it('sends exactly the lock keys the roster keeps from one delta, and releases them all at once', async () => {
@@ -1866,10 +1866,10 @@ describe('live.multiplayer() sticky lock bounds', () => {
 		await room.__presenceUpdate(ctx, 'b1', { selection: { start: 0, end: 2 } });
 		expect(published).toEqual([]);
 
-		// The declared fields go out; typing and app fields are ephemeral and
-		// always forwarded.
+		// Only declared sticky fields and enabled ephemeral features go out;
+		// undeclared arbitrary keys are dropped.
 		await room.__presenceUpdate(ctx, 'b1', { 'lock:title': true, 'lock:body': true, selection: { start: 0, end: 2 }, typing: true, mood: 'busy' });
-		expect(published).toEqual([{ key: 'alice', 'lock:title': true, typing: true, mood: 'busy' }]);
+		expect(published).toEqual([{ key: 'alice', 'lock:title': true, typing: true }]);
 	});
 
 	it('drops undeclared lock keys - only the declared locks allowlist persists', async () => {
@@ -4559,6 +4559,50 @@ describe('MultiplayerRoom roster aggregation', () => {
 		flushSync();
 		expect(r.locks).toEqual({});
 		r.destroy();
+	});
+
+	it('builds null-prototype locks and selections maps immune to __proto__ and Object.prototype keys', async () => {
+		await loadShippedRuneModule();
+		const presence = fakeStore([
+			{
+				key: '__proto__',
+				data: {},
+				'lock:__proto__': true,
+				'lock:constructor': true,
+				'lock:toString': true,
+				'lock:title': true,
+				selection: { field: 'body', a: [1, 2] }
+			}
+		]);
+		const offsetRoom = new MultiplayerRoom({
+			me: 'me',
+			presence,
+			cursors: fakeStore([]),
+			status: fakeStore('open'),
+			move: () => {}
+		});
+		expect(Object.getPrototypeOf(offsetRoom.locks)).toBeNull();
+		expect(Object.keys(offsetRoom.locks)).toEqual(['title']);
+		expect(offsetRoom.locks.title).toBe('__proto__');
+		expect(Object.getPrototypeOf(offsetRoom.selections)).toBeNull();
+		expect(Object.keys(offsetRoom.selections)).toEqual(['__proto__']);
+		expect(offsetRoom.selections['__proto__']).toEqual({ field: 'body', a: [1, 2] });
+		offsetRoom.destroy();
+
+		const crdtRoom = new MultiplayerRoom({
+			me: 'me',
+			presence,
+			cursors: fakeStore([]),
+			status: fakeStore('open'),
+			selections: 'crdt',
+			move: () => {}
+		});
+		crdtRoom.bindDoc({ text: () => ({ resolveRange: () => ({ start: 1, end: 4 }) }) });
+		flushSync();
+		expect(Object.getPrototypeOf(crdtRoom.selections)).toBeNull();
+		expect(Object.keys(crdtRoom.selections)).toEqual(['__proto__']);
+		expect(crdtRoom.selections['__proto__']).toEqual({ field: 'body', start: 1, end: 4 });
+		crdtRoom.destroy();
 	});
 
 	it('forwards field methods to the injected send callbacks with the field-shaped delta', async () => {

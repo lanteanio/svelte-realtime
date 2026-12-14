@@ -544,6 +544,7 @@ let _subscribeBatch = null;
  * have a frame in flight, so the least recently active is forgotten first.
  */
 const _ORDER_MARKS_MAX = 4;
+const _PRESENCE_FIELD_ORDER_MAX = 128;
 
 /** Frames retained between early topic attachment and its subscribe answer. */
 const _PRE_ANSWER_MAX = 1024;
@@ -2323,7 +2324,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// without `data`, which the join lands on (see above) and which
 				// the multiplayer room views leave out until then.
 				const idx = index.get(data.key);
-				let fields = data;
+				let fields = null;
 				if (!local && _isOrdered(data)) {
 					// Ordered delta: apply each field only when its publisher
 					// has not already delivered a newer frame for that field, so
@@ -2332,16 +2333,31 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// entry, a seeded one included; the entry carries only the
 					// presence fields.
 					let order = _presenceFieldOrder.get(data.key);
-					if (!order) { order = new Map(); _presenceFieldOrder.set(data.key, order); }
-					fields = null;
-					for (const field in data) {
-						if (field === 'key' || field === '_p' || field === '_n') continue;
+					for (const field of Object.keys(data)) {
+						if (field === 'key' || field === '_p' || field === '_n' || field === '__proto__' || field === 'constructor' || field === 'prototype') continue;
+						if (!order) { order = new Map(); _presenceFieldOrder.set(data.key, order); }
 						let marks = order.get(field);
-						if (!marks) { marks = new Map(); order.set(field, marks); }
+						if (!marks) {
+							if (order.size >= _PRESENCE_FIELD_ORDER_MAX) {
+								const oldest = order.keys().next().value;
+								if (oldest !== undefined) order.delete(oldest);
+							}
+							marks = new Map();
+							order.set(field, marks);
+						} else if (order.size > 1) {
+							order.delete(field);
+							order.set(field, marks);
+						}
 						if (!_admitOrdered(marks, data)) continue;
 						(fields ??= { key: data.key })[field] = data[field];
 					}
 					if (fields === null) return { value, replaced: false, modified: false };
+				} else {
+					fields = { key: data.key };
+					for (const field of Object.keys(data)) {
+						if (field === 'key' || field === '__proto__' || field === 'constructor' || field === 'prototype') continue;
+						fields[field] = data[field];
+					}
 				}
 				if (presenceDelta) presenceDelta.fields = fields;
 				if (idx !== undefined) {

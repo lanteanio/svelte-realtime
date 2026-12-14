@@ -32,6 +32,20 @@ const _STICKY_MAX_KEYS = 64;
 const _STICKY_VALUE_MAX_BYTES = 1024;
 const _LOCK_KEY_MAX_BYTES = 128;
 const _STICKY_MAX_RELEASES = 2048;
+const _EPHEMERAL_MAX_KEYS = 16;
+const _EPHEMERAL_MAX_BYTES = 2048;
+const _REACTION_TOKEN_MAX_BYTES = 64;
+const _REACTION_MAX_BYTES = 512;
+const _REACTION_MAX_COORDS = 8;
+
+/**
+ * Lock suffixes that would collide with Object.prototype keys or mutate
+ * prototypes when projected into client lock maps.
+ * @param {string} suffix
+ */
+function _isForbiddenLockSuffix(suffix) {
+	return !suffix || suffix === '__proto__' || suffix === 'constructor' || suffix === 'prototype' || suffix in Object.prototype;
+}
 
 /**
  * A sticky value persists only when its serialized form fits the bound; null
@@ -225,7 +239,9 @@ export const _multiplayerRegister = function multiplayer(config) {
 	const _isStickyKey = (k) => {
 		if (k === 'selection') return !!config.selections;
 		if (k.slice(0, 5) !== 'lock:' || !config.locks) return false;
-		return !Array.isArray(config.locks) || config.locks.includes(k.slice(5));
+		const suffix = k.slice(5);
+		if (_isForbiddenLockSuffix(suffix)) return false;
+		return !Array.isArray(config.locks) || config.locks.includes(suffix);
 	};
 	if (config.selections || config.locks) /** @type {any} */ (roomExport).__isStickyKey = _isStickyKey;
 
@@ -268,8 +284,9 @@ export const _multiplayerRegister = function multiplayer(config) {
 		} else if (payload.length > 0) {
 			frame.value = payload.length === 1 ? cur : payload;
 		}
-		// The payload is the caller's own sample, never its identity: a `key` in
-		// it would put the frame on another user's entry for every receiver.
+		// The payload is the caller's own sample, never its identity or framework
+		// flags: a `key` or `viewport` in it must not override server-stamped fields.
+		Object.assign(frame, extra);
 		frame.key = key;
 		// Without the token an out-of-order sample lands as the newest and the
 		// peer's cursor sits on a mid-gesture point until the next move.
@@ -300,34 +317,36 @@ export const _multiplayerRegister = function multiplayer(config) {
 	};
 
 	const _cursorGuard = config.guard;
-	/** @type {any} */ (roomExport).__cursorMove = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
-		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		const tenantId = ctx.tenantId ?? null;
-		const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
-		const key = _getSurfaceIdentityKey(ctx, isShared);
-		const ok = _mayPublish(ctx, topic, key);
-		if (ok !== true && !(await ok)) return;
-		if (_isMember === null && config.cursors) {
-			const tracked = _trackCursorPublisher(ctx, wireTopic, key);
-			if (tracked !== true && !(await tracked)) return;
-		}
-		_publishCursor(ctx, topic, wireTopic, key, args, {});
-	});
-	/** @type {any} */ (roomExport).__cursorReportViewport = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
-		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		const tenantId = ctx.tenantId ?? null;
-		const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
-		const key = _getSurfaceIdentityKey(ctx, isShared);
-		const ok = _mayPublish(ctx, topic, key);
-		if (ok !== true && !(await ok)) return;
-		if (_isMember === null && config.cursors) {
-			const tracked = _trackCursorPublisher(ctx, wireTopic, key);
-			if (tracked !== true && !(await tracked)) return;
-		}
-		_publishCursor(ctx, topic, wireTopic, key, args, { viewport: true });
-	});
+	if (config.cursors) {
+		/** @type {any} */ (roomExport).__cursorMove = live.volatile(async (ctx, ...args) => {
+			if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
+			const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
+			const tenantId = ctx.tenantId ?? null;
+			const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
+			const key = _getSurfaceIdentityKey(ctx, isShared);
+			const ok = _mayPublish(ctx, topic, key);
+			if (ok !== true && !(await ok)) return;
+			if (_isMember === null) {
+				const tracked = _trackCursorPublisher(ctx, wireTopic, key);
+				if (tracked !== true && !(await tracked)) return;
+			}
+			_publishCursor(ctx, topic, wireTopic, key, args, {});
+		});
+		/** @type {any} */ (roomExport).__cursorReportViewport = live.volatile(async (ctx, ...args) => {
+			if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
+			const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
+			const tenantId = ctx.tenantId ?? null;
+			const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
+			const key = _getSurfaceIdentityKey(ctx, isShared);
+			const ok = _mayPublish(ctx, topic, key);
+			if (ok !== true && !(await ok)) return;
+			if (_isMember === null) {
+				const tracked = _trackCursorPublisher(ctx, wireTopic, key);
+				if (tracked !== true && !(await tracked)) return;
+			}
+			_publishCursor(ctx, topic, wireTopic, key, args, { viewport: true });
+		});
+	}
 
 	// Presence-field send path. The typing / selection / lock surfaces are
 	// presence fields: a caller publishes a delta keyed by its own identity onto
@@ -348,28 +367,21 @@ export const _multiplayerRegister = function multiplayer(config) {
 	 * @param {string} topic the room's topic
 	 * @param {string} wireTopic the room's wire topic
 	 * @param {string} key the caller's identity key
-	 * @param {any[]} args
+	 * @param {Record<string, any>} allowed sanitized presence fields to broadcast
 	 * @param {Set<string> | null} withheld selection / lock fields the roster
 	 *   refused; they are not sent either (see `__presenceUpdate`)
 	 */
-	const _publishPresenceField = (ctx, topic, wireTopic, key, args, withheld) => {
-		const delta = args[_cursorArgCount];
+	const _publishPresenceField = (ctx, topic, wireTopic, key, allowed, withheld) => {
 		const frame = { key };
-		if (delta && typeof delta === 'object' && !Array.isArray(delta)) {
-			safeAssign(frame, delta);
-		}
-		// A delta names fields on the caller's own entry, never the entry itself:
-		// `key` would move it onto another user's entry, and `data` would replace
-		// the presence payload the server computed for it (the name members
-		// render) on every live client while the roster kept the real one.
+		safeAssign(frame, allowed);
 		frame.key = key;
 		delete frame.data;
 		if (withheld !== null) {
 			for (const k of withheld) delete frame[k];
-			let fields = 0;
-			for (const k in frame) if (k !== 'key' && k !== '_p' && k !== '_n') fields++;
-			if (fields === 0) return;
 		}
+		let fields = 0;
+		for (const k in frame) if (k !== 'key' && k !== '_p' && k !== '_n') fields++;
+		if (fields === 0) return;
 		// Ordered per field on the receiving side: the same reorder hazard as
 		// cursor frames, with a stale flag (typing, a lock) as the visible
 		// damage.
@@ -377,103 +389,136 @@ export const _multiplayerRegister = function multiplayer(config) {
 		_emitSubtopic(ctx, topic, wireTopic, ':presence', 'update', frame);
 	};
 
-	/** @type {any} */ (roomExport).__presenceUpdate = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
-		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		const tenantId = ctx.tenantId;
-		const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
-		const key = _getSurfaceIdentityKey(ctx, isShared);
-		const ok = _mayPublish(ctx, topic, key);
-		if (ok !== true && !(await ok)) return;
-		// Decide once per field what the roster keeps. selection (when selections
-		// are enabled) and declared lock:<k> keys (when locks are enabled) are
-		// sticky; typing and everything else stay ephemeral and always go out. A
-		// selection or lock the roster refuses - undeclared, over the value bound,
-		// past the per-delta key limit - is not sent either, or live members would
-		// show a lock or range no late joiner ever sees. Releases have a separate
-		// count bound and share the key byte bound. An undeclared release can
-		// clear a field left on live clients by a narrower declaration.
-		// Reactions ride a separate path.
-		const delta = args[_cursorArgCount];
-		/** @type {Record<string, any>} */
-		const sticky = {};
-		let persist = false;
-		let stickyCount = 0;
-		let releaseCount = 0;
-		/** @type {Set<string> | null} */
-		let withheld = null;
-		if (delta && typeof delta === 'object' && !Array.isArray(delta)) {
-			for (const k of Object.keys(delta)) {
-				if (k !== 'selection' && k.slice(0, 5) !== 'lock:') continue;
-				const release = delta[k] === null;
-				// A UTF-16 code unit needs at most three UTF-8 bytes. Ordinary
-				// short names need no encoding scan; huge names fail immediately.
-				if (k.startsWith('lock:') && (k.length > 5 + _LOCK_KEY_MAX_BYTES ||
-					(k.length > 5 + Math.floor(_LOCK_KEY_MAX_BYTES / 3) && Buffer.byteLength(k.slice(5), 'utf8') > _LOCK_KEY_MAX_BYTES))) {
-					_warnStickyDrop('lock key exceeds ' + _LOCK_KEY_MAX_BYTES + ' bytes', k);
-					(withheld ??= new Set()).add(k);
-					continue;
-				}
-				if (release && releaseCount++ >= _STICKY_MAX_RELEASES) {
-					_warnStickyDrop('more than ' + _STICKY_MAX_RELEASES + ' releases in one delta', k);
-					(withheld ??= new Set()).add(k);
-					continue;
-				}
-				if (!_isStickyKey(k)) {
-					if (release) continue;
-					// `locks: ['title']` allows `lock:title` and nothing else.
-					if (Array.isArray(config.locks) && k.slice(0, 5) === 'lock:') {
-						_warnStickyDrop('lock key is not in the declared locks allowlist', k);
+	if (config.typing || config.locks || config.selections) {
+		/** @type {any} */ (roomExport).__presenceUpdate = live.volatile(async (ctx, ...args) => {
+			if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
+			const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
+			const tenantId = ctx.tenantId;
+			const wireTopic = _resolveSurfaceTopic(scope, tenantId, topic);
+			const key = _getSurfaceIdentityKey(ctx, isShared);
+			const ok = _mayPublish(ctx, topic, key);
+			if (ok !== true && !(await ok)) return;
+			// Allowlist fields per enabled room feature. selection (when selections
+			// are enabled) and declared lock:<k> keys (when locks are enabled) are
+			// sticky; typing (when typing is enabled) is ephemeral. Undeclared or
+			// oversized keys are dropped before persisting or broadcasting so a
+			// hostile client cannot amplify arbitrary payloads onto peer tabs.
+			const delta = args[_cursorArgCount];
+			/** @type {Record<string, any>} */
+			const sticky = {};
+			/** @type {Record<string, any>} */
+			const outgoing = {};
+			let persist = false;
+			let stickyCount = 0;
+			let releaseCount = 0;
+			let ephemeralCount = 0;
+			let ephemeralBytes = 0;
+			/** @type {Set<string> | null} */
+			let withheld = null;
+			if (delta && typeof delta === 'object' && !Array.isArray(delta)) {
+				for (const k of Object.keys(delta)) {
+					if (k === 'key' || k === 'data' || k === '_p' || k === '_n' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+					const val = delta[k];
+					if (k === 'selection' || k.slice(0, 5) === 'lock:') {
+						const isLock = k.slice(0, 5) === 'lock:';
+						const featureEnabled = isLock ? Boolean(config.locks) : Boolean(config.selections);
+						if (!featureEnabled) continue;
+						const release = val === null;
+						if (isLock) {
+							const suffix = k.slice(5);
+							// A UTF-16 code unit needs at most three UTF-8 bytes. Ordinary
+							// short names need no encoding scan; huge names fail immediately.
+							if (k.length > 5 + _LOCK_KEY_MAX_BYTES ||
+								(k.length > 5 + Math.floor(_LOCK_KEY_MAX_BYTES / 3) && Buffer.byteLength(suffix, 'utf8') > _LOCK_KEY_MAX_BYTES)) {
+								_warnStickyDrop('lock key exceeds ' + _LOCK_KEY_MAX_BYTES + ' bytes', k);
+								continue;
+							}
+							if (_isForbiddenLockSuffix(suffix)) {
+								_warnStickyDrop('forbidden lock key name', k);
+								continue;
+							}
+						}
+						if (release && releaseCount++ >= _STICKY_MAX_RELEASES) {
+							_warnStickyDrop('more than ' + _STICKY_MAX_RELEASES + ' releases in one delta', k);
+							continue;
+						}
+						if (!_isStickyKey(k)) {
+							if (release) {
+								// Bound undeclared (non-persisted) releases so a redeploy
+								// cleanup can clear a few old keys without permitting
+								// wire fan-out amplification or client order-map eviction.
+								if (ephemeralCount >= _EPHEMERAL_MAX_KEYS) continue;
+								const fieldBytes = Buffer.byteLength(k, 'utf8') + 8;
+								if (ephemeralBytes + fieldBytes > _EPHEMERAL_MAX_BYTES) continue;
+								outgoing[k] = null;
+								ephemeralCount++;
+								ephemeralBytes += fieldBytes;
+								continue;
+							}
+							// `locks: ['title']` allows `lock:title` and nothing else.
+							if (Array.isArray(config.locks) && isLock) {
+								_warnStickyDrop('lock key is not in the declared locks allowlist', k);
+							}
+							continue;
+						}
+						// Releases do not consume the allowance for new sticky values.
+						if (release) {
+							sticky[k] = null;
+							outgoing[k] = null;
+							persist = true;
+							continue;
+						}
+						if (stickyCount >= _STICKY_MAX_KEYS) {
+							_warnStickyDrop('more than ' + _STICKY_MAX_KEYS + ' sticky keys in one delta', 'key ' + k);
+							continue;
+						}
+						if (!_stickyValueFits(val)) {
+							_warnStickyDrop('value exceeds ' + _STICKY_VALUE_MAX_BYTES + ' bytes serialized', k);
+							continue;
+						}
+						sticky[k] = val;
+						outgoing[k] = val;
+						stickyCount++;
+						persist = true;
+						continue;
 					}
-					(withheld ??= new Set()).add(k);
-					continue;
-				}
-				// Releases do not consume the allowance for new sticky values.
-				if (release) {
-					sticky[k] = null;
-					persist = true;
-					continue;
-				}
-				if (stickyCount >= _STICKY_MAX_KEYS) {
-					_warnStickyDrop('more than ' + _STICKY_MAX_KEYS + ' sticky keys in one delta', 'key ' + k);
-					(withheld ??= new Set()).add(k);
-					continue;
-				}
-				if (!_stickyValueFits(delta[k])) {
-					_warnStickyDrop('value exceeds ' + _STICKY_VALUE_MAX_BYTES + ' bytes serialized', k);
-					(withheld ??= new Set()).add(k);
-					continue;
-				}
-				sticky[k] = delta[k];
-				stickyCount++;
-				persist = true;
-			}
-		}
-		// Persist before the forward publish: the roster entry cap is only known
-		// at the merge, and new values it refuses must stay off the live frame
-		// too. The ordering token is taken at publish, after the merge, so the
-		// frames of one connection still go out in the order their merges landed.
-		if (persist) {
-			// The roster uses the data stream's wire topic. Ephemeral fields
-			// never need that key.
-			const dataTopic = wireTopic;
-			const refKey = dataTopic + '\0' + key;
-			const member = _presenceRef.get(refKey);
-			if (!member || member.gone) return;
-			const merged = _clusterPresenceMerge(ctx.platform, dataTopic, key, sticky);
-			const refused = merged instanceof Promise ? await merged : merged;
-			// Storage can outlive the membership. An old update must not follow
-			// its leave or attach to a new membership with the same identity.
-			if (member.gone || _presenceRef.get(refKey) !== member) return;
-			if (refused !== null) {
-				_warnStickyDrop(refused, 'roster entry');
-				for (const k of Object.keys(sticky)) {
-					if (sticky[k] !== null) (withheld ??= new Set()).add(k);
+					if (k === 'typing' && config.typing) {
+						if (typeof val !== 'boolean' && val !== null) continue;
+						if (ephemeralCount >= _EPHEMERAL_MAX_KEYS) continue;
+						const fieldBytes = Buffer.byteLength(k, 'utf8') + (val === null ? 4 : val ? 4 : 5) + 4;
+						if (ephemeralBytes + fieldBytes > _EPHEMERAL_MAX_BYTES) continue;
+						outgoing[k] = val;
+						ephemeralCount++;
+						ephemeralBytes += fieldBytes;
+					}
 				}
 			}
-		}
-		_publishPresenceField(ctx, topic, wireTopic, key, args, withheld);
-	});
+			// Persist before the forward publish: the roster entry cap is only known
+			// at the merge, and new values it refuses must stay off the live frame
+			// too. The ordering token is taken at publish, after the merge, so the
+			// frames of one connection still go out in the order their merges landed.
+			if (persist) {
+				// The roster uses the data stream's wire topic. Ephemeral fields
+				// never need that key.
+				const dataTopic = wireTopic;
+				const refKey = dataTopic + '\0' + key;
+				const member = _presenceRef.get(refKey);
+				if (!member || member.gone) return;
+				const merged = _clusterPresenceMerge(ctx.platform, dataTopic, key, sticky);
+				const refused = merged instanceof Promise ? await merged : merged;
+				// Storage can outlive the membership. An old update must not follow
+				// its leave or attach to a new membership with the same identity.
+				if (member.gone || _presenceRef.get(refKey) !== member) return;
+				if (refused !== null) {
+					_warnStickyDrop(refused, 'roster entry');
+					for (const k of Object.keys(sticky)) {
+						if (sticky[k] !== null) (withheld ??= new Set()).add(k);
+					}
+				}
+			}
+			_publishPresenceField(ctx, topic, wireTopic, key, outgoing, withheld);
+		});
+	}
 
 	// Reactions are ephemeral events, not roster fields: a reaction is a one-off
 	// emote (an emoji at a point), never a sticky value on a presence entry. It
@@ -489,25 +534,44 @@ export const _multiplayerRegister = function multiplayer(config) {
 	 */
 	const _publishReaction = (ctx, topic, wireTopic, key, args) => {
 		const payload = args.slice(_cursorArgCount);
-		const frame = { key, token: payload[0] };
+		const token = payload[0];
+		if (typeof token !== 'string' || token.length === 0 || token.length > _REACTION_TOKEN_MAX_BYTES || Buffer.byteLength(token, 'utf8') > _REACTION_TOKEN_MAX_BYTES) {
+			return;
+		}
+		/** @type {Record<string, any>} */
+		const frame = { key, token };
 		const at = payload[1];
 		if (at && typeof at === 'object' && !Array.isArray(at)) {
-			safeAssign(frame, at);
+			let coordCount = 0;
+			for (const k of Object.keys(at)) {
+				if (coordCount >= _REACTION_MAX_COORDS) break;
+				if (k === 'key' || k === 'token' || k === '_p' || k === '_n' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+				const v = at[k];
+				if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+				if (k.length > 32) continue;
+				frame[k] = v;
+				coordCount++;
+			}
 		}
-		// The point is the caller's, and so is the reaction (see the cursor path).
-		frame.key = key;
+		try {
+			if (Buffer.byteLength(JSON.stringify(frame), 'utf8') > _REACTION_MAX_BYTES) return;
+		} catch {
+			return;
+		}
 		_emitSubtopic(ctx, topic, wireTopic, ':reactions', 'reaction', frame);
 	};
 
-	/** @type {any} */ (roomExport).__reactionEmit = live.volatile(async (ctx, ...args) => {
-		if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
-		const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
-		const wireTopic = _resolveSurfaceTopic(scope, ctx.tenantId, topic);
-		const key = _getSurfaceIdentityKey(ctx, isShared);
-		const ok = _mayPublish(ctx, topic, key);
-		if (ok !== true && !(await ok)) return;
-		_publishReaction(ctx, topic, wireTopic, key, args);
-	});
+	if (config.reactions) {
+		/** @type {any} */ (roomExport).__reactionEmit = live.volatile(async (ctx, ...args) => {
+			if (_cursorGuard) await _runGuard(_cursorGuard, ctx, args.slice(0, _cursorArgCount));
+			const topic = _callTopicFn(topicFn, ctx, args.slice(0, _cursorArgCount));
+			const wireTopic = _resolveSurfaceTopic(scope, ctx.tenantId, topic);
+			const key = _getSurfaceIdentityKey(ctx, isShared);
+			const ok = _mayPublish(ctx, topic, key);
+			if (ok !== true && !(await ok)) return;
+			_publishReaction(ctx, topic, wireTopic, key, args);
+		});
+	}
 
 	// Reactions sub-stream: a bounded append-only ring (merge 'latest') on the
 	// `:reactions` sub-topic. New subscribers start empty (a reaction is a live

@@ -863,12 +863,13 @@ export class MultiplayerRoom {
 		const entries = members.filter(
 			(p) => p.selection != null && (this.me == null || p.key !== this.me)
 		);
+		const out = /** @type {Record<string, any>} */ (Object.create(null));
 		if (this.#selectionMode !== 'crdt') {
-			return Object.fromEntries(entries.map((p) => [p.key, p.selection]));
+			for (const p of entries) out[p.key] = p.selection;
+			return out;
 		}
 		const doc = this.#boundDoc;
-		if (!doc || typeof doc.text !== 'function') return /** @type {Record<string, any>} */ ({});
-		const out = /** @type {Record<string, any>} */ ({});
+		if (!doc || typeof doc.text !== 'function') return out;
 		for (const p of entries) {
 			const sel = p.selection;
 			if (!sel || typeof sel.field !== 'string' || !Array.isArray(sel.a)) continue;
@@ -892,11 +893,13 @@ export class MultiplayerRoom {
 
 	/** @param {Array<Record<string, any>>} members */
 	#deriveLocks(members) {
-		const out = /** @type {Record<string, any>} */ ({});
+		const out = /** @type {Record<string, any>} */ (Object.create(null));
 		for (const entry of members) {
-			for (const field in entry) {
+			for (const field of Object.keys(entry)) {
 				if (field.startsWith('lock:') && entry[field] != null && entry[field] !== false) {
-					out[field.slice(5)] = entry.key;
+					const suffix = field.slice(5);
+					if (!suffix || suffix === '__proto__' || suffix === 'constructor' || suffix === 'prototype' || suffix in Object.prototype) continue;
+					out[suffix] = entry.key;
 				}
 			}
 		}

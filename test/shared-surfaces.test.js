@@ -1461,15 +1461,23 @@ describe('shared-surface boundary hardening regressions', () => {
 			scope: 'shared',
 			topic: (_ctx, id) => 'mpcustom:' + id,
 			topicArgs: 1,
+			presence: (ctx) => ({ name: ctx.user?.id }),
 			cursors: true,
+			typing: true,
 			reactions: true
 		});
 
 		const ctx = makeCustomCtx({ id: 'u1', org: 'acme' });
-		await room.__actions.ping(ctx, 'r1');
-		await mp.__cursorMove(ctx, 'm1', { x: 1, y: 2 });
-		await mp.__presenceUpdate(ctx, 'm1', { typing: true });
-		await mp.__reactionEmit(ctx, 'm1', 'fire', { x: 3, y: 4 });
+		const refKey = '@s/mpcustom:m1\0' + getIdentityKey(ctx, { scope: 'shared' });
+		_presenceRef.set(refKey, { count: 1, timer: null, data: { name: 'u1' } });
+		try {
+			await room.__actions.ping(ctx, 'r1');
+			await mp.__cursorMove(ctx, 'm1', { x: 1, y: 2 });
+			await mp.__presenceUpdate(ctx, 'm1', { typing: true });
+			await mp.__reactionEmit(ctx, 'm1', 'fire', { x: 3, y: 4 });
+		} finally {
+			_presenceRef.delete(refKey);
+		}
 
 		expect(sharedCalls.map((c) => [c.topic, c.event])).toEqual([
 			['custom:r1', 'pong'],
