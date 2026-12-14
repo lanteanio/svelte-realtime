@@ -173,122 +173,77 @@ const OFFLINE_USAGE = new RegExp([
 
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx', '.json']);
 
-/**
- * Validate structural CSS invariants on a candidate `<style>` body: balanced
- * braces/parens/strings/comments, and every `{` must follow a non-empty CSS
- * selector or at-rule prelude (never start-of-body, `{`, `}`, `;`, `(`, `,`,
- * `:`, `?`, or `=`).
- * @param {string} body
- * @returns {boolean}
- */
-function _hasValidCssStructure(body) {
-	let braceDepth = 0;
-	let parenDepth = 0;
-	let lastSig = '';
-	for (let i = 0; i < body.length; i++) {
-		const ch = body[i];
-		if (/\s/.test(ch)) continue;
-		if (ch === '/' && body[i + 1] === '*') {
-			const end = body.indexOf('*/', i + 2);
-			if (end < 0) return false;
-			i = end + 1;
-			continue;
-		}
-		if (ch === '"' || ch === '\'') {
-			let closed = false;
-			for (let j = i + 1; j < body.length; j++) {
-				if (body[j] === '\\') { j++; continue; }
-				if (body[j] === ch) { i = j; closed = true; break; }
-				if (body[j] === '\n') return false;
-			}
-			if (!closed) return false;
-			lastSig = ch;
-			continue;
-		}
-		if (ch === '{') {
-			if (!lastSig || '{};(,:=?&|'.includes(lastSig)) return false;
-			braceDepth++;
-			lastSig = ch;
-			continue;
-		}
-		if (ch === '}') {
-			if (--braceDepth < 0) return false;
-			lastSig = ch;
-			continue;
-		}
-		if (ch === '(') {
-			parenDepth++;
-			lastSig = ch;
-			continue;
-		}
-		if (ch === ')') {
-			if (--parenDepth < 0) return false;
-			lastSig = ch;
-			continue;
-		}
-		lastSig = ch;
-	}
-	return braceDepth === 0 && parenDepth === 0;
-}
+/** @type {((source: string) => any) | null | undefined} */
+let _cachedSvelteParse;
 
 /**
- * Check whether a top-level `<style>` body looks like plain CSS and cannot
- * conceal HTML tags, comments, client imports, `configure`, arrow functions,
- * backticks, JS offline keys, or `.offline` inside JS expressions.
+ * Resolve `svelte/compiler`'s `parse` function from `file`'s project or the
+ * local peer install. Returns null when `svelte` is not installed.
+ * @param {string} [file]
+ * @returns {((source: string) => any) | null}
+ */
+function _getSvelteParse(file) {
+	if (file && isAbsolute(file)) {
+		try { return createRequire(file)('svelte/compiler').parse; } catch { /* fall back to local peer */ }
+	}
+	if (_cachedSvelteParse === undefined) {
+		try { _cachedSvelteParse = createRequire(import.meta.url)('svelte/compiler').parse; }
+		catch { _cachedSvelteParse = null; }
+	}
+	return _cachedSvelteParse;
+}
+
+const CSS_PROPERTY_RE = /^[a-zA-Z_-][a-zA-Z0-9_-]*$/;
+
+/**
+ * Check whether a top-level `<style>` body is strictly valid CSS (parsed by
+ * `svelte/compiler`) with valid CSS property identifiers and no offline usage
+ * inside CSS comments, declaration values, or at-rule preludes. Fails closed
+ * (returns `false`) if CSS parsing fails or `svelte/compiler` is unavailable.
  * @param {string} body
+ * @param {string} [file]
  * @returns {boolean}
  */
-function _isSafeStyleBody(body) {
+function _isSafeStyleBody(body, file) {
 	if (UNSAFE_STYLE_BODY.test(body) || body.includes(CLIENT_PACKAGE) || body.includes('`')) return false;
-	if (!_hasValidCssStructure(body)) return false;
-	const dotOffline = /\.offline(?![\w$-])/g;
-	let match;
-	while ((match = dotOffline.exec(body)) !== null) {
-		// Inspect the selector prefix back to the nearest rule boundary `{`, `}`, `;`, or start.
-		let start = match.index;
-		let bracketDepth = 0;
-		let parenBalance = 0;
-		let cssPseudoParens = 0;
-		while (start > 0) {
-			const ch = body[start - 1];
-			if (ch === ']') { bracketDepth++; start--; continue; }
-			if (ch === '[') { if (bracketDepth > 0) bracketDepth--; start--; continue; }
-			if (bracketDepth === 0) {
-				if (ch === '{' || ch === '}' || ch === ';') break;
-				if (ch === ')') parenBalance++;
-				else if (ch === '(') {
-					if (parenBalance > 0) parenBalance--;
-					else {
-						if (!/(?:^|[\s,>+~(:]):(?:not|is|where|has|global)\s*$/i.test(body.slice(Math.max(0, start - 24), start - 1))) return false;
-						cssPseudoParens++;
-					}
-				} else if (ch === '=' || ch === '?' || ch === '&' || ch === '|') return false;
-			}
-			start--;
+	for (const comment of body.matchAll(/\/\*[\s\S]*?\*\//g)) {
+		const text = comment[0];
+		if (OFFLINE_USAGE.test(text) || /\bconfigure\b/.test(text) || text.includes(CLIENT_PACKAGE)) return false;
+	}
+	const svelteParse = _getSvelteParse(file);
+	if (!svelteParse) return false;
+	const wrapped = '<style>' + body + '</style>';
+	let ast;
+	try { ast = svelteParse(wrapped); } catch { return false; }
+	if (!ast?.css?.children) return false;
+	/** @type {any[]} */
+	const pending = [...ast.css.children];
+	while (pending.length) {
+		const node = pending.pop();
+		if (!node || typeof node !== 'object') continue;
+		if (node.type === 'Declaration') {
+			if (typeof node.property !== 'string' || !CSS_PROPERTY_RE.test(node.property)) return false;
+			const value = typeof node.value === 'string'
+				? node.value
+				: (typeof node.value?.start === 'number' && typeof node.value?.end === 'number'
+					? wrapped.slice(node.value.start, node.value.end)
+					: '');
+			if (OFFLINE_USAGE.test(value)) return false;
+		} else if (node.type === 'Atrule') {
+			const prelude = typeof node.prelude === 'string'
+				? node.prelude
+				: (typeof node.prelude?.start === 'number' && typeof node.prelude?.end === 'number'
+					? wrapped.slice(node.prelude.start, node.prelude.end)
+					: '');
+			if (OFFLINE_USAGE.test(prelude)) return false;
 		}
-		// Inspect forward from `.offline` until the opening `{` of its CSS rule.
-		let pos = match.index + match[0].length;
-		let foundBrace = false;
-		bracketDepth = 0;
-		let openParens = cssPseudoParens;
-		while (pos < body.length) {
-			const ch = body[pos];
-			if (ch === '[') { bracketDepth++; pos++; continue; }
-			if (ch === ']') { if (bracketDepth > 0) bracketDepth--; pos++; continue; }
-			if (bracketDepth === 0) {
-				if (ch === '{') { if (openParens !== 0) return false; foundBrace = true; break; }
-				if (ch === '}' || ch === ';' || ch === '?' || ch === '=' || ch === '&' || ch === '|') return false;
-				if (ch === '(') {
-					if (!/(?:^|[\s,>+~(:]):(?:not|is|where|has|global|nth-[a-z-]+)\s*$/i.test(body.slice(Math.max(0, pos - 24), pos))) return false;
-					openParens++;
-				} else if (ch === ')') {
-					if (openParens === 0) return false;
-					openParens--;
-				}
+		for (const value of Object.values(node)) {
+			if (Array.isArray(value)) {
+				for (const item of value) { if (item && typeof item === 'object') pending.push(item); }
+			} else if (value && typeof value === 'object' && typeof value.type === 'string') {
+				pending.push(value);
 			}
-			pos++;
 		}
-		if (!foundBrace) return false;
 	}
 	return true;
 }
@@ -312,9 +267,6 @@ const HTML_VOID_ELEMENTS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 
 const STATEMENT_HEAD_WORDS = new Set(['if', 'while', 'for', 'with']);
 const REGEX_AFTER_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await', 'default']);
 
-/** @type {((source: string) => any) | null | undefined} */
-let _cachedSvelteParse;
-
 /**
  * Partition a `.svelte` file using `svelte/compiler` so top-level `<script>`
  * and `<style>` ranges match the Svelte compiler itself. Returns null when
@@ -324,25 +276,14 @@ let _cachedSvelteParse;
  * @returns {{ code: string, scripts: string[], markup: string, unsafe?: boolean } | null}
  */
 function _parseSvelteComponent(file, source) {
-	/** @type {((source: string) => any) | null} */
-	let svelteParse = null;
-	if (isAbsolute(file)) {
-		try { svelteParse = createRequire(file)('svelte/compiler').parse; } catch { /* fall back to local peer */ }
-	}
-	if (!svelteParse) {
-		if (_cachedSvelteParse === undefined) {
-			try { _cachedSvelteParse = createRequire(import.meta.url)('svelte/compiler').parse; }
-			catch { _cachedSvelteParse = null; }
-		}
-		svelteParse = _cachedSvelteParse;
-	}
+	const svelteParse = _getSvelteParse(file);
 	if (!svelteParse) return null;
 	let ast;
 	try { ast = svelteParse(source); } catch { return null; }
 	for (const scriptNode of [ast.module, ast.instance]) {
 		if (scriptNode && typeof scriptNode.start === 'number' && typeof scriptNode.content?.start === 'number') {
 			const openTag = source.slice(scriptNode.start + 7, scriptNode.content.start);
-			if (/(?:^|[\s/])src(?:\s*=|[\s/>])/i.test(openTag)) {
+			if (/(?:^|[\s/"'])src(?:\s*=|[\s/>])/i.test(openTag)) {
 				return { code: source, scripts: [], markup: source, unsafe: true };
 			}
 		}
@@ -412,12 +353,14 @@ function _skipSvelteBrace(source, start) {
 	let expectExprBrace = true;
 	let atStmtStart = false;
 	let lastWasStmtLabelCandidate = false;
-	let exprKeywordBrace = false;
-	let exprKeywordParenDepth = -1;
+	let inSwitchCase = false;
+	/** @type {number[]} */
+	const exprKeywordParenStack = [];
 	/** @type {boolean[]} */
 	const parenIsHead = [];
 	/** @type {boolean[]} */
 	const braceIsExpr = [];
+	const inBlockContext = () => braceIsExpr.length > 0 && !braceIsExpr[braceIsExpr.length - 1] && parenIsHead.length === 0;
 	for (let i = start + 1; i < source.length; i++) {
 		const ch = source[i];
 		if (/\s/.test(ch)) {
@@ -507,14 +450,16 @@ function _skipSvelteBrace(source, start) {
 		}
 		if (ch === '{') {
 			depth++;
-			const keywordMatch = exprKeywordBrace && parenIsHead.length === exprKeywordParenDepth;
+			const topKeywordDepth = exprKeywordParenStack[exprKeywordParenStack.length - 1];
+			const keywordMatch = topKeywordDepth === parenIsHead.length;
 			const isExpr = expectExprBrace || keywordMatch;
-			if (keywordMatch) { exprKeywordBrace = false; exprKeywordParenDepth = -1; }
+			if (keywordMatch) exprKeywordParenStack.pop();
 			braceIsExpr.push(isExpr);
 			regexAllowed = true;
 			expectExprBrace = false;
 			atStmtStart = !isExpr;
 			lastWasStmtLabelCandidate = false;
+			inSwitchCase = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -528,7 +473,8 @@ function _skipSvelteBrace(source, start) {
 			expectExprBrace = false;
 			atStmtStart = !wasExpr;
 			lastWasStmtLabelCandidate = false;
-			if (parenIsHead.length === exprKeywordParenDepth) { exprKeywordBrace = false; exprKeywordParenDepth = -1; }
+			inSwitchCase = false;
+			if (exprKeywordParenStack[exprKeywordParenStack.length - 1] === parenIsHead.length) exprKeywordParenStack.pop();
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -601,8 +547,7 @@ function _skipSvelteBrace(source, start) {
 			i++;
 			regexAllowed = true;
 			expectExprBrace = false;
-			exprKeywordBrace = false;
-			exprKeywordParenDepth = -1;
+			if (exprKeywordParenStack[exprKeywordParenStack.length - 1] === parenIsHead.length) exprKeywordParenStack.pop();
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
@@ -628,9 +573,10 @@ function _skipSvelteBrace(source, start) {
 		if (ident) {
 			const word = ident[0];
 			i += word.length - 1;
+			const stmtStartHere = atStmtStart || (sawNewline && !regexAllowed && inBlockContext());
 			if (!prevDot && word === 'async') {
 				regexAllowed = false;
-				lastWasStmtLabelCandidate = atStmtStart;
+				lastWasStmtLabelCandidate = stmtStartHere;
 				atStmtStart = false;
 				lastWord = word;
 				prevDot = false;
@@ -638,9 +584,9 @@ function _skipSvelteBrace(source, start) {
 				continue;
 			}
 			if (!prevDot && (word === 'function' || word === 'class') && expectExprBrace) {
-				exprKeywordBrace = true;
-				exprKeywordParenDepth = parenIsHead.length;
+				exprKeywordParenStack.push(parenIsHead.length);
 			}
+			if (!prevDot && (word === 'case' || word === 'default')) inSwitchCase = true;
 			if (!prevDot && word === 'await' && lastWord === 'for') {
 				regexAllowed = true;
 				expectExprBrace = false;
@@ -650,7 +596,7 @@ function _skipSvelteBrace(source, start) {
 				sawNewline = false;
 				continue;
 			}
-			lastWasStmtLabelCandidate = !prevDot && atStmtStart;
+			lastWasStmtLabelCandidate = !prevDot && stmtStartHere;
 			regexAllowed = !prevDot && REGEX_AFTER_WORDS.has(word);
 			expectExprBrace = regexAllowed && !BLOCK_AFTER_WORDS.has(word);
 			atStmtStart = !prevDot && BLOCK_AFTER_WORDS.has(word);
@@ -660,10 +606,12 @@ function _skipSvelteBrace(source, start) {
 			continue;
 		}
 		if (ch === ':') {
+			const stmtColon = lastWasStmtLabelCandidate || inSwitchCase;
 			regexAllowed = true;
-			expectExprBrace = !lastWasStmtLabelCandidate;
-			atStmtStart = lastWasStmtLabelCandidate;
+			expectExprBrace = !stmtColon;
+			atStmtStart = stmtColon;
 			lastWasStmtLabelCandidate = false;
+			inSwitchCase = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -693,8 +641,9 @@ function _skipSvelteBrace(source, start) {
 			continue;
 		}
 		if (ch === ';') {
-			if (parenIsHead.length === exprKeywordParenDepth) { exprKeywordBrace = false; exprKeywordParenDepth = -1; }
+			if (exprKeywordParenStack[exprKeywordParenStack.length - 1] === parenIsHead.length) exprKeywordParenStack.pop();
 			atStmtStart = true;
+			inSwitchCase = false;
 		} else {
 			atStmtStart = false;
 		}
@@ -764,14 +713,6 @@ function _skipSvxFrontmatter(source) {
 }
 
 /**
- * Skip a closed markdown fenced code block (``` or ~~~, including inside a `>`
- * blockquote or list item) in `.svx` starting at line start.
- * Returns -1 if not a closed fence.
- * @param {string} source
- * @param {number} start
- * @returns {number}
- */
-/**
  * Linearly strip leading CommonMark blockquote markers (`[ ]{0,3}>[ \t]?`)
  * from `line`, returning the blockquote nesting depth and remaining text.
  * @param {string} line
@@ -820,49 +761,66 @@ function _skipSvxFence(source, start) {
 	const lineEnd = source.indexOf('\n', start);
 	if (lineEnd < 0) return -1;
 	const firstLine = source.slice(start, lineEnd);
-	const { quotes: quoteDepth, rest } = _stripBlockquotes(firstLine);
+	// Linearly consume interleaved blockquote (`>`) and list-item (`- `, `1. `) markers.
 	let pos = 0;
+	let quoteDepth = 0;
+	let listContentCol = 0;
 	let inList = false;
-	// Linearly consume optional nested list item markers (`- `, `* `, `+ `, `1. `).
 	for (;;) {
 		let spaces = 0;
-		while (spaces < 3 && rest[pos + spaces] === ' ') spaces++;
+		while (spaces < 3 && firstLine[pos + spaces] === ' ') spaces++;
 		let p = pos + spaces;
-		if (rest[p] === '-' || rest[p] === '+' || rest[p] === '*') {
+		if (firstLine[p] === '>') {
+			p++;
+			if (firstLine[p] === ' ' || firstLine[p] === '\t') p++;
+			quoteDepth++;
+			pos = p;
+			continue;
+		}
+		if (firstLine[p] === '-' || firstLine[p] === '+' || firstLine[p] === '*') {
 			p++;
 		} else {
 			const digitStart = p;
-			while (p < rest.length && rest[p] >= '0' && rest[p] <= '9') p++;
-			if (p === digitStart || (rest[p] !== '.' && rest[p] !== ')')) break;
+			while (p < firstLine.length && firstLine[p] >= '0' && firstLine[p] <= '9') p++;
+			if (p === digitStart || (firstLine[p] !== '.' && firstLine[p] !== ')')) break;
 			p++;
 		}
-		if (rest[p] !== ' ' && rest[p] !== '\t') break;
-		while (rest[p] === ' ' || rest[p] === '\t') p++;
+		if (firstLine[p] !== ' ' && firstLine[p] !== '\t') break;
+		while (firstLine[p] === ' ' || firstLine[p] === '\t') p++;
 		pos = p;
+		listContentCol = p;
 		inList = true;
 	}
 	let indent = 0;
-	while (indent < 3 && rest[pos + indent] === ' ') indent++;
+	while (indent < 3 && firstLine[pos + indent] === ' ') indent++;
 	pos += indent;
-	const ch = rest[pos];
+	const ch = firstLine[pos];
 	if (ch !== '`' && ch !== '~') return -1;
 	let len = 0;
-	while (rest[pos + len] === ch) len++;
+	while (firstLine[pos + len] === ch) len++;
 	if (len < 3) return -1;
-	if (ch === '`' && rest.slice(pos + len).includes('`')) return -1;
+	if (ch === '`' && firstLine.slice(pos + len).includes('`')) return -1;
+	const maxCloseIndent = inList ? listContentCol + 3 : 3;
 	let cursor = lineEnd + 1;
 	while (cursor < source.length) {
 		const nextEnd = source.indexOf('\n', cursor);
 		const line = nextEnd < 0 ? source.slice(cursor) : source.slice(cursor, nextEnd);
-		const stripped = _stripBlockquotes(line, quoteDepth);
-		if (stripped.quotes < quoteDepth) return -1;
-		const body = stripped.rest;
-		let closePos = 0;
-		if (inList) {
-			while (body[closePos] === ' ' || body[closePos] === '\t') closePos++;
-		} else {
-			while (closePos < 3 && body[closePos] === ' ') closePos++;
+		let body = line;
+		if (quoteDepth > 0) {
+			let lpos = 0;
+			let lquotes = 0;
+			while (lquotes < quoteDepth && lpos < line.length) {
+				while (line[lpos] === ' ' || line[lpos] === '\t') lpos++;
+				if (line[lpos] !== '>') break;
+				lpos++;
+				if (line[lpos] === ' ' || line[lpos] === '\t') lpos++;
+				lquotes++;
+			}
+			if (lquotes < quoteDepth) return -1;
+			body = line.slice(lpos);
 		}
+		let closePos = 0;
+		while (closePos < maxCloseIndent && body[closePos] === ' ') closePos++;
 		let closeLen = 0;
 		while (body[closePos + closeLen] === ch) closeLen++;
 		if (closeLen >= len && /^[ \t]*\r?$/.test(body.slice(closePos + closeLen))) {
@@ -922,9 +880,10 @@ function _findClosingTag(source, tagName, from) {
  * blocks remain in `markup` so no attribute or expression can ever be dropped).
  * @param {string} source
  * @param {boolean} isSvx
- * @returns {{ code: string, scripts: string[], markup: string }}
+ * @param {string} [file]
+ * @returns {{ code: string, scripts: string[], markup: string, unsafe?: boolean }}
  */
-function _scanComponentSource(source, isSvx) {
+function _scanComponentSource(source, isSvx, file) {
 	/** @type {string[]} */
 	const codeParts = [];
 	/** @type {string[]} */
@@ -1036,7 +995,7 @@ function _scanComponentSource(source, isSvx) {
 					const lineStart = source.lastIndexOf('\n', i - 1) + 1;
 					const validLinePrefix = !isSvx || /^[ ]{0,3}$/.test(source.slice(lineStart, i));
 					if (tagDepth === 0 && blockDepth === 0 && validLinePrefix) {
-						if (/(?:^|[\s/])src(?:\s*=|[\s/>])/i.test(source.slice(i + 7, tagEnd + 1))) {
+						if (/(?:^|[\s/"'])src(?:\s*=|[\s/>])/i.test(source.slice(i + 7, tagEnd + 1))) {
 							return { code: source, scripts: [], markup: source, unsafe: true };
 						}
 						if (!selfClosing) {
@@ -1064,7 +1023,7 @@ function _scanComponentSource(source, isSvx) {
 					if (close) {
 						if (tagDepth === 0 && blockDepth === 0) {
 							const body = source.slice(tagEnd + 1, close.start);
-							if (_isSafeStyleBody(body)) {
+							if (_isSafeStyleBody(body, file)) {
 								// Keep the opening tag in `code` and keep the entire block in `markup`.
 								codeParts.push(source.slice(codeStart, tagEnd + 1));
 								codeStart = close.start;
@@ -1102,7 +1061,7 @@ export function _sourceUsesOffline(file, source) {
 	if (/\.d\.[cm]?ts$/.test(file)) return false;
 	if (!/\.(?:svelte|svx)$/.test(file)) return OFFLINE_USAGE.test(source) || _uncertainConfigure(source, file);
 	const isSvx = /\.svx$/i.test(file);
-	const parsed = (!isSvx && _parseSvelteComponent(file, source)) || _scanComponentSource(source, isSvx);
+	const parsed = (!isSvx && _parseSvelteComponent(file, source)) || _scanComponentSource(source, isSvx, file);
 	if (parsed.unsafe) return true;
 	if (OFFLINE_USAGE.test(parsed.code)) return true;
 	return _uncertainConfigure(parsed.scripts.join('\n'), file, parsed.markup, source);
