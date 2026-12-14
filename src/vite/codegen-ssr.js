@@ -135,25 +135,26 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 	// Re-export non-stream exports, wrap store-like exports in readable() for SSR $ prefix support
 	const lines = [
 		`import { readable as svelteReadable } from 'svelte/store';`,
-		`const snapshot = (value) => Object.defineProperties(svelteReadable(value), { current: { enumerable: true, get: () => value }, [Symbol.for('svelte-realtime.ssr-snapshot')]: { value: true } });`,
-		`const readable = (value) => Object.assign(snapshot(value), { error: snapshot(null), status: snapshot('loading'), phase: snapshot('initialized'), rune() { return this; }, map(fn) { return readable(Array.isArray(value) ? value.map(fn) : []); }, when(condition) { return readable(condition === true ? value : undefined); } });`,
+		`const ssrSnapshot = Symbol.for('svelte-realtime.ssr-snapshot');`,
+		`const snapshot = (value) => Object.defineProperties(svelteReadable(value), { current: { enumerable: true, get: () => value }, [ssrSnapshot]: { value: true } });`,
+		// Every client method a component script can reach exists and does
+		// nothing. Optimistic calls never run their operation on the server.
+		`const history = { enableHistory() {}, pauseHistory() {}, resumeHistory() {}, undo() {}, redo() {}, canUndo: false, canRedo: false };`,
+		`const controls = { attach: async () => {}, detach() {}, optimistic: () => () => {}, mutate: async () => {}, createOptimistic: async () => {}, loadMore: async () => false, hasMore: false, cursor: null };`,
+		`const readable = (value) => Object.assign(snapshot(value), history, controls, { error: snapshot(null), status: snapshot('loading'), phase: snapshot('initialized'), rune() { return this; }, map(fn) { return readable(Array.isArray(value) ? value.map(fn) : []); }, when(condition) { return readable(condition === true ? value : undefined); } });`,
+		// Only generated streams carry a path. Derived views and status
+		// readables cannot be passed to subscribeAt.
+		`const stream = (path, value) => Object.assign(readable(value), { __streamPath: path, pending: readable(false), hydrate: data => stream(path, data) });`,
+		`const factory = path => Object.assign(() => stream(path), { __streamPath: path, [ssrSnapshot]: true });`,
 		`import { __directCall } from 'svelte-realtime/server';`,
 		`export * from ${safePath};`
 	];
 
 	for (const name of storeNames) {
-		if (dynamicNames.has(name)) {
-			// Dynamic stream: factory returns a readable with .hydrate() for SSR rendering
-			lines.push(`const _${name} = (...args) => { const s = Object.assign(readable(undefined), { pending: readable(false) }); s.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) }); return s; };`);
-			lines.push(`_${name}.load = (platform, options) => __directCall(${safeModulePath(name)}, options?.args || [], platform, options);`);
-			lines.push(`export { _${name} as ${name} };`);
-		} else {
-			// Static stream: readable with .hydrate() for SSR rendering
-			lines.push(`const _${name} = Object.assign(readable(undefined), { pending: readable(false) });`);
-			lines.push(`_${name}.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) });`);
-			lines.push(`_${name}.load = (platform, options) => __directCall(${safeModulePath(name)}, options?.args || [], platform, options);`);
-			lines.push(`export { _${name} as ${name} };`);
-		}
+		const helper = dynamicNames.has(name) ? 'factory' : 'stream';
+		lines.push(`const _${name} = ${helper}(${safeModulePath(name)});`);
+		lines.push(`_${name}.load = (platform, options) => __directCall(${safeModulePath(name)}, options?.args || [], platform, options);`);
+		lines.push(`export { _${name} as ${name} };`);
 	}
 
 	for (const { name, windows } of windowedAggregates) {
@@ -164,9 +165,9 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		// path so SSR can hydrate a specific window's initial state.
 		const memberDecls = [];
 		for (const wn of windows) {
-			memberDecls.push(`const _${name}_${wn} = Object.assign(readable(undefined), { pending: readable(false) });`);
-			memberDecls.push(`_${name}_${wn}.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) });`);
-			memberDecls.push(`_${name}_${wn}.load = (platform, options) => __directCall(${JSON.stringify(modulePath + '/' + name + '/__window/' + wn)}, options?.args || [], platform, options);`);
+			const path = safeModulePath(name + '/__window/' + wn);
+			memberDecls.push(`const _${name}_${wn} = stream(${path});`);
+			memberDecls.push(`_${name}_${wn}.load = (platform, options) => __directCall(${path}, options?.args || [], platform, options);`);
 		}
 		lines.push(...memberDecls);
 		const ns = windows.map(wn => `${JSON.stringify(wn)}: _${name}_${wn}`).join(', ');
@@ -180,19 +181,19 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		// boardId-equivalent argument). Actions are no-op promise-returning
 		// stubs that resolve with undefined; they are never called during
 		// SSR (action handlers fire post-hydration on user interaction).
-		lines.push(`const _${name}_data = (...args) => { const s = Object.assign(readable(undefined), { pending: readable(false) }); s.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) }); return s; };`);
-		lines.push(`_${name}_data.load = (platform, options) => __directCall(${JSON.stringify(modulePath + '/' + name + '/__data')}, options?.args || [], platform, options);`);
+		lines.push(`const _${name}_data = factory(${safeModulePath(name + '/__data')});`);
+		lines.push(`_${name}_data.load = (platform, options) => __directCall(${safeModulePath(name + '/__data')}, options?.args || [], platform, options);`);
 		const subFactories = [`data: _${name}_data`];
 		if (info.hasPresence) {
-			lines.push(`const _${name}_presence = (...args) => Object.assign(readable(undefined), { pending: readable(false) });`);
+			lines.push(`const _${name}_presence = factory(${safeModulePath(name + '/__presence')});`);
 			subFactories.push(`presence: _${name}_presence`);
 		}
 		if (info.hasCursors) {
-			lines.push(`const _${name}_cursors = (...args) => Object.assign(readable(undefined), { pending: readable(false) });`);
+			lines.push(`const _${name}_cursors = factory(${safeModulePath(name + '/__cursors')});`);
 			subFactories.push(`cursors: _${name}_cursors`);
 		}
 		if (info.hasOwner) {
-			lines.push(`const _${name}_owner = (...args) => Object.assign(readable(undefined), { pending: readable(false) });`);
+			lines.push(`const _${name}_owner = factory(${safeModulePath(name + '/__owner')});`);
 			subFactories.push(`owner: _${name}_owner`);
 		}
 		// The lobby-browser view renders empty during SSR (no live subscription);
@@ -211,19 +212,19 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		// Multiplayer namespace: the same factory-shaped sub-streams a room
 		// uses, plus an empty connection-status readable and no-op cursor
 		// methods. The client factory replaces all of this on hydration.
-		lines.push(`const _${name}_data = (...args) => { const s = Object.assign(readable(undefined), { pending: readable(false) }); s.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) }); return s; };`);
-		lines.push(`_${name}_data.load = (platform, options) => __directCall(${JSON.stringify(modulePath + '/' + name + '/__data')}, options?.args || [], platform, options);`);
+		lines.push(`const _${name}_data = factory(${safeModulePath(name + '/__data')});`);
+		lines.push(`_${name}_data.load = (platform, options) => __directCall(${safeModulePath(name + '/__data')}, options?.args || [], platform, options);`);
 		const mpFactories = [`data: _${name}_data`];
 		if (info.hasPresence) {
-			lines.push(`const _${name}_presence = (...args) => Object.assign(readable(undefined), { pending: readable(false) });`);
+			lines.push(`const _${name}_presence = factory(${safeModulePath(name + '/__presence')});`);
 			mpFactories.push(`presence: _${name}_presence`);
 		}
 		if (info.hasCursors) {
-			lines.push(`const _${name}_cursors = (...args) => Object.assign(readable(undefined), { pending: readable(false) });`);
+			lines.push(`const _${name}_cursors = factory(${safeModulePath(name + '/__cursors')});`);
 			mpFactories.push(`cursors: _${name}_cursors`);
 		}
 		if (info.hasOwner) {
-			lines.push(`const _${name}_owner = (...args) => Object.assign(readable(undefined), { pending: readable(false) });`);
+			lines.push(`const _${name}_owner = factory(${safeModulePath(name + '/__owner')});`);
 			mpFactories.push(`owner: _${name}_owner`);
 		}
 		mpFactories.push(`status: readable('connecting')`);
@@ -234,7 +235,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		mpFactories.push(`typing: []`);
 		mpFactories.push(`locks: {}`);
 		mpFactories.push(`selections: {}`);
-		mpFactories.push(info.reactions ? `reactions: (...args) => Object.assign(readable(undefined), { pending: readable(false) })` : `reactions: []`);
+		mpFactories.push(info.reactions ? `reactions: factory(${safeModulePath(name + '/__reactions')})` : `reactions: []`);
 		mpFactories.push(`setTyping: () => {}`);
 		mpFactories.push(`acquireLock: () => {}`);
 		mpFactories.push(`releaseLock: () => {}`);
@@ -273,7 +274,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		// initial (the trailing factory argument carries it at runtime), so
 		// SSR markup renders the entity at its starting state and the client
 		// factory replaces everything on hydration.
-		lines.push(`const _${name} = { _command: () => Promise.resolve(undefined), _sync: () => Promise.resolve(undefined), status: readable('connecting'), smooth: (...args) => { const o = args.length > 0 ? args[args.length - 1] : undefined; return { local: o && typeof o === 'object' ? o.initial : undefined, remote: new Map(), status: 'connecting', overflowed: false, self: null, command: () => 0, shoot: () => {}, reportCenter: () => {}, clearCenter: () => {}, now: () => 0, resync: () => {}, onEvent: () => () => {}, destroy: () => {} }; } };`);
+		lines.push(`const _${name} = { _command: () => Promise.resolve(undefined), _sync: () => Promise.resolve(undefined), status: readable('connecting'), smooth: (...args) => { const o = args.length > 0 ? args[args.length - 1] : undefined; return { local: o && typeof o === 'object' ? o.initial : undefined, remote: new Map(), status: 'connecting', overflowed: false, stalled: false, self: null, freshness: () => undefined, sample: () => ({ local: { state: null, x: NaN, y: NaN, positional: false }, changed: false, remoteCount: 0, renderTime: 0 }), forEachRemote: () => {}, command: () => 0, sendAction: () => {}, shoot: () => {}, reportCenter: () => {}, clearCenter: () => {}, now: () => 0, resync: () => {}, onEvent: () => () => {}, destroy: () => {} }; } };`);
 		lines.push(`export { _${name} as ${name} };`);
 	}
 
@@ -284,7 +285,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		lines.push(`const __ssrDocBase = () => ({ readOnly: false, synced: false, degraded: false, access: null, lastRefusal: null, status: 'connecting', resync: () => {}, destroy: () => {} });`);
 		lines.push(`const __ssrDocMap = () => ({ ...__ssrDocBase(), get: () => undefined, has: () => false, size: 0, keys: () => [][Symbol.iterator](), values: () => [][Symbol.iterator](), entries: () => [][Symbol.iterator](), toJSON: () => ({}), set: () => {}, delete: () => {}, clear: () => {} });`);
 		lines.push(`const __ssrDocArray = () => ({ ...__ssrDocBase(), at: () => undefined, length: 0, toArray: () => [], toJSON: () => [], push: () => {}, insert: () => {}, delete: () => {} });`);
-		lines.push(`const __ssrDocText = () => ({ ...__ssrDocBase(), toString: () => '', value: '', length: 0, insert: () => {}, delete: () => {} });`);
+		lines.push(`const __ssrDocText = () => ({ ...__ssrDocBase(), toString: () => '', value: '', length: 0, insert: () => {}, delete: () => {}, anchorRange: () => new Uint8Array(), resolveRange: () => null });`);
 		lines.push(`const __ssrDocHandle = () => ({ ...__ssrDocBase(), map: () => __ssrDocMap(), array: () => __ssrDocArray(), text: () => __ssrDocText(), transact: () => {} });`);
 	}
 	for (const { name, kind } of docs) {

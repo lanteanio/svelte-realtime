@@ -1,4 +1,5 @@
 // @ts-check
+import { empty } from './client/internal-state.js';
 import { _createStreamAtSchemaVersion } from './client/stream.js';
 
 /**
@@ -7,7 +8,8 @@ import { _createStreamAtSchemaVersion } from './client/stream.js';
  * end-to-end on the wire. Returns a parallel Svelte store, separate
  * from the production store, that exposes `.current` for Svelte 5
  * runes and implements Svelte's `Readable` contract (`subscribe(...)`
- * and `$` auto-subscriptions).
+ * and `$` auto-subscriptions). During server rendering a generated
+ * stream yields an inert store whose value is `undefined`.
  *
  * **Use cases:**
  *
@@ -86,6 +88,9 @@ export function subscribeAt(stream, options) {
 			'[svelte-realtime] subscribeAt: options.schemaVersion must be a non-negative integer (got ' + JSON.stringify(schemaVersion) + ')'
 		);
 	}
+	// Only the generated SSR stubs lack a connection. Node clients can
+	// negotiate a version even when there is no window.
+	if (/** @type {any} */ (stream)[Symbol.for('svelte-realtime.ssr-snapshot')] === true) return empty;
 	const streamOptions = /** @type {any} */ (stream).__streamOptions;
 	const streamArgs = /** @type {any} */ (stream).__streamArgs;
 	return _createStreamAtSchemaVersion(path, streamOptions, streamArgs, schemaVersion);

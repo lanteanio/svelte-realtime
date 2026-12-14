@@ -543,17 +543,21 @@ describe('binary, upload, and room action declarations', () => {
 		} finally { state.uploadEndpoints = uploadEndpoints; }
 	});
 
-	it('keeps ordinary callbacks and permits a plain handler shared with a stream', () => {
+	it('keeps ordinary callbacks callable and permits a plain handler shared with a stream', async () => {
 		const uploadEndpoints = state.uploadEndpoints;
 		try {
 			const binary = (_ctx, buffer) => buffer.byteLength;
 			const upload = async (_ctx, label) => label;
 			const shared = async () => [];
 			live.stream('declaration:source', shared);
-			expect(live.binary(binary, { maxSize: 1024 })).toBe(binary);
-			expect(binary.__isBinary).toBe(true);
-			expect(live.upload(upload, { maxSize: 1024 })).toBe(upload);
-			expect(upload.__isUpload).toBe(true);
+			const read = live.binary(binary, { maxSize: 1024 });
+			const save = live.upload(upload, { maxSize: 1024 });
+			expect(read.__isBinary).toBe(true);
+			expect(save.__isUpload).toBe(true);
+			expect(binary.__isBinary).toBeUndefined();
+			expect(upload.__isUpload).toBeUndefined();
+			expect(read({}, new Uint8Array(4))).toBe(4);
+			await expect(save({}, 'recording')).resolves.toBe('recording');
 			expect(room(shared).__actions.save).toBeTypeOf('function');
 		} finally { state.uploadEndpoints = uploadEndpoints; }
 	});

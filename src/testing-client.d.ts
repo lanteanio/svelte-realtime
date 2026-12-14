@@ -6,7 +6,8 @@ import type { CurrentReadable } from './client.js';
  * `schemaVersion`, exercising the server's registered `migrate` chain
  * end-to-end on the wire. Returns a parallel Svelte store, separate
  * from the production store, that exposes `.current` (and keeps the
- * `$store` / `subscribe(...)` contract).
+ * `$store` / `subscribe(...)` contract). During server rendering a
+ * generated stream yields an inert store whose value is `undefined`.
  *
  * **Use cases:**
  *

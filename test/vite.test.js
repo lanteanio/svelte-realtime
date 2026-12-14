@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, statSync, utimesSync } from 'fs';
 import { resolve } from 'path';
 import { parse } from 'acorn';
+import { get, readable } from 'svelte/store';
 import svelteRealtime from '../src/vite.js';
 import { renderScaffoldAuthWarningStatement } from '../src/cli-utils.js';
 
@@ -29,6 +30,12 @@ function createPlugin(opts = {}) {
 		build: {}
 	});
 	return plugin;
+}
+
+// Evaluate the generated stores without loading server handlers.
+function ssrStore(code, name) {
+	const declarations = code.split('\n').filter(line => !/^(import |export )/.test(line)).join('\n');
+	return new Function('svelteReadable', declarations + '\nreturn _' + name)(readable);
 }
 
 // - resolveId ----------------------------------------------------------------
@@ -343,8 +350,9 @@ export const banner = live.flag('flag:banner', false);
 
 		// The raw server export is a flag handle without .subscribe; SSR must
 		// shadow it with a readable (static shape, matching the client stub).
-		expect(code).toContain('const _banner = Object.assign(readable(undefined), { pending: readable(false) });');
-		expect(code).toContain('_banner.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) });');
+		const banner = ssrStore(code, 'banner');
+		expect(get(banner)).toBeUndefined();
+		expect(get(banner.hydrate(true))).toBe(true);
 		expect(code).toContain('__directCall("flags/banner"');
 		expect(code).toContain('export { _banner as banner };');
 	});
@@ -1603,11 +1611,10 @@ export const byDerived = live.derived(
 		expect(dts).toContain('export const byDerived: ((...args: $Server.StreamClientArgs<__Live["byDerived"]>) => $Client.StreamStore<$Server.LiveResult<__Live["byDerived"]> | undefined>) & { load(');
 
 		const ssr = plugin.load('\0live:shapes', { ssr: true });
-		const ssrDecl = (name) => ssr.split('\n').find((l) => l.startsWith('const _' + name + ' ='));
-		expect(ssrDecl('byFn')).toContain('Object.assign(readable(undefined)');
-		expect(ssrDecl('byDestruct')).toContain('Object.assign(readable(undefined)');
-		expect(ssrDecl('byRest')).toContain('(...args) =>');
-		expect(ssrDecl('byDerived')).toContain('(...args) =>');
+		expect(ssrStore(ssr, 'byFn').subscribe).toBeTypeOf('function');
+		expect(ssrStore(ssr, 'byDestruct').subscribe).toBeTypeOf('function');
+		expect(ssrStore(ssr, 'byRest')('id').subscribe).toBeTypeOf('function');
+		expect(ssrStore(ssr, 'byDerived')('id').subscribe).toBeTypeOf('function');
 	});
 });
 
@@ -2184,8 +2191,7 @@ export const messages = live.stream('messages', async (ctx) => [], { merge: 'cru
 
 		expect(code).toContain("import { readable as svelteReadable } from 'svelte/store'");
 		expect(code).toContain("import { __directCall } from 'svelte-realtime/server'");
-		expect(code).toContain("const _messages = Object.assign(readable(undefined), { pending: readable(false) })");
-		expect(code).toContain("_messages.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) })");
+		expect(ssrStore(code, 'messages').__streamPath).toBe('chat/messages');
 		expect(code).toContain('_messages.load = (platform, options) => __directCall("chat/messages"');
 		expect(code).toContain("export { _messages as messages }");
 	});
@@ -2202,7 +2208,7 @@ export const notes = live.stream((ctx, boardId) => 'notes/' + boardId, async (ct
 		const code = plugin.load('\0live:board', { ssr: true });
 
 		expect(code).toContain("import { readable as svelteReadable } from 'svelte/store'");
-		expect(code).toContain("const _notes = (...args) => { const s = Object.assign(readable(undefined), { pending: readable(false) }); s.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) }); return s; }");
+		expect(ssrStore(code, 'notes')('id').__streamPath).toBe('board/notes');
 		expect(code).toContain('_notes.load = (platform, options) => __directCall("board/notes"');
 		expect(code).toContain("export { _notes as notes }");
 	});
@@ -2230,8 +2236,7 @@ export const inbox = live.stream(
 
 		const ssrCode = plugin.load('\0live:auth', { ssr: true });
 		// Static SSR shape: a readable directly, NOT a factory
-		expect(ssrCode).toContain("const _inbox = Object.assign(readable(undefined), { pending: readable(false) })");
-		expect(ssrCode).not.toMatch(/const _inbox = \(\.\.\.args\) =>/);
+		expect(ssrStore(ssrCode, 'inbox').subscribe).toBeTypeOf('function');
 
 		const clientCode = plugin.load('\0live:auth', { ssr: false });
 		// Static client shape: __stream(path, options) - NO trailing `, true`
@@ -2260,7 +2265,7 @@ export const messages = live.stream(
 		const plugin = createPlugin();
 
 		const ssrCode = plugin.load('\0live:rooms', { ssr: true });
-		expect(ssrCode).toContain("const _messages = (...args) =>");
+		expect(ssrStore(ssrCode, 'messages')('id').subscribe).toBeTypeOf('function');
 
 		const clientCode = plugin.load('\0live:rooms', { ssr: false });
 		expect(clientCode).toMatch(/__stream\("rooms\/messages",[\s\S]*,\s*true\);/);
@@ -2316,7 +2321,7 @@ export const messages = live.stream('messages', async (ctx) => [], { merge: 'cru
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:chat', { ssr: true });
 
-		expect(code).toContain("_messages.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) })");
+		expect(get(ssrStore(code, 'messages').hydrate([1]))).toEqual([1]);
 	});
 
 	it('dynamic stream SSR stub factory returns store with .hydrate()', () => {
@@ -2330,7 +2335,7 @@ export const notes = live.stream((ctx, boardId) => 'notes/' + boardId, async (ct
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:board', { ssr: true });
 
-		expect(code).toContain("s.hydrate = (d) => Object.assign(readable(d), { pending: readable(false) })");
+		expect(get(ssrStore(code, 'notes')('id').hydrate([2]))).toEqual([2]);
 	});
 });
 
@@ -2517,7 +2522,7 @@ export const summary = live.derived(['orders', 'inventory'], async () => {
 		const plugin = createPlugin();
 		const code = plugin.load('\0live:dashboard', { ssr: true });
 
-		expect(code).toContain('(...args)');
+		expect(ssrStore(code, 'stats')('id').subscribe).toBeTypeOf('function');
 	});
 
 	it('keeps a ctx-named first parameter on a live.derived source factory (matches server sourceFactory(...args))', () => {
@@ -2539,7 +2544,7 @@ export const summary = live.derived(['orders', 'inventory'], async () => {
 		expect(clientCode).toContain(', true)');
 
 		const ssrCode = plugin.load('\0live:ctxparam', { ssr: true });
-		expect(ssrCode).toContain('const _scoped = (...args) =>');
+		expect(ssrStore(ssrCode, 'scoped')('id').subscribe).toBeTypeOf('function');
 
 		const dts = readFileSync(resolve(liveDir, '$types.d.ts'), 'utf-8');
 		expect(dts).toContain('export const scoped: ((...args: $Server.StreamClientArgs<__Live["scoped"]>) => $Client.StreamStore<$Server.LiveResult<__Live["scoped"]> | undefined>) & { load(');
