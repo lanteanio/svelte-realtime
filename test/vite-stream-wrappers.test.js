@@ -257,6 +257,9 @@ describe('codegen for wrapped streams', () => {
 		['a piped stream', mark => mark("pipe(live.stream('feed', async () => []), pipe.limit(1))")],
 		['a handler inside a rate limit', mark => `live.rateLimit({ points: 1, window: 1000 }, ${mark(`live(${handler})`)})`],
 		['a handler inside a guard chain', mark => `live.scoped(() => true, live.validated(schema, ${mark(`live(${handler})`)}))`],
+		['a public handler', mark => `live.public(${mark(handler)})`],
+		['a scoped handler', mark => `live.scoped(() => true, ${mark(handler)})`],
+		['a volatile handler', mark => `live.volatile(${mark(handler)})`],
 		['a stream inside a guard chain', mark => `live.scoped(() => true, live.gate(() => true, ${mark("live.stream('feed', async () => [])")}))`],
 		['a public stream', mark => `live.public(${mark("live.stream('feed', async () => [])")})`]
 	])('generates the same client, SSR, registry and type code for %s marked deprecated', (_name, write) => {
@@ -301,14 +304,55 @@ describe('codegen for wrapped streams', () => {
 		expect(warnings).toEqual([]);
 	});
 
-	it('does not offer a deprecated schedule to clients', () => {
-		setup({ 'old.ts': header + "export const tick = live.deprecate(live.cron('* * * * *', 'tick', async () => 1));\n" });
+	it.each([
+		['a deprecated schedule', "export const tick = live.deprecate(live.cron('* * * * *', 'tick', async () => 1));"],
+		['a double-deprecated schedule', "export const tick = live.deprecate(live.deprecate(live.cron('* * * * *', 'tick', async () => 1)));"],
+		['a public-wrapped deprecated schedule', "export const tick = live.deprecate(live.public(live.cron('* * * * *', 'tick', async () => 1)));"],
+		['a commented deprecated schedule', "export const tick = live.deprecate(/* old */ live.cron('* * * * *', 'tick', async () => 1));"],
+		['a parenthesized deprecated schedule', "export const tick = live.deprecate((live.cron('* * * * *', 'tick', async () => 1)));"],
+		['an aliased deprecated schedule', "const job = live.cron('* * * * *', 'tick', async () => 1);\nexport const tick = live.deprecate(job);"],
+		['a spaced member deprecated schedule', "export const tick = live.deprecate(live . cron('* * * * *', 'tick', async () => 1));"],
+		['a deprecated room namespace', "export const tick = live.deprecate(live.deprecate(live.room({ topic: () => 'r', init: async () => [] })));"],
+		['a deprecated document namespace', "export const tick = live.deprecate(live.public(live.doc({ topic: () => 'd' })));"],
+		['a deprecated inbound webhook', "export const tick = live.deprecate(/* old */ live.webhooks.inbound({ verify: () => true }, async () => {}));"]
+	])('does not offer %s to clients', (_label, decl) => {
+		setup({ 'old.ts': header + decl + '\n' });
 		const plugin = createPlugin();
 		const warnings = captureWarns(() => {
 			expect(code(plugin.load('\0live:old', { ssr: false }))).not.toContain('tick');
 			expect(code(plugin.load('\0live:__registry', { ssr: true }))).not.toContain('old/tick');
 		});
 		expect(warnings.join()).toContain("exports 'tick' which is not wrapped in live()");
+	});
+
+	it('does not let a public-wrapped deprecated webhook suppress missing-guard warnings', () => {
+		setup({
+			'mixed.ts': [
+				"import { live } from 'svelte-realtime/server';",
+				"export const ping = live(async () => 'pong');",
+				"export const hook = live.deprecate(live.public(live.webhooks.inbound({ verify: () => true }, async () => {})));"
+			].join('\n') + '\n'
+		});
+		const plugin = createPlugin();
+		const warnings = captureWarns(() => {
+			const client = code(plugin.load('\0live:mixed', { ssr: false }));
+			expect(client).toContain('export const ping = __rpc("mixed/ping")');
+			expect(client).not.toContain('hook');
+		});
+		expect(warnings.some(w => w.includes('no _guard'))).toBe(true);
+	});
+
+	it.each([
+		['a plain factory call', 'export const old = live.deprecate(makeStream(async () => []));'],
+		['a non-live lock method', 'export const old = live.deprecate(factory.lock(dynStream));'],
+		['a non-live public method', 'export const old = live.deprecate(factory.public(async () => []));'],
+		['a non-live stream method', "export const old = live.deprecate(factory.stream('t', async () => []));"]
+	])('loads a deprecated module eagerly when the target is %s', (_label, decl) => {
+		setup({ 'factory.ts': header + decl + '\n' });
+		const plugin = createPlugin();
+		const registry = code(plugin.load('\0live:__registry', { ssr: true }));
+		expect(registry).toContain('import * as __streamModule0');
+		expect(registry).toContain('__register("factory/old", __streamModule0.old)');
 	});
 
 	it.each([

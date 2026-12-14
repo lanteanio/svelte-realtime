@@ -1533,6 +1533,7 @@ export function _extractBraceContent(str) {
 
 const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/g;
 const _STREAM_KIND_RE = /live\.(stream|channel|derived|aggregate|flag)\s*\(/y;
+const _TRANSPORT_KIND_RE = /live\.(binary|upload)\s*\(/y;
 const _STREAM_NAMESPACE_RE = /live\.(?:room|multiplayer|doc|map|array|smooth)\s*\(/y;
 const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/y;
 const _RPC_WRAPPER_KINDS = new Set(['validated', 'rateLimit', 'idempotent', 'lock']);
@@ -1614,7 +1615,10 @@ function _streamWrapperCuts(scan, file) {
 			}
 			continue;
 		}
-		if (!kind) continue;
+		if (!kind) {
+			_TRANSPORT_KIND_RE.lastIndex = pos;
+			if (!wrappers.every(name => name === 'public' || name === 'deprecate') || !_TRANSPORT_KIND_RE.exec(scan)) continue;
+		}
 		if (wrappers.includes('public')) publicMarked = true;
 		all.push(...cuts);
 	}
@@ -1641,6 +1645,7 @@ function _applyCuts(s, cuts) {
 const _HANDLER_FIRST = new Set(['live', 'pipe', 'public', 'volatile', 'deprecate']);
 const _HANDLER_SECOND = new Set(['gate', 'scoped', 'breaker', ..._RPC_WRAPPER_KINDS]);
 const _STREAM_KINDS = new Set(['stream', 'channel', 'derived', 'aggregate', 'flag']);
+const _NON_CALLABLE_KINDS = new Set(['cron', 'effect', 'webhook', 'room', 'multiplayer', 'smooth', 'doc', 'map', 'array']);
 const _COMPLETED_DECLARATIONS = new Set([..._STREAM_KINDS, 'room', 'multiplayer', 'doc', 'map', 'array', 'smooth']);
 const _TRANSPARENT_SYNTAX = new Set(['ParenthesizedExpression', 'TSAsExpression', 'TSTypeAssertion', 'TSSatisfiesExpression', 'TSNonNullExpression', 'TSInstantiationExpression']);
 
@@ -1655,8 +1660,15 @@ function _inlineLiveCallName(call) {
 	if (call?.type !== 'CallExpression') return null;
 	const callee = _unwrapTypedExpression(call.callee);
 	if (callee?.type === 'Identifier' && (callee.name === 'live' || callee.name === 'pipe')) return callee.name;
-	if (callee?.type !== 'MemberExpression' || callee.computed || callee.object?.type !== 'Identifier' || callee.object.name !== 'live') return null;
-	return callee.property?.type === 'Identifier' ? callee.property.name : null;
+	if (callee?.type !== 'MemberExpression' || callee.computed || callee.property?.type !== 'Identifier') return null;
+	const obj = _unwrapTypedExpression(callee.object);
+	if (obj?.type === 'Identifier' && obj.name === 'live') return callee.property.name;
+	if (obj?.type === 'MemberExpression' && !obj.computed && obj.property?.type === 'Identifier' && obj.property.name === 'webhooks'
+		&& (callee.property.name === 'inbound' || callee.property.name === 'outbound')) {
+		const root = _unwrapTypedExpression(obj.object);
+		if (root?.type === 'Identifier' && root.name === 'live') return 'webhook';
+	}
+	return null;
 }
 
 /**
@@ -1704,7 +1716,7 @@ function _inlineObjectProperties(expression) {
 	return properties;
 }
 
-/** @typedef {{ from: number, to: number, start: number, end: number }} StreamEdit */
+/** @typedef {{ from: number, to: number, start?: number, end?: number, replace?: string }} StreamEdit */
 
 /**
  * Use the same parse for wrapper, transport and default-export checks.
@@ -1715,7 +1727,7 @@ function _inlineObjectProperties(expression) {
 function _inspectExports(source, file) {
 	const wrapped = /\b(?:live\s*\.\s*(?:public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|pipe)\b/.test(source)
 		&& /\blive\s*\.\s*(?:stream|derived|channel|aggregate|flag|doc|map|array|smooth|public)\b/.test(source);
-	if (!wrapped && !source.includes('default') && !/\blive\s*\.\s*(?:binary|upload|room|multiplayer)\b/.test(source)) return;
+	if (!wrapped && !source.includes('default') && !/\blive\s*\.\s*(?:deprecate|binary|upload|room|multiplayer)\b/.test(source)) return;
 	let body;
 	try {
 		body = parse(source, {
@@ -1767,7 +1779,7 @@ function _inspectExports(source, file) {
 			const wrappers = [];
 			const call = _unwrapInlineHandler(init, bindings, wrappers);
 			const kind = _inlineLiveCallName(call);
-			if (wrappers.includes('public') && (!kind || _STREAM_KINDS.has(kind) || kind === 'binary' || kind === 'upload' || kind === 'live')) {
+			if (wrappers.includes('public') && (!kind || _STREAM_KINDS.has(kind) || kind === 'binary' || kind === 'upload')) {
 				publicMarked = true;
 			}
 			if (kind && _COMPLETED_DECLARATIONS.has(kind)) {
@@ -1776,14 +1788,17 @@ function _inspectExports(source, file) {
 					' (live.' + rpc + '(), export ' + id.name + inFile + ')'));
 				if (wrappers.length && _STREAM_KINDS.has(kind) && !wrappers.includes('live') && !wrappers.includes('volatile')
 					&& init?.start != null && init.end != null) {
-					if (wrappers.includes('public')) publicMarked = true;
 					edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
 				}
+			}
+			// A schedule, effect, webhook, or namespace is never a callable client RPC, even when deprecated.
+			if (wrappers.includes('deprecate') && kind && _NON_CALLABLE_KINDS.has(kind)
+				&& init?.start != null && init.end != null) {
+				edits.push({ from: init.start, to: init.end, replace: 'void 0' });
 			}
 			// These markers return the handler itself, so the client still needs its transport.
 			if ((kind === 'binary' || kind === 'upload') && wrappers.length && wrappers.every(name => name === 'public' || name === 'deprecate')
 				&& init?.start != null && init.end != null) {
-				if (wrappers.includes('public')) publicMarked = true;
 				edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
 			}
 			if (kind === 'binary' || kind === 'upload') assertTarget(call.arguments[0], 'live.' + kind + '(), export ' + id.name);
@@ -1808,7 +1823,7 @@ function _applyStreamEdits(source, edits) {
 	let result = '';
 	let last = 0;
 	for (const edit of edits) {
-		result += source.slice(last, edit.from) + source.slice(edit.start, edit.end);
+		result += source.slice(last, edit.from) + (edit.replace ?? source.slice(edit.start, edit.end));
 		last = edit.to;
 	}
 	return result + source.slice(last);
@@ -1854,5 +1869,5 @@ export function _liveSource(source, file) {
 		text = _applyStreamEdits(source, inspected.edits);
 	}
 	_rememberScan(text, scan);
-	return { scan, text, hasDefault, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(hidden) };
+	return { scan, text, hasDefault, publicMarked: publicMarked || _PUBLIC_EXPORT_RE.test(scan) };
 }

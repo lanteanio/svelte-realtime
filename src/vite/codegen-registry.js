@@ -211,6 +211,28 @@ export function _resolveFile(liveDir, modulePath) {
 
 // These reject a stream, so a handler they wrap carries no transform.
 const RPC_ONLY_WRAPPERS = new Set(['validated', 'lock', 'idempotent', 'rateLimit']);
+const FIRST_ARG_PLAN_WRAPPERS = new Set(['live', 'public', 'volatile', 'deprecate', 'pipe']);
+const SECOND_ARG_PLAN_WRAPPERS = new Set(['scoped', 'gate', 'breaker']);
+
+/**
+ * Return the realtime call kind for `live(...)`, `live.<method>(...)`, or `pipe(...)`.
+ * Any other call (such as a user factory) returns `null` so `projectionPlan` keeps it dynamic.
+ * @param {any} node
+ * @returns {string | null}
+ */
+function liveCallKind(node) {
+	if (node?.type !== 'CallExpression') return null;
+	const { callee } = node;
+	if (callee.type === 'Identifier') {
+		return callee.name === 'live' || callee.name === 'pipe' ? callee.name : null;
+	}
+	if (callee.type === 'MemberExpression' && !callee.computed
+		&& callee.object.type === 'Identifier' && callee.object.name === 'live'
+		&& callee.property.type === 'Identifier') {
+		return callee.property.name;
+	}
+	return null;
+}
 
 /**
  * An exported handler may be an imported stream, an alias or the result of a
@@ -248,39 +270,39 @@ function projectionPlan(source, scan, file, development) {
 			// Inspect the declaration under inline wrappers too. A plain wrapped
 			// stream should stay as lazy as the equivalent direct declaration.
 			// A factory, alias or spread still needs startup evaluation.
-			let declared = init;
-			// The deprecation marker returns the handler it was given.
-			while (declared?.type === 'CallExpression' && declared.callee.type === 'MemberExpression' && !declared.callee.computed
-				&& declared.callee.property.type === 'Identifier' && declared.callee.property.name === 'deprecate'
-				&& declared.arguments[0]?.type === 'CallExpression') declared = declared.arguments[0];
-			let call = declared;
-			let method;
+			let call = init;
+			let sawStreamWrapper = false;
 			for (;;) {
 				if (call?.type !== 'CallExpression' || call.arguments.some(arg => arg.type === 'SpreadElement')) return 'dynamic';
-				method = call.callee.type === 'MemberExpression' && !call.callee.computed && call.callee.property.type === 'Identifier'
-					? call.callee.property.name : null;
-				const pipe = call.callee.type === 'Identifier' && call.callee.name === 'pipe';
-				const second = method === 'scoped' || method === 'gate' || method === 'breaker';
-				if (!pipe && !second && method !== 'public' && method !== 'volatile' && method !== 'deprecate') break;
-				const inner = call.arguments[second ? 1 : 0];
-				if (inner?.type !== 'CallExpression') break;
-				call = inner;
-			}
-			if (method === 'stream' || method === 'channel') {
-				const [topic, , options] = call.arguments;
-				const plain = method === 'channel' || !options || (options.type === 'ObjectExpression' && options.properties.every(property => {
-					if (property.type === 'SpreadElement' || property.computed) return false;
-					const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
-					return key !== null && key !== 'transform' && key !== '__proto__';
-				}));
-				if (plain) plan ??= 'owner';
-				else if (topic?.type === 'StringLiteral') plan = 'static';
-				else return 'dynamic';
-			} else if (call !== declared) {
+				const kind = liveCallKind(call);
+				if (kind === null) return 'dynamic';
+				if (RPC_ONLY_WRAPPERS.has(kind)) {
+					if (sawStreamWrapper) return 'dynamic';
+					break;
+				}
+				if (kind === 'stream' || kind === 'channel') {
+					const [topic, , options] = call.arguments;
+					const plain = kind === 'channel' || !options || (options.type === 'ObjectExpression' && options.properties.every(property => {
+						if (property.type === 'SpreadElement' || property.computed) return false;
+						const key = property.key.type === 'Identifier' ? property.key.name : property.key.type === 'StringLiteral' ? property.key.value : null;
+						return key !== null && key !== 'transform' && key !== '__proto__';
+					}));
+					if (plain) plan ??= 'owner';
+					else if (topic?.type === 'StringLiteral') plan = 'static';
+					else return 'dynamic';
+					break;
+				}
+				const isFirst = FIRST_ARG_PLAN_WRAPPERS.has(kind);
+				const isSecond = SECOND_ARG_PLAN_WRAPPERS.has(kind);
+				if (!isFirst && !isSecond) return 'dynamic';
+				if (kind === 'pipe' || kind === 'gate') sawStreamWrapper = true;
+				const inner = call.arguments[isSecond ? 1 : 0];
+				if (inner?.type === 'CallExpression') {
+					call = inner;
+					continue;
+				}
+				if (!sawStreamWrapper && (inner?.type === 'ArrowFunctionExpression' || inner?.type === 'FunctionExpression')) break;
 				return 'dynamic';
-			} else if (declared === init || !method || !RPC_ONLY_WRAPPERS.has(method)) {
-				const handler = call.arguments[method === 'scoped' || method === 'breaker' ? 1 : 0];
-				if ((method && method !== 'public' && method !== 'volatile' && method !== 'deprecate' && method !== 'scoped' && method !== 'breaker') || (handler?.type !== 'ArrowFunctionExpression' && handler?.type !== 'FunctionExpression')) return 'dynamic';
 			}
 		}
 	}

@@ -75,7 +75,7 @@ export const VOLATILE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.volatile\s
 export const BREAKER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.breaker\s*\(/g;
 export const SCOPED_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.scoped\s*\(/g;
 // A schedule, an effect or a namespace is not callable from a client, marked or not.
-export const DEPRECATE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.deprecate\s*\((?!\s*live\.(?:cron|effect|webhooks?|room|multiplayer|smooth|doc|map|array)\b)/g;
+export const DEPRECATE_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*live\.deprecate\s*\((?!\s*live\s*\.\s*(?:cron|effect|webhooks?|room|multiplayer|smooth|doc|map|array)\b)/g;
 
 // _liveSource unwraps stream declarations before these RPC patterns run.
 export const RPC_EXPORT_PATTERNS = [
