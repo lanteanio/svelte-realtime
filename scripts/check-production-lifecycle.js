@@ -1,4 +1,6 @@
 import { resolveNpmCli } from './npm-cli.js';
+import { fixtureBuilds, selectedCuts } from './realtime-siblings.js';
+import { isScriptEntry } from './script-entry.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -9,10 +11,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dockerServiceHost, dockerServiceUrl } from '../test/helpers/docker-service-host.js';
 
+export function resolveLifecycleCuts(repository, sourceFixture) {
+	const dependencies = path.join(sourceFixture, 'node_modules');
+	if (!existsSync(dependencies)) throw new Error('Install fixture dependencies first: npm ci --prefix test/fixture');
+	fixtureBuilds(repository, sourceFixture);
+	const cuts = selectedCuts(repository, sourceFixture);
+	for (const cut of cuts) {
+		if (!cut.tarball || !existsSync(cut.tarball)) {
+			throw new Error('Sibling cut archive for ' + cut.name + ' is missing (' + (cut.tarball || 'none') + '). Run npm run siblings to rebuild it.');
+		}
+	}
+	return cuts;
+}
+
+export function lifecycleInstallArgs(npm, packedTarball, cuts) {
+	return [npm, 'install', '--no-audit', '--no-fund', packedTarball, ...cuts.map(cut => cut.tarball)];
+}
+
+async function main() {
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sourceFixture = path.join(repository, 'test/fixture');
-const dependencies = path.join(sourceFixture, 'node_modules');
-if (!existsSync(dependencies)) throw new Error('Install fixture dependencies first: npm ci --prefix test/fixture');
+const cuts = resolveLifecycleCuts(repository, sourceFixture);
 const WebSocket = createRequire(path.join(sourceFixture, 'package.json'))('ws');
 const npm = resolveNpmCli();
 const temporary = mkdtempSync(path.join(tmpdir(), 'realtime-production-lifecycle-'));
@@ -136,9 +155,10 @@ try {
 	}))[0];
 	cpSync(sourceFixture, fixture, { recursive: true, filter: source => !['node_modules', 'build', '.svelte-kit', '.vite', '$types.d.ts'].includes(path.basename(source)) });
 	const installed = path.join(fixture, 'node_modules/svelte-realtime');
-	execFileSync(process.execPath, [npm, 'install', '--no-audit', '--no-fund', path.join(temporary, packed.filename)], {
+	execFileSync(process.execPath, lifecycleInstallArgs(npm, path.join(temporary, packed.filename), cuts), {
 		cwd: fixture, stdio: 'inherit', timeout: 120_000
 	});
+	for (const build of fixtureBuilds(repository, fixture)) console.log('Production lifecycle: ' + build);
 	assert.equal(realpathSync(installed), installed, 'the package under test is extracted, not a workspace link');
 	console.log('Building packed ' + packed.filename + ' (' + packed.shasum + ').');
 	execFileSync(process.execPath, [path.join(fixture, 'node_modules/vite/bin/vite.js'), 'build'], {
@@ -153,4 +173,9 @@ try {
 	assert.equal(path.dirname(path.resolve(temporary)), path.resolve(tmpdir()));
 	assert(path.basename(temporary).startsWith('realtime-production-lifecycle-'));
 	rmSync(temporary, { recursive: true, force: true });
+}
+}
+
+if (isScriptEntry(import.meta.url)) {
+	await main();
 }

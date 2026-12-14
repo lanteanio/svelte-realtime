@@ -72,18 +72,68 @@ function samePackage(left, right, packageRoot = true) {
 	});
 }
 
+function matchesRoot(root, fixture, name) {
+	const installed = dir => join(dir, 'node_modules', name);
+	return existsSync(join(installed(root), 'package.json')) && existsSync(join(installed(fixture), 'package.json')) &&
+		samePackage(installed(root), installed(fixture));
+}
+
 // A peer-boundary run supplies its own fixture. The default matrix must
 // actually exercise the adapter selected by the local sibling install.
-export function matrixAdapter(root, fixture) {
-	const selected = cutsAt(root)[adapter];
-	if (!selected) return installedBuild(fixture);
-	const installed = dir => join(dir, 'node_modules', adapter);
-	if (!existsSync(join(installed(root), 'package.json')) || !existsSync(join(installed(fixture), 'package.json')) ||
-		!samePackage(installed(root), installed(fixture))) {
-		throw new Error(fixture + ' resolves ' + installedBuild(fixture) +
-			' instead of the root adapter cut ' + selected.commit.slice(0, 12) + '. Run npm run siblings to reinstall the fixtures.');
+export function matrixAdapter(root, fixture, name = adapter) {
+	const selected = cutsAt(root)[name];
+	if (!selected) return installedBuild(fixture, name);
+	if (!matchesRoot(root, fixture, name)) {
+		throw new Error(fixture + ' resolves ' + installedBuild(fixture, name) +
+			' instead of the root ' + (name === adapter ? 'adapter' : name) + ' cut ' + selected.commit.slice(0, 12) +
+			'. Run npm run siblings to reinstall the fixtures.');
 	}
-	return installedBuild(root);
+	return installedBuild(root, name);
+}
+
+const siblingsOf = directory => {
+	const pkg = read(join(directory, 'package.json'));
+	return [adapter, extensions].filter(name => pkg.dependencies?.[name] || pkg.devDependencies?.[name]);
+};
+
+/** Name every sibling build in a fixture, or refuse one that differs from the root cuts. */
+export function fixtureBuilds(root, fixture) {
+	return siblingsOf(fixture).map(name => matrixAdapter(root, fixture, name));
+}
+
+/** The sibling cuts the root installation selected that this app depends on. */
+export function selectedCuts(root, fixture) {
+	const cuts = cutsAt(root);
+	return siblingsOf(fixture).flatMap(name => cuts[name] ? [{ name, ...cuts[name] }] : []);
+}
+
+/**
+ * Keep the local sibling cuts in a fixture, reinstalling them when npm ci put
+ * the registry packages back. Returns false when the root has none selected.
+ */
+export function keepSiblingCuts(root, relative, flags) {
+	const fixture = resolve(root, relative);
+	const selected = selectedCuts(root, fixture);
+	if (!selected.length) return false;
+	const cuts = cutsAt(root);
+	const mismatched = selected.filter(({ name }) => !matchesRoot(root, fixture, name));
+	if (mismatched.length) {
+		for (const { name, tarball } of selected) {
+			if (!tarball || !existsSync(tarball)) {
+				throw new Error('Sibling cut archive for ' + name + ' is missing (' + (tarball || 'none') + '). Run npm run siblings to rebuild it.');
+			}
+		}
+		installFixtures(root, { [relative]: flags }, cuts);
+	} else {
+		const existing = cutsAt(fixture);
+		const missingOrStale = selected.some(({ name }) => JSON.stringify(existing[name]) !== JSON.stringify(cuts[name]));
+		if (missingOrStale) {
+			const updated = { ...existing };
+			for (const { name } of selected) updated[name] = cuts[name];
+			writeFileSync(record(fixture), JSON.stringify(updated, null, '\t') + '\n');
+		}
+	}
+	return true;
 }
 
 export function installedBuild(directory, name = adapter) {
@@ -132,8 +182,7 @@ export function installFixtures(root, installModes, cuts = cutsAt(root)) {
 		for (const [relative, flags] of Object.entries(installModes)) {
 			if (relative === '.') continue;
 			const directory = resolve(root, relative);
-			const pkg = read(join(directory, 'package.json'));
-			const names = [adapter, extensions].filter(name => pkg.dependencies?.[name] || pkg.devDependencies?.[name]);
+			const names = siblingsOf(directory);
 			if (cuts) {
 				const selected = Object.fromEntries(names.filter(name => cuts[name]).map(name => [name, cuts[name]]));
 				if (!Object.keys(selected).length) continue;

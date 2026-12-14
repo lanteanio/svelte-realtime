@@ -3,6 +3,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlink
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureBuilds } from '../../scripts/realtime-siblings.js';
 
 const suiteDir = path.dirname(fileURLToPath(import.meta.url));
 const repository = path.resolve(suiteDir, '../..');
@@ -35,9 +36,10 @@ export function initializeRun(run) {
 }
 
 /** Each invocation compiles its own source, generated types, and build output. */
-export function prepareFixture(run, fixtureSource = sourceFixture) {
+export function prepareFixture(run, fixtureSource = sourceFixture, root = repository) {
 	const dependencies = path.join(fixtureSource, 'node_modules');
 	if (!existsSync(dependencies)) throw new Error('Install chaos fixture dependencies first: npm ci --prefix test/fixture');
+	for (const build of fixtureBuilds(root, fixtureSource)) console.log('Chaos fixture: ' + build);
 	cpSync(fixtureSource, run.fixture, {
 		recursive: true,
 		filter(source) {

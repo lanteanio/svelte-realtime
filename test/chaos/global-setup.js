@@ -1,15 +1,17 @@
 // Global setup for the docker-compose chaos suite.
 //
-// 1. Starts a one-container Redis service via docker compose. A bounded
+// 1. Copies a private fixture for this invocation and checks that its sibling
+//    packages match the root selection before starting any container.
+// 2. Starts a one-container Redis service via docker compose. A bounded
 //    reserve-and-bind retry gives stop/start one stable host port without
 //    turning an ordinary bind race into a flaky recovery failure.
-// 2. Verifies the bound host port via `docker compose port redis 6379`.
-// 3. Copies and builds a private fixture for this invocation (vite build).
-// 4. Spawns two svelte-realtime instances on OS-assigned host ports, both
+// 3. Verifies the bound host port via `docker compose port redis 6379`.
+// 4. Builds the private fixture for this invocation (vite build).
+// 5. Spawns two svelte-realtime instances on OS-assigned host ports, both
 //    connected to the same Redis URL. Each instance loads
 //    `test/fixture/src/hooks.ws.js`, which wires the extensions pubsub
 //    bus when REDIS_URL is set so publishes fan out across instances.
-// 5. Writes the owned ports and cleanup records to its private context file.
+// 6. Writes the owned ports and cleanup records to its private context file.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -118,9 +120,12 @@ export default async function globalSetup() {
 	globalThis.__chaosOwner = run.id;
 	const instances = [];
 	let persisted = null;
+	let composeStarted = false;
 	try {
+		prepareFixture(run);
 		// Unlike an anonymous Docker binding, this explicit mapping survives
 		// stop/start so the already-running ioredis clients reconnect in place.
+		composeStarted = true;
 		const redisPort = await startRedis();
 		const redisUrl = dockerServiceUrl('redis', redisPort, '', serviceHost);
 		console.log('Chaos Docker service endpoint: ' + redisUrl);
@@ -136,7 +141,6 @@ export default async function globalSetup() {
 		writeFileSync(ctxFile, JSON.stringify(persisted));
 		globalThis.__chaosCtx = { redisPort, redisUrl, portA: null, portB: null, instances };
 
-		prepareFixture(run);
 		execFileSync(process.execPath, [path.join(fixtureDir, 'node_modules/vite/bin/vite.js'), 'build'], {
 			cwd: fixtureDir,
 			stdio: 'inherit',
@@ -170,15 +174,20 @@ export default async function globalSetup() {
 	} catch (setupError) {
 		const cleanupErrors = [];
 		await Promise.all(instances.map((proc) => terminateChild(proc).catch((error) => cleanupErrors.push(error))));
-		try {
-			compose('down', '-v', '--remove-orphans');
-			const remaining = compose('ps', '-q').trim();
-			if (remaining) throw new Error('compose resources remain after setup rollback: ' + remaining);
-		} catch (error) {
-			cleanupErrors.push(error);
+		if (composeStarted) {
+			try {
+				compose('down', '-v', '--remove-orphans');
+				const remaining = compose('ps', '-q').trim();
+				if (remaining) throw new Error('compose resources remain after setup rollback: ' + remaining);
+			} catch (error) {
+				cleanupErrors.push(error);
+			}
 		}
 		if (cleanupErrors.length === 0) {
-			try { removeRun(run); } catch (error) { cleanupErrors.push(error); }
+			try {
+				removeRun(run);
+				delete globalThis.__chaosOwner;
+			} catch (error) { cleanupErrors.push(error); }
 		}
 		delete globalThis.__chaosCtx;
 		if (cleanupErrors.length > 0) {

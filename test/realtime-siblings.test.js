@@ -1,11 +1,13 @@
 import { expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
 import { resolveNpmCli } from '../scripts/npm-cli.js';
-import { installFixtures, installedBuild, installedCut, matrixAdapter } from '../scripts/realtime-siblings.js';
+import { lifecycleInstallArgs, resolveLifecycleCuts } from '../scripts/check-production-lifecycle.js';
+import { fixtureBuilds, installFixtures, installedBuild, installedCut, keepSiblingCuts, matrixAdapter, selectedCuts } from '../scripts/realtime-siblings.js';
 import { peerAdapter } from '../scripts/run-peer-compat.js';
+import { prepareSmokeFixture } from '../scripts/smoke.js';
 
 const adapter = 'svelte-adapter-uws';
 const extensions = 'svelte-adapter-uws-extensions';
@@ -85,12 +87,81 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 			expect(installed(adapter)).toBe('old');
 			expect(installedCut(dir)).toBeNull();
 			expect(await peerAdapter(dir, 'kit')).toBeNull();
+			if (app === 'linked') {
+				const selected = join(root, 'node_modules', extensions);
+				mkdirSync(selected);
+				json(join(selected, 'package.json'), { name: extensions, version });
+				writeFileSync(join(selected, 'index.js'), 'new');
+				expect(selectedCuts(root, dir)).toEqual([
+					{ name: adapter, ...cuts[adapter] },
+					{ name: extensions, ...cuts[extensions] }
+				]);
+				expect(() => fixtureBuilds(root, dir)).toThrow(/root adapter cut/);
+				expect(() => resolveLifecycleCuts(root, dir)).toThrow(/root adapter cut/);
+				expect(keepSiblingCuts(root, app, flags)).toBe(true);
+				expect([installed(adapter), installed(extensions)]).toEqual(['new', 'new']);
+				expect(['package.json', 'package-lock.json'].map(file => readFileSync(join(dir, file)))).toEqual(before[app]);
+				expect(installedBuild(dir, adapter)).toContain('local cut a1234567890b');
+				expect(installedBuild(dir, extensions)).toContain('local cut a1234567890b');
+				expect(fixtureBuilds(root, dir).every(build => build.includes('local cut a1234567890b'))).toBe(true);
+				// Byte-identical npm ci removes .siblings.json; keepSiblingCuts restores it without reinstalling.
+				unlinkSync(join(modules, '.siblings.json'));
+				expect(installedBuild(dir, adapter)).not.toContain('local cut a1234567890b');
+				expect(keepSiblingCuts(root, app, flags)).toBe(true);
+				expect(installedBuild(dir, adapter)).toContain('local cut a1234567890b');
+				expect(installedBuild(dir, extensions)).toContain('local cut a1234567890b');
+				// Lifecycle passes both selected cut tarballs alongside the packed package.
+				const lifeCuts = resolveLifecycleCuts(root, dir);
+				expect(lifecycleInstallArgs('npm', 'realtime.tgz', lifeCuts)).toEqual([
+					'npm', 'install', '--no-audit', '--no-fund', 'realtime.tgz', cuts[adapter].tarball, cuts[extensions].tarball
+				]);
+				// Smoke skips npm ci when the fixture already holds the cuts.
+				const ciCalls = [];
+				const smokeBuilds = prepareSmokeFixture(root, app, args => ciCalls.push(args), modes);
+				expect(ciCalls).toEqual([]);
+				expect(smokeBuilds.every(build => build.includes('local cut a1234567890b'))).toBe(true);
+				// Smoke runs npm ci when node_modules is absent, then restores the sibling cuts.
+				rmSync(modules, { recursive: true, force: true });
+				const freshCalls = [];
+				prepareSmokeFixture(root, app, args => { freshCalls.push(args); npm(dir, 'ci', ...flags); }, modes);
+				expect(freshCalls).toEqual([['ci', '--prefix', app]]);
+				expect([installed(adapter), installed(extensions)]).toEqual(['new', 'new']);
+				expect(installedBuild(dir, adapter)).toContain('local cut a1234567890b');
+				expect(installedBuild(dir, extensions)).toContain('local cut a1234567890b');
+				// Single-cut --only selection still checks and keeps only the selected package.
+				json(join(root, 'node_modules', '.siblings.json'), { [extensions]: cuts[extensions] });
+				expect(selectedCuts(root, dir)).toEqual([{ name: extensions, ...cuts[extensions] }]);
+				writeFileSync(join(modules, extensions, 'index.js'), 'old');
+				expect(() => fixtureBuilds(root, dir)).toThrow(/root svelte-adapter-uws-extensions cut/);
+				expect(keepSiblingCuts(root, app, flags)).toBe(true);
+				expect(installed(extensions)).toBe('new');
+				expect(installedBuild(dir, extensions)).toContain('local cut a1234567890b');
+				// Without any root sibling selection, smoke runs npm ci unchanged.
+				unlinkSync(join(root, 'node_modules', '.siblings.json'));
+				expect(keepSiblingCuts(root, app, flags)).toBe(false);
+				expect(selectedCuts(root, dir)).toEqual([]);
+				const plainCalls = [];
+				prepareSmokeFixture(root, app, args => { plainCalls.push(args); npm(dir, 'ci', ...flags); }, modes);
+				expect(plainCalls).toEqual([['ci', '--prefix', app]]);
+				expect([installed(adapter), installed(extensions)]).toEqual(['old', 'old']);
+				json(join(root, 'node_modules', '.siblings.json'), cuts);
+				expect(keepSiblingCuts(root, app, flags)).toBe(true);
+			}
 		}
 		// The shared packer may prune the archive while the root still
 		// runs the selected build. A fresh npm ci installed older bytes.
 		unlinkSync(cuts[adapter].tarball);
 		const dir = join(root, 'packed');
 		expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
+		expect(() => keepSiblingCuts(root, 'packed', ['--install-links'])).toThrow(/archive for svelte-adapter-uws is missing/);
+		// Partial mismatch: adapter matches root but its archive was pruned while extensions mismatches.
+		writeFileSync(join(root, 'linked', 'node_modules', extensions, 'index.js'), 'old');
+		expect(() => keepSiblingCuts(root, 'linked', [])).toThrow(/archive for svelte-adapter-uws is missing/);
+		// Matching fixture skips reinstall completely, so pruned archive does not fail keepSiblingCuts.
+		writeFileSync(join(root, 'linked', 'node_modules', extensions, 'index.js'), 'new');
+		expect(keepSiblingCuts(root, 'linked', [])).toBe(true);
+		// Lifecycle needs the archive to install into its fresh copy and names the missing package.
+		expect(() => resolveLifecycleCuts(root, join(root, 'linked'))).toThrow(/archive for svelte-adapter-uws is missing/);
 		writeFileSync(join(dir, 'node_modules', adapter, 'index.js'), 'new');
 		expect(matrixAdapter(root, dir)).toContain('no verified cut');
 		// npm hoists ordinary dependencies, but bundled files belong to

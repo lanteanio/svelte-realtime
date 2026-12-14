@@ -91,6 +91,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Windows peer tests run the full app when Vite preserves the drive letter casing. The locked fixture still exercises mixed casing.
 
 - Kit fixtures now check the installed adapter against the root even when the local package archive has been pruned.
+- `npm run smoke` keeps the adapter and extensions builds installed by `npm run siblings` and prints which builds it tested. The chaos and lifecycle suites test those builds too and stop when the fixture holds different ones.
 
 - A syntax error in a live file during development no longer forces an eager registry import that prevents new WebSocket connections during a reload.
 - Replay uses the adapter's separate publication receipt when available, so confirmed deliveries no longer produce incomplete-storage diagnostics.

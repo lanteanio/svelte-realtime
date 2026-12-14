@@ -190,6 +190,10 @@ To restore registry dependencies, run `npm ci` in the root and
 `npm ci --install-links --prefix test/fixtures/<app>`. The installer prints
 the command for each affected app.
 
+`npm run smoke` keeps local builds that the root uses in `test/fixture` and
+prints them. The chaos and lifecycle suites test the same builds and stop when
+`test/fixture` holds different ones.
+
 ## Trace a live module
 
 Start with a file such as `src/live/chat.ts` in an application. A client
@@ -296,7 +300,7 @@ Native support is required, and skipped cases fail the gate. CI runs the matrix.
 
 After root `npm ci`, run `npm run smoke`. The command prints Node, npm, OS,
 architecture and actual fixture package versions, installs the locked fixture
-dependencies and Chromium, starts development and production servers on free
+dependencies (or keeps the builds from `npm run siblings`) and Chromium, starts development and production servers on free
 ports, and opens two independent browser contexts against each server. An RPC
 from one client must update the other client's subscribed data. Production is
 built before starting its server. The command exits nonzero on install, build,

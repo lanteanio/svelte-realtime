@@ -73,10 +73,11 @@ describe('parallel chaos ownership', () => {
 		writeFileSync(path.join(source, 'build', 'stale'), 'old build');
 		writeFileSync(path.join(source, '.svelte-kit', 'stale'), 'old generated files');
 		writeFileSync(path.join(source, 'source.js'), 'original');
+		writeFileSync(path.join(source, 'package.json'), '{}');
 		const first = createRun();
 		const second = createRun();
-		prepareFixture(first, source);
-		prepareFixture(second, source);
+		prepareFixture(first, source, source);
+		prepareFixture(second, source, source);
 		writeFileSync(path.join(first.fixture, 'source.js'), 'first build generation');
 		expect(readFileSync(path.join(second.fixture, 'source.js'), 'utf8')).toBe('original');
 		expect(existsSync(path.join(second.fixture, 'build'))).toBe(false);
@@ -85,5 +86,25 @@ describe('parallel chaos ownership', () => {
 		expect(readFileSync(path.join(second.fixture, 'node_modules', 'sentinel'), 'utf8')).toBe('dependency');
 		removeRun(second);
 		expect(readFileSync(path.join(source, 'node_modules', 'sentinel'), 'utf8')).toBe('dependency');
+	});
+
+	it.each(['svelte-adapter-uws', 'svelte-adapter-uws-extensions'])('refuses a fixture whose %s is not the local cut in the root', (name) => {
+		const run = createRun();
+		const root = path.join(run.directory, 'root');
+		const source = path.join(root, 'fixture');
+		const builds = { [root]: 'local', [source]: 'registry' };
+		for (const [app, build] of Object.entries(builds)) {
+			const installed = path.join(app, 'node_modules', name);
+			mkdirSync(installed, { recursive: true });
+			writeFileSync(path.join(app, 'package.json'), JSON.stringify({ dependencies: { [name]: '1.0.0' } }));
+			writeFileSync(path.join(installed, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+			writeFileSync(path.join(installed, 'index.js'), build);
+		}
+		writeFileSync(path.join(root, 'node_modules', '.siblings.json'), JSON.stringify({ [name]: { version: '1.0.0', commit: 'a1234567890b' } }));
+		expect(() => prepareFixture(run, source, root)).toThrow(/cut a1234567890b/);
+		expect(existsSync(run.fixture)).toBe(false);
+		writeFileSync(path.join(source, 'node_modules', name, 'index.js'), 'local');
+		prepareFixture(run, source, root);
+		expect(existsSync(run.fixture)).toBe(true);
 	});
 });
