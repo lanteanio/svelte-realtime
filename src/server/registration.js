@@ -4,6 +4,10 @@ import { LiveError } from './live-error.js';
 
 export const CALL_PATH = Symbol('svelte-realtime.call-path');
 export const CALL_HANDLER = Symbol('svelte-realtime.call-handler');
+/** Set when the caller gets no reply, so a handler can settle without holding its permit. */
+export const CALL_ONE_WAY = Symbol('svelte-realtime.call-one-way');
+/** A handler property called with (ws, platform, args) when admission refuses a one-way call. */
+export const ON_CALL_REFUSED = Symbol('svelte-realtime.on-call-refused');
 
 /**
  * An inner wrapper can be shared by multiple declarations. Use the actual

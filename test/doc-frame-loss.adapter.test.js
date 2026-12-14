@@ -433,6 +433,42 @@ describe('document authority byte budgets', () => {
 		expect(view.toJSON()).toEqual({ committed, later: 1 });
 	});
 
+	it.each([false, true])('keeps edits through a failing shared store and uploads them on the same mount (negotiated %s)', async negotiated => {
+		let stored = null;
+		let failures = 2;
+		const commits = [];
+		const base = declare({ guard: () => true, admissionStore: {
+			load: () => stored && { revision: stored.revision, updates: [stored.bytes], complete: true },
+			commit(_topic, { expected, revision, snapshot }) {
+				if (failures-- > 0) throw new Error('Storage offline');
+				if ((stored?.revision ?? null) !== expected) return false;
+				stored = { revision, bytes: snapshot() };
+				commits.push(stored.bytes);
+				return true;
+			}
+		} });
+		const { bound } = observeBindings(base);
+		const { view, synced } = await mount(base, 0, negotiated);
+		if (negotiated) await until(() => bound.size === 1, 'the writer to bind');
+		const sockets = lossy.link.sockets.length;
+		view.set('a', 1);
+		view.set('b', 2);
+		await until(() => view.degraded, 'the view to show that the server is behind');
+		view.set('c', 3);
+		await until(() => !view.degraded && view.synced, 'the server to catch up');
+		expect(view.toJSON()).toEqual({ a: 1, b: 2, c: 3 });
+		expect(view.lastRefusal).toBeNull();
+		expect(lossy.link.sockets.length).toBe(sockets);
+		const copy = new Y.Doc();
+		try {
+			Y.applyUpdate(copy, commits.at(-1));
+			expect(copy.getMap('root').toJSON()).toEqual({ a: 1, b: 2, c: 3 });
+		} finally { copy.destroy(); }
+		const answered = synced();
+		await sleep(150);
+		expect(synced()).toBe(answered);
+	});
+
 	it('loads trusted snapshots against the document ceiling instead of the update ceiling', async () => {
 		const doc = new Y.Doc();
 		doc.getMap('root').set('persisted', 'p'.repeat(85));

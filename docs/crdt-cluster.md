@@ -10,9 +10,11 @@ writes. For setup and persistence requirements, see [the document guide](shared-
 Two individually valid edits can exceed a limit when combined. A snapshot writer lease coordinates persistence after admission. It cannot decide which concurrent edit is allowed. Use one shared `admissionStore` per document namespace on all workers for a global decision. It is optional for `maxDocumentBytes`. Without it every worker counts its own replica and reports an edit that another worker accepted and it cannot hold. `validate` requires it when `platform.crdt` is present. Use it in place of `persist` and keep the coordinator for prompt delivery.
 
 ```js
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createRedisDocAdmissionStore, live } from 'svelte-realtime/server';
 
-const admissionStore = createRedisDocAdmissionStore(redis, { namespace: 'labels_v1' });
+const redisClient = createRedisClient({ url: process.env.REDIS_URL });
+const admissionStore = createRedisDocAdmissionStore(redisClient, { namespace: 'labels_v1' });
 export const labels = live.map({
   topic: 'labels',
   guard: ctx => Boolean(ctx.user?.id),
@@ -22,13 +24,26 @@ export const labels = live.map({
 });
 ```
 
-Use a dedicated durable, non-evicting Redis primary with an ioredis-compatible client. Snapshots have no expiry. Provide storage and topic-count limits separately. The Redis implementation uses a single-key atomic operation and stores Base64 for compatibility with string clients. Durability across failover depends on the Redis deployment. For other databases implement `load(topic, { signal })` returning the latest approved `Uint8Array` or null if absent, and `compareAndSet(topic, expected, next, { signal })` atomically replacing exactly those previously loaded bytes. Return true for a confirmed write, false for a conflict, and throw if the outcome is uncertain. Reads and conditional writes must be linearizable. Keep snapshots immutable.
+Use a dedicated durable, non-evicting Redis primary. `createRedisDocAdmissionStore` accepts either an `ioredis` client (`eval` and optional `evalsha`) or the client object returned by `createRedisClient` (automatically applying its key prefix). Documents have no expiry; provide storage and topic-count limits separately. Each document lives in one Redis hash: commits append only the incremental Base64 update under one atomic script and compact into a single `base` snapshot once pending updates outweigh the base snapshot (at least 16 KiB) or reach 512 commits. Durability across failover depends on the Redis deployment.
 
-Each edit checks the current shared snapshot, applies size limits and validates the isolated result at the origin. A conflict repeats the decision up to four total attempts. The worker serializes up to 32 operations per document with a ten-second deadline per active operation. A timeout cannot undo a write already submitted. After an uncertain acknowledgement the writer resyncs to discover the outcome. Receivers read approved storage on relay hints, sync replies and each mount or resync. A lost final hint heals on the next sync. Keep background reconciliation enabled or explicitly call `resync()`. Readers never reauthorize the origin's accepted edit under their own context.
+For other databases, implement `DocAdmissionStore`:
+- `load(topic, { since, signal })`: return `null` if absent, or `{ revision, complete, updates }`. When `since` matches a known revision, return `complete: false` with only the `Uint8Array` updates after `since`; otherwise return `complete: true` with updates that reconstruct the full document.
+- `commit(topic, { expected, revision, update, snapshot }, { signal })`: atomically append `update` and advance the revision to `revision` only when the stored revision equals `expected` (`null` for a new document). Call `snapshot()` lazily if the backend needs a compacted full state. Return `true` for a confirmed write, `false` for a revision conflict, and throw if the outcome is uncertain. Reads and commits must be linearizable.
 
-Deploy identical validation rules, garbage collection settings, limits and storage on every worker. Restart workers to change policy. Only populate the store with approved full snapshots. For migration, pause writes, validate and import existing snapshots, then switch all workers together. The framework trusts these shared snapshots on read. Avoid running older writers against the same namespace.
+Queued edits from a mount are merged into one candidate update per turn and admitted together against the latest revision, releasing the RPC call slot on enqueue so rapid edit bursts cost one commit round trip per batch instead of dropping frames. A revision conflict re-reads only the missing updates and retries up to four total attempts. Transient `OVERLOADED`, `UNAVAILABLE` or missing-earlier-edits replies ask the client to resync via state-vector upload without discarding local edits; content and size refusals (`VALIDATION`, `UPDATE_TOO_LARGE`, `DOCUMENT_TOO_LARGE`, `MALFORMED_UPDATE`) discard optimistic state, reload accepted state and populate `lastRefusal`. Receivers pull only unseen updates from storage on relay hints, sync replies and mount/resync. A lost final hint heals on the next sync; keep background reconciliation enabled or call `resync()`. Readers never reauthorize the origin's accepted edit under their own context.
 
-For erasure, fence new writes across the cluster and drain outstanding operations before deleting the durable snapshot. The application owns that deletion. The Redis store exposes `key(tenantQualifiedTopic)` for this purpose. Run the normal in-memory document erasure on every worker and reopen the affected views. Do not reuse the key while an earlier storage operation could still complete.
+Deploy identical validation rules, garbage collection settings, limits and storage on every worker. Restart workers to change policy across a cluster. Only populate the store with approved full snapshots. To migrate existing persisted snapshots, pause writes, seed each topic with `seed(topic, snapshot)` (which returns `false` without overwriting an existing entry), and then switch all workers together:
+
+```js
+import { createRedisDocAdmissionStore } from 'svelte-realtime/server';
+
+async function migrateSnapshot(redisClient, topic, existingSnapshot) {
+  const store = createRedisDocAdmissionStore(redisClient, { namespace: 'labels_v1' });
+  await store.seed(topic, existingSnapshot);
+}
+```
+
+For erasure, fence new writes across the cluster and drain outstanding operations before deleting the durable key. The application owns that deletion. The Redis store exposes `key(tenantQualifiedTopic)` for this purpose. Run the normal in-memory document erasure on every worker and reopen the affected views. Do not reuse the key while an earlier storage operation could still complete.
 
 ## Migrating a coordinator
 

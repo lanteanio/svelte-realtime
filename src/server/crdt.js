@@ -5,7 +5,8 @@ import { _acceptsIngressRpcBinding, _executeIngressRpc } from './dispatch.js';
 import { registry, state } from './state.js';
 import { _validPathRe } from './validate.js';
 import { wallEpoch } from '../shared/runtime.js';
-import { cancelDocAdmissions, readCanonical, reportDocFailure, serializeDoc, stageDocWrite, validateLoadedDoc } from './doc-admission.js';
+import { closeDocAdmissions, decideDocEdit, queueDocEdit, refreshDoc, renewDocAdmissions, validateLoadedDoc } from './doc-admission.js';
+import { CALL_ONE_WAY, ON_CALL_REFUSED } from './registration.js';
 import { LiveError } from './live-error.js';
 import { reportDeploymentFault } from './deployment-error.js';
 import { _beginGuardedSubscribe, _endGuardedSubscribe, _cancelGuardedSubscribe, _undoUnguardedSubscribe, _forgetGuardedTopic } from './subscribe-gate.js';
@@ -18,7 +19,7 @@ import { _IS_DEV } from './env.js';
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import { _platformSource } from './ctx.js';
 import { adapterPackage, getPlatformCapabilities, hasPlatformCapability } from './platform-contract.js';
-import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, isDocRefusal } from '../shared/doc-refusal.js';
+import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT, isDocRefusal } from '../shared/doc-refusal.js';
 
 // Seam: the shared topic-fn resolver (_callTopicFn) stays in server.js (used by
 // several live.* families); crdt registration reaches it through this, set at init.
@@ -43,6 +44,7 @@ const _docUpdateArity = new WeakMap();
 const _docSyncArity = new WeakMap();
 const _ingressCodecs = new WeakSet();
 const _emptyBytes = new Uint8Array(0);
+const _emptyUpdate = new Uint8Array(2);
 
 function _acceptDocUpdate(fn, args) {
 	return _docUpdateArity.get(fn) === args.length - 2;
@@ -158,7 +160,7 @@ export function _setCrdtRuntime(mod) {
  * re-attaches by key. The mutable `current` config is swapped on re-attach so
  * edited persist hooks and knobs take effect against the LIVE replicas (the
  * authority reads its hooks through a facade over `current`).
- * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number }>, admissions: Map<string, any>, committing: Set<string>, refreshQueued: Set<string>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
+ * @type {Map<string, { key: string, authority: any, codec: any, prefix: string, platform: any, current: any, generations: Map<string, { refs: number }>, admissions: Map<string, any>, committing: Map<string, number>, accessByWs: WeakMap<any, CrdtAccessMap> }>}
  */
 export const _crdtDecls = new Map();
 
@@ -169,7 +171,7 @@ export const _crdtDecls = new Map();
  * `mounts` is the set of live mount ids (several client stores on one
  * connection can resolve to one document); the slot holds exactly one
  * authority reference and one subscription until the LAST mount closes.
- * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number> }>>}
+ * @type {WeakMap<any, Map<string, { rec: any, name: string, generation: { refs: number }, mounts: Set<number>, resyncing?: Set<number> }>>}
  */
 const _crdtWsDocs = new WeakMap();
 /** @typedef {{ count: number, current: number, version: number, config: any }} CrdtSyncReservation */
@@ -345,7 +347,7 @@ function _assertCrdtTopicOwner(declarationKey, name) {
 /** Test seam: destroy every document record (replicas included). */
 export function _resetCrdt() {
 	for (const rec of _crdtDecls.values()) {
-		for (const name of rec.admissions?.keys() ?? []) cancelDocAdmissions(rec, name);
+		for (const name of rec.admissions?.keys() ?? []) closeDocAdmissions(rec, name);
 		if (rec.authority) {
 			try { rec.authority.destroy(); } catch { /* test teardown */ }
 		}
@@ -358,7 +360,16 @@ export function _resetCrdt() {
 }
 
 function releaseGeneration(rec, name, generation) {
-	if (--generation.refs === 0 && rec.generations.get(name) === generation) rec.generations.delete(name);
+	if (--generation.refs !== 0 || rec.generations.get(name) !== generation) return;
+	rec.generations.delete(name);
+	closeDocAdmissions(rec, name);
+}
+
+/** Drop a replica whose content was erased. Its mounts cannot write it back. */
+function _retireDoc(rec, name) {
+	closeDocAdmissions(rec, name);
+	rec.generations.delete(name);
+	rec.authority.drop(name);
 }
 
 /** Release one socket's reference on one document and forget its access record. */
@@ -429,7 +440,7 @@ export function _purgeCrdtDocs(names, holders) {
 			// durable store holds then, with no merge left over from before.
 			if (rec.mergePending) rec.mergePending.delete(name);
 			try {
-				cancelDocAdmissions(rec, name);
+				closeDocAdmissions(rec, name);
 				// An issued storage operation cannot be recalled. Do not claim
 				// erasure until the caller can retry after it has settled.
 				if (rec.committing?.has(name)) throw new Error('Document commit in progress');
@@ -573,7 +584,7 @@ function _ensureCrdtCluster(crdt) {
 		onUpdate: (declKey, topic, bytes) => {
 			const rec = _clusterRecord(declKey, topic);
 			if (!rec) return;
-			if (rec.current.admissionStore) return _requestCanonical(rec, topic);
+			if (rec.current.admissionStore) return void refreshDoc(rec, topic);
 			const admitted = rec.authority.admitUpdate(topic, bytes, { source: 'cluster' });
 			if (admitted.applied) _publishUpdate(rec, topic, admitted.bytes, undefined);
 			else if (!admitted.ok) _reportPeerRefusal(topic, 'update', admitted.code);
@@ -592,7 +603,7 @@ function _ensureCrdtCluster(crdt) {
 			if (!rec) return;
 			// A reply answers the state vector sent at cold load, so it often
 			// repeats what relayed updates or an earlier reply already brought.
-			if (rec.current.admissionStore) return _requestCanonical(rec, topic);
+			if (rec.current.admissionStore) return void refreshDoc(rec, topic);
 			_mergeAndFanOut(rec, topic, bytes);
 		}
 	});
@@ -622,25 +633,16 @@ function _mergeAndFanOut(rec, topic, bytes, persisting = false) {
 	return after;
 }
 
-async function _refreshCanonical(rec, name, signal) {
-	const cfg = rec.current;
-	const snapshot = await readCanonical(rec, cfg, name, signal);
-	if (signal.aborted || rec.current !== cfg || !rec.authority.has(name)) throw new LiveError('UNAVAILABLE', 'Document was released');
-	if (snapshot) _mergeAndFanOut(rec, name, snapshot, true);
-}
-
-function _requestCanonical(rec, name) {
-	// Coalesce a burst while still allowing a second read if a relay
-	// arrives after the first read has already started.
-	if (rec.refreshQueued.has(name)) return;
-	rec.refreshQueued.add(name);
-	return serializeDoc(rec, name, signal => {
-		rec.refreshQueued.delete(name);
-		return _refreshCanonical(rec, name, signal);
-	}).catch(error => {
-		rec.refreshQueued.delete(name);
-		reportDocFailure(rec.current, error, name, 'load');
-	});
+/**
+ * Tell the other workers that the store holds something new. They read it from
+ * the store and never take an edit from the relay, so an empty update is enough.
+ * @param {any} rec @param {string} name
+ */
+function _announceCommit(rec, name) {
+	const crdt = rec.platform?.crdt;
+	if (typeof crdt?.relayUpdate !== 'function') return;
+	// A lost hint is repaired by the next sync.
+	try { crdt.relayUpdate(rec.key, name, _clusterBytes(crdt, _emptyUpdate)); } catch {}
 }
 
 const NEVER_ABORTED = new AbortController().signal;
@@ -666,21 +668,67 @@ function _docRefusalError(code, limit, actual) {
 
 /**
  * Reliable one-way updates have no RPC reply. Notify the originating mount
- * out of band so it can discard the refused replica. RPC callers still
- * receive the same typed error through normal dispatch.
- * @param {any} ctx @param {any} rec @param {string} name
- * @param {unknown} mountId @param {LiveError} error
+ * out of band. A refusal makes it discard the refused replica. With `again`
+ * the edit was not judged: the mount keeps it, syncs and uploads what the
+ * server lacks. RPC callers still receive the same typed error.
+ * @param {any} ws @param {any} platform @param {any} rec @param {string} name
+ * @param {unknown} mountId @param {LiveError} error @param {boolean} [again]
  */
-function _refuseDocUpdate(ctx, rec, name, mountId, error) {
-	if (typeof mountId === 'number' && (mountId >>> 0) === mountId &&
-		_crdtWsDocs.get(ctx.ws)?.get(rec.key + '\u0000' + name)?.mounts.has(mountId)) {
-		try {
-			ctx.platform.send(ctx.ws, DOC_REFUSAL_TOPIC, DOC_REFUSAL_EVENT, {
-				topic: name, mountId, code: error.code, message: error.message, params: /** @type {any} */ (error).params
-			});
-		} catch { /* an unavailable connection still gets the typed RPC refusal */ }
+function _notifyDocRefusal(ws, platform, rec, name, mountId, error, again = false) {
+	try { state.metricsInstruments?.docRefusals?.inc({ code: error.code }); } catch { /* telemetry is optional */ }
+	if (typeof mountId !== 'number' || (mountId >>> 0) !== mountId) return;
+	const held = _crdtWsDocs.get(ws)?.get(rec.key + '\u0000' + name);
+	if (!held?.mounts.has(mountId)) return;
+	if (again) {
+		// One notice brings every missing edit back. The next sync re-arms it.
+		if (held.resyncing?.has(mountId)) return;
+		(held.resyncing ??= new Set()).add(mountId);
 	}
+	try {
+		platform.send(ws, DOC_REFUSAL_TOPIC, again ? DOC_RESYNC_EVENT : DOC_REFUSAL_EVENT, {
+			topic: name, mountId, code: error.code, message: error.message, params: /** @type {any} */ (error).params
+		});
+	} catch { /* an unavailable connection still gets the typed RPC refusal */ }
+}
+
+/** @param {any} ctx @param {any} rec @param {string} name @param {unknown} mountId @param {LiveError} error */
+function _refuseDocUpdate(ctx, rec, name, mountId, error) {
+	_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, mountId, error);
 	throw error;
+}
+
+/**
+ * Queue an edit that a validator or a shared store decides on. Nobody reads
+ * the result of a one-way call, so its handler returns as soon as the edit is
+ * queued and a burst never waits for call permits.
+ * @param {any} ctx @param {any} rec @param {string} name
+ * @param {Uint8Array | number[]} bytes @param {unknown} mountId @param {object} owner
+ */
+function _queueDocUpdate(ctx, rec, name, bytes, mountId, owner) {
+	const { ws, platform } = ctx;
+	const waiter = ctx[CALL_ONE_WAY] ? null : Promise.withResolvers();
+	const edit = {
+		bytes, ctx, owner, mountId, allowed: null, decision: waiter?.promise,
+		/** @param {any} error @param {boolean} again */
+		settle(error, again) {
+			if (error !== null) _notifyDocRefusal(ws, platform, rec, name, mountId, error, again);
+			if (waiter) error === null ? waiter.resolve(undefined) : waiter.reject(error);
+		}
+	};
+	// The caller awaits the decision only after its guard allowed the edit.
+	waiter?.promise.catch(() => {});
+	try { queueDocEdit(rec, name, edit); }
+	catch (error) {
+		_notifyDocRefusal(ws, platform, rec, name, mountId, /** @type {LiveError} */ (error), true);
+		throw error;
+	}
+	return edit;
+}
+
+/** @param {any} ctx @param {any} rec @param {string} name @param {any} edit @param {LiveError} error @param {boolean} again */
+function _dropDocEdit(ctx, rec, name, edit, error, again) {
+	decideDocEdit(rec, name, edit, false);
+	_notifyDocRefusal(ctx.ws, ctx.platform, rec, name, edit.mountId, error, again);
 }
 
 /**
@@ -708,6 +756,7 @@ function _adoptConfig(rec, cfg) {
 		console.warn('[svelte-realtime] ' + cfg.label + ' keeps its previous maxUpdateBytes, maxDocumentBytes and gc until the server restarts.');
 	}
 	rec.current = cfg;
+	renewDocAdmissions(rec);
 }
 
 export function _crdtRegister(kind, config) {
@@ -748,8 +797,8 @@ export function _crdtRegister(kind, config) {
 		throw new TypeError(label + ' validate must be a synchronous function');
 	}
 	if (config.admissionStore !== undefined && (config.persist || typeof config.admissionStore?.load !== 'function' ||
-		typeof config.admissionStore?.compareAndSet !== 'function')) {
-		throw new TypeError(label + ' admissionStore requires load and compareAndSet instead of persist');
+		typeof config.admissionStore?.commit !== 'function')) {
+		throw new TypeError(label + ' admissionStore requires load and commit instead of persist');
 	}
 	const maxDocumentBytes = config.maxDocumentBytes ?? DEFAULT_MAX_DOCUMENT_BYTES;
 	const maxUpdateBytes = config.maxUpdateBytes ?? Math.min(DEFAULT_DOC_UPDATE_BYTES, maxDocumentBytes);
@@ -819,9 +868,13 @@ export function _crdtRegister(kind, config) {
 				limits: { maxUpdateBytes, maxDocumentBytes, gc: cfg.gc },
 				refusal: _docRefusalError,
 				generations: new Map(),
-				committing: new Set(),
+				committing: new Map(),
 				admissions: new Map(),
-				refreshQueued: new Set(),
+				broadcast: _publishUpdate,
+				merge: _mergeAndFanOut,
+				announce: _announceCommit,
+				retire: _retireDoc,
+				releaseGeneration,
 				mergePending: new Set()
 			};
 			// The authority reads its hooks and knobs through `rec.current`,
@@ -1038,6 +1091,7 @@ export function _crdtRegister(kind, config) {
 			throw new LiveError('UNAVAILABLE', 'Reopen the document after erasure');
 		}
 		const alreadyHeld = !!heldAtStart;
+		heldAtStart?.resyncing?.delete(mountId);
 		const wireTopic = rec.prefix + name;
 		function assertCurrent() {
 			_assertClusterMount(cfg, ctx.platform, name);
@@ -1078,7 +1132,7 @@ export function _crdtRegister(kind, config) {
 			assertCurrent();
 			if (cfg.admissionStore) {
 				if (ctx.platform?.crdt) _ensureCrdtCluster(ctx.platform.crdt);
-				await serializeDoc(rec, name, signal => _refreshCanonical(rec, name, signal));
+				await refreshDoc(rec, name);
 				assertCurrent();
 			}
 			// Walk-visible membership for the reserved wire topic, same as smooth:
@@ -1231,59 +1285,15 @@ export function _crdtRegister(kind, config) {
 		// A mounted editor can write before its first sync after a reload.
 		_adoptConfig(rec, current);
 		const permissionVersion = access.permissionVersion;
+		let edit = null;
 		if (current.validate || current.admissionStore) {
 			if (mountId !== undefined && !mounts?.has(mountId)) return;
-			const active = () => rec.generations.get(name) === access.generation && rec.authority.has(name) && !ctx.abortSignal?.aborted && !_crdtClosedWs.has(ctx.ws) &&
-				_crdtDecls.get(declKey) === rec && _crdtCurrentConfigs.get(declKey) === current && rec.current === current &&
-				acc.get(name) === access && permissionVersion === access.permissionVersion && (!mounts || mounts.has(mountId));
-			if (!active()) return;
 			if (bytes.length > rec.maxUpdateBytes) {
 				_refuseDocUpdate(ctx, rec, name, mountId, _docRefusalError('UPDATE_TOO_LARGE', rec.maxUpdateBytes, bytes.length));
 			}
-			const input = bytes instanceof Uint8Array ? new Uint8Array(bytes) : bytes.slice();
-			try {
-				await serializeDoc(rec, name, async signal => {
-					if (!active()) return;
-					const observation = acc.observationVersion || 0;
-					const assertCurrent = () => {
-						if (signal.aborted || !active() || observation !== (acc.observationVersion || 0)) {
-							throw new LiveError('UNAVAILABLE', 'Document admission changed');
-						}
-						_assertCrdtLiteralTopic(declKey, name, ctx.tenantId);
-					};
-					if (current.guard) {
-						const permission = _crdtRuntime.normalizeCrdtAccess(await current.guard(ctx, ...roomArgs));
-						assertCurrent();
-						if (!permission.read || !permission.write) {
-							throw new LiveError('FORBIDDEN', 'Document write denied');
-						}
-					}
-					assertCurrent();
-					const coordinator = ctx.platform?.crdt;
-					if (coordinator && !current.admissionStore) throw new LiveError('UNAVAILABLE', 'Clustered document validation requires admissionStore');
-					const changed = await stageDocWrite(rec, current, name, input, ctx, signal, assertCurrent,
-						snapshot => _mergeAndFanOut(rec, name, snapshot, true));
-					if (!changed || signal.aborted) return;
-					if (current.admissionStore) {
-						// Only announce a confirmed commit. Readers consult the shared
-						// store, including on their next sync after a missed relay.
-						if (coordinator?.relayUpdate) {
-							try { coordinator.relayUpdate(rec.key, name, _clusterBytes(coordinator, Uint8Array.from(input))); }
-							catch (error) { reportDocFailure(current, error, name, 'store'); }
-						}
-						return;
-					}
-					assertCurrent();
-					const admitted = rec.authority.admitUpdate(name, input, { source: 'client' });
-					if (!admitted.ok) throw _docRefusalError(admitted.code, admitted.limit, admitted.actual);
-					if (admitted.applied) _publishUpdate(rec, name, admitted.bytes, ctx.ws);
-				});
-			} catch (error) {
-				if (!(error instanceof LiveError)) reportDocFailure(current, error, name, 'validate');
-				if (active()) _refuseDocUpdate(ctx, rec, name, mountId, error instanceof LiveError ? error :
-					new LiveError('INTERNAL', 'Document admission failed'));
-			}
-			return;
+			// Keep arrival order before a guard can yield. An edit that depends
+			// on this one waits behind it.
+			edit = _queueDocUpdate(ctx, rec, name, bytes, mountId, access);
 		}
 		/** @type {AbortSignal | undefined} */
 		let signal;
@@ -1311,16 +1321,33 @@ export function _crdtRegister(kind, config) {
 				}
 			} catch (error) {
 				if (_crdtCurrentConfigs.get(declKey) === current && acc.get(name) === access) access.permissionVersion++;
+				// Only a LiveError is the guard's answer. After any other failure the edit is still wanted.
+				if (edit) _dropDocEdit(ctx, rec, name, edit, error instanceof LiveError ? error : new LiveError('UNAVAILABLE', 'Document admission changed'), !(error instanceof LiveError));
 				throw error;
 			}
 			if (rec.generations.get(name) !== access.generation || signal?.aborted || _crdtClosedWs.has(ctx.ws) || _crdtDecls.get(declKey) !== rec || _crdtCurrentConfigs.get(declKey) !== current
-				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion || (mounts && !mounts.has(mountId))) return;
+				|| acc.get(name) !== access || access.permissionVersion !== permissionVersion || (mounts && !mounts.has(mountId))) {
+				if (edit) _dropDocEdit(ctx, rec, name, edit, new LiveError('UNAVAILABLE', 'Document admission changed'), true);
+				return;
+			}
 			if (!allowed) {
 				// A newer refusal invalidates older permission checks still waiting.
 				access.permissionVersion++;
-				return;
+				if (!edit) return;
+				const denied = new LiveError('FORBIDDEN', 'Document write denied');
+				_dropDocEdit(ctx, rec, name, edit, denied, false);
+				throw denied;
 			}
 			if ((acc.observationVersion || 0) === observationVersion) break;
+		}
+		if (edit) {
+			try { _assertCrdtLiteralTopic(declKey, name, ctx.tenantId); }
+			catch (error) {
+				_dropDocEdit(ctx, rec, name, edit, /** @type {LiveError} */ (error), false);
+				throw error;
+			}
+			decideDocEdit(rec, name, edit, true);
+			return edit.decision;
 		}
 		// Apply + fan-out is one synchronous unit from here (no awaits): an
 		// update arriving in the next task sees this one's applied state.
@@ -1349,6 +1376,18 @@ export function _crdtRegister(kind, config) {
 		}
 	});
 
+	// Admission refused a one-way update before it ran. The mount has to hear
+	// of it, or later edits build on one the server never saw. The topic
+	// factory has not run either, so the mount is found by its id.
+	docExport.__docUpdate[ON_CALL_REFUSED] = (ws, platform, args) => {
+		const rec = _crdtDecls.get(declKey);
+		const docs = rec && _crdtWsDocs.get(ws);
+		if (docs) for (const held of docs.values()) {
+			if (held.rec === rec && held.mounts.has(args[argCount + 1])) {
+				return _notifyDocRefusal(ws, platform, rec, held.name, args[argCount + 1], new LiveError('OVERLOADED', 'Too many concurrent calls'), true);
+			}
+		}
+	};
 	_docSyncArity.set(docExport.__docSync, argCount);
 	_docUpdateArity.set(docExport.__docUpdate, argCount);
 	docExport.__docClose = live.volatile(async (ctx, ...args) => {

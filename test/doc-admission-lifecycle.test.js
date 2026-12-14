@@ -23,6 +23,20 @@ function edit(key) {
 	return bytes;
 }
 
+/** The smallest correct store: one full snapshot and its revision. */
+function memoryStore() {
+	const store = {
+		state: null,
+		load: () => store.state && { revision: store.state.revision, updates: [store.state.bytes], complete: true },
+		commit(_name, { expected, revision, snapshot }) {
+			if ((store.state?.revision ?? null) !== expected) return false;
+			store.state = { revision, bytes: snapshot() };
+			return true;
+		}
+	};
+	return store;
+}
+
 async function read(board, ctx, id) {
 	const { diff } = await board.__docSync(ctx, [0], id);
 	const doc = new Y.Doc();
@@ -35,25 +49,15 @@ async function read(board, ctx, id) {
 it.each(['mount', 'socket'])('an erased writer cannot commit or release a new replica on %s close', async close => {
 	const former = client('former');
 	const next = client('next', former.platform);
-	let stored = null;
-	const board = live.doc({
-		topic, guard: () => true, validate: () => true,
-		admissionStore: {
-			load: () => stored,
-			compareAndSet(_name, expected, bytes) {
-				if (stored !== expected) return false;
-				stored = bytes;
-				return true;
-			}
-		}
-	});
+	const admissionStore = memoryStore();
+	const board = live.doc({ topic, guard: () => true, validate: () => true, admissionStore });
 	await read(board, former, 21);
 	await expect(erase()).resolves.toMatchObject({ ok: true, surfaces: { crdtDocs: 1 } });
 	await board.__docUpdate(former, edit('late'), 21);
-	expect(stored).toBeNull();
+	expect(admissionStore.state).toBeNull();
 	expect(await read(board, next, 22)).toEqual({});
 	await board.__docUpdate(former, edit('stale'), 21);
-	expect(stored).toBeNull();
+	expect(admissionStore.state).toBeNull();
 	await expect(read(board, former, 21)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
 	if (close === 'mount') await board.__docClose(former, 21);
 	else _drainCrdtOnClose(former.ws);
@@ -66,16 +70,16 @@ it('cannot report successful erasure while an already issued document commit is 
 	const ctx = client('former');
 	const issued = Promise.withResolvers();
 	const drain = Promise.withResolvers();
-	let stored = null;
+	const admissionStore = memoryStore();
 	const board = live.doc({
 		topic, guard: () => true,
 		admissionStore: {
-			load: () => stored,
-			async compareAndSet(_name, _expected, bytes) {
+			load: admissionStore.load,
+			async commit(name, change) {
+				const whole = change.snapshot();
 				issued.resolve();
 				await drain.promise; // Storage can complete an issued command despite cancellation.
-				stored = bytes;
-				return true;
+				return admissionStore.commit(name, { ...change, snapshot: () => whole });
 			}
 		}
 	});
@@ -84,31 +88,28 @@ it('cannot report successful erasure while an already issued document commit is 
 	await issued.promise;
 	try {
 		await expect(erase()).rejects.toMatchObject({ code: 'FORGET_INCOMPLETE' });
-		expect(stored).toBeNull();
+		expect(admissionStore.state).toBeNull();
 	} finally { drain.resolve(); }
 	await expect(write).resolves.toMatchObject({ code: 'UNAVAILABLE' });
 	await nextTurn();
-	expect(stored).toBeInstanceOf(Uint8Array);
-	stored = null; // The application removes the durable snapshot after draining.
+	expect(admissionStore.state).not.toBeNull();
+	admissionStore.state = null; // The application removes the durable snapshot after draining.
 	await expect(erase()).resolves.toMatchObject({ ok: true, surfaces: { crdtDocs: 1 } });
 	expect(await read(board, client('next', ctx.platform), 22)).toEqual({});
 });
 
 it.each(['limits', 'validate', 'store'])('keeps unsaved state and accepts the first edit after a %s reload', async mode => {
 	const ctx = client('writer');
-	let bytes = null;
-	const load = () => bytes;
+	const shared = memoryStore();
 	const calls = [];
 	function declare(revision) {
 		return live.doc({
 			topic, guard: () => true,
 			maxDocumentBytes: mode === 'limits' ? 1000 * revision : 2000,
 			...(mode === 'validate' && { validate() { calls.push(revision); return true; } }),
-			...(mode === 'store' && { admissionStore: { load, compareAndSet(_name, before, next) {
+			...(mode === 'store' && { admissionStore: { load: shared.load, commit(...args) {
 				calls.push(revision);
-				if (before !== bytes) return false;
-				bytes = next;
-				return true;
+				return shared.commit(...args);
 			} } })
 		});
 	}
@@ -124,16 +125,40 @@ it.each(['limits', 'validate', 'store'])('keeps unsaved state and accepts the fi
 
 it('follows a validator that hot reload removes and restores on a held mount', async () => {
 	const ctx = client('writer');
-	const board = live.doc({ topic, guard: () => true, validate: () => false });
+	const seen = [];
+	const board = live.doc({ topic, guard: () => true, validate(_ctx, doc) {
+		seen.push(Object.keys(doc.getMap('root').toJSON()).sort());
+		return !doc.getMap('root').has('refused');
+	} });
 	await read(board, ctx, 21);
+	await board.__docUpdate(ctx, edit('checked'), 21);
 	const original = _prepareHmr();
 	try {
 		const replaced = live.doc({ topic, guard: () => true });
 		await replaced.__docUpdate(ctx, edit('changed'), 21);
-		expect(await read(replaced, ctx, 21)).toEqual({ changed: true });
+		expect(await read(replaced, ctx, 21)).toEqual({ checked: true, changed: true });
 	} finally { _restoreHmr(original); }
 	await expect(board.__docUpdate(ctx, edit('refused'), 21)).rejects.toMatchObject({ code: 'VALIDATION' });
-	expect(await read(board, ctx, 21)).toEqual({ changed: true });
+	expect(await read(board, ctx, 21)).toEqual({ checked: true, changed: true });
+	// The edit that passed no validator is in the document the next one sees.
+	expect(seen).toEqual([['checked'], ['changed', 'checked', 'refused']]);
+});
+
+it('stores what was edited while a reload had removed the shared store', async () => {
+	const ctx = client('writer');
+	const admissionStore = memoryStore();
+	const board = live.doc({ topic, guard: () => true, admissionStore });
+	await read(board, ctx, 21);
+	await board.__docUpdate(ctx, edit('stored'), 21);
+	const original = _prepareHmr();
+	const replaced = live.doc({ topic, guard: () => true });
+	await replaced.__docUpdate(ctx, edit('local'), 21);
+	_restoreHmr(original);
+	await board.__docUpdate(ctx, edit('after'), 21);
+	const doc = new Y.Doc();
+	Y.applyUpdate(doc, admissionStore.state.bytes);
+	expect(doc.getMap('root').toJSON()).toEqual({ stored: true, local: true, after: true });
+	doc.destroy();
 });
 
 it('keeps an authorized write in flight when another writable mount joins the same socket', async () => {

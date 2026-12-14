@@ -4965,18 +4965,68 @@ export type CrdtCluster =
 	| (CrdtClusterTransport<Uint8Array> & { readonly binaryBytes: true })
 	| (CrdtClusterTransport<CrdtClusterBytes> & { readonly binaryBytes: boolean });
 
-/** Linearizable full-state storage. All workers must use the same store and policy. */
-export interface DocAdmissionStore {
-	load(topic: string, info: { signal: AbortSignal }): Uint8Array | null | Promise<Uint8Array | null>;
-	/** Atomically replace only matching bytes (null means absent). False signals a conflict. */
-	compareAndSet(topic: string, expected: Uint8Array | null, next: Uint8Array, info: { signal: AbortSignal }): boolean | Promise<boolean>;
+/** A stored document, or what was stored after a known revision. */
+export interface DocStoreState {
+	/** The revision of the last commit, exactly as it was passed to `commit`. */
+	revision: string;
+	/** Yjs updates in commit order. Treat them as read-only. */
+	updates: Uint8Array[];
+	/** True when `updates` hold the whole document, false when they only follow `since`. */
+	complete: boolean;
 }
 
-/** A durable Redis namespace dedicated to these documents. Keys have no TTL. */
-export function createRedisDocAdmissionStore(redis: {
-	get(key: string): Promise<string | null>;
+/** One change to a stored document. */
+export interface DocStoreChange {
+	/** The revision the stored document must still have. Null when it must not exist. */
+	expected: string | null;
+	/** The revision to store together with the change. An opaque string. */
+	revision: string;
+	/** What the change adds to the stored document, as a Yjs update. */
+	update: Uint8Array;
+	/** The whole document after the change. Takes time in proportion to its size. Call it before `commit` settles. */
+	snapshot(): Uint8Array;
+}
+
+/**
+ * Storage with one atomic commit per change. A store keeps either the updates
+ * in order or the latest snapshot. All workers must use the same store and
+ * the same document policy, and reads and commits must be linearizable.
+ */
+export interface DocAdmissionStore {
+	/**
+	 * Read a document, or null when it does not exist. `since` is the revision
+	 * this worker already has. Return the updates after it when the store still
+	 * has them, and the whole document otherwise.
+	 */
+	load(topic: string, info: { since: string | null; signal: AbortSignal }): DocStoreState | null | Promise<DocStoreState | null>;
+	/**
+	 * Store a change if the stored revision still equals `expected`. Return
+	 * true once it is stored and false when another commit was first. Throw when
+	 * the outcome is unknown.
+	 */
+	commit(topic: string, change: DocStoreChange, info: { signal: AbortSignal }): boolean | Promise<boolean>;
+}
+
+/** The commands the Redis document store sends. An ioredis client has them. */
+export interface DocRedisClient {
 	eval(script: string, keyCount: number, ...args: string[]): Promise<unknown>;
-}, options: { namespace: string }): DocAdmissionStore & { key(topic: string): string };
+	/** Used when present, so that a commit does not resend its script. */
+	evalsha?(sha: string, keyCount: number, ...args: string[]): Promise<unknown>;
+}
+
+/**
+ * Document storage in Redis, one hash per document. Keys have no TTL. Pass an
+ * ioredis client or the object `createRedisClient` from the extensions
+ * package returns, whose key prefix then applies.
+ */
+export function createRedisDocAdmissionStore(redis: DocRedisClient | { readonly redis: DocRedisClient; key(name: string): string }, options: { namespace: string }): {
+	load(topic: string, info?: { since?: string | null; signal?: AbortSignal }): Promise<DocStoreState | null>;
+	commit(topic: string, change: DocStoreChange, info?: { signal?: AbortSignal }): Promise<boolean>;
+	/** The Redis key of a tenant-qualified topic. Deleting it deletes the document. */
+	key(topic: string): string;
+	/** Store an existing full snapshot as a new document. Returns false, and changes nothing, when the document exists. */
+	seed(topic: string, snapshot: Uint8Array): Promise<boolean>;
+};
 
 /**
  * Configuration for `live.doc()` / `live.map()` / `live.array()`.
@@ -4994,7 +5044,9 @@ export interface DocConfig {
 	 * Enforced per worker. Use admissionStore for an atomic cluster-wide decision. */
 	maxDocumentBytes?: number;
 	/** Decide synchronously on an isolated candidate before commit. Return false or throw a LiveError to refuse.
-	 * Ordinary persistence loads use null context. Shared snapshots are already approved. A conflict can re-run validation. */
+	 * Edits of one mount that wait together are checked once, as one change. A refused change can be checked again in parts
+	 * to keep the valid edits before it, and a commit conflict repeats the check. Read the candidate, never change it.
+	 * Ordinary persistence loads use null context. Content read from an admissionStore is already approved. */
 	validate?: (ctx: LiveContext | null, candidate: import('yjs').Doc, info: { topic: string; source: 'client' | 'load' }) => boolean | void;
 	/** Atomic persistence instead of persist. Required with platform.crdt for validation. */
 	admissionStore?: DocAdmissionStore;

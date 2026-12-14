@@ -1,0 +1,325 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import * as Y from 'yjs';
+import { live, LiveError, _prepareHmr, _resetCrdt } from '../src/server.js';
+import { _drainCrdtOnClose } from '../src/server/crdt.js';
+import { mockWs } from './helpers/mock-ws.js';
+import { mockPlatform } from './helpers/mock-platform.js';
+
+const topic = 'board';
+afterEach(() => { _resetCrdt(); _prepareHmr(); });
+
+/** A store that keeps every commit and can hold or fail the next ones. */
+function logStore() {
+	const store = {
+		log: [], loads: [], sizes: [], gate: null, fail: null,
+		async load(_topic, { since }) {
+			store.loads.push(since);
+			if (!store.log.length) return null;
+			const at = store.log.findIndex(entry => entry.revision === since);
+			return { revision: store.log.at(-1).revision, updates: store.log.slice(at + 1).map(entry => entry.update), complete: at === -1 };
+		},
+		async commit(_topic, { expected, revision, update }) {
+			if (store.gate) await store.gate;
+			if (store.fail) throw store.fail;
+			if ((store.log.at(-1)?.revision ?? null) !== expected) return false;
+			store.log.push({ revision, update });
+			store.sizes.push(update.length);
+			return true;
+		},
+		content: () => content(store.log.map(entry => entry.update))
+	};
+	return store;
+}
+
+function content(updates) {
+	const doc = new Y.Doc();
+	for (const bytes of updates) Y.applyUpdate(doc, Uint8Array.from(bytes));
+	const value = doc.getMap('root').toJSON();
+	doc.destroy();
+	return value;
+}
+
+/** One mounted editor whose edits depend on each other, as in a browser. */
+async function editor(board, platform, id) {
+	const ctx = { platform, ws: mockWs({ id: 'user' + id }), user: { id: 'user' + id }, abortSignal: new AbortController().signal };
+	const doc = new Y.Doc();
+	const self = {
+		ctx, doc,
+		async sync() {
+			const reply = await board.__docSync(ctx, Array.from(Y.encodeStateVector(doc)), id);
+			if (reply.diff.length) Y.applyUpdate(doc, Uint8Array.from(reply.diff), 'server');
+			return { ...reply, missing: Y.encodeStateAsUpdate(doc, Uint8Array.from(reply.sv)) };
+		},
+		edit(key, value = true) {
+			let bytes;
+			const keep = update => { bytes = update; };
+			doc.on('update', keep);
+			doc.getMap('root').set(key, value);
+			doc.off('update', keep);
+			return bytes;
+		},
+		send: bytes => board.__docUpdate(ctx, bytes, id),
+		set: (key, value) => self.send(self.edit(key, value)),
+		notices: () => platform.sent.filter(frame => frame.ws === ctx.ws && frame.topic === '__realtime')
+	};
+	await self.sync();
+	return self;
+}
+
+const outcome = promise => promise.then(() => 'stored', error => error.code);
+
+/** Hold the first commit, so that everything sent meanwhile waits together. */
+function hold(store) {
+	const gate = Promise.withResolvers();
+	store.gate = gate.promise;
+	return () => { store.gate = null; gate.resolve(); };
+}
+
+it('keeps the valid edits before the one that fails among edits that wait together', async () => {
+	const admissionStore = logStore();
+	const validate = vi.fn((_ctx, doc) => !doc.getMap('root').has('bad'));
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, admissionStore, validate });
+	const a = await editor(board, platform, 1);
+	const b = await editor(board, platform, 2);
+	const release = hold(admissionStore);
+	const first = a.set('first');
+	await expect.poll(() => validate.mock.calls.length).toBe(1);
+	const results = [];
+	for (let i = 0; i < 40; i++) results.push(outcome(a.set(i === 25 ? 'bad' : 'a' + i)), outcome(b.set('b' + i)));
+	release();
+	await first;
+	const settled = await Promise.all(results);
+	const ofA = settled.filter((_, i) => i % 2 === 0), ofB = settled.filter((_, i) => i % 2 === 1);
+	expect(ofA.slice(0, 25)).toEqual(Array(25).fill('stored'));
+	expect(ofA[25]).toBe('VALIDATION');
+	// The rest builds on the refused edit.
+	expect(new Set(ofA.slice(26))).toEqual(new Set(['UNAVAILABLE']));
+	expect(ofB).toEqual(Array(40).fill('stored'));
+	const expected = Object.fromEntries([['first', true], ...Array.from({ length: 25 }, (_, i) => ['a' + i, true]), ...Array.from({ length: 40 }, (_, i) => ['b' + i, true])]);
+	expect(admissionStore.content()).toEqual(expected);
+	await b.sync();
+	expect(b.doc.getMap('root').toJSON()).toEqual(expected);
+	// Eighty edits in two commits, found with a search and not one by one.
+	expect(admissionStore.log).toHaveLength(2);
+	expect(validate.mock.calls.length).toBeLessThan(15);
+	expect(a.notices().map(frame => [frame.event, frame.data.code])).toEqual([['document-refusal', 'VALIDATION'], ['document-resync', 'UNAVAILABLE']]);
+	expect(b.notices()).toEqual([]);
+});
+
+it('stores the accepted edits of a batch whose last editor is refused', async () => {
+	const admissionStore = logStore();
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, admissionStore, validate: (_ctx, doc) => !doc.getMap('root').has('bad') });
+	const a = await editor(board, platform, 1);
+	const b = await editor(board, platform, 2);
+	const release = hold(admissionStore);
+	const first = a.set('first');
+	await Promise.resolve();
+	const results = [outcome(a.set('second')), outcome(b.set('bad'))];
+	release();
+	await first;
+	expect(await Promise.all(results)).toEqual(['stored', 'VALIDATION']);
+	await a.sync();
+	expect(a.doc.getMap('root').toJSON()).toEqual({ first: true, second: true });
+	expect(admissionStore.content()).toEqual({ first: true, second: true });
+});
+
+it('adds what another worker stored to a waiting batch without building its copies again', async () => {
+	const admissionStore = logStore();
+	const validate = vi.fn(() => true);
+	const a = await editor(live.doc({ topic, guard: () => true, admissionStore, validate }), mockPlatform(), 1);
+	await a.set('first');
+	const peer = new Y.Doc();
+	const commit = admissionStore.commit;
+	let conflicts = 0;
+	admissionStore.commit = async (name, change) => {
+		if (conflicts < 3) {
+			// Another worker is first three times in a row.
+			let update;
+			peer.once('update', bytes => { update = bytes; });
+			peer.getMap('root').set('peer' + ++conflicts, true);
+			admissionStore.log.push({ revision: admissionStore.log.at(-1).revision + '+' + conflicts, update });
+		}
+		return commit(name, change);
+	};
+	const candidates = new Set();
+	validate.mockImplementation((_ctx, doc) => { candidates.add(doc); });
+	await a.set('second');
+	expect(conflicts).toBe(3);
+	expect(admissionStore.content()).toEqual({ first: true, second: true, peer1: true, peer2: true, peer3: true });
+	expect(Object.keys(validate.mock.calls.at(-1)[1].getMap('root').toJSON())).toHaveLength(5);
+	expect(candidates.size).toBe(1);
+	// Each conflict read only what was new.
+	expect(admissionStore.loads.slice(-3).every(since => since !== null)).toBe(true);
+	await a.sync();
+	expect(a.doc.getMap('root').size).toBe(5);
+});
+
+it('asks for another sync when an earlier edit is missing and accepts what the client then uploads', async () => {
+	const admissionStore = logStore();
+	const a = await editor(live.doc({ topic, guard: () => true, admissionStore }), mockPlatform(), 1);
+	await a.set('first');
+	a.edit('lost');
+	expect(await outcome(a.set('second'))).toBe('UNAVAILABLE');
+	expect(await outcome(a.set('third'))).toBe('UNAVAILABLE');
+	expect(admissionStore.content()).toEqual({ first: true });
+	// One notice is enough until the client has synced.
+	expect(a.notices()).toMatchObject([{ event: 'document-resync', data: { topic, mountId: 1, code: 'UNAVAILABLE' } }]);
+	await a.send((await a.sync()).missing);
+	expect(admissionStore.content()).toEqual({ first: true, lost: true, second: true, third: true });
+	a.edit('lost again');
+	expect(await outcome(a.set('fourth'))).toBe('UNAVAILABLE');
+	expect(a.notices()).toHaveLength(2);
+});
+
+it('keeps an edit and asks again while the store fails, and reports the failure once per attempt', async () => {
+	const admissionStore = logStore();
+	const onError = vi.fn();
+	const a = await editor(live.doc({ topic, guard: () => true, admissionStore, onError }), mockPlatform(), 1);
+	admissionStore.fail = new Error('Storage offline');
+	expect(await outcome(a.set('kept'))).toBe('UNAVAILABLE');
+	expect(onError.mock.calls).toEqual([[admissionStore.fail, { topic, op: 'store' }]]);
+	expect(a.notices().map(frame => frame.event)).toEqual(['document-resync']);
+	admissionStore.fail = null;
+	const reply = await a.sync();
+	expect(content([reply.diff])).toEqual({});
+	await a.send(reply.missing);
+	expect(admissionStore.content()).toEqual({ kept: true });
+});
+
+it('bounds waiting edits by their size and asks for a sync past the bound', async () => {
+	const admissionStore = logStore();
+	const a = await editor(live.doc({ topic, guard: () => true, admissionStore, maxDocumentBytes: 8 << 20 }), mockPlatform(), 1);
+	const release = hold(admissionStore);
+	const first = a.set('first');
+	await Promise.resolve();
+	const results = Array.from({ length: 12 }, (_, i) => outcome(a.set('k' + i, 'x'.repeat(250000))));
+	expect(await results.at(-1)).toBe('OVERLOADED');
+	release();
+	await first;
+	const settled = await Promise.all(results);
+	expect(settled).toEqual([...Array(8).fill('stored'), ...Array(4).fill('OVERLOADED')]);
+	expect(a.notices().map(frame => frame.event)).toEqual(['document-resync']);
+});
+
+it('reads the store once for many mounts that open together', async () => {
+	const admissionStore = logStore();
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, admissionStore });
+	await Promise.all(Array.from({ length: 200 }, (_, i) => editor(board, platform, i + 1)));
+	expect(admissionStore.loads.length).toBeLessThan(5);
+});
+
+it('decides other editors while the guard of one is still waiting, and keeps that editor in order', async () => {
+	const admissionStore = logStore();
+	const platform = mockPlatform();
+	const slow = Promise.withResolvers();
+	let wait = false;
+	const board = live.doc({ topic, admissionStore, guard: ctx => wait && ctx.user.id === 'user1' ? slow.promise : true });
+	const a = await editor(board, platform, 1);
+	const b = await editor(board, platform, 2);
+	wait = true;
+	const held = a.set('a1');
+	wait = false;
+	const after = a.set('a2');
+	await b.set('b');
+	expect(admissionStore.content()).toEqual({ b: true });
+	slow.resolve(true);
+	await Promise.all([held, after]);
+	expect(admissionStore.content()).toEqual({ b: true, a1: true, a2: true });
+});
+
+it('stores edits that still wait when the last mount leaves', async () => {
+	const admissionStore = logStore();
+	const a = await editor(live.doc({ topic, guard: () => true, admissionStore }), mockPlatform(), 1);
+	const release = hold(admissionStore);
+	const first = a.set('first');
+	const second = a.set('second');
+	_drainCrdtOnClose(a.ctx.ws);
+	release();
+	await Promise.all([first, second]);
+	expect(admissionStore.content()).toEqual({ first: true, second: true });
+});
+
+it('sends only what an edit adds, and the whole document after the store lost commits', async () => {
+	const admissionStore = logStore();
+	const platform = mockPlatform();
+	const a = await editor(live.doc({ topic, guard: () => true, admissionStore }), platform, 1);
+	await a.set('large', 'x'.repeat(20000));
+	await a.set('small', 1);
+	expect(admissionStore.sizes[0]).toBeGreaterThan(20000);
+	expect(admissionStore.sizes[1]).toBeLessThan(100);
+	// A failover can drop the commits it had not replicated yet.
+	admissionStore.log.pop();
+	await a.set('later', 2);
+	expect(admissionStore.content()).toMatchObject({ small: 1, later: 2 });
+	await a.set('last', 3);
+	expect(admissionStore.sizes.at(-1)).toBeLessThan(100);
+});
+
+it('counts superseded values toward no limit', async () => {
+	const admissionStore = logStore();
+	const a = await editor(live.doc({ topic, guard: () => true, admissionStore, maxDocumentBytes: 400 }), mockPlatform(), 1);
+	const release = hold(admissionStore);
+	const results = [outcome(a.set('value', 0))];
+	for (let i = 1; i <= 60; i++) results.push(outcome(a.set('value', i + 'x'.repeat(40))));
+	release();
+	expect(new Set(await Promise.all(results))).toEqual(new Set(['stored']));
+	expect(Math.max(...admissionStore.sizes)).toBeLessThanOrEqual(400);
+	expect(admissionStore.content()).toEqual({ value: '60' + 'x'.repeat(40) });
+});
+
+it.each(['deleted', 'created again'])('never writes a document back after it was %s in the store', async how => {
+	const admissionStore = logStore();
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, admissionStore });
+	const a = await editor(board, platform, 1);
+	await a.set('private');
+	const other = logStore();
+	if (how === 'created again') {
+		const doc = new Y.Doc();
+		doc.getMap('root').set('fresh', true);
+		other.log.push({ revision: 'other.1', update: Y.encodeStateAsUpdate(doc) });
+	}
+	admissionStore.log = other.log;
+	const expected = how === 'deleted' ? {} : { fresh: true };
+	expect(await outcome(a.set('late'))).toBe('UNAVAILABLE');
+	expect(admissionStore.content()).toEqual(expected);
+	await expect(a.sync()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+	const b = await editor(board, platform, 2);
+	expect(b.doc.getMap('root').toJSON()).toEqual(expected);
+	await b.set('next');
+	expect(admissionStore.content()).toEqual({ ...expected, next: true });
+});
+
+it('refuses a denied writer without holding back the edits before it', async () => {
+	const admissionStore = logStore();
+	let allowed = true;
+	const board = live.doc({ topic, admissionStore, guard: () => ({ read: true, write: allowed }) });
+	const a = await editor(board, mockPlatform(), 1);
+	const kept = a.set('kept');
+	allowed = false;
+	await expect(a.set('denied')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+	await kept;
+	expect(admissionStore.content()).toEqual({ kept: true });
+	expect(a.notices().map(frame => [frame.event, frame.data.code])).toEqual([['document-refusal', 'FORBIDDEN']]);
+});
+
+it('passes an application refusal through and reports an unexpected validator failure', async () => {
+	const onError = vi.fn();
+	const failure = new TypeError('Private detail');
+	const board = live.doc({ topic, guard: () => true, onError, validate(_ctx, doc) {
+		if (doc.getMap('root').has('locked')) throw new LiveError('CARD_LOCKED', 'Card is locked');
+		if (doc.getMap('root').has('broken')) throw failure;
+	} });
+	const a = await editor(board, mockPlatform(), 1);
+	await expect(a.set('locked')).rejects.toMatchObject({ code: 'CARD_LOCKED', message: 'Card is locked' });
+	const b = await editor(board, a.ctx.platform, 2);
+	await expect(b.set('broken')).rejects.toMatchObject({ code: 'INTERNAL', message: 'Document admission failed' });
+	expect(onError.mock.calls).toEqual([[failure, { topic, op: 'validate' }]]);
+	const c = await editor(board, a.ctx.platform, 3);
+	await c.set('fine');
+	await c.sync();
+	expect(c.doc.getMap('root').toJSON()).toEqual({ fine: true });
+});

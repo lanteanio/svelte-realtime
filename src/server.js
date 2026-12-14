@@ -123,7 +123,7 @@ export { configureAlarm, _resetAlarms };
 import { normalizeProtocolPolicy } from './server/protocol-policy.js';
 import { configureForget, _resetForget, installForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, _stopForgetTimers, _restartForgetTimers } from './server/forget.js';
 export { startForgetCluster } from './server/forget.js';
-export { createRedisDocAdmissionStore } from './server/doc-admission.js';
+export { createRedisDocAdmissionStore } from './server/doc-store-redis.js';
 export { createRedisForgetClusterStore } from './server/forget-cluster-redis.js';
 import { createForgetJobStore } from './server/forget-jobs.js';
 export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, createForgetJobStore };
@@ -5295,7 +5295,7 @@ installCrdt({ callTopicFn: _callTopicFn });
  * `onError?` (persist I/O failure observer), `topicArgs?` (explicit room-arg
  * count when the topic function's arity cannot express it).
  *
- * @param {{ topic: string | Function, guard?: Function, validate?: Function, admissionStore?: { load: Function, compareAndSet: Function }, maxUpdateBytes?: number, maxDocumentBytes?: number, persist?: { load?: Function, store?: Function }, debounceWait?: number, debounceMaxWait?: number, snapshotEvery?: number, persistOnEmpty?: boolean, gc?: boolean, onError?: Function, topicArgs?: number }} config
+ * @param {{ topic: string | Function, guard?: Function, validate?: Function, admissionStore?: { load: Function, commit: Function }, maxUpdateBytes?: number, maxDocumentBytes?: number, persist?: { load?: Function, store?: Function }, debounceWait?: number, debounceMaxWait?: number, snapshotEvery?: number, persistOnEmpty?: boolean, gc?: boolean, onError?: Function, topicArgs?: number }} config
  */
 live.doc = function doc(config) {
 	return _crdtRegister('doc', config);
@@ -5305,7 +5305,7 @@ live.doc = function doc(config) {
  * Declare a conflict-free shared map: `live.doc` sugar whose component-side
  * store IS the keyed container (`live.map(t)` is `live.doc(t)`'s `'root'`
  * map). Same options as {@link live.doc}.
- * @param {{ topic: string | Function, guard?: Function, validate?: Function, admissionStore?: { load: Function, compareAndSet: Function }, maxUpdateBytes?: number, maxDocumentBytes?: number, persist?: { load?: Function, store?: Function }, debounceWait?: number, debounceMaxWait?: number, snapshotEvery?: number, persistOnEmpty?: boolean, gc?: boolean, onError?: Function, topicArgs?: number }} config
+ * @param {{ topic: string | Function, guard?: Function, validate?: Function, admissionStore?: { load: Function, commit: Function }, maxUpdateBytes?: number, maxDocumentBytes?: number, persist?: { load?: Function, store?: Function }, debounceWait?: number, debounceMaxWait?: number, snapshotEvery?: number, persistOnEmpty?: boolean, gc?: boolean, onError?: Function, topicArgs?: number }} config
  */
 live.map = function map(config) {
 	return _crdtRegister('map', config);
@@ -5315,7 +5315,7 @@ live.map = function map(config) {
  * Declare a conflict-free shared list: `live.doc` sugar whose component-side
  * store IS the ordered container (`live.array(t)` is `live.doc(t)`'s `'root'`
  * array). Same options as {@link live.doc}.
- * @param {{ topic: string | Function, guard?: Function, validate?: Function, admissionStore?: { load: Function, compareAndSet: Function }, maxUpdateBytes?: number, maxDocumentBytes?: number, persist?: { load?: Function, store?: Function }, debounceWait?: number, debounceMaxWait?: number, snapshotEvery?: number, persistOnEmpty?: boolean, gc?: boolean, onError?: Function, topicArgs?: number }} config
+ * @param {{ topic: string | Function, guard?: Function, validate?: Function, admissionStore?: { load: Function, commit: Function }, maxUpdateBytes?: number, maxDocumentBytes?: number, persist?: { load?: Function, store?: Function }, debounceWait?: number, debounceMaxWait?: number, snapshotEvery?: number, persistOnEmpty?: boolean, gc?: boolean, onError?: Function, topicArgs?: number }} config
  */
 live.array = function array(config) {
 	return _crdtRegister('array', config);

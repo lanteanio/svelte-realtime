@@ -27,8 +27,8 @@ import { decodeUpdate, equalDeleteSets } from 'yjs';
 import { SvelteMap } from 'svelte/reactivity';
 import { on } from 'svelte-adapter-uws/client';
 import { _setCrdtDegraded } from './client/health.js';
-import { microtask } from './client-runtime.js';
-import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC } from './shared/doc-refusal.js';
+import { microtask, setTimer, clearTimer, randomFloat } from './client-runtime.js';
+import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, DOC_REFUSAL_TOPIC, DOC_RESYNC_EVENT } from './shared/doc-refusal.js';
 
 /** @typedef {{ maxUpdateBytes?: number, maxFrameBytes?: number, diff?: number[] }} DocSendLimits */
 /** @typedef {{ code: string, message: string, params?: { limit?: number, actual?: number } }} DocRefusal */
@@ -36,6 +36,11 @@ import { DEFAULT_DOC_FRAME_BYTES, DEFAULT_DOC_UPDATE_BYTES, DOC_REFUSAL_EVENT, D
 /** @typedef {(path: string, roomArgs: any[], bytes: number[], mountId: number, send: (...args: any[]) => void) => void} SendDocUpdate */
 /** @typedef {(length: number) => boolean} CanSendBinaryUpdate */
 const frameEncoder = new TextEncoder();
+/** Wait before syncing again for an edit the server asked for, doubled up to the maximum while it keeps asking. */
+const RESYNC_MIN_MS = 50;
+const RESYNC_MAX_MS = 2000;
+/** The server has what it asked for when it stays quiet this long after a sync. */
+const RESYNC_QUIET_MS = 1000;
 
 /**
  * Check the same JSON envelope that the adapter sends. The header includes
@@ -125,6 +130,13 @@ class SharedDoc {
 	/** @type {Array<() => void>} */
 	#unsubs = [];
 	#healthFlagged = false;
+	#syncFailing = false;
+	/** The server lacks an edit it would accept, so this view is ahead of it. */
+	#ahead = false;
+	/** @type {any} */
+	#resyncTimer = null;
+	#resyncWaiting = false;
+	#resyncDelay = RESYNC_MIN_MS;
 	#destroyed = false;
 	/** @type {(bindMount: BindDocMount, sendUpdate: SendDocUpdate, canSendBinaryUpdate: CanSendBinaryUpdate) => any} */
 	#makeChannel;
@@ -187,12 +199,47 @@ class SharedDoc {
 			if (this.#destroyed || generation !== this.#generation) return;
 			this.synced = synced;
 			this.access = access;
-			this.degraded = degraded;
-			if (degraded !== this.#healthFlagged) {
-				this.#healthFlagged = degraded;
-				_setCrdtDegraded(degraded);
-			}
+			this.#syncFailing = degraded;
+			this.#showDegraded();
 		});
+	}
+
+	#showDegraded() {
+		const degraded = this.#syncFailing || this.#ahead;
+		this.degraded = degraded;
+		if (degraded === this.#healthFlagged) return;
+		this.#healthFlagged = degraded;
+		_setCrdtDegraded(degraded);
+	}
+
+	/**
+	 * The server could not decide an edit, or missed one before it. Nothing was
+	 * refused: sync, which uploads exactly what the server lacks. The replica
+	 * and its edits stay as they are.
+	 */
+	#resyncSoon() {
+		this.#ahead = true;
+		this.#showDegraded();
+		if (this.#resyncWaiting) return;
+		if (this.#resyncTimer !== null) clearTimer(this.#resyncTimer);
+		this.#resyncWaiting = true;
+		const delay = this.#resyncDelay;
+		this.#resyncDelay = Math.min(RESYNC_MAX_MS, delay * 2);
+		// Spread out, because one busy moment asks every editor at once.
+		this.#resyncTimer = setTimer(() => {
+			this.#resyncWaiting = false;
+			this.#resyncTimer = setTimer(() => this.#stopResync(), RESYNC_QUIET_MS);
+			this.channel.resync();
+		}, delay * (0.5 + randomFloat()));
+	}
+
+	#stopResync() {
+		if (this.#resyncTimer !== null) clearTimer(this.#resyncTimer);
+		this.#resyncTimer = null;
+		this.#resyncWaiting = false;
+		this.#resyncDelay = RESYNC_MIN_MS;
+		this.#ahead = false;
+		this.#showDegraded();
 	}
 
 	#listenForRefusal() {
@@ -200,9 +247,10 @@ class SharedDoc {
 		let initial = true;
 		this.#offRefusal = on(DOC_REFUSAL_TOPIC).subscribe(event => {
 			const refusal = event?.data;
-			if (initial || this.#destroyed || this.#resetQueued || event?.event !== DOC_REFUSAL_EVENT ||
+			if (initial || this.#destroyed || this.#resetQueued || (event?.event !== DOC_REFUSAL_EVENT && event?.event !== DOC_RESYNC_EVENT) ||
 				!this.#mount || refusal?.topic !== this.#mount.topic || refusal.mountId !== this.#mount.id ||
 				typeof refusal.code !== 'string' || !refusal.code || typeof refusal.message !== 'string') return;
+			if (event.event === DOC_RESYNC_EVENT) return this.#resyncSoon();
 			this.#queueRefusal(refusal, this.#generation);
 		});
 		initial = false;
@@ -228,6 +276,7 @@ class SharedDoc {
 	}
 
 	#resetReplica() {
+		this.#stopResync();
 		this.#generation++;
 		this.#mount = null;
 		for (const entry of this.#containers.values()) entry.off();
@@ -324,6 +373,7 @@ class SharedDoc {
 	destroy() {
 		if (this.#destroyed) return;
 		this.#destroyed = true;
+		if (this.#resyncTimer !== null) clearTimer(this.#resyncTimer);
 		this.#releaseRetiring();
 		this.#offRefusal?.();
 		this.#offRefusal = null;
@@ -383,7 +433,7 @@ export class DocView {
 		return this._shared.synced;
 	}
 
-	/** True while the sync exchange is failing and recovery is pending. */
+	/** True while the sync exchange is failing or the server still lacks an edit, and recovery is pending. */
 	get degraded() {
 		return this._shared.degraded;
 	}

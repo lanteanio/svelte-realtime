@@ -30,29 +30,35 @@ function decode(...updates) {
 
 // Hold the first writer until the second has also computed its candidate
 // against the same snapshot. Nothing after the barrier awaits before commit.
+// Each commit keeps the whole document it produced, read through the change.
 function sharedStore({ race = false, initial = null } = {}) {
 	const barrier = Promise.withResolvers();
-	let bytes = initial;
+	const log = initial ? [{ revision: 'seed.0', update: initial }] : [];
 	let attempts = 0;
 	const store = {
 		conflicts: 0,
+		loads: [],
 		commits: [],
-		async load(name, { signal }) {
+		async load(name, { since, signal }) {
 			expect(name).toBe(topic);
 			signal.throwIfAborted();
-			return bytes?.slice() ?? null;
+			store.loads.push(since);
+			if (!log.length) return null;
+			const from = log.findIndex(entry => entry.revision === since);
+			return { revision: log.at(-1).revision, complete: from === -1, updates: log.slice(from + 1).map(entry => entry.update.slice()) };
 		},
-		async compareAndSet(name, expected, next, { signal }) {
+		async commit(name, { expected, revision, update, snapshot }, { signal }) {
 			expect(name).toBe(topic);
+			const whole = snapshot();
 			if (race && ++attempts === 1) await barrier.promise;
 			else barrier.resolve();
 			signal.throwIfAborted();
-			if (bytes === null ? expected !== null : expected === null || Buffer.compare(expected, bytes) !== 0) {
+			if ((log.at(-1)?.revision ?? null) !== expected) {
 				store.conflicts++;
 				return false;
 			}
-			bytes = next.slice();
-			store.commits.push(bytes);
+			log.push({ revision, update: update.slice() });
+			store.commits.push(whole);
 			return true;
 		}
 	};
@@ -138,7 +144,10 @@ it.each(['DOCUMENT_TOO_LARGE', 'VALIDATION'])('rechecks competing writes after a
 	expect(await a.read()).toEqual(canonical);
 	expect(await b.read()).toEqual(canonical);
 	if (code === 'VALIDATION') {
-		expect(validate.mock.calls.map(([ctx]) => ctx.user.id).sort()).toEqual(refused === 0 ? ['a', 'a', 'b'] : ['a', 'b', 'b']);
+		// The loser's edit is checked again together with the stored one.
+		const checked = validate.mock.calls.map(([ctx]) => ctx.user.id);
+		expect(checked.filter(id => id === 'ab'[1 - refused])).toHaveLength(1);
+		expect(checked.filter(id => id === 'ab'[refused]).length).toBeGreaterThan(1);
 		expect(validate.mock.calls.every(([, , info]) => info.source === 'client' && info.topic === topic)).toBe(true);
 	}
 });
@@ -167,8 +176,8 @@ it('preserves both accepted edits on conflict and uses canonical state for a col
 it('keeps dependent edits in order while a commit is pending and does not commit a retry twice', async () => {
 	const admissionStore = sharedStore();
 	const gate = Promise.withResolvers();
-	const commit = admissionStore.compareAndSet;
-	const firstAttempt = vi.spyOn(admissionStore, 'compareAndSet').mockImplementationOnce(async (...args) => {
+	const commit = admissionStore.commit;
+	const firstAttempt = vi.spyOn(admissionStore, 'commit').mockImplementationOnce(async (...args) => {
 		await gate.promise;
 		return commit(...args);
 	});
@@ -197,9 +206,9 @@ it('keeps dependent edits in order while a commit is pending and does not commit
 
 it('recovers a committed edit after the store loses its reply, without announcing an unconfirmed outcome', async () => {
 	const admissionStore = sharedStore();
-	const commit = admissionStore.compareAndSet;
+	const commit = admissionStore.commit;
 	const lost = new Error('Commit reply lost');
-	const compare = vi.spyOn(admissionStore, 'compareAndSet').mockImplementationOnce(async (...args) => {
+	const compare = vi.spyOn(admissionStore, 'commit').mockImplementationOnce(async (...args) => {
 		await commit(...args);
 		throw lost;
 	});
@@ -375,12 +384,12 @@ it.skipIf(!process.env.REDIS_URL)('commits exactly one conflicting edit through 
 		const replies = await Promise.all([a.update(edit('x', 'x'.repeat(92))), b.update(edit('y', 'y'.repeat(92)))]);
 		expect(replies.filter(r => r.ok)).toHaveLength(1);
 		expect(replies.find(r => !r.ok)?.code).toBe('DOCUMENT_TOO_LARGE');
-		const info = { signal: new AbortController().signal };
-		const canonical = await second.load(topic, info);
-		expect(await first.compareAndSet(topic, null, edit('stale'), info)).toBe(false);
-		expect(await a.read()).toEqual(decode(canonical));
-		expect(await b.read()).toEqual(decode(canonical));
-		expect(await first.load('@t/tenant/' + topic, info)).toBeNull();
+		const { updates: canonical, complete } = await second.load(topic);
+		expect(complete).toBe(true);
+		expect(await first.seed(topic, edit('stale'))).toBe(false);
+		expect(await a.read()).toEqual(decode(...canonical));
+		expect(await b.read()).toEqual(decode(...canonical));
+		expect(await first.load('@t/tenant/' + topic)).toBeNull();
 		expect(await clients[0].ttl(first.key(topic))).toBe(-1);
 	} finally {
 		try { await clients[0].del(first.key(topic)); }

@@ -8,7 +8,7 @@ import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
-import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
+import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH, ON_CALL_REFUSED, _assertRegistrationRevision } from './registration.js';
 import { reportObserverFailure } from './runtime-failure.js';
 import { _bindResponseFence, _fenceResponse, _responseFenceFailure } from './response-fence.js';
 import { _subscribeTracked } from './membership.js';
@@ -1964,6 +1964,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	if (/** @type {any} */ (permit).active === undefined) {
 		if (/** @type {any} */ (permit).reason === undefined) permit = await permit;
 		if (/** @type {any} */ (permit).active === undefined) {
+			if (_volatileMsgs.has(msg)) /** @type {any} */ (fn)[ON_CALL_REFUSED]?.(ws, platform, args);
 			return { id, ..._overloaded(path, /** @type {any} */ (permit), _metricsStart, ws) };
 		}
 	}
@@ -1991,6 +1992,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	// Only a middleware can answer while the chain still runs; the chain's
 	// subscribe bookkeeping is then released when it ends, not here.
 	const isVolatile = _volatileMsgs.has(msg);
+	if (isVolatile) ctx[CALL_ONE_WAY] = true;
 	const isStreamSubscribe = isStream === true && !isVolatile;
 	const _hooks = _hasMiddleware() ? {
 		path,

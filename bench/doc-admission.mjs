@@ -1,7 +1,7 @@
 // NODE_ENV=production node bench/doc-admission.mjs [--shared] [--rounds 6] [--small 512] [--large 32]
 // Time the generated live.doc update handler through the real adapter authority
 // and binary codec. No socket, network, or client-side edit generation is timed.
-// --shared also measures an in-memory admissionStore, including snapshot copies.
+// --shared also measures an in-memory admissionStore that keeps each update.
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
@@ -59,8 +59,8 @@ function checkSnapshot(bytes, count, records) {
 
 async function open(input, shared, validate) {
 	const topic = 'bench-' + shared + '-' + validate;
-	let snapshot = input.initial;
-	let loads = 0, commits = 0, checked = 0, checkedLoads = 0;
+	const stored = [{ revision: 'seed.0', update: input.initial }];
+	let loads = 0, commits = 0, sentBytes = 0, checked = 0, checkedLoads = 0;
 	const frames = [];
 	const context = {
 		ws: {},
@@ -74,14 +74,22 @@ async function open(input, shared, validate) {
 	};
 	async function load() {
 		loads++;
-		return new Uint8Array(snapshot);
+		return new Uint8Array(input.initial);
 	}
-	async function compareAndSet(_topic, expected, next) {
-		if (!expected || Buffer.compare(expected, snapshot) !== 0) return false;
-		snapshot = new Uint8Array(next);
-		commits++;
-		return true;
-	}
+	const admissionStore = {
+		async load(_topic, { since }) {
+			loads++;
+			const at = stored.findIndex(entry => entry.revision === since);
+			return { revision: stored.at(-1).revision, updates: stored.slice(at + 1).map(entry => entry.update), complete: at === -1 };
+		},
+		async commit(_topic, { expected, revision, update }) {
+			if (stored.at(-1).revision !== expected) return false;
+			stored.push({ revision, update });
+			sentBytes += update.length;
+			commits++;
+			return true;
+		}
+	};
 	function check(ctx, doc, info) {
 		const revision = doc.getMap('root').get('revision');
 		if (info.topic !== topic || !Number.isSafeInteger(revision)) return false;
@@ -93,7 +101,7 @@ async function open(input, shared, validate) {
 	}
 	const board = live.doc({
 		topic, guard: () => true, maxDocumentBytes,
-		...(shared ? { admissionStore: { load, compareAndSet } } : { persist: { load } }),
+		...(shared ? { admissionStore } : { persist: { load } }),
 		...(validate ? { validate: check } : {})
 	});
 	const sync = await board.__docSync(context, input.sv, 1);
@@ -111,7 +119,7 @@ async function open(input, shared, validate) {
 			const elapsedUs = (performance.now() - start) * 1000;
 			assert.equal(frames.length, end, 'Expected one binary publication per edit');
 			assert.equal(checked, validate ? end : 0, 'Expected one content check per accepted edit');
-			assert.equal(commits, shared ? end : 0, 'Expected one CAS per shared edit');
+			assert.equal(commits, shared ? end : 0, 'Expected one commit per shared edit');
 			return elapsedUs / n;
 		},
 		async verify() {
@@ -129,9 +137,9 @@ async function open(input, shared, validate) {
 			reader.destroy();
 			const result = await board.__docSync(context, [], 1);
 			checkSnapshot(result.diff, offset, input.records);
-			if (shared) checkSnapshot(snapshot, offset, input.records);
+			if (shared) checkSnapshot(Y.mergeUpdates(stored.map(entry => entry.update)), offset, input.records);
 			await board.__docClose(context, 1);
-			return { finalBytes: result.diff.length, loads, commits, checked, checkedLoads, publications: frames.length };
+			return { finalBytes: result.diff.length, loads, commits, sentBytes, checked, checkedLoads, publications: frames.length };
 		}
 	};
 }

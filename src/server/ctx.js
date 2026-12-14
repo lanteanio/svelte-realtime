@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { now as runtimeNow, microtask, setImmediateTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
-import { CALL_HANDLER, CALL_PATH } from './registration.js';
+import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH } from './registration.js';
 import { _canRelayCoalesced, _getBus } from './bus.js';
 import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
@@ -1381,6 +1381,7 @@ export class LiveCallContext {
 		this[CALL_PATH] = undefined;
 		/** @type {Function | undefined} */
 		this[CALL_HANDLER] = undefined;
+		this[CALL_ONE_WAY] = false;
 		this._idempotencyKey = idempotencyKey;
 		// Multi-tenancy. `tenantId` is the connection's server-trusted tenant (or
 		// null). `_publishWire` is the raw, non-prefixing publish for framework
