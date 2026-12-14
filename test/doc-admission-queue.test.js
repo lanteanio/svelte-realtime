@@ -376,20 +376,21 @@ it('rebuilds scratch copies before serving an accepted prefix through the fallba
 	});
 	const platform = mockPlatform();
 	const a = await editor(board, platform, 1);
+	const b = await editor(board, platform, 2);
 	const rec = [..._crdtDecls.values()].at(-1);
-	// Force serve() into its !result.ok fallback branch right after the trailing refusal drops state.scratch.
+	// Force serve() into its !result.ok fallback branch right after b's trailing group refusal drops state.scratch.
 	const admitSpy = vi.spyOn(rec.authority, 'admitUpdate').mockReturnValueOnce({
 		ok: false, applied: false, code: 'DOCUMENT_TOO_LARGE', limit: 400, actual: 420
 	});
 	const results = await Promise.all([
 		outcome(a.set('ok', true)),
-		outcome(a.set('bad', true))
+		outcome(b.set('bad', true))
 	]);
 	// Call 1 is serve() receiving !result.ok; Call 2 is the rec.merge(scratch.diff) fallback.
 	expect(admitSpy).toHaveBeenCalledTimes(2);
 	expect(results).toEqual(['stored', 'VALIDATION']);
-	const b = await editor(board, platform, 2);
-	expect(b.doc.getMap('root').toJSON()).toEqual({ ok: true });
+	const c = await editor(board, platform, 3);
+	expect(c.doc.getMap('root').toJSON()).toEqual({ ok: true });
 });
 
 it('never commits to admissionStore after document erasure interrupts staging', async () => {
