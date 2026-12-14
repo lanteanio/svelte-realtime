@@ -91,7 +91,7 @@ import { toArrayBuffer } from './helpers/encode.js';
 import { _handleUploadChunkFrame } from '../src/server/upload.js';
 import { installFakeRuntimeClock, releaseRuntimeClock } from './helpers/runtime-clock.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
-import { state } from '../src/server/state.js';
+import { state, _webhookOutById } from '../src/server/state.js';
 import { REALTIME_ERROR_IDS, realtimeErrorCode, realtimeErrorMessage } from '../src/error-registry.js';
 
 const noopRegistry = () => ({
@@ -6546,16 +6546,22 @@ describe('live.webhooks namespace + outbound', () => {
 	});
 
 	// Register an outbound webhook, activate the publish wrap, publish once on a
-	// UNIQUE topic (so tests never cross-fire), and wait for the async fire chain
-	// (retry backoffs use 1ms delays).
-	async function fireOnce(sources, config, { topic, event = 'created', data = { id: 1 }, leader, wait = 120 } = {}) {
+	// UNIQUE topic (so tests never cross-fire), and wait until the delivery has
+	// ended. The webhook's lane holds a slot from the admission, one microtask
+	// after the publish, to the last answer, retry, redirect or failure report. A
+	// webhook that has no lane was never asked to deliver. Waiting for that and
+	// not for a time is what lets a test say that nothing was sent.
+	async function fireOnce(sources, config, { topic, event = 'created', data = { id: 1 }, leader } = {}) {
 		const src = topic || sources[0];
-		__registerWebhookOut('wh/out' + (++idCounter), live.webhooks.outbound(sources, config));
+		const id = 'wh/out' + (++idCounter);
+		__registerWebhookOut(id, live.webhooks.outbound(sources, config));
+		const entry = _webhookOutById.get(id);
 		if (leader !== undefined) configureCron({ leader });
 		const platform = mockPlatform();
 		_activateDerived(platform);
 		platform.publish(src, event, data);
-		await new Promise((r) => setTimeout(r, wait));
+		await new Promise((r) => setImmediate(r));
+		await vi.waitFor(() => expect((entry.lane?.active ?? 0) + (entry.lane ? entry.lane.queue.length - entry.lane.head : 0)).toBe(0), { timeout: 20000, interval: 2 });
 		return platform;
 	}
 
@@ -6729,7 +6735,7 @@ describe('live.webhooks namespace + outbound', () => {
 			callbackTimeoutMs: 20,
 			transform: () => new Promise(() => {}), // never resolves
 			onFailure: (e) => failures.push(e)
-		}, { topic: 'wh-hang', wait: 120 });
+		}, { topic: 'wh-hang' });
 		expect(received).toHaveLength(0);
 		expect(String(failures[0].message)).toMatch(/timed out/);
 	});
@@ -6770,10 +6776,11 @@ describe('live.webhooks namespace + outbound', () => {
 		await fireOnce(['wh-timeout'], {
 			url: baseUrl + '/',
 			urlMode: 'off',
-			timeoutMs: 40,
+			// Long enough for the request to arrive on a machine that stalls.
+			timeoutMs: 1000,
 			retry: { attempts: 1 },
 			onFailure: (e) => failures.push(e)
-		}, { topic: 'wh-timeout', wait: 200 });
+		}, { topic: 'wh-timeout' });
 		expect(received).toHaveLength(1); // the POST was sent...
 		expect(String(failures[0].message)).toMatch(/timeout/); // ...then aborted by the deadline
 	});
