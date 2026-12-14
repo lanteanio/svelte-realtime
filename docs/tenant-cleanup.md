@@ -20,5 +20,5 @@ configured server `onError(path, error, ctx)` callback can inspect that error;
 no response. Direct `.load()` calls retain their rejection or configured fallback
 behavior.
 
-See [multi-tenancy](../README.md#multi-tenancy-livetenant) for resolver setup and
+See [multi-tenancy](multi-tenancy.md) for resolver setup and
 the trusted tenant namespace.

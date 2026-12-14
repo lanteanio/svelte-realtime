@@ -15,7 +15,7 @@ const npm = resolveNpmCli();
 const freshInstall = process.argv.includes('--fresh-install');
 const kitArg = process.argv.indexOf('--kit');
 // SvelteKit 3 is what `sv create` starts a reader on; --kit 2 checks the
-// svelte.config.js path the README gives existing SvelteKit 2 projects.
+// svelte.config.js path the setup guide gives existing SvelteKit 2 projects.
 const kit = kitArg === -1 ? '3' : process.argv[kitArg + 1];
 if (kit !== '2' && kit !== '3') throw new Error('--kit takes 2 or 3');
 // The locked compatibility fixture pins the toolchain each path runs on.
@@ -113,13 +113,11 @@ async function twoTabs(origin) {
 try {
 	mkdirSync(app);
 	mkdirSync(artifacts);
-	const readme = readFileSync(join(root, 'README.md'), 'utf8').replace(/\r\n/g, '\n');
-	const manual = readme.split('## Manual setup\n')[1]?.split('\n## How it works')[0];
-	assert.ok(manual, 'README manual setup section exists');
+	const manual = readFileSync(join(root, 'docs/manual-setup.md'), 'utf8').replace(/\r\n/g, '\n');
 	const files = new Map();
 	for (const match of manual.matchAll(/```(?:js|ts|svelte)\r?\n(?:\/\/ |<!-- )([^\r\n]+?)(?: -->)?\r?\n([\s\S]*?)```/g)) files.set(match[1], match[2]);
 	for (const name of appFiles) {
-		assert.ok(files.has(name), 'literal README file: ' + name);
+		assert.ok(files.has(name), 'missing example in docs/manual-setup.md: ' + name);
 		mkdirSync(dirname(join(app, name)), { recursive: true });
 		writeFileSync(join(app, name), files.get(name));
 	}
@@ -167,7 +165,7 @@ try {
 	await twoTabs(await start(['build/index.js'], productionPort));
 	await stop();
 	await twoTabs(await start(['build/index.js'], productionPort));
-	console.log(`manual setup: literal README files, native preflight, two tabs, reload, production build and restart pass for SvelteKit ${dependencies['@sveltejs/kit']} on Node ${process.versions.node} (${freshInstall ? 'fresh install/cache' : 'packed local packages'})`);
+	console.log(`manual setup: setup guide files, native preflight, two tabs, reload, production build and restart pass for SvelteKit ${dependencies['@sveltejs/kit']} on Node ${process.versions.node} (${freshInstall ? 'fresh install/cache' : 'packed local packages'})`);
 } catch (error) {
 	console.error(error.stack || error);
 	if (output) console.error(output);

@@ -250,7 +250,7 @@ const textDecoder = new TextDecoder();
 //   _THROTTLE_DEBOUNCE_MAX 5000    fall-back to direct publish (per-key)
 //   idempotency maxEntries 10000   FIFO 10% (in-process result store)
 //
-// See README "Capacity model" for the full taxonomy.
+// See docs/capacity.md for the full taxonomy.
 
 /** Max distinct userIds tracked in the per-process push registry. WARN-then-skip on cap: new registrations are dropped (the connection still works, it just can't be the target of `live.push({ userId })` until existing entries clear). Matches the cluster-scale convention from svelte-adapter-uws-extensions (`MAX_REGISTRY_SESSIONS_PER_INSTANCE`). */
 export const MAX_PUSH_REGISTRY = 10_000_000;
@@ -264,7 +264,7 @@ export const SILENT_TOPIC_WARN_DEDUP_MAX = 1_000_000;
 /** Max distinct topics in the dev-mode publish-rate warning dedup. FIFO-evict on cap: dropping the oldest entry just lets that topic re-warn on its next sample tick. Matches svelte-adapter-uws `PUBLISH_WARN_DEDUP_MAX`. */
 export const PUBLISH_RATE_WARN_DEDUP_MAX = 1_000_000;
 
-/** Max distinct (user, room) pairs the in-memory presence-ref map holds. FIFO-evict graces first, then WARN-then-skip on cap: new joiners don't get registered, so they're invisible in any subscriber's roster until existing entries clear. Matches the per-process safety-net convention used by the other caps in this section. For multi-instance deploys, wire `platform.presence` (e.g. `svelte-adapter-uws-extensions/redis/presence`) to bypass this map entirely. */
+/** Max distinct (user, room) pairs the in-memory presence-ref map holds. FIFO-evict graces first, then WARN-then-skip on cap: new joiners don't get registered, so they're invisible in any subscriber's roster until existing entries clear. Matches the per-process safety-net convention used by the other caps in this section. `platform.redis` shares the roster across instances; each worker still tracks its own members here. */
 export const MAX_PRESENCE_REF = 1_000_000;
 
 // Seed the mutable cap shadows on the shared state holder from the public
@@ -5677,7 +5677,7 @@ export function enableSignals(ws, options) {
 	// its onSignal store on that logical topic and has no way to learn a server-only
 	// tenant prefix), so a tenant-scoped channel would silently never reach the
 	// client. Under multi-tenancy, use globally-unique user ids (the norm) so signals
-	// stay isolated; see the README "Multi-tenancy" note.
+	// stay isolated; see docs/multi-tenancy.md.
 	_subscribeTracked(ws, '__signal:' + userId);
 }
 

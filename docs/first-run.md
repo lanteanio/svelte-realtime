@@ -2,6 +2,14 @@
 
 Run the [example scaffold](../README.md#quick-start) in a new directory. The CLI checks the native addon and builds the application before it prints the development command.
 
+## Choose a template
+
+Run `npx svelte-realtime@0.6.0-next.93 my-app` in a terminal to answer prompts. In CI or with piped input, pass the project name and `--template minimal`, `--template example` or `--template demo`. Missing arguments stop the command with an example.
+
+The CLI checks Node, OS, architecture and Linux libc before fetching a template or creating a directory. Svelte, SvelteKit, Vite and the adapters are optional npm peers, so `npx` can do these checks first. Your app still needs the framework and one active adapter.
+
+The scaffold installs [compatible versions](compatibility.md), writes the Vite config for `sv`, checks the native addon and builds the app before printing `Verified`. The example contains a counter. The demo uses a [pinned revision](releasing.md#demo-template-provenance) verified before installation or build.
+
 ## Example output
 
 ```text

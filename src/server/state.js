@@ -268,9 +268,7 @@ export const _presenceByTopic = new Map();
  *  - `timer`: pending grace-period leave (or null).
  *  - `data`: the user-supplied presence payload (`presenceFn(ctx)` result),
  *    held so the presence stream's init can reconstruct the roster from
- *    in-memory state when `platform.presence.list` isn't wired (zero-config
- *    dev path). Production wires a cluster-aware `platform.presence` and
- *    bypasses this fallback. Memory: bounded by `MAX_PRESENCE_REF`; entries
+ *    in-memory state when `platform.redis` isn't set. Memory: bounded by `MAX_PRESENCE_REF`; entries
  *    are dropped on the grace-timer expiry or under cap eviction.
  *  - `platform`: the room's storage and publication handle for later erasure.
  *  - `cursors`: whether departure also removes the identity's cursor sample.

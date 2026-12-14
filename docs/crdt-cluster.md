@@ -3,7 +3,7 @@
 Install one coordinator on `platform.crdt` for `live.doc`, `live.map` and
 `live.array`. Each instance owns a local Yjs replica. The coordinator relays
 edits, asks peers for missing state after a cold load and coordinates snapshot
-writes. For setup and persistence requirements, see [the document guide](../README.md#shared-documents).
+writes. For setup and persistence requirements, see [the document guide](shared-documents.md).
 
 ## Atomic document admission
 
@@ -15,7 +15,7 @@ import { createRedisDocAdmissionStore, live } from 'svelte-realtime/server';
 const admissionStore = createRedisDocAdmissionStore(redis, { namespace: 'labels_v1' });
 export const labels = live.map({
   topic: 'labels',
-  guard: ctx => Boolean(ctx.user),
+  guard: ctx => Boolean(ctx.user?.id),
   admissionStore,
   maxDocumentBytes: 65536,
   validate: (_ctx, doc) => doc.getMap('root').size <= 100

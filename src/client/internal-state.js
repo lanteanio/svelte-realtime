@@ -57,7 +57,7 @@ const _IS_DEV = typeof import.meta === 'undefined' || !import.meta.env || !impor
 //   _historyMax           50    FIFO    per-stream undo/redo
 //   _MAX_STREAM_EVENTS    20    FIFO    per-stream devtools event ring
 //   _DEVTOOLS_HISTORY_MAX 50    FIFO    devtools call history ring
-// See README "Capacity model" for the full taxonomy.
+// See docs/capacity.md for the full taxonomy.
 
 /** Max in-flight optimistic mutations per stream. REJECT on cap: `mutate()` throws synchronously. Bounds the worst-case display-recompute cost during slow-server scenarios. Matches svelte-adapter-uws `MAX_QUEUE_SIZE` (the per-connection client send queue) since both serve as UI-layer in-flight burglar alarms. */
 export const MAX_OPTIMISTIC_QUEUE_DEPTH = 1_000;

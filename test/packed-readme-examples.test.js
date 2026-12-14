@@ -1,13 +1,13 @@
 import { resolveNpmCli } from '../scripts/npm-cli.js';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compile } from 'svelte/compiler';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { classifyReadme } from '../scripts/check-doc-code.js';
+import { collectExamples } from '../scripts/check-doc-code.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 let temp;
@@ -28,26 +28,26 @@ beforeAll(() => {
 		if (entry.startsWith('.') || entry === 'svelte-realtime') continue;
 		symlinkSync(join(root, 'node_modules', entry), join(consumer, 'node_modules', entry), 'junction');
 	}
-	const readme = classifyReadme(readFileSync(join(installed, 'README.md'), 'utf8'), installed);
-	expect(readme.errors, readme.errors.join('\n')).toEqual([]);
-	blocks = readme.blocks;
+	const examples = collectExamples(installed);
+	expect(examples.errors, examples.errors.join('\n')).toEqual([]);
+	blocks = examples.blocks;
 }, 180000);
 afterAll(() => { if (temp) rmSync(temp, { recursive: true, force: true }); });
 
-it('executes every runnable README fence through packed public exports', () => {
+it('executes every runnable documentation fence through packed public exports', () => {
 	const failures = [];
-	for (const block of blocks) {
+	for (const [index, block] of blocks.entries()) {
 		if (block.classification !== 'runnable') continue;
-		const file = join(consumer, `example-${block.line}.mjs`);
+		const file = join(consumer, `example-${index}.mjs`);
 		const source = block.language === 'ts' ? ts.transpileModule(block.content, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText : block.content;
 		writeFileSync(file, source);
 		try { execFileSync(process.execPath, [file], { cwd: consumer, encoding: 'utf8', timeout: 10000, stdio: 'pipe' }); }
-		catch (error) { failures.push(`README.md:${block.line} ${block.section}: ${(error.stderr || error.message).toString().slice(0, 1200)}`); }
+		catch (error) { failures.push(`${block.document}:${block.line} ${block.section}: ${(error.stderr || error.message).toString().slice(0, 1200)}`); }
 	}
 	expect(failures, failures.join('\n\n')).toEqual([]);
 }, 180000);
 
-it('runs the merge and connection tutorials with the packed server and rendered Svelte views', () => {
+it('runs merge, connection and dynamic derived examples with the packed server and rendered Svelte views', () => {
 	const tutorialDir = join(consumer, 'merge-tutorial');
 	mkdirSync(tutorialDir);
 	const merge = name => blocks.filter(block => block.section.startsWith('Merge strategies > ' + name));
@@ -69,9 +69,13 @@ it('runs the merge and connection tutorials with the packed server and rendered 
 	writeFileSync(join(tutorialDir, 'topic.mjs'), connection.find(block => block.language === 'js').content);
 	component('Todos', merge('crud').find(block => block.language === 'svelte').content);
 	component('PresenceView', merge('presence').find(block => block.language === 'svelte').content);
+	const dynamic = blocks.filter(block => block.section === 'Derived streams > Dynamic derived streams');
+	component('DashboardView', dynamic.find(block => block.language === 'svelte').content);
+	writeFileSync(join(tutorialDir, 'dashboard.mjs'), "import { live } from 'svelte-realtime/server';\n" + dynamic.find(block => block.language === 'js').content);
 	const aliases = join(tutorialDir, 'node_modules', '$live');
 	mkdirSync(aliases, { recursive: true });
-	writeFileSync(join(aliases, 'package.json'), JSON.stringify({ type: 'module', exports: { './todos': './todos.js', './room': './room.js' } }));
+	writeFileSync(join(aliases, 'package.json'), JSON.stringify({ type: 'module', exports: { './todos': './todos.js', './room': './room.js', './dashboard': './dashboard.js' } }));
+	writeFileSync(join(aliases, 'dashboard.js'), "export * from '../../dashboard-ssr.mjs';");
 	writeFileSync(join(aliases, 'todos.js'), "export { todos } from '../../views.mjs'; export { addTodo } from '../../crud.mjs';");
 	writeFileSync(join(aliases, 'room.js'), "export { presence } from '../../views.mjs';");
 	writeFileSync(join(tutorialDir, 'views.mjs'), `
@@ -106,8 +110,10 @@ export const db = {
 	const runner = join(tutorialDir, 'run.mjs');
 	writeFileSync(runner, String.raw`
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { createTestEnv } from 'svelte-realtime/testing';
 import { render } from 'svelte/server';
+import { _generateSsrStubs } from '../node_modules/svelte-realtime/src/vite/codegen-ssr.js';
 import Todos from './Todos.mjs';
 import Presence from './PresenceView.mjs';
 import Connection from './Connection.mjs';
@@ -121,6 +127,9 @@ import * as presenceMod from './presence.mjs';
 import * as cursorMod from './cursor.mjs';
 
 const view = (Component, props = {}) => render(Component, { props }).body;
+writeFileSync('dashboard-ssr.mjs', _generateSsrStubs('./dashboard.mjs', 'dashboard'));
+const { default: Dashboard } = await import('./DashboardView.mjs');
+assert.match(view(Dashboard, { orgId: 'example' }), /Members:/);
 assert.match(view(Connection), /Connecting/);
 assert.doesNotMatch(view(Degradation), /role="alert"/);
 const env = createTestEnv();

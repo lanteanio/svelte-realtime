@@ -16,7 +16,7 @@
 
 ## Custom adapters in 0.6
 
-Custom workers that previously supplied a partial platform must now pass an explicit `platformContract` to `realtime()`. The default checks the standard adapter surface even when `authorizeWireSubscribe` is false. Use `svelte-adapter-uws` version `0.6.0-next.97` or later in the supported range, [declare the worker capabilities](./README.md#adapter-startup-checks) and run the returned `init({ platform })` before accepting connections. Fix an invalid declaration at construction and any missing implementations at activation before retrying.
+Custom workers that previously supplied a partial platform must now pass an explicit `platformContract` to `realtime()`. The default checks the standard adapter surface even when `authorizeWireSubscribe` is false. Use `svelte-adapter-uws` version `0.6.0-next.97` or later in the supported range, [declare the worker capabilities](docs/compatibility.md#adapter-startup-checks) and run the returned `init({ platform })` before accepting connections. Fix an invalid declaration at construction and any missing implementations at activation before retrying.
 
 ## 0.4.x to 0.5.x
 
@@ -148,14 +148,14 @@ Existing destructures of `{ platform }` keep working; `subscriptions` is additiv
 **How to migrate.**
 
 ```diff
-  export const board = live.room(
-    (ctx, boardId) => `board:${boardId}`,
-+   { topicArgs: 1 },
-    {
-      init: async (ctx, boardId) => loadBoard(boardId),
-      actions: { addCard: live(...) }
+  export const board = live.room({
+    topic: (ctx, boardId) => `board:${boardId}`,
++   topicArgs: 1,
+    init: async (ctx, boardId) => loadBoard(boardId),
+    actions: {
+      addCard: live(async (ctx, boardId, title) => saveCard(boardId, title))
     }
-  );
+  });
 ```
 
 Rooms without `actions` are unaffected.
@@ -189,32 +189,7 @@ If you relied on `onJoin` running before `initFn`, restructure: side effects tha
 
 ## Notable defaults and behaviors
 
-### Admission recognizes host and protection pressure
-
-Admission rules now accept all seven reasons emitted by the adapter, including
-`PSI`, `CPU_QUOTA`, and `CAPACITY`. Audit any hand-maintained array intended to
-mean "all pressure": an old four-value rule admits work while one of those
-urgent reasons is active. Import `PRESSURE_REASONS` from
-`svelte-realtime/server` and use
-`PRESSURE_REASONS.filter((reason) => reason !== 'NONE')` for an all-active rule.
-The frozen tuple also owns the exported pressure-reason type, so runtime and
-declarations cannot drift independently.
-
 These change observable runtime behavior. Most apps are unaffected; a few will notice.
-
-### DevTools payload capture is metadata-only by default
-
-**What changed.** The development instrumentation no longer retains RPC or
-volatile arguments, RPC results, stream payload values, raw stream topics, or
-error messages by default. It records type/count/length metadata and timing so
-the overlay remains useful without leaving credentials and personal data
-reachable from the page-global DevTools object.
-
-**How to migrate.** No change is needed for the safe default. If a local-only
-debug session deliberately needs values, set
-`__devtools.unsafeCapturePayloads = true` and extend `redactKeys` for
-your schema. This is an unsafe opt-in: unexpected keys and bare strings can
-still contain secrets. Setting the flag back to false purges retained values.
 
 ### Stream store errors no longer replace the data value (`.error` is a separate Readable)
 
@@ -565,7 +540,7 @@ live.rateLimit({ identity: ctx => ctx.user?.tenant_user_id, /* ... */ })
 
 ### Removed: dead `pipe.filter().transformEvent` field
 
-**What changed.** `pipe.filter()` returned `{ transformInit, transformEvent }` but `pipe()` only ever consumed `transformInit`, so `transformEvent` had no runtime effect. The field is removed from `server.js` and `server.d.ts`. The README pointer for per-event projection now correctly directs to the `transform` option on `live.stream({ transform })`.
+**What changed.** `pipe.filter()` returned `{ transformInit, transformEvent }` but `pipe()` only ever consumed `transformInit`, so `transformEvent` had no runtime effect. The field is removed from `server.js` and `server.d.ts`. For per-event projection, set [`transform`](docs/stream-options.md) on `live.stream()`.
 
 **How to migrate.** If you set `pipe.filter({ transformEvent: ... })`, the value was being silently discarded - move to `live.stream({ transform })`:
 

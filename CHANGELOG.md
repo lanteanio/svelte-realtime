@@ -46,6 +46,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- The README opens with the quick start and a working counter. Each feature has its own guide under `docs/`, which ships in the npm package.
+- The [security policy](https://github.com/lanteanio/svelte-realtime/blob/dev/SECURITY.md) explains which npm releases receive fixes and how to request a private reporting channel.
+
 - The smooth socket tests exercise both delivery paths on the installed adapter without a separate historical download.
 
 - Use `svelte-adapter-uws` 0.6.0-next.99 or later for source-gap notices, caller-numbered replay, smooth drain failures and shared state during development reloads.
@@ -54,7 +57,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Short link checks can read the docs site redirect map directly. Package tests exercise hook examples, alarm handling, metrics and upload frames independently of Markdown layout.
 
-- With a tenant resolver, Realtime's init hook installs and verifies the native adapter subscription gate when available. Direct adapter hooks receive ordinary tenant names without the tenant prefix. Keep exporting the Realtime wrappers for policies configured on `realtime()` and for older adapters. [Tenant setup](README.md#multi-tenancy-livetenant) covers mixed scopes.
+- With a tenant resolver, Realtime's init hook installs and verifies the native adapter subscription gate when available. Direct adapter hooks receive ordinary tenant names without the tenant prefix. Keep exporting the Realtime wrappers for policies configured on `realtime()` and for older adapters. [Tenant setup](docs/multi-tenancy.md) covers mixed scopes.
 
 - `live.gate()` must lead a stream, derived or room loader. A gate below `live.validated`, `live.rateLimit`, `live.idempotent`, `live.lock` or another non-gate wrapper, a non-function predicate or a gated room action now throws `VALIDATION` at declaration.
 - Exported `live.breaker()` functions register as endpoints. Keep internal helpers private. The Vite plugin identifies the file and export for misplaced RPC wrappers, follows module-local aliases and excludes `svelte-realtime` subpaths from dev SSR dependency optimization.
@@ -69,22 +72,29 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Degradation and recovery notices use `messageKey` and `messageParams`. Replace `bannerCopy` with a code and render the message and fallback in your application. Clients discard legacy display text while preserving the outage and recovery signals.
 - Smooth clients can opt into `mode: 'pull'` and call `sample()` from their own render loop. Reactive push views remain the default.
 - Smooth indexes world changes, cell rosters and hit-test candidates. Joins preserve entity order and use current positions between broadcasts. Ticks without a world hook can borrow the adapter drain view for one tick.
-- The three WebSocket adapter peers are individually optional. Choose one supported adapter in SvelteKit and use its matching Vite plugin. A pure JavaScript ws install can run without the native adapter. See [adapter startup checks](./README.md#adapter-startup-checks).
+- Upgrading from `0.6.0-next.93` makes `svelte-adapter-uws`, `svelte` and `@sveltejs/kit` optional peers. npm no longer installs them automatically for Realtime. List Svelte, SvelteKit and your chosen adapter in the app's dependencies. A pure JavaScript ws install can run without the native adapter. See [adapter startup checks](docs/compatibility.md#adapter-startup-checks).
 - Smooth cells reuse placement and subscription bounds while a participant remains in the same cell. A replacement socket receives its full view. Closing a spectator or forgetting a user clears the corresponding placement records.
-- Streams with `replay` and `delta.fromSeq` can recover from a complete buffer, then their durable log, then the loader. Supply the same strictly increasing application sequence on every publish and keep the log and replay writer in order. A full snapshot clears an unverified cursor. Empty log answers preserve it. See [sequence-based reconnect](./README.md#sequence-based-reconnect-with-deltafromseq).
+- Streams with `replay` and `delta.fromSeq` can recover from a complete buffer, then their durable log, then the loader. Supply the same strictly increasing application sequence on every publish and keep the log and replay writer in order. A full snapshot clears an unverified cursor. Empty log answers preserve it. See [sequence-based reconnect](docs/delta-sync.md#sequence-based-reconnect-with-deltafromseq).
 - Realtime checks the worker platform at startup and reports missing capabilities together. Custom adapters must declare their worker surface with `platformContract`. Setting `authorizeWireSubscribe: false` alone still requires the standard platform. See [custom adapter migration](./MIGRATION.md#custom-adapters-in-06) for the new startup requirements.
 
 ### Security
 
+- The documented login check `if (!ctx.user)` never refused anyone, because the adapter supplies a user object for every visitor. If you copied it and also serve anonymous visitors, use `guard({ authenticated: true })` or `if (!ctx.user?.id)`. See [requiring a signed-in user](docs/access-control.md#require-a-signed-in-user).
 - Stream publishers now apply declared projections before relay and replay even without local subscribers. For context-dependent or opaque topic factories, supply `transformTopic` on every worker. Existing replay entries keep their original values. See [stream projections](docs/0.6-upgrade.md#stream-projections).
 
+### Deprecated
+
+- `TestEnv.tick()` is a no-op. Use your test runner's fake timers.
+
 ### Fixed
+
+- **Correction to 0.6.0-next.92.** The notes said push routing stays within its tenant. [`live.push` and `live.notify`](docs/push.md) match the target ID as given, so user and session IDs must be globally unique or tenant-encoded.
 
 - Production builds on SvelteKit 2 before 2.62 now recognize the adapter in `svelte.config.js`. The manual setup guide shows when to move the adapter into Vite and how to avoid `config_file_unsupported` on SvelteKit 3.
 
 - Stream rows with a `reqId` property are delivered normally. Only an unnumbered replay terminator ends replay.
 
-- The room examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
+- The room, document, smooth and server rendering examples follow changing page parameters. The smooth and alarm guides name the generated view factory and the stream and room options.
 
 - Application examples import files from `src/lib` using the SvelteKit 3 starter's `#lib` paths with file extensions. SvelteKit 2 apps can keep using `$lib`.
 
@@ -144,7 +154,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Closing a document during its initial sync cancels the pending mount even while the access guard is running. Repeated open and close cycles leave capacity for later mounts.
 - The polling warning and guides now point to the room alarm option and `ctx.setAlarm()`. The guides also identify the context methods for signals and publish rate control.
 - Vite builds with adapter `0.6.0-next.97` no longer warn about a missing `features` export. Streams keep the older source-gap fallback on that adapter.
-- The testing reference now documents `TestClient.userData` and the `svelte-realtime/testing/client` import. The existing no-op `TestEnv.tick()` is deprecated. Use your test runner's fake timers.
+- The testing reference now documents `TestClient.userData` and the `svelte-realtime/testing/client` import.
 - `realtime({ bus })` now starts the cluster subscriber during initialization and stops it after the shutdown drain. Return or await `init(ctx)` in custom hooks. A failed activation rejects startup. Manual `setBus` users still manage activation and teardown.
 - Shutdown, lazy registration, document persistence, scheduling, dynamic source and smooth callback failures now reach the operational event sink with private references. Existing error callbacks still run.
 - `live.breaker` counts a stalled RPC once at its server deadline, even when the handler ignores `ctx.abortSignal`. A late result cannot reset the breaker or record another failure.
@@ -796,7 +806,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Detail:** [Changed engineering detail](#changed).
 - **Changed: stream resume from a replay buffer.** A stream that declares `replay` now takes a replay on resume only when the buffer can answer the whole gap, and otherwise reloads through its loader instead of calling `delta.fromSeq`, so a trimmed or restarted buffer no longer leaves stale rows and a `live.flag` resumes to its newest value.
   - **Affects:** Applications that declare streams with `replay` and expose `platform.replay`, especially those that also declare `delta.fromSeq`.
-  - **Action:** On this release, use `delta.fromSeq` without `replay` for log recovery. With the new [application-numbered replay](./README.md#sequence-based-reconnect-with-deltafromseq), enable both and publish each event with its durable `seq`. Start a new topic when switching from a buffer counter.
+  - **Action:** Declare a stream that resumes its gaps through `delta.fromSeq` without `replay` and publish its events with their own `seq`; where `platform.replay` is installed, a stream that declares both resumes from the buffer or its loader, and it warns in dev.
   - **Requires:** Nothing beyond this release. Against an older server the client discards a crud or latest replay with a hole and reloads, while a set stream applies its newest entry; that includes an older server's `delta.fromSeq` answer, which is not marked, when its events are not numbered on from the cursor.
   - **Compatibility:** Behavior change: with a replay buffer, a buffer that cannot answer, including one whose store is unreachable such as during a Redis outage, now sends the resume to the loader, not to `delta.fromSeq`; a stream without a buffer uses `delta.fromSeq` as before.
   - **Detail:** [Changed engineering detail](#changed).
@@ -830,7 +840,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** Unchanged contract; lock names over 128 UTF-8 bytes are now rejected.
   - **Detail:** [Fixed engineering detail](#fixed).
-- **Fixed: tenant isolation and subscription release.** Erasure and dead-letter records stay within their own tenant, and a stream or document subscription that is refused, closed or failed now releases its adapter membership and grant, so a later subscribe on the same socket is judged afresh and sibling streams keep their events.
+- **Fixed: tenant isolation and subscription release.** Erasure, push routing and dead-letter records stay within their own tenant, and a stream or document subscription that is refused, closed or failed now releases its adapter membership and grant, so a later subscribe on the same socket is judged afresh and sibling streams keep their events.
   - **Affects:** Multi-tenant applications and applications whose stream loaders can refuse a subscriber.
   - **Action:** None.
   - **Requires:** Nothing beyond this release.
@@ -849,8 +859,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
   - **Requires:** The client from this release.
   - **Compatibility:** Matches browser behavior; optimistic settlement is unchanged.
   - **Detail:** [Fixed engineering detail](#fixed).
-- **Fixed: SvelteKit development finds live functions.** A server `load` or endpoint that calls a stream's `.load()` on SvelteKit 2 now finds its live functions on a cold or warm Vite cache because Node loads one server runtime for routes, WebSocket hooks and live-module reloads.
-  - **Affects:** All Vite serve configurations using the realtime plugin, including SvelteKit 2 and 3 development, dev-server restarts and Vitest.
+- **Fixed: SvelteKit 2 development finds live functions.** Under `vite dev` on SvelteKit 2, a server `load` or endpoint that calls a stream's `.load()` now finds its live functions on a cold or warm Vite cache instead of failing with `NOT_FOUND`, because the server runtime is loaded once in Node and shared by routes, WebSocket hooks and live-module reloads.
+  - **Affects:** SvelteKit 2 applications that call `.load()` during SSR in development.
   - **Action:** None.
   - **Requires:** Nothing beyond this release.
   - **Compatibility:** Unchanged contract; production builds and SvelteKit 3 already found them.
@@ -1054,7 +1064,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Cold development starts leave Vite's client dependency crawl open until the first page loads. Eager generated-module warmup could finish that crawl before SvelteKit contributed its imports, forcing another optimization and reload that broke Svelte hydration on older supported Kit versions. Generated client dependencies remain included before navigation, and server-side live registration still completes before requests are served.
 
-- On every Vite `serve` command, the plugin externalizes `svelte-realtime/server` for SSR and aliases the bare `svelte-realtime` import to that entry. Node loads the server runtime natively, keeping development handlers on one registry across dependency optimization and live-module reloads. Cached WebSocket hooks and application Node imports keep seeing the current registry; client and rune modules retain their Vite transforms.
+- Development handlers share one native server runtime across dependency optimization and live-module reloads, including imports from both `svelte-realtime` and `svelte-realtime/server`. Cached WebSocket hooks and application Node imports keep seeing the current registry; client and rune modules retain their Vite transforms.
 
 - On Windows, `npx svelte-realtime` works when the package manager it detects is a native executable, such as the `bun.exe` the bun installer ships or a standalone `pnpm.exe`. The scaffolder used to run `<name>.cmd`, which exists only when the package manager came through npm or corepack, so it stopped with "'bun.cmd' is not recognized". It now looks each command up through `PATH` and `PATHEXT` like the command shell does, considering only `.com`, `.exe`, `.bat` and `.cmd` files and never the working directory or a relative `PATH` entry. An executable runs directly with its arguments; a `.cmd` shim runs through cmd.exe as one command line that quotes `^`, `&`, `|`, `<`, `>`, parentheses and spaces, and refuses arguments quoting cannot protect. This also stops Node's DEP0190 deprecation warning there.
 

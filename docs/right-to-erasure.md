@@ -1,0 +1,115 @@
+# Right to erasure (`live.forget`)
+
+Call `live.forget(userId, opts)` from trusted server code after checking authorization. Revoke access first to prevent new activity. Realtime erases framework state and purges the durable stores you configure.
+
+- Supply `tenantId` if you use a tenant resolver, a `configureForget` store or a webhook dead-letter store. Use `tenantId: null` for untenanted state.
+- On a cluster, [start a durable erasure consumer on each worker](erasure-jobs.md#cluster-erasure) before serving requests. A call waits for all workers and includes `job` and `workers` alongside the counts.
+- Missing coordination or unconfirmed work rejects with `FORGET_INCOMPLETE`. Choose `scope: 'worker'` only when your application handles delivery.
+
+```js
+import { live } from 'svelte-realtime/server';
+
+// In an admin handler, after your own authz check:
+const res = await live.forget(targetUserId, {
+  tenantId: ctx.tenantId,                  // server-trusted; never read straight off the wire
+  onForget: ({ userIdHash, tenantId, rowsAffected }) =>
+    auditLog.write({ action: 'erasure', userIdHash, tenantId, rowsAffected })
+});
+// res = { ok: true, at, rowsAffected, surfaces: { push, presence, rateLimit,
+//         idempotency, smooth, webhookDeadLetter, aggregateCohorts, durable,
+//         crdtDocs?, ownerSuccessions? } }
+```
+
+## What gets erased
+
+| State | Cleanup |
+| --- | --- |
+| Push | Remove the user and every session across their sockets. |
+| Presence | Clear grace timers, remove locally known cluster memberships and release room ownership. |
+| Rate limits and idempotency | Clear buckets and use the per-user index to drop cached results. |
+| Smoothed entities | Remove subscriber and RTT state, cross-instance surrogates, interest data including the reported location, and the movement history when the entity key is the identity. |
+| Webhook dead letters | Purge events identified by the configured user extractor. |
+| Aggregates with `forget: 'reset'` | Reset the entire reducer, windows, buckets, contributors and held output for all users. |
+
+Your application must also delete its own stored and previously delivered data. Browsers, telemetry, backups and unregistered stores need separate cleanup. Follow the [deployment privacy checklist](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/privacy/v1/ropa-dpa-transfer-checklist.md).
+
+## Confirm completion and retry failures
+
+After local cleanup, Realtime awaits `purgeUser`. In worker scope, a durable failure rejects with `LiveError('FORGET_STORE_FAILED')`. Use `configureForget({ timeoutMs })` to bound each call. A timeout fails that store's cleanup. Owner changes from a late commit are still announced.
+
+An in-memory failure rejects with `FORGET_INCOMPLETE` after attempting the remaining surfaces and durable store. This includes a dead-letter store without `purgeUser` or a document authority without `drop`.
+
+The `forget.incomplete` event lists failed surfaces without user IDs or exception payloads. `onForget` runs only on completion. Fix failed cleanup and retry. Identity deletes are idempotent even after a lost Redis reply.
+
+## Room membership and ownership
+
+Pending cleanup keeps scrubbed retry targets within the presence-ref limit. The user cannot rejoin affected rooms until cleanup succeeds.
+
+- For memberships held here, peers receive tenant-scoped presence and cursor removals. Each membership retains its own storage and publishing platform, even without an erasure platform. Missing or failed publication is retryable. Owner succession waits for replay publication.
+- Remote-only rooms need the durable store. It removes presence and cursor rows, but connected peers keep these entries until resubscription. Realtime publishes owner changes reported by the store through the erasure platform or the platform captured at startup.
+
+## Protect audit records
+
+The optional `onForget` hook receives `userIdHash`, the first 32 hexadecimal characters of SHA-256 over the user ID by default. This unkeyed identifier matches the idempotency identity fingerprint. It is pseudonymous: records are linkable and predictable IDs can be recovered by hashing candidates.
+
+To prevent matching without a secret, set `configureForget({ hashKey: auditKey })` once or pass `hashKey` to `live.forget`; the identifier becomes the first 32 hex characters of HMAC-SHA-256 over the same ID.
+
+Use a cryptographically random secret of at least 32 bytes, supplied as a UTF-8 string or `Uint8Array` (including `Buffer`); strings are used literally, without hex/base64 decoding. Invalid keys fail before any erasure, even without a hook.
+
+A per-call key overrides the configured key; omission inherits it, and explicit `null` chooses the unkeyed hash. `configureForget({ hashKey: null })` clears only the key; `configureForget(null)` clears all forget settings.
+
+Keep the key separate from audit logs, in server-side secret storage, and share it only across processes that need matching identifiers. A key is copied at configuration, and each erasure captures its identifier before cleanup starts.
+
+Rotation changes future identifiers; record a non-secret key version in your own audit envelope if you need to distinguish periods. Keyed identifiers remain stable and linkable for the same ID and key (also across tenants), and no longer match unkeyed idempotency fingerprints. Protect access to the records and set a finite audit retention period in either mode.
+
+If you re-expose the result to untrusted clients, map it to a fixed shape first: a `0`-vs-`N` `rowsAffected` would otherwise reveal whether a user exists.
+
+## Configure durable storage
+
+Single-instance apps can erase framework-owned state without a durable store.
+
+Every aggregate must declare `forget: 'reset'` for personal reducer data or `forget: 'retain'` when its reducer state, snapshots and outputs contain no personal data; a missing policy rejects with `FORGET_INCOMPLETE`. A rejected aggregate erasure preserves its pending hydration and output. Coordinated erasure includes every registered worker's aggregates. A durable purge alone cannot clear in-memory aggregates. Applications also erase their own stored and previously delivered data.
+
+For a cluster, wire the durable layer once - `createForgetStore` composes the backend stores you already use:
+
+```js
+import { configureForget } from 'svelte-realtime/server';
+import { createForgetStore } from 'svelte-adapter-uws-extensions/forget-store';
+
+configureForget({
+  store: createForgetStore({ registry, idempotency, presence, cursor }),
+  platform   // supplies the Redis handle the presence purge needs
+});
+```
+
+Stores whose payloads are app-defined (sessions, dead-letter, replay buffers, task inputs) take a `forgetUserId(payload)` extractor so they can find the user; without it they are a documented no-op.
+
+The in-memory webhook dead-letter store follows the same contract: `configureWebhooks({ deadLetter: createDeadLetterStore({ forgetUserId: ({ data }) => data.authorId }) })` stamps each retained event with its authoring user at capture time so forget can drop them; the purge matches only records whose topic is in the forgotten tenant's scope.
+
+To keep a failed or interrupted erasure from being lost, record every call as a resumable job; the [erasure job contract](erasure-jobs.md) covers `configureForget({ jobs })`, `listForgetJobs()`, `resumeForgetJobs()` and `abandonForgetJob()`, and how in-memory erasure is retried per process.
+
+## Return values from `purgeUser`
+
+Return a total, an object of per-store counts or `{ rowsAffected, ownerSuccessions }`. A plain count leaves local succession in place for rooms this worker holds.
+
+Use the envelope for rooms owned by the erased user but held only on other workers. Each `ownerSuccessions` entry supplies `{ topic, owner, reason }` with the room's wire data topic.
+
+Realtime publishes to each room's `:owner` topic through replay. Live subscribers see the successor and resuming clients can retrieve it. `surfaces.ownerSuccessions` counts these updates. The room's `onOwnerChange` hook depends on local join state and does not fire for these changes.
+
+## Remove shared documents
+
+`live.doc`, `live.map` and `live.array` combine contributions into a shared state. You cannot remove a single author's edits from that merged state. Identify the affected documents in your application and name them in the cascade to drop each document in full.
+<!-- doc-code: ambient names="live" -->
+```js
+await live.forget(targetUserId, {
+  cascade: { crdt: ['notes:42', 'board:7'] }   // whole-document drops
+});
+```
+
+Erasure destroys the loaded server replicas without persisting them. Connected editors observe the drop. `surfaces.crdtDocs` counts the replicas actually dropped and is zero if none were loaded.
+
+The document reloads from your persistence on its next open, so delete the persisted copies as part of your application's erasure. `persist.load` and `persist.store` receive the key `@t/<tenantId>/<logicalName>` for tenant documents and the logical name alone in the untenanted scope.
+
+Pass the original logical names in `cascade.crdt`. Realtime prepends the selected tenant to the whole name, including a literal `@t/` prefix. With `tenantId: null`, a name starting with `@t/` is refused with `INVALID_REQUEST`. The durable erasure store receives the tenant and logical names separately.
+
+There is deliberately no `anonymize` mode: for durable rows the row delete is the only clean erasure, and aggregate privacy controls do not establish that arbitrary reducers contain no personal data.

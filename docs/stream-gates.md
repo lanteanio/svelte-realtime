@@ -11,6 +11,8 @@ socket joins, the loader runs, or the server reads replay data. A server-side
 Wrap the declaration or its loader as shown here.
 
 ```js
+import { live } from 'svelte-realtime/server';
+
 export const betaFeed = live.gate(isEnabled, live.stream('beta-feed', loadFeed));
 export const teamFeed = live.stream(
   'team-feed',

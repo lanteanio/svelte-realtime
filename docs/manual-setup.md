@@ -1,0 +1,143 @@
+# Manual setup
+
+Add Realtime to an existing SvelteKit app. These steps cover SvelteKit 2 and 3. If you're starting from scratch, try the [quick start](../README.md#quick-start).
+
+## Step 1: Install everything
+
+Run the install and native preflight commands in [Version compatibility](compatibility.md).
+
+Continue when the last command prints `preflight OK`. On failure it names the missing prerequisite and the install or platform change to make.
+
+**Yarn users** can follow the adapter's [package-manager table](https://github.com/lanteanio/svelte-adapter-uws/blob/dev/docs/native-security.md#package-managers). The scaffolder handles these steps for new Yarn apps.
+
+1. Set `"resolutions": { "uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.69.0.tar.gz" }` in `package.json`.
+2. Set `nodeLinker: node-modules` in `.yarnrc.yml`.
+3. Add `uWebSockets.js@<archive URL>` using that same archive.
+
+`svelte-adapter-uws` runs the SvelteKit server, `svelte-realtime` provides RPC and streams, `uWebSockets.js` supplies the native HTTP/WebSocket server, and the dev-only `ws` dependency supports `npm run dev`.
+
+## Step 2: Configure the adapter and Vite plugins
+
+The example uses `svelte-adapter-uws`. Use one active adapter per app and import its matching Vite plugin. See the [adapter reference](https://svelte-realtime.dev/docs/ecosystem/adapter) for [configuration](https://svelte-realtime.dev/docs/ecosystem/adapter/config), the [platform API](https://svelte-realtime.dev/docs/ecosystem/adapter/platform) and [plugin contracts](https://svelte-realtime.dev/docs/ecosystem/adapter/plugins).
+
+**SvelteKit 3** requires adapter configuration in `sveltekit({ ... })`. **SvelteKit 2.62 and later 2.x versions** also support this layout. Keep the adapter and both Vite plugins in `vite.config.ts` or `vite.config.js`.
+
+```ts
+// vite.config.ts
+import adapter from 'svelte-adapter-uws';
+import { sveltekit } from '@sveltejs/kit/vite';
+import uws from 'svelte-adapter-uws/vite';
+import realtime from 'svelte-realtime/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  plugins: [
+    sveltekit({
+      adapter: adapter({ websocket: true })
+    }),
+    uws(),
+    realtime()
+  ]
+});
+```
+
+When switching to this layout, move `kit.adapter` to the top-level `adapter` option shown above. Migrate your other settings and remove `svelte.config.js` or `svelte.config.ts`. SvelteKit 3 stops with `config_file_unsupported` if either file remains. SvelteKit 2.62 and later 2.x versions warn and ignore the file when you pass options to `sveltekit()`.
+
+**SvelteKit 2 before 2.62** requires the two-file layout below. You can keep it on later 2.x versions too. Set the adapter in `svelte.config.js` and call `sveltekit()` without arguments in `vite.config.js`.
+
+```js
+// svelte.config.js
+import adapter from 'svelte-adapter-uws';
+export default { kit: { adapter: adapter({ websocket: true }) } };
+```
+
+```js
+// vite.config.js
+import { sveltekit } from '@sveltejs/kit/vite';
+import uws from 'svelte-adapter-uws/vite';
+import realtime from 'svelte-realtime/vite';
+import { defineConfig } from 'vite';
+export default defineConfig({ plugins: [sveltekit(), uws(), realtime()] });
+```
+
+## Step 3: Create the WebSocket hooks file
+
+Create `src/hooks.ws.js`. This local-only demo accepts every connection with a fresh identity; replace `upgrade` with verified session authentication before deployment.
+
+```js
+// src/hooks.ws.js
+import { realtime } from 'svelte-realtime/server';
+export const { open, close, message, unsubscribe, init, shutdown } = realtime();
+export function upgrade() {
+  return { id: crypto.randomUUID() };
+}
+```
+
+`init` arms strict wire-subscribe authorization at startup (`open` arms each connection); `message` routes RPC and streams; `unsubscribe` and `close` release stream and connection state; `shutdown` drains in-flight work.
+
+> **This file is required.** The Vite plugin will warn at startup if it finds live modules in `src/live/` but no `src/hooks.ws.js` (or `.ts`). Without it, WebSocket messages have nothing on the server side to route them, and all RPC calls will silently time out. TypeScript apps can [declare the connection user type once](user-types.md) for all live handlers and guards.
+
+## Step 4: Add an in-memory counter
+
+Create the `src/live/` directory. Every `.js` file in this directory becomes a module of callable server functions.
+
+```js
+// src/live/counter.js
+// realtime-allow-public
+import { live } from 'svelte-realtime/server';
+
+let count = 0;
+export const increment = live((ctx) => {
+  count++;
+  ctx.publish('count', 'set', count);
+  return count;
+});
+export const counter = live.stream('count', () => count, { merge: 'set' });
+```
+
+The counter is public to every connected client, so `// realtime-allow-public` suppresses the warning about a missing `_guard` without changing access. For restricted modules, use [per-module auth](module-auth.md) instead. `live()` marks a function as callable over WebSocket. The first argument is always `ctx` (context), which contains the user data from `upgrade()`, the WebSocket connection, and a `publish` function for sending events to all subscribers.
+
+`live.stream()` creates a reactive subscription. When a client subscribes, it gets the initial data from the function, then receives live updates whenever someone publishes to that topic.
+
+## Step 5: Replace the home page
+
+```svelte
+<!-- src/routes/+page.svelte -->
+<script>
+  import { counter, increment } from '$live/counter';
+  const status = counter.status;
+  const error = counter.error;
+  let pending = $state(false);
+  let failure = $state('');
+  async function increase() {
+    if (pending) return;
+    pending = true;
+    failure = '';
+    try { await increment(); }
+    catch (error) { failure = error instanceof Error ? error.message : 'Please try again.'; }
+    finally { pending = false; }
+  }
+</script>
+
+<h1>Shared counter</h1>
+<p role="status" aria-live="polite">
+  {#if failure || error.current}{failure || error.current.message}
+  {:else if counter.current === undefined || status.current !== 'connected'}Connecting...
+  {:else}Count: {counter.current}{/if}
+</p>
+<button onclick={increase} disabled={status.current !== 'connected'} aria-disabled={pending}>
+  Increase count by one
+</button>
+```
+
+`$live/counter` is generated from `src/live/counter.js`: `increment` is an async RPC function and `counter` is a store that receives the initial value and every published update. No database, Redis or separate backend is needed for this single-process demo.
+
+## Step 6: Start, try and stop
+
+Run `npm run dev -- --host 127.0.0.1`. Vite prints a local URL (normally `http://127.0.0.1:5173`); open that exact URL in two tabs. Both show `Count: 0`. Click **Increase count by one** in either tab: both must show `Count: 1` without refreshing.
+
+Stop with Ctrl+C. Restart the command and reload both tabs to reset the counter to zero; refreshing a tab alone preserves the server's count. The counter is intentionally lost on restart or server-module reload. Before deployment, replace the demo identity and choose durable storage for data you need to retain.
+
+If the button stays disabled, check the browser console and terminal. Confirm the hook exports from step 3 and both Vite plugins, then reload. Use Vite's printed URL if the port is busy. For native-addon or Node errors, rerun the preflight in step 1.
+
+To check the production build, run `npm run build`, then `node build/index.js`. Stop the server with Ctrl+C.

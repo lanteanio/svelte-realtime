@@ -1,0 +1,202 @@
+# Access control
+
+Use the `filter` / `access` option on `live.stream()` to control who can subscribe. The predicate receives `ctx` and is checked once at subscription time. If it returns `false`, the subscription is denied with `{ ok: false, code: 'FORBIDDEN', error: 'Access denied' }` and no data is sent.
+
+For per-event projection or filtering on a live stream, use the `transform` option on `live.stream({ transform })`.
+
+```js
+import { live } from 'svelte-realtime/server';
+
+// Only admins can subscribe
+export const adminFeed = live.stream('admin-feed', async (ctx) => {
+  return db.adminEvents.recent();
+}, {
+  merge: 'crud',
+  access: (ctx) => ctx.user?.role === 'admin'
+});
+
+// Role-based: different roles get different access
+export const items = live.stream('items', async (ctx) => {
+  return db.items.all();
+}, {
+  merge: 'crud',
+  access: live.access.role({
+    admin: true,
+    viewer: false
+  })
+});
+```
+
+For **per-user data isolation**, use dynamic topics so each user subscribes to their own topic:
+<!-- doc-code: ambient names="live" -->
+```js
+// Each user gets their own topic - no cross-user data leakage
+export const myOrders = live.stream(
+  (ctx) => `orders:${ctx.user.id}`,
+  async (ctx) => db.orders.forUser(ctx.user.id),
+  { merge: 'crud', key: 'id' }
+);
+```
+
+| Helper | Description |
+|---|---|
+| `live.access.owner(field?)` | Subscription allowed if `ctx.user[field]` identifies somebody (default: `'id'`) |
+| `live.access.team()` | Subscription allowed if `ctx.user.teamId` identifies a team |
+| `live.access.role(map)` | Role-based: `{ admin: true, viewer: (ctx) => ... }` |
+| `live.access.org(opts?)` | Subscription allowed if `args[0]` matches `ctx.user.organization_id`. Configurable via `{ from, orgField }` |
+| `live.access.user(opts?)` | Subscription allowed if `args[0]` matches `ctx.user.user_id`. Configurable via `{ from, userField }` |
+| `live.access.any(...predicates)` | OR: any predicate returning true allows the subscription |
+| `live.access.all(...predicates)` | AND: all predicates must return true (with no predicates it denies) |
+
+### What counts as an ID
+
+| Value | `owner()`, `team()` | `org()`, `user()` |
+| --- | --- | --- |
+| Non-empty string, number (including `0`) | Accepted | Compared with `===`, so a numeric ID needs a numeric argument |
+| Empty string, `null`, boolean, plain object | Refused | Refused |
+| Object ID such as a Mongo `ObjectId`, a `Buffer` or a Prisma `Decimal` | Accepted | Never equal to a value from the wire |
+
+The empty string is refused because `{ id: session?.userId ?? '' }` is a common way to say "no session".
+
+If `ctx.user` holds a string and the argument is a number, convert the argument: `live.access.org({ from: (ctx, id) => String(id) })`. For object IDs, store a string on `ctx.user` in `upgrade()` or compare both sides in your own predicate.
+
+`role(map)` only matches roles your map declares itself. A role named `'constructor'` does not match. A mapped value other than `true` or a function denies.
+
+`live.access.org` and `live.access.user` follow the SQL `[table]_id` convention. Override the field for non-default user shapes:
+<!-- doc-code: ambient names="live" -->
+```js
+// Stream that takes an orgId arg and verifies the caller belongs to that org
+export const auditFeed = live.stream(
+  (ctx, orgId) => `audit:${orgId}`,
+  async (ctx, orgId) => loadAudit(orgId),
+  { access: live.access.org() }
+);
+
+// Custom user-shape (e.g. SvelteKit locals.user with camelCase)
+access: live.access.org({ orgField: 'organizationId' })
+```
+
+## Require a signed-in user
+
+`ctx.user` is whatever your `upgrade()` hook returned. The adapter turns an empty result into an object, so a visitor without a session arrives as `{ remoteAddress: '...' }`. `if (!ctx.user)` therefore never refuses anyone.
+
+Check for an ID instead. In a module guard:
+
+```js
+// src/live/orders.js
+import { guard } from 'svelte-realtime/server';
+
+export const _guard = guard({ authenticated: true });
+```
+
+This refuses a connection with `UNAUTHENTICATED` unless `ctx.user` carries a non-empty `id`, `user_id` or `userId`. Inside a handler, write `if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED')`.
+
+Some sessions have no ID field. Auth.js returns `{ name, email, image }` and OIDC payloads use `sub`. Map one of their fields to `id` in `upgrade()`, or those users are refused too. Return `false` to refuse a connection outright:
+
+<!-- doc-code: fragment reason="Upgrade hook body; session is supplied by application authentication." -->
+```js
+// src/hooks.ws.js, inside upgrade()
+return session ? { id: session.user.sub, ...session.user } : false;
+```
+
+Add your own check after the built-in one:
+
+```js
+import { guard } from 'svelte-realtime/server';
+
+export const _guard = guard({ authenticated: true }, (ctx) => ctx.user.role === 'admin');
+```
+
+A plain `Error` thrown from a guard reaches the client as `UNAUTHENTICATED` for an anonymous caller and as `FORBIDDEN` for a signed-in one. The original error stays on `.cause` for your server logs. Throw `LiveError(code, message)` to choose the code and message the client sees.
+
+`live.room({ guard })` works the same way. A room guard runs **before** the subscription, so a refused visitor never appears in the room list or the presence roster.
+
+## Masking path existence (`maskNotFound`)
+
+Unknown text, batch, binary, and upload paths return the same generic denial as a guard by default: `UNAUTHENTICATED` without an authenticated identity, or `FORBIDDEN` otherwise. Binary/upload handler types and limits are checked after authorization. Apps that require explicit missing-path replies can opt out:
+<!-- doc-code: ambient names="realtime" -->
+```js
+realtime({ maskNotFound: false });
+```
+
+## What clients see
+
+The opt-out returns `NOT_FOUND` and lets callers distinguish missing paths from guarded endpoints. With masking enabled, calling a stream as a plain RPC also returns the generic denial. Custom `LiveError` guard messages and middleware responses remain application-controlled; keep them generic if path existence is private. Masking covers response contents, not guard timing.
+
+Server metrics still record `NOT_FOUND`, and dev-mode unknown-path warnings remain available for all four transports. Each socket may have four uploads awaiting authorization, independently of private handler limits; excess starts receive `TOO_MANY_UPLOADS`. Cancelling frees buffered bytes immediately, while an unfinished guard holds its admission slot until it settles.
+
+## `live.scoped(predicate, fn)`
+
+Wrap an RPC handler with a per-call access predicate that throws `UNAUTHENTICATED` (no authenticated identity) or `FORBIDDEN` (predicate rejects). Composes with `live.validated`, `live.rateLimit`, etc.
+<!-- doc-code: ambient names="live" -->
+```js
+export const editOrgSettings = live.scoped(
+  live.access.org(),
+  live.validated(SettingsSchema, async (ctx, orgId, patch) => {
+    return db.orgs.update(orgId, patch);
+  })
+);
+```
+
+## Subscribe-time checks
+
+Put `live.scoped` on a stream or channel declaration. It runs once per subscription after the stream's `access` and before the socket joins. It receives arguments parsed by the `args` schema and covers loader, channel, replay, `delta` and `delta.fromSeq` answers.
+
+A refusal returns `UNAUTHENTICATED` or `FORBIDDEN` without subscribing or sending data. A thrown `LiveError` keeps its code. Other exceptions return `INTERNAL_ERROR`. Refusals bypass the stream's `onError`.
+
+| Declaration | Where to check access |
+| --- | --- |
+| `live.stream`, `live.derived` | Leading `live.scoped` layers on the loader run outermost first after `access`. |
+| `live.room`, `live.multiplayer` | Scoped `init` gates the data stream after `guard`. Use `guard` for sub-streams, actions and cursor sends. |
+| `live.channel` | There is no `access` option. Use `live.scoped((ctx) => ctx.user?.role === 'admin', live.channel('admin:alerts'))`. |
+| `live.flag`, `live.aggregate` | Wrap the declaration. Flag methods `.get`, `.set` and `.getLatest` and per-window aggregate streams stay available. |
+| [Circuit breaker](circuit-breaker.md) | Use `live.scoped(predicate, live.breaker(options, fn))`. The reverse order fails at declaration. |
+
+## Wrapper order
+
+Use `live.public`, `live.gate`, `live.scoped`, `live.breaker` or `pipe` to preserve a stream export for generated clients, subject to each wrapper's rules.
+
+- `REALTIME-ERR-SCOPED-BELOW-WRAPPER` means a loader has another wrapper outside `live.scoped`. Move the predicate outermost. Use `live.stream(..., { args: schema })` for validated input. Plain RPCs keep declaration order.
+- `REALTIME-ERR-NESTED-STREAM-LOADER` means a loader is a realtime export or lazy wrapper. Supply the actual loader function.
+- `REALTIME-ERR-STREAM-RPC-WRAPPER-ORDER` means `live.validated`, `live.rateLimit`, `live.idempotent` or `live.lock` wrapped a completed stream or channel. Wrap the loader instead, as in `live.stream(topic, live.rateLimit(config, loader))`.
+
+## Refreshes and delivery
+
+A check inside the loader body, including a closure, `bind` or an opaque wrapper, runs only when that body runs. Channel, replay and delta responses can bypass it. Put the predicate on the declaration or in `access`.
+
+Loader refreshes check the selected context. Fixed-source derived recomputes share one value and skip scoped admission checks. Dynamic derived recomputes check the chosen subscriber and publish to the topic. Use [delivery authorization](delivery-authorization.md) for a current check on every recipient.
+
+## Subscribe-denial codes on stream stores
+
+When a server denies a subscription, the stream store's `error` holds an `RpcError` with the denial code. This page subscribes to the audit feed for the `orgId` returned by its `load` function.
+
+```svelte
+<script>
+  import { errorText } from '#lib/error-text.js';
+  import { auditFeed } from '$live/audit';
+
+  let { data } = $props();
+  const feed = $derived(auditFeed(data.orgId));
+  const err = $derived(feed.error.current);
+</script>
+
+{#if feed.current !== undefined && !err}
+  <p>{feed.current.length} audit entries</p>
+{:else if err?.code === 'UNAUTHENTICATED'}
+  <p>Please sign in to view audit history.</p>
+{:else if err?.code === 'FORBIDDEN'}
+  <p>You don't have access to this organization's audit log.</p>
+{:else if err?.code === 'RATE_LIMITED'}
+  <p>Too many requests. Please wait a moment.</p>
+{:else if err}
+  <p>Audit feed unavailable: {errorText(err)}</p>
+{/if}
+```
+
+Custom denial reasons returned from a server-side `subscribe` hook (e.g. `'KYC_PENDING'`) flow through verbatim as the `code` field. The same denial fans out to every stream subscribed to the topic.
+
+## Revoking access to open subscriptions
+
+Guards decide at subscribe time. When a role, assignment or session can be revoked while a stream stays open, add `realtime({ authorizeDelivery: (ctx, delivery) => ... })`: the policy runs for every outbound message to every recipient on every worker (RPC, upload and protocol responses excepted), sees the `kind`, wire `topic`, `event`, `data` and the admitting stream's `rpc` and `args`, and only a literal `true` delivers.
+
+A refusal closes that connection with 1013. It requires svelte-adapter-uws 0.6.0-next.99 or newer and fails startup without it. Export `init` from the same `realtime()` call: without it, the policy and the strict wire-subscribe check only take effect once a connection reaches a realtime hook. See [delivery authorization](delivery-authorization.md).

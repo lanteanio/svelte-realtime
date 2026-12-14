@@ -33,6 +33,8 @@ Omitted keys keep their defaults. `configureRpc(options)` sets the same limits w
 A function can carry its own bound and budget:
 
 ```js
+import { live } from 'svelte-realtime/server';
+
 export const search = live(async (ctx, q) => {
   return await searchIndex.query(q, { signal: ctx.abortSignal });
 }, { perRouteConcurrent: 8, timeout: 5000 });

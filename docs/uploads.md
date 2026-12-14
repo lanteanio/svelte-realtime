@@ -1,0 +1,150 @@
+# Streaming uploads
+
+Use `live.upload()` when `live.binary()`'s atomic-one-frame contract starts to hurt - multi-megabyte files, slow connections, anywhere you want progress, cancellation, and bounded server memory. The handler consumes an async-iterable of chunks, returns a JSON-serialisable result when done, and gets an `AbortSignal` that fires on client cancel, WS disconnect, or capacity-cap rejection.
+
+```js
+// src/live/uploads.js
+import { live, LiveError } from 'svelte-realtime/server';
+import { open } from 'node:fs/promises';
+
+export const avatar = live.upload(async (ctx, name, mime) => {
+  if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
+
+  const sink = await open(`/var/uploads/${ctx.user.id}/${name}`, 'w');
+  let bytes = 0;
+  try {
+    for await (const chunk of ctx.stream) {
+      ctx.abortSignal.throwIfAborted();
+      await sink.write(chunk);
+      bytes += chunk.byteLength;
+    }
+    return { url: `/uploads/${ctx.user.id}/${name}`, bytes, mime };
+  } finally {
+    await sink.close();
+  }
+}, {
+  maxSize: 50 * 1024 * 1024,         // hard cap per upload (default 100MB)
+  maxConcurrentPerSession: 2,         // protect a node from one chatty client (default 4)
+  maxConcurrentPerTenant: 20,         // per ctx.tenantId across sessions (default 100)
+  maxBufferedChunks: 64,              // receiver window - the client pauses while this many chunks wait (default 64)
+  reauthEvery: 5 * 1024 * 1024,       // re-run module guards every 5 MB received (default unset)
+  diagnostics: true                   // debug upload.stream.started / .ended events (default false)
+});
+```
+
+The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the usual fields plus these upload fields:
+
+- `ctx.stream` - `AsyncIterable<Uint8Array>` yielding chunks in arrival order.
+- `ctx.abortSignal` - `AbortSignal` that aborts on client cancel, WS disconnect, `maxSize` exceeded, a sender exceeding its `maxBufferedChunks` credit, or a `reauthEvery` rejection. Wire cleanup and cancellable work to it.
+- `ctx.signal` - deprecated alias for `ctx.abortSignal`. It replaces the point-to-point `ctx.signal(userId, event, data)` method inside upload handlers. Send point-to-point events from a regular `live()` handler.
+- `ctx.upload` - `{ id }` for log correlation.
+
+## Authorization during upload
+
+Guards and global middleware run before the first chunk reaches the handler. By default this is the only check. For revocable sessions, set `reauthEvery` to a byte count. The module guard rechecks the live `ctx` each time that many more bytes arrive.
+
+Concurrent checks coalesce off the receive path. EOF and a success response wait for required checks. A denial aborts with `UNAUTHENTICATED` or `FORBIDDEN` and sets `ctx.abortSignal.aborted`. Your application still owns any side effects and chunks already delivered.
+
+## Admission limits
+
+Each endpoint's options decide whether to admit a new upload. Limits span sessions and endpoints. Pass `Infinity` to lift a limit.
+
+| Scope | Concurrent uploads | Unread bytes |
+| --- | --- | --- |
+| Authenticated user within a tenant | `maxConcurrentPerUser` (16) | |
+| Tenant | `maxConcurrentPerTenant` (100) | `maxBufferedBytesPerTenant` (256 MiB) |
+| Process | `maxConcurrentTotal` (1,000) | `maxBufferedBytesTotal` (1 GiB) |
+
+Anonymous uploads count per connection. Require sign-in or use the adapter's connection limits to bound anonymous clients across connections. Without a tenant resolver there is no tenant limit. With one, unscoped uploads share a tenant quota.
+
+An upload keeps its slot, including `maxConcurrentPerSession`, until it ends and the handler returns. Ignoring `ctx.abortSignal` can tie up a slot after cancellation.
+
+- A start over a concurrency limit fails with `TOO_MANY_UPLOADS`.
+- A chunk over a byte limit fails the upload with `OVERLOADED`. This also covers a start with too many bytes queued during authorization. A waiting handler consumes chunks directly without buffering.
+
+Upload quotas bound concurrency and queued bytes. The library imposes no idle or total upload deadline. An idle sender can hold a slot until completion, cancellation or disconnect, and the handler must return to release the slot. Apply application deadlines where needed. While authorization is pending, uploads share a separate 64 MiB staging allowance across the process. That allowance has no per-tenant reservation.
+
+## Client
+
+The Vite plugin generates a client stub for every `live.upload()` export in `src/live/`, so usage looks like a normal RPC import:
+
+```svelte
+<script>
+  import { avatar } from '$live/uploads';
+
+  let uploading = $state(false);
+  let percent = $state(0);
+  let pendingHandle = $state(null);
+
+  async function upload(file) {
+    uploading = true;
+    percent = 0;
+
+    const handle = avatar(file, file.name, file.type);
+    pendingHandle = handle;
+    handle.on('progress', (p) => { percent = (p.percent ?? 0) * 100; });
+
+    try {
+      const result = await handle;
+      console.log('uploaded:', result);
+    } catch (err) {
+      if (err.code !== 'CANCELLED') console.error('upload failed:', err);
+    } finally {
+      uploading = false;
+      pendingHandle = null;
+    }
+  }
+
+  function cancel() {
+    pendingHandle?.cancel();
+  }
+</script>
+
+<input type="file" onchange={(e) => upload(e.target.files[0])} disabled={uploading} />
+{#if uploading}
+  <progress value={percent} max="100"></progress>
+  <button onclick={cancel}>Cancel</button>
+{/if}
+```
+
+The handle is a thenable - `await handle` resolves with the handler's return value or rejects with an `RpcError`. The same handle exposes:
+
+- **Events** via `handle.on(event, cb)` returning an unsubscribe:
+  - `progress` - `{ sent, total?, percent?, chunks, bytesPerSec }`. `total` and `percent` are `undefined` for `ReadableStream` sources unless you compute the total yourself.
+  - `complete` - the server's return value.
+  - `cancel` - the cancel reason (fires immediately before `error` when cancelled).
+  - `error` - the `RpcError`.
+- **Snapshot getters**: `handle.sent`, `handle.total`, `handle.chunks`, `handle.progress`, `handle.bytesPerSec`, `handle.streamId`, `handle.streamIdHex`.
+- **Cancellation**: `handle.cancel(reason?)` sends a control frame to the server and rejects the promise. Compose with `AbortController`:
+
+  ```js
+  ac.signal.addEventListener('abort', () => handle.cancel());
+  ```
+
+## Upload diagnostics
+
+**`diagnostics: true` traces each stream.** The endpoint emits one `upload.stream.started` operational event when an upload resolves to it and one `upload.stream.ended` when it settles, with `outcome` (`completed`, `cancelled`, `disconnected`, `backpressure`, `cap-exceeded`, `invalid`, `rejected` or `handler-failed`), `code`, `bytes`, `chunks` and `durationMs`. Both are `debug` severity and `pseudonymous`, carry the stream id that matches `ctx.upload.id`, and never carry payload bytes; they reach the sink set with `setOperationalEventSink`.
+
+`upload.stream.started` also carries `credits`, true when the client sends with receiver credits. `invalid` names a malformed stream; an `INVALID_REQUEST` raised by the guard or admission checks (such as a path that is not an upload endpoint) ends as `rejected`.
+
+**A slow handler pauses the sender.** The server grants the client credits for at most `maxBufferedChunks` chunks ahead of what the handler has consumed from `ctx.stream`, and grants more as it consumes, so a handler that awaits a disk or network write per chunk receives every byte at its own pace. Credits start after guards and middleware pass. Only a sender that keeps sending past its credit fails with `FLOW_BACKPRESSURE`.
+
+## Frame size
+
+**Frame size is auto-discovered, hard-capped, and structurally safe.** The server announces its `platform.maxPayloadLength` on the first RPC or upload response per connection, and the client sizes every later frame from it, subtracting envelope overhead (10 bytes on chunks 1+, `12 + argsLen` on chunk 0).
+
+An upload that is the first message on a connection sends chunk 0 at a conservative 12KB and switches to the cap from chunk 1.
+
+To pin an explicit value (e.g. for memory-constrained clients), `configure({ upload: { frameSize: 32 * 1024 } })` -- user-configured wins over discovery, but is silently clamped down to the discovered cap with a one-time dev warn if it exceeds the adapter's limit. No frame ever exceeds the adapter's `maxPayloadLength`.
+
+The `chunkSize` field is accepted as a deprecated alias for `frameSize`; existing config still works, with a one-time dev warn pointing at the rename. See `MIGRATION.md` for the rationale and migration shape.
+
+The handle auto-starts but the first chunk is sent on the next microtask, so attaching listeners on the same line as construction (`const h = avatar(file); h.on('progress', ...);`) never misses early events.
+
+## Wire format
+
+Two frame markers join `0x00` (binary RPC) and `0x7B` (JSON RPC) on the existing realtime channel: `0x01` carries a chunk (10-byte header; chunk 0 adds the JSON header naming the endpoint) and `0x02` carries a cancel.
+
+Server responses and credit grants ride the `__upload` topic.
+
+The [upload wire format v1](upload-wire.md) is the full contract for clients outside the browser, with test vectors; a client speaking the format from before receiver credits still works, and the server then fails it with `FLOW_BACKPRESSURE` once `maxBufferedChunks` chunks are queued.

@@ -4,11 +4,14 @@ The [Svelte 4 fixture](https://github.com/lanteanio/svelte-realtime/blob/dev/tes
 checkout as an installed package. The fixture manifest pins the framework
 and tools. Its [lockfile](https://github.com/lanteanio/svelte-realtime/blob/dev/test/fixtures/svelte4/package-lock.json) records
 the resolved dependencies. For Svelte 5 rune support, see
-[version compatibility](../README.md#version-compatibility).
+[version compatibility](compatibility.md).
 
 Use the Node version from the fixture's
-[.nvmrc](https://github.com/lanteanio/svelte-realtime/blob/dev/test/fixtures/svelte4/.nvmrc). Run these commands from the
-repository root.
+[.nvmrc](https://github.com/lanteanio/svelte-realtime/blob/dev/test/fixtures/svelte4/.nvmrc).
+On Linux use a distribution with glibc 2.38 or newer, such as Debian 13 or
+Ubuntu 24.04. Debian 12 and Alpine cannot load the native addon.
+
+Run these commands from the repository root.
 
 ~~~sh
 cd test/fixtures/svelte4

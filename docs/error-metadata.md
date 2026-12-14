@@ -7,10 +7,14 @@ selection out of server handlers.
 
 ```js
 import { LiveError } from 'svelte-realtime/server';
-throw new LiveError('ITEM_LIMIT', 'Only 3 items are allowed', {
-  params: { count: 3 },
-  details: { field: 'items' }
-});
+
+export function checkItemLimit(items) {
+  if (items.length <= 3) return;
+  throw new LiveError('ITEM_LIMIT', 'Only 3 items are allowed', {
+    params: { count: 3 },
+    details: { field: 'items' }
+  });
+}
 ```
 
 The third argument accepts optional `params` (a JSON object) and `details` (any

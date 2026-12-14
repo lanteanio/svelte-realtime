@@ -199,7 +199,7 @@ export const DURATION_BUCKETS_SECONDS = Object.freeze([
  *   Requires a registry with `serialize()` (the extensions `createMetrics()`
  *   has one) and the `realtime({ admin })` route for auth.
  *
- * See the README "Prometheus metrics" section for a working example that
+ * See docs/metrics.md for a working example that
  * pairs this with `createMetrics()` from `svelte-adapter-uws-extensions/prometheus`.
  *
  * @param {any} registry - Object with counter, histogram, and gauge factories

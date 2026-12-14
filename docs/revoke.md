@@ -1,0 +1,21 @@
+# Disconnecting live connections
+
+`await live.revoke({ userId: 'alice', tenantId: 'acme' }, { reason: 'replaced', excludeSessionId: 'current' })` closes every matching tab and device except the specified session. Target a single session with `{ sessionId, tenantId }` or everyone in a tenant with `{ tenantId }`. **Omitting the tenant on a user or session target matches across tenants.** Authorize this operation on the server.
+
+The client receives close code 4403 and one of `session_revoked`, `user_banned`, `tenant_suspended`, `replaced` or `policy`. The default is `tenant_suspended` for a tenant target and `session_revoked` otherwise. The adapter stops automatic reconnects and the client `revoked` store reports the code and reason.
+
+Invalidate credentials separately before calling this method. A page reload or pending handshake can still open a connection. Check credentials on upgrade and again at open when they may have changed.
+
+Export `init`, `open`, `close` and `shutdown` from the same `realtime()` instance. Registration uses the push extractors (`user_id` or `userId`, and `session_id` or `sessionId`) and your tenant resolver.
+
+For other fields such as `id`, configure `live.configurePush({ identify: ws => ws.getUserData().id })`. Keep those lookups stable for the connection lifetime. After `live.forget()` removes indexed identities, a later revoke looks up only the necessary fields on still-open sockets.
+
+Unresolvable identities cannot match. A separate per-socket limit uses `MAX_PUSH_REGISTRY` and warns once when it skips registration.
+
+Workers sharing `platform.processId` receive commands over a process-local channel after `init` or `open`. Export `init` even on workers without clients. For separate processes configure `realtime({ revocation: { transport } })` everywhere.
+
+The application topic bus does not carry these private commands. Use a trusted, server-only transport whose `publish(command)` broadcasts the full command to peers and whose `subscribe(receive)` calls `receive(command)` on delivery. Return an unsubscribe function or a promise for it.
+
+Initialization waits for that promise. Calling `live.configureRevocation({ transport })` directly replaces the listener immediately, and passing `null` clears it.
+
+The result reports `{ closed, relayed, reason }`. The count covers local closes only. A successful transport publish sets `relayed` to true without confirming peer delivery. If publishing fails, the call rejects after the local closes. Each worker remembers the last 4,096 command IDs. There is no durable delivery or protection against replay after eviction.

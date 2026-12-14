@@ -1,0 +1,47 @@
+# Clustering
+
+## Multiple processes (recommended first)
+
+The simplest way to scale across CPU cores or hosts is to run several plain `node build` processes with [Redis](redis.md) behind a load balancer.
+
+```bash
+PORT=3001 node build
+PORT=3002 node build
+```
+
+Plain `ctx.publish(topic, event, data)` calls work unchanged in this mode and relay across instances through the Redis bus.
+
+## Multiple worker threads (`CLUSTER_WORKERS`)
+
+svelte-realtime also works with the adapter's `CLUSTER_WORKERS` mode, which spawns N worker threads in one process. On Linux, workers share the port via `SO_REUSEPORT` and the kernel distributes incoming connections. On macOS and Windows, a primary thread accepts connections and routes them to workers via uWS child app descriptors.
+
+```bash
+CLUSTER_WORKERS=2 node build
+```
+
+With more than one worker, pass `{ seq: false }` as the last argument of `ctx.publish`. Otherwise the adapter refuses the implicit per-worker sequence during the call and the visitor gets `INTERNAL_ERROR` (unless you catch the error in the handler).
+
+<!-- doc-code: ambient names="live" -->
+```js
+export const increment = live(async (ctx) => {
+  const n = await db.counter.increment();
+  ctx.publish('count', 'set', n, { seq: false });
+  return n;
+});
+```
+
+For an externally ordered stream, supply the authoritative sequence and `relay: false` and provide fan-out through that authority. Use `ctx.publishBatched(entries)` for a group of updates.
+
+Workers are health-checked every 10 seconds. If a worker fails to respond within 30 seconds, it is terminated and restarted with exponential backoff (starting at 100ms, max 5s, up to 50 restart attempts before the process exits). On graceful shutdown (`SIGTERM` / `SIGINT`), the primary stops accepting connections, sends a shutdown signal to all workers, and waits for them to drain in-flight requests and close WebSocket connections with code 1001 (Going Away) so clients reconnect to another instance.
+
+| Method | Cross-worker? | Notes in `live()` |
+|---|---|---|
+| `ctx.publish()` | Yes (relayed) | Pass `{ seq: false }` (or explicit `seq` + `relay: false`) when `CLUSTER_WORKERS > 1`; unchanged on separate `node build` processes |
+| `ctx.platform.send()` | N/A (single ws) | Safe for the calling connection |
+| `ctx.platform.sendTo()` | **No** (local only) | Use with caution |
+| `ctx.platform.subscribers()` | **No** (local only) | Use with caution |
+| `ctx.platform.connections` | **No** (local only) | Use with caution |
+
+`ctx.publish()` relays across workers when given `{ seq: false }` (or explicit external ordering) and across separate processes with [Redis](redis.md). For targeted messaging, prefer `publish()` with a user-specific topic over `sendTo()`.
+
+Each worker keeps its own list of room members. Set [`platform.redis`](redis.md#share-room-lists-between-instances) so `live.room` and `live.multiplayer` show one list, even on a single machine with several workers.

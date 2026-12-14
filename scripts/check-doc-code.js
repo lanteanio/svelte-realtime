@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Classify and check the examples in the current README.
+// Classify and check examples in the quick start and the shipped guides.
+import { documentationFiles } from './documentation-files.js';
 import { isScriptEntry } from './script-entry.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
@@ -790,10 +791,10 @@ function ambientNamesOf(block) {
 }
 
 /** Read every fence, including duplicates, directly from the Markdown being tested. */
-export function classifyReadme(source, rootDirectory = root) {
+export function classifyMarkdown(source, rootDirectory = root, document = 'README.md') {
 	const blocks = [];
 	const errors = [];
-	for (const block of inventoryMarkdown(source)) {
+	for (const block of inventoryMarkdown(source, document)) {
 		const outcome = classifyBlock(block, rootDirectory);
 		if (outcome.errors) errors.push(...outcome.errors);
 		else blocks.push({ ...block, ...outcome.record });
@@ -801,8 +802,8 @@ export function classifyReadme(source, rootDirectory = root) {
 	return { blocks, errors };
 }
 
-export function checkReadmeExamples(source, rootDirectory = root) {
-	const { blocks, errors } = classifyReadme(source, rootDirectory);
+export function checkExamples(source, rootDirectory = root, document = 'README.md') {
+	const { blocks, errors } = classifyMarkdown(source, rootDirectory, document);
 	for (const block of blocks) {
 		if (!['syntax', 'runnable', 'tutorial'].includes(block.classification)) continue;
 		const where = block.document + ':' + block.line + ': ';
@@ -819,8 +820,20 @@ export function checkReadmeExamples(source, rootDirectory = root) {
 	return { blocks, errors };
 }
 
+export function collectExamples(rootDirectory, inspect = classifyMarkdown) {
+	const blocks = [];
+	const errors = [];
+	for (const document of documentationFiles(rootDirectory)) {
+		const source = readFileSync(join(rootDirectory, document), 'utf8');
+		const result = inspect(source, rootDirectory, document);
+		blocks.push(...result.blocks);
+		errors.push(...result.errors);
+	}
+	return { blocks, errors };
+}
+
 function main() {
-	const { blocks, errors } = checkReadmeExamples(readFileSync(join(root, 'README.md'), 'utf8'));
+	const { blocks, errors } = collectExamples(root, checkExamples);
 	if (errors.length) {
 		console.error('check-doc-code FAILED:');
 		for (const error of errors) console.error('  x ' + error);
@@ -831,7 +844,7 @@ function main() {
 	for (const { classification } of blocks) {
 		classifications[classification] = (classifications[classification] || 0) + 1;
 	}
-	console.log('check-doc-code: ' + blocks.length + ' README fences classified: ' +
+	console.log('check-doc-code: ' + blocks.length + ' documentation fences classified: ' +
 		Object.entries(classifications).map(([name, count]) => name + '=' + count).join(', '));
 }
 

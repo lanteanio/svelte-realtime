@@ -4,14 +4,14 @@
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { dirname, resolve, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { documentationFiles } from './documentation-files.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const verbose = process.argv.includes('--verbose');
 
-// Published doc surfaces: the src tree plus the two shipped markdown docs.
-// (package.json `files` ships exactly src, README.md, MIGRATION.md.)
+// Published runtime and documentation.
 const SRC_ROOT = 'src';
-const EXTRA_FILES = ['README.md', 'MIGRATION.md'];
+const EXTRA_FILES = [...documentationFiles(root), 'MIGRATION.md'];
 
 // Path segments that are never published runtime/doc source.
 const SKIP_SEGMENTS = new Set([

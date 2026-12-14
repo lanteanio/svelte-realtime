@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { documentationFiles } from '../scripts/documentation-files.js';
 import MarkdownIt from 'markdown-it';
 import { expect, it } from 'vitest';
 import { _runtimeExports } from '../src/vite/hooks-exports.js';
 
 const examples = [
-	'README.md',
+	...documentationFiles(fileURLToPath(new URL('../', import.meta.url))),
 	'src/server.d.ts',
 	'src/server.js',
 	'src/server/cron-engine.js'

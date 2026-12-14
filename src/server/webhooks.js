@@ -36,7 +36,7 @@ async function _handleInboundWebhook(req, config, topic) {
  * exports (so they are not flagged as "not wrapped in live()") but does NOT
  * generate a SvelteKit `+server.js` endpoint. Wire one yourself by importing
  * the exported handler and calling its `.handle({ body, headers, platform })`
- * inside a POST handler. See README "Webhooks" for the canonical example.
+ * inside a POST handler. See docs/webhooks.md for the canonical example.
  *
  * @param {string} topic - Topic to publish events to
  * @param {{ verify: (req: { body: string, headers: Record<string, string> }) => any, transform: (event: any) => { event: string, data: any } | null }} config

@@ -80,6 +80,8 @@ Shared participant keys distinguish equal user IDs from different tenants. A sha
 The worker handling a shared webhook may have no connection to its author. Stamp the subject's tenant and plain user ID on the server before publishing. Only include fields safe for every reader. For the memory store, configure both extractors.
 
 ```js
+import { configureWebhooks, createDeadLetterStore } from 'svelte-realtime/server';
+
 const deadLetter = createDeadLetterStore({
   forgetUserId: ({ data }) => data.authorId,
   forgetTenantId: ({ data }) => data.authorTenant
@@ -89,4 +91,4 @@ configureWebhooks({ deadLetter });
 
 Return explicit `null` for an unscoped tenant or for a userless event. The store qualifies the user ID at capture and checks the same key on erasure and late retries. A missing or malformed subject fails capture. Shared outbound registrations reject stores without `sharedParticipantKeys: true` and `purgeUser`. That capability requires tenant-qualified matching and late-write protection on shared records. Leave shared outbound webhooks disabled with older durable stores.
 
-See [multi-tenancy](../README.md#multi-tenancy-livetenant) and [erasure jobs](erasure-jobs.md).
+See [multi-tenancy](multi-tenancy.md) and [erasure jobs](erasure-jobs.md).

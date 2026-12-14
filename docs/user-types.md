@@ -7,7 +7,8 @@ the app. Derive it from your upgrade hook so the two shapes stay in sync:
 ```ts
 // src/app.d.ts
 import 'svelte-realtime/server';
-type UpgradeResult = Exclude<Awaited<ReturnType<typeof import('./hooks.ws').upgrade>>, false>;
+import type { upgrade } from './hooks.ws';
+type UpgradeResult = Exclude<Awaited<ReturnType<typeof upgrade>>, false>;
 type UnwrapUpgrade<U> = U extends { __upgradeResponse: true; userData: infer D } ? D : U;
 type ConnectionUser = UnwrapUpgrade<UpgradeResult>;
 declare module 'svelte-realtime/server' {

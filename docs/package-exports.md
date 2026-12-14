@@ -1,6 +1,6 @@
 # Package exports
 
-Every public import path is listed below. Start with the [server reference](../README.md#server-api-reference), [client reference](../README.md#client-api-reference), or [topic index](../README.md#table-of-contents) for usage.
+Every public import path is listed below. Start with the [server reference](server-api.md), [client reference](client-api.md), or [feature guides](../README.md#what-you-get) for usage.
 
 | Import | Runtime | Declarations |
 | --- | --- | --- |
