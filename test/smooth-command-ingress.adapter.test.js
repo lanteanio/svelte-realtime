@@ -211,6 +211,190 @@ it.each(['forward', 'drop', 'custom'])('uses only the mounted message policy wit
 	}
 });
 
+it('syncs a peer that comes to rest during cell admission and removes it on departure', async () => {
+	let conn, channel, reply, delayed = false, waiting = false, release;
+	const gate = new Promise(resolve => { release = resolve; });
+	try {
+		await start(message, {
+			async subscribe(_ws, topic) {
+				if (delayed && topic.startsWith(smooth.CELL_TOPIC_PREFIX)) {
+					waiting = true;
+					await gate;
+				}
+				return true;
+			}
+		}, false);
+		const initial = { x: 5, y: 5 };
+		const apply = (state, cmd) => ({ ...state, ...cmd });
+		const shape = declare({
+			initial, apply,
+			interest: { cells: true, radius: 50, cell: 100, position: state => state, sleepKey: state => state.revision }
+		});
+		const author = await connect({ ingress: false });
+		const key = (await author.rpc(shape.sync, ['r1'])).data.you;
+		const { connect: connectAdapter } = await import('svelte-adapter-uws/client');
+		const { __rpc } = await import('../src/client.js');
+		conn = connectAdapter({ url: server.wsUrl });
+		const sync = __rpc(shape.sync);
+		delayed = true;
+		channel = smoothClient.createSmoothChannel({
+			initial, apply,
+			transport: { sendCommand() {}, async sync() { return reply = await sync('r1'); } }
+		});
+		await until(() => waiting, 'cell hook');
+		author.fire(shape.command, ['r1', [{ id: 1, cmd: { x: 33, revision: 1 } }]]);
+		await until(() => author.json.some(frame => frame.event === 'ack' && frame.data.id === 1), 'final position');
+		release();
+		await until(() => channel.self, 'viewer sync');
+		expect(reply.states.find(row => row.key === key).state.x).toBe(33);
+		expect(channel.stats(performance.now()).remoteCount).toBe(1);
+		author.ws.close();
+		await until(() => channel.stats(performance.now()).remoteCount === 0, 'peer departure');
+	} finally {
+		release();
+		channel?.destroy();
+		conn?.close();
+	}
+}, 20000);
+
+// The test plays the owner on the edge, so both paths end at the real client.
+it.each([false, true])('removes resting peers the client met on a camera move when they leave or move away (edge=%s)', async edge => {
+	let conn, channel, relay;
+	try {
+		await start(message, {}, false);
+		const initial = { x: 5, y: 5, revision: 0 };
+		const apply = (state, cmd) => ({ ...state, ...cmd });
+		const shape = declare({
+			initial, apply, interest: {
+				cells: true, radius: 50, cell: 100, position: state => state, sleepKey: state => state.revision,
+				observer: key => key.startsWith('camera')
+			}
+		});
+		const name = shape.name + ':r1';
+		const peers = [];
+		if (edge) {
+			let handlers, seq = 0;
+			server.platform.smooth = {
+				ownershipVersion: 1, instanceId: 'edge', onMessage(h) { handlers = h; },
+				async acquireOwner() { return null; }, async renewOwner() { return null; }, async releaseOwner() { return true; },
+				relayLeave() {}, relayCommand() {},
+				requestSync(topic, _key, _origin, id) {
+					queueMicrotask(() => handlers.onSyncReply(topic, id, { ack: 0, states: [] }, '1'));
+				}
+			};
+			relay = (cell, event, data) => handlers.onBroadcast(smooth.CELL_TOPIC_PREFIX + name + '#' + cell, event, data, undefined, ++seq, 'owner', '1');
+			peers.push('p0', 'p1', 'p2');
+		} else for (let i = 0; i < 3; i++) {
+			const peer = await connect({ ingress: false });
+			peers.push((await peer.rpc(shape.sync, ['r1'])).data.you);
+			sockets[i].peer = peer;
+		}
+		const { connect: connectAdapter } = await import('svelte-adapter-uws/client');
+		const { __rpc } = await import('../src/client.js');
+		conn = connectAdapter({ url: server.wsUrl });
+		const sync = __rpc(shape.sync), center = __rpc(shape.center);
+		channel = smoothClient.createSmoothChannel({ initial, apply, transport: { sendCommand() {}, sync: () => sync('r1') } });
+		await until(() => channel.self, 'viewer sync');
+		const shown = () => {
+			const keys = new Set();
+			channel.forEachRemote(key => { keys.add(key); });
+			return keys;
+		};
+		for (const [i, key] of peers.entries()) {
+			const state = { x: 505 + i, y: 5, revision: 1 };
+			if (edge) relay('5,0', 'update', { key, t: Date.now(), data: state });
+			else sockets[i].peer.fire(shape.command, ['r1', [{ id: 1, cmd: state }]]);
+		}
+		await until(() => peers.every(key => _smoothTopics.get(name).cells.sleepers.get(key) === '5,0'), 'resting peers');
+		await center('r1', { x: 505, y: 5 });
+		await until(() => peers.every(key => shown().has(key)), 'first sight');
+		// One leaves the room, one jumps to a cell this viewer does not see.
+		if (edge) {
+			const [left, jumped] = peers;
+			const t = Date.now();
+			relay('5,0', 'update', { key: left, t, data: { x: 505, y: 5, revision: 1 } });
+			relay('5,0', 'remove', { key: left });
+			relay('5,0', 'update', { key: jumped, t, data: { x: 506, y: 5, revision: 1 } });
+			relay('20,0', 'update', { key: jumped, t, data: { x: 2005, y: 5, revision: 2 } });
+			relay('5,0', 'remove', { key: jumped });
+		} else {
+			sockets[0].close();
+			sockets[1].peer.fire(shape.command, ['r1', [{ id: 2, cmd: { x: 2005, revision: 2 } }]]);
+		}
+		await until(() => !shown().has(peers[0]) && !shown().has(peers[1]), 'departures');
+		expect(shown().has(peers[2])).toBe(true);
+	} finally {
+		channel?.destroy();
+		conn?.close();
+	}
+}, 20000);
+
+it.each([1, 3])('aligns edge catch-up frames to the owner clock under 300 ms skew (peers=%d)', async count => {
+	let conn, channel, reply;
+	const skewMs = 300;
+	const ownerNow = () => Date.now() - skewMs;
+	try {
+		await start(message, {}, false);
+		const initial = { x: 5, y: 5, revision: 0 };
+		const apply = (state, cmd) => ({ ...state, ...cmd });
+		const shape = declare({
+			initial, apply, interest: {
+				cells: true, radius: 50, cell: 100, position: state => state, sleepKey: state => state.revision,
+				observer: key => key.startsWith('camera')
+			}
+		});
+		const name = shape.name + ':r1';
+		let handlers, seq = 0;
+		server.platform.smooth = {
+			ownershipVersion: 1, instanceId: 'edge', onMessage(h) { handlers = h; },
+			async acquireOwner() { return null; }, async renewOwner() { return null; }, async releaseOwner() { return true; },
+			relayLeave() {}, relayCommand() {},
+			requestSync(topic, _key, _origin, id) {
+				queueMicrotask(() => handlers.onSyncReply(topic, id, { ack: 0, states: [], t: ownerNow() }, '1'));
+			}
+		};
+		const relay = (cell, event, data) => handlers.onBroadcast(
+			smooth.CELL_TOPIC_PREFIX + name + '#' + cell, event, data, undefined, ++seq, 'owner', '1'
+		);
+		const { connect: connectAdapter } = await import('svelte-adapter-uws/client');
+		const { __rpc } = await import('../src/client.js');
+		conn = connectAdapter({ url: server.wsUrl });
+		const sync = __rpc(shape.sync), center = __rpc(shape.center);
+		channel = smoothClient.createSmoothChannel({
+			initial, apply, mode: 'pull', interpolationMs: 40,
+			transport: { sendCommand() {}, async sync() { return reply = await sync('r1'); } }
+		});
+		await until(() => channel.self, 'viewer sync');
+		// Sync reply aligns with the owner's clock rather than the edge's +300 ms clock.
+		expect(Math.abs(reply.t - ownerNow())).toBeLessThan(150);
+		const peers = Array.from({ length: count }, (_, i) => 'p' + i);
+		for (const [i, key] of peers.entries()) {
+			relay('5,0', 'update', { key, t: ownerNow(), data: { x: 505 + i, y: 5, revision: 1 } });
+		}
+		await until(() => peers.every(key => _smoothTopics.get(name).cells.sleepers.get(key) === '5,0'), 'resting peers');
+		const posOf = key => {
+			channel.sample();
+			let found = null;
+			channel.forEachRemote((k, x) => { if (k === key) found = x; });
+			return found;
+		};
+		await center('r1', { x: 505, y: 5 });
+		await until(() => posOf('p0') !== null, 'first sight');
+		expect(posOf('p0')).toBeCloseTo(505, 0);
+		// Wake p0 on the owner's clock: with a 300 ms unaligned edge clock,
+		// these samples would clamp into the future and p0 would stay frozen at 505 for ~300 ms.
+		const wakeAt = Date.now();
+		relay('5,0', 'update', { key: 'p0', t: ownerNow(), data: { x: 525, y: 5, revision: null } });
+		await sleep(40);
+		relay('5,0', 'update', { key: 'p0', t: ownerNow(), data: { x: 545, y: 5, revision: null } });
+		await until(() => posOf('p0') > 515, 'smooth wakeup on owner clock', 220);
+		expect(Date.now() - wakeAt).toBeLessThan(260);
+	} finally {
+		channel?.destroy();
+		conn?.close();
+	}
+}, 20000);
+
 it('applies packed frames in order for a joined literal topic on the native adapter', async () => {
 	await start();
 	const shape = declare({

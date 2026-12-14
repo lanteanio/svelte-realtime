@@ -536,7 +536,9 @@ export function _purgeSmoothUser(tenantId, identity) {
 		const surrogateSuffix = '\u0000' + targetKey;
 		if (rec.pendingJoins?.delete(targetKey)) count++;
 		if (rec.entityPhase && !rec.authority.get(targetKey)) _releasePhase(rec, targetKey);
-		if (rec.sleeping?.delete(targetKey)) {
+		// A live entity keeps its marker until it leaves, so its departure
+		// still reaches viewers that only know it from a snapshot.
+		if (rec.sleeping && !rec.authority?.get(targetKey) && rec.sleeping.delete(targetKey)) {
 			rec.cells?.sleepers?.delete(targetKey);
 			count++;
 		}
@@ -946,6 +948,11 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					flushing: false,
 					departures: null,
 					collecting: false,
+					// Published changes while a sync waits for its cell grants.
+					syncing: null,
+					// Resting states replaced in the current tick, kept only for
+					// clients that need them before a cell removal.
+					woken: null,
 					ids: rt.createEntityIdRegistry?.(),
 					announced: rt.createEntityIdRegistry ? new Map() : null,
 					lastStamp: 0,
@@ -1977,6 +1984,7 @@ function _smoothPublishCell(rec, topic, event, data, received = false, excludeWs
 	const cells = rec.cells;
 	const platform = rec.platform;
 	if (cells.sleepers && (received || rec.sleeping.size)) _recordCellSleepers(rec, topic, event, data, received);
+	if (cells.syncing !== null) _recordCellMoves(cells, topic, event, data);
 	const canPublishWire = Boolean(cells.codec && rec.caps.publishWire);
 	if (excludeWs != null && !canPublishWire) {
 		_smoothPublishCellExcluding(rec, topic, event, data, new Set([excludeWs]), received, packCache);
@@ -2382,10 +2390,18 @@ function _smoothCellUpdate(rec, key, state, t, packCache = null, position = unde
 		cells.currentCells.set(key, cellKey);
 		if (cells.unplaced.size) cells.unplaced.delete(key);
 	}
+	let restedTopic;
 	if (prev !== undefined && prev !== cellKey) {
 		const prevEntry = cells.entityEntry.get(key);
 		const prevTopic = prevEntry ? prevEntry.topic : cells.allTopic;
-		_cellChange(rec, prevTopic, { key, remove: true }, t, packCache);
+		const rested = cells.woken?.get(key);
+		if (rested === undefined) _cellChange(rec, prevTopic, { key, remove: true }, t, packCache);
+		else {
+			// See _smoothCellRemove. The removal follows the new position here,
+			// so a viewer of both cells keeps the entity and its motion.
+			restedTopic = prevTopic;
+			_cellChange(rec, prevTopic, { key, data: rested }, Math.max(0, t - rec.tickMs * rec.broadcastEvery), packCache);
+		}
 	}
 	if (prev !== cellKey) {
 		cells.entityCell.set(key, cellKey);
@@ -2399,6 +2415,7 @@ function _smoothCellUpdate(rec, key, state, t, packCache = null, position = unde
 	} else {
 		_cellChange(rec, topic, { key, data: state }, t, packCache, entry);
 	}
+	if (restedTopic !== undefined) _cellChange(rec, restedTopic, { key, remove: true }, t, packCache);
 	return p;
 }
 
@@ -2406,6 +2423,7 @@ function _smoothCellUpdate(rec, key, state, t, packCache = null, position = unde
 // receives the full state and applies the same sleep policy locally.
 function _recordCellSleepers(rec, topic, event, data, received) {
 	const cell = topic.slice(rec.cells.prefix.length);
+	if (received && Number.isFinite(data?.t)) rec.cells.ownerOffset = data.t - wallEpoch();
 	if (event === 'cell-batch') {
 		for (const item of data.entries) _recordCellSleeper(rec, cell, item, item.remove, received);
 	} else if (event === 'update' || event === 'remove') {
@@ -2438,39 +2456,88 @@ function _sendNewCellSleepers(rec, tab, count, limits) {
 	}
 }
 
+/** Entries in one first-sight frame. */
+const SLEEPER_FRAME_MAX = 256;
+
 // The transition already went to the old subscribers. Only the newly
 // admitted socket needs this copy. A full key needs no id announcement.
 function _sendCellSleepers(rec, tab, entry, limit = Infinity) {
 	const { cells, platform } = rec;
 	const cell = entry?.key ?? 'all';
+	const since = tab.left?.get(cell) ?? 0;
+	if (since > 0) tab.left.delete(cell);
 	const bucket = cells.sleepers.buckets.get(cell);
 	if (!bucket) return;
 	const { ws } = tab;
 	const topic = entry?.topic ?? cells.allTopic;
-	const t = wallEpoch();
-	for (const { key, order } of bucket) {
-		if (order >= limit) continue;
-		const marker = rec.sleeping.get(key);
-		if (!marker || key === tab.identity) continue;
-		const data = _smoothWireFrame(rec, 'update', { key, data: marker.state, t, fullT: true });
-		if (data === _SMOOTH_PACK_FAILED || rec.sleeping.get(key) !== marker) continue;
-		if (tab.closed || !tab.subs.has(cell) || _smoothClosedWs.has(ws) || _smoothTopics.get(rec.name) !== rec) return;
+	// Match the owner's timeline when a later wake follows an edge catch-up.
+	const t = Math.max(0, wallEpoch() + (rec.owned ? 0 : cells.ownerOffset ?? 0));
+	const epoch = rec.lastSeenEpoch;
+	// A cell frame carries one entity unless the adapter declares a group
+	// limit. Every client reads a batch on the room topic. It has no stamp
+	// there, which places it on the estimated owner clock.
+	const grouped = cells.codec && rec.caps.sendWire ? cells.groupLimit : 0;
+	const capacity = grouped || (rec.caps.send ? SLEEPER_FRAME_MAX : 1);
+	let entries = [];
+	function send() {
+		if (tab.closed || !tab.subs.has(cell) || _smoothClosedWs.has(ws) || _smoothTopics.get(rec.name) !== rec) return false;
 		if (typeof ws.isSubscribed === 'function') {
-			try { if (!ws.isSubscribed(topic)) return; } catch { return; }
+			try { if (!ws.isSubscribed(topic)) return false; } catch { return false; }
 		}
-		if (platform.smooth && rec.owned && !_smoothOwnerValid(rec)) return;
+		if (platform.smooth && (rec.owned ? !_smoothOwnerValid(rec) : rec.lastSeenEpoch !== epoch)) return false;
+		if (entries.length > 1 && !grouped) {
+			platform.send(ws, rec.wireTopic, 'update-batch', { updates: entries }, { compress: false });
+			return true;
+		}
+		const single = entries.length === 1;
+		const event = single ? 'update' : 'cell-batch';
+		const data = single ? { ...entries[0], t, fullT: true } : { t, fullT: true, entries };
 		if (cells.codec && rec.caps.sendWire) {
 			if (!cells.registered && rec.caps.registerWireCodec) {
 				platform.registerWireCodec(cells.codec);
 				cells.registered = true;
 			}
-			platform.sendWire(ws, topic, 'update', data, cells.codec);
-		} else if (rec.caps.send) platform.send(ws, topic, 'update', data, { compress: false });
+			platform.sendWire(ws, topic, event, data, cells.codec);
+		} else if (rec.caps.send) platform.send(ws, topic, event, data, { compress: false });
+		return true;
 	}
+	for (const { key, order } of bucket) {
+		if (order < since || order >= limit) continue;
+		const marker = rec.sleeping.get(key);
+		if (!marker || key === tab.identity) continue;
+		const data = _smoothPackState(rec, marker.state);
+		if (data === _SMOOTH_PACK_FAILED || rec.sleeping.get(key) !== marker) continue;
+		entries.push({ key, data });
+		if (entries.length === capacity) {
+			if (!send()) return;
+			entries = [];
+		}
+	}
+	if (entries.length) send();
 }
 
-/** Publish an entity removal to its last-known cell and forget it. */
-function _smoothCellRemove(rec, key) {
+/** Cells per socket that remember which resting states it already has. */
+const LEFT_CELLS_MAX = 1024;
+
+// A client keeps the peers of a cell it left. On its return it only needs
+// those that came to rest in the meantime, however often a camera moves
+// back and forth. A sync replaces the client's peers and starts over.
+function _leaveCell(cells, tab, key) {
+	tab.subs.delete(key);
+	if (!cells.sleepers?.buckets.has(key)) return;
+	const left = tab.left ??= new Map();
+	left.delete(key);
+	if (left.size >= LEFT_CELLS_MAX) left.delete(left.keys().next().value);
+	left.set(key, cells.sleepers.nextOrder);
+}
+
+/**
+ * Publish an entity removal to its last-known cell and forget it. A viewer can
+ * know a resting entity only from its sync reply or a first-sight batch. Clients
+ * without grouped cell frames ignore a cell removal until that cell has sent
+ * them the entity, so its resting state goes out once more ahead of the removal.
+ */
+function _smoothCellRemove(rec, key, rested) {
 	const cells = rec.cells;
 	rec.pendingWire.delete(key);
 	rec.pendingJoins.delete(key);
@@ -2482,6 +2549,7 @@ function _smoothCellRemove(rec, key) {
 		const prevEntry = cells.entityEntry.get(key);
 		const prevTopic = prevEntry ? prevEntry.topic : cells.allTopic;
 		try {
+			if (rested && !cells.groupLimit) _cellChange(rec, prevTopic, { key, data: rested.state }, wallEpoch());
 			_cellChange(rec, prevTopic, { key, remove: true });
 		} finally {
 			cells.entityCell.delete(key);
@@ -2499,7 +2567,7 @@ function _cellTab(rec, identity, ws) {
 	if (!tabs) cells.tabs.set(identity, tabs = new Map());
 	let tab = tabs.get(ws);
 	if (!tab) {
-		tab = { ws, identity, subs: new Map(), pending: new Map(), bounds: null, request: null, center: undefined, closed: false, syncOrder: 0 };
+		tab = { ws, identity, subs: new Map(), pending: new Map(), bounds: null, request: null, center: undefined, closed: false, syncOrder: 0, left: null };
 		tabs.set(ws, tab);
 		_smoothTrack(rec, ws)?.keys.add(identity);
 	}
@@ -2735,7 +2803,8 @@ function _trimCellBlock(rec, tab, ordered = false, remaining = Infinity, bounds 
 	for (const entry of tab.subs.values()) {
 		if (!remaining--) break;
 		if (entry && (entry.cx < kx0 || entry.cx > kx1 || entry.cy < ky0 || entry.cy > ky1)) {
-			tab.subs.delete(entry.key);
+			if (rec.cells.sleepers) _leaveCell(rec.cells, tab, entry.key);
+			else tab.subs.delete(entry.key);
 			if (direct) {
 				if (rec.cells.tenantScoped) _forgetGuardedTopic(ws, entry.topic);
 				try { rec.platform.unsubscribe(ws, entry.topic); } catch { _unsubscribeCell(rec, ws, entry.key, entry); }
@@ -2992,6 +3061,68 @@ function _refreshCellPlayer(rec, key, initial, states, placement, before) {
 	}
 }
 
+// A subscription hook can suspend after the roster was read. The decoder
+// installs its cell listener only after sync, so it misses what the cells
+// publish until then. Collect those changes once for all waiting syncs.
+async function _awaitCellSync(rec, placement, states) {
+	const { cells } = rec;
+	const syncing = cells.syncing ??= { waiting: 0, order: 0, moves: new Map() };
+	const start = syncing.order;
+	syncing.waiting++;
+	try { await placement.ready; }
+	finally { if (--syncing.waiting === 0 && cells.syncing === syncing) cells.syncing = null; }
+	if (syncing.order !== start) _refreshCellRoster(rec, placement, states, syncing.moves, start);
+}
+
+function _recordCellMoves(cells, topic, event, data) {
+	const { syncing } = cells;
+	const cell = topic.slice(cells.prefix.length);
+	const entries = event === 'cell-batch' ? data.entries : event === 'update' || event === 'remove' ? [data] : [];
+	for (const item of entries) {
+		const { key } = item;
+		const gone = item.remove || event === 'remove';
+		// A move's old-cell removal can follow the new-cell update.
+		if (gone && (syncing.moves.get(key)?.cell ?? cell) !== cell) continue;
+		syncing.moves.set(key, { cell: gone ? null : cell, state: item.data, order: syncing.order++ });
+	}
+}
+
+function _refreshCellRoster(rec, placement, states, moves, start) {
+	const { tab, bounds } = placement;
+	if (placement.error || tab.request !== placement) return;
+	const { ids } = rec.cells;
+	const positions = new Map(states.map((row, i) => [row.key, i]));
+	let removed = false;
+	for (const [key, move] of moves) {
+		if (move.order < start || key === tab.identity) continue;
+		const at = positions.get(key);
+		// Without a block the roster was the whole board. Keep its rows.
+		const visible = move.cell !== null && (tab.pending.has(move.cell) ||
+			(tab.subs.has(move.cell) && _cellInBlock(tab.subs.get(move.cell), bounds)) ||
+			(bounds.wy1 < bounds.wy0 && at !== undefined));
+		if (!visible) {
+			if (at !== undefined) { states[at] = null; removed = true; }
+			continue;
+		}
+		const state = _smoothPackState(rec, move.state, null);
+		if (state === _SMOOTH_PACK_FAILED) continue;
+		if (at !== undefined) states[at] = { ...states[at], state };
+		else {
+			const entityId = ids && (!rec.platform.smooth || rec.owned) ? ids.getOrAssign(key) : undefined;
+			states.push(entityId === undefined ? { key, state } : { key, state, entityId });
+		}
+	}
+	if (removed) {
+		let n = 0;
+		for (const row of states) if (row !== null) states[n++] = row;
+		states.length = n;
+	}
+}
+
+function _cellInBlock(entry, { wx0, wx1, wy0, wy1 }) {
+	return !entry || (entry.cx >= wx0 && entry.cx <= wx1 && entry.cy >= wy0 && entry.cy <= wy1);
+}
+
 // Admission runs before the registry or authority changes. Resolve and commit
 // in the sync handler's own continuation, with no await before the transfer.
 function _commitCellSync(rec, identity, ws, placement, order, valid) {
@@ -3018,6 +3149,7 @@ function _commitCellSync(rec, identity, ws, placement, order, valid) {
 		_trimCellBlock(rec, tab, false, Infinity, { kx0: wx0, kx1: wx1, ky0: wy0, ky1: wy1 });
 		tab.bounds.run = 0;
 	}
+	if (tab) tab.left = null;
 	const follow = placement?.follow;
 	if (follow && (cells.ownFirst || !tab.center)) _updateCellSubs(rec, identity, ws, follow.x, follow.y);
 	_resetCellAssignments(cells, identity);
@@ -4100,7 +4232,13 @@ function _resetPhases(rec) {
 
 function _clearSmoothSleepers(rec) {
 	rec.sleeping?.clear();
-	rec.cells?.sleepers?.clear();
+	const sleepers = rec.cells?.sleepers;
+	if (!sleepers) return;
+	// Sockets remember positions in this order across an owner change.
+	const { nextOrder } = sleepers;
+	sleepers.clear();
+	sleepers.nextOrder = nextOrder;
+	rec.cells.ownerOffset = 0;
 }
 
 // A stable sleep key represents equivalent wire state. The authority still
@@ -4189,7 +4327,13 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 			}
 		}
 		if (rec.sleeping && wireUpdates.length) {
-			wireUpdates = wireUpdates.filter(u => _smoothWakeOrChange(rec, u.key, u.state));
+			const { cells } = rec;
+			wireUpdates = wireUpdates.filter(u => {
+				const rested = cells && !cells.groupLimit ? rec.sleeping.get(u.key) : undefined;
+				if (!_smoothWakeOrChange(rec, u.key, u.state)) return false;
+				if (rested) (cells.woken ??= new Map()).set(u.key, rested.state);
+				return true;
+			});
 			if (cluster && !_smoothOwnerValid(rec, epoch)) return;
 		}
 		const final = (idle && !worldRun?.rearm) || (!wireUpdates.length && !rec.pendingWire.size);
@@ -4302,6 +4446,7 @@ function _smoothPublishTick(rec, cluster, epoch, drained) {
 		}
 	} finally {
 		if (rec.cells?.collecting) _resetCellGroups(rec.cells);
+		if (rec.cells?.woken) rec.cells.woken = null;
 		_releasePackCache(rec, packCache);
 		if (trackRemoved) {
 			rec.cells.recordRemoved = false;
@@ -4817,14 +4962,15 @@ function _smoothForget(rec) {
  */
 function _smoothRelayRemove(rec, key) {
 	if (rec.entityPhase) _releasePhase(rec, key);
-	rec.sleeping?.delete(key);
+	const rested = rec.sleeping?.get(key);
+	if (rested) rec.sleeping.delete(key);
 	rec.pendingAcks.delete(key);
 	_smoothDropStash(rec, key);
 	if (rec.lagComp !== null) rec.lagComp.remove(key);
 	// Cells mode: the removal goes to the entity's last-known cell topic, locally
 	// and (owner) relayed to the other instances inside _smoothCellRemove. No
 	// base-topic broadcast.
-	if (rec.cells) { _smoothCellRemove(rec, key); return; }
+	if (rec.cells) { _smoothCellRemove(rec, key, rested); return; }
 	_smoothPublish(rec, 'remove', { key }, undefined);
 	const cluster = rec.platform && rec.platform.smooth;
 	if (cluster && _smoothOwnerValid(rec) && typeof cluster.relayBroadcast === 'function') {
@@ -4931,7 +5077,9 @@ function _ensureSmoothCluster(smooth) {
 				if (local && rec.cells) _placeCellSubscriber(rec, identity, local, () => _smoothOwnerValid(rec), false, true);
 			}
 			if (typeof smooth.sendSyncReply === 'function') {
-				if (_smoothOwnerValid(rec)) smooth.sendSyncReply(wireTopic, corr, originInstance, { ack, states: _cellRoster(rec, rec.authority.catalog()) }, rec.ownerEpoch);
+				if (_smoothOwnerValid(rec)) smooth.sendSyncReply(wireTopic, corr, originInstance, {
+					ack, states: _cellRoster(rec, rec.authority.catalog()), ...(rec.cells?.sleepers && { t: wallEpoch() })
+				}, rec.ownerEpoch);
 			}
 		},
 		// Requester: the owner answered our cold-join sync. Resolve the pending.
@@ -4944,6 +5092,7 @@ function _ensureSmoothCluster(smooth) {
 			rec.pendingSync.delete(corr);
 			if (pending.timer !== null) clearTimer(pending.timer);
 			if (rec.cells?.sleepers && !rec.owned && Array.isArray(payload?.states)) {
+				if (Number.isFinite(payload.t)) rec.cells.ownerOffset = payload.t - wallEpoch();
 				// The owner sends its full roster. Seed off-screen sleepers too,
 				// before a later cell relay can replace or remove one.
 				for (const item of payload.states) {
@@ -6440,7 +6589,7 @@ export const _smoothRegister = function smooth(config) {
 						const placement = _placeCellSubscriber(rec, key, ctx.ws, current, true, initial === _SMOOTH_OBSERVER, initial);
 						if (placement?.ready) {
 							const before = rec.authority.get(key)?.state;
-							await placement.ready;
+							await _awaitCellSync(rec, placement, states);
 							_refreshCellPlayer(rec, key, initial, states, placement, before);
 						}
 						_commitCellSync(rec, key, ctx.ws, placement, order, current() && !_staleSmoothView(rec, ctx.ws, view, order));
@@ -6502,7 +6651,7 @@ export const _smoothRegister = function smooth(config) {
 					const placement = p && (rec.cells.ownFirst || !center) && valid()
 						? _updateCellSubs(rec, key, ctx.ws, p.x, p.y, true)
 						: _placeCellSubscriber(rec, key, ctx.ws, valid, true, observer);
-					if (placement?.ready) await placement.ready;
+					if (placement?.ready) await _awaitCellSync(rec, placement, states);
 					_commitCellSync(rec, key, ctx.ws, placement, order, valid() && !_staleSmoothView(rec, ctx.ws, view, order));
 					if (p) rec.cells.lastPos.set(key, { x: p.x, y: p.y });
 				}
@@ -6526,7 +6675,7 @@ export const _smoothRegister = function smooth(config) {
 				_setResponseFence(ctx, () => _smoothTopics.get(name) === rec && valid());
 				return {
 					topic: name,
-					t: wallEpoch(),
+					t: Math.max(0, wallEpoch() + (rec.cells?.ownerOffset ?? 0)),
 					you: key,
 					ack: !observer && reply ? reply.ack : 0,
 					states,
@@ -6540,7 +6689,7 @@ export const _smoothRegister = function smooth(config) {
 				const placement = _placeCellSubscriber(rec, key, ctx.ws, undefined, true, initial === _SMOOTH_OBSERVER, initial);
 				if (placement?.ready) {
 					const before = rec.authority.get(key)?.state;
-					await placement.ready;
+					await _awaitCellSync(rec, placement, states);
 					_refreshCellPlayer(rec, key, initial, states, placement, before);
 				}
 				_commitCellSync(rec, key, ctx.ws, placement, order, !_staleSmoothView(rec, ctx.ws, view, order));

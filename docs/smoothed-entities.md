@@ -218,7 +218,9 @@ For example, set `lod: [{ within: 200, rate: 1 }, { within: 500, rate: 2 }]` at 
 
 First sight, band changes, wakeups and final idle delivery can send more. Use `budget` for a ceiling on positioned updates. Run `node bench/smooth-tiers.mjs` from a checkout to compare counts and server time with simulated transport.
 
-In either mode, `sleepKey: state => state.resting ? state.revision : null` sends the sleeping state once per revision. Use the same string or finite number only while the entire replicated state stays equivalent, including its position. Returning `null` wakes the entity. Joins still see the current state and simulation and acknowledgements continue. When a camera or a moving subscriber enters a shared cell, the server sends its sleeping entities once to that subscriber. Existing subscribers receive no extra updates.
+In either mode, `sleepKey: state => state.resting ? state.revision : null` sends the sleeping state once per revision. Use the same string or finite number only while the entire replicated state stays equivalent, including its position. Returning `null` wakes the entity. Simulation and acknowledgements continue, and joins see the current state, including changes made while a subscribe hook still checks the new socket.
+
+When a camera or a moving subscriber enters a shared cell, the server sends that subscriber the sleeping entities it does not have yet, up to 256 per frame. The client keeps the entities of a cell it left, so coming back only brings those that came to rest in the meantime. Existing subscribers receive no extra updates. A cluster edge uses the owner's clock for these frames, as for all others. An entity that leaves the room or jumps to another cell while asleep disappears for every viewer, also for one that only knows it from a join.
 
 ## Cell subscriptions
 

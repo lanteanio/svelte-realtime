@@ -3,7 +3,7 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import * as runtime from 'svelte-adapter-uws/plugins/smooth';
 import { live, __register, handleRpc, _resetSmooth, _setSmoothRuntime } from '../src/server.js';
-import { _smoothTopics } from '../src/server/smooth.js';
+import { _drainSmoothOnClose, _smoothTopics } from '../src/server/smooth.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockContractPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -29,11 +29,11 @@ const tick = () => vi.advanceTimersByTimeAsync(20);
 const lod = [{ within: 40, rate: 1 }, { within: 100, rate: 4 }];
 const hotspot = { nearest: 1, rate: 4 };
 
-function room({ observer = key => key === 'viewer', ...options }, edge = false, broadcastHz) {
+function room({ observer = key => key === 'viewer', seed = initial, ...options }, edge = false, broadcastHz) {
 	const topic = 'tiers' + ++sequence;
 	const platform = mockContractPlatform();
 	const shape = live.smooth({
-		topic, tickMs: 20, broadcastHz, initial, apply: (state, command) => ({ ...state, ...command }),
+		topic, tickMs: 20, broadcastHz, initial: seed, apply: (state, command) => ({ ...state, ...command }),
 		interest: {
 			radius: 100, cell: 256, cells: true, position: state => state,
 			observer, ...options
@@ -57,10 +57,10 @@ function room({ observer = key => key === 'viewer', ...options }, edge = false, 
 			relayLeave() {},
 			relayCommand() {},
 			requestSync(wireTopic, key, _origin, correlation) {
-				const states = ['near', 'overflow'].map(key => ({ key, state: initial(key) }));
-				if (!observer(key)) states.push({ key, state: initial(key) });
+				const states = ['near', 'overflow'].map(key => ({ key, state: seed(key) }));
+				if (!observer(key)) states.push({ key, state: seed(key) });
 				const epoch = platform.smooth.ownershipVersion === 1 ? '1' : undefined;
-				Promise.resolve().then(() => handlers.onSyncReply(wireTopic, correlation, { ack: 0, states }, epoch));
+				Promise.resolve().then(() => handlers.onSyncReply(wireTopic, correlation, { ack: 0, states, t: Date.now() }, epoch));
 			}
 		};
 	}
@@ -192,10 +192,16 @@ it.each([false, true])('catches up a stationary sleeper only on entering its sha
 		.map(m => m.data.data.sample)).toEqual([6]);
 	await center(viewer, 0);
 	expect(viewer.isSubscribed(topic50)).toBe(false);
+	// The client still holds the equivalent state from its first visit.
 	await center(viewer, 505);
-	expect(frames('overflow').map(s => s.sample)).toEqual([2, 6]);
+	expect(frames('overflow')).toHaveLength(1);
 	await center(viewer, 0);
-	await command(overflow, 7, { revision: null });
+	await command(overflow, 7, { revision: 2 });
+	await tick();
+	await center(viewer, 505);
+	expect(frames('overflow').map(s => s.revision)).toEqual([1, 2]);
+	await center(viewer, 0);
+	await command(overflow, 8, { revision: null });
 	await tick();
 	await center(viewer, 505);
 	expect(frames('overflow')).toHaveLength(2);
@@ -309,6 +315,101 @@ it.each([false, true])('gives a late subscriber the latest sleeping state after 
 	expect(frames('overflow', !perViewer).map(s => s.sample)).toEqual([1]);
 	const joined = await sync(mockWs({ id: 'late' }));
 	expect(joined.states.find(entry => entry.key === 'overflow').state).toEqual({ x: 70, y: 0, revision: 0, sample: 3 });
+});
+
+it('groups resting peers within the codec limit on the owner clock', async () => {
+	_setSmoothRuntime({ ...runtime, CELL_BATCH_MAX: 2 });
+	const { platform, viewer, start, center, relayCell } = room({ sleepKey, radius: 2, cell: 10 }, true);
+	await start();
+	const t = Date.now() - 300;
+	for (const key of ['a', 'b', 'c', 'd', 'e']) {
+		relayCell('50,0', 'update', { key, t, data: { x: 505, y: 0, revision: 1 } });
+	}
+	await tick();
+	await center(viewer, 505);
+	const frames = platform.sent.filter(m => m.ws === viewer && m.topic.endsWith('#50,0'));
+	expect(frames.map(m => m.event)).toEqual(['cell-batch', 'cell-batch', 'update']);
+	expect(frames.flatMap(m => m.data.entries ?? [m.data]).map(m => m.key)).toEqual(['a', 'b', 'c', 'd', 'e']);
+	expect(frames.map(m => m.data.t)).toEqual([t + 20, t + 20, t + 20]);
+});
+
+it.each([false, true])('refreshes a join when a peer rests during cell admission (edge=%s)', async edge => {
+	const { platform, topic, start, command, overflow, relayCell } = room({ sleepKey }, edge);
+	await start();
+	const late = mockWs({ id: 'late' });
+	const cell = '__smoothcell:' + topic + '#0,0';
+	let release;
+	const gate = new Promise(resolve => { release = resolve; });
+	platform.checkSubscribe = (ws, name) => ws === late && name === cell ? gate : null;
+	handleRpc(late, toArrayBuffer({ rpc: topic + '/shape/__smooth/sync', id: 'late', args: [] }), platform);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(late.isSubscribed(cell)).toBe(false);
+	const state = { x: 33, y: 0, revision: 1 };
+	if (edge) relayCell('0,0', 'update', { key: 'overflow', data: state });
+	else await command(overflow, 1, state);
+	await tick();
+	release(null);
+	await vi.advanceTimersByTimeAsync(0);
+	const reply = platform.sent.find(frame => frame.event === 'late')?.data;
+	expect(reply?.ok).toBe(true);
+	expect(reply.data.states.filter(row => row.key === 'overflow').map(row => row.state)).toEqual([state]);
+});
+
+it('sends many resting peers in a few frames, and not again when the camera swings back and forth', async () => {
+	const { platform, topic, viewer, start, center, relayCell } = room({ sleepKey, radius: 2, cell: 10 }, true);
+	await start();
+	const rest = (key, revision) => relayCell('50,0', 'update', { key, t: Date.now(), data: { x: 505, y: 0, revision } });
+	for (let i = 0; i < 600; i++) rest('e' + i, 1);
+	await tick();
+	const received = () => platform.sent.splice(0).filter(m => m.ws === viewer && m.topic !== '__rpc');
+	received();
+	await center(viewer, 505);
+	let frames = received();
+	expect(frames.map(m => [m.topic, m.event, m.data.updates.length])).toEqual(
+		[256, 256, 88].map(n => ['__smooth:' + topic, 'update-batch', n]));
+	expect(new Set(frames.flatMap(m => m.data.updates.map(u => u.key))).size).toBe(600);
+	for (let i = 0; i < 20; i++) await center(viewer, i % 2 ? 505 : 0);
+	expect(received()).toEqual([]);
+	await center(viewer, 0);
+	rest('e7', 2);
+	await center(viewer, 505);
+	expect(received().map(m => [m.event, m.data.key, m.data.data.revision])).toEqual([['update', 'e7', 2]]);
+});
+
+it.each([false, true])('leaves a peer that departs during cell admission out of the joined roster (edge=%s)', async edge => {
+	const { platform, topic, start, overflow, relayCell } = room({ sleepKey, seed: key => ({ ...initial(key), revision: 1 }) }, edge);
+	await start();
+	const late = mockWs({ id: 'late' });
+	const cell = '__smoothcell:' + topic + '#0,0';
+	let release;
+	const gate = new Promise(resolve => { release = resolve; });
+	platform.checkSubscribe = (ws, name) => ws === late && name === cell ? gate : null;
+	handleRpc(late, toArrayBuffer({ rpc: topic + '/shape/__smooth/sync', id: 'late', args: [] }), platform);
+	await vi.advanceTimersByTimeAsync(0);
+	if (edge) relayCell('0,0', 'remove', { key: 'overflow' });
+	else _drainSmoothOnClose(overflow);
+	await tick();
+	release(null);
+	await vi.advanceTimersByTimeAsync(0);
+	const reply = platform.sent.find(frame => frame.event === 'late')?.data;
+	expect(reply.data.states.map(row => row.key).sort()).toEqual(['late', 'near']);
+});
+
+it.each([false, true])('repeats a resting state before its cell removal unless cells are grouped (grouped=%s)', async grouped => {
+	if (grouped) _setSmoothRuntime({ ...runtime, CELL_BATCH_MAX: 8 });
+	const { platform, topic, start, command, near, overflow } = room({ sleepKey, seed: key => ({ ...initial(key), revision: 1 }) });
+	await start();
+	const spoken = () => platform.published.splice(0).flatMap(m => (m.event === 'cell-batch' ? m.data.entries : [m.data])
+		.map(d => [m.topic.slice(('__smoothcell:' + topic).length), m.event === 'remove' || d.remove ? 'remove' : 'update', d.key, d.data?.x]));
+	// A viewer of both cells keeps the peer, because its new cell speaks first.
+	await command(near, 1, { x: 300, revision: 2 });
+	await tick();
+	expect(spoken()).toEqual(grouped
+		? [['#0,0', 'remove', 'near', undefined], ['#1,0', 'update', 'near', 300]]
+		: [['#0,0', 'update', 'near', 10], ['#1,0', 'update', 'near', 300], ['#0,0', 'remove', 'near', undefined]]);
+	_drainSmoothOnClose(overflow);
+	await tick();
+	expect(spoken()).toEqual([...(grouped ? [] : [['#0,0', 'update', 'overflow', 70]]), ['#0,0', 'remove', 'overflow', undefined]]);
 });
 
 it('gives the nearest active peer the full rate when a closer peer sleeps', async () => {
