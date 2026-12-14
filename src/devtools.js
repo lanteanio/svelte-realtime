@@ -775,6 +775,12 @@ function renderConnection(el, dt) {
 
 // Auto-init when loaded
 if (import.meta.env?.DEV === true && !import.meta.env?.PROD && typeof window !== 'undefined') {
-	configureDevtools({ locale: navigator.language });
+	const browserLocale = typeof navigator !== 'undefined' ? navigator.language : undefined;
+	try {
+		configureDevtools({ locale: browserLocale });
+	} catch (err) {
+		if (err instanceof RangeError) configureDevtools({ locale: 'en' });
+		else throw err;
+	}
 	init();
 }

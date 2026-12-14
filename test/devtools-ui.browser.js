@@ -658,3 +658,39 @@ it('keeps a bounded preview when serialization falls back to one oversized graph
  expect(preview.length).toBeLessThan(1660);
  expect(preview.isWellFormed()).toBe(true);
 });
+
+it('falls back to en on auto-init when navigator.language is invalid, while explicit configureDevtools still rejects it', async () => {
+ await page.close();
+ page = await browser.newPage({ locale: 'de-DE' });
+ const pageErrors = [];
+ page.on('pageerror', err => pageErrors.push(err.message));
+ await page.addInitScript(() => {
+  Object.defineProperty(Navigator.prototype, 'language', { get: () => 'undefined', configurable: true });
+ });
+ await page.goto(origin);
+ await page.locator('#svr-dt-launcher').waitFor();
+ expect(pageErrors).toEqual([]);
+ expect(await page.locator('#svelte-realtime-devtools').getAttribute('lang')).toBe('en');
+ expect(await page.locator('#svr-dt-launcher').getAttribute('lang')).toBe('en');
+ // Verify configureDevtools({ locale: 'en' }) ran instead of keeping the browser's de-DE number format (1.234).
+ await page.evaluate(() => {
+  window.__svelte_realtime_devtools = window.realDevtools;
+  Object.assign(window.realDevtools, {
+   paused: false,
+   pending: new Map(),
+   history: [{ path: 'demo/load', duration: 1234.5, ok: true, seq: 1 }],
+   streams: new Map()
+  });
+ });
+ await page.locator('#svr-dt-launcher').click();
+ expect(await page.getByRole('tabpanel').textContent()).toContain('1,234.5');
+ const explicitErr = await page.evaluate(() => {
+  try {
+   window.configureDevtools({ locale: 'undefined' });
+   return null;
+  } catch (err) {
+   return err.name;
+  }
+ });
+ expect(explicitErr).toBe('RangeError');
+});

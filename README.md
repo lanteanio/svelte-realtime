@@ -160,6 +160,7 @@ Every connected visitor shares this public counter until the server restarts.
 
 The starter uses Svelte 5 and needs Node 22.17+ on 22.x or Node 24+.
 On Linux the native server needs glibc 2.38 or newer.
+The client works in current Chromium, Firefox and WebKit browsers.
 Check [supported versions and adapters](docs/compatibility.md) for Svelte 4 and 5 or SvelteKit 2 and 3.
 
 ## Upgrading

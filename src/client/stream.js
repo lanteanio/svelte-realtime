@@ -382,10 +382,52 @@ function _admitOrdered(marks, data) {
 
 // Publish at least once per batch in a tab whose animation callbacks stop.
 const _FRAME_PUBLISH_MAX = 1024;
+// Hidden tabs suspend animation frames in Chromium and WebKit; publish pending
+// updates on a one-second timer while `document.hidden` is true instead.
+const _HIDDEN_FLUSH_MS = 1000;
 // Cursor traffic arrives in bursts. Fold a short foreground batch together.
 // Once rendering falls behind, fold the remaining arrivals individually.
 const _CURSOR_BATCH_MAX = 256;
 const _CURSOR_BATCH_MS = 100;
+
+/** @type {Set<() => void>} */
+const _visibilityWaiters = new Set();
+/** @type {Document | null} */
+let _visibilityDoc = null;
+
+function _isDocumentHidden() {
+	return typeof document !== 'undefined' && document.hidden === true;
+}
+
+function _onVisibilityChange() {
+	for (const notify of [..._visibilityWaiters]) notify();
+}
+
+/** @param {() => void} fn */
+function _watchVisibility(fn) {
+	_visibilityWaiters.add(fn);
+	if (_visibilityDoc !== null && (typeof document === 'undefined' || _visibilityDoc !== document)) {
+		if (typeof _visibilityDoc.removeEventListener === 'function') {
+			_visibilityDoc.removeEventListener('visibilitychange', _onVisibilityChange);
+		}
+		_visibilityDoc = null;
+	}
+	if (_visibilityDoc === null && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+		_visibilityDoc = document;
+		_visibilityDoc.addEventListener('visibilitychange', _onVisibilityChange);
+	}
+}
+
+/** @param {() => void} fn */
+function _unwatchVisibility(fn) {
+	_visibilityWaiters.delete(fn);
+	if (_visibilityWaiters.size === 0 && _visibilityDoc !== null) {
+		if (typeof _visibilityDoc.removeEventListener === 'function') {
+			_visibilityDoc.removeEventListener('visibilitychange', _onVisibilityChange);
+		}
+		_visibilityDoc = null;
+	}
+}
 
 /**
  * Report an error thrown while applying received frames: by one frame's merge,
@@ -2114,9 +2156,63 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _frameChanged = false;
 	let _drainQueued = false;
 	/** @type {number | null} */ let _rafId = null;
+	/** @type {any} */ let _hiddenFlushTimer = null;
+	let _flushToken = 0;
+
+	function _armRaf() {
+		const token = ++_flushToken;
+		_rafId = requestAnimationFrame(() => {
+			if (token !== _flushToken || _rafId === null) return;
+			_rafId = null;
+			_flushEvents();
+		});
+	}
+
+	function _armHiddenTimer() {
+		const token = ++_flushToken;
+		_hiddenFlushTimer = setTimer(() => {
+			if (token !== _flushToken || _hiddenFlushTimer === null) return;
+			_hiddenFlushTimer = null;
+			_flushEvents();
+		}, _HIDDEN_FLUSH_MS);
+	}
+
+	function _onVisibilityChanged() {
+		if (_isDocumentHidden()) {
+			if (_rafId !== null) {
+				cancelAnimationFrame(_rafId);
+				_rafId = null;
+				if (_hiddenFlushTimer === null) _armHiddenTimer();
+			}
+		} else if (_hiddenFlushTimer !== null) {
+			clearTimer(_hiddenFlushTimer);
+			_hiddenFlushTimer = null;
+			if (_rafId === null) _armRaf();
+		}
+	}
+
+	function _cancelScheduledFlush() {
+		_flushToken++;
+		if (_rafId !== null) {
+			cancelAnimationFrame(_rafId);
+			_rafId = null;
+		}
+		if (_hiddenFlushTimer !== null) {
+			clearTimer(_hiddenFlushTimer);
+			_hiddenFlushTimer = null;
+		}
+		_unwatchVisibility(_onVisibilityChanged);
+	}
+
+	function _scheduleFrameFlush() {
+		if (_rafId !== null || _hiddenFlushTimer !== null) return;
+		_watchVisibility(_onVisibilityChanged);
+		if (_isDocumentHidden()) _armHiddenTimer();
+		else _armRaf();
+	}
 
 	function _flushEvents() {
-		_rafId = null;
+		_cancelScheduledFlush();
 		_cursorDirect = false;
 		_publishFrame(false);
 	}
@@ -2127,10 +2223,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @param {boolean} reporting - a subscriber error must not interrupt a local change. */
 	function _applyWaitingFrames(reporting) {
-		if (_rafId !== null) {
-			cancelAnimationFrame(_rafId);
-			_rafId = null;
-		}
+		_cancelScheduledFlush();
 		_publishFrame(reporting);
 	}
 
@@ -2195,7 +2288,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				return;
 			}
 		}
-		if (_rafId === null) _rafId = requestAnimationFrame(_flushEvents);
+		if (_frameCount || _cursorFrames !== null) _scheduleFrameFlush();
 	}
 
 	/**
@@ -3001,10 +3094,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			clearTimer(_reconnectTimer);
 			_reconnectTimer = null;
 		}
-		if (_rafId !== null) {
-			cancelAnimationFrame(_rafId);
-			_rafId = null;
-		}
+		_cancelScheduledFlush();
 		_jitter.clear();
 		_cursorFrames = null;
 		_cursorNext = 0;

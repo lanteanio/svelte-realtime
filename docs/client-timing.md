@@ -32,6 +32,12 @@ model once for the batch. Each publication records one undo history entry
 when history is enabled. Appends, keyed rows and presence members stay in
 the model according to the stream's merge rules and configured row limit.
 
+While `document.hidden` is true, browsers may suspend animation frames. A
+stream with pending updates switches to a one-second timer instead of waiting
+for the next animation frame, including updates that were already waiting when
+the tab became hidden. When the tab becomes visible again, a pending timer
+switches back to the next animation frame.
+
 While a stream waits for its subscribe answer, it holds at most 1,024 topic
 frames and 4 MiB of estimated payloads. The estimate charges each envelope,
 its nested entries, string lengths and binary backing buffers. If the next

@@ -54,6 +54,7 @@ Follow the [0.6 upgrade guide](0.6-upgrade.md#installation) for source edits and
 
 ## Platform requirements
 
+- The client works in current Chromium, Firefox and WebKit browsers.
 - The scaffolder and SvelteKit 3 require Node 22.17+ on 22.x or Node 24+. SvelteKit 2 also works.
 - The pinned native server needs Node 22+ and a binary for your OS and architecture. Run the preflight above before building. It checks the addon, Node, OS, architecture and libc.
 - Use glibc 2.38+ on Linux. musl distributions such as Alpine cannot run this addon.

@@ -12898,3 +12898,245 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		}
 	}
 });
+
+describe('__stream() hidden tab frame flush', () => {
+	async function withHiddenTabHarness(body) {
+		vi.useFakeTimers();
+		const rafCallbacks = new Map();
+		let nextRafId = 0;
+		const visibilityListeners = new Set();
+		const hadWindow = 'window' in globalThis;
+		const hadDocument = 'document' in globalThis;
+		const origWindow = globalThis.window;
+		const origDocument = globalThis.document;
+		const origRaf = globalThis.requestAnimationFrame;
+		const origCancel = globalThis.cancelAnimationFrame;
+
+		const doc = {
+			hidden: false,
+			addEventListener(type, fn) {
+				if (type === 'visibilitychange') visibilityListeners.add(fn);
+			},
+			removeEventListener(type, fn) {
+				if (type === 'visibilitychange') visibilityListeners.delete(fn);
+			}
+		};
+		const setHidden = (hidden) => {
+			doc.hidden = hidden;
+			for (const fn of [...visibilityListeners]) fn();
+		};
+
+		if (!hadWindow) globalThis.window = /** @type {any} */ ({});
+		globalThis.document = /** @type {any} */ (doc);
+		globalThis.requestAnimationFrame = (cb) => {
+			const id = ++nextRafId;
+			rafCallbacks.set(id, cb);
+			return id;
+		};
+		globalThis.cancelAnimationFrame = (id) => {
+			rafCallbacks.delete(id);
+		};
+
+		try {
+			vi.resetModules();
+			const mod = await import('../src/client.js');
+			const runRaf = () => {
+				const entries = [...rafCallbacks.entries()];
+				rafCallbacks.clear();
+				for (const [, cb] of entries) cb(0);
+				return entries.length;
+			};
+			await body({ mod, setHidden, runRaf, rafCallbacks, visibilityListeners });
+		} finally {
+			globalThis.requestAnimationFrame = origRaf;
+			globalThis.cancelAnimationFrame = origCancel;
+			if (hadDocument) globalThis.document = origDocument; else delete globalThis.document;
+			if (hadWindow) globalThis.window = origWindow; else delete globalThis.window;
+			vi.useRealTimers();
+		}
+	}
+
+	it('publishes pending updates on a one-second timer while document.hidden is true without animation frames', async () => {
+		await withHiddenTabHarness(async ({ mod, setHidden, rafCallbacks, visibilityListeners }) => {
+			setHidden(true);
+			const stream = mod.__stream('hidden/unread', { merge: 'set' });
+			const seen = [];
+			const off = stream.subscribe(v => seen.push(v));
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				const req = sendQueuedFn.mock.calls.at(-1)[0];
+				simulateRpcResponse(req.id, { ok: true, topic: 'hidden:unread', merge: 'set', data: 0, seq: 1 });
+				expect(seen).toEqual([undefined, 0]);
+
+				simulateTopicMessage('hidden:unread', { event: 'set', data: 1, seq: 2 });
+				simulateTopicMessage('hidden:unread', { event: 'set', data: 2, seq: 3 });
+				simulateTopicMessage('hidden:unread', { event: 'set', data: 3, seq: 4 });
+				expect(rafCallbacks.size).toBe(0);
+				expect(stream.current).toBe(0);
+
+				await vi.advanceTimersByTimeAsync(999);
+				expect(stream.current).toBe(0);
+
+				await vi.advanceTimersByTimeAsync(1);
+				expect(stream.current).toBe(3);
+				expect(seen).toEqual([undefined, 0, 3]);
+				expect(visibilityListeners.size).toBe(0);
+			} finally {
+				off();
+			}
+		});
+	});
+
+	it('promotes a value already waiting for an animation frame to the one-second timer when the tab becomes hidden', async () => {
+		await withHiddenTabHarness(async ({ mod, setHidden, rafCallbacks, visibilityListeners }) => {
+			const stream = mod.__stream('hidden/promote', { merge: 'set' });
+			const seen = [];
+			const off = stream.subscribe(v => seen.push(v));
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				const req = sendQueuedFn.mock.calls.at(-1)[0];
+				simulateRpcResponse(req.id, { ok: true, topic: 'hidden:promote', merge: 'set', data: 'a', seq: 1 });
+
+				simulateTopicMessage('hidden:promote', { event: 'set', data: 'b', seq: 2 });
+				expect(rafCallbacks.size).toBe(1);
+				expect(stream.current).toBe('a');
+
+				// Tab hides before the animation frame fires: rAF is cancelled and the 1s timer takes over.
+				setHidden(true);
+				expect(rafCallbacks.size).toBe(0);
+				expect(stream.current).toBe('a');
+
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(stream.current).toBe('b');
+				expect(seen.at(-1)).toBe('b');
+				expect(visibilityListeners.size).toBe(0);
+			} finally {
+				off();
+			}
+		});
+	});
+
+	it('switches a pending hidden-tab timer back to an animation frame when the tab becomes visible again', async () => {
+		await withHiddenTabHarness(async ({ mod, setHidden, runRaf, rafCallbacks, visibilityListeners }) => {
+			setHidden(true);
+			const stream = mod.__stream('hidden/resume', { merge: 'set' });
+			const seen = [];
+			const off = stream.subscribe(v => seen.push(v));
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				const req = sendQueuedFn.mock.calls.at(-1)[0];
+				simulateRpcResponse(req.id, { ok: true, topic: 'hidden:resume', merge: 'set', data: 'a', seq: 1 });
+
+				simulateTopicMessage('hidden:resume', { event: 'set', data: 'b', seq: 2 });
+				expect(rafCallbacks.size).toBe(0);
+
+				await vi.advanceTimersByTimeAsync(200);
+				expect(stream.current).toBe('a');
+
+				setHidden(false);
+				expect(rafCallbacks.size).toBe(1);
+				expect(runRaf()).toBe(1);
+				expect(stream.current).toBe('b');
+				expect(seen).toEqual([undefined, 'a', 'b']);
+				expect(visibilityListeners.size).toBe(0);
+				expect(vi.getTimerCount()).toBe(0);
+
+				// Advancing past the original 1s deadline does not fire a stale timer.
+				await vi.advanceTimersByTimeAsync(1000);
+				expect(seen).toEqual([undefined, 'a', 'b']);
+			} finally {
+				off();
+			}
+		});
+	});
+
+	it('cancels the hidden-tab timer and detaches visibility listener on attach/detach without flushing', async () => {
+		await withHiddenTabHarness(async ({ mod, setHidden, visibilityListeners }) => {
+			setHidden(true);
+			const stream = mod.__stream('hidden/detach', { merge: 'set' });
+			const ready = stream.attach();
+			await vi.advanceTimersByTimeAsync(0);
+			const req = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(req.id, { ok: true, topic: 'hidden:detach', merge: 'set', data: 0, seq: 1 });
+			await ready;
+			expect(stream.current).toBe(0);
+
+			simulateTopicMessage('hidden:detach', { event: 'set', data: 1, seq: 2 });
+			expect(visibilityListeners.size).toBe(1);
+			expect(vi.getTimerCount()).toBe(1);
+
+			stream.detach();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(stream.current).toBeUndefined();
+			expect(visibilityListeners.size).toBe(0);
+			expect(vi.getTimerCount()).toBe(0);
+
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(stream.current).toBeUndefined();
+		});
+	});
+
+	it('cancels the hidden-tab timer and detaches visibility listener on immediate cleanup when resumeGraceMs is 0', async () => {
+		await withHiddenTabHarness(async ({ mod, setHidden, visibilityListeners }) => {
+			mod.configure({ resumeGraceMs: 0 });
+			setHidden(true);
+			const stream = mod.__stream('hidden/nograce', { merge: 'set' });
+			const seen = [];
+			const off = stream.subscribe(v => seen.push(v));
+			await vi.advanceTimersByTimeAsync(0);
+			const req = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(req.id, { ok: true, topic: 'hidden:nograce', merge: 'set', data: 0, seq: 1 });
+
+			simulateTopicMessage('hidden:nograce', { event: 'set', data: 1, seq: 2 });
+			expect(visibilityListeners.size).toBe(1);
+			expect(vi.getTimerCount()).toBe(1);
+
+			off();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(stream.current).toBeUndefined();
+			expect(visibilityListeners.size).toBe(0);
+			expect(vi.getTimerCount()).toBe(0);
+
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(seen).toEqual([undefined, 0]);
+		});
+	});
+
+	it('drains the pending hidden-tab update and cancels its timer on grace release, optimistic edit, and 1024-frame burst', async () => {
+		await withHiddenTabHarness(async ({ mod, setHidden, visibilityListeners }) => {
+			setHidden(true);
+			const stream = mod.__stream('hidden/drain', { merge: 'set' });
+			const off = stream.subscribe(() => {});
+			await vi.advanceTimersByTimeAsync(0);
+			const req = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(req.id, { ok: true, topic: 'hidden:drain', merge: 'set', data: 0, seq: 1 });
+
+			// Optimistic edit flushes pending hidden-tab frame and cancels the 1s timer.
+			simulateTopicMessage('hidden:drain', { event: 'set', data: 1, seq: 2 });
+			expect(vi.getTimerCount()).toBe(1);
+			const rollback = stream.optimistic('set', 99);
+			expect(stream.current).toBe(99);
+			expect(visibilityListeners.size).toBe(0);
+			expect(vi.getTimerCount()).toBe(0);
+			rollback();
+			expect(stream.current).toBe(1);
+
+			// 1,024 arrivals in a hidden tab drain in a microtask and cancel the 1s timer.
+			for (let i = 0; i < 1024; i++) {
+				simulateTopicMessage('hidden:drain', { event: 'set', data: 10 + i, seq: 3 + i });
+			}
+			await Promise.resolve();
+			expect(stream.current).toBe(1033);
+			expect(visibilityListeners.size).toBe(0);
+			expect(vi.getTimerCount()).toBe(0);
+
+			// Grace release drains pending hidden-tab update into retained state and clears timer.
+			simulateTopicMessage('hidden:drain', { event: 'set', data: 2000, seq: 1027 });
+			expect(visibilityListeners.size).toBe(1);
+			off();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(visibilityListeners.size).toBe(0);
+			expect(stream.current).toBe(2000);
+		});
+	});
+});
