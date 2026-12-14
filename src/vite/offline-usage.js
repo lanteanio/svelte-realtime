@@ -174,18 +174,72 @@ const OFFLINE_USAGE = new RegExp([
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx', '.json']);
 
 /**
- * Only strip a top-level `<style>` body when it looks like plain CSS and cannot
+ * Check whether a top-level `<style>` body looks like plain CSS and cannot
  * conceal HTML tags, comments, client imports, `configure`, arrow functions,
- * `.offline` inside JS calls/brackets/`{...}` expressions or assignments, or JS offline keys.
+ * JS offline keys, or `.offline` inside JS expressions. Every `.offline`
+ * occurrence must appear in a CSS selector context that reaches `{` before any
+ * `;`, `}`, EOF, or JS operator/unmatched parenthesis.
+ * @param {string} body
+ * @returns {boolean}
  */
+function _isSafeStyleBody(body) {
+	if (UNSAFE_STYLE_BODY.test(body) || body.includes(CLIENT_PACKAGE)) return false;
+	const dotOffline = /\.offline(?![\w$-])/g;
+	let match;
+	while ((match = dotOffline.exec(body)) !== null) {
+		// Inspect the selector prefix back to the nearest rule boundary `{`, `}`, `;`, or start.
+		let start = match.index;
+		let bracketDepth = 0;
+		let parenBalance = 0;
+		let cssPseudoParen = false;
+		while (start > 0) {
+			const ch = body[start - 1];
+			if (ch === ']') { bracketDepth++; start--; continue; }
+			if (ch === '[') { if (bracketDepth > 0) bracketDepth--; start--; continue; }
+			if (bracketDepth === 0) {
+				if (ch === '{' || ch === '}' || ch === ';') break;
+				if (ch === ')') parenBalance++;
+				else if (ch === '(') {
+					if (parenBalance > 0) parenBalance--;
+					else {
+						if (!/:[a-z-]+\s*$/i.test(body.slice(Math.max(0, start - 24), start - 1))) return false;
+						cssPseudoParen = true;
+					}
+				} else if (ch === '=' || ch === '?' || ch === '&' || ch === '|') return false;
+			}
+			start--;
+		}
+		// Inspect forward from `.offline` until the opening `{` of its CSS rule.
+		let pos = match.index + match[0].length;
+		let foundBrace = false;
+		bracketDepth = 0;
+		let openParens = cssPseudoParen ? 1 : 0;
+		while (pos < body.length) {
+			const ch = body[pos];
+			if (ch === '[') { bracketDepth++; pos++; continue; }
+			if (ch === ']') { if (bracketDepth > 0) bracketDepth--; pos++; continue; }
+			if (bracketDepth === 0) {
+				if (ch === '{') { foundBrace = true; break; }
+				if (ch === '}' || ch === ';' || ch === '?' || ch === '=' || ch === '&' || ch === '|') return false;
+				if (ch === '(') {
+					if (!/:[a-z-]+\s*$/i.test(body.slice(Math.max(0, pos - 24), pos))) return false;
+					openParens++;
+				} else if (ch === ')') {
+					if (openParens === 0) return false;
+					openParens--;
+				}
+			}
+			pos++;
+		}
+		if (!foundBrace) return false;
+	}
+	return true;
+}
+
 const UNSAFE_STYLE_BODY = new RegExp([
 	/<[a-zA-Z!/]/.source,
 	/\bconfigure\b/.source,
 	/=>/.source,
-	/\.offline\b[^;{}]*=/.source,
-	/(?<!:(?:not|is|where|has|global))\([^)]*\.offline(?![\w$-])/.source,
-	/\[[^\]]*\.offline(?![\w$-])/.source,
-	/\{[^{}]*\.offline(?![\w$-])[^{}]*\}/.source,
 	/(?<![\w$.-])offline\s*:/.source,
 	/[{,]\s*offline\s*(?=[,}]|\/[/*])/.source,
 	/['"`]offline['"`]\s*:/.source,
@@ -210,7 +264,7 @@ let _cachedSvelteParse;
  * `svelte/compiler` is unavailable or the file needs custom preprocessing.
  * @param {string} file
  * @param {string} source
- * @returns {{ code: string, scripts: string[], markup: string } | null}
+ * @returns {{ code: string, scripts: string[], markup: string, unsafe?: boolean } | null}
  */
 function _parseSvelteComponent(file, source) {
 	/** @type {((source: string) => any) | null} */
@@ -228,6 +282,14 @@ function _parseSvelteComponent(file, source) {
 	if (!svelteParse) return null;
 	let ast;
 	try { ast = svelteParse(source); } catch { return null; }
+	for (const scriptNode of [ast.module, ast.instance]) {
+		if (scriptNode && typeof scriptNode.start === 'number' && typeof scriptNode.content?.start === 'number') {
+			const openTag = source.slice(scriptNode.start + 7, scriptNode.content.start);
+			if (/(?:^|[\s/])src(?:\s*=|[\s/>])/i.test(openTag)) {
+				return { code: source, scripts: [], markup: source, unsafe: true };
+			}
+		}
+	}
 	const cssContent = ast.css?.content;
 	const code = cssContent && typeof cssContent.start === 'number' && typeof cssContent.end === 'number'
 		? source.slice(0, cssContent.start) + source.slice(cssContent.end)
@@ -287,23 +349,30 @@ function _skipSvelteBrace(source, start) {
 	let lastWord = '';
 	let prevDot = false;
 	let prevHash = false;
+	let sawNewline = false;
 	let expectExprBrace = true;
+	let exprKeywordBrace = false;
 	/** @type {boolean[]} */
 	const parenIsHead = [];
 	/** @type {boolean[]} */
 	const braceIsExpr = [];
 	for (let i = start + 1; i < source.length; i++) {
 		const ch = source[i];
-		if (/\s/.test(ch)) continue;
+		if (/\s/.test(ch)) {
+			if (ch === '\n' || ch === '\r') sawNewline = true;
+			continue;
+		}
 		if (ch === '/' && source[i + 1] === '/') {
 			const nl = source.indexOf('\n', i + 2);
 			if (nl < 0) return -1;
+			sawNewline = true;
 			i = nl;
 			continue;
 		}
 		if (ch === '/' && source[i + 1] === '*') {
 			const end = source.indexOf('*/', i + 2);
 			if (end < 0) return -1;
+			if (source.slice(i + 2, end).includes('\n')) sawNewline = true;
 			i = end + 1;
 			continue;
 		}
@@ -320,6 +389,7 @@ function _skipSvelteBrace(source, start) {
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '`') {
@@ -331,6 +401,7 @@ function _skipSvelteBrace(source, start) {
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '/') {
@@ -352,6 +423,7 @@ function _skipSvelteBrace(source, start) {
 					lastWord = '';
 					prevDot = false;
 					prevHash = false;
+					sawNewline = false;
 					continue;
 				}
 			}
@@ -360,16 +432,19 @@ function _skipSvelteBrace(source, start) {
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '{') {
 			depth++;
-			braceIsExpr.push(expectExprBrace);
+			braceIsExpr.push(expectExprBrace || exprKeywordBrace);
+			exprKeywordBrace = false;
 			regexAllowed = true;
 			expectExprBrace = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '}') {
@@ -377,9 +452,11 @@ function _skipSvelteBrace(source, start) {
 			const wasExpr = braceIsExpr.pop() ?? false;
 			regexAllowed = !wasExpr;
 			expectExprBrace = false;
+			exprKeywordBrace = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '(') {
@@ -389,6 +466,7 @@ function _skipSvelteBrace(source, start) {
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === ')') {
@@ -398,6 +476,7 @@ function _skipSvelteBrace(source, start) {
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === ']') {
@@ -406,31 +485,37 @@ function _skipSvelteBrace(source, start) {
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if ((ch === '+' && source[i + 1] === '+') || (ch === '-' && source[i + 1] === '-')) {
 			i++;
+			if (sawNewline) regexAllowed = true;
 			expectExprBrace = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '!') {
-			if (source[i + 1] === '=') { regexAllowed = true; expectExprBrace = true; }
+			if (source[i + 1] === '=' || sawNewline) { regexAllowed = true; expectExprBrace = true; }
 			else expectExprBrace = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '=' && source[i + 1] === '>') {
 			i++;
 			regexAllowed = true;
 			expectExprBrace = false;
+			exprKeywordBrace = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		if (/[0-9]/.test(ch)) {
@@ -440,6 +525,7 @@ function _skipSvelteBrace(source, start) {
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
+			sawNewline = false;
 			continue;
 		}
 		IDENT_RE.lastIndex = i;
@@ -447,10 +533,12 @@ function _skipSvelteBrace(source, start) {
 		if (ident) {
 			const word = ident[0];
 			i += word.length - 1;
+			if (!prevDot && (word === 'function' || word === 'class') && expectExprBrace) exprKeywordBrace = true;
 			regexAllowed = !prevDot && REGEX_AFTER_WORDS.has(word);
 			expectExprBrace = regexAllowed;
 			lastWord = word;
 			prevDot = false;
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '.') {
@@ -459,6 +547,7 @@ function _skipSvelteBrace(source, start) {
 			regexAllowed = true;
 			expectExprBrace = false;
 			lastWord = '';
+			sawNewline = false;
 			continue;
 		}
 		if (ch === '#') {
@@ -467,13 +556,16 @@ function _skipSvelteBrace(source, start) {
 			regexAllowed = true;
 			expectExprBrace = true;
 			lastWord = '';
+			sawNewline = false;
 			continue;
 		}
+		if (ch === ';') exprKeywordBrace = false;
 		regexAllowed = true;
 		expectExprBrace = ch !== ';';
 		lastWord = '';
 		prevDot = false;
 		prevHash = false;
+		sawNewline = false;
 	}
 	return -1;
 }
@@ -543,12 +635,12 @@ function _skipSvxFrontmatter(source) {
 function _skipSvxFence(source, start) {
 	const lineEnd = source.indexOf('\n', start);
 	const firstLine = lineEnd < 0 ? source.slice(start) : source.slice(start, lineEnd);
-	const open = /^((?:[ ]{0,3}>[ \t]?)*)((?:[ \t]*(?:[-+*]|\d+[.)])[ \t]+)*)([ ]{0,3})(`{3,}|~{3,})(.*)$/.exec(firstLine);
+	const open = /^((?:[ ]{0,3}>[ \t]?)*)(?:[ ]{0,3}(?:[-+*]|\d+[.)])(?:[ \t]+(?:[-+*]|\d+[.)]))*[ \t]+|[ ]{0,3})(`{3,}|~{3,})(.*)$/.exec(firstLine);
 	if (!open) return -1;
 	const quoteDepth = (open[1].match(/>/g) ?? []).length;
-	const marker = open[4];
+	const marker = open[2];
 	const ch = marker[0];
-	if (ch === '`' && open[5].includes('`')) return -1;
+	if (ch === '`' && open[3].includes('`')) return -1;
 	if (lineEnd < 0) return -1;
 	const quotePrefix = quoteDepth ? `(?:[ ]{0,3}>[ \\t]?){${quoteDepth}}` : '';
 	const quoteLineRe = quoteDepth ? new RegExp(`^${quotePrefix}`) : null;
@@ -657,6 +749,13 @@ function _scanComponentSource(source, isSvx) {
 		if (isSvx && (i === 0 || source[i - 1] === '\n')) {
 			const fenceEnd = _skipSvxFence(source, i);
 			if (fenceEnd > i) { i = fenceEnd; continue; }
+			// Skip CommonMark 4-space / tab indented code blocks after a blank line.
+			const precededByBlank = i === 0 || (i >= 2 && source[i - 2] === '\n') || (i >= 3 && source[i - 2] === '\r' && source[i - 3] === '\n');
+			if (precededByBlank && (source[i] === '\t' || source.startsWith('    ', i))) {
+				const nl = source.indexOf('\n', i);
+				i = nl < 0 ? source.length : nl + 1;
+				continue;
+			}
 		}
 		if (isSvx && source[i] === '\\' && source[i + 1] === '`') {
 			i += 2;
@@ -708,6 +807,9 @@ function _scanComponentSource(source, isSvx) {
 					const validLinePrefix = !isSvx || /^[ ]{0,3}$/.test(source.slice(lineStart, i));
 					const close = validLinePrefix ? _findClosingTag(source, 'script', tagEnd + 1) : null;
 					if (tagDepth === 0 && blockDepth === 0 && validLinePrefix) {
+						if (/(?:^|[\s/])src(?:\s*=|[\s/>])/i.test(source.slice(i + 7, tagEnd))) {
+							return { code: source, scripts: [], markup: source, unsafe: true };
+						}
 						markupParts.push(source.slice(markupStart, tagEnd + 1));
 						if (!close) {
 							scripts.push(source.slice(tagEnd + 1));
@@ -728,7 +830,7 @@ function _scanComponentSource(source, isSvx) {
 					if (close) {
 						if (tagDepth === 0 && blockDepth === 0) {
 							const body = source.slice(tagEnd + 1, close.start);
-							if (!UNSAFE_STYLE_BODY.test(body) && !body.includes(CLIENT_PACKAGE)) {
+							if (_isSafeStyleBody(body)) {
 								// Keep the opening tag in `code` and keep the entire block in `markup`.
 								codeParts.push(source.slice(codeStart, tagEnd + 1));
 								codeStart = close.start;
@@ -766,9 +868,10 @@ export function _sourceUsesOffline(file, source) {
 	if (/\.d\.[cm]?ts$/.test(file)) return false;
 	if (!/\.(?:svelte|svx)$/.test(file)) return OFFLINE_USAGE.test(source) || _uncertainConfigure(source, file);
 	const isSvx = /\.svx$/i.test(file);
-	const { code, scripts, markup } = (!isSvx && _parseSvelteComponent(file, source)) || _scanComponentSource(source, isSvx);
-	if (OFFLINE_USAGE.test(code)) return true;
-	return _uncertainConfigure(scripts.join('\n'), file, markup, source);
+	const parsed = (!isSvx && _parseSvelteComponent(file, source)) || _scanComponentSource(source, isSvx);
+	if (parsed.unsafe) return true;
+	if (OFFLINE_USAGE.test(parsed.code)) return true;
+	return _uncertainConfigure(parsed.scripts.join('\n'), file, parsed.markup, source);
 }
 
 /**

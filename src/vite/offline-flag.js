@@ -120,7 +120,7 @@ export function _offlineBrowserInputs(config, root, plugins) {
 		return _inside(source, path) && !relative(source, path).split(sep).some((part) => part.startsWith('.') || part === 'node_modules');
 	};
 	const browsers = Object.entries(config.environments ?? {})
-		.filter(([name, env]) => env?.consumer === 'client' || name === 'client' && env?.consumer === undefined)
+		.filter(([name, env]) => env && (env.consumer === 'client' || (name === 'client' && env.consumer === undefined)))
 		.map(([, env]) => env);
 	if (!config.build?.ssr) browsers.push(config);
 	const watch = browsers.some((env) => !!env.build?.watch);
