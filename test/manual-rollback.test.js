@@ -89,7 +89,7 @@ describe('createManualRollbacks compaction and invariants', () => {
 		expect(tracker.display().value).toEqual([{ id: 'a' }, { id: 'new', price: 2 }]);
 	});
 
-	it('keeps intervening swap-delete order during compaction', () => {
+	it('preserves the surviving rows through deletion and compaction', () => {
 		const tracker = makeCrud([{ id: 'a' }, { id: 'b' }]);
 		const create = tracker.add({ event: 'created', data: { id: 'new', price: 1 } }, 'new', {}, false);
 		const del = tracker.add({ event: 'deleted', data: { id: 'a' } }, 'a', {}, true);
@@ -99,7 +99,7 @@ describe('createManualRollbacks compaction and invariants', () => {
 
 		tracker.compact();
 		tracker.remove(live);
-		expect(tracker.display().value).toEqual([{ id: 'new', price: 2 }, { id: 'b' }]);
+		expect(tracker.display().value).toEqual([{ id: 'b' }, { id: 'new', price: 2 }]);
 	});
 
 	it('retains the fixed operations on either side of a live whole-list edit', () => {

@@ -256,6 +256,235 @@ import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from 
 import { createJitterDispatch } from './jitter-dispatch.js';
 import { createManualRollbacks } from './manual-rollback.js';
 import { envelopeWeight, WAITING_WEIGHT_MAX } from './payload-weight.js';
+
+const _MAX_SAFE_RANK = 9007199254740000;
+
+/**
+ * Order-preserving key-to-position index for CRUD streams.
+ * Assigns each inserted row a strictly increasing (append) or decreasing (prepend)
+ * integer rank stored in a parallel Float64Array, while `map` stores `key -> rank`.
+ * Deleting or evicting rows shifts the flat typed rank array via native memmove
+ * (`copyWithin`) without touching `map`, eliminating O(N) hash-table reindexing.
+ * Lookups resolve in O(1) when the rank range is contiguous, and O(log N) binary
+ * search otherwise.
+ */
+class CrudIndex {
+	/** @param {number} [capacity] @param {Map<any, number> | null} [map] */
+	constructor(capacity = 16, map = null) {
+		/** @type {Map<any, number>} */
+		this.map = map ?? new Map();
+		/** @type {Float64Array} */
+		this.ranks = new Float64Array(capacity);
+		this.len = 0;
+		this.minRank = 0;
+		this.maxRank = -1;
+	}
+
+	get size() {
+		return this.map.size;
+	}
+
+	/** @param {any} k */
+	has(k) {
+		return this.map.has(k);
+	}
+
+	/** @param {any} k @returns {number | undefined} */
+	get(k) {
+		const rank = this.map.get(k);
+		if (rank === undefined) return undefined;
+		const len = this.len;
+		if (len === 0 || rank < this.minRank || rank > this.maxRank) return undefined;
+		if (len === this.maxRank - this.minRank + 1) return rank - this.minRank;
+		const ranks = this.ranks;
+		let lo = 0;
+		let hi = len - 1;
+		while (lo <= hi) {
+			const mid = (lo + hi) >>> 1;
+			const v = ranks[mid];
+			if (v < rank) lo = mid + 1;
+			else if (v > rank) hi = mid - 1;
+			else return mid;
+		}
+		return undefined;
+	}
+
+	clear() {
+		this.map.clear();
+		if (this.ranks.length > 256) this.ranks = new Float64Array(16);
+		this.len = 0;
+		this.minRank = 0;
+		this.maxRank = -1;
+	}
+
+	_grow() {
+		const next = new Float64Array(this.ranks.length * 2);
+		next.set(this.ranks);
+		this.ranks = next;
+	}
+
+	/** @param {any} rows @param {string} keyField */
+	rebuild(rows, keyField) {
+		this.map.clear();
+		const n = Array.isArray(rows) ? rows.length : 0;
+		if (this.ranks.length < n) {
+			let cap = 16;
+			while (cap < n) cap *= 2;
+			this.ranks = new Float64Array(cap);
+		}
+		const ranks = this.ranks;
+		for (let i = 0; i < n; i++) {
+			ranks[i] = i;
+			const item = rows[i];
+			if (item != null && item[keyField] !== undefined) this.map.set(item[keyField], i);
+		}
+		this.len = n;
+		this.minRank = 0;
+		this.maxRank = n - 1;
+	}
+
+	/** @param {any} k @param {any[]} rows @param {string} keyField */
+	pushKey(k, rows, keyField) {
+		if (this.maxRank >= _MAX_SAFE_RANK) {
+			this.rebuild(rows, keyField);
+			return;
+		}
+		const len = this.len;
+		if (len === this.ranks.length) this._grow();
+		const r = len === 0 ? (this.minRank = 0, this.maxRank = 0) : ++this.maxRank;
+		this.ranks[len] = r;
+		this.len = len + 1;
+		this.map.set(k, r);
+	}
+
+	/** @param {any} k @param {any[]} rows @param {string} keyField */
+	unshiftKey(k, rows, keyField) {
+		if (this.minRank <= -_MAX_SAFE_RANK) {
+			this.rebuild(rows, keyField);
+			return;
+		}
+		const len = this.len;
+		if (len === this.ranks.length) this._grow();
+		const r = len === 0 ? (this.minRank = 0, this.maxRank = 0) : --this.minRank;
+		if (len > 0) this.ranks.copyWithin(1, 0, len);
+		this.ranks[0] = r;
+		this.len = len + 1;
+		this.map.set(k, r);
+	}
+
+	/** @param {number} idx @param {any} k */
+	removeAt(idx, k) {
+		this.map.delete(k);
+		const last = this.len - 1;
+		if (idx < last) this.ranks.copyWithin(idx, idx + 1, this.len);
+		this.len = last;
+		if (last === 0) {
+			this.minRank = 0;
+			this.maxRank = -1;
+		} else {
+			this.minRank = this.ranks[0];
+			this.maxRank = this.ranks[last - 1];
+		}
+	}
+
+	/** @param {number} count */
+	dropFront(count) {
+		const rem = this.len - count;
+		if (rem > 0) {
+			this.ranks.copyWithin(0, count, this.len);
+			this.len = rem;
+			this.minRank = this.ranks[0];
+			this.maxRank = this.ranks[rem - 1];
+		} else {
+			this.len = 0;
+			this.minRank = 0;
+			this.maxRank = -1;
+		}
+	}
+
+	/** @param {number} maxLen */
+	truncate(maxLen) {
+		this.len = maxLen;
+		if (maxLen === 0) {
+			this.minRank = 0;
+			this.maxRank = -1;
+		} else {
+			this.minRank = this.ranks[0];
+			this.maxRank = this.ranks[maxLen - 1];
+		}
+	}
+
+	/** @param {any[]} value @param {number} first @param {number} count */
+	compact(value, first, count) {
+		const ranks = this.ranks;
+		const n = value.length;
+		if (count === 1) {
+			value.splice(first, 1);
+			const last = n - 1;
+			if (first < last) ranks.copyWithin(first, first + 1, n);
+			this.len = last;
+			if (last === 0) {
+				this.minRank = 0;
+				this.maxRank = -1;
+			} else {
+				this.minRank = ranks[0];
+				this.maxRank = ranks[last - 1];
+			}
+			return;
+		}
+		let w = first;
+		for (let i = first + 1; i < n; i++) {
+			const row = value[i];
+			if (row === null) continue;
+			value[w] = row;
+			ranks[w++] = ranks[i];
+		}
+		value.length = w;
+		this.len = w;
+		if (w === 0) {
+			this.minRank = 0;
+			this.maxRank = -1;
+		} else {
+			this.minRank = ranks[0];
+			this.maxRank = ranks[w - 1];
+		}
+	}
+
+	clone() {
+		const copy = new CrudIndex(Math.max(16, this.len), new Map(this.map));
+		if (this.len > 0) copy.ranks.set(this.ranks.subarray(0, this.len));
+		copy.len = this.len;
+		copy.minRank = this.minRank;
+		copy.maxRank = this.maxRank;
+		return copy;
+	}
+
+	/** @param {CrudIndex} other */
+	copyFrom(other) {
+		this.map = new Map(other.map);
+		if (this.ranks.length < other.len) {
+			let cap = 16;
+			while (cap < other.len) cap *= 2;
+			this.ranks = new Float64Array(cap);
+		}
+		if (other.len > 0) this.ranks.set(other.ranks.subarray(0, other.len));
+		this.len = other.len;
+		this.minRank = other.minRank;
+		this.maxRank = other.maxRank;
+	}
+
+	/** @param {any} rows @param {string} keyField @returns {Map<any, number>} */
+	toDenseMap(rows, keyField) {
+		const m = new Map();
+		if (Array.isArray(rows)) {
+			for (let i = 0; i < rows.length; i++) {
+				const item = rows[i];
+				if (item != null && item[keyField] !== undefined) m.set(item[keyField], i);
+			}
+		}
+		return m;
+	}
+}
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
@@ -1251,8 +1480,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_selfSubs) for (const fn of _selfSubs) fn(_self);
 	}
 
-	/** @type {Map<any, number>} Key-to-index lookup for keyed merge strategies */
-	const _index = new Map();
+	/** @type {any} Key-to-index lookup for keyed merge strategies */
+	let _index = merge === 'crud' ? new CrudIndex() : new Map();
 
 	/**
 	 * Always-on optimistic mutation queue. Each entry holds a pending
@@ -1290,10 +1519,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let _serverValue = null;
 
 	/**
-	 * Index Map parallel to `_index`, but for `_serverValue`. Tracks the
+	 * Index parallel to `_index`, but for `_serverValue`. Tracks the
 	 * key-to-position mapping used by keyed merge strategies for the
 	 * un-overlaid server state.
-	 * @type {Map<any, number> | null}
+	 * @type {any}
 	 */
 	let _serverIndex = null;
 
@@ -1355,18 +1584,68 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/**
 	 * Rebuild a (value, index) pair using the closure's merge / key.
 	 * @param {any} value
-	 * @param {Map<any, number>} index
+	 * @param {any} index
 	 */
 	function _rebuildIndexFn(value, index) {
-		rebuildIndex(value, index, merge, key);
+		if (index instanceof CrudIndex) index.rebuild(value, key);
+		else rebuildIndex(value, index, merge, key);
 	}
 
 	/**
-	 * Rebuild the key->index lookup map from currentValue.
+	 * Rebuild the key->index lookup from currentValue.
 	 * Only meaningful for keyed merge strategies (crud, presence, cursor).
 	 */
 	function _rebuildIndex() {
-		rebuildIndex(currentValue, _index, merge, key);
+		_rebuildIndexFn(currentValue, _index);
+	}
+
+	/** @param {boolean} [forceRebuild] */
+	function _syncIndexKind(forceRebuild = false) {
+		const wantCrud = merge === 'crud';
+		const swappedIndex = wantCrud !== (_index instanceof CrudIndex);
+		if (swappedIndex) _index = wantCrud ? new CrudIndex() : new Map();
+		if (swappedIndex || forceRebuild) _rebuildIndex();
+		if (_serverIndex !== null) {
+			const swappedServer = wantCrud !== (_serverIndex instanceof CrudIndex);
+			if (swappedServer) _serverIndex = wantCrud ? new CrudIndex() : new Map();
+			if (swappedServer || forceRebuild) _rebuildIndexFn(_serverValue, _serverIndex);
+		}
+	}
+
+	/** @param {any} src */
+	function _cloneIndex(src) {
+		if (src instanceof CrudIndex) return src.clone();
+		return new Map(src);
+	}
+
+	/** @param {any} dst @param {any} src @param {any} value */
+	function _copyIndex(dst, src, value) {
+		if (dst instanceof CrudIndex) {
+			if (src instanceof CrudIndex) { dst.copyFrom(src); return; }
+			dst.rebuild(value, key);
+			return;
+		}
+		if (src instanceof CrudIndex) {
+			rebuildIndex(value, dst, merge, key);
+			return;
+		}
+		dst.clear();
+		if (src) for (const [k, i] of src) dst.set(k, i);
+	}
+
+	/** @param {any} value @param {Map<any, number>} plainMap */
+	function _adoptModelIndex(value, plainMap) {
+		if (merge === 'crud') {
+			const ci = new CrudIndex();
+			ci.rebuild(value, key);
+			return ci;
+		}
+		return plainMap;
+	}
+
+	/** @param {any} value @param {any} index @returns {Map<any, number>} */
+	function _asDenseMap(value, index) {
+		return index instanceof CrudIndex ? index.toDenseMap(value, key) : index;
 	}
 
 	/**
@@ -1480,6 +1759,135 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		return true;
 	}
 
+	/** @typedef {{ first: number, count: number }} DeletedRows */
+
+	/**
+	 * Only an unpublished browser frame can have gaps. Move the surviving
+	 * suffix once before anyone can see the array.
+	 * @param {any[]} value
+	 * @param {any} index
+	 * @param {DeletedRows} gaps
+	 */
+	function _compactCrud(value, index, gaps) {
+		if (index instanceof CrudIndex) {
+			index.compact(value, gaps.first, gaps.count);
+		} else {
+			let next = gaps.first;
+			for (let i = next + 1; i < value.length; i++) {
+				const row = value[i];
+				if (row === null) continue;
+				value[next] = row;
+				index.set(row[key], next++);
+			}
+			value.length = next;
+		}
+		gaps.count = 0;
+	}
+
+	/**
+	 * Apply one CRUD row event (`created`, `updated`, `deleted`) in place.
+	 * Preserves row order across deletions and caps without O(N) Map reindexing.
+	 * @param {any[]} value
+	 * @param {any} index
+	 * @param {string} event
+	 * @param {any} data
+	 * @param {boolean} local
+	 * @param {DeletedRows | null} gaps
+	 * @returns {boolean}
+	 */
+	function _writeCrudRow(value, index, event, data, local, gaps) {
+		if (data == null || data[key] === undefined) {
+			_warnMissingKey();
+			return false;
+		}
+		const k = data[key];
+		const idx = index.get(k);
+		// With a rowVersion, a write that is not newer than the held row
+		// is dropped: replicas can deliver two writes to one row in either
+		// order, and the arrival order is not the order they happened in.
+		// The client's own optimistic changes apply as given.
+		if (rowVersion && !local && idx !== undefined && isStaleRow(rowVersion, data, value[idx], event === 'deleted')) {
+			return false;
+		}
+		if (event === 'created') {
+			if (idx !== undefined) {
+				value[idx] = data;
+			} else if (prepend) {
+				if (gaps?.count) _compactCrud(value, index, gaps);
+				value.unshift(data);
+				if (index instanceof CrudIndex) {
+					index.unshiftKey(k, value, key);
+					if (max && value.length > max) {
+						for (let i = max; i < value.length; i++) {
+							const ek = value[i][key];
+							if (index.map.get(ek) === index.ranks[i]) index.map.delete(ek);
+						}
+						value.length = max;
+						index.truncate(max);
+					}
+				} else {
+					for (const [ek, i] of index) index.set(ek, i + 1);
+					index.set(k, 0);
+					if (max && value.length > max) {
+						const removed = value.splice(max);
+						for (const item of removed) index.delete(item[key]);
+					}
+				}
+			} else {
+				value.push(data);
+				if (index instanceof CrudIndex) {
+					index.pushKey(k, value, key);
+					if (max && value.length - (gaps?.count || 0) > max) {
+						if (gaps?.count) _compactCrud(value, index, gaps);
+						const drop = value.length - max;
+						if (drop > 0) {
+							for (let i = 0; i < drop; i++) {
+								const ek = value[i][key];
+								if (index.map.get(ek) === index.ranks[i]) index.map.delete(ek);
+							}
+							value.splice(0, drop);
+							index.dropFront(drop);
+						}
+					}
+				} else {
+					index.set(k, value.length - 1);
+					if (max && value.length - (gaps?.count || 0) > max) {
+						if (gaps?.count) _compactCrud(value, index, gaps);
+						const removed = value.splice(0, value.length - max);
+						for (const item of removed) index.delete(item[key]);
+						_rebuildIndexFn(value, index);
+					}
+				}
+			}
+		} else if (event === 'updated') {
+			if (idx !== undefined) value[idx] = data;
+		} else if (event === 'deleted') {
+			if (idx !== undefined) {
+				if (index instanceof CrudIndex) {
+					if (idx === value.length - 1) {
+						value.pop();
+						index.removeAt(idx, k);
+					} else if (gaps) {
+						// A keyed row is never null. Release it now and keep
+						// every other index valid until the frame is published.
+						index.map.delete(k);
+						value[idx] = null;
+						if (!gaps.count || idx < gaps.first) gaps.first = idx;
+						if (++gaps.count === _FRAME_PUBLISH_MAX) _compactCrud(value, index, gaps);
+					} else {
+						value.splice(idx, 1);
+						index.removeAt(idx, k);
+					}
+				} else {
+					index.delete(k);
+					value.splice(idx, 1);
+					for (let i = idx; i < value.length; i++) index.set(value[i][key], i);
+				}
+			}
+		}
+		return true;
+	}
+
 	/**
 	 * Pure functional core of `_applyMerge`. Mutates the supplied `value`,
 	 * `index` in place; closure constants
@@ -1493,7 +1901,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * unoverlaid server-side state held alongside the displayed value).
 	 *
 	 * @param {any} value
-	 * @param {Map<any, number>} index
+	 * @param {any} index
 	 * @param {{ event: string, data: any }} envelope
 	 * @param {boolean} [local] - the change is this client's own optimistic
 	 *   change replayed over a copy of the server state for display, not a
@@ -1529,61 +1937,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 
 		if (merge === 'crud') {
-			if (data == null || data[key] === undefined) {
-				_warnMissingKey();
-				return { value, replaced: false, modified: false };
-			}
-			if (!Array.isArray(value)) { value = []; index.clear(); }
-
-			// With a rowVersion, a write that is not newer than the held row
-			// is dropped: replicas can deliver two writes to one row in either
-			// order, and the arrival order is not the order they happened in.
-			// The client's own optimistic changes apply as given.
-			if (rowVersion && !local) {
-				const held = index.get(data[key]);
-				if (held !== undefined && isStaleRow(rowVersion, data, value[held], event === 'deleted')) {
-					return { value, replaced: false, modified: false };
-				}
-			}
-
-			if (event === 'created') {
-				const idx = index.get(data[key]);
-				if (idx !== undefined) {
-					value[idx] = data;
-				} else if (prepend) {
-					value.unshift(data);
-					for (const [k, i] of index) index.set(k, i + 1);
-					index.set(data[key], 0);
-					if (max && value.length > max) {
-						const removed = value.splice(max);
-						for (const item of removed) index.delete(item[key]);
-					}
-				} else {
-					index.set(data[key], value.length);
-					value.push(data);
-					if (max && value.length > max) {
-						const removed = value.splice(0, value.length - max);
-						for (const item of removed) index.delete(item[key]);
-						_rebuildIndexFn(value, index);
-					}
-				}
-			} else if (event === 'updated') {
-				const idx = index.get(data[key]);
-				if (idx !== undefined) value[idx] = data;
-			} else if (event === 'deleted') {
-				const idx = index.get(data[key]);
-				if (idx !== undefined) {
-					index.delete(data[key]);
-					const last = value.length - 1;
-					if (idx < last) {
-						const swapped = value[last];
-						value[idx] = swapped;
-						index.set(swapped[key], idx);
-					}
-					value.length = last;
-				}
-			}
-			return { value, replaced: false, modified: true };
+			const rows = Array.isArray(value) ? value : [];
+			if (rows !== value) index.clear();
+			const modified = _writeCrudRow(rows, index, event, data, local, null);
+			return { value: modified ? rows : value, replaced: false, modified };
 		} else if (merge === 'latest') {
 			if (!Array.isArray(value)) value = [];
 			value.push(data);
@@ -1736,9 +2093,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (manual.cancelled || manual.snapshot !== _manualSnapshot) return null;
 			if (!rollback) {
 				const queued = _optimisticQueue.length > 0;
+				const baseVal = queued ? _serverValue : currentValue;
 				const created = createManualRollbacks(
-					queued ? _serverValue : currentValue,
-					queued ? _serverIndex : _index,
+					baseVal,
+					_asDenseMap(baseVal, queued ? _serverIndex : _index),
 					keyField, merge === 'crud' && prepend, merge, max,
 					{
 						rowVersion,
@@ -1869,13 +2227,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (corrected) {
 				if (_optimisticQueue.length > 0) {
 					_serverValue = corrected.value;
-					_serverIndex = corrected.index;
+					_serverIndex = _adoptModelIndex(corrected.value, corrected.index);
 					_absorbCheck(envelope);
 					return false;
 				}
 				if (frame) {
 					_frameValue = corrected.value;
 					_latestHead = 0;
+					_frameDeletes.count = 0;
 					_rebuildIndexFn(_frameValue, _index);
 				} else {
 					currentValue = corrected.value;
@@ -1890,7 +2249,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// are paired across mutate-push and _drainQueue. The index marks it:
 			// the value itself is null for a `set` stream that holds null.
 			assert(_serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerIndex: _serverIndex !== null });
-			const result = _applyMergeFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), envelope, !!manual);
+			const result = _applyMergeFn(_serverValue, _serverIndex, envelope, !!manual);
 			_serverValue = result.value;
 			// A crud row dropped as stale is not the write a pending change
 			// is waiting for, nor one that supersedes it.
@@ -1899,6 +2258,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			return false;
 		}
 		if (frame && Array.isArray(_frameValue)) {
+			if (merge === 'crud' && envelope.event !== 'refreshed') {
+				// Optimistic snapshots need dense arrays. Starting a local edit
+				// drains any earlier frame before taking a snapshot.
+				const gaps = _manualRollbacks ? null : _frameDeletes;
+				return _writeCrudRow(_frameValue, _index, envelope.event, sanitizeRowData(envelope.data), false, gaps) ? false : null;
+			}
 			if (merge === 'latest' && envelope.event !== 'refreshed' && max > 0) {
 				if (_frameValue.length + 1 <= max) {
 					_frameValue.push(envelope.data);
@@ -1920,6 +2285,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		const result = _applyMergeFn(frame ? _frameValue : currentValue, _index, envelope, !!manual);
 		if (frame) {
+			if (result.replaced) _frameDeletes.count = 0;
 			_latestHead = 0;
 			// A replacement supplied by a caller can itself be a published
 			// snapshot. Later keyed or append events in this batch mutate it.
@@ -2057,7 +2423,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _replayQueue(own = null) {
 		let value = Array.isArray(_serverValue) ? _serverValue.slice() : _serverValue;
-		const index = new Map(_serverIndex);
+		const index = _cloneIndex(_serverIndex);
 		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
 		for (const entry of _optimisticQueue) {
 			if (entry.serverConfirmed || entry.hidden) continue;
@@ -2089,8 +2455,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	function _recomputeDisplay(reporting = false) {
 		const replayed = _replayQueue();
 		currentValue = replayed.value;
-		_index.clear();
-		for (const [k, i] of replayed.index) _index.set(k, i);
+		_copyIndex(_index, replayed.index, currentValue);
 		_publish(reporting);
 	}
 
@@ -2135,10 +2500,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// path; callers must only invoke it with an empty queue.
 		assert(_optimisticQueue.length === 0, 'realtime/optimistic.queue.drain-precondition', { queueLen: _optimisticQueue.length });
 		currentValue = _serverValue;
-		_index.clear();
-		if (_serverIndex) {
-			for (const [k, i] of _serverIndex) _index.set(k, i);
-		}
+		if (_serverIndex) _copyIndex(_index, _serverIndex, currentValue);
+		else _index.clear();
 		_serverValue = null;
 		_serverIndex = null;
 		_publish(reporting);
@@ -2149,6 +2512,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {any} */ let _frameValue;
 	let _frameCount = 0;
 	let _latestHead = 0;
+	/** @type {DeletedRows} */
+	const _frameDeletes = { first: 0, count: 0 };
 	/** @type {{ event: string, data: any }[] | null} */ let _cursorFrames = null;
 	let _cursorNext = 0;
 	let _cursorDeadline = 0;
@@ -2232,11 +2597,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_foldCursorFrames();
 		const changed = _frameChanged;
 		if (changed && _optimisticQueue.length === 0) {
+			if (_frameDeletes.count && Array.isArray(_frameValue)) _compactCrud(_frameValue, _index, _frameDeletes);
 			currentValue = _latestHead === 0 ? _frameValue : _frameValue.slice(_latestHead).concat(_frameValue.slice(0, _latestHead));
 		}
 		_frameValue = undefined;
 		_frameCount = 0;
 		_latestHead = 0;
+		_frameDeletes.count = 0;
 		_frameChanged = false;
 		_drainQueued = false;
 		if (!changed) return;
@@ -2818,7 +3185,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					const changedLimit = response.max !== undefined &&
 						((merge === 'latest' && response.max > max) || (merge === 'cursor' && response.max !== max));
 					if (changedMerge || changedLimit) {
-						if (changedMerge) merge = response.merge;
+						if (changedMerge) { merge = response.merge; _syncIndexKind(true); }
 						max = response.max ?? (merge === 'latest' ? 50 : 0);
 						_loseBuffer();
 					}
@@ -2874,8 +3241,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 				// Install server-provided options BEFORE applying diffs/replay,
 				// so _applyMerge uses the correct merge strategy and key field.
+				const prevMerge = merge;
+				const prevKey = key;
 				if (response.merge) merge = response.merge;
 				if (response.key) key = response.key;
+				if (merge !== prevMerge || key !== prevKey) _syncIndexKind(true);
 				if (response.prepend !== undefined) prepend = response.prepend;
 				if (response.max !== undefined) max = response.max;
 				if (response.rowVersion) rowVersion = response.rowVersion;
@@ -3105,6 +3475,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_frameValue = undefined;
 		_frameCount = 0;
 		_latestHead = 0;
+		_frameDeletes.count = 0;
+		if (_frameChanged && _optimisticQueue.length === 0) _rebuildIndex();
 		_frameChanged = false;
 		_drainQueued = false;
 		fetching = false;
@@ -3606,7 +3978,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (!owner.active || !owner.hasLive) { owner.clear(); _manualRollbacks = null; }
 				if (_optimisticQueue.length > 0) {
 					_serverValue = model.value;
-					_serverIndex = model.index;
+					_serverIndex = _adoptModelIndex(model.value, model.index);
 					_recomputeDisplay();
 				} else {
 					currentValue = model.value;
@@ -3713,7 +4085,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				const isArrayMerge = merge === 'crud' || merge === 'presence' || merge === 'cursor' || merge === 'latest';
 				const baseline = currentValue === undefined && isArrayMerge ? [] : currentValue;
 				_serverValue = Array.isArray(baseline) ? baseline.slice() : baseline;
-				_serverIndex = new Map(_index);
+				_serverIndex = _cloneIndex(_index);
 			}
 			const entry = { change: optimisticChange, optimisticKey, touched: /** @type {Set<any> | null | undefined} */ (undefined), serverConfirmed: false, superseded: false, hidden: false };
 			_optimisticQueue.push(entry);
@@ -3743,8 +4115,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				throw err;
 			}
 			currentValue = replayed.value;
-			_index.clear();
-			for (const [k, i] of replayed.index) _index.set(k, i);
+			_copyIndex(_index, replayed.index, currentValue);
 			// The call is out: from here the operation decides how mutate settles.
 			_publish(true);
 
@@ -3778,7 +4149,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							const model = _trackManualMerge(entry.change, null, false, true);
 							if (model) {
 								_serverValue = model.value;
-								_serverIndex = model.index;
+								_serverIndex = _adoptModelIndex(model.value, model.index);
 							}
 						} else {
 							const base = manual.base;
@@ -3793,7 +4164,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							}
 							const model = replaced ? { value: base.value, index: new Map(base.index) } : manual.display();
 							_serverValue = model.value;
-							_serverIndex = model.index;
+							_serverIndex = _adoptModelIndex(model.value, model.index);
 							if (replaced || !manual.active || !manual.hasLive) _replaceManualSnapshot();
 						}
 					} catch (err) {
@@ -3915,7 +4286,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						if (_optimisticQueue.length > 0) {
 							if (model) {
 								_serverValue = model.value;
-								_serverIndex = model.index;
+								_serverIndex = _adoptModelIndex(model.value, model.index);
 							} else if (Array.isArray(response.data) && Array.isArray(_serverValue)) {
 								_serverValue = _appendPage(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), page);
 							} else if (response.data !== undefined) {

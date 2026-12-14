@@ -2376,34 +2376,13 @@ describe('__stream() mutate queue-replay property tests (fast-check)', () => {
 		return final;
 	}
 
-	/**
-	 * Compare two crud arrays as multisets keyed by id (order does not
-	 * matter for crud merge - entries can be reordered by swap-on-delete).
-	 */
-	function sameAsMultiset(a, b) {
-		if (!Array.isArray(a) || !Array.isArray(b)) return a === b;
-		if (a.length !== b.length) return false;
-		const aMap = new Map(a.map((x) => [x.id, x]));
-		for (const x of b) {
-			const m = aMap.get(x.id);
-			if (!m || m.name !== x.name) return false;
-		}
-		return true;
-	}
-
 	it('property: final state matches brute-force reference for random sequences', async () => {
 		await fc.assert(
 			fc.asyncProperty(opSeqArb(), async (ops) => {
 				const initial = [{ id: 100, name: 'Z' }];
 				const expected = reference(initial, ops);
 				const actual = await runOnRealStream(initial, ops);
-				if (!sameAsMultiset(actual, expected)) {
-					throw new Error(
-						'reference mismatch\nactual:   ' + JSON.stringify(actual) +
-						'\nexpected: ' + JSON.stringify(expected) +
-						'\nops:      ' + JSON.stringify(ops)
-					);
-				}
+				expect(actual).toEqual(expected);
 				return true;
 			}),
 			{ numRuns: 100 }
@@ -2421,13 +2400,7 @@ describe('__stream() mutate queue-replay property tests (fast-check)', () => {
 				const serverOnly = ops.filter((op) => op.type === 'server');
 				const expected = reference(initial, serverOnly);
 				const actual = await runOnRealStream(initial, ops);
-				if (!sameAsMultiset(actual, expected)) {
-					throw new Error(
-						'reference mismatch\nactual:   ' + JSON.stringify(actual) +
-						'\nexpected: ' + JSON.stringify(expected) +
-						'\nops:      ' + JSON.stringify(ops)
-					);
-				}
+				expect(actual).toEqual(expected);
 				return true;
 			}),
 			{ numRuns: 60 }
@@ -2453,13 +2426,7 @@ describe('__stream() mutate queue-replay property tests (fast-check)', () => {
 				];
 				const a = await runOnRealStream(initial, opsAbsorb);
 				const b = await runOnRealStream(initial, opsServerOnly);
-				if (!sameAsMultiset(a, b)) {
-					throw new Error(
-						'absorb did not match server-only\nabsorb:     ' + JSON.stringify(a) +
-						'\nserverOnly: ' + JSON.stringify(b) +
-						'\nscenario:   ' + JSON.stringify(scenario)
-					);
-				}
+				expect(a).toEqual(b);
 				return true;
 			}),
 			{ numRuns: 25 }
@@ -2484,13 +2451,7 @@ describe('__stream() mutate queue-replay property tests (fast-check)', () => {
 				const ops = [...input.body, { type: 'server', envelope: input.tailEvent }];
 				const expected = reference(initial, ops);
 				const actual = await runOnRealStream(initial, ops);
-				if (!sameAsMultiset(actual, expected)) {
-					throw new Error(
-						'reference mismatch\nactual:   ' + JSON.stringify(actual) +
-						'\nexpected: ' + JSON.stringify(expected) +
-						'\nops:      ' + JSON.stringify(ops)
-					);
-				}
+				expect(actual).toEqual(expected);
 				return true;
 			}),
 			{ numRuns: 60 }
@@ -5280,15 +5241,14 @@ describe('__stream() pagination', () => {
 		expect(ids(ctx.last())).toEqual([2]);
 
 		// The page still carries row 1 - it was queried before the delete.
-		// (crud delete is an O(1) swap-remove, so compare membership, not order.)
 		await loadPage(ctx.store, [{ id: 1, name: 'A' }, { id: 3, name: 'C' }]);
-		expect(new Set(ids(ctx.last()))).toEqual(new Set([2, 3]));
+		expect(ids(ctx.last())).toEqual([2, 3]);
 
 		resolveOp({ ok: true });
 		await opPromise;
 
 		// The delete succeeded, so row 1 must stay gone after the drain
-		expect(new Set(ids(ctx.last()))).toEqual(new Set([2, 3]));
+		expect(ids(ctx.last())).toEqual([2, 3]);
 		expect(ids(ctx.last())).not.toContain(1);
 
 		ctx.unsub();
@@ -7856,87 +7816,133 @@ describe('__rpc().with({ idempotencyKey })', () => {
 	});
 });
 
-// - CRUD delete swap-remove --------------------------------------------------
+// - CRUD deletion ------------------------------------------------------------
 
-describe('__stream() CRUD delete swap-remove', () => {
-	it('delete from middle removes item without affecting others', async () => {
-		const store = __stream('swap/items', { merge: 'crud', key: 'id' });
-		const values = [];
-		const unsub = store.subscribe((v) => values.push(v));
-
+describe('__stream() CRUD deletion', () => {
+	async function open(ids, options = {}) {
+		const store = __stream('todos/items', { merge: 'crud', key: 'id', ...options });
+		let rows;
+		const unsub = store.subscribe(value => { rows = value; });
 		await flush();
 		const sent = sendQueuedFn.mock.calls[0][0];
 		simulateRpcResponse(sent.id, {
 			ok: true,
-			data: [{ id: 1, n: 'A' }, { id: 2, n: 'B' }, { id: 3, n: 'C' }, { id: 4, n: 'D' }],
-			topic: 'swap-items',
+			data: ids.map(id => ({ id })),
+			topic: 'todos-items',
 			merge: 'crud',
 			key: 'id'
 		});
+		const send = (event, data) => simulateTopicMessage('todos-items', { event, data });
+		return { store, send, rows: () => rows, ids: () => rows.map(row => row.id), unsub };
+	}
 
-		// Delete from the middle (id: 2)
-		simulateTopicMessage('swap-items', { event: 'deleted', data: { id: 2 } });
-
-		const last = values[values.length - 1];
-		expect(last).toHaveLength(3);
-		expect(last.map(i => i.id).sort()).toEqual([1, 3, 4]);
-
-		// Subsequent updates to remaining items should still work via the index
-		simulateTopicMessage('swap-items', { event: 'updated', data: { id: 3, n: 'C2' } });
-		const updated = values[values.length - 1];
-		const item3 = updated.find(i => i.id === 3);
-		expect(item3.n).toBe('C2');
-
+	it('keeps middle and tail rows in order and updates their shifted indices', async () => {
+		const { send, rows, ids, unsub } = await open([1, 2, 3, 4]);
+		send('deleted', { id: 2 });
+		expect(ids()).toEqual([1, 3, 4]);
+		send('updated', { id: 3, n: 'C2' });
+		send('updated', { id: 4, n: 'D2' });
+		expect(rows()).toEqual([{ id: 1 }, { id: 3, n: 'C2' }, { id: 4, n: 'D2' }]);
+		send('deleted', { id: 4 });
+		expect(ids()).toEqual([1, 3]);
 		unsub();
 	});
 
-	it('delete last item works (no swap needed)', async () => {
-		const store = __stream('swap/last', { merge: 'crud', key: 'id' });
-		const values = [];
-		const unsub = store.subscribe((v) => values.push(v));
-
-		await flush();
-		const sent = sendQueuedFn.mock.calls[0][0];
-		simulateRpcResponse(sent.id, {
-			ok: true,
-			data: [{ id: 1 }, { id: 2 }],
-			topic: 'swap-last',
-			merge: 'crud',
-			key: 'id'
-		});
-
-		simulateTopicMessage('swap-last', { event: 'deleted', data: { id: 2 } });
-
-		const last = values[values.length - 1];
-		expect(last).toEqual([{ id: 1 }]);
-
+	it('appends a recreated key after the surviving rows', async () => {
+		const { send, ids, unsub } = await open([1, 2, 3]);
+		send('deleted', { id: 1 });
+		send('created', { id: 1 });
+		expect(ids()).toEqual([2, 3, 1]);
 		unsub();
 	});
 
-	it('create after delete reuses freed slot correctly', async () => {
-		const store = __stream('swap/reuse', { merge: 'crud', key: 'id' });
-		const values = [];
-		const unsub = store.subscribe((v) => values.push(v));
+	it.each([
+		{ prepend: false, initial: [1, 2, 3, 4], expected: [3, 4, 5, 6] },
+		{ prepend: true, initial: [4, 3, 2, 1], expected: [6, 5, 3, 2] }
+	])('evicts the oldest remaining row at max with prepend=$prepend', async ({ prepend, initial, expected }) => {
+		const { send, ids, unsub } = await open(initial, { prepend, max: 4 });
+		send('deleted', { id: initial[0] });
+		send('created', { id: 5 });
+		send('created', { id: 6 });
+		expect(ids()).toEqual(expected);
+		unsub();
+	});
 
+	it('keeps the order when rolling back a different edit after a live delete', async () => {
+		const { store, send, ids, unsub } = await open([1, 2, 3, 4]);
+		const undo = store.optimistic('updated', { id: 3, n: 'local' });
+		const undoCreate = store.optimistic('created', { id: 5 });
+		send('deleted', { id: 1 });
+		undo();
+		expect(ids()).toEqual([2, 3, 4, 5]);
+		undoCreate();
+		expect(ids()).toEqual([2, 3, 4]);
+		unsub();
+	});
+
+	it('keeps surviving duplicate-key row indexed after max eviction', async () => {
+		const store = __stream('todos/dup-cap', { merge: 'crud', key: 'id', max: 3 });
+		let rows;
+		const unsub = store.subscribe(v => { rows = v; });
 		await flush();
 		const sent = sendQueuedFn.mock.calls[0][0];
 		simulateRpcResponse(sent.id, {
 			ok: true,
-			data: [{ id: 1 }, { id: 2 }, { id: 3 }],
-			topic: 'swap-reuse',
+			data: [{ id: 'a', v: 1 }, { id: 'a', v: 2 }, { id: 'b', v: 1 }],
+			topic: 'todos-dup-cap',
 			merge: 'crud',
-			key: 'id'
+			key: 'id',
+			max: 3
 		});
-
-		// Delete id: 1 (first), then create id: 5
-		simulateTopicMessage('swap-reuse', { event: 'deleted', data: { id: 1 } });
-		simulateTopicMessage('swap-reuse', { event: 'created', data: { id: 5 } });
-
-		const last = values[values.length - 1];
-		expect(last).toHaveLength(3);
-		expect(last.map(i => i.id).sort()).toEqual([2, 3, 5]);
-
+		// Evicting the earlier duplicate { id: 'a', v: 1 } must NOT drop 'a' from the index.
+		simulateTopicMessage('todos-dup-cap', { event: 'created', data: { id: 'c', v: 1 } });
+		expect(rows).toEqual([{ id: 'a', v: 2 }, { id: 'b', v: 1 }, { id: 'c', v: 1 }]);
+		simulateTopicMessage('todos-dup-cap', { event: 'updated', data: { id: 'a', v: 99 } });
+		expect(rows).toEqual([{ id: 'a', v: 99 }, { id: 'b', v: 1 }, { id: 'c', v: 1 }]);
+		simulateTopicMessage('todos-dup-cap', { event: 'deleted', data: { id: 'a' } });
+		expect(rows).toEqual([{ id: 'b', v: 1 }, { id: 'c', v: 1 }]);
 		unsub();
+	});
+
+	it('rebuilds index cleanly when server overrides merge and key on an unchanged answer or during mutate()', async () => {
+		// Case 1: hydrate with default merge/key, then server answers unchanged with crud + key:'uid'.
+		const s1 = __stream('todos/override-key', { merge: 'set' });
+		let rows1;
+		const unsub1 = s1.subscribe(v => { rows1 = v; });
+		s1.hydrate([{ id: 1, uid: 'u1' }, { id: 2, uid: 'u2' }]);
+		await flush();
+		const sent1 = sendQueuedFn.mock.calls[0][0];
+		simulateRpcResponse(sent1.id, {
+			ok: true,
+			topic: 'todos-override-key',
+			merge: 'crud',
+			key: 'uid',
+			max: 2,
+			unchanged: true
+		});
+		simulateTopicMessage('todos-override-key', { event: 'created', data: { id: 3, uid: 'u3' } });
+		expect(rows1).toEqual([{ id: 2, uid: 'u2' }, { id: 3, uid: 'u3' }]);
+		simulateTopicMessage('todos-override-key', { event: 'deleted', data: { uid: 'u2' } });
+		expect(rows1).toEqual([{ id: 3, uid: 'u3' }]);
+		unsub1();
+
+		// Case 2: re-entrant server response switches merge from crud to presence inside mutate()'s asyncOp.
+		const s2 = __stream('todos/override-mutate');
+		let rows2;
+		const unsub2 = s2.subscribe(v => { rows2 = v; });
+		await flush();
+		const sent2 = sendQueuedFn.mock.calls[1][0];
+		await s2.mutate(() => {
+			simulateRpcResponse(sent2.id, {
+				ok: true,
+				topic: 'todos-override-mutate',
+				merge: 'presence',
+				data: [{ key: 'alice', name: 'Alice' }]
+			});
+			return Promise.resolve();
+		}, { event: 'join', data: { key: 'bob', name: 'Bob' } });
+		expect(rows2.map(r => r.key)).toEqual(['alice', 'bob']);
+		unsub2();
 	});
 });
 
@@ -12269,7 +12275,115 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		});
 	});
 
-	it('publishes the accepted row from the pending frame after an earlier swap-delete moved its key', async () => {
+	it('does not re-read surviving row keys during a burst of CRUD deletes', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const topic = 'fq-delete-burst';
+			let reads = 0;
+			const data = Array.from({ length: 100 }, (_, id) => ({ id }));
+			data.push({ get id() { reads++; return 100; } });
+			const s = await open(mod.__stream, 'fq/delete-burst', { merge: 'crud', key: 'id' }, { topic, data });
+			try {
+				reads = 0;
+				for (let id = 0; id < 100; id++) simulateTopicMessage(topic, { event: 'deleted', data: { id } });
+				expect(s.last()).toHaveLength(101);
+				frames.run();
+				expect(reads).toBe(0);
+				expect(s.last()).toEqual([{ id: 100 }]);
+				simulateTopicMessage(topic, { event: 'updated', data: { id: 100, edited: true } });
+				frames.run();
+				expect(s.last()).toEqual([{ id: 100, edited: true }]);
+			} finally { s.unsub(); }
+		});
+	});
+
+	it.each([false, true])('preserves order and eviction through a burst of CRUD deletes (prepend %s)', async prepend => {
+		await withHeldFrames(async (mod, frames) => {
+			const topic = 'fq-delete';
+			const data = [1, 2, 3, 4, 5].map(n => ({ n, v: 1 }));
+			if (prepend) data.reverse();
+			const s = await open(mod.__stream, 'fq/delete', { merge: 'crud', key: 'n', max: 5, prepend, rowVersion: 'v' },
+				{ topic, key: 'n', data });
+			const send = (event, n, v) => simulateTopicMessage(topic, { event, data: { n, v } });
+			const ids = () => s.last().map(row => row.n);
+			try {
+				send('deleted', data[3].n, 1);
+				send('deleted', data[0].n, 1);
+				send('updated', 3, 5);
+				send('deleted', 3, 4); // stale
+				send('created', 6, 1);
+				send('created', 7, 1);
+				expect(ids()).toEqual(prepend ? [5, 4, 3, 2, 1] : [1, 2, 3, 4, 5]);
+				expect(frames.run()).toBe(1);
+				expect(ids()).toEqual(prepend ? [7, 6, 4, 3, 1] : [2, 3, 5, 6, 7]);
+				expect(s.last().find(row => row.n === 3).v).toBe(5);
+
+				send('deleted', 6, 1);
+				send('created', 6, 2);
+				send('created', 8, 1);
+				send('updated', 3, 6);
+				frames.run();
+				expect(ids()).toEqual(prepend ? [8, 6, 7, 4, 3] : [3, 5, 7, 6, 8]);
+				expect(s.last().find(row => row.n === 3).v).toBe(6);
+			} finally { s.unsub(); }
+		});
+	});
+
+	it('discards pending deletes at a refresh and drains newer deletes before an optimistic edit', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const topic = 'fq-deletes-refresh';
+			const s = await open(mod.__stream, 'fq/deletes-refresh', { merge: 'crud', key: 'id' },
+				{ topic, data: [{ id: 1 }, { id: 2 }] });
+			try {
+				simulateTopicMessage(topic, { event: 'deleted', data: { id: 1 } });
+				simulateTopicMessage(topic, { event: 'refreshed', data: [1, 2, 3, 4].map(id => ({ id })) });
+				simulateTopicMessage(topic, { event: 'deleted', data: { id: 2 } });
+				const undo = s.store.optimistic('updated', { id: 4, edited: true });
+				expect(s.last()).toEqual([{ id: 1 }, { id: 3 }, { id: 4, edited: true }]);
+				simulateTopicMessage(topic, { event: 'deleted', data: { id: 1 } });
+				undo();
+				expect(s.last()).toEqual([{ id: 3 }, { id: 4 }]);
+				expect(frames.pending).toBe(0);
+			} finally { s.unsub(); }
+		});
+	});
+
+	it('keeps a capped CRUD feed indexed across more than one frame of synchronous deletes', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const topic = 'fq-deletes-hidden';
+			const s = await open(mod.__stream, 'fq/deletes-hidden', { merge: 'crud', key: 'id', max: 4 },
+				{ topic, data: [0, 1, 2, 3].map(id => ({ id })) });
+			try {
+				for (let id = 0; id < 2050; id++) {
+					simulateTopicMessage(topic, { event: 'deleted', data: { id } });
+					simulateTopicMessage(topic, { event: 'created', data: { id: id + 4 } });
+				}
+				await flush();
+				expect(s.last()).toEqual([2050, 2051, 2052, 2053].map(id => ({ id })));
+				simulateTopicMessage(topic, { event: 'updated', data: { id: 2052, edited: true } });
+				frames.run();
+				expect(s.last()[2]).toEqual({ id: 2052, edited: true });
+			} finally { s.unsub(); }
+		});
+	});
+
+	it('compacts cleanly when deleting the tail row directly after a pending gap in the same frame', async () => {
+		await withHeldFrames(async (mod, frames) => {
+			const topic = 'fq-tail-after-gap';
+			const s = await open(mod.__stream, 'fq/tail-after-gap', { merge: 'crud', key: 'id' },
+				{ topic, data: [1, 2, 3].map(id => ({ id })) });
+			try {
+				simulateTopicMessage(topic, { event: 'deleted', data: { id: 2 } });
+				simulateTopicMessage(topic, { event: 'deleted', data: { id: 3 } });
+				frames.run();
+				expect(s.last()).toEqual([{ id: 1 }]);
+				simulateTopicMessage(topic, { event: 'updated', data: { id: 1, ok: true } });
+				frames.run();
+				expect(s.last()).toEqual([{ id: 1, ok: true }]);
+			} finally { s.unsub(); }
+		});
+	});
+
+	it('publishes the accepted row from the pending frame after a delete shifted its key', async () => {
 		await withHeldFrames(async (mod, frames) => {
 			const s = await open(mod.__stream, 'fq/manual-version', { merge: 'crud', key: 'id', rowVersion: 'v' },
 				{ topic: 'fq-manual-version', data: [{ id: 'x', v: 1 }, { id: 'a', v: 1 }] });
@@ -12798,7 +12912,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 	// and microtask drains at random points, must reach the value the client
 	// that applies every frame on arrival reaches, after every animation frame
 	// and at the end.
-	const keyOf = fc.constantFrom('a', 'b');
+	const keyOf = fc.constantFrom('a', 'b', 'c', 'd', 'e');
 	const token = fc.option(fc.record({ _p: fc.constantFrom('p', 'q'), _n: fc.integer({ min: 1, max: 6 }) }), { nil: undefined });
 	// Exercise binary and nested values alongside ordinary events.
 	const deep = fc.integer({ min: 0, max: 5 });

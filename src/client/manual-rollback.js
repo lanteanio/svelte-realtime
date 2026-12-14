@@ -127,7 +127,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 	}
 
 	/**
-	 * Swap-delete within the snapshot's order, just as a keyed stream does.
+	 * Only presence and cursor move the last row into the deleted slot.
 	 * @param {KeyedSnapshot} snapshot
 	 * @param {any} key
 	 */
@@ -135,6 +135,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		if (!snapshot.rows.delete(key)) return;
 		const rank = /** @type {number} */ (snapshot.order.get(key));
 		snapshot.order.delete(key);
+		if (merge === 'crud') return;
 		let lastKey;
 		let lastRank = rank;
 		for (const [other, at] of snapshot.order) {
@@ -335,12 +336,12 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			finalizers?.register(handle, entry, entry);
 			return entry;
 		},
-		/** Keep the accepted rows' positions through insertion, eviction and swap-delete. */
+		/** Keep the accepted rows' positions through insertion, eviction and deletion. */
 		row(event, key, formerLast, evicted, data, fields) {
 			arrivals++;
 			const isRemove = isRemoval(event);
 			if (isRemove) {
-				if (positions.has(key) && formerLast !== key && formerLast !== undefined && base.index.has(formerLast)) {
+				if (merge !== 'crud' && positions.has(key) && formerLast !== key && formerLast !== undefined && base.index.has(formerLast)) {
 					positions.set(formerLast, positions.get(key));
 				}
 				positions.delete(key);
