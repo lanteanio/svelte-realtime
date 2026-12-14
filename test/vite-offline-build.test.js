@@ -156,6 +156,17 @@ describe('offline configuration in source', () => {
 		expect(_sourceUsesOffline('src/docs.svx', '<script>' + imported + '</script>\n\n>     <style>\n\n{setup(options)}\n\n`</style>`')).toBe(true);
 		expect(_sourceUsesOffline('src/docs.svx', '<script>' + imported + '</script>\n\n>    ~~~html\n> <style>\n>    ~~~\n\n{setup(options)}\n\n`</style>`')).toBe(true);
 		expect(_sourceUsesOffline('src/docs.svx', '<script>' + imported + '</script>\n\n- a\n  - b\n    ~~~html\n  <style>\n    ~~~\n\n{setup(options)}\n\n`</style>`')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '<script>\n' + imported + '\nlet options = {};\n</script>\n\n    <script>/*\n\n<button onclick={() => setup(options)}>Go</button>\n\n`*/</script>`')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '<script>\n' + imported + '\nlet options = {};\n</script>\n\n- ```html\n  <script>/*\n  ```\n\n<button onclick={() => setup(options)}>Go</button>\n\n`*/</script>`')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '<script>\nlet { opts } = $props();\n</script>\n\n- ```html\n  <style>\n  ```\n\n{opts.offline.queue = true}\n\n`</style>`')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet options = {};\n</script>\n<style>\n@import "</a> <script>/*";\n</style>\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet options = {};\n</script>\n<textarea></div><script>/*</textarea>\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet a = 1, b = 2, options = {};\n</script>\n{`${a\n / b}` + "/}`}<script>/*"}\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet options = {};\n</script>\n{"10" / 2 + "/}<script>/*"}\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet options = {};\n</script>\n{("x".length // +\n / 2) + "/}<script>/*"}\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet a = 1, options = {};\n</script>\n{a /* /* */ / 2 + "/}<script>/*"}\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\n' + imported + '\nlet options = {};\n</script>\n{(() => { if ("(") /}}/; return "<script>/*"; })()}\n<button onclick={() => setup(options)}>Go</button>\n{"*/</script>"}')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nlet { opts } = $props();\n</script>\n{"10" / 2 + "/}<style>"}\n{opts.offline.queue = true}\n{"</style>"}')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script lang="ts" generics="T extends Array<string>">' + imported + " setup({ url: '/ws' });</script><img src=\"x.png\"><style>.offline { color: red; } .offline:hover { --offline: blue; }</style>")).toBe(false);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>export let x = 1;</script><style>.offline { color: red; }</style>')).toBe(false);
 	});
