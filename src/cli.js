@@ -15,18 +15,22 @@ const {
 	scaffoldPlatformError,
 	detectAgent,
 	parseArgs,
+	editManifest,
+	renderReadme,
 	renderScaffoldAuthWarningStatement,
 	renderViteConfig,
 	runScaffoldVerification,
 	checkoutDemoTemplate,
 	SCAFFOLD_ADAPTER_SPEC,
 	SCAFFOLD_REALTIME_SPEC,
+	SCAFFOLD_UWS_SPEC,
 	SCAFFOLD_SV_SPEC,
 	VALID_NAME_RE,
 	nativeInstallSpec,
 	windowsCommand,
 	withNativeResolution,
 	withNodeModulesLinker,
+	withNodePreview,
 	withoutAdapterAuto
 } = await import('./cli-utils.js');
 
@@ -52,16 +56,22 @@ const UPGRADE_HOOK_SCAFFOLD = `// SECURITY: this scaffolded upgrade() hook accep
 // touches a real session store, real users, or anything else worth
 // protecting, replace this hook with one of:
 //
-//   1. Cookie session - parse req.getHeader('cookie'), look up the
-//      session id in your store, return { id: session.userId } or
-//      false if missing/expired.
+//   1. Cookie session - look up cookies.session in your store, return
+//      { id: session.userId } or false if missing/expired.
 //
-//   2. Bearer token - parse req.getHeader('authorization'), validate
-//      the JWT or opaque token, return { id: claims.sub } or false.
+//   2. Bearer token - validate headers.authorization as a JWT or
+//      opaque token, return { id: claims.sub } or false.
 //
-//   3. Signed query token - parse the upgrade URL's query string,
-//      verify a server-issued HMAC, return { id: claims.userId } or
-//      false. Useful when the client cannot send custom headers.
+//   3. Signed query token - read the token from the query string in
+//      url ('/ws?token=...'), verify a server-issued HMAC, return
+//      { id: claims.userId } or false. Useful when the client cannot
+//      send custom headers.
+//
+// upgrade() receives one object with headers (lowercase names),
+// cookies (parsed), url, remoteAddress, requestId and traceContext:
+//
+//   import type { UpgradeContext } from 'svelte-adapter-uws';
+//   export async function upgrade({ cookies }: UpgradeContext) { ... }
 //
 // Returning false from upgrade() rejects the connection. The object
 // you return becomes ctx.user on every message and live() call.
@@ -179,30 +189,31 @@ if (template === 'demo') {
 		process.exit(1);
 	}
 	p.log.info('Demo template revision: ' + DEMO_COMMIT);
-	if (agent === 'yarn') {
-		const manifestPath = join(dest, 'package.json');
-		writeFileSync(manifestPath, JSON.stringify(withNativeResolution(JSON.parse(readFileSync(manifestPath, 'utf8'))), null, 2) + '\n');
-		useNodeModulesLinker(dest);
-	}
+	updateManifest(dest, (manifest) => {
+		// The demo reads optional settings from .env, as vite preview did.
+		const demo = withNodePreview(manifest, 'node --env-file-if-exists=.env build');
+		return agent === 'yarn' ? withNativeResolution(demo) : demo;
+	});
+	if (agent === 'pnpm') configurePnpm(dest, true);
+	if (agent === 'yarn') useNodeModulesLinker(dest);
 
-	p.log.step('Installing the audited dependency tuple');
-	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, DEMO_EXTENSIONS_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
-	run(agent, [add, nativeInstallSpec(agent)], dest);
+	if (agent !== 'pnpm') {
+		p.log.step('Installing the audited dependency tuple');
+		run(agent, [add, SCAFFOLD_ADAPTER_SPEC, DEMO_EXTENSIONS_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
+		run(agent, [add, nativeInstallSpec(agent)], dest);
+	}
 }
 
 if (template !== 'demo') {
 	p.log.step('Creating SvelteKit project');
 	run('npx', ['-y', SCAFFOLD_SV_SPEC, 'create', name, '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install']);
 	// The generated configuration below uses the native adapter exclusively.
-	const manifestPath = join(dest, 'package.json');
-	const manifest = withoutAdapterAuto(JSON.parse(readFileSync(manifestPath, 'utf8')));
-	writeFileSync(manifestPath, JSON.stringify(agent === 'yarn' ? withNativeResolution(manifest) : manifest, null, 2) + '\n');
+	updateManifest(dest, (manifest) => {
+		const app = withNodePreview(withoutAdapterAuto(manifest));
+		return agent === 'yarn' ? withNativeResolution(app) : app;
+	});
+	if (agent === 'pnpm') configurePnpm(dest, false);
 	if (agent === 'yarn') useNodeModulesLinker(dest);
-
-	p.log.step('Installing dependencies');
-	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
-	run(agent, [add, nativeInstallSpec(agent)], dest);
-	run(agent, [add, '-D', 'ws'], dest);
 
 	p.log.step('Configuring svelte-realtime');
 
@@ -210,6 +221,7 @@ if (template !== 'demo') {
 	// configuration is passed directly to sveltekit() in vite.config.ts.
 	rmSync(join(dest, 'svelte.config.js'), { force: true });
 	writeFileSync(join(dest, 'vite.config.ts'), renderViteConfig());
+	writeFileSync(join(dest, 'README.md'), renderReadme({ name, agent, template }));
 
 	writeFileSync(join(dest, 'src', 'hooks.ws.ts'), UPGRADE_HOOK_SCAFFOLD);
 
@@ -289,6 +301,18 @@ export const counter = live.stream('count', () => {
 	}
 }
 
+// The template is complete before install runs its prepare hook. A failed
+// pnpm install can be retried in place with all dependency pins intact.
+if (agent === 'pnpm') {
+	p.log.step('Installing dependencies');
+	run(agent, ['install'], dest);
+} else if (template !== 'demo') {
+	p.log.step('Installing dependencies');
+	run(agent, [add, SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC], dest);
+	run(agent, [add, nativeInstallSpec(agent)], dest);
+	run(agent, [add, '-D', 'ws'], dest);
+}
+
 runScaffoldVerification({
 	agent,
 	dest,
@@ -302,8 +326,68 @@ p.outro(`Verified. cd ${name} && ${agent} run dev`);
 // ---------------------------------------------------------------------------
 
 /**
- * Point yarn at the node-modules linker before the first install, keeping any
- * .yarnrc.yml the project already has.
+ * Allow the adapter's native check and install the pinned archive directly.
+ * The override removes only its transitive copy, so other packages still
+ * follow pnpm's default policy for build scripts and external URLs.
+ * pnpm 11 and later read these settings from pnpm-workspace.yaml. Every
+ * pnpm 10 release reads them from package.json, and the first ones reject a
+ * workspace file that lists no packages. pnpm 8 and 9 reject it too, but
+ * they need no settings.
+ * @param {string} dest
+ * @param {boolean} demo
+ */
+function configurePnpm(dest, demo) {
+	const workspace = join(dest, 'pnpm-workspace.yaml');
+	const version = Number(process.env.npm_config_user_agent?.match(/pnpm\/(\d+)/)?.[1]);
+	if (!(version < 11)) {
+		const settings = 'allowBuilds:\n  svelte-adapter-uws: true\noverrides:\n  "svelte-adapter-uws>uWebSockets.js": "-"\n';
+		if (existsSync(workspace)) {
+			p.cancel('The template already has pnpm-workspace.yaml. Keep its settings and merge these before installing:\n' + settings);
+			process.exit(1);
+		}
+		writeFileSync(workspace, settings, { flag: 'wx' });
+	}
+	updateManifest(dest, (pkg) => {
+		if (version === 10) {
+			const built = Array.isArray(pkg.pnpm?.onlyBuiltDependencies) ? pkg.pnpm.onlyBuiltDependencies : [];
+			pkg.pnpm = {
+				...pkg.pnpm,
+				onlyBuiltDependencies: built.includes('svelte-adapter-uws') ? built : [...built, 'svelte-adapter-uws'],
+				overrides: { ...pkg.pnpm?.overrides, 'svelte-adapter-uws>uWebSockets.js': '-' }
+			};
+		}
+		pkg.dependencies ??= {};
+		for (const spec of [SCAFFOLD_ADAPTER_SPEC, SCAFFOLD_REALTIME_SPEC, ...(demo ? [DEMO_EXTENSIONS_SPEC] : [])]) {
+			const at = spec.lastIndexOf('@');
+			if (at <= 0) throw new Error('Invalid pinned package spec: ' + spec);
+			const name = spec.slice(0, at);
+			const pin = spec.slice(at + 1);
+			pkg.dependencies[name] = pin;
+			delete pkg.devDependencies?.[name];
+		}
+		pkg.dependencies['uWebSockets.js'] = SCAFFOLD_UWS_SPEC;
+		delete pkg.devDependencies?.['uWebSockets.js'];
+		if (!demo) (pkg.devDependencies ??= {}).ws = '^8.0.0';
+		return pkg;
+	});
+}
+
+/**
+ * Change the project's package.json before its first install.
+ * @param {string} dest
+ * @param {(manifest: Record<string, any>) => Record<string, any>} edit
+ */
+function updateManifest(dest, edit) {
+	const path = join(dest, 'package.json');
+	writeFileSync(path, editManifest(readFileSync(path, 'utf8'), edit));
+}
+
+/**
+ * Point yarn at the node-modules linker and mark the scaffolded folder as its
+ * own standalone Yarn project (empty yarn.lock when absent) before the first
+ * install, keeping any .yarnrc.yml or yarn.lock the project already has.
+ * Without an empty yarn.lock, Yarn 4 refuses `yarn add` whenever any ancestor
+ * directory contains a package.json or yarn.lock.
  * @param {string} dest
  */
 function useNodeModulesLinker(dest) {
@@ -311,6 +395,8 @@ function useNodeModulesLinker(dest) {
 	const { content, linker } = withNodeModulesLinker(existsSync(path) ? readFileSync(path, 'utf8') : null);
 	if (content !== null) writeFileSync(path, content);
 	if (linker !== null) p.log.warn(`.yarnrc.yml sets nodeLinker: ${linker}; svelte-adapter-uws needs nodeLinker: node-modules.`);
+	const lockfile = join(dest, 'yarn.lock');
+	if (!existsSync(lockfile)) writeFileSync(lockfile, '');
 }
 
 /**

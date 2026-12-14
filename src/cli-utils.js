@@ -120,6 +120,27 @@ export function withoutAdapterAuto(manifest) {
 	return next;
 }
 
+/**
+ * vite preview serves the pages but answers the WebSocket with 404. Run the
+ * adapter's own server instead, so the script SvelteKit names after a build
+ * starts a working app.
+ * @param {Record<string, any>} manifest
+ * @param {string} [command]
+ */
+export function withNodePreview(manifest, command = 'node build') {
+	return { ...manifest, scripts: { ...manifest.scripts, preview: command } };
+}
+
+/**
+ * Apply an edit to package.json text and keep the indentation it uses.
+ * @param {string} source
+ * @param {(manifest: Record<string, any>) => Record<string, any>} edit
+ */
+export function editManifest(source, edit) {
+	const indent = source.match(/^[ \t]+/m)?.[0] ?? '  ';
+	return JSON.stringify(edit(JSON.parse(source)), null, indent) + '\n';
+}
+
 export function formatScaffoldAuthWarning() {
 	const warning = SCAFFOLD_AUTH_WARNING;
 	return '[' + warning.code + '] ' + warning.title + ': ' + warning.body;
@@ -310,6 +331,42 @@ export default defineConfig({
 \t\trealtime()
 \t]
 });
+`;
+}
+
+/**
+ * The README of a minimal or example project. It replaces the sv starter text,
+ * which describes vite preview and choosing an adapter.
+ * @param {{ name: string, agent: string, template: string }} input
+ */
+export function renderReadme({ name, agent, template }) {
+	const example = template === 'example';
+	return `# ${name}
+
+A SvelteKit app with realtime server functions. Read the [svelte-realtime docs](https://svelte-realtime.dev).
+
+## Develop
+
+\`\`\`sh
+${agent} run dev
+\`\`\`
+
+${example ? 'Open the URL Vite prints in two tabs. Click the counter in one and watch both update.' : 'Open the URL Vite prints.'}
+
+## Run the production build
+
+\`\`\`sh
+${agent} run build
+node build
+\`\`\`
+
+Open http://localhost:3000. Set the \`PORT\` environment variable to use another port.
+\`${agent} run preview\` also starts \`node build\`. \`vite preview\` cannot serve WebSockets.
+
+## Where to edit
+
+- \`src/live/\` holds the server functions. ${example ? 'The page imports `src/live/counter.ts` as `$live/counter`.' : 'Create a file such as `src/live/todos.ts` and import it in a component as `$live/todos`.'}
+- \`src/hooks.ws.ts\` decides who may connect. Replace its \`upgrade()\` function before you deploy.
 `;
 }
 

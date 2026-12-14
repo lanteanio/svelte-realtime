@@ -199,7 +199,8 @@ async function browserSmoke(template, app, mode, appEnv) {
 	const port = await freePort();
 	const url = 'http://127.0.0.1:' + port;
 	const pageUrl = new URL(demo ? '/demos/counter-resume' : '/', url).href;
-	const args = dev ? [npm, ...devCommand, '--', '--host', '127.0.0.1', '--port', String(port), '--strictPort'] : [join(app, 'build/index.js')];
+	// SvelteKit names the preview script after a build, so it must serve WebSockets.
+	const args = dev ? [npm, ...devCommand, '--', '--host', '127.0.0.1', '--port', String(port), '--strictPort'] : [npm, 'run', 'preview'];
 	const child = start(args, app, {
 		...appEnv, PORT: String(port), HOST: '127.0.0.1', ORIGIN: url,
 		NODE_ENV: dev ? 'development' : 'production'

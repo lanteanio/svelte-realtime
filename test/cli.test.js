@@ -203,7 +203,6 @@ describe('newcomer scaffold contract', () => {
 		});
 		expect(generated.devDependencies['@sveltejs/adapter-auto']).toBe('^7.0.0');
 		expect(withoutAdapterAuto({ name: 'bare' })).toEqual({ name: 'bare' });
-		expect(_cliSrc).toContain('withoutAdapterAuto(JSON.parse(readFileSync(manifestPath');
 	});
 
 	it('executes preflight and build in order through the injected real runner contract', () => {
