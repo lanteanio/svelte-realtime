@@ -228,6 +228,10 @@ describe('offline configuration in source', () => {
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nimport { configure } from \'svelte-realtime\\x2fclient\';\nconfigure(options);\n</script>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>\nimport { configure } from \'svelte-realtime\\u002fclient\';\nconfigure(options);\n</script>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<button onclick={() => import(\'svelte-realtime\\/client\').then(m => m.configure(options))}>Go</button>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '```html\n<script>\n/*\n```\n\n<script>\nimport { configure } from \'svelte-realtime\\/client\';\nconfigure(options);\n// */\n</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/a.js', "import { configure } from 'svelte-realtime\\\r/client';\nconfigure(options);")).toBe(true);
+		expect(_sourceUsesOffline('src/a.js', "import { configure } from 'svelte-realtime\\\u2028/client';\nconfigure(options);")).toBe(true);
+		expect(_sourceUsesOffline('src/a.js', "const rt = require('svelte-realtime\\57client'); rt.configure(options);")).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script lang="ts" generics="T extends Array<string>">' + imported + " setup({ url: '/ws' });</script><img src=\"x.png\"><style>.offline { color: red; } .offline:hover { --offline: blue; }</style>")).toBe(false);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>export let x = 1;</script><style>.offline { color: red; }</style>')).toBe(false);
 	});

@@ -66,14 +66,15 @@ function _knownOptions(node) {
  */
 function _decodeClientEscapes(text) {
 	if (!text || !text.includes('\\')) return text ?? '';
-	return text.replace(/\\(?:\r?\n|x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]+)\}|(.))/g,
-		(_, hex2, hex4, hexBrace, ch) => {
+	return text.replace(/\\(?:\r\n|[\r\n\u2028\u2029]|x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]+)\}|([0-3][0-7]{0,2}|[4-7][0-7]?)|(.))/g,
+		(_, hex2, hex4, hexBrace, oct, ch) => {
 			if (hex2) return String.fromCharCode(parseInt(hex2, 16));
 			if (hex4) return String.fromCharCode(parseInt(hex4, 16));
 			if (hexBrace) {
 				const cp = parseInt(hexBrace, 16);
 				return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
 			}
+			if (oct) return String.fromCharCode(parseInt(oct, 8));
 			return ch ?? '';
 		});
 }
@@ -166,7 +167,7 @@ function _uncertainConfigure(code, file, markup, fullSource) {
 		// Fail safe if any client specifier or imported configure binding exists
 		// outside verified AST nodes (e.g. Unicode escapes, comments, or unextracted blocks).
 		if ((imports.size || namespaces.size) && /\\u/i.test(fullSource)) return true;
-		const rawClientCount = fullSource.match(/(['"`])svelte-realtime\/client\1/g)?.length ?? 0;
+		const rawClientCount = _decodeClientEscapes(fullSource).match(/(['"`])svelte-realtime\/client\1/g)?.length ?? 0;
 		if (rawClientCount > parsedClientDecls) return true;
 		for (const name of [...imports, ...namespaces]) {
 			const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
