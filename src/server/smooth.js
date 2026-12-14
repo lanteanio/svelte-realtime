@@ -1050,7 +1050,16 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 			// demand-armed idle never leaves a gap in the ring a rewind could span.
 			lagCompLastActive: 0
 		};
-		rec.onTimer = () => _runSmoothTicks(rec);
+		// Application callbacks are contained inside the tick. What still gets here
+		// is the platform refusing the tick's output, a state with no JSON form
+		// for one: report it and keep the topic ticking.
+		rec.onTimer = () => {
+			try { _runSmoothTicks(rec); }
+			catch (err) {
+				_smoothReportFailure(rec, err, false, 'publish');
+				if (_smoothTopics.get(rec.name) === rec && rec.authority.size > 0) _armSmoothTick(rec);
+			}
+		};
 		// hitTest reads candidates / radius / interp-delay through one accessor so
 		// the shot handlers never branch on the interest mode (per-client vs cells).
 		if (cfg.hitTest) rec.aoi = _smoothAoi(rec);
@@ -4631,7 +4640,7 @@ function _smoothValidCommands(batch) {
  * every failure. Otherwise report at most once a minute per declaration,
  * counting the failures in between. Never disclose a topic or entity key.
  * @param {any} rec @param {unknown} err @param {boolean} wrapped
- * @param {'command' | 'onMissing' | 'injection' | 'position' | 'observer' | 'pack' | null} phase
+ * @param {'command' | 'onMissing' | 'injection' | 'position' | 'observer' | 'pack' | 'publish' | null} phase
  */
 function _smoothReportFailure(rec, err, wrapped, phase) {
 	const handler = _serverState.serverErrorHandler;

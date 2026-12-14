@@ -43,7 +43,7 @@ export function installReactive(seams) {
  * Compute the public-facing state for one window. For lifetime/tumbling
  * windows this is just `_computeAggregateState(winState.state, reducers)`.
  * For sliding windows the per-bucket state is collapsed via each reducer's
- * `combine` first, then `compute` runs against the combined result.
+ * `combine` first (oldest bucket first), then `compute` runs against the combined result.
  *
  * @param {any} winState
  * @param {Record<string, any>} reducers
@@ -53,9 +53,16 @@ export function installReactive(seams) {
 export function _computeWindowState(winState, reducers, entries = Object.entries(reducers)) {
 	if (winState.type === 'sliding') {
 		const merged = {};
+		const { buckets, bucketIndex } = winState;
 		for (const [field, r] of entries) {
 			if (r.combine) {
-				const slices = winState.buckets.map(b => b?.[field]);
+				// The buckets are a ring, and the one after the current bucket is the
+				// oldest. A combine where the order matters gets them oldest first.
+				const slices = new Array(buckets.length);
+				for (let i = 0, at = bucketIndex; i < slices.length; i++) {
+					if (++at >= slices.length) at = 0;
+					slices[i] = buckets[at]?.[field];
+				}
 				merged[field] = r.combine(...slices);
 			} else if (r.init) {
 				merged[field] = r.init();
@@ -699,6 +706,14 @@ function _throwCommitErrors(errors) {
 	if (errors.length > 1) throw new AggregateError(errors, 'batch onCommit callbacks failed');
 }
 
+/** @param {unknown} topic the source topic @param {unknown} error */
+function _reportWatcherFailure(topic, error) {
+	emitRuntimeFailure({
+		component: 'server.reactive', event: 'reactive.watcher.failed', severity: 'error',
+		message: 'A watcher of a published event failed after the event was sent.'
+	}, { topic, error });
+}
+
 function _wrapPlatformPublish(platform) {
 
 	const originalPublish = platform.publish.bind(platform);
@@ -952,7 +967,8 @@ function _wrapPlatformPublish(platform) {
 							winRef.timer = setTimer(() => {
 								winRef.timer = null;
 								if (generation !== entry._generation) return;
-								_publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed);
+								try { _publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed); }
+								catch (err) { _reportWatcherFailure(entry.source, err); }
 							}, winRef.debounce);
 						} else {
 							_publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed);
@@ -992,13 +1008,22 @@ function _wrapPlatformPublish(platform) {
 					entry.timer = setTimer(() => {
 						entry.timer = null;
 						if (generation !== entry._generation) return;
-						_publishAggregateOutput(platform, entry, entry.topic, 'set', computed);
+						try { _publishAggregateOutput(platform, entry, entry.topic, 'set', computed); }
+						catch (err) { _reportWatcherFailure(entry.source, err); }
 					}, entry.debounce);
 				} else {
 					_publishAggregateOutput(platform, entry, entry.topic, 'set', computed);
 				}
 			}
 		}
+	}
+
+	// The events of a batch are already out, so a watcher that throws must not
+	// look like a refused batch: the bus would withdraw its relay and the
+	// deferred lane would send every event again.
+	function fireWatchersContained(topic, event, data, resolve) {
+		try { fireWatchers(topic, event, data, resolve); }
+		catch (err) { _reportWatcherFailure(topic, err); }
 	}
 
 	// Inner publish used by the bus-wrap surrogate. Does the local
@@ -1035,11 +1060,11 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).deliverReceived = function derivedDeliverReceived(topic, event, data, opts) {
 			_noteTopicPublish(topic);
 			if (_enumGates.size !== 0 && _enumGateIntercept(platform, topic, event, data)) {
-				fireWatchers(topic, event, data);
+				fireWatchersContained(topic, event, data);
 				return true;
 			}
 			const result = originalDeliverReceived(topic, event, data, opts);
-			fireWatchers(topic, event, data);
+			fireWatchersContained(topic, event, data);
 			return result;
 		};
 	}
@@ -1071,7 +1096,7 @@ function _wrapPlatformPublish(platform) {
 		if (Array.isArray(batch) && _watchedTopics.size > 0) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
-				fireWatchers(item.topic, item.event, item.data, resolve);
+				fireWatchersContained(item.topic, item.event, item.data, resolve);
 			}
 		}
 		return result;

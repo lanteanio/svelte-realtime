@@ -119,6 +119,12 @@ export const CODE_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None.',
 		nextAction: 'Pass a string key and a positive number of milliseconds to `ctx.skip`.'
 	}),
+	INVALID_EVENT: Object.freeze({
+		cause: 'A publish receives an event name that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it.',
+		consequence: 'The publish throws an INVALID_EVENT LiveError and nothing is broadcast.',
+		automaticRecovery: 'None.',
+		nextAction: 'Pass a valid event name string. When the event name comes from external input, validate it before the publish or catch the error in the handler.'
+	}),
 	INVALID_REQUEST: Object.freeze({
 		cause: 'A request is malformed or uses an API the wrong way: a bad path, args that are not an array, an oversized batch, a reserved topic, a stream that is called instead of subscribed, args that cannot be encoded, or bad `live.forget`, `persistKey` or `idempotencyKey` arguments.',
 		consequence: 'The call is refused before the handler runs. The client receives RpcError INVALID_REQUEST, and server APIs throw a LiveError. Uploads with a bad header, an out-of-order chunk or an invalid server credit are aborted.',
@@ -126,10 +132,10 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Fix the call according to the message. Keep batches within the limit, pass JSON-encodable arrays as args, subscribe to streams, and avoid reserved topic prefixes. Do not resend the same request unchanged.'
 	}),
 	INVALID_TOPIC: Object.freeze({
-		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix.',
+		cause: 'A ctx publish helper or `tenant.publish()` receives a topic that starts with \'__\', which is reserved for the framework, or a connection without a tenant publishes to a topic with the tenant prefix. A publish also refuses a topic that is not a string or that holds a quote, a backslash, a control character or an unpaired surrogate, because no frame can carry it.',
 		consequence: 'The publish throws an INVALID_TOPIC LiveError and nothing is broadcast.',
 		automaticRecovery: 'None.',
-		nextAction: 'Rename the topic. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels.'
+		nextAction: 'Rename the topic. When part of the name comes from a client, check that part before the publish, or catch the error in the handler. For an intentional cross-tenant publish, use `ctx.tenant(id).publish(...)`. Use `platform.publish(...)` only for deliberate system channels.'
 	}),
 	INVALID_USER_ID: Object.freeze({
 		cause: '`ctx.signal(userId, ...)` received a value that is not a non-empty string of at most 256 characters, or that contains a control character, double quote or backslash.',
@@ -294,7 +300,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		nextAction: 'Send a smaller transaction. When larger edits are intentional, configure the applicable update or WebSocket payload limit.'
 	}),
 	VALIDATION: Object.freeze({
-		cause: 'Arguments fail a `live.validated` or stream-args schema, or a server API is misused: invalid `live.push` or `live.notify` targets or options, alarm, tenant, `ctx.publish` jitter, `ctx.compensate` or `live.breaker` configuration.',
+		cause: 'Arguments fail a `live.validated` or stream-args schema, or a server API is misused: invalid `live.push` or `live.notify` targets or options, alarm, tenant, `ctx.publish` jitter, publish data with no JSON form (a BigInt, a circular reference, a function or a symbol), `ctx.compensate` or `live.breaker` configuration.',
 		consequence: 'A VALIDATION LiveError is thrown. Inside a handler it reaches the client as an RpcError with the message and, for schema failures, `issues`. At registration it fails at load time.',
 		automaticRecovery: 'None.',
 		nextAction: 'For schema failures, fix the input using `issues`. For other messages, correct the server code or configuration the message names and redeploy.'
@@ -319,6 +325,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		consequence: 'This recovery poll stops before claiming any rows. Local timers still run.',
 		automaticRecovery: 'The next recovery poll queries the store again.',
 		nextAction: 'Check store availability and the implementation of `due(nowMs)`.'
+	}),
+	'alarm.lazy.failed': Object.freeze({
+		cause: 'Resolving lazy live modules threw during an alarm recovery poll.',
+		consequence: 'This recovery poll is skipped without crashing the process. Local timers continue.',
+		automaticRecovery: 'The next recovery poll retries after lazy modules load.',
+		nextAction: 'Inspect server logs for the module load error and fix the broken live module.'
 	}),
 	'alarm.leader.failed': Object.freeze({
 		cause: 'The `configureAlarm` leader callback threw.',
@@ -671,6 +683,18 @@ export const EVENT_GUIDANCE = Object.freeze({
 		consequence: 'Nothing runs for the frame and the client gets no answer, the same as for a refused fire-and-forget call. The event is emitted at most once a minute per reason per process; `refused` counts the frames refused for that reason since its previous event.',
 		automaticRecovery: 'None needed. The shipped client binds only command handlers with the declared room arguments and sends its JSON sync before its first binary command, so it never meets these refusals; later frames are judged one by one.',
 		nextAction: 'For `connection` or `options`, check that `open` and `message` come from the same realtime configuration. Pass the fixed `createMessage(options)` as its `message` option for binary commands, or keep the generated view on JSON. Reconnect after a development hook reload. For `platform`, check the configured platform transform.'
+	}),
+	'publish.deferred.failed': Object.freeze({
+		cause: 'A publish failed in a step that runs after its call has returned: the microtask that sends the events of `ctx.publish`, the timer of `ctx.publishThrottled` or `ctx.publishDebounced`, the end of a `ctx.batch(fn)` collector, or an `onCommit` hook. Names that no frame can carry are refused inside the call, so this usually means that the data has no JSON form (a BigInt, circular reference, function, symbol or throwing `toJSON`), that the platform or a bus refused the events, or that an `onCommit` hook threw.',
+		consequence: 'The `failed` events of that step were not sent, and the other events of the same step were. The `lane` attribute names the step: `microtask`, `throttle`, `debounce`, `batch` or `onCommit`. For `onCommit` the event was sent and only the hook failed.',
+		automaticRecovery: 'None. A failed event is not sent again.',
+		nextAction: 'Ensure published data has a JSON form, and check `toJSON` methods and commit hooks. When a bus refused the events, check its size and queue limits.'
+	}),
+	'reactive.watcher.failed': Object.freeze({
+		cause: 'A server-side watcher of a published event threw after the event was sent: usually a reducer of `live.aggregate` that cannot read the event data, or an aggregate output the platform cannot send.',
+		consequence: 'Subscribers received the event. The aggregate that failed, and watchers of the same event that run after it, missed it.',
+		automaticRecovery: 'The next event runs the watchers again.',
+		nextAction: 'Let reducers accept any data a handler can publish, and check that an aggregate privacy strategy has its `privacySecret`.'
 	}),
 	'stream.observer.failed': Object.freeze({
 		cause: 'An onSubscribe or onUnsubscribe observer threw or rejected.',

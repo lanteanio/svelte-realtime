@@ -49,6 +49,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Changed
 
+- Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
 - `svelte_realtime_assertion_violations_total` carries a `severity` label (`soft` or `fatal`), matching the adapter and extensions counters. Queries on the exact label set need the new `severity` label, while sums such as `sum by (category)` keep working.
 
@@ -94,6 +95,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- `live.aggregate()` sliding windows pass buckets to `combine` in oldest-to-newest order across ring wraps and restored window state.
+- `live.public(fn)` can wrap a plain handler directly without an inner `live()`, leaving the original function untouched, and `createTestEnv()` registers it the same way as the built app. The development warning for missing derived-stream activation points to `realtime().init` or `init({ platform })`.
 - Generated stores and views provide every client method during server rendering, so `enableHistory`, `attach`, `optimistic`, `loadMore` or `subscribeAt` in a component script no longer fails with HTTP 500.
 - A `prom-client` registry wired as documented no longer fails at startup on metrics without labels.
 - Reusing a handler across `live()`, `live.binary()`, `live.upload()`, `live.cron()`, `live.effect()` and `live.deprecate()` exports keeps each export's options separate. Two exports of one rate-limited or idempotent function no longer share a rate-limit budget or cached results; stored durable idempotency keys of single-export handlers stay unchanged, while the first export of a previously shared idempotent handler now writes under its own RPC path and misses stored results once after upgrading.

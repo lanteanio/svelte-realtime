@@ -1,6 +1,7 @@
 // @ts-check
 import { now as runtimeNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
+import { _assertPublishNames, _publishRefusal, _reportDeferredPublish } from './publish-guard.js';
 import { _IS_DEV } from './env.js';
 import { registry, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredStreamTopic, _silentTopicWatch, _declaredCoalesce, _declaredCoalescePattern, _topicTransform, _declaredTransform, _declaredTransformPatterns, _otherTransformOwners, _transformMatches } from './state.js';
 import { _stripAnyTenantTopic, _isSharedTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
@@ -37,8 +38,10 @@ export function _noteTopicPublish(topic) {
  * @returns {any}
  */
 export function _platformPublish(platform, topic, event, data, options) {
+	_assertPublishNames(topic, event);
 	_noteTopicPublish(topic);
-	return platform.publish(topic, event, data, options);
+	try { return platform.publish(topic, event, data, options); }
+	catch (err) { throw _publishRefusal(err, topic, event, data); }
 }
 
 /**
@@ -292,6 +295,7 @@ const _conflictingRedactor = {
  * @returns {{ redact: Function, onError: Function | null } | null}
  */
 export function _resolveRedactor(topic, ownedOutput = false) {
+	if (typeof topic !== 'string') return null;
 	let e = _topicRedact.get(topic) || _declaredRedact.get(topic);
 	if (e) return e;
 	const isShared = _isSharedTopic(topic);
@@ -403,6 +407,7 @@ export const _debounces = new Map();
  * @param {number} ms - Throttle interval in milliseconds
  */
 export function _throttlePublish(platform, topic, event, data, ms) {
+	_assertPublishNames(topic, event);
 	const entityKey = data && typeof data === 'object' && data.key !== undefined ? '\0' + data.key : '';
 	const key = topic + '\0' + event + entityKey;
 	// Uniform PII redaction: redact ONCE here (after the dedup key is taken from
@@ -428,10 +433,11 @@ export function _throttlePublish(platform, topic, event, data, ms) {
 		_throttles.set(key, {
 			timer: setTimer(() => {
 				const entry = _throttles.get(key);
-				if (entry && entry.lastData !== undefined) {
-					_platformPublish(platform, topic, event, entry.lastData, UNSEQUENCED);
-				}
 				_throttles.delete(key);
+				if (entry && entry.lastData !== undefined) {
+					try { _platformPublish(platform, topic, event, entry.lastData, UNSEQUENCED); }
+					catch (err) { _reportDeferredPublish('throttle', topic, err); }
+				}
 			}, ms),
 			lastData: undefined,
 			lastEvent: event,
@@ -455,6 +461,7 @@ export function _throttlePublish(platform, topic, event, data, ms) {
  * @param {number} ms - Debounce interval in milliseconds
  */
 export function _debouncePublish(platform, topic, event, data, ms) {
+	_assertPublishNames(topic, event);
 	const entityKey = data && typeof data === 'object' && data.key !== undefined ? '\0' + data.key : '';
 	const key = topic + '\0' + event + entityKey;
 	// Uniform PII redaction (see _throttlePublish): redact once, fail-closed.
@@ -474,7 +481,8 @@ export function _debouncePublish(platform, topic, event, data, ms) {
 
 	_debounces.set(key, setTimer(() => {
 		_debounces.delete(key);
-		_platformPublish(platform, topic, event, data, UNSEQUENCED);
+		try { _platformPublish(platform, topic, event, data, UNSEQUENCED); }
+		catch (err) { _reportDeferredPublish('debounce', topic, err); }
 	}, ms));
 }
 
@@ -552,9 +560,9 @@ export function _skipGate(key, ms) {
  * gates a handler - it doesn't, it's a 4-arg publish helper. The warning
  * points at `ctx.skip(key, ms)` as the actual gate primitive.
  *
- * Production silently continues (no throw) so existing buggy deployments
- * don't crash on adapter upgrade; the dev warning surfaces the issue at
- * code-change time, not at runtime.
+ * Non-string topic or event names are also refused by `_assertPublishNames`
+ * with `INVALID_TOPIC` or `INVALID_EVENT`; the dev warning surfaces bad
+ * argument shapes (such as a missing interval) at code-change time.
  *
  * @param {string} name - bare helper name (e.g. `'publishThrottled'`)
  * @param {ReadonlyArray<unknown>} args - the call's argument list

@@ -634,7 +634,7 @@ export const _roomRegister = function room(config) {
 			// Publish the roster leave only after the final cluster reference goes.
 			if (ctx.ws && (_isImmediatePresenceClose(ctx.ws) || _isRollingBack(ctx.ws, topic))) {
 				if (ref.timer) clearTimer(ref.timer);
-				_retirePresenceRef(refKey, ref, releaseIdentity);
+				_retirePresenceRef(refKey, ref, releaseIdentity).catch(() => {});
 				return;
 			}
 

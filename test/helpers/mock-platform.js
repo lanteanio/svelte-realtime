@@ -1,6 +1,7 @@
 import { definePlatformContract } from 'svelte-adapter-uws/platform-contract';
 import { REALTIME_PLATFORM_CONTRACT } from '../../src/server/platform-contract.js';
 import { _scopeSubscribe } from '../../src/server/subscribe-gate.js';
+import { _assertAdapterWireName } from '../../src/server/publish-guard.js';
 
 /**
  * Contract matching the minimal synchronous `mockPlatform()` helper.
@@ -51,6 +52,8 @@ export function mockPlatform() {
 		_wireSubscribeMode: null,
 		connections: 0,
 		publish(topic, event, data, options) {
+			_assertAdapterWireName(topic);
+			_assertAdapterWireName(event);
 			p.published.push({ topic, event, data, options });
 			return true;
 		},
@@ -182,6 +185,10 @@ export function mockContractPlatform(overrides) {
 		now() { return Date.now(); },
 		processId: 'mock-process',
 		publishBatched(batch, options) {
+			for (const msg of batch) {
+				_assertAdapterWireName(msg.topic);
+				_assertAdapterWireName(msg.event);
+			}
 			for (const msg of batch) p.publish(msg.topic, msg.event, msg.data, msg.options ?? options);
 			return true;
 		},

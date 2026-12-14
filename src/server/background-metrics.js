@@ -159,7 +159,17 @@ let _flushPending = false;
 
 function _scheduleFlush() {
 	_flushPending = true;
-	microtask(_flushGauges);
+	microtask(_flushInBackground);
+}
+
+// A registry that throws may fail the call that installs it, never a step
+// that runs on its own.
+function _flushInBackground() {
+	try { _flushGauges(); } catch { /* the next change writes the gauges again */ }
+}
+
+function _sampleInBackground() {
+	try { _sample(); } catch { /* the next interval samples again */ }
 }
 
 function _flushGauges() {
@@ -221,7 +231,7 @@ export function _bgDeadLetterChanged() {
 }
 
 function _startSampler() {
-	_sampler = setIntervalTimer(_sample, _SAMPLE_MS);
+	_sampler = setIntervalTimer(_sampleInBackground, _SAMPLE_MS);
 	if (_sampler && _sampler.unref) _sampler.unref();
 	_sample();
 }

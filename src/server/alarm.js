@@ -322,7 +322,10 @@ function _setAlarmTimer(wireTopic, entry, delay, run) {
 	const timer = setTimer(() => {
 		if (_isShuttingDown() || _pending.get(wireTopic) !== entry || entry.timer !== timer) return;
 		entry.timer = null;
-		return run();
+		try {
+			const out = run();
+			if (out && typeof out.then === 'function') Promise.resolve(out).catch(() => {});
+		} catch { /* contained on timer boundary */ }
 	}, delay);
 	entry.timer = timer;
 	timer?.unref?.();
@@ -633,7 +636,16 @@ async function _pollAlarmRows() {
 	if (!store || typeof store.due !== 'function') return;
 	// Resolve lazy stream modules so `registry.get(path).__streamOptions.alarm` is
 	// populated before we decide a row is stale (mirrors the cron tick).
-	if (!_isLazyResolved()) await _resolveAllLazy();
+	if (!_isLazyResolved()) {
+		try { await _resolveAllLazy(); }
+		catch (err) {
+			emitRuntimeFailure({
+				component: 'server.alarm', event: 'alarm.lazy.failed', severity: 'error',
+				message: 'A lazy live module failed to load during alarm recovery. This poll was skipped.'
+			}, { error: err });
+			return;
+		}
+	}
 	if (_isShuttingDown() || _isHmrReloading()) return;
 
 	// Leader gate: exactly one instance sweeps the shared store. A throwing leader
@@ -744,11 +756,12 @@ async function _pollAlarmRows() {
 /** Start the recovery poll (idempotent). Only meaningful when a store with `due` is wired. */
 function _ensureAlarmPoll() {
 	if (_alarmPollTimer) return;
-	_alarmPollTimer = setIntervalTimer(_pollAlarms, _alarmPollMs);
+	const poll = () => { _pollAlarms().catch(() => {}); };
+	_alarmPollTimer = setIntervalTimer(poll, _alarmPollMs);
 	if (_alarmPollTimer && _alarmPollTimer.unref) _alarmPollTimer.unref();
 	// A short startup tick so a freshly-(re)started leader recovers overdue orphans
 	// promptly instead of waiting a full poll interval.
-	_alarmStartupTimer = setTimer(_pollAlarms, 1000);
+	_alarmStartupTimer = setTimer(poll, 1000);
 	if (_alarmStartupTimer && _alarmStartupTimer.unref) _alarmStartupTimer.unref();
 }
 

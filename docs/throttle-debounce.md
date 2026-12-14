@@ -14,4 +14,4 @@ export const saveSearch = live(async (ctx, query) => {
 });
 ```
 
-Each timer groups calls by topic, event and optional `data.key`. `ctx.publishThrottled` sends the first value immediately and the latest pending value at the end of the interval. `ctx.publishDebounced` restarts the timer on each call and sends the latest value after silence.
+Each timer groups calls by topic, event and optional `data.key`. `ctx.publishThrottled` sends the first value immediately and the latest pending value at the end of the interval. `ctx.publishDebounced` restarts the timer on each call and sends the latest value after silence. Topic and event names are validated inside the call (`INVALID_TOPIC` / `INVALID_EVENT`), and any trailing-edge or debounced delivery failure is reported through operational event `publish.deferred.failed` without leaving the timer stuck.

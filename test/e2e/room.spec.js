@@ -269,3 +269,36 @@ test('cross-client removeCard: A removes a card; B sees the card disappear', asy
 		await b.ctx.close();
 	}
 });
+
+// 8 - A room id no topic can carry is refused; the server keeps serving --
+
+test('an action on a room id no topic can carry is refused and the room keeps working', async ({ browser }, testInfo) => {
+	const baseURL = baseURLFromProject(testInfo);
+	const a = await openRoom(browser, baseURL, uid('alice'));
+	let ws;
+	try {
+		await a.page.evaluate(() => window.__test.reset());
+		ws = new WebSocket(baseURL.replace('http', 'ws') + '/ws');
+		await new Promise((resolve, reject) => {
+			if (ws.readyState === WebSocket.OPEN) { resolve(); return; }
+			ws.onopen = resolve;
+			ws.onerror = reject;
+		});
+		const reply = new Promise((resolve, reject) => {
+			ws.onmessage = ({ data }) => {
+				const frame = typeof data === 'string' ? JSON.parse(data) : null;
+				if (frame?.topic === '__rpc' && frame.event === 'r1') resolve(frame.data);
+			};
+			ws.onclose = () => reject(new Error('The connection closed before the reply'));
+		});
+		ws.send(JSON.stringify({ rpc: 'room/board/__action/addCard', id: 'r1', args: ['a"b', 'Refused'] }));
+		expect(await reply).toMatchObject({ ok: false, code: 'INVALID_TOPIC' });
+
+		const card = await a.page.evaluate(() => window.__test.addCard1('After'));
+		await a.page.evaluate((c) => window.__test.waitCards1([{ id: c.id, title: c.title }]), card);
+		expect((await fetch(baseURL + '/room')).status).toBe(200);
+	} finally {
+		ws?.close();
+		await a.ctx.close();
+	}
+});

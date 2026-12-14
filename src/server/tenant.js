@@ -423,7 +423,7 @@ export function _makeTenantScope(publishWire, id) {
 				throw new LiveError('INVALID_TOPIC', "tenant.publish() refuses '__'-prefixed topics (framework-internal channels).");
 			}
 			_assertNotSharedPrefix(topic, 'tenant.publish');
-			return publishWire(_tenantTopic(tenantId, topic), event, data, options, topic);
+			return publishWire(typeof topic === 'string' ? _tenantTopic(tenantId, topic) : topic, event, data, options, topic);
 		}
 	};
 }

@@ -10,6 +10,7 @@ import { _IS_DEV } from './env.js';
 import { _ctxHelpersCache, _topicVolatile, _topicStaleWatch, _silentTopicWatch, _topicInvalidationWatch, _topicCoalesce, _topicRedact, _declaredRedact, _declaredRedactPattern, _declaredCoalesce, _declaredCoalescePattern } from './state.js';
 import { _maybeReplayPublish, _maybeReplayPublishPlain, _maybeReplayPublishScoped, _hasReplayRouting, _wouldReplayPublish } from './replay-routing.js';
 import { _checkPublishHelperArgs, _throttlePublish, _debouncePublish, _skipGate, _platformPublish, _projectAndRedactOrDrop, _redactOrDrop, REDACT_DROP, _hasTransforms, _resolveTransform, _resolveRedactor, _resolveCoalesce, UNSEQUENCED } from './publish-helpers.js';
+import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferredPublish, _sendRemaining } from './publish-guard.js';
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
 import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _openCallSignal } from './rpc-admission.js';
@@ -79,7 +80,7 @@ function _getScopedPublish(rawPublish, tenantId) {
 			if (typeof topic === 'string' && topic.charCodeAt(0) === 64 && topic.startsWith(_SHARED_TOPIC_NS)) {
 				_assertNotSharedPrefix(topic, 'ctx.publish');
 			}
-			return rawPublish(_tenantTopic(tenantId, topic), event, data, options, topic);
+			return rawPublish(typeof topic === 'string' ? _tenantTopic(tenantId, topic) : topic, event, data, options, topic);
 		};
 		byTenant.set(tenantId, scoped);
 	}
@@ -333,6 +334,7 @@ function _afterPublish(topic, event, result) {
  * @param {string} [logical] Known logical topic for a tenant-scoped publication.
  */
 export function _publishApplicationEvent(platform, topic, event, data, options, logical) {
+	_assertPublishNames(topic, event);
 	const replayed = !(options && options.jitterMs > 0) && (logical === undefined
 		? _maybeReplayPublish(platform, topic, event, data, options)
 		: _maybeReplayPublishScoped(platform, topic, event, data, logical, options));
@@ -352,6 +354,66 @@ export function _publishTransformedAndRedacted(platform, topic, event, data, opt
 	const wire = _projectAndRedactOrDrop(topic, data, false);
 	if (wire === REDACT_DROP) return false;
 	return _publishApplicationEvent(platform, topic, event, wire, options);
+}
+
+/**
+ * A commit hook of a deferred publish runs after its event was sent. Its error
+ * must not pass for a refused publish, which would send the event again.
+ * @param {Function} hook
+ * @param {string} topic
+ */
+function _containCommit(hook, topic) {
+	return (/** @type {any} */ commit) => {
+		try {
+			const res = hook(commit);
+			if (res && typeof res.then === 'function') {
+				Promise.resolve(res).catch((err) => _reportDeferredPublish('onCommit', topic, err));
+			}
+			return res;
+		} catch (err) {
+			_reportDeferredPublish('onCommit', topic, err);
+		}
+	};
+}
+
+function _validatePublishJitter(options) {
+	if (options && options.jitterMs !== undefined) {
+		const _j = options.jitterMs;
+		if (typeof _j !== 'number' || !Number.isFinite(_j) || _j < 0 || _j > 60000) {
+			throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish jitterMs must be a finite number of milliseconds in [0, 60000]');
+		}
+	}
+}
+
+function _snapshotCollectedOptions(options) {
+	if (options === undefined || options === null) return options;
+	if (typeof options !== 'object') {
+		throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish options must be an object');
+	}
+	const opts = { ...options };
+	_validatePublishJitter(opts);
+	const validSeq = opts.seq === undefined || typeof opts.seq === 'boolean' || opts.seq === null
+		|| (typeof opts.seq === 'number' && Number.isSafeInteger(opts.seq) && opts.seq >= 1)
+		|| (typeof opts.seq === 'bigint' && opts.seq >= 1n);
+	const validEpoch = opts.epoch === undefined || opts.epoch === null
+		|| (Number.isInteger(opts.epoch) && opts.epoch >= 0 && opts.epoch <= 0xffffffff);
+	const validCommit = opts.onCommit === undefined || typeof opts.onCommit === 'function';
+	if (!validSeq || !validEpoch || !validCommit) {
+		throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish options contain an invalid seq, epoch or onCommit value');
+	}
+	return opts;
+}
+
+function _snapshotBatchLevelOptions(options) {
+	if (options === undefined || options === null) return options;
+	if (typeof options !== 'object') {
+		throw new LiveError('VALIDATION', '[svelte-realtime] batch options must be an object');
+	}
+	const opts = { ...options };
+	if (opts.onCommit !== undefined && typeof opts.onCommit !== 'function') {
+		throw new LiveError('VALIDATION', '[svelte-realtime] batch options.onCommit must be a function');
+	}
+	return opts;
 }
 
 /** Dev-warn dedup: one-time "ctx.throttle is deprecated" warning. */
@@ -382,24 +444,36 @@ export function _getCtxHelpers(platform) {
 		const _hasBatch = hasPlatformCapability(platform, 'batch');
 		const _hasSendCoalesced = hasPlatformCapability(platform, 'sendCoalesced');
 		const _hasNativeRelay = hasPlatformCapability(platform, 'relayCoalesced');
+		const _sendBatched = (entries) => { /** @type {any} */ (platform).publishBatched(entries); };
+		// The calls that queued these events have returned, so nothing may
+		// throw out of here.
 		const _flushBatch = () => {
 			const batch = pendingBatch;
 			pendingBatch = null;
-			if (batch && batch.length > 0) /** @type {any} */ (platform).publishBatched(batch);
+			if (batch === null || batch.length === 0) return;
+			try { _sendBatched(batch); } catch (err) { _sendRemaining(batch, err, _sendBatched); }
 		};
 		const _deliverPlain = (topic, event, data, finalOptions, jittered) => {
-			if (jittered || !_hasBatched) return platform.publish(topic, event, data, finalOptions);
-			// Only the adapter can admit a clustered sequence. Keep its decision
-			// inside the caller's error boundary, including through a bus wrapper.
-			if (multiWorker) {
-				/** @type {any} */ (platform).publishBatched([{ topic, event, data, options: finalOptions }]);
+			if (jittered || !_hasBatched) {
+				try { return platform.publish(topic, event, data, finalOptions); }
+				catch (err) { throw _publishRefusal(err, topic, event, data); }
+			}
+			const opts = finalOptions != null && typeof finalOptions === 'object' ? { ...finalOptions } : finalOptions;
+			// Only the adapter can admit a clustered sequence, or judge an option
+			// it may refuse. Keep its decision inside the caller's error boundary,
+			// including through a bus wrapper.
+			if (multiWorker || (opts != null && !_canDeferOptions(opts))) {
+				if (pendingBatch !== null) _flushBatch();
+				try { _sendBatched([{ topic, event, data, options: opts }]); }
+				catch (err) { throw _publishRefusal(err, topic, event, data); }
 				return true;
 			}
+			if (opts && opts.onCommit) opts.onCommit = _containCommit(opts.onCommit, topic);
 			if (!pendingBatch) {
 				pendingBatch = [];
 				microtask(_flushBatch);
 			}
-			pendingBatch.push({ topic, event, data, options: finalOptions });
+			pendingBatch.push({ topic, event, data, options: opts });
 			return true;
 		};
 		const _plainPublish = (topic, event, data, finalOptions, firstChar) => {
@@ -509,12 +583,8 @@ export function _getCtxHelpers(platform) {
 			const first = typeof topic === 'string' ? topic.charCodeAt(0) : -1;
 			if (first === 95 && topic.charCodeAt(1) === 95) _assertNotReservedTopic(topic);
 			if (first === 64 && topic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(topic, 'ctx.publish');
-			if (options && options.jitterMs !== undefined) {
-				const _j = options.jitterMs;
-				if (typeof _j !== 'number' || !Number.isFinite(_j) || _j < 0 || _j > 60000) {
-					throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish jitterMs must be a finite number of milliseconds in [0, 60000]');
-				}
-			}
+			_assertPublishNames(topic, event);
+			_validatePublishJitter(options);
 			let finalOptions = options;
 			if ((options && options.volatile) || (_topicVolatile.size > 0 && _topicVolatile.has(topic))) {
 				finalOptions = { ...(options || {}), seq: false };
@@ -535,12 +605,8 @@ export function _getCtxHelpers(platform) {
 		// logical topic so replay routing avoids re-stripping `@t/<id>/`.
 		const publishScoped = function publishScoped(topic, event, data, options, logical) {
 			_assertNotReservedTopic(topic);
-			if (options && options.jitterMs !== undefined) {
-				const _j = options.jitterMs;
-				if (typeof _j !== 'number' || !Number.isFinite(_j) || _j < 0 || _j > 60000) {
-					throw new LiveError('VALIDATION', '[svelte-realtime] ctx.publish jitterMs must be a finite number of milliseconds in [0, 60000]');
-				}
-			}
+			_assertPublishNames(topic, event);
+			_validatePublishJitter(options);
 			let finalOptions = options;
 			if ((options && options.volatile) || (_topicVolatile.size > 0 && _topicVolatile.has(topic))) {
 				finalOptions = { ...(options || {}), seq: false };
@@ -559,6 +625,19 @@ export function _getCtxHelpers(platform) {
 		};
 		// Single bare platform.batch choke point for scripts/check-publish-routing.js.
 		const _callNativeBatch = (list) => platform.batch(list);
+		const _sendNativeBatch = (list, useWireBatch, batchOptions) => {
+			const wire = useWireBatch && _hasBatched;
+			try {
+				return wire ? /** @type {any} */ (platform).publishBatched(list, batchOptions) : _callNativeBatch(list);
+			} catch (err) {
+				if (err instanceof LiveError) throw err;
+				for (const e of list) {
+					const refusal = _publishRefusal(null, e.topic, e.event, e.data);
+					if (refusal) throw refusal;
+				}
+				throw err;
+			}
+		};
 		const _dispatchBatch = (messages, tenantId, surface, useWireBatch, batchOptions) => {
 			const raw = _requireBatchArray(messages, surface);
 			const len = raw.length;
@@ -619,6 +698,7 @@ export function _getCtxHelpers(platform) {
 					if (logicals !== null) logicals[i] = rawTopic;
 				}
 				const event = m.event;
+				_assertPublishNames(wireTopic, event);
 				const data = m.data;
 				const rawOpts = m.options;
 				let opts = rawOpts;
@@ -642,8 +722,7 @@ export function _getCtxHelpers(platform) {
 			// entire batch passes validation so a rejected batch has zero side effects.
 			if (pendingBatch !== null) _flushBatch();
 			if (!hasFeatures && !needsSlow) {
-				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched(entries, batchOptions);
-				if (_hasBatch) return _callNativeBatch(entries);
+				if ((useWireBatch && _hasBatched) || _hasBatch) return _sendNativeBatch(entries, useWireBatch, batchOptions);
 				for (let i = 0; i < len; i++) {
 					const e = entries[i];
 					_deliverPlain(e.topic, e.event, e.data, e.options, false);
@@ -668,7 +747,7 @@ export function _getCtxHelpers(platform) {
 				if (!plainRun || plainRun.length === 0) return undefined;
 				const run = plainRun;
 				plainRun = null;
-				const result = hasNativeWire ? /** @type {any} */ (platform).publishBatched(run, batchOptions) : _callNativeBatch(run);
+				const result = _sendNativeBatch(run, useWireBatch, batchOptions);
 				if (hasInval) for (const { topic, event } of run) _afterPublish(topic, event, undefined);
 				return result;
 			};
@@ -836,7 +915,10 @@ export function _getCtxHelpers(platform) {
 						realtimeErrorMessage(REALTIME_ERROR_IDS.INVALID_USER_ID, ' ' + reason)
 					);
 				}
-				return platform.publish('__signal:' + userId, event, data, UNSEQUENCED);
+				const topic = '__signal:' + userId;
+				_assertPublishNames(topic, event);
+				try { return platform.publish(topic, event, data, UNSEQUENCED); }
+				catch (err) { throw _publishRefusal(err, topic, event, data); }
 			},
 			batch: (messages) => _dispatchBatch(messages, null, 'ctx.batch', false, undefined),
 			publishBatched: (messages, options) => _dispatchBatch(messages, null, 'ctx.publishBatched', true, options),
@@ -923,7 +1005,10 @@ export function _makeBatch(ctx, list) {
 			const frame = owner?.active && findCollector(owner, _collectorScope.getStore());
 			if (!frame) return list(arg);
 			const snap = _snapshotCollectorEntries(arg, 'ctx.batch');
-			for (const item of snap) validateCollectedTopic(ctx, item.topic, 'ctx.batch');
+			for (const item of snap) {
+				validateCollectedTopic(ctx, item.topic, item.event, 'ctx.batch');
+				if (item.options !== undefined) item.options = _snapshotCollectedOptions(item.options);
+			}
 			frame.buffer.push({ kind: 1, args: [snap] });
 			return;
 		}
@@ -935,11 +1020,13 @@ export function _makeBatch(ctx, list) {
 	};
 }
 
-function validateCollectedTopic(ctx, topic, surface) {
-	if (typeof topic !== 'string') return;
-	if (topic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(topic, surface);
-	_assertNotReservedTopic(topic, surface);
-	if (ctx.tenantId === null && _isTenancyEnabled() && topic.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, topic, surface);
+function validateCollectedTopic(ctx, topic, event, surface) {
+	if (typeof topic === 'string') {
+		if (topic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(topic, surface);
+		_assertNotReservedTopic(topic, surface);
+		if (ctx.tenantId === null && _isTenancyEnabled() && topic.startsWith(_TENANT_TOPIC_NS)) _ctxTopic(null, topic, surface);
+	}
+	_assertPublishNames(topic, event);
 }
 
 /** @param {CollectorMethods} ctx @param {(messages: any) => any} list */
@@ -953,16 +1040,20 @@ function makeCollector(ctx, list) {
 			publish(topic, event, data, options) {
 				const frame = findCollector(owner, _collectorScope.getStore());
 				if (!frame) return base.publish(topic, event, data, options);
-				validateCollectedTopic(ctx, topic, 'ctx.publish');
-				frame.buffer.push({ kind: 0, args: [topic, event, data, options] });
+				validateCollectedTopic(ctx, topic, event, 'ctx.publish');
+				const opts = _snapshotCollectedOptions(options);
+				frame.buffer.push({ kind: 0, args: [topic, event, data, opts] });
 				return true;
 			},
 			publishBatched(messages, options) {
 				const frame = findCollector(owner, _collectorScope.getStore());
 				if (!frame) return base.publishBatched(messages, options);
 				const snap = _snapshotCollectorEntries(messages, 'ctx.publishBatched');
-				for (const item of snap) validateCollectedTopic(ctx, item.topic, 'ctx.publishBatched');
-				const opts = options !== null && typeof options === 'object' ? { ...options } : options;
+				for (const item of snap) {
+					validateCollectedTopic(ctx, item.topic, item.event, 'ctx.publishBatched');
+					if (item.options !== undefined) item.options = _snapshotCollectedOptions(item.options);
+				}
+				const opts = _snapshotBatchLevelOptions(options);
 				frame.buffer.push({ kind: 2, args: [snap, opts] });
 			}
 		}
@@ -973,8 +1064,13 @@ function makeCollector(ctx, list) {
 			if (!frame) return base.shared[method](messages, options);
 			const surface = 'ctx.shared.' + method;
 			const snap = _snapshotCollectorEntries(messages, surface);
-			for (const item of snap) _assertPublishSharedTopic(item.topic, surface);
-			frame.buffer.push({ kind, args: [snap, options && { ...options }] });
+			for (const item of snap) {
+				_assertPublishSharedTopic(item.topic, surface);
+				_assertPublishNames(item.topic, item.event);
+				if (item.options !== undefined) item.options = _snapshotCollectedOptions(item.options);
+			}
+			const opts = _snapshotBatchLevelOptions(options);
+			frame.buffer.push({ kind, args: [snap, opts] });
 		};
 		owner.collect.shared = Object.freeze({
 			...base.shared,
@@ -982,7 +1078,9 @@ function makeCollector(ctx, list) {
 				const frame = findCollector(owner, _collectorScope.getStore());
 				if (!frame) return base.shared.publish(topic, event, data, options);
 				_assertPublishSharedTopic(topic, 'ctx.shared.publish');
-				frame.buffer.push({ kind: 3, args: [topic, event, data, options] });
+				_assertPublishNames(topic, event);
+				const opts = _snapshotCollectedOptions(options);
+				frame.buffer.push({ kind: 3, args: [topic, event, data, opts] });
 				return true;
 			},
 			batch: sharedList('batch', 4),
@@ -1041,7 +1139,7 @@ function _collectBatch(ctx, fn, owner) {
 		ctx.publishBatched = owner.collect.publishBatched;
 	}
 	_activeBatches++;
-	const finish = (/** @type {boolean} */ commit) => {
+	const finish = (/** @type {boolean} */ commit, /** @type {boolean} */ isAsync) => {
 		// Release the request and its data even if the callback started
 		// background work that retains this branch's async context.
 		frame.owner = null;
@@ -1062,13 +1160,23 @@ function _collectBatch(ctx, fn, owner) {
 				for (const entry of buffer) ancestor.buffer.push(entry);
 				return;
 			}
+			let failed = 0;
+			let failure, topic;
 			for (const { kind, args } of buffer) {
-				if (kind === 0) base.publish(args[0], args[1], args[2], args[3]);
-				else if (kind === 1) base.batch(args[0]);
-				else if (kind === 2) base.publishBatched(args[0], args[1]);
-				else if (kind === 3) base.shared.publish(...args);
-				else if (kind === 4) base.shared.batch(args[0]);
-				else base.shared.publishBatched(...args);
+				try {
+					if (kind === 0) base.publish(args[0], args[1], args[2], args[3]);
+					else if (kind === 1) base.batch(args[0]);
+					else if (kind === 2) base.publishBatched(args[0], args[1]);
+					else if (kind === 3) base.shared.publish(...args);
+					else if (kind === 4) base.shared.batch(args[0]);
+					else base.shared.publishBatched(...args);
+				} catch (err) {
+					if (failed++ === 0) { failure = err; topic = typeof args[0] === 'string' ? args[0] : args[0][0]?.topic; }
+				}
+			}
+			if (failed > 0) {
+				if (isAsync) _reportDeferredPublish('batch', topic, failure, failed);
+				throw failure;
 			}
 		} finally {
 			buffer.length = 0;
@@ -1078,16 +1186,24 @@ function _collectBatch(ctx, fn, owner) {
 	try {
 		result = _collectorScope.run(frame, fn, ctx);
 		if (result && typeof result.then === 'function') {
-			return Promise.resolve(result).then(
-				(value) => { finish(true); return value; },
-				(err) => { finish(false); throw err; }
+			const done = Promise.resolve(result).then(
+				(value) => {
+					try { finish(true, true); } catch (err) {
+						// Already reported, so a batch nobody awaits must not raise it again.
+						done.catch(() => {});
+						throw err;
+					}
+					return value;
+				},
+				(err) => { finish(false, true); throw err; }
 			);
+			return done;
 		}
 	} catch (err) {
-		finish(false);
+		finish(false, false);
 		throw err;
 	}
-	finish(true);
+	finish(true, false);
 	return result;
 }
 

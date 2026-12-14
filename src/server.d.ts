@@ -5389,7 +5389,11 @@ export function guard(
  * - `INVALID_TOPIC` - `ctx.publish()` called with a `__`-prefixed topic
  *   (those are reserved for framework-internal channels; use
  *   `ctx.platform.publish` directly if you genuinely need to broadcast
- *   on one).
+ *   on one), or with a topic no frame can carry (not a string, or with a
+ *   quote, backslash, control character or unpaired surrogate in it).
+ * - `INVALID_EVENT` - a publish called with an event name no frame can
+ *   carry (not a string, or with a quote, backslash, control character or
+ *   unpaired surrogate in it).
  * - `INTERNAL_ERROR` - non-LiveError throw from a handler (NOT a guard).
  *
  * Code strings are user-extensible - throw your own (e.g. `INSUFFICIENT_FUNDS`)

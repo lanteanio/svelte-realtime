@@ -298,7 +298,7 @@ function _armCronTimer() {
 		if (_cronEpoch !== epoch || _cronInterval !== timer) return;
 		_cronInterval = null;
 		_armCronTimer();
-		return _tickCron(undefined, epoch);
+		void _tickCron(undefined, epoch).catch(() => {});
 	}, (Math.floor(now / resolution) + 1) * resolution - now);
 	_cronInterval = timer;
 }
@@ -312,7 +312,7 @@ export function _ensureCronInterval() {
 	const timer = setTimer(() => {
 		if (_cronEpoch !== epoch || _cronStartupTimer !== timer) return;
 		_cronStartupTimer = null;
-		return _tickCron(undefined, epoch);
+		void _tickCron(undefined, epoch).catch(() => {});
 	}, 1000);
 	_cronStartupTimer = timer;
 }
@@ -420,7 +420,25 @@ export async function _tickCron(_at, epoch) {
 	// finish. The scheduler interval is also cleared in `_stopCronScheduler`;
 	// this guards any tick already queued when the drain began.
 	if (_isShuttingDown() || (epoch !== undefined && epoch !== _cronEpoch)) return;
-	if (!_isLazyResolved()) await _resolveAllLazy();
+	if (!_isLazyResolved()) {
+		try {
+			await _resolveAllLazy();
+		} catch (err) {
+			if (state.serverErrorHandler) {
+				try { state.serverErrorHandler('*', err); } catch { /* observer-only */ }
+			}
+			emitOperationalEvent({
+				source: 'svelte-realtime',
+				component: 'server.cron',
+				event: 'cron.execution.failed',
+				severity: 'error',
+				dataClass: 'application',
+				message: 'A cron handler failed; the scheduler remains active.',
+				attributes: { path: '*', error: diagnosticErrorMessage(err), help: 'https://svti.me/cron' }
+			});
+			return;
+		}
+	}
 	// Re-check after the (possibly awaited) lazy-resolve: a drain may have begun
 	// during that await on the very first uninitialized tick, or a stalled dev HMR
 	// reload may still be unfinished.

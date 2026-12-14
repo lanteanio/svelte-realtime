@@ -17,7 +17,7 @@ The `ctx` object passed to every server function contains:
 | `ctx.user` | Your `upgrade()` data, with adapter-injected properties such as `__subscriptions` and `remoteAddress` that the adapter strips before broadcasting to other clients |
 | `ctx.ws` | The raw WebSocket connection |
 | `ctx.platform` | The adapter platform API, scoped so `platform.requestId` matches this operation |
-| `ctx.publish` | Publish an event in tenant scope, honoring every stream declaration (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog). Rejects `__`-prefixed topics with `LiveError('INVALID_TOPIC')` (use `ctx.platform.publish()` directly for system channels) |
+| `ctx.publish` | Publish an event in tenant scope, honoring every stream declaration (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog). Validates topic and event names inside the call (`INVALID_TOPIC` / `INVALID_EVENT`), rejects `__`-prefixed topics (use `ctx.platform.publish()` directly for system channels), and contains post-call delivery failures without interrupting sibling events |
 | `ctx.cursor` | Cursor from a `loadMore()` call, or `null` |
 | `ctx.connectionId` | Stable WebSocket connection id (`undefined` for direct HTTP/SSR work) |
 | `ctx.requestId` | Per-operation correlation id; a bounded RPC envelope id on WebSocket or the per-request adapter id for HTTP/SSR |

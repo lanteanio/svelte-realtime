@@ -7,6 +7,7 @@ import { _restoreCronEntry, _cronTimerActive, _ensureCronInterval } from './serv
 import { isStaleRow } from './shared/merge.js';
 import { sanitizeRowData } from './shared/safe-assign.js';
 import { _noteTopicPublish } from './server/publish-helpers.js';
+import { _assertAdapterWireName } from './server/publish-guard.js';
 import { _scopeSubscribe } from './server/subscribe-gate.js';
 import { trackedUnsubscribe } from './server/membership.js';
 import { emitOperationalEvent } from './shared/diagnostic.js';
@@ -765,6 +766,8 @@ export function createTestEnv(options) {
 		 * @param {any} [opts]
 		 */
 		publish(topic, event, data, opts) {
+			_assertAdapterWireName(topic);
+			_assertAdapterWireName(event);
 			// The harness platform is its own choke point: every publish a test
 			// drives (env.emit, env.topic(...), simulatePublish, sim recover)
 			// lands here, so the silent-topic dev watchdog sees it like the
@@ -918,10 +921,10 @@ export function createTestEnv(options) {
 					__register(moduleName + '/' + name, fn);
 					__registerAggregate(moduleName + '/' + name, fn);
 				}
-			} else if (fn?.__isLive) {
-				__register(moduleName + '/' + name, fn);
 			} else if (fn?.__isCron) {
 				__registerCron(moduleName + '/' + name, fn);
+			} else if (fn?.__isLive) {
+				__register(moduleName + '/' + name, fn);
 			}
 		}
 		// Activate derived/effect/aggregate reactive publish interception
