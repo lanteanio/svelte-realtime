@@ -237,7 +237,7 @@ export function _openPushConnection(ws, ctx) {
 	if (!ctx || !ctx.platform) {
 		throw new Error('[svelte-realtime] pushHooks.open: missing platform on hook context');
 	}
-	if (!_armWireSubscribe(ctx.platform, ws, true)) return false;
+	if (!_armWireSubscribe(ctx.platform, ws, true, true)) return false;
 	// Declare the connection's RPC admission slot before any call reads it.
 	// A socket at open is new, so it never inherits a record.
 	_openRpcConnection(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined, ws, true);

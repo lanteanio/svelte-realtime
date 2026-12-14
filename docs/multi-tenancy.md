@@ -74,7 +74,7 @@ This is on by default when you export `realtime()` (or a room's `.hooks`) and ne
 
 Export `init` from `realtime()` or a room's `.hooks`. Startup fails when the adapter cannot confirm strict support. A worker can already accept connections while a custom `init` awaits setup. Call `await hooks.init(ctx)` before any other await, or export `open` from the same hook set.
 
-If `init` first enables strict mode with clients already connected, Realtime reports `wire-subscribe.late-init` once for that worker and asks the adapter to reconnect those clients. Supported adapters send a reconnect notice and close the connections with code `1001`. Clients can then reconnect under the new policy.
+If `init` runs with clients already connected and neither `init`, `open`, nor `subscribe` had enabled strict mode yet, Realtime reports `wire-subscribe.late-init` once for that worker and asks the adapter to reconnect those clients. Supported adapters send a reconnect notice and close the connections with code `1001`. Clients can then reconnect under the new policy.
 
 | Without `init` | When strict mode starts |
 | --- | --- |

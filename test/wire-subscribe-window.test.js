@@ -133,6 +133,52 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 		}
 	});
 
+	it('still evicts an early raw subscribe even if an RPC frame reached message before delayed init', async () => {
+		const hooks = api.realtime();
+		api.__register('collab/secret', api.live.stream('secret-topic', async () => ['classified'], {
+			access: () => false
+		}), 'collab');
+		const gate = Promise.withResolvers();
+		const server = await createTestServer({ handler: {
+			upgrade: () => ({ id: 'alice' }),
+			message: hooks.message,
+			close: hooks.close,
+			unsubscribe: hooks.unsubscribe
+		} });
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const startup = gate.promise.then(() => hooks.init({ platform: server.platform }));
+		const early = new WebSocket(server.wsUrl);
+		try {
+			await once(early, 'open');
+			const earlyMessages = [];
+			early.addEventListener('message', ({ data }) => {
+				if (typeof data === 'string') earlyMessages.push(JSON.parse(data));
+			});
+			early.send(JSON.stringify({ type: 'subscribe', topic: 'secret-topic', ref: 1 }));
+			await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'subscribed', topic: 'secret-topic', ref: 1 })));
+
+			// A message/RPC frame before delayed init arms the hot path on message,
+			// but must not prevent delayed init from evicting the early raw subscribe.
+			early.send(JSON.stringify({ rpc: 'collab/ping', id: 'c1', args: [] }));
+			await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ event: 'c1', data: expect.objectContaining({ ok: true, data: 'pong' }) })));
+
+			const closed = once(early, 'close');
+			gate.resolve();
+			await startup;
+			expect((await closed)[0].code).toBe(1001);
+			expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'reconnect' }));
+			expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
+
+			server.platform.publish('secret-topic', 'created', { secret: true });
+			await new Promise(resolve => setTimeout(resolve, 25));
+			expect(earlyMessages.filter(m => m.topic === 'secret-topic' && m.event === 'created')).toEqual([]);
+		} finally {
+			report.mockRestore();
+			early.close();
+			await server.close();
+		}
+	});
+
 	it.each(['arm-first', 'open', 'subscribe'])('denies early raw subscribes without disconnecting when %s arms strict mode', async mode => {
 		const hooks = api.realtime();
 		const gate = Promise.withResolvers();

@@ -414,6 +414,14 @@ export function _ensureWrap(platform, ws, failClosed = false) {
 const _wireArmedVia = new WeakSet();
 
 /**
+ * Platform owners already armed by a pre-frame hook (`init`, `open`,
+ * `subscribe`, or `subscribeBatch`), distinct from `_wireArmedVia` which is
+ * also populated on the message lane after an early raw subscribe may already
+ * have landed.
+ */
+const _wireEarlyArmedVia = new WeakSet();
+
+/**
  * Sockets whose frames already reached a confirmed arm through `handleRpc`,
  * which an app may hand a fresh platform wrapper on every frame.
  */
@@ -475,8 +483,9 @@ function _wireSubscribeReportBase(platform) {
 export function _noteInitWireArmed(platform) {
 	if (!platform || (typeof platform !== 'object' && typeof platform !== 'function')) return;
 	const owner = _wireSubscribeOwner(platform) || platform;
-	if (_wireArmedVia.has(owner)) return;
 	_wireArmedVia.add(owner);
+	if (_wireEarlyArmedVia.has(owner)) return;
+	_wireEarlyArmedVia.add(owner);
 	// Listening starts before an asynchronous init finishes. If init is the
 	// first hook to arm this worker, reconnect any clients from that interval.
 	// An adapter needs a positive window to send a reconnect advisory.
@@ -567,13 +576,17 @@ function _reportWireSubscribeUnavailable(failClosed, threw, arm, mode, failure) 
  * @param {any} platform
  * @param {object} [ws] The socket whose connection or frame is being handled, if any
  * @param {boolean} [failClosed] Close `ws` with 1011 and return 0 when strict cannot be confirmed
+ * @param {boolean} [early] True for connection/subscription hooks (`open`, `subscribe`, `subscribeBatch`) that arm before a raw subscribe can bypass strict mode
  * @returns {0 | 1 | 2}
  */
-export function _armWireSubscribeStatus(platform, ws, failClosed = false) {
+export function _armWireSubscribeStatus(platform, ws, failClosed = false, early = false) {
 	if (!state.authorizeWireSubscribe) return 1;
 	const socket = ws !== undefined && ws !== null && typeof ws === 'object' ? ws : null;
-	if (socket !== null && _wireArmedSockets.has(socket)) return 1;
 	const hasPlatform = !!platform && (typeof platform === 'object' || typeof platform === 'function');
+	if (socket !== null && _wireArmedSockets.has(socket)) {
+		if (early && hasPlatform) _wireEarlyArmedVia.add(_wireSubscribeOwner(platform) || platform);
+		return 1;
+	}
 	if (!hasPlatform) {
 		if (!failClosed) return 1;
 		const reportKey = socket || _wireArmNoPlatformKey;
@@ -585,6 +598,7 @@ export function _armWireSubscribeStatus(platform, ws, failClosed = false) {
 		return 0;
 	}
 	if (_wireArmedVia.has(platform)) {
+		if (early) _wireEarlyArmedVia.add(_wireSubscribeOwner(platform) || platform);
 		if (socket !== null) _wireArmedSockets.add(socket);
 		return 1;
 	}
@@ -592,6 +606,7 @@ export function _armWireSubscribeStatus(platform, ws, failClosed = false) {
 	const memoKey = owner || platform;
 	if (memoKey !== platform && _wireArmedVia.has(memoKey)) {
 		_wireArmedVia.add(platform);
+		if (early) _wireEarlyArmedVia.add(memoKey);
 		if (socket !== null) _wireArmedSockets.add(socket);
 		return 1;
 	}
@@ -611,6 +626,7 @@ export function _armWireSubscribeStatus(platform, ws, failClosed = false) {
 	}
 	if (mode === 'strict') {
 		_wireArmedVia.add(memoKey);
+		if (early) _wireEarlyArmedVia.add(memoKey);
 		// Only after a confirmed answer: a socket recorded here is never asked again.
 		if (socket !== null) _wireArmedSockets.add(socket);
 		return 2;
@@ -644,10 +660,11 @@ export function _armWireSubscribeStatus(platform, ws, failClosed = false) {
  * @param {any} platform
  * @param {object} [ws]
  * @param {boolean} [failClosed]
+ * @param {boolean} [early]
  * @returns {boolean}
  */
-export function _armWireSubscribe(platform, ws, failClosed = false) {
-	return _armWireSubscribeStatus(platform, ws, failClosed) !== 0;
+export function _armWireSubscribe(platform, ws, failClosed = false, early = false) {
+	return _armWireSubscribeStatus(platform, ws, failClosed, early) !== 0;
 }
 
 /**

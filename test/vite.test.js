@@ -1137,6 +1137,7 @@ describe('hooks.ws.js detection', () => {
 		withHooks('export async function init(ctx) { for await (const x of entries) add(x); return rt.init(ctx); }'),
 		withHooks('export async function init(ctx) { await rt.init(ctx); const rt = other(); }'),
 		withHooks('export async function init(ctx) { await rt.init(ctx); if (ready) { var rt = other(); } }'),
+		withHooks('export async function init(ctx) { await rt.init(ctx); function ctx() {} }'),
 		withHooks('const other = realtime(); export const { open } = other; export async function init(ctx) { await setup(ctx); return rt.init(ctx); }'),
 		withHooks('export async function init(ctx) { await setup(ctx); if (ready) await rt.init(ctx); }'),
 		withHooks('export async function init(ctx) { await setup(ctx); await rt.init(other); }'),

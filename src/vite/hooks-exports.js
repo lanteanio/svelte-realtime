@@ -119,14 +119,18 @@ function hookOwner(node) {
 /**
  * Collect function-scoped bindings hoisted from nested blocks (such as `var`
  * declarations inside an `if`), stopping at nested function or class scopes.
+ * Also records hoisted function declarations separately so one that shadows a
+ * parameter name is detected.
  * @param {any} node
  * @param {Set<string>} names
+ * @param {Set<string>} hoistedFns
  */
-function collectHoisted(node, names) {
+function collectHoisted(node, names, hoistedFns) {
 	if (!node || typeof node !== 'object' || !node.type) return;
 	if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' || node.type === 'ClassDeclaration' || node.type === 'ClassExpression' || node.type === 'ObjectMethod' || node.type === 'ClassMethod') return;
 	if (node.type === 'FunctionDeclaration') {
 		collectBindings(node.id, names);
+		collectBindings(node.id, hoistedFns);
 		return;
 	}
 	if (node.type === 'VariableDeclaration' && node.kind === 'var') {
@@ -134,9 +138,9 @@ function collectHoisted(node, names) {
 	}
 	for (const value of Object.values(node)) {
 		if (Array.isArray(value)) {
-			for (const item of value) collectHoisted(item, names);
+			for (const item of value) collectHoisted(item, names, hoistedFns);
 		} else if (value && typeof value === 'object') {
-			collectHoisted(value, names);
+			collectHoisted(value, names, hoistedFns);
 		}
 	}
 }
@@ -152,16 +156,22 @@ function delegatedHook(fn, isHookObject, pushHooks) {
 	if (fn.generator || (fn.params.length !== 1 && fn.params.length !== 2)) return;
 	const hook = fn.params.length === 1 ? 'init' : 'open';
 	const locals = new Set();
+	const paramNames = new Set();
+	const hoistedFns = new Set();
 	collectBindings(fn.id, locals);
-	for (const param of fn.params) collectBindings(param, locals);
+	for (const param of fn.params) {
+		collectBindings(param, locals);
+		collectBindings(param, paramNames);
+	}
 	const statements = fn.body.type === 'BlockStatement' ? fn.body.body : [{ type: 'ReturnStatement', argument: fn.body }];
 	// A later declaration (or hoisted var inside a nested block) can shadow a hook set at the call.
 	for (const statement of statements) {
 		if (statement.type === 'VariableDeclaration') {
 			for (const { id } of statement.declarations) collectBindings(id, locals);
 		} else if (statement.id) collectBindings(statement.id, locals);
-		collectHoisted(statement, locals);
+		collectHoisted(statement, locals, hoistedFns);
 	}
+	for (const name of paramNames) if (hoistedFns.has(name)) return;
 	for (const [i, statement] of statements.entries()) {
 		if (statement.type === 'VariableDeclaration' && statement.kind === 'const') {
 			if (interruptsSetup(statement)) return;

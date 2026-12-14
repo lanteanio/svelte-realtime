@@ -532,7 +532,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 	 * @param {any} ctx
 	 */
 	async function subscribe(ws, topic, ctx) {
-		const armStatus = _armWireSubscribeStatus(ctx?.platform, ws, true);
+		const armStatus = _armWireSubscribeStatus(ctx?.platform, ws, true, true);
 		if (armStatus === 0) return 'FORBIDDEN';
 		_noteSubscribeArm(ws, armStatus);
 		const wire = typeof ctx?.wireTopic === 'string' ? ctx.wireTopic : topic;
@@ -568,7 +568,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 	async function subscribeBatch(ws, topics, ctx) {
 		/** @type {Record<string, string | boolean>} */
 		const result = Object.create(null);
-		const armStatus = _armWireSubscribeStatus(ctx?.platform, ws, true);
+		const armStatus = _armWireSubscribeStatus(ctx?.platform, ws, true, true);
 		if (armStatus === 0) {
 			for (const topic of topics) result[topic] = 'FORBIDDEN';
 			return result;
