@@ -7,9 +7,12 @@ Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 Use npm and a Node version from the [CI runtime matrix](docs/ci-support.md).
 Vitest 5 requires Node `^22.12.0 || ^24.0.0 || >=26.0.0`.
-From the root of a fresh clone, install both dependency trees and run the checks.
+Clone the `dev` branch and target `dev` when you open a pull request.
+The development branch contains the current checks and contribution templates.
 
 ```bash
+git clone -b dev https://github.com/lanteanio/svelte-realtime.git
+cd svelte-realtime
 npm ci
 npm ci --prefix test/fixture
 npm run check
@@ -83,8 +86,10 @@ Add user-visible changes under `CHANGELOG.md` Unreleased. Describe compatibility
 impact using semver: fixes preserve the contract, additions preserve existing
 calls, and breaking changes require migration guidance. Maintainers choose the
 release version and prerelease tag; do not bump the version merely to open a PR.
-Explain who is affected and any action needed in the
-[consumer release notes](docs/releasing.md#consumer-release-notes). Update the
+One line under Added, Changed or Fixed is enough. If users have to act, say who
+and what in that line. The maintainer writes the
+[Consumer summary](docs/releasing.md#consumer-release-notes) at the top of the
+section at release. Update the
 [0.6 capability index](docs/0.6-upgrade.md) when its upgrade guidance changes.
 Preserve published release bodies and artifact identities.
 Keep dependency changes and their root or fixture lockfiles together. Use npm to
@@ -224,7 +229,7 @@ module path and export name.
   generated types for the same input. Run [Vite tests](test/vite.test.js)
   and [strict consumer tests](test/type-generation.test.js). For changes to
   the returned store, check [client declarations](src/client.d.ts) and
-  [store tests](test/client.test.js). Update the matching README example.
+  [store tests](test/client.test.js). Update the matching example in the feature guide.
 - **Change a frame.** Trace both ends of the exchange. Compare the
   [wire schema](protocol.schema.json) with [schema tests](test/protocol-schema.test.js)
   and the [client](test/protocol-version-client.test.js) and
@@ -252,6 +257,7 @@ first dependency and browser downloads take longer. CI uses the same scripts.
 | SvelteKit integration and dev HMR | `npm run verify:kit` (install the locked fixtures as described in `test/kit-compat/README.md`) | Varies by platform |
 | Broad refactor | `npm run verify:full` | 10-30 minutes |
 | Release candidate | `npm run verify:release` | 15-45 minutes |
+| Cluster erasure, document storage, replay or shared surfaces over Redis | [Redis tests](#redis-tests) | half a minute |
 | Native adapter delivery or batch wire | `npm run test:smooth-stack` | 1-3 minutes |
 | Installation and production smoke | `npm run smoke` | 1-5 minutes |
 | Concurrent chaos fixture lifecycle | `npm run test:chaos:parallel` | 5-20 minutes |
@@ -286,6 +292,23 @@ cases require clean process exit and a graceful WebSocket close. It uses the
 pinned `node:24.13.1-trixie-slim` image (pulled when absent); the optional
 `REALTIME_LIFECYCLE_NODE_IMAGE` override must provide a compatible Linux native
 runtime. The chaos CI job runs this packed artifact check before browser tests.
+
+### Redis tests
+
+Some tests need a real Redis server and are skipped without `REDIS_URL`, so
+`npm run verify:pr` passes without them. Run them when you change cluster
+erasure, document storage, replay or shared surfaces.
+
+```sh
+docker run --rm -d --name realtime-redis -p 6379:6379 redis:7.4-alpine
+export REDIS_URL=redis://127.0.0.1:6379
+npx vitest run test/forget-cluster-redis.test.js test/forget-cluster-workers.test.js test/doc-admission-store.test.js test/doc-coordinator.test.js test/stream-replay-application.redis.test.js test/shared-surfaces.adapter.test.js
+docker stop realtime-redis
+```
+
+In PowerShell set the variable with `$env:REDIS_URL='redis://127.0.0.1:6379'`.
+
+### Smooth socket tests
 
 `npm run test:smooth-stack` exercises real smooth sockets against the installed
 adapter and the pinned historical `0.6.0-next.61` package. The installed path
@@ -340,15 +363,16 @@ the simulation modules in `coverage/sim`. The [scaffold tests](test/kit-compat/R
 exercise all three templates with a disposable Redis instance and collect
 Chromium coverage in `coverage/scaffold`.
 
-## README example coverage
+## Documentation examples
 
-Edit examples directly in the README. `npm run check:examples` reads the current
+Edit examples in the relevant guide under `docs/`. Keep the README focused on
+the quick start, requirements and feature links. `npm run check:examples` reads the
 code blocks, checks JavaScript, TypeScript, Svelte, JSON and YAML, and verifies
 package imports and member names. Check shell commands, SQL and output manually.
 
-`npm run test:examples` reads the README from a fresh npm tarball and runs each
+`npm run test:examples` reads the README and guides from a fresh npm tarball and runs each
 standalone Node example against the packed public exports. The test reuses the
-repository's installed dependencies. It also runs the merge and connection
+repository's installed dependencies. It also runs the merge, connection and derived stream
 tutorials with application fixtures and renders their Svelte views. The unit
 suite and `npm run verify:docs` include these tests.
 

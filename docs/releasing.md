@@ -37,7 +37,13 @@ lockfile and redeploy. Changing a public dist-tag requires separate approval.
 
 Keep user-visible changes in [CHANGELOG.md](../CHANGELOG.md). Explain who is
 affected, what changes on upgrade, which versions work together and whether
-any action is required. Link to [migration guidance](../MIGRATION.md) for
+any action is required.
+
+At release the maintainer writes the **Consumer summary** at the top of the
+version's section from the entries below it. Contributors only add their own
+line under the matching heading.
+
+Link to [migration guidance](../MIGRATION.md) for
 breaking changes. Preserve historical notes and package identities.
 
 The [release archive](release-manifest.md) holds source and integrity data
