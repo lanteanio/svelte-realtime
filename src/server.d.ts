@@ -163,17 +163,15 @@ export interface CronContext {
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
-	 * @deprecated Renamed to `publishThrottled`. The old name reads like a
+	 * @deprecated Use `publishThrottled`. The old name reads like a
 	 * handler gate, but it is a publish helper. For per-key handler gating
-	 * use `ctx.skip(key, ms)`. Kept as a soft-deprecated alias indefinitely;
-	 * a one-time dev warning fires on first call.
+	 * use `ctx.skip(key, ms)`. A one-time dev warning fires on first call.
 	 */
 	throttle(topic: string, event: string, data: any, ms: number): void;
 	/**
-	 * @deprecated Renamed to `publishDebounced`. The old name reads like a
+	 * @deprecated Use `publishDebounced`. The old name reads like a
 	 * handler gate, but it is a publish helper. For per-key handler gating
-	 * use `ctx.skip(key, ms)`. Kept as a soft-deprecated alias indefinitely;
-	 * a one-time dev warning fires on first call.
+	 * use `ctx.skip(key, ms)`. A one-time dev warning fires on first call.
 	 */
 	debounce(topic: string, event: string, data: any, ms: number): void;
 	/** Send a point-to-point signal to a specific user. */
@@ -394,17 +392,15 @@ export interface LiveContext<UserData = RegisteredUser> {
 	 */
 	publishDebounced(topic: string, event: string, data: any, ms: number): void;
 	/**
-	 * @deprecated Renamed to `publishThrottled`. The old name reads like a
+	 * @deprecated Use `publishThrottled`. The old name reads like a
 	 * handler gate, but it is a publish helper. For per-key handler gating
-	 * use `ctx.skip(key, ms)`. Kept as a soft-deprecated alias indefinitely;
-	 * a one-time dev warning fires on first call.
+	 * use `ctx.skip(key, ms)`. A one-time dev warning fires on first call.
 	 */
 	throttle(topic: string, event: string, data: any, ms: number): void;
 	/**
-	 * @deprecated Renamed to `publishDebounced`. The old name reads like a
+	 * @deprecated Use `publishDebounced`. The old name reads like a
 	 * handler gate, but it is a publish helper. For per-key handler gating
-	 * use `ctx.skip(key, ms)`. Kept as a soft-deprecated alias indefinitely;
-	 * a one-time dev warning fires on first call.
+	 * use `ctx.skip(key, ms)`. A one-time dev warning fires on first call.
 	 */
 	debounce(topic: string, event: string, data: any, ms: number): void;
 	/**
@@ -1262,7 +1258,7 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 * Mark this stream as volatile - intentionally fire-and-forget. Wire-level
 	 * "drop on backpressure" is the adapter's default behavior (uWS skips any
 	 * subscriber whose outbound buffer is over `maxBackpressure`, default
-	 * 64 KB), so volatile is mostly an intent declaration. The realtime side
+	 * 1 MB), so volatile is mostly an intent declaration. The realtime side
 	 * uses it to disable per-event seq stamping for this topic, which means
 	 * a reconnect carrying `lastSeenSeq` won't try to backfill the gaps. That
 	 * is correct for typing indicators, cursor positions, telemetry pings,
@@ -1508,7 +1504,7 @@ export interface CreateMessageOptions {
  * Shape accepted by `live.metrics()`. Any object matching this contract works
  * (hand-rolled, prom-client adapter, or the `createMetrics()` registry from
  * `svelte-adapter-uws-extensions/prometheus` wrapped to forward the options,
- * `buckets` included - see the README "Prometheus metrics" section).
+ * `buckets` included - see `docs/metrics.md`).
  */
 export interface MetricsRegistry {
 	counter(opts: { name: string; help: string; labelNames?: string[] }): {
@@ -1832,11 +1828,10 @@ export const SILENT_TOPIC_WARN_DEDUP_MAX: number;
 export const PUBLISH_RATE_WARN_DEDUP_MAX: number;
 
 /**
- * Maximum entries in the in-memory presence-ref map that backs
- * `live.room({ presence })` on the single-instance / dev path. When
- * `platform.presence.list` is wired (e.g. via the Redis presence
- * extension), this cap is bypassed. Saturation behaviour is WARN-once
- * and skip new entries. Default 1,000,000.
+ * Maximum room members one worker tracks for `live.room`, counted per
+ * user and room. Setting `platform.redis` shares the roster across
+ * instances and leaves this per-worker cap in place. At the cap new
+ * members are skipped and a warning appears once. Default 1,000,000.
  */
 export const MAX_PRESENCE_REF: number;
 
@@ -2059,7 +2054,7 @@ export interface UploadContext<UserData = RegisteredUser> extends Omit<LiveConte
 	 * `maxBufferedChunks` overflow, or a `reauthEvery` rejection.
 	 */
 	abortSignal: AbortSignal;
-	/** @deprecated Use `abortSignal`. Retained as an alias during 0.x. */
+	/** @deprecated Use `abortSignal`. */
 	signal: AbortSignal;
 	/** 8-char hex id matching the client-side `UploadHandle.streamIdHex`. */
 	upload: { id: string };
@@ -2283,7 +2278,7 @@ export namespace live {
 	 * @example
 	 * ```js
 	 * export const avatar = live.upload(async (ctx, name, mime) => {
-	 *   if (!ctx.user) throw new LiveError('UNAUTHENTICATED');
+	 *   if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
 	 *   for await (const chunk of ctx.stream) {
 	 *     ctx.abortSignal.throwIfAborted();
 	 *     await sink.write(chunk);
@@ -3622,7 +3617,7 @@ export namespace live {
 	 * ```js
 	 * export const board = live.doc({
 	 *   topic: (ctx, boardId) => 'board:' + boardId,
-	 *   guard: ({ user }) => ({ read: user != null, write: isEditor(user) }),
+	 *   guard: ({ user }) => ({ read: user?.id != null, write: isEditor(user) }),
 	 *   persist: {
 	 *     load: (topic) => db.loadSnapshot(topic),
 	 *     store: (topic, bytes) => db.saveSnapshot(topic, bytes)
@@ -3688,8 +3683,7 @@ export namespace live {
 	 * with `set`, so a registry gauge without it leaves them empty.
 	 *
 	 * Call once at server start (e.g. the top of `src/hooks.ws.{js,ts}`).
-	 * See the README "Prometheus metrics" section for a working example
-	 * that pairs this with `createMetrics()` from
+	 * See docs/metrics.md for a working example that pairs this with `createMetrics()` from
 	 * `svelte-adapter-uws-extensions/prometheus`.
 	 *
 	 * @param registry - Object matching the {@link MetricsRegistry} shape
@@ -5343,7 +5337,7 @@ export namespace pipe {
  *
  * // Imperative
  * export const _guard = guard((ctx) => {
- *   if (!ctx.user) throw new Error('login required');                            // -> UNAUTHENTICATED
+ *   if (!ctx.user?.id) throw new Error('login required');                        // -> UNAUTHENTICATED
  *   if (ctx.user.role !== 'admin') throw new LiveError('FORBIDDEN', 'Admin only');
  * });
  *
@@ -5367,10 +5361,10 @@ export function guard(
  *
  * The framework recognises and emits these standard codes:
  *
- * - `UNAUTHENTICATED` - caller has no user identity. From guards or
- *   access predicates failing with `ctx.user == null`.
+ * - `UNAUTHENTICATED` - `ctx.user` has no `id`, `user_id` or `userId`.
+ *   From guards or access predicates refusing an anonymous caller.
  * - `FORBIDDEN` - caller is identified but lacks permission. From guards
- *   or access predicates failing with `ctx.user != null`.
+ *   or access predicates refusing a signed-in caller.
  * - `RATE_LIMITED` - request rejected by `live.rateLimit({...})`.
  * - `VALIDATION` - input rejected by `live.validated(schema, ...)`.
  * - `OVERLOADED` - subscribe rejected by `live.stream({ classOfService })`
