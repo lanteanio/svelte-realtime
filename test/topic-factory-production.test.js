@@ -531,12 +531,12 @@ describe('Vite plugin topic-factory and live.derived export shapes', () => {
 		expect(client).not.toMatch(/byDestr = __stream\([^)]+,\s*true\)/);
 		expect(ssr).toContain('const _byAlias = stream("shapes/byAlias")');
 		expect(ssr).toContain('const _byDestr = stream("shapes/byDestr")');
-		expect(dts).toContain('export const byAlias: $Client.StreamStore<$Server.LiveResult<__Live["byAlias"]> | undefined> & { load(');
-		expect(dts).toContain('export const byDestr: $Client.StreamStore<$Server.LiveResult<__Live["byDestr"]> | undefined> & { load(');
+		expect(dts).toContain('export const byAlias: $Client.StreamStore<$Server.StreamValue<__Live["byAlias"]> | undefined> & { load<Args extends any[] | []>(');
+		expect(dts).toContain('export const byDestr: $Client.StreamStore<$Server.StreamValue<__Live["byDestr"]> | undefined> & { load<Args extends any[] | []>(');
 
 		// live.derived source factory receives client args alone, so a param named ctx stays a client arg.
 		expect(client).toMatch(/export const derivedCtxName = __stream\("shapes\/derivedCtxName",[^;]+,\s*true\);/);
 		expect(ssr).toContain('const _derivedCtxName = factory("shapes/derivedCtxName")');
-		expect(dts).toContain('export const derivedCtxName: ((...args: $Server.StreamClientArgs<__Live["derivedCtxName"]>) => $Client.StreamStore<$Server.LiveResult<__Live["derivedCtxName"]> | undefined>) & { load(');
+		expect(dts).toContain('export const derivedCtxName: ((...args: $Server.StreamClientArgs<__Live["derivedCtxName"]>) => $Client.StreamStore<$Server.StreamValue<__Live["derivedCtxName"]> | undefined>) & { load<Args extends any[] | []>(');
 	});
 });

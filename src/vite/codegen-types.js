@@ -135,9 +135,12 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 				const upload = pattern === UPLOAD_EXPORT_RE;
 				const prefix = binary ? 'buffer: ArrayBuffer | ArrayBufferView, ' :
 					upload ? 'source: Blob | ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array>, ' : '';
-				const args = `${prefix}...args: $Server.RpcClientArgs<${fn}${binary ? ', true' : ''}>`;
+				const params = `$Server.RpcClientArgs<${fn}${binary ? ', true' : ''}>`;
+				const args = `${prefix}...args: ${isTS ? params : `$Server.JsClientArgs<${params}>`}`;
 				const result = `${upload ? '$Client.UploadHandle' : 'Promise'}<$Server.LiveResult<${fn}>>`;
-				exports.push(`  export const ${name}: (${args}) => ${result};`);
+				// An unresolved JavaScript module is `any`, which would absorb the signature.
+				const overloads = binary || upload || !isTS ? '' : `$Server.RpcOverloads<${fn}> & `;
+				exports.push(`  export const ${name}: ${overloads ? `${overloads}((${args}) => ${result})` : `(${args}) => ${result}`};`);
 			}
 		}
 
@@ -164,12 +167,13 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 				handledNames.add(name);
 				needsModule = true;
 				const fn = `__Live[${JSON.stringify(name)}]`;
-				const value = `$Server.LiveResult<${fn}>`;
+				const value = `$Server.StreamValue<${fn}>`;
 				const store = `$Client.StreamStore<${value} | undefined>`;
 				const dynamic = _isDynamicExport(source, name, api);
-				const args = `$Server.StreamClientArgs<${fn}>`;
+				const params = `$Server.StreamClientArgs<${fn}>`;
+				const args = isTS ? params : `$Server.JsClientArgs<${params}>`;
 				const client = dynamic ? `((...args: ${args}) => ${store})` : store;
-				exports.push(`  export const ${name}: ${client} & { load(platform: any, options?: ${loadOptions(args)}): Promise<${value}> };`);
+				exports.push(`  export const ${name}: ${client} & { load<Args extends any[] | []>(platform: any, options?: ${loadOptions(`$Server.StreamLoadArgs<Args, ${args}>`)}): Promise<$Server.StreamLoadResult<${fn}>> };`);
 			}
 		}
 

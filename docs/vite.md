@@ -24,6 +24,10 @@ The plugin resolves `$live/chat` to `src/live/chat.js`, generates client stubs, 
 
 With `typedImports`, RPC and stream types come from the server module. Generated declarations omit `ctx`, preserve inferred returns and aliases, and use the schema's input type for validated calls.
 
+- A stream value has the type the client reads: the rows of a [page](pagination.md), the result of `transform`, and the field a [`pipe.join`](pipes.md) adds. `.load()` keeps the page around its rows.
+- A position is `any` when the types cannot tell what arrives: a `Date`, `Map` or class instance (JSON turns it into something else), a first value that holds only `null`, `[]` or `{}`, a custom pipe step, and a stream with `piiRedact`.
+- Later events are not checked against the loader. If they bring more than the first value shows, annotate the loader's return type.
+- In a JavaScript module a parameter without a JSDoc type can be left out.
 - Enable TypeScript's `allowJs` for JSDoc inference. JavaScript without `allowJs` or a matching declaration falls back to `any`.
 - If a type depends on its own generated client, add an explicit return type to the server handler.
 

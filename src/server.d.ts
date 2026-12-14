@@ -902,7 +902,9 @@ export interface PiiRedactRules {
  */
 export type PiiRedactConfig = true | ((data: any) => any) | PiiRedactRules;
 
-export interface StreamOptions<Schema = any> extends LiveOptions {
+export interface StreamOptions<
+	Schema = any, Projection = any, Rules extends true | PiiRedactRules = true | PiiRedactRules, Redacted = any
+> extends LiveOptions {
 	/**
 	 * Surface addressing scope. Defaults to `'tenant'` (isolated per caller tenant).
 	 * Set to `'shared'` to unite unscoped visitors and all tenants on one shared
@@ -1166,7 +1168,7 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 * );
 	 * ```
 	 */
-	transform?(data: any): any;
+	transform?(data: any): Projection;
 
 	/**
 	 * Pure synchronous selector for a transformed topic factory. Match its
@@ -1213,7 +1215,7 @@ export interface StreamOptions<Schema = any> extends LiveOptions {
 	 * });
 	 * ```
 	 */
-	piiRedact?: PiiRedactConfig;
+	piiRedact?: Rules | ((data: any) => Redacted);
 
 	/**
 	 * Coalesce-key extractor for publishes to this stream's topic.
@@ -2087,33 +2089,165 @@ type ValidatedRpc<S, T, Input = ValidationTypes<S>['input']> = [ValidationTypes<
 /** Arguments sent by a generated RPC, excluding context and any binary payload. */
 export type RpcClientArgs<T, Binary extends boolean = false> = 0 extends (1 & T) ? any[] :
 	Binary extends true
-		? T extends (ctx: any, buffer: any, ...args: infer A) => any ? A : never
-		: T extends (ctx: any, ...args: infer A) => any ? A : never;
+		? T extends (ctx: any, buffer: any, ...args: infer A) => any ? ClientArgs<A> : never
+		: T extends (ctx: any, ...args: infer A) => any
+			? IsGeneric<T> extends true ? { [K in keyof A]: any } : ClientArgs<A>
+			: never;
 
-/** Unwrapped result of a server handler or stream initializer. */
-export type LiveResult<T> = 0 extends (1 & T) ? any :
-	T extends (...args: any[]) => infer R ? Awaited<R> : never;
+// A default of null or [] says nothing about the value a caller passes.
+type ClientArgs<A extends any[]> = { [K in keyof A]: [A[K]] extends [null | undefined] ? any : A[K] extends never[] | undefined ? any[] : A[K] };
+
+/**
+ * Arguments of a JavaScript handler. A parameter without a JSDoc type can be
+ * left out, and a list without any JSDoc type is not checked.
+ */
+export type JsClientArgs<A extends any[]> = number extends A['length'] ? A :
+	false extends { [K in keyof A]: 0 extends (1 & A[K]) ? true : false }[number] ? OptionalAnyArgs<A> : [...Partial<A>, ...any[]];
+// Head is First with its parameter name.
+type OptionalAnyArgs<A extends any[]> = A extends [infer First, ...infer Rest]
+	? A extends [...infer Head, ...Rest]
+		? [0 extends (1 & First) ? true : false, []] extends [true, OptionalAnyArgs<Rest>]
+			? [...Partial<Head>, ...OptionalAnyArgs<Rest>]
+			: [...Head, ...OptionalAnyArgs<Rest>]
+		: A
+	: A;
+
+// Inferring four signatures repeats the first one of a shorter overload list.
+type Overloads<T> = T extends {
+	(ctx: any, ...args: infer A1): infer R1; (ctx: any, ...args: infer A2): infer R2;
+	(ctx: any, ...args: infer A3): infer R3; (ctx: any, ...args: infer A4): infer R4;
+} ? [[A1, R1], [A2, R2], [A3, R3], [A4, R4]] : never;
+type LastSignature<T> = T extends (...args: infer A) => infer R ? (...args: A) => R : never;
+type RpcCall<S> = S extends [infer A extends any[], infer R] ? (...args: ClientArgs<A>) => Promise<RpcResult<R>> : never;
+
+/** The calls of an overloaded handler besides its last signature. */
+export type RpcOverloads<T> = 0 extends (1 & T) ? unknown :
+	LastSignature<T> extends T ? unknown :
+	Overloads<T> extends [infer S1, infer S2, infer S3, infer S4]
+		? [S1, S4] extends [S4, S1] ? unknown : RpcCall<S1> & RpcCall<S2> & RpcCall<S3>
+		: unknown;
+// Each call of a generic handler chooses its own types.
+type IsGeneric<T> = keyof T extends never
+	? LastSignature<T> extends T ? false
+		: Overloads<T> extends [infer S1, unknown, unknown, infer S4] ? [S1, S4] extends [S4, S1] ? true : false : false
+	: false;
+
+/*
+ * The client holds what JSON carried: a Date, a Map or any other object with
+ * methods arrives as something else, so its position is `any`. So is a position
+ * the server only ever filled with null, [] or {}, because later events bring
+ * the real shape. With Json = false the value has not crossed the wire yet.
+ */
+type IsAnyArray<T> = 0 extends (1 & T) ? false : T extends readonly (infer Item)[] ? (0 extends (1 & Item) ? true : false) : false;
+type HasAnyArray<U> = true extends (U extends unknown ? IsAnyArray<U> : never) ? true : false;
+type PlainObjectKeys<U> = 0 extends (1 & U) ? never : U extends object
+	? U extends readonly unknown[] | Function ? never
+		: [HasMethod<U>, { [K in keyof U]: U[K] }] extends [false, U] ? keyof U : never
+	: never;
+type HasPlainObject<U> = [PlainObjectKeys<U>] extends [never] ? false : true;
+type Received<T, Json extends boolean = true> = 0 extends (1 & T) ? any : unknown extends T ? any :
+	[T] extends [null | undefined] ? any :
+	[HasAnyArray<T>, HasPlainObject<T>] extends [true, true] ? any :
+	[NonNullable<T>] extends [readonly unknown[]]
+		? [HasAnyArray<NonNullable<T>[number]>, HasPlainObject<NonNullable<T>[number]>] extends [true, true]
+			? any[] | Extract<T, null | undefined>
+			: ReceivedPart<T, Json>
+		: ReceivedPart<T, Json>;
+type ReceivedPart<T, Json extends boolean, All = T> =
+	T extends string | number | boolean | null | undefined ? T :
+	T extends void ? undefined :
+	T extends bigint | symbol | Function ? Json extends true ? any : T :
+	T extends readonly unknown[] ? ReceivedList<T, Json, All> :
+	[Extract<keyof T, string | number>] extends [never] ? any :
+	// Private members make a class differ from a copy of its own fields.
+	[HasMethod<T>, { [K in keyof T]: T[K] }] extends [false, T] ? ReceivedUnionFields<T, Json, All> :
+	Json extends true ? any : T;
+type HasMethod<T> = true extends {
+	[K in keyof T]: 0 extends (1 & T[K]) ? false : [T[K]] extends [null | undefined] ? false : T[K] extends Function ? true : false
+}[keyof T] ? true : false;
+type ReceivedFields<T, Json extends boolean> = { [K in keyof T]: Received<T[K], Json> };
+type ReceivedUnionFields<T, Json extends boolean, All> =
+	Exclude<PlainObjectKeys<All>, keyof T> extends never
+		? ReceivedFields<T, Json>
+		: ReceivedFields<T, Json> & { [K in Exclude<PlainObjectKeys<All>, keyof T>]?: undefined };
+type ReceivedList<T, Json extends boolean, All> = T extends readonly (infer Item)[]
+	? [Item] extends [never] ? [All] extends [readonly never[] | null | undefined] ? any[] : T :
+		Item[] extends T ? Received<Item, Json>[] :
+		T extends readonly [any?] | readonly [any, ...any[]] | readonly [...any[], any] ? ReceivedFields<T, Json> :
+		Json extends true ? any : T
+	: never;
+
+type HandlerResult<T> = T extends (...args: any[]) => infer R ? Awaited<R> : never;
+type RpcResult<R, Result = Awaited<R>> = 0 extends (1 & Result) ? any : [Result] extends [void] ? undefined : Received<Result>;
+
+/** The result a client receives from a generated RPC. */
+export type LiveResult<T> = 0 extends (1 & T) ? any : IsGeneric<T> extends true ? any : RpcResult<HandlerResult<T>>;
+
+// What happens to a loader's rows on the way out: pipe steps, then the
+// transform, then redaction. A step the types cannot follow leaves `any`.
+type Shaped<T, D> = 0 extends (1 & D) ? any :
+	[T extends { readonly __streamRedact?: () => infer R } ? R : never] extends [never]
+		? T extends { readonly __streamTransform?: (data: any) => infer P }
+			? [P] extends [never] ? Piped<T, D> : Transformed<D, P>
+			: Piped<T, D>
+		: any;
+type Transformed<D, P> = D extends null | undefined ? D : D extends readonly any[] ? P[] : P;
+type Piped<T, D> = '__streamRepiped' extends keyof T ? any : T extends { readonly __streamSteps: infer Steps } ? PipeSteps<D, Steps> : D;
+type PipeSteps<D, Steps> = Steps extends [] ? D :
+	Steps extends [infer Step, ...infer Rest]
+		? '__streamStep' extends keyof Step
+			? Step extends { readonly __streamStep?: infer Kind }
+				? PipeSteps<NonNullable<Kind> extends { as: infer As; value: infer V } ? Joined<D, As, V> : D, Rest>
+				: any
+			: any
+		: any;
+type Joined<D, As, V> = D extends readonly (infer Row)[] ? JoinedRow<Row, As, V>[] : D;
+type JoinedRow<Row, As, V> = 0 extends (1 & Row) ? any : string extends As ? any :
+	Row extends object ? { [K in keyof Row as K extends As ? never : K]: Row[K] } & { [K in As & string]: V } : any;
+
+// A page answers with its rows and keeps hasMore and cursor beside them.
+type PageData<R> = R extends { data: infer D; hasMore: unknown } ? D : R;
+
+/** A direct load answers on the server, with the page metadata around the rows. */
+export type StreamLoadResult<T> = 0 extends (1 & T) ? any : LoadedPage<T, HandlerResult<T>>;
+type LoadedPage<T, R, Rows = Exclude<R, { data: unknown; hasMore: unknown }>> = 0 extends (1 & R) ? any : [R] extends [void] ? any :
+	| (R extends { data: infer D; hasMore: unknown }
+		? { [K in keyof R]: K extends 'data' ? Received<Shaped<T, D>, false> : Received<R[K], false> } : never)
+	| ([Rows] extends [never] ? never : Received<Shaped<T, Rows>, false>);
+
+/** The value a client reads from a generated stream store. */
+export type StreamValue<T> = 0 extends (1 & T) ? any : [HandlerResult<T>] extends [void] ? any :
+	WithErrorMember<Received<Shaped<T, PageData<HandlerResult<T>>>>>;
+interface StreamErrorMember {
+	/** @deprecated Never set. Errors arrive on `store.error`; this keeps an `'error' in value` test compiling. */
+	error: import('./client.js').RpcError;
+}
+type WithErrorMember<D> = 0 extends (1 & D) ? any :
+	'error' extends (D extends object ? keyof D : never) ? D :
+	D | (Extract<D, object> & StreamErrorMember);
 
 type StreamOutput<S> = [ValidationTypes<S>] extends [never] ? any[] :
 	ValidationOutput<S> extends readonly any[] ? [...ValidationOutput<S>] : any[];
 type StreamTopic<S> = (ctx: LiveContext, ...args: StreamOutput<S>) => string | ResolvedTopicName;
-type StreamHandler<T, Topic, S> = T & { readonly __streamTopic: Topic; readonly __streamArgs?: S };
+type StreamHandler<T, Topic, S, P, Redact> = T & {
+	readonly __streamTopic: Topic; readonly __streamArgs?: S;
+	readonly __streamTransform?: (data: any) => P; readonly __streamRedact?: () => Redact;
+};
 
-// Both callbacks receive the same arguments. A contextual any on one side
-// must not erase the annotation on the other.
-type SharedStreamArg<A, B> = 0 extends (1 & A) ? B : 0 extends (1 & B) ? A : A & B;
-type StreamTail<A extends any[]> = A extends [unknown?, ...infer Rest] ? Rest : A;
-type StreamArguments<A extends any[], B extends any[]> =
-	A extends [] ? B : B extends [] ? A :
-	'0' extends keyof A | keyof B
-		? [] extends A & B
-			? [SharedStreamArg<A[0], B[0]>?, ...StreamArguments<StreamTail<A>, StreamTail<B>>]
-			: [SharedStreamArg<A[0], B[0]>, ...StreamArguments<StreamTail<A>, StreamTail<B>>]
-		: SharedStreamArg<A[number], B[number]>[];
+// The topic decides how a stream is called. The loader adds the types of the
+// arguments behind the ones the topic names, and those stay optional.
+type LoaderOnlyArgs<Topic extends any[], Loader extends any[]> =
+	number extends Topic['length'] ? [] :
+	Required<Topic> extends [unknown, ...infer TopicRest]
+		? Loader extends [unknown?, ...infer LoaderRest] ? LoaderOnlyArgs<TopicRest, LoaderRest> : []
+		: Partial<Loader>;
 
 // Channels carry only the topic type. Streams also carry their loader signature.
-type StreamCallbackArgs<T, Topic> = Topic extends string ? RpcClientArgs<T> :
-	'__streamArgs' extends keyof T ? StreamArguments<RpcClientArgs<Topic>, RpcClientArgs<T>> : RpcClientArgs<Topic>;
+type StreamCallbackArgs<T, Topic> =
+	Topic extends string ? Partial<RpcClientArgs<T>> :
+	'__streamArgs' extends keyof T
+		? [...RpcClientArgs<Topic>, ...LoaderOnlyArgs<RpcClientArgs<Topic>, RpcClientArgs<T>>]
+		: RpcClientArgs<Topic>;
 
 /** Subscription validation precedes topic resolution. Only the wire input is public. */
 export type StreamClientArgs<T> = 0 extends (1 & T) ? any[] :
@@ -2122,6 +2256,13 @@ export type StreamClientArgs<T> = 0 extends (1 & T) ? any[] :
 			? StreamCallbackArgs<T, Topic>
 			: ValidationTypes<S>['input'] extends readonly any[] ? [...ValidationTypes<S>['input']] : any[]
 		: T extends { __derivedSourceFactory: (...args: infer A) => any } ? A : any[];
+
+/**
+ * A direct load checks a literal argument list. An array variable has no
+ * positions to compare, and the loader ignores arguments it does not name.
+ */
+export type StreamLoadArgs<Given extends any[], Args extends any[]> =
+	number extends Given['length'] ? Given : number extends Args['length'] ? Args : [...Args, ...any[]];
 
 /** An opaque value returned by a tagged topic factory. */
 declare const topicNameBrand: unique symbol;
@@ -2160,11 +2301,14 @@ export namespace live {
 	 * }, { merge: 'crud', key: 'id', prepend: true });
 	 * ```
 	 */
-	function stream<T extends (ctx: LiveContext, ...args: StreamOutput<S>) => any, S = unknown>(
+	function stream<
+		T extends (ctx: LiveContext, ...args: StreamOutput<S>) => any,
+		S = unknown, P = never, Rules extends true | PiiRedactRules = never, Redacted = never
+	>(
 		topic: string,
 		initFn: T,
-		options?: StreamOptions<S>
-	): StreamHandler<T, string, S>;
+		options?: StreamOptions<S, P, Rules, Redacted>
+	): StreamHandler<T, string, S, P, Rules | Redacted>;
 
 	/**
 	 * Mark a function as a stream provider with a dynamic topic.
@@ -2190,12 +2334,13 @@ export namespace live {
 	 */
 	function stream<
 		T extends (ctx: LiveContext, ...args: StreamOutput<S>) => any,
-		S = unknown, Topic extends StreamTopic<S> = StreamTopic<S>
+		S = unknown, Topic extends StreamTopic<S> = StreamTopic<S>, P = never,
+		Rules extends true | PiiRedactRules = never, Redacted = never
 	>(
 		topicFn: Topic,
 		initFn: T,
-		options?: StreamOptions<S>
-	): StreamHandler<T, Topic, S>;
+		options?: StreamOptions<S, P, Rules, Redacted>
+	): StreamHandler<T, Topic, S, P, Rules | Redacted>;
 
 	/**
 	 * Create an ephemeral pub/sub channel with no database initialization.
@@ -2387,6 +2532,10 @@ export namespace live {
 	 * );
 	 * ```
 	 */
+	function deprecate<T extends (ctx: LiveContext, ...args: any[]) => any>(
+		fn: T,
+		options?: { message?: string; since?: string; use?: string; removeBy?: string }
+	): T;
 	function deprecate<T extends Function>(
 		fn: T,
 		options?: { message?: string; since?: string; use?: string; removeBy?: string }
@@ -4193,7 +4342,7 @@ type RoomActionArgs<Ids extends unknown[], Args extends unknown[]> =
 /** @internal Room actions already receive the room arguments before the payload. */
 export type RoomClientAction<R extends RoomExport, Name extends string> =
 	NonNullable<R['__actions']>[Name] extends (ctx: any, ...args: infer Args) => infer Result
-		? (...args: RoomActionArgs<RoomClientArgs<R>, Args>) => Result
+		? (...args: RoomActionArgs<RoomClientArgs<R>, Args>) => Promise<RpcResult<Result>>
 		: (...args: any[]) => Promise<any>;
 
 /**
@@ -5359,7 +5508,12 @@ export interface PipeTransform {
  * );
  * ```
  */
-export function pipe<T extends Function>(stream: T, ...transforms: PipeTransform[]): T;
+export function pipe<T extends Function, Steps extends PipeTransform[]>(
+	stream: T, ...transforms: Steps
+): T & (T extends { readonly __streamSteps: unknown } ? { readonly __streamRepiped: true } : { readonly __streamSteps: Steps });
+/** A step that keeps the row type. The marker exists in the types only. */
+type PipeRowStep = PipeTransform & { readonly __streamStep?: 'rows' };
+type PipeJoinStep<As, V> = PipeTransform & { readonly __streamStep?: { as: As; value: V } };
 export namespace pipe {
 	/**
 	 * Filter items from initial data. Does NOT apply to live events.
@@ -5367,13 +5521,13 @@ export namespace pipe {
 	 * `VALIDATION` at declaration), because background reloads broadcast one
 	 * `refreshed` event to every subscriber of the topic.
 	 */
-	function filter(predicate: (ctx: LiveContext, item: any) => boolean): PipeTransform;
+	function filter(predicate: (ctx: LiveContext, item: any) => boolean): PipeRowStep;
 	/** Sort initial data by a field. */
-	function sort(field: string, direction?: 'asc' | 'desc'): PipeTransform;
+	function sort(field: string, direction?: 'asc' | 'desc'): PipeRowStep;
 	/** Cap initial data to N items. */
-	function limit(n: number): PipeTransform;
+	function limit(n: number): PipeRowStep;
 	/** Enrich each item by resolving a field via an async function. */
-	function join(field: string, resolver: (value: any) => Promise<any>, as: string): PipeTransform;
+	function join<V, As extends string>(field: string, resolver: (value: any) => Promise<V>, as: As): PipeJoinStep<As, V>;
 }
 
 /**

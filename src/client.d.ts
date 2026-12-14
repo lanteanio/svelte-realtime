@@ -344,7 +344,7 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 		asyncOp: () => Promise<R> | R,
 		optimisticChange:
 			| { event: string; data: any }
-			| ((current: T) => T | void)
+			| ((current: Exclude<T, undefined>) => any)
 	): Promise<R>;
 	/**
 	 * Stream-side counterpart to `rpc.createOptimistic`. Equivalent to
@@ -367,11 +367,11 @@ export interface StreamStore<T = any> extends CurrentReadable<T> {
 		rpc: { createOptimistic: Function },
 		callArgs: any[],
 		optimisticChange:
-			| ((current: T, args: any[]) => T | void)
+			| ((current: Exclude<T, undefined>, args: any[]) => any)
 			| { event: string; data: any }
 	): Promise<any>;
 	/** Pre-populate with SSR data to avoid loading spinners. */
-	hydrate(initialData: T): StreamStore<T>;
+	hydrate<D extends T>(initialData: D): StreamStore<0 extends (1 & D) ? Exclude<T, undefined> : undefined extends D ? T : Exclude<T, undefined>>;
 	/** Load the next page of data (cursor-based pagination). */
 	loadMore(...extraArgs: any[]): Promise<boolean>;
 	/** Whether more pages are available for loading. */

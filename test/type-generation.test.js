@@ -113,10 +113,12 @@ const limits: number[] = await paged.load({}, { args: ['1', 2] });
 paged('1', 'two');
 // @ts-expect-error page results are numbers
 (await paged.load({}, { args: ['1'] }))[0].toUpperCase();
+const given: string[] = ['1'];
+await paged.load({}, { args: given }); await counter.load({}, { args: ['unused'] });
 search(); search('item', 2); tags('name', 'a', 'b');
 await search.load({}, { args: ['item', 2] });
 await stats.load({}, { args: [1] });
-derived('room'); alerts(1); addNote('Title'); total.subscribe(n => n);
+derived('room'); alerts(1); addNote('Title').then(note => note); total.subscribe(n => n);
 // @ts-expect-error a local alias retains the real field names
 todo.titel;
 // @ts-expect-error imported types stay in scope
@@ -157,18 +159,12 @@ groups('id');
 search.load({}, { args: ['item', '2'] });
 // @ts-expect-error the topic rest parameter covers the untyped first loader parameter
 tags(1);
-// @ts-expect-error the loader restricts every trailing tag
-tags('name', 'c');
 // @ts-expect-error a loader-only parameter is checked on direct loads
 edits.load({}, { args: ['1', 42] });
-// @ts-expect-error the loader supplies the type for the unannotated topic parameter
-rows(42);
-// @ts-expect-error each callback can type a different position
+// The topic decides the arguments it names, whatever the loader adds.
+tags('name', 'c'); rows(42); byTag('staff', '2'); reports('id');
+// @ts-expect-error the topic types its own position
 byTag(1, 2);
-// @ts-expect-error the second position comes from the loader
-byTag('staff', '2');
-// @ts-expect-error only the topic defaults the page
-reports('id');
 // @ts-expect-error loader rest parameters stay typed
 edits('id', 1);
 // @ts-expect-error a static stream load still forwards arguments to its loader
@@ -196,6 +192,290 @@ total.current?.toUpperCase();
 			&& d.code === 7016 && d.message.includes("module 'cookie'")))).toEqual([]);
 	}, 60000);
 
+	it('keeps optional topic arguments and separates the store value from the direct load result', () => {
+		const root = fixture();
+		source(root, 'feed.ts', `
+import { live, pipe } from 'svelte-realtime/server';
+type Post = { id: string; title: string };
+declare function list(options: { limit: number; after: unknown }): Promise<Post[]>;
+export const posts = live.stream('posts', async (ctx) => {
+  const limit = 20;
+  const rows = await list({ limit: limit + 1, after: ctx.cursor });
+  const hasMore = rows.length > limit;
+  const data = hasMore ? rows.slice(0, limit) : rows;
+  const cursor = data.length > 0 ? data[data.length - 1].id : null;
+  return { data, hasMore, cursor };
+}, { merge: 'crud', key: 'id' });
+export const feed = live.stream((ctx, id?: string) => 'feed:' + id, async (ctx, id) => [id]);
+export const paged = live.stream((ctx, org: string, page: number = 1) => org + page, async (ctx, org, page) => [page]);
+export const defaults = live.stream((ctx, page = 1) => 'page:' + page, async (ctx, page) => [page]);
+export const tags = live.stream((ctx, ...ids: string[]) => ids.join(), async (ctx, first) => [first]);
+export const preview = live.stream((ctx, id) => 'preview:' + id, (ctx, id?: string) => id);
+export const summaries = live.stream('summaries', () => ({ data: [{ id: 1 }], hasMore: false }), {
+  transform: row => ({ title: String(row.id) })
+});
+export const flag = live.stream('flag', () => 1, { merge: 'set', transform: n => String(n) });
+export const joined = pipe(live.stream('joined', () => [{ id: 1 }]), pipe.join('id', async () => 'name', 'authorName'));
+export const online = live.stream('online', async () => [], { merge: 'presence' });
+export const banner = live.stream('banner', () => null, { merge: 'set' });
+export const selection = live.stream('selection', (): Post | null => null, { merge: 'set' });
+export const lobby = live.stream('lobby', () => ({}), { merge: 'set' });
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+import { posts, feed, paged, defaults, tags, preview, summaries, flag, joined, online, banner, lobby, selection } from '$live/feed';
+feed(); feed('a'); paged('org'); defaults(); tags(); preview('a');
+await feed.load({}, { args: [] });
+await paged.load({}, { args: ['org'] });
+// @ts-expect-error a topic argument stays typed when optional
+feed(1);
+// @ts-expect-error the required position before the default is preserved
+paged();
+// @ts-expect-error the default is numeric
+paged('org', 'page');
+// @ts-expect-error a typed rest parameter constrains the first position
+tags(1);
+for (const post of posts.current ?? []) post.title.toUpperCase();
+posts.subscribe(rows => rows?.map(row => row.id));
+const page = await posts.load({});
+page.data[0].title.toUpperCase();
+page.hasMore;
+// @ts-expect-error the store receives only the rows
+posts.current?.hasMore;
+// @ts-expect-error the row type survives pagination
+posts.current?.[0].title.toFixed();
+summaries.current?.[0].title.toUpperCase();
+(await summaries.load({})).data[0].title.toUpperCase();
+// @ts-expect-error the transform omitted the original id
+summaries.current?.[0].id;
+// @ts-expect-error the projection also applies to direct loads
+(await summaries.load({})).data[0].id;
+flag.current?.toUpperCase();
+// @ts-expect-error a projected scalar is no longer numeric
+flag.current?.toFixed();
+joined.current?.[0].authorName;
+online.current?.[0].name;
+banner.current?.text;
+lobby.current?.state;
+// @ts-expect-error a nullable row still has a known shape
+selection.current?.missing;
+`);
+		realtime.generateTypes({ root });
+		expect(diagnostics(root)).toEqual([]);
+	}, 60000);
+
+	it('types a value as JSON delivers it, or as any where the types cannot tell', () => {
+		const root = fixture();
+		source(root, 'wire.ts', `
+import { live, pipe, type PipeTransform, type StreamOptions, type LiveContext } from 'svelte-realtime/server';
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+type Tree = { id: string; kids: Tree[] };
+type Id = string & { readonly __brand: 'Id' };
+class Money { #cents = 1; constructor(public currency: string) {} }
+type Row = { id: Id; at: Date; tags: Set<string>; money: Money; size: [number, string]; tree: Tree; json: Json;
+  when: Date | null; note?: string; kind: { type: 'a'; a: number } | { type: 'b'; b: Date } };
+declare function list(): Promise<Row[]>;
+declare const shared: StreamOptions;
+export const getRow = live(async () => (await list())[0]);
+export const save = live(async () => {});
+export const rows = live.stream('rows', list);
+export const pages = live.stream('pages', async (ctx) => ctx.user ? { data: await list(), hasMore: true } : { data: [], hasMore: false });
+export const board = live.stream('board', async () => ({ user: null, cards: [], open: true }), { merge: 'set' });
+export const totals = live.derived(['rows'], async () => ({ count: 1, at: new Date() }));
+export const authors = pipe(live.stream('authors', list), pipe.sort('id'), pipe.join('id', async () => ({ name: 'x' }), 'author'), pipe.limit(3));
+export const named = pipe(live.stream('named', list, { transform: row => ({ label: String(row.id) }) }), pipe.join('id', async () => 1, 'extra'));
+const pick: PipeTransform = { transformInit: data => data.map(row => row.id) };
+export const picked = pipe(live.stream('picked', list), pick);
+export const masked = live.stream('masked', list, { piiRedact: { fields: { money: 'mask' } } });
+export const redacted = live.stream('redacted', list, { piiRedact: data => data });
+export const configured = live.stream('configured', list, shared);
+function find(ctx: LiveContext, id: string): { id: string }; function find(ctx: LiveContext, ids: string[], limit: number): number;
+function find(ctx: LiveContext, id: any): any { return id; }
+export const lookup = live(find);
+export const echo = live(async <T extends { id: string }>(ctx: LiveContext, value: T) => value);
+export const search = live(async (ctx, cursor = null, tags = []) => ({ cursor, tags }));
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+import { getRow, save, rows, pages, board, totals, authors, named, picked, masked, redacted, configured, lookup, echo, search } from '$live/wire';
+const row = await getRow();
+const day: string = row.at.slice(0, 10);
+row.tags.anything; row.money.anything; row.when?.slice(0, 4);
+const size: [number, string] = row.size;
+const deep: string = row.tree.kids[0].kids[0].id;
+if (row.kind.type === 'a') row.kind.a.toFixed(); else row.kind.b.slice(0, 10);
+// @ts-expect-error the fields JSON keeps stay typed
+row.missing;
+// @ts-expect-error a branded string keeps its brand
+const id: typeof row.id = 'plain';
+// @ts-expect-error nothing is returned
+(await save()).ok;
+rows.current?.[0].at.slice(0, 10);
+(await rows.load({}))[0].at.getTime();
+pages.current?.[0].tree.id;
+// @ts-expect-error an empty first page does not hide the row type
+pages.current?.[0].missing;
+board.current?.user.name; board.current?.cards[0].title;
+// @ts-expect-error the rest of the first value is known
+board.current?.open.length;
+totals.current?.at.slice(0, 10); totals.current?.count.toFixed();
+authors.current?.[0].author.name.toUpperCase();
+// @ts-expect-error the joined field has the type of its resolver
+authors.current?.[0].author.missing;
+named.current?.[0].label.toUpperCase();
+// @ts-expect-error the stream transform runs after the pipe
+named.current?.[0].extra;
+picked.current?.[0].anything; masked.current?.[0].money.length; redacted.current?.[0].anything; configured.current?.[0].anything;
+if (rows.current && 'error' in rows.current) rows.current.error.code; else rows.current?.map(r => r.id);
+const one: { id: string } = await lookup('a');
+const many: number = await lookup(['a'], 2);
+// @ts-expect-error the limit belongs to the other overload
+lookup('a', 2);
+(await echo({ id: 'a', name: 'b' })).name;
+search(); search('next', ['a']);
+const hydrated = rows.hydrate(await rows.load({}));
+hydrated.current.length;
+await rows.mutate(() => save(), current => current.filter(r => r.id !== 'a'));
+await rows.mutate(() => save(), current => [...current, { id: 'temporary' }]);
+`);
+		realtime.generateTypes({ root });
+		expect(diagnostics(root)).toEqual([]);
+	}, 60000);
+
+	it.each([['ts', true], ['ts', false], ['js', true], ['js', false]])('keeps documented application code compiling with a .%s live module and strict=%s', (extension, strict) => {
+		const root = fixture();
+		writeFileSync(join(root, 'app.d.ts'), `
+interface Row { id: string; text: string; title: string; status: string; qty: number; createdAt: Date }
+interface Table { all(): Promise<Row[]>; list(options: any): Promise<Row[]>; insert(row: any): Promise<Row>; count(): Promise<number> }
+declare const db: Record<'todos' | 'posts' | 'messages' | 'orders' | 'beta', Table>;
+`);
+		source(root, 'todos.' + extension, `
+import { live } from 'svelte-realtime/server';
+export const todos = live.stream('todos', async (ctx) => {
+  return db.todos.all();
+}, { merge: 'crud', key: 'id' });
+export const addTodo = live(async (ctx, text) => {
+  const todo = await db.todos.insert({ text });
+  ctx.publish('todos', 'created', todo);
+  return todo;
+});
+`);
+		source(root, 'feed.' + extension, `
+import { live, pipe } from 'svelte-realtime/server';
+export const posts = live.stream('posts', async (ctx) => {
+  const limit = 20;
+  const rows = await db.posts.list({ limit: limit + 1, after: ctx.cursor });
+  const hasMore = rows.length > limit;
+  const data = hasMore ? rows.slice(0, limit) : rows;
+  const cursor = data.length > 0 ? data[data.length - 1].id : null;
+  return { data, hasMore, cursor };
+}, { merge: 'crud', key: 'id' });
+export const presence = live.stream(
+  (ctx, roomId) => 'presence:' + roomId,
+  async (ctx, roomId) => [],
+  { merge: 'presence' }
+);
+export const auditFeed = live.stream(
+  (ctx, orgId) => 'audit:' + orgId,
+  async (ctx, orgId) => db.messages.list({ orgId }),
+  { merge: 'crud', key: 'id', transform: (row) => ({ id: row.record_id, op: row.operation, at: row.changed_at }) }
+);
+export const notes = pipe(
+  live.stream('notes', async (ctx) => db.messages.all(), { merge: 'crud', key: 'id' }),
+  pipe.filter((ctx, item) => !item.dismissed),
+  pipe.join('authorId', async (id) => 'name', 'authorName')
+);
+export const orders = live.stream('orders', async (ctx) => db.orders.all());
+export const stats = live.derived(['orders'], async () => ({ totalOrders: await db.orders.count() }));
+export const betaFeed = live.gate(
+  (ctx) => ctx.user?.flags?.includes('beta'),
+  live.stream('beta-feed', async (ctx) => db.beta.list(50), { merge: 'latest' })
+);
+export const uploadAvatar = live.binary(async (ctx, buffer, filename) => ({ url: filename }));
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+/// <reference path="./app.d.ts" />
+import { batch, combine } from 'svelte-realtime/client';
+import { todos, addTodo, empty } from '$live/todos';
+import { posts, presence, auditFeed, notes, orders, stats, betaFeed, uploadAvatar } from '$live/feed';
+declare const data: any;
+for (const todo of todos.current ?? []) todo.createdAt.slice(0, 10) + todo.text;
+const items = (todos.current ?? empty.current ?? []).filter((todo: { status: string }) => todo.status);
+const hydrated = todos.hydrate(data.todos);
+for (const todo of hydrated.current) todo.title;
+todos.optimistic('created', { id: 'a', text: 'b' });
+await todos.mutate(() => addTodo('a'), current => [...current, { id: 'a', text: 'b' }]);
+await todos.mutate(() => addTodo('a'), { event: 'created', data: { id: 'a' } });
+for (const post of posts.current ?? []) post.title;
+if (posts.hasMore) await posts.loadMore();
+for (const user of presence('room').current ?? []) user.name;
+for (const row of auditFeed('org').current ?? []) row.op;
+for (const note of notes.current ?? []) note.authorName;
+const dashboard = combine(orders, stats, (o, s) => ({ pending: o?.filter(x => x.status === 'pending').length ?? 0, total: s?.totalOrders }));
+dashboard.current.pending;
+for (const item of betaFeed.when(true).current ?? []) item.title;
+const { url } = await uploadAvatar(new ArrayBuffer(1), 'me.png');
+const [first, second] = await batch(() => [addTodo('a'), addTodo('b')]);
+first.id + second.text + url + items.length;
+`);
+		realtime.generateTypes({ root });
+		expect(diagnostics(root, 'src/live', { allowJs: true, checkJs: true, strict })
+			// Unannotated handler parameters are the application's own choice.
+			.filter(d => d.code !== 7006 && d.code !== 7031)).toEqual([]);
+	}, 60000);
+
+	it.each([true, false])('normalizes object-spread unions and untyped array fallback unions in JS live modules (strict=%s)', (strict) => {
+		const root = fixture();
+		source(root, 'unions.js', `
+import { live } from 'svelte-realtime/server';
+function failure(code) {
+  if (code === 1) return { kind: 'offline', code: 'OFFLINE', error: 'offline' };
+  return { kind: 'error', code: 'FAILED', error: 'failed' };
+}
+export const state = live(async (ctx, active) => {
+  const base = { id: ctx.user?.id ?? null };
+  if (!active) return { ...base, running: false };
+  return { ...base, running: true, seed: 42, dropRate: 0.25 };
+});
+export const send = live(async (ctx, mode) => {
+  if (mode === 1) return { ok: true, scheduled: true, fireAt: Date.now() };
+  if (mode === 2) return { ok: false, ...failure(1), via: 'push' };
+  return { ok: true, ack: 'done', via: 'push' };
+});
+/** @returns {Promise<any[][]>} */
+async function pgRows() { return []; }
+function memRows() { return [{ board_id: '1', title: 'Board', last_activity: '2026-01-01' }]; }
+const listBoards = Math.random() > 0.5 ? pgRows : memRows;
+export const boards = live.stream('boards', async () => listBoards(), { merge: 'crud', key: 'board_id' });
+
+/** @returns {Promise<any[]>} */
+async function pgRow() { return []; }
+function memRow() { return { board_id: '1', background: '#fff' }; }
+const getBoard = Math.random() > 0.5 ? pgRow : memRow;
+export const settings = live.stream((ctx, id) => 's:' + id, async () => getBoard(), { merge: 'set' });
+`);
+		writeFileSync(join(root, 'consumer.ts'), `
+import { state, send, boards, settings } from '$live/unions';
+async function check() {
+  const s = await state(true);
+  if (s.running) { String(s.seed); const d: number | undefined = s.dropRate; void d; }
+  // @ts-expect-error undeclared keys stay rejected on object unions
+  s.missing;
+  const res = await send(1);
+  if (res.scheduled) { const at: number | undefined = res.fireAt; void at; }
+  else if (res.ok) { const ack: string | undefined = res.ack; void ack; }
+  else { const err: string | undefined = res.error; const kind: string | undefined = res.kind; void err; void kind; }
+  // @ts-expect-error undeclared keys stay rejected on multi-branch unions
+  res.missing;
+  const list = boards.current;
+  if (list) [...list].sort((a, b) => a.board_id.localeCompare(b.board_id));
+  const bg = settings('1').current?.background;
+  void bg;
+}
+void check;
+`);
+		realtime.generateTypes({ root });
+		expect(diagnostics(root, 'src/live', { allowJs: true, checkJs: false, strict })).toEqual([]);
+	}, 60000);
+
 	it('types the streams and action calls that each room and multiplayer namespace exposes', () => {
 		const root = fixture();
 		source(root, 'collab.ts', `
@@ -213,7 +493,7 @@ export const board = live.room({
   cursors: true, owner: true, enumerable: true,
   actions: {
     ...actions, rename: (ctx, boardId: string, title: string): number => title.length,
-    reset: () => true,
+    reset: () => true, touch: () => ({ at: new Date(), count: 1 }),
     clean(ctx, id?: string, limit?: number) { return limit; },
     archive(ctx, ...args: any[]) { return true; },
     update(ctx, id, index: number) { return index; }
@@ -254,6 +534,7 @@ const created: Promise<{ boardId: string; index: number }> = board.add('b', { ti
 const renamed: Promise<number> = board.rename('b', 'Title');
 board.add('b', { title: 'Card' }, 1);
 board.reset('b'); board.update('b', 1);
+board.touch('b').then(result => result.at.slice(0, 10) + result.count.toFixed());
 board.clean('b'); board.clean('b', 2); board.archive('b', 1);
 custom.data(1, 'extra'); custom.ping(1); custom.set(1, 'abc');
 board.rename.fireAndForget('b', 'Title');

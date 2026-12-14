@@ -41,7 +41,7 @@ cached store until all subscribers unsubscribe.
 
 Realtime calls the function as `(ctx, ...args)`. Its first parameter is `ctx` however it is named or destructured, and client arguments start at the second. A function written for client arguments alone, such as `(id) => 'feed:' + id`, `({ roomId }) => 'room:' + roomId`, or `(id) => 'b:' + Number(id)`, resolves an invalid topic and refuses every subscribe in development and production.
 
-The topic function and loader receive the same arguments. Generated `$live` types check both signatures for client calls and `.load(platform, { args })`. For example, a topic can use just the room ID while the loader accepts a second `limit: number = 20` argument.
+The topic function and loader receive the same arguments. Generated `$live` types take each argument from the topic function and the ones behind it from the loader, for client calls and for a literal `.load(platform, { args: [...] })`. For example, a topic can use just the room ID while the loader accepts a second `limit: number = 20` argument. An argument only the loader names is optional.
 
 Annotate defaulted parameters explicitly because TypeScript can infer `any` from the callback context even when a default value is present. When you supply an `args` schema, callers pass its input and both callbacks receive its output.
 
