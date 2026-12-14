@@ -26,7 +26,7 @@ export abstract class DocView {
 	readonly status: string;
 	/** True after a successful sync on the current connection. */
 	readonly synced: boolean;
-	/** True while the sync exchange is failing and recovery is pending. */
+	/** True while the sync exchange is failing or the server still lacks an edit, and recovery is pending. */
 	readonly degraded: boolean;
 	/** The access record, or null before the first sync reply. */
 	readonly access: DocAccess | null;

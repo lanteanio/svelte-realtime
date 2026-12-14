@@ -1284,6 +1284,10 @@ export function _crdtRegister(kind, config) {
 		if (!current) return;
 		// A mounted editor can write before its first sync after a reload.
 		_adoptConfig(rec, current);
+		if (ctx.platform?.crdt && _localAdmissionOnly(current)) {
+			try { _assertClusterMount(current, ctx.platform, name); }
+			catch (error) { _refuseDocUpdate(ctx, rec, name, mountId, /** @type {LiveError} */ (error)); }
+		}
 		const permissionVersion = access.permissionVersion;
 		let edit = null;
 		if (current.validate || current.admissionStore) {
@@ -1384,7 +1388,7 @@ export function _crdtRegister(kind, config) {
 		const docs = rec && _crdtWsDocs.get(ws);
 		if (docs) for (const held of docs.values()) {
 			if (held.rec === rec && held.mounts.has(args[argCount + 1])) {
-				return _notifyDocRefusal(ws, platform, rec, held.name, args[argCount + 1], new LiveError('OVERLOADED', 'Too many concurrent calls'), true);
+				_notifyDocRefusal(ws, platform, rec, held.name, args[argCount + 1], new LiveError('OVERLOADED', 'Too many concurrent calls'), true);
 			}
 		}
 	};

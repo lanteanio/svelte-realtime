@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { live, LiveError, _prepareHmr, _resetCrdt } from '../src/server.js';
-import { _drainCrdtOnClose } from '../src/server/crdt.js';
+import { _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
@@ -322,4 +322,118 @@ it('passes an application refusal through and reports an unexpected validator fa
 	await c.set('fine');
 	await c.sync();
 	expect(c.doc.getMap('root').toJSON()).toEqual({ fine: true });
+});
+
+it('classifies malformed updates as MALFORMED_UPDATE instead of missing earlier edits', async () => {
+	const admissionStore = logStore();
+	const platform = mockPlatform();
+	const board = live.doc({ topic, guard: () => true, admissionStore });
+	const a = await editor(board, platform, 1);
+	for (const bad of [new TextEncoder().encode('not a yjs update'), new Uint8Array([1, 1, 1, 1])]) {
+		await expect(a.send(bad)).rejects.toMatchObject({ code: 'MALFORMED_UPDATE' });
+	}
+	expect(a.notices().map(frame => [frame.event, frame.data.code])).toEqual([
+		['document-refusal', 'MALFORMED_UPDATE'],
+		['document-refusal', 'MALFORMED_UPDATE']
+	]);
+	expect(admissionStore.log).toEqual([]);
+});
+
+it('terminates binary search cleanly when a validator verdict flips mid-batch', async () => {
+	let calls = 0;
+	const board = live.doc({
+		topic,
+		guard: () => true,
+		validate(_ctx, doc) {
+			calls++;
+			const size = doc.getMap('root').size;
+			// Allow 2 on the first check, then tighten to 1 on subsequent checks.
+			return calls <= 2 ? size <= 2 : size <= 1;
+		}
+	});
+	const platform = mockPlatform();
+	const a = await editor(board, platform, 1);
+	const results = await Promise.all([
+		outcome(a.set('k1')),
+		outcome(a.set('k2')),
+		outcome(a.set('k3')),
+		outcome(a.set('k4'))
+	]);
+	expect(results[0]).toBe('stored');
+	expect(results[1]).toBe('VALIDATION');
+	expect(results.slice(2)).toEqual(['UNAVAILABLE', 'UNAVAILABLE']);
+	const b = await editor(board, platform, 2);
+	expect(b.doc.getMap('root').toJSON()).toEqual({ k1: true });
+});
+
+it('does not crash when serving an accepted prefix after trailing edits drop copies without a store', async () => {
+	const board = live.doc({
+		topic,
+		guard: () => true,
+		validate(_ctx, doc) {
+			const m = doc.getMap('root');
+			return !m.has('bad1') && !m.has('bad2');
+		}
+	});
+	const platform = mockPlatform();
+	const a = await editor(board, platform, 1);
+	const results = await Promise.all([
+		outcome(a.set('ok')),
+		outcome(a.set('bad1')),
+		outcome(a.set('bad2'))
+	]);
+	expect(results).toEqual(['stored', 'VALIDATION', 'UNAVAILABLE']);
+	const b = await editor(board, platform, 2);
+	expect(b.doc.getMap('root').toJSON()).toEqual({ ok: true });
+});
+
+it('never commits to admissionStore after document erasure interrupts staging', async () => {
+	const commits = [];
+	const admissionStore = {
+		async load() { return null; },
+		async commit(_topic, change) {
+			commits.push(change);
+			return true;
+		}
+	};
+	const platform = mockPlatform();
+	let triggerErase = true;
+	const board = live.doc({
+		topic,
+		guard: () => true,
+		admissionStore,
+		validate() {
+			if (triggerErase) {
+				triggerErase = false;
+				// Synchronously triggers closeDocAdmissions (state.closed = true, controller.abort()) before commit().
+				expect(_purgeCrdtDocs([topic]).count).toBe(1);
+			}
+			return true;
+		}
+	});
+	const a = await editor(board, platform, 1);
+	expect(await outcome(a.set('erased-write'))).toBe('UNAVAILABLE');
+	expect(commits).toEqual([]);
+	// Verify a fresh mount works cleanly and does not hang on any aborted signal.
+	const b = await editor(board, platform, 2);
+	await b.set('after-erasure');
+	expect(commits).toHaveLength(1);
+});
+
+it('refuses writes when dev HMR adds validate without admissionStore on a clustered document', async () => {
+	const platform = mockPlatform();
+	platform.crdt = {
+		instanceId: 'w1',
+		onMessage: () => () => {},
+		relayUpdate: () => {},
+		requestSync: () => {},
+		sendSyncReply: () => {},
+		acquirePersistDetailed: async () => ({ acquired: true, fresh: false })
+	};
+	const v1 = live.doc({ topic, guard: () => true });
+	const a = await editor(v1, platform, 1);
+	await a.set('before-hmr');
+	_prepareHmr();
+	live.doc({ topic, guard: () => true, validate: () => true });
+	await expect(a.set('after-hmr')).rejects.toMatchObject({ code: 'UNAVAILABLE' });
 });

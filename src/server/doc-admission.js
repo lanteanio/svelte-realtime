@@ -107,7 +107,10 @@ export function closeDocAdmissions(rec, name) {
  * @param {any} rec
  */
 export function renewDocAdmissions(rec) {
-	for (const state of rec.admissions.values()) state.stale = true;
+	for (const state of rec.admissions.values()) {
+		state.stale = true;
+		if (!state.running) dropCopies(state);
+	}
 }
 
 /** @param {any} config @param {unknown} error @param {string} topic @param {'load' | 'store' | 'validate'} op */
@@ -218,6 +221,10 @@ async function run(rec, name, state) {
 			const limit = timeLimit(state);
 			try {
 				const committed = groups.length > 0 && await decide(rec, name, state, groups, limit);
+				if (state.closed) {
+					refresh?.reject(retry('UNAVAILABLE', 'Document was released'));
+					return;
+				}
 				// A commit proves that nothing newer was stored before it.
 				if (refresh && !committed && rec.current.admissionStore) await load(rec, name, state, limit);
 				refresh?.resolve();
@@ -226,8 +233,10 @@ async function run(rec, name, state) {
 			} finally { limit.end(); }
 		}
 	} catch (error) {
-		for (const edit of state.edits.splice(0)) edit.settle(error, true);
-		state.refresh?.reject(error);
+		const refusal = error instanceof LiveError ? error : retry('UNAVAILABLE', 'Document admission failed');
+		if (!(error instanceof LiveError) && !state.closed) reportDocFailure(rec.current, error, name, 'load');
+		for (const edit of state.edits.splice(0)) edit.settle(refusal, true);
+		state.refresh?.reject(refusal);
 		state.refresh = null;
 		state.bytes = 0;
 	} finally {
@@ -252,6 +261,12 @@ function timeLimit(state) {
 			if (started) return started;
 			const deadline = new AbortController();
 			const signal = AbortSignal.any([state.controller.signal, deadline.signal]);
+			if (signal.aborted) {
+				/** @type {Promise<never>} */
+				const interrupted = Promise.reject(retry('UNAVAILABLE', 'Document admission interrupted'));
+				interrupted.catch(() => {});
+				return started = { signal, interrupted };
+			}
 			timer = setTimer(() => deadline.abort(), DEADLINE_MS);
 			/** @type {Promise<never>} */
 			const interrupted = new Promise((_, reject) => {
@@ -260,7 +275,7 @@ function timeLimit(state) {
 			interrupted.catch(() => {});
 			return started = { signal, interrupted };
 		},
-		end() { if (started) clearTimer(timer); }
+		end() { if (started && timer !== undefined) clearTimer(timer); }
 	};
 }
 
@@ -281,6 +296,7 @@ async function decide(rec, name, state, groups, limit) {
 		const refused = [];
 		try {
 			for (const group of groups) await stage(rec, name, state, config, group, accepted, refused);
+			if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 			const updates = accepted.flatMap(part => part.updates);
 			if (store && updates.length > 0) {
 				let committed = false;
@@ -290,12 +306,23 @@ async function decide(rec, name, state, groups, limit) {
 					// Another worker was first. Add what it stored to the copies. They
 					// hold this batch already and stay current unless the two together
 					// break the limit or the validator's rules.
-					if (++conflicts > 2) await Promise.race([limit.start().interrupted, new Promise(done => setTimer(done, randomFloat() * Math.min(50, conflicts * 5)))]);
+					if (++conflicts > 2) {
+						let waitTimer;
+						try {
+							await Promise.race([
+								limit.start().interrupted,
+								new Promise(done => { waitTimer = setTimer(done, randomFloat() * Math.min(50, conflicts * 5)); })
+							]);
+						} finally { clearTimer(waitTimer); }
+					}
+					if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 					await load(rec, name, state, limit);
 					if (rec.current !== config || (config.validate && !accepted.every(part => stillValid(state, config, name, part)))) dropCopies(state);
 				}
 				// Decide every edit again on the document as it is now.
 				if (!committed) continue;
+			} else if (accepted.length > 0 && !state.scratch) {
+				await prepareCopies(rec, name, state, config, accepted);
 			}
 			if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 			for (const part of accepted) serve(rec, name, state, part);
@@ -357,11 +384,14 @@ async function stage(rec, name, state, config, group, accepted, refused) {
 		/** @type {Uint8Array[]} */
 		let updates = [];
 		while (count > 0) {
+			if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 			await prepareCopies(rec, name, state, config, accepted);
+			if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 			const result = tryEdits(rec, name, state, config, edits, count);
 			if (result.bad !== 0) {
 				bad = result.bad;
 				error = result.error;
+				if (bad <= good) good = bad - 1;
 			}
 			if (result.kept) {
 				updates = result.updates;
@@ -390,9 +420,6 @@ function tryEdits(rec, name, state, config, edits, count) {
 	const { scratch } = state;
 	/** @type {Uint8Array[]} */
 	const updates = [];
-	if (startsAhead(edits[0].bytes, Y.decodeStateVector(scratch.stateVector(name)))) {
-		return { kept: true, bad: 1, error: missingEdits(), updates };
-	}
 	/** @type {number[]} */
 	const positions = [];
 	let held = count;
@@ -458,30 +485,6 @@ function checkResult(result) {
 }
 
 /**
- * Whether an update opens with edits the document cannot reach yet. Reads only
- * the first four numbers, so a frame nobody has checked is never decoded. It
- * spares a rebuild for each edit that follows a lost one. `firstGap` decides.
- * @param {Uint8Array | number[]} bytes @param {Map<number, number>} known
- */
-function startsAhead(bytes, known) {
-	let at = 0;
-	const next = () => {
-		let value = 0, scale = 1;
-		for (let i = 0; i < 8; i++) {
-			const byte = bytes[at++];
-			value += (byte & 127) * scale;
-			if (!(byte >= 128)) return value;
-			scale *= 128;
-		}
-		return NaN;
-	};
-	if (next() === 0) return false;
-	next();
-	const client = next();
-	return next() > (known.get(client) ?? 0);
-}
-
-/**
  * The first update with an insert or a delete that the document could not
  * integrate, because an earlier edit never arrived. The authority has checked
  * the framing of every update by now.
@@ -537,7 +540,7 @@ function serve(rec, name, state, { group, updates }) {
 	for (const bytes of mergeWithin(updates, rec.maxUpdateBytes)) {
 		const result = rec.authority.admitUpdate(name, bytes, { source: 'client' });
 		if (result.applied) rec.broadcast(rec, name, result.bytes, group.edits[0].ctx.ws);
-		else if (!result.ok) {
+		else if (!result.ok && state.scratch) {
 			// The copy that accepted this edit is the document now.
 			rec.merge(rec, name, state.scratch.diff(name, null), true);
 		}
@@ -558,6 +561,7 @@ function within(work, interrupted) {
  * @returns {Promise<boolean>} false when another commit was first
  */
 async function commit(rec, name, state, config, updates, limit) {
+	if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 	const { scratch } = state;
 	const revision = nextRevision(state.revision);
 	let update = mergeUpdates(updates);
@@ -601,6 +605,7 @@ async function commit(rec, name, state, config, updates, limit) {
  * admitted are stored, so they are applied without this worker's validator.
  */
 async function load(rec, name, state, limit) {
+	if (state.closed) throw retry('UNAVAILABLE', 'Document was released');
 	const config = rec.current;
 	const store = config.admissionStore;
 	if (!store) return;
