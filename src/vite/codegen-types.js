@@ -34,7 +34,7 @@ function roomDeclaration(name, module, info) {
 	if (info.hasPresence) members.push(`presence: ${stream}`);
 	if (info.hasCursors) members.push(`cursors: ${stream}`);
 	if (info.hasOwner) members.push(`owner: ${stream}`);
-	if ('isEnumerable' in info) {
+	if (!('reactions' in info)) {
 		if (info.isEnumerable) members.push("rooms: () => import('svelte-realtime/rooms').RoomsList");
 	} else {
 		const fields = info.typing || info.hasLocks || info.selections;
