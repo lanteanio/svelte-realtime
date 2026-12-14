@@ -635,6 +635,84 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 		expect(second.mock.calls.map(args => args[0])).toEqual(['second']);
 	});
 
+	it('keeps a synchronous RPC on the calling branch while another collector is open', async () => {
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'alice' });
+		const outer = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
+		const rpc = 'batch/echo-' + ++seq;
+		__register(rpc, live((ctx, n) => {
+			outer.publish('caller', 'e', n);
+			ctx.batch(() => ctx.shared.publish('echo', 'e', n));
+			return n;
+		}));
+		const send = n => handleRpc(ws, toArrayBuffer({ rpc, id: String(n), args: [n] }), platform);
+		// Warm the socket connection record so subsequent calls hit the synchronous fast path.
+		send(0);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+		platform.sent.length = 0;
+		platform.published.length = 0;
+		const pending = outer.batch(async () => {
+			send(1);
+			await vi.waitFor(() => expect(platform.sent).toHaveLength(2));
+			throw new Error('rollback');
+		});
+		send(2);
+		expect(platform.published).toEqual([]);
+		await expect(pending).rejects.toThrow('rollback');
+		expect(platform.sent.map(f => f.data)).toMatchObject([
+			{ ok: true, data: 1 }, { ok: true, data: 2 }
+		]);
+		expect(platform.published.map(p => [p.topic, p.data])).toEqual([
+			['@s/echo', 1], ['caller', 2], ['@s/echo', 2]
+		]);
+	});
+
+	it('handles Promise, thenable, throwing getter, and LiveError on the synchronous RPC fast path', async () => {
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'alice' });
+		const base = 'batch/sync-fast-' + ++seq;
+		const order = [];
+		class DoubleThenPromise extends Promise {
+			then(onFulfilled, onRejected) {
+				if (onFulfilled) {
+					onFulfilled('first');
+					onFulfilled('second');
+				}
+				return Promise.resolve('first');
+			}
+		}
+		__register(base + '/sync', live((_ctx, x) => x + 1));
+		__register(base + '/async', live(async (_ctx, x) => x + 2));
+		__register(base + '/thenable', live((_ctx, x) => {
+			queueMicrotask(() => order.push('microtask'));
+			return { then: (resolve) => { order.push('then'); resolve(x + 3); } };
+		}));
+		__register(base + '/double-then', live(() => new DoubleThenPromise((r) => r('first'))));
+		__register(base + '/bad-then', live(() => ({ get then() { throw new LiveError('FORBIDDEN', 'bad then'); } })));
+		__register(base + '/boom', live(() => { throw new Error('plain failure'); }));
+		const call = (name, id, args = []) => handleRpc(ws, toArrayBuffer({ rpc: base + '/' + name, id, args }), platform);
+		call('sync', 'w', [0]);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+		platform.sent.length = 0;
+
+		call('sync', '1', [10]);
+		call('async', '2', [10]);
+		call('thenable', '3', [10]);
+		call('double-then', '6');
+		call('bad-then', '4');
+		call('boom', '5');
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(6));
+		const byId = Object.fromEntries(platform.sent.map(f => [f.data.id, f.data]));
+		expect(platform.sent.filter(f => f.data.id === '6')).toHaveLength(1);
+		expect(order).toEqual(['microtask', 'then']);
+		expect(byId['1']).toMatchObject({ ok: true, data: 11 });
+		expect(byId['2']).toMatchObject({ ok: true, data: 12 });
+		expect(byId['3']).toMatchObject({ ok: true, data: 13 });
+		expect(byId['6']).toMatchObject({ ok: true, data: 'first' });
+		expect(byId['4']).toMatchObject({ ok: false, code: 'FORBIDDEN', error: 'bad then' });
+		expect(byId['5']).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
+	});
+
 	it('keeps unrelated publishes and background reloads independent of a suspended collector', async () => {
 		const { platform } = makeNativePlatform();
 		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);

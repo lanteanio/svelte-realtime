@@ -210,6 +210,7 @@ export function _snapshotCollectorEntries(messages, surface) {
 const _scopedHelperCache = new WeakMap();
 const _unscopedHelperCache = new WeakMap();
 const _sharedHelperCache = new WeakMap();
+const _sharedHelpers = new WeakSet();
 /** Sentinel passed to `_dispatchBatch` for `ctx.shared.batch` / `ctx.shared.publishBatched`. */
 const _SHARED_BATCH = Symbol('shared-batch');
 
@@ -238,6 +239,7 @@ function _getSharedHelpers(helpers) {
 			publishDebounced: wrapSharedTopic(helpers.publishDebounced, 'ctx.shared.publishDebounced')
 		});
 		_sharedHelperCache.set(helpers, shared);
+		_sharedHelpers.add(shared);
 	}
 	return shared;
 }
@@ -972,7 +974,8 @@ function _alarmGetUnavailable() {
 /**
  * @typedef {{shared?: any, tenantId?: string | null, publish: (topic: string, event: string, data: any, options?: any) => boolean, batch: (arg: any) => any, publishBatched: (messages: any, options?: any) => any}} CollectorMethods
  * @typedef {{base: CollectorMethods, collect: Omit<CollectorMethods, 'batch'>, active: number}} CollectorState
- * @typedef {{owner: CollectorState | null, parent?: CollectorFrame, buffer: Array<{kind: 0 | 1 | 2 | 3 | 4 | 5, args: any[]}>}} CollectorFrame
+ * @typedef {{kind: 0 | 1 | 2 | 3 | 4 | 5, a: any, b: any, c: any, d: any}} CollectorEntry
+ * @typedef {{owner: CollectorState | null, parent?: CollectorFrame, buffer: CollectorEntry[]}} CollectorFrame
  */
 
 // One linked stack per async branch. Different contexts may nest, so a
@@ -1014,7 +1017,7 @@ export function _makeBatch(ctx, list) {
 				validateCollectedTopic(ctx, item.topic, item.event, 'ctx.batch');
 				if (item.options !== undefined) item.options = _snapshotCollectedOptions(item.options);
 			}
-			frame.buffer.push({ kind: 1, args: [snap] });
+			frame.buffer.push({ kind: 1, a: snap, b: undefined, c: undefined, d: undefined });
 			return;
 		}
 		// Middleware and test helpers can replace a method between batches.
@@ -1034,6 +1037,30 @@ function validateCollectedTopic(ctx, topic, event, surface) {
 	_assertPublishNames(topic, event);
 }
 
+/**
+ * Collect a `ctx.shared.batch` or `ctx.shared.publishBatched` call when an
+ * atomic collector is active on `owner`, or forward to `base.shared`.
+ * @param {CollectorState} owner
+ * @param {any} baseShared
+ * @param {'batch' | 'publishBatched'} method
+ * @param {4 | 5} kind
+ * @param {any} messages
+ * @param {any} options
+ */
+function _collectSharedList(owner, baseShared, method, kind, messages, options) {
+	const frame = findCollector(owner, _collectorScope.getStore());
+	if (!frame) return baseShared[method](messages, options);
+	const surface = 'ctx.shared.' + method;
+	const snap = _snapshotCollectorEntries(messages, surface);
+	for (const item of snap) {
+		_assertPublishSharedTopic(item.topic, surface);
+		_assertPublishNames(item.topic, item.event);
+		if (item.options !== undefined) item.options = _snapshotCollectedOptions(item.options);
+	}
+	const opts = _snapshotBatchLevelOptions(options);
+	frame.buffer.push({ kind, a: snap, b: opts, c: undefined, d: undefined });
+}
+
 /** @param {CollectorMethods} ctx @param {(messages: any) => any} list */
 function makeCollector(ctx, list) {
 	const base = { shared: ctx.shared, publish: ctx.publish, batch: list, publishBatched: ctx.publishBatched };
@@ -1047,7 +1074,7 @@ function makeCollector(ctx, list) {
 				if (!frame) return base.publish(topic, event, data, options);
 				validateCollectedTopic(ctx, topic, event, 'ctx.publish');
 				const opts = _snapshotCollectedOptions(options);
-				frame.buffer.push({ kind: 0, args: [topic, event, data, opts] });
+				frame.buffer.push({ kind: 0, a: topic, b: event, c: data, d: opts });
 				return true;
 			},
 			publishBatched(messages, options) {
@@ -1059,41 +1086,87 @@ function makeCollector(ctx, list) {
 					if (item.options !== undefined) item.options = _snapshotCollectedOptions(item.options);
 				}
 				const opts = _snapshotBatchLevelOptions(options);
-				frame.buffer.push({ kind: 2, args: [snap, opts] });
+				frame.buffer.push({ kind: 2, a: snap, b: opts, c: undefined, d: undefined });
 			}
 		}
 	};
 	if (base.shared) {
-		const sharedList = (method, kind) => (messages, options) => {
+		const baseShared = base.shared;
+		const publish = (topic, event, data, options) => {
 			const frame = findCollector(owner, _collectorScope.getStore());
-			if (!frame) return base.shared[method](messages, options);
-			const surface = 'ctx.shared.' + method;
-			const snap = _snapshotCollectorEntries(messages, surface);
-			for (const item of snap) {
-				_assertPublishSharedTopic(item.topic, surface);
-				_assertPublishNames(item.topic, item.event);
-				if (item.options !== undefined) item.options = _snapshotCollectedOptions(item.options);
-			}
-			const opts = _snapshotBatchLevelOptions(options);
-			frame.buffer.push({ kind, args: [snap, opts] });
+			if (!frame) return baseShared.publish(topic, event, data, options);
+			_assertPublishSharedTopic(topic, 'ctx.shared.publish');
+			_assertPublishNames(topic, event);
+			const opts = _snapshotCollectedOptions(options);
+			frame.buffer.push({ kind: 3, a: topic, b: event, c: data, d: opts });
+			return true;
 		};
-		owner.collect.shared = Object.freeze({
-			...base.shared,
-			publish(topic, event, data, options) {
-				const frame = findCollector(owner, _collectorScope.getStore());
-				if (!frame) return base.shared.publish(topic, event, data, options);
-				_assertPublishSharedTopic(topic, 'ctx.shared.publish');
-				_assertPublishNames(topic, event);
-				const opts = _snapshotCollectedOptions(options);
-				frame.buffer.push({ kind: 3, args: [topic, event, data, opts] });
-				return true;
-			},
-			batch: sharedList('batch', 4),
-			publishBatched: sharedList('publishBatched', 5)
-		});
+		const batch = (messages, options) => _collectSharedList(owner, baseShared, 'batch', 4, messages, options);
+		const publishBatched = (messages, options) => _collectSharedList(owner, baseShared, 'publishBatched', 5, messages, options);
+		// Copy only the two untouched methods of the frozen platform helper.
+		// An application-supplied replacement can have additional fields.
+		owner.collect.shared = _sharedHelpers.has(baseShared)
+			? { publish, batch, publishBatched, publishThrottled: baseShared.publishThrottled, publishDebounced: baseShared.publishDebounced }
+			: { ...baseShared, publish, batch, publishBatched };
 	}
 	/** @type {any} */ (owner.collect.publish)[_batchOwner] = owner;
 	return owner;
+}
+
+/**
+ * Commit or roll back a completed collector frame without allocating a per-call
+ * `finish` closure on synchronous batches.
+ * @param {any} ctx
+ * @param {CollectorState} owner
+ * @param {CollectorFrame} frame
+ * @param {boolean} commit
+ * @param {boolean} isAsync
+ */
+function _finishCollectBatch(ctx, owner, frame, commit, isAsync) {
+	const { base } = owner;
+	// Release the request and its data even if the callback started
+	// background work that retains this branch's async context.
+	frame.owner = null;
+	if (--owner.active === 0) {
+		ctx.publish = base.publish;
+		if (base.shared) ctx.shared = base.shared;
+		ctx.publishBatched = base.publishBatched;
+	}
+	if (--_activeBatches === 0 && !_disablePending) {
+		_disablePending = true;
+		setImmediateTimer(disableIdleCollector)?.unref?.();
+	}
+	const buffer = frame.buffer;
+	try {
+		if (!commit) return;
+		const ancestor = findCollector(owner, frame.parent);
+		if (ancestor) {
+			for (const entry of buffer) ancestor.buffer.push(entry);
+			return;
+		}
+		let failed = 0;
+		let failure, topic;
+		for (let i = 0; i < buffer.length; i++) {
+			const entry = buffer[i];
+			const kind = entry.kind;
+			try {
+				if (kind === 0) base.publish(entry.a, entry.b, entry.c, entry.d);
+				else if (kind === 1) base.batch(entry.a);
+				else if (kind === 2) base.publishBatched(entry.a, entry.b);
+				else if (kind === 3) base.shared.publish(entry.a, entry.b, entry.c, entry.d);
+				else if (kind === 4) base.shared.batch(entry.a);
+				else base.shared.publishBatched(entry.a, entry.b);
+			} catch (err) {
+				if (failed++ === 0) { failure = err; topic = typeof entry.a === 'string' ? entry.a : entry.a[0]?.topic; }
+			}
+		}
+		if (failed > 0) {
+			if (isAsync) _reportDeferredPublish('batch', topic, failure, failed);
+			throw failure;
+		}
+	} finally {
+		buffer.length = 0;
+	}
 }
 
 /**
@@ -1144,71 +1217,28 @@ function _collectBatch(ctx, fn, owner) {
 		ctx.publishBatched = owner.collect.publishBatched;
 	}
 	_activeBatches++;
-	const finish = (/** @type {boolean} */ commit, /** @type {boolean} */ isAsync) => {
-		// Release the request and its data even if the callback started
-		// background work that retains this branch's async context.
-		frame.owner = null;
-		if (--owner.active === 0) {
-			ctx.publish = base.publish;
-			if (base.shared) ctx.shared = base.shared;
-			ctx.publishBatched = base.publishBatched;
-		}
-		if (--_activeBatches === 0 && !_disablePending) {
-			_disablePending = true;
-			setImmediateTimer(disableIdleCollector)?.unref?.();
-		}
-		const buffer = frame.buffer;
-		try {
-			if (!commit) return;
-			const ancestor = findCollector(owner, frame.parent);
-			if (ancestor) {
-				for (const entry of buffer) ancestor.buffer.push(entry);
-				return;
-			}
-			let failed = 0;
-			let failure, topic;
-			for (const { kind, args } of buffer) {
-				try {
-					if (kind === 0) base.publish(args[0], args[1], args[2], args[3]);
-					else if (kind === 1) base.batch(args[0]);
-					else if (kind === 2) base.publishBatched(args[0], args[1]);
-					else if (kind === 3) base.shared.publish(...args);
-					else if (kind === 4) base.shared.batch(args[0]);
-					else base.shared.publishBatched(...args);
-				} catch (err) {
-					if (failed++ === 0) { failure = err; topic = typeof args[0] === 'string' ? args[0] : args[0][0]?.topic; }
-				}
-			}
-			if (failed > 0) {
-				if (isAsync) _reportDeferredPublish('batch', topic, failure, failed);
-				throw failure;
-			}
-		} finally {
-			buffer.length = 0;
-		}
-	};
 	let result;
 	try {
 		result = _collectorScope.run(frame, fn, ctx);
 		if (result && typeof result.then === 'function') {
 			const done = Promise.resolve(result).then(
 				(value) => {
-					try { finish(true, true); } catch (err) {
+					try { _finishCollectBatch(ctx, owner, frame, true, true); } catch (err) {
 						// Already reported, so a batch nobody awaits must not raise it again.
 						done.catch(() => {});
 						throw err;
 					}
 					return value;
 				},
-				(err) => { finish(false, true); throw err; }
+				(err) => { _finishCollectBatch(ctx, owner, frame, false, true); throw err; }
 			);
 			return done;
 		}
 	} catch (err) {
-		finish(false, false);
+		_finishCollectBatch(ctx, owner, frame, false, false);
 		throw err;
 	}
-	finish(true, false);
+	_finishCollectBatch(ctx, owner, frame, true, false);
 	return result;
 }
 

@@ -6,7 +6,7 @@
 // validators) lives in server.js and is injected once at init via installDispatch.
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
-import { monotonicNow, randomUuid } from '../shared/runtime.js';
+import { microtask, monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { CALL_HANDLER, CALL_ONE_WAY, CALL_PATH, ON_CALL_REFUSED, _assertRegistrationRevision } from './registration.js';
 import { reportObserverFailure } from './runtime-failure.js';
@@ -41,6 +41,10 @@ import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authori
 import { RPC_ROUTE, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc } from './rpc-admission.js';
 
 const textDecoder = new TextDecoder();
+
+// Keep the await boundary for synchronous steps without allocating a new
+// fulfilled promise on every call. This matters when async hooks are active.
+const _settled = Promise.resolve(null);
 
 // Synchronous ingress launches async dispatch without awaiting its response.
 // Keep the final observer non-throwing, including when delivery or telemetry
@@ -869,7 +873,7 @@ function _handleRpc(ws, data, platform, options) {
 	if (_rejectEmptyRpc(ws, platform, msg)) return true;
 
 	// Validated as RPC - handle asynchronously, return true synchronously
-	_executeRpc(ws, msg, platform, options).catch(_dispatchFailed);
+	_executeRpc(ws, msg, platform, options);
 	return true;
 }
 
@@ -889,14 +893,213 @@ function _rejectEmptyRpc(ws, platform, msg) {
 }
 
 /**
+ * Finalize a successful synchronous-fast-path RPC (hoisted to avoid per-RPC
+ * closure allocation).
+ * @param {any} ws
+ * @param {import('svelte-adapter-uws').Platform} platform
+ * @param {string} path
+ * @param {string} id
+ * @param {Function} fn
+ * @param {any} ctx
+ * @param {any} route
+ * @param {import('./rpc-admission.js').RpcConn} conn
+ * @param {string} requestId
+ * @param {number} metricsStart
+ * @param {number} registrationRevision
+ * @param {any} data
+ */
+function _finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, metricsStart, registrationRevision, data) {
+	/** @type {any} */
+	const result = { id, ok: true, data };
+	_assertRegistrationRevision(registrationRevision);
+	const dep = _deprecationSignal(ws, path, fn);
+	if (dep) result.deprecation = dep;
+	_recordRpcMetrics(path, '', metricsStart, ws);
+	_assertRegistrationRevision(registrationRevision);
+	_bindResponseFence(ctx, result, requestId);
+	_releaseRpc(route, conn, _endCall(ctx));
+	_exitInFlight();
+	try { _respond(ws, platform, id, result, undefined, path); }
+	catch { _reportDispatchFailure(); }
+}
+
+/**
+ * Finalize a failed synchronous-fast-path RPC (hoisted to avoid per-RPC
+ * closure allocation).
+ * @param {any} ws
+ * @param {import('svelte-adapter-uws').Platform} platform
+ * @param {string} path
+ * @param {string} id
+ * @param {any} ctx
+ * @param {any} route
+ * @param {import('./rpc-admission.js').RpcConn} conn
+ * @param {string} requestId
+ * @param {number} metricsStart
+ * @param {any} options
+ * @param {unknown} err
+ */
+function _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, metricsStart, options, err) {
+	/** @type {any} */
+	let result;
+	let ready = false;
+	try {
+		_recordRpcMetrics(path, err instanceof LiveError ? err.code : 'INTERNAL_ERROR', metricsStart, ws);
+		if (err instanceof LiveError) {
+			result = { id, ok: false, code: err.code, error: err.message };
+			if ('params' in err || 'details' in err || 'retryAfter' in err) Object.assign(result, copyErrorMetadata(err));
+			if (/** @type {any} */ (err).issues) result.issues = /** @type {any} */ (err).issues;
+		} else {
+			if (options?.onError) {
+				try { options.onError(path, err, ctx); } catch {}
+			}
+			_reportRpcError(path, requestId, err);
+			result = { id, ok: false, code: 'INTERNAL_ERROR', error: 'Internal server error' };
+		}
+		result = _withFailureRequestId(result, requestId);
+		ready = true;
+	} catch {
+		_reportDispatchFailure();
+	} finally {
+		let call = null;
+		try { call = _endCall(ctx); } catch {}
+		try { _releaseRpc(route, conn, call); } catch {}
+		_exitInFlight();
+	}
+	if (!ready) return;
+	try { _respond(ws, platform, id, result, undefined, path); }
+	catch { _reportDispatchFailure(); }
+}
+
+/**
+ * Synchronous-admission fast path for ordinary RPCs (no tracing, middleware,
+ * module guard, stream subscribe, lazy loading, or beforeExecute). Runs the
+ * handler on a single `queueMicrotask` so synchronous handlers allocate zero
+ * Promises and fire zero PromiseHooks when an async collector is open on
+ * Node 22, while preserving AsyncLocalStorage propagation, admission timing,
+ * shutdown draining, metrics, deprecation signals, and error handling.
+ * @param {any} ws
+ * @param {{ rpc: string, id: string, args?: any[], stream?: boolean, cursor?: any, idempotencyKey?: any }} msg
+ * @param {import('svelte-adapter-uws').Platform} platform
+ * @param {{ beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void }} [options]
+ * @returns {boolean}
+ */
+function _tryExecuteSyncRpc(ws, msg, platform, options) {
+	if (platform?.trace?.enabled || _hasMiddleware() || options?.beforeExecute || !_isLazyResolved()) return false;
+	const { rpc: path, id, args: rawArgs, cursor: clientCursor } = msg;
+	if (!_validPathRe.test(path) || (rawArgs !== undefined && !Array.isArray(rawArgs))) return false;
+	const fn = registry.get(path);
+	if (!fn || /** @type {any} */ (fn).__lazy || /** @type {any} */ (fn).__isStream || _smoothSyncHandlers.has(fn)) return false;
+	const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
+	if (_hasModuleGuard(modulePath)) return false;
+	if (_protocolRejection(ws, platform) || _isShuttingDown(platform)) return false;
+
+	const route = /** @type {any} */ (fn)[RPC_ROUTE] || _rpcRoute(path, fn);
+	const conn = _tryImmediateRpc(ws, route);
+	if (!conn) return false;
+	let user;
+	try { user = ws.getUserData(); } catch { _releaseRpc(route, conn, null); return false; }
+	const requestId = _operationRequestId(id);
+	const _metricsStart = state.metricsInstruments ? monotonicNow() : 0;
+	const arrived = rpcTick;
+	_enterInFlight();
+	let ctx;
+	try {
+		ctx = _buildCtx(user, ws, platform, _getCtxHelpers(platform), clientCursor !== undefined ? clientCursor : null, msg.idempotencyKey, requestId);
+		ctx[CALL_PATH] = path;
+		ctx[CALL_HANDLER] = fn;
+	} catch (err) {
+		try {
+			_recordRpcMetrics(path, 'INTERNAL_ERROR', _metricsStart, ws);
+			const failure = _withFailureRequestId({ id, ..._contextFailure(path, requestId, err, options) }, requestId);
+			microtask(() => {
+				try { _respond(ws, platform, id, failure, undefined, path); }
+				catch { _reportDispatchFailure(); }
+			});
+		} catch {
+			_reportDispatchFailure();
+		} finally {
+			try { _releaseRpc(route, conn, null); } catch {}
+			_exitInFlight();
+		}
+		return true;
+	}
+	_startCall(ctx, conn, route.ticks === 0 ? -1 : arrived + route.ticks);
+	const registrationRevision = state.registrationRevision;
+	const args = rawArgs || [];
+
+	microtask(() => {
+		try {
+			const _retryAfter = _checkRegistryRateLimit(fn, path, ctx);
+			if (_retryAfter !== null) {
+				_assertRegistrationRevision(registrationRevision);
+				const limited = _withFailureRequestId({ id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter }, requestId);
+				_recordRpcMetrics(path, 'RATE_LIMITED', _metricsStart, ws);
+				_assertRegistrationRevision(registrationRevision);
+				_bindResponseFence(ctx, limited, requestId);
+				_releaseRpc(route, conn, _endCall(ctx));
+				_exitInFlight();
+				try { _respond(ws, platform, id, limited, undefined, path); }
+				catch { _reportDispatchFailure(); }
+				return;
+			}
+			_assertRegistrationRevision(registrationRevision);
+			const value = fn(ctx, ...args);
+			if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+				if (value instanceof Promise && value.constructor === Promise && value.then === Promise.prototype.then) {
+					value.then(
+						resolved => {
+							try { _finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, resolved); }
+							catch (err) { _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err); }
+						},
+						err => _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err)
+					);
+					return;
+				}
+				const then = value.then;
+				if (typeof then === 'function') {
+					new Promise((resolve, reject) => {
+						microtask(() => {
+							try { then.call(value, resolve, reject); }
+							catch (err) { reject(err); }
+						});
+					}).then(
+						resolved => {
+							try { _finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, resolved); }
+							catch (err) { _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err); }
+						},
+						err => _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err)
+					);
+					return;
+				}
+			}
+			_finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, value);
+		} catch (err) {
+			_finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err);
+		}
+	});
+	return true;
+}
+
+/**
  * @param {any} ws
  * @param {{ rpc: string, id: string, args?: any[], stream?: boolean, seq?: number, version?: any }} msg
  * @param {import('svelte-adapter-uws').Platform} platform
  * @param {{ beforeExecute?: (ws: any, rpcPath: string, args: any[]) => Promise<void> | void, onError?: (path: string, error: unknown, ctx: any) => void }} [options]
  */
-async function _executeRpc(ws, msg, platform, options) {
-	const result = await _executeSingleRpc(ws, msg, platform, options);
-	_respond(ws, platform, msg.id, result, undefined, msg.rpc);
+function _executeRpc(ws, msg, platform, options) {
+	if (_tryExecuteSyncRpc(ws, msg, platform, options)) return;
+	_executeSingleRpc(ws, msg, platform, options).then(result => {
+		try {
+			_respond(ws, platform, msg.id, result, undefined, msg.rpc);
+		} catch {
+			_reportDispatchFailure();
+		}
+	}, _reportDispatchFailure);
+}
+
+// Schedule the final observer only on failure, after the response turn.
+function _reportDispatchFailure() {
+	_settled.then(_dispatchFailed);
 }
 
 /** Internal marker for fire-and-forget volatile RPC envelopes (unforgeable from client JSON). */
@@ -2008,7 +2211,7 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 	try {
 		let _result = await _runRpcChain(ctx, async () => {
 		const modulePath = /** @type {any} */ (fn).__modulePath || path.substring(0, path.lastIndexOf('/'));
-		const guardFn = await _resolveGuard(modulePath);
+		const guardFn = await (_hasModuleGuard(modulePath) ? _resolveGuard(modulePath) : _settled);
 		if (guardFn) await _runGuard(guardFn, ctx);
 
 		// A stream entry is its loader: calling it as a plain RPC would skip
@@ -2039,7 +2242,11 @@ async function _executeSingleRpcInner(ws, msg, platform, options, requestId, tra
 				return { id, ok: false, code: 'RATE_LIMITED', error: 'Too many requests', retryAfter: _retryAfter };
 			}
 			_assertRegistrationRevision(registrationRevision);
-			const result = await fn(ctx, ...args);
+			let result = fn(ctx, ...args);
+			// Only objects and functions can be thenables. Let await inspect
+			// them directly, including a getter for then that can throw.
+			if (result !== null && (typeof result === 'object' || typeof result === 'function')) result = await result;
+			else await _settled;
 			return { id, ok: true, data: result };
 		}
 		}, _hooks); // end middleware chain
