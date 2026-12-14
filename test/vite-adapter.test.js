@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
 import { resolveConfig } from 'vite';
 import realtime from '../src/vite.js';
 import { activeAdapter } from '../src/vite/adapter.js';
@@ -16,7 +17,7 @@ function legacyBuild(provider, definition, setup = { name: 'vite-plugin-svelteki
 		plugins: [
 			// Earlier Kit 2 versions can run this hook after realtime's pre hook.
 			{ ...setup, config: () => ({ define: { __SVELTEKIT_ADAPTER_NAME__: definition } }) },
-			{ name: provider },
+			...(provider ? [{ name: provider }] : []),
 			realtime({ devtools: false, typedImports: false })
 		],
 		build: { ssr: true }
@@ -32,12 +33,29 @@ describe('SvelteKit adapter choice', () => {
 		expect(alias ? source.replace(alias.find, alias.replacement) : source).toBe(provider + '/client');
 	});
 
-	it.each([undefined, 'adapter-uws', '"adapter-auto"', '"adapter-ws"'])('rejects invalid or conflicting Kit 2 build define %s', async definition => {
-		await expect(legacyBuild('svelte-adapter-uws', definition)).rejects.toThrow(/exactly one/);
+	it.each([undefined, 'adapter-uws', '"adapter-auto"', '"adapter-uws"'])('keeps the uWS default on older Kit 2 with define %s', async definition => {
+		await expect(legacyBuild(undefined, definition)).resolves.toBeDefined();
+		await expect(legacyBuild('svelte-adapter-uws', definition)).resolves.toBeDefined();
 	});
 
-	it('keeps exposed Kit options authoritative when the adapter is missing', async () => {
-		await expect(legacyBuild('svelte-adapter-uws', '"adapter-uws"', kit(undefined))).rejects.toThrow(/no adapter/);
+	it('rejects a provider mismatch even if Kit reveals the adapter only in a late define', async () => {
+		await expect(legacyBuild('svelte-adapter-uws', '"adapter-ws"')).rejects.toThrow(/exactly one/);
+		await expect(legacyBuild(undefined, '"adapter-ws"')).rejects.toThrow(/svelte-adapter-ws\/vite/);
+	});
+
+	it.each([undefined, 'custom-adapter', '@sveltejs/adapter-node', '@sveltejs/adapter-auto', '@sveltejs/adapter-static'])('uses the plugin or the uWS default for Kit adapter %s', async name => {
+		for (const modern of [false, true]) {
+			for (const provider of [undefined, 'svelte-adapter-ws']) {
+				const config = await legacyBuild(provider, '"adapter-uws"', kit(name, modern));
+				const source = 'svelte-adapter-uws/client';
+				const alias = config.resolve.alias.find(({ find }) => find instanceof RegExp && find.test(source));
+				expect(alias ? source.replace(alias.find, alias.replacement) : source).toBe((provider || 'svelte-adapter-uws') + '/client');
+			}
+		}
+	});
+
+	it('names the Kit adapter and required package when the default is missing', () => {
+		expect(() => activeAdapter([kit('my-wrapper')], true, { root: tmpdir() })).toThrow(/my-wrapper.*Install svelte-adapter-uws/);
 	});
 
 	it.each(['uws', 'ws', 'bunserve'])('matches the %s plugin in both Kit config shapes', async suffix => {
@@ -67,12 +85,11 @@ describe('SvelteKit adapter choice', () => {
 	});
 
 	it.each([
-		[kit(undefined)],
-		[kit('adapter-auto')],
+		[kit('adapter-auto'), { name: 'svelte-adapter-uws' }, { name: 'svelte-adapter-ws' }],
 		[kit('adapter-ws'), { name: 'svelte-adapter-uws' }],
 		[kit('adapter-bunserve'), kit('adapter-ws')],
 		[kit('adapter-ws'), { name: 'svelte-adapter-ws' }, { name: 'svelte-adapter-ws' }]
-	])('rejects missing, unsupported or conflicting build configuration %#', async (...plugins) => {
+	])('rejects conflicting build configuration %#', async (...plugins) => {
 		await expect(resolveConfig({
 			configFile: false,
 			logLevel: 'silent',

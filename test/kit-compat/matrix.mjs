@@ -29,7 +29,10 @@ export function variantsFor({ kit, vite, viteMajor, platform = process.platform 
 		{ mode: 'dev', args: ['--no-devtools'] },
 		// Vite 5's dev SSR optimizer only pre-bundles its include list and does not discover late deps.
 		...(kit === '2' && viteMajor >= 6 ? [{ mode: 'dev', args: ['--ssr-optimize'] }] : []),
-		...(kit === '3' ? ['wrapped', 'none'].map(adapter => ({ mode: 'dev', args: ['--hmr', '--adapter', adapter], adapter })) : []),
+		...(kit === '3' ? ['wrapped', 'none'].flatMap(adapter => [
+			{ mode: 'dev', args: ['--hmr', '--adapter', adapter], adapter },
+			{ mode: 'production', args: ['--adapter', adapter], adapter }
+		]) : []),
 		...(kit === '3' && platform === 'win32' ? [
 			{ mode: 'production', args: ['--drive-case', 'lower'], driveCase: 'lower' },
 			{ mode: 'dev', args: ['--hmr', '--drive-case', 'lower'], driveCase: 'lower' }
@@ -121,7 +124,8 @@ async function main() {
 				assert.equal(report.adapterMode, variant.adapter || 'default');
 				assert.equal(report.devtools, !variant.args.includes('--no-devtools'));
 				assert.equal(report.driveCase, variant.driveCase || 'as-invoked');
-				const expected = variant.args.includes('--ssr-optimize')
+				const expected = variant.mode === 'production' && variant.adapter === 'none' ? []
+					: variant.args.includes('--ssr-optimize')
 					? ['server startup', 'cold SSR page load before any WebSocket RPC', 'Kit 2 renders stream.load across cold SSR dependency optimization', 'cron publishes from the current module after SSR optimization', 'Vite 6+ optimizes bare svelte-realtime for client and SSR-optimized dependencies from an installed copy']
 					: [...commonChecks];
 				if (vite === '5' && variant.args.includes('--hmr')) expected.push(

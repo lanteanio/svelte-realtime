@@ -307,9 +307,10 @@ export default function svelteRealtime(options) {
 		enforce: 'pre',
 
 		configResolved(config) {
-			const selected = activeAdapter(config.plugins ?? [], config.command === 'build', { define: config.define });
+			const selected = activeAdapter(config.plugins ?? [], config.command === 'build', { define: config.define, root: config.root });
 			if (selected && selected !== (alternate ?? 'svelte-adapter-uws')) {
-				throw new Error('[svelte-realtime] The active adapter changed during Vite configuration. Configure the matching adapter plugin beside realtime().');
+				throw new Error('[svelte-realtime] SvelteKit resolved ' + selected + ' after Vite selected ' +
+					(alternate ?? 'svelte-adapter-uws') + '. Add the matching ' + selected + '/vite plugin beside realtime().');
 			}
 			// SvelteKit imports routes under the root as the user spelled it, and
 			// so does svelte-adapter-uws for hooks in development. Vite 8 realpaths

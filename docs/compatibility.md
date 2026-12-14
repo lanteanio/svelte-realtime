@@ -72,13 +72,15 @@ These features use runes and require Svelte 5. On older versions, the Vite build
 
 ## Adapter startup checks
 
-The 0.6 development build supports three individually optional adapter peers. Install at least one, select exactly one in the SvelteKit configuration and use its matching Vite plugin. You can have several installed. Realtime uses the configured provider for the browser, the server and lazy plugins.
+The 0.6 development build supports three individually optional adapter peers. Install your WebSocket provider and use its matching Vite plugin. You can have several providers installed. Realtime uses the same provider for the browser, the server and lazy plugins.
 
 | Provider | SvelteKit adapter name | Vite import |
 | --- | --- | --- |
 | `svelte-adapter-uws` | `adapter-uws` | `svelte-adapter-uws/vite` |
 | `svelte-adapter-ws` | `adapter-ws` | `svelte-adapter-ws/vite` |
 | `svelte-adapter-bunserve` | `adapter-bunserve` | `svelte-adapter-bunserve/vite` |
+
+A renamed adapter wrapper, a separate HTTP adapter such as `adapter-node` or `adapter-static`, and an omitted adapter all leave the WebSocket choice to the provider's Vite plugin. Without that plugin Realtime uses `svelte-adapter-uws` by default, so install it explicitly. An HTTP or static build still needs a WebSocket server at runtime. Two provider plugins or a plugin that conflicts with a recognized adapter name stop the build. With SvelteKit before 2.62, add the provider plugin so Vite can select ws or Bunserve before SvelteKit reports the name.
 
 Use the coordinated 0.6 builds. The ws and Bunserve adapters need their new platform and plugin entry points. Run the uWS native preflight only for uWS. With multiple packages installed, TypeScript uses your `App.Platform` declaration or an explicit `adapter` field such as `adapter: 'svelte-adapter-ws'` on `Register` in `svelte-realtime/server`. With neither hint, use the common operations. These type hints do not change the build selection.
 

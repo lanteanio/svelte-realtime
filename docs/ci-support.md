@@ -36,7 +36,9 @@ coverage makes no claim about upstream maintenance.
 
 Svelte 5 jobs run development and production servers and exercise cold
 WebSocket RPC, browser stores, shared HTTP and WebSocket state, DevTools and
-hot reloads. Kit 3 also tests wrapped and omitted adapter configurations.
+hot reloads. Kit 3 tests wrapped and omitted adapters in development and
+production. Both run `svelte-kit sync` and build the app. The wrapped adapter
+also starts the production server for browser and WebSocket tests.
 [Svelte 4 jobs](svelte-support.md) check a production application, store
 operations, types and updates across two browser tabs.
 

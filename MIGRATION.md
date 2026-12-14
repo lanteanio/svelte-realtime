@@ -16,7 +16,7 @@
 
 ## Custom adapters in 0.6
 
-Custom workers that previously supplied a partial platform must now pass an explicit `platformContract` to `realtime()`. The default checks the standard adapter surface even when `authorizeWireSubscribe` is false. Use `svelte-adapter-uws` version `0.6.0-next.97` or later in the supported range, [declare the worker capabilities](docs/compatibility.md#adapter-startup-checks) and run the returned `init({ platform })` before accepting connections. Fix an invalid declaration at construction and any missing implementations at activation before retrying.
+Custom workers that previously supplied a partial platform must now pass an explicit `platformContract` to `realtime()`. The default checks the standard adapter surface even when `authorizeWireSubscribe` is false. For a renamed adapter wrapper, select the [WebSocket provider](docs/compatibility.md#adapter-startup-checks) with its Vite plugin. Without a provider signal, the build keeps the uWS default. Install `svelte-adapter-uws` version `0.6.0-next.99` or later in the supported range for this default. Declare the worker capabilities and run the returned `init({ platform })` before accepting connections. Fix an invalid declaration at construction and any missing implementations at activation before retrying.
 
 ## 0.4.x to 0.5.x
 

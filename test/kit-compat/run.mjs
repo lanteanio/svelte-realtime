@@ -28,7 +28,7 @@ assert.ok(!hmr || mode === 'dev', '--hmr requires --mode dev');
 const devtools = !args.includes('--no-devtools');
 const adapterMode = option('--adapter', 'default');
 assert.ok(['default', 'wrapped', 'none'].includes(adapterMode), 'Unknown adapter mode');
-assert.ok(adapterMode === 'default' || (kit === '3' && mode === 'dev'), 'Adapter variants require Kit 3 dev');
+assert.ok(adapterMode === 'default' || kit === '3', 'Adapter variants require Kit 3');
 const viteMajor = option('--vite', 'locked');
 assert.ok(['locked', '5'].includes(viteMajor), '--vite must be 5');
 assert.ok(viteMajor === 'locked' || kit === '2', '--vite 5 requires Kit 2');
@@ -298,12 +298,16 @@ async function restartServer(after) {
 	}
 }
 
-async function buildBrowser(offline = '') {
-	const build = start([vite, 'build'], { KIT_COMPAT_OFFLINE: offline });
+async function buildStep(argv, extraEnv) {
+	const build = start(argv, extraEnv);
 	const deadline = setTimeout(() => build.kill(), 120000);
 	let code;
 	try { [code] = await once(build, 'exit'); } finally { clearTimeout(deadline); }
 	assert.equal(code, 0, output);
+}
+
+async function buildBrowser(offline = '') {
+	await buildStep([vite, 'build'], { KIT_COMPAT_OFFLINE: offline });
 	const directory = path.join(fixture, '.svelte-kit', 'output', 'client');
 	const chunks = (await readdir(directory, { recursive: true })).filter(file => /\.(?:mjs|js)$/.test(file));
 	assert.ok(chunks.length > 0, 'No browser JavaScript found in the Kit build');
@@ -327,6 +331,10 @@ async function runFixture() {
 			const buildDirectory = path.resolve(fixture, 'build');
 			assert.equal(path.relative(fixture, buildDirectory), 'build');
 			await rm(buildDirectory, { recursive: true, force: true });
+			if (adapterMode !== 'default') {
+				const cli = path.join(path.dirname(requireFixture.resolve('@sveltejs/kit/package.json')), 'svelte-kit.js');
+				await buildStep([cli, 'sync']);
+			}
 			// Exercise configure() in all three modes. If the fixture ever stops
 			// reaching replay code, the positive control must catch that too.
 			let enabled;
@@ -343,7 +351,7 @@ async function runFixture() {
 				assert.equal(report.browserBundle.bytes, disabled.bytes, 'Automatic Kit 3 browser bundle size differed from offline: false');
 				assert.equal(report.browserBundle.brotli, disabled.brotli, 'Automatic Kit 3 browser brotli size differed from offline: false');
 			}
-			await readFile(path.join(fixture, 'build', 'index.js'));
+			if (adapterMode !== 'none') await readFile(path.join(fixture, 'build', 'index.js'));
 		});
 		await check('production browser bundle and offline replay', async () => {
 			// The locked fixtures use Kit versions that expose their source
@@ -351,6 +359,8 @@ async function runFixture() {
 			// where retaining the queue is the conservative decision.
 			if (!args.includes('--fixture')) assert.deepEqual(report.browserBundle.offlineChunks, [], 'Unused offline replay shipped in the browser');
 		});
+		// Without an adapter Kit emits the application but no server to run.
+		if (adapterMode === 'none') return;
 		launch = [['build/index.js'], { HOST: '127.0.0.1', PORT: String(port), ORIGIN: origin }];
 	} else {
 		launch = [[vite, '--force', '--host', '127.0.0.1', '--port', String(port), '--strictPort']];
