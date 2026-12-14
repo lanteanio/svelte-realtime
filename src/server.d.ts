@@ -857,7 +857,7 @@ export interface StreamAlarmConfig {
 	 * restart-recovered alarm can run arbitrarily late; check `ctx.alarm.lateMs`
 	 * when the action is time-sensitive.
 	 */
-	onAlarm: (ctx: LiveContext) => void | Promise<void>;
+	onAlarm: (ctx: RoomActionContext) => void | Promise<void>;
 	/**
 	 * Misfire threshold in ms. When set, an alarm that fires later than its
 	 * scheduled time plus this threshold is SKIPPED instead of run (the durable

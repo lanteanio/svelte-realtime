@@ -526,7 +526,7 @@ it('accepts test server hook contexts and preserves production platform types', 
 	const source = `
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import type { Platform, WebSocketHandler } from 'svelte-adapter-uws';
-import { _activateDerived, close, message, unsubscribe, type RealtimeHooks } from 'svelte-realtime/server';
+import { _activateDerived, close, live, message, unsubscribe, type RealtimeHooks } from 'svelte-realtime/server';
 
 await createTestServer({
 	authorizeWireSubscribe: 'strict',
@@ -562,6 +562,25 @@ const onUnsubscribe: RealtimeHooks['unsubscribe'] = (ws, topic, ctx) => {
 	ctx.platform.onPressure(() => {});
 	unsubscribe(ws, topic, ctx);
 };
+live.room({
+	topic: (_ctx, id: string) => 'auction:' + id,
+	topicArgs: 1,
+	init: async () => ({ open: true }),
+	alarm: {
+		onAlarm: async (ctx) => {
+			ctx.publish('archived', { at: ctx.alarm?.firedAt ?? 0 });
+			// @ts-expect-error alarm onAlarm ctx.publish is bound to the room topic (event, data)
+			ctx.publish('auction:1', 'archived', { at: 0 });
+		}
+	}
+});
+live.stream('jobs', async () => [], {
+	alarm: {
+		onAlarm: (ctx) => {
+			ctx.publish('expired', { lateMs: ctx.alarm?.lateMs ?? 0 });
+		}
+	}
+});
 void production; void onUnsubscribe;
 `;
 	checkConsumer(file, source, {
