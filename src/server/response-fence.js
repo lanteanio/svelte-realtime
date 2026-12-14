@@ -1,9 +1,12 @@
+import { _LOCKED_CTX } from './rpc-admission.js';
+
 // Private execution metadata: never copied into application data or the wire.
 const fences = new WeakMap();
 
 /** Keep an asynchronous call's ownership condition through middleware. */
 export function _setResponseFence(ctx, valid, failure = { code: 'UNAVAILABLE', error: 'Response became stale before delivery; retry' }) {
 	if (ctx === null || (typeof ctx !== 'object' && typeof ctx !== 'function')) return;
+	ctx = ctx[_LOCKED_CTX] ?? ctx;
 	const prior = fences.get(ctx);
 	const fence = { valid, failure, prior };
 	fences.set(ctx, fence);

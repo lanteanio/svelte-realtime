@@ -197,6 +197,8 @@ const _socketConnections = new WeakMap();
 export const _RPC_DISCONNECTED = Symbol('svelte-realtime.rpcDisconnected');
 // Read the deadline without opening a signal or retaining the connection.
 export const _RPC_DEADLINE = Symbol('svelte-realtime.rpcDeadline');
+// Read the call's own context behind the view a held lock hands out.
+export const _LOCKED_CTX = Symbol('svelte-realtime.lockedCtx');
 let _active = 0;
 /** Signals created and not yet retired or fired, for tests and introspection. */
 let _openSignals = 0;

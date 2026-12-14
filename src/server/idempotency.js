@@ -4,7 +4,7 @@ import { assert } from '../shared/assert.js';
 import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
 import { _wrapperPath } from './registration.js';
-import { _RPC_DISCONNECTED, _RPC_DEADLINE } from './rpc-admission.js';
+import { _RPC_DISCONNECTED, _RPC_DEADLINE, _LOCKED_CTX } from './rpc-admission.js';
 import { _assertRpcWrapperTarget, ROUTE_WRAPPER } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
@@ -659,27 +659,131 @@ function _createInMemoryLock() {
 	};
 }
 
+/**
+ * The view of a context that a held lock's handler gets. It only adds
+ * `lockSignal`: every other read and write reaches the call's own context, so
+ * `ctx.batch`, middleware and the handler keep sharing one state. Parallel
+ * locks on one context each keep their own signal.
+ */
+class HeldLock {
+	#source;
+	#lease;
+	#deadline;
+	/** @type {AbortSignal | undefined} */
+	#signal;
+	#batch;
+
+	constructor(source, lease, deadline) {
+		this.#source = source;
+		this.#lease = lease;
+		this.#deadline = deadline;
+	}
+
+	// Created on first read. A lock without a lease has nothing to report, so
+	// its signal never fires.
+	#read() {
+		if (this.#signal !== undefined) return this.#signal;
+		const signals = [];
+		const outer = this.#source.lockSignal;
+		if (outer instanceof AbortSignal) signals.push(outer);
+		if (this.#lease instanceof AbortSignal) signals.push(this.#lease);
+		if (this.#deadline) signals.push(this.#deadline);
+		return (this.#signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals));
+	}
+
+	get(target, prop, view) {
+		if (prop === 'lockSignal') return this.#read();
+		// Accessors of the context read its private state.
+		const value = this.#source[prop];
+		if (prop === _LOCKED_CTX) return value ?? this.#source;
+		if (prop !== 'batch' || typeof value !== 'function') return value;
+		// The collector hands the context to its callback.
+		const ctx = this.#source;
+		return (this.#batch ??= arg => ctx.batch(typeof arg === 'function' ? () => arg(view) : arg));
+	}
+
+	set(target, prop, value) {
+		if (prop === 'lockSignal') {
+			this.#signal = value;
+			return true;
+		}
+		return Reflect.set(this.#source, prop, value);
+	}
+
+	defineProperty(target, prop, descriptor) {
+		if (prop === 'lockSignal') return false;
+		if (target !== this.#source) {
+			// A mirrored target is empty and extensible; returning true for a
+			// non-configurable descriptor (or a new property omitting
+			// configurable: true) would violate ECMA-262 Proxy invariants.
+			const existing = Reflect.getOwnPropertyDescriptor(this.#source, prop);
+			if (descriptor && 'configurable' in descriptor && !descriptor.configurable) return false;
+			if (!existing && !(descriptor && descriptor.configurable)) return false;
+			return Reflect.defineProperty(this.#source, prop, descriptor);
+		}
+		return Reflect.defineProperty(this.#source, prop, descriptor);
+	}
+
+	deleteProperty(target, prop) {
+		if (prop === 'lockSignal') return false;
+		return Reflect.deleteProperty(this.#source, prop);
+	}
+
+	has(target, prop) {
+		return prop === 'lockSignal' || prop in this.#source;
+	}
+
+	ownKeys(target) {
+		const keys = Reflect.ownKeys(this.#source);
+		if (!keys.includes('lockSignal')) keys.push('lockSignal');
+		return keys;
+	}
+
+	getOwnPropertyDescriptor(target, prop) {
+		if (prop === 'lockSignal') {
+			return { value: this.#read(), configurable: true, enumerable: true, writable: true };
+		}
+		const d = Reflect.getOwnPropertyDescriptor(this.#source, prop);
+		if (!d) return undefined;
+		if (target === this.#source) return d;
+		// Mirrored targets are empty and extensible, so reported descriptors must
+		// be configurable to satisfy ECMA-262 Proxy invariants.
+		return d.configurable ? d : { ...d, configurable: true };
+	}
+}
+
+function _needsMirror(ctx) {
+	if (!Object.isExtensible(ctx)) return true;
+	for (const k of ['lockSignal', 'batch']) {
+		const d = Object.getOwnPropertyDescriptor(ctx, k);
+		if (d && !d.configurable) return true;
+	}
+	return false;
+}
+
+function _lockedContext(ctx, lease, deadline = undefined) {
+	if (!_needsMirror(ctx)) return new Proxy(ctx, new HeldLock(ctx, lease, deadline));
+	// A proxy cannot override non-configurable properties or synthesize keys on
+	// a non-extensible target. Use a clean extensible prototype-only mirror so
+	// every trap delegates live reads, writes, and descriptors to `ctx`.
+	const target = Object.create(Object.getPrototypeOf(ctx));
+	return new Proxy(target, new HeldLock(ctx, lease, deadline));
+}
+
 // Rejecting a caller cannot release mutual exclusion around work that is still
 // running. The lock callback settles only with the handler, even after abort.
 function _withLockDeadline(lock, key, invoke, ctx, opts, maxExecutionMs) {
 	return new Promise((resolve, reject) => {
-		const held = lock.withLock(key, async () => {
+		const held = lock.withLock(key, async lease => {
 			const controller = new AbortController();
-			const signal = ctx.lockSignal ? AbortSignal.any([ctx.lockSignal, controller.signal]) : controller.signal;
-			signal.throwIfAborted();
+			const locked = _lockedContext(ctx, lease, controller.signal);
+			locked.lockSignal.throwIfAborted();
 			const timer = setTimer(() => {
 				const error = new LiveError('LOCK_EXECUTION_TIMEOUT', 'The lock execution deadline elapsed; the handler must stop through ctx.lockSignal.');
 				_recordLockEvent('execution_timeout');
 				reject(error);
 				controller.abort(error);
 			}, maxExecutionMs);
-			// The copy reads the call's signal only when the handler does.
-			const locked = { ...ctx, lockSignal: signal };
-			Object.defineProperties(locked, {
-				abortSignal: { get: () => ctx.abortSignal, enumerable: true, configurable: true },
-				[_RPC_DEADLINE]: { get: () => ctx[_RPC_DEADLINE] },
-				[_RPC_DISCONNECTED]: { get: () => ctx[_RPC_DISCONNECTED] }
-			});
 			try { return await invoke(locked); }
 			finally { clearTimer(timer); }
 		}, opts);
@@ -977,6 +1081,11 @@ const _liveIdempotent = function idempotent(config, fn) {
  * exposes `withLock(key, fn, opts?)` matching the adapter's Lock contract
  * works.
  *
+ * A held lock exposes `ctx.lockSignal`. It aborts on reported lease loss
+ * or execution timeout. Check it before writing and pass it to cancellable
+ * work. A lease is advisory. For strict exclusion the destination must
+ * reject writes carrying an older fencing token.
+ *
  * Pass `maxWaitMs` (in the config-object form) to bound how long a queued
  * caller will wait before giving up. On timeout, the wrapper rejects with
  * `LiveError('LOCK_TIMEOUT', ...)` so the client receives a typed error
@@ -1010,7 +1119,7 @@ const _liveIdempotent = function idempotent(config, fn) {
  * );
  * ```
  *
- * @param {string | ((ctx: any, ...args: any[]) => string | null | undefined) | { key: string | ((ctx: any, ...args: any[]) => string | null | undefined), lock?: { withLock: (key: string, fn: () => any, opts?: { maxWaitMs?: number }) => Promise<any> }, maxWaitMs?: number, maxWaitersPerKey?: number, maxExecutionMs?: number }} keyOrConfig
+ * @param {string | ((ctx: any, ...args: any[]) => string | null | undefined) | { key: string | ((ctx: any, ...args: any[]) => string | null | undefined), lock?: { withLock: (key: string, fn: (signal?: AbortSignal) => any, opts?: { maxWaitMs?: number }) => Promise<any> }, maxWaitMs?: number, maxWaitersPerKey?: number, maxExecutionMs?: number }} keyOrConfig
  * @param {Function} fn Handler function (ctx, ...args)
  * @returns {Function}
  */
@@ -1096,7 +1205,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		};
 		try {
 			if (maxExecutionMs !== undefined) return await _withLockDeadline(lockInst, key, invoke, ctx, lockOpts, maxExecutionMs);
-			return await lockInst.withLock(key, () => invoke(ctx), lockOpts);
+			return await lockInst.withLock(key, lease => invoke(_lockedContext(ctx, lease)), lockOpts);
 		} catch (err) {
 			if (err instanceof LiveError) throw err;
 			const source = /** @type {any} */ (err);
