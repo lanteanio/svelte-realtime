@@ -547,15 +547,21 @@ function _protocolGate(ws, msg, platform) {
  * Shared proto-frame interception for BOTH message hooks (the default `message` and
  * the `createMessage`-built `customMessage`), so the protocol-compat signal fires on
  * the custom-hook path (clustered / rate-limited deployments) too, and the two hooks
- * cannot drift. Returns true when the frame was the connect-time proto advertisement
- * (the caller should then return without running the RPC / onJsonMessage path).
+ * cannot drift. Returns true when server protocol versioning is configured and the
+ * frame was the connect-time proto advertisement (the caller should then return
+ * without running the RPC / onJsonMessage path). When `serverProtocolVersion` is
+ * unset, `{ type: 'proto' }` frames pass through so applications using custom
+ * `proto` messages with `createMessage({ onJsonMessage })` receive them.
  * @param {object} ws
  * @param {any} msg - the adapter-forwarded parsed control frame (ctx.msg), or undefined
  * @param {import('svelte-adapter-uws').Platform} platform
  * @returns {boolean}
  */
 function _maybeHandleProto(ws, msg, platform) {
-	if (msg && msg.type === 'proto') { _protocolGate(ws, msg, platform); return true; }
+	if (msg && msg.type === 'proto' && typeof state.serverProtocolVersion === 'number') {
+		_protocolGate(ws, msg, platform);
+		return true;
+	}
 	return false;
 }
 
@@ -2904,11 +2910,11 @@ async function _runDirectCall(path, args, platform, options, execution) {
 export function message(ws, { data, platform, msg }) {
 	if (!_ensureWrap(platform, ws, true)) return;
 	// Protocol-compat signal: a client advertises its baked protocol version once on
-	// connect as { type: 'proto', v }. It is not an RPC, so handle it here and return
-	// (it never reaches handleRpc). `msg` is the adapter's forwarded parse of a
-	// control frame whose type matched none of the adapter's own; undefined on an
-	// older adapter / binary / parse-miss, in which case a proto frame simply isn't
-	// recognized (a no-op fall-through to handleRpc, which returns false for it).
+	// connect as { type: 'proto', v }. When serverProtocolVersion is configured,
+	// intercept it here and return (it never reaches handleRpc). `msg` is the
+	// adapter's forwarded parse of a control frame whose type matched none of the
+	// adapter's own; undefined on an older adapter / binary / parse-miss, in which
+	// case a proto frame simply falls through to handleRpc (which returns false).
 	if (_maybeHandleProto(ws, msg, platform)) return;
 	_handleRpc(ws, data, platform, _defaultMessagePolicy.options);
 }
@@ -2975,9 +2981,10 @@ export function createMessage(options) {
 		} else {
 			p = platform;
 		}
-		// Protocol-compat signal, same as the default message() hook: a proto frame is
-		// not an RPC and never reaches handleRpc / onJsonMessage. Intercept it here so
-		// the signal works on the custom-hook (cluster / rate-limited) path too.
+		// Protocol-compat signal: when serverProtocolVersion is configured, intercept
+		// { type: 'proto', v } here before handleRpc / onJsonMessage so the signal
+		// works on the custom-hook (cluster / rate-limited) path too. When unset, let
+		// application-level { type: 'proto' } frames pass through to onJsonMessage.
 		if (_maybeHandleProto(ws, forwardedMsg, p)) return;
 		const handled = _handleRpc(ws, data, p, rpcOpts);
 		if (handled) return;

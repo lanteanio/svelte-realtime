@@ -253,6 +253,17 @@ describe('protocol-compat signal: server gate', () => {
 			.toMatchObject({ code: 'PROTOCOL_MISMATCH', action: 'notify', reason: 'too-old' });
 	});
 
+	it('lets { type: "proto" } pass through to createMessage onJsonMessage when protocolVersion is unset', () => {
+		const seen = [];
+		const hook = createMessage({ onJsonMessage: (_ws, value) => seen.push(value) });
+		const ws = mockWs({ id: 'app-proto' });
+		const platform = mockPlatform();
+		const appMsg = { type: 'proto', protocol: 'v2', capabilities: ['binary'] };
+		hook(ws, { data: toArrayBuffer(JSON.stringify(appMsg)), msg: appMsg, platform });
+		expect(seen).toEqual([appMsg]);
+		expect(staleSends(platform)).toHaveLength(0);
+	});
+
 	it('strict mismatch contains custom JSON dispatch as well as RPC handlers', () => {
 		state.serverProtocolVersion = 3;
 		state.serverProtocolPolicy = { current: 3, minimum: 2, onMismatch: 'reject' };
