@@ -26,4 +26,4 @@ export function message(ws, { data, platform }) {
 
 **Progression:** `realtime()` -> `createMessage({...})` -> manual `handleRpc`. Start simple with `export const { open, close, message, unsubscribe, init, shutdown } = realtime()`, swap `message` for `createMessage({...})` when needed, and drop to `handleRpc` only for custom protocols.
 
-Exporting `init` (or `open`) arms strict wire-subscribe authorization before any client frame arrives; without `init`, `open`, or `subscribe`, nothing arms the gate until the first frame a message hook handles on that worker (a raw subscribe accepted before that first message is kept), and any unarmed socket on an unconfirmable platform closes with `1011`.
+Export `init` directly or call `await hooks.init(ctx)` before awaiting your own setup. If setup must run first, export `open` from the same hook set. A worker can accept connections during asynchronous setup. See [when strict mode starts](multi-tenancy.md#arm-strict-mode-before-accepting-connections) for the other hook combinations and startup reconnects.

@@ -474,8 +474,28 @@ function _wireSubscribeReportBase(platform) {
  */
 export function _noteInitWireArmed(platform) {
 	if (!platform || (typeof platform !== 'object' && typeof platform !== 'function')) return;
-	const owner = _wireSubscribeOwner(platform);
-	_wireArmedVia.add(owner || platform);
+	const owner = _wireSubscribeOwner(platform) || platform;
+	if (_wireArmedVia.has(owner)) return;
+	_wireArmedVia.add(owner);
+	// Listening starts before an asynchronous init finishes. If init is the
+	// first hook to arm this worker, reconnect any clients from that interval.
+	// An adapter needs a positive window to send a reconnect advisory.
+	let connections;
+	try { connections = platform.connections; } catch { return; }
+	if (!(connections > 0)) return;
+	let advised = 0;
+	try { advised = platform.adviseReconnect?.({ windowMs: 1000, close: true }) ?? 0; }
+	catch { /* An alternate platform may not support reconnects. */ }
+	try {
+		console.error(formatDiagnostic({
+			source: 'svelte-realtime',
+			component: 'server.wire-subscribe',
+			event: 'wire-subscribe.late-init',
+			severity: 'error',
+			message: 'Clients connected before Realtime init enabled strict subscriptions. Call hooks.init(ctx) before awaiting setup or export open from the same hook set.',
+			attributes: { connections, advised }
+		}));
+	} catch { /* Reporting cannot prevent startup. */ }
 }
 
 /** Sentinel key for reporting a missing platform when no socket is available. */

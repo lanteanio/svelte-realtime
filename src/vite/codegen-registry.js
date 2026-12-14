@@ -768,8 +768,9 @@ export function _checkHooksFile(root, liveDir, dir) {
 	const armWarning = arming.verified ? '' :
 		`  Cannot verify that the exported hooks arm strict wire-subscribe authorization.\n` +
 		`  Export init from realtime() to arm strict wire-subscribe authorization.\n` +
-		`  For custom setup, forward the same context to your Realtime hooks.\n    const hooks = realtime();\n` +
-		`    export async function init(ctx) { await setup(ctx); return hooks.init(ctx); }\n`;
+		`  Clients can connect and subscribe while setup awaits. Call hooks.init(ctx) first or export open from the same hook set.\n` +
+		`    const hooks = realtime();\n` +
+		`    export async function init(ctx) { await hooks.init(ctx); await setup(ctx); }\n`;
 	if (exports === null) {
 		if (armWarning) console.warn(`[svelte-realtime] ${name} re-exports its hooks.\n${armWarning}  See: https://svti.me/hooks`);
 		return;

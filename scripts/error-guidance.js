@@ -326,6 +326,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The worker stores events for a topic once one of its own clients has subscribed to it.',
 		nextAction: 'Build the topic from the stream arguments alone, or declare the prefix as a `topicMetadata` family with `replay: true` on every worker that publishes.'
 	}),
+	'wire-subscribe.late-init': Object.freeze({
+		cause: 'Clients connected while the application `init` was still waiting, before Realtime `init` enabled strict subscription checks.',
+		consequence: 'Subscriptions sent in that interval were accepted without the strict check.',
+		automaticRecovery: 'Realtime asks the adapter to reconnect those clients. They return under the strict policy.',
+		nextAction: 'Call `hooks.init(ctx)` before awaiting other setup, or export `open` from the same hook set.'
+	}),
 	'alarm.due.failed': Object.freeze({
 		cause: 'The alarm store threw or rejected while listing due alarms.',
 		consequence: 'This recovery poll stops before claiming any rows. Local timers still run.',

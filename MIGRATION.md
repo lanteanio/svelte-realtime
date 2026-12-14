@@ -377,7 +377,7 @@ Both `onJsonMessage` and `onUnhandled` can be set together for mixed JSON / bina
 
 ### Move `setCronPlatform` and `live.configurePush({ remoteRegistry })` to `init({ platform })`
 
-**What changed.** Both functions used to be wired from `open(ws, platform)`. The recommended call site is now the adapter's `init({ platform })` lifecycle hook, which fires once per worker after the listen socket is bound and before any upgrade / open / message hook runs. This eliminates the boot-to-first-connect window where cron ticks were no-ops and `live.push` could not reach cross-instance users.
+**What changed.** Both functions used to be wired from `open(ws, platform)`. The recommended call site is now the adapter's `init({ platform })` lifecycle hook, which runs once per worker after the listen socket is bound. Connections can open while asynchronous setup runs. Call `await hooks.init(ctx)` before other awaits or export the same hook set's `open` handler.
 
 **How to migrate.** Move the calls from `open` to `init`:
 

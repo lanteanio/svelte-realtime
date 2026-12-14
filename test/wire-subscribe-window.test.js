@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
+import { createTestServer } from 'svelte-adapter-uws/testing';
 import { mockContractPlatform } from './helpers/mock-platform.js';
 
 const enc = new TextEncoder();
@@ -17,6 +19,193 @@ describe('wire-subscribe arming window and armed-frame fast path', () => {
 		vi.resetModules();
 		api = await import('../src/server.js');
 		api.__register('collab/ping', api.live(async () => 'pong'), 'collab');
+	});
+
+	it('asks early clients to reconnect once when startup first enables strict mode', async () => {
+		const hooks = api.realtime();
+		const { platform } = createArmingFixture();
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const setup = Promise.withResolvers();
+		try {
+			platform.adviseReconnect = vi.fn(() => 2);
+			const startup = setup.promise.then(() => hooks.init({ platform }));
+			platform.connections = 2;
+			setup.resolve();
+			await startup;
+			await hooks.init({ platform });
+			expect(platform.adviseReconnect).toHaveBeenCalledOnce();
+			const [options] = platform.adviseReconnect.mock.calls[0];
+			expect(options.close).toBe(true);
+			expect(options.windowMs).toBeGreaterThan(0);
+			expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
+		} finally { report.mockRestore(); }
+	});
+
+	it('reconnects an early client on the adapter and serves an ordinary RPC after startup', async () => {
+		const hooks = api.realtime();
+		const server = await createTestServer({ handler: {
+			upgrade: () => ({ id: 'alice' }),
+			message: hooks.message,
+			close: hooks.close
+		} });
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const early = new WebSocket(server.wsUrl);
+		let ready;
+		try {
+			await once(early, 'open');
+			const closed = once(early, 'close');
+			const notices = [];
+			early.addEventListener('message', ({ data }) => {
+				if (typeof data === 'string') notices.push(JSON.parse(data).type);
+			});
+			await hooks.init({ platform: server.platform });
+			expect((await closed)[0].code).toBe(1001);
+			expect(notices).toContain('reconnect');
+			ready = new WebSocket(server.wsUrl);
+			await once(ready, 'open');
+			const received = vi.fn();
+			ready.addEventListener('message', ({ data }) => {
+				if (typeof data !== 'string') return;
+				const message = JSON.parse(data);
+				if (message.event === 'c1') received(message.data);
+			});
+			ready.send(JSON.stringify({ rpc: 'collab/ping', id: 'c1', args: [] }));
+			await vi.waitFor(() => expect(received).toHaveBeenCalledWith(expect.objectContaining({ ok: true, data: 'pong' })));
+		} finally {
+			report.mockRestore();
+			early.close();
+			ready?.close();
+			await server.close();
+		}
+	});
+
+	it('evicts an early raw subscribe on a guarded topic and rejects subsequent raw subscribes', async () => {
+		const hooks = api.realtime();
+		api.__register('collab/secret', api.live.stream('secret-topic', async () => ['classified'], {
+			access: () => false
+		}), 'collab');
+		const gate = Promise.withResolvers();
+		const server = await createTestServer({ handler: {
+			upgrade: () => ({ id: 'alice' }),
+			message: hooks.message,
+			close: hooks.close,
+			unsubscribe: hooks.unsubscribe
+		} });
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const startup = gate.promise.then(() => hooks.init({ platform: server.platform }));
+		const early = new WebSocket(server.wsUrl);
+		let late;
+		try {
+			await once(early, 'open');
+			const earlyMessages = [];
+			early.addEventListener('message', ({ data }) => {
+				if (typeof data === 'string') earlyMessages.push(JSON.parse(data));
+			});
+			early.send(JSON.stringify({ type: 'subscribe', topic: 'secret-topic', ref: 1 }));
+			await vi.waitFor(() => expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'subscribed', topic: 'secret-topic', ref: 1 })));
+
+			const closed = once(early, 'close');
+			gate.resolve();
+			await startup;
+			expect((await closed)[0].code).toBe(1001);
+			expect(earlyMessages).toContainEqual(expect.objectContaining({ type: 'reconnect' }));
+			expect(report).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('wire-subscribe.late-init'));
+
+			// Publishing after init must never reach the evicted early connection.
+			server.platform.publish('secret-topic', 'created', { secret: true });
+			await new Promise(resolve => setTimeout(resolve, 25));
+			expect(earlyMessages.filter(m => m.topic === 'secret-topic' && m.event === 'created')).toEqual([]);
+
+			// A fresh connection sending a raw subscribe after init is refused with FORBIDDEN.
+			late = new WebSocket(server.wsUrl);
+			await once(late, 'open');
+			const lateMessages = [];
+			late.addEventListener('message', ({ data }) => {
+				if (typeof data === 'string') lateMessages.push(JSON.parse(data));
+			});
+			late.send(JSON.stringify({ type: 'subscribe', topic: 'secret-topic', ref: 2 }));
+			await vi.waitFor(() => expect(lateMessages).toContainEqual(expect.objectContaining({ type: 'subscribe-denied', topic: 'secret-topic', reason: 'FORBIDDEN', ref: 2 })));
+		} finally {
+			report.mockRestore();
+			early.close();
+			late?.close();
+			await server.close();
+		}
+	});
+
+	it.each(['arm-first', 'open', 'subscribe'])('denies early raw subscribes without disconnecting when %s arms strict mode', async mode => {
+		const hooks = api.realtime();
+		const gate = Promise.withResolvers();
+		const server = await createTestServer({ handler: {
+			upgrade: () => ({ id: 'alice' }),
+			message: hooks.message,
+			close: hooks.close,
+			unsubscribe: hooks.unsubscribe,
+			...(mode === 'open' ? { open: hooks.open } : {}),
+			...(mode === 'subscribe' ? { subscribe: hooks.subscribe } : {})
+		} });
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+		let startup;
+		if (mode === 'arm-first') {
+			await hooks.init({ platform: server.platform });
+			startup = gate.promise;
+		} else {
+			startup = gate.promise.then(() => hooks.init({ platform: server.platform }));
+		}
+		const client = new WebSocket(server.wsUrl);
+		try {
+			await once(client, 'open');
+			const messages = [];
+			let closed = false;
+			client.addEventListener('close', () => { closed = true; });
+			client.addEventListener('message', ({ data }) => {
+				if (typeof data === 'string') messages.push(JSON.parse(data));
+			});
+			client.send(JSON.stringify({ type: 'subscribe', topic: 'secret-topic', ref: 1 }));
+			await vi.waitFor(() => expect(messages).toContainEqual(expect.objectContaining({ type: 'subscribe-denied', topic: 'secret-topic', reason: 'FORBIDDEN', ref: 1 })));
+			gate.resolve();
+			await startup;
+			await new Promise(resolve => setTimeout(resolve, 25));
+			expect(closed).toBe(false);
+			expect(messages.some(m => m.type === 'reconnect')).toBe(false);
+			expect(report).not.toHaveBeenCalled();
+		} finally {
+			report.mockRestore();
+			client.close();
+			await server.close();
+		}
+	});
+
+	it('does not advise reconnects on a normal start or after a dev reload closes prior sockets', async () => {
+		const hooks = api.realtime();
+		const first = createArmingFixture();
+		const second = createArmingFixture();
+		first.platform.connections = 0;
+		first.platform.adviseReconnect = vi.fn();
+		second.platform.connections = 0;
+		second.platform.adviseReconnect = vi.fn();
+		const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			await hooks.init({ platform: first.platform });
+			await hooks.init({ platform: second.platform });
+			expect(first.platform.adviseReconnect).not.toHaveBeenCalled();
+			expect(second.platform.adviseReconnect).not.toHaveBeenCalled();
+			expect(report).not.toHaveBeenCalled();
+		} finally { report.mockRestore(); }
+	});
+
+	it.each(['init', 'open', 'subscribe'])('keeps existing clients when %s already enabled strict mode', async hook => {
+		const hooks = api.realtime();
+		const { platform, ws } = createArmingFixture();
+		platform.connections = 0;
+		platform.adviseReconnect = vi.fn();
+		if (hook === 'init') await hooks.init({ platform });
+		platform.connections = 1;
+		const ctx = { platform: Object.create(platform) };
+		if (hook === 'open') hooks.open(ws, ctx);
+		if (hook === 'subscribe') await hooks.subscribe(ws, 'status', ctx);
+		await hooks.init({ platform });
+		expect(platform.adviseReconnect).not.toHaveBeenCalled();
 	});
 
 	it('arms strict mode before answering the first RPC when only message is exported', async () => {

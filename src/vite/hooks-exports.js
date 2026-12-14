@@ -95,18 +95,50 @@ function forwardsParameters(params, args) {
 }
 
 /**
- * A plain-looking call may reassign a parameter in an argument. An open
- * wrapper must also reach its hook before it suspends.
+ * A plain-looking setup call can reassign a parameter or await an argument.
+ * Both init and open must reach Realtime before yielding to the event loop.
  * @param {any} node
- * @param {boolean} open
  * @returns {boolean}
  */
-function interruptsSetup(node, open) {
+function interruptsSetup(node) {
 	if (!node?.type) return false;
-	if (node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' || (open && node.type === 'AwaitExpression')) return true;
+	if (node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' || node.type === 'AwaitExpression') return true;
 	return Object.values(node).some(child => Array.isArray(child)
-		? child.some(item => interruptsSetup(item, open))
-		: interruptsSetup(child, open));
+		? child.some(interruptsSetup)
+		: interruptsSetup(child));
+}
+
+/** @param {any} node */
+function hookOwner(node) {
+	if (node.type === 'Identifier') return node.name;
+	if (memberName(node) === 'hooks') return node.object.name + '.hooks';
+	// A destructuring declaration shares one factory call across all bindings.
+	return node;
+}
+
+/**
+ * Collect function-scoped bindings hoisted from nested blocks (such as `var`
+ * declarations inside an `if`), stopping at nested function or class scopes.
+ * @param {any} node
+ * @param {Set<string>} names
+ */
+function collectHoisted(node, names) {
+	if (!node || typeof node !== 'object' || !node.type) return;
+	if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' || node.type === 'ClassDeclaration' || node.type === 'ClassExpression' || node.type === 'ObjectMethod' || node.type === 'ClassMethod') return;
+	if (node.type === 'FunctionDeclaration') {
+		collectBindings(node.id, names);
+		return;
+	}
+	if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+		for (const { id } of node.declarations) collectBindings(id, names);
+	}
+	for (const value of Object.values(node)) {
+		if (Array.isArray(value)) {
+			for (const item of value) collectHoisted(item, names);
+		} else if (value && typeof value === 'object') {
+			collectHoisted(value, names);
+		}
+	}
 }
 
 /**
@@ -123,16 +155,20 @@ function delegatedHook(fn, isHookObject, pushHooks) {
 	collectBindings(fn.id, locals);
 	for (const param of fn.params) collectBindings(param, locals);
 	const statements = fn.body.type === 'BlockStatement' ? fn.body.body : [{ type: 'ReturnStatement', argument: fn.body }];
-	let delegated = false;
+	// A later declaration (or hoisted var inside a nested block) can shadow a hook set at the call.
+	for (const statement of statements) {
+		if (statement.type === 'VariableDeclaration') {
+			for (const { id } of statement.declarations) collectBindings(id, locals);
+		} else if (statement.id) collectBindings(statement.id, locals);
+		collectHoisted(statement, locals);
+	}
 	for (const [i, statement] of statements.entries()) {
-		if (!delegated && statement.type === 'VariableDeclaration' && statement.kind === 'const') {
-			if (interruptsSetup(statement, hook === 'open')) return;
-			for (const { id, init } of statement.declarations) {
-				const setup = init?.type === 'AwaitExpression' ? init.argument : init;
+		if (statement.type === 'VariableDeclaration' && statement.kind === 'const') {
+			if (interruptsSetup(statement)) return;
+			for (const { init } of statement.declarations) {
 				const context = fn.params.at(-1);
 				const fromContext = init?.type === 'Identifier' && init.name === context.name;
-				if (!fromContext && setup?.type !== 'CallExpression') return;
-				collectBindings(id, locals);
+				if (!fromContext && init?.type !== 'CallExpression') return;
 			}
 			continue;
 		}
@@ -140,21 +176,20 @@ function delegatedHook(fn, isHookObject, pushHooks) {
 			: statement.type === 'ReturnStatement' && i === statements.length - 1 ? statement.argument : null;
 		const call = expression?.type === 'AwaitExpression' ? expression.argument : expression;
 		if (call?.type !== 'CallExpression') return;
-		if (!delegated && interruptsSetup(call, hook === 'open')) return;
+		if (interruptsSetup(call)) return;
 		const target = memberName(call.callee) === hook ? call.callee.object : null;
 		const pushOpen = hook === 'open' && target?.type === 'Identifier' && pushHooks.has(target.name);
 		if (!target || (!pushOpen && !isHookObject(target))) {
-			// A connection can receive messages while an async open awaits setup.
-			if (hook === 'open' && !delegated && expression.type === 'AwaitExpression') return;
+			if (expression.type === 'AwaitExpression') return;
 			continue;
 		}
 		// A parameter or named function can shadow an imported factory,
 		// room, pushHooks or the local realtime() result.
 		const root = target.callee ?? target.object ?? target;
 		if (locals.has(root.name) || !forwardsParameters(fn.params, call.arguments)) return;
-		delegated = true;
+		// Once the call has started, later setup may suspend or branch freely.
+		return { name: hook, owner: pushOpen ? null : hookOwner(target) };
 	}
-	if (delegated) return hook;
 }
 
 /**
@@ -234,22 +269,24 @@ export function _runtimeExports(source, filename, arming = { verified: false, pa
 		if (id.type === 'ObjectPattern' && isHookObject(init)) {
 			for (const property of id.properties) {
 				if (property.type === 'ObjectProperty' && !property.computed && property.key.type === 'Identifier' && property.value.type === 'Identifier') {
-					known.set(property.value.name, property.key.name);
+					known.set(property.value.name, { name: property.key.name, owner: hookOwner(init) });
 				}
 			}
 		} else if (id.type === 'Identifier' && init) {
 			const hook = memberName(init);
 			if (hook) {
 				const pushOpen = hook === 'open' && init.object.type === 'Identifier' && pushHooks.has(init.object.name);
-				if (isHookObject(init.object) || pushOpen) known.set(id.name, hook);
+				if (isHookObject(init.object) || pushOpen) known.set(id.name, { name: hook, owner: pushOpen ? null : hookOwner(init.object) });
 			} else if (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression') {
 				const delegated = delegatedHook(init, isHookObject, pushHooks);
 				if (delegated) known.set(id.name, delegated);
 			}
 		}
 	}
+	const hooks = new Map();
 	const noteArming = (name, local) => {
-		if (armingHooks.has(name) && known.get(local) === name) arming.verified = true;
+		const hook = known.get(local);
+		if (hook?.name === name) hooks.set(name, hook.owner);
 	};
 	let unknown = false;
 	const exported = new Set();
@@ -273,6 +310,10 @@ export function _runtimeExports(source, filename, arming = { verified: false, pa
 			if (statement.source || !typeBindings.has(specifier.local.name) || valueBindings.has(specifier.local.name)) exported.add(name);
 			if (!statement.source) noteArming(name, specifier.local.name);
 		}
+	}
+	const owner = hooks.get('message');
+	for (const [name, source] of hooks) {
+		if (armingHooks.has(name) && (owner === undefined || source === null || source === owner)) arming.verified = true;
 	}
 	return unknown ? null : exported;
 }

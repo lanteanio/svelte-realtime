@@ -1094,13 +1094,15 @@ describe('hooks.ws.js detection', () => {
 
 	it.each([
 		withHooks('export function init(ctx) { setupA(ctx); setupB(); return rt.init(ctx); }'),
-		withHooks('export async function init(ctx) { await setupA(ctx); return rt.init(ctx); }'),
-		withHooks('export async function init(ctx) { const client = await setup(ctx); return rt.init(ctx); }'),
-		withHooks('export async function init({ platform }) { const { client } = await setup(platform); connect(client); await rt.init({ platform }); }'),
-		withHooks('export async function init(ctx) { await setupA(ctx); await rt.init(ctx); }'),
-		withHooks('export async function init({ platform }) { await setupA(platform); rt.init({ platform }); }'),
+		withHooks('export async function init(ctx) { await rt.init(ctx); const client = await setup(ctx); if (client) start(client); }'),
+		withHooks('export async function init({ platform }) { await rt.init({ platform }); await setup(platform); }'),
+		withHooks('export const { open } = rt; export async function init(ctx) { await setupA(ctx); return rt.init(ctx); }'),
+		withHooks('export const { subscribe } = rt; export async function init(ctx) { const client = await setup(ctx); return rt.init(ctx); }'),
+		withHooks('export const { subscribeBatch } = rt; export async function init({ platform }) { await setupA(platform); rt.init({ platform }); }'),
+		withHooks('export function open(ws,ctx) { rt.open(ws,ctx); } export async function init(ctx) { await setupA(ctx); await rt.init(ctx); }'),
 		withHooks('export const { init } = rt;'),
-		withHooks('export const init = async ctx => { await bus.init(ctx); await rt.init(ctx); startPresence(); };'),
+		withHooks('export const init = async ctx => { await rt.init(ctx); await bus.init(ctx); startPresence(); };'),
+		"import { realtime } from 'svelte-realtime/server'; const hooks = realtime(); export const { message, close, unsubscribe } = hooks; export async function init(ctx) { await hooks.init(ctx); await setup(ctx); }",
 		withHooks('export function open(ws, ctx) { pushHooks.open(ws, ctx); }'),
 		withHooks(`export function open(ws, ctx) {
 			const { platform } = ctx;
@@ -1126,6 +1128,16 @@ describe('hooks.ws.js detection', () => {
 	});
 
 	it.each([
+		withHooks('export async function init(ctx) { await setupA(ctx); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { const client = await setup(ctx); return rt.init(ctx); }'),
+		withHooks('export async function init({ platform }) { const { client } = await setup(platform); connect(client); await rt.init({ platform }); }'),
+		withHooks('export async function init(ctx) { await setupA(ctx); await rt.init(ctx); }'),
+		withHooks('export async function init({ platform }) { await setupA(platform); rt.init({ platform }); }'),
+		withHooks('export async function init(ctx) { log(await setup(ctx)); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { for await (const x of entries) add(x); return rt.init(ctx); }'),
+		withHooks('export async function init(ctx) { await rt.init(ctx); const rt = other(); }'),
+		withHooks('export async function init(ctx) { await rt.init(ctx); if (ready) { var rt = other(); } }'),
+		withHooks('const other = realtime(); export const { open } = other; export async function init(ctx) { await setup(ctx); return rt.init(ctx); }'),
 		withHooks('export async function init(ctx) { await setup(ctx); if (ready) await rt.init(ctx); }'),
 		withHooks('export async function init(ctx) { await setup(ctx); await rt.init(other); }'),
 		withHooks('export async function init(ctx) { await setup(ctx = other); await rt.init(ctx); }'),
@@ -1161,7 +1173,7 @@ describe('hooks.ws.js detection', () => {
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]).toContain('Cannot verify that the exported hooks arm strict wire-subscribe authorization');
 		expect(warnings[0]).toContain('Export init from realtime() to arm strict wire-subscribe authorization');
-		expect(warnings[0]).toContain('export async function init(ctx) { await setup(ctx); return hooks.init(ctx); }');
+		expect(warnings[0]).toContain('export async function init(ctx) { await hooks.init(ctx); await setup(ctx); }');
 	});
 
 	it.each([

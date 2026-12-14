@@ -72,7 +72,9 @@ This is on by default when you export `realtime()` (or a room's `.hooks`) and ne
 
 ## Arm strict mode before accepting connections
 
-Export `init` from `realtime()` or a room's `.hooks`. Startup fails when the adapter cannot confirm strict support. With `init`, a custom resume or open hook can rely on strict filtering from the start.
+Export `init` from `realtime()` or a room's `.hooks`. Startup fails when the adapter cannot confirm strict support. A worker can already accept connections while a custom `init` awaits setup. Call `await hooks.init(ctx)` before any other await, or export `open` from the same hook set.
+
+If `init` first enables strict mode with clients already connected, Realtime reports `wire-subscribe.late-init` once for that worker and asks the adapter to reconnect those clients. Supported adapters send a reconnect notice and close the connections with code `1001`. Clients can then reconnect under the new policy.
 
 | Without `init` | When strict mode starts |
 | --- | --- |
@@ -86,6 +88,6 @@ Only use `realtime({ authorizeWireSubscribe: false })` if your application autho
 
 ## Hook detection in development
 
-Vite recognizes direct Realtime exports, the [room hooks shortcut](rooms.md#room-hooks-shortcut) and custom `init` forwarding `ctx` or `{ platform }` after optional setup such as `const client = await setup(ctx)`.
+Vite recognizes direct Realtime exports, the [room hooks shortcut](rooms.md#room-hooks-shortcut) and custom `init` forwarding `ctx` or `{ platform }` before asynchronous setup. If setup has to run first, also export `open`, `subscribe` or `subscribeBatch` from the same set. Use `open` for protection as soon as the connection opens.
 
 An `open(ws, ctx)` wrapper can unpack `const { platform } = ctx`. Call `pushHooks.open(ws, ctx)` or the hook set's `open(ws, ctx)` unconditionally before the first suspension. Indirection through another module, conditions and other custom wiring can produce an unverified-hook warning even if the app arms correctly.
