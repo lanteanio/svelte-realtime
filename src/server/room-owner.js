@@ -1,6 +1,10 @@
 // @ts-check
 import { _roomHashStore, _OWNER_KEY_PREFIX } from './room-redis.js';
 import { _stripTenantTopic, _isSharedTopic, _stripSharedTopic } from './tenant.js';
+import {
+	_registerRoomInstanceOps, _instTrackMemberAcquire, _instTrackMemberRelease,
+	_reconcileRoomInstances, _resetRoomInstancesForTests, _INST_FLAG_OWNER
+} from './room-instances.js';
 
 // Per-room owner role with deterministic succession.
 //
@@ -324,6 +328,7 @@ const _ownerRooms = new Map();
 /** Reset all owner state (tests only). @internal */
 export function _resetOwnerForTests() {
 	_ownerRooms.clear();
+	_resetRoomInstancesForTests();
 }
 
 // Join transition. Bumps the identity's cluster count, records the join
@@ -513,7 +518,9 @@ export async function _ownerOnJoin(platform, topic, key, hook) {
 	const store = _roomHashStore(platform);
 	if (store) {
 		entry.members.set(key, (entry.members.get(key) || 0) + 1);
-		const change = _asChange(await _runOwnerScript(store.redis, _OWNER_JOIN_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]));
+		const raw = await _runOwnerScript(store.redis, _OWNER_JOIN_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]);
+		await _instTrackMemberAcquire(platform, topic, key, _INST_FLAG_OWNER, { failed: raw === null });
+		const change = _asChange(raw);
 		return change ? { ...change, _hook: entry.hook } : null;
 	}
 	if (entry.members.has(key)) return null;
@@ -548,7 +555,9 @@ export async function _ownerOnLeave(platform, topic, key) {
 		} else {
 			entry.members.set(key, local - 1);
 		}
-		const change = _asChange(await _runOwnerScript(store.redis, _OWNER_LEAVE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]));
+		const raw = await _runOwnerScript(store.redis, _OWNER_LEAVE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]);
+		await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { failed: raw === null });
+		const change = _asChange(raw);
 		return change ? { ...change, _hook: hook } : null;
 	}
 	entry.members.delete(key);
@@ -590,8 +599,27 @@ export async function _ownerPurge(platform, topic, key) {
 		entry.members.delete(key);
 		if (entry.members.size === 0) _ownerRooms.delete(topic);
 	}
+	await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { strict: true });
 	const change = _asChange(result);
 	return { owner: result[0] || null, change: change ? { ...change, _hook: entry ? entry.hook : null } : null };
+}
+
+/**
+ * Drop this process's local `_ownerRooms` entry during graceful shutdown without
+ * releasing Redis ownership (the 5-second instance lease governs Redis expiry).
+ * @param {string} topic
+ * @param {string} key
+ */
+export function _ownerReleaseLocalOnly(topic, key) {
+	const entry = _ownerRooms.get(topic);
+	if (!entry || !entry.members.has(key)) return;
+	const local = entry.members.get(key) || 0;
+	if (local <= 1) {
+		entry.members.delete(key);
+		if (entry.members.size === 0) _ownerRooms.delete(topic);
+	} else {
+		entry.members.set(key, local - 1);
+	}
 }
 
 /**
@@ -619,6 +647,61 @@ export async function _ownerTransfer(platform, topic, from, to) {
 }
 
 /**
+ * Re-apply an owner join directly to Redis without mutating local `_ownerRooms`
+ * refcounts (used by per-instance recovery after a Redis outage or restart).
+ * @param {any} platform
+ * @param {string} topic
+ * @param {string} key
+ * @param {{ strict?: boolean }} [opts]
+ */
+async function _ownerJoinRemoteInstance(platform, topic, key, opts = {}) {
+	const store = _roomHashStore(platform);
+	if (!store) return null;
+	const change = _asChange(await _runOwnerScript(store.redis, _OWNER_JOIN_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)], Boolean(opts.strict)));
+	const hook = _ownerRooms.get(topic)?.hook || null;
+	return change ? { ...change, _hook: hook } : null;
+}
+
+/**
+ * Release a dead peer instance's owner membership in Redis without mutating
+ * this surviving instance's local `_ownerRooms` refcounts.
+ * @param {any} platform
+ * @param {string} topic
+ * @param {string} key
+ * @param {{ strict?: boolean }} [opts]
+ */
+async function _ownerReleaseRemoteInstance(platform, topic, key, opts = {}) {
+	const store = _roomHashStore(platform);
+	if (!store) return null;
+	const change = _asChange(await _runOwnerScript(store.redis, _OWNER_LEAVE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)], Boolean(opts.strict)));
+	const hook = _ownerRooms.get(topic)?.hook || null;
+	return change ? { ...change, _hook: hook } : null;
+}
+
+/**
+ * Read the room's current owner identity key together with whether the Redis
+ * read failed (so `:owner` stream loaders can keep existing client state and
+ * retry on recovery instead of serving `null` as authoritative).
+ * @param {any} platform
+ * @param {string} topic wire data topic
+ * @returns {Promise<{ owner: string | null, failed: boolean }>}
+ */
+export async function _ownerRead(platform, topic) {
+	const store = _roomHashStore(platform);
+	if (store) {
+		try {
+			await _reconcileRoomInstances(platform, topic);
+			const o = await store.redis.hget(store.key(_OWNER_KEY_PREFIX + topic), 'o');
+			return { owner: o == null || o === '' ? null : String(o), failed: false };
+		} catch {
+			return { owner: null, failed: true };
+		}
+	}
+	const entry = _ownerRooms.get(topic);
+	return { owner: entry ? entry.owner : null, failed: false };
+}
+
+/**
  * Read the room's current owner identity key, or null when the room has
  * none (never claimed, vacated, or a Redis blip - fail closed, never a
  * stale guess).
@@ -627,17 +710,7 @@ export async function _ownerTransfer(platform, topic, from, to) {
  * @returns {Promise<string | null>}
  */
 export async function _ownerGet(platform, topic) {
-	const store = _roomHashStore(platform);
-	if (store) {
-		try {
-			const o = await store.redis.hget(store.key(_OWNER_KEY_PREFIX + topic), 'o');
-			return o == null || o === '' ? null : String(o);
-		} catch {
-			return null;
-		}
-	}
-	const entry = _ownerRooms.get(topic);
-	return entry ? entry.owner : null;
+	return (await _ownerRead(platform, topic)).owner;
 }
 
 /**
@@ -661,3 +734,11 @@ export function _ownerEmit(topic, tenantId, change, publishFn) {
 		Promise.resolve().then(() => hook({ topic: logical, owner: change.owner, previous: change.previous, reason: change.reason })).catch(() => { /* app hook must not break the transition */ });
 	}
 }
+
+_registerRoomInstanceOps({
+	ownerJoinRemote: _ownerJoinRemoteInstance,
+	ownerReleaseRemote: _ownerReleaseRemoteInstance,
+	ownerReleaseLocalOnly: _ownerReleaseLocalOnly,
+	ownerRead: _ownerRead,
+	ownerEmit: _ownerEmit
+});

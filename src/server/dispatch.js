@@ -33,6 +33,7 @@ import { hasPlatformCapability, linkPlatformCapabilities } from './platform-cont
 import { _stripAnyTenantTopic, _resolveSurfaceTopic, _tenantKey, _resolveTenant, _isTenancyEnabled } from './tenant.js';
 import { _derivedScope } from './derived-topic.js';
 import { _beginRoomClaims, _finishRoomClaims, _claimGateBegin, _claimGateEnd } from './room-owner.js';
+import { _DEGRADED_SNAPSHOT } from './room-instances.js';
 import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _handleUploadControlFrame, _rejectUploadForProtocol, _takeUploadCapAnnouncement } from './upload.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
@@ -1843,6 +1844,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 	if (serverVersion !== undefined) response.schemaVersion = serverVersion;
 	if (roomSelf !== undefined) /** @type {any} */ (response).self = roomSelf;
+	if (/** @type {any} */ (ctx)?.[_DEGRADED_SNAPSHOT]) /** @type {any} */ (response).degraded = true;
 
 	return response;
 }

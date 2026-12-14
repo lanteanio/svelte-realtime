@@ -1,5 +1,6 @@
 // @ts-check
 import { _roomRedis } from './room-redis.js';
+import { _registerRoomInstanceOps, _reconcileDirInstances } from './room-instances.js';
 
 /**
  * Cluster-shared roster for `live.room` enumeration (`<export>.rooms()`). Used
@@ -173,6 +174,103 @@ export async function _clusterRoomsAcquire(platform, enumId, topic, args, getMet
 }
 
 /**
+ * Decrement the cluster-wide subscriber count for (enumId, topic) by `amount`.
+ * Used for both ordinary unsubscribes (`amount = 1`) and reaping dead peer
+ * instances whose held count exceeded 1.
+ *
+ * @param {any} platform
+ * @param {string} enumId
+ * @param {string} topic
+ * @param {number} amount
+ * @param {{ skipInstanceTrack?: boolean, strict?: boolean }} [opts]
+ * @returns {Promise<{ isLast: boolean, count: number, decremented: number, args: any[], meta: any } | null>}
+ */
+export async function _clusterRoomsReleaseBy(platform, enumId, topic, amount, opts = {}) {
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
+	if (!redis || typeof redis.hincrby !== 'function') return null;
+	const step = Math.max(1, Math.trunc(amount));
+	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
+	const countField = 'c:' + topic;
+	const metaField = 'm:' + topic;
+	try {
+		const count = await redis.hincrby(hKey, countField, -step);
+		const decremented = count >= 0 ? step : Math.max(0, step + count);
+		if (count <= 0) {
+			await redis.hdel(hKey, countField, metaField);
+			return { isLast: true, count: 0, decremented, args: [], meta: undefined };
+		}
+		const card = await _readCard(redis, hKey, metaField);
+		try { await redis.expire(hKey, _ROOMS_TTL_SEC); } catch { /* best-effort */ }
+		return { isLast: false, count, decremented, args: card ? card.args : [], meta: card ? card.meta : undefined };
+	} catch (err) {
+		if (opts.strict) throw err;
+		// Redis blip: fail closed (no spurious 'deleted'). The decrement did not
+		// land, so the count is unchanged; an inflated count is less disruptive
+		// than a room that vanishes with visitors still in it. Recovery resync
+		// reconciles it once Redis answers again.
+		return null;
+	}
+}
+
+/**
+ * Adjust the cluster-wide subscriber count by a signed `delta` during outage
+ * recovery. Positive deltas restore missing count and ensure the card exists;
+ * negative deltas delegate to `_clusterRoomsReleaseBy`.
+ *
+ * @param {any} platform
+ * @param {string} enumId
+ * @param {string} topic
+ * @param {number} delta
+ * @param {any[]} args
+ * @param {any} meta
+ * @param {{ strict?: boolean }} [opts]
+ * @returns {Promise<{ isFirst?: boolean, isLast: boolean, count: number, args: any[], meta: any } | null>}
+ */
+export async function _clusterRoomsAdjust(platform, enumId, topic, delta, args, meta, opts = {}) {
+	if (delta === 0) return null;
+	if (delta < 0) return _clusterRoomsReleaseBy(platform, enumId, topic, -delta, opts);
+	const store = _roomRedis(platform);
+	const redis = store?.redis;
+	if (!redis || typeof redis.hincrby !== 'function') return null;
+	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
+	const countField = 'c:' + topic;
+	const metaField = 'm:' + topic;
+	const safeArgs = Array.isArray(args) ? args : [];
+	let serialized;
+	try { serialized = JSON.stringify({ args: safeArgs, meta }); }
+	catch { serialized = JSON.stringify({ args: [], meta: undefined }); }
+	try {
+		const wrote = typeof redis.hsetnx === 'function'
+			? await redis.hsetnx(hKey, metaField, serialized)
+			: (await redis.hset(hKey, metaField, serialized), 1);
+		const count = await redis.hincrby(hKey, countField, delta);
+		const isFirst = count === delta;
+		if (isFirst) {
+			if (!wrote) { try { await redis.hset(hKey, metaField, serialized); } catch { /* best-effort */ } }
+			try { await redis.expire(hKey, _ROOMS_TTL_SEC); } catch { /* best-effort */ }
+			return { isFirst: true, isLast: false, count, args: safeArgs, meta };
+		}
+		let card = null;
+		try {
+			card = await _readCard(redis, hKey, metaField);
+			if (!card) await redis.hset(hKey, metaField, serialized);
+		} catch { /* best-effort after hincrby */ }
+		try { await redis.expire(hKey, _ROOMS_TTL_SEC); } catch { /* best-effort */ }
+		return {
+			isFirst: false,
+			isLast: false,
+			count,
+			args: card ? card.args : safeArgs,
+			meta: card ? card.meta : meta
+		};
+	} catch (err) {
+		if (opts.strict) throw err;
+		return null;
+	}
+}
+
+/**
  * Decrement the cluster-wide subscriber count for (enumId, topic). On the 1->0
  * transition this replica is the closer: it removes both fields and returns
  * isLast=true (the caller publishes 'deleted'). Otherwise it returns the
@@ -182,48 +280,28 @@ export async function _clusterRoomsAcquire(platform, enumId, topic, args, getMet
  * @param {any} platform
  * @param {string} enumId
  * @param {string} topic
- * @returns {Promise<{ isLast: boolean, count: number, args: any[], meta: any } | null>}
+ * @returns {Promise<{ isLast: boolean, count: number, decremented: number, args: any[], meta: any } | null>}
  */
 export async function _clusterRoomsRelease(platform, enumId, topic) {
-	const store = _roomRedis(platform);
-	const redis = store?.redis;
-	if (!redis || typeof redis.hincrby !== 'function') return null;
-	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
-	const countField = 'c:' + topic;
-	const metaField = 'm:' + topic;
-	try {
-		const count = await redis.hincrby(hKey, countField, -1);
-		if (count <= 0) {
-			await redis.hdel(hKey, countField, metaField);
-			return { isLast: true, count: 0, args: [], meta: undefined };
-		}
-		const card = await _readCard(redis, hKey, metaField);
-		try { await redis.expire(hKey, _ROOMS_TTL_SEC); } catch { /* best-effort */ }
-		return { isLast: false, count, args: card ? card.args : [], meta: card ? card.meta : undefined };
-	} catch {
-		// Redis blip: fail closed (no spurious 'deleted'). The decrement did not
-		// land, so the count is unchanged; an inflated count is less disruptive
-		// than a room that vanishes with players still in it. The next successful
-		// op or the TTL reconciles it.
-		return null;
-	}
+	return _clusterRoomsReleaseBy(platform, enumId, topic, 1);
 }
 
 /**
- * Return the cluster-wide active-rooms snapshot for an export as
- * `[{ topic, args, count, meta }, ...]`. Returns null when platform.redis is
- * missing (the caller then returns the in-memory registry snapshot).
+ * Return the cluster-wide active-rooms snapshot together with whether the
+ * Redis read failed (so stream loaders can keep existing client state and
+ * retry on recovery instead of serving an empty list as authoritative).
  *
  * @param {any} platform
  * @param {string} enumId
- * @returns {Promise<Array<{ topic: string, args: any[], count: number, meta: any }> | null>}
+ * @returns {Promise<{ list: Array<{ topic: string, args: any[], count: number, meta: any }> | null, failed: boolean }>}
  */
-export async function _clusterRoomsList(platform, enumId) {
+export async function _clusterRoomsRead(platform, enumId) {
 	const store = _roomRedis(platform);
 	const redis = store?.redis;
-	if (!redis || typeof redis.hgetall !== 'function') return null;
+	if (!redis || typeof redis.hgetall !== 'function') return { list: null, failed: false };
 	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
 	try {
+		await _reconcileDirInstances(platform, enumId);
 		const all = await redis.hgetall(hKey);
 		/** @type {Map<string, number>} */
 		const counts = new Map();
@@ -251,8 +329,27 @@ export async function _clusterRoomsList(platform, enumId) {
 			if (!card) continue;
 			out.push({ topic, args: card.args, count, meta: card.meta });
 		}
-		return out;
+		return { list: out, failed: false };
 	} catch {
-		return [];
+		return { list: [], failed: true };
 	}
 }
+
+/**
+ * Return the cluster-wide active-rooms snapshot for an export as
+ * `[{ topic, args, count, meta }, ...]`. Returns null when platform.redis is
+ * missing (the caller then returns the in-memory registry snapshot).
+ *
+ * @param {any} platform
+ * @param {string} enumId
+ * @returns {Promise<Array<{ topic: string, args: any[], count: number, meta: any }> | null>}
+ */
+export async function _clusterRoomsList(platform, enumId) {
+	return (await _clusterRoomsRead(platform, enumId)).list;
+}
+
+_registerRoomInstanceOps({
+	roomsAdjust: _clusterRoomsAdjust,
+	roomsReleaseBy: _clusterRoomsReleaseBy,
+	roomsRead: _clusterRoomsRead
+});

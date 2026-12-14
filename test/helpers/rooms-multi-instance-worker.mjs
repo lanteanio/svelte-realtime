@@ -1,0 +1,77 @@
+// Independent realtime worker process backed by real Redis + PubSubBus for
+// multi-instance room lifecycle tests (graceful shutdown, SIGKILL crash).
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
+import { __register, live, realtime } from '../../src/server.js';
+import { _setRoomInstanceTimingForTests } from '../../src/server/room-instances.js';
+
+const [slot, keyPrefix, leaseMsArg, heartbeatMsArg, reconcileMsArg] = process.argv.slice(2);
+const leaseTtlMs = Number(leaseMsArg) || 45_000;
+const heartbeatMs = Number(heartbeatMsArg) || 15_000;
+const reconcileMs = Number(reconcileMsArg) || 500;
+
+_setRoomInstanceTimingForTests({
+	leaseTtlMs,
+	heartbeatMs,
+	reconcileMs,
+	shutdownTtlMs: 5_000
+});
+
+const redis = createRedisClient({ url: process.env.REDIS_URL, keyPrefix, autoShutdown: false });
+await redis.redis.ping();
+const bus = createPubSubBus(redis, { channel: keyPrefix + 'pubsub', platformContract: TEST_PLATFORM_CONTRACT });
+
+const room = live.room({
+	topic: (ctx, id) => 'room:' + id,
+	topicArgs: 1,
+	init: async () => [],
+	presence: (ctx) => ({ name: ctx.user.id, worker: slot }),
+	owner: true,
+	enumerable: true,
+	meta: (id) => ({ title: 'Room ' + id }),
+	ownerOnly: ['start'],
+	actions: {
+		start: async (ctx, id) => ({ started: id, by: ctx.user.id })
+	}
+});
+room.__setEnumId('multi/room');
+__register('room/__data', room.__dataStream, 'room');
+__register('room/__presence', room.__presenceStream, 'room');
+__register('room/__owner', room.__ownerStream, 'room');
+__register('room/__rooms', room.__roomsStream, 'room');
+__register('room/start', room.__actions.start, 'room');
+
+const rt = realtime({ bus });
+const server = await createTestServer({
+	handler: {
+		...rt,
+		upgrade: (req) => ({ id: new URL(req.url, 'http://localhost').searchParams.get('id') }),
+		async init(ctx) {
+			ctx.platform.redis = redis;
+			return rt.init(ctx);
+		}
+	}
+});
+
+process.on('message', async ({ op }) => {
+	try {
+		if (op === 'stop') {
+			await server.close();
+			await redis.quit();
+			process.send({ result: 'stopped' }, () => process.exit(0));
+			return;
+		}
+		if (op === 'crash') {
+			// Hard process death without running shutdown hooks or closing Redis.
+			process.exit(99);
+		}
+		process.send({ result: null });
+	} catch (err) {
+		process.send({ error: { message: err?.message || String(err) } });
+	}
+});
+
+process.on('disconnect', () => process.exit(1));
+process.send({ wsUrl: server.wsUrl });

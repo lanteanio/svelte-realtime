@@ -129,6 +129,7 @@ export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abando
 import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute, RPC_ROUTE } from './server/rpc-admission.js';
 export { configureRpc };
 import { onShutdown, _onPlatformShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
+import { _shutdownRoomInstances } from './server/room-instances.js';
 export { onShutdown, _resetLifecycle };
 import { introspect } from './server/introspect.js';
 export { introspect };
@@ -140,7 +141,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 	_resumeCronScheduler(platform);
 	_restartForgetTimers();
 	_resumeAlarms();
-}, _invalidateRpcLanes);
+}, _invalidateRpcLanes, _shutdownRoomInstances);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
 import { _drainUploadsOnClose, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';

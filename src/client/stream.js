@@ -2921,9 +2921,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					for (const evt of response.data) {
 						_applyMerge(evt, false, null, replayAnswer || applicationAnswer);
 					}
-				} else if (response.channel && currentValue !== undefined) {
-					// Channels have no loader and answer with an empty placeholder,
-					// so keep the existing value instead of flashing to empty.
+				} else if ((response.channel || response.degraded) && currentValue !== undefined) {
+					// Channels have no loader and answer with an empty placeholder, and
+					// degraded snapshots indicate a transient shared-store read failure
+					// (e.g. Redis outage on room presence/owner/rooms): keep the existing
+					// value instead of flashing to empty while recovery pushes the fresh
+					// snapshot once storage answers again.
 					// Derived streams are deliberately not covered: their response
 					// is a fresh compute that runs after the topic subscribe, and a
 					// recompute published before that subscribe (between SSR and

@@ -302,6 +302,11 @@ function _requestSnapshot(platform, topic, ws, member = false) {
 }
 
 /** @param {any} platform @param {string} topic */
+export function _recoverEnumChannel(platform, topic) {
+	_recover(platform, topic);
+}
+
+/** @param {any} platform @param {string} topic */
 function _recover(platform, topic) {
 	if (_recovering.has(topic)) return;
 	_recovering.add(topic);

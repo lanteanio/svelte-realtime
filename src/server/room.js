@@ -10,13 +10,17 @@ import { emitRuntimeFailure } from './runtime-failure.js';
 import { _validSegmentRe } from './validate.js';
 import { _IS_DEV } from './env.js';
 import { state, _presenceRef } from './state.js';
-import { _clusterPresenceAcquire, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceList, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
-import { _clusterRoomsAcquire, _clusterRoomsRelease, _clusterRoomsList, _stableEnumId, _ENUM_TOPIC_PREFIX } from './rooms-cluster.js';
+import { _clusterPresenceAcquire, _removeCursorIfDeparted, _retireCursorPublisher, _clusterPresenceRelease, _clusterPresenceRead, _presenceRosterEntry, _retirePresenceRef, _isImmediatePresenceClose } from './presence.js';
+import { _clusterRoomsAcquire, _clusterRoomsRelease, _clusterRoomsRead, _stableEnumId, _ENUM_TOPIC_PREFIX } from './rooms-cluster.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot } from './history-compensation.js';
 import { _getSurfaceIdentityKey } from './identity.js';
 import { _tenantTopic, _resolveSurfaceTopic, _stripSurfaceTopic, _tenantKey, _TENANT_TOPIC_NS, _SHARED_TOPIC_NS, _sharedTopic, _validateScope } from './tenant.js';
 import { _registerEnumGate, _filterEnumSnapshot } from './rooms-gate.js';
-import { _ownerOnJoin, _ownerOnLeave, _ownerTransfer, _ownerGet, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
+import { _ownerOnJoin, _ownerOnLeave, _ownerReleaseLocalOnly, _ownerTransfer, _ownerGet, _ownerRead, _ownerEmit, _ownerClaimResolve, _ownerClaimAwait, _presenceClaimResolve, _presenceClaimAwait, _claimBarriersClear } from './room-owner.js';
+import {
+	_platformRoot, _instTrackRoomDir, _instWatchRoom, _instWatchDir,
+	_isRoomInstanceShuttingDown, _markDegradedSnapshot, _scheduleRoomRecovery
+} from './room-instances.js';
 import { _withReplayTopic } from './replay-routing.js';
 import { _bindAlarmCtx } from './alarm.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport } from './stream-declaration.js';
@@ -294,6 +298,18 @@ export const _roomRegister = function room(config) {
 	// roster instead (see rooms-cluster.js) so the count and snapshot span the
 	// whole cluster; these Maps are then unused.
 	const roomsIndexByTenant = new Map();
+	/** Per-platform-root socket dedup for `rooms()` counts so stream reloads on an open socket never double-count. */
+	/** @type {WeakMap<object, Map<string, { sockets: Map<any, number>, wsless: number }>>} */
+	const enumCountsByPlatform = new WeakMap();
+	/** @type {Map<string, { sockets: Map<any, number>, wsless: number }>} */
+	const enumCountsDefault = new Map();
+	const _enumCountsFor = (platform) => {
+		const root = _platformRoot(platform);
+		if (!root) return enumCountsDefault;
+		let m = enumCountsByPlatform.get(root);
+		if (!m) { m = new Map(); enumCountsByPlatform.set(root, m); }
+		return m;
+	};
 	const _roomsIndexFor = (tenantId) => {
 		const key = isShared ? _SHARED_TOPIC_NS : (tenantId || '');
 		let idx = roomsIndexByTenant.get(key);
@@ -343,12 +359,32 @@ export const _roomRegister = function room(config) {
 		const dataTopic = _stripSurfaceTopic(scope, ctx.tenantId, topic);
 		const rosterId = _enumRosterId(ctx.tenantId);
 		const channel = _enumChannel(ctx.tenantId);
+		const countsMap = _enumCountsFor(ctx?.platform);
+		const countKey = (isShared ? _SHARED_TOPIC_NS : (ctx.tenantId || '')) + '\0' + dataTopic;
+		let tracker = countsMap.get(countKey);
+		if (!tracker) { tracker = { sockets: new Map(), wsless: 0 }; countsMap.set(countKey, tracker); }
+		if (ctx.ws) {
+			const prev = tracker.sockets.get(ctx.ws) || 0;
+			tracker.sockets.set(ctx.ws, prev + 1);
+			// Stream reloads on an already-subscribed socket re-run __onSubscribe
+			// while holding the same connection; keep one room-count per socket.
+			if (prev > 0) return;
+		} else {
+			tracker.wsless++;
+		}
 		// A per-caller predicate gates the channel BEFORE this delta is
 		// published, so the origin instance can never broadcast it raw - even
 		// when no local lobby viewer has registered the gate via subscribe.
 		if (listPredicate) _registerEnumGate(channel, listPredicate);
 		if (_roomHashStore(ctx?.platform)) {
 			const res = await _clusterRoomsAcquire(ctx.platform, rosterId, dataTopic, safeArgs, () => _roomMeta(safeArgs));
+			const curTracker = countsMap.get(countKey);
+			const latestCount = curTracker ? (curTracker.sockets.size + curTracker.wsless) : 0;
+			const meta = res ? res.meta : _roomMeta(safeArgs);
+			const trackedArgs = res ? res.args : safeArgs;
+			await _instTrackRoomDir(ctx.platform, rosterId, dataTopic, latestCount, {
+				channel, args: trackedArgs, meta, hasPredicate: Boolean(listPredicate), failed: !res, delta: 1
+			});
 			if (!res) return;
 			ctx._publishWire(channel, res.isFirst ? 'created' : 'updated', { topic: dataTopic, args: res.args, count: res.count, meta: res.meta }, UNSEQUENCED);
 			return;
@@ -379,10 +415,33 @@ export const _roomRegister = function room(config) {
 		const dataTopic = _stripSurfaceTopic(scope, ctx.tenantId, topic);
 		const rosterId = _enumRosterId(ctx.tenantId);
 		const channel = _enumChannel(ctx.tenantId);
+		const countsMap = _enumCountsFor(ctx?.platform);
+		const countKey = (isShared ? _SHARED_TOPIC_NS : (ctx.tenantId || '')) + '\0' + dataTopic;
+		const tracker = countsMap.get(countKey);
+		if (tracker) {
+			if (ctx.ws) {
+				const cur = tracker.sockets.get(ctx.ws) || 0;
+				if (cur > 1) { tracker.sockets.set(ctx.ws, cur - 1); return; }
+				if (cur === 1) tracker.sockets.delete(ctx.ws);
+			} else if (tracker.wsless > 0) {
+				tracker.wsless--;
+			}
+			if (tracker.sockets.size === 0 && tracker.wsless === 0) countsMap.delete(countKey);
+		}
+		if (_isRoomInstanceShuttingDown(ctx?.platform) && !(ctx.ws && _isRollingBack(ctx.ws, topic))) {
+			return;
+		}
 		// Same pre-publish gating as the subscribe hook (see _enumOnSub).
 		if (listPredicate) _registerEnumGate(channel, listPredicate);
 		if (_roomHashStore(ctx?.platform)) {
 			const res = await _clusterRoomsRelease(ctx.platform, rosterId, dataTopic);
+			const curTracker = countsMap.get(countKey);
+			const latestCount = curTracker ? (curTracker.sockets.size + curTracker.wsless) : 0;
+			await _instTrackRoomDir(ctx.platform, rosterId, dataTopic, latestCount, {
+				channel, args: res ? res.args : undefined, meta: res ? res.meta : undefined,
+				hasPredicate: Boolean(listPredicate), failed: !res,
+				delta: res ? -(res.decremented ?? 1) : -1
+			});
 			if (!res) return;
 			if (res.isLast) ctx._publishWire(channel, 'deleted', { topic: dataTopic }, UNSEQUENCED);
 			else ctx._publishWire(channel, 'updated', { topic: dataTopic, args: res.args, count: res.count, meta: res.meta }, UNSEQUENCED);
@@ -559,7 +618,9 @@ export const _roomRegister = function room(config) {
 				// reach 1 publishes 'join'. With no platform.redis the helper
 				// returns isFirst=true unconditionally, matching the in-memory path.
 				if (presenceData || cursorConfig) {
-					const { isFirst } = await _clusterPresenceAcquire(ctx.platform, topic, userId, presenceData);
+					const { isFirst } = await _clusterPresenceAcquire(ctx.platform, topic, userId, presenceData, {
+						isSticky: /** @type {any} */ (roomExport).__isStickyKey
+					});
 					if (presenceData && isFirst && !member.erasure) {
 						// `topic` is the wire data topic; publish raw (no second prefix).
 						// Shaped like a snapshot entry, so a member reads a joiner's
@@ -629,6 +690,17 @@ export const _roomRegister = function room(config) {
 				}
 				return Promise.all(pending).then(() => clusterLast ? _removeCursorIfDeparted(ctx.platform, topic, userId, ctx._publishWire) : undefined);
 			};
+
+			// Graceful shutdown lets the instance's 5-second Redis lease govern
+			// expiry instead of releasing immediately (which would hand off host
+			// role on every deploy) or leaking past process exit.
+			if (_isRoomInstanceShuttingDown(ctx?.platform) && !(ctx.ws && _isRollingBack(ctx.ws, topic))) {
+				if (ref.timer) { clearTimer(ref.timer); ref.timer = null; }
+				if (_presenceRef.get(refKey) === ref) _presenceRef.delete(refKey);
+				if (ownerEnabled) _ownerReleaseLocalOnly(topic, userId);
+				ref.gone = true;
+				return;
+			}
 
 			// Rollback and terminal connections release the local reference at once.
 			// Publish the roster leave only after the final cluster reference goes.
@@ -734,11 +806,21 @@ export const _roomRegister = function room(config) {
 	// the publish bus cluster-wide for free, take over from there.
 	if (isEnumerable) {
 		const _roomsSnapshot = async (ctx, seed) => {
+			const rosterId = _enumRosterId(ctx.tenantId);
+			const channel = _enumChannel(ctx.tenantId);
+			if (seed) _instWatchDir(ctx?.platform, rosterId, channel, Boolean(listPredicate));
 			// Read only the requesting connection's tenant partition / roster key
 			// (or the shared partition when `scope: 'shared'`).
 			const readRooms = async () => {
 				if (_roomHashStore(ctx?.platform)) {
-					const list = await _clusterRoomsList(ctx.platform, _enumRosterId(ctx.tenantId));
+					const { list, failed } = await _clusterRoomsRead(ctx.platform, rosterId);
+					if (failed) {
+						_scheduleRoomRecovery(ctx.platform, {
+							kind: 'rooms', topic: channel, enumId: rosterId, channel, hasPredicate: Boolean(listPredicate)
+						});
+						if (seed && ctx?.ws) _markDegradedSnapshot(ctx);
+						return [];
+					}
 					if (list) return list;
 				}
 				const local = _roomsIndexFor(ctx.tenantId);
@@ -748,7 +830,7 @@ export const _roomRegister = function room(config) {
 			// The same bounded authorization pool serves live deltas and both
 			// snapshot paths. An incomplete snapshot fails instead of replacing
 			// the caller's lobby with a partially authorized list.
-			return _filterEnumSnapshot(ctx, readRooms, listPredicate, _enumChannel(ctx.tenantId), seed);
+			return _filterEnumSnapshot(ctx, readRooms, listPredicate, channel, seed);
 		};
 		const roomsStream = live.stream(
 			enumTopic,
@@ -819,7 +901,12 @@ export const _roomRegister = function room(config) {
 				// A multiplayer room's sticky fields are stored inside each payload;
 				// serve them beside it, where a live field update puts them.
 				const isSticky = /** @type {any} */ (roomExport).__isStickyKey;
-				const stored = await _clusterPresenceList(ctx.platform, dataTopic);
+				_instWatchRoom(ctx.platform, dataTopic, isSticky);
+				const { list: stored, failed } = await _clusterPresenceRead(ctx.platform, dataTopic);
+				if (failed) {
+					_scheduleRoomRecovery(ctx.platform, { kind: 'presence', topic: dataTopic, isSticky });
+					if (ctx.ws) _markDegradedSnapshot(ctx);
+				}
 				const roster = isSticky ? stored.map((e) => _presenceRosterEntry(e.key, e.data, isSticky)) : stored;
 				// First-joiner self delivery: if this socket's paired data-join is
 				// acquiring presence in this same batch, sequence its own entry into
@@ -855,6 +942,7 @@ export const _roomRegister = function room(config) {
 				// The owner store is keyed by the WIRE data topic (the data
 				// stream's onSubscribe joined with the resolved wire topic).
 				const dataTopic = _resolveSurfaceTopic(scope, ctx.tenantId, _callTopicFn(topicFn, ctx, args, !!ctx.ws));
+				_instWatchRoom(ctx.platform, dataTopic);
 				// First-joiner delivery: if this socket's paired data-join is claiming
 				// ownership in this same batch, return the CLAIMED owner as the snapshot -
 				// sequenced strictly after the claim, so it rides the very response the
@@ -862,7 +950,12 @@ export const _roomRegister = function room(config) {
 				// non-first / lone subscribe (no in-flight claim) reads the shared store.
 				const claimed = await _ownerClaimAwait(ctx.ws, dataTopic);
 				if (claimed) return { key: claimed.key, reason: claimed.reason };
-				return { key: await _ownerGet(ctx.platform, dataTopic), reason: null };
+				const { owner, failed } = await _ownerRead(ctx.platform, dataTopic);
+				if (failed) {
+					_scheduleRoomRecovery(ctx.platform, { kind: 'owner', topic: dataTopic });
+					if (ctx.ws) _markDegradedSnapshot(ctx);
+				}
+				return { key: owner, reason: null };
 			},
 			// Flag-shaped delivery: one latest value, seeded to any fresh or racing
 			// subscriber from the shared replay buffer, so the first joiner of an owner

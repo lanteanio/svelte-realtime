@@ -54,6 +54,8 @@ let _stopScheduler = null;
 let _resumeScheduler = null;
 /** @type {(() => void) | null} invalidate cached hook-lane bindings after a Vite hooks reload. */
 let _onPlatformReplaced = null;
+/** @type {((platform: any) => Promise<void> | void) | null} shorten room instance leases on graceful shutdown. */
+let _shutdownRooms = null;
 /** @type {Promise<ShutdownDrainResult> | null} latched so concurrent shutdown calls share one run. */
 let _shutdownPromise = null;
 
@@ -308,10 +310,11 @@ function _activateDevPlatform(platform) {
  * @param {() => void} stopScheduler
  * @param {(platform: any) => void} resumeScheduler
  */
-export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null) {
+export function _installLifecycle(stopScheduler, resumeScheduler, onPlatformReplaced = null, shutdownRooms = null) {
 	_stopScheduler = stopScheduler;
 	_resumeScheduler = resumeScheduler;
 	_onPlatformReplaced = onPlatformReplaced;
+	_shutdownRooms = shutdownRooms;
 }
 
 /**
@@ -582,6 +585,11 @@ async function _doShutdown(ctx, generation = 0) {
 	} catch { /* Telemetry must not prevent teardown. */ }
 	// Peer requests can still disconnect sockets while handlers drain.
 	if (_shuttingDown) _stopRevocationChannels();
+	// Shorten room instance leases to the 5-second reconnect grace window while
+	// Redis is still open (before app onShutdown handlers close it).
+	if (_shutdownRooms) {
+		try { await _shutdownRooms(ctx.platform); } catch {}
+	}
 	return _runTeardown(ctx, drain, claimedHandlers);
 }
 
