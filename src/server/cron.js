@@ -74,11 +74,15 @@ export function _cronDateParts(ms, tz) {
  * 6-field schedule is registered the cron tick adapts to 1 Hz so the
  * seconds field is honored.
  *
- * Supports: *, N, N-M, N,M, and *\/N in every field.
+ * Supports `*`, `N`, `N-M`, `N/S`, `N-M/S`, `*\/S`, and comma-separated lists
+ * of any combination in every field. Weekday accepts `0` or `7` for Sunday.
  * @param {string} expr
- * @returns {any[]}
+ * @returns {(Set<number> | { step: number } | null)[]}
  */
 export function _parseCron(expr) {
+	if (typeof expr !== 'string') {
+		throw new Error(`[svelte-realtime] Invalid cron expression '${expr}' - expected 5 fields (minute hour day month weekday) or 6 fields (seconds minute hour day month weekday)\n  See: https://svti.me/cron`);
+	}
 	const parts = expr.trim().split(/\s+/);
 	if (parts.length !== 5 && parts.length !== 6) {
 		throw new Error(`[svelte-realtime] Invalid cron expression '${expr}' - expected 5 fields (minute hour day month weekday) or 6 fields (seconds minute hour day month weekday)\n  See: https://svti.me/cron`);
@@ -92,66 +96,107 @@ export function _parseCron(expr) {
 
 /** Max values per cron field index: seconds, minute, hour, day, month, weekday */
 const _CRON_RANGES = [[0, 59], [0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
+const _CRON_INT_RE = /^\d+$/;
 
 /**
  * Parse a single cron field with validation.
- * Returns null for '*' (match all), or a Set of allowed values,
- * or { step: N } for step expressions.
+ * Returns null for '*' (match all), `{ step: N }` for standalone `*\/N` on
+ * 0-based fields, or a Set of allowed numeric values (with weekday 7
+ * normalized to 0 for Sunday).
  * @param {string} field
  * @param {number} idx - Semantic field index (0=seconds, 1=minute, 2=hour, 3=day, 4=month, 5=weekday)
- * @returns {any}
+ * @returns {Set<number> | { step: number } | null}
  */
 function _parseCronField(field, idx) {
 	const [min, max] = _CRON_RANGES[idx] || [0, 59];
+	const isWeekday = idx === 5;
+	// Weekday steps over '*' or 'N/step' iterate 0..6 (Sunday..Saturday);
+	// explicit values and ranges also accept 7 as an alias for Sunday (0).
+	const stepMax = isWeekday ? 6 : max;
+	const normalize = (v) => (isWeekday && v === 7 ? 0 : v);
 
 	if (field === '*') return null;
 
-	if (field.startsWith('*/')) {
-		const step = parseInt(field.slice(2), 10);
-		if (!Number.isFinite(step) || step < 1) {
-			throw new Error(`[svelte-realtime] Invalid cron step '${field}' - step must be a positive integer\n  See: https://svti.me/cron`);
-		}
-		return { step };
-	}
+	const items = field.split(',');
+	/** @type {Set<number>} */
+	const vals = new Set();
+	let allWildcard = false;
 
-	if (field.includes('-') && !field.includes(',')) {
-		const parts = field.split('-');
-		const a = parseInt(parts[0], 10);
-		const b = parseInt(parts[1], 10);
-		if (!Number.isFinite(a) || !Number.isFinite(b) || a < min || b > max || a > b) {
-			throw new Error(`[svelte-realtime] Invalid cron range '${field}' - values must be ${min}-${max}\n  See: https://svti.me/cron`);
+	for (const item of items) {
+		if (item === '') {
+			throw new Error(`[svelte-realtime] Invalid cron value '${item}' in '${field}' - must be ${min}-${max}\n  See: https://svti.me/cron`);
 		}
-		const vals = new Set();
-		for (let i = a; i <= b; i++) vals.add(i);
-		return vals;
-	}
-
-	if (field.includes(',')) {
-		const nums = field.split(',').map(s => {
-			const n = parseInt(s, 10);
-			if (!Number.isFinite(n) || n < min || n > max) {
-				throw new Error(`[svelte-realtime] Invalid cron value '${s}' in '${field}' - must be ${min}-${max}\n  See: https://svti.me/cron`);
+		const slashParts = item.split('/');
+		if (slashParts.length > 2) {
+			throw new Error(`[svelte-realtime] Invalid cron step '${item}' - step must be a positive integer\n  See: https://svti.me/cron`);
+		}
+		const base = slashParts[0];
+		const hasStep = slashParts.length === 2;
+		let step = 1;
+		if (hasStep) {
+			const stepStr = slashParts[1];
+			if (!_CRON_INT_RE.test(stepStr)) {
+				throw new Error(`[svelte-realtime] Invalid cron step '${item}' - step must be a positive integer\n  See: https://svti.me/cron`);
 			}
-			return n;
-		});
-		return new Set(nums);
+			step = Number(stepStr);
+			if (!Number.isSafeInteger(step) || step < 1) {
+				throw new Error(`[svelte-realtime] Invalid cron step '${item}' - step must be a positive integer\n  See: https://svti.me/cron`);
+			}
+		}
+
+		if (base === '*') {
+			if (!hasStep) {
+				allWildcard = true;
+			} else if (items.length === 1 && min === 0) {
+				// Standalone */step on 0-based fields (seconds, minute, hour,
+				// weekday 0..6) matches value % step === 0 directly.
+				return { step };
+			} else {
+				for (let i = min; i <= stepMax; i += step) vals.add(normalize(i));
+			}
+			continue;
+		}
+
+		if (base.includes('-')) {
+			const rangeParts = base.split('-');
+			if (rangeParts.length !== 2 || !_CRON_INT_RE.test(rangeParts[0]) || !_CRON_INT_RE.test(rangeParts[1])) {
+				throw new Error(`[svelte-realtime] Invalid cron range '${item}' - values must be ${min}-${max}\n  See: https://svti.me/cron`);
+			}
+			const a = Number(rangeParts[0]);
+			const b = Number(rangeParts[1]);
+			if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < min || b > max || a > b) {
+				throw new Error(`[svelte-realtime] Invalid cron range '${item}' - values must be ${min}-${max}\n  See: https://svti.me/cron`);
+			}
+			for (let i = a; i <= b; i += step) vals.add(normalize(i));
+			continue;
+		}
+
+		if (!_CRON_INT_RE.test(base)) {
+			throw new Error(`[svelte-realtime] Invalid cron value '${item}' in '${field}' - must be ${min}-${max}\n  See: https://svti.me/cron`);
+		}
+		const n = Number(base);
+		if (!Number.isSafeInteger(n) || n < min || n > max) {
+			throw new Error(`[svelte-realtime] Invalid cron value '${item}' in '${field}' - must be ${min}-${max}\n  See: https://svti.me/cron`);
+		}
+		if (hasStep) {
+			const start = normalize(n);
+			for (let i = start; i <= stepMax; i += step) vals.add(normalize(i));
+		} else {
+			vals.add(normalize(n));
+		}
 	}
 
-	const n = parseInt(field, 10);
-	if (!Number.isFinite(n) || n < min || n > max) {
-		throw new Error(`[svelte-realtime] Invalid cron value '${field}' - must be ${min}-${max}\n  See: https://svti.me/cron`);
-	}
-	return new Set([n]);
+	return allWildcard ? null : vals;
 }
 
 /**
  * Check if a value matches a cron field matcher.
- * @param {any} matcher
+ * @param {Set<number> | { step: number } | null} matcher
  * @param {number} value
  * @returns {boolean}
  */
 export function _cronFieldMatch(matcher, value) {
 	if (matcher === null) return true; // * matches all
-	if (matcher.step) return value % matcher.step === 0;
-	return matcher.has(value);
+	if (matcher instanceof Set) return matcher.has(value);
+	return value % matcher.step === 0;
 }

@@ -57,13 +57,50 @@ let _cronClusterWarnFired = false;
 let _cronPlatformWarnFired = false;
 
 /**
- * Per-path ledger of the most recent scheduled slot evaluated for each cron
- * job, surviving HMR reloads (`_clearCron({ preserveSlots: true })`) so a
- * reload mid-minute or mid-second cannot fire the same job twice in one slot.
+ * Per-path ledger of the most recent scheduled slot and recent fixed-hour
+ * wall-clock keys evaluated for each cron job, surviving HMR reloads
+ * (`_clearCron({ preserveSlots: true })`) so a reload mid-minute, mid-second,
+ * or across a DST fall-back overlap cannot fire the same job twice.
  * Cleared by plain `_clearCron()` for test isolation.
- * @type {Map<string, { slot: number, isSixField: boolean }>}
+ * @type {Map<string, { slot: number, isSixField: boolean, recentWallKeys?: Map<string, number> }>}
  */
 const _cronLastSlots = new Map();
+
+// Three-hour dedup window (in slots) covers 30-minute, 1-hour, and 2-hour
+// DST fall-back overlaps without ever colliding with the next day's match.
+const _DST_FALLBACK_WINDOW_MINUTES = 180;
+const _DST_FALLBACK_WINDOW_SECONDS = 10800;
+
+/**
+ * Return true when a schedule constrains the hour field to a strict subset of
+ * the 24 hours, so a DST fall-back overlap should suppress repeated wall-clock
+ * fires. Wildcard-hour and every-hour schedules (`*`, `*\/1`, `0-23`) return
+ * false so interval jobs never pause across a fall-back overlap.
+ * @param {(Set<number> | { step: number } | null)[]} schedule
+ * @returns {boolean}
+ */
+function _isFixedHourSchedule(schedule) {
+	const hf = schedule.length === 6 ? schedule[2] : schedule[1];
+	if (hf === null) return false;
+	if (hf instanceof Set) return hf.size < 24;
+	return hf.step > 1;
+}
+
+/**
+ * Prune expired or rolled-back wall-clock dedup entries from a ledger map.
+ * @param {Map<string, number> | undefined} map
+ * @param {number} currentSlot
+ * @param {boolean} isSixField
+ */
+function _pruneWallKeys(map, currentSlot, isSixField) {
+	if (!map || map.size === 0) return;
+	const windowSlots = isSixField ? _DST_FALLBACK_WINDOW_SECONDS : _DST_FALLBACK_WINDOW_MINUTES;
+	for (const [wk, prevSlot] of map) {
+		if (prevSlot > currentSlot || currentSlot - prevSlot > windowSlots) {
+			map.delete(wk);
+		}
+	}
+}
 
 function _pruneCronSlots() {
 	if (_cronLastSlots.size === 0) return;
@@ -72,7 +109,9 @@ function _pruneCronSlots() {
 	const minSlot = Math.floor(now / 60000);
 	for (const [k, v] of _cronLastSlots) {
 		const currentSlot = v.isSixField ? secSlot : minSlot;
-		if (v.slot > currentSlot || (v.slot < currentSlot && !cronRegistry.has(k))) {
+		_pruneWallKeys(v.recentWallKeys, currentSlot, v.isSixField);
+		const hasActiveWallKeys = Boolean(v.recentWallKeys && v.recentWallKeys.size > 0);
+		if (v.slot > currentSlot || (v.slot < currentSlot && !cronRegistry.has(k) && !hasActiveWallKeys)) {
 			_cronLastSlots.delete(k);
 		}
 	}
@@ -101,11 +140,17 @@ export function __registerCron(path, fn) {
 	const isSixField = parsed.length === 6;
 	const existing = cronRegistry.get(path);
 	const prior = existing
-		? { slot: existing.lastSlot, isSixField: existing.schedule.length === 6 }
+		? { slot: existing.lastSlot, isSixField: existing.schedule.length === 6, recentWallKeys: existing.recentWallKeys }
 		: _cronLastSlots.get(path);
 	const nowSlot = Math.floor(wallEpoch() / (isSixField ? 1000 : 60000));
 	const lastSlot = prior && prior.isSixField === isSixField && prior.slot <= nowSlot ? prior.slot : -Infinity;
-	cronRegistry.set(path, { schedule: parsed, fn, topic, lastSlot });
+	let recentWallKeys;
+	if (_isFixedHourSchedule(parsed) && prior && prior.isSixField === isSixField && prior.slot <= nowSlot && prior.recentWallKeys && prior.recentWallKeys.size > 0) {
+		recentWallKeys = new Map(prior.recentWallKeys);
+		_pruneWallKeys(recentWallKeys, nowSlot, isSixField);
+		if (recentWallKeys.size === 0) recentWallKeys = undefined;
+	}
+	cronRegistry.set(path, { schedule: parsed, fn, topic, lastSlot, recentWallKeys });
 	// 6-field schedule means seconds-precision firing is required.
 	// Upgrade the tick to 1 Hz once any such schedule registers.
 	if (isSixField) _upgradeCronTo1Hz();
@@ -114,9 +159,10 @@ export function __registerCron(path, fn) {
 
 /**
  * Restore a snapshotted cron entry during HMR rollback, reconciling its
- * lastSlot against `_cronLastSlots` and re-enabling 1 Hz ticking if needed.
+ * lastSlot and recentWallKeys against `_cronLastSlots` and re-enabling 1 Hz
+ * ticking if needed.
  * @param {string} path
- * @param {{ schedule: any[], fn: Function, topic: string, lastSlot: number }} entry
+ * @param {{ schedule: any[], fn: Function, topic: string, lastSlot: number, recentWallKeys?: Map<string, number> }} entry
  */
 export function _restoreCronEntry(path, entry) {
 	_pruneCronSlots();
@@ -125,6 +171,21 @@ export function _restoreCronEntry(path, entry) {
 	const nowSlot = Math.floor(wallEpoch() / (isSixField ? 1000 : 60000));
 	if (prior && prior.isSixField === isSixField && prior.slot <= nowSlot && prior.slot > entry.lastSlot) {
 		entry.lastSlot = prior.slot;
+	}
+	if (!_isFixedHourSchedule(entry.schedule)) {
+		entry.recentWallKeys = undefined;
+	} else {
+		const merged = new Map(entry.recentWallKeys || []);
+		if (prior && prior.isSixField === isSixField && prior.slot <= nowSlot && prior.recentWallKeys) {
+			for (const [wk, s] of prior.recentWallKeys) {
+				const prev = merged.get(wk);
+				if (prev === undefined || s > prev) merged.set(wk, s);
+			}
+		}
+		_pruneWallKeys(merged, nowSlot, isSixField);
+		entry.recentWallKeys = merged.size > 0
+			? new Map([...merged].sort((a, b) => a[1] - b[1]))
+			: undefined;
 	}
 	cronRegistry.set(path, entry);
 	if (isSixField) _upgradeCronTo1Hz();
@@ -506,8 +567,43 @@ export async function _tickCron(_at, epoch) {
 		if (!_cronFieldMatch(wf, weekday)) continue;
 
 		if (scheduled) {
-			entry.lastSlot = slot;
-			_cronLastSlots.set(path, { slot, isSixField });
+			// Fixed-hour schedules (e.g. '30 1 * * *', '*/15 1 * * *') must not
+			// double-fire when a DST fall-back repeats the same local wall-clock
+			// hour. Wildcard-hour / every-hour schedules ('* * * * *', '*/5 * * * *',
+			// '0 * * * *', '0 */1 * * *', '0 0-23 * * *') keep firing on every real interval.
+			const isFixedHour = _isFixedHourSchedule(schedule);
+			if (isFixedHour) {
+				const windowSlots = isSixField ? _DST_FALLBACK_WINDOW_SECONDS : _DST_FALLBACK_WINDOW_MINUTES;
+				let recentWallKeys = entry.recentWallKeys;
+				if (recentWallKeys) {
+					for (const [wk, prevSlot] of recentWallKeys) {
+						if (prevSlot > slot || slot - prevSlot > windowSlots) {
+							recentWallKeys.delete(wk);
+						} else {
+							break;
+						}
+					}
+				}
+				const wallKey = isSixField
+					? `${month}-${day}-${hour}-${minute}-${second}`
+					: `${month}-${day}-${hour}-${minute}`;
+				if (recentWallKeys && recentWallKeys.has(wallKey)) {
+					entry.lastSlot = slot;
+					_cronLastSlots.set(path, { slot, isSixField, recentWallKeys });
+					continue;
+				}
+				if (!recentWallKeys) {
+					recentWallKeys = new Map();
+					entry.recentWallKeys = recentWallKeys;
+				}
+				recentWallKeys.set(wallKey, slot);
+				entry.lastSlot = slot;
+				_cronLastSlots.set(path, { slot, isSixField, recentWallKeys });
+			} else {
+				entry.recentWallKeys = undefined;
+				entry.lastSlot = slot;
+				_cronLastSlots.set(path, { slot, isSixField });
+			}
 		}
 		// Followers consume matched slots too, so gaining leadership cannot
 		// repeat a minute that the previous leader already had a chance to run.
