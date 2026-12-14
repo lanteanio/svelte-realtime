@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { parse } from '@babel/parser';
+import { _skipNonCode } from './scanner.js';
 
 const CLIENT_PACKAGE = 'svelte-realtime/client';
 
@@ -141,6 +142,221 @@ const OFFLINE_USAGE = new RegExp([
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx', '.json']);
 
 /**
+ * Skip a balanced JS `{...}` expression starting at `start` (`source[start] === '{'`).
+ * Returns the index of the matching `}`, or -1 if unclosed.
+ * @param {string} source
+ * @param {number} start
+ * @returns {number}
+ */
+function _skipSvelteBrace(source, start) {
+	let depth = 1;
+	for (let i = start + 1; i < source.length; i++) {
+		const skipped = _skipNonCode(source, i);
+		if (skipped >= 0) { i = skipped; continue; }
+		const ch = source[i];
+		if (ch === '{') depth++;
+		else if (ch === '}' && --depth === 0) return i;
+	}
+	return -1;
+}
+
+/**
+ * Scan from `<tagName` to its closing `>`, skipping quoted attributes and
+ * `{...}` attribute expressions (including `{...}` inside quoted Svelte values).
+ * Returns the index of `>`, or -1 if unclosed.
+ * @param {string} source
+ * @param {number} start
+ * @returns {number}
+ */
+function _skipOpeningTag(source, start) {
+	for (let i = start + 1; i < source.length; i++) {
+		const ch = source[i];
+		if (ch === '>') return i;
+		if (ch === '{') {
+			const end = _skipSvelteBrace(source, i);
+			if (end < 0) return -1;
+			i = end;
+			continue;
+		}
+		if (ch === '"' || ch === '\'') {
+			let closed = false;
+			for (let j = i + 1; j < source.length; j++) {
+				if (source[j] === ch) { i = j; closed = true; break; }
+				if (source[j] === '{') {
+					const end = _skipSvelteBrace(source, j);
+					if (end >= 0) { j = end; continue; }
+				}
+			}
+			if (!closed) return -1;
+		}
+	}
+	return -1;
+}
+
+/**
+ * Skip a markdown fenced code block (``` or ~~~) in `.svx` starting at line start.
+ * Returns the index after the closing fence line (or EOF), or -1 if not a fence.
+ * @param {string} source
+ * @param {number} start
+ * @returns {number}
+ */
+function _skipSvxFence(source, start) {
+	const lineEnd = source.indexOf('\n', start);
+	const firstLine = lineEnd < 0 ? source.slice(start) : source.slice(start, lineEnd);
+	const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(firstLine);
+	if (!open) return -1;
+	const marker = open[1];
+	const ch = marker[0];
+	if (ch === '`' && open[2].includes('`')) return -1;
+	if (lineEnd < 0) return source.length;
+	const closeRe = new RegExp(`^[ \\t]{0,3}${ch}{${marker.length},}[ \\t]*\\r?$`);
+	let pos = lineEnd + 1;
+	while (pos < source.length) {
+		const nextEnd = source.indexOf('\n', pos);
+		const line = nextEnd < 0 ? source.slice(pos) : source.slice(pos, nextEnd);
+		if (closeRe.test(line)) return nextEnd < 0 ? source.length : nextEnd + 1;
+		if (nextEnd < 0) return source.length;
+		pos = nextEnd + 1;
+	}
+	return source.length;
+}
+
+/**
+ * Skip an inline markdown backtick code span in `.svx`.
+ * Returns the index after the closing backticks, or -1 if none closes on this paragraph.
+ * @param {string} source
+ * @param {number} start
+ * @returns {number}
+ */
+function _skipSvxCodeSpan(source, start) {
+	let len = 0;
+	while (source[start + len] === '`') len++;
+	let i = start + len;
+	while (i < source.length) {
+		if (source[i] === '\n' && (source[i + 1] === '\n' || (source[i + 1] === '\r' && source[i + 2] === '\n'))) return -1;
+		if (source[i] === '`') {
+			let run = 0;
+			while (source[i + run] === '`') run++;
+			if (run === len) return i + run;
+			i += run;
+			continue;
+		}
+		i++;
+	}
+	return -1;
+}
+
+/**
+ * Find the next closing tag `</tagName ...>` starting at `from`.
+ * @param {string} source
+ * @param {string} tagName
+ * @param {number} from
+ * @returns {{ start: number, end: number } | null}
+ */
+function _findClosingTag(source, tagName, from) {
+	const re = new RegExp(`</${tagName}\\s*>`, 'gi');
+	re.lastIndex = from;
+	const match = re.exec(source);
+	return match ? { start: match.index, end: match.index + match[0].length } : null;
+}
+
+/**
+ * Partition a `.svelte` or `.svx` file into non-style `code`, extracted
+ * `<script>` bodies, and non-script/non-style `markup`. HTML comments,
+ * quoted attributes, Svelte `{...}` expressions, rawtext elements, and `.svx`
+ * code blocks are kept intact so literals like `<style>` or `<!--` inside them
+ * can never swallow real scripts or event handlers.
+ * @param {string} source
+ * @param {boolean} isSvx
+ * @returns {{ code: string, scripts: string[], markup: string }}
+ */
+function _scanComponentSource(source, isSvx) {
+	/** @type {string[]} */
+	const codeParts = [];
+	/** @type {string[]} */
+	const markupParts = [];
+	/** @type {string[]} */
+	const scripts = [];
+	let plainStart = 0;
+	let i = 0;
+	const flush = (/** @type {number} */ to) => {
+		if (to > plainStart) {
+			const chunk = source.slice(plainStart, to);
+			codeParts.push(chunk);
+			markupParts.push(chunk);
+		}
+	};
+	while (i < source.length) {
+		if (isSvx && (i === 0 || source[i - 1] === '\n')) {
+			const fenceEnd = _skipSvxFence(source, i);
+			if (fenceEnd > i) { i = fenceEnd; continue; }
+		}
+		if (isSvx && source[i] === '`') {
+			const spanEnd = _skipSvxCodeSpan(source, i);
+			if (spanEnd > i) { i = spanEnd; continue; }
+		}
+		if (source.startsWith('<!--', i)) {
+			const close = source.indexOf('-->', i + 4);
+			if (close < 0) break;
+			i = close + 3;
+			continue;
+		}
+		if (source[i] === '{') {
+			const end = _skipSvelteBrace(source, i);
+			if (end < 0) break;
+			i = end + 1;
+			continue;
+		}
+		if (source[i] === '<') {
+			const open = /^<([a-zA-Z][\w:-]*)(?=[\s/>])/.exec(source.slice(i, i + 64));
+			if (open) {
+				const tagName = open[1].toLowerCase();
+				const tagEnd = _skipOpeningTag(source, i);
+				if (tagEnd < 0) break;
+				const selfClosing = source[tagEnd - 1] === '/';
+				if (!selfClosing && tagName === 'script') {
+					flush(i);
+					const close = _findClosingTag(source, 'script', tagEnd + 1);
+					if (!close) {
+						codeParts.push(source.slice(i));
+						scripts.push(source.slice(tagEnd + 1));
+						plainStart = source.length;
+						break;
+					}
+					codeParts.push(source.slice(i, close.end));
+					scripts.push(source.slice(tagEnd + 1, close.start));
+					i = close.end;
+					plainStart = i;
+					continue;
+				}
+				if (!selfClosing && tagName === 'style') {
+					const close = _findClosingTag(source, 'style', tagEnd + 1);
+					if (close) {
+						const body = source.slice(tagEnd + 1, close.start);
+						// Never strip an ambiguous style span that appears to contain tags or client imports.
+						if (!/<(?:style|script)\b|<\/script\b/i.test(body) && !body.includes(CLIENT_PACKAGE)) {
+							flush(i);
+							i = close.end;
+							plainStart = i;
+							continue;
+						}
+					}
+				}
+				if (!selfClosing && (tagName === 'textarea' || tagName === 'title' || tagName === 'xmp')) {
+					const close = _findClosingTag(source, tagName, tagEnd + 1);
+					if (close) { i = close.end; continue; }
+				}
+				i = tagEnd + 1;
+				continue;
+			}
+		}
+		i++;
+	}
+	flush(source.length);
+	return { code: codeParts.join(''), scripts, markup: markupParts.join('') };
+}
+
+/**
  * Whether one source file can configure the offline queue. Styles in a
  * Svelte component are ignored, so a `.offline` class does not count.
  * @param {string} file
@@ -150,12 +366,9 @@ const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts',
 export function _sourceUsesOffline(file, source) {
 	if (/\.d\.[cm]?ts$/.test(file)) return false;
 	if (!/\.(?:svelte|svx)$/.test(file)) return OFFLINE_USAGE.test(source) || _uncertainConfigure(source, file);
-	// Preserve <script> blocks untouched before stripping HTML comments and
-	// top-level <style> blocks so a <style> tag in a script or comment can never hide code.
-	const code = source.replace(/<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>/gi, block => /^<script\b/i.test(block) ? block : '');
+	const { code, scripts, markup } = _scanComponentSource(source, /\.svx$/i.test(file));
 	if (OFFLINE_USAGE.test(code)) return true;
-	const scripts = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
-	return _uncertainConfigure([...code.matchAll(scripts)].map((match) => match[1]).join('\n'), file, code.replace(scripts, ''));
+	return _uncertainConfigure(scripts.join('\n'), file, markup);
 }
 
 /**

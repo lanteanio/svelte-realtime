@@ -117,6 +117,15 @@ describe('offline configuration in source', () => {
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>// <style>\nconfigure({ offline: true });</script><style>.x{}</style>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>const a = "<style>"; configure({ offline: true }); const b = "</style>";</script>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<!-- <style> --><button onclick={() => configure({ offline: true })}>Go</button><style>.x{}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<div title="<!--"></div>\n<script>' + imported + ' setup({ offline: { queue: true } });</script>\n<!-- footer -->')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>' + imported + '</script>\n<p>{\'<!--\'}</p>\n<button onclick={() => setup({ offline: { queue: true } })}>Go</button>\n<!-- footer -->')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<div title="<style>"></div>\n<script>' + imported + ' setup({ offline: { queue: true } });</script>\n<style>.x {}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>' + imported + '</script>\n<code>{\'<style>\'}</code>\n<button onclick={() => setup({ offline: { queue: true } })}>Go</button>\n<style>.x {}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', '```html\n<style>\n```\n<script>configure({ offline: { queue: true } });</script>\n<style>.x{}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/docs.svx', 'Use `<style>` here.\n<script>configure({ offline: { queue: true } });</script>\n<style>.x{}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>const s = "<style>"; configure({ offline: true });</script ><style>.x{}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>' + imported + ' setup(options);</script >')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script lang="ts" generics="T extends Array<string>">' + imported + " setup({ url: '/ws' });</script><style>.offline { color: red; }</style>")).toBe(false);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>export let x = 1;</script><style>.offline { color: red; }</style>')).toBe(false);
 	});
 
