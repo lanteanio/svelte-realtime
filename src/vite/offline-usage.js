@@ -80,6 +80,44 @@ function _decodeClientEscapes(text) {
 }
 
 /**
+ * True when an `Identifier` node is a non-computed property/member key, label,
+ * or exported alias name rather than a variable reference to an imported binding.
+ * Shorthand `{ configure }` (`parent.shorthand === true`) and computed keys
+ * (`{ [configure]: 1 }`, `obj[configure]`) ARE real references and return false.
+ * @param {any} node
+ * @param {any} parent
+ * @returns {boolean}
+ */
+function _isNonReferenceIdentifier(node, parent) {
+	if (!parent) return false;
+	switch (parent.type) {
+		case 'MemberExpression':
+		case 'OptionalMemberExpression':
+			return parent.property === node && !parent.computed;
+		case 'ObjectProperty':
+			return parent.key === node && !parent.computed && !parent.shorthand;
+		case 'ObjectMethod':
+		case 'ClassMethod':
+		case 'ClassProperty':
+		case 'PropertyDefinition':
+		case 'MethodDefinition':
+		case 'TSPropertySignature':
+		case 'TSMethodSignature':
+			return parent.key === node && !parent.computed;
+		case 'TSQualifiedName':
+			return parent.right === node;
+		case 'LabeledStatement':
+		case 'BreakStatement':
+		case 'ContinueStatement':
+			return parent.label === node;
+		case 'ExportSpecifier':
+			return parent.exported === node && parent.local !== node && parent.local?.start !== node.start;
+		default:
+			return false;
+	}
+}
+
+/**
  * Keep the queue when an imported configure binding escapes a direct
  * options-object call or when the options depend on runtime values.
  * @param {string} code
@@ -146,15 +184,19 @@ function _uncertainConfigure(code, file, markup, fullSource) {
 			(node.type === 'TSExternalModuleReference' && node.expression?.value === CLIENT_PACKAGE) ||
 			(node.type === 'CallExpression' && node.callee?.name === 'require' && _clientSpecifier(node.arguments[0]))) return true;
 		if (node.type === 'Identifier' && parent?.type !== 'ImportSpecifier' && parent?.type !== 'ImportNamespaceSpecifier') {
-			if (imports.has(node.name)) {
-				if (!(parent?.type === 'CallExpression' && parent.callee === node && parent.arguments.length === 1 && _knownOptions(parent.arguments[0]))) return true;
+			if ((imports.has(node.name) || namespaces.has(node.name)) && _isNonReferenceIdentifier(node, parent)) {
 				addSafe(node.name, 1);
-			}
-			if (namespaces.has(node.name)) {
-				if (parent?.type !== 'MemberExpression' || parent.object !== node) return true;
-				const name = parent.computed ? (parent.property.type === 'StringLiteral' ? parent.property.value : null) : _staticName(parent.property);
-				if (name === null || (name === 'configure' && !(grandparent?.type === 'CallExpression' && grandparent.callee === parent && grandparent.arguments.length === 1 && _knownOptions(grandparent.arguments[0])))) return true;
-				addSafe(node.name, 1);
+			} else {
+				if (imports.has(node.name)) {
+					if (!(parent?.type === 'CallExpression' && parent.callee === node && parent.arguments.length === 1 && _knownOptions(parent.arguments[0]))) return true;
+					addSafe(node.name, 1);
+				}
+				if (namespaces.has(node.name)) {
+					if (parent?.type !== 'MemberExpression' || parent.object !== node) return true;
+					const name = parent.computed ? (parent.property.type === 'StringLiteral' ? parent.property.value : null) : _staticName(parent.property);
+					if (name === null || (name === 'configure' && !(grandparent?.type === 'CallExpression' && grandparent.callee === parent && grandparent.arguments.length === 1 && _knownOptions(grandparent.arguments[0])))) return true;
+					addSafe(node.name, 1);
+				}
 			}
 		}
 		for (const value of Object.values(node)) {

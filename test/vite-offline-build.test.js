@@ -241,6 +241,45 @@ describe('offline configuration in source', () => {
 		expect(_projectUsesOffline(project({ 'src/lib/rt.ts': source }))).toBe(false);
 	});
 
+	it('ignores non-reference configure property, method, class, and type identifiers alongside an imported configure call', () => {
+		const tsSource = `
+import { configure } from 'svelte-realtime/client';
+configure({ url: '/ws' });
+interface Binding { configure(next: unknown): void; }
+class Input implements Binding {
+	configure(next: unknown) { return next; }
+}
+const helpers = { configure: (x: unknown) => x, setup() { return { configure() {} }; } };
+const bindingInput = new Input();
+bindingInput.configure({ a: 1 });
+bindingInput?.configure({ b: 2 });
+const { configure: renamed } = helpers;
+export { renamed as configure };
+`;
+		expect(_sourceUsesOffline('src/lib/input.ts', tsSource)).toBe(false);
+		expect(_projectUsesOffline(project({ 'src/lib/input.ts': tsSource }))).toBe(false);
+
+		const svelteSource = `<script lang="ts">
+import { configure } from 'svelte-realtime/client';
+configure({ url: '/ws' });
+const bindingInput = { configure(next: unknown) { return next; } };
+bindingInput.configure({ key: 'Space' });
+bindingInput?.configure({ key: 'Shift' });
+</script>
+<button>Play</button>`;
+		expect(_sourceUsesOffline('src/routes/+page.svelte', svelteSource)).toBe(false);
+		expect(_projectUsesOffline(project({ 'src/routes/+page.svelte': svelteSource }))).toBe(false);
+	});
+
+	it.each([
+		"import { configure } from 'svelte-realtime/client'; const bag = { configure };",
+		"import { configure } from 'svelte-realtime/client'; const bag = { [configure]: 1 };",
+		"import { configure } from 'svelte-realtime/client'; const x = obj[configure];",
+		"import { configure } from 'svelte-realtime/client'; export { configure };"
+	])('still keeps the queue when imported configure is referenced in shorthand, computed, or export position: %s', (source) => {
+		expect(_sourceUsesOffline('src/lib/ref.ts', source)).toBe(true);
+	});
+
 	it.each([
 		'<script type="module" src="./bootstrap.js"></script>',
 		'<script type="module">start();</script>',
