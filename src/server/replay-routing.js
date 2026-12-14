@@ -391,17 +391,20 @@ function _matchesReplayPattern(logical) {
 // Answers for a namespace another policy already decides.
 const _FAMILY = Object.freeze({ pattern: '', prefix: '', verify: () => true });
 
-/** @param {string} logical @returns {TopicPattern | null} */
-function _replayPatternFor(logical) {
+/** @param {string} logical @param {boolean} [forRedactor=false] @returns {TopicPattern | null} */
+function _replayPatternFor(logical, forRedactor = false) {
 	if (_pendingReplayPatterns.size !== 0) _replayPatternList = _flushPatterns(_pendingReplayPatterns, _resolvedReplayPatterns);
 	const len = _replayPatternList.length;
 	if (len === 0 || typeof logical !== 'string') return null;
-	const family = topicFamily(logical);
-	if (family) return family.replay ? _FAMILY : null;
+	if (!forRedactor) {
+		const family = topicFamily(logical);
+		if (family) return family.replay ? _FAMILY : null;
+	}
 	/** @type {TopicPattern | null} */
 	let inferred = null;
 	for (let i = 0; i < len; i++) {
 		const own = _replayPatternList[i];
+		if (forRedactor && own.family) continue;
 		if (!logical.startsWith(own.prefix) || !own.verify(logical)) continue;
 		// Projection selectors check all current owners themselves. A stale
 		// pre-reload non-replay pattern cannot veto that current decision.
@@ -433,7 +436,7 @@ export function _replayRedactorFor(topic, logical) {
 		if (resolved !== topic && (resolved.startsWith(_SHARED_TOPIC_NS) || resolved.startsWith(_TENANT_TOPIC_NS))) return undefined;
 	}
 	if (_replayEligibleTopics.has(resolved) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return undefined;
-	return _replayPatternFor(resolved)?.redactor;
+	return _replayPatternFor(resolved, true)?.redactor;
 }
 
 _setReplayRedactorLookup(_replayRedactorFor, _hasReplayRedactors);

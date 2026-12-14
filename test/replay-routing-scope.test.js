@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
-import { live, realtime, handleRpc, close, __register, publish, _prepareHmr, _restoreHmr, _rehydrateHmrStreams, _resetInvalidationWatch, _resetRedactRegistry } from '../src/server.js';
+import { live, realtime, handleRpc, close, __register, publish, _beginHmrReload, _prepareHmr, _restoreHmr, _rehydrateHmrStreams, _resetInvalidationWatch, _resetRedactRegistry } from '../src/server.js';
 import { state } from '../src/server/state.js';
 import { WRAPPED_FOR_REPLAY, _confirmedReplayPublish, _registeredReplayTopicCount, _pendingReplayPatternCount, _resetReplayRouting } from '../src/server/replay-routing.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
@@ -989,14 +989,22 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			__register('rscope/c-loose' + id, cachedLoose);
 			__register('rscope/c-chan' + id, cachedChannel);
 
-			// Simulate editing an unrelated file: _prepareHmr() clears all module patterns, then
-			// the regenerated registry re-registers cached eager exports AND lazy wrappers without re-running live.stream/channel.
-			const snap = _prepareHmr();
-			__register('rscope/c-rep' + id, Object.assign(async () => cachedReplay, { __lazy: true }));
-			__register('rscope/c-proj' + id, cachedTransform);
-			__register('rscope/c-loose' + id, Object.assign(async () => cachedLoose, { __lazy: true }));
-			__register('rscope/c-chan' + id, Object.assign(async () => cachedChannel, { __lazy: true }));
-			await _rehydrateHmrStreams(snap);
+			// Simulate editing an unrelated file under the real HMR reload barrier:
+			// _beginHmrReload() + _prepareHmr() clears module patterns, then the regenerated
+			// registry re-registers cached eager exports and lazy wrappers without deadlocking.
+			const finishReload = _beginHmrReload();
+			const start = monotonicNow();
+			try {
+				const snap = _prepareHmr();
+				__register('rscope/c-rep' + id, Object.assign(async () => cachedReplay, { __lazy: true }));
+				__register('rscope/c-proj' + id, cachedTransform);
+				__register('rscope/c-loose' + id, Object.assign(async () => cachedLoose, { __lazy: true }));
+				__register('rscope/c-chan' + id, Object.assign(async () => cachedChannel, { __lazy: true }));
+				await _rehydrateHmrStreams(snap);
+			} finally {
+				finishReload();
+			}
+			expect(monotonicNow() - start).toBeLessThan(1000);
 
 			publish('hmrcache-' + id + ':7', 'created', { id: 7, ssn: 'secret-cached' });
 			publish('hmrproj-' + id + ':a', 'created', { ok: 1, extra: 2 });
@@ -1012,6 +1020,31 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			expect(platform.published[1].data).toEqual({ ok: 1 });
 		} finally {
 			_resetRedactRegistry();
+		}
+	});
+
+	it('fails closed when a replay-only topicMetadata family overlaps an inferred piiRedact replay stream', async () => {
+		vi.resetModules();
+		try {
+			const srv = await import('../src/server.js');
+			const st = await import('../src/server/state.js');
+			const rr = await import('../src/server/replay-routing.js');
+			const ctxMod = await import('../src/server/ctx.js');
+			const { platform, buffered } = replayPlatform();
+			st.state.cronPlatform = platform;
+			srv.realtime({ topicMetadata: { families: [{ prefix: 'famred:', replay: true }] } });
+			srv.__register('rscope/fam-red', srv.live.stream((_ctx, v) => 'famred:' + integer(v), () => [], {
+				replay: true, piiRedact: { fields: { ssn: 'omit' } }
+			}));
+			expect(() => ctxMod._getCtxHelpers(platform).publish('famred:7', 'created', { id: 7, ssn: 'secret' }))
+				.toThrow(/Redactor conflicts with its topicMetadata family/);
+			expect(srv.publish('famred:7', 'created', { id: 7, ssn: 'secret' })).toBe(false);
+			expect(buffered).toEqual([]);
+			expect(platform.published).toEqual([]);
+			rr._resetReplayRouting();
+			srv._resetRedactRegistry();
+		} finally {
+			vi.resetModules();
 		}
 	});
 });

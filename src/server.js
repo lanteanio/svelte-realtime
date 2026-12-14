@@ -1648,10 +1648,11 @@ async function _loadLazy(entry) {
  * Resolve a lazy registry entry. If the entry is a lazy loader (__lazy),
  * dynamically import the module, cache the resolved function, and return it.
  * @param {string} path
+ * @param {boolean} [bypassHmrBarrier=false] - internal callers already inside the HMR reload barrier
  * @returns {Promise<Function | null>}
  */
-async function _resolveRegistryEntry(path) {
-	if (_isHmrReloading()) {
+async function _resolveRegistryEntry(path, bypassHmrBarrier = false) {
+	if (!bypassHmrBarrier && _isHmrReloading()) {
 		await _waitForHmrReload();
 		if (_isHmrReloading()) return null;
 	}
@@ -1660,7 +1661,7 @@ async function _resolveRegistryEntry(path) {
 	if (!/** @type {any} */ (entry).__lazy) return entry;
 	const hint = /** @type {any} */ (entry).__modulePathHint;
 	const { fn, fallback } = await _loadLazy(entry);
-	if (registry.get(path) !== entry) return _resolveRegistryEntry(path);
+	if (registry.get(path) !== entry) return _resolveRegistryEntry(path, bypassHmrBarrier);
 	// The module still fails to load: serve the loaded entry, keep the loader.
 	if (fallback) { _registerStreamProjection(fn); return fn; }
 	if (!fn) {
@@ -5762,7 +5763,7 @@ export async function _rehydrateHmrStreams(snap) {
 		if (!loaded?.__streamProjection) continue;
 		const current = registry.get(path);
 		if (current && /** @type {any} */ (current).__lazy) {
-			await _resolveRegistryEntry(path);
+			await _resolveRegistryEntry(path, true);
 		}
 	}
 }
