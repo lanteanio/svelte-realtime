@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { live, LiveError, _prepareHmr, _resetCrdt } from '../src/server.js';
-import { _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
+import { _crdtDecls, _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
@@ -366,23 +366,28 @@ it('terminates binary search cleanly when a validator verdict flips mid-batch', 
 	expect(b.doc.getMap('root').toJSON()).toEqual({ k1: true });
 });
 
-it('does not crash when serving an accepted prefix after trailing edits drop copies without a store', async () => {
+it('rebuilds scratch copies before serving an accepted prefix through the fallback after a trailing refusal without a store', async () => {
 	const board = live.doc({
 		topic,
 		guard: () => true,
 		validate(_ctx, doc) {
-			const m = doc.getMap('root');
-			return !m.has('bad1') && !m.has('bad2');
+			return !doc.getMap('root').has('bad');
 		}
 	});
 	const platform = mockPlatform();
 	const a = await editor(board, platform, 1);
+	const rec = [..._crdtDecls.values()].at(-1);
+	// Force serve() into its !result.ok fallback branch right after the trailing refusal drops state.scratch.
+	const admitSpy = vi.spyOn(rec.authority, 'admitUpdate').mockReturnValueOnce({
+		ok: false, applied: false, code: 'DOCUMENT_TOO_LARGE', limit: 400, actual: 420
+	});
 	const results = await Promise.all([
-		outcome(a.set('ok')),
-		outcome(a.set('bad1')),
-		outcome(a.set('bad2'))
+		outcome(a.set('ok', true)),
+		outcome(a.set('bad', true))
 	]);
-	expect(results).toEqual(['stored', 'VALIDATION', 'UNAVAILABLE']);
+	// Call 1 is serve() receiving !result.ok; Call 2 is the rec.merge(scratch.diff) fallback.
+	expect(admitSpy).toHaveBeenCalledTimes(2);
+	expect(results).toEqual(['stored', 'VALIDATION']);
 	const b = await editor(board, platform, 2);
 	expect(b.doc.getMap('root').toJSON()).toEqual({ ok: true });
 });
@@ -398,6 +403,7 @@ it('never commits to admissionStore after document erasure interrupts staging', 
 	};
 	const platform = mockPlatform();
 	let triggerErase = true;
+	let erased = 0;
 	const board = live.doc({
 		topic,
 		guard: () => true,
@@ -406,13 +412,14 @@ it('never commits to admissionStore after document erasure interrupts staging', 
 			if (triggerErase) {
 				triggerErase = false;
 				// Synchronously triggers closeDocAdmissions (state.closed = true, controller.abort()) before commit().
-				expect(_purgeCrdtDocs([topic]).count).toBe(1);
+				erased = _purgeCrdtDocs([topic]);
 			}
 			return true;
 		}
 	});
 	const a = await editor(board, platform, 1);
 	expect(await outcome(a.set('erased-write'))).toBe('UNAVAILABLE');
+	expect(erased).toBe(1);
 	expect(commits).toEqual([]);
 	// Verify a fresh mount works cleanly and does not hang on any aborted signal.
 	const b = await editor(board, platform, 2);

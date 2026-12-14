@@ -575,13 +575,14 @@ async function commit(rec, name, state, config, updates, limit) {
 			return scratch.diff(name, null);
 		}
 	};
+	const { signal, interrupted } = limit.start();
+	if (signal.aborted) throw retry('UNAVAILABLE', 'Document admission interrupted');
 	// An issued write can land after it was given up. Erasure waits for it.
 	rec.committing.set(name, (rec.committing.get(name) ?? 0) + 1);
 	const done = () => {
 		const left = rec.committing.get(name) - 1;
 		if (left === 0) rec.committing.delete(name); else rec.committing.set(name, left);
 	};
-	const { signal, interrupted } = limit.start();
 	let committed;
 	try {
 		committed = await within(() => {
@@ -615,6 +616,7 @@ async function load(rec, name, state, limit) {
 	}
 	const { maxDocumentBytes } = rec.limits;
 	const { signal, interrupted } = limit.start();
+	if (signal.aborted) throw retry('UNAVAILABLE', 'Document admission interrupted');
 	let stored;
 	let updates = [];
 	try {
