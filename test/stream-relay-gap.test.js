@@ -1154,4 +1154,65 @@ describe('relay gap markers', () => {
 			expect(value).toEqual({ mode: 'fresh-new-epoch' });
 		} finally { off(); }
 	});
+
+	it('clears resume and foreign-epoch state on device-sleep timeout so later recovery starts clean', async () => {
+		let nowMs = 1000;
+		runtime.setRuntimeEnv({ clock: { now: () => nowMs, monotonic: () => nowMs } });
+		const { ws, off, store, value } = await loadedStream(17);
+		try {
+			vi.useFakeTimers();
+			// Foreign epoch puts crud stream into resuming=true, initialLoaded=false, askingEpochs={42}.
+			ws.receive({ topic: 'items', event: 'created', data: { id: 99 }, seq: 2, epoch: 42 });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
+			// Simulate device sleep exceeding Math.max(90000, timeout * 3) before timeout fires.
+			nowMs += 120_000;
+			await vi.advanceTimersByTimeAsync(35_000);
+			expect(store.status.current).toBe('error');
+			expect(store.error.current?.code).toBe('DISCONNECTED');
+			// Subsequent resnapshot starts clean (stale id:99 from before sleep is dropped, and epoch 42 is not wedged in askingEpochs).
+			gap(ws);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(subscribes(ws, 'items/list')).toHaveLength(3);
+			answer(ws, subscribes(ws, 'items/list')[2], { ok: true, data: [{ id: 10 }], topic: 'items', seq: 10, epoch: 17 });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(value()).toEqual([{ id: 10 }]);
+			// Epoch 42 can be probed again instead of being silently stuck in askingEpochs.
+			ws.receive({ topic: 'items', event: 'created', data: { id: 11 }, seq: 3, epoch: 42 });
+			await vi.advanceTimersByTimeAsync(200);
+			expect(subscribes(ws, 'items/list')).toHaveLength(4);
+		} finally { off(); }
+	});
+
+	it.each([true, false])('holds unconfirmed foreign-epoch crud frames during resolve until confirmed (same buffer: %s)', async retained => {
+		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+		const off = store.subscribe(() => {});
+		try {
+			await tick(); await tick();
+			vi.useFakeTimers();
+			const ws = MockWebSocket.sockets[0];
+			const first = subscribes(ws, 'items/list')[0];
+			answer(ws, first, { attach: true, topic: 'items' });
+			// Unseen foreign-epoch frame arrives while the initial subscribe is in flight.
+			ws.receive({ topic: 'items', event: 'created', data: { id: 99 }, seq: 2, epoch: 42 });
+			ws.receive({ topic: 'items', event: 'created', data: { id: 8 }, seq: 8, epoch: 17 });
+			answer(ws, first, { ok: true, data: [{ id: 1 }], topic: 'items', merge: 'crud', key: 'id', seq: 7, epoch: 17 });
+			// Unconfirmed epoch-42 row must NOT be merged into the epoch-17 crud view before confirmation.
+			expect(store.current.map(row => row.id)).toEqual([1]);
+			await vi.advanceTimersByTimeAsync(200);
+			const reqs = subscribes(ws, 'items/list');
+			expect(reqs).toHaveLength(2);
+			expect(reqs[1]).toMatchObject({ seq: 7, epoch: 17 });
+			if (retained) {
+				answer(ws, reqs[1], {
+					ok: true, topic: 'items', replay: true, seq: 8, epoch: 17,
+					data: [{ event: 'created', data: { id: 8 }, seq: 8 }]
+				});
+				expect(store.current.map(row => row.id)).toEqual([1, 99, 8]);
+			} else {
+				answer(ws, reqs[1], { ok: true, topic: 'items', replay: false, seq: 1, epoch: 42, data: [{ id: 50 }] });
+				expect(store.current.map(row => row.id)).toEqual([50]);
+			}
+		} finally { off(); }
+	});
 });

@@ -6,9 +6,9 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createReplay } from 'svelte-adapter-uws/plugins/replay';
-import { live, realtime, handleRpc, close, __register, publish, _prepareHmr, _restoreHmr, _resetInvalidationWatch, _resetRedactRegistry } from '../src/server.js';
+import { live, realtime, handleRpc, close, __register, publish, _prepareHmr, _restoreHmr, _rehydrateHmrStreams, _resetInvalidationWatch, _resetRedactRegistry } from '../src/server.js';
 import { state } from '../src/server/state.js';
-import { _confirmedReplayPublish, _registeredReplayTopicCount, _pendingReplayPatternCount, _resetReplayRouting } from '../src/server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _confirmedReplayPublish, _registeredReplayTopicCount, _pendingReplayPatternCount, _resetReplayRouting } from '../src/server/replay-routing.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -512,19 +512,29 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		} finally { _resetRedactRegistry(); }
 	});
 
-	it('drops the event and skips invalidation when a replay-pattern redactor throws with onError', () => {
+	it('drops the event and skips invalidation when a replay-pattern redactor throws with onError', async () => {
 		const id = ++n;
 		const onError = vi.fn();
+		let shouldThrow = true;
+		const watchLoader = vi.fn(() => []);
+		const ws = mockWs({ id: 'u-inval' });
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
 		try {
 			const watchTopic = 'inval-' + id + ':7';
 			__register('rscope/err-red' + id, live.stream((_ctx, v) => 'inval-' + id + ':' + integer(v), () => [], {
 				replay: true,
-				piiRedact: () => { throw new Error('redactor failed'); },
+				piiRedact: (d) => {
+					if (shouldThrow) throw new Error('redactor failed');
+					return { ok: d.ok };
+				},
 				onError
 			}));
-			__register('rscope/watch' + id, live.stream('watch-' + id, () => [], { invalidateOn: [watchTopic] }));
-			const { platform, buffered } = replayPlatform();
-			state.cronPlatform = platform;
+			__register('rscope/watch' + id, live.stream('watch-' + id, watchLoader, { invalidateOn: [watchTopic] }));
+			// Subscribe a client so _topicInvalidationWatch is genuinely armed.
+			handleRpc(ws, toArrayBuffer({ rpc: 'rscope/watch' + id, id: 'w1', args: [], stream: true, attach: true }), platform);
+			await vi.waitFor(() => expect(watchLoader).toHaveBeenCalledTimes(1));
+
 			const helpers = _getCtxHelpers(platform);
 			expect(publish(watchTopic, 'created', { ssn: 'secret' })).toBe(false);
 			expect(helpers.publish(watchTopic, 'created', { ssn: 'secret' })).toBe(false);
@@ -534,40 +544,157 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 				{ topic: watchTopic, event: 'created', data: { ssn: 'secret' } },
 				{ topic: watchTopic, event: 'created', data: { ssn: 'secret' }, options: { jitterMs: 50 } }
 			]);
+			await Promise.resolve();
 			expect(buffered).toEqual([]);
 			expect(platform.published).toEqual([]);
 			expect(onError).toHaveBeenCalledTimes(6);
+			expect(watchLoader).toHaveBeenCalledTimes(1);
+
+			// Confirm the armed invalidation watcher actually fires on a non-dropped publish.
+			shouldThrow = false;
+			expect(publish(watchTopic, 'created', { ok: 1, ssn: 'secret' })).toBe(true);
+			await vi.waitFor(() => expect(watchLoader).toHaveBeenCalledTimes(2));
 		} finally {
+			close(ws, { platform });
 			_resetRedactRegistry();
 			_resetInvalidationWatch();
 		}
 	});
 
-	it('does not claim unrelated topics for open leading-segment validators', () => {
+	it('redacts cold-worker replay patterns across WRAPPED_FOR_REPLAY, absent replay, relayCoalesced, throttle, and debounce', () => {
+		const id = ++n;
+		vi.useFakeTimers();
+		try {
+			__register('rscope/wrap-red' + id, live.stream((_ctx, v) => 'wrap-' + id + ':' + integer(v), () => [], {
+				replay: true, piiRedact: { fields: { ssn: 'omit' } }
+			}));
+			__register('rscope/coal-red' + id, live.stream((_ctx, room = 'main') => 'coal-' + id + ':' + room, () => [], {
+				replay: true, coalesceBy: d => d.id, piiRedact: { fields: { ssn: 'omit' } }
+			}));
+
+			// Case 1: WRAPPED_FOR_REPLAY proxy
+			const wrapped = replayPlatform().platform;
+			wrapped[WRAPPED_FOR_REPLAY] = true;
+			state.cronPlatform = wrapped;
+			publish('wrap-' + id + ':1', 'created', { id: 1, ssn: 'secret-wrap' });
+			_getCtxHelpers(wrapped).publish('wrap-' + id + ':2', 'created', { id: 2, ssn: 'secret-wrap-ctx' });
+			expect(wrapped.published.map(e => e.data)).toEqual([{ id: 1 }, { id: 2 }]);
+
+			// Case 2: absent platform.replay
+			const plain = mockPlatform();
+			state.cronPlatform = plain;
+			publish('wrap-' + id + ':3', 'created', { id: 3, ssn: 'secret-noreplay' });
+			_getCtxHelpers(plain).publish('wrap-' + id + ':4', 'created', { id: 4, ssn: 'secret-noreplay-ctx' });
+			expect(plain.published.map(e => e.data)).toEqual([{ id: 3 }, { id: 4 }]);
+
+			// Case 3: coalesceBy + default-param factory + relayCoalesced
+			const coalesced = mockPlatform();
+			const relayed = [];
+			coalesced.relayCoalesced = (topic, event, data, key) => { relayed.push({ topic, event, data, key }); return true; };
+			_getCtxHelpers(coalesced).publish('coal-' + id + ':a', 'updated', { id: 5, ssn: 'secret-coal' });
+			_getCtxHelpers(coalesced).publishBatched([
+				{ topic: 'coal-' + id + ':b', event: 'updated', data: { id: 6, ssn: 'secret-coal-batch' } }
+			]);
+			expect(relayed.map(r => r.data)).toEqual([{ id: 5 }, { id: 6 }]);
+
+			// Case 4: publishThrottled and publishDebounced
+			const td = replayPlatform().platform;
+			const tdHelpers = _getCtxHelpers(td);
+			tdHelpers.publishThrottled('wrap-' + id + ':7', 'updated', { id: 7, ssn: 'secret-throt' }, 50);
+			tdHelpers.publishDebounced('wrap-' + id + ':8', 'updated', { id: 8, ssn: 'secret-deb' }, 50);
+			vi.advanceTimersByTime(100);
+			expect(td.published.map(e => e.data)).toEqual([{ id: 7 }, { id: 8 }]);
+			expect(JSON.stringify([wrapped.published, plain.published, relayed, td.published])).not.toContain('secret-');
+		} finally {
+			vi.useRealTimers();
+			_resetRedactRegistry();
+		}
+	});
+
+	it('drops without throwing when a replay-pattern redactor throws without onError on publish, batch, and webhook', async () => {
+		const id = ++n;
+		try {
+			const badTopic = 'drop-' + id + ':7';
+			const goodTopic = 'plain-' + id;
+			__register('rscope/drop-red' + id, live.stream((_ctx, v) => 'drop-' + id + ':' + integer(v), () => [], {
+				replay: true,
+				piiRedact: () => { throw new Error('boom'); }
+			}));
+			const { platform, buffered } = replayPlatform();
+			state.cronPlatform = platform;
+			const helpers = _getCtxHelpers(platform);
+
+			// ctx.publish throws without onError
+			expect(() => helpers.publish(badTopic, 'created', { ssn: 'secret' })).toThrow('boom');
+
+			// top-level publish() drops without throwing
+			expect(publish(badTopic, 'created', { ssn: 'secret' })).toBe(false);
+
+			// ctx.batch and ctx.publishBatched drop only the failing entry and still deliver subsequent entries
+			helpers.batch([
+				{ topic: badTopic, event: 'created', data: { ssn: 'secret' } },
+				{ topic: goodTopic, event: 'created', data: { ok: 1 } }
+			]);
+			helpers.publishBatched([
+				{ topic: badTopic, event: 'created', data: { ssn: 'secret' }, options: { jitterMs: 50 } },
+				{ topic: goodTopic, event: 'created', data: { ok: 2 } }
+			]);
+			await Promise.resolve();
+			expect(buffered).toEqual([]);
+			expect(platform.published.map(e => e.data)).toEqual([{ ok: 1 }, { ok: 2 }]);
+
+			// live.webhook drops without throwing and responds 200 OK
+			const wh = live.webhook(badTopic, {
+				verify: ({ body }) => JSON.parse(body),
+				transform: (e) => ({ event: 'created', data: e })
+			});
+			const res = await wh.handle({ headers: {}, body: JSON.stringify({ ssn: 'secret' }), platform });
+			expect(res).toEqual({ status: 200, body: 'OK' });
+			expect(buffered).toEqual([]);
+			expect(platform.published.map(e => e.data)).toEqual([{ ok: 1 }, { ok: 2 }]);
+		} finally { _resetRedactRegistry(); }
+	});
+
+	it('does not claim unrelated topics for open leading-segment validators including booleans and hex', () => {
 		const alpha = value => typeof value === 'string' && /^[a-z]+$/.test(value) ? value : fail();
 		const shortTag = value => typeof value === 'string' && /^[a-z-]{1,8}$/.test(value) ? value : fail();
 		const bounded = value => Number.isInteger(value) && value >= 1 && value <= 100000 ? value : fail();
+		const hex6 = value => typeof value === 'string' && /^[0-9a-f]{6}$/.test(value) ? value : fail();
 		__register('rscope/open-alpha', live.stream((_ctx, a, b) => alpha(a) + ':' + integer(b), () => [], { replay: true }));
 		__register('rscope/open-tag', live.stream((_ctx, a, b) => shortTag(a) + ':' + integer(b), () => [], { replay: true }));
 		__register('rscope/open-num', live.stream((_ctx, a, b) => bounded(a) + ':' + alpha(b), () => [], { replay: true }));
+		__register('rscope/open-bool', live.stream((_ctx, a, b) => { if (!a || !b) fail(); return `${a}:${b}`; }, () => [], { replay: true }));
+		__register('rscope/open-hex', live.stream((_ctx, a, b) => hex6(a) + ':' + integer(b), () => [], { replay: true }));
+		__register('rscope/real-bool', live.stream((_ctx, flag, b) => {
+			if (typeof flag !== 'boolean') fail();
+			return flag + ':' + integer(b);
+		}, () => [], { replay: true }));
 		const { platform, buffered } = replayPlatform();
 		state.cronPlatform = platform;
-		for (const name of ['orders:42', 'chat:1', 'alerts:7', '5:chat', '99:room']) publish(name, 'set', 1);
-		expect(buffered).toEqual([]);
+		for (const name of ['orders:42', 'chat:1', 'alerts:7', '5:chat', '99:room', 'true:orders', 'false:orders', 'dead01:42', 'true:7', 'false:8']) {
+			publish(name, 'set', 1);
+		}
+		expect(buffered).toEqual(['true:7', 'false:8']);
 	});
 
-	it('bounds inference cost for high-arity validating factories on long topics', () => {
+	it('bounds inference cost for high-arity validating factories on both long and <=16-segment topics', () => {
 		const factory = vi.fn((_ctx, a, b, c, d, e, f, g, h) =>
 			'hi:' + [a, b, c, d, e, f, g, h].map(integer).join(':')
 		);
 		__register('rscope/high-arity', live.stream(factory, () => [], { replay: true }));
 		const { platform, buffered } = replayPlatform();
 		state.cronPlatform = platform;
+		publish('warm:up', 'set', 1);
+		factory.mockClear();
+
 		const longTopic = 'hi:' + Array.from({ length: 40 }, (_, i) => 'seg' + i + '-' + (i * 10)).join(':');
+		const midTopic = 'hi:a-1:b-2:c-3:d-4:e-5:f-6:g-7:h-8:i-9:j-10:k-11:l-12';
 		const start = monotonicNow();
 		publish(longTopic, 'set', 1);
+		publish(midTopic, 'set', 1);
 		const elapsed = monotonicNow() - start;
 		expect(buffered).toEqual([]);
+		expect(factory.mock.calls.length).toBeGreaterThan(0);
 		expect(factory.mock.calls.length).toBeLessThanOrEqual(2 * INFERENCE_CALLS);
 		expect(elapsed).toBeLessThan(100);
 	});
@@ -837,6 +964,54 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 			srv._resetRedactRegistry();
 		} finally {
 			vi.resetModules();
+		}
+	});
+
+	it('reinstalls replay patterns, redactors, transformTopic, and channel owners for unchanged cached modules across HMR', async () => {
+		const id = ++n;
+		const { platform, buffered } = replayPlatform();
+		state.cronPlatform = platform;
+		try {
+			// Evaluate cached live exports once (simulating unchanged modules kept in Vite's SSR cache).
+			const cachedReplay = live.stream((_ctx, v) => 'hmrcache-' + id + ':' + integer(v), () => [], {
+				replay: true, piiRedact: { fields: { ssn: 'omit' } }
+			});
+			const cachedTransform = live.stream((_ctx, v) => 'hmrproj-' + id + ':' + v, () => [], {
+				replay: true,
+				transform: d => ({ ok: d.ok }),
+				transformTopic: t => t.startsWith('hmrproj-' + id + ':')
+			});
+			const cachedLoose = live.stream((_ctx, v) => 'hmrmix-' + id + '-' + v.trim(), () => [], { replay: true });
+			const cachedChannel = live.channel((_ctx, v) => 'hmrmix-' + id + '-' + integer(v) + '-typing');
+
+			__register('rscope/c-rep' + id, cachedReplay);
+			__register('rscope/c-proj' + id, cachedTransform);
+			__register('rscope/c-loose' + id, cachedLoose);
+			__register('rscope/c-chan' + id, cachedChannel);
+
+			// Simulate editing an unrelated file: _prepareHmr() clears all module patterns, then
+			// the regenerated registry re-registers cached eager exports AND lazy wrappers without re-running live.stream/channel.
+			const snap = _prepareHmr();
+			__register('rscope/c-rep' + id, Object.assign(async () => cachedReplay, { __lazy: true }));
+			__register('rscope/c-proj' + id, cachedTransform);
+			__register('rscope/c-loose' + id, Object.assign(async () => cachedLoose, { __lazy: true }));
+			__register('rscope/c-chan' + id, Object.assign(async () => cachedChannel, { __lazy: true }));
+			await _rehydrateHmrStreams(snap);
+
+			publish('hmrcache-' + id + ':7', 'created', { id: 7, ssn: 'secret-cached' });
+			publish('hmrproj-' + id + ':a', 'created', { ok: 1, extra: 2 });
+			publish('hmrmix-' + id + '-5', 'created', { id: 1 });
+			publish('hmrmix-' + id + '-5-typing', 'typing', { u: 1 });
+
+			expect(buffered).toEqual([
+				'hmrcache-' + id + ':7',
+				'hmrproj-' + id + ':a',
+				'hmrmix-' + id + '-5'
+			]);
+			expect(JSON.stringify(platform.published)).not.toContain('secret-cached');
+			expect(platform.published[1].data).toEqual({ ok: 1 });
+		} finally {
+			_resetRedactRegistry();
 		}
 	});
 });

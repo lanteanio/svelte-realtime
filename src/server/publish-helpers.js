@@ -249,6 +249,22 @@ export function _checkProjectionOwner(entry, logical) {
 	}
 }
 
+/** @type {((topic: string, logical?: string) => ({ redact: Function, onError: Function | null } | undefined)) | null} */
+let _replayRedactorLookup = null;
+/** @type {() => boolean} */
+let _hasReplayRedactorsFn = () => false;
+
+/**
+ * Connect replay-pattern redactor lookup without creating a circular module
+ * import between publish-helpers and replay-routing.
+ * @param {(topic: string, logical?: string) => ({ redact: Function, onError: Function | null } | undefined)} lookup
+ * @param {() => boolean} hasAny
+ */
+export function _setReplayRedactorLookup(lookup, hasAny) {
+	_replayRedactorLookup = lookup;
+	_hasReplayRedactorsFn = hasAny;
+}
+
 /**
  * Project once at the producer, before redaction, replay and relay. Deferred
  * publications have no application caller to catch errors, so drop on error.
@@ -267,7 +283,7 @@ export function _projectAndRedactOrDrop(topic, data, deferred = true, ownedOutpu
 			return REDACT_DROP;
 		}
 	}
-	return entry?.redact || _topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size ? _redactOrDrop(topic, data, entry, ownedOutput) : data;
+	return entry?.redact || _topicRedact.size || _declaredRedact.size || _declaredRedactPattern.size || _hasReplayRedactorsFn() ? _redactOrDrop(topic, data, entry, ownedOutput) : data;
 }
 
 const _conflictingRedactor = {
@@ -311,7 +327,15 @@ export function _resolveRedactor(topic, ownedOutput = false) {
 		if (ownedOutput) return null;
 		const match = _matchRedactPattern(logical, isShared);
 		if (family && match) return _conflictingRedactor;
-		return match;
+		if (match) return match;
+	}
+	if (!ownedOutput && _replayRedactorLookup && _hasReplayRedactorsFn()) {
+		const match = _replayRedactorLookup(topic, logical);
+		if (match) {
+			const family = topicFamily(logical);
+			if (family && !family.piiRedact) return _conflictingRedactor;
+			return match;
+		}
 	}
 	return null;
 }

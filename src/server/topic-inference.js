@@ -79,6 +79,25 @@ function shiftText(text, letterShift, digitShift) {
 	return out;
 }
 
+const HEX_RE = /^[0-9a-f]+$/i;
+
+/**
+ * Shift hex characters within their own class (`a-f`, `A-F`, `0-9`) so both
+ * pure-hex validators and leading-letter slug validators stay satisfied.
+ * @param {string} text @param {number} letterShift @param {number} digitShift
+ */
+function shiftHex(text, letterShift, digitShift) {
+	let out = '';
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code >= 97 && code <= 102) out += String.fromCharCode(97 + ((code - 97 + letterShift) % 6));
+		else if (code >= 65 && code <= 70) out += String.fromCharCode(65 + ((code - 65 + letterShift) % 6));
+		else if (code >= 48 && code <= 57) out += String.fromCharCode(48 + ((code - 48 + digitShift) % 10));
+		else out += text[i];
+	}
+	return out;
+}
+
 /**
  * Two synthetic probes of the same syntactic class and length as a leading
  * segment. A function that echoes both accepts an open domain rather than a
@@ -88,7 +107,7 @@ function shiftText(text, letterShift, digitShift) {
  * @returns {any[]}
  */
 function leadingProbes(text, value) {
-	if (typeof value === 'boolean') return [];
+	if (typeof value === 'boolean') return ['z9k7q3m1x5', 'q4m8n2p6v0'];
 	if (typeof value === 'number') {
 		if (!Number.isInteger(value)) return [value + 1, value + 2];
 		return value > 1 ? [value - 1, value + 1] : [value + 1, value + 2];
@@ -102,6 +121,7 @@ function leadingProbes(text, value) {
 		];
 		return candidates.filter(c => c !== lower).slice(0, 2);
 	}
+	if (HEX_RE.test(text)) return [shiftHex(text, 2, 3), shiftHex(text, 4, 7)];
 	const a = shiftText(text, 13, 3);
 	const b = shiftText(text, 7, 7);
 	return [a === text ? 'z9k7q3m1x5' : a, b === text || b === a ? 'q4m8n2p6v0' : b];

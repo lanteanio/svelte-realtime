@@ -80,7 +80,7 @@ import { _resetNoiseBlockCache } from './server/differential-privacy.js';
 import { _invalidateAggregateGeneration, _configureAggregateGeneration, _bootstrapAggregateGeneration, _assertAggregateGenerationConfiguration, _captureAggregateCoordinator, _recheckAggregateGenerationOnRestore } from './server/aggregate-generation.js';
 import { _resolveHistoryConfig, _createHistoryStore, _freezeSnapshot, _compensateUnavailable } from './server/history-compensation.js';
 import { createTopicInference } from './server/topic-inference.js';
-import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns } from './server/replay-routing.js';
+import { WRAPPED_FOR_REPLAY, _resetReplayRouting, _declareReplayTopic, _registerReplayPattern, _checkReplayFamilies, _installReplayFamilies, _registerFactoryOwner, _snapshotPendingReplayPatterns, _clearPendingReplayPatterns, _restorePendingReplayPatterns, _clearReplayRedactors } from './server/replay-routing.js';
 import { _configureTopicMetadata, topicFamily } from './server/topic-reservations.js';
 import { _recordRpcMetrics, _rpcClosedSockets, installMetrics } from './server/metrics.js';
 import { _shouldShed, _resetAdmission, installAdmission } from './server/admission.js';
@@ -801,6 +801,7 @@ export function _resetRedactRegistry() {
 	_declaredStreamTopic.clear();
 	_redactPatternWarned.clear();
 	_redactUncompilableWarned.clear();
+	_clearReplayRedactors();
 }
 
 /** One-shot dedup for the same-pattern differing-redactor collision warning (keyed by pattern). */
@@ -1929,6 +1930,23 @@ function _sharedPatternKey(factory) {
 }
 
 /**
+ * Stable Symbol key per factory reference for inferred replay patterns so
+ * re-registering a cached module after HMR overwrites its own entry idempotently
+ * while a freshly-reloaded closure gets a new key.
+ * @type {WeakMap<Function, symbol>}
+ */
+const _inferredPatternKeys = new WeakMap();
+/** @param {Function} factory */
+function _inferredPatternKey(factory) {
+	let key = _inferredPatternKeys.get(factory);
+	if (key === undefined) {
+		key = Symbol(factory.name);
+		_inferredPatternKeys.set(factory, key);
+	}
+	return key;
+}
+
+/**
  * Call a topic factory with ordinary values and a ctx that reports being read.
  * @param {Function} factory
  * @param {() => void} onContext
@@ -1990,7 +2008,7 @@ function _topicPatternsOf(factory, scope, onContext) {
 	const size = (/** @type {string} */ topic) => topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS) !== (prefix !== '')
 		? -1 : infer(topic.slice(prefix.length));
 	patterns.push({
-		pattern: Symbol(factory.name), prefix, inferred: true,
+		pattern: _inferredPatternKey(factory), prefix, inferred: true,
 		verify: (/** @type {string} */ topic) => size(topic) >= 0,
 		literal: (/** @type {string} */ topic) => topic.length - size(topic)
 	});
@@ -2237,11 +2255,12 @@ function _registerStreamProjection(fn) {
 	} else {
 		_otherTransformOwners.add(entry);
 	}
+	if (entry.replayRegistration) entry.replayRegistration();
 	_refreshProjectionCache();
 }
 
-/** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] */
-function _installProjection(fn, projection, pattern, coalescing) {
+/** @param {any} fn @param {any} [projection] @param {any} [pattern] @param {any} [coalescing] @param {(() => void) | undefined} [replayRegistration] */
+function _installProjection(fn, projection, pattern, coalescing, replayRegistration) {
 	const shared = fn.__streamScope === 'shared';
 	const topic = shared && typeof fn.__streamTopic === 'string' ? _sharedTopic(fn.__streamTopic) : fn.__streamTopic;
 	if (typeof topic === 'function' && projection && !pattern) {
@@ -2251,6 +2270,7 @@ function _installProjection(fn, projection, pattern, coalescing) {
 		? { topic, resolve: () => _scopePattern(_projectionPattern(topic), shared) }
 		: { topic, ...projection, ...pattern };
 	if (coalescing) fn.__streamProjection.coalescing = coalescing;
+	if (replayRegistration) fn.__streamProjection.replayRegistration = replayRegistration;
 	_registerStreamProjection(fn);
 }
 
@@ -2430,6 +2450,8 @@ live.stream = function stream(topic, initFn, options) {
 		delete w.__scopedPredicate;
 		w.__wrappedFn = loader;
 	}
+	/** @type {(() => void) | undefined} */
+	let replayRegistration;
 	if (replay) {
 		/** @type {any} */ (initFn).__replay = typeof replay === 'object' ? replay : {};
 		// Auto-routing registry: static topics register at declaration time so
@@ -2443,15 +2465,20 @@ live.stream = function stream(topic, initFn, options) {
 		else if (transform) {
 			// Share one replay matcher across selectors, including factory closures
 			// with identical source. Look up the current owner after each reload.
-			_registerReplayPattern(_resolveTransform, () => ({
+			replayRegistration = () => _registerReplayPattern(_resolveTransform, () => ({
 				pattern: '<transformTopic>', prefix: '', ownerVerified: true,
 				verify: logical => _resolveTransform(logical, logical)?.projectionReplay === true
 			}));
-		} else if (typeof topic === 'function') _registerReplayPattern(isShared ? _sharedPatternKey(topic) : topic, onContext => _topicPatternsOf(topic, scope, onContext), topic, _piiRedactor && { redact: _piiRedactor, onError: streamOnError || null });
+		} else if (typeof topic === 'function') {
+			const patternKey = isShared ? _sharedPatternKey(topic) : topic;
+			const patternRedactor = _piiRedactor && { redact: _piiRedactor, onError: streamOnError || null };
+			replayRegistration = () => _registerReplayPattern(patternKey, onContext => _topicPatternsOf(topic, scope, onContext), topic, patternRedactor);
+		}
 	} else if (typeof topic === 'function') {
 		// A factory stream without replay owns its topic shape too, so a replay
 		// pattern that also matches its topics does not claim them.
-		_registerFactoryOwner(isShared ? _sharedPatternKey(topic) : topic, () => _topicPatternsOf(topic, scope));
+		const patternKey = isShared ? _sharedPatternKey(topic) : topic;
+		replayRegistration = () => _registerFactoryOwner(patternKey, () => _topicPatternsOf(topic, scope));
 	}
 	if (delta) /** @type {any} */ (initFn).__delta = delta;
 	if (classOfService) /** @type {any} */ (initFn).__classOfService = classOfService;
@@ -2480,7 +2507,7 @@ live.stream = function stream(topic, initFn, options) {
 	if (transformTopic) {
 		pattern = _scopePattern({ prefix: '', verify: transformTopic, explicit: true }, isShared);
 	}
-	_installProjection(initFn, projection, pattern, coalescing);
+	_installProjection(initFn, projection, pattern, coalescing, replayRegistration);
 	if (_piiRedactor) {
 		/** @type {any} */ (initFn).__streamPiiRedact = _piiRedactor;
 		// Register the redactor at DECLARATION time for static topics so a
@@ -2641,8 +2668,10 @@ live.channel = function channel(topic, options) {
 	// Ownership index (see `_declaredStreamTopic`): a static channel topic is an
 	// explicit declaration, so a neighbouring piiRedact factory pattern must not
 	// claim it - the typing-indicator-beside-chat case is exactly this.
-	_installProjection(initFn);
-	if (typeof topic === 'function') _registerFactoryOwner(isShared ? _sharedPatternKey(topic) : topic, () => _topicPatternsOf(topic, scope));
+	const channelReplayRegistration = typeof topic === 'function'
+		? () => _registerFactoryOwner(isShared ? _sharedPatternKey(topic) : topic, () => _topicPatternsOf(topic, scope))
+		: undefined;
+	_installProjection(initFn, undefined, undefined, undefined, channelReplayRegistration);
 	return initFn;
 };
 
@@ -5716,6 +5745,26 @@ export function _prepareHmr() {
 	state.warnedActivateDerived = false;
 
 	return snap;
+}
+
+/**
+ * Re-attach stream projection and replay registrations for lazy routes that
+ * were already loaded before a dev HMR reload. Unchanged modules resolve from
+ * Vite's module cache without re-executing; edited modules load their updated
+ * declarations.
+ * @internal
+ * @param {any} snap
+ */
+export async function _rehydrateHmrStreams(snap) {
+	if (!snap?.registry) return;
+	for (const [path, prev] of snap.registry) {
+		const loaded = prev?.__lazy ? prev.__loaded : prev;
+		if (!loaded?.__streamProjection) continue;
+		const current = registry.get(path);
+		if (current && /** @type {any} */ (current).__lazy) {
+			await _resolveRegistryEntry(path);
+		}
+	}
 }
 
 /**

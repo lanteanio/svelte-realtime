@@ -130,6 +130,7 @@ export async function _hmrReloadRegistry(server, liveDir, dir, rel, file) {
 			// failing every call into that module. The id is spelled the way the
 			// registry imports it, so Vite evaluates one module instance.
 			if (file && existsSync(file)) await _loadServerModule(server, file.split(sep).join(posix.sep));
+			if (typeof serverMod._rehydrateHmrStreams === 'function') await serverMod._rehydrateHmrStreams(snap);
 			if (rel !== null) console.log(`[svelte-realtime] Hot-reloaded: ${dir}/${rel}`);
 			return true;
 		} catch (e) {

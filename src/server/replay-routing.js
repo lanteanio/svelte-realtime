@@ -2,7 +2,7 @@
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { monotonicNow } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { REDACT_DROP, UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor } from './publish-helpers.js';
+import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor, _setReplayRedactorLookup } from './publish-helpers.js';
 import { workerData } from 'node:worker_threads';
 import { _getBus } from './bus.js';
 import { _declaredStreamTopic, registry } from './state.js';
@@ -33,6 +33,8 @@ const _replayUnbufferedTopics = new Set();
 let _hasAnyReplay = false;
 /** True when non-`@` publishes may match a replay pattern, dynamic wire topic, or dev unbuffered warning. */
 let _hasPlainSlow = false;
+/** True when any pending or resolved replay pattern carries a cold-worker piiRedact redactor. */
+let _hasReplayRedactorPattern = false;
 
 /**
  * @typedef {object} TopicPattern
@@ -244,7 +246,7 @@ function _reportUnresolved() {
  * @param {TopicPattern['redactor']} [redactor]
  */
 export function _registerReplayPattern(key, resolve, factory, redactor) {
-	_pendingReplayPatterns.set(key, factory === undefined ? resolve : () => {
+	const resolver = factory === undefined ? resolve : () => {
 		const patterns = /** @type {TopicPattern[]} */ (resolve(() => {
 			// A namespace declared for every publisher answers for its topics.
 			// The next subscriber outside of one reports the factory instead.
@@ -252,7 +254,12 @@ export function _registerReplayPattern(key, resolve, factory, redactor) {
 		}));
 		for (const pattern of patterns) if (!pattern.ownerVerified) pattern.redactor = redactor;
 		return patterns;
-	});
+	};
+	if (redactor !== undefined) {
+		/** @type {any} */ (resolver).__hasRedactor = true;
+		_hasReplayRedactorPattern = true;
+	}
+	_pendingReplayPatterns.set(key, resolver);
 	_hasPlainSlow = true;
 	_hasAnyReplay = true;
 }
@@ -405,16 +412,20 @@ function _replayPatternFor(logical) {
 	return inferred === null || _declaredStreamTopic.has(logical) || _producedByOtherFactory(logical, inferred) ? null : inferred;
 }
 
+/** @internal Fast-path check for whether any replay pattern carries a redactor. */
+export function _hasReplayRedactors() {
+	return _hasReplayRedactorPattern;
+}
+
 /**
- * Redactor attached to a replay pattern matching `topic`, for publish paths
- * that bypass replay routing (such as jittered delivery) before a local
- * subscriber has resolved the topic.
+ * Redactor attached to a replay pattern matching `topic`, for cold-worker
+ * publish paths where no eager regex redactor matched `topic`.
  *
  * @param {string} topic
  * @param {string} [logical]
  */
 export function _replayRedactorFor(topic, logical) {
-	if (!_hasAnyReplay) return undefined;
+	if (!_hasReplayRedactorPattern) return undefined;
 	let resolved = logical;
 	if (resolved === undefined) {
 		if (typeof topic !== 'string') return undefined;
@@ -424,6 +435,8 @@ export function _replayRedactorFor(topic, logical) {
 	if (_replayEligibleTopics.has(resolved) || (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic))) return undefined;
 	return _replayPatternFor(resolved)?.redactor;
 }
+
+_setReplayRedactorLookup(_replayRedactorFor, _hasReplayRedactors);
 
 /** @param {string} topic */
 function _logicalForWire(topic) {
@@ -443,7 +456,7 @@ function _logicalForWire(topic) {
  * @param {string} event
  * @param {any} data
  * @param {{seq?: number | bigint | false}} [options]
- * @returns {boolean | symbol}
+ * @returns {boolean}
  */
 export function _maybeReplayPublishPlain(platform, topic, event, data, options) {
 	if (!_hasPlainSlow) {
@@ -466,7 +479,7 @@ function _maybeReplayPlainSlow(platform, topic, event, data, options) {
 	}
 	const pattern = _replayPatternFor(topic);
 	if (pattern === null || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
-	return _dispatchReplay(platform, replay, topic, event, data, options, pattern.redactor);
+	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
 /**
@@ -480,7 +493,7 @@ function _maybeReplayPlainSlow(platform, topic, event, data, options) {
  * @param {string} event
  * @param {any} data
  * @param {{seq?: number | bigint | false}} [options]
- * @returns {boolean | symbol} true if routed through replay, REDACT_DROP if dropped, false if caller should fall back
+ * @returns {boolean} true if routed through replay, false if caller should fall back
  */
 export function _maybeReplayPublish(platform, topic, event, data, options) {
 	if (!_hasAnyReplay) return false;
@@ -515,7 +528,7 @@ function _maybeReplaySlow(platform, topic, event, data, options) {
  * @param {any} data
  * @param {string} logical - unprefixed logical topic
  * @param {{seq?: number | bigint | false}} [options]
- * @returns {boolean | symbol}
+ * @returns {boolean}
  */
 export function _maybeReplayPublishScoped(platform, topic, event, data, logical, options) {
 	if (!_hasAnyReplay) return false;
@@ -554,7 +567,7 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 	}
 	const pattern = registered ? undefined : _replayPatternFor(logical);
 	if (pattern === null || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
-	return _dispatchReplay(platform, replay, topic, event, data, options, pattern?.redactor);
+	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
 
 const _incompleteOutcomes = new Set(['storage-rejected', 'degraded', 'retention-failed', 'fanout-failed', 'indeterminate']);
@@ -665,19 +678,7 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 	return _observeReplayOutcome(result);
 }
 
-function _dispatchReplay(platform, replay, topic, event, data, options, redactor) {
-	// The publisher redacts topics it can recognize by pattern or by an earlier
-	// subscriber. For a factory pattern without an eager regex, this is the
-	// first place that knows the stream, and personal data must not rest in
-	// the buffer.
-	if (redactor !== undefined && !_resolveRedactor(topic)) {
-		try { data = redactor.redact(data); }
-		catch (err) {
-			if (!redactor.onError) throw err;
-			try { Promise.resolve(redactor.onError(err, null, topic)).catch(() => {}); } catch {}
-			return REDACT_DROP;
-		}
-	}
+function _dispatchReplay(platform, replay, topic, event, data, options) {
 	const result = _writeReplay(platform, replay, topic, event, data, options);
 	// The ordinary API acknowledges synchronous routing. Async failures have
 	// already been reported to the operational sink by the replay observer.
@@ -725,6 +726,18 @@ export function _resetReplayRouting() {
 	_implicitReplayTopics.clear();
 	_hasPlainSlow = false;
 	_hasAnyReplay = false;
+	_hasReplayRedactorPattern = false;
+}
+
+/** @internal Clear replay-pattern redactors without resetting replay routing. Tests only. */
+export function _clearReplayRedactors() {
+	for (const pattern of _resolvedReplayPatterns.values()) {
+		if (pattern.redactor !== undefined) pattern.redactor = undefined;
+	}
+	for (const [k, resolver] of _pendingReplayPatterns) {
+		if (/** @type {any} */ (resolver).__hasRedactor) _pendingReplayPatterns.delete(k);
+	}
+	_recomputeReplayFlags();
 }
 
 function _recomputeReplayFlags() {
@@ -736,6 +749,16 @@ function _recomputeReplayFlags() {
 	for (const topic of _replayUnbufferedTopics) {
 		if (topic.charCodeAt(0) !== 64) { hasPlainUnbuffered = true; break; }
 	}
+	let hasRedactor = false;
+	for (const pattern of _replayPatternList) {
+		if (pattern.redactor !== undefined) { hasRedactor = true; break; }
+	}
+	if (!hasRedactor) {
+		for (const resolver of _pendingReplayPatterns.values()) {
+			if (/** @type {any} */ (resolver).__hasRedactor) { hasRedactor = true; break; }
+		}
+	}
+	_hasReplayRedactorPattern = hasRedactor;
 	_hasPlainSlow = _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || hasPlainWire || hasPlainUnbuffered;
 	_hasAnyReplay = _replayEligibleTopics.size > 0 || _replayWireTopics.size > 0 || _replayPatternList.length > 0 || _pendingReplayPatterns.size > 0 || _replayUnbufferedTopics.size > 0;
 }

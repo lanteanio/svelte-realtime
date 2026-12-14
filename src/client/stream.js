@@ -3430,6 +3430,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (handedRef) _sendManagedRelease(handedRef);
 			}
 			if (now() - _startTime > Math.max(90000, timeout * 3)) {
+				_stopResume();
 				_setError(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 				return;
 			}
@@ -3508,8 +3509,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				let head = response.seq;
 				const counted = Number.isSafeInteger(response.epoch) && Number.isSafeInteger(head);
+				const prevReplayEpoch = _lastReplayEpoch;
 				/** @type {Set<number> | null} */
 				let earlyEpochs = null;
+				/** @type {typeof buffer | null} */
+				let holdForeign = null;
 				let events = response.data;
 				// The loader ran after the request and saw everything before it.
 				if (waiting && response.replay !== true) {
@@ -3523,11 +3527,29 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						retryFullSubscribe();
 						return;
 					}
+				}
+				if (counted) {
+					if (prevReplayEpoch !== undefined && prevReplayEpoch !== response.epoch) {
+						clearAsking();
+						otherEpochs = null;
+					}
+					_settleEpochs(response.epoch);
+				} else {
+					clearAsking();
+				}
+				if (counted && buffer.length) {
+					if ((response.merge || merge) === 'crud') {
+						const split = buffer.findIndex(frame => frame.epoch !== undefined && frame.epoch !== response.epoch && !otherEpochs?.has(frame.epoch));
+						if (split !== -1) {
+							holdForeign = buffer.slice(split);
+							buffer.length = split;
+						}
+					}
 					for (const { epoch } of buffer) {
 						if (epoch !== undefined && epoch !== response.epoch) (earlyEpochs ??= new Set()).add(epoch);
 					}
 					if (earlyEpochs && replayAnswer && !folded && Array.isArray(events)) events = _interleave(events, head, response.epoch);
-					head = _orderBuffer(head, response.epoch, replayAnswer);
+					if (buffer.length) head = _orderBuffer(head, response.epoch, replayAnswer);
 				}
 				// A loader snapshot or a flag seeded without a resume cursor can
 				// establish a lower baseline after a reset. Incremental replies
@@ -3553,8 +3575,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (!(applicationAnswer && response.replay === true)) resetApplication();
 					if (_applicationSeq !== undefined) appHigh = _lastSeq;
 				}
-				if (counted) _settleEpochs(response.epoch);
-				else clearAsking();
 				_channel = response.channel === true;
 				// A full reply after tentative live events replaces its version
 				// baseline too. Do not retain an older version when none is returned.
@@ -3705,7 +3725,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				resetBuffer();
 				if (initialLoaded) { resuming = false; resumeRetries = 0; }
-				if (earlyEpochs && initialLoaded) for (const epoch of earlyEpochs) _askEpoch(epoch);
+				if (holdForeign !== null && initialLoaded && subCount > 0) {
+					for (const frame of holdForeign) {
+						if (frame.epoch !== undefined && frame.epoch !== response.epoch) _askEpoch(frame.epoch);
+						bufferBeforeAnswer(frame);
+					}
+				}
+				if (earlyEpochs && initialLoaded && subCount > 0) for (const epoch of earlyEpochs) _askEpoch(epoch);
 				_finishSubscribe();
 			},
 			reject(err) {
