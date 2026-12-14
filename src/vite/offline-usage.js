@@ -194,12 +194,18 @@ function _getSvelteParse(file) {
 }
 
 const CSS_PROPERTY_RE = /^[a-zA-Z_-][a-zA-Z0-9_-]*$/;
+const JS_KEYWORD_SELECTORS = new Set([
+	'class', 'extends', 'new', 'return', 'function', 'typeof', 'void', 'delete',
+	'await', 'yield', 'throw', 'let', 'const', 'var', 'if', 'else', 'for',
+	'while', 'switch', 'case', 'try', 'catch', 'finally', 'import', 'export'
+]);
 
 /**
- * Check whether a top-level `<style>` body is strictly valid CSS (parsed by
- * `svelte/compiler`) with valid CSS property identifiers and no offline usage
- * inside CSS comments, declaration values, or at-rule preludes. Fails closed
- * (returns `false`) if CSS parsing fails or `svelte/compiler` is unavailable.
+ * Check whether a top-level `<style>` body is strictly valid flat/at-rule CSS
+ * (parsed by `svelte/compiler`) with non-empty rules, valid CSS property
+ * identifiers, no nested rules inside rules, no JS-keyword type selectors, and
+ * no offline usage inside comments, declaration values, attribute selectors, or
+ * at-rule preludes. Fails closed if parsing fails or `svelte/compiler` is absent.
  * @param {string} body
  * @param {string} [file]
  * @returns {boolean}
@@ -216,12 +222,25 @@ function _isSafeStyleBody(body, file) {
 	let ast;
 	try { ast = svelteParse(wrapped); } catch { return false; }
 	if (!ast?.css?.children) return false;
-	/** @type {any[]} */
-	const pending = [...ast.css.children];
+	/** @type {{ node: any, inRule: boolean }[]} */
+	const pending = ast.css.children.map((/** @type {any} */ node) => ({ node, inRule: false }));
 	while (pending.length) {
-		const node = pending.pop();
+		const { node, inRule } = /** @type {{ node: any, inRule: boolean }} */ (pending.pop());
 		if (!node || typeof node !== 'object') continue;
-		if (node.type === 'Declaration') {
+		let nextInRule = inRule;
+		if (node.type === 'Rule') {
+			if (inRule) return false;
+			const blockChildren = node.block?.children;
+			if (!Array.isArray(blockChildren) || blockChildren.length === 0) return false;
+			nextInRule = true;
+		} else if (node.type === 'TypeSelector') {
+			if (typeof node.name === 'string' && JS_KEYWORD_SELECTORS.has(node.name)) return false;
+		} else if (node.type === 'AttributeSelector') {
+			const raw = typeof node.start === 'number' && typeof node.end === 'number'
+				? wrapped.slice(node.start, node.end)
+				: String(node.value ?? '');
+			if (OFFLINE_USAGE.test(raw)) return false;
+		} else if (node.type === 'Declaration') {
 			if (typeof node.property !== 'string' || !CSS_PROPERTY_RE.test(node.property)) return false;
 			const value = typeof node.value === 'string'
 				? node.value
@@ -230,6 +249,7 @@ function _isSafeStyleBody(body, file) {
 					: '');
 			if (OFFLINE_USAGE.test(value)) return false;
 		} else if (node.type === 'Atrule') {
+			if (inRule) return false;
 			const prelude = typeof node.prelude === 'string'
 				? node.prelude
 				: (typeof node.prelude?.start === 'number' && typeof node.prelude?.end === 'number'
@@ -239,9 +259,9 @@ function _isSafeStyleBody(body, file) {
 		}
 		for (const value of Object.values(node)) {
 			if (Array.isArray(value)) {
-				for (const item of value) { if (item && typeof item === 'object') pending.push(item); }
+				for (const item of value) { if (item && typeof item === 'object') pending.push({ node: item, inRule: nextInRule }); }
 			} else if (value && typeof value === 'object' && typeof value.type === 'string') {
-				pending.push(value);
+				pending.push({ node: value, inRule: nextInRule });
 			}
 		}
 	}
@@ -332,6 +352,8 @@ function _skipBraceTemplate(source, start) {
 	return -1;
 }
 
+const BLOCK_AFTER_WORDS = new Set(['else', 'do']);
+
 /**
  * Skip a balanced JS `{...}` expression starting at `start` (`source[start] === '{'`).
  * Tracks forward token state so division `/` vs regex literals stay accurate
@@ -341,8 +363,6 @@ function _skipBraceTemplate(source, start) {
  * @param {number} start
  * @returns {number}
  */
-const BLOCK_AFTER_WORDS = new Set(['else', 'do']);
-
 function _skipSvelteBrace(source, start) {
 	let depth = 1;
 	let regexAllowed = true;
@@ -353,14 +373,15 @@ function _skipSvelteBrace(source, start) {
 	let expectExprBrace = true;
 	let atStmtStart = false;
 	let lastWasStmtLabelCandidate = false;
-	let inSwitchCase = false;
+	let switchCaseDepth = -1;
+	let ternaryDepth = 0;
 	/** @type {number[]} */
-	const exprKeywordParenStack = [];
+	const exprKeywordContainerStack = [];
 	/** @type {boolean[]} */
 	const parenIsHead = [];
-	/** @type {boolean[]} */
-	const braceIsExpr = [];
-	const inBlockContext = () => braceIsExpr.length > 0 && !braceIsExpr[braceIsExpr.length - 1] && parenIsHead.length === 0;
+	/** @type {('(' | '[' | '{' | 'block')[]} */
+	const containers = [];
+	const inBlockContext = () => containers[containers.length - 1] === 'block';
 	for (let i = start + 1; i < source.length; i++) {
 		const ch = source[i];
 		if (/\s/.test(ch)) {
@@ -450,16 +471,14 @@ function _skipSvelteBrace(source, start) {
 		}
 		if (ch === '{') {
 			depth++;
-			const topKeywordDepth = exprKeywordParenStack[exprKeywordParenStack.length - 1];
-			const keywordMatch = topKeywordDepth === parenIsHead.length;
+			const keywordMatch = exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length;
 			const isExpr = expectExprBrace || keywordMatch;
-			if (keywordMatch) exprKeywordParenStack.pop();
-			braceIsExpr.push(isExpr);
+			if (keywordMatch) exprKeywordContainerStack.pop();
+			containers.push(isExpr ? '{' : 'block');
 			regexAllowed = true;
 			expectExprBrace = false;
 			atStmtStart = !isExpr;
 			lastWasStmtLabelCandidate = false;
-			inSwitchCase = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -468,13 +487,14 @@ function _skipSvelteBrace(source, start) {
 		}
 		if (ch === '}') {
 			if (--depth === 0) return i;
-			const wasExpr = braceIsExpr.pop() ?? false;
+			const closed = containers.pop();
+			const wasExpr = closed === '{';
 			regexAllowed = !wasExpr;
 			expectExprBrace = false;
 			atStmtStart = !wasExpr;
 			lastWasStmtLabelCandidate = false;
-			inSwitchCase = false;
-			if (exprKeywordParenStack[exprKeywordParenStack.length - 1] === parenIsHead.length) exprKeywordParenStack.pop();
+			if (switchCaseDepth > containers.length) { switchCaseDepth = -1; ternaryDepth = 0; }
+			if (exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length) exprKeywordContainerStack.pop();
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -483,6 +503,7 @@ function _skipSvelteBrace(source, start) {
 		}
 		if (ch === '(') {
 			parenIsHead.push(!prevDot && !prevHash && STATEMENT_HEAD_WORDS.has(lastWord));
+			containers.push('(');
 			regexAllowed = true;
 			expectExprBrace = true;
 			atStmtStart = false;
@@ -495,6 +516,7 @@ function _skipSvelteBrace(source, start) {
 		}
 		if (ch === ')') {
 			const isHead = parenIsHead.pop() ?? false;
+			if (containers[containers.length - 1] === '(') containers.pop();
 			regexAllowed = isHead;
 			expectExprBrace = false;
 			atStmtStart = isHead;
@@ -505,7 +527,20 @@ function _skipSvelteBrace(source, start) {
 			sawNewline = false;
 			continue;
 		}
+		if (ch === '[') {
+			containers.push('[');
+			regexAllowed = true;
+			expectExprBrace = true;
+			atStmtStart = false;
+			lastWasStmtLabelCandidate = false;
+			lastWord = '';
+			prevDot = false;
+			prevHash = false;
+			sawNewline = false;
+			continue;
+		}
 		if (ch === ']') {
+			if (containers[containers.length - 1] === '[') containers.pop();
 			regexAllowed = false;
 			expectExprBrace = false;
 			atStmtStart = false;
@@ -547,7 +582,7 @@ function _skipSvelteBrace(source, start) {
 			i++;
 			regexAllowed = true;
 			expectExprBrace = false;
-			if (exprKeywordParenStack[exprKeywordParenStack.length - 1] === parenIsHead.length) exprKeywordParenStack.pop();
+			if (exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length) exprKeywordContainerStack.pop();
 			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
 			lastWord = '';
@@ -584,9 +619,12 @@ function _skipSvelteBrace(source, start) {
 				continue;
 			}
 			if (!prevDot && (word === 'function' || word === 'class') && expectExprBrace) {
-				exprKeywordParenStack.push(parenIsHead.length);
+				exprKeywordContainerStack.push(containers.length);
 			}
-			if (!prevDot && (word === 'case' || word === 'default')) inSwitchCase = true;
+			if (!prevDot && (word === 'case' || word === 'default')) {
+				switchCaseDepth = containers.length;
+				ternaryDepth = 0;
+			}
 			if (!prevDot && word === 'await' && lastWord === 'for') {
 				regexAllowed = true;
 				expectExprBrace = false;
@@ -598,20 +636,40 @@ function _skipSvelteBrace(source, start) {
 			}
 			lastWasStmtLabelCandidate = !prevDot && stmtStartHere;
 			regexAllowed = !prevDot && REGEX_AFTER_WORDS.has(word);
-			expectExprBrace = regexAllowed && !BLOCK_AFTER_WORDS.has(word);
+			expectExprBrace = (!prevDot && (word === 'as' || word === 'satisfies')) || (regexAllowed && !BLOCK_AFTER_WORDS.has(word));
 			atStmtStart = !prevDot && BLOCK_AFTER_WORDS.has(word);
 			lastWord = word;
 			prevDot = false;
 			sawNewline = false;
 			continue;
 		}
-		if (ch === ':') {
-			const stmtColon = lastWasStmtLabelCandidate || inSwitchCase;
+		if (ch === '?') {
+			if (source[i + 1] !== '.' && source[i + 1] !== '?' && switchCaseDepth === containers.length) ternaryDepth++;
 			regexAllowed = true;
-			expectExprBrace = !stmtColon;
-			atStmtStart = stmtColon;
+			expectExprBrace = true;
+			atStmtStart = false;
 			lastWasStmtLabelCandidate = false;
-			inSwitchCase = false;
+			lastWord = '';
+			prevDot = false;
+			prevHash = false;
+			sawNewline = false;
+			continue;
+		}
+		if (ch === ':') {
+			if (switchCaseDepth === containers.length && ternaryDepth > 0) {
+				ternaryDepth--;
+				regexAllowed = true;
+				expectExprBrace = true;
+				atStmtStart = false;
+			} else {
+				const isCaseColon = switchCaseDepth === containers.length && ternaryDepth === 0;
+				if (isCaseColon) switchCaseDepth = -1;
+				const stmtColon = lastWasStmtLabelCandidate || isCaseColon;
+				regexAllowed = true;
+				expectExprBrace = !stmtColon;
+				atStmtStart = stmtColon;
+			}
+			lastWasStmtLabelCandidate = false;
 			lastWord = '';
 			prevDot = false;
 			prevHash = false;
@@ -641,9 +699,9 @@ function _skipSvelteBrace(source, start) {
 			continue;
 		}
 		if (ch === ';') {
-			if (exprKeywordParenStack[exprKeywordParenStack.length - 1] === parenIsHead.length) exprKeywordParenStack.pop();
+			if (exprKeywordContainerStack[exprKeywordContainerStack.length - 1] === containers.length) exprKeywordContainerStack.pop();
 			atStmtStart = true;
-			inSwitchCase = false;
+			if (switchCaseDepth === containers.length) { switchCaseDepth = -1; ternaryDepth = 0; }
 		} else {
 			atStmtStart = false;
 		}
@@ -764,8 +822,9 @@ function _skipSvxFence(source, start) {
 	// Linearly consume interleaved blockquote (`>`) and list-item (`- `, `1. `) markers.
 	let pos = 0;
 	let quoteDepth = 0;
+	let afterLastQuote = 0;
 	let listContentCol = 0;
-	let inList = false;
+	let inListAfterLastQuote = false;
 	for (;;) {
 		let spaces = 0;
 		while (spaces < 3 && firstLine[pos + spaces] === ' ') spaces++;
@@ -775,6 +834,9 @@ function _skipSvxFence(source, start) {
 			if (firstLine[p] === ' ' || firstLine[p] === '\t') p++;
 			quoteDepth++;
 			pos = p;
+			afterLastQuote = p;
+			listContentCol = 0;
+			inListAfterLastQuote = false;
 			continue;
 		}
 		if (firstLine[p] === '-' || firstLine[p] === '+' || firstLine[p] === '*') {
@@ -788,8 +850,8 @@ function _skipSvxFence(source, start) {
 		if (firstLine[p] !== ' ' && firstLine[p] !== '\t') break;
 		while (firstLine[p] === ' ' || firstLine[p] === '\t') p++;
 		pos = p;
-		listContentCol = p;
-		inList = true;
+		listContentCol = p - afterLastQuote;
+		inListAfterLastQuote = true;
 	}
 	let indent = 0;
 	while (indent < 3 && firstLine[pos + indent] === ' ') indent++;
@@ -800,7 +862,7 @@ function _skipSvxFence(source, start) {
 	while (firstLine[pos + len] === ch) len++;
 	if (len < 3) return -1;
 	if (ch === '`' && firstLine.slice(pos + len).includes('`')) return -1;
-	const maxCloseIndent = inList ? listContentCol + 3 : 3;
+	const maxCloseIndent = inListAfterLastQuote ? listContentCol + 3 : 3;
 	let cursor = lineEnd + 1;
 	while (cursor < source.length) {
 		const nextEnd = source.indexOf('\n', cursor);
@@ -816,7 +878,8 @@ function _skipSvxFence(source, start) {
 				if (line[lpos] === ' ' || line[lpos] === '\t') lpos++;
 				lquotes++;
 			}
-			if (lquotes < quoteDepth) return -1;
+			// A blockquote fence implicitly closes when the blockquote ends.
+			if (lquotes < quoteDepth) return cursor;
 			body = line.slice(lpos);
 		}
 		let closePos = 0;
