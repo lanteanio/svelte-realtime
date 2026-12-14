@@ -268,6 +268,91 @@ describe('relay gap markers', () => {
 		} finally { off(); }
 	});
 
+	it.each([7, null])('keeps distinct late application rows after a loader at %s', async seq => {
+		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+		const off = store.subscribe(() => {});
+		try {
+			await tick(); await tick();
+			const ws = MockWebSocket.sockets[0];
+			answer(ws, subscribes(ws, 'items/list')[0], { ok: true, data: [], topic: 'items', seq, applicationSeq: true });
+			const send = (seq, event, id) => ws.receive({ topic: 'items', event, data: { id }, seq });
+			send(9, 'created', 4);
+			send(8, 'created', 3);
+			send(8, 'created', 5);
+			send(8, 'created', 3);
+			await tick();
+			expect(store.current.map(row => row.id)).toEqual([4, 3, 5]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+			vi.useFakeTimers();
+			// A row deleted under a higher number stays deleted.
+			send(13, 'deleted', 2);
+			send(12, 'created', 2);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(store.current.map(row => row.id)).toEqual([4, 3, 5]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+		} finally { off(); }
+	});
+
+	it('applies competing application updates as they arrive without loading again', async () => {
+		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+		const off = store.subscribe(() => {});
+		try {
+			await tick(); await tick();
+			const ws = MockWebSocket.sockets[0];
+			vi.useFakeTimers();
+			answer(ws, subscribes(ws, 'items/list')[0], { ok: true, data: [{ id: 1 }], topic: 'items', seq: null, applicationSeq: true });
+			const send = seq => ws.receive({ topic: 'items', event: 'updated', data: { id: 1, seq }, seq });
+			for (let seq = 10; seq < 400; seq += 2) { send(seq + 1); send(seq); }
+			await vi.advanceTimersByTimeAsync(500);
+			expect(store.current).toEqual([{ id: 1, seq: 398 }]);
+			// Arrives after more events than the stream remembers.
+			send(5);
+			expect(store.current).toEqual([{ id: 1, seq: 5 }]);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+		} finally { off(); }
+	});
+
+	it('keeps early application deletions across unchanged answers', async () => {
+		const store = client.__stream('items/list', { merge: 'crud', key: 'id' });
+		let off = store.subscribe(() => {});
+		try {
+			await tick(); await tick();
+			const ws = MockWebSocket.sockets[0];
+			answer(ws, subscribes(ws, 'items/list')[0], { ok: true, data: [], topic: 'items', seq: null, version: 'v1', applicationSeq: true });
+			off(); await tick();
+			off = store.subscribe(() => {});
+			await tick(); await tick();
+			const retry = subscribes(ws, 'items/list')[1];
+			expect(retry.version).toBe('v1');
+			answer(ws, retry, { attach: true, topic: 'items' });
+			const send = (seq, event) => ws.receive({ topic: 'items', event, data: { id: 1 }, seq });
+			send(8, 'created');
+			send(9, 'deleted');
+			answer(ws, retry, { ok: true, topic: 'items', data: [], unchanged: true, version: 'v1' });
+			send(8, 'created');
+			await tick(); await tick();
+			expect(store.current).toEqual([]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
+		} finally { off(); }
+	});
+
+	it('keeps unseen late application entries and suppresses duplicates on a sparse stream', async () => {
+		const store = client.__stream('items/list', { merge: 'latest', max: 20 });
+		const off = store.subscribe(() => {});
+		try {
+			await tick(); await tick();
+			const ws = MockWebSocket.sockets[0];
+			vi.useFakeTimers();
+			answer(ws, subscribes(ws, 'items/list')[0], { ok: true, data: [1], topic: 'items', seq: 1, applicationSeq: true });
+			const send = seq => ws.receive({ topic: 'items', event: 'push', data: seq, seq });
+			for (const seq of [9, 8, 9, 8]) send(seq);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(store.current).toEqual([1, 9, 8]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+		} finally { off(); }
+	});
+
 	it('gives every hole of a busy stream its own wait', async () => {
 		const { ws, off, value } = await loadedStream(17);
 		try {

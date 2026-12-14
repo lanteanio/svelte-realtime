@@ -1,7 +1,8 @@
 // @ts-check
 import { emitOperationalEvent } from '../shared/diagnostic.js';
+import { monotonicNow } from '../shared/runtime.js';
 import { _IS_DEV } from './env.js';
-import { _noteTopicPublish, _resolveRedactor } from './publish-helpers.js';
+import { UNSEQUENCED, _noteTopicPublish, _platformPublish, _resolveRedactor } from './publish-helpers.js';
 import { _declaredStreamTopic } from './state.js';
 import { _stripAnyTenantTopic, _SHARED_TOPIC_NS, _TENANT_TOPIC_NS } from './tenant.js';
 import { createTopicReservations, topicFamily } from './topic-reservations.js';
@@ -500,11 +501,63 @@ function _unconfirmedReplay() {
 	throw new Error('Replay publication was not confirmed');
 }
 
+// A sequence refusal guarantees the buffer neither stored nor sent the event,
+// so it can still go out live. Unknown failures never get a second delivery.
+const REFUSALS = new Set(['REPLAY_SEQ_MODE', 'REPLAY_SEQ_NOT_INCREASING']);
+const REFUSAL_STREAK_MS = 60_000;
+/** @type {WeakMap<object, Map<string, number>>} */
+let refusals = new WeakMap();
+
+/**
+ * Concurrent writers alternate between refused and stored numbers, so a
+ * streak ends only once a buffer refused nothing for a while.
+ * @param {object} replay @param {string} code
+ */
+function _reportRefusal(replay, code) {
+	let last = refusals.get(replay);
+	if (last === undefined) refusals.set(replay, last = new Map());
+	const at = monotonicNow();
+	const before = last.get(code);
+	last.set(code, at);
+	if (before !== undefined && at - before < REFUSAL_STREAK_MS) return;
+	emitOperationalEvent({
+		source: 'svelte-realtime', component: 'server.replay', event: 'replay.publish.incomplete',
+		severity: 'warn', dataClass: 'operational',
+		message: 'The buffer refused the number of an event. It was delivered live and not stored.',
+		attributes: { outcome: 'storage-rejected', reason: code }
+	});
+}
+
+function _deliverRefused(error, platform, replay, topic, event, data, seq) {
+	if (!REFUSALS.has(error?.code)) return _unconfirmedReplay();
+	_reportRefusal(replay, error.code);
+	const send = epoch => {
+		const options = seq === undefined ? UNSEQUENCED : Number.isSafeInteger(epoch) && epoch > 0 ? { seq, epoch } : { seq };
+		return { outcome: 'storage-rejected', persisted: false, broadcasted: _platformPublish(platform, topic, event, data, options) };
+	};
+	if (seq === undefined) return send();
+	let epoch;
+	try {
+		epoch = replay.cachedEpoch?.(topic) || replay.currentEpoch?.(topic);
+	} catch { return send(); }
+	return epoch && typeof epoch.then === 'function' ? Promise.resolve(epoch).then(send, () => send()) : send(epoch);
+}
+
+/**
+ * The application's own number, if the options carry one the buffer can store.
+ * The adapter's other spellings (`true`, `false`, `null`) leave the numbering
+ * to the buffer.
+ * @param {any} seq
+ */
+function _callerSeq(seq) {
+	if (typeof seq === 'bigint' ? seq >= 1n && seq <= Number.MAX_SAFE_INTEGER : Number.isSafeInteger(seq) && seq >= 1) return seq;
+}
+
 function _writeReplay(platform, replay, topic, event, data, options) {
 	// The extension broadcasts through platform.publish internally, so this
 	// is the only place the framework can observe the event for the dev watchdog.
 	_noteTopicPublish(topic);
-	const seq = options?.seq;
+	const seq = options === undefined ? undefined : _callerSeq(options?.seq);
 	let result;
 	try {
 		// Replay accepts only its own sequence option. Compression, relay and
@@ -512,18 +565,15 @@ function _writeReplay(platform, replay, topic, event, data, options) {
 		// Some adapters expose the receipt separately from boolean publish.
 		// Choose once before delivery. A second attempt could duplicate it.
 		const deliver = typeof replay.publishOutcome === 'function' ? replay.publishOutcome : replay.publish;
-		result = seq === undefined || seq === false
+		result = seq === undefined
 			? deliver.call(replay, platform, topic, event, data)
 			: deliver.call(replay, platform, topic, event, data, { seq });
 		if (result && typeof result.then === 'function') {
-			return Promise.resolve(result).then(_observeReplayOutcome, _unconfirmedReplay);
+			return Promise.resolve(result).then(_observeReplayOutcome, err => _deliverRefused(err, platform, replay, topic, event, data, seq));
 		}
 	} catch (err) {
-		// Preserve application sequence refusals. Neither a rejected sequence
-		// nor an ambiguous publish may escape as an unsequenced live event.
-		if (err?.code === 'REPLAY_SEQ_MODE' || err?.code === 'REPLAY_SEQ_NOT_INCREASING') throw err;
-		if (seq !== undefined && seq !== false && (err instanceof TypeError || err instanceof RangeError)) throw err;
-		return _unconfirmedReplay();
+		if (seq !== undefined && !REFUSALS.has(err?.code) && (err instanceof TypeError || err instanceof RangeError)) throw err;
+		return _deliverRefused(err, platform, replay, topic, event, data, seq);
 	}
 	return _observeReplayOutcome(result);
 }
@@ -558,6 +608,7 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
  */
 export function _resetReplayRouting() {
 	_replayEligibleTopics.clear();
+	refusals = new WeakMap();
 	_replayWireTopics.clear();
 	_replayReservations.clear();
 	_replayUnbufferedTopics.clear();

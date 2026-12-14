@@ -377,8 +377,8 @@ it('keeps sparse application cursors across a covered resume, trim, restart, emp
 	try {
 		await synced();
 		await offline();
-		write(75);
-		write(91);
+		write(41);
+		write(42);
 		resumeOnline();
 		await synced();
 		expect(fromSeq).not.toHaveBeenCalled();
@@ -386,13 +386,13 @@ it('keeps sparse application cursors across a covered resume, trim, restart, emp
 		for (const id of [100, 120, 157]) write(id);
 		resumeOnline();
 		await synced();
-		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([91]);
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([42]);
 		await offline();
 		server.platform.replay = createReplay({ size: 2 });
 		write(202);
 		resumeOnline();
 		await synced();
-		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([91, 157]);
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([42, 157]);
 		await offline();
 		server.platform.replay.read = async () => { throw new Error('offline'); };
 		resumeOnline();
@@ -402,7 +402,7 @@ it('keeps sparse application cursors across a covered resume, trim, restart, emp
 		write(260);
 		resumeOnline();
 		await synced();
-		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([91, 157, 202, 202]);
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([42, 157, 202, 202]);
 		expect(loader).toHaveBeenCalledTimes(1);
 	} finally { off(); }
 });
@@ -455,7 +455,7 @@ it('does not send a live buffer counter to an unrelated application log', async 
 	} finally { off(); }
 });
 
-it('keeps refused application sequences out of live delivery and forwards explicit batch options', () => {
+it('delivers refused application sequences in the buffer generation and forwards explicit batch options', () => {
 	const topic = 'refused-events';
 	__register('refused/items', live.public(live.stream(topic, () => [], {
 		replay: true, delta: { fromSeq: () => [] }
@@ -465,10 +465,12 @@ it('keeps refused application sequences out of live delivery and forwards explic
 	const platform = { publish: delivered, replay, publishBatched: vi.fn() };
 	const { publish, publishBatched } = _getCtxHelpers(platform);
 	publish(topic, 'created', { id: 8 }, { seq: 10 });
-	expect(() => publish(topic, 'created', { id: 9 }, { seq: 5 })).toThrow(/not above/);
-	expect(() => publish(topic, 'created', { id: 9 })).toThrow(/without a seq/);
-	expect(() => publish(topic, 'created', { id: 9 }, { seq: -1 })).toThrow(/positive/);
+	publish(topic, 'created', { id: 9 }, { seq: 5 });
+	expect(delivered.mock.calls[1][3]).toEqual({ seq: 5, epoch: replay.currentEpoch(topic) });
+	// An event without a usable number has no place in this buffer, but the
+	// open pages still get it.
+	for (const seq of [undefined, true, null, -1, 1.5]) publish(topic, 'created', { id: 9 }, { seq });
 	publishBatched([{ topic, event: 'created', data: { id: 10 }, options: { seq: 50 } }]);
-	expect(delivered.mock.calls.map(args => args[3].seq)).toEqual([10, 50]);
+	expect(delivered.mock.calls.map(args => args[3].seq)).toEqual([10, 5, false, false, false, false, false, 50]);
 	expect(replay.seq(topic)).toBe(50);
 });

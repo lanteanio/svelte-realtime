@@ -14,6 +14,7 @@ import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { setOperationalEventSink } from '../src/shared/diagnostic.js';
+import { monotonicNow, setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 
 let n = 0;
 let saved;
@@ -122,15 +123,43 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		expect(platform.published).toHaveLength(0);
 	});
 
-	it('preserves application sequence refusals without unsequenced fallback', () => {
+	it.each(['REPLAY_SEQ_MODE', 'REPLAY_SEQ_NOT_INCREASING'])('reports %s once per refusal streak and preserves the generation', async code => {
+		const topic = 'rscope-async-' + ++n;
+		__register(topic, live.stream(topic, async () => [], { replay: true, delta: { fromSeq: () => [] } }));
+		const { platform } = replayPlatform();
+		state.cronPlatform = platform;
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
+		try {
+			platform.replay.currentEpoch = async () => 37;
+			platform.replay.publish = async (_platform, _topic, _event, _data, { seq }) => {
+				if (seq === 3) return { outcome: 'committed', persisted: true, broadcasted: false };
+				throw Object.assign(new RangeError('private detail'), { code });
+			};
+			for (const seq of [1, 2, 3, 4]) publish(topic, 'created', { id: seq }, { seq });
+			await vi.waitFor(() => expect(platform.published).toHaveLength(3));
+			expect(platform.published.map(entry => entry.options)).toEqual([1, 2, 4].map(seq => ({ seq, epoch: 37 })));
+			// Stored numbers in between do not end the streak, a quiet minute does.
+			expect(records.map(record => record.attributes.reason)).toEqual([code]);
+			const at = monotonicNow();
+			setRuntimeEnv({ clock: { monotonic: () => at + 61_000 } });
+			publish(topic, 'created', { id: 5 }, { seq: 5 });
+			await vi.waitFor(() => expect(records).toHaveLength(2));
+			expect(records[1].attributes.reason).toBe(code);
+			expect(JSON.stringify(records)).not.toContain('private detail');
+		} finally { restore(); resetRuntimeEnv(); }
+	});
+
+	it('delivers a lower numbered event once with the store epoch', () => {
 		const topic = 'rscope-sequence-' + ++n;
 		__register(topic, live.stream(topic, async () => [], { replay: true }));
 		const platform = mockPlatform();
 		state.cronPlatform = platform;
 		platform.replay = createReplay();
 		publish(topic, 'created', { id: 1 }, { seq: 40 });
-		expect(() => publish(topic, 'created', { id: 2 }, { seq: 39 })).toThrow(expect.objectContaining({ code: 'REPLAY_SEQ_NOT_INCREASING' }));
-		expect(platform.published).toHaveLength(1);
+		publish(topic, 'created', { id: 2 }, { seq: 39 });
+		expect(platform.published).toHaveLength(2);
+		expect(platform.published[1].options).toMatchObject({ seq: 39, epoch: platform.replay.currentEpoch(topic) });
 		expect(platform.published[0].options.seq).toBe(40);
 	});
 

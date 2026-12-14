@@ -4409,12 +4409,11 @@ describe('__stream() seq tracking', () => {
 		unsub();
 	});
 
-	it('the resume cursor is monotonic: an out-of-order live event cannot regress it', async () => {
+	it.each([undefined, true])('keeps inverted live events with an application marker of %s', async applicationSeq => {
 		// A multi-node cluster can deliver two concurrently-published events with
 		// inverted seqs (seq is minted atomically, fan-out order is PUBLISH
 		// arrival). The events apply in arrival order (key-based merge absorbs
-		// that), but the retained gap-fill cursor must keep the HIGHEST seen seq
-		// or the next reconnect re-delivers the whole inverted gap.
+		// that). An application-numbered jump still needs a fresh snapshot.
 		const store = __stream('seqmono/data', { merge: 'crud', key: 'id' });
 		const values = [];
 		const unsub = store.subscribe((v) => values.push(v));
@@ -4425,6 +4424,7 @@ describe('__stream() seq tracking', () => {
 			ok: true,
 			data: [{ id: 1 }],
 			topic: 'seqmono-topic',
+			applicationSeq,
 			merge: 'crud',
 			key: 'id',
 			seq: 10
@@ -4441,10 +4441,10 @@ describe('__stream() seq tracking', () => {
 		simulateStatus('open');
 		await new Promise((r) => setTimeout(r, 250));
 
-		// The reconnect gap-fill resumes from 13, not the regressed 12.
+		// Only a legacy unmarked stream resumes from the high-water mark.
 		expect(sendQueuedFn.mock.calls.length).toBeGreaterThanOrEqual(2);
 		const sent2 = sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0];
-		expect(sent2.seq).toBe(13);
+		expect(sent2.seq).toBe(applicationSeq ? undefined : 13);
 
 		unsub();
 	});
@@ -4712,7 +4712,7 @@ describe('__stream() reconnect cursor time-check', () => {
 
 		await flush();
 		const sent1 = sendQueuedFn.mock.calls[0][0];
-		simulateRpcResponse(sent1.id, { ok: true, data: [{ n: 1 }], topic: 'bridged-topic', merge: 'latest', max: 10, seq: 10 });
+		simulateRpcResponse(sent1.id, { ok: true, data: [{ n: 1 }], topic: 'bridged-topic', merge: 'latest', max: 10, applicationSeq: true, seq: 10 });
 
 		simulateStatus('disconnected');
 		simulateStatus('open');
@@ -4722,7 +4722,7 @@ describe('__stream() reconnect cursor time-check', () => {
 
 		simulateRpcResponse(sent2.id, { attach: true, topic: 'bridged-topic' });
 		simulateTopicMessage('bridged-topic', { event: 'push', data: { n: 3 }, seq: 12 });
-		simulateRpcResponse(sent2.id, { ok: true, data: [{ seq: 12, event: 'push', data: { n: 2 } }], topic: 'bridged-topic', merge: 'latest', max: 10, seq: 12, replay: true, fromSeq: true });
+		simulateRpcResponse(sent2.id, { ok: true, data: [{ seq: 12, event: 'push', data: { n: 2 } }], topic: 'bridged-topic', merge: 'latest', max: 10, seq: 12, replay: true, fromSeq: true, applicationSeq: true });
 		await flush();
 		expect(sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0].id).toBe(sent2.id);
 		expect(values[values.length - 1]).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);

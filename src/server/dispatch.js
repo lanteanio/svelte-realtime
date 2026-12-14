@@ -1243,7 +1243,9 @@ function _continuesReplay(read, seq, epoch) {
 function _continuesApplicationLog(read, since) {
 	if (read?.complete !== true || !Array.isArray(read.events)) return false;
 	for (const entry of read.events) {
-		if (!Number.isSafeInteger(entry?.seq) || entry.seq <= since) return false;
+		// An increasing but sparse answer cannot distinguish a legitimate
+		// gap from a late writer refused below the head. Ask the log.
+		if (!Number.isSafeInteger(entry?.seq) || entry.seq !== since + 1) return false;
 		since = entry.seq;
 	}
 	return read.seq === since;
@@ -1681,7 +1683,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					const read = await replay.read(topic, clientSeq);
 					_assertRegistrationRevision(registrationRevision);
 					if (_continuesApplicationLog(read, clientSeq)) {
-						return replayReply(read.events, { seq: read.seq, applicationSeq: true, wireEpoch: read.epoch }, true);
+						return replayReply(read.events, { seq: read.seq, applicationSeq: true }, true);
 					}
 				} else {
 					const { seq } = await replay.read(topic, Number.MAX_SAFE_INTEGER);
@@ -1689,7 +1691,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 					if (Number.isSafeInteger(seq) && seq > 0) {
 						const proof = await replay.read(topic, seq);
 						_assertRegistrationRevision(registrationRevision);
-						if (_continuesApplicationLog(proof, seq)) head = { seq, wireEpoch: proof.epoch };
+						if (_continuesApplicationLog(proof, seq)) head = { seq };
 					}
 				}
 			} catch {}
@@ -1836,9 +1838,8 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	if (typeof clientSeq === 'number') response.replay = false;
 	if (hasLog) {
 		response.applicationSeq = !replay || !!head;
-		if (head) response.wireEpoch = head.wireEpoch;
+		if (!head) response.seq = null;
 	}
-	if (hasLog && !head) response.seq = null;
 	if (deltaOpts && deltaOpts.version) {
 		try { response.version = await deltaOpts.version(ctx, ...streamArgs); } catch {}
 	}

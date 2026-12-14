@@ -64,15 +64,18 @@ it.skipIf(!url).each(['sortedset', 'stream'])('resumes application sequences acr
 		expect(first).toMatchObject({ data: [{ id: 10 }], applicationSeq: true, seq: 10 });
 		expect(first.epoch).toBeUndefined();
 
-		// Sparse application numbers are valid. The other server can serve
-		// the entire gap from Redis even after the cursor itself was trimmed.
-		await publish(b, 30);
-		await publish(a, 45);
-		expectEvents(await resume(b, first.seq), [30, 45], false);
+		// A contiguous answer is complete even after the cursor itself was trimmed.
+		await publish(b, 11);
+		await publish(a, 12);
+		expectEvents(await resume(b, first.seq), [11, 12], false);
 		expect(fromSeq).not.toHaveBeenCalled();
+		await publish(a, 14);
+		await publish(b, 13);
+		log.sort((left, right) => left.seq - right.seq);
+		expectEvents(await resume(a, 12), [13, 14], true);
 
 		await publish(b, 70);
-		expectEvents(await resume(a, first.seq), [30, 45, 70], true);
+		expectEvents(await resume(a, first.seq), [11, 12, 13, 14, 70], true);
 		await a.replay.clearTopic(topic);
 		await publish(a, 110);
 		expectEvents(await resume(b, 70), [110], true);
@@ -91,7 +94,7 @@ it.skipIf(!url).each(['sortedset', 'stream'])('resumes application sequences acr
 		const fresh = await resume(b, 160);
 		expect(fresh).toMatchObject({ data: log.map(event => event.data), applicationSeq: false, seq: null });
 		expect(fresh.replay).not.toBe(true);
-		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([10, 70, 110, 160, 160]);
+		expect(fromSeq.mock.calls.map(([seq]) => seq)).toEqual([12, 10, 70, 110, 160, 160]);
 		expect(loader).toHaveBeenCalledTimes(2);
 	} finally {
 		_prepareHmr();

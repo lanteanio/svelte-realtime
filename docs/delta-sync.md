@@ -4,6 +4,8 @@
 
 Two publishing replicas can deliver adjacent events in reverse order. For streams with a checked replay cursor, the client briefly holds events ahead of a missing sequence. When the earlier event arrives, the client applies the events in order and ignores duplicates at or below the confirmed cursor. If the hole persists, clients stagger their requests to resume from the last contiguous sequence. The server falls back to the loader if replay cannot fill the gap.
 
+Application logs can use sparse numbers. A late live entry is still delivered. The client compares the sequence, event and payload to recognize a duplicate, and keeps a row deleted if a higher-numbered deletion already removed it. A jump leaves the next resume without a trusted cursor.
+
 ## External change-source gaps
 
 An external change bridge that loses delivery while reconnecting or changing leaders must signal each affected concrete stream topic after delivery is re-established. Use the trusted server helper with the bridge's platform:
@@ -75,11 +77,11 @@ export const auditFeed = live.stream(
 // Single worker: publish each new row with its durable sequence. ctx.publish(`audit:${orgId}`, 'created', row, { seq: row.seq });
 ```
 
-For a stream with both `replay` and `delta.fromSeq`, publish each event with its durable sequence, for example `ctx.publish(topic, 'created', row, { seq: row.seq })`. Choose positive safe integers in strictly increasing order per topic. They can be sparse. A complete buffer read serves the gap first.
+For a stream with both `replay` and `delta.fromSeq`, publish each event with its durable sequence, for example `ctx.publish(topic, 'created', row, { seq: row.seq })`. Choose positive safe integers in strictly increasing order per topic. They can be sparse. The buffer answers a resume only if every number after the cursor through its head is present. A gap can also mean a writer reached the buffer late, so even a legitimate jump uses the application log.
 
 When retention, a restart or an unavailable buffer prevents that read, Realtime calls the log with the same application cursor. Return every missed event oldest first as `{ event, data, seq }`. An empty array confirms the cursor. A replacement loader snapshot clears it unless the server established a caller-numbered head before loading. A counter from a different numbering system cannot seed a log read.
 
-Publish in durable commit order and keep the snapshot consistent with that sequence. Use a single ordered writer for shared replay storage. A sparse buffer can detect trimming, but cannot detect an event that never reached storage. Confirm storage before advancing the writer and retry or rebuild an incomplete buffer before resuming from it. During a switch from automatic numbering, start a new topic or retire the previous replay buffer after preserving the durable log. Changing the numbering on a live buffer is refused.
+Assign one number to each durable event in commit order and use that number when publishing it. Writers can publish concurrently. If a buffer refuses a late number or still holds a previous generation of automatic counters, Realtime broadcasts the event with its assigned number and reports the refusal once per streak. Keep the loader consistent with the durable log.
 
 Without a buffer, `delta.fromSeq` can read directly from the log. On a multi-worker adapter, an ordered source distributes the event to every worker and each local adapter publish takes `{ seq: row.seq, relay: false }`. See the [adapter's publish options](https://github.com/lanteanio/svelte-adapter-uws#platformpublishtopic-event-data-options). With automatic replay numbering, a gap requires a fresh snapshot. A shared `live.flag` can recover directly from its latest buffered value.
 

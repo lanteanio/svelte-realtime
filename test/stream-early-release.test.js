@@ -1661,13 +1661,13 @@ describe('attach-window replay inclusion', () => {
   const event = seq => ({ event: 'push', data: { id: seq }, seq });
   const gate = deferred();
   let resume = false, started = false;
-  const fromSeq = vi.fn(() => [event(45), event(80)]);
+  const fromSeq = vi.fn(() => [event(11), event(12)]);
   env.platform.replay = {
    async read(_topic, since) {
     if (!resume) return { seq: 10, epoch: 81, complete: since === 10, events: [] };
     started = true;
     await gate.promise;
-    return { seq: 80, epoch: 91, complete: covered, events: [event(45), event(80)] };
+    return { seq: 12, epoch: 91, complete: covered, events: [event(11), event(12)] };
    }
   };
   env.register('inclusion', { feed: live.stream(topic, () => [], { merge: 'latest', replay: true, delta: { fromSeq } }) });
@@ -1681,14 +1681,14 @@ describe('attach-window replay inclusion', () => {
   expect(subscribeFrames().at(-1)).toMatchObject({ seq: 10, applicationSeq: true });
   await deliverToServer(1, 'attach'); await deliverToClient();
   await until(() => started);
-  emit(topic, event(45));
+  emit(topic, event(11));
   gate.resolve();
   await until(() => net.toClient.some(frame => frame.data?.replay === true));
   await deliverToClient();
-  emit(topic, event(80));
+  emit(topic, event(12));
   emit(topic, event(150));
   await settle();
-  expect(get(stream)).toEqual([{ id: 45 }, { id: 80 }, { id: 150 }]);
+  expect(get(stream)).toEqual([{ id: 11 }, { id: 12 }, { id: 150 }]);
   expect(fromSeq).toHaveBeenCalledTimes(covered ? 0 : 1);
   off(); await ticks(); await deliverToServer();
  });
