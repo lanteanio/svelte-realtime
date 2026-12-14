@@ -151,17 +151,18 @@ export function _offlineBrowserInputs(config, root, plugins) {
 		if (/\.html?$/i.test(path)) htmlEntries.push(path);
 		else if (!_scannedSourcePath(relative(source, path)) || !existsSync(path)) outside.push(entry);
 	}
-	if (!outside.length || !kit2 || typeof kit?.outDir !== 'string') return { outsideSource: outside.length > 0, htmlEntries, watch };
+	if (!outside.length || !setup || typeof kit?.outDir !== 'string') return { outsideSource: outside.length > 0, htmlEntries, watch };
 	let runtime;
 	try { runtime = resolve(dirname(createRequire(resolve(root, 'package.json')).resolve('@sveltejs/kit/package.json')), 'src/runtime/client'); }
 	catch { return { outsideSource: true, htmlEntries, watch }; }
-	const generated = resolve(root, kit.outDir, 'generated/client-optimized');
+	const generated = resolve(root, kit.outDir, options.kit ? 'generated/client-optimized' : 'generated/build/client-optimized');
+	const runtimeEntries = options.kit ? ['entry.js', 'bundle.js'] : ['entry.js', 'bundle.js', 'payload.js'];
 	const outsideSource = outside.some((entry) => {
 		if (typeof entry !== 'string') return true;
 		const path = resolve(root, entry);
 		let actual = path;
 		try { actual = realpathSync(path); } catch { /* Kit has yet to generate some entries */ }
-		if (_inside(runtime, actual) && ['entry.js', 'bundle.js'].includes(relative(runtime, actual))) return false;
+		if (_inside(runtime, actual) && runtimeEntries.includes(relative(runtime, actual))) return false;
 		if (!_inside(generated, path)) return true;
 		return !/^(?:app\.js|nodes\/\d+\.js)$/.test(relative(generated, path).split(sep).join('/'));
 	});

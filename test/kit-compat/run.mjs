@@ -298,6 +298,27 @@ async function restartServer(after) {
 	}
 }
 
+async function buildBrowser(offline = '') {
+	const build = start([vite, 'build'], { KIT_COMPAT_OFFLINE: offline });
+	const deadline = setTimeout(() => build.kill(), 120000);
+	let code;
+	try { [code] = await once(build, 'exit'); } finally { clearTimeout(deadline); }
+	assert.equal(code, 0, output);
+	const directory = path.join(fixture, '.svelte-kit', 'output', 'client');
+	const chunks = (await readdir(directory, { recursive: true })).filter(file => /\.(?:mjs|js)$/.test(file));
+	assert.ok(chunks.length > 0, 'No browser JavaScript found in the Kit build');
+	let bytes = 0;
+	let brotli = 0;
+	const offlineChunks = [];
+	for (const file of chunks) {
+		const chunk = await readFile(path.join(directory, file));
+		if (/\.beforeReplay\b|\bfunction _drainOfflineQueue\s*\(/.test(chunk.toString('utf8'))) offlineChunks.push(file);
+		bytes += chunk.length;
+		brotli += brotliCompressSync(chunk).length;
+	}
+	return { chunks: chunks.length, bytes, brotli, offlineChunks };
+}
+
 async function runFixture() {
 	const port = await availablePort();
 	origin = 'http://127.0.0.1:' + port;
@@ -306,31 +327,29 @@ async function runFixture() {
 			const buildDirectory = path.resolve(fixture, 'build');
 			assert.equal(path.relative(fixture, buildDirectory), 'build');
 			await rm(buildDirectory, { recursive: true, force: true });
-			const build = start([vite, 'build']);
-			const deadline = setTimeout(() => build.kill(), 120000);
-			let code;
-			try { [code] = await once(build, 'exit'); } finally { clearTimeout(deadline); }
-			assert.equal(code, 0, output);
+			// Exercise configure() in all three modes. If the fixture ever stops
+			// reaching replay code, the positive control must catch that too.
+			let enabled;
+			let disabled;
+			if (kit === '3' && adapterMode === 'default' && driveCase === 'as-invoked' && !args.includes('--fixture')) {
+				enabled = await buildBrowser('true');
+				disabled = await buildBrowser('false');
+				assert.ok(enabled.offlineChunks.length, 'Explicit offline support did not ship in the Kit 3 browser');
+				assert.deepEqual(disabled.offlineChunks, [], 'Replay shipped despite offline: false');
+				assert.ok(enabled.brotli > disabled.brotli, 'Explicit offline: false did not shrink the Kit 3 browser bundle');
+			}
+			report.browserBundle = await buildBrowser();
+			if (disabled) {
+				assert.equal(report.browserBundle.bytes, disabled.bytes, 'Automatic Kit 3 browser bundle size differed from offline: false');
+				assert.equal(report.browserBundle.brotli, disabled.brotli, 'Automatic Kit 3 browser brotli size differed from offline: false');
+			}
 			await readFile(path.join(fixture, 'build', 'index.js'));
 		});
 		await check('production browser bundle and offline replay', async () => {
-			const directory = path.join(fixture, '.svelte-kit', 'output', 'client');
-			const chunks = (await readdir(directory, { recursive: true })).filter(file => /\.(?:mjs|js)$/.test(file));
-			assert.ok(chunks.length > 0, 'No browser JavaScript found in the Kit build');
-			let bytes = 0;
-			let brotli = 0;
-			const offlineChunks = [];
-			for (const file of chunks) {
-				const chunk = await readFile(path.join(directory, file));
-				if (/\.beforeReplay\b|\bfunction _drainOfflineQueue\s*\(/.test(chunk.toString('utf8'))) offlineChunks.push(file);
-				bytes += chunk.length;
-				brotli += brotliCompressSync(chunk).length;
-			}
 			// The locked fixtures use Kit versions that expose their source
 			// options. Custom peer-matrix fixtures can use older Kit versions
 			// where retaining the queue is the conservative decision.
-			if (!args.includes('--fixture')) assert.deepEqual(offlineChunks, [], 'Unused offline replay shipped in the browser');
-			report.browserBundle = { chunks: chunks.length, bytes, brotli, offlineChunks };
+			if (!args.includes('--fixture')) assert.deepEqual(report.browserBundle.offlineChunks, [], 'Unused offline replay shipped in the browser');
 		});
 		launch = [['build/index.js'], { HOST: '127.0.0.1', PORT: String(port), ORIGIN: origin }];
 	} else {

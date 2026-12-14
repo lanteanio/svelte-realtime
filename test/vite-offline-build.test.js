@@ -59,6 +59,7 @@ const OFFLINE_SETUP = 'export const options = { offline: { queue: true } };';
 
 describe('offline configuration in source', () => {
 	it.each([
+		['a style tag in a script comment', 'src/routes/+page.svelte', "<script>// <style> below\nconfigure({ offline: { queue: true } });</script><style>p { color: red; }</style>"],
 		['an offline key', 'src/routes/+layout.svelte', "<script>configure({ url: '/ws', offline: { queue: true } });</script>"],
 		['a shorthand property', 'src/lib/rt.js', 'const offline = { queue: true };\nconfigure({ url, offline });'],
 		['a shorthand property first', 'src/lib/rt.js', 'configure({\n\toffline,\n\turl\n});'],
@@ -113,6 +114,10 @@ describe('offline configuration in source', () => {
 		const imported = "import { configure as setup } from 'svelte-realtime/client';";
 		expect(_sourceUsesOffline('src/+page.svelte', '<script>' + imported + '</script><button onclick={() => setup(options)}>Start</button>')).toBe(true);
 		expect(_sourceUsesOffline('src/+page.svelte', '<script module>' + imported + '</script><script>setup(options);</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>// <style>\nconfigure({ offline: true });</script><style>.x{}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>const a = "<style>"; configure({ offline: true }); const b = "</style>";</script>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<!-- <style> --><button onclick={() => configure({ offline: true })}>Go</button><style>.x{}</style>')).toBe(true);
+		expect(_sourceUsesOffline('src/+page.svelte', '<script>export let x = 1;</script><style>.offline { color: red; }</style>')).toBe(false);
 	});
 
 	it('can exclude the queue when an alias only receives statically known options', () => {
@@ -340,7 +345,7 @@ describe('when the client leaves the queue out', () => {
 	});
 
 
-	it('ignores only Kit 2 generated browser inputs when the app sources are scanned', () => {
+	it.each([2, 3])('ignores only Kit %i generated browser inputs when the app sources are scanned', version => {
 		const root = project({ ...unused, 'src/app.html': '<!doctype html>' });
 		const kitPath = resolve(repo, 'node_modules/@sveltejs/kit');
 		mkdirSync(join(root, 'node_modules/@sveltejs'), { recursive: true });
@@ -354,12 +359,15 @@ describe('when the client leaves the queue out', () => {
 				appTemplate: join(root, 'src/app.html')
 			}
 		};
-		const setup = { name: 'vite-plugin-sveltekit-setup', api: { options: { kit, extensions: ['.svelte'] } } };
-		const plugins = [[setup, { name: 'vite-plugin-sveltekit-compile' }]];
+		const options = { ...(version === 2 ? { kit } : kit), extensions: ['.svelte'] };
+		const setup = { name: 'vite-plugin-sveltekit-setup', api: { options } };
+		const plugins = version === 2 ? [[setup, { name: 'vite-plugin-sveltekit-compile' }]] : [setup];
+		const directory = version === 2 ? 'generated/client-optimized' : 'generated/build/client-optimized';
 		const generated = {
 			start: join(kitPath, 'src/runtime/client/entry.js'),
-			app: join(kit.outDir, 'generated/client-optimized/app.js'),
-			page: join(kit.outDir, 'generated/client-optimized/nodes/0.js')
+			...(version === 3 ? { payload: join(kitPath, 'src/runtime/client/payload.js') } : {}),
+			app: join(kit.outDir, directory, 'app.js'),
+			page: join(kit.outDir, directory, 'nodes/0.js')
 		};
 		const config = (input) => ({ plugins, build: { rollupOptions: { input } } });
 		for (const command of ['build', 'serve']) {

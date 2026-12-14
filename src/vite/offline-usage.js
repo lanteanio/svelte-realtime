@@ -150,7 +150,9 @@ const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts',
 export function _sourceUsesOffline(file, source) {
 	if (/\.d\.[cm]?ts$/.test(file)) return false;
 	if (!/\.(?:svelte|svx)$/.test(file)) return OFFLINE_USAGE.test(source) || _uncertainConfigure(source, file);
-	const code = source.replace(/<style\b[\s\S]*?<\/style>/gi, '');
+	// Preserve <script> blocks untouched before stripping HTML comments and
+	// top-level <style> blocks so a <style> tag in a script or comment can never hide code.
+	const code = source.replace(/<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>/gi, block => /^<script\b/i.test(block) ? block : '');
 	if (OFFLINE_USAGE.test(code)) return true;
 	const scripts = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
 	return _uncertainConfigure([...code.matchAll(scripts)].map((match) => match[1]).join('\n'), file, code.replace(scripts, ''));
