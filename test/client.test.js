@@ -4997,6 +4997,37 @@ describe('__stream() pagination', () => {
 		unsub();
 	});
 
+	it('sanitizes nested reserved keys on hydrate and live keyed updates while preserving clean identity', async () => {
+		const store = __stream('pag/hydrate-live', { merge: 'crud', key: 'id' });
+		const cleanRows = [{ id: 1, geometry: { type: 'Polygon', coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] } }];
+		store.hydrate(cleanRows);
+		expect(store.current[0]).toBe(cleanRows[0]);
+
+		const dirtyHydrate = JSON.parse('[{"id":1,"meta":{"\\u005f_proto__":{"polluted":1},"ok":true}}]');
+		store.hydrate(dirtyHydrate);
+		expect(store.current[0]).not.toBe(dirtyHydrate[0]);
+		expect(Object.hasOwn(store.current[0].meta, '__proto__')).toBe(false);
+		expect(store.current[0].meta).toEqual({ ok: true });
+
+		const unsub = store.subscribe(() => {});
+		await flush();
+		simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, {
+			ok: true, data: cleanRows, topic: 'pag-hydrate-live', merge: 'crud', key: 'id'
+		});
+		expect(store.current[0]).toBe(cleanRows[0]);
+
+		const cleanLive = { id: 2, meta: { ok: true } };
+		simulateTopicMessage('pag-hydrate-live', { event: 'created', data: cleanLive });
+		expect(store.current[1]).toBe(cleanLive);
+
+		const dirtyLive = JSON.parse('{"id":2,"nested":[{"constructor":"bad","keep":"yes"}]}');
+		simulateTopicMessage('pag-hydrate-live', { event: 'updated', data: dirtyLive });
+		expect(store.current[1]).not.toBe(dirtyLive);
+		expect(Object.hasOwn(store.current[1].nested[0], 'constructor')).toBe(false);
+		expect(store.current[1].nested).toEqual([{ keep: 'yes' }]);
+		unsub();
+	});
+
 	it('loadMore returns false when no cursor or hasMore', async () => {
 		const store = __stream('pag/nocur', { merge: 'crud', key: 'id' });
 		const unsub = store.subscribe(() => {});

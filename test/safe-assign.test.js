@@ -205,6 +205,154 @@ describe('shared/safe-assign', () => {
 			// Sanity: nothing else leaked into Object.prototype.
 			expect(({}).polluted).toBeUndefined();
 		});
+
+		it('never invokes plain-object getters, reserved-name getters, or setter-only accessors', () => {
+			let getterCalls = 0;
+			let setterCalls = 0;
+			const getter = () => { getterCalls++; throw new Error('getter must not run'); };
+			const setter = () => { setterCalls++; throw new Error('setter must not run'); };
+
+			const clean = { id: 'a', nested: { ok: true } };
+			Object.defineProperty(clean, 'lazy', { enumerable: true, get: getter });
+			Object.defineProperty(clean, 'writeOnly', { enumerable: true, set: setter });
+			expect(sanitizeRowData(clean)).toBe(clean);
+			expect(getterCalls).toBe(0);
+			expect(setterCalls).toBe(0);
+
+			// Sibling branch has a reserved key: clean getters are preserved without invoking them.
+			const withDirtySibling = { id: 'b', nested: JSON.parse('{"__proto__":{"polluted":1},"ok":true}') };
+			Object.defineProperty(withDirtySibling, 'lazy', { enumerable: true, get: getter });
+			Object.defineProperty(withDirtySibling, 'writeOnly', { enumerable: true, set: setter });
+			const cleanedSibling = sanitizeRowData(withDirtySibling);
+			expect(cleanedSibling === withDirtySibling).toBe(false);
+			expect(Object.hasOwn(cleanedSibling.nested, '__proto__')).toBe(false);
+			expect(cleanedSibling.nested).toEqual({ ok: true });
+			expect(Object.getOwnPropertyDescriptor(cleanedSibling, 'lazy').get).toBe(getter);
+			expect(Object.getOwnPropertyDescriptor(cleanedSibling, 'writeOnly').set).toBe(setter);
+			expect(getterCalls).toBe(0);
+			expect(setterCalls).toBe(0);
+
+			// Reserved keys defined as getters are stripped without invoking the getter.
+			for (const name of PROTO_POLLUTION_KEYS) {
+				const withReservedGetter = { id: 'c' };
+				Object.defineProperty(withReservedGetter, name, { enumerable: true, get: getter });
+				const stripped = sanitizeRowData(withReservedGetter);
+				expect(stripped === withReservedGetter).toBe(false);
+				expect(Object.hasOwn(stripped, name)).toBe(false);
+				expect(stripped.id).toBe('c');
+			}
+			expect(getterCalls).toBe(0);
+		});
+
+		it('strips unicode-escaped reserved keys parsed from JSON at nested depths', () => {
+			const payload = JSON.parse(
+				'{"id":"esc","items":[{"\\u005f_proto__":{"polluted":true},"deep":{"\\u0063onstructor":"bad","\\u0070rototype":"bad","keep":1}}]}'
+			);
+			const result = sanitizeRowData(payload);
+			expect(result).not.toBe(payload);
+			expect(Object.hasOwn(result.items[0], '__proto__')).toBe(false);
+			expect(Object.hasOwn(result.items[0].deep, 'constructor')).toBe(false);
+			expect(Object.hasOwn(result.items[0].deep, 'prototype')).toBe(false);
+			expect(result.items[0].deep).toEqual({ keep: 1 });
+		});
+
+		it('strips non-enumerable reserved own keys and reserved own keys on arrays', () => {
+			const nonEnum = { id: 'ne' };
+			Object.defineProperty(nonEnum, 'constructor', { value: 'evil', enumerable: false });
+			const cleanedObj = sanitizeRowData(nonEnum);
+			expect(cleanedObj).not.toBe(nonEnum);
+			expect(Object.hasOwn(cleanedObj, 'constructor')).toBe(false);
+			expect(cleanedObj).toEqual({ id: 'ne' });
+
+			const dirtyArray = [{ id: 1 }, { id: 2 }];
+			dirtyArray.prototype = 'evil';
+			const cleanedArr = sanitizeRowData(dirtyArray);
+			expect(cleanedArr).not.toBe(dirtyArray);
+			expect(Object.hasOwn(cleanedArr, 'prototype')).toBe(false);
+			expect(cleanedArr[0]).toBe(dirtyArray[0]);
+			expect(cleanedArr[1]).toBe(dirtyArray[1]);
+		});
+
+		it('preserves nested non-plain objects by identity alongside clean and filtered branches', () => {
+			class Box { constructor(v) { this.v = v; } }
+			const date = new Date('2026-01-01');
+			const map = new Map([['k', 1]]);
+			const set = new Set([1, 2]);
+			const bytes = new Uint8Array([1, 2, 3]);
+			const box = new Box(42);
+			const clean = { id: 1, date, map, set, bytes, box };
+			expect(sanitizeRowData(clean)).toBe(clean);
+
+			const dirty = {
+				id: 2,
+				date,
+				map,
+				set,
+				bytes,
+				box,
+				meta: JSON.parse('{"__proto__":{"x":1},"ok":true}')
+			};
+			const cleaned = sanitizeRowData(dirty);
+			expect(cleaned).not.toBe(dirty);
+			expect(cleaned.date).toBe(date);
+			expect(cleaned.map).toBe(map);
+			expect(cleaned.set).toBe(set);
+			expect(cleaned.bytes).toBe(bytes);
+			expect(cleaned.box).toBe(box);
+			expect(Object.hasOwn(cleaned.meta, '__proto__')).toBe(false);
+			expect(cleaned.meta).toEqual({ ok: true });
+		});
+
+		it('ignores inherited prototype getters, array hole prototypes, and polluted descriptors safely', () => {
+			let protoGetterCalls = 0;
+			const protoGetter = () => { protoGetterCalls++; throw new Error('proto getter must not run'); };
+			const customArrProto = Object.create(Array.prototype);
+			customArrProto[0] = JSON.parse('{"__proto__":{"polluted":1}}');
+			const sparseCustom = new Array(2);
+			sparseCustom[1] = { id: 'ok' };
+			Object.setPrototypeOf(sparseCustom, customArrProto);
+			expect(sanitizeRowData(sparseCustom)).toBe(sparseCustom);
+
+			let rowKept, sparseKept, dirtyChanged, dirtyChild;
+			try {
+				Object.defineProperty(Array.prototype, '0', {
+					configurable: true, enumerable: false, get: protoGetter
+				});
+				const sparse = new Array(2);
+				sparse[1] = { id: 'item' };
+				sparseKept = sanitizeRowData(sparse) === sparse;
+			} finally {
+				delete Array.prototype[0];
+			}
+			try {
+				Object.defineProperty(Object.prototype, '__rtTestGetter__', {
+					configurable: true, enumerable: true, get: protoGetter
+				});
+				Object.defineProperty(Object.prototype, 'prototype', {
+					configurable: true, enumerable: false, value: 'inherited'
+				});
+				Object.defineProperty(Object.prototype, 'value', {
+					configurable: true, enumerable: false, value: JSON.parse('{"__proto__":{"polluted":1}}')
+				});
+				const row = { id: 'clean' };
+				Object.defineProperty(row, 'acc', Object.assign(Object.create(null), { enumerable: true, get: protoGetter }));
+				rowKept = sanitizeRowData(row) === row;
+
+				const dirty = { id: 'dirty', child: JSON.parse('{"prototype":"bad","keep":1}') };
+				const cleaned = sanitizeRowData(dirty);
+				dirtyChanged = cleaned !== dirty;
+				dirtyChild = cleaned.child;
+			} finally {
+				delete Object.prototype.__rtTestGetter__;
+				delete Object.prototype.prototype;
+				delete Object.prototype.value;
+			}
+			expect(rowKept).toBe(true);
+			expect(sparseKept).toBe(true);
+			expect(dirtyChanged).toBe(true);
+			expect(dirtyChild).toEqual({ keep: 1 });
+			expect(protoGetterCalls).toBe(0);
+		});
 	});
 
 	describe('assertSafeMergeKey', () => {

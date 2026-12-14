@@ -17239,6 +17239,16 @@ describe('assert() helper', () => {
 		expect(getAssertionCounters().size).toBe(0);
 	});
 
+	it.each([{ rpc: '', id: '' }, { rpc: 'todo/list', id: '' }])('validates empty rpc or id text envelopes without asserting (%j)', (frame) => {
+		const ws = mockWs({});
+		const platform = mockPlatform();
+		expect(handleRpc(ws, toArrayBuffer(frame), platform)).toBe(true);
+		expect(platform.sent).toMatchObject([{
+			ws, topic: '__rpc', event: '', data: { id: '', ok: false, code: 'INVALID_REQUEST' }
+		}]);
+		expect(getAssertionCounters().size).toBe(0);
+	});
+
 	it('does not fire any assertion under the existing 983 happy-path tests', () => {
 		// Documented invariant: every other test in this file runs without
 		// firing an assert. If a real path violates an invariant the test

@@ -38,12 +38,19 @@ export function safeAssign(dst, src) {
 	return dst;
 }
 
+const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const getDesc = Object.getOwnPropertyDescriptor;
+const getProto = Object.getPrototypeOf;
+const objProto = Object.prototype;
+const arrProto = Array.prototype;
+const isArray = Array.isArray;
+
 /** @param {unknown} value */
 function rowContainer(value) {
-	if (!value || typeof value !== 'object') return false;
-	if (Array.isArray(value)) return true;
-	const proto = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
+	if (typeof value !== 'object' || value === null) return false;
+	if (isArray(value)) return true;
+	const proto = getProto(value);
+	return proto === objProto || proto === null;
 }
 
 /** @param {string} key */
@@ -53,44 +60,80 @@ function reserved(key) {
 
 /** @param {object} value */
 function hasReserved(value) {
-	return Object.hasOwn(value, '__proto__') || Object.hasOwn(value, 'constructor') || Object.hasOwn(value, 'prototype');
+	return ('prototype' in value && hasOwn(value, 'prototype'))
+		|| hasOwn(value, '__proto__')
+		|| hasOwn(value, 'constructor');
 }
 
 // Inspect data properties without executing application getters. JSON payloads
 // always contain data properties. Store/hydrate callers can also pass accessors.
-const lookupGetter = /** @type {any} */ (Object.prototype).__lookupGetter__
-	?? /** @this {object} @param {PropertyKey} key */ function (key) {
-		const desc = Object.getOwnPropertyDescriptor(this, key);
-		return !desc || desc.get;
+const rawLookupGetter = /** @type {any} */ (objProto).__lookupGetter__;
+const lookupGetter = rawLookupGetter
+	? Function.prototype.call.bind(rawLookupGetter)
+	: /** @param {object} obj @param {PropertyKey} key */ (obj, key) => {
+		const desc = getDesc(obj, key);
+		return desc === undefined || desc.get !== undefined;
 	};
 
 /**
- * JSON trees need one scan and no bookkeeping objects. Bound recursion and
- * container visits separately since hydration can supply cycles or repeated
- * references to a subtree. A negative result selects the iterative graph walk.
- * @param {any} value
+ * Walk array elements without invoking getters or allocating per-element
+ * descriptors. Returns negative when a reserved key is found or when the
+ * depth/node budget is exhausted so the caller falls back to `filterGraph`.
+ * @param {any[]} arr
  * @param {number} depth
  * @param {number} remaining
  * @returns {number}
  */
-function scan(value, depth, remaining) {
-	if (depth === 0 || --remaining < 0 || hasReserved(value)) return -1;
-	if (Array.isArray(value)) {
-		// Indexed iteration avoids building an enumeration of every page key.
-		for (let i = 0; i < value.length; i++) {
-			if (!Object.hasOwn(value, i) || lookupGetter.call(value, i)) continue;
-			const child = value[i];
-			if (!rowContainer(child)) continue;
-			remaining = scan(child, depth - 1, remaining);
+function scanArray(arr, depth, remaining) {
+	if (depth === 0 || --remaining < 0) return -1;
+	if (('prototype' in arr && hasOwn(arr, 'prototype')) || hasOwn(arr, '__proto__') || hasOwn(arr, 'constructor')) return -1;
+	let std = -1;
+	for (let i = 0, len = arr.length; i < len; i++) {
+		if (lookupGetter(arr, i)) continue;
+		const child = arr[i];
+		if (typeof child !== 'object' || child === null) continue;
+		if (std === -1) std = getProto(arr) === arrProto ? 1 : 0;
+		if ((std === 0 || i in arrProto) && !hasOwn(arr, i)) continue;
+		if (isArray(child)) {
+			remaining = scanArray(child, depth - 1, remaining);
 			if (remaining < 0) return -1;
+		} else {
+			const proto = getProto(child);
+			if (proto === objProto || proto === null) {
+				remaining = scanObject(child, depth - 1, remaining);
+				if (remaining < 0) return -1;
+			}
 		}
-	} else {
-		for (const key in value) {
-			if (lookupGetter.call(value, key)) continue;
-			const child = value[key];
-			if (!rowContainer(child) || !Object.hasOwn(value, key)) continue;
-			remaining = scan(child, depth - 1, remaining);
+	}
+	return remaining;
+}
+
+/**
+ * Walk plain objects via own property descriptors so application getters never
+ * run and inherited enumerable keys are ignored in a single lookup.
+ * @param {Record<string, any>} obj
+ * @param {number} depth
+ * @param {number} remaining
+ * @returns {number}
+ */
+function scanObject(obj, depth, remaining) {
+	if (depth === 0 || --remaining < 0) return -1;
+	if (('prototype' in obj && hasOwn(obj, 'prototype')) || hasOwn(obj, '__proto__') || hasOwn(obj, 'constructor')) return -1;
+	for (const key in obj) {
+		const desc = getDesc(obj, key);
+		if (desc === undefined) continue;
+		const child = desc.value;
+		if (typeof child !== 'object' || child === null) continue;
+		if (!hasOwn(desc, 'value')) continue;
+		if (isArray(child)) {
+			remaining = scanArray(child, depth - 1, remaining);
 			if (remaining < 0) return -1;
+		} else {
+			const proto = getProto(child);
+			if (proto === objProto || proto === null) {
+				remaining = scanObject(child, depth - 1, remaining);
+				if (remaining < 0) return -1;
+			}
 		}
 	}
 	return remaining;
@@ -104,10 +147,16 @@ function scan(value, depth, remaining) {
  * @returns {T}
  */
 export function sanitizeRowData(data) {
-	if (!rowContainer(data)) return data;
-	// Allow large pages proportionally more work than a single row.
-	const budget = Array.isArray(data) ? Math.max(65536, data.length * 64) : 65536;
-	if (scan(data, 64, budget) >= 0) return data;
+	if (typeof data !== 'object' || data === null) return data;
+	if (isArray(data)) {
+		// Allow large pages proportionally more work than a single row.
+		const budget = data.length > 1024 ? data.length * 64 : 65536;
+		if (scanArray(data, 64, budget) >= 0) return data;
+		return filterGraph(data);
+	}
+	const proto = getProto(data);
+	if (proto !== objProto && proto !== null) return data;
+	if (scanObject(/** @type {Record<string, any>} */ (data), 64, 65536) >= 0) return data;
 	return filterGraph(data);
 }
 
@@ -119,13 +168,15 @@ function filterGraph(data) {
 	const copies = new Map();
 	/** @param {any} value */
 	function copyNode(value) {
-		if (!copies.has(value)) copies.set(value, Array.isArray(value) ? new Array(value.length) : Object.create(Object.getPrototypeOf(value)));
+		if (!copies.has(value)) copies.set(value, isArray(value) ? new Array(value.length) : Object.create(getProto(value)));
 	}
 	for (const node of nodes) {
 		if (hasReserved(node)) copyNode(node);
 		for (const key of Object.keys(node)) {
 			if (reserved(key)) continue;
-			const child = Object.getOwnPropertyDescriptor(node, key)?.value;
+			const desc = getDesc(node, key);
+			if (!desc || !hasOwn(desc, 'value')) continue;
+			const child = desc.value;
 			if (!rowContainer(child)) continue;
 			let refs = parents.get(child);
 			if (!refs) {
@@ -142,9 +193,9 @@ function filterGraph(data) {
 	for (const [node, copy] of copies) {
 		for (const key of Object.keys(node)) {
 			if (reserved(key)) continue;
-			const desc = Object.getOwnPropertyDescriptor(node, key);
+			const desc = getDesc(node, key);
 			if (!desc) continue;
-			if ('value' in desc) copy[key] = copies.get(desc.value) ?? desc.value;
+			if (hasOwn(desc, 'value')) copy[key] = copies.get(desc.value) ?? desc.value;
 			else Object.defineProperty(copy, key, desc);
 		}
 	}
