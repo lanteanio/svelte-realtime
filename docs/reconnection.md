@@ -16,6 +16,8 @@ Concurrent in-flight mutates each roll back independently - if A and B are both 
 
 **Catching up after a disconnect.** Active streams resubscribe when the WebSocket reconnects. A stream with a retained version can request a version delta. For a sequence-based resume, a stream with an active replay buffer reads from that buffer. With application numbering, `delta.fromSeq` can supply missed events from the durable store when the buffer is absent or incomplete. If the stream cannot answer incrementally, its loader supplies a fresh snapshot. See [Delta sync and replay](delta-sync.md).
 
+**Out-of-order live frames.** When two publishing replicas share a replay buffer, adjacent sequence numbers can reach a client out of order or repeat an event already covered by an answer. For buffer-numbered streams, the client briefly holds frames ahead of a gap (starting at 150 ms and backing off up to 2.4 s if slow relays arrive late), applies them in sequence order once the missing number arrives, and ignores duplicates at or below the contiguous cursor. Only a gap that stays open triggers a jittered cursor resume over the open socket, falling back to a full snapshot if the buffer cannot fill it.
+
 ## What happens to calls while offline
 
 The adapter retries with backoff and immediately when a tab becomes visible or the browser comes online.

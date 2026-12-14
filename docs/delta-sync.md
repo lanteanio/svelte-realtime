@@ -1,5 +1,9 @@
 # Delta sync and replay
 
+## Live replay order
+
+Two publishing replicas can deliver adjacent events in reverse order. For streams with a checked replay cursor, the client briefly holds events ahead of a missing sequence. When the earlier event arrives, the client applies the events in order and ignores duplicates at or below the confirmed cursor. If the hole persists, clients stagger their requests to resume from the last contiguous sequence. The server falls back to the loader if replay cannot fill the gap.
+
 ## External change-source gaps
 
 An external change bridge that loses delivery while reconnecting or changing leaders must signal each affected concrete stream topic after delivery is re-established. Use the trusted server helper with the bridge's platform:

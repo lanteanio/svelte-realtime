@@ -95,6 +95,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Buffer-numbered replay streams hold out-of-order live frames briefly and apply them in sequence order once earlier numbers arrive, ignore duplicate frames already covered by the confirmed cursor or a replay reply, and stagger cursor resumes over the open socket only when a gap stays open.
 - Live `deleted` events on `merge: 'crud'` streams preserve the surviving rows' order (matching the loader's order and evicting the oldest row under `max`), without reindexing surviving rows on each delete.
 - Multi-instance rooms track memberships per server instance under short-lived, refreshed Redis leases. Graceful shutdown shortens the departing instance's lease to the five-second reconnect grace window so rolling deploys keep host ownership for reconnecting visitors and expire unreturned visitors after five seconds; crashed instances expire and trigger presence, `rooms()`, and host succession cleanup within about a minute even in active rooms; Redis outages re-sync live members without double-counting stream reloads in `rooms()`; and transient Redis read failures keep connected clients' current room views until Redis recovers and pushes the fresh state.
 - Durable erasure stores receive the Redis client and key builder that write room presence and ownership in `options.roomStore`. `createForgetStore` of the extensions erases through them in versions after `0.6.0-next.66`, so a `keyPrefix` on `platform.redis` can no longer hide rooms from an erasure.

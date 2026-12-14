@@ -146,44 +146,197 @@ describe('relay gap markers', () => {
 		} finally { off(); }
 	});
 
-	it.each([17, undefined])('holds a broken live sequence until a full snapshot on the same socket (wire epoch %s)', async epoch => {
+	it.each([17, undefined])('orders swapped frames and ignores duplicates without a request (epoch %s)', async epoch => {
 		const { ws, off, value } = await loadedStream(17);
 		try {
+			vi.useFakeTimers();
 			const send = seq => ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch });
 			send(9);
 			send(10);
-			send(8);
-			await tick();
+			send(9);
 			expect(value()).toEqual([{ id: 1 }]);
+			send(8);
+			send(8);
+			send(10);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(value().map(row => row.id)).toEqual([1, 8, 9, 10]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+		} finally { off(); }
+	});
+
+	it('resumes after the last ordered frame even if a duplicate arrives after the swap', async () => {
+		const { ws, off, store, value } = await loadedStream(17);
+		const send = seq => ws.receive({ topic: 'items', event: 'updated', data: { id: 1, version: seq }, seq, epoch: 17 });
+		send(9);
+		send(8);
+		send(8);
+		await tick();
+		expect(value()).toEqual([{ id: 1, version: 9 }]);
+		off();
+		await tick();
+		const stop = store.subscribe(() => {});
+		try {
+			await tick();
 			const requests = subscribes(ws, 'items/list');
 			expect(requests).toHaveLength(2);
-			expect(requests[1].seq).toBeUndefined();
-			expect(requests[1].epoch).toBeUndefined();
-			send(11);
-			expect(value()).toEqual([{ id: 1 }]);
-			answer(ws, requests[1], { ok: true, data: [{ id: 9 }, { id: 10 }], topic: 'items', seq: 10, epoch: 17 });
-			send(12);
+			expect(requests[1]).toMatchObject({ seq: 9, epoch: 17 });
+			const data = [10, 11].map(seq => ({ event: 'updated', data: { id: 1, version: seq }, seq }));
+			answer(ws, requests[1], { ok: true, topic: 'items', replay: true, seq: 11, epoch: 17, data });
+			send(10);
 			await tick();
-			expect(value()).toEqual([{ id: 9 }, { id: 10 }, { id: 11 }, { id: 12 }]);
+			expect(store.current).toEqual([{ id: 1, version: 11 }]);
+		} finally { stop(); }
+	});
+
+	it.each(['before', 'after'])('keeps the cursor when a live frame repeats a replayed event %s the answer', async when => {
+		const { ws, off, store } = await loadedStream(17);
+		const send = seq => ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch: 17 });
+		off();
+		await tick();
+		let stop = store.subscribe(() => {});
+		await tick();
+		try {
+			const request = subscribes(ws, 'items/list')[1];
+			answer(ws, request, { attach: true, topic: 'items' });
+			if (when === 'before') send(9);
+			const data = [8, 9].map(seq => ({ event: 'created', data: { id: seq }, seq }));
+			answer(ws, request, { ok: true, topic: 'items', replay: true, seq: 9, epoch: 17, data });
+			if (when === 'after') send(9);
+			send(10);
+			await tick();
+			expect(store.current.map(row => row.id)).toEqual([1, 8, 9, 10]);
+			stop();
+			await tick();
+			stop = store.subscribe(() => {});
+			await tick();
+			const requests = subscribes(ws, 'items/list');
+			expect(requests).toHaveLength(3);
+			expect(requests[2]).toMatchObject({ seq: 10, epoch: 17 });
+		} finally { stop(); }
+	});
+
+	it('drops a pending sequence timer on release and resumes at the contiguous cursor', async () => {
+		const { ws, off, store } = await loadedStream(17);
+		vi.useFakeTimers();
+		ws.receive({ topic: 'items', event: 'created', data: { id: 9 }, seq: 9, epoch: 17 });
+		off();
+		await vi.advanceTimersByTimeAsync(500);
+		expect(subscribes(ws, 'items/list')).toHaveLength(1);
+		const stop = store.subscribe(() => {});
+		try {
+			await vi.advanceTimersByTimeAsync(20);
+			expect(subscribes(ws, 'items/list').at(-1)).toMatchObject({ seq: 7, epoch: 17 });
+		} finally { stop(); }
+	});
+
+	it('resumes from the contiguous prefix on lasting loss and accepts a loader fallback', async () => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			vi.useFakeTimers();
+			const send = seq => ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch: 17 });
+			send(9);
+			send(10);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(250);
+			const requests = subscribes(ws, 'items/list');
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).toMatchObject({ seq: 7, epoch: 17 });
+			send(12);
+			send(11);
+			send(11);
+			answer(ws, requests[1], { ok: true, data: [{ id: 9 }, { id: 10 }], topic: 'items', seq: 10, epoch: 17 });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(value().map(row => row.id)).toEqual([9, 10, 11, 12]);
 			expect(subscribes(ws, 'items/list')).toHaveLength(2);
 		} finally { off(); }
 	});
 
-	it.each([9, 12])('retries a snapshot at 10 when the live sequence stops at %i during the loader', async seq => {
+	it('orders the early suffix and ignores a partial prefix below the snapshot head', async () => {
 		const { ws, off, value } = await loadedStream(17);
 		try {
 			gap(ws);
 			await tick();
-			ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch: 17 });
+			const send = seq => ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch: 17 });
+			for (const seq of [9, 13, 12, 12, 13]) send(seq);
 			answer(ws, subscribes(ws, 'items/list')[1], { ok: true, data: [{ id: 10 }], topic: 'items', seq: 10, epoch: 17 });
+			expect(value()).toEqual([{ id: 10 }]);
+			send(11);
 			await tick();
-			expect(value()).toEqual([{ id: 1 }]);
+			expect(value().map(row => row.id)).toEqual([10, 11, 12, 13]);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
+		} finally { off(); }
+	});
+
+	it('gives every hole of a busy stream its own wait', async () => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			vi.useFakeTimers();
+			runtime.setRuntimeEnv({ rng: { float: () => 0 } });
+			const send = seq => ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch: 17 });
+			// Every number arrives 20 ms late, behind its successor, so a hole
+			// is open all the time and none of them for long.
+			send(9);
+			for (let seq = 8; seq < 60; seq += 2) {
+				await vi.advanceTimersByTimeAsync(20);
+				send(seq + 3);
+				send(seq);
+			}
+			expect(subscribes(ws, 'items/list')).toHaveLength(1);
+			expect(value().map(row => row.id)).toEqual([1, ...Array.from({ length: 52 }, (_, i) => i + 8)]);
+			// 60 never comes.
+			await vi.advanceTimersByTimeAsync(400);
+			expect(subscribes(ws, 'items/list')).toHaveLength(2);
+			expect(subscribes(ws, 'items/list')[1]).toMatchObject({ seq: 59, epoch: 17 });
+		} finally { off(); }
+	});
+
+	it('waits longer on a relay that is slower than the wait', async () => {
+		const { ws, off, value } = await loadedStream(17);
+		try {
+			vi.useFakeTimers();
+			runtime.setRuntimeEnv({ rng: { float: () => 0 } });
+			const event = seq => ({ event: 'created', data: { id: seq }, seq });
+			const send = seq => ws.receive({ topic: 'items', ...event(seq), epoch: 17 });
+			let head = 7;
+			// Each pair arrives swapped, its first number 500 ms late.
+			for (let i = 0; i < 20; i++) {
+				const before = subscribes(ws, 'items/list').length;
+				send(head + 2);
+				await vi.advanceTimersByTimeAsync(500);
+				const requests = subscribes(ws, 'items/list');
+				if (requests.length > before) {
+					const { seq } = requests.at(-1);
+					const data = Array.from({ length: head + 2 - seq }, (_, n) => event(seq + n + 1));
+					answer(ws, requests.at(-1), { ok: true, topic: 'items', replay: true, seq: head + 2, epoch: 17, data });
+				}
+				send(head + 1);
+				head += 2;
+			}
+			expect(value().map(row => row.id)).toEqual([1, ...Array.from({ length: 40 }, (_, i) => i + 8)]);
+			expect(subscribes(ws, 'items/list').length).toBeLessThanOrEqual(3);
+		} finally { off(); }
+	});
+
+	it('asks again after a busy server refused the missing frame', async () => {
+		const { ws, off, store, value } = await loadedStream(17);
+		try {
+			vi.useFakeTimers();
+			const send = seq => ws.receive({ topic: 'items', event: 'created', data: { id: seq }, seq, epoch: 17 });
+			send(9);
+			await vi.advanceTimersByTimeAsync(300);
+			answer(ws, subscribes(ws, 'items/list')[1], { ok: false, code: 'OVERLOADED', error: 'busy' });
+			send(10);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(store.status.current).toBe('connected');
+			await vi.advanceTimersByTimeAsync(2000);
 			const requests = subscribes(ws, 'items/list');
 			expect(requests).toHaveLength(3);
-			expect(requests[2].seq).toBeUndefined();
-			answer(ws, requests[2], { ok: true, data: [{ id: 11 }, { id: 12 }], topic: 'items', seq: 12, epoch: 17 });
-			await tick();
-			expect(value()).toEqual([{ id: 11 }, { id: 12 }]);
+			expect(requests[2]).toMatchObject({ seq: 7, epoch: 17 });
+			send(11);
+			const data = [8, 9, 10].map(seq => ({ event: 'created', data: { id: seq }, seq }));
+			answer(ws, requests[2], { ok: true, data, topic: 'items', replay: true, seq: 10, epoch: 17 });
+			expect(value().map(row => row.id)).toEqual([1, 8, 9, 10, 11]);
 		} finally { off(); }
 	});
 

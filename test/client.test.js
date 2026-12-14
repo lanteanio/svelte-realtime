@@ -12687,7 +12687,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 		});
 	});
 
-	it('requests a snapshot after a replay frame that skips a sequence number', async () => {
+	it('resumes from the last contiguous event if the socket drops during reordering', async () => {
 		await withHeldFrames(async (mod, frames, runtime) => {
 			const timers = holdLongTimers(runtime);
 			const s = await open(mod.__stream, 'fq/skip', { merge: 'crud', key: 'id' }, { topic: 'fq-skip', key: 'id', data: [{ id: 1 }], seq: 10, epoch: 81, version: 3 });
@@ -12697,9 +12697,18 @@ describe('__stream() received frames waiting for an animation frame', () => {
 			simulateStatus('open');
 			await sleep(250);
 			const resume = requestFor('fq/skip');
-			expect(resume.seq).toBeUndefined();
-			expect(resume.epoch).toBeUndefined();
-			expect(resume.version).toBeUndefined();
+			expect(resume).toMatchObject({ seq: 10, epoch: 81, version: 3 });
+			expect(s.last()).toEqual([{ id: 1 }]);
+			simulateRpcResponse(resume.id, {
+				ok: true, topic: 'fq-skip', merge: 'crud', key: 'id', seq: 13, epoch: 81, replay: true,
+				data: [
+					{ event: 'deleted', data: { id: 1 }, seq: 11 },
+					{ event: 'created', data: { id: 2 }, seq: 12 },
+					{ event: 'created', data: { id: 3 }, seq: 13 }
+				]
+			});
+			frames.run();
+			expect(s.last()).toEqual([{ id: 2 }, { id: 3 }]);
 			s.unsub();
 			timers.fire();
 		});

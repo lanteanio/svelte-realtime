@@ -547,6 +547,11 @@ const _ORDER_MARKS_MAX = 4;
 
 /** Frames retained between early topic attachment and its subscribe answer. */
 const _PRE_ANSWER_MAX = 1024;
+
+// How long a missing number may take before the stream asks for it. The relay
+// itself gives a frame up after five seconds.
+const _HOLE_WAIT_MS = 150;
+const _HOLE_WAIT_MAX_MS = 2400;
 // A burst gets one immediate recovery. Repeated bursts back off, then stop.
 const _PRE_ANSWER_RETRY_DELAYS = [0, 100, 200];
 
@@ -1209,7 +1214,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		const batch = buffer;
 		const i = batch.length;
 		if ((measuring && bufferWeight > WAITING_WEIGHT_MAX) || (i >= _PRE_ANSWER_MAX &&
-			(measuring || !consecutive || (merge !== 'set' && merge !== 'latest' && merge !== 'cursor')))) {
+			(measuring || !consecutive || mixedEpochs || (merge !== 'set' && merge !== 'latest' && merge !== 'cursor')))) {
 			_loseBuffer();
 			return;
 		}
@@ -1232,11 +1237,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (buffer !== batch || initialLoaded || bufferWeight < 0) return;
 			bufferWeight += weight;
 			if (merge === 'latest' || merge === 'cursor') (frameWeights ??= [])[i] = weight;
-			if (weight > WAITING_WEIGHT_MAX || (folded && !consecutive)) { _loseBuffer(); return; }
+			if (weight > WAITING_WEIGHT_MAX || (folded && (!consecutive || mixedEpochs))) { _loseBuffer(); return; }
 			if (batch.length <= _PRE_ANSWER_MAX && bufferWeight <= WAITING_WEIGHT_MAX) return;
 
 			// A pending local edit can observe intermediate confirmations.
-			if (!nested && consecutive && !_optimisticQueue.length && !_manualRollbacks) {
+			if (!nested && consecutive && !mixedEpochs && !_optimisticQueue.length && !_manualRollbacks) {
 				if (merge === 'set' && batch.length === i + 1) {
 					bufferWeight = weight;
 					batch.length = 1;
@@ -1260,25 +1265,200 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		} finally { measuring = nested; }
 	}
 
-	// A snapshot or validated replay can cover a prefix of the early live
-	// frames. Check the suffix before publishing anything. Folded frames keep
-	// their original range even when only a few samples are retained.
-	function _bufferedReplayHead(/** @type {number} */ head, /** @type {boolean} */ replay) {
-		let last = lastBufferedSeq;
-		if (consecutive) {
-			if (firstBufferedSeq !== undefined && firstBufferedSeq > head + 1) return null;
-		} else {
-			last = undefined;
-			for (const { seq } of buffer) {
-				if (seq === undefined || !Number.isSafeInteger(seq) || seq < 0 || (replay && seq <= head)) continue;
-				if (last === undefined ? seq > head + 1 : seq !== last + 1) return null;
-				last = seq;
+	// Frames of the replay buffer's numbering that arrived ahead of their turn.
+	// Two publishing replicas reach a client in either order, so the number in
+	// between is usually still on its way through the relay.
+	/** @type {Map<number, {frame: typeof buffer[number], weight: number}> | null} */
+	let held = null;
+	let heldWeight = 0;
+	/** @type {any} */
+	let holeTimer = null;
+	// A relay slower than the wait makes every swap look like a loss. When a
+	// number turns up after the stream asked for it, wait longer next time.
+	let holeWait = _HOLE_WAIT_MS;
+	let askedAfter = Infinity;
+
+	function clearHeld() {
+		if (holeTimer !== null) clearTimer(holeTimer);
+		holeTimer = null;
+		held = null;
+		heldWeight = 0;
+	}
+
+	// A loaded stream that asks again from its cursor on an open socket. Frames
+	// received since it stopped applying them wait in the pre-answer buffer.
+	let resuming = false;
+	let resumeRetries = 0;
+	/** @type {any} */
+	let resumeTimer = null;
+
+	/**
+	 * Ask again from the last number in order. The server sends what the buffer
+	 * still holds after it and falls back to the loader when that is not enough.
+	 */
+	function _resumeFromCursor() {
+		clearHeld();
+		if (!subCount || !clientState.socketUp || _closedForGoodNow() || fetching || _gapTimer !== null || _overflowRetryTimer !== null) return;
+		resuming = true;
+		fetchAndSubscribe();
+	}
+
+	/**
+	 * A busy server can refuse the question. The socket and the view are fine,
+	 * so ask again later.
+	 * @param {any} err
+	 */
+	function _retryResume(err) {
+		if (!resuming || resumeRetries === 3 || !subCount || !clientState.socketUp || _closedForGoodNow() || _gapTimer !== null ||
+			!['UNAVAILABLE', 'OVERLOADED', 'RATE_LIMITED', 'TIMEOUT'].includes(err?.code)) return false;
+		resumeTimer = setTimer(() => {
+			resumeTimer = null;
+			_resumeFromCursor();
+		}, 1000 * (1 << resumeRetries++) + randomFloat() * 1000);
+		return true;
+	}
+
+	function _stopResume() {
+		clearHeld();
+		if (resumeTimer !== null) clearTimer(resumeTimer);
+		resumeTimer = null;
+		resumeRetries = 0;
+		resuming = false;
+	}
+
+	/** Stop asking and go on from the cursor with what arrived meanwhile. */
+	function _endResume() {
+		const waited = resuming && bufferWeight >= 0 && _lastReplayEpoch !== undefined;
+		_stopResume();
+		if (!waited) return;
+		const waiting = buffer;
+		resetBuffer();
+		initialLoaded = true;
+		for (const frame of waiting) {
+			if (_counted(frame, _lastReplayEpoch)) _receiveCounted(frame);
+			else _jitter.dispatch(frame);
+		}
+		clearHeld();
+	}
+
+	/** @param {number | null} last the number in front of the hole */
+	function _awaitHole(last) {
+		holeTimer = setTimer(() => {
+			holeTimer = null;
+			if (held === null) return;
+			// A busy stream closes one hole and opens the next. Only a hole
+			// that stayed open for the whole wait is a lost frame.
+			if (_lastSeq !== last) { _awaitHole(_lastSeq); return; }
+			askedAfter = last ?? Infinity;
+			_resumeFromCursor();
+			// Clients of one server see the same hole at the same moment.
+		}, holeWait * (1 + randomFloat()));
+	}
+
+	/** @param {typeof buffer[number]} frame @param {number} seq @param {number | null} last */
+	function _holdAhead(frame, seq, last) {
+		if (held?.has(seq)) return;
+		const weight = envelopeWeight(frame, WAITING_WEIGHT_MAX);
+		if (held?.size === _PRE_ANSWER_MAX || heldWeight + weight > WAITING_WEIGHT_MAX) {
+			_resumeFromCursor();
+			return;
+		}
+		(held ??= new Map()).set(seq, { frame, weight });
+		heldWeight += weight;
+		if (holeTimer === null) _awaitHole(last);
+	}
+
+	function _releaseHeld() {
+		while (held !== null && _lastSeq !== null) {
+			const next = _lastSeq + 1;
+			const entry = held.get(next);
+			if (!entry) return;
+			held.delete(next);
+			heldWeight -= entry.weight;
+			if (held.size === 0) held = null;
+			_lastSeq = next;
+			_jitter.dispatch(entry.frame);
+		}
+	}
+
+	/** Receive a live frame of a stream whose cursor counts the replay buffer. @param {any} envelope */
+	function _receiveCounted(envelope) {
+		const { seq, epoch } = envelope;
+		if (epoch !== undefined && epoch !== _lastReplayEpoch) {
+			_onGapMarker(envelope);
+			return;
+		}
+		if (seq !== undefined) {
+			if (_lastSeq === null || !Number.isSafeInteger(seq) || seq < 0) { _onGapMarker(envelope); return; }
+			// The checked prefix already contains it.
+			if (seq <= _lastSeq) {
+				if (seq > askedAfter) {
+					askedAfter = Infinity;
+					holeWait = Math.min(holeWait * 2, _HOLE_WAIT_MAX_MS);
+				}
+				return;
+			}
+			if (seq !== _lastSeq + 1) { _holdAhead(envelope, seq, _lastSeq); return; }
+			// A subscriber can deliver the next frame while this one is applied.
+			if (held !== null && held.has(seq)) { _releaseHeld(); return; }
+			_lastSeq = seq;
+			_jitter.dispatch(envelope);
+			if (held !== null) _releaseHeld();
+			return;
+		}
+		_jitter.dispatch(envelope);
+	}
+
+	/** @param {any} frame @param {number} epoch */
+	function _counted(frame, epoch) {
+		return (frame.epoch === undefined || frame.epoch === epoch) && Number.isSafeInteger(frame.seq) && frame.seq >= 0;
+	}
+
+	/**
+	 * Put the early frames of the buffer's numbering in order, drop what the
+	 * answer already covers and hold what arrived ahead of a hole. Frames of
+	 * another numbering keep their place between them.
+	 * @param {number} head
+	 * @param {number} epoch
+	 * @param {boolean} replay
+	 * @returns {number} the last number in order
+	 */
+	function _orderBuffer(head, epoch, replay) {
+		// A fold happened in order and within one numbering.
+		if (folded) {
+			if (!_counted(buffer[0], epoch)) return head;
+			const first = /** @type {number} */ (firstBufferedSeq);
+			const last = /** @type {number} */ (lastBufferedSeq);
+			if (first <= head + 1) {
+				if (replay || last < head) buffer = buffer.filter(frame => /** @type {number} */ (frame.seq) > head);
+				return Math.max(head, last);
 			}
 		}
-		// A loader cannot prove which early frames it included. Applying
-		// a run that ends before its head can undo a missing deletion.
-		if (last === undefined) return head;
-		if (!replay && last < head) return null;
+		const counted = buffer.filter(frame => _counted(frame, epoch));
+		if (!consecutive) counted.sort((a, b) => /** @type {number} */ (a.seq) - /** @type {number} */ (b.seq));
+		// A loader reads its rows after the head, so apply the live run that
+		// reaches the head once more. A run that ends below it could undo a
+		// deletion in between. A replay contains everything up to its head.
+		let last = head;
+		if (!replay) {
+			for (let i = counted.length - 1; i >= 0; i--) {
+				const seq = /** @type {number} */ (counted[i].seq);
+				if (seq === last) last--;
+				else if (seq < last) break;
+			}
+		}
+		const ordered = [];
+		let next = 0;
+		for (const frame of buffer) {
+			if (!_counted(frame, epoch)) { ordered.push(frame); continue; }
+			const own = counted[next++];
+			const seq = /** @type {number} */ (own.seq);
+			if (seq <= last) continue;
+			if (seq !== last + 1) { _holdAhead(own, seq, Math.max(head, last)); continue; }
+			last = seq;
+			ordered.push(own);
+		}
+		buffer = ordered;
 		return Math.max(head, last);
 	}
 
@@ -2804,6 +2984,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_lastSourceGap = null;
 			if (_hiddenAt !== null) _hiddenAt = now();
 			if (!initialLoaded) bufferBeforeAnswer(envelope);
+			else if (_lastReplayEpoch !== undefined) _receiveCounted(envelope);
 			else {
 				if (!_channel && envelope.epoch !== undefined) {
 					_wireEpoch ??= envelope.epoch;
@@ -2811,15 +2992,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						_onGapMarker(envelope);
 						return;
 					}
-				}
-				// Check the wire order before jitter or a browser frame can hold
-				// earlier edits. Only the buffer counter promises consecutive IDs.
-				if (_lastReplayEpoch !== undefined && envelope.seq !== undefined) {
-					if (_lastSeq === null || envelope.seq !== _lastSeq + 1) {
-						_onGapMarker(envelope);
-						return;
-					}
-					_lastSeq = envelope.seq;
 				}
 				if (_applicationSeq && _lastSeq !== null && envelope.seq <= _lastSeq) return;
 				_jitter.dispatch(envelope);
@@ -2898,6 +3070,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	function _stopGapListener() {
+		_stopResume();
 		_lobbyRetries = 0;
 		if (_gapUnsub) { _gapUnsub(); _gapUnsub = null; }
 		_gapTopic = null;
@@ -3056,6 +3229,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function fetchAndSubscribe() {
 		if (fetching) return;
+		clearHeld();
 		ensureListener();
 		ensureDisconnectListener();
 		// Also while a close() made inside another store's update is still on
@@ -3073,7 +3247,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// nothing): apply them now, so a resume starts after them.
 		_applyReceivedFrames();
 		initialLoaded = false;
-		resetBuffer();
+		if (!resuming || bufferWeight < 0) resetBuffer();
+		const waiting = buffer.length;
 		_attachInstalledListener = false;
 		_attachAcquiredRef = false;
 
@@ -3131,7 +3306,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				_setError(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 				return;
 			}
-			_setError(new RpcError('TIMEOUT', `Stream '${path}' timed out after ${formatTimeout(timeout)}`));
+			const late = new RpcError('TIMEOUT', `Stream '${path}' timed out after ${formatTimeout(timeout)}`);
+			if (!_retryResume(late)) _setError(late);
 		}, timeout);
 
 		pending.set(id, {
@@ -3190,13 +3366,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						_loseBuffer();
 					}
 					// Only frames after the requested cursor can overlap its replay.
-					if (replayAnswer && request.seq !== undefined && firstBufferedSeq !== undefined &&
-						firstBufferedSeq <= request.seq) _loseBuffer();
-				}
-				let head = response.seq;
-				if (buffer.length && Number.isSafeInteger(response.epoch) && Number.isSafeInteger(head)) {
-					head = _bufferedReplayHead(head, replayAnswer);
-					if (head === null) _loseBuffer();
+					if (replayAnswer && request.seq !== undefined && bufferWeight >= 0 && _counted(buffer[0], response.epoch) &&
+						/** @type {number} */ (firstBufferedSeq) <= request.seq) _loseBuffer();
 				}
 				if (bufferWeight < 0) { _recoverAnswerOverflow(); return; }
 				// A gap received after this request started can invalidate its
@@ -3210,6 +3381,19 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if ((response.replay === true && replayTopicChanged) || (replayAnswer && !_replayContinues(response, ticket.request))) {
 					retryFullSubscribe();
 					return;
+				}
+				let head = response.seq;
+				const counted = Number.isSafeInteger(response.epoch) && Number.isSafeInteger(head);
+				// The loader ran after the request and saw everything before it.
+				if (waiting && !folded && response.replay !== true) buffer.splice(0, waiting);
+				if (counted && buffer.length) {
+					// Folding keeps only the end of a run. If the run itself began
+					// after a hole, nothing here can fill it.
+					if (folded && _counted(buffer[0], response.epoch) && /** @type {number} */ (firstBufferedSeq) > head + 1) {
+						retryFullSubscribe();
+						return;
+					}
+					head = _orderBuffer(head, response.epoch, replayAnswer);
 				}
 				// A loader snapshot or a flag seeded without a resume cursor can
 				// establish a lower baseline after a reset. Incremental replies
@@ -3264,6 +3448,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 						resetBuffer();
 					}
+					if (initialLoaded) { resuming = false; resumeRetries = 0; }
 					_finishSubscribe();
 					return;
 				}
@@ -3348,16 +3533,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					return;
 				}
 
-				// A confirmed replay includes the numbered prefix through its
-				// own head. Reapplying an older create could undo a later delete.
-				// A loader samples its head before the snapshot, so keep its
-				// live frames even when their numbers overlap the snapshot.
+				// A buffer without checked generations only names its head. Its early
+				// frames all apply, except those a replayed value already includes.
 				if (buffer.length > 0) {
 					let covered = applicationAnswer && response.replay === true ? _lastSeq : null;
-					if (replayAnswer && request.seq !== undefined) covered = response.seq;
 					let included = null;
 					let replacedTo = -1;
-					if (covered === null && (merge === 'latest' || merge === 'set') && response.replay === true && response.fromSeq !== true && Array.isArray(response.data)) {
+					if (covered === null && !counted && (merge === 'latest' || merge === 'set') && response.replay === true && response.fromSeq !== true && Array.isArray(response.data)) {
 						included = new Set();
 						for (const evt of response.data) {
 							if (Number.isSafeInteger(evt.seq) && evt.seq >= 0) {
@@ -3380,6 +3562,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 				}
 				resetBuffer();
+				if (initialLoaded) { resuming = false; resumeRetries = 0; }
 				_finishSubscribe();
 			},
 			reject(err) {
@@ -3402,6 +3585,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// The stream's own status listener may have shown the close already.
 				// A server can answer a subscribe with CONNECTION_CLOSED too, on a
 				// socket that stays open.
+				if (_retryResume(err)) return;
 				if (lobbyRecovery && err?.code === 'UNAVAILABLE' && _lobbyRetries > 0 && subCount > 0 &&
 					clientState.socketUp && !_closedForGoodNow() && _gapTimer === null) {
 					const delay = 1000 * (1 << (3 - _lobbyRetries--));
@@ -3491,6 +3675,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * flash - the full `data` reply replaces the value when it lands.
 	 */
 	function _dropResumeCursors() {
+		_stopResume();
 		_lastSeq = null;
 		_applicationSeq = undefined;
 		_wireEpoch = undefined;
@@ -3507,6 +3692,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * subscribe() is a true cold start.
 	 */
 	function _resetSession() {
+		_stopResume();
+		holeWait = _HOLE_WAIT_MS;
+		askedAfter = Infinity;
 		_replaceManualSnapshot();
 		_lastSourceGap = null;
 		if (topic) _unregisterTopicErrorSetter(topic, _setError);
@@ -3618,6 +3806,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// A tab hidden over an open socket ('suspended') is up: the socket
 			// still carries this stream's subscription and frames.
 			if (s !== 'open' && s !== 'suspended') {
+				_endResume();
 				_cancelOverflowRetry();
 				// First step away from a live connection: record when the outage
 				// began (once) so the reconnect can measure how stale the retained
@@ -3928,6 +4117,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								// subscribe() lands before the timer fires, it resumes
 								// from the retained seq via fetchAndSubscribe. The retained
 								// state takes what was received before the release.
+								_endResume();
 								_applyReceivedFrames();
 								_releaseSubscription();
 								_inGracePeriod = true;
