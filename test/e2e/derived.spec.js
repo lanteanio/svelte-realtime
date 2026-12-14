@@ -179,12 +179,15 @@ test('late join: B subscribes after A publishes; initial fetch reflects derived'
 // 7 - hydrated: a recompute published between B's SSR render and B's
 // subscribe never reaches B's socket, so the subscribe snapshot carries it
 
-test('hydrated: a change between SSR and subscribe reaches the client', async ({ browser }) => {
+test('hydrated: a change between SSR and subscribe reaches the client', async ({ browser, browserName }) => {
 	const aCtx = await browser.newContext();
 	// B's document is fulfilled by the test, not served by the server, so
 	// Chromium's local network access check would refuse its WebSocket to
-	// localhost; a document served by the server needs no such grant.
-	const bCtx = await browser.newContext({ permissions: ['local-network-access'] });
+	// localhost; Firefox and WebKit do not implement this permission and
+	// throw on unknown permission names.
+	const bCtx = await browser.newContext(
+		browserName === 'chromium' ? { permissions: ['local-network-access'] } : {}
+	);
 	try {
 		const a = await aCtx.newPage();
 		await a.goto('/derived/hydrated');

@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { chromium } from '@playwright/test';
+import { launchSelectedBrowser } from './helpers/playwright-browser.js';
 import { compile } from 'svelte/compiler';
 import { rolldown } from 'rolldown';
 
 let browser;
-beforeAll(async () => { browser = await chromium.launch(); });
+beforeAll(async () => { browser = await launchSelectedBrowser(); });
 afterAll(async () => { await browser?.close(); });
 
 async function component(runes, controlsOnly) {
@@ -83,6 +83,7 @@ for (const runes of [undefined, true]) {
 			});
 			await page.goto('http://localhost/');
 			await page.addScriptTag({ content: await component(runes, controlsOnly), type: 'module' });
+			await page.waitForFunction(() => Boolean(window.posts));
 			expect(await page.evaluate(() => [posts.hasMore, posts.cursor, posts.canUndo, posts.canRedo])).toEqual([false, null, false, false]);
 			await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
 			expect(Boolean(socket)).toBe(false);

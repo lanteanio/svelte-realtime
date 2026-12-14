@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { chromium } from '@playwright/test';
+import { launchSelectedBrowser } from './helpers/playwright-browser.js';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -51,7 +51,7 @@ beforeAll(async () => {
 	});
 	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 	origin = 'http://127.0.0.1:' + server.address().port;
-	browser = await chromium.launch({ headless: true });
+	browser = await launchSelectedBrowser();
 }, 30000);
 
 afterAll(async () => {

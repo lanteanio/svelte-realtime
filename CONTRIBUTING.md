@@ -29,12 +29,20 @@ use `npx vitest run test/<name>.test.js`; the focused command does not replace
 `npm test` before review. On Windows PowerShell use `npm.cmd` and `npx.cmd` if
 execution policy blocks the PowerShell shims.
 
-The browser suites require `npx playwright install chromium`. DevTools uses
+The browser suites install all supported Playwright browsers with
+`npx playwright install --with-deps chromium firefox webkit msedge`. Set
+`E2E_BROWSER` (`chromium` default, `firefox`, `webkit`, or `msedge`) to pick
+the browser, for example `E2E_BROWSER=firefox npm run test:e2e`. Firefox starts
+muted (`media.volume_scale=0.0`); WebKit has no mute flag, so run it in a
+container on desktop machines with audio output. DevTools uses
 `npm run test:devtools`. Run `npm run test:e2e` for application E2E tests.
 The installed fixture starts its own development and production
-servers. Run `npm run test:client-recovery` to exercise missed, duplicated
-and reordered WebSocket messages in Chromium. It builds an isolated production
-app using the installed `test/fixture` dependencies.
+servers. Run `npm run test:offline-browser` to verify the IndexedDB offline
+queue in the selected browser, or `npm run test:client-recovery` to exercise
+missed, duplicated and reordered WebSocket messages in a built production app
+using the installed `test/fixture` dependencies. On macOS with Safari Remote
+Automation enabled (`safaridriver --enable`), run `npm run test:safari-smoke`
+for the two-window real Safari counter smoke test.
 Tests that use the native adapter require a supported uWebSockets.js
 binary. State your Node version, OS, architecture, addon availability, exact
 commands and omitted checks in the pull request; a skipped native test is not
@@ -332,7 +340,8 @@ fails to start. It owns no Redis or other external service.
 
 A warm run usually takes 30-90 seconds; first downloads take longer and need
 network access. On Linux install browser OS dependencies first with
-`npx playwright install --with-deps chromium` (CI does this). A missing native
+`npx playwright install --with-deps chromium firefox webkit msedge` (CI installs
+each job's browser with `--with-deps`). A missing native
 addon is a failed prerequisite, never a skipped success. The smoke job runs the
 same `npm run smoke` command on pull requests. This checkpoint complements the
 full browser and chaos suites; it does not replace them.

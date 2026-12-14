@@ -1,6 +1,7 @@
 import { readdirSync } from 'node:fs';
 import { defineConfig } from '@playwright/test';
 import { DEV_PORT, PROD_PORT } from './ports.js';
+import { playwrightUseOptions } from '../helpers/playwright-browser.js';
 
 // Each spec runs twice: once against the Vite dev server and once
 // against the built production server (svelte-adapter-uws output via
@@ -33,6 +34,6 @@ export default defineConfig({
 	workers: 1,
 	globalSetup: './global-setup.js',
 	globalTeardown: './global-teardown.js',
-	use: { headless: true },
+	use: playwrightUseOptions(),
 	projects
 });

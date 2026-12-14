@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { chromium } from '@playwright/test';
+import { launchSelectedBrowser } from './helpers/playwright-browser.js';
 import { createServer } from 'vite';
 import { compileModule } from 'svelte/compiler';
 import { createTestServer } from 'svelte-adapter-uws/testing';
@@ -63,7 +63,7 @@ channel.resync();
 	});
 	await server.listen();
 	origin = 'http://127.0.0.1:' + server.httpServer.address().port;
-	browser = await chromium.launch({ headless: true });
+	browser = await launchSelectedBrowser();
 }, 30000);
 beforeEach(async () => {
 	await context?.close();

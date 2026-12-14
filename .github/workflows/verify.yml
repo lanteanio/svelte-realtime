@@ -60,7 +60,82 @@ jobs:
           name: unit-coverage
           path: coverage/unit
       - run: npm run verify:browser
+      - run: npm run test:offline-browser
       - run: npm run test:smooth-stack
+  browsers:
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    needs: support
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ fromJSON(needs.support.outputs.node).include[0].node }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            test/fixture/package-lock.json
+      - name: Install realtime and fixture dependencies
+        run: |
+          npm ci
+          npm ci --prefix test/fixture
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npm run verify:browser
+        env:
+          E2E_BROWSER: ${{ matrix.browser }}
+      - run: npm run test:offline-browser
+        env:
+          E2E_BROWSER: ${{ matrix.browser }}
+  edge:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    needs: support
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ fromJSON(needs.support.outputs.node).include[0].node }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            test/fixture/package-lock.json
+      - name: Install realtime and fixture dependencies
+        run: |
+          npm ci
+          npm ci --prefix test/fixture
+      - run: npx playwright install --with-deps msedge
+      - run: npm run verify:browser
+        env:
+          E2E_BROWSER: msedge
+      - run: npm run test:offline-browser
+        env:
+          E2E_BROWSER: msedge
+  safari:
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    needs: support
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ fromJSON(needs.support.outputs.node).include[0].node }}
+          cache: npm
+      - run: npm ci
+      - run: sudo safaridriver --enable
+      - run: npm run test:safari-smoke
   onboarding:
     needs: support
     runs-on: ubuntu-24.04

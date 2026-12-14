@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-import { chromium } from '@playwright/test';
+import { launchSelectedBrowser } from './helpers/playwright-browser.js';
 import AxeBuilder from '@axe-core/playwright';
 import { createServer } from 'vite';
 import { compile } from 'svelte/compiler';
@@ -69,7 +69,7 @@ mount(Page, { target: document.querySelector('main') });`;
 	adapter = await createTestServer({ handler: server.realtime() });
 	await vite.listen();
 	origin = 'http://127.0.0.1:' + vite.httpServer.address().port;
-	browser = await chromium.launch({ headless: true });
+	browser = await launchSelectedBrowser();
 }, 60000);
 beforeEach(async () => {
 	await context?.close();

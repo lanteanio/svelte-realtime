@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { chromium } from '@playwright/test';
+import { launchSelectedBrowser } from './helpers/playwright-browser.js';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 
@@ -20,7 +20,7 @@ beforeAll(async () => {
 	});
 	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 	origin = 'http://127.0.0.1:' + server.address().port;
-	browser = await chromium.launch({ headless: true });
+	browser = await launchSelectedBrowser();
 }, 30000);
 beforeEach(async () => {
 	await page?.close();
@@ -440,7 +440,7 @@ it.each([false, true])('bounds code-point previews without grapheme segmentation
  await page.locator('[data-action="toggle-stream"]').click();
  const source = JSON.stringify(payload);
  const prefix = Array.from(source).slice(0, cap).join('');
- const omitted = await page.evaluate(count => new Intl.NumberFormat(navigator.language).format(count), source.length - prefix.length);
+ const omitted = await page.evaluate(count => new Intl.NumberFormat().format(count), source.length - prefix.length);
  const expected = prefix + '... [+' + omitted + ' code units]';
  const preview = await page.locator('#svr-dt-content bdi[dir="ltr"]').textContent();
  expect(preview).toBe(expected);
@@ -636,7 +636,7 @@ it.each([false, true])('keeps complete family emoji at the bounded segmentation 
  expect(prefix.startsWith('"')).toBe(true);
  expect(prefix.length).toBeGreaterThan(1 + family.length);
  expect(prefix.slice(1).replaceAll(family, '')).toBe('');
- const omitted = await page.evaluate(count => new Intl.NumberFormat(navigator.language).format(count), JSON.stringify(payload).length - prefix.length);
+ const omitted = await page.evaluate(count => new Intl.NumberFormat().format(count), JSON.stringify(payload).length - prefix.length);
  expect(preview).toBe(prefix + '... [+' + omitted + ' code units]');
  expect(preview.length).toBeLessThan(cap * 8 + 60);
  expect(preview.isWellFormed()).toBe(true);

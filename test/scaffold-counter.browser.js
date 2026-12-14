@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { chromium } from '@playwright/test';
+import { launchSelectedBrowser } from './helpers/playwright-browser.js';
 import AxeBuilder from '@axe-core/playwright';
 import { createServer } from 'vite';
 import { compile } from 'svelte/compiler';
@@ -67,7 +67,7 @@ export async function increment() {
 	});
 	await server.listen();
 	origin = 'http://127.0.0.1:' + server.httpServer.address().port;
-	browser = await chromium.launch({ headless: true });
+	browser = await launchSelectedBrowser();
 }, 30000);
 beforeEach(async () => {
 	await context?.close();

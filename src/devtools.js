@@ -249,6 +249,22 @@ function init() {
 	content.style.cssText = 'padding:8px;overflow:auto;min-height:0;max-height:320px;';
 
 	const tabNames = ['rpcs', 'streams', 'smooth', 'connection'];
+	/** @param {string} tabName @param {HTMLButtonElement} targetBtn */
+	function selectTab(tabName, targetBtn) {
+		activeTab = tabName;
+		content.setAttribute('aria-labelledby', targetBtn.id);
+		_lastRenderedHtml = '';
+		for (const b of tabs.children) {
+			b.setAttribute('aria-selected', String(b === targetBtn));
+			/** @type {HTMLElement} */ (b).tabIndex = b === targetBtn ? 0 : -1;
+			/** @type {HTMLElement} */ (b).style.fontWeight = b === targetBtn ? 'bold' : 'normal';
+			/** @type {HTMLElement} */ (b).style.borderBottomColor = 'transparent';
+			/** @type {HTMLElement} */ (b).style.color = 'var(--svr-dt-muted, #b3b8cc)';
+		}
+		targetBtn.style.borderBottomColor = 'var(--svr-dt-accent, #ff819a)';
+		targetBtn.style.color = 'var(--svr-dt-text, #f2f4ff)';
+		render(content);
+	}
 	for (const name of tabNames) {
 		const btn = document.createElement('button');
 		btn.textContent = message(name);
@@ -263,21 +279,9 @@ function init() {
 			flex:1;padding:5px;background:none;border:none;color:var(--svr-dt-muted, #b3b8cc);cursor:pointer;
 			font-family:monospace;font-size:11px;border-bottom:2px solid transparent;
 		`;
-		btn.onclick = () => {
-			activeTab = name;
-			content.setAttribute('aria-labelledby', btn.id);
-			_lastRenderedHtml = '';
-			for (const b of tabs.children) {
-				b.setAttribute('aria-selected', String(b === btn));
-				/** @type {HTMLElement} */ (b).tabIndex = b === btn ? 0 : -1;
-				/** @type {HTMLElement} */ (b).style.fontWeight = b === btn ? 'bold' : 'normal';
-				/** @type {HTMLElement} */ (b).style.borderBottomColor = 'transparent';
-				/** @type {HTMLElement} */ (b).style.color = 'var(--svr-dt-muted, #b3b8cc)';
-			}
-			btn.style.borderBottomColor = 'var(--svr-dt-accent, #ff819a)';
-			btn.style.color = 'var(--svr-dt-text, #f2f4ff)';
-			render(content);
-		};
+		btn.onclick = () => selectTab(name, btn);
+		btn.onblur = () => { delete btn.dataset.kbFocus; };
+		btn.onpointerdown = () => { delete btn.dataset.kbFocus; };
 		if (name === activeTab) {
 			btn.style.borderBottomColor = 'var(--svr-dt-accent, #ff819a)';
 			btn.style.color = 'var(--svr-dt-text, #f2f4ff)';
@@ -290,8 +294,9 @@ function init() {
 			if (next < 0) return;
 			event.preventDefault();
 			const target = /** @type {HTMLButtonElement} */ (tabs.children[next]);
+			target.dataset.kbFocus = 'true';
 			target.focus();
-			target.click();
+			selectTab(tabNames[next], target);
 		};
 		tabs.appendChild(btn);
 	}
@@ -333,7 +338,7 @@ function init() {
   #svelte-realtime-devtools div { flex-wrap: wrap; }
   #svelte-realtime-devtools [aria-pressed="true"] { font-weight: bold; text-decoration: underline; }
   #svelte-realtime-devtools [aria-selected="true"] { font-weight: bold; text-decoration: underline; }
-  #svelte-realtime-devtools :focus-visible, #svr-dt-launcher:focus-visible {
+  #svelte-realtime-devtools :focus-visible, #svelte-realtime-devtools [data-kb-focus="true"]:focus, #svr-dt-launcher:focus-visible {
    outline: 2px solid var(--svr-dt-focus, #ffffff); outline-offset: -2px;
   }
   @media (forced-colors: active) {

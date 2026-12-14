@@ -1,5 +1,6 @@
 import { defineConfig } from '@playwright/test';
 import { chaosRun } from './run-context.js';
+import { playwrightUseOptions } from '../helpers/playwright-browser.js';
 
 const run = chaosRun();
 
@@ -14,7 +15,7 @@ export default defineConfig({
 	outputDir: run.results,
 	globalSetup: './global-setup.js',
 	globalTeardown: './global-teardown.js',
-	use: { headless: true },
+	use: playwrightUseOptions(),
 	projects: [
 		{
 			name: 'chaos',

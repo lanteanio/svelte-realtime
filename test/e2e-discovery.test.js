@@ -16,8 +16,11 @@ afterEach(() => {
 it('discovers a newly added browser spec in both dev and production projects', () => {
 	temporary = mkdtempSync(join(testRoot, '.e2e-discovery-'));
 	const fixture = join(temporary, 'e2e');
+	const helpers = join(temporary, 'helpers');
 	mkdirSync(fixture);
+	mkdirSync(helpers);
 	for (const file of ['playwright.config.js', 'ports.js']) cpSync(join(testRoot, 'e2e', file), join(fixture, file));
+	cpSync(join(testRoot, 'helpers', 'playwright-browser.js'), join(helpers, 'playwright-browser.js'));
 	for (const hook of ['global-setup.js', 'global-teardown.js']) writeFileSync(join(fixture, hook), 'export default async function () {}\n');
 	writeFileSync(join(fixture, 'new-feature.spec.js'), "import { test } from '@playwright/test';\ntest('new browser behavior', () => {});\n");
 	const cli = fileURLToPath(new URL('../node_modules/@playwright/test/cli.js', import.meta.url));
