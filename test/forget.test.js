@@ -442,6 +442,37 @@ describe('live.forget - idempotency reverse index', () => {
 });
 
 describe('live.forget - durable store seam', () => {
+	it.each([true, false])('supplies the room writer and key builder at purge time (wrapped: %s)', async wrapped => {
+		const redis = {};
+		const client = { redis, prefix: 'events:', key(name) { return this.prefix + name; } };
+		const purgeUser = vi.fn(async () => 1);
+		configureForget({ platform: { redis: wrapped ? client : redis }, store: { purgeUser } });
+		await live.forget('u1', { tenantId: 't1' });
+		expect(purgeUser).toHaveBeenCalledOnce();
+		const [tenant, user, cascade, options] = purgeUser.mock.calls[0];
+		expect([tenant, user, cascade]).toEqual(['t1', 'u1', true]);
+		expect(options.signal).toBeInstanceOf(AbortSignal);
+		expect(options.roomStore.redis).toBe(redis);
+		for (const family of ['__live-presence:', '__live-room-owner:']) {
+			const name = family + 'board';
+			expect(options.roomStore.key(name)).toBe(wrapped ? 'events:' + name : name);
+		}
+	});
+
+	it('finds the room writer on the worker platform when the erasure platform has no Redis', async () => {
+		const redis = {};
+		const purgeUser = vi.fn(async () => 1);
+		const { cronPlatform } = state;
+		state.cronPlatform = { redis };
+		configureForget({ platform: { publish() {} }, store: { purgeUser } });
+		try {
+			await live.forget('u1', { tenantId: 't1' });
+			expect(purgeUser.mock.calls[0][3].roomStore.redis).toBe(redis);
+		} finally {
+			state.cronPlatform = cronPlatform;
+		}
+	});
+
 	it('awaits store.purgeUser and folds a numeric count into rowsAffected', async () => {
 		let seen = null;
 		configureForget({ store: { async purgeUser(tenantId, userId, cascade) { seen = { tenantId, userId, cascade }; return 7; } } });

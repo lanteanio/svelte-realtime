@@ -35,6 +35,7 @@ import { _coordinateForget, _startCluster } from './forget-cluster.js';
 import { _isForgetCluster, _readAggregateErasure } from './aggregate-generation.js';
 import { _authenticatedIdentityKey } from './identity.js';
 import { _purgeCrdtDocs } from './crdt.js';
+import { _roomRedis } from './room-redis.js';
 import { _ownerEmit } from './room-owner.js';
 import { state } from './state.js';
 import { createForgetJobStore } from './forget-jobs.js';
@@ -57,7 +58,7 @@ import { _isMemoryDeadLetterStore } from './dead-letter.js';
  * never imports it. Set via `configureForget({ store })`. With a job store,
  * a fourth argument `{ signal }` carries an AbortSignal that fires when the
  * job is abandoned or the run loses its lease to another run.
- * @type {{ purgeUser: (tenantId: string | null, userId: string, cascade: any, options?: { signal: AbortSignal }) => Promise<number | Record<string, number> | { rowsAffected?: number | Record<string, number>, ownerSuccessions?: Array<{ topic: string, owner: string | null, reason: string }> }> } | null}
+ * @type {{ purgeUser: (tenantId: string | null, userId: string, cascade: any, options?: { signal?: AbortSignal, roomStore?: { redis: any, key: (name: string) => string } }) => Promise<number | Record<string, number> | { rowsAffected?: number | Record<string, number>, ownerSuccessions?: Array<{ topic: string, owner: string | null, reason: string }> }> } | null}
  */
 let _forgetStore = null;
 
@@ -1312,9 +1313,16 @@ async function _erase(userId, tenantId, cascade, jobId, failure, plan, holders =
 			// A purge that commits after its timeout still announces the owner
 			// changes it made: a retry finds those rooms already handed over and
 			// reports nothing for them, so this is their only announcement.
-			const purge = sharedSignal === undefined
-				? _forgetStore.purgeUser(tenantId, userId, cascade)
-				: _forgetStore.purgeUser(tenantId, userId, cascade, { signal: sharedSignal });
+			// Resolve the room writer for this run. A client and its key
+			// builder belong together and must never enter a persisted job.
+			const roomStore = _roomRedis(_forgetPlatform) ?? _roomRedis(state.cronPlatform) ?? _roomRedis(state.derivedPlatform);
+			const purge = roomStore
+				? _forgetStore.purgeUser(tenantId, userId, cascade, {
+					signal: sharedSignal ?? new AbortController().signal, roomStore
+				})
+				: sharedSignal === undefined
+					? _forgetStore.purgeUser(tenantId, userId, cascade)
+					: _forgetStore.purgeUser(tenantId, userId, cascade, { signal: sharedSignal });
 			// A cluster waiter has its own deadline. Keep the actual operation
 			// in flight until settlement so a poll never starts a second purge.
 			const durable = clusterStores ? await purge : await _bounded(purge, {

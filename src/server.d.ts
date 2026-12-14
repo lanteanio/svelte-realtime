@@ -336,7 +336,7 @@ export type RegisteredUser = Register extends { user: infer User } ? User : any;
  * `abortSignal` or any accessor added later.
  */
 export interface LiveContext<UserData = RegisteredUser> {
-	/** Cooperative execution deadline from live.lock({ maxExecutionMs }); pass to abort-aware work. */
+	/** Present while holding a live.lock. Aborts on reported lease loss or an execution deadline, including an enclosing lock's. */
 	lockSignal?: AbortSignal;
 	/**
 	 * This call's own signal. It fires within one 250 ms tick after the call's
@@ -2704,7 +2704,7 @@ export namespace live {
 	interface Lock {
 		withLock<T>(
 			key: string,
-			fn: () => T | Promise<T>,
+			fn: (signal?: AbortSignal) => T | Promise<T>,
 			opts?: { maxWaitMs?: number }
 		): Promise<T>;
 	}
@@ -2725,6 +2725,12 @@ export namespace live {
 	 * `lock: createDistributedLock(redis)` from
 	 * `svelte-adapter-uws-extensions/redis/lock` (or any object exposing
 	 * `withLock(key, fn)` matching the contract).
+	 *
+	 * Every acquisition provides `ctx.lockSignal`. It aborts if the lock
+	 * reports lease loss or its execution deadline expires. Pass it to
+	 * cancellable work and check it before committing a write. A distributed
+	 * lease is advisory. Where stale writes must be impossible, use a fenced
+	 * operation whose destination rejects older tokens atomically.
 	 *
 	 * Use for cron-ish triggers, expensive recompute, single-flight cache
 	 * fills, and atomic read-modify-write on shared records.
@@ -6212,10 +6218,11 @@ export interface ForgetOwnerSuccession {
  * instance could not resolve locally. With a job store, a fourth argument
  * carries an `AbortSignal` that fires when the erasure job is abandoned or
  * the run loses its lease to another run; a store may stop early on it. It must tolerate concurrent calls for the same
- * user.
+ * user. When the platform supplies Redis, use `roomStore.redis` and
+ * `roomStore.key(name)` together for room presence and ownership only.
  */
 export interface ForgetStore {
-	purgeUser(tenantId: string | null, userId: string, cascade: any, options?: { signal: AbortSignal }): Promise<number | Record<string, number> | { rowsAffected?: number | Record<string, number>, ownerSuccessions?: ForgetOwnerSuccession[] }>;
+	purgeUser(tenantId: string | null, userId: string, cascade: any, options?: { signal: AbortSignal, roomStore?: { redis: unknown, key(name: string): string } }): Promise<number | Record<string, number> | { rowsAffected?: number | Record<string, number>, ownerSuccessions?: ForgetOwnerSuccession[] }>;
 }
 
 /**

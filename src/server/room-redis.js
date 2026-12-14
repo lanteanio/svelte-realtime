@@ -9,7 +9,9 @@ const rawKey = (/** @type {string} */ name) => name;
 export function _roomRedis(platform) {
 	const client = platform?.redis;
 	if (!client) return null;
-	return client.redis && typeof client.key === 'function' ? client : { redis: client, key: rawKey };
+	return client.redis && typeof client.key === 'function'
+		? { redis: client.redis, key: (/** @type {string} */ name) => client.key(name) }
+		: { redis: client, key: rawKey };
 }
 
 // Owner and directory reads and writes must agree on whether to use the

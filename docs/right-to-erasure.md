@@ -46,6 +46,8 @@ The `forget.incomplete` event lists failed surfaces without user IDs or exceptio
 Pending cleanup keeps scrubbed retry targets within the presence-ref limit. The user cannot rejoin affected rooms until cleanup succeeds.
 
 - For memberships held here, peers receive tenant-scoped presence and cursor removals. Each membership retains its own storage and publishing platform, even without an erasure platform. Missing or failed publication is retryable. Owner succession waits for replay publication.
+- A durable store receives the Redis client that writes room presence and ownership in the fourth argument, as `options.roomStore`. Use its `redis` client and `key(name)` function together for those two room families. Other stores keep their own namespaces. Nothing is passed when no platform has Redis.
+- `createForgetStore` from `svelte-adapter-uws-extensions` uses this writer in versions after `0.6.0-next.66`. It then erases the rooms of this application and no others, also when `platform.redis` and the store hold different objects for the same Redis. `0.6.0-next.66` ignores it and always looks at unprefixed room keys. With that version and a client that has a `keyPrefix`, keep the raw client on `platform.redis`.
 - Remote-only rooms need the durable store. It removes presence and cursor rows, but connected peers keep these entries until resubscription. Realtime publishes owner changes reported by the store through the erasure platform or the platform captured at startup.
 
 ## Protect audit records
@@ -77,8 +79,8 @@ import { configureForget } from 'svelte-realtime/server';
 import { createForgetStore } from 'svelte-adapter-uws-extensions/forget-store';
 
 configureForget({
-  store: createForgetStore({ registry, idempotency, presence, cursor }),
-  platform   // supplies the Redis handle the presence purge needs
+  store: createForgetStore({ registry, idempotency, presence, cursor }, { redis }), // redis: the client on platform.redis
+  platform
 });
 ```
 
