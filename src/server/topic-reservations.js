@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { createPiiRedactor } from './pii-redact.js';
 import { _getAuthenticatedId } from './identity.js';
-import { _isTenancyEnabled, _stripAnyTenantTopic } from './tenant.js';
+import { _isTenancyEnabled, _stripAnyTenantTopic, _stripSharedTopic } from './tenant.js';
 import { _declaredStreamTopic, _topicWsCounts, _declaredRedact, _topicRedact } from './state.js';
 
 /** @typedef {{ prefix: string, replay?: boolean, piiRedact?: Function, onError?: Function }} TopicFamily */
@@ -24,6 +24,9 @@ export function endTopicAdmission() { pendingAdmissions--; }
 /** @param {string} logical @param {Map<string, TopicFamily>} [policies] */
 export function topicFamily(logical, policies = families) {
 	if (!policies.size || typeof logical !== 'string') return;
+	// Scope belongs to the wire topic and its replay buffer. Family policies
+	// use the logical namespace for both shared and tenant declarations.
+	logical = _stripSharedTopic(logical);
 	const end = logical.indexOf(':');
 	if (end > 0) return policies.get(logical.slice(0, end + 1));
 }

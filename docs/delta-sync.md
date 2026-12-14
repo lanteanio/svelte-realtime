@@ -151,7 +151,7 @@ export const entries = live.stream(
 
 ## Reserve a namespace
 
-A family reserves the entire logical prefix across all tenants. Use 1 to 128 ASCII letters, digits, underscores or hyphens followed by one colon. A double underscore at the start is reserved. The policy requires replay, a synchronous redaction function, or both. Pass the same function objects for `piiRedact` and its optional `onError` on this worker.
+A family reserves the entire logical prefix across all tenants and for `scope: 'shared'` topics. `archive:` also covers `@s/archive:...`, with its own replay buffer, on workers without a subscriber too. Use 1 to 128 ASCII letters, digits, underscores or hyphens followed by one colon. A double underscore at the start is reserved. The policy requires replay, a synchronous redaction function, or both. Pass the same function objects for `piiRedact` and its optional `onError` on this worker.
 
 In a background publish the error handler receives a null context. Keep unrelated topics, static streams, channels and competing selectors outside this namespace. A conflicting stream admission fails with `VALIDATION`. This policy governs replay and redaction only. Keep access checks in the stream and deploy any transforms on every publisher too.
 

@@ -235,6 +235,52 @@ it('protects a cold publisher and rejects conflicting declarations and reloads',
 	expect(await server.platform.replay.seq('archive:cold')).toBe(1);
 });
 
+it('applies one family to cold tenant and shared publishers with separate replay buffers', async () => {
+	await start(undefined, { ...limits, families: [family] }, user => user.tenant);
+	const client = await connect({ ...reader, tenant: 'beta' });
+	// No subscription or local stream declaration has installed an exact policy.
+	const logical = 'archive:cold:1';
+	const tenant = '@t/beta/' + logical;
+	const shared = '@s/' + logical;
+	api.publish(tenant, 'created', { id: 'tenant', private: 'example' });
+	api.live.shared.publish(logical, 'created', { id: 'shared', private: 'example' });
+	for (const [topic, id] of [[tenant, 'tenant'], [shared, 'shared']]) {
+		expect(await server.platform.replay.since(topic, 0)).toEqual([
+			{ topic, event: 'created', seq: 1, data: { id } }
+		]);
+	}
+	for (const scope of ['tenant', 'shared']) {
+		const route = 'archive/' + scope;
+		api.__register(route, api.live.stream(topicFor, empty, { scope, replay: true }));
+		expect(await subscribe(client, route, ['cold:1'])).toMatchObject({ ok: false, code: 'VALIDATION' });
+	}
+	api.__register('archive/allowed', api.live.stream(topicFor, empty, { ...policy, scope: 'shared' }));
+	for (const id of ['cold:1', 'cold:2', 'cold:3']) {
+		expect(await subscribe(client, 'archive/allowed', [id])).toMatchObject({ ok: true });
+	}
+	api.live.shared.publish(logical, 'created', { id: 'new', private: 'example' });
+	await vi.waitFor(() => expect(client.frames.find(frame => frame.topic === shared)?.data).toEqual({ id: 'new' }));
+	expect(await server.platform.replay.seq(tenant)).toBe(1);
+});
+
+it('redacts cold tenant and shared publishes through live.tenant and live.shared without local subscribers', async () => {
+	const redact = ({ id, title }) => ({ id, title });
+	await start(undefined, { ...limits, families: [{ prefix: 'archive:', replay: true, piiRedact: redact }] }, user => user.tenant);
+	for (const scope of ['tenant', 'shared']) {
+		api.live.stream((ctx, room) => 'archive:' + (ctx.user ? '' : 'x') + room, empty, { scope, piiRedact: redact, replay: true });
+	}
+	const row = { id: 1, title: 'ok', email: 'victim@example.com' };
+	api.live.tenant('beta').publish('archive:x:1', 'created', row);
+	api.live.shared.publish('archive:x:1', 'created', row);
+	expect(await server.platform.replay.since('@t/beta/archive:x:1', 0)).toEqual([
+		{ topic: '@t/beta/archive:x:1', event: 'created', seq: 1, data: { id: 1, title: 'ok' } }
+	]);
+	expect(await server.platform.replay.since('@s/archive:x:1', 0)).toEqual([
+		{ topic: '@s/archive:x:1', event: 'created', seq: 1, data: { id: 1, title: 'ok' } }
+	]);
+	expect(() => configure({ prefix: '@s/archive:', replay: true, piiRedact: redact })).toThrow(/topicMetadata/);
+});
+
 it('keeps tenant buffers distinct under a shared logical family', async () => {
 	api.__register('archive/opaque', api.live.stream(topicFor, empty, policy));
 	await start(undefined, { ...limits, families: [family] }, user => user.tenant);
@@ -276,6 +322,9 @@ it('prevents a different factory from enabling replay on a redaction-only family
 	await start(undefined, { ...limits, families: [{ ...family, replay: false }] });
 	await connect();
 	api.live.stream((_ctx, name) => 'archive:' + name, empty, policy);
+	api.live.stream((_ctx, name) => 'archive:' + name, empty, { ...policy, scope: 'shared' });
+	api.live.shared.publish('archive:cold', 'created', { id: 'one', private: 'example' });
+	expect(await server.platform.replay.seq('@s/archive:cold')).toBe(0);
 	for (const topic of ['archive:cold', '@t/red/archive:cold']) {
 		api.publish(topic, 'created', { id: 'one', private: 'example' });
 		expect(await server.platform.replay.seq(topic)).toBe(0);

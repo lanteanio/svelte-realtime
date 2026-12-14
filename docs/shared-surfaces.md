@@ -45,6 +45,7 @@ Every `scope: 'shared'` surface addresses `@s/<logical>` unconditionally, even w
 Bare `<logical>`, tenant `@t/<tenantId>/<logical>`, and shared `@s/<logical>` are pairwise disjoint:
 
 - A tenant-scoped declaration and a `scope: 'shared'` declaration can share the same logical topic name without colliding in subscriptions, replay buffers, `piiRedact`, `coalesceBy`, alarms, CRDT persistence, smooth worlds, or room rosters.
+- A [`topicMetadata` family](delta-sync.md) names a logical prefix, so its replay and redaction apply to the shared topics under that prefix as they do to tenant topics.
 - Framework-owned protocol prefixes compose as `__crdt:@s/<logical>`, `__smooth:@s/<logical>`, and `__smoothcell:@s/<logical>#<cell>`.
 - Manual `'@s/'` prefixes are refused on every logical-topic declaration and app publish boundary (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.tenant(id).publish`, top-level `publish()`, and `live.forget` `cascade.crdt`).
 
