@@ -102,7 +102,13 @@ function forwardsParameters(params, args) {
  */
 function interruptsSetup(node) {
 	if (!node?.type) return false;
-	if (node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' || node.type === 'AwaitExpression') return true;
+	if (
+		node.type === 'AssignmentExpression' ||
+		node.type === 'UpdateExpression' ||
+		node.type === 'AwaitExpression' ||
+		(node.type === 'ForOfStatement' && node.await) ||
+		(node.type === 'VariableDeclaration' && node.kind === 'await using')
+	) return true;
 	return Object.values(node).some(child => Array.isArray(child)
 		? child.some(interruptsSetup)
 		: interruptsSetup(child));
@@ -146,13 +152,48 @@ function collectHoisted(node, names, hoistedFns) {
 }
 
 /**
+ * Check whether an AST subtree contains a ReturnStatement inside the current
+ * function scope (ignoring nested functions and classes).
+ * @param {any} node
+ * @returns {boolean}
+ */
+function containsReturn(node) {
+	if (!node || typeof node !== 'object' || !node.type) return false;
+	if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression' || node.type === 'ClassDeclaration' || node.type === 'ClassExpression' || node.type === 'ObjectMethod' || node.type === 'ClassMethod') return false;
+	if (node.type === 'ReturnStatement') return true;
+	for (const value of Object.values(node)) {
+		if (Array.isArray(value)) {
+			if (value.some(containsReturn)) return true;
+		} else if (value && typeof value === 'object' && containsReturn(value)) return true;
+	}
+	return false;
+}
+
+/**
+ * True when executing `node` unconditionally exits via `throw`.
+ * @param {any} node
+ * @returns {boolean}
+ */
+function alwaysThrows(node) {
+	if (!node) return false;
+	if (node.type === 'ThrowStatement') return true;
+	if (node.type === 'BlockStatement') {
+		for (const stmt of node.body) {
+			if (alwaysThrows(stmt)) return true;
+		}
+	}
+	return false;
+}
+
+/**
  * Recognize straight-line delegation only. Track setup bindings so a local
  * with the same name as the hook set cannot verify a different call.
  * @param {any} fn
  * @param {(node: any) => boolean} isHookObject
  * @param {Set<string>} pushHooks
+ * @param {Map<string, { name: string, owner: any }>} directHooks
  */
-function delegatedHook(fn, isHookObject, pushHooks) {
+function delegatedHook(fn, isHookObject, pushHooks, directHooks) {
 	if (fn.generator || (fn.params.length !== 1 && fn.params.length !== 2)) return;
 	const hook = fn.params.length === 1 ? 'init' : 'open';
 	const locals = new Set();
@@ -182,11 +223,22 @@ function delegatedHook(fn, isHookObject, pushHooks) {
 			}
 			continue;
 		}
+		if (statement.type === 'IfStatement' && !statement.alternate && !interruptsSetup(statement) &&
+			!containsReturn(statement.consequent) && alwaysThrows(statement.consequent)) {
+			continue;
+		}
 		const expression = statement.type === 'ExpressionStatement' ? statement.expression
 			: statement.type === 'ReturnStatement' && i === statements.length - 1 ? statement.argument : null;
 		const call = expression?.type === 'AwaitExpression' ? expression.argument : expression;
 		if (call?.type !== 'CallExpression') return;
 		if (interruptsSetup(call)) return;
+		if (call.callee.type === 'Identifier') {
+			const alias = directHooks.get(call.callee.name);
+			if (alias?.name === hook) {
+				if (locals.has(call.callee.name) || !forwardsParameters(fn.params, call.arguments)) return;
+				return { name: hook, owner: alias.owner };
+			}
+		}
 		const target = memberName(call.callee) === hook ? call.callee.object : null;
 		const pushOpen = hook === 'open' && target?.type === 'Identifier' && pushHooks.has(target.name);
 		if (!target || (!pushOpen && !isHookObject(target))) {
@@ -271,10 +323,6 @@ export function _runtimeExports(source, filename, arming = { verified: false, pa
 	const hookObjects = new Set(declarations.filter(binding => binding.id.type === 'Identifier' && (isFactory(binding.init) || isRoomHooks(binding.init))).map(binding => binding.id.name));
 	const isHookObject = node => isFactory(node) || isRoomHooks(node) || node?.type === 'Identifier' && hookObjects.has(node.name);
 	const known = new Map();
-	for (const fn of functions) {
-		const hook = delegatedHook(fn, isHookObject, pushHooks);
-		if (hook) known.set(fn.id.name, hook);
-	}
 	for (const { id, init } of declarations) {
 		if (id.type === 'ObjectPattern' && isHookObject(init)) {
 			for (const property of id.properties) {
@@ -287,10 +335,18 @@ export function _runtimeExports(source, filename, arming = { verified: false, pa
 			if (hook) {
 				const pushOpen = hook === 'open' && init.object.type === 'Identifier' && pushHooks.has(init.object.name);
 				if (isHookObject(init.object) || pushOpen) known.set(id.name, { name: hook, owner: pushOpen ? null : hookOwner(init.object) });
-			} else if (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression') {
-				const delegated = delegatedHook(init, isHookObject, pushHooks);
-				if (delegated) known.set(id.name, delegated);
 			}
+		}
+	}
+	const directHooks = new Map(known);
+	for (const fn of functions) {
+		const hook = delegatedHook(fn, isHookObject, pushHooks, directHooks);
+		if (hook) known.set(fn.id.name, hook);
+	}
+	for (const { id, init } of declarations) {
+		if (id.type === 'Identifier' && init && (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression')) {
+			const delegated = delegatedHook(init, isHookObject, pushHooks, directHooks);
+			if (delegated) known.set(id.name, delegated);
 		}
 	}
 	const hooks = new Map();

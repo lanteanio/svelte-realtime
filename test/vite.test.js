@@ -1117,7 +1117,10 @@ describe('hooks.ws.js detection', () => {
 		"import { pushHooks } from 'svelte-realtime/server'; export const open = pushHooks.open; export { message, close, unsubscribe } from 'svelte-realtime/server';",
 		"import { board } from './live/collab.js'; export const { open, close, message, unsubscribe, init, shutdown } = board.hooks;",
 		"import { live, realtime } from 'svelte-realtime/server'; const hooks = realtime(); const registry = { hooks: { open() {}, close() {} } }; export const { message, unsubscribe, shutdown } = hooks; export function init(ctx) { live.configurePush({ remoteRegistry: registry }); return hooks.init(ctx); } export const open = registry.hooks.open; export const close = registry.hooks.close;",
-		"import { realtime as liveHooks } from 'svelte-realtime/server'; const hooks = liveHooks(); export const init = async ctx => hooks.init(ctx); export const { message, close, unsubscribe } = hooks;"
+		"import { realtime as liveHooks } from 'svelte-realtime/server'; const hooks = liveHooks(); export const init = async ctx => hooks.init(ctx); export const { message, close, unsubscribe } = hooks;",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export function init(ctx) { if (ctx.platform.smooth) throw new Error('already armed'); initRealtime(ctx); }",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, open: openRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export const open = (ws, ctx) => { if (!ctx.platform) { throw new Error('missing platform'); } openRealtime(ws, ctx); };",
+		"import { realtime, createMessage } from 'svelte-realtime/server'; const { init: initRealtime, close, unsubscribe } = realtime(); export { close, unsubscribe }; export const message = createMessage({}); export async function init(ctx) { if (!ctx.platform) throw new Error('missing'); await initRealtime(ctx); await setup(ctx); }"
 	])('accepts a known Realtime arming hook', source => {
 		setup({
 			'counter.js': 'export const counter = live.stream("count", () => 0);',
@@ -1163,7 +1166,14 @@ describe('hooks.ws.js detection', () => {
 		"export { arm as subscribe, handler as message, closed as close, left as 'unsubscribe' } from './handlers';",
 		"export * from './handlers';",
 		"import { board } from './live/other.js'; export const { init, message, close, unsubscribe } = board.hooks;",
-		"import { realtime } from 'svelte-realtime/server'; const hooks = realtime(); export function init(ctx) { if (ctx) return hooks.init(ctx); } export const { message, close, unsubscribe } = hooks;"
+		"import { realtime } from 'svelte-realtime/server'; const hooks = realtime(); export function init(ctx) { if (ctx) return hooks.init(ctx); } export const { message, close, unsubscribe } = hooks;",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export function init(ctx) { if (ctx.platform.smooth) return; initRealtime(ctx); }",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export async function init(ctx) { if (await check(ctx)) throw new Error('bad'); initRealtime(ctx); }",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export async function init(ctx) { if (ctx.platform.smooth) { for await (const x of stream) {} throw new Error('bad'); } initRealtime(ctx); }",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export async function init(ctx) { if (ctx.platform.smooth) { await using x = getRes(); throw new Error('bad'); } initRealtime(ctx); }",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export function init(ctx) { if (cond) { if (skip) return; throw new Error('bad'); } initRealtime(ctx); }",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime, message, close, unsubscribe } = realtime(); export { message, close, unsubscribe }; export function init(initRealtime) { initRealtime(initRealtime); }",
+		"import { realtime } from 'svelte-realtime/server'; const { init: initRealtime } = realtime(); export const { message, close, unsubscribe } = realtime(); export function init(ctx) { initRealtime(ctx); }"
 	])('warns when an arming hook is absent or unverified', source => {
 		setup({
 			'counter.js': 'export const counter = live.stream("count", () => 0);',
