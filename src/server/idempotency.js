@@ -20,7 +20,6 @@ const _ENV = '__srk_idem_env';
 const _FP = '__srk_idem_fp';
 const _VAL = '__srk_idem_v';
 
-const _FINGERPRINT_MAX_DEPTH = 64;
 const _FINGERPRINT_MAX_NODES = 100000;
 const _FINGERPRINT_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -39,9 +38,9 @@ const _SHARED_LIMIT = 2;
 /**
  * Stream a deterministic canonical representation of `root` directly into a
  * SHA-256 hash: object keys are sorted so payloads differing only in key order
- * fingerprint identically. Uses an explicit stack with bounded nesting depth,
- * node budget, and byte budget, and rejects circular references and detached
- * binary buffers.
+ * fingerprint identically. Uses an explicit heap stack with bounded node and
+ * byte budgets (no JS call-stack recursion), and rejects circular references
+ * and detached binary buffers.
  * @param {any} root
  * @returns {string}
  */
@@ -102,7 +101,6 @@ function _hashStable(root) {
 		if (v instanceof Map || v instanceof Set || v instanceof RegExp) {
 			throw new Error('unsupported object type');
 		}
-		if (stack.length >= _FINGERPRINT_MAX_DEPTH) throw new Error('maximum nesting depth exceeded');
 		if (active.has(v)) throw new Error('circular reference');
 		if (Array.isArray(v)) {
 			if (nodes + v.length > _FINGERPRINT_MAX_NODES) throw new Error('maximum node count exceeded');
@@ -170,8 +168,8 @@ function _isIdempotencyEnvelope(cached) {
  * Fingerprint the request args so a replayed idempotency key carrying a
  * DIFFERENT payload is caught (a typed error) instead of silently returning the
  * first request's cached result. Fails closed with `INVALID_REQUEST` when args
- * cannot be canonically serialized (for example, excessive nesting depth,
- * circular references, or unsupported values).
+ * cannot be canonically serialized (for example, exceeding the node/byte
+ * budget, circular references, or unsupported values).
  * @param {any[]} args
  * @returns {string}
  */

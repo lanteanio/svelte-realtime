@@ -290,7 +290,7 @@ describe('idempotency argument fingerprinting and envelope integrity', () => {
 		return cur;
 	}
 
-	it('fails closed on deeply nested args and never bypasses IDEMPOTENCY_KEY_REUSED', async () => {
+	it('fingerprints deeply nested JSON iteratively without stack overflow or IDEMPOTENCY_KEY_REUSED bypass', async () => {
 		let calls = 0;
 		const handler = live.idempotent({ keyFrom: () => 'deep-k' }, async (_ctx, payload) => {
 			calls++;
@@ -305,8 +305,8 @@ describe('idempotency argument fingerprinting and envelope integrity', () => {
 		const first = await rpcCall(ws, platform, 'idem/deep', [{ ok: true }]);
 		expect(first).toMatchObject({ ok: true, data: { calls: 1, kind: 'object' } });
 
-		// Even with raised ingress depth, deeply nested args fail closed instead of
-		// returning the cached result or overflowing the call stack.
+		// Even with raised ingress depth, a 5000-level nested replay hashes iteratively
+		// without overflowing the stack and is rejected as IDEMPOTENCY_KEY_REUSED.
 		const rawDeepJson = `{"rpc":"idem/deep","id":"deep-replay","args":[${'['.repeat(5000)}1${']'.repeat(5000)}]}`;
 		const rawBuf = new TextEncoder().encode(rawDeepJson).buffer;
 		handleRpc(ws, rawBuf, platform, { maxEnvelopeDepth: 10000 });
@@ -314,19 +314,40 @@ describe('idempotency argument fingerprinting and envelope integrity', () => {
 		const replay = platform.sent.find((f) => f.topic === '__rpc' && f.event === 'deep-replay')?.data;
 		expect(replay).toMatchObject({
 			ok: false,
-			code: 'INVALID_REQUEST',
-			error: 'idempotency request arguments could not be fingerprinted'
+			code: 'IDEMPOTENCY_KEY_REUSED'
 		});
 		expect(replay.data).toBeUndefined();
 		expect(calls).toBe(1);
 
-		// Initial call with deeply nested args also fails closed before running handler.
-		const deep = makeDeepArray(5000);
-		const fresh = live.idempotent({ keyFrom: () => 'deep-fresh' }, async () => {
+		// Ordinary 65-level and 5000-level nested JSON arguments succeed, cache, and replay identically.
+		let nestedCalls = 0;
+		const nestedHandler = live.idempotent({ keyFrom: () => 'deep-65' }, async () => {
+			nestedCalls++;
+			return 42;
+		});
+		const ctx = { user: { id: 'u1' }, ws, platform };
+		const deep65 = makeDeepArray(65);
+		expect(await nestedHandler(ctx, deep65)).toBe(42);
+		expect(await nestedHandler(ctx, makeDeepArray(65))).toBe(42);
+		expect(nestedCalls).toBe(1);
+		await expect(nestedHandler(ctx, makeDeepArray(66))).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+
+		let deep5kCalls = 0;
+		const deep5kHandler = live.idempotent({ keyFrom: () => 'deep-5000' }, async () => {
+			deep5kCalls++;
+			return 'ok-5000';
+		});
+		expect(await deep5kHandler(ctx, makeDeepArray(5000))).toBe('ok-5000');
+		expect(await deep5kHandler(ctx, makeDeepArray(5000))).toBe('ok-5000');
+		expect(deep5kCalls).toBe(1);
+
+		// Payloads exceeding the node budget still fail closed with INVALID_REQUEST before running handler.
+		const huge = new Array(100005).fill(1);
+		const hugeHandler = live.idempotent({ keyFrom: () => 'huge-nodes' }, async () => {
 			calls++;
 			return 'should-not-run';
 		});
-		await expect(fresh({ user: { id: 'u1' }, ws, platform }, deep)).rejects.toMatchObject({
+		await expect(hugeHandler(ctx, huge)).rejects.toMatchObject({
 			code: 'INVALID_REQUEST',
 			message: 'idempotency request arguments could not be fingerprinted'
 		});
