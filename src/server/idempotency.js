@@ -222,7 +222,7 @@ let _defaultIdempotencyStore = null;
  * limit refuses the new key, so no caller's traffic can evict a result another
  * caller may retry.
  */
-function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
+export function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 	const tenantLimit = Math.min(1000, maxEntries);
 	const reserve = Math.min(1000, Math.floor(maxEntries / 10));
 	const reserveLimit = Math.min(100, reserve);
@@ -484,7 +484,7 @@ function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 				inflight.delete(key);
 				if (!results.has(key)) _releaseCapacity(key);
 				_releaseUser(idemUser, activeUser);
-				if (resolveInflight) resolveInflight(value);
+				if (resolveInflight) resolveInflight({ value });
 			},
 			async abort() {
 				if (settled) return;
@@ -541,7 +541,12 @@ function _createInMemoryIdempotencyStore({ maxEntries = 10000 } = {}) {
 			const idemUser = meta && typeof meta.user === 'string' ? _tenantKey(meta.tenant, meta.user) : null;
 			const activeUser = _retainUser(idemUser);
 			while (inflight.has(key)) {
-				try { await inflight.get(key); } catch {}
+				let settled;
+				try { settled = await inflight.get(key); } catch { settled = undefined; }
+				if (settled !== undefined) {
+					_releaseUser(idemUser, activeUser);
+					return { result: settled.value };
+				}
 				const re = results.get(key);
 				if (re && re.expiresAt > runtimeNow()) {
 					_releaseUser(idemUser, activeUser);

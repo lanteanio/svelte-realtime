@@ -52,14 +52,47 @@ describe('idempotency erasure across long-running requests', () => {
 			clock = 100000;
 			await bob.call('work/run', 'trigger-sweep');
 			release.resolve();
-			await first;
-			await waiting;
+			const firstRes = await first;
+			const waitingRes = duplicate ? await waiting : null;
+			expect(firstRes).toEqual({ count: 1 });
+			if (duplicate) expect(waitingRes).toEqual({ count: 1 });
 			const after = await alice.call('work/run', 'slow');
-			expect(after).toEqual({ count: duplicate ? 3 : 2 });
+			expect(after).toEqual({ count: 2 });
 			expect(await alice.call('work/run', 'slow')).toEqual(after);
-			expect(calls.get('alice:slow')).toBe(duplicate ? 3 : 2);
+			expect(calls.get('alice:slow')).toBe(2);
 		});
 	}
+
+	it('does not cache erased work when a waiting duplicate retries after the first call aborts', async () => {
+		env.register('work', {
+			flaky: live.idempotent({ keyFrom: (ctx, key) => ctx.user.id + ':' + key }, async (ctx, key) => {
+				const id = ctx.user.id + ':' + key;
+				const count = (calls.get(id) || 0) + 1;
+				calls.set(id, count);
+				if (count === 1) {
+					entered.resolve();
+					await release.promise;
+					throw new Error('transient');
+				}
+				return { count };
+			})
+		});
+		const first = alice.call('work/flaky', 'retry');
+		await entered.promise;
+		const waiting = alice.call('work/flaky', 'retry');
+		await nextTurn();
+		clock = 2000;
+		await live.forget('alice');
+		clock = 100000;
+		await bob.call('work/run', 'trigger-sweep');
+		release.resolve();
+		await expect(first).rejects.toThrow();
+		expect(await waiting).toEqual({ count: 2 });
+		// The retry arrived before forget, so its result must not be cached either.
+		const after = await alice.call('work/flaky', 'retry');
+		expect(after).toEqual({ count: 3 });
+		expect(await alice.call('work/flaky', 'retry')).toEqual(after);
+	});
 
 	it('retains an active user fence when their last older cached result expires', async () => {
 		await alice.call('work/run', 'expired');

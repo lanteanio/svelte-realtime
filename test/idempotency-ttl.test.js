@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { live, _resetIdempotencyStore } from '../src/server.js';
+import { _createInMemoryIdempotencyStore } from '../src/server/idempotency.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 
 afterEach(() => {
@@ -52,4 +53,46 @@ it('accepts an integer TTL and caches successful work', async () => {
 	await expect(fn({ user: { id: 'member' } })).resolves.toBe('value');
 	await expect(fn({ user: { id: 'member' } })).resolves.toBe('value');
 	expect(work).toHaveBeenCalledOnce();
+});
+
+it('coalesces concurrent in-flight callers on ttlSeconds: 0 without caching sequential calls', async () => {
+	let release;
+	const gate = new Promise((resolve) => { release = resolve; });
+	let runs = 0;
+	const fn = live.idempotent({ ttlSeconds: 0, keyFrom: () => 'zero-inflight' }, async () => {
+		const n = ++runs;
+		if (n === 1) await gate;
+		return { run: n };
+	});
+	const ctx = { user: { id: 'member' } };
+	const first = fn(ctx);
+	const second = fn(ctx);
+	const third = fn(ctx);
+	release();
+	expect(await Promise.all([first, second, third])).toEqual([{ run: 1 }, { run: 1 }, { run: 1 }]);
+	expect(runs).toBe(1);
+	// A sequential call after commit still bypasses cache when ttlSeconds is 0.
+	expect(await fn(ctx)).toEqual({ run: 2 });
+	expect(runs).toBe(2);
+});
+
+it('delivers thenable and undefined committed results to concurrent waiters without assimilating .then', async () => {
+	const store = _createInMemoryIdempotencyStore();
+	const thenSpy = vi.fn(() => { throw new Error('must not assimilate thenable'); });
+	const payload = { ok: true, then: thenSpy };
+	const slot1 = await store.acquire('thenable-key', 0, { user: 'member', tenant: null });
+	expect(slot1.acquired).toBe(true);
+	const waiter = store.acquire('thenable-key', 0, { user: 'member', tenant: null });
+	await slot1.commit(payload);
+	const slot2 = await waiter;
+	expect(slot2.acquired).toBeUndefined();
+	expect(slot2.result).toBe(payload);
+	expect(thenSpy).not.toHaveBeenCalled();
+
+	const u1 = await store.acquire('undef-key', 0, { user: 'member', tenant: null });
+	const uWaiter = store.acquire('undef-key', 0, { user: 'member', tenant: null });
+	await u1.commit(undefined);
+	const u2 = await uWaiter;
+	expect(u2.acquired).toBeUndefined();
+	expect(u2.result).toBeUndefined();
 });
