@@ -278,6 +278,7 @@ class CrudIndex {
 		this.len = 0;
 		this.minRank = 0;
 		this.maxRank = -1;
+		this.hasDuplicates = false;
 	}
 
 	get size() {
@@ -315,6 +316,7 @@ class CrudIndex {
 		this.len = 0;
 		this.minRank = 0;
 		this.maxRank = -1;
+		this.hasDuplicates = false;
 	}
 
 	_grow() {
@@ -326,6 +328,7 @@ class CrudIndex {
 	/** @param {any} rows @param {string} keyField */
 	rebuild(rows, keyField) {
 		this.map.clear();
+		this.hasDuplicates = false;
 		const n = Array.isArray(rows) ? rows.length : 0;
 		if (this.ranks.length < n) {
 			let cap = 16;
@@ -336,7 +339,11 @@ class CrudIndex {
 		for (let i = 0; i < n; i++) {
 			ranks[i] = i;
 			const item = rows[i];
-			if (item != null && item[keyField] !== undefined) this.map.set(item[keyField], i);
+			if (item != null && item[keyField] !== undefined) {
+				const k = item[keyField];
+				if (this.map.has(k)) this.hasDuplicates = true;
+				this.map.set(k, i);
+			}
 		}
 		this.len = n;
 		this.minRank = 0;
@@ -456,6 +463,7 @@ class CrudIndex {
 		copy.len = this.len;
 		copy.minRank = this.minRank;
 		copy.maxRank = this.maxRank;
+		copy.hasDuplicates = this.hasDuplicates;
 		return copy;
 	}
 
@@ -471,6 +479,7 @@ class CrudIndex {
 		this.len = other.len;
 		this.minRank = other.minRank;
 		this.maxRank = other.maxRank;
+		this.hasDuplicates = other.hasDuplicates;
 	}
 
 	/** @param {any} rows @param {string} keyField @returns {Map<any, number>} */
@@ -2191,19 +2200,26 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (index instanceof CrudIndex) {
 					index.unshiftKey(k, value, key);
 					if (max && value.length > max) {
+						let evictedMapped = false;
 						for (let i = max; i < value.length; i++) {
 							const ek = value[i][key];
-							if (index.map.get(ek) === index.ranks[i]) index.map.delete(ek);
+							if (index.map.get(ek) === index.ranks[i]) {
+								index.map.delete(ek);
+								evictedMapped = true;
+							}
 						}
 						value.length = max;
 						index.truncate(max);
+						if (evictedMapped && index.hasDuplicates) index.rebuild(value, key);
 					}
 				} else {
 					for (const [ek, i] of index) index.set(ek, i + 1);
 					index.set(k, 0);
 					if (max && value.length > max) {
+						const hadDuplicates = index.size < value.length;
 						const removed = value.splice(max);
 						for (const item of removed) index.delete(item[key]);
+						if (hadDuplicates) _rebuildIndexFn(value, index);
 					}
 				}
 			} else {
@@ -2214,12 +2230,17 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						if (gaps?.count) _compactCrud(value, index, gaps);
 						const drop = value.length - max;
 						if (drop > 0) {
+							let evictedMapped = false;
 							for (let i = 0; i < drop; i++) {
 								const ek = value[i][key];
-								if (index.map.get(ek) === index.ranks[i]) index.map.delete(ek);
+								if (index.map.get(ek) === index.ranks[i]) {
+									index.map.delete(ek);
+									evictedMapped = true;
+								}
 							}
 							value.splice(0, drop);
 							index.dropFront(drop);
+							if (evictedMapped && index.hasDuplicates) index.rebuild(value, key);
 						}
 					}
 				} else {
@@ -2251,10 +2272,29 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						value.splice(idx, 1);
 						index.removeAt(idx, k);
 					}
+					if (index.hasDuplicates) {
+						for (let j = value.length - 1; j >= 0; j--) {
+							const row = value[j];
+							if (row != null && row[key] === k) {
+								index.map.set(k, index.ranks[j]);
+								break;
+							}
+						}
+					}
 				} else {
+					const hadDuplicates = index.size < value.length;
 					index.delete(k);
 					value.splice(idx, 1);
 					for (let i = idx; i < value.length; i++) index.set(value[i][key], i);
+					if (hadDuplicates && !index.has(k)) {
+						for (let j = idx - 1; j >= 0; j--) {
+							const row = value[j];
+							if (row != null && row[key] === k) {
+								index.set(k, j);
+								break;
+							}
+						}
+					}
 				}
 			}
 		}

@@ -8055,28 +8055,54 @@ describe('__stream() CRUD deletion', () => {
 		unsub();
 	});
 
-	it('keeps surviving duplicate-key row indexed after max eviction', async () => {
-		const store = __stream('todos/dup-cap', { merge: 'crud', key: 'id', max: 3 });
-		let rows;
-		const unsub = store.subscribe(v => { rows = v; });
+	it('keeps surviving duplicate-key row indexed after max eviction in both append and prepend directions', async () => {
+		// Direction 1 (append / head eviction): hydrate duplicate-key rows via set->crud override
+		// so both duplicates actually enter CrudIndex and trigger real head eviction.
+		const sAppend = __stream('todos/dup-cap-append', { merge: 'set' });
+		let rowsA;
+		const unsubA = sAppend.subscribe(v => { rowsA = v; });
+		sAppend.hydrate([{ id: 'a', v: 1 }, { id: 'b', v: 1 }, { id: 'a', v: 2 }]);
 		await flush();
-		const sent = sendQueuedFn.mock.calls[0][0];
-		simulateRpcResponse(sent.id, {
+		const sentA = sendQueuedFn.mock.calls[0][0];
+		simulateRpcResponse(sentA.id, {
 			ok: true,
-			data: [{ id: 'a', v: 1 }, { id: 'a', v: 2 }, { id: 'b', v: 1 }],
-			topic: 'todos-dup-cap',
+			topic: 'todos-dup-cap-append',
 			merge: 'crud',
 			key: 'id',
-			max: 3
+			max: 3,
+			unchanged: true
 		});
-		// Evicting the earlier duplicate { id: 'a', v: 1 } must NOT drop 'a' from the index.
-		simulateTopicMessage('todos-dup-cap', { event: 'created', data: { id: 'c', v: 1 } });
-		expect(rows).toEqual([{ id: 'a', v: 2 }, { id: 'b', v: 1 }, { id: 'c', v: 1 }]);
-		simulateTopicMessage('todos-dup-cap', { event: 'updated', data: { id: 'a', v: 99 } });
-		expect(rows).toEqual([{ id: 'a', v: 99 }, { id: 'b', v: 1 }, { id: 'c', v: 1 }]);
-		simulateTopicMessage('todos-dup-cap', { event: 'deleted', data: { id: 'a' } });
-		expect(rows).toEqual([{ id: 'b', v: 1 }, { id: 'c', v: 1 }]);
-		unsub();
+		simulateTopicMessage('todos-dup-cap-append', { event: 'created', data: { id: 'c', v: 1 } });
+		expect(rowsA).toEqual([{ id: 'b', v: 1 }, { id: 'a', v: 2 }, { id: 'c', v: 1 }]);
+		simulateTopicMessage('todos-dup-cap-append', { event: 'updated', data: { id: 'a', v: 99 } });
+		expect(rowsA).toEqual([{ id: 'b', v: 1 }, { id: 'a', v: 99 }, { id: 'c', v: 1 }]);
+		simulateTopicMessage('todos-dup-cap-append', { event: 'deleted', data: { id: 'a' } });
+		expect(rowsA).toEqual([{ id: 'b', v: 1 }, { id: 'c', v: 1 }]);
+		unsubA();
+
+		// Direction 2 (prepend / tail eviction): evicting tail duplicate a2 must keep earlier a1 indexed.
+		const sPrepend = __stream('todos/dup-cap-prepend', { merge: 'set' });
+		let rowsP;
+		const unsubP = sPrepend.subscribe(v => { rowsP = v; });
+		sPrepend.hydrate([{ id: 'a', v: 1 }, { id: 'b', v: 1 }, { id: 'a', v: 2 }]);
+		await flush();
+		const sentP = sendQueuedFn.mock.calls[sendQueuedFn.mock.calls.length - 1][0];
+		simulateRpcResponse(sentP.id, {
+			ok: true,
+			topic: 'todos-dup-cap-prepend',
+			merge: 'crud',
+			key: 'id',
+			prepend: true,
+			max: 3,
+			unchanged: true
+		});
+		simulateTopicMessage('todos-dup-cap-prepend', { event: 'created', data: { id: 'c', v: 1 } });
+		expect(rowsP).toEqual([{ id: 'c', v: 1 }, { id: 'a', v: 1 }, { id: 'b', v: 1 }]);
+		simulateTopicMessage('todos-dup-cap-prepend', { event: 'updated', data: { id: 'a', v: 77 } });
+		expect(rowsP).toEqual([{ id: 'c', v: 1 }, { id: 'a', v: 77 }, { id: 'b', v: 1 }]);
+		simulateTopicMessage('todos-dup-cap-prepend', { event: 'deleted', data: { id: 'a' } });
+		expect(rowsP).toEqual([{ id: 'c', v: 1 }, { id: 'b', v: 1 }]);
+		unsubP();
 	});
 
 	it('rebuilds index cleanly when server overrides merge and key on an unchanged answer or during mutate()', async () => {
