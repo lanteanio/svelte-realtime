@@ -276,7 +276,7 @@ export const REALTIME_ERROR_REGISTRY = Object.freeze([
 		nextAction: 'Read the store directly with `inbox.current` or `$inbox`. To accept client arguments, declare the topic factory with `ctx` first, for example `(ctx, id) => "feed:" + id`.',
 		sources: Object.freeze(['src/vite/store-calls.js']),
 		anchor: 'realtime-err-store-called',
-		link: 'https://github.com/lanteanio/svelte-realtime/blob/dev/docs/0.6-upgrade.md#topic-factories',
+		link: 'https://github.com/lanteanio/svelte-realtime/blob/main/docs/0.6-upgrade.md#topic-factories',
 		help: 'docs/errors.md#realtime-err-store-called'
 	}),
 	Object.freeze({
@@ -350,7 +350,7 @@ export function realtimeErrorCode(id) {
  * @param {RealtimeErrorDefinition} definition
  */
 export function realtimeErrorLink(definition) {
-	return definition.link ?? 'https://github.com/lanteanio/svelte-realtime/blob/dev/' + definition.help;
+	return definition.link ?? 'https://github.com/lanteanio/svelte-realtime/blob/main/' + definition.help;
 }
 
 /**

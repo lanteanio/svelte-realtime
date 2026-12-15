@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // @ts-check
-import { execFileSync } from 'child_process';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, statSync } from 'fs';
-import { resolve, join } from 'path';
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { resolve, join } from 'node:path';
 // Reject Node versions the generated SvelteKit 3 project cannot run on before
 // loading dependencies or starting work: 22.17+ on the 22 line, or 24+.
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
@@ -27,6 +27,7 @@ const {
 	SCAFFOLD_SV_SPEC,
 	VALID_NAME_RE,
 	nativeInstallSpec,
+	svCreateCommand,
 	windowsCommand,
 	withNativeResolution,
 	withNodeModulesLinker,
@@ -183,7 +184,7 @@ const add = agent === 'npm' ? 'install' : 'add';
 if (template === 'demo') {
 	p.log.step('Fetching demo template');
 	try {
-		checkoutDemoTemplate({ repository: DEMO_REPO, revision: DEMO_COMMIT, dest, run });
+		checkoutDemoTemplate({ repository: DEMO_REPO, revision: DEMO_COMMIT, dest, run: (file, args, cwd) => run(file, args, cwd, true) });
 	} catch (error) {
 		p.cancel('Demo template verification failed: ' + (error instanceof Error ? error.message : String(error)));
 		process.exit(1);
@@ -206,7 +207,8 @@ if (template === 'demo') {
 
 if (template !== 'demo') {
 	p.log.step('Creating SvelteKit project');
-	run('npx', ['-y', SCAFFOLD_SV_SPEC, 'create', name, '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install']);
+	const svCommand = svCreateCommand(agent, SCAFFOLD_SV_SPEC, name);
+	run(svCommand.file, svCommand.args);
 	// The generated configuration below uses the native adapter exclusively.
 	updateManifest(dest, (manifest) => {
 		const app = withNodePreview(withoutAdapterAuto(manifest));
@@ -417,8 +419,9 @@ function useNodeModulesLinker(dest) {
  * @param {string} file
  * @param {string[]} args
  * @param {string} [cwd]
+ * @param {boolean} [throwOnError]
  */
-function run(file, args, cwd) {
+function run(file, args, cwd, throwOnError = false) {
 	// Strip NODE_ENV so the scaffold runs npm/pnpm install as if from a clean
 	// shell - if the user invoked `npx svelte-realtime` inside an env where
 	// NODE_ENV=production was set, the package manager would skip devDeps and
@@ -441,6 +444,7 @@ function run(file, args, cwd) {
 			execFileSync(file, args, { cwd, stdio: 'inherit', env });
 		}
 	} catch (e) {
+		if (throwOnError) throw e;
 		const line = `${file} ${args.join(' ')}`;
 		p.cancel(`Command failed: ${line}\n${/** @type {any} */ (e).stderr || /** @type {any} */ (e).message}`);
 		process.exit(1);

@@ -27,8 +27,9 @@ const yarnrc = existsSync('.yarnrc.yml') ? readFileSync('.yarnrc.yml', 'utf8') :
 const yarnLock = existsSync('yarn.lock') ? readFileSync('yarn.lock', 'utf8') : null;
 const workspace = existsSync('pnpm-workspace.yaml') ? readFileSync('pnpm-workspace.yaml', 'utf8') : null;
 appendFileSync(process.env.AGENT_LOG, JSON.stringify({ name, args, manifest, yarnrc, yarnLock, workspace }) + '\\n');
-if (name === 'pnpm' && process.env.FAIL_INSTALL === 'yes') process.exit(1);
+if (name === 'pnpm' && process.env.FAIL_INSTALL === 'yes' && args[0] !== 'dlx') process.exit(1);
 if (name === 'git' && args[0] === 'clone') mkdirSync(join(args[args.length - 1], '.git'), { recursive: true });
+if (name === 'git' && args[0] === 'fetch' && process.env.FAIL_DEMO_FETCH === 'yes') process.exit(1);
 if (name === 'git' && args[0] === 'checkout') {
 	writeFileSync(join('.git', 'HEAD'), process.env.DEMO_MISMATCH || args[args.length - 1] + '\\n');
 	const demoPkg = { name: 'demo', private: true, scripts: { dev: 'vite dev', preview: 'vite preview' } };
@@ -39,7 +40,7 @@ if (name === 'git' && args[0] === 'checkout') {
 	if (process.env.DEMO_YARNLOCK) writeFileSync('yarn.lock', process.env.DEMO_YARNLOCK);
 	if (process.env.DEMO_WORKSPACE) writeFileSync('pnpm-workspace.yaml', process.env.DEMO_WORKSPACE);
 }
-if (name === 'npx' && args.includes('create')) {
+if ((name === 'npx' || name === 'bunx' || (name === 'pnpm' && args[0] === 'dlx')) && args.includes('create')) {
 	const app = args[args.indexOf('create') + 1];
 	mkdirSync(join(app, 'src', 'routes'), { recursive: true });
 	writeFileSync(join(app, 'package.json'), JSON.stringify({ name: app, private: true, scripts: { dev: 'vite dev', build: 'vite build', preview: 'vite preview' }, devDependencies: { '@sveltejs/adapter-auto': '^7.0.0', '@sveltejs/kit': '^2.0.0' } }, null, '\\t'));
@@ -47,35 +48,37 @@ if (name === 'npx' && args.includes('create')) {
 }
 `;
 
-function scaffold(userAgent, { template = 'minimal', demoYarnrc = '', demoYarnLock = '', demoWorkspace = '', demoPnpm = '', mismatch = false, failInstall = false } = {}) {
+function scaffold(userAgent, { template = 'minimal', demoYarnrc = '', demoYarnLock = '', demoWorkspace = '', demoPnpm = '', mismatch = false, failDemoFetch = false, failInstall = false, omitBins = [] } = {}) {
 	const root = mkdtempSync(join(tmpdir(), PREFIX));
 	fixtures.push(root);
 	const bin = join(root, 'bin');
 	const work = join(root, 'work');
 	for (const directory of [bin, work]) mkdirSync(directory);
 	writeFileSync(join(bin, 'agent.mjs'), AGENT);
-	for (const name of ['npx', 'npm', 'pnpm', 'yarn', 'git']) {
+	for (const name of ['npx', 'npm', 'pnpm', 'yarn', 'bun', 'bunx', 'git']) {
+		if (omitBins.includes(name)) continue;
 		if (process.platform === 'win32') {
-			writeFileSync(join(bin, name + '.cmd'), '@node "%~dp0agent.mjs" ' + name + ' %*\r\n');
+			writeFileSync(join(bin, name + '.cmd'), '@"' + process.execPath + '" "%~dp0agent.mjs" ' + name + ' %*\r\n');
 		} else {
-			writeFileSync(join(bin, name), '#!/bin/sh\nexec node "$(dirname "$0")/agent.mjs" ' + name + ' "$@"\n');
+			writeFileSync(join(bin, name), '#!/bin/sh\nexec "' + process.execPath + '" "' + join(bin, 'agent.mjs') + '" ' + name + ' "$@"\n');
 			chmodSync(join(bin, name), 0o755);
 		}
 	}
 	const log = join(root, 'agent.log');
 	// Windows environment names ignore case; drop every spelling before setting one.
-	const replaced = new Set(['PATH', 'NPM_CONFIG_USER_AGENT', 'AGENT_LOG', 'DEMO_YARNRC', 'DEMO_YARNLOCK', 'DEMO_WORKSPACE', 'DEMO_PNPM', 'DEMO_MISMATCH', 'FAIL_INSTALL']);
+	const replaced = new Set(['PATH', 'NPM_CONFIG_USER_AGENT', 'AGENT_LOG', 'DEMO_YARNRC', 'DEMO_YARNLOCK', 'DEMO_WORKSPACE', 'DEMO_PNPM', 'DEMO_MISMATCH', 'FAIL_DEMO_FETCH', 'FAIL_INSTALL']);
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !replaced.has(key.toUpperCase())));
 	const path = Object.entries(process.env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
 	const result = spawnSync(process.execPath, [cli, 'app', '--template', template], {
 		cwd: work,
 		input: '',
 		encoding: 'utf8',
-		env: { ...env, PATH: bin + delimiter + path, npm_config_user_agent: userAgent, AGENT_LOG: log, DEMO_YARNRC: demoYarnrc, DEMO_YARNLOCK: demoYarnLock, DEMO_WORKSPACE: demoWorkspace, DEMO_PNPM: demoPnpm, DEMO_MISMATCH: mismatch ? 'wrong-revision' : '', FAIL_INSTALL: failInstall ? 'yes' : '' }
+		env: { ...env, PATH: omitBins.length ? bin : bin + delimiter + path, npm_config_user_agent: userAgent, AGENT_LOG: log, DEMO_YARNRC: demoYarnrc, DEMO_YARNLOCK: demoYarnLock, DEMO_WORKSPACE: demoWorkspace, DEMO_PNPM: demoPnpm, DEMO_MISMATCH: mismatch ? 'wrong-revision' : '', FAIL_DEMO_FETCH: failDemoFetch ? 'yes' : '', FAIL_INSTALL: failInstall ? 'yes' : '' }
 	});
-	const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+	const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : [];
 	const app = join(work, 'app');
-	const manifest = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'));
+	const manifestPath = join(app, 'package.json');
+	const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : null;
 	const yarnrcPath = join(app, '.yarnrc.yml');
 	const yarnrc = existsSync(yarnrcPath) ? readFileSync(yarnrcPath, 'utf8') : null;
 	const yarnLockPath = join(app, 'yarn.lock');
@@ -91,7 +94,10 @@ describe('pnpm scaffold installs', () => {
 	it.each(['minimal', 'example', 'demo'])('prepares pnpm-workspace.yaml and pins before installing %s on pnpm 12', (template) => {
 		const { result, calls, manifest, workspace } = scaffold(PNPM12, { template });
 		expect(result.status, result.stderr).toBe(0);
-		const commands = calls.filter((call) => call.name === 'pnpm');
+		const commands = calls.filter((call) => call.name === 'pnpm' && call.args[0] !== 'dlx');
+		if (template !== 'demo') {
+			expect(calls.some((call) => call.name === 'pnpm' && call.args[0] === 'dlx' && call.args.includes('create'))).toBe(true);
+		}
 		expect(commands.map((c) => c.args)).toEqual([['install'], ['exec', 'svelte-adapter-uws-preflight'], ['run', 'build']]);
 		expect(commands[0].workspace).toContain('svelte-adapter-uws: true');
 		expect(commands[0].workspace).toContain('"svelte-adapter-uws>uWebSockets.js": "-"');
@@ -112,7 +118,7 @@ describe('pnpm scaffold installs', () => {
 	])('writes no pnpm-workspace.yaml for %s', (agent, settings) => {
 		const { result, calls } = scaffold(agent);
 		expect(result.status, result.stderr).toBe(0);
-		const { workspace, manifest } = calls.find((call) => call.name === 'pnpm');
+		const { workspace, manifest } = calls.find((call) => call.name === 'pnpm' && call.args[0] === 'install');
 		expect(workspace).toBeNull();
 		expect(manifest.pnpm).toEqual(settings);
 		expect(manifest.dependencies['uWebSockets.js']).toBe(SCAFFOLD_UWS_SPEC);
@@ -121,7 +127,7 @@ describe('pnpm scaffold installs', () => {
 	it.each(['pnpm/11.29.1', 'pnpm'])('writes pnpm-workspace.yaml for %s', (agent) => {
 		const { result, calls, workspace } = scaffold(agent);
 		expect(result.status, result.stderr).toBe(0);
-		const install = calls.find((call) => call.name === 'pnpm');
+		const install = calls.find((call) => call.name === 'pnpm' && call.args[0] === 'install');
 		expect(install.workspace).toContain('svelte-adapter-uws: true');
 		expect(workspace).toBe(install.workspace);
 	}, PROCESS_TEST_TIMEOUT);
@@ -149,7 +155,7 @@ describe('pnpm scaffold installs', () => {
 	it('leaves a complete, retryable example if installation fails', () => {
 		const { result, app, calls, manifest, workspace } = scaffold(PNPM12, { template: 'example', failInstall: true });
 		expect(result.status).toBe(1);
-		expect(calls.filter((call) => call.name === 'pnpm').map((c) => c.args)).toEqual([['install']]);
+		expect(calls.filter((call) => call.name === 'pnpm' && call.args[0] !== 'dlx').map((c) => c.args)).toEqual([['install']]);
 		expect(manifest.devDependencies).not.toHaveProperty('@sveltejs/adapter-auto');
 		expect(manifest.dependencies['uWebSockets.js']).toBe(SCAFFOLD_UWS_SPEC);
 		expect(workspace).toContain('svelte-adapter-uws: true');
@@ -292,11 +298,25 @@ describe('yarn installs the release archive with the node-modules linker', () =>
 		expect(yarnrc).toBeNull();
 	}, PROCESS_TEST_TIMEOUT);
 
-	it('stops before invoking a package manager when the demo checkout does not match', () => {
-		const { result, calls } = scaffold('npm', { template: 'demo', mismatch: true });
-		expect(result.status).not.toBe(0);
-		expect(calls.some(call => call.name === 'git' && call.args[0] === 'checkout')).toBe(true);
-		expect(calls.filter(call => call.name !== 'git')).toEqual([]);
+	it('stops before invoking a package manager and removes the orphan directory when the demo checkout fails', () => {
+		const mismatch = scaffold('npm', { template: 'demo', mismatch: true });
+		expect(mismatch.result.status).not.toBe(0);
+		expect(mismatch.calls.some(call => call.name === 'git' && call.args[0] === 'checkout')).toBe(true);
+		expect(mismatch.calls.filter(call => call.name !== 'git')).toEqual([]);
+		expect(existsSync(mismatch.app)).toBe(false);
+
+		const failedFetch = scaffold('npm', { template: 'demo', failDemoFetch: true });
+		expect(failedFetch.result.status).not.toBe(0);
+		expect(failedFetch.calls.some(call => call.name === 'git' && call.args[0] === 'fetch')).toBe(true);
+		expect(failedFetch.calls.filter(call => call.name !== 'git')).toEqual([]);
+		expect(existsSync(failedFetch.app)).toBe(false);
+	}, PROCESS_TEST_TIMEOUT);
+
+	it('scaffolds with bunx in a bun-only environment without npx on PATH', () => {
+		const { result, calls } = scaffold('bun/1.2.0', { template: 'minimal', omitBins: ['npx', 'npm', 'pnpm', 'yarn'] });
+		expect(result.status, result.stderr).toBe(0);
+		expect(calls.some(call => call.name === 'bunx' && call.args.includes('create'))).toBe(true);
+		expect(calls.some(call => call.name === 'npx')).toBe(false);
 	}, PROCESS_TEST_TIMEOUT);
 
 	it('installs the full demo tuple after checkout, then runs the production build', () => {

@@ -22,7 +22,7 @@ import { _createStreamAtSchemaVersion } from './client/stream.js';
  *
  * The wire path is identical to a real reconnecting stale client: a
  * `subscribe { schemaVersion: N }` envelope goes out, the server's
- * `_executeStreamRpc` ([server.js:6085-6088](https://github.com/lanteanio/svelte-realtime/blob/main/server.js#L6085))
+ * `_executeStreamRpc` ([src/server/dispatch.js](https://github.com/lanteanio/svelte-realtime/blob/main/src/server/dispatch.js))
  * sees `clientSchemaVersion < serverVersion`, runs `_migrateData`
  * forward through the registered migrate chain, and returns the
  * migrated payload.

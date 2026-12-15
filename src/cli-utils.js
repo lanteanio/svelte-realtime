@@ -1,6 +1,6 @@
 // @ts-check
-import { win32, join } from 'path';
-import { readFileSync } from 'fs';
+import { win32, join } from 'node:path';
+import { lstatSync, readFileSync, rmSync } from 'node:fs';
 
 // Keep this dependency-free. The installed adapter probes the actual addon
 // after installation, but its platform requirements apply before sv or git runs.
@@ -45,14 +45,22 @@ export const SCAFFOLD_SV_SPEC = 'sv@1.1.1';
 /**
  * Fetch one immutable template without checking out the remote default branch.
  * No package-manager or template code runs until the detached identity matches.
- * @param {{ repository: string, revision: string, dest: string, run: (file: string, args: string[], cwd?: string) => void, readHead?: (dest: string) => string }} input
+ * @param {{ repository: string, revision: string, dest: string, run: (file: string, args: string[], cwd?: string) => void, readHead?: (dest: string) => string, cleanup?: (dest: string) => void }} input
  */
-export function checkoutDemoTemplate({ repository, revision, dest, run, readHead = directory => readFileSync(join(directory, '.git', 'HEAD'), 'utf8').trim() }) {
+export function checkoutDemoTemplate({ repository, revision, dest, run, readHead = directory => readFileSync(join(directory, '.git', 'HEAD'), 'utf8').trim(), cleanup = directory => rmSync(directory, { recursive: true, force: true }) }) {
 	if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error('The demo template requires a full immutable commit ID');
-	run('git', ['clone', '--no-checkout', '--no-recurse-submodules', '--filter=blob:none', '--no-tags', repository, dest]);
-	run('git', ['fetch', '--no-tags', '--no-recurse-submodules', '--depth=1', 'origin', revision], dest);
-	run('git', ['checkout', '--detach', '--no-recurse-submodules', revision], dest);
-	if (readHead(dest) !== revision) throw new Error('The demo template checkout does not match its pinned commit');
+	const existedBefore = lstatSync(dest, { throwIfNoEntry: false }) !== undefined;
+	try {
+		run('git', ['clone', '--no-checkout', '--no-recurse-submodules', '--filter=blob:none', '--no-tags', repository, dest]);
+		run('git', ['fetch', '--no-tags', '--no-recurse-submodules', '--depth=1', 'origin', revision], dest);
+		run('git', ['checkout', '--detach', '--no-recurse-submodules', revision], dest);
+		if (readHead(dest) !== revision) throw new Error('The demo template checkout does not match its pinned commit');
+	} catch (error) {
+		if (!existedBefore) {
+			try { cleanup(dest); } catch {}
+		}
+		throw error;
+	}
 }
 
 // Owned once and embedded into the generated hooks file. Documentation and
@@ -163,6 +171,21 @@ export function packageExecArgs(agent, binary) {
 	if (agent === 'npm') return ['exec', '--', binary];
 	if (agent === 'bun') return ['x', binary];
 	return ['exec', binary];
+}
+
+/**
+ * Command and arguments that run `sv create` using the detected package
+ * manager. Bun-only environments have no npx; Yarn 1 has no yarn dlx.
+ * @param {'npm' | 'pnpm' | 'yarn' | 'bun'} agent
+ * @param {string} svSpec
+ * @param {string} name
+ * @returns {{ file: string, args: string[] }}
+ */
+export function svCreateCommand(agent, svSpec, name) {
+	const createArgs = [svSpec, 'create', name, '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install'];
+	if (agent === 'bun') return { file: 'bunx', args: createArgs };
+	if (agent === 'pnpm') return { file: 'pnpm', args: ['dlx', ...createArgs] };
+	return { file: 'npx', args: ['-y', ...createArgs] };
 }
 
 /**

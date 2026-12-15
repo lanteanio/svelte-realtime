@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve, dirname, join } from 'node:path';
 import {
 	cmdLine,
+	checkoutDemoTemplate,
 	findWindowsCommand,
 	windowsCommand,
 	parseArgs,
@@ -20,6 +21,7 @@ import {
 	SCAFFOLD_REALTIME_SPEC,
 	SCAFFOLD_SV_SPEC,
 	SCAFFOLD_UWS_SPEC,
+	svCreateCommand,
 	withoutAdapterAuto
 } from '../src/cli-utils.js';
 
@@ -327,8 +329,8 @@ describe('accepted first-run transcript', () => {
 
 describe('run() helper', () => {
 	it('imports execFileSync (not execSync)', () => {
-		expect(_cliSrc).toMatch(/import\s+\{\s*execFileSync\s*\}\s+from\s+['"]child_process['"]/);
-		expect(_cliSrc).not.toMatch(/import\s+\{\s*execSync\s*\}\s+from\s+['"]child_process['"]/);
+		expect(_cliSrc).toMatch(/import\s+\{\s*execFileSync\s*\}\s+from\s+['"]node:child_process['"]/);
+		expect(_cliSrc).not.toMatch(/import\s+\{\s*execSync\s*\}\s+from\s+['"](?:node:)?child_process['"]/);
 		expect(_cliSrc).not.toMatch(/\bexecSync\(/);
 	});
 
@@ -353,10 +355,67 @@ describe('run() helper', () => {
 
 	it('sv create is invoked with arg array including the validated name as a separate element', () => {
 		// The name parameter must reach execFileSync as its own array element,
-		// not concatenated into a single shell-style string. If a future
-		// edit re-introduces template-string interpolation here, the regex
-		// for the array-shape call will stop matching.
-		expect(_cliSrc).toMatch(/run\(\s*'npx'\s*,\s*\[\s*'-y'\s*,\s*SCAFFOLD_SV_SPEC\s*,\s*'create'\s*,\s*name\s*,/);
+		// not concatenated into a single shell-style string.
+		expect(_cliSrc).toMatch(/const svCommand = svCreateCommand\(agent, SCAFFOLD_SV_SPEC, name\);\s*run\(svCommand\.file, svCommand\.args\);/);
+		expect(svCreateCommand('npm', SCAFFOLD_SV_SPEC, 'my-app')).toEqual({
+			file: 'npx',
+			args: ['-y', SCAFFOLD_SV_SPEC, 'create', 'my-app', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install']
+		});
+		expect(svCreateCommand('yarn', SCAFFOLD_SV_SPEC, 'my-app')).toEqual({
+			file: 'npx',
+			args: ['-y', SCAFFOLD_SV_SPEC, 'create', 'my-app', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install']
+		});
+		expect(svCreateCommand('pnpm', SCAFFOLD_SV_SPEC, 'my-app')).toEqual({
+			file: 'pnpm',
+			args: ['dlx', SCAFFOLD_SV_SPEC, 'create', 'my-app', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install']
+		});
+		expect(svCreateCommand('bun', SCAFFOLD_SV_SPEC, 'my-app')).toEqual({
+			file: 'bunx',
+			args: [SCAFFOLD_SV_SPEC, 'create', 'my-app', '--template', 'minimal', '--types', 'ts', '--no-add-ons', '--no-install']
+		});
+	});
+
+	it('checkoutDemoTemplate removes a newly created dest directory when fetch or verification fails', () => {
+		const root = mkdtempSync(join(tmpdir(), 'realtime-demo-cleanup-'));
+		try {
+			const dest = join(root, 'orphan-demo');
+			const revision = 'a'.repeat(40);
+			expect(() => checkoutDemoTemplate({
+				repository: 'https://example.invalid/demo.git',
+				revision,
+				dest,
+				run: (_file, args) => {
+					if (args[0] === 'clone') mkdirSync(join(dest, '.git'), { recursive: true });
+					if (args[0] === 'fetch') throw new Error('network error');
+				}
+			})).toThrow('network error');
+			expect(statSync(dest, { throwIfNoEntry: false })).toBeUndefined();
+
+			const destMismatch = join(root, 'mismatch-demo');
+			expect(() => checkoutDemoTemplate({
+				repository: 'https://example.invalid/demo.git',
+				revision,
+				dest: destMismatch,
+				run: (_file, args) => {
+					if (args[0] === 'clone') mkdirSync(join(destMismatch, '.git'), { recursive: true });
+				},
+				readHead: () => 'b'.repeat(40)
+			})).toThrow('pinned commit');
+			expect(statSync(destMismatch, { throwIfNoEntry: false })).toBeUndefined();
+
+			const existing = join(root, 'existing-dir');
+			mkdirSync(existing);
+			writeFileSync(join(existing, 'keep.txt'), 'keep');
+			expect(() => checkoutDemoTemplate({
+				repository: 'https://example.invalid/demo.git',
+				revision,
+				dest: existing,
+				run: () => { throw new Error('already exists'); }
+			})).toThrow('already exists');
+			expect(readFileSync(join(existing, 'keep.txt'), 'utf8')).toBe('keep');
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	it('sv create runs a pinned SvelteKit 3 scaffold', () => {

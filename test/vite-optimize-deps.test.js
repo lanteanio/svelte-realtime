@@ -150,7 +150,7 @@ describe('dependency optimization for generated modules', () => {
 			expect(message).toContain('[svelte-realtime] The linked svelte-realtime and the app resolve different svelte-adapter-uws versions');
 			expect(message).toContain('svelte-adapter-uws 0.6.1-linked, the app 0.6.0-app');
 			expect(message).toContain("serves the app's copy to both; a build resolves svelte-realtime's own copy");
-			expect(message).toContain('[REALTIME-ERR-ADAPTER-VERSION-SKEW] See: https://github.com/lanteanio/svelte-realtime/blob/dev/docs/errors.md#realtime-err-adapter-version-skew');
+			expect(message).toContain('[REALTIME-ERR-ADAPTER-VERSION-SKEW] See: https://github.com/lanteanio/svelte-realtime/blob/main/docs/errors.md#realtime-err-adapter-version-skew');
 		} finally {
 			warn.mockRestore();
 		}
