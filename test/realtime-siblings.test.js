@@ -5,6 +5,7 @@ import { join, relative } from 'node:path';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
 import { resolveNpmCli } from '../scripts/npm-cli.js';
 import { lifecycleInstallArgs, resolveLifecycleCuts } from '../scripts/check-production-lifecycle.js';
+import { FAMILY, mergeSiblingsRecord, quoteCmdArg, siblingsOf, windowsNpmCommand } from '../scripts/siblings.js';
 import { fixtureBuilds, installFixtures, installedBuild, installedCut, keepSiblingCuts, matrixAdapter, selectedCuts } from '../scripts/realtime-siblings.js';
 import { peerAdapter } from '../scripts/run-peer-compat.js';
 import { prepareSmokeFixture } from '../scripts/smoke.js';
@@ -203,3 +204,77 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 		removeFixture(root, 'realtime-siblings-');
 	}
 }, PROCESS_TEST_TIMEOUT);
+
+it('includes all five ecosystem packages in dependency order in FAMILY', () => {
+	expect(FAMILY).toEqual([
+		'svelte-adapter-uws',
+		'svelte-adapter-ws',
+		'svelte-adapter-bunserve',
+		'svelte-adapter-uws-extensions',
+		'svelte-realtime'
+	]);
+	const root = mkdtempSync(join(tmpdir(), 'realtime-siblings-family-'));
+	try {
+		writeFileSync(join(root, 'package.json'), JSON.stringify({
+			name: 'consumer-app',
+			dependencies: {
+				'svelte-realtime': '0.6.0',
+				'svelte-adapter-bunserve': '0.0.4',
+				'svelte-adapter-ws': '0.0.2',
+				'svelte-adapter-uws-extensions': '0.6.0',
+				'svelte-adapter-uws': '0.6.0'
+			}
+		}));
+		expect(siblingsOf(root).names).toEqual(FAMILY);
+	} finally {
+		removeFixture(root, 'realtime-siblings-family-');
+	}
+});
+
+it('quotes Windows cmd arguments safely, rejects newlines, and validates merged sibling records', () => {
+	expect(quoteCmdArg('plain')).toBe('plain');
+	expect(quoteCmdArg('a b')).toBe('"a b"');
+	expect(quoteCmdArg('100%PATH%')).toBe('"100"^%"PATH"^%""');
+	expect(quoteCmdArg('say "hi"')).toBe('"say ""hi"""');
+	expect(quoteCmdArg('C:\\dir\\')).toBe('C:\\dir\\');
+	expect(quoteCmdArg('C:\\my dir\\')).toBe('"C:\\my dir\\\\"');
+	expect(() => quoteCmdArg('bad\narg')).toThrow(/line break/);
+	expect(() => quoteCmdArg('bad\rarg')).toThrow(/line break/);
+	expect(windowsNpmCommand(['pack', 'a b'])).toBe('"npm.cmd pack "a b""');
+
+	const root = mkdtempSync(join(tmpdir(), 'realtime-siblings-merge-'));
+	try {
+		const mod = (name) => join(root, 'node_modules', name);
+		mkdirSync(mod('svelte-adapter-ws'), { recursive: true });
+		mkdirSync(mod('svelte-adapter-bunserve'), { recursive: true });
+		writeFileSync(join(mod('svelte-adapter-ws'), 'package.json'), JSON.stringify({ name: 'svelte-adapter-ws', version: '0.0.2' }));
+		writeFileSync(join(mod('svelte-adapter-bunserve'), 'package.json'), JSON.stringify({ name: 'svelte-adapter-bunserve', version: '0.0.5' }));
+		writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'escape', version: '9.9.9' }));
+		writeFileSync(join(root, 'node_modules', '.siblings.json'), JSON.stringify({
+			'svelte-adapter-ws': { version: '0.0.2', commit: '111111111111', tarball: 'ws.tgz' },
+			'svelte-adapter-bunserve': { version: '0.0.4', commit: '222222222222', tarball: 'bun-stale.tgz' },
+			'svelte-adapter-uws': { version: '0.6.0' },
+			'..': { version: '9.9.9', commit: '333333333333', tarball: 'escape.tgz' }
+		}));
+		const merged = mergeSiblingsRecord(root, [
+			{ name: 'svelte-adapter-bunserve', version: '0.0.5', commit: '444444444444', file: 'bun-new.tgz' }
+		]);
+		expect(merged).toEqual({
+			'svelte-adapter-ws': { version: '0.0.2', commit: '111111111111', tarball: 'ws.tgz' },
+			'svelte-adapter-bunserve': { version: '0.0.5', commit: '444444444444', tarball: 'bun-new.tgz' }
+		});
+		const fixture = join(root, 'app');
+		mkdirSync(fixture);
+		writeFileSync(join(fixture, 'package.json'), JSON.stringify({
+			name: 'app',
+			dependencies: { 'svelte-adapter-ws': '0.0.2', 'svelte-adapter-bunserve': '0.0.5' }
+		}));
+		writeFileSync(join(root, 'node_modules', '.siblings.json'), JSON.stringify(merged));
+		expect(selectedCuts(root, fixture)).toEqual([
+			{ name: 'svelte-adapter-ws', version: '0.0.2', commit: '111111111111', tarball: 'ws.tgz' },
+			{ name: 'svelte-adapter-bunserve', version: '0.0.5', commit: '444444444444', tarball: 'bun-new.tgz' }
+		]);
+	} finally {
+		removeFixture(root, 'realtime-siblings-merge-');
+	}
+});

@@ -10,7 +10,12 @@ import { resolveNpmCli } from './npm-cli.js';
 import { isScriptEntry } from './script-entry.js';
 
 const adapter = 'svelte-adapter-uws';
-const extensions = 'svelte-adapter-uws-extensions';
+const FAMILY = [
+	'svelte-adapter-uws',
+	'svelte-adapter-ws',
+	'svelte-adapter-bunserve',
+	'svelte-adapter-uws-extensions'
+];
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const record = directory => join(directory, 'node_modules', '.siblings.json');
 const cutsAt = directory => existsSync(record(directory)) ? read(record(directory)) : {};
@@ -100,7 +105,7 @@ export function matrixAdapter(root, fixture, name = adapter) {
 
 const siblingsOf = directory => {
 	const pkg = read(join(directory, 'package.json'));
-	return [adapter, extensions].filter(name => pkg.dependencies?.[name] || pkg.devDependencies?.[name]);
+	return FAMILY.filter(name => pkg.dependencies?.[name] || pkg.devDependencies?.[name]);
 };
 
 /** Name every sibling build in a fixture, or refuse one that differs from the root cuts. */
@@ -224,7 +229,6 @@ async function main(args) {
 	const root = args.includes('--for') ? resolve(args[args.lastIndexOf('--for') + 1] ?? '.') : process.cwd();
 	const status = args.includes('--status');
 	const only = args.includes('--only') ? args[args.lastIndexOf('--only') + 1]?.split(',').filter(Boolean) : null;
-	const previous = only ? cutsAt(root) : {};
 	const output = execFileSync(process.execPath, [tool, ...args], {
 		stdio: status ? ['ignore', 'pipe', 'inherit'] : 'inherit', encoding: 'utf8', windowsHide: true
 	});
@@ -239,9 +243,6 @@ async function main(args) {
 			const name = line.split(' ')[0];
 			console.log(selected[name] && !installedCut(root, name) ? installedBuild(root, name) : line);
 		}
-	} else if (Object.keys(previous).length) {
-		// The shared installer records just the --only selection.
-		writeFileSync(record(root), JSON.stringify({ ...previous, ...selected }, null, '\t') + '\n');
 	}
 	const { installModes } = await import('./check-lockfiles.js');
 	installFixtures(root, installModes, status ? null : selected);
