@@ -694,3 +694,35 @@ it('falls back to en on auto-init when navigator.language is invalid, while expl
  });
  expect(explicitErr).toBe('RangeError');
 });
+
+it('ignores Ctrl+Shift+L when Alt or Meta is also pressed, sets explicit button types, and applies tabular-nums to stream timestamps', async () => {
+ const region = page.getByRole('region', { name: 'svelte-realtime DevTools' });
+ await page.keyboard.press('Control+Shift+Alt+L');
+ expect(await region.isVisible()).toBe(false);
+ await page.keyboard.press('Control+Shift+Meta+L');
+ expect(await region.isVisible()).toBe(false);
+
+ await streamsFixture();
+ await page.evaluate(() => {
+  window.realDevtools.streams.get('chat').recentEvents = [{ event: 'cleared', ts: Date.now(), data: { old: true } }];
+  window.realDevtools.clearEvents();
+  window.realDevtools.streams.get('chat').recentEvents = [{ event: 'update', ts: Date.now(), data: { ok: true } }];
+ });
+ await page.getByRole('tab', { name: 'streams', exact: true }).click();
+ await page.locator('[data-action="toggle-stream"]').click();
+
+ const buttonTypes = await page.locator('#svelte-realtime-devtools button').evaluateAll(buttons =>
+  buttons.map(button => ({ id: button.id || button.dataset.action || button.textContent, type: button.getAttribute('type') }))
+ );
+ const buttonIds = new Set(buttonTypes.map(entry => entry.id));
+ for (const required of ['svr-dt-close', 'toggle-raw', 'toggle-pause', 'clear-events', 'undo-clear', 'toggle-stream']) {
+  expect(buttonIds.has(required), required).toBe(true);
+ }
+ for (const entry of buttonTypes) {
+  expect(entry.type, entry.id).toBe('button');
+ }
+
+ const timeNumeric = await page.locator('#svr-dt-events-chat > div > div > span').first()
+  .evaluate(el => getComputedStyle(el).fontVariantNumeric);
+ expect(timeNumeric).toContain('tabular-nums');
+});

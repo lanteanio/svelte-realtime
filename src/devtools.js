@@ -142,7 +142,7 @@ function init() {
 	if (panel) return;
 
 	document.addEventListener('keydown', (e) => {
-		if (e.ctrlKey && e.shiftKey && e.key === 'L') {
+		if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key === 'L') {
 			e.preventDefault();
 			toggle();
 		}
@@ -178,6 +178,7 @@ function init() {
 	header.appendChild(badge);
 
 	const closeBtn = document.createElement('button');
+	closeBtn.type = 'button';
 	closeBtn.id = 'svr-dt-close';
 	closeBtn.textContent = 'x';
 	closeBtn.dataset.ariaLabel = 'Close DevTools';
@@ -636,10 +637,10 @@ function renderStreams(el, dt) {
 	let html = `<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;font-size:10px">` +
 		`<span style="color:var(--svr-dt-muted, #b3b8cc)">${esc(message('Active ({count})', { count: number(streams.length) }))}</span>` +
 		`<span style="flex:1"></span>` +
-		`<button data-action="toggle-raw" aria-pressed="${streamsRawMode}" style="background:none;border:1px solid var(--svr-dt-border, #7d859a);color:var(--svr-dt-muted, #b3b8cc);cursor:pointer;font-family:monospace;font-size:10px;padding:1px 6px;border-radius:3px">${esc(modeLabel)}</button>` +
-		`<button data-action="toggle-pause" aria-pressed="${streamsPaused}" style="background:none;border:1px solid var(--svr-dt-border, #7d859a);color:${pauseColor};cursor:pointer;font-family:monospace;font-size:10px;padding:1px 6px;border-radius:3px">${esc(pauseLabel)}</button>` +
-		`<button data-action="clear-events" style="background:none;border:1px solid var(--svr-dt-border, #7d859a);color:var(--svr-dt-muted, #b3b8cc);cursor:pointer;font-family:monospace;font-size:10px;padding:1px 6px;border-radius:3px">${esc(message('Clear events'))}</button>` +
-		(dt.undoClearCount ? `<button data-action="undo-clear">${esc(message('Undo clear ({count})', { count: number(dt.undoClearCount) }))}</button>` : '') +
+		`<button type="button" data-action="toggle-raw" aria-pressed="${streamsRawMode}" style="background:none;border:1px solid var(--svr-dt-border, #7d859a);color:var(--svr-dt-muted, #b3b8cc);cursor:pointer;font-family:monospace;font-size:10px;padding:1px 6px;border-radius:3px">${esc(modeLabel)}</button>` +
+		`<button type="button" data-action="toggle-pause" aria-pressed="${streamsPaused}" style="background:none;border:1px solid var(--svr-dt-border, #7d859a);color:${pauseColor};cursor:pointer;font-family:monospace;font-size:10px;padding:1px 6px;border-radius:3px">${esc(pauseLabel)}</button>` +
+		`<button type="button" data-action="clear-events" style="background:none;border:1px solid var(--svr-dt-border, #7d859a);color:var(--svr-dt-muted, #b3b8cc);cursor:pointer;font-family:monospace;font-size:10px;padding:1px 6px;border-radius:3px">${esc(message('Clear events'))}</button>` +
+		(dt.undoClearCount ? `<button type="button" data-action="undo-clear">${esc(message('Undo clear ({count})', { count: number(dt.undoClearCount) }))}</button>` : '') +
 		`</div>`;
 
 	for (const s of streams) {
@@ -682,7 +683,7 @@ function renderStreams(el, dt) {
 					if (streamsRawMode) {
 						html += `<div style="padding:1px 0;color:var(--svr-dt-muted, #b3b8cc);word-break:break-all"><span style="color:var(--svr-dt-muted, #b3b8cc)">${esc(time)}</span> <span style="color:var(--svr-dt-accent, #ff819a)">${isolated(ev.event)}</span> <bdi dir="ltr">${esc(payload)}</bdi></div>`;
 					} else {
-						html += `<div style="display:flex;gap:6px;padding:1px 0;align-items:baseline"><span style="color:var(--svr-dt-muted, #b3b8cc);tabular-nums;flex-shrink:0">${esc(time)}</span><span style="color:var(--svr-dt-accent, #ff819a);flex-shrink:0">${isolated(ev.event)}</span><span style="color:var(--svr-dt-muted, #b3b8cc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><bdi dir="ltr">${esc(payload)}</bdi></span></div>`;
+						html += `<div style="display:flex;gap:6px;padding:1px 0;align-items:baseline"><span style="color:var(--svr-dt-muted, #b3b8cc);font-variant-numeric:tabular-nums;flex-shrink:0">${esc(time)}</span><span style="color:var(--svr-dt-accent, #ff819a);flex-shrink:0">${isolated(ev.event)}</span><span style="color:var(--svr-dt-muted, #b3b8cc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><bdi dir="ltr">${esc(payload)}</bdi></span></div>`;
 					}
 				}
 				html += `</div>`;
