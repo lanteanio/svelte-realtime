@@ -12,7 +12,7 @@ import { randomFloat } from '../client-runtime.js';
  * the per-RPC and per-send gates keep their cost. Mirrors the server state holder.
  *
  * @type {{
- *   batchCollector: Array<{ rpc: string, id: string, args: any[] }> | null,
+ *   batchCollector: { calls: Array<{ rpc: string, id: string, args: any[] }>, error: RpcError | null, timer: any, remaining: number } | null,
  *   terminated: boolean,
  *   closedEpoch: number,
  *   config: any,

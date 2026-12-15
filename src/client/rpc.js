@@ -136,9 +136,6 @@ function _buildDedupKey(path, args, serialized) {
 	return path + '\0' + (serialized ?? JSON.stringify(args));
 }
 
-/** @type {RpcError | null} */
-let _batchArgsError = null;
-
 /** Capture object arguments as JSON once, before deduplication or queuing. */
 function _serializeArgs(args, path) {
 	if (_IS_DEV) _checkArgs(path, args);
@@ -489,14 +486,21 @@ function _serializationError(cause) {
 	return error;
 }
 
+// A throwing collector never hands its calls or nested results to Promise.all.
+// Mark their rejections handled without changing what an awaiting caller sees.
+function _observeInBatch(promise) {
+	if (clientState.batchCollector) promise.catch(() => {});
+	return promise;
+}
+
 /** @param {string} path @param {any[]} args @param {unknown} cause */
 function _invalidArgs(path, args, cause) {
 	const error = _serializationError(cause);
-	if (clientState.batchCollector && !_batchArgsError) _batchArgsError = error;
+	if (clientState.batchCollector) clientState.batchCollector.error ??= error;
 	const id = _nextId();
 	_devtoolsStart(path, id, args);
 	_devtoolsEnd(id, false, error);
-	return Promise.reject(error);
+	return _observeInBatch(Promise.reject(error));
 }
 
 /** @param {string} id @param {unknown} cause */
@@ -531,7 +535,7 @@ function _refuseAtCap(path, args) {
 	const error = _clientOverloaded();
 	_devtoolsStart(path, id, args);
 	_devtoolsEnd(id, false, error);
-	return Promise.reject(error);
+	return _observeInBatch(Promise.reject(error));
 }
 
 /**
@@ -561,7 +565,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 
 	// Fast-fail if connection is permanently dead
 	if (clientState.terminated) {
-		return Promise.reject(_connectionClosedError());
+		return _observeInBatch(Promise.reject(_connectionClosedError()));
 	}
 
 	// Offline queue: if disconnected and queue is enabled, defer the call
@@ -591,16 +595,18 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 	// If inside a batch() call, collect instead of sending. The batch-level
 	// timer governs all collected calls; per-call `timeout` is intentionally
 	// dropped here (documented limitation).
-	if (clientState.batchCollector) {
+	const collector = clientState.batchCollector;
+	if (collector) {
 		if (serialized !== undefined) args = JSON.parse(serialized);
-		clientState.batchCollector.push(idempotencyKey ? { rpc: path, id, args, idempotencyKey } : { rpc: path, id, args });
+		collector.calls.push(idempotencyKey ? { rpc: path, id, args, idempotencyKey } : { rpc: path, id, args });
+		collector.remaining++;
 		// This branch returns before the normal DevTools hooks. Track each
 		// call separately so the panel shows its duration and outcome.
 		_devtoolsStart(path, id, args);
-		return new Promise((resolve, reject) => {
+		const promise = new Promise((resolve, reject) => {
 			pending.set(id, new PendingEntry(
-				(v) => { _devtoolsEnd(id, true, v); resolve(v); },
-				(e) => { _devtoolsEnd(id, false, e); reject(e); },
+				(v) => { _endBatchCall(collector, id, true, v); resolve(v); },
+				(e) => { promise.catch(() => {}); _endBatchCall(collector, id, false, e); reject(e); },
 				null,
 				true,
 				false,
@@ -609,6 +615,7 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 				null
 			));
 		});
+		return promise;
 	}
 
 	// Registered with devtools after everything that can throw (binding the
@@ -807,62 +814,45 @@ let _volatileBackpressureWarned = false;
  * @returns {Promise<any[]>}
  */
 export function batch(fn, options) {
+	return _observeInBatch(_runBatch(fn, options));
+}
+
+function _runBatch(fn, options) {
 	ensureListener();
 	ensureDisconnectListener();
 	if (clientState.terminated) {
 		return Promise.reject(new RpcError('CONNECTION_CLOSED', 'Connection permanently closed'));
 	}
 
-	// Collect RPC calls during fn() execution
-	clientState.batchCollector = [];
-	_batchArgsError = null;
+	// A nested batch owns its frame, argument errors and timeout.
+	const outer = clientState.batchCollector;
+	const collector = clientState.batchCollector = { calls: [], error: null, timer: null, remaining: 0 };
+	let collected = collector.calls;
 	/** @type {any} */
 	let promises;
 	try {
 		promises = fn();
 	} catch (err) {
-		// Clean up collector and any pending entries on synchronous throw
-		const collected = clientState.batchCollector;
-		clientState.batchCollector = null;
-		_batchArgsError = null;
-		if (collected) {
-			for (const call of collected) {
-				const entry = pending.get(call.id);
-				if (entry) {
-					pending.delete(call.id);
-					if (entry.timer) clearTimer(entry.timer);
-				}
-			}
-		}
+		_rejectBatch(collected, err);
 		throw err;
+	} finally {
+		clientState.batchCollector = outer;
 	}
-	const collected = clientState.batchCollector;
-	clientState.batchCollector = null;
-	const argsError = _batchArgsError;
-	_batchArgsError = null;
+	const argsError = collector.error;
 	if (argsError) {
-		for (const call of collected) {
-			const entry = pending.get(call.id);
-			if (entry) {
-				pending.delete(call.id);
-				entry.reject(argsError);
-			}
-		}
+		_rejectBatch(collected, argsError);
 		return Promise.all(promises).then(() => { throw argsError; });
 	}
 
+	// Closing or replacing the connection during collection can settle calls
+	// before this frame is dispatched. Never send or arm a timer for them.
+	if (collector.remaining !== collected.length) collected = collected.filter(call => pending.has(call.id));
 	if (collected.length === 0) return Promise.all(promises);
 
 	if (collected.length > MAX_RPC_BATCH_CALLS) {
-		for (const call of collected) {
-			const entry = pending.get(call.id);
-			if (entry) {
-				pending.delete(call.id);
-				if (entry.timer) clearTimer(entry.timer);
-				entry.reject(new RpcError('INVALID_REQUEST', `Batch exceeds maximum of ${MAX_RPC_BATCH_CALLS} calls`));
-			}
-		}
-		return Promise.reject(new RpcError('INVALID_REQUEST', `Batch exceeds maximum of ${MAX_RPC_BATCH_CALLS} calls`));
+		const error = new RpcError('INVALID_REQUEST', `Batch exceeds maximum of ${MAX_RPC_BATCH_CALLS} calls`);
+		_rejectBatch(collected, error);
+		return Promise.reject(error);
 	}
 
 	const conn = _conn();
@@ -899,7 +889,7 @@ export function batch(fn, options) {
 
 	// Set a batch-level timeout (sleep-aware)
 	const _batchStartTime = now();
-	const batchTimer = setTimer(() => {
+	collector.timer = setTimer(() => {
 		if (now() - _batchStartTime > Math.max(effectiveTimeout * 3, 90000)) {
 			for (const call of collected) {
 				const entry = pending.get(call.id);
@@ -928,7 +918,23 @@ export function batch(fn, options) {
 	} catch (cause) { for (const call of collected) _rejectSend(call.id, cause); }
 
 	// Return promise that resolves when all individual promises resolve
-	return Promise.all(promises).finally(() => clearTimer(batchTimer));
+	return Promise.all(promises);
+}
+
+function _endBatchCall(collector, id, ok, value) {
+	// A nested result can reject before this frame receives any replies.
+	if (--collector.remaining === 0 && collector.timer !== null) clearTimer(collector.timer);
+	_devtoolsEnd(id, ok, value);
+}
+
+function _rejectBatch(calls, error) {
+	for (const { id } of calls) {
+		const entry = pending.get(id);
+		if (entry) {
+			pending.delete(id);
+			entry.reject(error);
+		}
+	}
 }
 
 /**

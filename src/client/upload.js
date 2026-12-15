@@ -255,7 +255,7 @@ function _uploadSourceTotal(source) {
  * `ReadableStream<Uint8Array>`. Throws `TypeError` for anything else.
  *
  * @param {any} source
- * @returns {{ read(size: number): Promise<{ value: Uint8Array | null, last: boolean }>, unread(bytes: Uint8Array): void, close(): void }}
+ * @returns {{ read(size: number): Promise<{ value: Uint8Array | null, last: boolean }>, unread(bytes: Uint8Array): void, cancel?(reason: unknown): void, close(): void }}
  */
 function _createUploadReader(source) {
 	if (typeof Blob !== 'undefined' && source instanceof Blob) {
@@ -361,6 +361,12 @@ function _createStreamUploadReader(stream) {
 			pending.unshift(chunk);
 			pendingBytes += chunk.byteLength;
 		},
+		/** @param {unknown} reason */
+		cancel(reason) {
+			// Cancellation settles pending reads immediately. Producer cleanup
+			// may never settle, so do not wait for it before releasing the lock.
+			if (!ended) reader.cancel(reason).catch(() => {});
+		},
 		close() {
 			try { reader.releaseLock(); } catch { /* already released */ }
 		}
@@ -401,6 +407,7 @@ function ensureUploadListener() {
 async function _pumpUpload(handle) {
 	const conn = _conn();
 	const reader = _createUploadReader(handle._source);
+	handle._reader = reader;
 	try {
 		let seq = 0;
 		while (!handle._cancelled && !handle._settled) {
@@ -452,7 +459,11 @@ async function _pumpUpload(handle) {
 			if (last) return;
 			seq++;
 		}
+	} catch (error) {
+		if (!handle._settled) reader.cancel?.(error);
+		throw error;
 	} finally {
+		handle._reader = null;
 		reader.close();
 	}
 }
@@ -558,6 +569,8 @@ class UploadHandle {
 		this._unreported = 0;
 		/** @type {(() => void) | null} */
 		this._wake = null;
+		/** @type {ReturnType<typeof _createUploadReader> | null} */
+		this._reader = null;
 		this._sent = 0;
 		this._chunks = 0;
 		/** @type {Map<string, Set<(payload: any) => void>>} */
@@ -720,6 +733,10 @@ class UploadHandle {
 		if (this._timer !== null) clearTimer(this._timer);
 		this._wakePump();
 		pendingUploads.delete(this._streamId);
+		// A handler may successfully return before consuming the whole stream.
+		// Release that pending read without cancelling a successful producer.
+		if (ok) this._reader?.close();
+		else this._reader?.cancel?.(payload);
 		if (ok) {
 			this._emit('complete', payload);
 			this._resolve(payload);
