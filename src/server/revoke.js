@@ -275,6 +275,7 @@ function _startTransportSubscription(transport) {
 				if (gen !== _transportGeneration) return;
 				_transportGeneration++;
 				_transportActive = false;
+				if (_transportReady === ready) _transportReady = null;
 				try {
 					emitOperationalEvent({
 						source: 'svelte-realtime',

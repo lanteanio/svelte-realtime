@@ -642,3 +642,37 @@ it('preserves the active listener through failed and unmounted hook evaluations'
 	expect(revocation.transport.subscribe).not.toHaveBeenCalled();
 	expect(publish).toHaveBeenCalledOnce();
 });
+
+it('clears _transportReady on async subscribe failure so a later init retries', async () => {
+	let attempts = 0;
+	let activeHandler = null;
+	const transport = {
+		publish() {},
+		subscribe(fn) {
+			attempts++;
+			if (attempts === 1) return Promise.reject(new Error('transient redis error'));
+			activeHandler = fn;
+			return Promise.resolve(() => { activeHandler = null; });
+		}
+	};
+	const hooks = realtime({ revocation: { transport } });
+	const p1 = strictPlatform('proc-retry-1');
+	await expect(hooks.init({ platform: p1 })).rejects.toThrow('transient redis error');
+	expect(attempts).toBe(1);
+
+	const p2 = strictPlatform('proc-retry-2');
+	await hooks.init({ platform: p2 });
+	expect(attempts).toBe(2);
+
+	const ws = makeSocket({ userId: 'retried-user' });
+	hooks.open(ws, { platform: p2 });
+	activeHandler({
+		v: 1,
+		id: 'cmd-after-retry',
+		originProcessId: 'remote-pod',
+		target: { userId: 'retried-user' },
+		reason: 'session_revoked'
+	});
+	expect(ws.ended).toEqual([{ code: 4403, reason: 'session_revoked' }]);
+	await hooks.shutdown({ platform: p2 });
+});
