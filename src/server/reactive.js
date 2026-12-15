@@ -1,5 +1,6 @@
 // @ts-check
 import { serialize, deserialize } from 'node:v8';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/runtime.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
@@ -262,6 +263,7 @@ export function _rollTumblingWindow(entry, win, wall, platform) {
 	if (win.timer) {
 		clearTimer(win.timer);
 		win.timer = null;
+		win._pendingDepth = undefined;
 	}
 	// A publish that throws (the privacy gate refusing to emit without an
 	// operator secret, a redactor blowing up) must not take the window with it.
@@ -856,13 +858,35 @@ function _wrapPlatformPublish(platform) {
 	}
 
 	let _publishDepth = 0;
+	/** @type {{ waveId: number, aggOutputs: Array<{ platform: any, entry: any, generation: number, topic: string, event: string, data: any, depth: number }>, derived: Map<any, { platform: any, depth: number }>, effects: Map<any, { event: string, data: any, platform: any, depth: number }> } | null} */
+	let _activeWave = null;
 
 	function fireWatchers(topic, event, data, resolve = null) {
 		if (!_watchedTopics.has(topic)) return;
 
-		// Guard against infinite recursion (aggregate publishes back through this wrapper)
-		if (_publishDepth > 8) return;
-		_publishDepth++;
+		const als = _reactiveDepth.getStore();
+		const asyncDepth = als && als.active ? als.depth : 0;
+		const depth = Math.max(_publishDepth, asyncDepth);
+
+		// Guard against infinite recursion across sync AND async/debounced reactive hops.
+		if (depth > _MAX_REACTIVE_DEPTH) return;
+		const nextDepth = depth + 1;
+		const prevDepth = _publishDepth;
+		_publishDepth = nextDepth;
+		const isRootWave = _activeWave === null;
+		const waveId = isRootWave
+			? ((als && als.active && als.waveId) ? als.waveId : ++_waveCounter)
+			: _activeWave.waveId;
+		if (isRootWave) {
+			_activeWave = {
+				waveId,
+				aggOutputs: [],
+				derived: new Map(),
+				effects: new Map()
+			};
+		}
+		/** @type {typeof _activeWave} */
+		let completedWave = null;
 		// try/finally, not a bare decrement at the end: a watcher that THROWS (the
 		// aggregate privacy gate refuses to emit without an operator secret, a
 		// redactor blows up, a compute() has a bug) would otherwise leak the
@@ -870,44 +894,67 @@ function _wrapPlatformPublish(platform) {
 		// every derived stream, effect, flag cell and aggregate stops firing
 		// silently for the rest of the process lifetime.
 		try {
-			_fireWatchersInner(topic, event, resolve ? resolve(data) : data);
+			_fireWatchersInner(topic, event, resolve ? resolve(data) : data, nextDepth, _activeWave);
+			if (isRootWave) {
+				const wave = _activeWave;
+				// Synchronous pass: drain synchronous aggregate hops breadth-first so every
+				// sync branch of a diamond settles before derived/effect dependents run.
+				for (let i = 0; i < wave.aggOutputs.length; i++) {
+					const out = wave.aggOutputs[i];
+					if (out.depth > _MAX_REACTIVE_DEPTH) continue;
+					if (out.entry._aggregateBlocked || out.generation !== out.entry._generation) continue;
+					_publishDepth = out.depth;
+					_publishAggregateOutput(out.platform, out.entry, out.topic, out.event, out.data);
+				}
+				completedWave = wave;
+			}
 		} finally {
-			_publishDepth--;
+			_publishDepth = prevDepth;
+			if (isRootWave) _activeWave = null;
+		}
+		// The deferred pass runs AFTER `_activeWave` and `_publishDepth` are restored so any
+		// synchronous publish inside a derived compute before its first `await`
+		// starts its own root wave with accurate ALS depth instead of appending to
+		// an already-drained synchronous queue.
+		if (completedWave) {
+			for (const entry of completedWave.derived.keys()) {
+				if (entry.active) _markDerivedInWave(entry, completedWave.waveId);
+			}
+			for (const [entry, info] of completedWave.derived) {
+				_dispatchDerivedOrDefer(entry, info.platform, info.depth, completedWave.waveId);
+			}
+			for (const [entry, info] of completedWave.effects) {
+				_dispatchEffectOrDefer(entry, info.event, info.data, info.platform, info.depth, completedWave.waveId);
+			}
 		}
 	}
 
-	function _fireWatchersInner(topic, event, data) {
-		// Check if any derived stream watches this topic
+	function _fireWatchersInner(topic, event, data, depth, wave) {
+		// Collect derived streams watching this topic (deduplicated across sync diamond hops)
 		const derivedEntries = _derivedBySource.get(topic);
 		if (derivedEntries) {
 			for (const entry of derivedEntries) {
-				entry.generation++;
-				entry.pending = true;
-				if (entry.debounce > 0) {
-					if (entry.timer) clearTimer(entry.timer);
-					entry.timer = setTimer(() => {
-						entry.timer = null;
-						_recomputeDerived(entry, platform);
-					}, entry.debounce);
+				const prev = wave.derived.get(entry);
+				if (prev) {
+					if (depth < prev.depth) prev.depth = depth;
 				} else {
-					_recomputeDerived(entry, platform);
+					wave.derived.set(entry, { platform, depth });
 				}
 			}
 		}
 
-		// Fire matching effects. Each call goes through the effect's lane, which
-		// starts it off the publish path and bounds how many run and wait.
+		// Collect matching effects (deduplicated across sync diamond hops)
 		const effectEntries = _effectBySource.get(topic);
 		if (effectEntries) {
 			for (const entry of effectEntries) {
-				if (entry.debounce > 0) {
-					if (entry.timer) clearTimer(entry.timer);
-					entry.timer = setTimer(() => {
-						entry.timer = null;
-						_submitEffect(entry, event, data, platform);
-					}, entry.debounce);
+				const prev = wave.effects.get(entry);
+				if (prev) {
+					prev.event = event;
+					prev.data = data;
+					prev.platform = platform;
+					if (depth < prev.depth) prev.depth = depth;
 				} else {
-					_submitEffect(entry, event, data, platform);
+					wave.effects.set(entry, { event, data, platform, depth });
 				}
 			}
 		}
@@ -1000,15 +1047,24 @@ function _wrapPlatformPublish(platform) {
 						const computed = _projectAndRedactOrDrop(winRef.outputTopic, _gw.value);
 						if (computed === REDACT_DROP || generation !== entry._generation) continue;
 						if (winRef.debounce > 0) {
+							winRef._pendingDepth = winRef._pendingDepth === undefined ? depth : Math.min(winRef._pendingDepth, depth);
 							if (winRef.timer) clearTimer(winRef.timer);
 							winRef.timer = setTimer(() => {
 								winRef.timer = null;
+								const runDepth = winRef._pendingDepth ?? 1;
+								winRef._pendingDepth = undefined;
 								if (generation !== entry._generation) return;
-								try { _publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed); }
-								catch (err) { _reportWatcherFailure(entry.source, err); }
+								const frame = { depth: runDepth, waveId: 0, active: true };
+								_reactiveDepth.run(frame, () => {
+									try { _publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed); }
+									catch (err) { _reportWatcherFailure(entry.source, err); }
+									finally { frame.active = false; }
+								});
 							}, winRef.debounce);
-						} else {
+						} else if (_closingBoundary !== Infinity) {
 							_publishAggregateOutput(platform, entry, winRef.outputTopic, 'set', computed);
+						} else {
+							wave.aggOutputs.push({ platform, entry, generation, topic: winRef.outputTopic, event: 'set', data: computed, depth });
 						}
 					}
 					continue;
@@ -1041,15 +1097,24 @@ function _wrapPlatformPublish(platform) {
 				if (computed === REDACT_DROP || generation !== entry._generation) continue;
 
 				if (entry.debounce > 0) {
+					entry._pendingDepth = entry._pendingDepth === undefined ? depth : Math.min(entry._pendingDepth, depth);
 					if (entry.timer) clearTimer(entry.timer);
 					entry.timer = setTimer(() => {
 						entry.timer = null;
+						const runDepth = entry._pendingDepth ?? 1;
+						entry._pendingDepth = undefined;
 						if (generation !== entry._generation) return;
-						try { _publishAggregateOutput(platform, entry, entry.topic, 'set', computed); }
-						catch (err) { _reportWatcherFailure(entry.source, err); }
+						const frame = { depth: runDepth, waveId: 0, active: true };
+						_reactiveDepth.run(frame, () => {
+							try { _publishAggregateOutput(platform, entry, entry.topic, 'set', computed); }
+							catch (err) { _reportWatcherFailure(entry.source, err); }
+							finally { frame.active = false; }
+						});
 					}, entry.debounce);
-				} else {
+				} else if (_closingBoundary !== Infinity) {
 					_publishAggregateOutput(platform, entry, entry.topic, 'set', computed);
+				} else {
+					wave.aggOutputs.push({ platform, entry, generation, topic: entry.topic, event: 'set', data: computed, depth });
 				}
 			}
 		}
@@ -1370,12 +1435,233 @@ function _releaseDerivedRun(entry, run, outcome) {
 	_bgDone('derived', run.startedAt, outcome);
 }
 
+/**
+ * Async reactive hop depth + diamond wave correlation. Propagated across
+ * async `live.derived`, `live.effect`, and debounced `live.aggregate` hops so
+ * async cycles cannot bypass the depth cap (`> 8`), and deactivated in `finally`
+ * so unrelated timers or listeners registered inside handlers never inherit
+ * stale depth.
+ * @type {AsyncLocalStorage<{ depth: number, waveId: number, active: boolean } | null>}
+ */
+const _reactiveDepth = new AsyncLocalStorage();
+const _MAX_REACTIVE_DEPTH = 8;
+let _waveCounter = 0;
+
+/**
+ * Derived entries currently in flight or scheduled within a reactive wave,
+ * indexed by their output topic for async diamond barrier detection.
+ * @type {Map<string, Set<any>>}
+ */
+const _inflightDerivedByTopic = new Map();
+
+/** @param {any} entry @param {number} waveId */
+function _markDerivedInWave(entry, waveId) {
+	// Never downgrade an unsettled newer wave on `entry` when a slower older wave arrives.
+	if (!entry._waveId || waveId >= entry._waveId || entry._wavePublished === entry._waveId) {
+		entry._waveId = waveId;
+		entry._wavePublished = 0;
+	}
+	if (typeof entry.topic === 'string') {
+		let set = _inflightDerivedByTopic.get(entry.topic);
+		if (!set) { set = new Set(); _inflightDerivedByTopic.set(entry.topic, set); }
+		set.add(entry);
+	}
+}
+
+/** @param {any} entry @param {number} waveId @param {() => void} wake */
+function _addWaveWaiter(entry, waveId, wake) {
+	if (!entry._waveWaiters) entry._waveWaiters = new Map();
+	let set = entry._waveWaiters.get(waveId);
+	if (!set) { set = new Set(); entry._waveWaiters.set(waveId, set); }
+	set.add(wake);
+}
+
+/** @param {any} entry @param {number} [completedWaveId] */
+function _settleDerivedInWave(entry, completedWaveId) {
+	const ownsCurrentWave = completedWaveId === undefined || entry._waveId === completedWaveId;
+	if (ownsCurrentWave) {
+		if (completedWaveId !== undefined) entry._wavePublished = completedWaveId;
+		if (typeof entry.topic === 'string') {
+			const set = _inflightDerivedByTopic.get(entry.topic);
+			if (set) {
+				set.delete(entry);
+				if (set.size === 0) _inflightDerivedByTopic.delete(entry.topic);
+			}
+		}
+	}
+	/** @type {Map<number, Set<() => void>> | null | undefined} */
+	const waiters = entry._waveWaiters;
+	if (waiters && waiters.size > 0) {
+		/** @type {Array<() => void>} */
+		const toWake = [];
+		for (const [wId, set] of waiters) {
+			if (completedWaveId === undefined || wId <= completedWaveId) {
+				waiters.delete(wId);
+				for (const wake of set) toWake.push(wake);
+			}
+		}
+		if (waiters.size === 0) entry._waveWaiters = null;
+		for (const wake of toWake) wake();
+	}
+}
+
+/**
+ * Return an active sibling derived entry in the same `waveId` that `target`
+ * watches and should wait for before firing, or null if none (or if waiting
+ * would create a cycle in the wait-for chain).
+ * @param {any} target
+ * @param {number} waveId
+ * @returns {any}
+ */
+function _findWaveBlocker(target, waveId) {
+	if (!waveId || _inflightDerivedByTopic.size === 0) return null;
+	const sources = target.resolvedSources || target.sources;
+	if (!Array.isArray(sources) || sources.length < 2) return null;
+	for (const src of sources) {
+		const set = _inflightDerivedByTopic.get(src);
+		if (!set) continue;
+		for (const sib of set) {
+			if (sib === target || !sib.active) continue;
+			if (sib._waveId !== waveId || sib._wavePublished === waveId) continue;
+			// Break wait-for cycles: walk sib._waitingOn to ensure sib does not depend on target.
+			let cur = sib._waitingOn;
+			let cycles = false;
+			while (cur) {
+				if (cur === target) { cycles = true; break; }
+				cur = cur._waitingOn;
+			}
+			if (!cycles) return sib;
+		}
+	}
+	return null;
+}
+
+/** @param {any} entry @param {any} platform @param {number} depth @param {number} waveId */
+function _dispatchDerivedOrDefer(entry, platform, depth, waveId) {
+	if (!entry.active) return;
+	if (entry._deferredWave && entry._deferredWave.waveId > waveId) return;
+	const blocker = _findWaveBlocker(entry, waveId);
+	if (blocker) {
+		entry._deferredWave = {
+			platform,
+			waveId,
+			depth: entry._deferredWave && entry._deferredWave.waveId === waveId
+				? Math.min(entry._deferredWave.depth, depth)
+				: depth
+		};
+		entry._waitingOn = blocker;
+		const wake = () => {
+			const deferred = entry._deferredWave;
+			if (!entry.active || !deferred || deferred.waveId !== waveId) return;
+			if (entry._waitingOn === blocker) entry._waitingOn = null;
+			entry._deferredWave = null;
+			_dispatchDerivedOrDefer(entry, deferred.platform, deferred.depth, deferred.waveId);
+		};
+		_addWaveWaiter(blocker, waveId, wake);
+		return;
+	}
+	if (!entry._deferredWave || entry._deferredWave.waveId <= waveId) {
+		entry._waitingOn = null;
+		if (entry._deferredWave && entry._deferredWave.waveId === waveId && entry._deferredWave.depth < depth) {
+			depth = entry._deferredWave.depth;
+		}
+		entry._deferredWave = null;
+	}
+	_triggerDerived(entry, platform, depth, waveId);
+}
+
+/** @param {any} entry @param {any} platform @param {number} depth @param {number} waveId */
+function _triggerDerived(entry, platform, depth, waveId) {
+	entry.generation++;
+	entry.pending = true;
+	entry._pendingDepth = entry._pendingDepth === undefined ? depth : Math.min(entry._pendingDepth, depth);
+	const activeWaveId = (entry._waveId && entry._wavePublished !== entry._waveId) ? entry._waveId : 0;
+	entry._pendingWaveId = Math.max(entry._pendingWaveId || 0, activeWaveId, waveId);
+	if (entry.debounce > 0) {
+		if (entry.timer) clearTimer(entry.timer);
+		entry.timer = setTimer(() => {
+			entry.timer = null;
+			const runDepth = entry._pendingDepth ?? 1;
+			const runWaveId = entry._pendingWaveId ?? 0;
+			entry._pendingDepth = undefined;
+			entry._pendingWaveId = 0;
+			_recomputeDerived(entry, platform, runDepth, runWaveId);
+		}, entry.debounce);
+	} else {
+		_recomputeDerived(entry, platform, depth, waveId);
+	}
+}
+
+/** @param {any} entry @param {string} event @param {any} data @param {any} platform @param {number} depth @param {number} waveId */
+function _dispatchEffectOrDefer(entry, event, data, platform, depth, waveId) {
+	if (entry.active === false) return;
+	if (entry._deferredWave && entry._deferredWave.waveId > waveId) return;
+	const blocker = _findWaveBlocker(entry, waveId);
+	if (blocker) {
+		entry._deferredWave = {
+			event,
+			data,
+			platform,
+			waveId,
+			depth: entry._deferredWave && entry._deferredWave.waveId === waveId
+				? Math.min(entry._deferredWave.depth, depth)
+				: depth
+		};
+		entry._waitingOn = blocker;
+		const wake = () => {
+			const deferred = entry._deferredWave;
+			if (entry.active === false || !deferred || deferred.waveId !== waveId) return;
+			if (entry._waitingOn === blocker) entry._waitingOn = null;
+			entry._deferredWave = null;
+			_dispatchEffectOrDefer(entry, deferred.event, deferred.data, deferred.platform, deferred.depth, deferred.waveId);
+		};
+		_addWaveWaiter(blocker, waveId, wake);
+		return;
+	}
+	if (!entry._deferredWave || entry._deferredWave.waveId <= waveId) {
+		entry._waitingOn = null;
+		if (entry._deferredWave && entry._deferredWave.waveId === waveId && entry._deferredWave.depth < depth) {
+			depth = entry._deferredWave.depth;
+		}
+		entry._deferredWave = null;
+	}
+	if (entry.debounce > 0) {
+		entry._pendingDepth = entry._pendingDepth === undefined ? depth : Math.min(entry._pendingDepth, depth);
+		if (entry.timer) clearTimer(entry.timer);
+		entry.timer = setTimer(() => {
+			entry.timer = null;
+			const runDepth = entry._pendingDepth ?? 1;
+			entry._pendingDepth = undefined;
+			if (entry.active === false) return;
+			_submitEffect(entry, event, data, platform, runDepth);
+		}, entry.debounce);
+	} else {
+		_submitEffect(entry, event, data, platform, depth);
+	}
+}
+
+/** @param {any} entry */
+export function _stopEffectEntry(entry) {
+	entry.active = false;
+	entry._deferredWave = null;
+	entry._waitingOn = null;
+	entry._pendingDepth = undefined;
+	if (entry.timer) {
+		clearTimer(entry.timer);
+		entry.timer = null;
+	}
+}
+
 // HMR can restore the same entry. Invalidate the run itself, including delayed
 // middleware callbacks, before a restored entry is allowed to recompute.
 export function _stopDerivedEntry(entry) {
 	entry.active = false;
 	entry.generation++;
 	entry.pending = false;
+	entry._pendingDepth = undefined;
+	entry._pendingWaveId = 0;
+	entry._deferredWave = null;
+	entry._waitingOn = null;
 	entry.blockedPlatform = null;
 	if (entry.timer) clearTimer(entry.timer);
 	entry.timer = null;
@@ -1383,6 +1669,9 @@ export function _stopDerivedEntry(entry) {
 		entry.abandoned++;
 		_releaseDerivedRun(entry, entry.running, 'skipped');
 	}
+	_settleDerivedInWave(entry, undefined);
+	entry._waveId = 0;
+	entry._wavePublished = 0;
 }
 
 function _derivedTimedOut(entry, run, platform) {
@@ -1392,6 +1681,7 @@ function _derivedTimedOut(entry, run, platform) {
 	run.allowLate = entry.timeoutMs === undefined;
 	entry.abandoned++;
 	_releaseDerivedRun(entry, run, 'timeout');
+	_settleDerivedInWave(entry, run.waveId);
 	const timeoutMs = entry.timeoutMs ?? EFFECT_TIMEOUT_MS;
 	const err = new LiveError('TIMEOUT', 'live.derived() recomputation exceeded timeoutMs ' + timeoutMs);
 	_reportReactiveError('derived', err, entry.id);
@@ -1401,7 +1691,13 @@ function _derivedTimedOut(entry, run, platform) {
 		message: 'A derived recomputation exceeded its deadline and released its slot.',
 		attributes: { path: entry.id, timeoutMs }
 	});
-	if (entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, platform);
+	if (entry.active && entry.pending && !entry.timer) {
+		const nextDepth = entry._pendingDepth ?? 1;
+		const nextWaveId = entry._pendingWaveId ?? 0;
+		entry._pendingDepth = undefined;
+		entry._pendingWaveId = 0;
+		_recomputeDerived(entry, platform, nextDepth, nextWaveId);
+	}
 }
 
 function _mayFinishDerived(entry, run, generation) {
@@ -1413,19 +1709,38 @@ function _mayFinishDerived(entry, run, generation) {
  * For dynamic instances, entry.args holds the runtime args and a ctx is built from the platform.
  * @param {any} entry
  * @param {import('svelte-adapter-uws').Platform} platform
+ * @param {number} [runDepth]
+ * @param {number} [waveId]
  */
-function _recomputeDerived(entry, platform) {
-	if (entry.running || !entry.active) return;
+function _recomputeDerived(entry, platform, runDepth = 1, waveId = 0) {
+	const activeWaveId = (entry._waveId && entry._wavePublished !== entry._waveId) ? entry._waveId : 0;
+	const mergedWaveId = Math.max(entry._pendingWaveId || 0, activeWaveId, waveId);
+	if (entry.running || !entry.active) {
+		if (entry.running && entry.active) {
+			entry._pendingDepth = entry._pendingDepth === undefined ? runDepth : Math.min(entry._pendingDepth, runDepth);
+			if (mergedWaveId) entry._pendingWaveId = mergedWaveId;
+		}
+		return;
+	}
 	// A deadline frees the slot, but cannot cancel application work. Keep at
 	// most two calls alive per output, with one latest invalidation behind them.
 	if (entry.abandoned >= 2) {
 		entry.blockedPlatform = platform;
+		entry._pendingDepth = entry._pendingDepth === undefined ? runDepth : Math.min(entry._pendingDepth, runDepth);
+		if (mergedWaveId) entry._pendingWaveId = mergedWaveId;
+		// Do not leave diamond waiters hung behind already-stalled runs.
+		if (mergedWaveId) _settleDerivedInWave(entry, mergedWaveId);
 		return;
 	}
-	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false };
+	const effectiveDepth = entry._pendingDepth !== undefined ? Math.min(entry._pendingDepth, runDepth) : runDepth;
+	const effectiveWaveId = mergedWaveId;
+	entry._pendingDepth = undefined;
+	entry._pendingWaveId = 0;
+	const run = entry.running = { startedAt: _bgClock(), deadline: null, allowLate: false, waveId: effectiveWaveId };
 	entry.pending = false;
 	_bgInflight('derived', 1);
-	_runDerived(entry, platform, run);
+	const frame = { depth: effectiveDepth, waveId: effectiveWaveId, active: true };
+	_reactiveDepth.run(frame, () => _runDerived(entry, platform, run, frame));
 	// The first await resumes before this microtask for synchronous and
 	// already-fulfilled values. Only genuinely pending calls need a timer.
 	if (entry.timeoutMs !== Infinity && entry.running === run) Promise.resolve().then(() => {
@@ -1435,10 +1750,11 @@ function _recomputeDerived(entry, platform) {
 	});
 }
 
-async function _runDerived(entry, platform, run) {
+async function _runDerived(entry, platform, run, frame) {
 	/** @type {'ok' | 'error'} */
 	let outcome = 'ok';
 	let generation = entry.generation;
+	let publishedWave = false;
 	try {
 		let result;
 		if (entry.args) {
@@ -1484,6 +1800,20 @@ async function _runDerived(entry, platform, run) {
 		// Uniform piiRedact: a derived stream recomputes from sources and may
 		// carry PII; redact if its topic declared piiRedact (no-op otherwise).
 		const wire = _projectAndRedactOrDrop(entry.topic, result, true, !!entry.subscribers);
+		// Clear this node from the in-flight wave set BEFORE publishing so
+		// downstream diamond dependents see this branch as completed, without
+		// evicting a newer overlapping wave that already claimed `entry`.
+		publishedWave = true;
+		if (run.waveId && entry._waveId === run.waveId) {
+			entry._wavePublished = run.waveId;
+			if (typeof entry.topic === 'string') {
+				const set = _inflightDerivedByTopic.get(entry.topic);
+				if (set) {
+					set.delete(entry);
+					if (set.size === 0) _inflightDerivedByTopic.delete(entry.topic);
+				}
+			}
+		}
 		if (wire !== REDACT_DROP && !(entry.replay && _maybeReplayPublish(platform, entry.topic, entry.snapshotEvent, wire))) {
 			_platformPublish(platform, entry.topic, entry.snapshotEvent, wire, UNSEQUENCED);
 		}
@@ -1501,16 +1831,38 @@ async function _runDerived(entry, platform, run) {
 			attributes: { topic: entry.topic, error: diagnosticErrorMessage(err), help: 'https://svti.me/derived' }
 		});
 	} finally {
+		// Deactivate this run's async depth frame before waking waiters or
+		// starting a coalesced pending recompute so prior depth never leaks.
+		frame.active = false;
 		if (entry.running === run) {
 			_releaseDerivedRun(entry, run, outcome);
-			if (entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, platform);
+			const pendingWaveId = Math.max(
+				entry._pendingWaveId || 0,
+				(entry._waveId && entry._wavePublished !== entry._waveId) ? entry._waveId : 0
+			);
+			const willCoalesceSameOrNewer = !publishedWave && entry.active && entry.pending && run.waveId > 0 && pendingWaveId >= run.waveId;
+			if (!willCoalesceSameOrNewer) _settleDerivedInWave(entry, run.waveId);
+			if (entry.active && entry.pending && !entry.timer) {
+				const nextDepth = entry._pendingDepth ?? 1;
+				const nextWaveId = entry._pendingWaveId ?? 0;
+				entry._pendingDepth = undefined;
+				entry._pendingWaveId = 0;
+				_recomputeDerived(entry, platform, nextDepth, nextWaveId);
+			}
 		} else {
+			if (!publishedWave) _settleDerivedInWave(entry, run.waveId);
 			// A stale settlement only frees capacity. It must not release a newer
 			// slot, report another outcome or run ahead of a pending debounce.
 			entry.abandoned--;
 			const blocked = entry.blockedPlatform;
 			entry.blockedPlatform = null;
-			if (blocked && entry.active && entry.pending && !entry.timer) _recomputeDerived(entry, blocked);
+			if (blocked && entry.active && entry.pending && !entry.timer) {
+				const nextDepth = entry._pendingDepth ?? 1;
+				const nextWaveId = entry._pendingWaveId ?? 0;
+				entry._pendingDepth = undefined;
+				entry._pendingWaveId = 0;
+				_recomputeDerived(entry, blocked, nextDepth, nextWaveId);
+			}
 		}
 	}
 }
@@ -1600,7 +1952,7 @@ function _purgeAggregateEntries(contributorId, platform, holders, selected) {
 					holders?.never.add(keyOf(entry, holder));
 					continue;
 				}
-				if (holder.timer) { clearTimer(holder.timer); holder.timer = null; }
+				if (holder.timer) { clearTimer(holder.timer); holder.timer = null; holder._pendingDepth = undefined; }
 				// Drop all old references first, including when init/compute/clone
 				// fails. A subsequent live.forget retries the incomplete reset.
 				if (holder.buckets) holder.buckets = Array.from({ length: holder.bucketCount }, () => ({}));
@@ -1671,7 +2023,7 @@ export function _purgeAggregateCohorts(contributorId, platform = state.cronPlatf
 		try {
 			return _advanceAggregateGeneration(entry, erasure, () => {
 				for (const holder of entry.windowStates ? entry.windowStates.values() : [entry]) {
-					if (holder.timer) { clearTimer(holder.timer); holder.timer = null; }
+					if (holder.timer) { clearTimer(holder.timer); holder.timer = null; holder._pendingDepth = undefined; }
 					if (holder.buckets) holder.buckets = Array.from({ length: holder.bucketCount }, () => ({}));
 					else holder.state = {};
 					holder._lastWire = undefined;
@@ -1875,9 +2227,24 @@ export function _deactivateDynamicDerived(fn, resolvedTopic, ctx) {
 function _effectLane(entry) {
 	const limits = entry.limits || { maxConcurrent: EFFECT_MAX_CONCURRENT, maxQueued: EFFECT_MAX_QUEUED, timeoutMs: EFFECT_TIMEOUT_MS };
 	const id = entry.id || 'unknown';
-	// The lane calls the handler directly and reports a throw or a rejection
-	// through onError, so an effect call costs no wrapper and no extra promise.
-	const lane = _createLane('effect', limits, (event, data, platform) => entry.fn(event, data, platform), {
+	// Wrap invocation in the async reactive-depth frame so async effect cycles
+	// are bounded by _MAX_REACTIVE_DEPTH and deactivated on settlement.
+	const lane = _createLane('effect', limits, (event, data, platform, depth) => {
+		const frame = { depth: depth || 1, waveId: 0, active: true };
+		return _reactiveDepth.run(frame, () => {
+			try {
+				const res = entry.fn(event, data, platform);
+				if (res && typeof res.then === 'function') {
+					return Promise.resolve(res).finally(() => { frame.active = false; });
+				}
+				frame.active = false;
+				return res;
+			} catch (err) {
+				frame.active = false;
+				throw err;
+			}
+		});
+	}, {
 		onError: err => _reportEffectFailure(err, id),
 		onReject: _effectRejected,
 		onOverflowEnded: _effectOverflowEnded,
@@ -1893,9 +2260,10 @@ function _effectLane(entry) {
  * @param {string} event
  * @param {any} data
  * @param {any} platform
+ * @param {number} [depth]
  */
-function _submitEffect(entry, event, data, platform) {
-	_laneSubmit(entry.lane || _effectLane(entry), event, data, platform);
+function _submitEffect(entry, event, data, platform, depth = 1) {
+	_laneSubmit(entry.lane || _effectLane(entry), event, data, platform, depth);
 }
 
 /**

@@ -100,7 +100,7 @@ export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
-import { _pruneWatchedTopic, _stopDerivedEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
+import { _pruneWatchedTopic, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
 import { _validateLaneTimeout } from './server/work-lane.js';
 import { _crdtLoadError, _setCrdtRuntime, _resetCrdt, _crdtRegister, _drainCrdtOnClose, _crdtClosedWs, _crdtCurrentConfigs, installCrdt } from './server/crdt.js';
 import { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest, _smoothRegister, _drainSmoothOnClose, _smoothTopics, _smoothClosedWs, _smoothDropForReload, _smoothRestoreForReload, _smoothLiteralTopics, installSmooth } from './server/smooth.js';
@@ -152,6 +152,8 @@ import { createDeadLetterStore } from './server/dead-letter.js';
 export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterStore };
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
+const _MAX_TIMER_DELAY_MS = 2147483647;
+
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
 import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
@@ -2444,8 +2446,8 @@ live.stream = function stream(topic, initFn, options) {
 		throw new Error('[svelte-realtime] live.stream cannot combine volatile: true with replay - volatile messages are intentionally not buffered for resume. Drop replay or drop volatile.');
 	}
 	if (staleAfterMs !== undefined) {
-		if (typeof staleAfterMs !== 'number' || !Number.isFinite(staleAfterMs) || staleAfterMs <= 0) {
-			throw new Error('[svelte-realtime] live.stream staleAfterMs must be a positive finite number');
+		if (typeof staleAfterMs !== 'number' || !Number.isFinite(staleAfterMs) || staleAfterMs <= 0 || staleAfterMs > _MAX_TIMER_DELAY_MS) {
+			throw new Error(`[svelte-realtime] live.stream staleAfterMs must be a positive finite number <= ${_MAX_TIMER_DELAY_MS}`);
 		}
 	}
 	if (streamOnError !== undefined && typeof streamOnError !== 'function') {
@@ -3521,7 +3523,7 @@ export function __registerEffect(path, fn) {
 	const debounce = /** @type {any} */ (fn).__effectDebounce || 0;
 	if (!sources) return;
 	_removeEffectRegistration(path);
-	const entry = { id: path, sources, fn, debounce, timer: null, limits: /** @type {any} */ (fn).__effectLimits, _declaration: fn };
+	const entry = { id: path, sources, fn, debounce, timer: null, active: true, limits: /** @type {any} */ (fn).__effectLimits, _declaration: fn };
 	effectRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _effectBySource.get(src);
@@ -3536,8 +3538,7 @@ export function __registerEffect(path, fn) {
 function _removeEffectRegistration(path) {
 	const prev = effectRegistry.get(path);
 	if (prev) {
-		if (prev.timer) clearTimer(prev.timer);
-		prev.timer = null;
+		_stopEffectEntry(prev);
 		for (const src of prev.sources) {
 			const set = _effectBySource.get(src);
 			if (set) {
@@ -3731,11 +3732,19 @@ function _validateWindowSpec(name, spec, reducers) {
 	if (type !== 'lifetime' && type !== 'tumbling' && type !== 'sliding') {
 		throw new Error(`[svelte-realtime] live.aggregate window '${name}': unknown type '${type}' (expected 'lifetime', 'tumbling', or 'sliding')`);
 	}
+	if (spec.debounce !== undefined) {
+		if (typeof spec.debounce !== 'number' || !Number.isFinite(spec.debounce) || spec.debounce < 0 || spec.debounce > _MAX_TIMER_DELAY_MS) {
+			throw new Error(`[svelte-realtime] live.aggregate window '${name}': debounce must be a non-negative finite number <= ${_MAX_TIMER_DELAY_MS}`);
+		}
+	}
 	if (type === 'tumbling') {
 		const hasPeriod = typeof spec.period === 'string';
-		const hasDuration = typeof spec.durationMs === 'number' && spec.durationMs > 0;
+		const hasDuration = spec.durationMs !== undefined;
 		if (hasPeriod === hasDuration) {
 			throw new Error(`[svelte-realtime] live.aggregate window '${name}': tumbling spec must have exactly one of 'period' or 'durationMs'`);
+		}
+		if (hasDuration && (typeof spec.durationMs !== 'number' || !Number.isFinite(spec.durationMs) || spec.durationMs <= 0)) {
+			throw new Error(`[svelte-realtime] live.aggregate window '${name}': tumbling 'durationMs' must be a positive finite number`);
 		}
 		if (hasPeriod && !['minute', 'hour', 'daily', 'monthly'].includes(spec.period)) {
 			throw new Error(`[svelte-realtime] live.aggregate window '${name}': tumbling period '${spec.period}' is not supported (expected 'minute' | 'hour' | 'daily' | 'monthly')`);
@@ -3752,17 +3761,20 @@ function _validateWindowSpec(name, spec, reducers) {
 		}
 	}
 	if (type === 'sliding') {
-		if (typeof spec.durationMs !== 'number' || spec.durationMs <= 0) {
-			throw new Error(`[svelte-realtime] live.aggregate window '${name}': sliding requires a positive 'durationMs'`);
+		if (typeof spec.durationMs !== 'number' || !Number.isFinite(spec.durationMs) || spec.durationMs <= 0) {
+			throw new Error(`[svelte-realtime] live.aggregate window '${name}': sliding requires a finite positive 'durationMs'`);
 		}
-		if (typeof spec.slideMs !== 'number' || spec.slideMs <= 0) {
-			throw new Error(`[svelte-realtime] live.aggregate window '${name}': sliding requires a positive 'slideMs'`);
+		if (typeof spec.slideMs !== 'number' || !Number.isFinite(spec.slideMs) || spec.slideMs < 1) {
+			throw new Error(`[svelte-realtime] live.aggregate window '${name}': sliding requires a finite positive 'slideMs' >= 1`);
+		}
+		if (spec.slideMs > _MAX_TIMER_DELAY_MS) {
+			throw new Error(`[svelte-realtime] live.aggregate window '${name}': sliding 'slideMs' (${spec.slideMs}) must be <= ${_MAX_TIMER_DELAY_MS}`);
 		}
 		if (spec.slideMs > spec.durationMs) {
 			throw new Error(`[svelte-realtime] live.aggregate window '${name}': slideMs (${spec.slideMs}) must be <= durationMs (${spec.durationMs})`);
 		}
 		const bucketCount = Math.ceil(spec.durationMs / spec.slideMs);
-		if (bucketCount > MAX_AGGREGATE_BUCKETS) {
+		if (!Number.isFinite(bucketCount) || bucketCount < 1 || bucketCount > MAX_AGGREGATE_BUCKETS) {
 			throw new Error(`[svelte-realtime] live.aggregate window '${name}': sliding bucket count ${bucketCount} exceeds MAX_AGGREGATE_BUCKETS (${MAX_AGGREGATE_BUCKETS}). Increase slideMs or shorten durationMs.`);
 		}
 		// Sliding requires combine on every reducer that has a reduce(); otherwise
@@ -3945,12 +3957,12 @@ function _nextBoundaryForDuration(now, durationMs, anchor = 0) {
 export const combineSum = (...buckets) => buckets.reduce((s, b) => s + (b ?? 0), 0);
 export const combineMax = (...buckets) => {
 	let best = -Infinity, seen = false;
-	for (const b of buckets) { if (b == null) continue; if (!seen || b > best) { best = b; seen = true; } }
+	for (const b of buckets) { if (b == null || Number.isNaN(b)) continue; if (!seen || b > best) { best = b; seen = true; } }
 	return seen ? best : 0;
 };
 export const combineMin = (...buckets) => {
 	let best = Infinity, seen = false;
-	for (const b of buckets) { if (b == null) continue; if (!seen || b < best) { best = b; seen = true; } }
+	for (const b of buckets) { if (b == null || Number.isNaN(b)) continue; if (!seen || b < best) { best = b; seen = true; } }
 	return seen ? best : 0;
 };
 export const combineCounts = (...buckets) => {
@@ -3990,6 +4002,7 @@ function _removeAggregateRegistration(path) {
 	prev._aggregateBlocked = true;
 	if (prev.timer) clearTimer(prev.timer);
 	prev.timer = null;
+	prev._pendingDepth = undefined;
 	_clearAggregateTimers(prev);
 	const prevTopic = prev.windowed ? prev.baseTopic : prev.topic;
 	if (prevTopic && _aggregateByTopic.get(prevTopic) === prev) _aggregateByTopic.delete(prevTopic);
@@ -4259,7 +4272,9 @@ function _registerWindowedAggregate(path, fn) {
  * is clamped to 1 ms and fires almost at once. A monthly window armed early in
  * a 31-day month waits longer than that, so a long wait is chased in hops.
  */
-const _MAX_TIMER_DELAY_MS = 2147483647;
+// Largest safe 32-bit signed setTimeout delay (2^31 - 1 ms, ~24.85 days);
+// a 31-day month waits longer than that, so a long wait is chased in hops
+// (constant `_MAX_TIMER_DELAY_MS` hoisted at module top).
 
 /**
  * Arm the boundary timer for a tumbling window. It wakes `_TUMBLE_LEAD_MS`
@@ -4384,6 +4399,7 @@ function _scheduleNextSlide(entry, win) {
 			if (win.timer) {
 				clearTimer(win.timer);
 				win.timer = null;
+				win._pendingDepth = undefined;
 			}
 			try {
 				_publishWindow(entry, win, state.cronPlatform, afterState);
@@ -4407,7 +4423,7 @@ function _scheduleNextSlide(entry, win) {
 function _clearAggregateTimers(entry) {
 	if (!entry || !entry.windowStates) return;
 	for (const win of entry.windowStates.values()) {
-		if (win.timer) { clearTimer(win.timer); win.timer = null; }
+		if (win.timer) { clearTimer(win.timer); win.timer = null; win._pendingDepth = undefined; }
 		if (win.boundaryTimer) { clearTimer(win.boundaryTimer); win.boundaryTimer = null; }
 		if (win.slideTimer) { clearTimer(win.slideTimer); win.slideTimer = null; }
 	}
@@ -4423,7 +4439,7 @@ export function _resetAggregates() {
 	for (const e of aggregateRegistry.values()) {
 		_invalidateAggregateGeneration(e);
 		e._aggregateBlocked = true;
-		if (e.timer) clearTimer(e.timer);
+		if (e.timer) { clearTimer(e.timer); e.timer = null; e._pendingDepth = undefined; }
 		_clearAggregateTimers(e);
 	}
 	aggregateRegistry.clear();
@@ -5794,16 +5810,26 @@ export function _prepareHmr() {
 
 	if (_isHmrReloading()) _holdTransforms(snap);
 
-	// Retire in-flight recomputes and clear debounce timers.
+	// Retire in-flight recomputes and clear debounce timers. Mark every derived
+	// and effect entry inactive BEFORE settling wave blockers so stopping an
+	// upstream derived never wakes a downstream waiter during HMR teardown.
+	for (const e of derivedRegistry.values()) {
+		const entries = e.instances ? e.instances.values() : [e];
+		for (const entry of entries) {
+			entry.active = false;
+			entry._deferredWave = null;
+			entry._waitingOn = null;
+		}
+	}
+	for (const e of effectRegistry.values()) _stopEffectEntry(e);
 	for (const e of derivedRegistry.values()) {
 		const entries = e.instances ? e.instances.values() : [e];
 		for (const entry of entries) _stopDerivedEntry(entry);
 	}
-	for (const e of effectRegistry.values()) { if (e.timer) clearTimer(e.timer); }
 	for (const e of aggregateRegistry.values()) {
 		_invalidateAggregateGeneration(e);
 		e._aggregateBlocked = true;
-		if (e.timer) clearTimer(e.timer);
+		if (e.timer) { clearTimer(e.timer); e.timer = null; e._pendingDepth = undefined; }
 		_clearAggregateTimers(e);
 	}
 
@@ -5962,6 +5988,7 @@ export function _restoreHmr(snap) {
 	// Restore effects
 	for (const [k, v] of snap.effects) {
 		v.timer = null;
+		v.active = true;
 		effectRegistry.set(k, v);
 		for (const src of v.sources) {
 			let set = _effectBySource.get(src);

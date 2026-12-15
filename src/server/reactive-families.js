@@ -197,6 +197,22 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	return /** @type {any} */ (stream);
 };
 
+const _MAX_TIMER_DELAY_MS = 2147483647;
+
+/**
+ * Validate an optional debounce delay against the 32-bit timer cap.
+ * @param {string} label
+ * @param {unknown} debounce
+ * @returns {number}
+ */
+function _validateDebounce(label, debounce) {
+	if (debounce === undefined) return 0;
+	if (typeof debounce !== 'number' || !Number.isFinite(debounce) || debounce < 0 || debounce > _MAX_TIMER_DELAY_MS) {
+		throw new Error(`[svelte-realtime] ${label}: debounce must be a non-negative finite number <= ${_MAX_TIMER_DELAY_MS}`);
+	}
+	return debounce;
+}
+
 /**
  * Create a server-side computed stream that recomputes when any source topic publishes.
  *
@@ -217,7 +233,7 @@ export const _derivedRegister = function derived(sources, fn, options) {
 	const { merge = 'set' } = options || {};
 	_assertMergeStrategy(merge, 'live.derived');
 	const baseTopic = /** @type {any} */ (fn).__derivedTopic || ('__derived:' + (_derivedIdCounter++));
-	const debounce = options?.debounce || 0;
+	const debounce = _validateDebounce('live.derived()', options?.debounce);
 	const dynamic = typeof sources === 'function';
 	if (options?.scopeKey !== undefined && typeof options.scopeKey !== 'function') {
 		throw new Error('[svelte-realtime] live.derived() scopeKey must be a function');
@@ -320,7 +336,7 @@ export function _configureDynamicDerived(fn, baseTopic) {
  */
 export const _effectRegister = function effect(sources, fn, options) {
 	const scope = _validateScope(options?.scope);
-	const debounce = options?.debounce || 0;
+	const debounce = _validateDebounce('live.effect()', options?.debounce);
 	_validateLaneLimit('live.effect()', 'maxConcurrent', options?.maxConcurrent, 1);
 	_validateLaneLimit('live.effect()', 'maxQueued', options?.maxQueued, 0);
 	_validateLaneTimeout('live.effect()', options?.timeoutMs);
@@ -413,7 +429,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	}
 	const wireSource = isShared ? _sharedTopic(source) : source;
 	const wireBaseTopic = isShared ? _sharedTopic(topic) : topic;
-	const debounce = options?.debounce || 0;
+	const debounce = _validateDebounce('live.aggregate()', options?.debounce);
 	const windowsSpec = options?.windows || null;
 	if (options.relayOutput !== undefined && typeof options.relayOutput !== 'boolean') {
 		throw new TypeError('[svelte-realtime] live.aggregate: relayOutput must be a boolean');

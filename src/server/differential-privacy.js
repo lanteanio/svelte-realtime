@@ -78,8 +78,7 @@ export function _normalizeAggregatePrivacy(privacy, label) {
 		if (!Array.isArray(privacy.fields) || privacy.fields.some((f) => typeof f !== 'string')) {
 			throw new Error(`[svelte-realtime] live.aggregate '${label}': privacy.fields must be an array of field names`);
 		}
-		// Stable draw order: a fixed field order keeps each field's noise draw
-		// reproducible across publishes (field i always takes draw i).
+		// Keep the declared field list sorted for deterministic inspection.
 		cfg.fields = [...privacy.fields].sort();
 	}
 	// k-anonymity needs to count distinct contributors; without an extractor it
@@ -91,14 +90,14 @@ export function _normalizeAggregatePrivacy(privacy, label) {
 }
 
 /**
- * First-block memo for the keyed uniform stream. The block is a pure function
- * of (seedStr, secret), and every publish inside one window re-derives the same
- * one, so a tiny cache keeps the HMAC off the per-publish aggregate path.
- * Bounded: aggregates are few and the key changes once per window.
- * @type {Map<string, Buffer>}
+ * Per-window, per-field memo for keyed uniform blocks. The outer map is bounded
+ * to 64 active window seeds and each window caches up to 128 fields so dynamic
+ * keys cannot grow memory unboundedly while wide aggregates avoid re-hashing.
+ * @type {Map<string, Map<string, Buffer[]>>}
  */
 const _noiseBlockCache = new Map();
 const _NOISE_BLOCK_CACHE_MAX = 64;
+const _NOISE_FIELD_CACHE_MAX = 128;
 /**
  * The secret every cached block was derived under. Blocks are a function of
  * (secret, seedStr), so a changed secret invalidates all of them - keeping the
@@ -108,47 +107,49 @@ const _NOISE_BLOCK_CACHE_MAX = 64;
 let _noiseBlockCacheSecret = null;
 
 /**
- * Keyed uniform stream for the noise draws: counter-mode HMAC-SHA256 under the
- * operator `privacySecret`, expanded 48 bits at a time.
- *
- * Deliberately NOT "HMAC down to a PRNG seed": seeding a 32-bit generator would
- * leave the whole per-window noise vector one of only 2^32 possibilities, and
- * for integer-valued fields the published fraction pins the draw, so an
- * offline search recovers the noise and subtracts it. Drawing straight from the
- * MAC stream keeps the search space the key's, not the seed width's.
- *
- * The stream restarts per call, so a given (tenant, topic, window, generation) always yields
- * the same vector - replicas sharing the secret agree, which is what the
- * cross-replica consistency requirement needs.
+ * Keyed uniform stream for a single field's noise draws: counter-mode
+ * HMAC-SHA256 under the operator `privacySecret`, domain-separated by
+ * length-prefixed `(seedStr, field)` so adding/removing fields or a field
+ * transitioning between null/NaN and finite never shifts another field's draw.
  *
  * @param {string} str - `${tenantId} ${topic} ${windowStart}` (public material)
+ * @param {string} field - aggregate field name
  * @param {string} secret - operator privacy secret (never published)
  * @returns {{ float: () => number }}
  */
-function _keyedUniforms(str, secret) {
-	// Fixed-width big-endian counter PREFIX, so no (str, counter) pair can be
-	// confused with a different one the way a plain string join could.
+function _keyedFieldUniforms(str, field, secret) {
 	const derive = (counter) => {
-		const ctr = Buffer.alloc(4);
-		ctr.writeUInt32BE(counter, 0);
-		return createHmac('sha256', secret).update(ctr).update(str).digest();
+		const seedBuf = Buffer.from(str, 'utf8');
+		const fieldBuf = Buffer.from(field, 'utf8');
+		const hdr = Buffer.alloc(12);
+		hdr.writeUInt32BE(counter, 0);
+		hdr.writeUInt32BE(seedBuf.length, 4);
+		hdr.writeUInt32BE(fieldBuf.length, 8);
+		return createHmac('sha256', secret)
+			.update(hdr)
+			.update(seedBuf)
+			.update(fieldBuf)
+			.digest();
 	};
 	if (_noiseBlockCacheSecret !== secret) {
 		_noiseBlockCache.clear();
 		_noiseBlockCacheSecret = secret;
 	}
-	// EVERY block is memoized, not just the first. A 32-byte block yields 5 draws,
-	// and Gaussian takes 2 draws per field, so a 6-field aggregate already needs a
-	// third block. Caching block 0 alone would make a wide aggregate pay MORE
-	// HMACs per publish than the single-HMAC scheme this replaced - a regression
-	// on the reactive publish hot path.
-	let blocks = _noiseBlockCache.get(str);
-	if (blocks === undefined) {
+	let fieldCache = _noiseBlockCache.get(str);
+	if (fieldCache === undefined) {
 		if (_noiseBlockCache.size >= _NOISE_BLOCK_CACHE_MAX) {
 			_noiseBlockCache.delete(/** @type {string} */ (_noiseBlockCache.keys().next().value));
 		}
+		fieldCache = new Map();
+		_noiseBlockCache.set(str, fieldCache);
+	}
+	let blocks = fieldCache.get(field);
+	if (blocks === undefined) {
+		if (fieldCache.size >= _NOISE_FIELD_CACHE_MAX) {
+			fieldCache.delete(/** @type {string} */ (fieldCache.keys().next().value));
+		}
 		blocks = [];
-		_noiseBlockCache.set(str, blocks);
+		fieldCache.set(field, blocks);
 	}
 	const blockAt = (i) => {
 		let b = blocks[i];
@@ -230,7 +231,6 @@ export function _applyAggregatePrivacy(computed, cohortSize, seedStr, cfg, secre
 			"Use strategy 'suppress' for k-anonymity-only."
 		);
 	}
-	const gen = _keyedUniforms(seedStr, secret);
 	const scale = cfg.noise === 'gaussian'
 		? Math.sqrt(2 * Math.log(1.25 / cfg.delta)) * cfg.sensitivity / cfg.epsilon
 		: cfg.sensitivity / cfg.epsilon;
@@ -239,7 +239,7 @@ export function _applyAggregatePrivacy(computed, cohortSize, seedStr, cfg, secre
 	const fields = cfg.fields || Object.keys(out).sort();
 	for (const f of fields) {
 		if (typeof out[f] === 'number' && Number.isFinite(out[f])) {
-			out[f] = out[f] + sample(gen, scale);
+			out[f] = out[f] + sample(_keyedFieldUniforms(seedStr, String(f), secret), scale);
 		}
 	}
 	return { suppress: false, value: out };

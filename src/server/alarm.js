@@ -134,8 +134,8 @@ export function configureAlarm(config) {
 		throw new Error('[svelte-realtime] configureAlarm: config must include at least one of store or leader');
 	}
 	if (pollMs !== undefined) {
-		if (typeof pollMs !== 'number' || !Number.isFinite(pollMs) || pollMs < 1) {
-			throw new Error('[svelte-realtime] configureAlarm: pollMs must be a positive number');
+		if (typeof pollMs !== 'number' || !Number.isFinite(pollMs) || pollMs < 1 || pollMs > 2147483647) {
+			throw new Error('[svelte-realtime] configureAlarm: pollMs must be a positive finite number <= 2147483647');
 		}
 	}
 	if (store !== undefined && store !== null) {
