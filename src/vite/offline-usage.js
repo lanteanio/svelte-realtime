@@ -220,26 +220,7 @@ function _uncertainConfigure(code, file, markup, fullSource) {
 	return false;
 }
 
-/**
- * Source that can configure or read the client offline queue: an `offline`
- * key, a shorthand `{ offline }` property (also before a comment), `.offline`
- * member access, a quoted or bracketed `'offline'` key, or an exported
- * `offline` binding that a spread or namespace import can hand to
- * `configure()`. A word in prose, an `'offline'` event name, a plain
- * parameter or a CSS class does not count. A match only keeps the queue in
- * the build, so the pattern errs on the side of matching.
- */
-const OFFLINE_USAGE = new RegExp([
-	/(?<![\w$])offline\s*:/.source,
-	/[{,]\s*offline\s*(?=[,}]|\/[/*])/.source,
-	/\.offline(?![\w$-])/.source,
-	/['"`]offline['"`]\s*:/.source,
-	/\[\s*['"`]offline['"`]\s*\]/.source,
-	/\bexport\s+(?:const|let|var|async\s+function|function\*?)\s*offline(?![\w$])/.source,
-	/\bexport\s*\{[^}]*(?<![\w$])offline(?![\w$])[^}]*\}/.source
-].join('|'));
-
-const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx', '.json']);
+const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx', '.svelte', '.svx']);
 
 /** @type {((source: string) => any) | null | undefined} */
 let _cachedSvelteParse;
@@ -265,11 +246,11 @@ const SCRIPT_SRC_ATTR_RE = /(?:^|[\s/"'])src(?:\s*=|[\s/>])/i;
 
 /**
  * Partition a `.svelte` file using `svelte/compiler` so top-level `<script>`
- * and `<style>` ranges match the Svelte compiler itself. Returns null when
- * `svelte/compiler` is unavailable or the file needs custom preprocessing.
+ * ranges match the Svelte compiler itself. Returns null when `svelte/compiler`
+ * is unavailable or the file needs custom preprocessing.
  * @param {string} file
  * @param {string} source
- * @returns {{ code: string, scripts: string[], markup: string, unsafe?: boolean } | null}
+ * @returns {{ scripts: string[], markup: string, unsafe?: boolean } | null}
  */
 function _parseSvelteComponent(file, source) {
 	const svelteParse = _getSvelteParse(file);
@@ -280,14 +261,10 @@ function _parseSvelteComponent(file, source) {
 		if (scriptNode && typeof scriptNode.start === 'number' && typeof scriptNode.content?.start === 'number') {
 			const openTag = source.slice(scriptNode.start + 7, scriptNode.content.start);
 			if (SCRIPT_SRC_ATTR_RE.test(openTag)) {
-				return { code: source, scripts: [], markup: source, unsafe: true };
+				return { scripts: [], markup: source, unsafe: true };
 			}
 		}
 	}
-	const cssContent = ast.css?.content;
-	const code = cssContent && typeof cssContent.start === 'number' && typeof cssContent.end === 'number'
-		? source.slice(0, cssContent.start) + source.slice(cssContent.end)
-		: source;
 	const blocks = [ast.module?.content, ast.instance?.content]
 		.filter((content) => content && typeof content.start === 'number' && typeof content.end === 'number')
 		.sort((a, b) => a.start - b.start);
@@ -303,7 +280,7 @@ function _parseSvelteComponent(file, source) {
 		cursor = content.end;
 	}
 	markupParts.push(source.slice(cursor));
-	return { code, scripts, markup: markupParts.join('') };
+	return { scripts, markup: markupParts.join('') };
 }
 
 /**
@@ -334,7 +311,7 @@ function _findScriptTagEnd(source, start) {
  * extracts `<script>` bodies for AST verification alongside full-source
  * occurrence accounting, and fails safe on external `<script src=...>`.
  * @param {string} source
- * @returns {{ code: string, scripts: string[], markup: string, unsafe?: boolean }}
+ * @returns {{ scripts: string[], markup: string, unsafe?: boolean }}
  */
 function _scanFallbackComponent(source) {
 	/** @type {string[]} */
@@ -354,7 +331,7 @@ function _scanFallbackComponent(source) {
 		const tagEnd = _findScriptTagEnd(source, idx);
 		if (tagEnd < 0) { pos = idx + 7; continue; }
 		if (SCRIPT_SRC_ATTR_RE.test(source.slice(idx + 7, tagEnd + 1))) {
-			return { code: source, scripts: [], markup: source, unsafe: true };
+			return { scripts: [], markup: source, unsafe: true };
 		}
 		if (source[tagEnd - 1] === '/') {
 			pos = tagEnd + 1;
@@ -374,7 +351,7 @@ function _scanFallbackComponent(source) {
 		pos = close.index + close[0].length;
 	}
 	if (markupStart < source.length) markupParts.push(source.slice(markupStart));
-	return { code: source, scripts, markup: markupParts.join('') };
+	return { scripts, markup: markupParts.join('') };
 }
 
 /**
@@ -386,11 +363,10 @@ function _scanFallbackComponent(source) {
  */
 export function _sourceUsesOffline(file, source) {
 	if (/\.d\.[cm]?ts$/.test(file)) return false;
-	if (!/\.(?:svelte|svx)$/.test(file)) return OFFLINE_USAGE.test(source) || _uncertainConfigure(source, file);
+	if (!/\.(?:svelte|svx)$/.test(file)) return _uncertainConfigure(source, file);
 	const isSvx = /\.svx$/i.test(file);
 	const parsed = (!isSvx && _parseSvelteComponent(file, source)) || _scanFallbackComponent(source);
 	if (parsed.unsafe) return true;
-	if (OFFLINE_USAGE.test(parsed.code)) return true;
 	return _uncertainConfigure(parsed.scripts.join('\n'), file, parsed.markup, source);
 }
 
