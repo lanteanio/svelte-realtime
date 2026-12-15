@@ -4820,7 +4820,7 @@ describe('userId validation for system-topic builders', () => {
 	}
 
 	it('ctx.signal rejects empty / non-string / oversized / control-char userIds', async () => {
-		for (const bad of ['', null, 42, {}, 'a'.repeat(300), 'has\nnewline', 'has\rcr', 'has"quote', 'has\\backslash', 'has nul', 'hasdel']) {
+		for (const bad of ['', null, 42, {}, 'a'.repeat(300), 'has\nnewline', 'has\rcr', 'has"quote', 'has\\backslash', 'has\0nul', 'has\x7fdel']) {
 			const { platform } = await callSignal(bad);
 			const reply = platform.sent.find((m) => m.event === 'sg');
 			expect(reply?.data?.ok, `should reject ${JSON.stringify(bad)}`).toBe(false);
