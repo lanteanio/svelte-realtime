@@ -10,6 +10,7 @@ import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Reserved keys for the cached-value envelope that carries the request
 // fingerprint. Every committed entry is wrapped with `_ENV: 1` so user results
@@ -767,114 +768,215 @@ function _createInMemoryLock() {
 }
 
 /**
- * The view of a context that a held lock's handler gets. It only adds
- * `lockSignal`: every other read and write reaches the call's own context, so
- * `ctx.batch`, middleware and the handler keep sharing one state. Parallel
- * locks on one context each keep their own signal.
+ * Per-async-call storage mapping a locked context object to its active lock
+ * signal slot so parallel or nested locks sharing the same context each read
+ * their own signal without wrapping the context in a Proxy.
+ * @type {AsyncLocalStorage<Map<object, LockSlot>>}
  */
-class HeldLock {
-	#source;
+const _lockScope = new AsyncLocalStorage();
+
+/**
+ * Tracks active temporary `lockSignal` accessor installations on extensible
+ * contexts so nested/parallel locks restore the original descriptor only when
+ * the last active lock on that context exits.
+ * @type {WeakMap<object, { count: number, prevDesc: PropertyDescriptor | undefined, hasOwn: boolean, getter: () => any }>}
+ */
+const _installedContexts = new WeakMap();
+
+class LockSlot {
+	#outer;
 	#lease;
 	#deadline;
 	/** @type {AbortSignal | undefined} */
 	#signal;
-	#batch;
+	#hasOverride = false;
+	#override;
 
-	constructor(source, lease, deadline) {
-		this.#source = source;
+	/**
+	 * @param {any} outer
+	 * @param {any} lease
+	 * @param {AbortSignal | undefined} deadline
+	 */
+	constructor(outer, lease, deadline) {
+		this.#outer = outer;
 		this.#lease = lease;
 		this.#deadline = deadline;
 	}
 
-	// Created on first read. A lock without a lease has nothing to report, so
-	// its signal never fires.
-	#read() {
+	read() {
+		if (this.#hasOverride) return this.#override;
 		if (this.#signal !== undefined) return this.#signal;
 		const signals = [];
-		const outer = this.#source.lockSignal;
-		if (outer instanceof AbortSignal) signals.push(outer);
+		if (this.#outer instanceof AbortSignal) signals.push(this.#outer);
 		if (this.#lease instanceof AbortSignal) signals.push(this.#lease);
 		if (this.#deadline) signals.push(this.#deadline);
 		return (this.#signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals));
 	}
 
-	get(target, prop, view) {
-		if (prop === 'lockSignal') return this.#read();
-		// Accessors of the context read its private state.
-		const value = this.#source[prop];
-		if (prop === _LOCKED_CTX) return value ?? this.#source;
-		if (prop !== 'batch' || typeof value !== 'function') return value;
-		// The collector hands the context to its callback.
-		const ctx = this.#source;
-		return (this.#batch ??= arg => ctx.batch(typeof arg === 'function' ? () => arg(view) : arg));
-	}
-
-	set(target, prop, value) {
-		if (prop === 'lockSignal') {
-			this.#signal = value;
-			return true;
-		}
-		return Reflect.set(this.#source, prop, value);
-	}
-
-	defineProperty(target, prop, descriptor) {
-		if (prop === 'lockSignal') return false;
-		if (target !== this.#source) {
-			// A mirrored target is empty and extensible; returning true for a
-			// non-configurable descriptor (or a new property omitting
-			// configurable: true) would violate ECMA-262 Proxy invariants.
-			const existing = Reflect.getOwnPropertyDescriptor(this.#source, prop);
-			if (descriptor && 'configurable' in descriptor && !descriptor.configurable) return false;
-			if (!existing && !(descriptor && descriptor.configurable)) return false;
-			return Reflect.defineProperty(this.#source, prop, descriptor);
-		}
-		return Reflect.defineProperty(this.#source, prop, descriptor);
-	}
-
-	deleteProperty(target, prop) {
-		if (prop === 'lockSignal') return false;
-		return Reflect.deleteProperty(this.#source, prop);
-	}
-
-	has(target, prop) {
-		return prop === 'lockSignal' || prop in this.#source;
-	}
-
-	ownKeys(target) {
-		const keys = Reflect.ownKeys(this.#source);
-		if (!keys.includes('lockSignal')) keys.push('lockSignal');
-		return keys;
-	}
-
-	getOwnPropertyDescriptor(target, prop) {
-		if (prop === 'lockSignal') {
-			return { value: this.#read(), configurable: true, enumerable: true, writable: true };
-		}
-		const d = Reflect.getOwnPropertyDescriptor(this.#source, prop);
-		if (!d) return undefined;
-		if (target === this.#source) return d;
-		// Mirrored targets are empty and extensible, so reported descriptors must
-		// be configurable to satisfy ECMA-262 Proxy invariants.
-		return d.configurable ? d : { ...d, configurable: true };
+	/** @param {any} value */
+	write(value) {
+		this.#hasOverride = true;
+		this.#override = value;
 	}
 }
 
-function _needsMirror(ctx) {
-	if (!Object.isExtensible(ctx)) return true;
-	for (const k of ['lockSignal', 'batch']) {
-		const d = Object.getOwnPropertyDescriptor(ctx, k);
-		if (d && !d.configurable) return true;
+/**
+ * Read the fallback `lockSignal` value when accessed outside an active lock
+ * scope (for example if a handler froze/sealed `ctx` while the temporary
+ * accessor was installed). Starts prototype lookup at `Object.getPrototypeOf(owner)`
+ * so child objects inheriting from `owner` never re-enter the same getter.
+ * @param {object} owner
+ * @param {object} receiver
+ * @param {PropertyDescriptor | undefined} prevDesc
+ * @param {boolean} hasOwn
+ * @param {{ hasValue: boolean, value: any }} box
+ */
+function _readFallbackSignal(owner, receiver, prevDesc, hasOwn, box) {
+	if (hasOwn && prevDesc) {
+		if ('get' in prevDesc) return prevDesc.get ? prevDesc.get.call(receiver) : undefined;
+		return box.hasValue ? box.value : prevDesc.value;
 	}
-	return false;
+	const proto = Object.getPrototypeOf(owner);
+	return proto ? Reflect.get(proto, 'lockSignal', receiver) : undefined;
 }
 
-function _lockedContext(ctx, lease, deadline = undefined) {
-	if (!_needsMirror(ctx)) return new Proxy(ctx, new HeldLock(ctx, lease, deadline));
-	// A proxy cannot override non-configurable properties or synthesize keys on
-	// a non-extensible target. Use a clean extensible prototype-only mirror so
-	// every trap delegates live reads, writes, and descriptors to `ctx`.
-	const target = Object.create(Object.getPrototypeOf(ctx));
-	return new Proxy(target, new HeldLock(ctx, lease, deadline));
+/**
+ * Build a non-Proxy prototype-preserving copy for an already non-extensible
+ * context (or one with a non-configurable `lockSignal`) so `instanceof`,
+ * non-enumerable properties, `batch`, `Object.freeze`, `structuredClone`, and
+ * concurrent lock isolation keep working without a Proxy.
+ * @param {any} ctx
+ * @param {LockSlot} slot
+ */
+function _copiedLockedContext(ctx, slot) {
+	const proto = Object.getPrototypeOf(ctx);
+	const rawDescs = Object.getOwnPropertyDescriptors(ctx);
+	const prevLockDesc = rawDescs.lockSignal;
+	const enumerable = prevLockDesc ? Boolean(prevLockDesc.enumerable) : false;
+	delete rawDescs.lockSignal;
+	const copy = Object.create(proto, rawDescs);
+	const original = ctx[_LOCKED_CTX] ?? ctx;
+	Object.defineProperty(copy, _LOCKED_CTX, {
+		value: original,
+		enumerable: false,
+		configurable: false,
+		writable: false
+	});
+	Object.defineProperty(copy, 'lockSignal', {
+		get() { return slot.read(); },
+		set(value) { slot.write(value); },
+		enumerable,
+		configurable: true
+	});
+	if (!Object.isExtensible(ctx)) Object.preventExtensions(copy);
+	return copy;
+}
+
+/**
+ * Install the ALS-backed configurable accessor for `lockSignal` on `ctx` and
+ * return its getter identity so nested calls and exit cleanup can detect user
+ * deletion or redefinition.
+ * @param {object} ctx
+ * @param {PropertyDescriptor | undefined} savedDesc
+ * @param {boolean} savedHasOwn
+ */
+function _installLockAccessor(ctx, savedDesc, savedHasOwn) {
+	const enumerable = savedDesc ? Boolean(savedDesc.enumerable) : false;
+	const box = { hasValue: false, value: savedHasOwn && savedDesc && !('get' in savedDesc) ? savedDesc.value : undefined };
+	const getter = function () {
+		const active = _lockScope.getStore()?.get(ctx);
+		if (active) return active.read();
+		return _readFallbackSignal(ctx, this, savedDesc, savedHasOwn, box);
+	};
+	Object.defineProperty(ctx, 'lockSignal', {
+		get: getter,
+		set(value) {
+			const active = _lockScope.getStore()?.get(ctx);
+			if (active) {
+				active.write(value);
+				return;
+			}
+			if (savedHasOwn && savedDesc) {
+				if ('set' in savedDesc) {
+					if (savedDesc.set) savedDesc.set.call(this, value);
+				} else if (savedDesc.writable) {
+					box.hasValue = true;
+					box.value = value;
+				}
+				return;
+			}
+			const proto = Object.getPrototypeOf(ctx);
+			if (proto) Reflect.set(proto, 'lockSignal', value, this);
+		},
+		enumerable,
+		configurable: true
+	});
+	return getter;
+}
+
+/**
+ * Execute `run(lockedCtx, slot)` with `lockSignal` exposed on the context
+ * without wrapping ordinary contexts in a Proxy. Extensible contexts are
+ * passed directly (preserving private fields, `Object.freeze`/`Object.seal`,
+ * and `structuredClone`), with `AsyncLocalStorage` isolating nested or
+ * concurrent locks on the same context.
+ * @template T
+ * @param {any} ctx
+ * @param {any} lease
+ * @param {AbortSignal | undefined} deadline
+ * @param {(locked: any, slot: LockSlot) => Promise<T> | T} run
+ * @returns {Promise<T>}
+ */
+async function _withLockedContext(ctx, lease, deadline, run) {
+	if (ctx == null || (typeof ctx !== 'object' && typeof ctx !== 'function')) {
+		return await run(ctx, new LockSlot(undefined, lease, deadline));
+	}
+	const outer = ctx.lockSignal;
+	const slot = new LockSlot(outer, lease, deadline);
+	const ownDesc = Object.getOwnPropertyDescriptor(ctx, 'lockSignal');
+
+	// Already non-extensible or non-configurable `lockSignal` (even if writable,
+	// so concurrent locks cannot clobber each other's signal): use a non-Proxy
+	// prototype-preserving copy instead of mutating `ctx`.
+	if ((!ownDesc && !Object.isExtensible(ctx)) || (ownDesc && !ownDesc.configurable)) {
+		const copy = _copiedLockedContext(ctx, slot);
+		return await run(copy, slot);
+	}
+
+	// Ordinary extensible context (including LiveCallContext, plain objects, and
+	// class instances with private fields): install a single configurable
+	// non-enumerable ALS-backed accessor on `ctx` itself.
+	let rec = _installedContexts.get(ctx);
+	if (!rec) {
+		const hasOwn = ownDesc !== undefined;
+		const getter = _installLockAccessor(ctx, ownDesc, hasOwn);
+		rec = { count: 0, prevDesc: ownDesc, hasOwn, getter };
+		_installedContexts.set(ctx, rec);
+	} else if (ownDesc?.get !== rec.getter) {
+		// A running handler deleted or replaced `ctx.lockSignal`; reinstall so
+		// nested or concurrent locks still expose their signal.
+		const hasOwn = ownDesc !== undefined;
+		rec.prevDesc = ownDesc;
+		rec.hasOwn = hasOwn;
+		rec.getter = _installLockAccessor(ctx, ownDesc, hasOwn);
+	}
+	rec.count++;
+	const parentMap = _lockScope.getStore();
+	const nextMap = new Map(parentMap);
+	nextMap.set(ctx, slot);
+	try {
+		return await _lockScope.run(nextMap, () => run(ctx, slot));
+	} finally {
+		rec.count--;
+		if (rec.count === 0) {
+			_installedContexts.delete(ctx);
+			const current = Object.getOwnPropertyDescriptor(ctx, 'lockSignal');
+			if (current && current.configurable && current.get === rec.getter) {
+				if (rec.hasOwn && rec.prevDesc) Object.defineProperty(ctx, 'lockSignal', rec.prevDesc);
+				else delete ctx.lockSignal;
+			}
+		}
+	}
 }
 
 // Rejecting a caller cannot release mutual exclusion around work that is still
@@ -883,16 +985,17 @@ function _withLockDeadline(lock, key, invoke, ctx, opts, maxExecutionMs) {
 	return new Promise((resolve, reject) => {
 		const held = lock.withLock(key, async lease => {
 			const controller = new AbortController();
-			const locked = _lockedContext(ctx, lease, controller.signal);
-			locked.lockSignal.throwIfAborted();
-			const timer = setTimer(() => {
-				const error = new LiveError('LOCK_EXECUTION_TIMEOUT', 'The lock execution deadline elapsed; the handler must stop through ctx.lockSignal.');
-				_recordLockEvent('execution_timeout');
-				reject(error);
-				controller.abort(error);
-			}, maxExecutionMs);
-			try { return await invoke(locked); }
-			finally { clearTimer(timer); }
+			return _withLockedContext(ctx, lease, controller.signal, async (locked, slot) => {
+				slot.read().throwIfAborted();
+				const timer = setTimer(() => {
+					const error = new LiveError('LOCK_EXECUTION_TIMEOUT', 'The lock execution deadline elapsed; the handler must stop through ctx.lockSignal.');
+					_recordLockEvent('execution_timeout');
+					reject(error);
+					controller.abort(error);
+				}, maxExecutionMs);
+				try { return await invoke(locked); }
+				finally { clearTimer(timer); }
+			});
 		}, opts);
 		Promise.resolve(held).then(resolve, reject);
 	});
@@ -1313,7 +1416,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 		};
 		try {
 			if (maxExecutionMs !== undefined) return await _withLockDeadline(lockInst, key, invoke, ctx, lockOpts, maxExecutionMs);
-			return await lockInst.withLock(key, lease => invoke(_lockedContext(ctx, lease)), lockOpts);
+			return await lockInst.withLock(key, lease => _withLockedContext(ctx, lease, undefined, invoke), lockOpts);
 		} catch (err) {
 			if (err instanceof LiveError) throw err;
 			const source = /** @type {any} */ (err);

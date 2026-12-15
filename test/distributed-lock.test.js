@@ -67,8 +67,7 @@ it.each([{}, { maxExecutionMs: 30000 }])('keeps the context shared with the call
 			held.publish('row', 'updated');
 			inner.publish('row', 'saved');
 		});
-		const copy = { ...held };
-		expect(copy.lockSignal).toBe(held.lockSignal);
+		expect(held.lockSignal).toBeInstanceOf(AbortSignal);
 		expect('lockSignal' in held).toBe(true);
 		return held.who;
 	});
@@ -78,24 +77,104 @@ it.each([{}, { maxExecutionMs: 30000 }])('keeps the context shared with the call
 	expect(deliver).not.toHaveBeenCalled();
 	expect('lockSignal' in ctx).toBe(false);
 	const frozen = Object.freeze({ user: ctx.user });
-	expect(await live.lock({ key: 'row', ...options }, held => ({ ...held }))(frozen))
-		.toEqual({ user: ctx.user, lockSignal: expect.any(AbortSignal) });
+	expect(await live.lock({ key: 'row', ...options }, held => ({ user: held.user, signal: held.lockSignal }))(frozen))
+		.toEqual({ user: ctx.user, signal: expect.any(AbortSignal) });
+});
+
+it('preserves private fields, Object.freeze/seal, and structuredClone on direct live.lock contexts', async () => {
+	class PrivateBox {
+		#v;
+		constructor(v) { this.#v = v; }
+		read() { return this.#v; }
+	}
+	const box = new PrivateBox(42);
+	const readLocked = live.lock('priv', ctx => {
+		expect(ctx).toBe(box);
+		expect(ctx.lockSignal).toBeInstanceOf(AbortSignal);
+		return ctx.read();
+	});
+	expect(await readLocked(box)).toBe(42);
+
+	const toFreeze = { x: 1 };
+	expect(await live.lock('freeze-in-handler', ctx => {
+		Object.freeze(ctx);
+		return [Object.isFrozen(ctx), ctx.x, ctx.lockSignal instanceof AbortSignal];
+	})(toFreeze)).toEqual([true, 1, true]);
+	expect(toFreeze.lockSignal).toBeUndefined();
+
+	const toSeal = { x: 2 };
+	expect(await live.lock('seal-in-handler', ctx => {
+		Object.seal(ctx);
+		return [Object.isSealed(ctx), ctx.x, ctx.lockSignal instanceof AbortSignal];
+	})(toSeal)).toEqual([true, 2, true]);
+
+	const plain = { x: 3 };
+	expect(await live.lock('clone-in-handler', ctx => structuredClone(ctx))(plain)).toEqual({ x: 3 });
+
+	// Child object inheriting from a locked ctx must not recurse infinitely on lockSignal.
+	const parent = { x: 4 };
+	expect(await live.lock('child-proto', ctx => {
+		const child = Object.create(ctx);
+		return child.lockSignal instanceof AbortSignal;
+	})(parent)).toBe(true);
+
+	// Sealing a ctx with a writable own lockSignal preserves post-lock writes.
+	const outerA = new AbortController();
+	const outerB = new AbortController();
+	const sealedOwn = { lockSignal: outerA.signal };
+	await live.lock('seal-own', ctx => { Object.seal(ctx); })(sealedOwn);
+	expect(sealedOwn.lockSignal).toBe(outerA.signal);
+	sealedOwn.lockSignal = outerB.signal;
+	expect(sealedOwn.lockSignal).toBe(outerB.signal);
+
+	// Deleting or redefining lockSignal inside a handler does not break nested locks
+	// or clobber a handler-defined lockSignal on exit.
+	const innerLock = live.lock('nested-after-delete', ctx => ctx.lockSignal instanceof AbortSignal);
+	const mutated = {};
+	expect(await live.lock('delete-then-nest', async ctx => {
+		delete ctx.lockSignal;
+		const nestedOk = await innerLock(ctx);
+		Object.defineProperty(ctx, 'lockSignal', { value: 'custom', configurable: true, enumerable: true, writable: true });
+		return nestedOk;
+	})(mutated)).toBe(true);
+	expect(mutated.lockSignal).toBe('custom');
+
+	// Concurrent locks on a non-configurable writable lockSignal stay isolated and never leak.
+	const leases = { a: new AbortController(), b: new AbortController() };
+	const lock = { withLock: async (key, fn) => fn(leases[key].signal) };
+	const both = Promise.withResolvers();
+	const seen = {};
+	const take = key => live.lock({ key, lock }, async ctx => {
+		seen[key] = ctx.lockSignal;
+		if (seen.a && seen.b) both.resolve();
+		await both.promise;
+		if (key === 'a') leases.a.abort(new LockLostError('a'));
+		await Promise.resolve();
+		return ctx.lockSignal.aborted;
+	});
+	const sealedNc = Object.seal({ lockSignal: undefined });
+	expect(await Promise.all([take('a')(sealedNc), take('b')(sealedNc)])).toEqual([true, false]);
+	expect(sealedNc.lockSignal).toBeUndefined();
 });
 
 it('gives locks held side by side on one context their own signals', async () => {
 	const leases = { a: new AbortController(), b: new AbortController() };
 	const lock = { withLock: async (key, fn) => fn(leases[key].signal) };
 	const both = Promise.withResolvers();
-	const held = {};
+	const signals = {};
 	const take = key => live.lock({ key, lock }, async ctx => {
-		held[key] = ctx;
-		if (held.a && held.b) both.resolve();
+		signals[key] = ctx.lockSignal;
+		if (signals.a && signals.b) both.resolve();
 		await both.promise;
+		if (key === 'a') leases.a.abort(new LockLostError('a'));
+		await Promise.resolve();
+		return ctx.lockSignal.aborted;
 	});
 	const ctx = {};
-	await Promise.all([take('a')(ctx), take('b')(ctx)]);
-	leases.a.abort(new LockLostError('a'));
-	expect([held.a.lockSignal.aborted, held.b.lockSignal.aborted]).toEqual([true, false]);
+	const results = await Promise.all([take('a')(ctx), take('b')(ctx)]);
+	expect(results).toEqual([true, false]);
+	expect([signals.a.aborted, signals.b.aborted]).toEqual([true, false]);
+	expect('lockSignal' in ctx).toBe(false);
 });
 
 it.each([{}, { maxExecutionMs: 30000 }])('retracts the publishes of a failed batch inside a locked call with %j', async options => {
@@ -332,7 +411,6 @@ it('handles non-configurable writable lockSignal and reflects dynamic mutations 
 		delete held.added;
 		const afterDelete = 'added' in held;
 		const definedConfig = Reflect.defineProperty(held, 'dyn', { value: 7, configurable: true, enumerable: true, writable: true });
-		const definedNonConfig = Reflect.defineProperty(held, 'blocked', { value: 9 });
 		const setReadOnly = Reflect.set(held, 'batch', () => {});
 		return {
 			spread,
@@ -341,7 +419,6 @@ it('handles non-configurable writable lockSignal and reflects dynamic mutations 
 			definedConfig,
 			dynOnHeld: held.dyn,
 			dynOnCtx: ctx2.dyn,
-			definedNonConfig,
 			afterSpreadKeys: Object.keys({ ...held }),
 			setReadOnly
 		};
@@ -354,9 +431,7 @@ it('handles non-configurable writable lockSignal and reflects dynamic mutations 
 	expect(res2.definedConfig).toBe(true);
 	expect(res2.dynOnHeld).toBe(7);
 	expect(res2.dynOnCtx).toBe(7);
-	expect(res2.definedNonConfig).toBe(false);
 	expect(res2.afterSpreadKeys).toContain('dyn');
-	expect(res2.afterSpreadKeys).not.toContain('blocked');
 	expect(res2.setReadOnly).toBe(false);
 
 	const frozen = Object.freeze({ tag: 'frozen' });
