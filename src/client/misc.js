@@ -247,43 +247,34 @@ export function configure(config) {
 		// onDisconnect callback below already sees a close for good as terminated.
 		const conn = _conn();
 		_configListenerAttached = true;
-		let isFirst = true;
-		let wasUp = false;
+		let awaitingFirstOpen = true;
 		/** @type {string | null} */
 		let prevStatus = null;
 		conn.status.subscribe((s) => {
-			if (isFirst) {
-				isFirst = false;
-				prevStatus = s;
-				wasUp = s === 'open' || s === 'suspended';
+			const prev = prevStatus;
+			prevStatus = s;
+			if (prev === null) {
+				awaitingFirstOpen = s !== 'open';
 				if (s === 'disconnected' || s === 'failed') clientState.isOffline = true;
 				return;
 			}
-			const prev = prevStatus;
-			prevStatus = s;
-			if (s === 'open') {
-				const alreadyRecovered = prev === 'suspended' && wasUp && !clientState.isOffline;
-				wasUp = true;
+			if (s === 'open' || s === 'suspended') {
+				// A hidden socket can drain work immediately. Defer the first
+				// application callback until visible, but report a reconnect even
+				// in the background. A visibility change alone is not a reconnect.
+				const recovered = clientState.isOffline || (prev !== 'open' && prev !== 'suspended');
+				const notify = s === 'open'
+					? awaitingFirstOpen || prev !== 'suspended' || recovered
+					: !awaitingFirstOpen && recovered;
+				if (s === 'open') awaitingFirstOpen = false;
 				clientState.isOffline = false;
-				if (!alreadyRecovered) {
-					_callConnectionHook('onConnect');
-					if (_OFFLINE_BUILD) _drainOfflineQueue();
-				}
-			} else if (s === 'suspended') {
-				const recovering = !wasUp || clientState.isOffline;
-				wasUp = true;
-				clientState.isOffline = false;
-				if (recovering) {
-					_callConnectionHook('onConnect');
-					if (_OFFLINE_BUILD) _drainOfflineQueue();
-				}
+				if (notify) _callConnectionHook('onConnect');
+				if (_OFFLINE_BUILD && (notify || recovered)) _drainOfflineQueue();
 			} else if (s === 'disconnected' || s === 'failed') {
-				wasUp = false;
+				awaitingFirstOpen = false;
 				clientState.isOffline = true;
 				_cancelRedrain();
 				_callConnectionHook('onDisconnect');
-			} else {
-				wasUp = false;
 			}
 		});
 	}
