@@ -6441,6 +6441,88 @@ describe('configure()', () => {
 		expect(disconnected).toBe(true);
 	});
 
+	it('recovers from hidden disconnect -> suspended without latching offline or double-firing onConnect', async () => {
+		let connects = 0;
+		let disconnects = 0;
+		configure({
+			offline: { queue: true },
+			onConnect() { connects++; },
+			onDisconnect() { disconnects++; }
+		});
+
+		// Healthy tab hide/show: open -> suspended -> open must not fire onConnect or onDisconnect.
+		simulateStatus('suspended');
+		simulateStatus('open');
+		expect(connects).toBe(0);
+		expect(disconnects).toBe(0);
+
+		// Hidden disconnect -> queue an offline mutation -> reconnect into suspended -> visible open:
+		// fires onDisconnect once, recovers on suspended (clearing offline & draining queue), and does not double-fire on open.
+		simulateStatus('disconnected');
+		expect(disconnects).toBe(1);
+		sendQueuedFn.mockClear();
+		const pending = __rpc('hidden/save')('v1');
+		expect(sendQueuedFn).not.toHaveBeenCalled();
+
+		simulateStatus('suspended');
+		expect(connects).toBe(1);
+		await flush();
+		expect(sendQueuedFn).toHaveBeenCalledTimes(1);
+		simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, { ok: true, data: 'saved' });
+		expect(await pending).toBe('saved');
+
+		simulateStatus('open');
+		expect(connects).toBe(1);
+	});
+
+	it('flushes first reconnect resubscribe in a microtask so multiple streams batch together at t+0ms', async () => {
+		const a = __stream('batchrec/a', { merge: 'set' });
+		const b = __stream('batchrec/b', { merge: 'set' });
+		const u1 = a.subscribe(() => {});
+		const u2 = b.subscribe(() => {});
+		try {
+			await flush();
+			// Answer initial subscriptions (either batched or individual).
+			for (const [frame] of sendQueuedFn.mock.calls) {
+				if (Array.isArray(frame.batch)) {
+					for (const item of frame.batch) {
+						simulateRpcResponse(item.id, { ok: true, data: 1, topic: item.rpc, merge: 'set' });
+					}
+				} else if (frame.id) {
+					simulateRpcResponse(frame.id, { ok: true, data: 1, topic: frame.rpc, merge: 'set' });
+				}
+			}
+			sendQueuedFn.mockClear();
+
+			// First reconnect opens: both streams flush in the next microtask without waiting 20-100ms,
+			// coalescing into a single batched frame.
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			await flush();
+			await flush();
+			expect(sendQueuedFn.mock.calls).toHaveLength(1);
+			const batchFrame = sendQueuedFn.mock.calls[0][0];
+			expect(Array.isArray(batchFrame.batch)).toBe(true);
+			expect(batchFrame.batch.map(item => item.rpc).sort()).toEqual(['batchrec/a', 'batchrec/b']);
+
+			// Same-tick unsubscribe right after 'open' must suppress the queued microtask reconnect.
+			for (const item of batchFrame.batch) {
+				simulateRpcResponse(item.id, { ok: true, data: 2, topic: item.rpc, merge: 'set' });
+			}
+			sendQueuedFn.mockClear();
+			simulateStatus('disconnected');
+			simulateStatus('open');
+			u1();
+			u2();
+			await flush();
+			await flush();
+			expect(sendQueuedFn).not.toHaveBeenCalled();
+		} finally {
+			u1();
+			u2();
+		}
+	});
+
 	it('passes url to connect() for cross-origin usage', () => {
 		connectFn.mockClear();
 		configure({ url: 'wss://api.example.com/ws' });
@@ -10371,13 +10453,16 @@ describe('stream .error and .status', () => {
 			simulateRpcResponse(sent.id, { ok: true, data: [{ id: 1 }], topic: 'errtermrc', merge: 'crud', key: 'id' });
 			const timers = vi.getTimerCount();
 
-			// A bounce arms the resubscribe; the close lands before it fires
-			// and drops it.
+			// First bounce schedules a microtask resubscribe; a second bounce before
+			// the first completes arms the backoff timer; terminal failure cancels it.
+			simulateStatus('disconnected');
+			simulateStatus('open');
 			simulateStatus('disconnected');
 			simulateStatus('open');
 			expect(vi.getTimerCount()).toBe(timers + 1);
 			simulateStatus('failed');
 			expect(vi.getTimerCount()).toBe(timers);
+			await flush();
 			await vi.advanceTimersByTimeAsync(5_000);
 
 			expect(sendQueuedFn).toHaveBeenCalledTimes(1);

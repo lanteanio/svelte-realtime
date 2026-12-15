@@ -1888,6 +1888,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @type {ReturnType<typeof setTimeout> | null} Reconnect debounce timer */
 	let _reconnectTimer = null;
+	let _reconnectToken = 0;
+
+	function _cancelReconnect() {
+		_reconnectToken++;
+		if (_reconnectTimer) {
+			clearTimer(_reconnectTimer);
+			_reconnectTimer = null;
+		}
+	}
 
 	/** @type {RpcError | null} The error this stream showed for the close for good */
 	let _closedError = null;
@@ -4025,10 +4034,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_countedInFlight = false;
 			_removeInFlight();
 		}
-		if (_reconnectTimer) {
-			clearTimer(_reconnectTimer);
-			_reconnectTimer = null;
-		}
+		_cancelReconnect();
 		_cancelScheduledFlush();
 		_jitter.clear();
 		_cursorFrames = null;
@@ -4188,6 +4194,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (s !== 'open' && s !== 'suspended') {
 				_endResume();
 				_cancelOverflowRetry();
+				_cancelReconnect();
 				// First step away from a live connection: record when the outage
 				// began (once) so the reconnect can measure how stale the retained
 				// cursor is. Only after we have opened at least once - the initial
@@ -4220,7 +4227,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (fetching && _ticket && (_ticket.request.seq !== undefined || _ticket.request.version !== undefined)
 				&& _downAt !== null && now() - _downAt > _getResumeMaxCursorAgeMs()) {
 				hasOpenedOnce = true;
-				if (_reconnectTimer) { clearTimer(_reconnectTimer); _reconnectTimer = null; }
+				_cancelReconnect();
 				_dropResumeCursors();
 				fetching = false;
 				fetchAndSubscribe();
@@ -4240,23 +4247,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (subCount > 0) {
 				_overflowRetries = 0;
 				_setReconnecting();
-				if (_reconnectTimer) clearTimer(_reconnectTimer);
-				let delay;
-				// Reconnect jitter: spread a fleet's reconnect attempts across the
-				// window so a server restart does not get a thundering-herd retry
-				// spike. The seeded RNG is the right primitive here - jitter does
-				// not need crypto-quality entropy and is not security-relevant -
-				// and routing it through the runtime lets a seeded harness replay
-				// the backoff schedule exactly.
-				if (_reconnectAttempts < 2) {
-					delay = 20 + Math.floor(randomFloat() * 80);
-				} else {
-					const base = Math.min(1000 * Math.pow(2.2, _reconnectAttempts - 2), 300000);
-					delay = Math.floor(base * (0.75 + randomFloat() * 0.5));
-				}
-				_reconnectAttempts++;
-				_reconnectTimer = setTimer(() => {
-					_reconnectTimer = null;
+				_cancelReconnect();
+				const token = _reconnectToken;
+				const runReconnect = () => {
+					if (token !== _reconnectToken || subCount === 0) return;
 					if (topicUnsub) {
 						topicUnsub();
 						topicUnsub = null;
@@ -4274,7 +4268,28 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 					// Only an answer refreshes the cursor; queuing while down does not.
 					fetchAndSubscribe();
-				}, delay);
+				};
+				// First reconnect after a socket open flushes in the next microtask so
+				// all streams on the connection coalesce into a single batched subscribe
+				// frame at t+0ms (the adapter already dispersed the WS reconnect). Keep
+				// jittered backoff for subsequent retries if the first attempt fails.
+				if (_reconnectAttempts === 0) {
+					_reconnectAttempts++;
+					microtask(runReconnect);
+				} else {
+					let delay;
+					if (_reconnectAttempts === 1) {
+						delay = 20 + Math.floor(randomFloat() * 80);
+					} else {
+						const base = Math.min(1000 * Math.pow(2.2, _reconnectAttempts - 2), 300000);
+						delay = Math.floor(base * (0.75 + randomFloat() * 0.5));
+					}
+					_reconnectAttempts++;
+					_reconnectTimer = setTimer(() => {
+						_reconnectTimer = null;
+						runReconnect();
+					}, delay);
+				}
 			}
 		});
 		attaching = false;
@@ -4288,10 +4303,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _closedForGood() {
 		_cancelOverflowRetry();
-		if (_reconnectTimer) {
-			clearTimer(_reconnectTimer);
-			_reconnectTimer = null;
-		}
+		_cancelReconnect();
 		if (_closedError === null || _error !== _closedError) {
 			_closedError = new RpcError('CONNECTION_CLOSED', 'Connection permanently closed');
 			_setError(_closedError);

@@ -248,17 +248,42 @@ export function configure(config) {
 		const conn = _conn();
 		_configListenerAttached = true;
 		let isFirst = true;
+		let wasUp = false;
+		/** @type {string | null} */
+		let prevStatus = null;
 		conn.status.subscribe((s) => {
-			if (isFirst) { isFirst = false; return; }
-			if (s === 'open') {
-				clientState.isOffline = false;
-				_callConnectionHook('onConnect');
-				if (_OFFLINE_BUILD) _drainOfflineQueue();
+			if (isFirst) {
+				isFirst = false;
+				prevStatus = s;
+				wasUp = s === 'open' || s === 'suspended';
+				if (s === 'disconnected' || s === 'failed') clientState.isOffline = true;
+				return;
 			}
-			if (s === 'disconnected' || s === 'failed') {
+			const prev = prevStatus;
+			prevStatus = s;
+			if (s === 'open') {
+				const alreadyRecovered = prev === 'suspended' && wasUp && !clientState.isOffline;
+				wasUp = true;
+				clientState.isOffline = false;
+				if (!alreadyRecovered) {
+					_callConnectionHook('onConnect');
+					if (_OFFLINE_BUILD) _drainOfflineQueue();
+				}
+			} else if (s === 'suspended') {
+				const recovering = !wasUp || clientState.isOffline;
+				wasUp = true;
+				clientState.isOffline = false;
+				if (recovering) {
+					_callConnectionHook('onConnect');
+					if (_OFFLINE_BUILD) _drainOfflineQueue();
+				}
+			} else if (s === 'disconnected' || s === 'failed') {
+				wasUp = false;
 				clientState.isOffline = true;
 				_cancelRedrain();
 				_callConnectionHook('onDisconnect');
+			} else {
+				wasUp = false;
 			}
 		});
 	}
