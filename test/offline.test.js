@@ -2643,13 +2643,13 @@ describe('offline queue - what a queued call stores', () => {
 		await until(() => mod.offlinePersistence().status !== 'restoring');
 		simulateStatus('disconnected');
 		simulateStatus('open');
-		await flush();
+		await until(() => sentCalls().length > 0);
 		await respondAll(() => ({ ok: true, data: 'ok' }));
 		const [sent] = sentCalls();
 		expect(sent.rpc).toBe('todos/save');
 		expect(sent.args).toEqual([{ title: 'draft', tags: ['a'] }]);
 		expect(sent.idempotencyKey).toBe(rows[0][1].idempotencyKey);
-		await flush();
+		await until(() => queuedRows(idb).length === 0);
 		expect(queuedRows(idb)).toEqual([]);
 	});
 
@@ -3028,7 +3028,9 @@ describe('offline queue - connection closed for good', () => {
 			const { w, idb } = await queueOneAndClose({});
 			await flush();
 			expect(w.settled).toBe(false);
-			expect([...idb.map.keys()]).toEqual(['q:default:000000000001']);
+			const keys = [...idb.map.keys()];
+			expect(keys).toHaveLength(1);
+			expect(keys[0]).toMatch(/^q:default:000000000001:t[0-9a-f]{12}$/);
 		});
 
 		it('a database that cannot open stores nothing, so the call rejects', async () => {
@@ -3283,8 +3285,9 @@ describe('offline persistence health and isolated value reads', () => {
 		mod.configure({ offline: { queue: true, persist: true } });
 		simulateStatus('disconnected');
 		const fresh = watch(mod.__rpc('write')('new'));
-		await until(() => idb.map.has('q:default:000000000010'));
-		expect(idb.map.get('q:default:000000000010').args).toEqual(['new']);
+		const findSeq10 = () => [...idb.map.keys()].find((key) => /^q:default:000000000010:t[0-9a-f]{12}$/.test(key));
+		await until(() => !!findSeq10());
+		expect(idb.map.get(findSeq10()).args).toEqual(['new']);
 		expect(mod.offlinePersistence()).toEqual({ status: 'degraded', unreadableRows: 1, failedWrites: 0 });
 		expect(idb.map.has(brokenKey)).toBe(true);
 		mod = await loadClient();
@@ -3576,7 +3579,8 @@ it('expiry cleanup cannot reuse a sequence still owned by an older replay', asyn
  try {
   const [old] = await goOfflineAndQueue({ persist: true, persistKey: 'account', retentionMs: 60000 }, [['write', ['old']]]);
   watch(old);
-  await until(() => idb.map.has('q:account:000000000001'));
+  const findSeq = (n) => [...idb.map.keys()].find((key) => new RegExp('^q:account:' + String(n).padStart(12, '0') + ':t[0-9a-f]{12}$').test(key));
+  await until(() => !!findSeq(1));
   simulateStatus('open'); await until(() => wire.some(frame => frame.rpc));
   mod.configure({ offline: { queue: true, persistKey: 'other' } });
   await until(() => mod.offlinePersistence().status !== 'restoring');
@@ -3584,12 +3588,12 @@ it('expiry cleanup cannot reuse a sequence still owned by an older replay', asyn
   idb.db.close(); idb.db.onclose();
   mod.configure({ offline: { queue: true, persistKey: 'account' } });
   await until(() => mod.offlinePersistence().status !== 'restoring');
-  expect(idb.map.has('q:account:000000000001')).toBe(false);
+  expect(findSeq(1)).toBeUndefined();
   simulateStatus('disconnected');
   watch(mod.__rpc('write')('new'));
   await until(() => [...idb.map.values()].some(value => value.args?.[0] === 'new'));
   expect([...idb.map.values()].some(value => value.args?.[0] === 'new')).toBe(true);
-  expect(idb.map.get('q:account:000000000002')?.args).toEqual(['new']);
+  expect(idb.map.get(findSeq(2))?.args).toEqual(['new']);
  } finally { clock?.mockRestore(); vi.unstubAllGlobals(); }
 });
 

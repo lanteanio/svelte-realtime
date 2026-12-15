@@ -6,7 +6,7 @@ import { clientState, RpcError, _offlineQueue, _IS_DEV, _isConnectionLoss } from
 import { _sendRpc } from './rpc.js';
 import { _conn, _closedForGoodNow, _connectionClosedError } from './connection.js';
 import { _ensureProtocolNotices } from './protocol-notices.js';
-import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _setRetryAt, _onOfflineReset } from './offline.js';
+import { _configureOfflinePersistence, _offlineReady, _offlineScope, _startOfflineDrain, _finishOfflineDrain, _ownOfflineReplay, _keepIfStored, _isHeldAfterClose, _settlePersist, _bumpPending, _setUploading, _clearGapIfClean, _trimQueue, _batchState, _beginBatch, _noteBatchFailure, _carryBatch, _endBatch, _queueLimit, _notifyReplayError, _settleDropped, _setRetryAt, _onOfflineReset, _onOfflineRecover, _withOfflineFlushLock, _reconcileOfflineBeforeDrain, _flushOfflineWrites } from './offline.js';
 
 // The plugin inlines this guard before bundling so dependency prebundles
 // and production builds agree. Direct imports keep the default queue.
@@ -203,6 +203,9 @@ export function configure(config) {
 		if (cr === 'custom' && typeof config.offline.onConflict !== 'function') {
 			throw new Error("[svelte-realtime] configure({ offline }): conflictResolution 'custom' requires an onConflict hook");
 		}
+		_onOfflineRecover(() => {
+			if (!clientState.isOffline && !clientState.terminated && clientState.socketUp) void _drainOfflineQueue();
+		});
 		_configureOfflinePersistence(config.offline);
 	}
 
@@ -295,7 +298,7 @@ async function _drainOfflineQueue() {
 	if (_replayingScope === scope) return;
 	_replayingScope = scope;
 	_startOfflineDrain(scope);
-	let again = false, retryIdempotency = false, reachedQueue = false;
+	let again = false, retryIdempotency = false, reachedQueue = false, contendedRetry = false;
 	// Calls an idempotency refusal holds the queue for: when each was refused,
 	// when its wait ends, the soonest the server allows it again, and the
 	// refusal; and when the last of the waits ends.
@@ -313,6 +316,17 @@ async function _drainOfflineQueue() {
 		// replaced (a replay is sent only on an open socket): the next open
 		// drains.
 		if (closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
+		const lockOutcome = await _withOfflineFlushLock(scope, async (lock) => {
+		if (scope !== _offlineScope()) return;
+		if (lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
+		if (lock.shared) {
+			const reconciled = await _reconcileOfflineBeforeDrain(scope);
+			if (!reconciled) {
+				contendedRetry = true;
+				return;
+			}
+			if (scope !== _offlineScope() || lock.isReleased() || closed() || clientState.isOffline || clientState.terminated || !clientState.socketUp) return;
+		}
 		const readyAt = now();
 		// Before the latest backoff ends only set-aside calls that are due and
 		// would expire by then go up: the held head and the rest wait for it.
@@ -415,7 +429,7 @@ async function _drainOfflineQueue() {
 				// replaced (app code run by the last settle can start that): a
 				// replay is sent only on an open socket, and on the closing one it
 				// would go nowhere and wait for its timeout.
-				if (scope !== _offlineScope() || closed() || cut || clientState.isOffline || clientState.terminated || !clientState.socketUp) {
+				if (scope !== _offlineScope() || closed() || lock.isReleased() || cut || clientState.isOffline || clientState.terminated || !clientState.socketUp) {
 					cut = true;
 					return;
 				}
@@ -694,7 +708,7 @@ async function _drainOfflineQueue() {
 		}
 		if (scope !== _offlineScope()) return;
 		// A replay that was cut off may have been applied: the drain is not clean.
-		if (closed()) cut = true;
+		if (closed() || lock.isReleased()) cut = true;
 		if (cut) clean = false;
 		if (cut) {
 			// What the drain did not settle goes back to the front of the queue
@@ -714,7 +728,7 @@ async function _drainOfflineQueue() {
 				// Handled as the queue was at the close: kept with a stored copy,
 				// rejected without one.
 				for (const entry of back) _keepIfStored(entry, _connectionClosedError);
-			} else if (!clientState.isOffline) {
+			} else if (!clientState.isOffline && !lock.isReleased()) {
 				// Up again already (its reconnect found this drain still running),
 				// or the drop was never reported, as after a device sleep.
 				again = true;
@@ -734,6 +748,11 @@ async function _drainOfflineQueue() {
 			// So does a drain that left the held head waiting.
 			if (early || _offlineQueue.some(entry => entry.retryAt !== undefined)) _carryBatch(lowestFailedSeq);
 			else _endBatch();
+		}
+		if (lock.shared && !lock.isReleased()) await _flushOfflineWrites(scope);
+		});
+		if (!lockOutcome.acquired && !lockOutcome.released && scope === _offlineScope() && !closed() && !clientState.isOffline && !clientState.terminated && clientState.socketUp && _offlineQueue.length > 0) {
+			contendedRetry = true;
 		}
 	} finally {
 		// First, so nothing that runs app code below can leave every later
@@ -765,6 +784,8 @@ async function _drainOfflineQueue() {
 				_redrainNotBefore = { scope, at: Math.max(_floorOf(scope), redrainAt) };
 				for (const [entry, hold] of held) entry.idempotencyHeld = (entry.idempotencyHeld || 0) + redrainAt - hold.refusedAt;
 				_scheduleRedrain(redrainAt - at);
+			} else if (contendedRetry && !clientState.isOffline && !clientState.terminated && clientState.socketUp && _offlineQueue.length > 0) {
+				_scheduleRedrain(250);
 			}
 		}
 		// The wakes: the next set-aside call to come due, sooner for one that
@@ -812,9 +833,13 @@ function _readReplayAnswer(picked, queue) {
 	}
 	if (!Array.isArray(picked)) return 'did not return an array of queued calls';
 	const byResolve = new Map(queue.map((entry) => [entry.resolve, entry]));
-	/** @type {Map<number, OfflineEntry>} */
-	const bySeq = new Map();
-	for (const entry of queue) if (typeof entry.seq === 'number' && entry.seq > 0) bySeq.set(entry.seq, entry);
+	/** @type {Map<string, OfflineEntry>} */
+	const bySeqAndKey = new Map();
+	for (const entry of queue) {
+		if (typeof entry.seq === 'number' && entry.seq > 0 && typeof entry.idempotencyKey === 'string') {
+			bySeqAndKey.set(entry.seq + '\0' + entry.idempotencyKey, entry);
+		}
+	}
 	/** @type {OfflineEntry[]} */
 	const kept = [];
 	const keptSet = new Set();
@@ -834,9 +859,8 @@ function _readReplayAnswer(picked, queue) {
 			const resolve = item.resolve;
 			if (typeof resolve === 'function') {
 				original = byResolve.get(resolve);
-			} else {
-				const copied = bySeq.get(item.seq);
-				if (copied && copied.idempotencyKey === item.idempotencyKey) original = copied;
+			} else if (typeof item.seq === 'number' && typeof item.idempotencyKey === 'string') {
+				original = bySeqAndKey.get(item.seq + '\0' + item.idempotencyKey);
 			}
 		}
 		if (!original) {

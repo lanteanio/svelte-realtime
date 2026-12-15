@@ -28,9 +28,25 @@ export function _offlineExpiry(value, retentionMs) {
 	return retentionMs === undefined ? storedExpiry : Math.min(storedExpiry, queuedAt + retentionMs);
 }
 
-/** The persistKey of a queue row key (`q:<persistKey>:<12 digits>`). */
+const _ROW_KEY_RE = /^q:(.+):(\d{12})(?::t[0-9a-f]{12})?$/;
+
+/**
+ * Whether `key` is a valid offline queue row key, either the legacy
+ * `q:<persistKey>:<12 digits>` form or the tab-disambiguated
+ * `q:<persistKey>:<12 digits>:t<12 hex>` form with a non-zero sequence.
+ * @param {unknown} key
+ * @returns {boolean}
+ */
+export function _isOfflineRowKey(key) {
+	if (typeof key !== 'string') return false;
+	const m = _ROW_KEY_RE.exec(key);
+	return m !== null && Number(m[2]) > 0;
+}
+
+/** The persistKey of a queue row key (`q:<persistKey>:<12 digits>[:t<12 hex>]`). */
 function _namespaceOfRow(key) {
-	return key.slice(2, -13);
+	const m = typeof key === 'string' ? _ROW_KEY_RE.exec(key) : null;
+	return m ? m[1] : key.slice(2, -13);
 }
 
 /**
@@ -81,6 +97,8 @@ function _warnStorage(err, operation) {
 
 /** Stores that keep nothing past the page: a write to one stores nothing durable. */
 const _memoryStores = new WeakSet();
+/** Stores shared across browser tabs (IndexedDB), requiring tab-unique row keys and cross-tab flush locks. */
+const _tabScopedStores = new WeakSet();
 
 /**
  * @internal Whether a successful write to `store` outlives the page.
@@ -89,6 +107,15 @@ const _memoryStores = new WeakSet();
  */
 export function _isDurableStore(store) {
 	return !_memoryStores.has(store);
+}
+
+/**
+ * @internal Whether `store` is shared across concurrent tabs on the same origin.
+ * @param {OfflineStore | null | undefined} store
+ * @returns {boolean}
+ */
+export function _isTabScopedStore(store) {
+	return !!store && _tabScopedStores.has(store);
 }
 
 /**
@@ -187,17 +214,44 @@ export function createIndexedDbStore() {
 	}
 
 	/**
+	 * Run a database operation, transparently reopening once if the browser
+	 * silently closed the IndexedDB connection (e.g. during OS sleep or bfcache)
+	 * and `db.transaction()` throws `InvalidStateError`.
+	 * @template T
+	 * @param {(db: IDBDatabase) => Promise<T>} fn
+	 * @returns {Promise<T>}
+	 */
+	async function withDb(fn) {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const opened = open();
+			const db = await opened;
+			if (!db) throw new Error('[svelte-realtime] offline persistence unavailable');
+			await cleanupPromise;
+			try {
+				return await fn(db);
+			} catch (err) {
+				if (attempt === 0 && /** @type {any} */ (err)?.name === 'InvalidStateError') {
+					if (dbPromise === opened) {
+						dbPromise = null;
+						try { db.close(); } catch {}
+					}
+					continue;
+				}
+				throw err;
+			}
+		}
+		throw new Error('[svelte-realtime] offline persistence unavailable');
+	}
+
+	/**
 	 * One read-write transaction. Resolves once it commits and rejects when
 	 * the database cannot open or the transaction aborts: a request can
 	 * succeed and its transaction still abort after it (a full quota does).
-	 * @param {(store: IDBObjectStore) => void} fn
+	 * @param {(store: IDBObjectStore, tx: IDBTransaction) => void} fn
 	 * @returns {Promise<void>}
 	 */
 	async function commit(fn, operation) {
-		const db = await open();
-		if (!db) throw new Error('[svelte-realtime] offline persistence unavailable');
-		await cleanupPromise;
-		return commitDb(db, fn, operation);
+		return withDb((db) => commitDb(db, fn, operation));
 	}
 	async function commitDb(db, fn, operation) {
 		await new Promise((resolve, reject) => {
@@ -235,10 +289,7 @@ export function createIndexedDbStore() {
 		// ASCII-constructed by the queue, so the sentinel upper bound is safe.
 		// An unavailable database is an unreadable queue, not an empty one:
 		// a later reopen must never overwrite rows this scan did not see.
-		const db = await open();
-		if (!db) throw new Error('[svelte-realtime] offline persistence unavailable');
-		await cleanupPromise;
-		return readDb(db, prefix, keysOnly, exact);
+		return withDb((db) => readDb(db, prefix, keysOnly, exact));
 	}
 	async function readDb(db, prefix, keysOnly = false, exact = false) {
 		return new Promise((resolve, reject) => {
@@ -248,7 +299,7 @@ export function createIndexedDbStore() {
 				if (settled) return;
 				settled = true;
 				clearTimer(timer);
-				if (exact && /^q:.+:\d{12}$/.test(prefix)) health.unreadable.add(prefix);
+				if (exact && _isOfflineRowKey(prefix)) health.unreadable.add(prefix);
 				_warnStorage(err, 'read');
 				reject(err || new Error('[svelte-realtime] offline store read failed'));
 			};
@@ -366,7 +417,7 @@ export function createIndexedDbStore() {
 		let queueKeys;
 		let checkpointKeys;
 		try {
-			queueKeys = (await readDb(db, 'q:', true)).filter(key => /^q:.+:\d{12}$/.test(key) && Number(key.slice(-12)) !== 0);
+			queueKeys = (await readDb(db, 'q:', true)).filter(_isOfflineRowKey);
 			checkpointKeys = (await readDb(db, 'c:', true)).filter(key => key.length > 2);
 		} catch (err) { health.failedErasure = true; throw err; }
 		if (queueKeys.length === 0 && checkpointKeys.length === 0) return;
@@ -418,10 +469,7 @@ export function createIndexedDbStore() {
 		keys(prefix) { return read(prefix, true); },
 		get(key) { return read(key, false, true); },
 		async deleteExpired(key, options) {
-			const db = await open();
-			if (!db) throw new Error('[svelte-realtime] offline persistence unavailable');
-			await cleanupPromise;
-			return deleteExpiredDb(db, key, options.now, options.retentionMs);
+			return withDb((db) => deleteExpiredDb(db, key, options.now, options.retentionMs));
 		},
 		async put(key, value) {
 			await commit((store) => { store.put(value, key); }, 'write');
@@ -435,6 +483,7 @@ export function createIndexedDbStore() {
 		}
 	};
 	_storeHealth.set(store, health);
+	_tabScopedStores.add(store);
 	return store;
 }
 

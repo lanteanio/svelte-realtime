@@ -1,0 +1,662 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+function createSharedIndexedDb(opts = {}) {
+	const map = new Map();
+	const stores = new Set();
+	let readFails = !!opts.readFails;
+	let invalidStateOnce = !!opts.invalidStateOnce;
+	let openCount = 0;
+	const later = (fn) => setTimeout(fn, 0);
+
+	const db = {
+		objectStoreNames: { contains: (n) => stores.has(n) },
+		createObjectStore: (n) => { stores.add(n); },
+		close() {},
+		transaction(_name, _mode) {
+			if (invalidStateOnce) {
+				invalidStateOnce = false;
+				const err = new Error('The database connection is closing');
+				err.name = 'InvalidStateError';
+				throw err;
+			}
+			let pending = 0;
+			let aborted = false;
+			const tx = {
+				error: null,
+				oncomplete: null,
+				onabort: null,
+				abort() {
+					if (aborted) return;
+					aborted = true;
+					later(() => tx.onabort?.());
+				},
+				objectStore() {
+					return {
+						put(value, key) {
+							pending++;
+							const req = { onsuccess: null, onerror: null };
+							later(() => {
+								if (aborted) return;
+								map.set(key, structuredClone(value));
+								req.onsuccess?.();
+								if (--pending === 0 && !aborted) tx.oncomplete?.();
+							});
+							return req;
+						},
+						delete(keyOrRange) {
+							pending++;
+							const req = { onsuccess: null, onerror: null };
+							later(() => {
+								if (aborted) return;
+								if (typeof keyOrRange === 'string') map.delete(keyOrRange);
+								else for (const k of [...map.keys()]) if (k >= keyOrRange.lower && k <= keyOrRange.upper) map.delete(k);
+								req.onsuccess?.();
+								if (--pending === 0 && !aborted) tx.oncomplete?.();
+							});
+							return req;
+						},
+						get(key) {
+							pending++;
+							const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+							later(() => {
+								if (aborted) return;
+								if (readFails) {
+									req.error = new Error('transient read abort');
+									const ev = { defaultPrevented: false, preventDefault() { ev.defaultPrevented = true; } };
+									req.onerror?.(ev);
+									if (!ev.defaultPrevented) tx.abort();
+									else if (--pending === 0 && !aborted) tx.oncomplete?.();
+									return;
+								}
+								req.result = structuredClone(map.get(key));
+								req.onsuccess?.();
+								if (--pending === 0 && !aborted) tx.oncomplete?.();
+							});
+							return req;
+						},
+						openKeyCursor(range) { return this.openCursor(range, true); },
+						openCursor(range, keysOnly = false) {
+							pending++;
+							const req = { result: null, error: null, onsuccess: null, onerror: null };
+							const keys = [...map.keys()].filter((k) => !range || (k >= range.lower && k <= range.upper)).sort();
+							let idx = 0;
+							const step = () => later(() => {
+								if (aborted) return;
+								if (readFails) {
+									req.error = new Error('transient read abort');
+									req.onerror?.();
+									return;
+								}
+								const key = keys[idx++];
+								if (key === undefined) {
+									req.result = null;
+									req.onsuccess?.();
+									if (--pending === 0 && !aborted) tx.oncomplete?.();
+									return;
+								}
+								req.result = {
+									key,
+									...(keysOnly ? {} : { value: structuredClone(map.get(key)) }),
+									continue() { step(); }
+								};
+								req.onsuccess?.();
+							});
+							step();
+							return req;
+						}
+					};
+				}
+			};
+			return tx;
+		}
+	};
+
+	return {
+		map,
+		get openCount() { return openCount; },
+		setReadFails(v) { readFails = v; },
+		triggerInvalidStateOnce() { invalidStateOnce = true; },
+		open() {
+			openCount++;
+			const req = { result: db, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+			later(() => {
+				if (stores.size === 0) req.onupgradeneeded?.();
+				req.onsuccess?.();
+			});
+			return req;
+		}
+	};
+}
+
+function createSharedLocks() {
+	const queues = new Map();
+	let activeCount = 0;
+	let maxConcurrent = 0;
+	const requests = [];
+
+	return {
+		get activeCount() { return activeCount; },
+		get maxConcurrent() { return maxConcurrent; },
+		requests,
+		locks: {
+			request(name, optionsOrCb, maybeCb) {
+				const opts = typeof optionsOrCb === 'function' ? {} : (optionsOrCb || {});
+				const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+				requests.push({ name, opts });
+				const signal = opts.signal;
+				if (signal?.aborted) {
+					const err = new Error('The request was aborted');
+					err.name = 'AbortError';
+					return Promise.reject(err);
+				}
+				const prev = queues.get(name) || Promise.resolve();
+				let releaseNext;
+				const nextGate = new Promise((resolve) => { releaseNext = resolve; });
+				queues.set(name, prev.then(() => nextGate));
+
+				return new Promise((resolve, reject) => {
+					let aborted = false;
+					const onAbort = () => {
+						aborted = true;
+						releaseNext();
+						const err = new Error('The request was aborted');
+						err.name = 'AbortError';
+						reject(err);
+					};
+					signal?.addEventListener?.('abort', onAbort, { once: true });
+
+					prev.then(async () => {
+						signal?.removeEventListener?.('abort', onAbort);
+						if (aborted || signal?.aborted) {
+							releaseNext();
+							return;
+						}
+						activeCount++;
+						if (activeCount > maxConcurrent) maxConcurrent = activeCount;
+						try {
+							const res = await cb({ name });
+							resolve(res);
+						} catch (err) {
+							reject(err);
+						} finally {
+							activeCount--;
+							releaseNext();
+						}
+					});
+				});
+			}
+		}
+	};
+}
+
+function createBroadcastBus() {
+	const channels = new Map();
+	const allInstances = [];
+	class MockBroadcastChannel {
+		constructor(name) {
+			this.name = name;
+			this.closed = false;
+			this.onmessage = null;
+			allInstances.push(this);
+			if (!channels.has(name)) channels.set(name, new Set());
+			channels.get(name).add(this);
+		}
+		postMessage(data) {
+			if (this.closed) return;
+			const peers = channels.get(this.name);
+			if (!peers) return;
+			for (const peer of peers) {
+				if (peer === this || peer.closed) continue;
+				const payload = structuredClone(data);
+				setTimeout(() => {
+					if (!peer.closed) peer.onmessage?.({ data: payload });
+				}, 0);
+			}
+		}
+		close() {
+			this.closed = true;
+			channels.get(this.name)?.delete(this);
+		}
+	}
+	return { MockBroadcastChannel, allInstances };
+}
+
+async function spawnTab(serverSent) {
+	vi.resetModules();
+	const statusCallbacks = new Set();
+	const topicCallbacks = new Map();
+	let currentStatus = 'open';
+	const wire = [];
+
+	const statusStore = {
+		subscribe(fn) {
+			statusCallbacks.add(fn);
+			fn(currentStatus);
+			return () => statusCallbacks.delete(fn);
+		}
+	};
+	const onFn = (topic) => ({
+		subscribe(fn) {
+			if (!topicCallbacks.has(topic)) topicCallbacks.set(topic, new Set());
+			topicCallbacks.get(topic).add(fn);
+			return () => topicCallbacks.get(topic)?.delete(fn);
+		}
+	});
+	const failureStore = { subscribe(fn) { fn(null); return () => {}; } };
+	const denialsStore = { subscribe: () => () => {} };
+	const onRequest = () => () => {};
+	const sendFn = (msg) => {
+		if (currentStatus !== 'open') return false;
+		wire.push(msg);
+		serverSent.push({
+			msg,
+			reply: (data) => {
+				const fns = topicCallbacks.get('__rpc');
+				if (fns) for (const cb of fns) cb({ event: msg.id, data });
+			}
+		});
+		return true;
+	};
+
+	vi.doMock('svelte-adapter-uws/client', () => ({
+		connect: () => ({
+			send: sendFn,
+			sendQueued: sendFn,
+			bufferedAmount: 0,
+			on: onFn,
+			status: statusStore,
+			failure: failureStore,
+			denials: denialsStore,
+			onRequest
+		}),
+		on: onFn,
+		onDerived: () => ({ subscribe: () => () => {} }),
+		status: statusStore,
+		failure: failureStore,
+		denials: denialsStore,
+		onRequest,
+		setTopicManaged: () => {}
+	}));
+
+	const mod = await import('../src/client.js');
+	mod._resetOffline();
+	return {
+		mod,
+		wire,
+		setStatus(next) {
+			currentStatus = next;
+			for (const cb of [...statusCallbacks]) cb(next);
+		}
+	};
+}
+
+const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+async function until(cond, timeoutMs = 2000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline && !cond()) await flush(10);
+}
+
+describe('cross-tab IndexedDB offline queue isolation and coordination', () => {
+	const listeners = new Map();
+
+	beforeEach(() => {
+		listeners.clear();
+		vi.stubGlobal('IDBKeyRange', { bound: (lower, upper) => ({ lower, upper }) });
+		vi.stubGlobal('addEventListener', (type, fn) => {
+			if (!listeners.has(type)) listeners.set(type, new Set());
+			listeners.get(type).add(fn);
+		});
+		vi.stubGlobal('removeEventListener', (type, fn) => {
+			listeners.get(type)?.delete(fn);
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	function dispatchWindowEvent(type, detail = {}) {
+		for (const fn of [...(listeners.get(type) || [])]) fn(detail);
+	}
+
+	it('prevents cross-tab silent overwrite by storing tab-disambiguated keys and replays both mutations once', async () => {
+		const idb = createSharedIndexedDb();
+		const lockHub = createSharedLocks();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		const tabB = await spawnTab(sent);
+
+		tabA.mod.configure({ offline: { queue: true, persist: true } });
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		await until(() => tabA.mod.offlinePersistence().status === 'ready' && tabB.mod.offlinePersistence().status === 'ready');
+
+		tabA.setStatus('disconnected');
+		tabB.setStatus('disconnected');
+
+		const pA = tabA.mod.__rpc('orders/create')({ tab: 'A' });
+		const pB = tabB.mod.__rpc('orders/create')({ tab: 'B' });
+
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 2);
+		const rowKeys = [...idb.map.keys()].filter((k) => k.startsWith('q:')).sort();
+		expect(rowKeys).toHaveLength(2);
+		expect(rowKeys[0]).toMatch(/^q:default:000000000001:t[0-9a-f]{12}$/);
+		expect(rowKeys[1]).toMatch(/^q:default:000000000001:t[0-9a-f]{12}$/);
+		expect(rowKeys[0]).not.toBe(rowKeys[1]);
+
+		// Both tabs reconnect simultaneously: navigator.locks serializes replay.
+		tabA.setStatus('open');
+		tabB.setStatus('open');
+
+		await until(() => sent.length >= 1);
+		expect(sent).toHaveLength(1);
+		sent[0].reply({ ok: true, data: { applied: sent[0].msg.args[0].tab } });
+
+		await until(() => sent.length >= 2);
+		expect(sent).toHaveLength(2);
+		sent[1].reply({ ok: true, data: { applied: sent[1].msg.args[0].tab } });
+
+		expect(await pA).toEqual({ applied: 'A' });
+		expect(await pB).toEqual({ applied: 'B' });
+		expect(lockHub.maxConcurrent).toBe(1);
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
+		expect(sent).toHaveLength(2);
+	});
+
+	it('prevents concurrent double-replay when two tabs restore the same persisted mutation under navigator.locks', async () => {
+		const idb = createSharedIndexedDb();
+		idb.map.set('q:default:000000000001:t111111111111', {
+			seq: 1,
+			path: 'payments/charge',
+			args: [{ amount: 50 }],
+			queuedAt: Date.now(),
+			idempotencyKey: 'off-charge-1'
+		});
+		const lockHub = createSharedLocks();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		const tabB = await spawnTab(sent);
+
+		tabA.mod.configure({ offline: { queue: true, persist: true } });
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		tabA.setStatus('disconnected');
+		tabB.setStatus('disconnected');
+		await until(() => tabA.mod.offlinePersistence().status === 'ready' && tabB.mod.offlinePersistence().status === 'ready');
+
+		// Both tabs reconnect at the same time; only the lock winner sends the RPC.
+		tabA.setStatus('open');
+		tabB.setStatus('open');
+
+		await until(() => sent.length === 1);
+		sent[0].reply({ ok: true, data: { charged: 50 } });
+		await until(() => lockHub.activeCount === 0 && [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
+		await flush(60);
+
+		expect(sent).toHaveLength(1);
+		expect(lockHub.maxConcurrent).toBe(1);
+		expect([...idb.map.keys()].filter((k) => k.startsWith('q:'))).toEqual([]);
+	});
+
+	it('serializes concurrent replay via BroadcastChannel fallback when navigator.locks is absent', async () => {
+		const idb = createSharedIndexedDb();
+		idb.map.set('q:default:000000000001:t222222222222', {
+			seq: 1,
+			path: 'counter/inc',
+			args: [1],
+			queuedAt: Date.now(),
+			idempotencyKey: 'off-inc-1'
+		});
+		const bus = createBroadcastBus();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', {});
+		vi.stubGlobal('BroadcastChannel', bus.MockBroadcastChannel);
+
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		const tabB = await spawnTab(sent);
+
+		tabA.mod.configure({ offline: { queue: true, persist: true } });
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		tabA.setStatus('disconnected');
+		tabB.setStatus('disconnected');
+		await until(() => tabA.mod.offlinePersistence().status === 'ready' && tabB.mod.offlinePersistence().status === 'ready');
+
+		tabA.setStatus('open');
+		tabB.setStatus('open');
+
+		await until(() => sent.length === 1);
+		sent[0].reply({ ok: true, data: 1 });
+		await until(() => bus.allInstances.length >= 2 && bus.allInstances.every((ch) => ch.closed));
+		await flush(40);
+
+		expect(sent).toHaveLength(1);
+		expect(bus.allInstances.length).toBeGreaterThanOrEqual(2);
+		expect(bus.allInstances.every((ch) => ch.closed)).toBe(true);
+	});
+
+	it('releases navigator.locks immediately on pagehide so bfcache is never blocked', async () => {
+		const idb = createSharedIndexedDb();
+		idb.map.set('q:default:000000000001:t333333333333', {
+			seq: 1,
+			path: 'items/save',
+			args: [{ id: 1 }],
+			queuedAt: Date.now(),
+			idempotencyKey: 'off-save-1'
+		});
+		const lockHub = createSharedLocks();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+
+		const sent = [];
+		const tab = await spawnTab(sent);
+		tab.mod.configure({ offline: { queue: true, persist: true } });
+		tab.setStatus('disconnected');
+		await until(() => tab.mod.offlinePersistence().status === 'ready');
+
+		// Queue a second entry so we also verify pagehide stops subsequent sends.
+		tab.mod.__rpc('items/save')({ id: 2 }).catch(() => {});
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 2);
+
+		// Start replay and leave the first RPC reply pending while the lock is held.
+		tab.setStatus('open');
+		await until(() => sent.length === 1);
+		expect(lockHub.activeCount).toBe(1);
+
+		// Firing pagehide must release the Web Lock immediately without waiting on the RPC reply.
+		dispatchWindowEvent('pagehide', { persisted: true });
+		await flush(20);
+		expect(lockHub.activeCount).toBe(0);
+
+		// Even if the first call settles after pagehide, the second call is NOT sent and stays persisted.
+		sent[0].reply({ ok: true, data: { saved: 1 } });
+		await flush(30);
+		expect(sent).toHaveLength(1);
+		expect([...idb.map.keys()].filter((k) => k.startsWith('q:'))).toHaveLength(1);
+	});
+
+	it('recovers IndexedDB persistence lazily on pageshow and on next write after a transient scan failure', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const idb = createSharedIndexedDb({ readFails: true });
+			idb.map.set('q:default:000000000003:t444444444444', {
+				seq: 3,
+				path: 'notes/save',
+				args: ['existing'],
+				queuedAt: Date.now(),
+				idempotencyKey: 'off-existing'
+			});
+			const lockHub = createSharedLocks();
+			vi.stubGlobal('indexedDB', idb);
+			vi.stubGlobal('navigator', { locks: lockHub.locks });
+
+			// Recovery via pageshow (bfcache / wake from OS sleep).
+			const sentA = [];
+			const tabA = await spawnTab(sentA);
+			tabA.mod.configure({ offline: { queue: true, persist: true } });
+			tabA.setStatus('disconnected');
+			await until(() => tabA.mod.offlinePersistence().status === 'memory');
+			expect(tabA.mod.offlinePersistence().status).toBe('memory');
+
+			idb.setReadFails(false);
+			dispatchWindowEvent('pageshow', { persisted: true });
+			await until(() => tabA.mod.offlinePersistence().status === 'ready');
+			expect(tabA.mod.offlinePersistence().status).toBe('ready');
+
+			tabA.mod.__rpc('notes/save')('after-pageshow').catch(() => {});
+			await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 2);
+			const afterPageShowKeys = [...idb.map.keys()].filter((k) => k.startsWith('q:')).sort();
+			expect(afterPageShowKeys[0]).toBe('q:default:000000000003:t444444444444');
+			expect(afterPageShowKeys[1]).toMatch(/^q:default:000000000004:t[0-9a-f]{12}$/);
+
+			// Recovery via next write without pageshow (once cooldown passes).
+			idb.setReadFails(true);
+			const sentB = [];
+			const tabB = await spawnTab(sentB);
+			tabB.mod.configure({ offline: { queue: true, persist: true } });
+			tabB.setStatus('disconnected');
+			await until(() => tabB.mod.offlinePersistence().status === 'memory');
+
+			idb.setReadFails(false);
+			// Advance past the 1s recovery backoff cooldown before next write.
+			const realNow = Date.now;
+			const future = realNow() + 2000;
+			vi.spyOn(Date, 'now').mockReturnValue(future);
+			tabB.mod.__rpc('notes/save')('after-next-write').catch(() => {});
+			await until(() => tabB.mod.offlinePersistence().status === 'ready');
+			await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 3);
+			const afterWriteKeys = [...idb.map.keys()].filter((k) => k.startsWith('q:')).sort();
+			expect(afterWriteKeys[2]).toMatch(/^q:default:000000000005:t[0-9a-f]{12}$/);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('never deletes unrelated legacy rows when settling an unpersisted entry after recovery and keeps seq monotonic', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const idb = createSharedIndexedDb({ readFails: true });
+			// Legacy row at seq 1 already sits in IDB.
+			idb.map.set('q:default:000000000001', {
+				seq: 1,
+				path: 'orders/legacy',
+				args: ['legacy-1'],
+				queuedAt: Date.now() - 1000,
+				idempotencyKey: 'off-legacy-1'
+			});
+			const lockHub = createSharedLocks();
+			vi.stubGlobal('indexedDB', idb);
+			vi.stubGlobal('navigator', { locks: lockHub.locks });
+
+			const sent = [];
+			const tab = await spawnTab(sent);
+			tab.mod.configure({ offline: { queue: true, persist: true } });
+			tab.setStatus('disconnected');
+			// Queue an in-memory entry while the initial scan fails (gets seq 1, no rowKey).
+			const memPromise = tab.mod.__rpc('orders/mem')('mem-1');
+			await until(() => tab.mod.offlinePersistence().status === 'memory');
+
+			// Recover via pageshow; legacy row 1 is restored ahead of mem-1, and mem-1 is renumbered to seq 2.
+			idb.setReadFails(false);
+			dispatchWindowEvent('pageshow', { persisted: true });
+			await until(() => tab.mod.offlinePersistence().status === 'ready');
+
+			// Reconnect: legacy row replays first, then mem-1; neither corrupts the other and gapDetected stays false.
+			tab.setStatus('open');
+			await until(() => sent.length === 1);
+			expect(sent[0].msg.rpc).toBe('orders/legacy');
+			sent[0].reply({ ok: true, data: 'legacy-ok' });
+
+			await until(() => sent.length === 2);
+			expect(sent[1].msg.rpc).toBe('orders/mem');
+			sent[1].reply({ ok: true, data: 'mem-ok' });
+
+			expect(await memPromise).toBe('mem-ok');
+			expect(tab.mod.offlineCheckpoint()).toEqual({ lastUploadedSeq: 2, gapDetected: false });
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('reopens IndexedDB once on InvalidStateError and falls back cleanly on navigator.locks SecurityError', async () => {
+		const idb = createSharedIndexedDb();
+		const securityLocks = {
+			request() {
+				const err = new Error('The operation is insecure');
+				err.name = 'SecurityError';
+				return Promise.reject(err);
+			}
+		};
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: securityLocks });
+		vi.stubGlobal('BroadcastChannel', undefined);
+
+		const sent = [];
+		const tab = await spawnTab(sent);
+		tab.mod.configure({ offline: { queue: true, persist: true } });
+		await until(() => tab.mod.offlinePersistence().status === 'ready');
+		const opensBefore = idb.openCount;
+
+		tab.setStatus('disconnected');
+		// Simulate silent IDB close after OS sleep right before write.
+		idb.triggerInvalidStateOnce();
+		const p = tab.mod.__rpc('notes/put')('after-sleep');
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 1);
+		expect(idb.openCount).toBeGreaterThan(opensBefore);
+		expect(tab.mod.offlinePersistence().failedWrites).toBe(0);
+
+		// Simulate silent IDB close again right before drain + SecurityError on navigator.locks.
+		idb.triggerInvalidStateOnce();
+		tab.setStatus('open');
+		await until(() => sent.length === 1);
+		sent[0].reply({ ok: true, data: 'saved' });
+		expect(await p).toBe('saved');
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
+	});
+
+	it('merges cross-tab checkpoints monotonically so a second tab never regresses lastUploadedSeq', async () => {
+		const idb = createSharedIndexedDb();
+		const lockHub = createSharedLocks();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		const tabB = await spawnTab(sent);
+		tabA.mod.configure({ offline: { queue: true, persist: true } });
+		tabB.mod.configure({ offline: { queue: true, persist: true } });
+		await until(() => tabA.mod.offlinePersistence().status === 'ready' && tabB.mod.offlinePersistence().status === 'ready');
+
+		tabA.setStatus('disconnected');
+		tabB.setStatus('disconnected');
+
+		// Tab A queues 2 items (seq 1, 2); Tab B queues 1 item (seq 1).
+		const pA1 = tabA.mod.__rpc('t/a')('a1');
+		const pA2 = tabA.mod.__rpc('t/a')('a2');
+		const pB1 = tabB.mod.__rpc('t/b')('b1');
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 3);
+
+		// Tab A drains first -> advances stored checkpoint to lastUploadedSeq: 2.
+		tabA.setStatus('open');
+		await until(() => sent.length === 1);
+		sent[0].reply({ ok: true, data: 'a1' });
+		await until(() => sent.length === 2);
+		sent[1].reply({ ok: true, data: 'a2' });
+		await Promise.all([pA1, pA2]);
+		await until(() => idb.map.get('c:default')?.lastUploadedSeq === 2);
+
+		// Tab B now drains its own seq 1 -> must NOT regress stored checkpoint back to 1.
+		tabB.setStatus('open');
+		await until(() => sent.length === 3);
+		sent[2].reply({ ok: true, data: 'b1' });
+		expect(await pB1).toBe('b1');
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
+		expect(idb.map.get('c:default')?.lastUploadedSeq).toBe(2);
+		expect(tabB.mod.offlineCheckpoint().lastUploadedSeq).toBe(2);
+	});
+});
