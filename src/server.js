@@ -2036,9 +2036,69 @@ function _topicPatternsOf(factory, scope, onContext) {
 	} else {
 		const name = call(Array.from({ length: arity }, (_, i) => '{arg' + (i + 1) + '}'));
 		// Without a namespace of its own it could claim any topic.
-		if (contextual || name?.startsWith('{arg')) return patterns;
+		if (contextual || name?.startsWith('{arg')) {
+			if (!contextual) onContext?.();
+			return patterns;
+		}
 	}
 	const infer = createTopicInference(call, arity);
+	// Deterministic self-check: verify whether `createTopicInference` can recover
+	// arguments from outputs produced by representative primitive probes. Factories
+	// that transform inputs into rejected forms (e.g. lowercase-only -> uppercase)
+	// or expect structured object arguments cannot be inferred from topic strings
+	// and must report unresolved rather than silently dropping publishes.
+	if (arity > 0) {
+		/** @type {[any, any][]} */
+		const pairs = [['rome', 'oslo'], ['7', '8'], [7, 8], [true, false]];
+		let anyVaried = false;
+		for (const [a, b] of pairs) {
+			const outA = call(Array.from({ length: arity }, () => a));
+			if (contextual) return patterns;
+			if (typeof outA === 'string' && outA.length > 0) {
+				if (infer(outA) < 0) {
+					onContext?.();
+					return patterns;
+				}
+				const outB = call(Array.from({ length: arity }, () => b));
+				if (contextual) return patterns;
+				if (typeof outB === 'string' && outB.length > 0) {
+					if (infer(outB) < 0) {
+						onContext?.();
+						return patterns;
+					}
+					if (outA !== outB) anyVaried = true;
+				}
+			}
+		}
+		if (!anyVaried) {
+			let readObjectProp = false;
+			const isUserProp = (/** @type {PropertyKey} */ prop) => prop !== Symbol.toPrimitive && prop !== 'toString' && prop !== 'valueOf';
+			const objArgs = Array.from({ length: arity }, () => new Proxy({}, {
+				get(_target, prop) {
+					if (isUserProp(prop)) readObjectProp = true;
+					return 'rome';
+				},
+				has(_target, prop) {
+					if (isUserProp(prop)) readObjectProp = true;
+					return true;
+				},
+				ownKeys() {
+					readObjectProp = true;
+					return ['id'];
+				},
+				getOwnPropertyDescriptor(_target, prop) {
+					if (isUserProp(prop)) readObjectProp = true;
+					return { configurable: true, enumerable: true, value: 'rome' };
+				}
+			}));
+			call(objArgs);
+			if (contextual) return patterns;
+			if (readObjectProp) {
+				onContext?.();
+				return patterns;
+			}
+		}
+	}
 	const prefix = scope === 'shared' ? _SHARED_TOPIC_NS : '';
 	const size = (/** @type {string} */ topic) => topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS) !== (prefix !== '')
 		? -1 : infer(topic.slice(prefix.length));

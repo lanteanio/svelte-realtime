@@ -810,6 +810,103 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 		} finally { close(ws, { platform }); restore(); }
 	});
 
+	it('emits replay.factory.unresolved with zero local readers on async buffers for non-round-tripping and object-argument factories', async () => {
+		const id = ++n;
+		const routeBase = 'rscope/noreader-' + id;
+		__register(routeBase + '/upper', live.stream(
+			(_ctx, name) => {
+				if (typeof name !== 'string' || !/^[a-z]+$/.test(name)) throw new Error('lowercase only');
+				return 'nr-upper-' + id + ':' + name.toUpperCase();
+			},
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/obj', live.stream(
+			(_ctx, { room }) => 'nr-obj-' + id + ':' + room,
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/obj-strict', live.stream(
+			(_ctx, arg) => {
+				if (!arg || typeof arg !== 'object' || typeof arg.room !== 'string') throw new Error('object arg required');
+				return 'nr-obj-strict-' + id + ':' + arg.room;
+			},
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/obj-in', live.stream(
+			(_ctx, arg) => {
+				if (!arg || typeof arg !== 'object' || !('room' in arg)) throw new Error('room in arg required');
+				return 'nr-obj-in-' + id + ':' + arg.room;
+			},
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/num', live.stream(
+			(_ctx, v) => 'nr-num-' + id + ':' + integer(v),
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/branch-bool', live.stream(
+			(_ctx, archived) => archived ? 'nr-tasks-' + id + ':archived' : 'nr-tasks-' + id + ':active',
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/branch-vip', live.stream(
+			(_ctx, mode) => mode === 'vip' ? 'nr-chat-' + id + ':vip' : 'nr-chat-' + id + ':public',
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/fallback-page', live.stream(
+			(_ctx, page) => {
+				const num = Number(page);
+				return Number.isInteger(num) && num > 0 ? 'nr-items-' + id + ':' + num : 'nr-items-' + id + ':1';
+			},
+			() => [],
+			{ replay: true }
+		));
+		__register(routeBase + '/fallback-slug', live.stream(
+			(_ctx, slug) => typeof slug === 'string' && /^[a-z]+$/.test(slug) ? 'nr-blog-' + id + ':' + slug : 'nr-blog-' + id + ':home',
+			() => [],
+			{ replay: true }
+		));
+		const { platform, buffered } = replayPlatform();
+		const basePublish = platform.replay.publish;
+		platform.replay.publish = async (...args) => basePublish(...args);
+		state.cronPlatform = platform;
+		const records = [];
+		const restore = setOperationalEventSink(record => records.push(record));
+		try {
+			// Exercise ctx.publish (the plain hot path) with zero local readers:
+			// unresolved factories report immediately, while round-tripping and
+			// branching pure factories still buffer normally.
+			const ctxHelpers = _getCtxHelpers(platform);
+			ctxHelpers.publish('nr-upper-' + id + ':ROME', 'set', 1);
+			ctxHelpers.publish('nr-obj-' + id + ':alpha', 'set', 2);
+			ctxHelpers.publish('nr-obj-strict-' + id + ':beta', 'set', 3);
+			ctxHelpers.publish('nr-obj-in-' + id + ':gamma', 'set', 4);
+			ctxHelpers.publish('nr-num-' + id + ':7', 'set', 5);
+			ctxHelpers.publish('nr-tasks-' + id + ':archived', 'set', 6);
+			ctxHelpers.publish('nr-chat-' + id + ':public', 'set', 7);
+			ctxHelpers.publish('nr-items-' + id + ':9', 'set', 8);
+			ctxHelpers.publish('nr-blog-' + id + ':news', 'set', 9);
+			expect(buffered).toEqual([
+				'nr-num-' + id + ':7',
+				'nr-tasks-' + id + ':archived',
+				'nr-chat-' + id + ':public',
+				'nr-items-' + id + ':9',
+				'nr-blog-' + id + ':news'
+			]);
+			expect(records.map(r => r.attributes.stream).sort()).toEqual([
+				routeBase + '/obj',
+				routeBase + '/obj-in',
+				routeBase + '/obj-strict',
+				routeBase + '/upper'
+			]);
+			expect(records.every(r => r.event === 'replay.factory.unresolved')).toBe(true);
+		} finally { restore(); }
+	});
+
 	it('warns about a missing replay extension only for a registered topic, not for a pattern match or an implicit flag', () => {
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		try {

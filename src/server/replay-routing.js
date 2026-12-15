@@ -192,9 +192,29 @@ export function _withReplayTopic(topic, publish) {
 }
 
 const _multiWorker = Number.isInteger(workerData?.totalWorkers) && workerData.totalWorkers > 1;
-// Set by the first buffer that answers asynchronously: it lives outside this
+const _AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+// Set by the first shared/asynchronous buffer: it lives outside this
 // process, so other processes read and write it too.
 let _sharedBuffer = false;
+
+/**
+ * Mark a shared/external replay backend proactively so unresolved factories
+ * emit `replay.factory.unresolved` even on workers with zero local readers
+ * and zero matched topics. Synchronous in-memory buffers stay quiet.
+ * @param {any} replay
+ */
+function _observeReplayBuffer(replay) {
+	if (_sharedBuffer || !replay || typeof replay !== 'object') return;
+	const deliver = typeof replay.publishOutcome === 'function' ? replay.publishOutcome : replay.publish;
+	if (
+		replay.shared === true
+		|| deliver instanceof _AsyncFunction
+		|| replay.read instanceof _AsyncFunction
+	) {
+		_sharedBuffer = true;
+		_reportUnresolved();
+	}
+}
 /** @type {Set<Function>} */
 const _unresolvedFactories = new Set();
 /** @type {Set<string>} */
@@ -481,6 +501,7 @@ function _maybeReplayPlainSlow(platform, topic, event, data, options) {
 		return false;
 	}
 	const pattern = _replayPatternFor(topic);
+	_observeReplayBuffer(replay);
 	if (pattern === null || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
@@ -569,6 +590,7 @@ function _publishReplayCandidate(platform, topic, event, data, logical, register
 		return false;
 	}
 	const pattern = registered ? undefined : _replayPatternFor(logical);
+	_observeReplayBuffer(replay);
 	if (pattern === null || /** @type {any} */ (platform)[WRAPPED_FOR_REPLAY]) return false;
 	return _dispatchReplay(platform, replay, topic, event, data, options);
 }
@@ -701,7 +723,9 @@ export function _confirmedReplayPublish(platform, topic, event, data) {
 	const logical = _logicalForWire(topic);
 	const registered = _replayEligibleTopics.has(logical)
 		|| (_replayWireTopics.size !== 0 && _replayWireTopics.has(topic));
-	if (!registered && !_matchesReplayPattern(logical)) return false;
+	const matched = registered || _matchesReplayPattern(logical);
+	_observeReplayBuffer(replay);
+	if (!matched) return false;
 	return Promise.resolve(_writeReplay(platform, replay, topic, event, data, undefined));
 }
 

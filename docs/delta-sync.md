@@ -113,10 +113,10 @@ Set `platform.replay = createReplay(redisClient)` in your hooks. A worker that l
 | --- | --- |
 | `live.stream(topic, loader, { replay: true })` with a string | At declaration. |
 | Leading literal namespace and one argument per segment, e.g. `(ctx, roomId) => 'chat:' + roomId` | The pattern registers at declaration. |
-| Pure topic function that validates, converts or branches on its arguments, e.g. `validate(id)` or `live.topic` with `Number(id)` | Recognized on any worker from published topic names and verified by calling the function with segments of that name. Topic functions must be pure and free of side effects. |
-| Factory needing an exact registration, e.g. one reading `ctx` | When a local subscriber joins the resolved topic. On a shared buffer or multi-worker deployment, Realtime emits `replay.factory.unresolved` once per stream; declare a `topicMetadata` family so workers without subscribers also buffer it. |
+| Pure topic function whose primitive arguments round-trip from published topic segments, e.g. numeric validators (`Number(id)`) or `live.topic` | Recognized on any worker from published topic names and verified by calling the function with segments of that name. Topic functions must be pure and free of side effects. |
+| Factory reading `ctx`, accepting object arguments, or transforming arguments into forms it rejects on re-entry (e.g. lowercase-only input mapped to uppercase) | When a local subscriber joins the resolved topic. On a shared/async buffer or multi-worker deployment, Realtime emits `replay.factory.unresolved` once per stream even without local readers; declare a `topicMetadata` family so every publisher buffers it. |
 
-Prefer pure topic functions or `topicMetadata` families across replicas. Static, pattern-matched and inferred topics use no exact-topic capacity. Topic functions are called with segments of published topic names (without `ctx` access) to recognize topics on workers with no local subscribers, so they must be synchronous, deterministic and side-effect-free.
+Prefer pure round-tripping topic functions or `topicMetadata` families across replicas. Static, pattern-matched and inferred topics use no exact-topic capacity. Topic functions are called with segments of published topic names (without `ctx` access) to recognize topics on workers with no local subscribers, so they must be synchronous, deterministic and side-effect-free.
 
 ## Size exact-topic registries
 
