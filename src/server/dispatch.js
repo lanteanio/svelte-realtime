@@ -2422,7 +2422,16 @@ async function _executeBinaryRpc(ws, header, payload, platform, options) {
 	}
 	_enterInFlight();
 	try {
-		await _executeBinaryRpcInner(ws, header, payload, platform, options, requestId);
+		const trace = platform?.trace;
+		if (trace?.enabled) {
+			await trace.run('realtime.rpc.binary', {
+				kind: 'server',
+				parent: platform.traceContext,
+				attributes: { 'rpc.system': 'svelte-realtime' }
+			}, () => _executeBinaryRpcInner(ws, header, payload, platform, options, requestId));
+		} else {
+			await _executeBinaryRpcInner(ws, header, payload, platform, options, requestId);
+		}
 	} finally {
 		_exitInFlight();
 	}
@@ -2737,7 +2746,14 @@ export async function __directCall(path, args, platform, options) {
 	_enterInFlight();
 	try {
 		const execution = { ctx: null };
-		const result = await _runDirectCall(path, args, platform, options, execution);
+		const trace = platform?.trace;
+		const result = trace?.enabled
+			? await trace.run('realtime.direct', {
+				kind: 'server',
+				parent: platform.traceContext,
+				attributes: { 'rpc.system': 'svelte-realtime' }
+			}, () => _runDirectCall(path, args, platform, options, execution))
+			: await _runDirectCall(path, args, platform, options, execution);
 		const failure = _responseFenceFailure(execution.ctx);
 		if (failure) throw new LiveError(failure.code, failure.error);
 		return result;

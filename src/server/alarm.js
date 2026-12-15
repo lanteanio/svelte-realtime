@@ -25,7 +25,7 @@ import { _bgClock, _bgCount, _bgDone, _bgInflight } from './background-metrics.j
 import { _validTenantId, _topicInTenant, _isSharedTopic } from './tenant.js';
 
 /**
- * @typedef {{ alarmId?: string, path?: string, tenantId?: string | null }} AlarmMeta
+ * @typedef {{ alarmId?: string, path?: string, tenantId?: string | null, traceContext?: { traceparent: string, tracestate?: string } }} AlarmMeta
  * Opaque-to-the-store resolver metadata persisted alongside `{topic, at}`. `path`
  * is the stream's RPC registry key, so a cross-restart recovery poll can re-resolve
  * `onAlarm` from `registry.get(path)` (the in-memory `onAlarm` closure is gone after
@@ -70,7 +70,7 @@ const _MAX_UNRESOLVED_WARNINGS = 256;
  * - `due(nowMs)` (optional) returns the alarms whose `at <= nowMs` for the recovery
  *   poll. Omit it and cross-restart recovery is disabled (a one-time dev warning) -
  *   the in-memory timers still fire while the process lives.
- * @type {{ nextGeneration: (topic: string) => any, get: (topic: string) => any, set: (topic: string, at: number, meta: AlarmMeta | null, generation: string) => any, delete: (topic: string, generation: string) => any, claim: Function, complete: Function, fail: Function, getExecution: Function, executions: Function, requeue: Function, due?: (nowMs: number) => any } | null}
+ * @type {{ nextGeneration: (topic: string) => any, get: (topic: string) => any, set: (topic: string, at: number, meta: AlarmMeta | null, generation: string) => any, delete: (topic: string, generation: string) => any, claim: Function, complete: Function, fail: Function, getExecution: Function, executions: Function, requeue: Function, due?: (nowMs: number, options?: { after?: { fireAt: number, topic: string } | null }) => any } | null}
  */
 let _alarmStore = null;
 
@@ -211,6 +211,43 @@ export function configureAlarm(config) {
 	}
 }
 
+const _W3C_TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
+const _W3C_TRACESTATE_RE = /^[\x20-\x7e]{1,512}$/;
+const _ZERO_TRACE_ID = '00000000000000000000000000000000';
+const _ZERO_SPAN_ID = '0000000000000000';
+
+/**
+ * Validate a persisted or live W3C trace carrier before storing or restoring it.
+ * Rejects malformed or all-zero traceparent strings and strips invalid or
+ * oversized tracestate values so corrupted rows cannot inject headers or bloat storage.
+ * @param {any} raw
+ * @returns {{ traceparent: string, tracestate?: string } | null}
+ */
+function _normalizeAlarmTraceContext(raw) {
+	if (!raw || typeof raw !== 'object' || typeof raw.traceparent !== 'string') return null;
+	const match = _W3C_TRACEPARENT_RE.exec(raw.traceparent);
+	if (!match || match[1] === _ZERO_TRACE_ID || match[2] === _ZERO_SPAN_ID) return null;
+	if (typeof raw.tracestate === 'string' && _W3C_TRACESTATE_RE.test(raw.tracestate)) {
+		return { traceparent: raw.traceparent, tracestate: raw.tracestate };
+	}
+	return { traceparent: raw.traceparent };
+}
+
+/**
+ * Capture the active W3C trace context from the operation platform or call
+ * context when present, returning a plain serializable carrier or null.
+ * @param {any} ctx
+ * @returns {{ traceparent: string, tracestate?: string } | null}
+ */
+function _captureAlarmTraceContext(ctx) {
+	let raw = null;
+	if (typeof ctx?.platform?.trace?.current === 'function') {
+		try { raw = ctx.platform.trace.current(); } catch {}
+	}
+	if (!raw) raw = ctx?.traceContext ?? ctx?.platform?.traceContext ?? null;
+	return _normalizeAlarmTraceContext(raw);
+}
+
 /**
  * Bind the alarm helpers onto a ctx for an alarm-enabled stream/room handler.
  * Shadows ctx.setAlarm/getAlarm/deleteAlarm with closures bound to the room's wire
@@ -235,7 +272,11 @@ export function _bindAlarmCtx(ctx, binding) {
 		if (path !== undefined) meta.path = path;
 		meta.tenantId = tenantId ?? null;
 	}
-	ctx.setAlarm = (at) => _setAlarm(wireTopic, at, onAlarm, meta, misfireMs);
+	ctx.setAlarm = (at) => {
+		const traceContext = _captureAlarmTraceContext(ctx);
+		const nextMeta = traceContext ? { ...(meta || {}), traceContext } : meta;
+		return _setAlarm(wireTopic, at, onAlarm, nextMeta, misfireMs);
+	};
 	ctx.getAlarm = () => _getAlarm(wireTopic);
 	ctx.deleteAlarm = () => _deleteAlarm(wireTopic);
 }
@@ -591,7 +632,34 @@ async function _invokeAlarm(wireTopic, onAlarm, meta, fire = null) {
 				generation: fire.generation ?? null, attempt: fire.attempt ?? 1,
 				idempotencyKey: fire.generation ? JSON.stringify([wireTopic, fire.generation]) : null });
 		}
-		await onAlarm(ctx);
+		const parentTrace = _normalizeAlarmTraceContext(meta?.traceContext);
+		const trace = platform?.trace;
+		ctx.traceContext = null;
+		const runInDetachedScope = (fn) => (typeof trace?.withContext === 'function' ? trace.withContext(null, fn) : fn());
+		if (trace?.enabled && typeof trace.run === 'function') {
+			const runSpan = () => trace.run('realtime.alarm', {
+				kind: 'consumer',
+				parent: parentTrace,
+				attributes: { 'rpc.system': 'svelte-realtime', 'realtime.alarm.recovered': Boolean(fire?.recovered) }
+			}, () => {
+				let active = null;
+				if (typeof trace.current === 'function') {
+					try { active = trace.current(); } catch {}
+				}
+				ctx.traceContext = active ?? parentTrace;
+				return onAlarm(ctx);
+			});
+			await (parentTrace ? runSpan() : runInDetachedScope(runSpan));
+		} else if (parentTrace) {
+			ctx.traceContext = parentTrace;
+			if (typeof trace?.withContext === 'function') {
+				await trace.withContext(parentTrace, () => onAlarm(ctx));
+			} else {
+				await onAlarm(ctx);
+			}
+		} else {
+			await runInDetachedScope(() => onAlarm(ctx));
+		}
 		outcome = 'ok';
 		return true;
 	} catch (err) {
@@ -661,95 +729,138 @@ async function _pollAlarmRows() {
 		if (!isLeader) return;
 	}
 
-	let due;
-	try { due = await store.due(wallEpoch()); }
-	catch (err) {
-		emitRuntimeFailure({
-			component: 'server.alarm', event: 'alarm.due.failed', severity: 'error',
-			message: 'The alarm store failed to list due alarms. This recovery poll was skipped.'
-		}, { error: err });
-		return;
-	}
-	if (!Array.isArray(due) || due.length === 0) return;
+	const pollNow = wallEpoch();
+	/** @type {Set<string>} */
+	const seen = new Set();
+	/** @type {{ fireAt: number, topic: string } | null} */
+	let cursor = null;
+	const maxPages = 50;
 
-	for (const row of due) {
-		if (_isShuttingDown()) return;
-		const wireTopic = row && row.topic;
-		if (typeof wireTopic !== 'string' || !_validGeneration(row.generation)) continue;
-		// The owner's live timer fires this one precisely - don't race it from the poll.
-		const local = _pending.get(wireTopic);
-		if (local?.store === store && local.generation === row.generation) continue;
-		const meta = (row && row.meta) || null;
-		// Invalid persisted scope must never consume a row or run in another tenant.
-		try { _alarmTenant(wireTopic, meta); }
-		catch { continue; }
-		const path = meta && meta.path;
-		const alarmId = meta && meta.alarmId;
-		let fn;
-		let duplicateId = false;
-		if (typeof alarmId === 'string') {
-			for (const candidate of registry.values()) {
-				const options = /** @type {any} */ (candidate)?.__streamOptions?.alarm;
-				if (!options || options.id !== alarmId) continue;
-				if (fn && fn !== candidate) { duplicateId = true; break; }
-				fn = candidate;
+	for (let page = 0; page < maxPages; page++) {
+		if (page > 0) {
+			if (_isShuttingDown() || _isHmrReloading() || _alarmStore !== store) return;
+			if (leader !== null) {
+				let isLeader;
+				try { isLeader = leader(); }
+				catch (err) {
+					_reportLeaderFailure(err, true);
+					return;
+				}
+				if (!isLeader) return;
 			}
 		}
-		// Rows written before stable ids were staged have no alarmId and keep
-		// their legacy path resolver. Once a row carries an id, that identity is
-		// authoritative: falling back to a reused path when the id is absent in
-		// this release could execute retained work in the wrong handler.
-		if (typeof alarmId !== 'string' && typeof path === 'string') fn = registry.get(path);
-		const alarmOpts = fn && /** @type {any} */ (fn).__streamOptions
-			&& /** @type {any} */ (fn).__streamOptions.alarm;
-		const onAlarm = alarmOpts && alarmOpts.onAlarm;
-		// Never consume an alarm this release cannot resolve. That preserves the row
-		// for a compatible worker or rollback instead of turning a path rename into
-		// silent data loss. The incident/release runbook owns terminal disposition.
-		if (duplicateId || typeof onAlarm !== 'function') {
-			const identity = typeof alarmId === 'string' ? 'id:' + alarmId : 'path:' + String(path);
-			if (_alarmUnresolvedWarned.size < _MAX_UNRESOLVED_WARNINGS && !_alarmUnresolvedWarned.has(identity)) {
-				_alarmUnresolvedWarned.add(identity);
-				emitOperationalEvent({
-					source: 'svelte-realtime',
-					component: 'server.alarm',
-					event: 'alarm.recovery.unresolved',
-					severity: 'error',
-					dataClass: 'code',
-					message: 'A durable alarm could not be resolved by this release and was retained.',
-					attributes: {
-						alarmId: alarmId ?? null,
-						path: path ?? null,
-						reason: duplicateId ? 'duplicate-id'
-							: typeof alarmId === 'string' ? 'missing-id' : 'missing-handler'
-					}
-				});
+		let due;
+		try {
+			due = cursor ? await store.due(pollNow, { after: cursor }) : await store.due(pollNow);
+		} catch (err) {
+			emitRuntimeFailure({
+				component: 'server.alarm', event: 'alarm.due.failed', severity: 'error',
+				message: 'The alarm store failed to list due alarms. This recovery poll was skipped.'
+			}, { error: err });
+			return;
+		}
+		if (!Array.isArray(due) || due.length === 0) return;
+
+		let unseenCount = 0;
+		/** @type {{ fireAt: number, topic: string } | null} */
+		let nextCursor = null;
+
+		for (const row of due) {
+			if (_isShuttingDown()) return;
+			const wireTopic = row && row.topic;
+			const rowAt = typeof row?.at === 'number' && Number.isFinite(row.at) ? row.at : null;
+			if (typeof wireTopic === 'string' && wireTopic.length > 0 && rowAt !== null) {
+				const seenKey = rowAt + '\0' + wireTopic;
+				if (seen.has(seenKey)) continue;
+				seen.add(seenKey);
+				unseenCount++;
+				nextCursor = { fireAt: rowAt, topic: wireTopic };
+			} else if (typeof wireTopic === 'string') {
+				const seenKey = 'na\0' + wireTopic + '\0' + String(row?.generation ?? '');
+				if (seen.has(seenKey)) continue;
+				seen.add(seenKey);
+				unseenCount++;
 			}
-			continue;
+			if (typeof wireTopic !== 'string' || !_validGeneration(row.generation)) continue;
+			// The owner's live timer fires this one precisely - don't race it from the poll.
+			const local = _pending.get(wireTopic);
+			if (local?.store === store && local.generation === row.generation) continue;
+			const meta = (row && row.meta) || null;
+			// Invalid persisted scope must never consume a row or run in another tenant.
+			try { _alarmTenant(wireTopic, meta); }
+			catch { continue; }
+			const path = meta && meta.path;
+			const alarmId = meta && meta.alarmId;
+			let fn;
+			let duplicateId = false;
+			if (typeof alarmId === 'string') {
+				for (const candidate of registry.values()) {
+					const options = /** @type {any} */ (candidate)?.__streamOptions?.alarm;
+					if (!options || options.id !== alarmId) continue;
+					if (fn && fn !== candidate) { duplicateId = true; break; }
+					fn = candidate;
+				}
+			}
+			// Rows written before stable ids were staged have no alarmId and keep
+			// their legacy path resolver. Once a row carries an id, that identity is
+			// authoritative: falling back to a reused path when the id is absent in
+			// this release could execute retained work in the wrong handler.
+			if (typeof alarmId !== 'string' && typeof path === 'string') fn = registry.get(path);
+			const alarmOpts = fn && /** @type {any} */ (fn).__streamOptions
+				&& /** @type {any} */ (fn).__streamOptions.alarm;
+			const onAlarm = alarmOpts && alarmOpts.onAlarm;
+			// Never consume an alarm this release cannot resolve. That preserves the row
+			// for a compatible worker or rollback instead of turning a path rename into
+			// silent data loss. The incident/release runbook owns terminal disposition.
+			if (duplicateId || typeof onAlarm !== 'function') {
+				const identity = typeof alarmId === 'string' ? 'id:' + alarmId : 'path:' + String(path);
+				if (_alarmUnresolvedWarned.size < _MAX_UNRESOLVED_WARNINGS && !_alarmUnresolvedWarned.has(identity)) {
+					_alarmUnresolvedWarned.add(identity);
+					emitOperationalEvent({
+						source: 'svelte-realtime',
+						component: 'server.alarm',
+						event: 'alarm.recovery.unresolved',
+						severity: 'error',
+						dataClass: 'code',
+						message: 'A durable alarm could not be resolved by this release and was retained.',
+						attributes: {
+							alarmId: alarmId ?? null,
+							path: path ?? null,
+							reason: duplicateId ? 'duplicate-id'
+								: typeof alarmId === 'string' ? 'missing-id' : 'missing-handler'
+						}
+					});
+				}
+				continue;
+			}
+			// Claim only after a unique resolver exists. The atomic transition arbitrates
+			// the recovery poll against the precise timer and other workers.
+			const at = rowAt;
+			const dueAt = wallEpoch();
+			if (at !== null && dueAt < at) continue;
+			let claimed;
+			try { claimed = await store.claim(wireTopic, row.generation); }
+			catch { continue; }
+			if (!claimed || !Number.isSafeInteger(claimed.attempt) || claimed.attempt < 1) continue;
+			// Misfire policy on the recovery path: the stream's declared threshold is
+			// re-resolved from the registry (the persisted row stays policy-free). The
+			// claim above already consumed the row, so a skipped stale alarm is spent.
+			const firedAt = _fireTime(at, dueAt);
+			const lateMs = at !== null ? firedAt - at : 0;
+			const misfireMs = typeof alarmOpts.misfireMs === 'number' ? alarmOpts.misfireMs : undefined;
+			if (at !== null && misfireMs !== undefined && lateMs > misfireMs) {
+				_reportAlarmMisfire(wireTopic, lateMs, misfireMs, true);
+				_bgCount('alarm', 'skipped');
+				await _settleAlarm(store, wireTopic, row.generation, claimed.attempt, true);
+				continue;
+			}
+			const succeeded = await _invokeAlarm(wireTopic, onAlarm, meta, { at: at !== null ? at : firedAt, firedAt, lateMs, recovered: true, misfireMs, generation: row.generation, attempt: claimed.attempt });
+			await _settleAlarm(store, wireTopic, row.generation, claimed.attempt, succeeded);
 		}
-		// Claim only after a unique resolver exists. The atomic transition arbitrates
-		// the recovery poll against the precise timer and other workers.
-		const at = typeof row.at === 'number' ? row.at : null;
-		const dueAt = wallEpoch();
-		if (at !== null && dueAt < at) continue;
-		let claimed;
-		try { claimed = await store.claim(wireTopic, row.generation); }
-		catch { continue; }
-		if (!claimed || !Number.isSafeInteger(claimed.attempt) || claimed.attempt < 1) continue;
-		// Misfire policy on the recovery path: the stream's declared threshold is
-		// re-resolved from the registry (the persisted row stays policy-free). The
-		// claim above already consumed the row, so a skipped stale alarm is spent.
-		const firedAt = _fireTime(at, dueAt);
-		const lateMs = at !== null ? firedAt - at : 0;
-		const misfireMs = typeof alarmOpts.misfireMs === 'number' ? alarmOpts.misfireMs : undefined;
-		if (at !== null && misfireMs !== undefined && lateMs > misfireMs) {
-			_reportAlarmMisfire(wireTopic, lateMs, misfireMs, true);
-			_bgCount('alarm', 'skipped');
-			await _settleAlarm(store, wireTopic, row.generation, claimed.attempt, true);
-			continue;
-		}
-		const succeeded = await _invokeAlarm(wireTopic, onAlarm, meta, { at: at !== null ? at : firedAt, firedAt, lateMs, recovered: true, misfireMs, generation: row.generation, attempt: claimed.attempt });
-		await _settleAlarm(store, wireTopic, row.generation, claimed.attempt, succeeded);
+
+		// Stop when a custom 1-arg store repeats already-seen rows or no valid cursor exists.
+		if (unseenCount === 0 || !nextCursor) return;
+		cursor = nextCursor;
 	}
 }
 

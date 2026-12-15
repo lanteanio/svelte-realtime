@@ -995,4 +995,117 @@ describe('live.alarm', () => {
 			expect(genErr.message).toMatch(/missing operator-contract method\(s\): getExecution, executions, requeue/);
 		});
 	});
+
+	describe('recovery poll pagination', () => {
+		it('paginates past retained unresolved rows via after cursor to execute later due alarms', async () => {
+			const fired = [];
+			const stream = live.stream('valid-topic', () => ({}), {
+				alarm: { id: 'valid-alarm', onAlarm: () => { fired.push('ran'); } }
+			});
+			registry.set('alarms/valid', stream);
+
+			const allRows = [
+				{ topic: 'poison:1', at: 1000, meta: { alarmId: 'unknown-a', tenantId: null }, generation: '1' },
+				{ topic: 'poison:2', at: 1000, meta: { alarmId: 'unknown-b', tenantId: null }, generation: '1' },
+				{ topic: 'poison:3', at: 1001, meta: { alarmId: 'unknown-c', tenantId: null }, generation: '1' },
+				{ topic: 'valid-topic', at: 1002, meta: { alarmId: 'valid-alarm', path: 'alarms/valid', tenantId: null }, generation: '1' }
+			];
+			const pageSize = 2;
+			const dueCalls = [];
+			const completed = [];
+			const store = {
+				nextGeneration: async () => '1',
+				get: async () => null,
+				set: async () => true,
+				delete: async () => false,
+				claim: async (topic) => (topic === 'valid-topic' ? { attempt: 1 } : null),
+				complete: async (topic, gen, attempt) => { completed.push([topic, gen, attempt]); return true; },
+				fail: async () => true,
+				getExecution: async () => null,
+				executions: async () => ({ items: [], next: null }),
+				requeue: async () => false,
+				due: async (nowMs, options) => {
+					dueCalls.push(options ?? null);
+					const after = options?.after;
+					const filtered = allRows.filter((r) => {
+						if (r.at > nowMs) return false;
+						if (!after) return true;
+						return r.at > after.fireAt || (r.at === after.fireAt && r.topic > after.topic);
+					});
+					return filtered.slice(0, pageSize);
+				}
+			};
+			setRuntimeEnv({ clock: { now: () => 5000, monotonic: () => 5000, wallEpoch: () => 5000 } });
+			try {
+				configureAlarm({ store, pollMs: 60000 });
+				await _pollAlarms();
+				expect(fired).toEqual(['ran']);
+				expect(completed).toEqual([['valid-topic', '1', 1]]);
+				expect(dueCalls).toEqual([
+					null,
+					{ after: { fireAt: 1000, topic: 'poison:2' } },
+					{ after: { fireAt: 1002, topic: 'valid-topic' } }
+				]);
+			} finally {
+				registry.delete('alarms/valid');
+				resetRuntimeEnv();
+			}
+		});
+
+		it('stops immediately when a 1-arg custom store ignores after cursor and repeats seen rows', async () => {
+			let dueCount = 0;
+			const store = {
+				nextGeneration: async () => '1',
+				get: async () => null,
+				set: async () => true,
+				delete: async () => false,
+				claim: async () => null,
+				complete: async () => true,
+				fail: async () => true,
+				getExecution: async () => null,
+				executions: async () => ({ items: [], next: null }),
+				requeue: async () => false,
+				due: async () => {
+					dueCount++;
+					return [{ topic: 'poison:only', at: 1000, meta: { alarmId: 'missing', tenantId: null }, generation: '1' }];
+				}
+			};
+			setRuntimeEnv({ clock: { now: () => 5000, monotonic: () => 5000, wallEpoch: () => 5000 } });
+			try {
+				configureAlarm({ store, pollMs: 60000 });
+				await _pollAlarms();
+				expect(dueCount).toBe(2);
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+
+		it('caps recovery pagination per tick when a store continuously produces unseen rows', async () => {
+			let dueCount = 0;
+			const store = {
+				nextGeneration: async () => '1',
+				get: async () => null,
+				set: async () => true,
+				delete: async () => false,
+				claim: async () => null,
+				complete: async () => true,
+				fail: async () => true,
+				getExecution: async () => null,
+				executions: async () => ({ items: [], next: null }),
+				requeue: async () => false,
+				due: async () => {
+					dueCount++;
+					return [{ topic: 'poison:' + dueCount, at: 1000 + dueCount, meta: { alarmId: 'missing', tenantId: null }, generation: '1' }];
+				}
+			};
+			setRuntimeEnv({ clock: { now: () => 100000, monotonic: () => 100000, wallEpoch: () => 100000 } });
+			try {
+				configureAlarm({ store, pollMs: 60000 });
+				await _pollAlarms();
+				expect(dueCount).toBe(50);
+			} finally {
+				resetRuntimeEnv();
+			}
+		});
+	});
 });
