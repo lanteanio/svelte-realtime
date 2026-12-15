@@ -139,6 +139,24 @@ describe('live.upload timeout, chunkTimeoutMs, pendingChunks cap, and reauthEver
 		expect(uploadResponses(platform, 3)).toHaveLength(1);
 		expect(uploadResponses(platform, 3)[0].data).toMatchObject({ ok: false, code: 'TIMEOUT', error: 'upload timed out' });
 		expect(abortedTotal).toBe(true);
+
+		// 3. Default chunkTimeoutMs is Infinity (no inactivity timeout unless configured),
+		// so a legitimate slow upload pausing >30s completes cleanly.
+		const started3 = deferred();
+		__register('up/default-slow', live.upload(async (ctx) => {
+			started3.resolve();
+			let total = 0;
+			for await (const chunk of ctx.stream) total += chunk.byteLength;
+			return total;
+		}));
+		handleRpc(ws, uploadChunk({ streamId: 4, seq: 0, path: 'up/default-slow', size: 2, last: false }), platform);
+		await started3.promise;
+		await vi.advanceTimersByTimeAsync(35_000);
+		expect(uploadResponses(platform, 4)).toHaveLength(0);
+		handleRpc(ws, uploadChunk({ streamId: 4, seq: 1, path: 'up/default-slow', size: 3, last: true }), platform);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(uploadResponses(platform, 4)).toHaveLength(1);
+		expect(uploadResponses(platform, 4)[0].data).toMatchObject({ ok: true, data: 5 });
 	});
 
 	it('pauses chunkTimeoutMs while credit window is exhausted and clears it on EOF', async () => {
@@ -338,6 +356,59 @@ describe('prototype-safe combineCounts, combineMerge, and dead-letter summary', 
 		expect(Object.getOwnPropertyDescriptor(merged, '__proto__')?.value).toEqual({ polluted: true });
 		expect(merged.constructor).toBe('safe');
 		expect(combineMerge({ a: 1 }, { b: 2 })).toStrictEqual({ a: 1, b: 2 });
+
+		// Preserves enumerable Symbol keys, frozen records, and callable objects with enumerable fields
+		const sym = Symbol('tag');
+		const symHidden = Symbol('hidden');
+		const s1 = Object.freeze({ [sym]: 'first', a: 1 });
+		const s2 = { [sym]: 'second', b: 2 };
+		Object.defineProperty(s2, symHidden, { value: 'skip', enumerable: false });
+		const mergedSym = combineMerge(s1, s2);
+		expect(mergedSym[sym]).toBe('second');
+		expect(mergedSym[symHidden]).toBeUndefined();
+		expect(mergedSym.a).toBe(1);
+		expect(mergedSym.b).toBe(2);
+
+		const protoWithSym = JSON.parse('{"__proto__":{"polluted":true},"x":1}');
+		protoWithSym[sym] = 'from-proto-bucket';
+		const mergedProtoSym = combineMerge(s1, protoWithSym);
+		expect(Object.getPrototypeOf(mergedProtoSym)).toBe(Object.prototype);
+		expect(/** @type {any} */ (mergedProtoSym).polluted).toBeUndefined();
+		expect(mergedProtoSym[sym]).toBe('from-proto-bucket');
+
+		const callable = Object.assign(() => {}, { sum: 20 });
+		expect(combineMerge({ base: 1 }, callable)).toEqual({ base: 1, sum: 20 });
+		expect(combineCounts({ sum: 5 }, callable)).toEqual({ sum: 25 });
+
+		// Immune to getter-mutation and Proxy TOCTOU across both <=5 and >5 bucket paths, and consistent on strings
+		const evilProto = { polluted: true };
+		const victim = {};
+		const mutator = {
+			get trigger() {
+				Object.defineProperty(victim, '__proto__', { value: evilProto, enumerable: true, configurable: true, writable: true });
+				return 1;
+			}
+		};
+		const toctouSmall = combineMerge(mutator, victim, { after: 2 });
+		expect(Object.getPrototypeOf(toctouSmall)).toBe(Object.prototype);
+		expect(/** @type {any} */ (toctouSmall).polluted).toBeUndefined();
+		expect(Object.getOwnPropertyDescriptor(toctouSmall, '__proto__')?.value).toBe(evilProto);
+
+		const trickProxy = new Proxy({}, {
+			ownKeys() { return ['__proto__']; },
+			getOwnPropertyDescriptor(_t, prop) {
+				if (prop !== '__proto__') return undefined;
+				return { value: evilProto, enumerable: true, configurable: true, writable: true };
+			},
+			get(_t, prop) { return prop === '__proto__' ? evilProto : undefined; }
+		});
+		const toctouLarge = combineMerge('ab', { a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, trickProxy, { e: 5 });
+		expect(Object.getPrototypeOf(toctouLarge)).toBe(Object.prototype);
+		expect(/** @type {any} */ (toctouLarge).polluted).toBeUndefined();
+		expect(Object.getOwnPropertyDescriptor(toctouLarge, '__proto__')?.value).toBe(evilProto);
+		expect(toctouLarge['0']).toBe('a');
+		expect(toctouLarge['1']).toBe('b');
+		expect(toctouLarge.e).toBe(5);
 
 		const dlq = createDeadLetterStore();
 		dlq.add({ webhookId: 'w', topic: 'toString', event: 'e', data: 1, attempts: 1, error: 'x', failedAt: 10 });

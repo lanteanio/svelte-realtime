@@ -2871,7 +2871,7 @@ live.upload = function upload(fn, options) {
 		maxBufferedBytesTotal: options?.maxBufferedBytesTotal ?? 1073741824,
 		reauthEvery: reauthEvery ?? 0,
 		timeout: options?.timeout ?? 0,
-		chunkTimeoutMs: chunkTimeoutMs ?? 30000,
+		chunkTimeoutMs: chunkTimeoutMs ?? Infinity,
 		diagnostics: diagnostics === true
 	};
 	return fn;
@@ -3982,28 +3982,32 @@ export const combineMin = (...buckets) => {
 	return seen ? best : 0;
 };
 export const combineCounts = (...buckets) => {
-	const acc = new Map();
-	for (const b of buckets) {
-		if (!b || typeof b !== 'object') continue;
-		for (const k of Object.keys(b)) {
-			acc.set(k, (acc.get(k) ?? 0) + b[k]);
+	const merged = Object.create(null);
+	for (let i = 0; i < buckets.length; i++) {
+		const b = buckets[i];
+		if (b == null || (typeof b !== 'object' && typeof b !== 'function')) continue;
+		const keys = Object.keys(b);
+		for (let j = 0; j < keys.length; j++) {
+			const k = keys[j];
+			merged[k] = (merged[k] ?? 0) + b[k];
 		}
 	}
-	const merged = {};
-	for (const [k, v] of acc) {
-		Object.defineProperty(merged, k, { value: v, enumerable: true, configurable: true, writable: true });
-	}
-	return merged;
+	return Object.setPrototypeOf(merged, Object.prototype);
 };
 export const combineMerge = (...buckets) => {
-	const merged = {};
-	for (const b of buckets) {
-		if (!b || typeof b !== 'object') continue;
-		for (const k of Object.keys(b)) {
-			Object.defineProperty(merged, k, { value: b[k], enumerable: true, configurable: true, writable: true });
-		}
+	const len = buckets.length;
+	if (len === 0) return {};
+	if (len === 1) return { ...buckets[0] };
+	if (len === 2) return { ...buckets[0], ...buckets[1] };
+	if (len === 3) return { ...buckets[0], ...buckets[1], ...buckets[2] };
+	if (len === 4) return { ...buckets[0], ...buckets[1], ...buckets[2], ...buckets[3] };
+	if (len === 5) return { ...buckets[0], ...buckets[1], ...buckets[2], ...buckets[3], ...buckets[4] };
+	const merged = Object.create(null);
+	for (let i = 0; i < len; i++) {
+		const b = buckets[i];
+		if (b != null) Object.assign(merged, b);
 	}
-	return merged;
+	return Object.setPrototypeOf(merged, Object.prototype);
 };
 
 

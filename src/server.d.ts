@@ -2045,7 +2045,7 @@ export interface UploadOptions extends Omit<LiveOptions, 'perRouteConcurrent'> {
 	 * upload chunks while the client holds flow-control credit (or in legacy
 	 * mode) before the server aborts the upload with `TIMEOUT`. Pass `Infinity`
 	 * to disable chunk inactivity timeouts.
-	 * @default 30000
+	 * @default Infinity
 	 */
 	chunkTimeoutMs?: number;
 
