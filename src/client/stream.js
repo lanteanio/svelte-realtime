@@ -1006,7 +1006,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	let merge = options?.merge || 'crud';
 	let key = options?.key || 'id';
 	let prepend = options?.prepend || false;
-	let max = options?.max || (merge === 'latest' ? 50 : 0);
+	let _configuredMax = options?.max || (merge === 'latest' ? 50 : 0);
+	let max = _configuredMax;
 	/** @type {string | null} the crud field that orders writes to one row */
 	let rowVersion = options?.rowVersion || null;
 
@@ -1821,7 +1822,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * the queue drains, `currentValue` becomes equal to `_serverValue`
 	 * and queue mode exits.
 	 *
-	 * @type {Array<{ change: any, optimisticKey: any, touched: Set<any> | null | undefined, serverConfirmed: boolean, superseded: boolean }>}
+	 * @type {Array<{ change: any, optimisticKey: any, touched: Map<any, 'write' | 'remove'> | null | undefined, pendingKeys: Map<any, 'write' | 'remove'> | null | undefined, serverConfirmed: boolean, superseded: boolean, hidden: boolean }>}
 	 */
 	const _optimisticQueue = [];
 	/** @type {ReturnType<typeof createManualRollbacks> | null} */
@@ -1850,6 +1851,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @type {any}
 	 */
 	let _serverIndex = null;
+	/** @type {boolean} Whether authoritative `_serverValue` changed during the current queue session */
+	let _serverChangedInQueue = false;
 
 	/** @type {any[]} Undo/redo history stack */
 	let _history = [];
@@ -1862,13 +1865,16 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {number} Maximum history entries */
 	let _historyMax = 50;
 
-	const canUndo = () => _historyEnabled && _historyIndex > 0;
-	const canRedo = () => _historyEnabled && _historyIndex < _history.length - 1;
+	const canUndo = () => _historyEnabled && _historyIndex > 0 && _optimisticQueue.length === 0;
+	const canRedo = () => _historyEnabled && _historyIndex < _history.length - 1 && _optimisticQueue.length === 0;
+	function _syncHistoryControls() {
+		undoControl?.set(canUndo());
+		redoControl?.set(canRedo());
+	}
 	/** @param {number} index */
 	function _setHistoryIndex(index) {
 		_historyIndex = index;
-		undoControl?.set(canUndo());
-		redoControl?.set(canRedo());
+		_syncHistoryControls();
 	}
 
 	/** @type {ReturnType<typeof setTimeout> | null} Reconnect debounce timer */
@@ -1898,9 +1904,37 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (!Array.isArray(value)) return value;
 		if (merge !== 'set' && merge !== 'latest') {
 			const field = mergeKeyField(merge, key);
-			if (value.some((row) => row == null || row[field] === undefined)) {
-				_warnMissingKey();
-				value = value.filter((row) => row != null && row[field] !== undefined);
+			let hasMissing = false;
+			let hasDuplicate = false;
+			const seen = new Set();
+			for (let i = 0; i < value.length; i++) {
+				const row = value[i];
+				if (row == null || typeof row !== 'object' || row[field] === undefined) {
+					hasMissing = true;
+					continue;
+				}
+				const kv = row[field];
+				if (seen.has(kv)) hasDuplicate = true;
+				else seen.add(kv);
+			}
+			if (hasMissing) _warnMissingKey();
+			if (hasMissing || hasDuplicate) {
+				const deduped = [];
+				const pos = new Map();
+				for (let i = 0; i < value.length; i++) {
+					const row = value[i];
+					if (row == null || typeof row !== 'object' || row[field] === undefined) continue;
+					const kv = row[field];
+					const prevIdx = pos.get(kv);
+					if (prevIdx !== undefined) {
+						if (merge === 'crud' && rowVersion && isStaleRow(rowVersion, row, deduped[prevIdx])) continue;
+						deduped[prevIdx] = row;
+					} else {
+						pos.set(kv, deduped.length);
+						deduped.push(row);
+					}
+				}
+				value = deduped;
 			}
 		}
 		return _limitRows(value);
@@ -2008,13 +2042,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			const pagePos = new Map();
 			fresh = [];
 			for (const item of page) {
-				const kv = item != null ? item[k] : undefined;
+				const kv = item != null && typeof item === 'object' ? item[k] : undefined;
 				if (kv === undefined) {
 					_warnMissingKey();
 					continue;
 				}
 				const existing = index.get(kv);
-				if (existing !== undefined && merge === 'crud' && isStaleRow(rowVersion, item, value[existing])) continue;
+				if (existing !== undefined && merge === 'crud' && isStaleRow(rowVersion, item, base[existing])) continue;
 				if (accepted) accepted.push(item);
 				if (existing !== undefined) {
 					// Copy before the first in-place write: `value` may be an
@@ -2028,6 +2062,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 				const seen = pagePos.get(kv);
 				if (seen !== undefined) {
+					if (merge === 'crud' && rowVersion && isStaleRow(rowVersion, item, fresh[seen])) continue;
 					fresh[seen] = item;
 					continue;
 				}
@@ -2035,7 +2070,20 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				fresh.push(item);
 			}
 		}
-		const next = _limitRows(prepend && merge !== 'presence' && merge !== 'cursor' ? fresh.concat(base) : base.concat(fresh));
+		// For crud with prepend: true, live events arrive at the front so older
+		// paginated rows attach at the tail. For latest (live appends at the tail)
+		// and set, prepend: true places older pages at the front.
+		const prependsPage = prepend && (merge === 'latest' || merge === 'set');
+		const combined = prependsPage ? fresh.concat(base) : base.concat(fresh);
+		// Expand the active window to cover explicitly paginated history whenever
+		// the merge cap would otherwise discard fetched pages or evict newest items
+		// (latest always has a finite default cap; crud with prepend: true trims
+		// the tail where older pages attach). Resets to _configuredMax on full
+		// snapshot, refreshed, or session reset.
+		if ((merge === 'latest' || (merge === 'crud' && prepend)) && max > 0 && combined.length > max) {
+			max = combined.length;
+		}
+		const next = _limitRows(combined);
 		_rebuildIndexFn(next, index);
 		return next;
 	}
@@ -2045,7 +2093,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * Called after currentValue has been updated and a new reference created.
 	 */
 	function _recordHistory() {
-		if (!_historyEnabled || _historyPaused) return;
+		if (!_historyEnabled || _historyPaused || _optimisticQueue.length > 0) return;
 		// Skip history for large arrays (> 200 items) to avoid excessive memory
 		if (Array.isArray(currentValue) && currentValue.length > 200) return;
 		// Discard any redo entries after the current position
@@ -2121,7 +2169,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * @returns {boolean}
 	 */
 	function _writeCrudRow(value, index, event, data, local, gaps) {
-		if (data == null || data[key] === undefined) {
+		if (data == null || typeof data !== 'object' || data[key] === undefined) {
 			_warnMissingKey();
 			return false;
 		}
@@ -2253,6 +2301,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			: envelope.data;
 
 		if (event === 'refreshed') {
+			if (!local) max = _configuredMax;
 			value = _prepareRows(data, true);
 			if (!local) _presenceSeeded.clear();
 			if (merge === 'crud' || merge === 'presence' || merge === 'cursor') {
@@ -2275,7 +2324,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			return { value, replaced: false, modified: true };
 		} else if (merge === 'presence') {
-			if (event !== 'set' && (data == null || data.key === undefined)) {
+			if (event !== 'set' && (data == null || typeof data !== 'object' || data.key === undefined)) {
 				_warnMissingKey();
 				return { value, replaced: false, modified: false };
 			}
@@ -2383,7 +2432,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			return { value, replaced: false, modified: true };
 		} else if (merge === 'cursor') {
-			if (event !== 'set' && (data == null || data.key === undefined)) {
+			if (event !== 'set' && (data == null || typeof data !== 'object' || data.key === undefined)) {
 				_warnMissingKey();
 				return { value, replaced: false, modified: false };
 			}
@@ -2450,7 +2499,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			const sanitized = keyed ? sanitizeRowData(envelope.data) : envelope.data;
 			const data = isWhole ? _prepareRows(sanitized, true) : sanitized;
 			const change = { event: envelope.event, data };
-			const rowKey = keyed && !isWhole ? data?.[keyField] : undefined;
+			const rowKey = keyed && !isWhole && data != null && typeof data === 'object' ? data[keyField] : undefined;
 			manual.owner = rollback;
 			manual.entry = rollback.add(change, rowKey, manual, rowKey !== undefined && (_serverIndex ?? _index).has(rowKey));
 			if (!rollback.active) { rollback.clear(); _manualRollbacks = null; }
@@ -2463,7 +2512,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				rollback.clear();
 				_manualRollbacks = null;
 			} else {
-				const rowKey = keyed ? envelope.data?.[keyField] : undefined;
+				const rowKey = keyed && envelope.data != null && typeof envelope.data === 'object' ? envelope.data[keyField] : undefined;
 				const base = rollback.base;
 				// A server update can confirm a row introduced by a local create,
 				// but must not re-insert a server row the bounded window evicted.
@@ -2561,6 +2610,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_optimisticQueue.length > 0) {
 					_serverValue = corrected.value;
 					_serverIndex = _adoptModelIndex(corrected.value, corrected.index);
+					_serverChangedInQueue = true;
 					_absorbCheck(envelope);
 					return false;
 				}
@@ -2584,9 +2634,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			assert(_serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerIndex: _serverIndex !== null });
 			const result = _applyMergeFn(_serverValue, _serverIndex, envelope, !!manual);
 			_serverValue = result.value;
-			// A crud row dropped as stale is not the write a pending change
-			// is waiting for, nor one that supersedes it.
-			if (!result.modified && merge === 'crud') return null;
+			// A crud row dropped as stale or a no-op set event is not the write
+			// a pending change is waiting for, nor one that supersedes it.
+			if (!result.modified && (merge === 'crud' || merge === 'set')) return null;
+			if (result.modified) _serverChangedInQueue = true;
 			if (!manual) _absorbCheck(envelope);
 			return false;
 		}
@@ -2612,7 +2663,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			if (merge === 'cursor' && !max && envelope.event === 'update') {
 				const data = sanitizeRowData(envelope.data);
-				if (data == null || data.key === undefined) { _warnMissingKey(); return null; }
+				if (data == null || typeof data !== 'object' || data.key === undefined) { _warnMissingKey(); return null; }
 				return _writeCursorSample(_frameValue, _index, data, false) ? false : null;
 			}
 		}
@@ -2630,27 +2681,62 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	/**
-	 * Mark any queue entries whose `optimisticKey` matches the incoming
-	 * server event as `serverConfirmed`. The entry is then skipped during
-	 * `_replayQueue`, and on settle the entry is dropped (rather than
-	 * graduated) since the server already has the change.
+	 * Classify an event name into its confirmation polarity for the current merge.
+	 * @param {string} m
+	 * @param {string} event
+	 * @returns {'write' | 'remove' | 'join' | 'update' | null}
+	 */
+	function _eventPolarity(m, event) {
+		if (m === 'crud') {
+			if (event === 'created' || event === 'updated') return 'write';
+			if (event === 'deleted') return 'remove';
+			return null;
+		}
+		if (m === 'presence') {
+			if (event === 'join') return 'join';
+			if (event === 'update') return 'update';
+			if (event === 'leave') return 'remove';
+			return null;
+		}
+		if (m === 'cursor') {
+			if (event === 'update') return 'write';
+			if (event === 'remove') return 'remove';
+			return null;
+		}
+		return null;
+	}
+
+	/**
+	 * Whether a server event polarity can confirm a pending optimistic polarity.
+	 * Opposite polarities (e.g. a server `updated` during an optimistic `deleted`,
+	 * or a server `deleted` during an optimistic `created`) never confirm.
+	 * @param {string} m
+	 * @param {'write' | 'remove' | 'join' | 'update' | null} entryKind
+	 * @param {'write' | 'remove' | 'join' | 'update' | null} serverKind
+	 * @returns {boolean}
+	 */
+	function _polarityConfirms(m, entryKind, serverKind) {
+		if (entryKind === null || serverKind === null) return false;
+		if (m === 'presence') {
+			if (entryKind === 'remove') return serverKind === 'remove';
+			if (entryKind === 'join') return serverKind === 'join';
+			// Both presence `update` events and function-mutator writes confirm on join/update.
+			return serverKind === 'update' || serverKind === 'join';
+		}
+		return entryKind === serverKind;
+	}
+
+	/**
+	 * Mark queue entries reached by an incoming server event as `superseded`
+	 * (preventing settle-time graduation over newer server state) and confirm
+	 * at most ONE earliest unconfirmed matching entry in FIFO order as
+	 * `serverConfirmed` when event polarity matches.
 	 *
-	 * Confirmation only runs for keyed merge strategies (crud, presence,
-	 * cursor) and for "additive/idempotent" event names. A server `deleted`
-	 * matching an optimistic `created` is NOT treated as confirmation, so the
-	 * entry keeps its overlay until it settles.
-	 *
-	 * A server event that reaches what an entry changes after it was queued
-	 * also marks the entry `superseded`: on success it is dropped instead of
-	 * graduated. For a keyed merge that is an event on the entry's key, or on
-	 * a key its function change adds, removes or replaces; on a `set` or
-	 * `latest` stream it is any event. The server publishes a committed change
-	 * before it answers the call, so by the time such a call succeeds the
-	 * server state already holds the change, and applying it again would
-	 * overwrite whatever the server wrote after it. A change no event reached
-	 * before its call succeeded still graduates, and so does one recovered
-	 * past by a reconnect snapshot or a `refreshed` event, which carry no
-	 * per-key order.
+	 * Opposite polarities (e.g. server `updated`/`created` vs optimistic
+	 * `deleted`, or server `deleted` vs optimistic `created`) never confirm,
+	 * keeping the optimistic overlay active until its own confirmation or settle.
+	 * Overlapping same-key mutations confirm one-by-one in queue order so later
+	 * in-flight writes do not snap backwards on an earlier write's confirmation.
 	 *
 	 * @param {{ event: string, data: any }} envelope
 	 */
@@ -2658,44 +2744,82 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_optimisticQueue.length === 0 || envelope.event === 'refreshed') return;
 		const data = envelope.data;
 		const keyed = merge === 'crud' || merge === 'presence' || merge === 'cursor';
-		const k = keyed ? mergeKeyField(merge, key) : null;
+		if (!keyed) {
+			let confirmed = false;
+			for (const entry of _optimisticQueue) {
+				entry.superseded = true;
+				if (!confirmed && !entry.serverConfirmed && !entry.hidden) {
+					entry.serverConfirmed = true;
+					confirmed = true;
+				}
+			}
+			return;
+		}
+		const k = mergeKeyField(merge, key);
 		const dataKey = k && data && typeof data === 'object' ? data[k] : undefined;
-		let absorbing = false;
-		if (merge === 'crud') absorbing = envelope.event === 'created' || envelope.event === 'updated';
-		else if (merge === 'presence') absorbing = envelope.event === 'join';
-		else if (merge === 'cursor') absorbing = envelope.event === 'update';
+		if (dataKey === undefined) return;
+		const serverKind = _eventPolarity(merge, envelope.event);
+		let keyClaimed = false;
 		for (const entry of _optimisticQueue) {
-			if (!keyed) entry.superseded = true;
-			else if (dataKey === undefined) continue;
-			else if (entry.optimisticKey === dataKey) {
+			if (entry.optimisticKey === dataKey) {
 				entry.superseded = true;
-				if (absorbing) entry.serverConfirmed = true;
-			} else if (entry.optimisticKey === _NO_OPTIMISTIC_KEY && (!entry.touched || entry.touched.has(dataKey))) {
-				entry.superseded = true;
+				if (!keyClaimed && !entry.serverConfirmed && !entry.hidden) {
+					keyClaimed = true;
+					const entryKind = _eventPolarity(merge, entry.change.event);
+					if (_polarityConfirms(merge, entryKind, serverKind)) {
+						entry.serverConfirmed = true;
+					}
+				}
+			} else if (entry.optimisticKey === _NO_OPTIMISTIC_KEY) {
+				if (typeof entry.change === 'function') {
+					if (!entry.touched || entry.touched.has(dataKey)) {
+						entry.superseded = true;
+						if (!keyClaimed && !entry.serverConfirmed && !entry.hidden) {
+							if (!entry.touched) {
+								keyClaimed = true;
+							} else if (entry.pendingKeys && entry.pendingKeys.has(dataKey)) {
+								keyClaimed = true;
+								const entryKind = entry.pendingKeys.get(dataKey);
+								if (_polarityConfirms(merge, entryKind, serverKind)) {
+									entry.pendingKeys.delete(dataKey);
+									if (entry.pendingKeys.size === 0) entry.serverConfirmed = true;
+								}
+							}
+						}
+					}
+				} else {
+					const ev = entry.change?.event;
+					const isWhole = ev === 'refreshed' || ((merge === 'presence' || merge === 'cursor') && ev === 'set');
+					if (isWhole) {
+						entry.superseded = true;
+						if (!keyClaimed && !entry.serverConfirmed && !entry.hidden) keyClaimed = true;
+					}
+				}
 			}
 		}
 	}
 
 	/**
-	 * The keys a function change added, removed or replaced going from
-	 * `before` to `after` in a keyed merge, or null when that cannot be told.
+	 * The keys a function change added/modified (`'write'`) or removed (`'remove'`)
+	 * going from `before` to `after` in a keyed merge, or null when that cannot be told.
 	 *
 	 * @param {any} before
 	 * @param {any} after
-	 * @returns {Set<any> | null}
+	 * @returns {Map<any, 'write' | 'remove'> | null}
 	 */
 	function _diffKeys(before, after) {
 		if (!Array.isArray(after)) return null;
 		const k = mergeKeyField(merge, key);
 		const rows = new Map();
 		if (Array.isArray(before)) for (const row of before) if (row && typeof row === 'object' && row[k] !== undefined) rows.set(row[k], row);
-		const touched = new Set();
+		/** @type {Map<any, 'write' | 'remove'>} */
+		const touched = new Map();
 		for (const row of after) {
 			if (!row || typeof row !== 'object' || row[k] === undefined) continue;
-			if (rows.get(row[k]) !== row) touched.add(row[k]);
+			if (rows.get(row[k]) !== row) touched.set(row[k], 'write');
 			rows.delete(row[k]);
 		}
-		for (const removed of rows.keys()) touched.add(removed);
+		for (const removed of rows.keys()) touched.set(removed, 'remove');
 		return touched;
 	}
 
@@ -2772,7 +2896,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			// A function change's keys, read off its first application: it runs
 			// on a copy, so `before` still holds the rows it started from.
-			if (entry.touched === undefined && keyed && typeof entry.change === 'function') entry.touched = _diffKeys(before, value);
+			if (entry.touched === undefined && keyed && typeof entry.change === 'function') {
+				entry.touched = _diffKeys(before, value);
+				entry.pendingKeys = entry.touched && entry.touched.size > 0 ? new Map(entry.touched) : null;
+			}
 		}
 		return { value, index };
 	}
@@ -2837,7 +2964,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		else _index.clear();
 		_serverValue = null;
 		_serverIndex = null;
-		_publish(reporting);
+		const changed = _serverChangedInQueue;
+		_serverChangedInQueue = false;
+		if (changed) _recordHistory();
+		_syncHistoryControls();
+		if (!reporting) store.set(currentValue);
+		else {
+			try {
+				store.set(currentValue);
+			} catch (err) {
+				_reportMutateError('a stream subscriber threw', err);
+			}
+		}
 	}
 
 	// Merge into the next display as messages arrive. The store and its
@@ -3503,7 +3641,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						((merge === 'latest' && response.max > max) || (merge === 'cursor' && response.max !== max));
 					if (changedMerge || changedLimit) {
 						if (changedMerge) { merge = response.merge; _syncIndexKind(true); }
-						max = response.max ?? (merge === 'latest' ? 50 : 0);
+						_configuredMax = response.max ?? (merge === 'latest' ? 50 : 0);
+						max = _configuredMax;
 						_loseBuffer();
 					}
 					// Only frames after the requested cursor can overlap its replay.
@@ -3606,7 +3745,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (response.key) key = response.key;
 				if (merge !== prevMerge || key !== prevKey) _syncIndexKind(true);
 				if (response.prepend !== undefined) prepend = response.prepend;
-				if (response.max !== undefined) max = response.max;
+				const incrementalReply = response.unchanged === true
+					|| ((response.delta === true || response.replay === true) && Array.isArray(response.data))
+					|| ((response.channel || response.degraded) && currentValue !== undefined);
+				if (response.max !== undefined) {
+					_configuredMax = response.max;
+					if (incrementalReply && (merge === 'latest' || (merge === 'crud' && prepend))) {
+						max = Math.max(max, _configuredMax);
+					} else {
+						max = _configuredMax;
+					}
+					_manualRollbacks?.setMax?.(max);
+				}
 				if (response.rowVersion) rowVersion = response.rowVersion;
 				if (response.self !== undefined) _setSelf(response.self);
 
@@ -3668,9 +3818,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// through this response.
 				} else {
 					replaceManual = true;
+					max = _configuredMax;
 					if (_optimisticQueue.length > 0) {
 						_serverValue = _prepareRows(response.data);
 						_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
+						_serverChangedInQueue = true;
 					} else {
 						currentValue = _prepareRows(response.data);
 					}
@@ -3912,6 +4064,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_schemaVersion = initialSchemaVersion;
 		_setPage(false, null);
 		_loadingMore = false;
+		max = _configuredMax;
 		_downAt = null;
 		_graceStartAt = null;
 		// The phase is owned by the lifecycle transitions ('detached' from the
@@ -4356,6 +4509,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_optimisticQueue.length > 0) {
 					_serverValue = model.value;
 					_serverIndex = _adoptModelIndex(model.value, model.index);
+					_serverChangedInQueue = true;
 					_recomputeDisplay();
 				} else {
 					currentValue = model.value;
@@ -4444,7 +4598,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			let optimisticKey = _NO_OPTIMISTIC_KEY;
 			if (isEvent) {
 				const k = mergeKeyField(merge, key);
-				if (k && optimisticChange.data && optimisticChange.data[k] !== undefined) {
+				if (k && optimisticChange.data != null && typeof optimisticChange.data === 'object' && optimisticChange.data[k] !== undefined) {
 					optimisticKey = optimisticChange.data[k];
 				}
 			}
@@ -4463,14 +4617,26 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				const baseline = currentValue === undefined && isArrayMerge ? [] : currentValue;
 				_serverValue = Array.isArray(baseline) ? baseline.slice() : baseline;
 				_serverIndex = _cloneIndex(_index);
+				_serverChangedInQueue = false;
 			}
-			const entry = { change: optimisticChange, optimisticKey, touched: /** @type {Set<any> | null | undefined} */ (undefined), serverConfirmed: false, superseded: false, hidden: false };
+			const entry = {
+				change: optimisticChange,
+				optimisticKey,
+				touched: /** @type {Map<any, 'write' | 'remove'> | null | undefined} */ (undefined),
+				pendingKeys: /** @type {Map<any, 'write' | 'remove'> | null | undefined} */ (undefined),
+				serverConfirmed: false,
+				superseded: false,
+				hidden: false
+			};
+			const enteredQueue = _optimisticQueue.length === 0;
 			_optimisticQueue.push(entry);
 			const _discard = () => {
 				_optimisticQueue.splice(_optimisticQueue.indexOf(entry), 1);
 				if (_optimisticQueue.length === 0) {
 					_serverValue = null;
 					_serverIndex = null;
+					_serverChangedInQueue = false;
+					_syncHistoryControls();
 				}
 			};
 
@@ -4493,6 +4659,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			currentValue = replayed.value;
 			_copyIndex(_index, replayed.index, currentValue);
+			if (enteredQueue) _syncHistoryControls();
 			// The call is out: from here the operation decides how mutate settles.
 			_publish(true);
 
@@ -4520,6 +4687,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						const manual = _manualRollbacks;
 						if (!manual) {
 							_serverValue = _applyChange(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), entry.change);
+							_serverChangedInQueue = true;
 						} else if (typeof entry.change !== 'function') {
 							// The tracker owns the baseline. Admitting the event
 							// again against its display consumes publisher marks twice.
@@ -4527,6 +4695,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							if (model) {
 								_serverValue = model.value;
 								_serverIndex = _adoptModelIndex(model.value, model.index);
+								_serverChangedInQueue = true;
 							}
 						} else {
 							const base = manual.base;
@@ -4537,11 +4706,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								manual.append(Math.max(0, (base.value?.length ?? 0) - (prior?.length ?? 0)));
 							} else if (!replaced) {
 								manual.reindex(prior);
-								for (const changed of _diffKeys(prior, base.value) ?? []) manual.confirm(changed);
+								for (const changed of (_diffKeys(prior, base.value)?.keys() ?? [])) manual.confirm(changed);
 							}
 							const model = replaced ? { value: base.value, index: new Map(base.index) } : manual.display();
 							_serverValue = model.value;
 							_serverIndex = _adoptModelIndex(model.value, model.index);
+							_serverChangedInQueue = true;
 							if (replaced || !manual.active || !manual.hasLive) _replaceManualSnapshot();
 						}
 					} catch (err) {
@@ -4643,6 +4813,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 								const prior = base.value;
 								const accepted = merge !== 'latest' && merge !== 'set' ? [] : null;
 								base.value = _appendPage(prior, base.index, page, accepted);
+								manual.setMax?.(max);
 								if (merge === 'latest' && !prepend) manual.append(response.data.length);
 								if (accepted) {
 									const k = mergeKeyField(merge, key);
@@ -4664,11 +4835,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							if (model) {
 								_serverValue = model.value;
 								_serverIndex = _adoptModelIndex(model.value, model.index);
+								_serverChangedInQueue = true;
 							} else if (Array.isArray(response.data) && Array.isArray(_serverValue)) {
 								_serverValue = _appendPage(_serverValue, /** @type {Map<any, number>} */ (_serverIndex), page);
+								_serverChangedInQueue = true;
 							} else if (response.data !== undefined) {
 								_serverValue = _prepareRows(response.data);
 								_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
+								_serverChangedInQueue = true;
 							}
 							// A page row must NOT absorb an in-flight queue entry with
 							// the same key. A live event means "this change just
@@ -4767,6 +4941,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// `_serverValue`, so writing only the display would lose them.
 				_serverValue = _prepareRows(initialData);
 				_rebuildIndexFn(_serverValue, /** @type {Map<any, number>} */ (_serverIndex));
+				_serverChangedInQueue = true;
 				currentValue = _replayQueue().value;
 			} else {
 				currentValue = _prepareRows(initialData);
@@ -4783,9 +4958,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		enableHistory(maxSize) {
 			_historyEnabled = true;
 			if (maxSize !== undefined) _historyMax = maxSize;
-			// Record current state as the baseline
-			if (_history.length === 0 && currentValue !== undefined) {
-				const snapshot = Array.isArray(currentValue) ? [...currentValue] : currentValue;
+			// Record authoritative baseline (never a transient optimistic overlay)
+			const baseline = _optimisticQueue.length > 0 ? _serverValue : currentValue;
+			if (_history.length === 0 && baseline !== undefined) {
+				const snapshot = Array.isArray(baseline) ? [...baseline] : baseline;
 				_history.push(snapshot);
 				_setHistoryIndex(0);
 			}
@@ -4796,6 +4972,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 */
 		undo() {
 			_drainReceivedFrames();
+			if (_optimisticQueue.length > 0) return;
 			if (!_historyEnabled) {
 				_historyEnabled = true;
 				// Record baseline snapshot (same as enableHistory)
@@ -4821,6 +4998,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 */
 		redo() {
 			_drainReceivedFrames();
+			if (_optimisticQueue.length > 0) return;
 			if (!_historyEnabled) {
 				_historyEnabled = true;
 				// Record baseline snapshot (same as enableHistory)

@@ -5192,9 +5192,9 @@ describe('__stream() pagination', () => {
 	it.each([false, true])('pagination and live additions share the max cap (prepend: %s)', async (prepend) => {
 		const ctx = await setupPaginated('page/capped/' + prepend, 'page-capped', [{ id: 1 }, { id: 2 }], { max: 2, prepend });
 		await loadPage(ctx.store, [{ id: 3 }, { id: 4 }]);
-		expect(ids(ctx.last())).toEqual([3, 4]);
+		expect(ids(ctx.last())).toEqual(prepend ? [1, 2, 3, 4] : [3, 4]);
 		simulateTopicMessage('page-capped', { event: 'created', data: { id: 5 } });
-		expect(ids(ctx.last())).toEqual(prepend ? [5, 3] : [4, 5]);
+		expect(ids(ctx.last())).toEqual(prepend ? [5, 1, 2, 3] : [4, 5]);
 		ctx.unsub();
 	});
 
@@ -5243,7 +5243,7 @@ describe('__stream() pagination', () => {
 		ctx.unsub();
 	});
 
-	it('loadMore dedupes with prepend: true (page goes to the front, no duplicate key)', async () => {
+	it('loadMore dedupes with prepend: true (older page appends at tail, matching newest-first live order)', async () => {
 		const ctx = await setupPaginated('pag/dedupe-pre', 'pag-dedupe-pre-topic', [{ id: 1 }], { prepend: true });
 
 		simulateTopicMessage('pag-dedupe-pre-topic', { event: 'created', data: { id: 99, name: 'live' } });
@@ -5251,8 +5251,8 @@ describe('__stream() pagination', () => {
 
 		await loadPage(ctx.store, [{ id: 99, name: 'paged' }, { id: 0, name: 'older' }]);
 
-		expect(ids(ctx.last())).toEqual([0, 99, 1]);
-		expect(ctx.last()[1]).toEqual({ id: 99, name: 'paged' });
+		expect(ids(ctx.last())).toEqual([99, 1, 0]);
+		expect(ctx.last()[0]).toEqual({ id: 99, name: 'paged' });
 
 		ctx.unsub();
 	});

@@ -430,6 +430,8 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		compact,
 		/** Test seam to mark an entry as discarded (equivalent to its finalizer firing). */
 		finalize,
+		/** @param {number} nextMax */
+		setMax(nextMax) { max = nextMax; },
 		clear,
 		display() {
 			const model = { value: Array.isArray(base.value) ? base.value.slice() : base.value, index: new Map(base.index) };
