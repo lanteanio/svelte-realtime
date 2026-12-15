@@ -962,12 +962,12 @@ export function _getCtxHelpers(platform) {
  * module has no dependency on the alarm module - alarm.js depends on ctx, not the
  * reverse.
  */
-function _alarmUnavailable() {
+export function _alarmUnavailable() {
 	throw new LiveError('VALIDATION', '[svelte-realtime] ctx.setAlarm / ctx.getAlarm / ctx.deleteAlarm require a live.stream (or live.room) declared with an { alarm: { onAlarm } } config.');
 }
 
 /** Default `ctx.getAlarm` outside an alarm-enabled stream: null (no alarm to read), not a throw. */
-function _alarmGetUnavailable() {
+export function _alarmGetUnavailable() {
 	return null;
 }
 
@@ -1059,6 +1059,16 @@ function _collectSharedList(owner, baseShared, method, kind, messages, options) 
 	}
 	const opts = _snapshotBatchLevelOptions(options);
 	frame.buffer.push({ kind, a: snap, b: opts, c: undefined, d: undefined });
+}
+
+/**
+ * Return the unshadowed `publish` function behind an active `ctx.batch(fn)`
+ * collector so pass-through publishers such as `ctx.tenant(id).publish()` stay
+ * outside the batch buffer while still observing test overrides of `ctx.publish`.
+ * @param {any} fn
+ */
+export function _unwrapBatchPublish(fn) {
+	return typeof fn === 'function' && fn[_batchOwner] ? fn[_batchOwner].base.publish : fn;
 }
 
 /** @param {CollectorMethods} ctx @param {(messages: any) => any} list */

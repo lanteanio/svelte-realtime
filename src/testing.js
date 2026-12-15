@@ -1,8 +1,12 @@
 // @ts-check
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { _makeBatch, _snapshotCollectorEntries } from './server/ctx.js';
-import { __register as registerLive, __registerGuard as registerGuard, __registerCron as registerCron, __registerDerived as registerDerived, __registerEffect as registerEffect, __registerAggregate as registerAggregate, handleRpc, LiveError, _unregisterForTest, _declaredExport, _activateDerived, close, unsubscribe } from './server.js';
-import { registry, guards, derivedRegistry, effectRegistry, aggregateRegistry, cronRegistry, state as serverState } from './server/state.js';
+import { now as runtimeNow } from './shared/runtime.js';
+import { _makeBatch, _snapshotCollectorEntries, _alarmUnavailable, _alarmGetUnavailable, _unwrapBatchPublish } from './server/ctx.js';
+import { _runtimeRandom, _localHlc } from './server/runtime-fallbacks.js';
+import { _compensateUnavailable } from './server/history-compensation.js';
+import { _makeTenantScope } from './server/tenant.js';
+import { __register as registerLive, __registerGuard as registerGuard, __registerCron as registerCron, __registerDerived as registerDerived, __registerEffect as registerEffect, __registerAggregate as registerAggregate, __registerWebhookOut as registerWebhookOut, handleRpc, LiveError, _unregisterForTest, _declaredExport, _activateDerived, close, _cleanupTestConnection, unsubscribe } from './server.js';
+import { registry, guards, derivedRegistry, effectRegistry, webhookOutRegistry, aggregateRegistry, cronRegistry, state as serverState } from './server/state.js';
 import { _restoreCronEntry, _cronTimerActive, _ensureCronInterval } from './server/cron-engine.js';
 import { isStaleRow } from './shared/merge.js';
 import { sanitizeRowData } from './shared/safe-assign.js';
@@ -30,7 +34,7 @@ const MAX_TEST_PENDING_SUBSCRIBES_PER_CONNECTION = 4096;
  * per slot so removing the latest one can restore a still-active predecessor.
  * Two tests importing the same callback still own separate registrations. A
  * registration the process made without an environment stays at the bottom.
- * @typedef {'live' | 'guard' | 'derived' | 'effect' | 'aggregate' | 'cron'} TestKind
+ * @typedef {'live' | 'guard' | 'derived' | 'effect' | 'webhookOut' | 'aggregate' | 'cron'} TestKind
  * @typedef {{ key: string, kind: TestKind, path: string, map: Map<string, any>, fn: any, modulePath?: string, install: () => void, value?: any, aggregate?: any, process?: boolean }} TestRegistration
  */
 /** @type {Map<string, TestRegistration[]>} */
@@ -75,7 +79,7 @@ function _processOwner({ key, kind, path, map }) {
 	}
 	if (kind === 'guard') return [{ ...owner, fn: value, install: () => registerGuard(path, value) }];
 	const fn = value._declaration;
-	const add = kind === 'derived' ? registerDerived : kind === 'effect' ? registerEffect : registerAggregate;
+	const add = kind === 'derived' ? registerDerived : kind === 'effect' ? registerEffect : kind === 'webhookOut' ? registerWebhookOut : registerAggregate;
 	return fn ? [{ ...owner, fn, install: () => add(path, fn) }] : [];
 }
 
@@ -181,23 +185,8 @@ function _defineSlot(target, key, value) {
  * this helper is for direct invocation patterns like
  * `expect(myGuard(ctx)).toBe(false)`.
  *
- * @param {{ user?: any, ws?: any, platform?: any, connectionId?: string, requestId?: string, cursor?: any, traceContext?: any, abortSignal?: AbortSignal, rerun?: 'invalidateOn' | 'staleAfterMs' | 'derived' | null }} [options]
- * @returns {{
- *   user: any,
- *   ws: any,
- *   platform: any,
- *   publish: (topic: string, event: string, data: any, opts?: any) => boolean,
- *   cursor: any,
- *   throttle: () => void,
- *   debounce: () => void,
- *   signal: () => boolean,
- *   publishBatched: (messages: Iterable<Parameters<import('svelte-adapter-uws').Platform['publishBatched']>[0][number]>, options?: Parameters<import('svelte-adapter-uws').Platform['publishBatched']>[1]) => void,
- *   batch: (arg: Iterable<{ topic: string, event: string, data?: any, options?: any }> | ((ctx: any) => any)) => any,
- *   shed: () => boolean,
- *   connectionId: string | undefined,
- *   requestId: string,
- *   rerun: 'invalidateOn' | 'staleAfterMs' | 'derived' | null
- * }}
+ * @param {{ user?: any, ws?: any, platform?: any, tenantId?: string | null, connectionId?: string, requestId?: string, cursor?: any, traceContext?: any, abortSignal?: AbortSignal, rerun?: 'invalidateOn' | 'staleAfterMs' | 'derived' | null }} [options]
+ * @returns {any}
  *
  * @example
  * ```js
@@ -231,16 +220,20 @@ export function createTestContext(options) {
 		for (const item of snap) item.topic = _sharedTestTopic(item.topic, surface);
 		return snap;
 	};
+	const noopThrottle = () => {};
+	const noopDebounce = () => {};
 	const ctx = {
 		user: opts.user ?? null,
 		ws: opts.ws ?? null,
 		platform: contextPlatform,
 		tenantId: opts.tenantId ?? null,
 		publish: /** @type {(topic: string, event: string, data: any, opts?: any) => boolean} */ (() => true),
-		get _publishWire() { return this.publish; },
+		get _publishWire() { return _unwrapBatchPublish(this.publish); },
 		cursor: opts.cursor ?? null,
-		throttle: () => {},
-		debounce: () => {},
+		publishThrottled: noopThrottle,
+		publishDebounced: noopDebounce,
+		throttle: noopThrottle,
+		debounce: noopDebounce,
 		signal: () => true,
 		batch: /** @type {any} */ (() => {}),
 		publishBatched: (/** @type {Iterable<any>} */ messages, /** @type {any} */ options) => {
@@ -248,8 +241,17 @@ export function createTestContext(options) {
 			if (typeof contextPlatform?.publishBatched === 'function') contextPlatform.publishBatched(snap, options);
 			else ctx.batch(snap);
 		},
+		tenant: (/** @type {string} */ id) => _makeTenantScope((t, e, d, o) => _unwrapBatchPublish(ctx.publish)(t, e, d, o), id),
 		shared: /** @type {any} */ (null),
 		shed: () => false,
+		skip: () => false,
+		now: (contextPlatform && contextPlatform.now) || runtimeNow,
+		random: (contextPlatform && contextPlatform.random) || _runtimeRandom,
+		hlc: (contextPlatform && contextPlatform.hlc) || _localHlc,
+		compensate: _compensateUnavailable,
+		setAlarm: _alarmUnavailable,
+		getAlarm: _alarmGetUnavailable,
+		deleteAlarm: _alarmUnavailable,
 		connectionId,
 		requestId,
 		traceContext,
@@ -275,10 +277,10 @@ export function createTestContext(options) {
 			else ctx.batch(snap);
 		},
 		publishThrottled: (topic, event, data, ms, o) => {
-			ctx.throttle(_sharedTestTopic(topic, 'ctx.shared.publishThrottled'), event, data, ms, o);
+			ctx.publishThrottled(_sharedTestTopic(topic, 'ctx.shared.publishThrottled'), event, data, ms, o);
 		},
 		publishDebounced: (topic, event, data, ms, o) => {
-			ctx.debounce(_sharedTestTopic(topic, 'ctx.shared.publishDebounced'), event, data, ms, o);
+			ctx.publishDebounced(_sharedTestTopic(topic, 'ctx.shared.publishDebounced'), event, data, ms, o);
 		}
 	};
 	// Mirror the production ctx.batch semantics so handler code under test
@@ -577,6 +579,7 @@ export function createTestEnv(options) {
 	const __registerCron = track('cron', cronRegistry, registerCron);
 	const __registerDerived = track('derived', derivedRegistry, registerDerived);
 	const __registerEffect = track('effect', effectRegistry, registerEffect);
+	const __registerWebhookOut = track('webhookOut', webhookOutRegistry, registerWebhookOut);
 	const __registerAggregate = track('aggregate', aggregateRegistry, registerAggregate);
 
 	// Only an explicit test operation resumes the environment. The internal
@@ -788,6 +791,10 @@ export function createTestEnv(options) {
 			if (!ws || ws._connected === false) return 0;
 			const raw = ws._rawListeners;
 			if (raw && raw.size > 0) for (const listener of [...raw]) listener({ topic, event, data });
+			if (topic === '__upload' && ws._uploadHandlers) {
+				const uploadHandler = ws._uploadHandlers.get(event);
+				if (uploadHandler) uploadHandler(data);
+			}
 			if (ws._onSend) ws._onSend(topic, event, data);
 			return 1;
 		},
@@ -906,6 +913,20 @@ export function createTestEnv(options) {
 						__register(path + '/__action/' + k, v, moduleName);
 					}
 				}
+			} else if (fn?.__isSmooth) {
+				const path = moduleName + '/' + name;
+				if (fn.__smoothCommand) __register(path + '/__smooth/command', fn.__smoothCommand, moduleName);
+				if (fn.__smoothSync) __register(path + '/__smooth/sync', fn.__smoothSync, moduleName);
+				if (fn.__smoothCenter) __register(path + '/__smooth/center', fn.__smoothCenter, moduleName);
+				if (fn.__smoothAction) __register(path + '/__smooth/action', fn.__smoothAction, moduleName);
+				if (fn.__smoothShoot) __register(path + '/__smooth/shoot', fn.__smoothShoot, moduleName);
+			} else if (fn?.__isDoc) {
+				const path = moduleName + '/' + name;
+				if (fn.__docSync) __register(path + '/__doc/sync', fn.__docSync, moduleName);
+				if (fn.__docUpdate) __register(path + '/__doc/update', fn.__docUpdate, moduleName);
+				if (fn.__docClose) __register(path + '/__doc/close', fn.__docClose, moduleName);
+			} else if (fn?.__isWebhookOut) {
+				__registerWebhookOut(moduleName + '/' + name, fn);
 			} else if (fn?.__isDerived) {
 				__register(moduleName + '/' + name, fn);
 				__registerDerived(moduleName + '/' + name, fn);
@@ -950,9 +971,12 @@ export function createTestEnv(options) {
 
 		let connected = true;
 		let idCounter = 0;
+		let uploadStreamCounter = 1;
 
 		/** @type {Map<string, (topic: string, event: string, data: any) => void>} Keyed by request ID */
 		const _sendHandlers = new Map();
+		/** @type {Map<string, (data: any) => void>} Keyed by 8-char hex upload streamId */
+		const _uploadHandlers = new Map();
 
 		const activateListeners = (topic) => {
 			const listeners = ws._topicListeners.get(topic);
@@ -996,8 +1020,10 @@ export function createTestEnv(options) {
 			/** @type {Set<(message: { topic: string, event: string, data: any }) => void>} onMessage listeners */
 			_rawListeners: new Set(),
 			_connected: true,
+			_counted: true,
 			_onSend: null,
-			_sendHandlers
+			_sendHandlers,
+			_uploadHandlers
 		};
 		const initConnectionSlots = () => {
 			const subs = new Set();
@@ -1025,6 +1051,7 @@ export function createTestEnv(options) {
 		function call(path, ...args) {
 			if (!connected) return Promise.reject(new Error('Disconnected'));
 			resume();
+			if (!allConnections.includes(ws)) allConnections.push(ws);
 
 			return new Promise((resolve, reject) => {
 				const id = 'test-' + (idCounter++).toString(36);
@@ -1067,6 +1094,7 @@ export function createTestEnv(options) {
 		function subscribe(path, ...args) {
 			if (!connected) throw new Error('Disconnected');
 			resume();
+			if (!allConnections.includes(ws)) allConnections.push(ws);
 
 			/** @type {{ values: any[], events: any[], topic: string | null, error: any, hasMore: boolean, cursor: any }} */
 			const state = { values: [], events: [], topic: null, error: null, hasMore: false, cursor: null };
@@ -1204,6 +1232,7 @@ export function createTestEnv(options) {
 		function binary(path, buffer, ...args) {
 			if (!connected) return Promise.reject(new Error('Disconnected'));
 			resume();
+			if (!allConnections.includes(ws)) allConnections.push(ws);
 
 			return new Promise((resolve, reject) => {
 				const id = 'test-' + (idCounter++).toString(36);
@@ -1250,6 +1279,247 @@ export function createTestEnv(options) {
 			});
 		}
 
+		/**
+		 * Call a `live.upload()` endpoint using the real credit-mode upload wire
+		 * protocol (`0x01` chunk frames + `{ flow: 1, creditEnd }` backpressure).
+		 * @param {string} path - Upload endpoint path (e.g. 'files/avatar')
+		 * @param {Uint8Array | ArrayBuffer | ArrayBufferView | Blob | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | string} source
+		 * @param {...any} args
+		 * @returns {Promise<any>}
+		 */
+		function upload(path, source, ...args) {
+			if (!connected) return Promise.reject(new Error('Disconnected'));
+			resume();
+			if (!allConnections.includes(ws)) allConnections.push(ws);
+
+			let headerBytes;
+			try {
+				headerBytes = textEncoder.encode(JSON.stringify({ path, args }));
+			} catch (err) {
+				return Promise.reject(err);
+			}
+			if (headerBytes.byteLength > 0xFFFF) {
+				return Promise.reject(new LiveError('PAYLOAD_TOO_LARGE', 'Upload header exceeds 65535 bytes'));
+			}
+
+			const maxPayload = platform.maxPayloadLength > 0 ? platform.maxPayloadLength : 64 * 1024;
+			if (platform.maxPayloadLength > 0 && 12 + headerBytes.byteLength > maxPayload) {
+				return Promise.reject(new LiveError('PAYLOAD_TOO_LARGE', 'Upload header exceeds platform.maxPayloadLength'));
+			}
+			const firstChunkMax = platform.maxPayloadLength > 0
+				? Math.min(64 * 1024, maxPayload - 12 - headerBytes.byteLength)
+				: 64 * 1024;
+			const nextChunkMax = platform.maxPayloadLength > 0
+				? Math.min(64 * 1024, maxPayload - 10)
+				: 64 * 1024;
+			if (nextChunkMax < 1) {
+				return Promise.reject(new LiveError('PAYLOAD_TOO_LARGE', 'platform.maxPayloadLength is too small for upload frames'));
+			}
+
+			const toBytes = (chunk) => {
+				if (chunk instanceof Uint8Array) return chunk;
+				if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+				if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+				if (typeof chunk === 'string') return textEncoder.encode(chunk);
+				throw new TypeError('[svelte-realtime] client.upload() stream chunks must be Uint8Array, ArrayBuffer, ArrayBufferView, or string');
+			};
+
+			const streamId = (uploadStreamCounter++) >>> 0;
+			const streamIdHex = streamId.toString(16).padStart(8, '0');
+
+			return new Promise((resolve, reject) => {
+				let settled = false;
+				let started = false;
+				let creditEnd = 1;
+				/** @type {(() => void) | null} */
+				let wakeCredit = null;
+				/** @type {ReadableStreamDefaultReader<Uint8Array> | null} */
+				let activeReader = null;
+				/** @type {AsyncIterator<any> | null} */
+				let activeIterator = null;
+
+				const releaseSource = () => {
+					if (activeReader) {
+						const reader = activeReader;
+						activeReader = null;
+						reader.cancel().catch(() => {}).finally(() => {
+							try { reader.releaseLock(); } catch {}
+						});
+					}
+					if (activeIterator) {
+						const iter = activeIterator;
+						activeIterator = null;
+						if (typeof iter.return === 'function') {
+							Promise.resolve().then(() => iter.return()).catch(() => {});
+						}
+					}
+				};
+
+				const settle = (ok, value) => {
+					if (settled) return;
+					settled = true;
+					_uploadHandlers.delete(streamIdHex);
+					if (wakeCredit) { const fn = wakeCredit; wakeCredit = null; fn(); }
+					releaseSource();
+					if (ok) resolve(value);
+					else reject(value);
+				};
+
+				const sendCancel = () => {
+					if (!started || !connected) return;
+					const ctrl = new Uint8Array(6);
+					const view = new DataView(ctrl.buffer);
+					ctrl[0] = 0x02;
+					ctrl[1] = 0x10;
+					view.setUint32(2, streamId);
+					handleRpc(ws, ctrl.buffer, platform);
+				};
+
+				_uploadHandlers.set(streamIdHex, (data) => {
+					if (!data || typeof data !== 'object') return;
+					if (data.flow === 1 && typeof data.creditEnd === 'number') {
+						if (data.creditEnd > creditEnd) creditEnd = data.creditEnd;
+						if (wakeCredit) { const fn = wakeCredit; wakeCredit = null; fn(); }
+						return;
+					}
+					if (data.ok) {
+						settle(true, data.data);
+					} else {
+						const err = new LiveError(data.code || 'UNKNOWN', data.error || 'Unknown error', data);
+						if (data.issues !== undefined) /** @type {any} */ (err).issues = data.issues;
+						if (data.retryAfter !== undefined) /** @type {any} */ (err).retryAfter = data.retryAfter;
+						settle(false, err);
+					}
+				});
+
+				const sendChunk = (seq, payload, isLast) => {
+					const hasArgs = seq === 0;
+					const headerLen = hasArgs ? 2 + headerBytes.byteLength : 0;
+					const frame = new Uint8Array(10 + headerLen + payload.byteLength);
+					const view = new DataView(frame.buffer);
+					frame[0] = 0x01;
+					frame[1] = (hasArgs ? 0x01 : 0) | (isLast ? 0x02 : 0);
+					view.setUint32(2, streamId);
+					view.setUint32(6, seq);
+					let offset = 10;
+					if (hasArgs) {
+						view.setUint16(10, headerBytes.byteLength);
+						frame.set(headerBytes, 12);
+						offset = 12 + headerBytes.byteLength;
+						started = true;
+					}
+					if (payload.byteLength > 0) frame.set(payload, offset);
+					handleRpc(ws, frame.buffer, platform);
+				};
+
+				const waitForCredit = async (seq) => {
+					while (!settled && seq >= creditEnd) {
+						await new Promise((r) => { wakeCredit = r; });
+					}
+				};
+
+				/** @returns {AsyncGenerator<Uint8Array>} */
+				async function* iterateSource() {
+					if (typeof source === 'string' || source instanceof Uint8Array || ArrayBuffer.isView(source) || source instanceof ArrayBuffer) {
+						yield toBytes(source);
+						return;
+					}
+					if (typeof Blob !== 'undefined' && source instanceof Blob) {
+						yield new Uint8Array(await source.arrayBuffer());
+						return;
+					}
+					if (source && typeof /** @type {any} */ (source).getReader === 'function') {
+						const reader = /** @type {ReadableStream<Uint8Array>} */ (source).getReader();
+						activeReader = reader;
+						try {
+							for (;;) {
+								const { value, done } = await reader.read();
+								if (done || settled) break;
+								if (value != null) yield toBytes(value);
+							}
+						} finally {
+							if (activeReader === reader) activeReader = null;
+							try { reader.releaseLock(); } catch {}
+						}
+						return;
+					}
+					if (source && typeof /** @type {any} */ (source)[Symbol.asyncIterator] === 'function') {
+						const iter = /** @type {AsyncIterable<any>} */ (source)[Symbol.asyncIterator]();
+						activeIterator = iter;
+						try {
+							for (;;) {
+								const step = await iter.next();
+								if (step.done || settled) break;
+								if (step.value != null) yield toBytes(step.value);
+							}
+						} finally {
+							if (activeIterator === iter) activeIterator = null;
+						}
+						return;
+					}
+					throw new TypeError('[svelte-realtime] client.upload() expects a Uint8Array, ArrayBuffer, ArrayBufferView, Blob, ReadableStream, AsyncIterable, or string');
+				}
+
+				(async () => {
+					let seq = 0;
+					const isBuffered = typeof source === 'string' || source instanceof Uint8Array || ArrayBuffer.isView(source) || source instanceof ArrayBuffer || (typeof Blob !== 'undefined' && source instanceof Blob);
+					const chunkCapFor = (chunkSeq) => chunkSeq === 0 ? firstChunkMax : nextChunkMax;
+					if (isBuffered) {
+						/** @type {Uint8Array} */
+						let full = new Uint8Array(0);
+						for await (const piece of iterateSource()) {
+							if (settled) return;
+							full = piece;
+						}
+						if (settled) return;
+						if (full.byteLength === 0) {
+							await waitForCredit(0);
+							if (settled) return;
+							sendChunk(0, full, true);
+							return;
+						}
+						let pos = 0;
+						while (pos < full.byteLength) {
+							const cap = chunkCapFor(seq);
+							const end = cap === 0 ? pos : Math.min(full.byteLength, pos + cap);
+							const isLast = end >= full.byteLength;
+							await waitForCredit(seq);
+							if (settled) return;
+							sendChunk(seq++, full.subarray(pos, end), isLast);
+							pos = end;
+						}
+					} else {
+						if (firstChunkMax === 0) {
+							await waitForCredit(0);
+							if (settled) return;
+							sendChunk(seq++, new Uint8Array(0), false);
+						}
+						for await (const piece of iterateSource()) {
+							if (settled) return;
+							if (piece.byteLength === 0) continue;
+							let pos = 0;
+							while (pos < piece.byteLength) {
+								const cap = chunkCapFor(seq);
+								const end = Math.min(piece.byteLength, pos + cap);
+								await waitForCredit(seq);
+								if (settled) return;
+								sendChunk(seq++, piece.subarray(pos, end), false);
+								pos = end;
+							}
+						}
+						if (settled) return;
+						await waitForCredit(seq);
+						if (settled) return;
+						sendChunk(seq, new Uint8Array(0), true);
+					}
+				})().catch((err) => {
+					const shouldCancel = !settled;
+					settle(false, err);
+					if (shouldCancel) sendCancel();
+				});
+			});
+		}
+
 		function disconnect() {
 			connected = false;
 			ws._connected = false;
@@ -1260,7 +1530,10 @@ export function createTestEnv(options) {
 				carrier[WS_PENDING_SUBSCRIBES] = undefined;
 				carrier[WS_PENDING_SUBSCRIBES_TOTAL] = 0;
 			}
-			platform.connections--;
+			if (ws._counted) {
+				ws._counted = false;
+				platform.connections = Math.max(0, platform.connections - 1);
+			}
 			for (const [id, entry] of pendingCalls) {
 				entry.reject(new LiveError('DISCONNECTED', 'WebSocket connection lost'));
 			}
@@ -1271,6 +1544,10 @@ export function createTestEnv(options) {
 				handler('__rpc', streamId, { ok: false, code: 'DISCONNECTED', error: 'WebSocket connection lost' });
 			}
 			_sendHandlers.clear();
+			for (const [, handler] of [..._uploadHandlers]) {
+				handler({ ok: false, code: 'DISCONNECTED', error: 'WebSocket connection lost' });
+			}
+			_uploadHandlers.clear();
 			ws._onSend = null;
 			ws._rawListeners.clear();
 			close(ws, { platform, code: 1000, subscriptions: new Set(subs instanceof Set ? subs : subscribedTopics) });
@@ -1289,7 +1566,11 @@ export function createTestEnv(options) {
 			connected = true;
 			ws._connected = true;
 			initConnectionSlots();
-			platform.connections++;
+			if (!allConnections.includes(ws)) allConnections.push(ws);
+			if (!ws._counted) {
+				ws._counted = true;
+				platform.connections++;
+			}
 			// A reconnect is a new socket: fresh admission state.
 			_openRpcConnection(userData, ws, true);
 		}
@@ -1302,6 +1583,7 @@ export function createTestEnv(options) {
 		function sendRaw(data) {
 			if (!connected) throw new Error('Disconnected');
 			resume();
+			if (!allConnections.includes(ws)) allConnections.push(ws);
 			handleRpc(ws, data, platform);
 		}
 
@@ -1315,7 +1597,7 @@ export function createTestEnv(options) {
 			return () => { ws._rawListeners.delete(listener); };
 		}
 
-		return { call, subscribe, binary, sendRaw, onMessage, disconnect, reconnect, userData };
+		return { call, subscribe, binary, upload, sendRaw, onMessage, disconnect, reconnect, userData };
 	}
 
 	/**
@@ -1340,6 +1622,27 @@ export function createTestEnv(options) {
 			suspended = registrations.size > 0;
 		}
 		for (const conn of allConnections) {
+			if (conn._connected) {
+				const subs = new Set(conn._topics);
+				_hookPlatform.run(platform, () => {
+					_cleanupTestConnection(conn, { platform, subscriptions: subs });
+				});
+			}
+			if (conn._uploadHandlers?.size) {
+				for (const [, handler] of [...conn._uploadHandlers]) {
+					handler({ ok: false, code: 'DISCONNECTED', error: 'Test environment cleaned up' });
+				}
+				conn._uploadHandlers.clear();
+			}
+			conn._topics?.clear();
+			const carrier = wsSlots.get(conn);
+			if (carrier) {
+				const subs = carrier[WS_SUBSCRIPTIONS];
+				if (subs instanceof Set) subs.clear();
+				carrier[WS_PENDING_SUBSCRIBES] = undefined;
+				carrier[WS_PENDING_SUBSCRIBES_TOTAL] = 0;
+			}
+			conn._counted = false;
 			conn._rawListeners?.clear();
 			conn._topicListeners?.clear();
 		}
@@ -1400,7 +1703,8 @@ export function createTestEnv(options) {
  * @typedef {object} TestClient
  * @property {(path: string, ...args: any[]) => Promise<any>} call
  * @property {(path: string, ...args: any[]) => TestStream} subscribe
- * @property {(path: string, buffer: ArrayBuffer, ...args: any[]) => Promise<any>} binary
+ * @property {(path: string, buffer: ArrayBuffer | ArrayBufferView, ...args: any[]) => Promise<any>} binary
+ * @property {(path: string, source: Uint8Array | ArrayBuffer | ArrayBufferView | Blob | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | string, ...args: any[]) => Promise<any>} upload
  * @property {(data: ArrayBuffer) => void} sendRaw
  * @property {(listener: (message: { topic: string, event: string, data: any }) => void) => () => void} onMessage
  * @property {() => void} disconnect

@@ -1304,3 +1304,24 @@ export function _drainUploadsOnClose(ws) {
 	}
 	_wsUploads.delete(ws);
 }
+
+/**
+ * Drain in-flight uploads owned by `ws` and immediately release their admission
+ * slots so test-environment cleanup does not leak process/user/tenant quotas
+ * into later tests. Production `close()` keeps `_drainUploadsOnClose()` semantics
+ * where slots release when the aborted handler unwinds.
+ *
+ * @internal
+ * @param {any} ws
+ */
+export function _drainUploadsForTest(ws) {
+	const perWs = _wsUploads.get(ws);
+	const uploads = perWs ? [...perWs.values()] : [];
+	_drainUploadsOnClose(ws);
+	for (const upload of uploads) {
+		_releasePendingUploadStart(ws, upload);
+		_releasePendingUploadBytes(upload);
+		_releaseUploadSlot(upload);
+	}
+	_sessionSlots.delete(ws);
+}

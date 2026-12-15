@@ -3,11 +3,27 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as Y from 'yjs';
-import { createTestServer } from 'svelte-adapter-uws/testing';
 import { live, realtime, __register, _resetLifecycle } from '../server.js';
 import { registry } from './state.js';
 import { monotonicNow, setTimer } from '../shared/runtime.js';
 import { _crdtCurrentConfigs, _crdtDecls } from './crdt.js';
+import { adapterPackage } from './platform-contract.js';
+
+async function loadCreateTestServer(override) {
+	if (override !== undefined) {
+		if (typeof override !== 'function') throw new TypeError('runCrdtConvergence: createTestServer must be a function');
+		return override;
+	}
+	// Preserve the static specifier for the default adapter so Vitest module mocks
+	// on `svelte-adapter-uws/testing` intercept it; other adapters resolve dynamically.
+	const mod = adapterPackage === 'svelte-adapter-uws'
+		? await import('svelte-adapter-uws/testing')
+		: await import(/* @vite-ignore */ adapterPackage + '/testing');
+	if (typeof mod.createTestServer !== 'function') {
+		throw new Error('Adapter ' + adapterPackage + '/testing does not export createTestServer');
+	}
+	return mod.createTestServer;
+}
 
 let running = false;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -58,7 +74,7 @@ function provenance() {
 	return {
 		node: process.versions.node,
 		realtime: { name: pkg.name, version: pkg.version },
-		adapter: packageInfo('svelte-adapter-uws/plugins/crdt/replica'),
+		adapter: packageInfo(adapterPackage + '/plugins/crdt/replica'),
 		yjs: packageInfo('yjs'),
 		sources: Object.fromEntries(['sim-crdt.js', 'crdt.js', 'dispatch.js'].map(name => [name, sha256(readFileSync(new URL(name, import.meta.url)))]))
 	};
@@ -99,6 +115,7 @@ export async function runCrdtConvergence(config = {}) {
 		registeredConfig = _crdtCurrentConfigs.get(key);
 		for (const [index, handler] of [declaration.__docSync, declaration.__docUpdate, declaration.__docClose].entries()) __register(paths[index], live.public(handler));
 		_resetLifecycle();
+		const createTestServer = await loadCreateTestServer(config.createTestServer);
 		server = await createTestServer({
 			wsPath: '/crdt-oracle/' + randomBytes(24).toString('hex'), // determinism-allow: unpredictable network admission path, excluded from the seeded result
 			handler: realtime({ upgrade: ({ remoteAddress }) => isLoopback(remoteAddress) ? {} : false })

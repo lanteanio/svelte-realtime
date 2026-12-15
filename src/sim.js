@@ -175,7 +175,12 @@ async function defaultScenario(api, opts) {
  * }} [config]
  * @returns {Promise<any>} a LiveSimResult
  */
+let _liveSimRunning = false;
+
 export async function runLiveSim(config = {}) {
+	if (_liveSimRunning) {
+		throw new Error('runLiveSim runs must be awaited one at a time');
+	}
 	const seed = config.seed ?? DEFAULT_LIVE_SEED;
 	const clients = config.clients ?? 3;
 	const events = config.events ?? 5;
@@ -185,10 +190,12 @@ export async function runLiveSim(config = {}) {
 	const scenario = config.scenario || defaultScenario;
 
 	const rng = seededRng(seed);
-	installSeam(rng);
-
-	const env = createTestEnv(chaos ? { chaos: { dropRate: chaos.dropRate, seed } } : undefined);
+	_liveSimRunning = true;
+	let env = null;
 	try {
+		try {
+			installSeam(rng);
+			env = createTestEnv(chaos ? { chaos: { dropRate: chaos.dropRate, seed } } : undefined);
 		env.register('sim', moduleFactory());
 
 		/** @type {Array<{ category: string, context: any }>} */
@@ -332,9 +339,15 @@ export async function runLiveSim(config = {}) {
 			_scenario: config.scenario,
 			_seedConfig: config
 		};
+		} finally {
+			env?.cleanup();
+		}
 	} finally {
-		env.cleanup();
-		resetRuntimeEnv();
+		try {
+			resetRuntimeEnv();
+		} finally {
+			_liveSimRunning = false;
+		}
 	}
 }
 

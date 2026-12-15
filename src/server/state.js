@@ -244,6 +244,9 @@ export const derivedRegistry = new Map();
 /** @type {Map<string, { id: string, sources: string[], fn: Function, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
 export const effectRegistry = new Map();
 
+/** @type {Map<string, { id: string, sources: string[], config: any, _declaration?: any }>} path -> outbound webhook entry */
+export const webhookOutRegistry = new Map();
+
 /** @type {Map<string, { source: string, reducers: any, topic: string, state: any, snapshot: Function | null, debounce: number, timer: ReturnType<typeof setTimeout> | null }>} */
 export const aggregateRegistry = new Map();
 

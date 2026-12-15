@@ -57,6 +57,7 @@ import {
 	cronRegistry,
 	derivedRegistry,
 	effectRegistry,
+	webhookOutRegistry,
 	aggregateRegistry,
 	_lazyQueue,
 	_presenceRef,
@@ -145,7 +146,7 @@ _installLifecycle(_stopBackgroundWork, platform => {
 }, _invalidateRpcLanes, _shutdownRoomInstances);
 export { _smoothLoadError, _setSmoothRuntime, _resetSmooth, _setSmoothSpecifierForTest };
 import { _armSilentTopicWatch, _disarmSilentTopicWatch, _resetSilentTopicWarning, _activatePublishRateWarning, _resetPublishRateWarning, installDevWarnings } from './server/dev-warnings.js';
-import { _drainUploadsOnClose, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
+import { _drainUploadsOnClose, _drainUploadsForTest, _resetUploadAutoDiscovery, installUpload } from './server/upload.js';
 import { _breakerRegister, installBreaker } from './server/breaker.js';
 import { _checkSharedDeadLetters, _webhookRegister, _webhooksOutboundRegister, configureWebhooks, getDeadLetter, replayDeadLetter } from './server/webhooks.js';
 import { createDeadLetterStore } from './server/dead-letter.js';
@@ -3580,23 +3581,10 @@ export function __registerWebhookOut(path, fn) {
 	const config = /** @type {any} */ (fn).__webhookOutConfig;
 	if (!sources || !config) return;
 	_checkSharedDeadLetters(sources);
-	const prev = webhookOutRegistry.get(path);
-	if (prev) {
-		if (_webhookOutById.get(path) === prev) _webhookOutById.delete(path);
-		for (const src of prev.sources) {
-			const set = _webhookOutBySource.get(src);
-			if (set) {
-				set.delete(prev);
-				if (set.size === 0) {
-					_webhookOutBySource.delete(src);
-					_pruneWatchedTopic(src);
-				}
-			}
-		}
-	}
+	_removeWebhookOutRegistration(path);
 	// The registration path is the stable webhook id, carried on the entry so a
 	// dead-lettered event can be replayed by looking the webhook back up by id.
-	const entry = { id: path, sources, config };
+	const entry = { id: path, sources, config, _declaration: fn };
 	webhookOutRegistry.set(path, entry);
 	_webhookOutById.set(path, entry);
 	for (const src of sources) {
@@ -3606,6 +3594,27 @@ export function __registerWebhookOut(path, fn) {
 		_watchedTopics.add(src);
 	}
 	_maybeLateActivate();
+}
+
+/**
+ * Remove a registered outbound webhook from all lookup maps and watched topics.
+ * @param {string} path
+ */
+function _removeWebhookOutRegistration(path) {
+	const prev = webhookOutRegistry.get(path);
+	if (!prev) return;
+	webhookOutRegistry.delete(path);
+	if (_webhookOutById.get(path) === prev) _webhookOutById.delete(path);
+	for (const src of prev.sources) {
+		const set = _webhookOutBySource.get(src);
+		if (set) {
+			set.delete(prev);
+			if (set.size === 0) {
+				_webhookOutBySource.delete(src);
+				_pruneWatchedTopic(src);
+			}
+		}
+	}
 }
 
 /**
@@ -3701,9 +3710,6 @@ export function __registerFlag(topic, initialValue, options) {
 	_flagCell(wireTopic, initialValue);
 	_installFlagWatcher(wireTopic);
 }
-
-/** @type {Map<string, { sources: string[], config: any }>} path -> outbound webhook entry */
-const webhookOutRegistry = new Map();
 
 /**
  * Maximum number of hop buckets a single sliding window may allocate.
@@ -5675,6 +5681,7 @@ export function _unregisterForTest(path, kind, previousAggregate) {
 		case 'cron': return _removeCronRegistration(path);
 		case 'derived': return _removeDerivedRegistration(path);
 		case 'effect': return _removeEffectRegistration(path);
+		case 'webhookOut': return _removeWebhookOutRegistration(path);
 		case 'aggregate': {
 			const entry = aggregateRegistry.get(path);
 			const topic = entry?.baseTopic || entry?.topic;
@@ -6214,11 +6221,35 @@ const _firedUnsubscribes = new WeakMap();
  * @param {{ platform: import('svelte-adapter-uws').Platform, subscriptions?: Set<string> | string[], code?: number, leave?: boolean }} ctx
  */
 export function close(ws, ctx) {
+	_closeConnectionState(ws, ctx, false);
+}
+
+/**
+ * Drain server-side connection state (streams, watch timers, room memberships,
+ * uploads, smooth/CRDT refs, push/revocation entries) for test-environment
+ * cleanup without permanently closing the socket's RPC admission handle so
+ * surviving test handles and in-flight calls can still complete.
+ *
+ * @internal
+ * @param {any} ws
+ * @param {{ platform: import('svelte-adapter-uws').Platform, subscriptions?: Set<string> | string[], code?: number, leave?: boolean }} ctx
+ */
+export function _cleanupTestConnection(ws, ctx) {
+	_closeConnectionState(ws, ctx, true);
+}
+
+/**
+ * Shared connection teardown for `close()` and `_cleanupTestConnection()`.
+ * @param {any} ws
+ * @param {{ platform: import('svelte-adapter-uws').Platform, subscriptions?: Set<string> | string[], code?: number, leave?: boolean }} ctx
+ * @param {boolean} forTest
+ */
+function _closeConnectionState(ws, ctx, forTest) {
 	const { platform, subscriptions } = ctx;
 	_closeEnumVisibility(ws);
 	forgetDeliverySubscription(ws);
 	_forgetGuardedTopic(ws);
-	if (state.metricsInstruments) _rpcClosedSockets.add(ws);
+	if (!forTest && state.metricsInstruments) _rpcClosedSockets.add(ws);
 	const topicMap = _wsStreamOwners.get(ws);
 	let user = null;
 	let userAvailable = false;
@@ -6231,20 +6262,24 @@ export function close(ws, ctx) {
 			}
 		}
 	}
-	// Refuse the socket's later calls, fire the signals its running calls read
-	// and drop its queued calls; running calls keep their permits until their
-	// handlers settle.
-	_closeRpcConnection(user, ws);
+	if (!forTest) {
+		// Refuse the socket's later calls, fire the signals its running calls read
+		// and drop its queued calls; running calls keep their permits until their
+		// handlers settle.
+		_closeRpcConnection(user, ws);
+	}
 	_closeRateLimitGuest(ws);
 
 	_closeCursorPublishers(ws, platform, ctx);
-	// Mark the socket closed before any drain below runs: an in-flight smooth
-	// sync/command handler awoken after this call re-checks the mark and bails
-	// instead of re-creating an entity the drains can never clean up again.
-	_smoothClosedWs.add(ws);
-	// Same ghost guard for documents: an in-flight doc sync awoken after this
-	// call must not acquire a replica reference no close can ever release.
-	_crdtClosedWs.add(ws);
+	if (!forTest) {
+		// Mark the socket closed before any drain below runs: an in-flight smooth
+		// sync/command handler awoken after this call re-checks the mark and bails
+		// instead of re-creating an entity the drains can never clean up again.
+		_smoothClosedWs.add(ws);
+		// Same ghost guard for documents: an in-flight doc sync awoken after this
+		// call must not acquire a replica reference no close can ever release.
+		_crdtClosedWs.add(ws);
+	}
 
 	const alreadyFired = _firedUnsubscribes.get(ws);
 
@@ -6335,7 +6370,8 @@ export function close(ws, ctx) {
 	_firedUnsubscribes.delete(ws);
 
 	// Drain in-flight uploads so handlers exit cleanly on disconnect.
-	_drainUploadsOnClose(ws);
+	if (forTest) _drainUploadsForTest(ws);
+	else _drainUploadsOnClose(ws);
 
 	// Drain smoothed entities owned by this socket: departures broadcast to
 	// the remaining subscribers and emptied topics drop their tick records.

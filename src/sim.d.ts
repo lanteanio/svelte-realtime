@@ -12,6 +12,8 @@ export interface CrdtConvergenceOptions {
 	operations?: number;
 	/** The final two modes deliberately break convergence and must return ok:false. */
 	fault?: CrdtConvergenceFault;
+	/** Optional test-server factory override (defaults to the active adapter's `/testing` export). */
+	createTestServer?: (options: any) => Promise<any>;
 }
 
 export interface CrdtConvergenceState {

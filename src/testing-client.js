@@ -76,7 +76,7 @@ export function subscribeAt(stream, options) {
 	const path = /** @type {any} */ (stream).__streamPath;
 	if (typeof path !== 'string' || path.length === 0) {
 		throw new Error(
-			'[svelte-realtime] subscribeAt: argument is not a stream - it carries no `__streamPath`. Pass an export from `$live/...` (e.g. `subscribeAt(counter, { schemaVersion: 1 })`), not a hand-rolled writable. If `counter` is a dynamic factory, call it first: `subscribeAt(messages("room-1"), { schemaVersion: 1 })`.'
+			'[svelte-realtime] subscribeAt: argument is not a stream - it carries no `__streamPath`. Pass a stream or dynamic-stream factory exported from `$live/...` (e.g. `subscribeAt(counter, { schemaVersion: 1 })` or `subscribeAt(messages("room-1"), { schemaVersion: 1 })`), not a hand-rolled writable.'
 		);
 	}
 	if (!options || typeof options !== 'object') {

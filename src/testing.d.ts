@@ -4,8 +4,8 @@
  * without a real WebSocket server.
  */
 
-import { LiveError, type RealtimeHooks, type RegisteredUser } from './server.js';
-import type { Platform, WebSocket } from './adapter-types.js';
+import { LiveError, type LiveContext, type RealtimeHooks, type RegisteredUser } from './server.js';
+import type { WebSocket } from './adapter-types.js';
 
 /**
  * Create a test environment for testing live functions.
@@ -36,6 +36,26 @@ export function createTestEnv(options?: {
 }): TestEnv;
 
 /**
+ * Test context returned by `createTestContext()`. Assignable to `LiveContext`
+ * while also allowing zero-argument calls on no-op test helpers (`throttle()`,
+ * `debounce()`, `publishThrottled()`, `publishDebounced()`, `signal()`,
+ * `shed()`, `skip()`).
+ */
+export interface TestContext<UserData = RegisteredUser> extends Omit<LiveContext<UserData>, 'platform' | 'requestId' | 'batch' | 'throttle' | 'debounce' | 'publishThrottled' | 'publishDebounced' | 'signal' | 'shed' | 'skip'> {
+	platform: any;
+	requestId: string;
+	batch(messages: Iterable<{ topic: string; event: string; data?: any; options?: any }>): void;
+	batch<T>(fn: (ctx: this) => T): T;
+	publishThrottled(topic?: string, event?: string, data?: any, ms?: number): void;
+	publishDebounced(topic?: string, event?: string, data?: any, ms?: number): void;
+	throttle(topic?: string, event?: string, data?: any, ms?: number): void;
+	debounce(topic?: string, event?: string, data?: any, ms?: number): void;
+	signal(userId?: string, event?: string, data?: any): boolean;
+	shed(className?: string): boolean;
+	skip(key?: string, ms?: number): boolean;
+}
+
+/**
  * Build a `ctx`-shaped object for direct unit tests of guards, predicates,
  * or any function that takes `ctx` and synchronously returns a value.
  * Publishing defaults to a no-op. Batches validate lists and run collectors
@@ -54,9 +74,9 @@ export function createTestEnv(options?: {
  * expect(adminOnly(createTestContext())).toBe(false);
  * ```
  */
-export function createTestContext(options?: {
-	user?: RegisteredUser | null;
-	ws?: WebSocket<RegisteredUser> | null;
+export function createTestContext<UserData = RegisteredUser>(options?: {
+	user?: NoInfer<UserData> | null;
+	ws?: WebSocket<NoInfer<UserData>> | null;
 	platform?: any;
 	tenantId?: string | null;
 	connectionId?: string;
@@ -67,33 +87,7 @@ export function createTestContext(options?: {
 	rerun?: 'invalidateOn' | 'staleAfterMs' | 'derived' | null;
 	/** The signal `ctx.abortSignal` returns; pass an `AbortController`'s signal to test cancellation. Defaults to one that never fires. */
 	abortSignal?: AbortSignal;
-}): {
-	user: RegisteredUser | null;
-	ws: WebSocket<RegisteredUser> | null;
-	platform: any;
-	tenantId: string | null;
-	publish: (topic: string, event: string, data: any, opts?: any) => boolean;
-	cursor: any;
-	throttle: () => void;
-	debounce: () => void;
-	signal: () => boolean;
-	batch: {
-		(messages: Iterable<{ topic: string; event: string; data?: any; options?: any }>): void;
-		<T>(fn: (ctx: ReturnType<typeof createTestContext>) => T): T;
-	};
-	publishBatched: (
-		messages: Iterable<Parameters<Platform['publishBatched']>[0][number]>,
-		options?: Parameters<Platform['publishBatched']>[1]
-	) => ReturnType<Platform['publishBatched']>;
-	shared: import('./server.js').SharedScope;
-	shed: () => boolean;
-	connectionId: string | undefined;
-	requestId: string;
-	traceContext: import('./server.js').OperationTraceContext | null;
-	trace: import('./server.js').OperationTrace | null;
-	rerun: 'invalidateOn' | 'staleAfterMs' | 'derived' | null;
-	abortSignal: AbortSignal;
-};
+}): TestContext<UserData>;
 
 /**
  * Assert that a promise rejects with a `LiveError` of the expected code.
@@ -248,6 +242,18 @@ export interface TestClient {
 	 * @param args - Additional JSON arguments
 	 */
 	binary(path: string, buffer: ArrayBuffer | ArrayBufferView, ...args: any[]): Promise<any>;
+
+	/**
+	 * Stream an upload to a live.upload() endpoint using the credit-mode upload wire protocol.
+	 * @param path - Upload path (e.g. 'files/avatar')
+	 * @param source - Payload bytes, Blob, ReadableStream, AsyncIterable, or string
+	 * @param args - Additional JSON arguments
+	 */
+	upload(
+		path: string,
+		source: Uint8Array | ArrayBuffer | ArrayBufferView | Blob | ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | string,
+		...args: any[]
+	): Promise<any>;
 
 	/**
 	 * Deliver an encoded client frame (JSON text bytes, a binary RPC frame,

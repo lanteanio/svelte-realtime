@@ -163,7 +163,12 @@ function recordingPlatform() {
  *   to prove the harness catches a planted non-determinism).
  * @returns {Promise<any>} a SmoothSimResult
  */
+let _smoothSimRunning = false;
+
 export async function runSmoothSim(config = {}) {
+	if (_smoothSimRunning) {
+		throw new Error('runSmoothSim runs must be awaited one at a time');
+	}
 	const seed = config.seed ?? DEFAULT_SMOOTH_SEED;
 	const entityCount = Math.max(2, config.entities ?? 5);
 	const ticks = Math.max(2, config.ticks ?? 12);
@@ -175,8 +180,6 @@ export async function runSmoothSim(config = {}) {
 	const onHitTap = typeof config.onHitTap === 'function' ? config.onHitTap : null;
 
 	const rng = seededRng(seed);
-	installSeam(rng);
-	_resetSmooth();
 
 	/** @type {Array<{ category: string, context: any }>} */
 	const violations = [];
@@ -191,7 +194,11 @@ export async function runSmoothSim(config = {}) {
 	/** @type {any[]} */
 	const shotResults = [];
 
+	_smoothSimRunning = true;
 	try {
+		try {
+			installSeam(rng);
+			_resetSmooth();
 		const SHOOTER = 'u0';
 		const targets = [];
 		for (let i = 1; i < entityCount; i++) targets.push('u' + i);
@@ -378,9 +385,15 @@ export async function runSmoothSim(config = {}) {
 			finalState,
 			_seedConfig: config
 		};
+		} finally {
+			_resetSmooth();
+		}
 	} finally {
-		_resetSmooth();
-		resetRuntimeEnv();
+		try {
+			resetRuntimeEnv();
+		} finally {
+			_smoothSimRunning = false;
+		}
 	}
 }
 
