@@ -635,3 +635,70 @@ describeUWS('live.smooth cell-topic interest against a real adapter', () => {
 		expect(farPeer.events(undefined, 'npc_burst')).toHaveLength(0);
 	});
 });
+
+describe('cell wire codec numericIds option gating', () => {
+	afterEach(() => {
+		_resetSmooth();
+		_setSmoothRuntime(null);
+	});
+
+	it('passes numericIds: true only to createCellWireCodec when createEntityIdRegistry is present', async () => {
+		const seenSmoothOpts = [];
+		const seenCellOpts = [];
+		const makeRuntime = (withRegistry) => ({
+			createSmoothAuthority,
+			createSmoothWireCodec: (opts) => { seenSmoothOpts.push(opts); return { encode: () => null }; },
+			createCellWireCodec: (opts) => { seenCellOpts.push(opts); return { encode: () => null }; },
+			...(withRegistry ? { createEntityIdRegistry: () => ({ getOrAssign: () => 1, assign: () => 1, get: () => 1, release: () => {}, entries: () => [] }) } : {}),
+			SMOOTH_TOPIC_PREFIX: '__smooth:',
+			CELL_TOPIC_PREFIX: '__smoothcell:'
+		});
+
+		const platform = {
+			publish: () => true,
+			publishBinary: () => true,
+			subscribe: () => {},
+			unsubscribe: () => {}
+		};
+		const ws = { send: () => {}, getUserData: () => ({ user: { id: 'u1' } }) };
+		const ctx = { user: { id: 'u1' }, ws, platform };
+
+		// With createEntityIdRegistry and no encodeBinary -> { numericIds: true } on cell codec only.
+		_setSmoothRuntime(makeRuntime(true));
+		const room1 = live.smooth({
+			topic: (_c, id) => 'numid-a:' + id,
+			apply: (s) => s,
+			initial: () => ({ x: 0, y: 0 }),
+			interest: { cells: true, radius: 500, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		await room1.__smoothSync(ctx, '1');
+		expect(seenSmoothOpts.at(-1)).toBeUndefined();
+		expect(seenCellOpts.at(-1)).toEqual({ numericIds: true });
+
+		// With createEntityIdRegistry and encodeBinary -> preserves encodeBinary + adds numericIds: true on cell codec only.
+		const room2 = live.smooth({
+			topic: (_c, id) => 'numid-b:' + id,
+			apply: (s) => s,
+			initial: () => ({ x: 0, y: 0 }),
+			encodeBinary: () => new Uint8Array([1]),
+			interest: { cells: true, radius: 500, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		await room2.__smoothSync(ctx, '1');
+		expect(seenSmoothOpts.at(-1)).toMatchObject({ encodeBinary: expect.any(Function) });
+		expect(seenSmoothOpts.at(-1).numericIds).toBeUndefined();
+		expect(seenCellOpts.at(-1)).toMatchObject({ encodeBinary: expect.any(Function), numericIds: true });
+
+		// Without createEntityIdRegistry -> omits numericIds on both codecs.
+		_resetSmooth();
+		_setSmoothRuntime(makeRuntime(false));
+		const room3 = live.smooth({
+			topic: (_c, id) => 'numid-c:' + id,
+			apply: (s) => s,
+			initial: () => ({ x: 0, y: 0 }),
+			interest: { cells: true, radius: 500, position: (s) => ({ x: s.x, y: s.y }) }
+		});
+		await room3.__smoothSync(ctx, '1');
+		expect(seenSmoothOpts.at(-1)).toBeUndefined();
+		expect(seenCellOpts.at(-1)).toBeUndefined();
+	});
+});

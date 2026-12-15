@@ -797,6 +797,10 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 				}
 			}
 		};
+		const useNumericCellIds = typeof rt.createEntityIdRegistry === 'function';
+		const cellCodecOptions = useNumericCellIds
+			? (codecOptions ? { ...codecOptions, numericIds: true } : { numericIds: true })
+			: codecOptions;
 		const broadcastEvery = cfg.broadcastHz
 			? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(1000 / cfg.tickMs / cfg.broadcastHz)))
 			: 1;
@@ -940,7 +944,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 					size: cfg.interest.cell || 256,
 					radius: cfg.interest.radius,
 					position: cfg.interest.position,
-					codec: typeof rt.createCellWireCodec === 'function' ? rt.createCellWireCodec(codecOptions) : null,
+					codec: typeof rt.createCellWireCodec === 'function' ? rt.createCellWireCodec(cellCodecOptions) : null,
 					// The provider owns the maximum number of entries in one cell frame.
 					groupLimit: Math.min(rt.CELL_BATCH_MAX || 0, 256),
 					groups: rt.CELL_BATCH_MAX ? new Map() : null,
