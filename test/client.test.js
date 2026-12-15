@@ -4620,6 +4620,50 @@ describe('__stream() reconnect cursor time-check', () => {
 		unsub();
 	});
 
+	it('updates the replay cursor through a live-frame epoch transition before resuming', async () => {
+		configure({ resumeMaxCursorAgeMs: 60000 });
+
+		const store = __stream('shared/epoch-shift', { merge: 'crud', key: 'id' });
+		const values = [];
+		const unsub = store.subscribe((v) => values.push(v));
+
+		await flush();
+		const initial = sendQueuedFn.mock.calls[0][0];
+		simulateRpcResponse(initial.id, {
+			ok: true, data: [{ id: 'init' }], topic: '@s/gallery', merge: 'crud', key: 'id', seq: 0, epoch: 81
+		});
+
+		// A live frame arrives under a newer replay generation (epoch 82).
+		simulateTopicMessage('@s/gallery', { event: 'created', data: { id: 'p1' }, seq: 1, epoch: 82 });
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		const resync = sendQueuedFn.mock.calls.at(-1)[0];
+		expect(resync.id).not.toBe(initial.id);
+		expect(resync).toMatchObject({ seq: 0, epoch: 81 });
+		simulateRpcResponse(resync.id, {
+			ok: true, data: [{ id: 'init' }, { id: 'p1' }], topic: '@s/gallery', merge: 'crud', key: 'id', seq: 1, epoch: 82, replay: false
+		});
+		expect(values.at(-1)).toEqual([{ id: 'init' }, { id: 'p1' }]);
+
+		// Reconnecting sends the paired newer cursor (seq: 1, epoch: 82), never the stale subscribe epoch.
+		simulateStatus('disconnected');
+		simulateStatus('open');
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		const resume = sendQueuedFn.mock.calls.at(-1)[0];
+		expect(resume).toMatchObject({ seq: 1, epoch: 82 });
+		simulateRpcResponse(resume.id, {
+			ok: true,
+			topic: '@s/gallery',
+			merge: 'crud',
+			key: 'id',
+			seq: 2,
+			epoch: 82,
+			replay: true,
+			data: [{ event: 'created', data: { id: 'p2' }, seq: 2, epoch: 82 }]
+		});
+		expect(values.at(-1)).toEqual([{ id: 'init' }, { id: 'p1' }, { id: 'p2' }]);
+		unsub();
+	});
+
 	it('requests a snapshot when a numbered replay cannot cover the full range', async () => {
 		configure({ resumeMaxCursorAgeMs: 60000 });
 

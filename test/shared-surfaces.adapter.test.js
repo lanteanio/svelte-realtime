@@ -373,9 +373,9 @@ describe('real adapter: shared surfaces across replicas alongside tenant-isolate
 
 		const betaReconnected = await connectSocket(r2, users2, { id: '1', tid: 'beta' });
 		const [resumedGallery, resumedSummary, resumedTally] = await Promise.all([
-			betaReconnected.rpc('gal/shared', [], { stream: true, seq: lastGalleryFrame.seq, epoch: bSub.epoch }),
-			betaReconnected.rpc('gal/summary', [], { stream: true, seq: lastSummaryFrame.seq, epoch: bSum.epoch }),
-			betaReconnected.rpc('gal/tally', [], { stream: true, seq: lastTallyFrame.seq, epoch: bTally.epoch })
+			betaReconnected.rpc('gal/shared', [], { stream: true, seq: lastGalleryFrame.seq, epoch: lastGalleryFrame.epoch ?? bSub.epoch }),
+			betaReconnected.rpc('gal/summary', [], { stream: true, seq: lastSummaryFrame.seq, epoch: lastSummaryFrame.epoch ?? bSum.epoch }),
+			betaReconnected.rpc('gal/tally', [], { stream: true, seq: lastTallyFrame.seq, epoch: lastTallyFrame.epoch ?? bTally.epoch })
 		]);
 		expect(resumedGallery).toMatchObject({
 			ok: true,
