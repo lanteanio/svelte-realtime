@@ -173,7 +173,9 @@ Read the [0.6 upgrade guide](docs/0.6-upgrade.md), [earlier migrations](MIGRATIO
 
 ## Related packages
 
-- [svelte-adapter-uws](https://github.com/lanteanio/svelte-adapter-uws) runs the HTTP and WebSocket server.
+- [svelte-adapter-uws](https://github.com/lanteanio/svelte-adapter-uws) runs the uWebSockets.js HTTP and WebSocket server.
+- [svelte-adapter-ws](https://github.com/lanteanio/svelte-adapter-ws) runs the pure-JavaScript Node.js (`ws`) HTTP and WebSocket server.
+- [svelte-adapter-bunserve](https://github.com/lanteanio/svelte-adapter-bunserve) runs the native `Bun.serve()` HTTP and WebSocket server.
 - [svelte-adapter-uws-extensions](https://github.com/lanteanio/svelte-adapter-uws-extensions) adds Redis, PostgreSQL and monitoring integrations.
 
 ## License
