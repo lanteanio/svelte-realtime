@@ -148,6 +148,24 @@ it('installs the selected cuts in linked and packed apps and restores each with 
 				expect(keepSiblingCuts(root, app, flags)).toBe(true);
 			}
 		}
+		// While the cut archive still exists on disk, identical stale bytes in both
+		// root and fixture must be rejected rather than accepted as "no verified cut".
+		for (const [app, flags] of [['packed', ['--install-links']], ['linked', []]]) {
+			const dir = join(root, app);
+			const rootFile = join(root, 'node_modules', adapter, 'index.js');
+			const appFile = join(dir, 'node_modules', adapter, 'index.js');
+			const prevRoot = readFileSync(rootFile);
+			const prevApp = readFileSync(appFile);
+			writeFileSync(rootFile, 'old');
+			writeFileSync(appFile, 'old');
+			expect(() => matrixAdapter(root, dir)).toThrow(/root adapter cut/);
+			expect(() => fixtureBuilds(root, dir)).toThrow(/root adapter cut/);
+			expect(() => keepSiblingCuts(root, app, flags)).toThrow(/root adapter cut/);
+			expect(() => resolveLifecycleCuts(root, dir)).toThrow(/root adapter cut/);
+			expect(() => prepareSmokeFixture(root, app, () => {}, modes)).toThrow(/root adapter cut/);
+			writeFileSync(rootFile, prevRoot);
+			writeFileSync(appFile, prevApp);
+		}
 		// The shared packer may prune the archive while the root still
 		// runs the selected build. A fresh npm ci installed older bytes.
 		unlinkSync(cuts[adapter].tarball);

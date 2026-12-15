@@ -83,9 +83,16 @@ function matchesRoot(root, fixture, name) {
 export function matrixAdapter(root, fixture, name = adapter) {
 	const selected = cutsAt(root)[name];
 	if (!selected) return installedBuild(fixture, name);
-	if (!matchesRoot(root, fixture, name)) {
+	const label = name === adapter ? 'adapter' : name;
+	const hasArchive = Boolean(selected.tarball && existsSync(selected.tarball));
+	if (hasArchive && !matchesCut(root, name, selected)) {
+		throw new Error(root + ' resolves ' + installedBuild(root, name) +
+			' instead of the root ' + label + ' cut ' + selected.commit.slice(0, 12) +
+			'. Run npm run siblings to reinstall the fixtures.');
+	}
+	if ((hasArchive && !matchesCut(fixture, name, selected)) || !matchesRoot(root, fixture, name)) {
 		throw new Error(fixture + ' resolves ' + installedBuild(fixture, name) +
-			' instead of the root ' + (name === adapter ? 'adapter' : name) + ' cut ' + selected.commit.slice(0, 12) +
+			' instead of the root ' + label + ' cut ' + selected.commit.slice(0, 12) +
 			'. Run npm run siblings to reinstall the fixtures.');
 	}
 	return installedBuild(root, name);
@@ -116,7 +123,18 @@ export function keepSiblingCuts(root, relative, flags) {
 	const selected = selectedCuts(root, fixture);
 	if (!selected.length) return false;
 	const cuts = cutsAt(root);
-	const mismatched = selected.filter(({ name }) => !matchesRoot(root, fixture, name));
+	for (const { name, commit, tarball } of selected) {
+		if (tarball && existsSync(tarball) && !matchesCut(root, name, cuts[name])) {
+			const label = name === adapter ? 'adapter' : name;
+			throw new Error(root + ' resolves ' + installedBuild(root, name) +
+				' instead of the root ' + label + ' cut ' + commit.slice(0, 12) +
+				'. Run npm run siblings to reinstall the fixtures.');
+		}
+	}
+	const mismatched = selected.filter(({ name, tarball }) => {
+		const hasArchive = Boolean(tarball && existsSync(tarball));
+		return (hasArchive && !matchesCut(fixture, name, cuts[name])) || !matchesRoot(root, fixture, name);
+	});
 	if (mismatched.length) {
 		for (const { name, tarball } of selected) {
 			if (!tarball || !existsSync(tarball)) {
