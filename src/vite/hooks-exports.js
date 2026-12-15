@@ -42,7 +42,7 @@ function memberName(node) {
 		: undefined;
 }
 
-/** @param {import('@babel/types').ImportSpecifier} specifier */
+/** @param {{ imported: { type: 'Identifier', name: string } | { type: 'StringLiteral', value: string } }} specifier */
 function importedName(specifier) {
 	return specifier.imported.type === 'Identifier' ? specifier.imported.name : specifier.imported.value;
 }
