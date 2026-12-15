@@ -53,6 +53,31 @@ describe('createTestEnv registers the exports the built app serves', () => {
 		env.register('health-shared', { helper: shared, ping: live.public(shared) });
 		expect(await client.call('health-shared/ping')).toBe('internal');
 		await expect(client.call('health-shared/helper')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+		// Even when live.public(raw) is called outside the registered module object,
+		// raw must stay unregistered if exported directly.
+		const standalone = async () => 'private';
+		live.public(standalone);
+		env.register('health-raw', { helper: standalone });
+		await expect(client.call('health-raw/helper')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+	});
+
+	it('preserves application metadata, symbol properties, name and arity on live.public wrappers', async () => {
+		const tag = Symbol('tag');
+		function probe(ctx, id) { return `${probe.title}:${id}:${++probe[tag]}`; }
+		probe.title = 'health';
+		probe[tag] = 0;
+
+		const pub = live.public(probe);
+		expect(pub.title.toUpperCase()).toBe('HEALTH');
+		expect(pub.length).toBe(2);
+		expect(pub.name).toBe('probe');
+
+		env.register('health-meta', { pub });
+		expect(await client.call('health-meta/pub', 'ok')).toBe('health:ok:1');
+		expect(pub[tag]).toBe(1);
+		pub.title = 'ready';
+		expect(await client.call('health-meta/pub', 'ok')).toBe('ready:ok:2');
 	});
 
 	it('registers a cron wrapped in live.deprecate as a cron rather than an RPC', async () => {

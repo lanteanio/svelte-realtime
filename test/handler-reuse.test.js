@@ -126,6 +126,40 @@ it('shares application properties between the handler and its export', async () 
 	} finally { env.cleanup(); }
 });
 
+it('shares writable application symbol properties across live, live.binary and live.upload', async () => {
+	const env = createTestEnv();
+	try {
+		const sym = Symbol('calls');
+		function plain() { return ++plain[sym]; }
+		plain[sym] = 0;
+		const bin = async (_ctx, bytes) => { bin[sym] += bytes.byteLength; return bin[sym]; };
+		bin[sym] = 0;
+		const up = async (ctx) => {
+			for await (const chunk of ctx.stream) up[sym] += chunk.byteLength;
+			return up[sym];
+		};
+		up[sym] = 0;
+
+		const outPlain = live(plain);
+		const outBin = live.binary(bin);
+		const outUp = live.upload(up);
+		env.register('symprops', { outPlain, outBin, outUp });
+
+		const client = env.connect({ id: 'user' });
+		await expect(client.call('symprops/outPlain')).resolves.toBe(1);
+		expect(outPlain[sym]).toBe(1);
+		outPlain[sym] = 5;
+		await expect(client.call('symprops/outPlain')).resolves.toBe(6);
+		expect(plain[sym]).toBe(6);
+
+		await expect(client.binary('symprops/outBin', new Uint8Array(4))).resolves.toBe(4);
+		expect(outBin[sym]).toBe(4);
+
+		await expect(client.upload('symprops/outUp', new Uint8Array(3))).resolves.toBe(3);
+		expect(outUp[sym]).toBe(3);
+	} finally { env.cleanup(); }
+});
+
 it('registers a handler declared in place under its own name', async () => {
 	const env = createTestEnv();
 	try {

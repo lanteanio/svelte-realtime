@@ -97,6 +97,7 @@ import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _hasNestedStream, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
@@ -1757,6 +1758,7 @@ const _UNSHARED_HANDLER_KEYS = new Set([
 	'__isCron', '__cronSchedule', '__cronScope', '__cronTopic', '__cronParsed',
 	'__isEffect', '__effectSources', '__effectScope', '__effectDebounce', '__effectLimits'
 ]);
+const _INTERNAL_HANDLER_SYMBOLS = new Set([ROUTE_WRAPPER, ON_CALL_REFUSED]);
 
 /**
  * Give each declaration a callable of its own. Preserve the handler's
@@ -1765,13 +1767,14 @@ const _UNSHARED_HANDLER_KEYS = new Set([
  * with the handler, so a counter or cache kept on it reads the same on both.
  * @template {Function} T
  * @param {T} fn
+ * @param {boolean} [recordLatest]
  * @returns {T}
  */
-function _handlerExport(fn) {
+function _handlerExport(fn, recordLatest = true) {
 	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] Expected a handler function');
 	const bind = /** @type {any} */ (fn)[ROUTE_WRAPPER];
 	const source = bind ? /** @type {any} */ (fn).__wrappedFn : fn;
-	const inner = bind && source?.[ROUTE_WRAPPER] ? _handlerExport(source) : source;
+	const inner = bind && source?.[ROUTE_WRAPPER] ? _handlerExport(source, recordLatest) : source;
 	/** @type {any} */
 	const handler = bind ? bind(inner) : function (/** @type {any[]} */ ...args) {
 		return Reflect.apply(fn, this, args);
@@ -1779,7 +1782,12 @@ function _handlerExport(fn) {
 	for (const key of Reflect.ownKeys(fn)) {
 		if (_UNSHARED_HANDLER_KEYS.has(key)) continue;
 		const property = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(fn, key));
-		Object.defineProperty(handler, key, property.writable && typeof key === 'string' && !key.startsWith('__')
+		const forwardWritable = property.writable && (
+			typeof key === 'string'
+				? !key.startsWith('__')
+				: !_INTERNAL_HANDLER_SYMBOLS.has(key)
+		);
+		Object.defineProperty(handler, key, forwardWritable
 			? {
 				get: () => /** @type {any} */ (fn)[key],
 				set: value => { /** @type {any} */ (fn)[key] = value; },
@@ -1790,7 +1798,7 @@ function _handlerExport(fn) {
 	}
 	if (handler.__isScoped) _scopedExportOwners.set(handler, _scopedExportOwners.get(fn) || fn);
 	if (bind || !handler.__wrappedFn) handler.__wrappedFn = inner;
-	_latestExport.set(fn, handler);
+	if (recordLatest) _latestExport.set(fn, handler);
 	return handler;
 }
 
@@ -3133,11 +3141,8 @@ live.public = function publicMarker(fn) {
 	if (f.__isLive || f.__isUpload || f.__isStream || f.__isDerived || f.__isEffect || f.__isAggregate || f.__isCron || f.__isPiped || f.__isGated || f.__isScoped) {
 		return fn;
 	}
-	const wrapper = function publicHandler(...args) {
-		return fn.apply(this, args);
-	};
+	const wrapper = _handlerExport(fn, false);
 	/** @type {any} */ (wrapper).__isLive = true;
-	/** @type {any} */ (wrapper).__wrappedFn = fn;
 	return wrapper;
 };
 
