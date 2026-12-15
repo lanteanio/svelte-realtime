@@ -1020,13 +1020,21 @@ void [a, b, c, d, e];
 // @ts-expect-error sixth literal is not a valid overload
 await getCode('sixth');
 
-// Beyond the twelve-overload inference window, earlier overloads still compile via fallback
-// while trailing overloads retain exact return inference (not widened to any).
+// Beyond the twelve-overload inference window, earlier overloads fail closed
+// rather than widening to any, while trailing twelve overloads retain exact types.
+// @ts-expect-error first signature beyond the twelve-overload window fails closed
 await many('k1');
+// @ts-expect-error malformed argument is rejected even when overloads overflow
+await many('bogus');
+// @ts-expect-error numeric argument is rejected even when overloads overflow
+await many(123);
+const second: 2 = await many('k2');
+// @ts-expect-error k2 resolves to exact literal 2, not any
+const wrongSecond: string = await many('k2');
 const last: 13 = await many('k13');
 // @ts-expect-error k13 resolves to exact literal 13, not any
 const wrongLast: 12 = await many('k13');
-void [last, wrongLast];
+void [second, wrongSecond, last, wrongLast];
 
 // Zero-argument overload does not falsely trigger overflow fallback.
 const z1: 1 = await zeroCtx();
@@ -1037,4 +1045,229 @@ await zeroCtx('invalid');
 `);
 	realtime.generateTypes({ root });
 	expect(diagnostics(root)).toEqual([]);
+});
+
+it('preserves JSDoc overloads, enforces validator schema constraints and wire inputs (defaults/null), and emits multiplayer rooms + RPC helpers', () => {
+	const root = fixture();
+	source(root, 'jsdoc-overloads.js', `
+import { live } from 'svelte-realtime/server';
+
+/**
+ * @overload
+ * @param {import('svelte-realtime/server').LiveContext} ctx
+ * @param {'name'} key
+ * @returns {Promise<string>}
+ */
+/**
+ * @overload
+ * @param {import('svelte-realtime/server').LiveContext} ctx
+ * @param {'age'} key
+ * @returns {Promise<number>}
+ */
+/**
+ * @param {import('svelte-realtime/server').LiveContext} _ctx
+ * @param {'name' | 'age'} key
+ * @returns {Promise<string | number>}
+ */
+async function readImpl(_ctx, key) {
+	return key === 'name' ? 'Ada' : 36;
+}
+
+export const read = live(readImpl);
+`);
+	source(root, 'validated-and-helpers.ts', `
+import { live, type LiveContext, type StreamOptions, type UploadContext } from 'svelte-realtime/server';
+
+type StdSchema<In, Out = In> = {
+	readonly '~standard': {
+		readonly version: 1;
+		readonly vendor: 'test';
+		readonly validate: (value: unknown) => { readonly value: Out };
+		readonly types?: { readonly input: In; readonly output: Out };
+	};
+};
+
+const defaultNumSchema = {
+	'~standard': {
+		version: 1 as const,
+		vendor: 'test' as const,
+		validate: (v: unknown) => ({ value: v === undefined ? 42 : Number(v) })
+	}
+} as StdSchema<number | undefined, number>;
+
+const nullOnlySchema = {
+	'~standard': {
+		version: 1 as const,
+		vendor: 'test' as const,
+		validate: (_v: unknown) => ({ value: null })
+	}
+} as StdSchema<null, null>;
+
+const optionalNullSchema = {
+	'~standard': {
+		version: 1 as const,
+		vendor: 'test' as const,
+		validate: (_v: unknown) => ({ value: null })
+	}
+} as StdSchema<null | undefined, null>;
+
+export const withDefault = live.validated(defaultNumSchema, async (_ctx: LiveContext, n: number) => n);
+export const onlyNull = live.validated(nullOnlySchema, async (_ctx: LiveContext, v: null) => v === null);
+export const optNull = live.validated(optionalNullSchema, async (_ctx: LiveContext, v: null) => v === null);
+export const addTodo = live(async (_ctx: LiveContext, text: string) => ({ id: '1', text }));
+export const sendBin = live.binary(async (_ctx: LiveContext, buf: ArrayBuffer, tag: string) => ({ size: buf.byteLength, tag }));
+export const uploadFile = live.upload(async (_ctx: UploadContext, name: string) => ({ name }));
+
+// Invalid validator shapes must be rejected at compile time.
+// @ts-expect-error empty object is not a supported validator
+export const badEmpty = live.validated({}, async (_ctx: LiveContext, v: any) => v);
+// @ts-expect-error null is not a supported validator
+export const badNull = live.validated(null, async (_ctx: LiveContext, v: any) => v);
+// @ts-expect-error string is not a supported validator
+export const badString = live.validated('zod', async (_ctx: LiveContext, v: any) => v);
+// @ts-expect-error non-callable safeParse is not a supported validator
+export const badShape = live.validated({ safeParse: 123 }, async (_ctx: LiveContext, v: any) => v);
+// Unparameterized StreamOptions accepts a valid schema while live.stream rejects invalid args schemas.
+export const validStreamOpts: StreamOptions = { args: defaultNumSchema };
+// @ts-expect-error invalid stream args schema is rejected
+export const badStreamArgs = live.stream('bad', async () => [], { args: {} });
+
+export const collab = live.multiplayer({
+	topic: (_ctx: LiveContext, id: string) => 'collab:' + id,
+	topicArgs: 1,
+	init: async (_ctx: LiveContext, _id: string) => ({ text: '' }),
+	presence: (ctx: LiveContext) => ctx.user,
+	cursors: true,
+	reactions: true,
+	typing: true,
+	locks: true,
+	selections: 'offset',
+	actions: {
+		save: async (_ctx: LiveContext, _id: string, text: string) => ({ saved: text.length })
+	}
+});
+
+export const lobby = live.room({
+	topic: (_ctx: LiveContext, id: string) => 'lobby:' + id,
+	topicArgs: 1,
+	init: async (_ctx: LiveContext, _id: string) => [],
+	enumerable: true,
+	actions: {
+		ping: async (_ctx: LiveContext, _id: string, label: string) => ({ pong: label })
+	}
+});
+
+export const arena = live.smooth({
+	topic: (_ctx: LiveContext, id: string) => 'arena:' + id,
+	initial: { x: 0, y: 0 },
+	apply: (s: { x: number; y: number }, _cmd: { dx: number }) => s
+});
+`);
+	writeFileSync(join(root, 'consumer.ts'), `
+import { read } from '$live/jsdoc-overloads';
+import { withDefault, onlyNull, optNull, addTodo, sendBin, uploadFile, collab, lobby, arena } from '$live/validated-and-helpers';
+
+// JSDoc overloads preserved on JS modules, including .fresh, .with, .fireAndForget, .send, and .createOptimistic.
+const nameVal: string = await read('name');
+const ageVal: number = await read('age');
+const freshName: string = await read.fresh('name');
+const withAge: number = await read.with({ timeout: 5000 })('age');
+read.fireAndForget('name');
+read.fireAndForget('age');
+read.send('name');
+read.send('age');
+const fakeStore = { mutate: async <T>(op: () => Promise<T>, _change: any) => op() };
+const optName: string = await read.createOptimistic(fakeStore, ['name'], { event: 'set', data: 1 });
+const optAge: number = await read.createOptimistic(fakeStore, ['age'], { event: 'set', data: 2 });
+const curriedRead = read.createOptimistic(fakeStore, { event: 'set', data: 3 });
+const curriedName: string = await curriedRead('name');
+const curriedAge: number = await curriedRead('age');
+void [nameVal, ageVal, freshName, withAge, optName, optAge, curriedName, curriedAge];
+// @ts-expect-error invalid key rejected on JSDoc overloaded function
+await read('other');
+// @ts-expect-error invalid key rejected on overloaded .fireAndForget()
+read.fireAndForget('other');
+// @ts-expect-error invalid key rejected on overloaded .send()
+read.send('other');
+// @ts-expect-error invalid key rejected on overloaded .createOptimistic()
+await read.createOptimistic(fakeStore, ['other'], { event: 'set', data: 1 });
+// @ts-expect-error wrong return assignment rejected on JSDoc overload
+const badName: number = await read('name');
+void badName;
+
+// Schema with default accepts omitted argument and rejects wrong type.
+const d1: number = await withDefault();
+const d2: number = await withDefault(7);
+const d3: number = await withDefault(undefined);
+void [d1, d2, d3];
+// @ts-expect-error string is not assignable to default numeric schema
+await withDefault('bad');
+
+// Null-only schema accepts null and rejects numbers, objects, and omission.
+const n1: boolean = await onlyNull(null);
+void n1;
+// @ts-expect-error number rejected by null-only schema
+await onlyNull(42);
+// @ts-expect-error object rejected by null-only schema
+await onlyNull({});
+// @ts-expect-error omission rejected by required null-only schema
+await onlyNull();
+
+// Optional null schema accepts omission and null, rejects numbers.
+const o1: boolean = await optNull();
+const o2: boolean = await optNull(null);
+void [o1, o2];
+// @ts-expect-error number rejected by optional null schema
+await optNull(42);
+
+// Top-level RPC helpers (.with, .fresh, .fireAndForget, .send, .createOptimistic) are typed.
+const t1: { id: string; text: string } = await addTodo.fresh('hi');
+const t2: { id: string; text: string } = await addTodo.with({ idempotencyKey: 'k1', timeout: 5000 })('hi');
+addTodo.fireAndForget('hi');
+addTodo.send('hi');
+void [t1, t2];
+// @ts-expect-error invalid argument rejected on .with()
+await addTodo.with({ idempotencyKey: 'k1' })(123);
+// @ts-expect-error invalid argument rejected on .fireAndForget()
+addTodo.fireAndForget(123);
+// @ts-expect-error nonexistent .batch helper is not exposed on RPC handles
+addTodo.batch;
+// @ts-expect-error binary RPCs do not expose .with()
+sendBin.with;
+// @ts-expect-error upload RPCs do not expose .fresh()
+uploadFile.fresh;
+
+// live.multiplayer emits all multiplayer members and typed RPC action helpers; non-enumerable omits rooms().
+const room = collab.room('r1');
+const view = collab.watch('r1');
+collab.identify('me');
+const saveRes: { saved: number } = await collab.save.with({ idempotencyKey: 's1' })('r1', 'hello');
+void [room, view, saveRes, collab.status, collab.typing, collab.locks, collab.selections, collab.reactions];
+// @ts-expect-error non-enumerable multiplayer room does not expose rooms()
+collab.rooms;
+
+// Enumerable live.room emits rooms() AND typed action helpers.
+const list = lobby.rooms();
+const pingRes: { pong: string } = await lobby.ping.with({ timeout: 2000 })('r1', 'hi');
+void [list, pingRes];
+
+// Smooth options reject unknown typos while accepting real smooth channel options.
+const sv = arena.smooth('a1', { initial: { x: 0, y: 0 }, smoothTimeMs: 50, errorThreshold: 2, cmdRate: 60 });
+void sv;
+// @ts-expect-error misspelled smooth option is rejected
+arena.smooth('a1', { initial: { x: 0, y: 0 }, smoothTimeMss: 50 });
+`);
+	realtime.generateTypes({ root });
+	expect(diagnostics(root, 'src/live', { allowJs: true, checkJs: true })).toEqual([]);
+
+	// Verify allowJs: false fallback on the same JS module produces a typed Promise<any> without TS7006.
+	writeFileSync(join(root, 'consumer.ts'), `
+import { read } from '$live/jsdoc-overloads';
+read('name').then(val => val);
+read.fresh('age').then(val => val);
+read.with({ timeout: 1000 })('name').then(val => val);
+read.fireAndForget('name');
+read.send('age');
+`);
+	expect(diagnostics(root, 'src/live', { allowJs: false, checkJs: false })).toEqual([]);
 });

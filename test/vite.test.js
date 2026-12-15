@@ -1915,8 +1915,8 @@ export const repeat = live.public(${handler});` });
 		expect(content).toContain('declare module "$live/open"');
 		expect(content).toContain('type __Live = typeof import("./open.js");');
 		expect(content).toContain(extension === 'ts'
-			? 'export const repeat: $Server.RpcOverloads<__Live["repeat"]> & ((...args: $Server.RpcClientArgs<__Live["repeat"]>) => Promise<$Server.LiveResult<__Live["repeat"]>>);'
-			: 'export const repeat: (...args: $Server.JsClientArgs<$Server.RpcClientArgs<__Live["repeat"]>>) => Promise<$Server.LiveResult<__Live["repeat"], true>>;');
+			? 'export const repeat: $Client.RpcClient<$Server.RpcOverloads<__Live["repeat"]> & ((...args: $Server.RpcClientArgs<__Live["repeat"]>) => Promise<$Server.LiveResult<__Live["repeat"]>>)>'
+			: 'export const repeat: $Client.RpcClient<$Server.RpcOverloads<__Live["repeat"], true> & ((...args: $Server.JsClientArgs<$Server.RpcClientArgs<__Live["repeat"]>>) => Promise<$Server.LiveResult<__Live["repeat"], true>>)>');
 		expect(content).not.toContain('ctx:');
 	});
 

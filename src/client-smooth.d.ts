@@ -75,19 +75,47 @@ export interface SmoothBinaryCommands {
 	absolute?: boolean;
 }
 
-interface SmoothBaseOptions<State> {
+interface SmoothBaseOptions<State, Command = any> {
+	/** Shared simulation step (the same module the server applies). */
+	apply?: (state: State, cmd: Command, ctx?: any) => State;
 	initial?: State;
+	/** Divergence measure for reconciliation corrections; defaults to Euclidean distance on x/y. */
+	computeError?: (before: State, after: State) => number;
+	/** Divergence at or below this snaps silently; above it eases over `smoothTimeMs`. */
+	errorThreshold?: number;
+	/** Correction easing window in ms; 0 always snaps. */
+	smoothTimeMs?: number;
+	/** Maximum unacknowledged command window size. */
+	windowCap?: number;
+	/** Maximum unacknowledged command age in ms. */
+	windowMaxAgeMs?: number;
+	/** Remote interpolation delay in ms, or `'auto'`. */
+	interpolationMs?: 'auto' | number;
+	/** Hard cap on dead-reckoning extrapolation in ms. */
+	extrapolateMs?: number;
+	/** Remote sample gap treated as a discontinuity and snapped, in ms. */
+	snapGapMs?: number;
+	/** Teleport detection speed threshold in world units/sec, `'auto'`, or `0`. */
+	snapSpeedPerSec?: 'auto' | number;
+	/** Authority frame silence threshold before reporting `stalled`, in ms. */
+	stallMs?: number;
+	/** Remote reconnect/resync easing duration in ms; 0 snaps. */
+	resumeEaseMs?: number;
 	/** Decode application bytes before optional wire.state.unpack. Copy bytes to retain them. */
 	decodeBinary?: (bytes: Uint8Array) => any;
 	/** Maximum command flushes per second. Prediction still runs for every input. */
 	cmdRate?: number;
+	/** Wire boundary codecs shared with the server smooth topic. */
+	wire?: {
+		state?: { pack: (state: State) => any; unpack: (packed: any) => State };
+		command?: { pack: (cmd: Command) => any; unpack: (packed: any) => Command };
+	};
 	/** True retains v1. A v2 request uses JSON until a compatible binding is live. */
 	binaryCommands?: boolean | SmoothBinaryCommands;
 	center?: SmoothCenterOptions;
-	[option: string]: any;
 }
 
-export interface SmoothOptions<State = any> extends SmoothBaseOptions<State> {
+export interface SmoothOptions<State = any, Command = any> extends SmoothBaseOptions<State, Command> {
 	mode?: 'push' | 'pull';
 }
 
@@ -96,11 +124,11 @@ export type SmoothGeneratedView<T> = T & { sendAction(data: unknown): void };
 
 /** The generated smooth factory defaults to reactive push snapshots. */
 export interface SmoothFactory {
-	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode: 'pull' }]): SmoothGeneratedView<SmoothPullView<State, Command>>;
-	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State> & { mode?: 'push' }]): SmoothGeneratedView<SmoothEntity<State, Command>>;
-	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State>]): SmoothGeneratedView<SmoothEntity<State, Command> | SmoothPullView<State, Command>>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State, Command> & { mode: 'pull' }]): SmoothGeneratedView<SmoothPullView<State, Command>>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State, Command> & { mode?: 'push' }]): SmoothGeneratedView<SmoothEntity<State, Command>>;
+	<State = any, Command = any>(...args: [...any[], options: SmoothOptions<State, Command>]): SmoothGeneratedView<SmoothEntity<State, Command> | SmoothPullView<State, Command>>;
 	/** A separately declared options object's mode may widen to string. */
-	<Mode extends string, State = any>(...args: [...any[], options: SmoothBaseOptions<State> & { mode: Mode } & (string extends Mode ? unknown : never)]): SmoothGeneratedView<SmoothEntity<State> | SmoothPullView<State>>;
+	<Mode extends string, State = any, Command = any>(...args: [...any[], options: SmoothBaseOptions<State, Command> & { mode: Mode } & (string extends Mode ? unknown : never)]): SmoothGeneratedView<SmoothEntity<State, Command> | SmoothPullView<State, Command>>;
 }
 
 /**

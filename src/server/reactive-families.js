@@ -276,7 +276,11 @@ export const _derivedRegister = function derived(sources, fn, options) {
 		w.__wrappedFn = inner;
 	}
 
+	if (options?.leaderOnly !== undefined && typeof options.leaderOnly !== 'boolean') {
+		throw new TypeError('[svelte-realtime] live.derived(): leaderOnly must be a boolean');
+	}
 	/** @type {any} */ (derivedFn).__derivedScopeKey = options?.scopeKey;
+	/** @type {any} */ (derivedFn).__derivedLeaderOnly = options?.leaderOnly === true;
 
 	/** @type {any} */ (derivedFn).__isDerived = true;
 	/** @type {any} */ (derivedFn).__isStream = true;
@@ -340,6 +344,9 @@ export const _effectRegister = function effect(sources, fn, options) {
 	_validateLaneLimit('live.effect()', 'maxConcurrent', options?.maxConcurrent, 1);
 	_validateLaneLimit('live.effect()', 'maxQueued', options?.maxQueued, 0);
 	_validateLaneTimeout('live.effect()', options?.timeoutMs);
+	if (options?.leaderOnly !== undefined && typeof options.leaderOnly !== 'boolean') {
+		throw new TypeError('[svelte-realtime] live.effect(): leaderOnly must be a boolean');
+	}
 	const overflow = options?.overflow ?? 'reject';
 	if (overflow !== 'reject' && overflow !== 'coalesce') {
 		throw new Error("[svelte-realtime] live.effect(): overflow must be 'reject' or 'coalesce'");
@@ -370,6 +377,7 @@ export const _effectRegister = function effect(sources, fn, options) {
 	/** @type {any} */ (fn).__effectScope = scope;
 	/** @type {any} */ (fn).__effectSources = watchedSources;
 	/** @type {any} */ (fn).__effectDebounce = debounce;
+	/** @type {any} */ (fn).__effectLeaderOnly = options?.leaderOnly === true;
 	/** @type {any} */ (fn).__effectLimits = {
 		maxConcurrent: options?.maxConcurrent ?? EFFECT_MAX_CONCURRENT,
 		maxQueued: options?.maxQueued ?? EFFECT_MAX_QUEUED,
@@ -434,7 +442,11 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	if (options.relayOutput !== undefined && typeof options.relayOutput !== 'boolean') {
 		throw new TypeError('[svelte-realtime] live.aggregate: relayOutput must be a boolean');
 	}
+	if (options.leaderOnly !== undefined && typeof options.leaderOnly !== 'boolean') {
+		throw new TypeError('[svelte-realtime] live.aggregate: leaderOnly must be a boolean');
+	}
 	const relayOutput = options.relayOutput !== false;
+	const leaderOnly = options.leaderOnly === true;
 	// k-anonymity + aggregate-noise config; validated + normalized here so a
 	// bad shape throws at declaration, not on the first publish. null when absent.
 	const privacy = _normalizeAggregatePrivacy(options?.privacy, wireBaseTopic);
@@ -487,6 +499,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 		/** @type {any} */ (root).__aggregateWindowKeys = windowKeys;
 		/** @type {any} */ (root).__aggregatePrivacy = privacy;
 		/** @type {any} */ (root).__aggregateRelayOutput = relayOutput;
+		/** @type {any} */ (root).__aggregateLeaderOnly = leaderOnly;
 		if (replayOpt) /** @type {any} */ (root).__replay = typeof replayOpt === 'object' ? replayOpt : {};
 
 		// Build per-window stream functions. Each is registered separately
@@ -575,6 +588,7 @@ export const _aggregateRegister = function aggregate(source, reducers, options) 
 	/** @type {any} */ (initFn).__aggregateDebounce = debounce;
 	/** @type {any} */ (initFn).__aggregatePrivacy = privacy;
 	/** @type {any} */ (initFn).__aggregateRelayOutput = relayOutput;
+	/** @type {any} */ (initFn).__aggregateLeaderOnly = leaderOnly;
 	/** @type {any} */ (initFn).__onSubscribeSuccess = options?.onSubscribe;
 	/** @type {any} */ (initFn).__onUnsubscribePublic = options?.onUnsubscribe;
 	return initFn;

@@ -66,18 +66,76 @@ export class RpcError extends Error {
 	constructor(code: string, message?: string, metadata?: ErrorMetadata);
 }
 
+type RpcOverloadEntries<T> = T extends {
+	(...args: infer P1): infer R1; (...args: infer P2): infer R2;
+	(...args: infer P3): infer R3; (...args: infer P4): infer R4;
+	(...args: infer P5): infer R5; (...args: infer P6): infer R6;
+	(...args: infer P7): infer R7; (...args: infer P8): infer R8;
+	(...args: infer P9): infer R9; (...args: infer P10): infer R10;
+	(...args: infer P11): infer R11; (...args: infer P12): infer R12;
+} ? [
+	[P1, R1], [P2, R2], [P3, R3], [P4, R4],
+	[P5, R5], [P6, R6], [P7, R7], [P8, R8],
+	[P9, R9], [P10, R10], [P11, R11], [P12, R12]
+] : never;
+type RpcLastSignature<T> = T extends (...args: infer A) => infer R ? (...args: A) => R : never;
+type RpcVoidEntry<S> = S extends [infer P extends any[], any] ? (...args: P) => void : never;
+type RpcVoidCallable<Fn extends (...args: any[]) => Promise<any>, Args extends any[] = Parameters<Fn>> =
+	[0] extends [1 & Fn] ? (...args: Args) => void :
+	RpcLastSignature<Fn> extends Fn ? (...args: Args) => void :
+	RpcOverloadEntries<Fn> extends infer O extends [any, any, any, any, any, any, any, any, any, any, any, any]
+		? [O[0], O[11]] extends [O[11], O[0]] ? (...args: Args) => void :
+			RpcVoidEntry<O[0]> & RpcVoidEntry<O[1]> & RpcVoidEntry<O[2]> & RpcVoidEntry<O[3]>
+			& RpcVoidEntry<O[4]> & RpcVoidEntry<O[5]> & RpcVoidEntry<O[6]> & RpcVoidEntry<O[7]>
+			& RpcVoidEntry<O[8]> & RpcVoidEntry<O[9]> & RpcVoidEntry<O[10]> & RpcVoidEntry<O[11]>
+		: (...args: Args) => void;
+type RpcOptimisticStore = { mutate: (asyncOp: () => Promise<any>, change: any) => Promise<any> };
+type RpcOptimisticChange<Args extends any[]> = ((current: any, args: Args) => any) | { event: string; data: any };
+type RpcOptimisticDirectEntry<S> = S extends [infer P extends any[], infer R]
+	? (store: RpcOptimisticStore, callArgs: P, optimisticChange: RpcOptimisticChange<P>) => Promise<Awaited<R>>
+	: never;
+type RpcOptimisticArgsUnion<O extends [any, any, any, any, any, any, any, any, any, any, any, any]> =
+	O[number] extends infer S ? (S extends [infer P extends any[], any] ? P : never) : never;
+type RpcOptimisticHelper<
+	Fn extends (...args: any[]) => Promise<any>,
+	Args extends any[] = Parameters<Fn>,
+	Result = Awaited<ReturnType<Fn>>
+> = [0] extends [1 & Fn]
+	? {
+		(store: RpcOptimisticStore, callArgs: Args, optimisticChange: RpcOptimisticChange<Args>): Promise<Result>;
+		(store: RpcOptimisticStore, optimisticChange: RpcOptimisticChange<Args>): (...callArgs: Args) => Promise<Result>;
+	}
+	: RpcLastSignature<Fn> extends Fn
+		? {
+			(store: RpcOptimisticStore, callArgs: Args, optimisticChange: RpcOptimisticChange<Args>): Promise<Result>;
+			(store: RpcOptimisticStore, optimisticChange: RpcOptimisticChange<Args>): (...callArgs: Args) => Promise<Result>;
+		}
+		: RpcOverloadEntries<Fn> extends infer O extends [any, any, any, any, any, any, any, any, any, any, any, any]
+			? [O[0], O[11]] extends [O[11], O[0]]
+				? {
+					(store: RpcOptimisticStore, callArgs: Args, optimisticChange: RpcOptimisticChange<Args>): Promise<Result>;
+					(store: RpcOptimisticStore, optimisticChange: RpcOptimisticChange<Args>): (...callArgs: Args) => Promise<Result>;
+				}
+				: RpcOptimisticDirectEntry<O[0]> & RpcOptimisticDirectEntry<O[1]> & RpcOptimisticDirectEntry<O[2]> & RpcOptimisticDirectEntry<O[3]>
+					& RpcOptimisticDirectEntry<O[4]> & RpcOptimisticDirectEntry<O[5]> & RpcOptimisticDirectEntry<O[6]> & RpcOptimisticDirectEntry<O[7]>
+					& RpcOptimisticDirectEntry<O[8]> & RpcOptimisticDirectEntry<O[9]> & RpcOptimisticDirectEntry<O[10]> & RpcOptimisticDirectEntry<O[11]>
+					& ((store: RpcOptimisticStore, optimisticChange: RpcOptimisticChange<RpcOptimisticArgsUnion<O>>) => Fn)
+			: {
+				(store: RpcOptimisticStore, callArgs: Args, optimisticChange: RpcOptimisticChange<Args>): Promise<Result>;
+				(store: RpcOptimisticStore, optimisticChange: RpcOptimisticChange<Args>): (...callArgs: Args) => Promise<Result>;
+			};
+
 /**
- * Create a callable RPC function for a given path.
- * Used by generated client stubs - not called directly by users.
- *
- * @param path - RPC path (e.g. `'chat/sendMessage'`)
- * @returns An async function that sends the RPC and returns the result
- *
- * @internal
+ * Helper methods attached to a generated RPC callable on the client.
+ * Matches the runtime stub created by `__rpc()`.
  */
-export function __rpc(path: string, defaults?: { timeout?: number }): ((...args: any[]) => Promise<any>) & {
+export interface RpcClientHelpers<
+	Fn extends (...args: any[]) => Promise<any> = (...args: any[]) => Promise<any>,
+	Args extends any[] = Parameters<Fn>,
+	Result = Awaited<ReturnType<Fn>>
+> {
 	/** Bypass deduplication - always send a fresh request. */
-	fresh: (...args: any[]) => Promise<any>;
+	fresh: Fn;
 	/**
 	 * Attach per-call options. Returns a callable bound to those options.
 	 *
@@ -94,107 +152,47 @@ export function __rpc(path: string, defaults?: { timeout?: number }): ((...args:
 	 *
 	 * Calling `.with({})` (or omitting both options) returns the base
 	 * callable unchanged.
-	 *
-	 * @example
-	 * ```js
-	 * // Idempotent retry
-	 * const key = crypto.randomUUID();
-	 * await createOrder.with({ idempotencyKey: key })(payload);
-	 *
-	 * // Long-running query: wait up to 2 minutes
-	 * const report = await generateReport.with({ timeout: 120_000 })(params);
-	 *
-	 * // Both at once
-	 * await charge.with({ idempotencyKey: 'k1', timeout: 90_000 })(payload);
-	 * ```
 	 */
-	with: (opts: { idempotencyKey?: string; timeout?: number }) => (...args: any[]) => Promise<any>;
+	with: (opts: { idempotencyKey?: string; timeout?: number }) => Fn;
 	/**
 	 * Bind this RPC to a stream store as an optimistic mutation. Two
 	 * call shapes:
 	 *
 	 * - **Direct**: `rpc.createOptimistic(store, callArgs, change)` runs
-	 *   immediately and returns the asyncOp's result Promise. Equivalent
-	 *   to `store.mutate(() => rpc(...callArgs), wrapped)` where `wrapped`
-	 *   forwards `callArgs` into a `(current, args)` callback so users
-	 *   don't have to capture them in a closure at the call site.
+	 *   immediately and returns the asyncOp's result Promise.
 	 * - **Curried**: `rpc.createOptimistic(store, change)` returns a
-	 *   `(...callArgs) => Promise` callable bound to that store +
-	 *   change. Useful when one optimistic-update setup applies to many
-	 *   call sites with different args.
-	 *
-	 * @example
-	 * ```js
-	 * import { sendMessage, messages } from '$live/chat';
-	 *
-	 * // Direct form - one-shot
-	 * await sendMessage.createOptimistic(
-	 *   messages,
-	 *   ['Hello!'],
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
-	 * );
-	 *
-	 * // Curried form - bind once, call many times
-	 * const optimisticSend = sendMessage.createOptimistic(
-	 *   messages,
-	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
-	 * );
-	 * await optimisticSend('Hi');
-	 * await optimisticSend('There');
-	 * ```
+	 *   `(...callArgs) => Promise` callable bound to that store + change.
 	 */
-	createOptimistic: {
-		(
-			store: { mutate: (asyncOp: () => Promise<any>, change: any) => Promise<any> },
-			callArgs: any[],
-			optimisticChange:
-				| ((current: any, args: any[]) => any)
-				| { event: string; data: any }
-		): Promise<any>;
-		(
-			store: { mutate: (asyncOp: () => Promise<any>, change: any) => Promise<any> },
-			optimisticChange:
-				| ((current: any, args: any[]) => any)
-				| { event: string; data: any }
-		): (...callArgs: any[]) => Promise<any>;
-	};
+	createOptimistic: RpcOptimisticHelper<Fn, Args, Result>;
 	/**
 	 * Send a fire-and-forget RPC. Returns `void` synchronously - no Promise,
-	 * no pending entry, no timeout, no devtools-pending. The wire frame is
-	 * `{rpc, args}` with no `id` field; the server runs the full handler
-	 * chain but does not write a response. Errors are silently dropped on
-	 * the wire.
-	 *
-	 * Pair with `live.volatile(fn)` server-side. Use for high-frequency
-	 * one-way RPCs - cursor moves, drag updates, typing indicators,
-	 * telemetry beacons, heartbeats.
-	 *
-	 * Safety:
-	 * - Offline: silent no-op (no offline queue).
-	 * - Backpressure: dropped when `conn.bufferedAmount` exceeds the
-	 *   configured `volatileBackpressureBytes` (default 4 MB);
-	 *   `__devtools.volatileDropped` ticks.
-	 * - Inside `batch()`: throws in dev, no-op in prod.
-	 *
-	 * @example
-	 * ```js
-	 * import { moveCursor } from '$live/cursors';
-	 * moveCursor.fireAndForget('board-1', { x, y });
-	 * ```
+	 * no pending entry, no timeout, no devtools-pending.
 	 */
-	fireAndForget: (...args: any[]) => void;
+	fireAndForget: RpcVoidCallable<Fn, Args>;
 	/**
 	 * Send a RELIABLE no-reply RPC. Same `{rpc, args}` no-`id` wire frame as
-	 * `fireAndForget`, but with NO drop tiers: not dropped while offline (the
-	 * frame queues and flushes FIFO on reconnect) and not dropped under WS
-	 * backpressure. For one-way sends whose payloads are precious rather than
-	 * lossy-by-contract (a CRDT document update is the canonical case).
-	 *
-	 * Pair with `live.volatile(fn)` server-side. Inside `batch()`: throws in
-	 * dev, no-op in prod (one-way sends bypass batching by design).
+	 * `fireAndForget`, but with NO drop tiers: queues offline and under backpressure.
 	 */
-	send: (...args: any[]) => void;
-};
+	send: RpcVoidCallable<Fn, Args>;
+}
+
+/** A generated RPC callable (possibly overloaded) together with its client helper methods. */
+export type RpcClient<Fn extends (...args: any[]) => Promise<any>> = Fn & RpcClientHelpers<Fn>;
+
+/** Typed client handle for a single-signature RPC callable and its helper methods. */
+export type RpcClientHandle<Args extends any[] = any[], Result = any> =
+	RpcClient<(...args: Args) => Promise<Result>>;
+
+/**
+ * Create a callable RPC function for a given path.
+ * Used by generated client stubs - not called directly by users.
+ *
+ * @param path - RPC path (e.g. `'chat/sendMessage'`)
+ * @returns An async function that sends the RPC and returns the result
+ *
+ * @internal
+ */
+export function __rpc(path: string, defaults?: { timeout?: number }): RpcClientHandle<any[], any>;
 
 /**
  * Create a reactive stream store for a given path.

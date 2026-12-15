@@ -24,8 +24,9 @@ const RPC_STUB = "ReturnType<typeof import('svelte-realtime/client').__rpc>";
  * @param {string} name
  * @param {string | null} module
  * @param {ReturnType<typeof _extractRoomInfo> | ReturnType<typeof _extractMultiplayerInfo>} info
+ * @param {boolean} isMultiplayer
  */
-function roomDeclaration(name, module, info) {
+function roomDeclaration(name, module, info, isMultiplayer) {
 	const room = module && `typeof import(${JSON.stringify(module)}).${name}`;
 	const args = room ? `import('svelte-realtime/server').RoomClientArgs<${room}>` : 'any[]';
 	const dataArgs = room ? `import('svelte-realtime/server').RoomClientArgs<${room}, true>` : 'any[]';
@@ -35,29 +36,28 @@ function roomDeclaration(name, module, info) {
 	if (info.hasPresence) members.push(`presence: ${stream}`);
 	if (info.hasCursors) members.push(`cursors: ${stream}`);
 	if (info.hasOwner) members.push(`owner: ${stream}`);
-	if (!('reactions' in info)) {
-		if (info.isEnumerable) members.push("rooms: () => import('svelte-realtime/rooms').RoomsList");
-	} else {
-		const fields = info.typing || info.hasLocks || info.selections;
+	if (!isMultiplayer && info.isEnumerable) members.push("rooms: () => import('svelte-realtime/rooms').RoomsList");
+	if (isMultiplayer) {
+		const mp = /** @type {ReturnType<typeof _extractMultiplayerInfo>} */ (info);
+		const fields = mp.typing || mp.hasLocks || mp.selections;
 		members.push("status: import('svelte-realtime/client').CurrentReadable<string>", `move: ${rpc}`, `reportViewport: ${rpc}`);
 		if (fields) members.push(`_setField: ${rpc}`);
-		if (info.reactions) members.push(`reactions: ${stream}`, `_emitReaction: ${rpc}`);
+		if (mp.reactions) members.push(`reactions: ${stream}`, `_emitReaction: ${rpc}`);
 		else members.push('reactions: any[]');
 		// __mpFields supplies empty views and no-op methods even without a roster.
 		members.push('typing: any[]', 'locks: Record<string, any>', 'selections: Record<string, any>');
 		for (const method of ['setTyping', 'acquireLock', 'releaseLock', 'setSelection', 'react']) {
 			members.push(`${method}: (...args: any[]) => void`);
 		}
-		if (info.hasPresence || info.hasCursors || fields || info.reactions || info.hasOwner) {
+		if (mp.hasPresence || mp.hasCursors || fields || mp.reactions || mp.hasOwner) {
 			members.push("identify: (key: import('svelte-realtime/multiplayer').LocalKey) => void",
 				"room: (...args: any[]) => import('svelte-realtime/multiplayer').MultiplayerRoom",
 				"watch: (...args: any[]) => import('svelte-realtime/multiplayer').MultiplayerView");
 		}
 	}
 	for (const action of info.actions) {
-		// Keep the RPC helpers without adding back the catch-all call signature.
 		const signature = room
-			? `import('svelte-realtime/server').RoomClientAction<${room}, ${JSON.stringify(action)}> & Omit<${rpc}, never>`
+			? `$Client.RpcClient<import('svelte-realtime/server').RoomClientAction<${room}, ${JSON.stringify(action)}>>`
 			: rpc;
 		members.push(`${action}: ${signature}`);
 	}
@@ -139,9 +139,12 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 				const params = `$Server.RpcClientArgs<${fn}${binary ? ', true' : ''}>`;
 				const args = `${prefix}...args: ${isTS ? params : `$Server.JsClientArgs<${params}>`}`;
 				const result = `${upload ? '$Client.UploadHandle' : 'Promise'}<$Server.LiveResult<${fn}${isTS ? '' : ', true'}>>`;
-				// An unresolved JavaScript module is `any`, which would absorb the signature.
-				const overloads = binary || upload || !isTS ? '' : `$Server.RpcOverloads<${fn}> & `;
-				exports.push(`  export const ${name}: ${overloads ? `${overloads}((${args}) => ${result})` : `(${args}) => ${result}`};`);
+				if (binary || upload) {
+					exports.push(`  export const ${name}: (${args}) => ${result};`);
+				} else {
+					const overloads = `$Server.RpcOverloads<${fn}${isTS ? '' : ', true'}> & `;
+					exports.push(`  export const ${name}: $Client.RpcClient<${overloads}((${args}) => ${result})>;`);
+				}
 			}
 		}
 
@@ -234,13 +237,13 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 		}
 
 		// Multiplayer and plain room namespaces share streams and scoped actions.
-		for (const [pattern, extract] of /** @type {const} */ ([[MULTIPLAYER_EXPORT_RE, _extractMultiplayerInfo], [ROOM_EXPORT_RE, _extractRoomInfo]])) {
+		for (const [pattern, extract, isMultiplayer] of /** @type {const} */ ([[MULTIPLAYER_EXPORT_RE, _extractMultiplayerInfo, true], [ROOM_EXPORT_RE, _extractRoomInfo, false]])) {
 			pattern.lastIndex = 0;
 			while ((match = pattern.exec(scan)) !== null) {
 				const name = match[1];
 				if (handledNames.has(name)) continue;
 				handledNames.add(name);
-				exports.push(roomDeclaration(name, isTS ? './' + rel + '.js' : null, extract(source, name)));
+				exports.push(roomDeclaration(name, isTS ? './' + rel + '.js' : null, extract(source, name), isMultiplayer));
 			}
 		}
 

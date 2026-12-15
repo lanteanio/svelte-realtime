@@ -903,7 +903,7 @@ export interface PiiRedactRules {
 export type PiiRedactConfig = true | ((data: any) => any) | PiiRedactRules;
 
 export interface StreamOptions<
-	Schema = any, Projection = any, Rules extends true | PiiRedactRules = true | PiiRedactRules, Redacted = any
+	Schema extends ValidationSchema | undefined = ValidationSchema | undefined, Projection = any, Rules extends true | PiiRedactRules = true | PiiRedactRules, Redacted = any
 > extends LiveOptions {
 	/**
 	 * Surface addressing scope. Defaults to `'tenant'` (isolated per caller tenant).
@@ -2082,26 +2082,48 @@ export interface UploadContext<UserData = RegisteredUser> extends Omit<LiveConte
 	upload: { id: string };
 }
 
+/** Runtime validator shapes supported by `live.validated()` and `live.stream({ args })`. */
+export type ValidationSchema =
+	| {
+		readonly '~standard': {
+			readonly validate: (value: unknown) => unknown;
+			readonly types?: { readonly input: unknown; readonly output: unknown } | undefined;
+		};
+	}
+	| { readonly safeParse: (value: unknown) => unknown }
+	| { readonly _run: (...args: any[]) => unknown };
+
 // Read the optional Standard Schema type metadata structurally. Older Zod and
 // Valibot validators and schemas without metadata keep the handler's own type.
 type ValidationTypes<S> = S extends { readonly '~standard': { readonly types?: infer Types | undefined } }
 	? Types extends { readonly input: unknown; readonly output: unknown } ? Types : never
 	: never;
 type ValidationOutput<S> = [ValidationTypes<S>] extends [never] ? any : ValidationTypes<S>['output'];
-type ValidatedRpc<S, T, Input = ValidationTypes<S>['input']> = [ValidationTypes<S>] extends [never] ? T :
+type ValidatedRpc<S, T, Input = ValidationTypes<S>['input']> = ([ValidationTypes<S>] extends [never] ? T :
 	T extends (ctx: infer C, input: any, ...args: infer A) => infer R
-		// Omission remains valid when both the schema and the handler allow it.
-		? [undefined, T] extends [Input, (ctx: any) => any]
+		// Omission is valid whenever the schema accepts undefined (e.g. defaults/optionals)
+		// and no required trailing arguments follow.
+		? [undefined, []] extends [Input, A]
 			? (ctx: C, input?: Input, ...args: A) => R
 			: (ctx: C, input: Input, ...args: A) => R
-		: never;
+		: never) & { readonly __validated?: true };
+
+// Preserve validated schema input types verbatim (including explicit `null`,
+// `null | undefined`, and `never[]`) while applying default widening to trailing args.
+type ValidatedClientArgs<A extends any[]> = A extends [] ? [] :
+	A extends [infer _First, ...infer Rest]
+		? A extends [...infer Head, ...Rest] ? [...Head, ...ClientArgs<Rest>] : A
+		: A extends [(infer First)?, ...infer Rest]
+			? [(First)?, ...ClientArgs<Rest>]
+			: A;
 
 /** Arguments sent by a generated RPC, excluding context and any binary payload. */
-export type RpcClientArgs<T, Binary extends boolean = false> = 0 extends (1 & T) ? any[] :
+export type RpcClientArgs<T, Binary extends boolean = false> = [0] extends [1 & T] ? any[] :
 	Binary extends true
 		? T extends (ctx: any, buffer: any, ...args: infer A) => any ? ClientArgs<A> : never
 		: T extends (ctx: any, ...args: infer A) => any
-			? IsGeneric<T> extends true ? { [K in keyof A]: any } : ClientArgs<A>
+			? '__validated' extends keyof T ? ValidatedClientArgs<A>
+			: IsGeneric<T> extends true ? { [K in keyof A]: any } : ClientArgs<A>
 			: never;
 
 // A default of null or [] says nothing about the value a caller passes.
@@ -2123,8 +2145,7 @@ type OptionalAnyArgs<A extends any[]> = A extends [infer First, ...infer Rest]
 	: A;
 
 // Inferring up to twelve signatures repeats the first one of a shorter overload list.
-// Capturing full parameter tuples preserves zero-arg overloads (`() => R`) accurately
-// when reconstructing server signatures to detect overflow beyond twelve overloads.
+// Beyond twelve overloads, earlier signatures fail closed rather than widening to `any`.
 type Overloads<T> = T extends {
 	(...args: infer P1): infer R1; (...args: infer P2): infer R2;
 	(...args: infer P3): infer R3; (...args: infer P4): infer R4;
@@ -2138,28 +2159,23 @@ type Overloads<T> = T extends {
 	[P9, R9], [P10, R10], [P11, R11], [P12, R12]
 ] : never;
 type LastSignature<T> = T extends (...args: infer A) => infer R ? (...args: A) => R : never;
-type ServerCall<S> = S extends [infer P extends any[], infer R] ? (...args: P) => R : never;
-type RpcCall<S> = S extends [infer P extends any[], infer R]
-	? (P extends [] ? () => Promise<RpcResult<R>>
-		: P extends [any?, ...infer A] ? (...args: ClientArgs<A>) => Promise<RpcResult<R>> : () => Promise<RpcResult<R>>)
+type RpcCall<S, Js extends boolean = false> = S extends [infer P extends any[], infer R]
+	? (P extends [] ? () => Promise<RpcResult<R, Js>>
+		: P extends [any?, ...infer A]
+			? (...args: Js extends true ? JsClientArgs<ClientArgs<A>> : ClientArgs<A>) => Promise<RpcResult<R, Js>>
+			: () => Promise<RpcResult<R, Js>>)
 	: never;
-type OverloadCalls<O> = O extends [infer S1, infer S2, infer S3, infer S4, infer S5, infer S6, infer S7, infer S8, infer S9, infer S10, infer S11, unknown]
-	? RpcCall<S1> & RpcCall<S2> & RpcCall<S3> & RpcCall<S4> & RpcCall<S5> & RpcCall<S6>
-		& RpcCall<S7> & RpcCall<S8> & RpcCall<S9> & RpcCall<S10> & RpcCall<S11>
+type OverloadCalls<O, Js extends boolean = false> = O extends [infer S1, infer S2, infer S3, infer S4, infer S5, infer S6, infer S7, infer S8, infer S9, infer S10, infer S11, unknown]
+	? RpcCall<S1, Js> & RpcCall<S2, Js> & RpcCall<S3, Js> & RpcCall<S4, Js> & RpcCall<S5, Js> & RpcCall<S6, Js>
+		& RpcCall<S7, Js> & RpcCall<S8, Js> & RpcCall<S9, Js> & RpcCall<S10, Js> & RpcCall<S11, Js>
 	: unknown;
-type RebuiltOverloads<O> = O extends [infer S1, infer S2, infer S3, infer S4, infer S5, infer S6, infer S7, infer S8, infer S9, infer S10, infer S11, infer S12]
-	? ServerCall<S1> & ServerCall<S2> & ServerCall<S3> & ServerCall<S4> & ServerCall<S5> & ServerCall<S6>
-		& ServerCall<S7> & ServerCall<S8> & ServerCall<S9> & ServerCall<S10> & ServerCall<S11> & ServerCall<S12>
-	: never;
 
-/** The calls of an overloaded handler besides its last signature. */
-export type RpcOverloads<T> = 0 extends (1 & T) ? unknown :
+/** The calls of an overloaded handler besides its last signature (up to twelve overloads). */
+export type RpcOverloads<T, Js extends boolean = false> = [0] extends [1 & T] ? unknown :
 	LastSignature<T> extends T ? unknown :
 	Overloads<T> extends infer O extends [any, any, any, any, any, any, any, any, any, any, any, any]
 		? [O[0], O[11]] extends [O[11], O[0]] ? unknown :
-			(RebuiltOverloads<O> & Pick<T, keyof T>) extends T
-				? OverloadCalls<O>
-				: OverloadCalls<O> & RpcCall<O[11]> & ((...args: any[]) => Promise<any>)
+			OverloadCalls<O, Js>
 		: unknown;
 // Each call of a generic handler chooses its own types.
 type IsGeneric<T> = keyof T extends never
@@ -2353,7 +2369,7 @@ export namespace live {
 	 */
 	function stream<
 		T extends (ctx: LiveContext, ...args: StreamOutput<S>) => any,
-		S = unknown, P = never, Rules extends true | PiiRedactRules = never, Redacted = never
+		S extends ValidationSchema | undefined = undefined, P = never, Rules extends true | PiiRedactRules = never, Redacted = never
 	>(
 		topic: string,
 		initFn: T,
@@ -2384,7 +2400,7 @@ export namespace live {
 	 */
 	function stream<
 		T extends (ctx: LiveContext, ...args: StreamOutput<S>) => any,
-		S = unknown, Topic extends StreamTopic<S> = StreamTopic<S>, P = never,
+		S extends ValidationSchema | undefined = undefined, Topic extends StreamTopic<S> = StreamTopic<S>, P = never,
 		Rules extends true | PiiRedactRules = never, Redacted = never
 	>(
 		topicFn: Topic,
@@ -3498,7 +3514,7 @@ export namespace live {
 	 * });
 	 * ```
 	 */
-	function validated<S, T extends (ctx: LiveContext, input: ValidationOutput<S>, ...args: any[]) => any>(
+	function validated<S extends ValidationSchema, T extends (ctx: LiveContext, input: ValidationOutput<S>, ...args: any[]) => any>(
 		schema: S,
 		fn: T
 	): ValidatedRpc<S, T>;
@@ -3678,6 +3694,13 @@ export namespace live {
 			 * complete source history and publishes its own local result.
 			 */
 			relayOutput?: boolean;
+			/**
+			 * Gate aggregate output publishing on the configured cluster leader
+			 * (`configureCron({ leader })`). Followers still fold incoming events
+			 * locally for warm failover without broadcasting duplicate or cold outputs.
+			 * @default false
+			 */
+			leaderOnly?: boolean;
 			/** Called after a client successfully attaches to an aggregate output. */
 			onSubscribe?(ctx: LiveContext, topic: string): void | Promise<void>;
 			/** Called when an observer unsubscribes or disconnects. Counts other local sockets. */
@@ -3812,6 +3835,13 @@ export namespace live {
 			scope?: SurfaceScope;
 			/** Enable replay buffering on the derived output topic. @default false */
 			replay?: boolean | { size?: number };
+			/**
+			 * Gate source-triggered recomputation and publishing on the configured
+			 * cluster leader (`configureCron({ leader })`). Fails closed if the
+			 * leader callback throws.
+			 * @default false
+			 */
+			leaderOnly?: boolean;
 		}
 	): T & { readonly __derivedSourceFactory: Sources };
 	function derived<T extends () => any>(
@@ -3830,6 +3860,13 @@ export namespace live {
 			scope?: SurfaceScope;
 			/** Enable replay buffering on the derived output topic. @default false */
 			replay?: boolean | { size?: number };
+			/**
+			 * Gate source-triggered recomputation and publishing on the configured
+			 * cluster leader (`configureCron({ leader })`). Fails closed if the
+			 * leader callback throws.
+			 * @default false
+			 */
+			leaderOnly?: boolean;
 		}
 	): T;
 
@@ -5426,6 +5463,14 @@ export interface EffectOptions {
 	scope?: SurfaceScope;
 	/** Wait this many milliseconds after the last publish and run once with that publish. */
 	debounce?: number;
+	/**
+	 * Gate effect execution on the configured cluster leader
+	 * (`configureCron({ leader })`) so side effects run on one replica instead
+	 * of once per node receiving relayed events. Fails closed if the leader
+	 * callback throws.
+	 * @default false
+	 */
+	leaderOnly?: boolean;
 	/**
 	 * Handler calls running at once. An integer >= 1, or `Infinity`.
 	 * @default 32

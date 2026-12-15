@@ -163,6 +163,17 @@ let _localOnlyTarget = null;
 let _localOnlyTopic = null;
 
 /**
+ * Check whether this worker is allowed to run a `leaderOnly` reactive watcher.
+ * When no cluster leader callback is configured via `configureCron({ leader })`,
+ * single-node execution proceeds; when configured, fails closed if the callback throws.
+ */
+function _isReactiveLeader() {
+	const leader = _cronLeaderGet();
+	if (leader === null) return true;
+	try { return !!leader(); } catch { return false; }
+}
+
+/**
  * Ordinary output uses the configured bus or native worker relay. Bypass
  * those only when the declaration requires every serving worker to fold
  * the same source, and keep local watchers on that path.
@@ -175,6 +186,7 @@ let _localOnlyTopic = null;
  */
 function _publishAggregateOutput(platform, entry, topic, event, data) {
 	if (!platform) return;
+	if (entry.leaderOnly && !_isReactiveLeader()) return;
 	if (entry.relayOutput === false) return _publishLocalAggregateOutput(platform, topic, event, data);
 	// A second stream can register replay on this same name. Only an
 	// aggregate's own opt-in can authorize retaining its computed values.
@@ -934,6 +946,7 @@ function _wrapPlatformPublish(platform) {
 		const derivedEntries = _derivedBySource.get(topic);
 		if (derivedEntries) {
 			for (const entry of derivedEntries) {
+				if (entry.leaderOnly && !_isReactiveLeader()) continue;
 				const prev = wave.derived.get(entry);
 				if (prev) {
 					if (depth < prev.depth) prev.depth = depth;
@@ -947,6 +960,7 @@ function _wrapPlatformPublish(platform) {
 		const effectEntries = _effectBySource.get(topic);
 		if (effectEntries) {
 			for (const entry of effectEntries) {
+				if (entry.leaderOnly && !_isReactiveLeader()) continue;
 				const prev = wave.effects.get(entry);
 				if (prev) {
 					prev.event = event;
@@ -1585,6 +1599,11 @@ function _triggerDerived(entry, platform, depth, waveId) {
 			const runWaveId = entry._pendingWaveId ?? 0;
 			entry._pendingDepth = undefined;
 			entry._pendingWaveId = 0;
+			if (entry.leaderOnly && !_isReactiveLeader()) {
+				entry.pending = false;
+				_settleDerivedInWave(entry, runWaveId);
+				return;
+			}
 			_recomputeDerived(entry, platform, runDepth, runWaveId);
 		}, entry.debounce);
 	} else {
@@ -1633,6 +1652,7 @@ function _dispatchEffectOrDefer(entry, event, data, platform, depth, waveId) {
 			const runDepth = entry._pendingDepth ?? 1;
 			entry._pendingDepth = undefined;
 			if (entry.active === false) return;
+			if (entry.leaderOnly && !_isReactiveLeader()) return;
 			_submitEffect(entry, event, data, platform, runDepth);
 		}, entry.debounce);
 	} else {
@@ -1720,6 +1740,13 @@ function _recomputeDerived(entry, platform, runDepth = 1, waveId = 0) {
 			entry._pendingDepth = entry._pendingDepth === undefined ? runDepth : Math.min(entry._pendingDepth, runDepth);
 			if (mergedWaveId) entry._pendingWaveId = mergedWaveId;
 		}
+		return;
+	}
+	if (entry.leaderOnly && !_isReactiveLeader()) {
+		entry.pending = false;
+		entry._pendingDepth = undefined;
+		entry._pendingWaveId = 0;
+		if (mergedWaveId) _settleDerivedInWave(entry, mergedWaveId);
 		return;
 	}
 	// A deadline frees the slot, but cannot cancel application work. Keep at
@@ -2150,6 +2177,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 		replay: entry.replay,
 		resolvedSources,
 		debounce: entry.debounce,
+		leaderOnly: Boolean(entry.leaderOnly),
 		timeoutMs: entry.timeoutMs,
 		timer: null,
 		refCount: 1,
@@ -2230,6 +2258,7 @@ function _effectLane(entry) {
 	// Wrap invocation in the async reactive-depth frame so async effect cycles
 	// are bounded by _MAX_REACTIVE_DEPTH and deactivated on settlement.
 	const lane = _createLane('effect', limits, (event, data, platform, depth) => {
+		if (entry.leaderOnly && !_isReactiveLeader()) return;
 		const frame = { depth: depth || 1, waveId: 0, active: true };
 		return _reactiveDepth.run(frame, () => {
 			try {
@@ -2263,6 +2292,7 @@ function _effectLane(entry) {
  * @param {number} [depth]
  */
 function _submitEffect(entry, event, data, platform, depth = 1) {
+	if (entry.leaderOnly && !_isReactiveLeader()) return;
 	_laneSubmit(entry.lane || _effectLane(entry), event, data, platform, depth);
 }
 

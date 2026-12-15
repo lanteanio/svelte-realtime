@@ -677,6 +677,7 @@ function _copyStreamMeta(target, source) {
 	if (source.__isDerived) target.__isDerived = source.__isDerived;
 	if (source.__derivedDebounce !== undefined) target.__derivedDebounce = source.__derivedDebounce;
 	if (source.__derivedTimeoutMs !== undefined) target.__derivedTimeoutMs = source.__derivedTimeoutMs;
+	if (source.__derivedLeaderOnly !== undefined) target.__derivedLeaderOnly = source.__derivedLeaderOnly;
 	if (source.__derivedDynamic) {
 		target.__derivedDynamic = source.__derivedDynamic;
 		target.__derivedSourceFactory = source.__derivedSourceFactory;
@@ -700,6 +701,7 @@ function _copyStreamMeta(target, source) {
 		if (source.__aggregateWindowKeys !== undefined) target.__aggregateWindowKeys = source.__aggregateWindowKeys;
 		if (source.__aggregatePrivacy !== undefined) target.__aggregatePrivacy = source.__aggregatePrivacy;
 		if (source.__aggregateRelayOutput !== undefined) target.__aggregateRelayOutput = source.__aggregateRelayOutput;
+		if (source.__aggregateLeaderOnly !== undefined) target.__aggregateLeaderOnly = source.__aggregateLeaderOnly;
 	}
 	if (source.__isAggregateWindow) {
 		target.__isAggregateWindow = true;
@@ -1756,7 +1758,7 @@ const _latestExport = new WeakMap();
 const _UNSHARED_HANDLER_KEYS = new Set([
 	'prototype', 'caller', 'arguments', RPC_ROUTE,
 	'__isCron', '__cronSchedule', '__cronScope', '__cronTopic', '__cronParsed',
-	'__isEffect', '__effectSources', '__effectScope', '__effectDebounce', '__effectLimits'
+	'__isEffect', '__effectSources', '__effectScope', '__effectDebounce', '__effectLimits', '__effectLeaderOnly'
 ]);
 const _INTERNAL_HANDLER_SYMBOLS = new Set([ROUTE_WRAPPER, ON_CALL_REFUSED]);
 
@@ -3599,7 +3601,7 @@ export function __registerEffect(path, fn) {
 	const debounce = /** @type {any} */ (fn).__effectDebounce || 0;
 	if (!sources) return;
 	_removeEffectRegistration(path);
-	const entry = { id: path, sources, fn, debounce, timer: null, active: true, limits: /** @type {any} */ (fn).__effectLimits, _declaration: fn };
+	const entry = { id: path, sources, fn, debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__effectLeaderOnly), timer: null, active: true, limits: /** @type {any} */ (fn).__effectLimits, _declaration: fn };
 	effectRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _effectBySource.get(src);
@@ -4151,6 +4153,7 @@ export function __registerAggregate(path, fn) {
 		source, reducers, topic, state: initial, snapshot, debounce, timer: null, forget, _generation: 0, _declaration: fn,
 		replay: Boolean(/** @type {any} */ (fn).__replay),
 		relayOutput: /** @type {any} */ (fn).__aggregateRelayOutput !== false,
+		leaderOnly: Boolean(/** @type {any} */ (fn).__aggregateLeaderOnly),
 		_reducerEntries: Object.entries(reducers), _hydrationPromise: null,
 		// k-anon / DP privacy state. `cohort` counts distinct contributors (only
 		// when a contributor extractor is configured); `_lastWire` holds the last
@@ -4230,6 +4233,7 @@ function _registerWindowedAggregate(path, fn) {
 		forget, _generation: 0, _declaration: fn,
 		replay: Boolean(/** @type {any} */ (fn).__replay),
 		relayOutput: /** @type {any} */ (fn).__aggregateRelayOutput !== false,
+		leaderOnly: Boolean(/** @type {any} */ (fn).__aggregateLeaderOnly),
 		// The event fold checks for a passed boundary only when a window tumbles.
 		_tumbling: Object.values(windowsSpec).some((spec) => spec.type === 'tumbling'),
 		privacy
@@ -5705,7 +5709,7 @@ export function __registerDerived(path, fn) {
 
 		const entry = {
 			id: path, sources: null, sourceFactory, fn, _declaration: fn, topic: topicFn, snapshotEvent, replay,
-			debounce, timeoutMs, timer: null, dynamic: true, instances: new Map()
+			debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__derivedLeaderOnly), timeoutMs, timer: null, dynamic: true, instances: new Map()
 		};
 		derivedRegistry.set(path, entry);
 		_dynamicDerivedByFn.set(fn, entry);
@@ -5726,7 +5730,7 @@ export function __registerDerived(path, fn) {
 	// leading live.scoped layers on background recompute while keeping them on
 	// the exported stream's subscribe filter and direct calls.
 	const computeFn = _unwrapStaticDerivedCompute(fn);
-	const entry = { id: path, sources, fn: computeFn, _declaration: fn, topic: wireTopic, snapshotEvent, replay, debounce, timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
+	const entry = { id: path, sources, fn: computeFn, _declaration: fn, topic: wireTopic, snapshotEvent, replay, debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__derivedLeaderOnly), timeoutMs, timer: null, active: true, generation: 0, running: null, abandoned: 0, pending: false };
 	derivedRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _derivedBySource.get(src);
