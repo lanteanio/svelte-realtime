@@ -381,13 +381,9 @@ describe('live.forget - idempotency reverse index', () => {
 		}
 	});
 
-	it('forget tombstone: a duplicate WAITING on an in-flight sibling across a forget must not re-cache forgotten PII', async () => {
-		// The racing request here is a DUPLICATE that arrived before live.forget but
-		// parked in the inflight-wait loop; when its in-flight sibling is dropped it
-		// re-runs AFTER the purge. Its acquire time is snapshotted at arrival (before
-		// the wait), so it stays tombstoned even though its re-run and commit land past
-		// the grace window - otherwise it would cache the erased user's freshly-computed
-		// result for the full TTL (the exact leak idempotency exists to prevent).
+	it.each([false, true])('a duplicate waiting across forget cannot re-cache erased data (abort=%s)', async (abort) => {
+		// The duplicate shares a success or retries an aborted call. Both
+		// arrived before the purge, even if a retry starts past the grace window.
 		let wall = 1000;
 		let mono = 1000;
 		setRuntimeEnv({ clock: { now: () => wall, monotonic: () => mono, wallEpoch: () => wall } });
@@ -397,7 +393,10 @@ describe('live.forget - idempotency reverse index', () => {
 			const gate = new Promise((r) => { release = r; });
 			const fn = live.idempotent({}, async () => {
 				calls++;
-				if (calls === 1) await gate; // only the first (in-flight) call parks
+				if (calls === 1) {
+					await gate;
+					if (abort) throw new Error('retry');
+				}
 				return { secret: 'PII-' + calls };
 			});
 			const ctx = { user: { id: 'u1' }, tenantId: 't1', _idempotencyKey: 'k' };
@@ -407,20 +406,23 @@ describe('live.forget - idempotency reverse index', () => {
 			expect(calls).toBe(1);
 			const r2 = fn(ctx); // same key -> parks in the inflight-wait loop (arrival 1000)
 			await flush();
+			expect(calls).toBe(1);
 
 			// Forget WHILE both are pending, then advance the clock well past the grace.
 			await live.forget('u1', { tenantId: 't1' }); // tombstone at monotonic 1000
 			wall = 3000;
 			mono = 3000;
-			release(); // r1 resolves and is dropped; r2 wakes, re-acquires, re-runs
-			await r1;
-			await r2;
+			release();
+			if (abort) await expect(r1).rejects.toThrow('retry');
+			else expect(await r1).toEqual({ secret: 'PII-1' });
+			expect(await r2).toEqual({ secret: abort ? 'PII-2' : 'PII-1' });
+			expect(calls).toBe(abort ? 2 : 1);
 
-			// r2 arrived before the forget, so its commit must be dropped: a fresh call
-			// re-runs the handler instead of returning r2's forgotten result from cache.
-			const r3 = await fn(ctx);
-			expect(r3).not.toEqual({ secret: 'PII-2' });
-			expect(calls).toBe(3);
+			// Only a new request can cache a result again.
+			const fresh = { secret: abort ? 'PII-3' : 'PII-2' };
+			expect(await fn(ctx)).toEqual(fresh);
+			expect(await fn(ctx)).toEqual(fresh);
+			expect(calls).toBe(abort ? 3 : 2);
 		} finally {
 			resetRuntimeEnv();
 		}

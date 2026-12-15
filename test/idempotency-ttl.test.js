@@ -68,8 +68,10 @@ it('coalesces concurrent in-flight callers on ttlSeconds: 0 without caching sequ
 	const first = fn(ctx);
 	const second = fn(ctx);
 	const third = fn(ctx);
+	const different = expect(fn(ctx, 'different')).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
 	release();
 	expect(await Promise.all([first, second, third])).toEqual([{ run: 1 }, { run: 1 }, { run: 1 }]);
+	await different;
 	expect(runs).toBe(1);
 	// A sequential call after commit still bypasses cache when ttlSeconds is 0.
 	expect(await fn(ctx)).toEqual({ run: 2 });
