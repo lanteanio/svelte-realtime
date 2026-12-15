@@ -3485,9 +3485,26 @@ function _smoothCullTick(rec) {
 	// the local wall clock until the first ack establishes the owner-clock basis.
 	// Only used when hitTest is on (noteSend is gated on rec.lagComp below).
 	const t = rec.lagComp !== null ? (_edgeOwnerNow(rec) ?? wallEpoch()) : 0;
-	const catalog = [];
-	for (const [key, state] of rec.shadow) catalog.push({ key, state });
-	const relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? rec.pendingRelay : undefined);
+	const catalog = rec._cullCatalog ?? (rec._cullCatalog = []);
+	let catalogLen = 0;
+	for (const [key, state] of rec.shadow) {
+		let slot = catalog[catalogLen];
+		if (slot === undefined) {
+			slot = { key, state };
+			catalog[catalogLen] = slot;
+		} else {
+			slot.key = key;
+			slot.state = state;
+		}
+		catalogLen++;
+	}
+	catalog.length = catalogLen;
+	let relevancy;
+	try {
+		relevancy = rec.interest.compute(catalog, rec.registry.keys(), rec.interestTick++, rec.budgetOf ?? undefined, rec.sleeping, final, rec.noEcho ? rec.pendingRelay : undefined);
+	} finally {
+		for (let i = 0; i < catalogLen; i++) catalog[i].state = undefined;
+	}
 	if (epoch !== rec.lastSeenEpoch) {
 		rec.interest.invalidateDelivery();
 		if (rec.shadowDirty) _armSmoothTick(rec);

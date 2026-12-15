@@ -85,22 +85,9 @@ export function createLagComp(opts) {
 		 */
 		record(catalog, t) {
 			// Catch-up ticks can share a wall-clock millisecond. Replace that
-			// instant's samples without evicting older history or its gap marker.
-			// Distinct timestamps keep the ordinary per-entity append path.
-			if (t === lastRecordAt) {
-				catalog = catalog.filter(entry => {
-					const ring = rings.get(entry.key);
-					if (ring === undefined || ring.t[ring.head] !== t) return true;
-					let point;
-					try { point = position(entry.state); } catch { point = null; }
-					if (point) {
-						ring.x[ring.head] = point.x;
-						ring.y[ring.head] = point.y;
-						ring.st[ring.head] = entry.state;
-					}
-					return false;
-				});
-			}
+			// instant's samples in place without evicting older history or its
+			// gap marker, and without allocating an intermediate filtered array.
+			const sameTick = t === lastRecordAt;
 			lastRecordAt = t;
 			for (let i = 0; i < catalog.length; i++) {
 				const entry = catalog[i];
@@ -109,6 +96,17 @@ export function createLagComp(opts) {
 					p = position(entry.state);
 				} catch {
 					p = null;
+				}
+				if (sameTick) {
+					const existing = rings.get(entry.key);
+					if (existing !== undefined && existing.t[existing.head] === t) {
+						if (p) {
+							existing.x[existing.head] = p.x;
+							existing.y[existing.head] = p.y;
+							existing.st[existing.head] = entry.state;
+						}
+						continue;
+					}
 				}
 				if (!p) continue;
 				let r = rings.get(entry.key);
@@ -165,6 +163,10 @@ export function createLagComp(opts) {
 					lo = idx;
 					break;
 				}
+			}
+			// Exact timestamp match at lo does not straddle a later gap or teleport.
+			if (r.t[lo] === at) {
+				return { x: r.x[lo], y: r.y[lo], state: r.st[lo], fallback: false };
 			}
 			const hi = (lo + 1) % cap;
 			// The upper bracket resumed after an absence: the entity was dead / removed

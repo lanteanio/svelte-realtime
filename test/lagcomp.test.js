@@ -227,6 +227,16 @@ describe('lag-comp ring keyed through the monotonic clock (wall backstep safety)
 		ring.record([at('t', 20, 0)], 1100);
 		ring.record([at('t', 40, 0)], 1100);
 		expect(ring.sample('t', 1050)).toBeNull();
+		// Exact timestamp match at lo (1000) does not straddle the later gap.
+		expect(ring.sample('t', 1000)).toEqual({ x: 0, y: 0, state: { x: 0, y: 0 }, fallback: false });
+	});
+
+	it('returns exact lo sample at timestamp match even before a teleport jump', () => {
+		const ring = mk({ teleportThreshold: 50, maxRewindMs: 200 });
+		ring.record([at('a', 10, 20)], 1000);
+		ring.record([at('a', 500, 500)], 1050);
+		expect(ring.sample('a', 1000)).toEqual({ x: 10, y: 20, state: { x: 10, y: 20 }, fallback: false });
+		expect(ring.sample('a', 1025)).toBeNull();
 	});
 
 	// The smooth tick keys the ring through createMonotonicClock (record at mono(t)),

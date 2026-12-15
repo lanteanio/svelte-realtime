@@ -90,19 +90,101 @@ export function packCell(cx, cy) {
 }
 
 /**
- * Create a per-topic spatial index. Owns the per-tick scratch (the packed-cell
- * index, its bucket pool, and the query-output buffer).
+ * Create a per-topic spatial index. Owns the per-tick scratch (a generation-stamped
+ * open-addressing typed-array grid with intrusive linked lists and a reused query
+ * output buffer).
  * @param {{ cell?: number }} [opts] - grid cell size in position units (default 256).
  */
 export function createSpatialIndex({ cell = 256 } = {}) {
 	if (!Number.isFinite(cell) || cell <= 0) throw new RangeError('spatial cell must be a finite positive number');
-	/** @type {Map<number, number[]>} packed cell key -> entry-index bucket */
-	const cells = new Map();
-	/** @type {number[][]} recycled bucket arrays */
-	const pool = [];
+	let tableCap = 128;
+	let tableMask = tableCap - 1;
+	/** @type {Int32Array} generation stamp per open-addressing bucket */
+	let bucketGen = new Int32Array(tableCap);
+	/** @type {Int32Array} head entity index (-1 if empty) per bucket */
+	let bucketHead = new Int32Array(tableCap);
+	/** @type {Float64Array} exact integer cell X coordinate per active bucket */
+	let bucketX = new Float64Array(tableCap);
+	/** @type {Float64Array} exact integer cell Y coordinate per active bucket */
+	let bucketY = new Float64Array(tableCap);
+	/** @type {Int32Array} intrusive next-entity-index chain (sized >= n) */
+	let slotNext = new Int32Array(64);
+	let gen = 0;
+	let builtCount = 0;
 	/** @type {number[]} reused query result (entry indices) */
 	const out = [];
 	const range = { x: 0, y: 0, width: 0, height: 0 };
+
+	/**
+	 * Advance generation and ensure table capacity keeps load factor <= 0.5
+	 * BEFORE inserting tick entities.
+	 * @param {number} n
+	 */
+	function prepareTable(n) {
+		if (slotNext.length < n) {
+			let nextSlot = slotNext.length;
+			while (nextSlot < n) nextSlot *= 2;
+			slotNext = new Int32Array(nextSlot);
+		}
+		const minCap = Math.max(64, n * 2);
+		if (tableCap < minCap) {
+			let nextCap = tableCap;
+			while (nextCap < minCap) nextCap *= 2;
+			tableCap = nextCap;
+			tableMask = nextCap - 1;
+			bucketGen = new Int32Array(nextCap);
+			bucketHead = new Int32Array(nextCap);
+			bucketX = new Float64Array(nextCap);
+			bucketY = new Float64Array(nextCap);
+			gen = 1;
+		} else {
+			gen++;
+			if (gen >= 0x7fffffff) {
+				bucketGen.fill(0);
+				gen = 1;
+			}
+		}
+		builtCount = 0;
+	}
+
+	/**
+	 * Insert entity index `i` into exact grid cell `(cx, cy)` using 32-bit
+	 * `Math.imul` hashing and exact `(bucketX, bucketY)` open-addressing probe.
+	 * @param {number} i @param {number} cx @param {number} cy
+	 */
+	function insertCell(i, cx, cy) {
+		let slot = ((Math.imul(cx | 0, 73856093) ^ Math.imul(cy | 0, 19349663)) >>> 0) & tableMask;
+		while (bucketGen[slot] === gen) {
+			if (bucketX[slot] === cx && bucketY[slot] === cy) {
+				slotNext[i] = bucketHead[slot];
+				bucketHead[slot] = i;
+				builtCount++;
+				return;
+			}
+			slot = (slot + 1) & tableMask;
+		}
+		bucketGen[slot] = gen;
+		bucketX[slot] = cx;
+		bucketY[slot] = cy;
+		bucketHead[slot] = i;
+		slotNext[i] = -1;
+		builtCount++;
+	}
+
+	/**
+	 * Bin this tick's positioned entities into cells from SoA typed arrays.
+	 * @param {Float64Array} xs
+	 * @param {Float64Array} ys
+	 * @param {Uint8Array} hasPos
+	 * @param {number} n
+	 */
+	function buildSoA(xs, ys, hasPos, n) {
+		prepareTable(n);
+		for (let i = 0; i < n; i++) {
+			if (hasPos[i] === 0) continue;
+			insertCell(i, Math.floor(xs[i] / cell), Math.floor(ys[i] / cell));
+		}
+	}
 
 	/**
 	 * Bin this tick's positioned entities into cells. A null position is
@@ -112,25 +194,96 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 	 * @param {number} n - positions.length
 	 */
 	function build(positions, n) {
-		release();
+		prepareTable(n);
 		for (let i = 0; i < n; i++) {
 			const p = positions[i];
 			if (p === null) continue;
-			const ck = packCell(Math.floor(p.x / cell), Math.floor(p.y / cell));
-			let bucket = cells.get(ck);
-			if (!bucket) {
-				bucket = pool.pop() || [];
-				bucket.length = 0;
-				cells.set(ck, bucket);
-			}
-			bucket.push(i);
+			insertCell(i, Math.floor(p.x / cell), Math.floor(p.y / cell));
 		}
 	}
 
-	/** Return this tick's buckets to the pool and empty the index. */
+	/** Invalidate the current tick's bins in O(1) via generation bump. */
 	function release() {
-		for (const bucket of cells.values()) pool.push(bucket);
-		cells.clear();
+		builtCount = 0;
+		gen++;
+		if (gen >= 0x7fffffff) {
+			bucketGen.fill(0);
+			gen = 1;
+		}
+	}
+
+	/**
+	 * Flat distance-squared cull over SoA typed arrays.
+	 * @param {number} cx @param {number} cy @param {number} radius
+	 * @param {Float64Array} xs @param {Float64Array} ys @param {Uint8Array} hasPos
+	 * @param {number} n
+	 * @param {number[]} alwaysVisible
+	 * @returns {number[]}
+	 */
+	function cullDirectSoA(cx, cy, radius, xs, ys, hasPos, n, alwaysVisible) {
+		const r2 = radius * radius;
+		out.length = 0;
+		for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
+		if (r2 < MIN_NORMAL_SQUARE || !Number.isFinite(r2)) {
+			for (let i = 0; i < n; i++) {
+				if (hasPos[i] === 0) continue;
+				if (withinRadius(xs[i] - cx, ys[i] - cy, radius, r2)) out.push(i);
+			}
+			return out;
+		}
+		for (let i = 0; i < n; i++) {
+			if (hasPos[i] === 0) continue;
+			const dx = xs[i] - cx;
+			const dy = ys[i] - cy;
+			if (dx * dx + dy * dy <= r2) out.push(i);
+		}
+		return out;
+	}
+
+	/**
+	 * Spatial-index cull over SoA typed arrays.
+	 * @param {number} cx @param {number} cy @param {number} radius
+	 * @param {Float64Array} xs @param {Float64Array} ys @param {Uint8Array} hasPos
+	 * @param {number} n
+	 * @param {number[]} alwaysVisible
+	 * @returns {number[]}
+	 */
+	function cullIndexedSoA(cx, cy, radius, xs, ys, hasPos, n, alwaysVisible) {
+		if (builtCount === 0) {
+			out.length = 0;
+			for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
+			return out;
+		}
+		if (!cellRange(cx, cy, radius, cell, n, range)) {
+			return cullDirectSoA(cx, cy, radius, xs, ys, hasPos, n, alwaysVisible);
+		}
+		const r2 = radius * radius;
+		if (r2 < MIN_NORMAL_SQUARE || !Number.isFinite(r2)) {
+			return cullDirectSoA(cx, cy, radius, xs, ys, hasPos, n, alwaysVisible);
+		}
+		out.length = 0;
+		for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
+		const { x: x0, y: y0, width, height } = range;
+		for (let iy = 0; iy < height; iy++) {
+			const qcy = y0 + iy;
+			const hy = Math.imul(qcy | 0, 19349663);
+			for (let ix = 0; ix < width; ix++) {
+				const qcx = x0 + ix;
+				let slot = ((Math.imul(qcx | 0, 73856093) ^ hy) >>> 0) & tableMask;
+				while (bucketGen[slot] === gen) {
+					if (bucketX[slot] === qcx && bucketY[slot] === qcy) {
+						for (let i = bucketHead[slot]; i !== -1; i = slotNext[i]) {
+							const dx = xs[i] - cx;
+							const dy = ys[i] - cy;
+							if (dx * dx + dy * dy <= r2) out.push(i);
+						}
+						break;
+					}
+					slot = (slot + 1) & tableMask;
+				}
+			}
+		}
+		return out;
 	}
 
 	/**
@@ -182,6 +335,11 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 	 * @returns {number[]}
 	 */
 	function cullIndexed(cx, cy, radius, positions, n, alwaysVisible) {
+		if (builtCount === 0) {
+			out.length = 0;
+			for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
+			return out;
+		}
 		if (!cellRange(cx, cy, radius, cell, n, range)) {
 			return cullDirect(cx, cy, radius, positions, n, alwaysVisible);
 		}
@@ -191,15 +349,22 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 		for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
 		const { x: x0, y: y0, width, height } = range;
 		for (let iy = 0; iy < height; iy++) {
+			const qcy = y0 + iy;
+			const hy = Math.imul(qcy | 0, 19349663);
 			for (let ix = 0; ix < width; ix++) {
-				const bucket = cells.get(packCell(x0 + ix, y0 + iy));
-				if (!bucket) continue;
-				for (let bi = 0; bi < bucket.length; bi++) {
-					const i = bucket[bi];
-					const p = positions[i];
-					const dx = p.x - cx;
-					const dy = p.y - cy;
-					if (dx * dx + dy * dy <= r2) out.push(i);
+				const qcx = x0 + ix;
+				let slot = ((Math.imul(qcx | 0, 73856093) ^ hy) >>> 0) & tableMask;
+				while (bucketGen[slot] === gen) {
+					if (bucketX[slot] === qcx && bucketY[slot] === qcy) {
+						for (let i = bucketHead[slot]; i !== -1; i = slotNext[i]) {
+							const p = positions[i];
+							const dx = p.x - cx;
+							const dy = p.y - cy;
+							if (dx * dx + dy * dy <= r2) out.push(i);
+						}
+						break;
+					}
+					slot = (slot + 1) & tableMask;
 				}
 			}
 		}
@@ -209,9 +374,16 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 	/** Reset all scratch (topic teardown). */
 	function reset() {
 		out.length = 0;
-		pool.length = 0;
-		cells.clear();
+		builtCount = 0;
+		tableCap = 128;
+		tableMask = tableCap - 1;
+		bucketGen = new Int32Array(tableCap);
+		bucketHead = new Int32Array(tableCap);
+		bucketX = new Float64Array(tableCap);
+		bucketY = new Float64Array(tableCap);
+		slotNext = new Int32Array(64);
+		gen = 0;
 	}
 
-	return { build, release, cullDirect, cullIndexed, reset };
+	return { build, buildSoA, release, cullDirect, cullDirectSoA, cullIndexed, cullIndexedSoA, reset };
 }

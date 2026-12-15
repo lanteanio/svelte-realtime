@@ -227,11 +227,13 @@ export function createInterestState(interest, isObserver) {
 	let lastN = 0;
 	let lastUseIndex = false;
 
-	// Per-tick scratch (reused; no steady-state allocation in the catalog scan).
-	/** @type {Array<{ x: number, y: number } | null>} resolved position per catalog index */
-	const positions = [];
-	/** @type {Array<{ x: number, y: number }>} pooled position objects, reused each tick */
-	const posPool = [];
+	// Per-tick scratch (reused SoA typed arrays; zero steady-state allocation).
+	/** @type {Float64Array} resolved X per catalog index */
+	let posX = new Float64Array(64);
+	/** @type {Float64Array} resolved Y per catalog index */
+	let posY = new Float64Array(64);
+	/** @type {Uint8Array} 1 when slot `i` has a finite position, 0 when always-visible */
+	let hasPos = new Uint8Array(64);
 	/** @type {string[]} entity key per catalog index */
 	const keys = [];
 	/** @type {number[]} stagger hash for the key at each catalog index */
@@ -323,7 +325,7 @@ export function createInterestState(interest, isObserver) {
 	function farther(a, b) {
 		return distances[a] > distances[b] || (distances[a] === distances[b] && keys[a] > keys[b]);
 	}
-	function selectNearest(candidates, center, limit) {
+	function selectNearest(candidates, cx, cy, limit) {
 		nearest.clear();
 		heapLen = 0;
 		if (limit <= 0) return;
@@ -338,8 +340,7 @@ export function createInterestState(interest, isObserver) {
 			distances = new Float64Array(next);
 		}
 		for (const i of candidates) {
-			const p = positions[i];
-			if (!p || versions?.[i]) continue;
+			if (hasPos[i] === 0 || versions?.[i]) continue;
 			if (i >= distances.length) {
 				let next = distances.length;
 				while (next <= i) next *= 2;
@@ -347,7 +348,7 @@ export function createInterestState(interest, isObserver) {
 				grown.set(distances);
 				distances = grown;
 			}
-			let dx = p.x - center.x, dy = p.y - center.y;
+			let dx = posX[i] - cx, dy = posY[i] - cy;
 			if (radius > 1e154) { dx /= radius; dy /= radius; }
 			distances[i] = dx * dx + dy * dy;
 			if (heapLen < limit) {
@@ -468,25 +469,26 @@ export function createInterestState(interest, isObserver) {
 	}
 
 	/**
-	 * Resolve an entity's {x,y} via the app's position fn into the pooled slot for
-	 * catalog index `i`, or null when there is no position fn, the fn returns
-	 * null/undefined, the result is not a finite pair, OR the fn throws. A null
-	 * position is always-visible: treating a thrown or malformed position as
-	 * always-visible over-delivers (the safe polarity) rather than letting one bad
-	 * entity's position() escape and abort the whole tick.
+	 * Resolve an entity's {x,y} via the app's position fn into the SoA typed-array
+	 * slot for catalog index `i`. Returns true when positioned, false when null,
+	 * non-finite, or throwing (always-visible over-deliver polarity).
 	 * @param {any} state @param {number} i
+	 * @returns {boolean}
 	 */
 	function resolvePosition(state, i) {
-		if (positionFn === null) return null;
+		if (positionFn === null) { hasPos[i] = 0; return false; }
 		let p;
-		try { p = positionFn(state); } catch { return null; }
-		if (p === null || p === undefined) return null;
+		try { p = positionFn(state); } catch { hasPos[i] = 0; return false; }
+		if (p === null || p === undefined) { hasPos[i] = 0; return false; }
 		const x = p.x, y = p.y;
-		if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return null;
-		let pooled = posPool[i];
-		if (pooled === undefined) { pooled = { x: 0, y: 0 }; posPool[i] = pooled; }
-		pooled.x = x; pooled.y = y;
-		return pooled;
+		if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
+			hasPos[i] = 0;
+			return false;
+		}
+		posX[i] = x;
+		posY[i] = y;
+		hasPos[i] = 1;
+		return true;
 	}
 
 	/**
@@ -553,6 +555,13 @@ export function createInterestState(interest, isObserver) {
 		owed = false;
 		const budgeted = typeof budgetOf === 'function';
 		const n = catalog.length;
+		if (n > posX.length) {
+			let next = posX.length;
+			while (next < n) next *= 2;
+			posX = new Float64Array(next);
+			posY = new Float64Array(next);
+			hasPos = new Uint8Array(next);
+		}
 		if (sleeping) versions.length = n;
 
 		// 1. Resolve every entity's position once; collect the always-visible ones.
@@ -570,8 +579,7 @@ export function createInterestState(interest, isObserver) {
 				versions[i] = marker;
 				if (marker) sleepMarkers.add(marker);
 			}
-			positions[i] = resolvePosition(entry.state, i);
-			if (positions[i] === null) alwaysVisible.push(i);
+			if (!resolvePosition(entry.state, i)) alwaysVisible.push(i);
 		}
 		// Moving entities usually retain catalog order. Rebuild only when a
 		// slot changes or the tail shrinks, including swaps of existing keys.
@@ -585,8 +593,8 @@ export function createInterestState(interest, isObserver) {
 
 		// 2. Build the index only past the crossover; below it a flat scan is cheaper.
 		const useIndex = n > INDEX_CROSSOVER;
-		if (useIndex) index.build(positions, n);
-		else index.release(); // drop any stale bins from a prior indexed tick; the flat path reads positions directly
+		if (useIndex) index.buildSoA(posX, posY, hasPos, n);
+		else index.release(); // drop any stale bins from a prior indexed tick; the flat path reads typed arrays directly
 
 		const relevancy = new Map();
 		let lastX, lastY, lastCandidates;
@@ -601,19 +609,26 @@ export function createInterestState(interest, isObserver) {
 			// unreported-viewport safety contract - still delta-gated so a static board
 			// is not re-sent every tick. Under centerPolicy 'own-entity' the precedence
 			// flips: a positioned own entity beats the override (the radar gate).
-			let center;
+			let cx = 0, cy = 0, wholeBoard = true;
 			if (ownFirst) {
 				const ownIdx = indexByKey.get(identity);
-				center = ownIdx !== undefined ? positions[ownIdx] : null;
-				if (center === null) center = centers.get(identity) ?? null;
+				if (ownIdx !== undefined && hasPos[ownIdx] === 1) {
+					cx = posX[ownIdx]; cy = posY[ownIdx]; wholeBoard = false;
+				} else {
+					const override = centers.get(identity);
+					if (override !== undefined) { cx = override.x; cy = override.y; wholeBoard = false; }
+				}
 			} else {
-				center = centers.get(identity);
-				if (center === undefined) {
+				const override = centers.get(identity);
+				if (override !== undefined) {
+					cx = override.x; cy = override.y; wholeBoard = false;
+				} else {
 					const ownIdx = indexByKey.get(identity);
-					center = ownIdx !== undefined ? positions[ownIdx] : null;
+					if (ownIdx !== undefined && hasPos[ownIdx] === 1) {
+						cx = posX[ownIdx]; cy = posY[ownIdx]; wholeBoard = false;
+					}
 				}
 			}
-			const wholeBoard = center === null || center === undefined;
 
 			let lodForS = lod.get(identity);
 			if (lodForS === undefined) { lodForS = new Map(); lod.set(identity, lodForS); }
@@ -637,17 +652,17 @@ export function createInterestState(interest, isObserver) {
 			let cand;
 			if (wholeBoard) {
 				cand = isObserver && isObserver(identity) ? alwaysVisible : null;
-			} else if (hotspot && lastX === center.x && lastY === center.y) {
+			} else if (hotspot && lastX === cx && lastY === cy) {
 				// Adjacent cameras on one point share geometry for this pass. The
 				// spatial index scratch remains live until the next different query.
 				cand = lastCandidates;
 			} else {
 				cand = useIndex
-					? index.cullIndexed(center.x, center.y, radius, positions, n, alwaysVisible)
-					: index.cullDirect(center.x, center.y, radius, positions, n, alwaysVisible);
+					? index.cullIndexedSoA(cx, cy, radius, posX, posY, hasPos, n, alwaysVisible)
+					: index.cullDirectSoA(cx, cy, radius, posX, posY, hasPos, n, alwaysVisible);
 				if (hotspot) {
-					lastX = center.x; lastY = center.y; lastCandidates = cand;
-					if (cand.length > hotspot.nearest) selectNearest(cand, center, hotspot.nearest + 1);
+					lastX = cx; lastY = cy; lastCandidates = cand;
+					if (cand.length > hotspot.nearest) selectNearest(cand, cx, cy, hotspot.nearest + 1);
 				}
 			}
 			const count = cand === null ? n : cand.length;
@@ -661,7 +676,7 @@ export function createInterestState(interest, isObserver) {
 			for (let c = 0; c < count; c++) {
 				const idx = cand === null ? c : cand[c];
 				const key = keys[idx];
-				const pos = positions[idx];
+				const positioned = hasPos[idx] === 1;
 				const asleep = sleeping && versions[idx];
 				const state = asleep || catalog[idx].state;
 				let prev = lodForS.get(key);
@@ -674,7 +689,7 @@ export function createInterestState(interest, isObserver) {
 				}
 				const prevSent = prev.sent;
 				const changed = state !== prevSent;
-				if (pos === null || wholeBoard) {
+				if (!positioned || wholeBoard) {
 					// Always-visible, or any entity for an uncentered subscriber: band 0,
 					// delivered on every change (no distance throttle).
 					prev.band = 0;
@@ -684,8 +699,8 @@ export function createInterestState(interest, isObserver) {
 					}
 					continue;
 				}
-				const dx = pos.x - center.x;
-				const dy = pos.y - center.y;
+				const dx = posX[idx] - cx;
+				const dy = posY[idx] - cy;
 				const d2 = dx * dx + dy * dy;
 				const prevBand = prev.band;
 				const band = bandFor(bands, d2, prevBand);
@@ -908,8 +923,8 @@ export function createInterestState(interest, isObserver) {
 			const result = [];
 			if (lastN === 0) return result;
 			const idxs = lastUseIndex
-				? index.cullIndexed(cx, cy, queryRadius, positions, lastN, noAlwaysVisible)
-				: index.cullDirect(cx, cy, queryRadius, positions, lastN, noAlwaysVisible);
+				? index.cullIndexedSoA(cx, cy, queryRadius, posX, posY, hasPos, lastN, noAlwaysVisible)
+				: index.cullDirectSoA(cx, cy, queryRadius, posX, posY, hasPos, lastN, noAlwaysVisible);
 			for (let i = 0; i < idxs.length; i++) result.push(keys[idxs[i]]);
 			return result;
 		},

@@ -88,4 +88,41 @@ describe('spatial index (relevancy grid)', () => {
 	it('INDEX_CROSSOVER is the documented 512 default', () => {
 		expect(INDEX_CROSSOVER).toBe(512);
 	});
+
+	it('typed-array SoA grid handles large coordinates, 3000+ entities, non-power-of-two cells, and O(1) release cleanly', () => {
+		const idx = createSpatialIndex({ cell: 100 });
+		const n = 3200;
+		const xs = new Float64Array(n);
+		const ys = new Float64Array(n);
+		const hasPos = new Uint8Array(n);
+		const keys = new Array(n);
+		const alwaysVisible = [];
+		// Include coordinates past |cx| >= 52 and non-power-of-two exact cell edges (e.g. 2900 / 100 === 29).
+		const baseOffset = 1_000_000;
+		for (let i = 0; i < n; i++) {
+			keys[i] = 'e' + i;
+			if (i % 500 === 0) {
+				hasPos[i] = 0;
+				alwaysVisible.push(i);
+			} else {
+				hasPos[i] = 1;
+				xs[i] = baseOffset + ((i * 73) % 10000) - 5000;
+				ys[i] = -baseOffset + ((i * 137) % 10000) - 5000;
+			}
+		}
+		xs[1] = 2900; ys[1] = 2900; hasPos[1] = 1;
+		idx.buildSoA(xs, ys, hasPos, n);
+		for (const [cx, cy, r] of [
+			[baseOffset, -baseOffset, 350],
+			[baseOffset + 2500, -baseOffset - 2500, 600],
+			[2900, 2900, 10]
+		]) {
+			const direct = keysOf(idx.cullDirectSoA(cx, cy, r, xs, ys, hasPos, n, alwaysVisible), keys);
+			const indexed = keysOf(idx.cullIndexedSoA(cx, cy, r, xs, ys, hasPos, n, alwaysVisible), keys);
+			expect(indexed).toEqual(direct);
+		}
+		idx.release();
+		expect(keysOf(idx.cullIndexedSoA(2900, 2900, 10, xs, ys, hasPos, n, alwaysVisible), keys))
+			.toEqual(keysOf(alwaysVisible, keys));
+	});
 });
