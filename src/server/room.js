@@ -924,7 +924,7 @@ export const _roomRegister = function room(config) {
 				// before the client registers this store. A lone presence viewer
 				// (no paired data-join) resolves undefined and is never injected.
 				const self = await _presenceClaimAwait(ctx.ws, dataTopic);
-				if (self && self.data != null && !roster.some((e) => e.key === self.key)) {
+				if (!failed && self && self.data != null && !roster.some((e) => e.key === self.key)) {
 					// Shaped like every other entry (a reconnect's payload can carry
 					// sticky fields).
 					roster.push(_presenceRosterEntry(self.key, self.data, isSticky));

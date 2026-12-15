@@ -204,7 +204,8 @@ describe('multi-instance rooms client stream outage resilience', () => {
 			resumeOnline();
 			await until(() => get(conn.status) === 'open', 'reconnected');
 			await until(
-				() => get(presence.status) === 'connected'
+				() => get(data.status) === 'connected'
+					&& get(presence.status) === 'connected'
 					&& get(owner.status) === 'connected'
 					&& get(rooms.status) === 'connected',
 				'degraded streams reloaded during outage'

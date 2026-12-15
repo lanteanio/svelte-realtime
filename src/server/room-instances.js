@@ -469,6 +469,7 @@ function _safeOwnerEmit(inst, topic, change) {
  *   inFlightRoomAdjusts: Map<string, number>,
  *   inFlightMemberFences: Map<string, { instId: string, p: number, o: number, c: number }>,
  *   inFlightRoomFences: Map<string, { instId: string, count: number }>,
+ *   inFlightLedgerOps: number,
  *   pendingReapIds: Set<string>,
  *   peerAliveUntil: Map<string, number>,
  *   watchedRooms: Map<string, { topic: string, isSticky: Function | null }>,
@@ -523,6 +524,7 @@ function _instanceFor(platform, create = true) {
 			inFlightRoomAdjusts: new Map(),
 			inFlightMemberFences: new Map(),
 			inFlightRoomFences: new Map(),
+			inFlightLedgerOps: 0,
 			pendingReapIds: new Set(),
 			peerAliveUntil: new Map(),
 			watchedRooms: new Map(),
@@ -614,9 +616,25 @@ function _ensureTimers(inst) {
 
 /** @param {InstanceRecord} inst */
 function _maybeIdleStop(inst) {
-	if (!_needsHeartbeat(inst) && inst.heartbeatTimer) {
-		clearIntervalTimer(inst.heartbeatTimer);
-		inst.heartbeatTimer = null;
+	if (!_needsHeartbeat(inst)) {
+		if (inst.heartbeatTimer) {
+			clearIntervalTimer(inst.heartbeatTimer);
+			inst.heartbeatTimer = null;
+		}
+		// Once heartbeat stops, Redis may expire our alive lease before the next join.
+		// Reset aliveEnsured and rotate inst.id when no resync or in-flight fence/adjust
+		// references the old id so wake-up always creates a fresh lease cleanly.
+		if (
+			inst.aliveEnsured
+			&& !inst.resyncPromise
+			&& inst.inFlightLedgerOps === 0
+			&& inst.inFlightMemberFences.size === 0
+			&& inst.inFlightRoomFences.size === 0
+			&& inst.inFlightRoomAdjusts.size === 0
+		) {
+			inst.aliveEnsured = false;
+			inst.id = randomUuid();
+		}
 	}
 	if (!_hasActiveState(inst)) {
 		_stopTimers(inst);
@@ -737,6 +755,7 @@ export async function _instTrackMemberAcquire(platform, storageTopic, userId, fl
 		_scheduleRecoveryTimer(inst);
 		return;
 	}
+	inst.inFlightLedgerOps++;
 	try {
 		await _ensureAlive(inst);
 		const attemptInstId = inst.id;
@@ -786,6 +805,9 @@ export async function _instTrackMemberAcquire(platform, storageTopic, userId, fl
 		_markNeedsResync(inst);
 		_ensureTimers(inst);
 		_scheduleRecoveryTimer(inst);
+	} finally {
+		inst.inFlightLedgerOps--;
+		_maybeIdleStop(inst);
 	}
 }
 
@@ -1137,6 +1159,7 @@ export async function _instCompleteFencedMemberRelease(platform, storageTopic, u
 		}
 	}
 	if (!inst.leases) return;
+	inst.inFlightLedgerOps++;
 	try {
 		if (inst.id === instId && !_hasHeldMemberInTopic(inst, storageTopic)) {
 			const { redis, key } = inst.store;
@@ -1147,6 +1170,7 @@ export async function _instCompleteFencedMemberRelease(platform, storageTopic, u
 		_ensureTimers(inst);
 		_scheduleRecoveryTimer(inst);
 	} finally {
+		inst.inFlightLedgerOps--;
 		_maybeIdleStop(inst);
 	}
 }
@@ -1375,13 +1399,15 @@ export async function _instTrackMemberRelease(platform, storageTopic, userId, fl
 	if (!inst.leases) return;
 	if (!entry && !meta.strict) return;
 	const counts = _memberLedgerCountsFor(inst, mapKey);
+	const instId = inst.id;
+	inst.inFlightLedgerOps++;
 	try {
 		const { redis, key } = inst.store;
-		const heldKey = key(_instHeldKey(inst.id));
+		const heldKey = key(_instHeldKey(instId));
 		await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
 		if (counts.p === 0 && counts.o === 0 && counts.c === 0) {
-			if (!_hasHeldMemberInTopic(inst, storageTopic)) {
-				await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), inst.id);
+			if (inst.id === instId && !_hasHeldMemberInTopic(inst, storageTopic)) {
+				await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), instId);
 			}
 		} else {
 			await redis.expire(heldKey, _ledgerTtlSec);
@@ -1392,6 +1418,7 @@ export async function _instTrackMemberRelease(platform, storageTopic, userId, fl
 		_ensureTimers(inst);
 		_scheduleRecoveryTimer(inst);
 	} finally {
+		inst.inFlightLedgerOps--;
 		_maybeIdleStop(inst);
 	}
 }
@@ -1500,16 +1527,18 @@ export async function _instTrackRoomDir(platform, enumId, dataTopic, localCount,
 		if (meta.failed) return;
 	}
 	if (meta.alreadyFenced) {
+		inst.inFlightLedgerOps++;
 		try {
 			if (inst.id === meta.fencedInstId && !_hasHeldRoomInDir(inst, enumId)) {
 				const { redis, key } = inst.store;
-				await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + enumId), inst.id);
+				await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + enumId), meta.fencedInstId);
 			}
 		} catch {
 			_markNeedsResync(inst);
 			_ensureTimers(inst);
 			_scheduleRecoveryTimer(inst);
 		} finally {
+			inst.inFlightLedgerOps--;
 			if (localCount <= 0) _maybeIdleStop(inst);
 		}
 		return;
@@ -1517,6 +1546,7 @@ export async function _instTrackRoomDir(platform, enumId, dataTopic, localCount,
 	const acquiredDelta = (!meta.failed && typeof meta.delta === 'number' && meta.delta > 0)
 		? meta.delta
 		: (!meta.failed && meta.delta === undefined && localCount > 0 ? localCount : 0);
+	inst.inFlightLedgerOps++;
 	try {
 		const { redis, key } = inst.store;
 		const dirKey = key(_INST_ROOMS_DIR_PREFIX + enumId);
@@ -1589,6 +1619,7 @@ export async function _instTrackRoomDir(platform, enumId, dataTopic, localCount,
 		_ensureTimers(inst);
 		_scheduleRecoveryTimer(inst);
 	} finally {
+		inst.inFlightLedgerOps--;
 		if (localCount <= 0) _maybeIdleStop(inst);
 	}
 }

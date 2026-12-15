@@ -1379,4 +1379,51 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 		await ds.__onUnsubscribe(ctx2, 'lobby:ttl', 0);
 		expect((await _clusterRoomsList(platformA, 'test/multi-room')).find(r => r.topic === 'lobby:ttl')).toBeUndefined();
 	});
+
+	it('re-establishes a fresh lease after going idle past the lease TTL so a peer never reaps or inflates wake-up joins', async () => {
+		vi.useFakeTimers();
+		try {
+			const redis = createMockRedis();
+			const room = makeRoom();
+			const ds = room.__dataStream;
+			const platformA = makePlatform(redis);
+			const platformB = makePlatform(redis);
+
+			// Worker A serves Alice, then Alice leaves so Worker A goes completely idle.
+			const ctxAlice = makeCtx('alice', platformA);
+			await ds.__onSubscribe(ctxAlice, 'lobby:idle', ['idle']);
+			const idBeforeIdle = _getRoomInstanceIdForTests(platformA);
+			await ds.__onUnsubscribe(ctxAlice, 'lobby:idle', 0);
+			await vi.advanceTimersByTimeAsync(5_000);
+			await Promise.resolve();
+
+			// Worker A rotated its instance id and cleared aliveEnsured when idle stopped.
+			const idAfterIdle = _getRoomInstanceIdForTests(platformA);
+			expect(idAfterIdle).not.toBe(idBeforeIdle);
+
+			// Simulate idle duration past the 45s lease TTL: old alive key expires in Redis.
+			await redis.del('__live-inst:alive:{' + idBeforeIdle + '}');
+
+			// Worker B holds Bob; then Carol joins on the previously idle Worker A.
+			const ctxBob = makeCtx('bob', platformB);
+			await ds.__onSubscribe(ctxBob, 'lobby:idle', ['idle']);
+			const ctxCarol = makeCtx('carol', platformA);
+			await ds.__onSubscribe(ctxCarol, 'lobby:idle', ['idle']);
+
+			// Worker A wrote a fresh alive key for its rotated id; peer reconcile does not reap Carol.
+			expect(await redis.get('__live-inst:alive:{' + idAfterIdle + '}')).toBe('1');
+			await _reconcileRoomInstanceNowForTests(platformB);
+
+			const roster = await redis.hgetall('__live-presence:lobby:idle');
+			expect(roster['c:bob']).toBe('1');
+			expect(roster['c:carol']).toBe('1');
+			expect((await _clusterRoomsList(platformB, 'test/multi-room')).find(r => r.topic === 'lobby:idle')?.count).toBe(2);
+
+			// Subsequent heartbeat keeps counts exact (no +1 resync inflation).
+			await vi.advanceTimersByTimeAsync(15_000);
+			expect((await _clusterRoomsList(platformB, 'test/multi-room')).find(r => r.topic === 'lobby:idle')?.count).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
