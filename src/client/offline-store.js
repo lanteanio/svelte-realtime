@@ -64,10 +64,17 @@ function _checkpointDue(value, at, occupied) {
 }
 
 const STORAGE_TIMEOUT_MS = 5000;
-const _storeHealth = /* @__PURE__ */ new WeakMap();
-export function _offlineStoreHealth(store) { return _storeHealth.get(store); }
+/**
+ * Own enumerable Symbol carrying internal store capabilities (`durable`,
+ * `tabScoped`, `health`) so decorating or wrapping a built-in store with object
+ * spread (`{ ...createIndexedDbStore(), put(...) {} }`) or `Object.assign`
+ * preserves cross-tab key disambiguation, flush locking, and health tracking
+ * without leaking into `Object.keys` or `JSON.stringify`.
+ */
+const _STORE_META = Symbol('svelte-realtime.offlineStore');
+export function _offlineStoreHealth(store) { return store?.[_STORE_META]?.health; }
 export function _markOfflineRowsErased(store, keys) {
-	const health = _storeHealth.get(store);
+	const health = _offlineStoreHealth(store);
 	if (health) for (const key of keys) health.unreadable.delete(key);
 }
 const _storageWarned = /* @__PURE__ */ new Set();
@@ -95,18 +102,13 @@ function _warnStorage(err, operation) {
  * @property {(prefix: string) => Promise<void>} clear - Delete every entry whose key starts with `prefix`.
  */
 
-/** Stores that keep nothing past the page: a write to one stores nothing durable. */
-const _memoryStores = new WeakSet();
-/** Stores shared across browser tabs (IndexedDB), requiring tab-unique row keys and cross-tab flush locks. */
-const _tabScopedStores = new WeakSet();
-
 /**
  * @internal Whether a successful write to `store` outlives the page.
  * @param {OfflineStore} store
  * @returns {boolean}
  */
 export function _isDurableStore(store) {
-	return !_memoryStores.has(store);
+	return store?.[_STORE_META]?.durable !== false;
 }
 
 /**
@@ -115,7 +117,7 @@ export function _isDurableStore(store) {
  * @returns {boolean}
  */
 export function _isTabScopedStore(store) {
-	return !!store && _tabScopedStores.has(store);
+	return Boolean(store?.[_STORE_META]?.tabScoped);
 }
 
 /**
@@ -126,6 +128,7 @@ export function _isTabScopedStore(store) {
 export function createMemoryStore() {
 	const map = new Map();
 	const store = {
+		[_STORE_META]: { durable: false, tabScoped: false },
 		async getAll(prefix) {
 			const out = [];
 			for (const [key, value] of map) {
@@ -152,7 +155,6 @@ export function createMemoryStore() {
 			}
 		}
 	};
-	_memoryStores.add(store);
 	return store;
 }
 
@@ -465,6 +467,7 @@ export function createIndexedDbStore() {
 		} catch { health.failedErasure = true; }
 	}
 	const store = {
+		[_STORE_META]: { durable: true, tabScoped: true, health },
 		getAll(prefix) { return read(prefix); },
 		keys(prefix) { return read(prefix, true); },
 		get(key) { return read(key, false, true); },
@@ -482,8 +485,6 @@ export function createIndexedDbStore() {
 			await commit((store) => { store.delete(IDBKeyRange.bound(prefix, prefix + '\uffff')); }, 'clear').catch(() => {});
 		}
 	};
-	_storeHealth.set(store, health);
-	_tabScopedStores.add(store);
 	return store;
 }
 

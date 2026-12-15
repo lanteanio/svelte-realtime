@@ -279,9 +279,11 @@ async function spawnTab(serverSent) {
 	}));
 
 	const mod = await import('../src/client.js');
+	const storeMod = await import('../src/client/offline-store.js');
 	mod._resetOffline();
 	return {
 		mod,
+		storeMod,
 		wire,
 		setStatus(next) {
 			currentStatus = next;
@@ -658,5 +660,101 @@ describe('cross-tab IndexedDB offline queue isolation and coordination', () => {
 		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
 		expect(idb.map.get('c:default')?.lastUploadedSeq).toBe(2);
 		expect(tabB.mod.offlineCheckpoint().lastUploadedSeq).toBe(2);
+	});
+
+	it('preserves tab-unique keys, cross-tab locks, and health when createIndexedDbStore is decorated with object spread', async () => {
+		const idb = createSharedIndexedDb();
+		const lockHub = createSharedLocks();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', { locks: lockHub.locks });
+
+		const sent = [];
+		const tabA = await spawnTab(sent);
+		const tabB = await spawnTab(sent);
+
+		const decorate = (tab) => {
+			const base = tab.storeMod.createIndexedDbStore();
+			return {
+				...base,
+				async put(k, v) { return base.put(k, v); }
+			};
+		};
+		const storeA = decorate(tabA);
+		const storeB = decorate(tabB);
+		expect(tabA.storeMod._isTabScopedStore(storeA)).toBe(true);
+		expect(tabA.storeMod._isDurableStore(storeA)).toBe(true);
+		expect(tabA.storeMod._offlineStoreHealth(storeA)).toBeDefined();
+		expect(tabA.storeMod._isDurableStore({ ...tabA.storeMod.createMemoryStore() })).toBe(false);
+
+		tabA.mod.configure({ offline: { queue: true, persist: storeA } });
+		tabB.mod.configure({ offline: { queue: true, persist: storeB } });
+		await until(() => tabA.mod.offlinePersistence().status === 'ready' && tabB.mod.offlinePersistence().status === 'ready');
+
+		tabA.setStatus('disconnected');
+		tabB.setStatus('disconnected');
+
+		const pA = tabA.mod.__rpc('orders/create')({ tab: 'A' });
+		const pB = tabB.mod.__rpc('orders/create')({ tab: 'B' });
+
+		await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 2);
+		const rowKeys = [...idb.map.keys()].filter((k) => k.startsWith('q:')).sort();
+		expect(rowKeys).toHaveLength(2);
+		expect(rowKeys[0]).not.toBe(rowKeys[1]);
+		expect(rowKeys[0]).toMatch(/^q:default:000000000001:t[0-9a-f]{12}$/);
+		expect(rowKeys[1]).toMatch(/^q:default:000000000001:t[0-9a-f]{12}$/);
+
+		tabA.setStatus('open');
+		tabB.setStatus('open');
+
+		await until(() => sent.length >= 1);
+		sent[0].reply({ ok: true, data: { applied: sent[0].msg.args[0].tab } });
+		await until(() => sent.length >= 2);
+		sent[1].reply({ ok: true, data: { applied: sent[1].msg.args[0].tab } });
+
+		expect(await pA).toEqual({ applied: 'A' });
+		expect(await pB).toEqual({ applied: 'B' });
+		expect(lockHub.maxConcurrent).toBe(1);
+		expect(sent).toHaveLength(2);
+	});
+
+	it('arbitrates BroadcastChannel fallback locks when Date.now returns zero', async () => {
+		const idb = createSharedIndexedDb();
+		idb.map.set('q:default:000000000001:t333333333333', {
+			seq: 1,
+			path: 'counter/inc',
+			args: [1],
+			queuedAt: 0,
+			idempotencyKey: 'off-zero-clock-1'
+		});
+		const bus = createBroadcastBus();
+		vi.stubGlobal('indexedDB', idb);
+		vi.stubGlobal('navigator', {});
+		vi.stubGlobal('BroadcastChannel', bus.MockBroadcastChannel);
+		const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(0);
+		try {
+			const sent = [];
+			const tabA = await spawnTab(sent);
+			const tabB = await spawnTab(sent);
+
+			tabA.mod.configure({ offline: { queue: true, persist: true } });
+			tabB.mod.configure({ offline: { queue: true, persist: true } });
+			tabA.setStatus('disconnected');
+			tabB.setStatus('disconnected');
+			await until(() => tabA.mod.offlinePersistence().status === 'ready' && tabB.mod.offlinePersistence().status === 'ready');
+
+			tabA.setStatus('open');
+			tabB.setStatus('open');
+
+			await until(() => sent.length === 1);
+			await flush(60);
+			expect(sent).toHaveLength(1);
+			sent[0].reply({ ok: true, data: { count: 1 } });
+			await until(() => [...idb.map.keys()].filter((k) => k.startsWith('q:')).length === 0);
+			await flush(60);
+
+			expect(sent).toHaveLength(1);
+		} finally {
+			nowSpy.mockRestore();
+		}
 	});
 });

@@ -1170,127 +1170,77 @@ export async function _withOfflineFlushLock(scope, fn) {
 async function _withBroadcastChannelLock(scope, lockName, fn) {
 	const myId = _getTabId() + ':' + randomUuid();
 	let bc;
-	try {
-		bc = new globalThis.BroadcastChannel(lockName);
-	} catch {
-		await fn({ shared: true, isReleased: () => false });
-		return { acquired: true, released: false };
-	}
-	let released = false;
-	let holding = false;
-	let phase = 'idle'; // 'arbitrating' | 'waiting' | 'holding' | 'idle'
-	let myTs = 0;
-	let busyBy = null;
-	let contendedBy = null;
-	let waitingFor = null;
-	const doneIds = new Set();
+	try { bc = new globalThis.BroadcastChannel(lockName); }
+	catch { await fn({ shared: true, isReleased: () => false }); return { acquired: true, released: false }; }
+	let released = false, holding = false, blocker = null, waitingFor = null;
+	/** @type {number | null} */
+	let myTs = null;
 	/** @type {(() => void) | null} */
 	let wake = null;
-
-	const wakeNow = () => {
-		if (wake) { const w = wake; wake = null; w(); }
+	const doneIds = new Set();
+	const wakeNow = () => { if (wake) { const w = wake; wake = null; w(); } };
+	const wait = (ms, before) => new Promise((resolve) => {
+		let done = false;
+		/** @type {any} */
+		let timer = null;
+		const finish = () => {
+			if (done) return;
+			done = true;
+			if (timer !== null) clearTimer(timer);
+			if (wake === finish) wake = null;
+			resolve(undefined);
+		};
+		wake = finish;
+		if (before) before(finish);
+		if (!done) timer = setTimer(finish, ms);
+	});
+	const teardown = () => {
+		if (holding) { holding = false; try { bc.postMessage({ type: 'done', id: myId }); } catch {} }
+		try { bc.close(); } catch {}
 	};
-
+	const onPageHide = () => { released = true; waitingFor = null; teardown(); wakeNow(); };
 	bc.onmessage = (ev) => {
 		const msg = ev?.data;
 		if (!msg || typeof msg !== 'object' || msg.id === myId) return;
 		if (msg.type === 'done') {
 			doneIds.add(msg.id);
-			if (phase === 'waiting' && waitingFor === msg.id) wakeNow();
-			return;
-		}
-		if (phase === 'holding') {
-			if (msg.type === 'claim') {
-				try { bc.postMessage({ type: 'busy', id: myId }); } catch {}
-			}
-			return;
-		}
-		if (phase === 'arbitrating') {
-			if (msg.type === 'busy') {
-				busyBy = msg.id;
-				wakeNow();
-			} else if (msg.type === 'claim') {
+			if (waitingFor === msg.id) wakeNow();
+		} else if (holding) {
+			if (msg.type === 'claim') try { bc.postMessage({ type: 'busy', id: myId }); } catch {}
+		} else if (myTs !== null && !waitingFor) {
+			if (msg.type === 'busy') { blocker = msg.id; wakeNow(); }
+			else if (msg.type === 'claim') {
 				const otherTs = typeof msg.ts === 'number' ? msg.ts : 0;
-				if (otherTs < myTs || (otherTs === myTs && String(msg.id) < myId)) {
-					contendedBy = msg.id;
-					wakeNow();
-				} else {
-					try { bc.postMessage({ type: 'claim', id: myId, ts: myTs }); } catch {}
-				}
+				if (otherTs < myTs || (otherTs === myTs && String(msg.id) < myId)) { blocker = msg.id; wakeNow(); }
+				else try { bc.postMessage({ type: 'claim', id: myId, ts: myTs }); } catch {}
 			}
 		}
-	};
-
-	const onPageHide = () => {
-		released = true;
-		phase = 'idle';
-		if (holding) {
-			holding = false;
-			try { bc.postMessage({ type: 'done', id: myId }); } catch {}
-		}
-		try { bc.close(); } catch {}
-		wakeNow();
 	};
 	if (typeof globalThis.addEventListener === 'function') globalThis.addEventListener('pagehide', onPageHide);
 	_registerScopeLock(scope, onPageHide);
 	try {
 		for (let attempt = 0; attempt < _BC_LOCK_MAX_ATTEMPTS && !released; attempt++) {
 			myTs = now();
-			busyBy = null;
-			contendedBy = null;
-			phase = 'arbitrating';
-			await new Promise((resolve) => {
-				let done = false;
-				/** @type {any} */
-				let timer = null;
-				const finish = () => {
-					if (done) return;
-					done = true;
-					if (timer !== null) clearTimer(timer);
-					if (wake === finish) wake = null;
-					resolve(undefined);
-				};
-				wake = finish;
-				try { bc.postMessage({ type: 'claim', id: myId, ts: myTs }); } catch {}
-				if (!done) timer = setTimer(finish, _BC_LOCK_ARBITRATION_MS);
-			});
+			blocker = null;
+			await wait(_BC_LOCK_ARBITRATION_MS, () => { try { bc.postMessage({ type: 'claim', id: myId, ts: myTs }); } catch {} });
 			if (released) return { acquired: false, released: true };
-			const blocker = busyBy || contendedBy;
 			if (blocker !== null) {
-				if (doneIds.has(blocker)) continue;
-				phase = 'waiting';
-				waitingFor = blocker;
-				await new Promise((resolve) => {
-					let done = false;
-					/** @type {any} */
-					let timer = null;
-					const finish = () => {
-						if (done) return;
-						done = true;
-						if (timer !== null) clearTimer(timer);
-						if (wake === finish) wake = null;
-						resolve(undefined);
-					};
-					wake = finish;
-					if (doneIds.has(blocker)) { finish(); return; }
-					timer = setTimer(finish, _BC_LOCK_WAIT_MS);
-				});
-				waitingFor = null;
+				if (!doneIds.has(blocker)) {
+					waitingFor = blocker;
+					await wait(_BC_LOCK_WAIT_MS);
+					waitingFor = null;
+				}
 				continue;
 			}
 			holding = true;
-			phase = 'holding';
 			await fn({ shared: true, isReleased: () => released });
 			return { acquired: true, released };
 		}
 		return { acquired: false, released };
 	} finally {
-		phase = 'idle';
-		if (holding) {
-			holding = false;
-			try { bc.postMessage({ type: 'done', id: myId }); } catch {}
-		}
-		try { bc.close(); } catch {}
+		waitingFor = null;
+		myTs = null;
+		teardown();
 		_unregisterScopeLock(scope, onPageHide);
 		if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('pagehide', onPageHide);
 	}

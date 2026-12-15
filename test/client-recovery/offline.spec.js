@@ -79,3 +79,50 @@ test('native queue refusal followed by success keeps its upload gap until a clea
 		expect((await authority.page.evaluate(() => window.__gapTest.inspect())).effects).toBe(2);
 	} finally { await releaseActors(actors); }
 });
+
+test('two tabs sharing a spread-wrapped IndexedDB store keep both queued writes and replay once', async ({ browser }) => {
+	const actors = [], room = randomUUID();
+	try {
+		const tab1 = await openActor(browser, 'reader', room, 'queue'); actors.push(tab1);
+		const authority = await openActor(browser, 'authority-observer', room); actors.push(authority);
+		const tab2 = await tab1.context.newPage();
+		const queueUrl = process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room });
+		await tab2.goto(queueUrl);
+		await expect(tab2.getByTestId('ready')).toHaveText('ready');
+
+		await Promise.all([
+			tab1.page.evaluate(() => window.__gapTest.pause()),
+			tab2.evaluate(() => window.__gapTest.pause())
+		]);
+		await Promise.all([
+			tab1.page.evaluate(() => window.__gapTest.queue('from-tab-1')),
+			tab2.evaluate(() => window.__gapTest.queue('from-tab-2'))
+		]);
+		await Promise.all([
+			tab1.page.evaluate(() => window.__gapTest.waitPersisted('from-tab-1')),
+			tab2.evaluate(() => window.__gapTest.waitPersisted('from-tab-2'))
+		]);
+
+		const stored = await tab1.page.evaluate(() => window.__gapTest.stored());
+		expect(stored).toHaveLength(2);
+		expect(new Set(stored.map(entry => entry.key)).size).toBe(2);
+		expect(stored.map(entry => entry.value.args[1]).sort()).toEqual(['from-tab-1', 'from-tab-2']);
+
+		// Reload tab 1 offline to confirm both rows survive in real IndexedDB.
+		await tab1.page.goto(process.env.REALTIME_GAP_BASE_URL + '/queue?' + new URLSearchParams({ room, offline: '1' }));
+		await expect(tab1.page.getByTestId('ready')).toHaveText('ready');
+		await expect(tab1.page.getByTestId('pending')).toHaveText('2');
+
+		// Resume both tabs concurrently; cross-tab locking prevents duplicate replay.
+		await Promise.all([
+			tab1.page.evaluate(() => window.__gapTest.resume()),
+			tab2.evaluate(() => window.__gapTest.resume())
+		]);
+		await Promise.all([drain(tab1.page), drain(tab2)]);
+
+		const actual = await authority.page.evaluate(() => window.__gapTest.inspect());
+		expect(actual.effects).toBe(2);
+		expect(actual.rows.map(row => row.id).sort()).toEqual(['from-tab-1', 'from-tab-2']);
+		expect(await tab1.page.evaluate(() => window.__gapTest.stored())).toEqual([]);
+	} finally { await releaseActors(actors); }
+});
