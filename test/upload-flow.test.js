@@ -844,4 +844,49 @@ describe('upload stream diagnostics', () => {
 		const ctx = await setup();
 		expect(() => ctx.live.upload(async () => 1, { diagnostics: /** @type {any} */ (1) })).toThrow(/diagnostics/);
 	});
+
+	it('drops oversized 0x10 upload cancel frames and non-quoted JSON RPC prefix frames', async () => {
+		const ctx = await setup();
+
+		// Non-quoted second byte (e.g. `{ r...` with space instead of `"`) is rejected as non-RPC.
+		const badPrefix = new TextEncoder().encode('{ rpc:"a/b",id:"1"}');
+		expect(ctx.handleRpc({}, badPrefix.buffer, /** @type {any} */ ({}))).toBe(false);
+
+		// Oversized 0x10 cancel frame (7 bytes instead of exact 6 bytes) over the real socket
+		// is dropped without cancelling the active upload; a valid 6-byte cancel frame cancels.
+		let release;
+		let gate = new Promise((resolve) => { release = resolve; });
+		env.register('files', { hold: ctx.live.upload(async (uCtx) => { for await (const _ of uCtx.stream) {} await gate; return 'done'; }) });
+		const handle = ctx.__upload('files/hold')(new Uint8Array(4));
+		await vi.waitFor(() => expect(ctx.chunks().length).toBeGreaterThan(0));
+		const streamId = ctx.chunks()[0].streamId;
+
+		const oversizedCancel = new Uint8Array(7);
+		const view7 = new DataView(oversizedCancel.buffer);
+		oversizedCancel[0] = 0x02;
+		oversizedCancel[1] = 0x10;
+		view7.setUint32(2, streamId, false);
+		oversizedCancel[6] = 0xff;
+		peer.sendRaw(oversizedCancel.buffer);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		release();
+		expect(await handle).toBe('done');
+
+		// Confirm a valid 6-byte cancel frame on a second active upload DOES cancel it.
+		gate = new Promise((resolve) => { release = resolve; });
+		try {
+			const handle2 = ctx.__upload('files/hold')(new Uint8Array(4));
+			await vi.waitFor(() => expect(ctx.chunks().length).toBeGreaterThan(1));
+			const streamId2 = ctx.chunks().at(-1).streamId;
+			const validCancel = new Uint8Array(6);
+			const view6 = new DataView(validCancel.buffer);
+			validCancel[0] = 0x02;
+			validCancel[1] = 0x10;
+			view6.setUint32(2, streamId2, false);
+			peer.sendRaw(validCancel.buffer);
+			await expect(handle2).rejects.toMatchObject({ code: 'CANCELLED' });
+		} finally {
+			release();
+		}
+	});
 });

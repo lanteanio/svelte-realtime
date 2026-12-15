@@ -932,6 +932,10 @@ export function _handleUploadControlFrame(ws, data, platform) {
 	const upload = perWs?.get(streamId);
 
 	if (ctrlType === _UPLOAD_CTRL_CANCEL) {
+		if (data.byteLength !== 6) {
+			if (_IS_DEV) console.warn('[svelte-realtime] Malformed upload cancel control frame (expected 6 bytes); dropping\n  See: https://svti.me/uploads');
+			return;
+		}
 		if (!upload || upload.phase === 'settled') return;
 		upload.fail('CANCELLED', 'upload cancelled by client');
 		return;

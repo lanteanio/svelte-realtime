@@ -828,7 +828,7 @@ function _handleRpc(ws, data, platform, options) {
 	// Text RPC: must start with {"r or {"b
 	if (data.byteLength < 10) return false;
 	// byte[0] = '{' (0x7B), byte[1] = '"' (0x22)
-	if (bytes[0] !== 0x7B) return false;
+	if (bytes[0] !== 0x7B || bytes[1] !== 0x22) return false;
 	// byte[2] = 'r' (0x72) for RPC, or 'b' (0x62) for batch
 	if (bytes[2] !== 0x72 && bytes[2] !== 0x62) return false;
 
