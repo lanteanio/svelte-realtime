@@ -967,3 +967,74 @@ items.nonExistentMember;
 	realtime.generateTypes({ root });
 	expect(diagnostics(root)).toEqual([]);
 });
+
+it('preserves five or more string-literal overloads and falls back safely beyond the twelve-overload window', { timeout: 30000 }, () => {
+	const root = fixture();
+	source(root, 'overloads.ts', `
+import { live, type LiveContext } from 'svelte-realtime/server';
+
+function getCodeImpl(ctx: LiveContext, key: 'first'): Promise<1>;
+function getCodeImpl(ctx: LiveContext, key: 'second'): Promise<2>;
+function getCodeImpl(ctx: LiveContext, key: 'third'): Promise<3>;
+function getCodeImpl(ctx: LiveContext, key: 'fourth'): Promise<4>;
+function getCodeImpl(ctx: LiveContext, key: 'fifth'): Promise<5>;
+function getCodeImpl(_ctx: LiveContext, key: string): Promise<number> {
+	return Promise.resolve(key.length);
+}
+export const getCode = live(getCodeImpl);
+
+function manyImpl(ctx: LiveContext, key: 'k1'): Promise<1>;
+function manyImpl(ctx: LiveContext, key: 'k2'): Promise<2>;
+function manyImpl(ctx: LiveContext, key: 'k3'): Promise<3>;
+function manyImpl(ctx: LiveContext, key: 'k4'): Promise<4>;
+function manyImpl(ctx: LiveContext, key: 'k5'): Promise<5>;
+function manyImpl(ctx: LiveContext, key: 'k6'): Promise<6>;
+function manyImpl(ctx: LiveContext, key: 'k7'): Promise<7>;
+function manyImpl(ctx: LiveContext, key: 'k8'): Promise<8>;
+function manyImpl(ctx: LiveContext, key: 'k9'): Promise<9>;
+function manyImpl(ctx: LiveContext, key: 'k10'): Promise<10>;
+function manyImpl(ctx: LiveContext, key: 'k11'): Promise<11>;
+function manyImpl(ctx: LiveContext, key: 'k12'): Promise<12>;
+function manyImpl(ctx: LiveContext, key: 'k13'): Promise<13>;
+function manyImpl(_ctx: LiveContext, key: string): Promise<number> {
+	return Promise.resolve(key.length);
+}
+export const many = live(manyImpl);
+
+function zeroCtxImpl(): Promise<1>;
+function zeroCtxImpl(ctx: LiveContext, key: 'a'): Promise<2>;
+function zeroCtxImpl(_ctx?: LiveContext, _key?: string): Promise<number> {
+	return Promise.resolve(1);
+}
+export const zeroCtx = live(zeroCtxImpl);
+`);
+	writeFileSync(join(root, 'consumer.ts'), `
+import { getCode, many, zeroCtx } from '$live/overloads';
+
+const a: 1 = await getCode('first');
+const b: 2 = await getCode('second');
+const c: 3 = await getCode('third');
+const d: 4 = await getCode('fourth');
+const e: 5 = await getCode('fifth');
+void [a, b, c, d, e];
+// @ts-expect-error sixth literal is not a valid overload
+await getCode('sixth');
+
+// Beyond the twelve-overload inference window, earlier overloads still compile via fallback
+// while trailing overloads retain exact return inference (not widened to any).
+await many('k1');
+const last: 13 = await many('k13');
+// @ts-expect-error k13 resolves to exact literal 13, not any
+const wrongLast: 12 = await many('k13');
+void [last, wrongLast];
+
+// Zero-argument overload does not falsely trigger overflow fallback.
+const z1: 1 = await zeroCtx();
+const z2: 2 = await zeroCtx('a');
+void [z1, z2];
+// @ts-expect-error invalid argument is still rejected on zero-arg overloaded handler
+await zeroCtx('invalid');
+`);
+	realtime.generateTypes({ root });
+	expect(diagnostics(root)).toEqual([]);
+});

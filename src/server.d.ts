@@ -2122,24 +2122,51 @@ type OptionalAnyArgs<A extends any[]> = A extends [infer First, ...infer Rest]
 		: A
 	: A;
 
-// Inferring four signatures repeats the first one of a shorter overload list.
+// Inferring up to twelve signatures repeats the first one of a shorter overload list.
+// Capturing full parameter tuples preserves zero-arg overloads (`() => R`) accurately
+// when reconstructing server signatures to detect overflow beyond twelve overloads.
 type Overloads<T> = T extends {
-	(ctx: any, ...args: infer A1): infer R1; (ctx: any, ...args: infer A2): infer R2;
-	(ctx: any, ...args: infer A3): infer R3; (ctx: any, ...args: infer A4): infer R4;
-} ? [[A1, R1], [A2, R2], [A3, R3], [A4, R4]] : never;
+	(...args: infer P1): infer R1; (...args: infer P2): infer R2;
+	(...args: infer P3): infer R3; (...args: infer P4): infer R4;
+	(...args: infer P5): infer R5; (...args: infer P6): infer R6;
+	(...args: infer P7): infer R7; (...args: infer P8): infer R8;
+	(...args: infer P9): infer R9; (...args: infer P10): infer R10;
+	(...args: infer P11): infer R11; (...args: infer P12): infer R12;
+} ? [
+	[P1, R1], [P2, R2], [P3, R3], [P4, R4],
+	[P5, R5], [P6, R6], [P7, R7], [P8, R8],
+	[P9, R9], [P10, R10], [P11, R11], [P12, R12]
+] : never;
 type LastSignature<T> = T extends (...args: infer A) => infer R ? (...args: A) => R : never;
-type RpcCall<S> = S extends [infer A extends any[], infer R] ? (...args: ClientArgs<A>) => Promise<RpcResult<R>> : never;
+type ServerCall<S> = S extends [infer P extends any[], infer R] ? (...args: P) => R : never;
+type RpcCall<S> = S extends [infer P extends any[], infer R]
+	? (P extends [] ? () => Promise<RpcResult<R>>
+		: P extends [any?, ...infer A] ? (...args: ClientArgs<A>) => Promise<RpcResult<R>> : () => Promise<RpcResult<R>>)
+	: never;
+type OverloadCalls<O> = O extends [infer S1, infer S2, infer S3, infer S4, infer S5, infer S6, infer S7, infer S8, infer S9, infer S10, infer S11, unknown]
+	? RpcCall<S1> & RpcCall<S2> & RpcCall<S3> & RpcCall<S4> & RpcCall<S5> & RpcCall<S6>
+		& RpcCall<S7> & RpcCall<S8> & RpcCall<S9> & RpcCall<S10> & RpcCall<S11>
+	: unknown;
+type RebuiltOverloads<O> = O extends [infer S1, infer S2, infer S3, infer S4, infer S5, infer S6, infer S7, infer S8, infer S9, infer S10, infer S11, infer S12]
+	? ServerCall<S1> & ServerCall<S2> & ServerCall<S3> & ServerCall<S4> & ServerCall<S5> & ServerCall<S6>
+		& ServerCall<S7> & ServerCall<S8> & ServerCall<S9> & ServerCall<S10> & ServerCall<S11> & ServerCall<S12>
+	: never;
 
 /** The calls of an overloaded handler besides its last signature. */
 export type RpcOverloads<T> = 0 extends (1 & T) ? unknown :
 	LastSignature<T> extends T ? unknown :
-	Overloads<T> extends [infer S1, infer S2, infer S3, infer S4]
-		? [S1, S4] extends [S4, S1] ? unknown : RpcCall<S1> & RpcCall<S2> & RpcCall<S3>
+	Overloads<T> extends infer O extends [any, any, any, any, any, any, any, any, any, any, any, any]
+		? [O[0], O[11]] extends [O[11], O[0]] ? unknown :
+			(RebuiltOverloads<O> & Pick<T, keyof T>) extends T
+				? OverloadCalls<O>
+				: OverloadCalls<O> & RpcCall<O[11]> & ((...args: any[]) => Promise<any>)
 		: unknown;
 // Each call of a generic handler chooses its own types.
 type IsGeneric<T> = keyof T extends never
 	? LastSignature<T> extends T ? false
-		: Overloads<T> extends [infer S1, unknown, unknown, infer S4] ? [S1, S4] extends [S4, S1] ? true : false : false
+		: Overloads<T> extends infer O extends [any, any, any, any, any, any, any, any, any, any, any, any]
+			? [O[0], O[11]] extends [O[11], O[0]] ? true : false
+			: false
 	: false;
 
 /*
