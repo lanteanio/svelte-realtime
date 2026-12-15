@@ -121,7 +121,9 @@ describe('interactive CLI prompts', { timeout: 25000 }, () => {
 			{ waitFor: 'Which template would you like?', input: '\x1b[B'.repeat(index) + '\r' }
 		]);
 		expect(result.code).toBe(1);
-		expect(result.output).toContain('Command failed:');
+		expect(result.output).toContain(template === 'demo'
+			? 'Demo template verification failed: Stopped before external work'
+			: 'Command failed:');
 		const selected = ['Wiring only', 'Barebones example', 'Full demo app'][index];
 		expect(result.output).toMatch(new RegExp('Which template would you like\\?[^\\n]*\\n[^\\n]*' + selected));
 		const captured = JSON.parse(result.output.match(/CLI_EXEC (\{[^\r\n]+\})/)[1]);
