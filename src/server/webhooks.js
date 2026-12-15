@@ -141,7 +141,7 @@ export const _webhooksOutboundRegister = function outbound(sources, config) {
 	// not run here (it is awaited at fire time alongside the DNS-resolved
 	// re-check); a static url that fails the floor is blocked regardless.
 	if (typeof config.url === 'string') {
-		const base = checkUrl(config.url, { mode: config.urlMode || 'strict', allow: config.allow });
+		const base = checkUrl(config.url, { mode: config.urlMode || 'strict', allow: config.allow, nat64Prefix: config.nat64Prefix });
 		if (!base.safe) {
 			throw new Error(
 				`[svelte-realtime] live.webhooks.outbound: url "${_redactUrl(config.url)}" is blocked (${base.reason}) - it points inside the trust boundary or uses a non-http(s) scheme. ` +

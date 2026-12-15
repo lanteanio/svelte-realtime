@@ -261,4 +261,29 @@ describe('_fireWebhookOut threads the controls into delivery', () => {
 		const recs = getDeadLetter().list({ topic: 'orders' });
 		expect(recs[0]).toMatchObject({ webhookId: 'orders/wh', attempts: 2 });
 	});
+
+	it('forwards nat64Prefix into checkUrl during live.webhooks.outbound registration', async () => {
+		const { live } = await import('../src/server.js');
+
+		// A Network-Specific Prefix literal embedding the metadata IPv4 (169.254.169.254)
+		// passes without nat64Prefix, but is rejected at registration time when nat64Prefix is forwarded.
+		expect(() => live.webhooks.outbound(['orders'], {
+			url: 'https://[2a01:4f8:1::a9fe:a9fe]/events'
+		})).not.toThrow();
+		expect(() => live.webhooks.outbound(['orders'], {
+			url: 'https://[2a01:4f8:1::a9fe:a9fe]/events',
+			nat64Prefix: '2a01:4f8:1::/96'
+		})).toThrow(/metadata/);
+
+		// A public IPv4 under RFC 8215 subnet 000a (93.184.216.34) is rejected without nat64Prefix
+		// and admitted when the matching nat64Prefix is forwarded.
+		expect(() => live.webhooks.outbound(['orders'], {
+			url: 'https://[64:ff9b:1:a::5db8:d822]/events'
+		})).toThrow(/rfc1918/);
+		const hook = live.webhooks.outbound(['orders'], {
+			url: 'https://[64:ff9b:1:a::5db8:d822]/events',
+			nat64Prefix: '64:ff9b:1:a::/96'
+		});
+		expect(hook.__webhookOutConfig.nat64Prefix).toBe('64:ff9b:1:a::/96');
+	});
 });

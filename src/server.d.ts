@@ -5554,6 +5554,8 @@ export interface OutboundWebhookConfig {
 	urlMode?: 'strict' | 'allowlist' | 'off';
 	/** Allowlisted hostnames when `urlMode: 'allowlist'`. */
 	allow?: string[];
+	/** Optional NAT64 prefix (e.g. `'64:ff9b::/96'`) forwarded to the adapter SSRF URL guard. */
+	nat64Prefix?: string;
 	/**
 	 * Additional URL restriction, applied as a logical AND on top of the
 	 * built-in guard on the initial URL and on every redirect hop. It can only
