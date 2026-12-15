@@ -10,6 +10,7 @@ import {
 	__registerAggregate,
 	_resetAggregates,
 	_activateDerived,
+	setBus,
 	setCronPlatform,
 	onError,
 	message,
@@ -544,7 +545,78 @@ describe('real createTestServer publish refusal across all surfaces', () => {
 describe('batch flush failure isolation on both batched and per-event fallback paths', () => {
 	afterEach(() => {
 		onError(null);
+		setBus(null);
 		_resetAggregates();
+	});
+
+	it.each([
+		['shared frame', true, true, null],
+		['legacy subscriber', false, true, null],
+		['disjoint subscribers', true, false, null],
+		['partial delivery before a serialization failure', false, false, 'data'],
+		['partial delivery with singleton forwarding', false, false, 'split'],
+		['relay failure after a shared frame', true, true, 'relay'],
+		['a publish-only bus', false, true, null, true],
+		['a publish-only relay failure', true, true, 'single', true]
+	])('runs watchers and relays once per event with %s', async (_, batchCap, shared, fail, singleOnly) => {
+		const server = await createRealtimeTestServer();
+		const a = await connectClient(server.url, { batchCap });
+		const b = await connectClient(server.url, { batchCap });
+		const relayed = [];
+		const errors = [];
+		onError((path) => errors.push(path));
+		try {
+			setBus({ wrap(local) {
+				return {
+					publish(topic, event, data, options) {
+						const result = local.publish(topic, event, data, options);
+						relayed.push([topic, data]);
+						if (fail === 'single' && topic === 'counts:a') throw new Error('relay offline');
+						return result;
+					},
+					publishBatched: singleOnly ? local.publishBatched : function (messages) {
+						if (fail === 'split' && messages.length === 1) {
+							const { topic, event, data, options } = messages[0];
+							local.publish(topic, event, data, options);
+						} else {
+							local.publishBatched(messages.slice());
+						}
+						for (const { topic, data } of messages) relayed.push([topic, data]);
+						if (fail === 'relay') throw new Error('relay failed after delivery');
+					}
+				};
+			} });
+			const agg = live.aggregate('counts:a', {
+				count: { init: () => 0, reduce: n => n + 1 }
+			}, { topic: 'counts:total' });
+			__registerAggregate('counts/total', agg);
+			await a.subscribe('counts:a');
+			await b.subscribe('counts:b');
+			if (shared) {
+				await a.subscribe('counts:b');
+				await b.subscribe('counts:a');
+			}
+			await a.subscribe('counts:total');
+			a.clearFrames();
+			b.clearFrames();
+			__register('counts/send', live(ctx => {
+				ctx.publish('counts:a', 'add', 1);
+				if (fail === 'data' || fail === 'split') ctx.publish('counts:b', 'bad', 1n);
+				ctx.publish('counts:b', 'add', 2);
+				return true;
+			}));
+			expect((await a.rpc('counts/send')).ok).toBe(true);
+			await a.waitFor(f => f.topic === 'counts:total');
+			await b.waitFor(f => f.topic === 'counts:b' || f.events?.some(e => e.topic === 'counts:b'));
+			expect(a.topicEvents('counts:a').map(e => e.data)).toEqual([1]);
+			expect(b.topicEvents('counts:b').map(e => e.data)).toEqual([2]);
+			expect(a.topicEvents('counts:total').map(e => e.data.count)).toEqual([1]);
+			expect(relayed.sort()).toEqual([['counts:a', 1], ['counts:b', 2], ['counts:total', { count: 1 }]]);
+			expect(errors).toEqual(fail ? ['publish'] : []);
+		} finally {
+			await Promise.all([a.close(), b.close()]);
+			await server.close();
+		}
 	});
 
 	it('delivers sibling valid events exactly once on the batched fast path (and keeps functions/symbols working)', async () => {

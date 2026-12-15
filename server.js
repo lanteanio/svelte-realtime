@@ -5752,7 +5752,7 @@ function _wrapPlatformPublish(platform) {
 		if (originalPublishBatched) surrogate.publishBatched = derivedPublishBatchedLocal;
 		const wrapped = bus.wrap(surrogate);
 		_busPublish = typeof wrapped.publish === 'function' ? wrapped.publish.bind(wrapped) : null;
-		_busPublishBatched = typeof /** @type {any} */ (wrapped).publishBatched === 'function'
+		_busPublishBatched = typeof /** @type {any} */ (wrapped).publishBatched === 'function' && wrapped.publishBatched !== derivedPublishBatchedLocal
 			? /** @type {any} */ (wrapped).publishBatched.bind(wrapped)
 			: null;
 	}
@@ -5889,21 +5889,56 @@ function _wrapPlatformPublish(platform) {
 	// instance, so cluster-relayed events fire derived / effect /
 	// aggregate watchers on the receiving instance.
 	function derivedPublishLocal(topic, event, data, opts) {
+		if (relayingPrefix) return;
 		const result = originalPublish(topic, event, data, opts);
 		if (_inBatchFlush && _watcherDepth === 0) _flushDelivered++;
 		fireWatchers(topic, event, data);
 		return result;
 	}
 
+	// Older adapters fall back to platform.publish for each recipient set.
+	// Count those writes for recovery, but let the batch notify and relay once.
+	let fallback = null;
+	let relayingPrefix = false;
 	function derivedPublishBatchedLocal(batch) {
-		const result = originalPublishBatched ? originalPublishBatched(batch) : undefined;
+		if (relayingPrefix) return;
+		let result;
+		if (originalPublishBatched) {
+			const previous = fallback;
+			const progress = { batch, sent: 0 };
+			fallback = progress;
+			try {
+				result = originalPublishBatched(batch);
+				if (_inBatchFlush && _watcherDepth === 0 && !progress.sent) _flushDelivered += batch.length;
+			} catch (error) {
+				// A bus relays only after local delivery returns. It may copy or
+				// split the prefix, so suppress both local entry points on relay.
+				fallback = previous;
+				if (progress.sent) {
+					const prefix = batch.slice(0, progress.sent);
+					fireBatchWatchers(prefix);
+					if (_busPublishBatched) {
+						relayingPrefix = true;
+						try { _busPublishBatched(prefix); }
+						finally { relayingPrefix = false; }
+					}
+				}
+				throw error;
+			} finally {
+				fallback = previous;
+			}
+		}
+		fireBatchWatchers(batch);
+		return result;
+	}
+
+	function fireBatchWatchers(batch) {
 		if (Array.isArray(batch) && _watchedTopics.size > 0) {
 			for (const item of batch) {
 				if (!item || typeof item.topic !== 'string') continue;
 				fireWatchers(item.topic, item.event, item.data);
 			}
 		}
-		return result;
 	}
 
 	// Outbound user-facing publish. When a bus is configured, routes
@@ -5911,6 +5946,15 @@ function _wrapPlatformPublish(platform) {
 	// locally (with watchers) and relays to the cluster in one step.
 	// Without a bus, identical to the legacy local-only path.
 	platform.publish = function derivedPublish(topic, event, data, opts) {
+		if (fallback) {
+			const item = fallback.batch[fallback.sent];
+			if (item && item.topic === topic && item.event === event && Object.is(item.data, data)) {
+				const result = originalPublish(topic, event, data, opts);
+				fallback.sent++;
+				if (_inBatchFlush && _watcherDepth === 0) _flushDelivered++;
+				return result;
+			}
+		}
 		_refreshBusCache();
 		if (_busPublish) return _busPublish(topic, event, data, opts);
 		return derivedPublishLocal(topic, event, data, opts);
@@ -5926,6 +5970,18 @@ function _wrapPlatformPublish(platform) {
 		/** @type {any} */ (platform).publishBatched = function derivedPublishBatched(batch) {
 			_refreshBusCache();
 			if (_busPublishBatched) return _busPublishBatched(batch);
+			// A publish-only bus can inherit the local batch method by spreading
+			// its input. That method has no relay of its own.
+			if (_busPublish) {
+				for (const item of batch) {
+					try { _busPublish(item.topic, item.event, item.data, item.options); }
+					catch (error) {
+						if (!_inBatchFlush) throw error;
+						_reportServerError('publish', error);
+					}
+				}
+				return;
+			}
 			return derivedPublishBatchedLocal(batch);
 		};
 	}
