@@ -1,5 +1,5 @@
 // @ts-check
-import { readFileSync } from 'fs';
+import { readFileSync } from 'node:fs';
 
 /** @type {Set<string>} Track already-warned export names to avoid duplicate warnings */
 export const _warnedExports = new Set();

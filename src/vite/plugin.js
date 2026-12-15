@@ -1,6 +1,6 @@
 // @ts-check
-import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
-import { isAbsolute, resolve, relative, sep } from 'path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, resolve, relative, sep } from 'node:path';
 import { debuglog } from 'node:util';
 import { activeAdapter, flattenPlugins } from './adapter.js';
 import { VIRTUAL_PREFIX, REGISTRY_ID, REGISTRY_PUBLIC_ID, DEVTOOLS_ID, DEVTOOLS_PUBLIC_ID, SERVER_ID, SERVER_PUBLIC_ID } from './constants.js';

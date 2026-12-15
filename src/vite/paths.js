@@ -1,6 +1,6 @@
 // @ts-check
-import { readdirSync } from 'fs';
-import { join, sep } from 'path';
+import { readdirSync } from 'node:fs';
+import { join, sep } from 'node:path';
 
 /**
  * Return `file` spelled under `dir` when it lies inside `dir`, otherwise null.

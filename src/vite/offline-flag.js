@@ -1,6 +1,6 @@
 // @ts-check
 import { existsSync, realpathSync } from 'node:fs';
-import { readFile } from 'fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { _offlineUsage, _scannedSourcePath } from './offline-usage.js';

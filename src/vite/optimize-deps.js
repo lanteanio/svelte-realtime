@@ -1,7 +1,7 @@
 // @ts-check
-import { existsSync, readFileSync, realpathSync, statSync } from 'fs';
-import { createRequire } from 'module';
-import { dirname, relative, resolve, sep } from 'path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { _findLiveFiles } from './codegen-registry.js';
 import { _generateClientStubs } from './codegen-client.js';
 import { _runeSubpathError } from './svelte-version.js';

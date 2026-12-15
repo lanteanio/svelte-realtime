@@ -1,5 +1,5 @@
 // @ts-check
-import { sep, posix } from 'path';
+import { sep, posix } from 'node:path';
 import { _readCached } from './source-cache.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';

@@ -1,6 +1,6 @@
 // @ts-check
-import { existsSync } from 'fs';
-import { posix, relative, sep } from 'path';
+import { existsSync } from 'node:fs';
+import { posix, relative, sep } from 'node:path';
 import { REGISTRY_ID, REGISTRY_PUBLIC_ID, SERVER_PUBLIC_ID } from './constants.js';
 import { _findLiveFiles } from './codegen-registry.js';
 

@@ -1,7 +1,7 @@
 // @ts-check
-import { readFileSync } from 'fs';
-import { createRequire } from 'module';
-import { resolve } from 'path';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
 
 /**
  * The features whose client code is a Svelte 5 rune module, keyed by the

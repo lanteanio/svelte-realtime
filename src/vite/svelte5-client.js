@@ -1,5 +1,5 @@
 // @ts-check
-import { readFile } from 'fs/promises';
+import { readFile } from 'node:fs/promises';
 
 const RUNTIME_MARKER = 'const _SVELTE5_CLIENT = null;';
 const RUNTIME_IMPORT = `import * as __srt from 'svelte/internal/client';

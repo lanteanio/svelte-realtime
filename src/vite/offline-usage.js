@@ -1,7 +1,7 @@
 // @ts-check
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'fs';
-import { createRequire } from 'module';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse } from '@babel/parser';
 
 const CLIENT_PACKAGE = 'svelte-realtime/client';
@@ -441,7 +441,7 @@ export function _offlineSourceFiles(directory, first = false, skip, uncertain) {
  * instead of probing the disk for every dependency at every level.
  */
 function _packageResolver() {
-	/** @type {Map<string, Map<string, import('fs').Dirent> | null>} */
+	/** @type {Map<string, Map<string, import('node:fs').Dirent> | null>} */
 	const listings = new Map();
 	/** @type {Map<string, string>} */
 	const reals = new Map();

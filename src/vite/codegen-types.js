@@ -1,6 +1,6 @@
 // @ts-check
-import { existsSync, readFileSync, writeFileSync, rmSync } from 'fs';
-import { resolve, relative } from 'path';
+import { existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { resolve, relative } from 'node:path';
 import { _readCached } from './source-cache.js';
 import { _findLiveFiles } from './codegen-registry.js';
 import { _warnUnsafeExports } from './scanner.js';

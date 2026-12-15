@@ -1,6 +1,6 @@
 // @ts-check
-import { existsSync, readdirSync, statSync, readFileSync } from 'fs';
-import { resolve, relative, sep, posix } from 'path';
+import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
+import { resolve, relative, sep, posix } from 'node:path';
 import { parse } from '@babel/parser';
 import { _readCached } from './source-cache.js';
 import { _canonicalLiveFile, _respellUnder } from './paths.js';
