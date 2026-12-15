@@ -689,7 +689,7 @@ describe('a stream released before its subscribe is answered', () => {
 		off();
 	});
 
-	it('a stale queued answer that arrives before the stream subscribes again leaves it with one subscription', async () => {
+	it('a stale queued answer during reconnect keeps the new subscription until the last release', async () => {
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 		setStatus('connecting');
 		const store = roomData('r20');
@@ -700,24 +700,27 @@ describe('a stream released before its subscribe is answered', () => {
 		await ticks();
 		setStatus('connecting');
 		setStatus('open');
-		// The queued request went out on open and is answered before the
-		// stream's reconnect delay runs out; nothing else is in flight, so
-		// its release goes out at once.
+		// Opening flushes the old request. Answer just that one while the
+		// reconnect microtask starts its replacement.
 		expect(subscribeFrames()).toHaveLength(1);
-		await deliverToServer();
+		await deliverToServer(1);
 		await deliverToClient();
-		expect(unsubscribeFrames('board:r20')).toHaveLength(1);
-		await deliverToServer();
-		vi.advanceTimersByTime(200);
-		await ticks();
+		expect(unsubscribeFrames('board:r20')).toHaveLength(0);
+		expect(pending.size).toBe(1);
 		expect(subscribeFrames()).toHaveLength(1);
 		await deliverToServer();
 		await deliverToClient();
 		expect(net.serverTopics.has('board:r20')).toBe(true);
-		expect(member('r20').count).toBe(1);
+		expect(member('r20').count).toBe(2);
+		expect(pending.size).toBe(0);
 		expect(get(store.error)).toBeNull();
 		expect(values.at(-1)).toEqual([]);
 		off();
+		await ticks();
+		expect(unsubscribeFrames('board:r20')).toHaveLength(1);
+		await deliverToServer();
+		expect(net.serverTopics.has('board:r20')).toBe(false);
+		expect(member('r20').count).toBe(0);
 	});
 
 	it('a request parked by a disconnect lets go of the ref its stream handed over', async () => {
@@ -1596,18 +1599,23 @@ describe('stream lifecycle ownership edges', () => {
 		expect(pending.size).toBe(0); resumed();
 	});
 
-	it('a reconnect timer firing while down cannot restart the retained cursor age', async () => {
+	it('losing the connection before the reconnect microtask cannot restart the retained cursor age', async () => {
 		const { stream, off } = await retainedCursor('timer-age');
 		clientState.config.resumeMaxCursorAgeMs = 1000;
 		setStatus('disconnected');
 		vi.advanceTimersByTime(500);
 		setStatus('connecting'); setStatus('open'); setStatus('connecting');
 		vi.advanceTimersByTime(200); await ticks();
-		expect(net.adapterQueue.at(-1).seq).toBe(7);
+		expect(net.adapterQueue).toHaveLength(0);
+		expect(pending.size).toBe(0);
 		vi.advanceTimersByTime(500);
-		setStatus('open'); vi.advanceTimersByTime(200); await ticks();
+		setStatus('open'); await ticks();
+		expect(subscribeFrames()).toHaveLength(0);
+		vi.advanceTimersByTime(100); await ticks();
+		expect(subscribeFrames()).toHaveLength(1);
 		expect(subscribeFrames().at(-1).seq).toBeUndefined();
 		await deliverToServer(); await deliverToClient();
+		expect(pending.size).toBe(0);
 		expect(get(stream.status)).toBe('connected');
 		off();
 	});
