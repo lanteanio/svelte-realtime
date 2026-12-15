@@ -1,6 +1,7 @@
 // @ts-check
 import { workerData } from 'node:worker_threads';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isProxy } from 'node:util/types';
 import { now as runtimeNow, microtask, setImmediateTimer } from '../shared/runtime.js';
 import { emitOperationalEvent } from '../shared/diagnostic.js';
 import { LiveError } from './live-error.js';
@@ -14,6 +15,7 @@ import { _assertPublishNames, _canDeferOptions, _publishRefusal, _reportDeferred
 import { _validUserIdReason } from './validate.js';
 import { _shouldShed } from './admission.js';
 import { NEVER_ABORTED, _RPC_DISCONNECTED, _RPC_DEADLINE, _LOCKED_CTX, _openCallSignal } from './rpc-admission.js';
+import { _REG_PRECHARGED } from './rate-limit.js';
 import { _runtimeRandom, _localHlc } from './runtime-fallbacks.js';
 import { _compensateUnavailable } from './history-compensation.js';
 import { _observeSilentTopicPublish, _activatePublishRateWarning } from './dev-warnings.js';
@@ -185,7 +187,7 @@ function _requireBatchArray(messages, surface) {
 export function _snapshotCollectorEntries(messages, surface) {
 	const raw = _requireBatchArray(messages, surface);
 	const len = raw.length;
-	const snap = new Array(len);
+	const snap = [];
 	for (let i = 0; i < len; i++) {
 		const m = raw[i];
 		if (m === null || typeof m !== 'object') {
@@ -200,11 +202,81 @@ export function _snapshotCollectorEntries(messages, surface) {
 		const rawOpts = m.options;
 		const opts = rawOpts !== null && typeof rawOpts === 'object' ? { ...rawOpts } : rawOpts;
 		const coalesceKey = m.coalesceKey;
-		snap[i] = coalesceKey !== undefined
+		snap.push(coalesceKey !== undefined
 			? (opts !== undefined ? { topic, event, data, coalesceKey, options: opts } : { topic, event, data, coalesceKey })
-			: (opts !== undefined ? { topic, event, data, options: opts } : { topic, event, data });
+			: (opts !== undefined ? { topic, event, data, options: opts } : { topic, event, data }));
 	}
 	return snap;
+}
+
+/**
+ * Unwrap a pure per-connection platform clone (carrying only connection-scoped
+ * identity/trace metadata) to its shared base platform so helper bags and
+ * operation-platform hidden classes are shared across all connections on one
+ * worker. Proxies, transformed platforms, and user-mutated clones stay intact.
+ * @param {any} platform
+ * @returns {any}
+ */
+function _resolveBasePlatform(platform) {
+	if (!platform || typeof platform !== 'object' || isProxy(platform)) return platform;
+	let proto;
+	try { proto = Object.getPrototypeOf(platform); } catch { return platform; }
+	if (!proto || proto === Object.prototype || typeof proto.publish !== 'function') return platform;
+	if (proto.constructor && proto.constructor.prototype === proto) return platform;
+	const keys = Reflect.ownKeys(platform);
+	if (keys.length > 3) return platform;
+	for (let i = 0; i < keys.length; i++) {
+		const k = keys[i];
+		if (k !== 'requestId' && k !== 'connectionId' && k !== 'connectionTraceContext') return platform;
+		const desc = Object.getOwnPropertyDescriptor(platform, k);
+		if (desc && (desc.get || desc.set)) return platform;
+	}
+	return proto;
+}
+
+/**
+ * Check whether `prop` is non-writable (or setter-less getter) anywhere on
+ * `obj`'s prototype chain so `OperationPlatform` falls back to
+ * `Object.defineProperty` on frozen/read-only base platforms.
+ * @param {object} obj
+ * @param {string} prop
+ */
+function _isReadOnlyOnChain(obj, prop) {
+	for (let cur = obj; cur !== null && cur !== undefined; cur = Object.getPrototypeOf(cur)) {
+		if (isProxy(cur)) return true;
+		const desc = Object.getOwnPropertyDescriptor(cur, prop);
+		if (desc !== undefined) return !desc.writable;
+	}
+	return false;
+}
+
+/** @type {WeakMap<object, new (requestId: any, connectionId: any) => any>} */
+const _opPlatformCtors = new WeakMap();
+
+/**
+ * Return a cached per-base-platform constructor for operation-scoped platform
+ * views so all RPC contexts across connections share one V8 hidden class.
+ * @param {object} base
+ */
+function _getOperationPlatformCtor(base) {
+	let Ctor = _opPlatformCtors.get(base);
+	if (Ctor === undefined) {
+		const defineOwn = _isReadOnlyOnChain(base, 'requestId') || _isReadOnlyOnChain(base, 'connectionId');
+		/** @this {{ requestId: any, connectionId: any }} @param {any} requestId @param {any} connectionId */
+		const OperationPlatform = defineOwn
+			? function OperationPlatform(requestId, connectionId) {
+				Object.defineProperty(this, 'requestId', { value: requestId, writable: true, enumerable: true, configurable: true });
+				Object.defineProperty(this, 'connectionId', { value: connectionId, writable: true, enumerable: true, configurable: true });
+			}
+			: function OperationPlatform(requestId, connectionId) {
+				this.requestId = requestId;
+				this.connectionId = connectionId;
+			};
+		OperationPlatform.prototype = base;
+		Ctor = /** @type {any} */ (OperationPlatform);
+		_opPlatformCtors.set(base, Ctor);
+	}
+	return Ctor;
 }
 
 const _scopedHelperCache = new WeakMap();
@@ -431,8 +503,10 @@ let _debounceDeprecatedWarned = false;
  * @returns {{ shared: any, publishWire: Function, publish: Function, publishScoped: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, publishBatched: Function, _batchScoped: Function, _publishBatchedScoped: Function, shed: Function, skip: Function }}
  */
 export function _getCtxHelpers(platform) {
-	let helpers = _ctxHelpersCache.get(platform);
+	const target = _resolveBasePlatform(platform);
+	let helpers = _ctxHelpersCache.get(target);
 	if (!helpers) {
+		platform = target;
 		if (_IS_DEV) _activatePublishRateWarning(platform);
 		// Per-platform microtask-scoped batch buffer. Single-worker calls that
 		// can route through platform.publishBatched (no per-topic coalesce or
@@ -934,10 +1008,11 @@ export function _getCtxHelpers(platform) {
 			_batchShared: (messages, surface) => _dispatchBatch(messages, _SHARED_BATCH, surface, false, undefined),
 			_publishBatchedShared: (messages, options, surface) => _dispatchBatch(messages, _SHARED_BATCH, surface, true, options),
 			shed: (className) => _shouldShed(platform, className),
-			skip: (key, ms) => _skipGate(key, ms)
+			skip: (key, ms) => _skipGate(key, ms),
+			tenant: (id) => _makeTenantScope(publishScoped || publish, id)
 		};
 		helpers.shared = _getSharedHelpers(helpers);
-		_ctxHelpersCache.set(platform, helpers);
+		_ctxHelpersCache.set(target, helpers);
 	}
 	return helpers;
 }
@@ -1431,8 +1506,9 @@ export class LiveCallContext {
 		// every ctx (value swap, not shape change) to keep one hidden class.
 		this.tenantId = tenantId;
 		this._publishWire = helpers.publishWire ?? helpers.publish;
-		this.tenant = (id) => _makeTenantScope(helpers.publishScoped || helpers.publish, id);
+		this.tenant = helpers.tenant ?? ((id) => _makeTenantScope(helpers.publishScoped || helpers.publish, id));
 		this.shared = sharedHelpers;
+		this[_REG_PRECHARGED] = undefined;
 		// Null on a client call. A loader the framework re-runs later on a
 		// subscriber's behalf carries 'invalidateOn', 'staleAfterMs' or 'derived'
 		// here, so middleware can tell it apart from the call it serves.
@@ -1492,7 +1568,20 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 	// Inheritance preserves the full platform API without copying mutable state.
 	let contextPlatform = platform;
 	if (ws && platform) {
-		contextPlatform = { __proto__: platform, requestId, connectionId };
+		const base = _resolveBasePlatform(platform);
+		const Ctor = _getOperationPlatformCtor(base);
+		contextPlatform = new Ctor(requestId, connectionId);
+		if (base !== platform && Object.prototype.hasOwnProperty.call(platform, 'connectionTraceContext')) {
+			const traceCtx = platform.connectionTraceContext;
+			if (traceCtx !== base.connectionTraceContext) {
+				Object.defineProperty(contextPlatform, 'connectionTraceContext', {
+					value: traceCtx,
+					writable: false,
+					enumerable: false,
+					configurable: true
+				});
+			}
+		}
 	}
 	const ctx = new LiveCallContext(
 		user,

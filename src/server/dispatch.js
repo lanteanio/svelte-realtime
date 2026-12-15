@@ -1389,7 +1389,7 @@ async function _executeBatch(ws, msg, platform, options) {
 		});
 	}
 	_respond(ws, platform, '__batch', { batch: results }, undefined,
-		state.metricsInstruments ? batch.map(call => typeof call?.id === 'string' ? call.rpc : null) : undefined);
+		state.metricsInstruments ? batch.map(call => typeof call?.id === 'string' ? call.rpc : null) : undefined, true);
 }
 
 /** @param {any} ws @param {any} platform @param {any} options @param {number} started */
@@ -2638,9 +2638,11 @@ function _migrateItem(item, fromVersion, toVersion, migrateFns) {
 	return result;
 }
 
-function _respond(ws, platform, correlationId, payload, requestId, paths) {
+function _respond(ws, platform, correlationId, payload, requestId, paths, isBatch = false) {
 	const source = payload;
-	payload = requestId ? _withFailureRequestId(payload, requestId) : payload;
+	if (requestId && payload && payload.ok === false && payload.requestId === undefined) {
+		payload = { ...payload, requestId };
+	}
 	// The first response on a connection carries the upload frame cap, so a
 	// client that called anything before uploading sizes chunk 0 from it.
 	if (state.uploadEndpoints) {
@@ -2670,7 +2672,7 @@ function _respond(ws, platform, correlationId, payload, requestId, paths) {
 	/** @type {'delivered' | 'backpressure' | 'closed' | 'exception'} */
 	let outcome = 'exception';
 	try {
-		payload = _fenceResponse(source, payload, requestId ?? correlationId);
+		payload = _fenceResponse(source, payload, requestId ?? correlationId, isBatch);
 		const result = platform.send(ws, '__rpc', correlationId, payload);
 		if (trackDelivery) {
 			// Native sends return 1 on success, 0 for buffered backpressure,

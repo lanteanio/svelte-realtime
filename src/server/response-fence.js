@@ -35,8 +35,8 @@ function check(source, response, requestId) {
 }
 
 /** Validate at the last synchronous boundary before a single or batch send. */
-export function _fenceResponse(source, response, requestId) {
-	if (Array.isArray(source.batch)) {
+export function _fenceResponse(source, response, requestId, isBatch = false) {
+	if (isBatch) {
 		let results = null;
 		for (let i = 0; i < source.batch.length; i++) {
 			const prior = source.batch[i];

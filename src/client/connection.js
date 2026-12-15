@@ -56,14 +56,24 @@ function _followBinding(subscribe) {
 	};
 }
 
+let _cachedSendTarget = null;
+let _cachedSendRaw;
+let _cachedSendBound;
+
 // Sends never call connect(). Store consumers survive an explicit replacement
 // while remaining attached to the closed connection until that happens.
 const _following = {
-	send: (...args) => _bound.send(...args),
+	send(a, b) { return arguments.length > 1 ? _bound.send(a, b) : _bound.send(a); },
 	get sendSerialized() {
-		return typeof _bound.sendSerialized === 'function' ? (...args) => _bound.sendSerialized(...args) : undefined;
+		const target = _bound;
+		const raw = target?.sendSerialized;
+		if (target === _cachedSendTarget && raw === _cachedSendRaw) return _cachedSendBound;
+		_cachedSendTarget = target;
+		_cachedSendRaw = raw;
+		_cachedSendBound = typeof raw === 'function' ? raw.bind(target) : undefined;
+		return _cachedSendBound;
 	},
-	sendQueued: (...args) => _bound.sendQueued(...args),
+	sendQueued(a, b) { return arguments.length > 1 ? _bound.sendQueued(a, b) : _bound.sendQueued(a); },
 	get bufferedAmount() { return _bound.bufferedAmount; },
 	status: { subscribe: _followBinding((connection, fn) => connection.status.subscribe(fn)) },
 	// A connection from an adapter without a failure store reports none.
@@ -380,6 +390,9 @@ export function ensureDisconnectListener() {
 				_settleClosedForGood();
 			}
 			_bound = candidate;
+			_cachedSendTarget = null;
+			_cachedSendRaw = undefined;
+			_cachedSendBound = undefined;
 			clientState.terminated = false;
 			clientState.socketUp = false;
 		}

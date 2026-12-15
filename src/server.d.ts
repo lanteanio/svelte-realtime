@@ -2734,6 +2734,10 @@ export namespace live {
 		default?: { points: number; window: number } | null;
 		overrides?: Record<string, { points: number; window: number }>;
 		exempt?: string[];
+		/** Maximum tracked rate-limit identities per pool (guest / authenticated) before reserve/overflow applies. @default 5000 */
+		maxBuckets?: number;
+		/** Behavior when the table is full after sweeping expired buckets: `'reject'` (fail-closed) or `'evict'` (sampled least-active non-exhausted eviction within the same pool and tenant). @default 'reject' */
+		overflow?: 'reject' | 'evict';
 	} | null): void;
 
 	/**

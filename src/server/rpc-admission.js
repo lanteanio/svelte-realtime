@@ -17,7 +17,7 @@ import { state } from './state.js';
 // record hangs off its registered function, the connection's record sits in a
 // slot on the socket's user data (declared at open, like the adapter's own
 // per-connection slots), and the worker's count is a module integer. A closed
-// connection's count is pushed past every cap, so the same compares refuse it.
+// connection is flagged via `conn.closed` so `conn.active` stays a finite SMI.
 //
 // A call's deadline is counted in ticks of RPC_DEADLINE_TICK_MS from the tick
 // it arrived in. The ticker runs while calls run, wait or hold a deadline, and
@@ -137,7 +137,7 @@ export function _validateRouteConcurrent(value, where) {
 
 /**
  * @typedef {object} RpcConn
- * @property {number} active - calls running; Infinity once closed
+ * @property {number} active - calls currently running on this connection
  * @property {object | undefined} ws - the socket the record belongs to
  * @property {number} queued - calls waiting in the queue
  * @property {boolean} closed
@@ -182,11 +182,6 @@ const _routes = new Map();
  * this module agree on it.
  */
 export const RPC_CONNECTION = Symbol.for('svelte-realtime.rpc.connection');
-/**
- * A closed connection's running count. Every cap, an unbounded one included,
- * is a finite integer, so no call of it fits; decrements leave it unchanged.
- */
-const _CLOSED_COUNT = Infinity;
 /**
  * Socket ownership survives native user-data access becoming unavailable on
  * close. Normal admission still reads the user-data slot without a map lookup.
@@ -352,7 +347,7 @@ function _connOf(user, ws) {
  * @returns {'connection' | 'route' | 'global' | null}
  */
 function _blocked(conn, route) {
-	if (conn.active >= _connCap) return 'connection';
+	if (conn.closed || conn.active >= _connCap) return 'connection';
 	if (route.active >= route.cap) return 'route';
 	if (_active >= _globalCap) return 'global';
 	return null;
@@ -360,7 +355,7 @@ function _blocked(conn, route) {
 
 /** @param {RpcConn} conn @param {RpcRoute} route */
 function _takeRpcPermit(conn, route) {
-	if (conn.active >= _connCap || route.active >= route.cap || _active >= _globalCap) return false;
+	if (conn.closed || conn.active >= _connCap || route.active >= route.cap || _active >= _globalCap) return false;
 	conn.active++;
 	route.active++;
 	_active++;
@@ -555,7 +550,6 @@ export function _closeRpcConnection(user, ws) {
 	// An outer wrapper may still enter a breaker after the close.
 	if (conn.close) conn.close.tick = rpcTick;
 	else if (conn.active) conn.close = { tick: rpcTick };
-	conn.active = _CLOSED_COUNT;
 	for (let i = _queue.length - 1; i >= 0; i--) {
 		if (_queue[i].conn === conn) _dropQueued(i, _CLOSED_WAITING);
 	}

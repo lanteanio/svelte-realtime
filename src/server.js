@@ -6356,7 +6356,8 @@ function _closeConnectionState(ws, ctx, forTest) {
 
 	const alreadyFired = _firedUnsubscribes.get(ws);
 
-	const _helpers = _getCtxHelpers(platform);
+	let _helpers = null;
+	const _getCloseHelpers = () => _helpers || (_helpers = _getCtxHelpers(platform));
 
 	// Drain tracked stream subscriptions (from the RPC subscribe path)
 	if (topicMap) {
@@ -6385,7 +6386,7 @@ function _closeConnectionState(ws, ctx, forTest) {
 			for (const entry of owners) {
 				// A drain releases admitted ownership. Re-running the resolver here
 				// can fail or select another tenant after the subscription was made.
-				const closeCtx = _buildCtx(entry.user, ws, platform, _helpers, null, undefined, undefined, entry.tenantId);
+				const closeCtx = _buildCtx(entry.user, ws, platform, _getCloseHelpers(), null, undefined, undefined, entry.tenantId);
 				for (let i = 0; i < entry.count; i++) {
 					if (state.metricsInstruments) state.metricsInstruments.streamGauge.dec();
 					if (/** @type {any} */ (entry.fn).__onUnsubscribe) {
@@ -6416,7 +6417,7 @@ function _closeConnectionState(ws, ctx, forTest) {
 			if (!closeCtx) {
 				try {
 					if (!userAvailable) throw new Error('Closed socket user data is unavailable');
-					closeCtx = _buildCtx(user, ws, platform, _helpers, null, undefined, undefined, _resolveTenant(user));
+					closeCtx = _buildCtx(user, ws, platform, _getCloseHelpers(), null, undefined, undefined, _resolveTenant(user));
 				} catch {
 					// There is no admitted tenant to reuse for manual subscriptions.
 					// Skip their hooks without interrupting the essential drains below.

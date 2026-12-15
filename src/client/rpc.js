@@ -4,7 +4,7 @@ import { now, microtask, setTimer, clearTimer } from '../client-runtime.js';
 import { __devtools, _devtoolsStart, _devtoolsEnd, _devtoolsVolatileSent } from './devtools-instrument.js';
 import { _conn, ensureListener, ensureDisconnectListener, _getTimeout, _connectionClosedError } from './connection.js';
 import { formatTimeout } from './rpc-error.js';
-import { clientState, RpcError, _connectionLost, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _IS_DEV, _textEncoder, _getBinaryFrame, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
+import { clientState, RpcError, _connectionLost, PendingEntry, pending, DEFAULT_MAX_PENDING_CALLS, _clientOverloaded, _nextId, _dedupMap, _dedupCoalesceWarned, _IS_DEV, _textEncoder, _offlineQueue, _publishRateHintWarned, _publishRateWindows, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX } from './internal-state.js';
 import { _enqueuePersist, _trimQueue, _queueLimit, _settleDropped } from './offline.js';
 
 // The plugin inlines this guard before bundling so dependency prebundles
@@ -468,7 +468,7 @@ function _parkPendingFrame(conn, frame, requestIds, serialized) {
 			const entry = pending.get(id);
 			if (!entry) continue;
 			entry.rpcWaiting = false;
-			delete entry.wake;
+			entry.wake = null;
 		}
 	};
 	for (const id of ids) {
@@ -596,12 +596,16 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 		// call separately so the panel shows its duration and outcome.
 		_devtoolsStart(path, id, args);
 		return new Promise((resolve, reject) => {
-			pending.set(id, {
-				resolve(v) { _devtoolsEnd(id, true, v); resolve(v); },
-				reject(e) { _devtoolsEnd(id, false, e); reject(e); },
-				timer: null,
-				call: true
-			});
+			pending.set(id, new PendingEntry(
+				(v) => { _devtoolsEnd(id, true, v); resolve(v); },
+				(e) => { _devtoolsEnd(id, false, e); reject(e); },
+				null,
+				true,
+				false,
+				false,
+				null,
+				null
+			));
 		});
 	}
 
@@ -640,14 +644,17 @@ export function _sendRpc(path, args, idempotencyKey, timeout, replay, prepared =
 			reject(new RpcError('TIMEOUT', `RPC '${path}' timed out after ${formatTimeout(effectiveTimeout)}`));
 		}, effectiveTimeout);
 
-		pending.set(id, {
-			resolve(v) { _devtoolsEnd(id, true, v); resolve(v); },
-			reject(e) { _devtoolsEnd(id, false, e); reject(e); },
+		pending.set(id, new PendingEntry(
+			(v) => { _devtoolsEnd(id, true, v); resolve(v); },
+			(e) => { _devtoolsEnd(id, false, e); reject(e); },
 			timer,
-			replay: replay === true,
 			// An offline replay is bounded by the offline queue, not rpc.maxPending.
-			call: replay !== true
-		});
+			replay !== true,
+			replay === true,
+			false,
+			null,
+			null
+		));
 		try {
 			if (text !== undefined) {
 				if (!(replay || clientState.socketUp) || !conn.sendSerialized(text)) _parkPendingFrame(conn, {}, id, text);
@@ -703,12 +710,16 @@ export function __binaryRpc(path, defaults) {
 				reject(new RpcError('TIMEOUT', `Binary RPC '${path}' timed out after ${formatTimeout(timeout)}`));
 			}, timeout);
 
-			pending.set(id, {
-				resolve(v) { _devtoolsEnd(id, true, v); resolve(v); },
-				reject(e) { _devtoolsEnd(id, false, e); reject(e); },
+			pending.set(id, new PendingEntry(
+				(v) => { _devtoolsEnd(id, true, v); resolve(v); },
+				(e) => { _devtoolsEnd(id, false, e); reject(e); },
 				timer,
-				call: true
-			});
+				true,
+				false,
+				false,
+				null,
+				null
+			));
 
 			// Wire format: byte[0] = 0x00, byte[1-2] = header length (uint16 BE), then JSON header, then binary payload
 			let header;
@@ -749,15 +760,17 @@ export function __binaryRpc(path, defaults) {
 				return;
 			}
 			const size = 3 + headerBytes.length + bufBytes.length;
-			const frame = _getBinaryFrame(size);
+			// Write directly into an exact-sized buffer so the payload is sent
+			// without a second copy and without aliasing a shared scratch buffer
+			// across concurrent async sends (e.g. Node ws / perMessageDeflate).
+			const frame = new Uint8Array(size);
 			frame[0] = 0x00;
 			frame[1] = (headerBytes.length >> 8) & 0xFF;
 			frame[2] = headerBytes.length & 0xFF;
 			frame.set(headerBytes, 3);
 			frame.set(bufBytes, 3 + headerBytes.length);
 
-			// Send a view of exactly the right size (frame may be oversized from reuse)
-			const payload = frame.buffer.slice(0, size);
+			const payload = frame.buffer;
 			try {
 				if (clientState.socketUp) conn.send(payload);
 				else _parkPendingFrame(conn, payload, id);

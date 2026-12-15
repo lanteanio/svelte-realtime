@@ -108,6 +108,52 @@ export function exceedsEnvelopeDepth(root, max, depth = 1) {
 }
 
 /**
+ * @param {any[]} arr
+ * @param {number} depth
+ * @param {number} max
+ * @returns {boolean}
+ */
+function _deeperThanArray(arr, depth, max) {
+	if (depth > max) return true;
+	const next = depth + 1;
+	for (let i = 0; i < arr.length; i++) {
+		const v = arr[i];
+		if (v === null || typeof v !== 'object') continue;
+		if (next > max) return true;
+		if (Array.isArray(v)) {
+			if (_deeperThanArray(v, next, max)) return true;
+		} else if (!(v instanceof Uint8Array)) {
+			if (_deeperThanObject(v, next, max)) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * @param {Record<string, any>} obj
+ * @param {number} depth
+ * @param {number} max
+ * @returns {boolean}
+ */
+function _deeperThanObject(obj, depth, max) {
+	if (depth > max) return true;
+	const next = depth + 1;
+	// Match Object.keys without creating an array of keys for each object.
+	for (const key in obj) {
+		if (!_hasOwn.call(obj, key)) continue;
+		const v = obj[key];
+		if (v === null || typeof v !== 'object') continue;
+		if (next > max) return true;
+		if (Array.isArray(v)) {
+			if (_deeperThanArray(v, next, max)) return true;
+		} else if (!(v instanceof Uint8Array)) {
+			if (_deeperThanObject(v, next, max)) return true;
+		}
+	}
+	return false;
+}
+
+/**
  * @param {any} value - an array or object at `depth`
  * @param {number} depth
  * @param {number} max
@@ -115,19 +161,7 @@ export function exceedsEnvelopeDepth(root, max, depth = 1) {
  */
 function _deeperThan(value, depth, max) {
 	if (depth > max) return true;
+	if (Array.isArray(value)) return _deeperThanArray(value, depth, max);
 	if (value instanceof Uint8Array) return false;
-	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) {
-			const v = value[i];
-			if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
-		}
-		return false;
-	}
-	// Match Object.keys without creating an array of keys for each object.
-	for (const key in value) {
-		if (!_hasOwn.call(value, key)) continue;
-		const v = value[key];
-		if (v !== null && typeof v === 'object' && _deeperThan(v, depth + 1, max)) return true;
-	}
-	return false;
+	return _deeperThanObject(value, depth, max);
 }

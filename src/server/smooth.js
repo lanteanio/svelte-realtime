@@ -183,18 +183,27 @@ function _registerSmoothIngress(rt) {
 				_validView(target.binding) && _validView(target.view) &&
 				_acceptsIngressRpcBinding(ws, platform, [...target.room, null]);
 		},
-		onBatch: (ws, target, msg, platform) => _routeSmoothIngress(ws, target,
-			msg.entries.map(entry => ({ id: entry.id, cmd: entry.input })), platform, 'command', true),
-		onCenter: (ws, target, msg, platform) => _routeSmoothIngress(ws, target, { x: msg.x, y: msg.y }, platform, 'center', true),
-		onCenterClear: (ws, target, _msg, platform) => _routeSmoothIngress(ws, target, null, platform, 'center', true),
-		onAction: (ws, target, msg, platform) => _routeSmoothIngress(ws, target, msg.data, platform, 'action', true)
+		onBatch: (ws, target, msg, platform) => {
+			const src = msg.entries;
+			const len = src.length;
+			const batch = new Array(len);
+			for (let i = 0; i < len; i++) {
+				const entry = src[i];
+				batch[i] = { id: entry.id, cmd: entry.input };
+			}
+			const lastId = len > 0 ? batch[len - 1].id : undefined;
+			_routeSmoothIngress(ws, target, batch, platform, 'command', true, lastId);
+		},
+		onCenter: (ws, target, msg, platform) => _routeSmoothIngress(ws, target, { x: msg.x, y: msg.y }, platform, 'center', true, null),
+		onCenterClear: (ws, target, _msg, platform) => _routeSmoothIngress(ws, target, null, platform, 'center', true, null),
+		onAction: (ws, target, msg, platform) => _routeSmoothIngress(ws, target, msg.data, platform, 'action', true, null)
 	}));
 	_smoothV2 = true;
 }
 
 /** @param {any} ws @param {any} target @param {any} value @param {any} platform
- * @param {'command' | 'center' | 'action'} op @param {boolean} [v2] */
-function _routeSmoothIngress(ws, target, value, platform, op, v2 = false) {
+ * @param {'command' | 'center' | 'action'} op @param {boolean} [v2] @param {any} [lastId] */
+function _routeSmoothIngress(ws, target, value, platform, op, v2 = false, lastId) {
 	if (!ws || typeof target?.path !== 'string' || !_validPathRe.test(target.path) ||
 		(target.room !== undefined && !Array.isArray(target.room)) ||
 		(target.view !== undefined && !_validView(target.view)) ||
@@ -204,8 +213,18 @@ function _routeSmoothIngress(ws, target, value, platform, op, v2 = false) {
 	}
 	const path = op === 'command' ? target.path : target.path.slice(0, -'command'.length) + op;
 	const accepts = op === 'command' ? _acceptSmoothCommand : op === 'center' ? _acceptSmoothCenter : _acceptSmoothAction;
-	const args = target.room === undefined ? [value] : [...target.room, value];
-	const meta = v2 ? { view: target.view, binding: target.binding, platform, id: op === 'command' ? value.at(-1)?.id : null }
+	const room = target.room;
+	let args;
+	if (room === undefined || room.length === 0) {
+		args = [value];
+	} else if (room.length === 1) {
+		args = [room[0], value];
+	} else {
+		args = new Array(room.length + 1);
+		for (let i = 0; i < room.length; i++) args[i] = room[i];
+		args[room.length] = value;
+	}
+	const meta = v2 ? { view: target.view, binding: target.binding, platform, id: lastId }
 		: target.view ? { view: target.view } : undefined;
 	const refused = _executeIngressRpc(ws, platform, path, args, accepts, meta);
 	if (refused !== null) _refuseCommandFrame(refused);

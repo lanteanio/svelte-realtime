@@ -14,7 +14,6 @@ import {
 	_INST_FLAG_PRESENCE, _INST_FLAG_CURSOR
 } from './room-instances.js';
 import { hasPlatformCapability } from './platform-contract.js';
-import { safeAssign } from '../shared/safe-assign.js';
 import * as adapterConnection from 'svelte-adapter-uws/connection';
 
 // Cursor-only publishers have their own lifetime. A reserved control topic keeps
@@ -272,16 +271,46 @@ export const _PRESENCE_REFUSED_PAYLOAD = 'selection and lock fields need an obje
  * @param {boolean} [stamps]
  * @returns {{ row: string, refused: string | null }}
  */
+/**
+ * Apply a presence delta into a fresh fast-mode object without `delete`
+ * (avoiding V8 dictionary-mode transitions on presence payloads).
+ * @param {Record<string, any>} src
+ * @param {Record<string, any>} delta
+ * @param {boolean} stamps
+ * @returns {Record<string, any>}
+ */
+function _applyPresenceDelta(src, delta, stamps) {
+	/** @type {Record<string, any>} */
+	const next = {};
+	for (const k of Object.keys(src)) {
+		if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+		if (Object.prototype.hasOwnProperty.call(delta, k)) {
+			if (delta[k] == null) continue;
+			if (stamps) {
+				next[k] = delta[k];
+				continue;
+			}
+		}
+		next[k] = src[k];
+	}
+	if (stamps) {
+		for (const k of Object.keys(delta)) {
+			if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+			if (delta[k] == null || Object.prototype.hasOwnProperty.call(src, k)) continue;
+			next[k] = delta[k];
+		}
+	}
+	return next;
+}
+
 function _mergePresenceRow(raw, delta, stamps = true) {
 	let cur;
 	try { cur = JSON.parse(raw); } catch { cur = null; }
 	if (cur === null || typeof cur !== 'object' || Array.isArray(cur)) {
 		return { row: raw, refused: stamps && _hasStamp(delta) ? _PRESENCE_REFUSED_PAYLOAD : null };
 	}
-	for (const k of Object.keys(delta)) {
-		if (delta[k] == null) delete cur[k]; else if (stamps) cur[k] = delta[k];
-	}
-	const row = JSON.stringify(cur);
+	const next = _applyPresenceDelta(cur, delta, stamps);
+	const row = JSON.stringify(next);
 	if (!stamps || _presenceMergeWithinCap(raw, row)) return { row, refused: null };
 	return { row: _mergePresenceRow(raw, delta, false).row, refused: _PRESENCE_REFUSED_CAP };
 }
@@ -596,17 +625,25 @@ export async function _purgePresenceUser(platform, tenantId, userId, publishLeav
  */
 export function _presenceRosterEntry(key, data, isSticky) {
 	if (!isSticky || data === null || typeof data !== 'object' || Array.isArray(data)) return { key, data };
-	/** @type {Record<string, any> | null} */
-	let entry = null;
-	/** @type {Record<string, any> | null} */
-	let payload = null;
-	for (const k of Object.keys(data)) {
-		if (!isSticky(k)) continue;
-		if (entry === null) { entry = {}; payload = safeAssign({}, data); }
-		entry[k] = data[k];
-		delete /** @type {Record<string, any>} */ (payload)[k];
+	const keys = Object.keys(data);
+	let hasSticky = false;
+	for (let i = 0; i < keys.length; i++) {
+		if (isSticky(keys[i])) { hasSticky = true; break; }
 	}
-	if (entry === null) return { key, data };
+	if (!hasSticky) return { key, data };
+	/** @type {Record<string, any>} */
+	const entry = {};
+	/** @type {Record<string, any>} */
+	const payload = {};
+	for (let i = 0; i < keys.length; i++) {
+		const k = keys[i];
+		if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+		if (isSticky(k)) {
+			entry[k] = data[k];
+		} else {
+			payload[k] = data[k];
+		}
+	}
 	entry.key = key;
 	entry.data = payload;
 	return entry;
@@ -741,10 +778,7 @@ function _localPresenceMerge(refKey, delta, stamps) {
 	if (typeof data !== 'object' || Array.isArray(data)) {
 		return stamps && _hasStamp(delta) ? _PRESENCE_REFUSED_PAYLOAD : null;
 	}
-	const next = { ...data };
-	for (const k of Object.keys(delta)) {
-		if (delta[k] == null) delete next[k]; else if (stamps) next[k] = delta[k];
-	}
+	const next = _applyPresenceDelta(data, delta, stamps);
 	if (!stamps) { ref.data = next; return null; }
 	let nextJson, curJson;
 	// `?? null` / `?? ''`: JSON.stringify RETURNS undefined (it does not throw)

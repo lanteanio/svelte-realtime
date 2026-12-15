@@ -267,8 +267,8 @@ export function createInterestState(interest, isObserver) {
 	const duePrevBand = [];
 	/** @type {any[]} previous last-sent state per due entry */
 	const duePrevSent = [];
-	/** @type {number[]} sortable index scratch for the over-budget trim */
-	const dueOrder = [];
+	/** @type {Int32Array} sortable index scratch for the over-budget trim */
+	let dueOrder = new Int32Array(64);
 	/** Nearest-first order for the trim: band, then distance, then key (deterministic). */
 	const dueCompare = (a, b) =>
 		dueBand[a] - dueBand[b] || dueD2[a] - dueD2[b] || (dueKeys[a] < dueKeys[b] ? -1 : 1);
@@ -277,13 +277,17 @@ export function createInterestState(interest, isObserver) {
 	// prefix without sorting either half. Bound skewed partitions by falling
 	// back to the full deterministic order.
 	function partitionDue(count, cap) {
-		dueOrder.length = count;
+		if (dueOrder.length < count) {
+			let next = dueOrder.length;
+			while (next < count) next *= 2;
+			dueOrder = new Int32Array(next);
+		}
 		for (let i = 0; i < count; i++) dueOrder[i] = i;
 		let left = 0, right = count - 1, remaining = count * 4;
 		while (left < right) {
 			remaining -= right - left + 1;
 			if (remaining < 0) {
-				dueOrder.sort(dueCompare);
+				dueOrder.subarray(0, count).sort(dueCompare);
 				return;
 			}
 			const mid = (left + right) >>> 1;
@@ -309,8 +313,11 @@ export function createInterestState(interest, isObserver) {
 	// a bounded max-heap; use the entity key to resolve exact distance ties.
 	let owed = false;
 	const nearest = interest.hotspot ? new Set() : null;
-	const heap = interest.hotspot ? [] : null;
-	const distances = interest.hotspot ? [] : null;
+	/** @type {Int32Array | null} */
+	let heap = interest.hotspot ? new Int32Array(64) : null;
+	let heapLen = 0;
+	/** @type {Float64Array | null} */
+	let distances = interest.hotspot ? new Float64Array(64) : null;
 	const versions = interest.sleepKey ? [] : null;
 	const sleepMarkers = interest.sleepKey ? new WeakSet() : null;
 	function farther(a, b) {
@@ -318,17 +325,35 @@ export function createInterestState(interest, isObserver) {
 	}
 	function selectNearest(candidates, center, limit) {
 		nearest.clear();
-		heap.length = 0;
+		heapLen = 0;
+		if (limit <= 0) return;
+		if (heap.length < limit) {
+			let next = heap.length;
+			while (next < limit) next *= 2;
+			heap = new Int32Array(next);
+		}
+		if (distances.length < lastN) {
+			let next = distances.length;
+			while (next < lastN) next *= 2;
+			distances = new Float64Array(next);
+		}
 		for (const i of candidates) {
 			const p = positions[i];
 			if (!p || versions?.[i]) continue;
+			if (i >= distances.length) {
+				let next = distances.length;
+				while (next <= i) next *= 2;
+				const grown = new Float64Array(next);
+				grown.set(distances);
+				distances = grown;
+			}
 			let dx = p.x - center.x, dy = p.y - center.y;
 			if (radius > 1e154) { dx /= radius; dy /= radius; }
 			distances[i] = dx * dx + dy * dy;
-			if (heap.length < limit) {
-				let child = heap.length;
+			if (heapLen < limit) {
+				let child = heapLen++;
 				while (child > 0) {
-					const parent = Math.floor((child - 1) / 2);
+					const parent = (child - 1) >>> 1;
 					if (!farther(i, heap[parent])) break;
 					heap[child] = heap[parent];
 					child = parent;
@@ -346,7 +371,7 @@ export function createInterestState(interest, isObserver) {
 				heap[node] = i;
 			}
 		}
-		for (const i of heap) nearest.add(i);
+		for (let h = 0; h < heapLen; h++) nearest.add(heap[h]);
 	}
 
 	/**
@@ -629,7 +654,7 @@ export function createInterestState(interest, isObserver) {
 			const rankHotspot = !wholeBoard && hotspot !== undefined && count > hotspot.nearest;
 			// Reserve the K+1st peer for cameras whose own entity occupies a
 			// nearest slot. Each viewer's limit applies only to other entities.
-			const extra = rankHotspot && heap.length > hotspot.nearest ? heap[0] : undefined;
+			const extra = rankHotspot && heapLen > hotspot.nearest ? heap[0] : undefined;
 			const own = rankHotspot ? indexByKey.get(identity) : undefined;
 			const omitExtra = extra !== undefined && (own === extra || !nearest.has(own));
 			let overflow = 0;

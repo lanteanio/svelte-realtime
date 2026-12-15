@@ -13,9 +13,13 @@ let _rateLimitLastSweep = runtimeNow();
 
 // Separate budgets, one key space. A custom key shared across callers has
 // exactly one sliding window, charged to the pool of its first caller.
-const _RATE_LIMIT_MAX = 5000;
+const _DEFAULT_RATE_LIMIT_MAX = 5000;
+let _rateLimitMax = _DEFAULT_RATE_LIMIT_MAX;
+/** @type {'reject' | 'evict'} */
+let _rateLimitOverflow = 'reject';
 const _RESERVE = 1000;
 const _TENANT_SHARE = 50;
+const _EVICT_SAMPLE_LIMIT = 64;
 /** @type {Map<string | null, number>} */
 const _guestTenants = new Map();
 /** @type {Map<string | null, number>} */
@@ -60,23 +64,78 @@ function sweep(now) {
 }
 
 /**
+ * Evict one least-active, non-exhausted bucket within the same `(guest, tenant)`
+ * partition. Never crosses tenant/pool boundaries and never evicts a bucket
+ * whose sliding window is currently exhausted.
+ * @param {boolean} guest
+ * @param {string | null} tenant
+ * @param {number} now
+ * @returns {boolean}
+ */
+function evictPartitionBucket(guest, tenant, now) {
+	let scanned = 0;
+	let bestKey = null;
+	let bestBucket = null;
+	let bestEst = Infinity;
+	let bestStart = Infinity;
+	for (const [key, bucket] of _rateLimits) {
+		if (bucket.guest !== guest || bucket.tenant !== tenant) continue;
+		scanned++;
+		const wMs = bucket.windowMs;
+		const elapsed = now - bucket.windowStart;
+		let est;
+		if (elapsed >= wMs * 2) {
+			est = 0;
+		} else {
+			let prev = bucket.prev;
+			let curr = bucket.curr;
+			let start = bucket.windowStart;
+			if (elapsed >= wMs) {
+				prev = curr;
+				curr = 0;
+				start += wMs;
+			}
+			const weight = Math.max(0, 1 - (now - start) / wMs);
+			est = prev * weight + curr;
+		}
+		const limit = bucket.points;
+		if (limit === undefined || est >= limit) {
+			if (scanned >= _EVICT_SAMPLE_LIMIT) break;
+			continue;
+		}
+		if (est < bestEst || (est === bestEst && bucket.windowStart < bestStart)) {
+			bestKey = key;
+			bestBucket = bucket;
+			bestEst = est;
+			bestStart = bucket.windowStart;
+			if (est === 0) break;
+		}
+		if (scanned >= _EVICT_SAMPLE_LIMIT) break;
+	}
+	if (bestKey === null || bestBucket === null) return false;
+	removeBucket(bestKey, bestBucket);
+	return true;
+}
+
+/**
  * Charge capacity only on a miss. Default identity keys already disambiguate
  * guest keys from signed-in IDs. A custom key needs the original caller.
  * @param {string} key
  * @param {number} now
  * @param {number} windowMs
+ * @param {number} points
  * @param {any} ctx
  * @param {string | undefined} identity
  * @returns {import('./state.js').RateLimitBucket}
  */
-function createBucket(key, now, windowMs, ctx, identity) {
+function createBucket(key, now, windowMs, points, ctx, identity) {
 	const tenant = ctx?.tenantId ?? null;
 	const guest = identity === undefined
 		? ctx != null && _getAuthenticatedId(ctx) === null
 		: identity === _SHARED_ANONYMOUS_KEY || identity.startsWith('__guest_');
 	const tenants = guest ? _guestTenants : _memberTenants;
 	let size = guest ? _guestCount : _rateLimits.size - _guestCount;
-	if (size >= _RATE_LIMIT_MAX) {
+	if (size >= _rateLimitMax) {
 		// Pressure and periodic pruning share a clock so a burst of new
 		// identities can trigger at most one full pass per second.
 		if (now - _lastPressureSweep >= 1000 || now < _lastPressureSweep) {
@@ -85,9 +144,13 @@ function createBucket(key, now, windowMs, ctx, identity) {
 		}
 		// A lone tenant can use the whole shared budget. At capacity there
 		// is still room for small or new scopes, including unscoped callers.
+		const tenantShare = Math.min(_TENANT_SHARE, _rateLimitMax);
+		const reserve = Math.min(_RESERVE, Math.floor(_rateLimitMax / 5));
 		const used = tenants.get(tenant) ?? (tenant === null && !tenants.size ? size : 0);
-		if (size >= _RATE_LIMIT_MAX + _RESERVE || (size >= _RATE_LIMIT_MAX && used >= _TENANT_SHARE)) {
-			throw new LiveError('RATE_LIMITED', 'Too many concurrent rate-limit identities');
+		if (size >= _rateLimitMax + reserve || (size >= _rateLimitMax && used >= tenantShare)) {
+			if (_rateLimitOverflow !== 'evict' || !evictPartitionBucket(guest, tenant, now)) {
+				throw new LiveError('RATE_LIMITED', 'Too many concurrent rate-limit identities');
+			}
 		}
 	}
 	let connectionKeys;
@@ -98,7 +161,7 @@ function createBucket(key, now, windowMs, ctx, identity) {
 		if (!connectionKeys) _guestKeys.set(ctx.ws, connectionKeys = new Set());
 		connectionKeys.add(key);
 	}
-	const bucket = { prev: 0, curr: 0, windowStart: now, windowMs, guest, tenant, connectionKeys };
+	const bucket = { prev: 0, curr: 0, windowStart: now, windowMs, points, guest, tenant, connectionKeys };
 	_rateLimits.set(key, bucket);
 	if (guest) _guestCount++;
 	tenants.set(tenant, (tenants.get(tenant) ?? 0) + 1);
@@ -113,7 +176,7 @@ function createBucket(key, now, windowMs, ctx, identity) {
  * registry charge; calls that reach the inner limiter refund it once and are
  * charged solely by the inner limiter.
  */
-const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
+export const _REG_PRECHARGED = Symbol('svelte-realtime.regRateLimitPrecharged');
 
 /**
  * Sliding-window rate-limit bucket consume. Mutates the shared `_rateLimits` map.
@@ -138,12 +201,15 @@ export function _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, identi
 	let bucket = _rateLimits.get(bucketKey);
 
 	if (!bucket) {
-		bucket = createBucket(bucketKey, now, windowMs, ctx, identity);
-	} else if (identity === undefined && bucket.connectionKeys) {
-		// If a reload starts sharing a formerly socket-local key, retain
-		// its active window beyond the original socket's lifetime.
-		bucket.connectionKeys.delete(bucketKey);
-		bucket.connectionKeys = undefined;
+		bucket = createBucket(bucketKey, now, windowMs, points, ctx, identity);
+	} else {
+		bucket.points = points;
+		if (identity === undefined && bucket.connectionKeys) {
+			// If a reload starts sharing a formerly socket-local key, retain
+			// its active window beyond the original socket's lifetime.
+			bucket.connectionKeys.delete(bucketKey);
+			bucket.connectionKeys = undefined;
+		}
 	}
 
 	// Rotate windows if needed
@@ -164,11 +230,11 @@ export function _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, identi
 	const estimated = bucket.prev * weight + bucket.curr;
 
 	if (estimated >= points) {
-		return { ok: false, retryAfter: Math.ceil(windowMs - windowElapsed) };
+		return { ok: false, retryAfter: Math.ceil(windowMs - windowElapsed), bucket: undefined, windowStart: 0 };
 	}
 
 	bucket.curr++;
-	return { ok: true, bucket, windowStart: bucket.windowStart };
+	return { ok: true, retryAfter: 0, bucket, windowStart: bucket.windowStart };
 }
 
 /**
@@ -313,15 +379,32 @@ export let _rateLimitConfig = null;
  *   5. `default` is set -> default applies.
  *   6. Otherwise -> no rate limit.
  *
- * @param {{ default?: { points: number, window: number } | null, overrides?: Record<string, { points: number, window: number }>, exempt?: string[] } | null} config
+ * @param {{ default?: { points: number, window: number } | null, overrides?: Record<string, { points: number, window: number }>, exempt?: string[], maxBuckets?: number, overflow?: 'reject' | 'evict' } | null} config
  */
 const _liveRateLimits = function rateLimits(config) {
 	if (config === null) {
 		_rateLimitConfig = null;
+		_rateLimitMax = _DEFAULT_RATE_LIMIT_MAX;
+		_rateLimitOverflow = 'reject';
 		return;
 	}
 	if (!config || typeof config !== 'object') {
 		throw new Error('[svelte-realtime] live.rateLimits: config must be an object or null');
+	}
+	let nextMax = _DEFAULT_RATE_LIMIT_MAX;
+	if (config.maxBuckets !== undefined) {
+		if (!Number.isSafeInteger(config.maxBuckets) || config.maxBuckets < 1) {
+			throw new TypeError('[svelte-realtime] live.rateLimits: maxBuckets must be a positive safe integer');
+		}
+		nextMax = config.maxBuckets;
+	}
+	/** @type {'reject' | 'evict'} */
+	let nextOverflow = 'reject';
+	if (config.overflow !== undefined) {
+		if (config.overflow !== 'reject' && config.overflow !== 'evict') {
+			throw new TypeError("[svelte-realtime] live.rateLimits: overflow must be 'reject' or 'evict'");
+		}
+		nextOverflow = config.overflow;
 	}
 	const { default: defaultRule } = config;
 	const def = defaultRule == null ? null : readRule(defaultRule, '[svelte-realtime] live.rateLimits: default');
@@ -340,6 +423,8 @@ const _liveRateLimits = function rateLimits(config) {
 			exempt.add(p);
 		}
 	}
+	_rateLimitMax = nextMax;
+	_rateLimitOverflow = nextOverflow;
 	_rateLimitConfig = { default: def, overrides, exempt };
 };
 
@@ -404,6 +489,8 @@ export function _checkRegistryRateLimit(fn, path, ctx) {
 /** Test-only reset of the registry rate-limit config. */
 export function _resetRateLimits() {
 	_rateLimitConfig = null;
+	_rateLimitMax = _DEFAULT_RATE_LIMIT_MAX;
+	_rateLimitOverflow = 'reject';
 	_rateLimits.clear();
 	_memberTenants.clear();
 	_guestTenants.clear();

@@ -86,24 +86,6 @@ export function _resetCapsForTest() {
 	clientState.maxOptimisticQueueDepth = MAX_OPTIMISTIC_QUEUE_DEPTH;
 }
 
-/** Pre-allocated binary frame buffer for reuse across sequential binary RPC calls */
-let _binaryFrameBuffer = /** @type {Uint8Array | null} */ (null);
-let _binaryFrameSize = 0;
-
-/**
- * Get a reusable binary frame buffer of at least `size` bytes.
- * Grows by 2x to avoid frequent reallocation.
- * @param {number} size
- * @returns {Uint8Array}
- */
-function _getBinaryFrame(size) {
-	if (!_binaryFrameBuffer || _binaryFrameSize < size) {
-		_binaryFrameSize = Math.max(size, (_binaryFrameSize || 1024) * 2);
-		_binaryFrameBuffer = new Uint8Array(_binaryFrameSize);
-	}
-	return _binaryFrameBuffer;
-}
-
 /**
  * RAF-based event batching for high-frequency streams (cursors, presence).
  * In the browser, incoming pub/sub events are queued and flushed once per
@@ -209,6 +191,34 @@ export function _resetDedupCoalesceWarned() {
 }
 
 /**
+ * Fixed-shape pending RPC / stream-subscribe record so V8 keeps all entries in
+ * `pending` on one monomorphic hidden class without dictionary-mode transitions.
+ */
+class PendingEntry {
+	/**
+	 * @param {(v: any) => void} resolve
+	 * @param {(e: any) => void} reject
+	 * @param {any} timer
+	 * @param {boolean} call
+	 * @param {boolean} replay
+	 * @param {boolean} stream
+	 * @param {((topic: string | null | undefined) => void) | null} attach
+	 * @param {(() => void) | null} wake
+	 */
+	constructor(resolve, reject, timer, call, replay, stream, attach, wake) {
+		this.resolve = resolve;
+		this.reject = reject;
+		this.timer = timer;
+		this.call = call;
+		this.replay = replay;
+		this.stream = stream;
+		this.attach = attach;
+		this.rpcWaiting = false;
+		this.wake = wake;
+	}
+}
+
+/**
  * Requests awaiting a response, keyed by correlation id. Counts the entries
  * that are calls (`call: true`), as opposed to stream subscribes, so the
  * `rpc.maxPending` cap reads one number however an entry leaves: an answer,
@@ -269,4 +279,4 @@ export const pendingUploads = /* @__PURE__ */ new Map();
  */
 export const _offlineQueue = [];
 
-export { _textEncoder, _IS_DEV, _getBinaryFrame, _useRAF, _nextId, _dedupMap, _dedupCoalesceWarned, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX, _publishRateWindows, _publishRateHintWarned, pending };
+export { _textEncoder, _IS_DEV, _useRAF, _nextId, _dedupMap, _dedupCoalesceWarned, _PUBLISH_RATE_HINT_THRESHOLD, _PUBLISH_RATE_HINT_WINDOW_MS, _PUBLISH_RATE_HINT_DEDUP_MAX, _publishRateWindows, _publishRateHintWarned, PendingEntry, pending };

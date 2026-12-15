@@ -193,28 +193,29 @@ function _orphanSubscribe(id, ticket, heldTopic, parked, timeout) {
 		}
 		if (heldTopic) _sendManagedRelease(heldTopic);
 	};
-	const record = {
-		stream: true,
-		/** @type {any} */
-		timer: null,
-		/** @param {string | null | undefined} namedTopic */
-		attach(namedTopic) {
-			if (namedTopic && ticket.topic === null) ticket.topic = namedTopic;
-		},
+	const record = new PendingEntry(
 		/** @param {any} response */
-		resolve(response) {
+		(response) => {
 			release(response && response.topic);
 		},
 		/** @param {any} err */
-		reject(err) {
+		(err) => {
 			if (err && err.code === 'DISCONNECTED' && ticket.topic === null) park();
 			else release(null);
 		},
+		null,
+		false,
+		false,
+		true,
+		/** @param {string | null | undefined} namedTopic */
+		(namedTopic) => {
+			if (namedTopic && ticket.topic === null) ticket.topic = namedTopic;
+		},
 		/** The socket came back up: start waiting for the answer. */
-		wake() {
+		() => {
 			if (record.timer === null && pending.get(id) === record) arm();
 		}
-	};
+	);
 	const arm = () => {
 		record.timer = setTimer(() => {
 			record.timer = null;
@@ -496,7 +497,7 @@ class CrudIndex {
 }
 import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './devtools-instrument.js';
 import { formatTimeout } from './rpc-error.js';
-import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, pending } from './internal-state.js';
+import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, PendingEntry, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './quiescence.js';
 import { _conn, _closedForGoodNow, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
 import { _maybeHintPublishRate } from './rpc.js';
@@ -3644,30 +3645,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 		}, timeout);
 
-		pending.set(id, {
-			stream: true,
-			/**
-			 * Early attach: the server named the wire topic after subscribing the
-			 * socket and before running the loader. Bind it and install the live
-			 * listener now, while `initialLoaded` is still false, so every frame
-			 * the snapshot read cannot see lands in `buffer` instead of being
-			 * dropped for want of a store. The response then replays the buffer
-			 * over the snapshot as it always has.
-			 * @param {string | null | undefined} attachTopic
-			 */
-			attach(attachTopic) {
-				if (!attachTopic || pendingId !== id) return;
-				const heldBefore = _managedHeldTopic;
-				const listenerBefore = topicUnsub;
-				_bindTopic(attachTopic);
-				_subscribeNamed(ticket, attachTopic);
-				// A full load starts after this early attach. The adapter's
-				// cached notice predates it, but a new delivery can supersede it.
-				_subscribeLive(request.seq === undefined && request.version === undefined);
-				_attachAcquiredRef = heldBefore !== _managedHeldTopic;
-				_attachInstalledListener = listenerBefore === null && topicUnsub !== null;
-			},
-			resolve(response) {
+		pending.set(id, new PendingEntry(
+			(response) => {
 				fetching = false;
 				pendingId = null;
 				_ticket = null;
@@ -3951,7 +3930,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (earlyEpochs && initialLoaded && subCount > 0) for (const epoch of earlyEpochs) _askEpoch(epoch);
 				_finishSubscribe();
 			},
-			reject(err) {
+			(err) => {
 				fetching = false;
 				pendingId = null;
 				_ticket = null;
@@ -3982,8 +3961,33 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (clientState.terminated && err && err.code === 'CONNECTION_CLOSED') _closedForGood();
 				else _setError(err instanceof RpcError ? err : new RpcError('STREAM_ERROR', err?.message || 'Stream failed'));
 			},
-			timer
-		});
+			timer,
+			false,
+			false,
+			true,
+			/**
+			 * Early attach: the server named the wire topic after subscribing the
+			 * socket and before running the loader. Bind it and install the live
+			 * listener now, while `initialLoaded` is still false, so every frame
+			 * the snapshot read cannot see lands in `buffer` instead of being
+			 * dropped for want of a store. The response then replays the buffer
+			 * over the snapshot as it always has.
+			 * @param {string | null | undefined} attachTopic
+			 */
+			(attachTopic) => {
+				if (!attachTopic || pendingId !== id) return;
+				const heldBefore = _managedHeldTopic;
+				const listenerBefore = topicUnsub;
+				_bindTopic(attachTopic);
+				_subscribeNamed(ticket, attachTopic);
+				// A full load starts after this early attach. The adapter's
+				// cached notice predates it, but a new delivery can supersede it.
+				_subscribeLive(request.seq === undefined && request.version === undefined);
+				_attachAcquiredRef = heldBefore !== _managedHeldTopic;
+				_attachInstalledListener = listenerBefore === null && topicUnsub !== null;
+			},
+			null
+		));
 
 		_batchedSubscribe(ticket);
 	}
@@ -4843,9 +4847,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					reject(new RpcError('TIMEOUT', `loadMore '${path}' timed out after ${formatTimeout(timeout)}`));
 				}, timeout);
 
-				pending.set(id, {
-					stream: true,
-					resolve(response) {
+				pending.set(id, new PendingEntry(
+					(response) => {
 						// The topic the page subscribed: released unless a stream
 						// still holds it (a page asked for after the stream let go
 						// of its topic would otherwise keep the socket subscribed).
@@ -4925,7 +4928,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						store.set(currentValue);
 						resolve(_hasMore);
 					},
-					reject(err) {
+					(err) => {
 						// A disconnect may have left the request in the adapter's
 						// send queue, which goes out on the next open.
 						if (err && err.code === 'DISCONNECTED') _orphanSubscribe(id, ticket, heldTopic, true, _streamTimeout());
@@ -4933,8 +4936,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						_loadingMore = false;
 						reject(err instanceof RpcError ? err : new RpcError('LOAD_MORE_ERROR', err?.message || 'Load more failed'));
 					},
-					timer
-				});
+					timer,
+					false,
+					false,
+					true,
+					null,
+					null
+				));
 
 				conn.sendQueued({
 					rpc: path,
