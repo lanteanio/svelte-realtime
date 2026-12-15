@@ -198,8 +198,12 @@ export class MultiplayerRoom {
 	move(...args: any[]): any;
 	/** Forward a viewport report to the injected send callback. */
 	reportViewport(...args: any[]): any;
-	/** Emit an ephemeral reaction (a token at an optional point). */
-	react(token: any, at?: any): any;
+	/**
+	 * Emit an ephemeral reaction (a non-empty token up to 256 UTF-8 bytes and an
+	 * optional JSON-safe plain metadata object up to 2,048 UTF-8 bytes, 32 entries,
+	 * and depth 4). Invalid or oversized payloads are dropped with a one-shot dev warning.
+	 */
+	react(token: string, at?: Record<string, unknown>): any;
 	/** Toggle the local typing flag, published onto the presence roster. */
 	setTyping(on: boolean): any;
 	/** Claim an advisory lock on a key (collaborative awareness, not exclusion). */

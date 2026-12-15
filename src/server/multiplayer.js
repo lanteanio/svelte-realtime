@@ -10,6 +10,13 @@ import { _validateScope, _resolveSurfaceTopic } from './tenant.js';
 import { _IS_DEV } from './env.js';
 import { randomU32 } from '../shared/runtime.js';
 import { safeAssign } from '../shared/safe-assign.js';
+import {
+	REACTION_TOKEN_MAX_BYTES,
+	REACTION_MAX_BYTES,
+	REACTION_MAX_NODES,
+	REACTION_MAX_DEPTH,
+	sanitizeReaction
+} from '../shared/reaction.js';
 import { _MULTIPLAYER_NAMESPACE_MEMBERS as _NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js';
 
 import { topicSuffix } from './topic-input.js';
@@ -34,9 +41,6 @@ const _LOCK_KEY_MAX_BYTES = 128;
 const _STICKY_MAX_RELEASES = 2048;
 const _EPHEMERAL_MAX_KEYS = 16;
 const _EPHEMERAL_MAX_BYTES = 2048;
-const _REACTION_TOKEN_MAX_BYTES = 64;
-const _REACTION_MAX_BYTES = 512;
-const _REACTION_MAX_COORDS = 8;
 
 /**
  * Lock suffixes that would collide with Object.prototype keys or mutate
@@ -90,6 +94,18 @@ function _warnStickyDrop(reason, detail) {
 	console.warn(
 		'[svelte-realtime] live.multiplayer(): dropping a sticky presence field - ' + reason + ' (' + _logSafe(String(detail)) + ').\n' +
 		'  The field is neither persisted on the roster entry nor broadcast. This warning fires once per reason per process.\n' +
+		'  See: https://svti.me/multiplayer'
+	);
+}
+
+/** @param {string} reason */
+function _warnReactionDrop(reason) {
+	const key = 'reaction:' + reason;
+	if (!_IS_DEV || _stickyDropWarned.has(key)) return;
+	_stickyDropWarned.add(key);
+	console.warn(
+		'[svelte-realtime] live.multiplayer(): dropping a reaction - ' + reason + '.\n' +
+		'  Tokens must be non-empty strings up to ' + REACTION_TOKEN_MAX_BYTES + ' UTF-8 bytes and metadata must be a JSON-safe plain object up to ' + REACTION_MAX_BYTES + ' UTF-8 bytes (max ' + REACTION_MAX_NODES + ' entries/elements, depth ' + REACTION_MAX_DEPTH + '). This warning fires once per reason per process.\n' +
 		'  See: https://svti.me/multiplayer'
 	);
 }
@@ -534,31 +550,12 @@ export const _multiplayerRegister = function multiplayer(config) {
 	 */
 	const _publishReaction = (ctx, topic, wireTopic, key, args) => {
 		const payload = args.slice(_cursorArgCount);
-		const token = payload[0];
-		if (typeof token !== 'string' || token.length === 0 || token.length > _REACTION_TOKEN_MAX_BYTES || Buffer.byteLength(token, 'utf8') > _REACTION_TOKEN_MAX_BYTES) {
+		const checked = sanitizeReaction(payload[0], payload[1], key);
+		if (!checked.ok) {
+			_warnReactionDrop(checked.reason);
 			return;
 		}
-		/** @type {Record<string, any>} */
-		const frame = { key, token };
-		const at = payload[1];
-		if (at && typeof at === 'object' && !Array.isArray(at)) {
-			let coordCount = 0;
-			for (const k of Object.keys(at)) {
-				if (coordCount >= _REACTION_MAX_COORDS) break;
-				if (k === 'key' || k === 'token' || k === '_p' || k === '_n' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-				const v = at[k];
-				if (typeof v !== 'number' || !Number.isFinite(v)) continue;
-				if (k.length > 32) continue;
-				frame[k] = v;
-				coordCount++;
-			}
-		}
-		try {
-			if (Buffer.byteLength(JSON.stringify(frame), 'utf8') > _REACTION_MAX_BYTES) return;
-		} catch {
-			return;
-		}
-		_emitSubtopic(ctx, topic, wireTopic, ':reactions', 'reaction', frame);
+		_emitSubtopic(ctx, topic, wireTopic, ':reactions', 'reaction', checked.frame);
 	};
 
 	if (config.reactions) {

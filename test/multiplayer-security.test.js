@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { live } from '../src/server.js';
 import { _presenceRef } from '../src/server/state.js';
+import { sanitizeReaction } from '../src/shared/reaction.js';
 
 const listeners = new Map();
 const sent = [];
@@ -122,39 +123,83 @@ describe('multiplayer security hardening', () => {
 		expect(published[0].selection).toBeNull();
 	});
 
-	it('prevents reaction token spoofing, payload amplification, and non-finite coordinates', async () => {
-		const room = live.multiplayer({
-			topic: (_ctx, id) => 'sec:' + id,
-			init: async () => [],
-			reactions: true,
-			topicArgs: 1
-		});
-		const published = [];
-		const ctx = { user: { id: 'alice' }, ws: {}, publish: (_t, _e, d) => published.push(d) };
+	it('preserves rich JSON-safe reaction metadata and longer tokens while rejecting spoofed, oversized, or invalid payloads', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const room = live.multiplayer({
+				topic: (_ctx, id) => 'sec:' + id,
+				init: async () => [],
+				reactions: true,
+				topicArgs: 1
+			});
+			const published = [];
+			const ctx = { user: { id: 'alice' }, ws: {}, publish: (_t, _e, d) => published.push(d) };
 
-		await room.__reactionEmit(ctx, 'r1', 'heart', {
-			token: 'spoofed',
-			key: 'bob',
-			big: 'x'.repeat(100000),
-			badNaN: NaN,
-			badInf: Infinity,
-			x: 12,
-			y: 34
-		});
-		expect(published).toEqual([{ key: 'alice', token: 'heart', x: 12, y: 34 }]);
+			// Reserved keys are ignored while supported metadata (strings, coordinates, nested JSON) arrives intact.
+			await room.__reactionEmit(ctx, 'r1', 'wave', {
+				token: 'spoofed',
+				key: 'bob',
+				_p: 1,
+				_n: 2,
+				x: 1,
+				y: 2,
+				z: 3,
+				color: 'blue',
+				meta: { team: 'red', tags: ['hi', true, null] }
+			});
+			expect(published).toEqual([{
+				key: 'alice',
+				token: 'wave',
+				x: 1,
+				y: 2,
+				z: 3,
+				color: 'blue',
+				meta: { team: 'red', tags: ['hi', true, null] }
+			}]);
 
-		published.length = 0;
-		await room.__reactionEmit(ctx, 'r1', 'a'.repeat(200), { x: 1, y: 2 });
-		await room.__reactionEmit(ctx, 'r1', { evil: true }, { x: 1, y: 2 });
-		await room.__reactionEmit(ctx, 'r1', '', { x: 1, y: 2 });
-		expect(published).toEqual([]);
+			// Tokens up to 256 UTF-8 bytes (including 65-character tokens) and optional undefined properties are delivered cleanly.
+			published.length = 0;
+			const token65 = 'r'.repeat(65);
+			const token256 = 't'.repeat(256);
+			await room.__reactionEmit(ctx, 'r1', token65, { x: 1, color: 'green', label: undefined });
+			await room.__reactionEmit(ctx, 'r1', token256);
+			expect(published).toEqual([
+				{ key: 'alice', token: token65, x: 1, color: 'green' },
+				{ key: 'alice', token: token256 }
+			]);
 
-		const manyCoords = {};
-		for (let i = 0; i < 30; i++) manyCoords['c' + i] = i;
-		await room.__reactionEmit(ctx, 'r1', 'clap', manyCoords);
-		expect(published).toHaveLength(1);
-		expect(Object.keys(published[0]).length).toBeLessThanOrEqual(10);
-		expect(Buffer.byteLength(JSON.stringify(published[0]), 'utf8')).toBeLessThanOrEqual(512);
+			// Client-side sanitizer matches server rules on undefined props, reserved-key stripping,
+			// non-plain objects, non-finite numbers, sparse arrays, and combined token+metadata size.
+			expect(sanitizeReaction('heart', { x: 1, label: undefined, key: 'x'.repeat(2100) })).toEqual({
+				ok: true,
+				frame: { token: 'heart', x: 1 },
+				metadata: { x: 1 }
+			});
+			expect(sanitizeReaction('heart', new Date()).ok).toBe(false);
+			expect(sanitizeReaction('heart', new Map()).ok).toBe(false);
+			expect(sanitizeReaction('heart', { x: NaN }).ok).toBe(false);
+			expect(sanitizeReaction('heart', { list: [1, , 3] }).ok).toBe(false);
+			expect(sanitizeReaction('t'.repeat(256), { pad: 'p'.repeat(1900) }).ok).toBe(false);
+
+			// Invalid or oversized reactions are rejected whole (never half-stripped).
+			published.length = 0;
+			await room.__reactionEmit(ctx, 'r1', 'a'.repeat(257), { x: 1 });
+			await room.__reactionEmit(ctx, 'r1', { evil: true }, { x: 1 });
+			await room.__reactionEmit(ctx, 'r1', '', { x: 1 });
+			await room.__reactionEmit(ctx, 'r1', 'heart', { x: 1, big: 'x'.repeat(2100) });
+			await room.__reactionEmit(ctx, 'r1', 'heart', { x: 1, badNaN: NaN });
+			await room.__reactionEmit(ctx, 'r1', 'heart', { x: 1, badInf: Infinity });
+			await room.__reactionEmit(ctx, 'r1', 'heart', { a: { b: { c: { d: { tooDeep: 1 } } } } });
+			await room.__reactionEmit(ctx, 'r1', 'heart', { ['k'.repeat(65)]: 1 });
+			await room.__reactionEmit(ctx, 'r1', 'heart', new Date());
+			const manyKeys = {};
+			for (let i = 0; i < 33; i++) manyKeys['c' + i] = i;
+			await room.__reactionEmit(ctx, 'r1', 'clap', manyKeys);
+			expect(published).toEqual([]);
+			expect(warn).toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it('gates disabled multiplayer RPC handlers and keeps viewport flag immutable', async () => {

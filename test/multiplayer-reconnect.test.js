@@ -89,6 +89,7 @@ async function setupRoom() {
 	dirs.push(dir);
 	const source = readFileSync(resolve(root, 'src/client-multiplayer.svelte.js'), 'utf8')
 		.replace("'./shared/color.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/shared/color.js')).href))
+		.replace("'./shared/reaction.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/shared/reaction.js')).href))
 		.replace("'./client/current.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/client/current.js')).href))
 		.replace("'./client/rpc-error.js'", JSON.stringify(pathToFileURL(resolve(root, 'src/client/rpc-error.js')).href));
 	const compiled = compileModule(source, { filename: 'client-multiplayer.svelte.js', generate: 'client' }).js.code

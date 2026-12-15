@@ -886,6 +886,7 @@ describe('collision-free shared participant identity, rooms, multiplayer, and Mu
 			writeFileSync(resolve(probeDir, 'color.js'), colorSrc);
 			const runeSrc = readFileSync(resolve(rootDir, 'src/client-multiplayer.svelte.js'), 'utf8')
 				.replace(/(['"])\.\/shared\/color\.js\1/g, "'./color.js'")
+				.replace(/(['"])\.\/shared\/reaction\.js\1/g, JSON.stringify(pathToFileURL(resolve(rootDir, 'src/shared/reaction.js')).href))
 				.replace('./client/current.js', pathToFileURL(resolve(rootDir, 'src/client/current.js')).href)
 				.replace(/(['"])\.\/client\/rpc-error\.js\1/g, JSON.stringify(pathToFileURL(resolve(rootDir, 'src/client/rpc-error.js')).href));
 			const { js } = compileModule(runeSrc, { filename: 'client-multiplayer.svelte.js', generate: 'client' });
@@ -1332,6 +1333,7 @@ describe('shared-surface boundary hardening regressions', () => {
 			writeFileSync(resolve(probeDir, 'color.js'), colorSrc);
 			const runeSrc = readFileSync(resolve(rootDir, 'src/client-multiplayer.svelte.js'), 'utf8')
 				.replace(/(['"])\.\/shared\/color\.js\1/g, "'./color.js'")
+				.replace(/(['"])\.\/shared\/reaction\.js\1/g, JSON.stringify(pathToFileURL(resolve(rootDir, 'src/shared/reaction.js')).href))
 				.replace('./client/current.js', pathToFileURL(resolve(rootDir, 'src/client/current.js')).href)
 				.replace(/(['"])\.\/client\/rpc-error\.js\1/g, JSON.stringify(pathToFileURL(resolve(rootDir, 'src/client/rpc-error.js')).href));
 			const { js } = compileModule(runeSrc, { filename: 'client-multiplayer.svelte.js', generate: 'client' });

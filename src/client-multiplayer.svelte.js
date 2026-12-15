@@ -3,6 +3,7 @@ import { _readView } from './client/current.js';
 import { untrack } from 'svelte';
 import { createSubscriber } from 'svelte/reactivity';
 import { colorForKey } from './shared/color.js';
+import { sanitizeReaction } from './shared/reaction.js';
 import { RpcError } from './client/rpc-error.js';
 
 // One-shot dev warnings, keyed by message so each DISTINCT diagnostic surfaces
@@ -1000,7 +1001,12 @@ export class MultiplayerRoom {
 	#reaction(b, token, at) {
 		const send = this.#path(b, 'react');
 		if (!send) return this.#noSend('react');
-		return this.#out(b, 'react', send, at !== undefined ? [token, at] : [token]);
+		const checked = sanitizeReaction(token, at);
+		if (!checked.ok) {
+			_warnOnce('room.react(): ' + checked.reason + '; reaction not sent.');
+			return;
+		}
+		return this.#out(b, 'react', send, checked.metadata !== undefined ? [token, checked.metadata] : [token]);
 	}
 
 	// The send methods bound to the room the view names now. Take them in an

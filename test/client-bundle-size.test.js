@@ -127,6 +127,7 @@ describe('browser bundle composition', () => {
 			'src/client-multiplayer.svelte.js',
 			'src/client/rpc-error.js',
 			'src/shared/color.js',
+			'src/shared/reaction.js',
 			'src/shared/error-brand.js',
 			'src/shared/error-metadata.js'
 		]));

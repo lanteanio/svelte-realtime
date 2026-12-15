@@ -210,7 +210,7 @@ export const board = live.multiplayer({
 - **Locks** - `room.locks` is a `{ lockKey: holderUserKey }` map. `room.acquireLock('title')` announces an advisory claim on a key and `room.releaseLock('title')` clears it; an effect that releases in its cleanup takes the lock through `room.here()` (see [The roster view](#the-roster-view)).
 
   A holder disconnecting drops its claims on the next roster push. These are soft, collaborative-awareness locks (they tell collaborators who is editing what), not distributed mutual exclusion - a second caller is not blocked. A held lock is stamped on the caller's roster entry, so a late joiner sees who holds what from the roster snapshot.
-- **Reactions** - `room.reactions` is a bounded ring of recent ephemeral emotes; `room.react('heart', { x, y })` emits one. Reactions are never coalesced, so a burst of taps all arrive (a view whose join is still in flight keeps the latest 64 until it lands), and old entries fall off the ring.
+- **Reactions** - `room.reactions` is a bounded ring of recent ephemeral emotes; `room.react('heart', { x, y })` emits one with a non-empty string token (up to 256 UTF-8 bytes) and an optional JSON-safe metadata object (such as `{ x, y, color }`, up to 2 KB serialized). Reactions are never coalesced, so a burst of taps all arrive (a view whose join is still in flight keeps the latest 64 until it lands), and old entries fall off the ring.
 
 ## Field lifetime
 
@@ -227,7 +227,7 @@ The Vite plugin and `live.multiplayer()` require a `presence` function for typin
 | Input | Rule |
 | --- | --- |
 | Field delta | Only updates the caller's entry. `key` and `data` are ignored. The presence function supplies `data`. |
-| Cursor or reaction | `key` is ignored. |
+| Cursor or reaction | `key` is ignored. Reactions also ignore reserved `token`, `_p`, `_n` in metadata; tokens are non-empty strings up to 256 UTF-8 bytes and metadata is a JSON-safe plain object up to 2,048 UTF-8 bytes (max 32 entries/elements, depth 4, 64-byte keys). Invalid or oversized reactions are dropped whole with a one-shot dev warning. |
 | New sticky values | Up to 64 per delta. Declare the feature and respect the locks allowlist, value size bound and serialized roster entry limit of 16 KB. |
 | Releases (`null`) | Can clear an undeclared field. Up to 2,048 releases per delta. Send any remainder separately. |
 | Lock names, including releases | Up to 128 UTF-8 bytes excluding `lock:`. |
