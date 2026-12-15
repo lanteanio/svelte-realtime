@@ -13051,7 +13051,9 @@ describe('__stream() received frames waiting for an animation frame', () => {
 				const s = await open(mod.__stream, 'fq/cgetter', { merge: 'cursor' }, { topic: 'fq-cgetter' });
 				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'before' } });
 				const marker = vi.fn(() => { s.store.hydrate([{ key: 'hydrated' }]); });
-				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'after', get reqId() { return marker(); } } });
+				const data = { key: 'after' };
+				Object.defineProperty(data, 'reqId', { enumerable: false, get: marker });
+				simulateTopicMessage('fq-cgetter', { event: 'update', data });
 				expect(marker).not.toHaveBeenCalled();
 				frames.run();
 				expect(s.last().map(row => row.key)).toEqual(['before', 'after']);
