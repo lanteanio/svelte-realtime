@@ -134,7 +134,36 @@ The adapter reuses the frame and local record. Read them before the next sample 
 
   Commands switch to binary frames once the connection negotiated them (`smooth.command:1`, after the JSON sync); each frame runs exactly what the JSON command call from that connection runs (the message hook's platform transform, `beforeExecute`, `onError`, middleware, guards, rate limits), and a binding that names anything but a smooth command handler runs nothing.
 
-Knobs (all optional, on the server declaration: `tickMs` 50, `broadcastHz` off, `ackHz` off, `noEcho` true, `queueCap` 1024, `maxCommandsPerTick` off, `guard`, `onMissing`, `snapshot` false, `snapshotDebounceMs` 1000; on the client factory: `interpolationMs` 'auto', `extrapolateMs` 250, `snapGapMs` 500, `smoothTimeMs` 100, `errorThreshold` 1, `computeError`, `cmdRate` 60, `windowCap` 256, `windowMaxAgeMs` 3000). The tradeoff to know: larger `interpolationMs` survives more dropped frames but renders remote entities further in the past. The view is a rune class, so smoothed entities require Svelte 5.
+All options below are optional. Larger `interpolationMs` survives more dropped frames at the cost of rendering remote entities further in the past. Because the view is a rune class, smoothed entities require Svelte 5.
+
+**Server options (`live.smooth`)**
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `tickMs` | `50` | Authoritative simulation tick interval in milliseconds. |
+| `broadcastHz` | off | Broadcast cadence cap; omitted sends every tick. |
+| `ackHz` | off | Acknowledgement cadence cap; omitted acknowledges every tick. |
+| `noEcho` | `true` | Omits the commanding socket from its own entity broadcast. |
+| `queueCap` | `1024` | Max queued commands or injections per entity before dropping oldest. |
+| `maxCommandsPerTick` | off | Optional per-entity command drain limit per tick. |
+| `guard` | none | Access guard evaluated before joining or commanding. |
+| `onMissing` | none | Coasting callback when no client command arrives for a tick. |
+| `snapshot` | `false` | Enables debounced warm-handoff snapshots on cluster coordinators. |
+| `snapshotDebounceMs` | `1000` | Debounce window in milliseconds between warm-handoff snapshots. |
+
+**Client options (`shape.smooth`)**
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `interpolationMs` | `'auto'` | Remote render delay buffer in milliseconds. |
+| `extrapolateMs` | `250` | Max dead-reckoning window past the newest remote sample. |
+| `snapGapMs` | `500` | Gap threshold in milliseconds above which remotes snap instead of smoothing. |
+| `smoothTimeMs` | `100` | Local reconciliation easing duration in milliseconds. |
+| `errorThreshold` | `1` | Position error threshold before applying reconciliation smoothing. |
+| `computeError` | none | Custom error-distance function for non-standard state shapes. |
+| `cmdRate` | `60` | Max command flushes per second. |
+| `windowCap` | `256` | Max unacknowledged local commands before marking overflowed. |
+| `windowMaxAgeMs` | `3000` | Max unacknowledged command age in milliseconds before overflow. |
 
 ## Limit work per tick
 
