@@ -550,4 +550,74 @@ describe('codegen for wrapped streams', () => {
 			expect(out).toContain('export const feed = __stream("continued/feed"');
 		});
 	}
+
+	const uploadPlain = `live.upload(async (ctx, name) => name, { timeout: 15000 })`;
+	it.each([
+		['live.public(live.upload)', `live.public(${uploadPlain})`],
+		['live.rateLimit(cfg, live.upload)', `live.rateLimit({ points: 5, window: 60000 }, ${uploadPlain})`],
+		['live.scoped(pred, live.upload)', `live.scoped((ctx) => !!ctx.user, ${uploadPlain})`],
+		['live.lock(key, live.upload)', `live.lock((ctx, name) => name, ${uploadPlain})`],
+		['live.idempotent(cfg, live.upload)', `live.idempotent({ keyFrom: (_ctx, name) => name }, ${uploadPlain})`],
+		['live.deprecate(live.upload)', `live.deprecate(${uploadPlain}, { use: 'v2' })`],
+		['nested wrappers around live.upload', `live.public(live.scoped((ctx) => !!ctx.user, live.rateLimit({ points: 5, window: 60000 }, live.lock('up', live.idempotent({}, ${uploadPlain})))))`]
+	])('%s generates the same upload stub, registry entry, and types as plain live.upload()', (_label, wrapped) => {
+		setup({
+			'wrapped.ts': header + `export const avatar = ${wrapped};\n`,
+			'plain.ts': header + `export const avatar = ${uploadPlain};\n`
+		});
+		const plugin = createPlugin();
+		const warns = captureWarns(() => {
+			const client = (mod) => lineFor(code(plugin.load('\0live:' + mod, { ssr: false })), mod, 'avatar');
+			const wrappedClient = client('wrapped');
+			expect(wrappedClient).toContain('__upload(');
+			expect(wrappedClient).toContain('{"timeout":15000}');
+			expect(wrappedClient).not.toContain('__rpc(');
+			expect(wrappedClient).toBe(client('plain'));
+
+			const registry = code(plugin.load('\0live:__registry', { ssr: true })).split('\n');
+			const reg = (mod) => registry.filter((l) => l.includes(mod + '/avatar') || l.includes(mod + '.ts')).map((l) => l.replaceAll(mod, 'M')).sort();
+			expect(reg('wrapped')).toEqual(reg('plain'));
+		});
+		expect(warns.filter((w) => w.includes('not wrapped in live()'))).toEqual([]);
+
+		const dts = _generateTypeDeclarations(liveDir, 'src/live');
+		const line = (mod) => dts.slice(dts.indexOf(`declare module "$live/${mod}"`)).split('\n').find((l) => /\bavatar\b/.test(l));
+		expect(line('wrapped')).toContain('$Client.UploadHandle<');
+		expect(line('wrapped')).toBe(line('plain'));
+	});
+
+	it('unwraps wrapped uploads in the fallback scanner and suppresses no-_guard warnings for live.public()', () => {
+		setup({
+			'fallback.js': [
+				"import { live } from 'svelte-realtime/server';",
+				"const broken = 'unterminated",
+				"export const limited = live.public(live.rateLimit({ points: 5, window: 60000 }, live.upload(async (ctx) => 1)));",
+				"export const scoped = live.scoped(() => true, live.lock('k', live.idempotent({}, live.upload(async (ctx) => 2))));"
+			].join('\n')
+		});
+		const plugin = createPlugin();
+		const warns = captureWarns(() => {
+			const out = code(plugin.load('\0live:fallback', { ssr: false }));
+			expect(out).toContain('export const limited = __upload("fallback/limited"');
+			expect(out).toContain('export const scoped = __upload("fallback/scoped"');
+		});
+		expect(warns.filter((w) => w.includes('no _guard'))).toEqual([]);
+	});
+
+	it.each([
+		['live.volatile(live.upload(...))', 'live.volatile(live.upload(async (ctx) => 1))'],
+		['live.public(live.volatile(live.upload(...)))', 'live.public(live.volatile(live.upload(async (ctx) => 1)))'],
+		['live.upload(live.volatile(...))', 'live.upload(live.volatile(async (ctx) => 1))']
+	])('rejects %s during codegen and type generation', (_label, expr) => {
+		setup({ 'bad.js': header + `export const up = ${expr};\n` });
+		const plugin = createPlugin();
+		for (const run of [
+			() => plugin.load('\0live:bad', { ssr: false }),
+			() => plugin.load('\0live:bad', { ssr: true }),
+			() => plugin.load('\0live:__registry', { ssr: true }),
+			() => _generateTypeDeclarations(liveDir, 'src/live')
+		]) {
+			expect(run).toThrow(/cannot wrap/);
+		}
+	});
 });

@@ -581,6 +581,62 @@ live.stream('jobs', async () => [], {
 		}
 	}
 });
+
+// Upload wrappers preserve UploadContext, handler signatures, and access predicates
+const baseUpload = live.upload(async (ctx, fileName: string, size: number) => {
+	for await (const chunk of ctx.stream) void chunk;
+	ctx.abortSignal.throwIfAborted();
+	return { id: ctx.upload.id, fileName, size };
+}, { maxSize: 1024 });
+const pubUpload = live.public(baseUpload);
+const rlUpload = live.rateLimit({ points: 5, window: 60_000, key: (ctx) => ctx.upload.id }, baseUpload);
+const rlUploadLiveKey = live.rateLimit({ points: 5, window: 60_000, key: (ctx: import('svelte-realtime/server').LiveContext) => String(ctx.user) }, baseUpload);
+const scopedUpload = live.scoped((ctx, fileName, size) => !ctx.abortSignal.aborted && fileName.length > 0 && size > 0, baseUpload);
+const scopedUploadAccess = live.scoped(live.access.owner(), baseUpload);
+const scopedUploadOrg = live.scoped(live.access.org(), baseUpload);
+const lockedUpload = live.lock((ctx, fileName) => ctx.upload.id + ':' + fileName, baseUpload);
+const lockedUploadCfg = live.lock({ key: (ctx, fileName) => String(ctx.user) + fileName, maxWaitMs: 500 }, baseUpload);
+const idemUpload = live.idempotent({ keyFrom: (ctx, fileName) => ctx.upload.id + fileName }, baseUpload);
+const nestedUpload = live.public(live.scoped(live.access.owner(), live.rateLimit({ points: 2, window: 10_000 }, live.lock('up', live.idempotent({}, baseUpload)))));
+const uploadCheck: Promise<{ id: string; fileName: string; size: number }> = nestedUpload({} as import('svelte-realtime/server').UploadContext, 'a.png', 12);
+void pubUpload; void rlUpload; void rlUploadLiveKey; void scopedUpload; void scopedUploadAccess; void scopedUploadOrg; void lockedUpload; void lockedUploadCfg; void idemUpload; void uploadCheck;
+// @ts-expect-error live.volatile() does not accept upload handlers
+live.volatile(baseUpload);
+
+// Dynamic live.derived() contextually types ctx and source arguments without implicit any
+const dynamicDerived = live.derived(
+	(orgId: string, page: number) => ['orders:' + orgId + ':' + page],
+	async (ctx, orgId, page) => {
+		const uid: unknown = ctx.user;
+		return { orgId, page, ok: uid !== undefined };
+	},
+	{
+		scopeKey: (ctx, orgId, page) => String(ctx.user) + ':' + orgId + ':' + page
+	}
+);
+const derivedRes: Promise<{ orgId: string; page: number; ok: boolean }> = dynamicDerived({} as import('svelte-realtime/server').LiveContext, 'acme', 2);
+void derivedRes;
+live.derived(
+	(orgId: string) => ['orders:' + orgId],
+	// @ts-expect-error source argument type flows into the dynamic derived callback
+	async (_ctx, orgId) => orgId.toFixed()
+);
+live.derived(
+	(orgId: string) => ['orders:' + orgId],
+	async (_ctx, orgId) => orgId,
+	// @ts-expect-error source argument type flows into scopeKey
+	{ scopeKey: (_ctx, orgId) => orgId.toFixed() }
+);
+
+// RoomConfig.init and MultiplayerConfig.init accept synchronous return values
+live.room({
+	topic: (_ctx, id: string) => 'sync-room:' + id,
+	init: (_ctx, id: string) => ({ id, items: [] as string[] })
+});
+live.multiplayer({
+	topic: (_ctx, id: string) => 'sync-mp:' + id,
+	init: (_ctx, id: string) => [id]
+});
 void production; void onUnsubscribe;
 `;
 	checkConsumer(file, source, {

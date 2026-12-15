@@ -95,7 +95,7 @@ import { _recordStreamAdmission, _takeStreamAdmission } from './server/stream-ad
 import { _resetIdempotencyStore, _resetLock, installIdempotency } from './server/idempotency.js';
 import { installPush, pushHooks, _openPushConnection, _resetPushRegistry, _pushRegistry, _wsToPushUserId, _deregisterPushSession } from './server/push.js';
 import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _rateLimitConfig, _closeRateLimitGuest } from './server/rate-limit.js';
-import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _hasNestedStream, ROUTE_WRAPPER } from './server/stream-declaration.js';
+import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _hasNestedStream, ROUTE_WRAPPER } from './server/stream-declaration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
@@ -2819,6 +2819,11 @@ live.binary = function binary(fn, options) {
  */
 live.upload = function upload(fn, options) {
 	_assertRpcWrapperTarget('live.upload()', fn);
+	for (let cur = /** @type {any} */ (fn), depth = 0; typeof cur === 'function' && depth < 16; cur = cur.__wrappedFn, depth++) {
+		if (cur.__volatileRpc === true) {
+			throw new LiveError('VALIDATION', '[svelte-realtime] live.upload() cannot wrap live.volatile(); uploads require a response frame');
+		}
+	}
 	validateFunctionTimeout(options?.timeout);
 	fn = _handlerExport(fn);
 	/** @type {any} */ (fn).__isLive = true;
@@ -3124,7 +3129,7 @@ live.public = function publicMarker(fn) {
 		throw new Error('[svelte-realtime] live.public(fn) requires a handler function');
 	}
 	const f = /** @type {any} */ (fn);
-	if (f.__isLive || f.__isStream || f.__isDerived || f.__isEffect || f.__isAggregate || f.__isCron || f.__isPiped || f.__isGated || f.__isScoped) {
+	if (f.__isLive || f.__isUpload || f.__isStream || f.__isDerived || f.__isEffect || f.__isAggregate || f.__isCron || f.__isPiped || f.__isGated || f.__isScoped) {
 		return fn;
 	}
 	const wrapper = function publicHandler(...args) {
@@ -3176,6 +3181,11 @@ live.public = function publicMarker(fn) {
 live.volatile = function volatileMarker(fn) {
 	if (typeof fn !== 'function') {
 		throw new Error('[svelte-realtime] live.volatile(fn) requires a handler function');
+	}
+	for (let cur = /** @type {any} */ (fn), depth = 0; typeof cur === 'function' && depth < 16; cur = cur.__wrappedFn, depth++) {
+		if (cur.__isUpload === true) {
+			throw new LiveError('VALIDATION', '[svelte-realtime] live.volatile() cannot wrap live.upload(); uploads require a response frame');
+		}
 	}
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__volatileRpc = true;
@@ -4633,6 +4643,7 @@ live.scoped = function scoped(predicate, fn) {
 	/** @type {any} */ (wrapper).__isScoped = true;
 	/** @type {any} */ (wrapper).__scopedPredicate = predicate;
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	_copyUploadMeta(wrapper, fn);
 	if (isStream) {
 		_copyStreamMeta(wrapper, fn);
 		// Dispatch runs `__streamFilter` before the wire subscribe and before

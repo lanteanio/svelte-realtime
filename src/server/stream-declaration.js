@@ -51,6 +51,21 @@ export function _assertStreamLoaderTransport(declaration, loader) {
 	if (loader?.__isBinary === true || loader?.__isUpload === true) _throwRpcWrapperOrder(declaration);
 }
 
+/**
+ * Copy upload endpoint metadata onto an enclosing wrapper so upload dispatch,
+ * introspection, route cloning, and stream-loader checks recognize wrapped
+ * `live.upload()` handlers.
+ *
+ * @param {any} wrapper
+ * @param {any} fn
+ */
+export function _copyUploadMeta(wrapper, fn) {
+	if (fn?.__isUpload === true) {
+		wrapper.__isUpload = true;
+		wrapper.__uploadOptions = fn.__uploadOptions;
+	}
+}
+
 /** @param {string} declaration */
 function _throwRpcWrapperOrder(declaration) {
 	throw new LiveError(

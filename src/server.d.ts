@@ -2303,6 +2303,7 @@ export namespace live {
 	 * guards, middleware and transport authorization still run.
 	 */
 	function public<T extends (ctx: LiveContext, ...args: any[]) => any>(fn: T): T;
+	function public<T extends (ctx: UploadContext, ...args: any[]) => any>(fn: T): T;
 
 	/**
 	 * Mark a function as a stream provider with a static topic.
@@ -2625,6 +2626,28 @@ export namespace live {
 		},
 		fn: T
 	): T;
+	function rateLimit<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		config: {
+			/** Maximum number of calls allowed within the window. */
+			points: number;
+			/** Time window in milliseconds. */
+			window: number;
+			/** Custom key function. Defaults to `ctx.user.id`. */
+			key?(ctx: UploadContext): string;
+		},
+		fn: T
+	): T;
+	function rateLimit<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		config: {
+			/** Maximum number of calls allowed within the window. */
+			points: number;
+			/** Time window in milliseconds. */
+			window: number;
+			/** Custom key function. Defaults to `ctx.user.id`. */
+			key?(ctx: LiveContext): string;
+		},
+		fn: T
+	): T;
 
 	/**
 	 * Configure registry-level rate limits. The default rule applies to every
@@ -2860,6 +2883,32 @@ export namespace live {
 		},
 		fn: T
 	): T;
+	function idempotent<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		config: {
+			/** Derive the idempotency key from the call. Returning a falsy value disables idempotency for that call. */
+			keyFrom?(ctx: UploadContext, ...args: any[]): string | null | undefined;
+			/** Idempotency store. Defaults to a bounded in-process map. */
+			store?: IdempotencyStore;
+			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
+			ttlSeconds?: number;
+			/** Alias in seconds. If both are set, this must equal `ttlSeconds`. */
+			ttl?: number;
+		},
+		fn: T
+	): T;
+	function idempotent<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		config: {
+			/** Derive the idempotency key from the call. Returning a falsy value disables idempotency for that call. */
+			keyFrom?(ctx: LiveContext, ...args: any[]): string | null | undefined;
+			/** Idempotency store. Defaults to a bounded in-process map. */
+			store?: IdempotencyStore;
+			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
+			ttlSeconds?: number;
+			/** Alias in seconds. If both are set, this must equal `ttlSeconds`. */
+			ttl?: number;
+		},
+		fn: T
+	): T;
 
 	/**
 	 * Lock contract: any object exposing `withLock(key, fn, opts?)` matching
@@ -2976,6 +3025,36 @@ export namespace live {
 				/** Maximum queued callers per key for the default lock (1000). Zero rejects contention. Configure custom lock capacity on that instance. */
 				maxWaitersPerKey?: number;
 				/** Abort ctx.lockSignal and reject with LOCK_EXECUTION_TIMEOUT after acquisition (0..2147483647 ms). Mutual exclusion continues until the handler settles. */
+				maxExecutionMs?: number;
+			},
+		fn: T
+	): T;
+	function lock<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		keyOrConfig:
+			| string
+			| ((ctx: UploadContext, ...args: any[]) => string | null | undefined)
+			| {
+				key:
+					| string
+					| ((ctx: UploadContext, ...args: any[]) => string | null | undefined);
+				lock?: Lock;
+				maxWaitMs?: number;
+				maxWaitersPerKey?: number;
+				maxExecutionMs?: number;
+			},
+		fn: T
+	): T;
+	function lock<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		keyOrConfig:
+			| string
+			| ((ctx: LiveContext, ...args: any[]) => string | null | undefined)
+			| {
+				key:
+					| string
+					| ((ctx: LiveContext, ...args: any[]) => string | null | undefined);
+				lock?: Lock;
+				maxWaitMs?: number;
+				maxWaitersPerKey?: number;
 				maxExecutionMs?: number;
 			},
 		fn: T
@@ -3682,7 +3761,10 @@ export namespace live {
 	 * );
 	 * ```
 	 */
-	function derived<T extends (...args: any[]) => any, Sources extends (...args: any[]) => string[] = (...args: any[]) => string[]>(
+	function derived<
+		Sources extends (...args: any[]) => string[],
+		T extends (ctx: LiveContext, ...args: Parameters<Sources>) => any = (ctx: LiveContext, ...args: Parameters<Sources>) => any
+	>(
 		sources: Sources,
 		fn: T,
 		options?: {
@@ -3698,7 +3780,7 @@ export namespace live {
 			 * Defines which callers share one output. Defaults to authenticated identity; guests are per connection.
 			 * Include permissions in this key when sessions of the same identity can have different authorized views.
 			 */
-			scopeKey?: (ctx: LiveContext, ...args: any[]) => string | number;
+			scopeKey?: (ctx: LiveContext, ...args: Parameters<Sources>) => string | number;
 			/** Surface addressing scope (`'shared'` watches `@s/<source>` and emits under `@s/`). @default 'tenant' */
 			scope?: SurfaceScope;
 			/** Enable replay buffering on the derived output topic. @default false */
@@ -4196,6 +4278,14 @@ export namespace live {
 		predicate: (ctx: LiveContext, ...args: Parameters<T> extends [any, ...infer R] ? R : any[]) => boolean | Promise<boolean>,
 		fn: T
 	): T;
+	function scoped<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		predicate: (ctx: UploadContext, ...args: Parameters<T> extends [any, ...infer R] ? R : any[]) => boolean | Promise<boolean>,
+		fn: T
+	): T;
+	function scoped<T extends (ctx: UploadContext, ...args: any[]) => any>(
+		predicate: (ctx: LiveContext, ...args: Parameters<T> extends [any, ...infer R] ? R : any[]) => boolean | Promise<boolean>,
+		fn: T
+	): T;
 }
 
 /** An action publishes directly to its room's data stream. */
@@ -4216,7 +4306,7 @@ export interface RoomConfig {
 	/** Function that computes the room topic from context and args. */
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Function that returns initial data for the room. */
-	init: (ctx: LiveContext, ...args: any[]) => Promise<any>;
+	init: (ctx: LiveContext, ...args: any[]) => any;
 	/** Function that returns presence data for the connecting user. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */
@@ -4420,7 +4510,7 @@ export interface MultiplayerConfig {
 	/** Function that computes the room topic from context and args. */
 	topic: (ctx: LiveContext, ...args: any[]) => string | ResolvedTopicName;
 	/** Initial data for the room's data stream. Defaults to an empty list. */
-	init?: (ctx: LiveContext, ...args: any[]) => Promise<any>;
+	init?: (ctx: LiveContext, ...args: any[]) => any;
 	/** Presence payload for the connecting user. Drives the roster. */
 	presence?: (ctx: LiveContext) => any;
 	/** Enable cursor tracking. Pass `true` or `{ throttle: ms }`. */

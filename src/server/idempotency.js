@@ -5,7 +5,7 @@ import { state as serverState } from './state.js';
 import { LiveError } from './live-error.js';
 import { _wrapperPath } from './registration.js';
 import { _RPC_DISCONNECTED, _RPC_DEADLINE, _LOCKED_CTX } from './rpc-admission.js';
-import { _assertRpcWrapperTarget, ROUTE_WRAPPER } from './stream-declaration.js';
+import { _assertRpcWrapperTarget, _copyUploadMeta, ROUTE_WRAPPER } from './stream-declaration.js';
 import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
@@ -1167,6 +1167,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	/** @type {any} */ (wrapper).__isIdempotent = true;
 	/** @type {any} */ (wrapper).__idempotency = { keyFrom, store: customStore, ttl: ttlSec };
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	_copyUploadMeta(wrapper, fn);
 	return wrapper;
 };
 
@@ -1342,6 +1343,7 @@ const _liveLock = function lock(keyOrConfig, fn) {
 	/** @type {any} */ (wrapper).__isLocked = true;
 	/** @type {any} */ (wrapper).__lockConfig = { keyFrom, lock: customLock, maxWaitMs, maxWaitersPerKey, maxExecutionMs };
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	_copyUploadMeta(wrapper, fn);
 	return wrapper;
 };
 

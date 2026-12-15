@@ -2,7 +2,7 @@
 import { now as runtimeNow } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { _wrapperPath } from './registration.js';
-import { _assertRpcWrapperTarget, ROUTE_WRAPPER } from './stream-declaration.js';
+import { _assertRpcWrapperTarget, _copyUploadMeta, ROUTE_WRAPPER } from './stream-declaration.js';
 import { _getIdentityKey, _getAuthenticatedId, _SHARED_ANONYMOUS_KEY } from './identity.js';
 import { _tenantKey } from './tenant.js';
 import { _rateLimits } from './state.js';
@@ -272,6 +272,7 @@ const _liveRateLimit = function rateLimit(config, fn) {
 	/** @type {any} */ (wrapper).__isRateLimited = true;
 	/** @type {any} */ (wrapper).__rateLimitPath = '';
 	/** @type {any} */ (wrapper).__wrappedFn = fn;
+	_copyUploadMeta(wrapper, fn);
 	return wrapper;
 };
 

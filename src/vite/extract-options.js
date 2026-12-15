@@ -1531,12 +1531,13 @@ export function _extractBraceContent(str) {
 // Codegen reads declarations as `export const name = live.<stream kind>(...)`,
 // so a wrapped stream is read as the stream it wraps.
 
-const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/g;
+const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock|volatile)|(pipe))\s*\(/g;
 const _STREAM_KIND_RE = /live\.(stream|channel|derived|aggregate|flag)\s*\(/y;
 const _TRANSPORT_KIND_RE = /live\.(binary|upload)\s*\(/y;
 const _STREAM_NAMESPACE_RE = /live\.(?:room|multiplayer|doc|map|array|smooth)\s*\(/y;
-const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|(pipe))\s*\(/y;
+const _WRAPPER_CALL_RE = /(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock|volatile)|(pipe))\s*\(/y;
 const _RPC_WRAPPER_KINDS = new Set(['validated', 'rateLimit', 'idempotent', 'lock']);
+const _UPLOAD_WRAPPER_KINDS = new Set(['public', 'deprecate', 'rateLimit', 'scoped', 'lock', 'idempotent']);
 
 /**
  * Recovery for incomplete source while editing, when parsing fails.
@@ -1582,7 +1583,7 @@ function _streamWrapperCuts(scan, file) {
 				}
 				if (scan[close] !== ')') continue next;
 			} else {
-				if (kindName !== 'public') {
+				if (kindName !== 'public' && kindName !== 'volatile') {
 					const firstEnd = _expressionEnd(scan, open);
 					if (scan[firstEnd] !== ',') continue next;
 					innerStart = _skipBlank(scan, firstEnd + 1);
@@ -1600,24 +1601,40 @@ function _streamWrapperCuts(scan, file) {
 		const kind = _STREAM_KIND_RE.exec(scan);
 		const rpcWrapper = wrappers.findLast((name) => _RPC_WRAPPER_KINDS.has(name));
 		_STREAM_NAMESPACE_RE.lastIndex = pos;
+		const matchesWholeCall = (/** @type {RegExpExecArray} */ match) => {
+			let close = _expressionEnd(scan, pos + match[0].length);
+			while (scan[close] === ',') close = _expressionEnd(scan, close + 1);
+			return scan[close] === ')' && _skipBlank(scan, close + 1) === cuts.at(-1)?.[0];
+		};
 		if (rpcWrapper) {
 			const declaration = kind || _STREAM_NAMESPACE_RE.exec(scan);
-			if (declaration) {
-				let close = _expressionEnd(scan, pos + declaration[0].length);
-				while (scan[close] === ',') close = _expressionEnd(scan, close + 1);
-				// A property read or another call after the declaration can yield a handler.
-				if (scan[close] === ')' && _skipBlank(scan, close + 1) === cuts.at(-1)?.[0]) {
-					throw new Error(realtimeErrorMessage(
-						REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
-						' (live.' + rpcWrapper + '(), export ' + m[1] + (file ? ' in ' + file : '') + ')'
-					));
-				}
+			if (declaration && matchesWholeCall(declaration)) {
+				throw new Error(realtimeErrorMessage(
+					REALTIME_ERROR_IDS.STREAM_RPC_WRAPPER_ORDER,
+					' (live.' + rpcWrapper + '(), export ' + m[1] + (file ? ' in ' + file : '') + ')'
+				));
 			}
-			continue;
-		}
-		if (!kind) {
 			_TRANSPORT_KIND_RE.lastIndex = pos;
-			if (!wrappers.every(name => name === 'public' || name === 'deprecate') || !_TRANSPORT_KIND_RE.exec(scan)) continue;
+			const transport = _TRANSPORT_KIND_RE.exec(scan);
+			if (!transport || transport[1] !== 'upload' || !matchesWholeCall(transport)) continue;
+			if (wrappers.includes('volatile')) {
+				throw new Error('[svelte-realtime] live.volatile() cannot wrap live.upload() (export ' + m[1] + (file ? ' in ' + file : '') + ')');
+			}
+			if (!wrappers.every(name => _UPLOAD_WRAPPER_KINDS.has(name))) continue;
+		} else if (!kind) {
+			_TRANSPORT_KIND_RE.lastIndex = pos;
+			const transport = _TRANSPORT_KIND_RE.exec(scan);
+			if (!transport || !matchesWholeCall(transport)) continue;
+			if (transport[1] === 'upload') {
+				if (wrappers.includes('volatile')) {
+					throw new Error('[svelte-realtime] live.volatile() cannot wrap live.upload() (export ' + m[1] + (file ? ' in ' + file : '') + ')');
+				}
+				if (!wrappers.every(name => _UPLOAD_WRAPPER_KINDS.has(name))) continue;
+			} else if (!wrappers.every(name => name === 'public' || name === 'deprecate')) {
+				continue;
+			}
+		} else if (wrappers.includes('volatile')) {
+			continue;
 		}
 		if (wrappers.includes('public')) publicMarked = true;
 		all.push(...cuts);
@@ -1796,8 +1813,22 @@ function _inspectExports(source, file) {
 				&& init?.start != null && init.end != null) {
 				edits.push({ from: init.start, to: init.end, replace: 'void 0' });
 			}
-			// These markers return the handler itself, so the client still needs its transport.
-			if ((kind === 'binary' || kind === 'upload') && wrappers.length && wrappers.every(name => name === 'public' || name === 'deprecate')
+			// These wrappers preserve the endpoint's upload/binary transport, so the client still needs its transport stub.
+			if (kind === 'upload') {
+				if (wrappers.includes('volatile')) {
+					throw new Error('[svelte-realtime] live.volatile() cannot wrap live.upload() (export ' + id.name + inFile + ')');
+				}
+				/** @type {string[]} */
+				const innerWrappers = [];
+				_unwrapInlineHandler(call.arguments[0], bindings, innerWrappers);
+				if (innerWrappers.includes('volatile')) {
+					throw new Error('[svelte-realtime] live.upload() cannot wrap live.volatile() (export ' + id.name + inFile + ')');
+				}
+				if (wrappers.length && wrappers.every(name => _UPLOAD_WRAPPER_KINDS.has(name))
+					&& init?.start != null && init.end != null) {
+					edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
+				}
+			} else if (kind === 'binary' && wrappers.length && wrappers.every(name => name === 'public' || name === 'deprecate')
 				&& init?.start != null && init.end != null) {
 				edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
 			}

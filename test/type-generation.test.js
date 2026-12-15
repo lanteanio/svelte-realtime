@@ -887,3 +887,83 @@ profile.load({}, { user: { id: '1', role: 'owner' } });
 	realtime.generateTypes({ root });
 	expect(diagnostics(root)).toEqual([]);
 });
+
+it('preserves types for wrapped uploads, dynamic derived streams, and smooth/doc namespaces without index-signature erasure', { timeout: 30000 }, () => {
+	const root = fixture();
+	source(root, 'surfaces.ts', `
+import { live } from 'svelte-realtime/server';
+export const avatar = live.public(
+	live.scoped(
+		live.access.owner(),
+		live.rateLimit(
+			{ points: 5, window: 60000 },
+			live.lock(
+				(_ctx, name) => 'avatar:' + name,
+				live.idempotent(
+					{ keyFrom: (_ctx, name) => name },
+					live.upload(async (ctx, name: string, size: number) => ({ id: ctx.upload.id, name, size }))
+				)
+			)
+		)
+	)
+);
+export const summary = live.derived(
+	(orgId: string) => ['orders:' + orgId],
+	async (ctx, orgId) => ({ orgId, user: String(ctx.user), total: 42 })
+);
+export const players = live.smooth({
+	topic: 'players',
+	apply: (state: { x: number }, cmd: { dx: number }) => ({ x: state.x + cmd.dx }),
+	initial: { x: 0 }
+});
+export const notes = live.doc({ topic: 'notes' });
+export const settings = live.map({ topic: 'settings' });
+export const items = live.array({ topic: 'items' });
+`);
+	writeFileSync(join(root, 'consumer.ts'), `
+import { avatar, summary, players, notes, settings, items } from '$live/surfaces';
+
+const handle = avatar(new ArrayBuffer(8), 'me.png', 8);
+const uploaded: { id: string; name: string; size: number } = await handle;
+handle.cancel();
+// @ts-expect-error wrapped upload retains typed extra arguments
+avatar(new ArrayBuffer(8), 123, 'bad');
+// @ts-expect-error wrapped upload retains typed result shape
+uploaded.missing;
+
+const derivedStore = summary('acme');
+const total: number | undefined = derivedStore.current?.total;
+void total;
+// @ts-expect-error dynamic derived keeps source factory argument types
+summary(123);
+// @ts-expect-error dynamic derived keeps inferred value shape
+derivedStore.current?.nonexistent;
+
+void players._command;
+void players._sync;
+void players._center;
+void players._action;
+void players._shoot;
+void players.status;
+void players.smooth;
+// @ts-expect-error live.smooth namespace has no catch-all index signature
+players.nonExistentMember;
+
+void notes._sync;
+void notes._update;
+void notes._close;
+void notes.doc();
+// @ts-expect-error live.doc namespace has no catch-all index signature
+notes.nonExistentMember;
+
+void settings.map();
+// @ts-expect-error live.map namespace has no catch-all index signature
+settings.nonExistentMember;
+
+void items.array();
+// @ts-expect-error live.array namespace has no catch-all index signature
+items.nonExistentMember;
+`);
+	realtime.generateTypes({ root });
+	expect(diagnostics(root)).toEqual([]);
+});

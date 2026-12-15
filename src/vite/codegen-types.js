@@ -16,6 +16,7 @@ function loadOptions(args = 'any[]') {
 	return `{ args?: ${args}; user?: import('svelte-realtime/server').RegisteredUser; fallback?: any; onError?: (err: any) => void }`;
 }
 const LOAD_OPTS = loadOptions();
+const RPC_STUB = "ReturnType<typeof import('svelte-realtime/client').__rpc>";
 
 /**
  * Use the same member selection as the client stubs. Type queries preserve
@@ -29,7 +30,7 @@ function roomDeclaration(name, module, info) {
 	const args = room ? `import('svelte-realtime/server').RoomClientArgs<${room}>` : 'any[]';
 	const dataArgs = room ? `import('svelte-realtime/server').RoomClientArgs<${room}, true>` : 'any[]';
 	const stream = `(...args: ${args}) => $Client.StreamStore<any>`;
-	const rpc = "ReturnType<typeof import('svelte-realtime/client').__rpc>";
+	const rpc = RPC_STUB;
 	const members = [`data: (...args: ${dataArgs}) => $Client.StreamStore<any>`];
 	if (info.hasPresence) members.push(`presence: ${stream}`);
 	if (info.hasCursors) members.push(`cursors: ${stream}`);
@@ -215,7 +216,7 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			const name = match[1];
 			handledNames.add(name);
 			if (!exports.some(e => e.includes(`export const ${name}:`))) {
-				exports.push(`  export const ${name}: { status: import('svelte-realtime/client').CurrentReadable<string>, smooth: import('svelte-realtime/smooth').SmoothFactory, [member: string]: any };`);
+				exports.push(`  export const ${name}: { _command: ${RPC_STUB}, _sync: ${RPC_STUB}, _center: ${RPC_STUB}, _action: ${RPC_STUB}, _shoot: ${RPC_STUB}, status: import('svelte-realtime/client').CurrentReadable<string>, smooth: import('svelte-realtime/smooth').SmoothFactory };`);
 			}
 		}
 
@@ -228,7 +229,7 @@ export function _generateTypeDeclarations(liveDir, dir, readSource = _readCached
 			handledNames.add(name);
 			if (!exports.some(e => e.includes(`export const ${name}:`))) {
 				const viewType = kind === 'doc' ? 'DocHandle' : kind === 'map' ? 'DocMap' : 'DocList';
-				exports.push(`  export const ${name}: { status: import('svelte-realtime/client').CurrentReadable<string>, ${kind}: (...args: any[]) => import('svelte-realtime/doc').${viewType}, [member: string]: any };`);
+				exports.push(`  export const ${name}: { _sync: ${RPC_STUB}, _update: ${RPC_STUB}, _close: ${RPC_STUB}, status: import('svelte-realtime/client').CurrentReadable<string>, ${kind}: (...args: any[]) => import('svelte-realtime/doc').${viewType} };`);
 			}
 		}
 
