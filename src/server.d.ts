@@ -2032,12 +2032,22 @@ export interface UploadOptions extends Omit<LiveOptions, 'perRouteConcurrent'> {
 	 *
 	 * Default unset: the guard runs once at chunk-0 only. Pass a byte
 	 * threshold (e.g. `5 * 1024 * 1024`) for long uploads where the
-	 * user's session can be revoked mid-stream. Reauth runs as a fire-
-	 * and-forget task off the chunk-receive path; concurrent reauths on
-	 * the same upload are coalesced. EOF and successful completion wait
-	 * for required pending checks. Bytes already read are not rolled back.
+	 * user's session can be revoked mid-stream. Chunks crossing the threshold
+	 * and subsequent chunks are held until the async re-auth completes, and
+	 * flow-control credits are withheld while re-auth is in flight. EOF and
+	 * successful completion wait for required pending checks. Bytes already
+	 * read before the threshold are not rolled back.
 	 */
 	reauthEvery?: number;
+
+	/**
+	 * Maximum inactivity duration in milliseconds allowed between incoming
+	 * upload chunks while the client holds flow-control credit (or in legacy
+	 * mode) before the server aborts the upload with `TIMEOUT`. Pass `Infinity`
+	 * to disable chunk inactivity timeouts.
+	 * @default 30000
+	 */
+	chunkTimeoutMs?: number;
 
 	/**
 	 * Emit debug operational events for this endpoint's streams: one
@@ -7010,23 +7020,31 @@ export interface RealtimeConfig {
 	 * It receives the logical topic, without the connection's tenant or shared prefix
 	 * (including inside `__crdt:`, `__smooth:`, and `__smoothcell:` wire
 	 * topics), with `ctx.scope`, `ctx.tenantId` and the subscribed `ctx.wireTopic`; a topic
-	 * of another tenant never reaches it. An unprefixed wire topic on a
-	 * tenanted socket shares the same logical name as `@t/<tenant>/<topic>`;
-	 * compare `ctx.wireTopic` with `topic` if your gate must refuse unprefixed
-	 * topics on tenanted sockets. A plugin hook it calls that keys state by
-	 * topic, such as presence or cursors, gets `ctx.wireTopic`. Return
-	 * `false` or a reason string to refuse.
+	 * of another tenant never reaches it. Bare unprefixed wire topics on a tenanted
+	 * socket fail closed (`FORBIDDEN`) unless `allowUnscopedTopics: true` is set, in
+	 * which case they arrive with `ctx.scope === 'unscoped'`. A plugin hook it calls
+	 * that keys state by topic, such as presence or cursors, gets `ctx.wireTopic`.
+	 * Return `false` or a reason string to refuse.
 	 */
-	subscribe?: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform; tenantId: string | null; wireTopic: string; scope: SurfaceScope }) => boolean | string | void | Promise<boolean | string | void>;
+	subscribe?: (ws: WebSocket<RegisteredUser>, topic: string, ctx: { platform: Platform; tenantId: string | null; wireTopic: string; scope: SurfaceScope | 'unscoped' }) => boolean | string | void | Promise<boolean | string | void>;
 	/**
 	 * Batch form of `subscribe`, answered by logical topic (or by `ctx.wireTopics[i]`
 	 * when distinguishing an unprefixed and tenant-prefixed topic with the same
 	 * logical name in one batch); `ctx.wireTopics[i]` is the wire topic of
 	 * `topics[i]`. When given, `realtime()` also returns a `subscribeBatch`
 	 * hook, which the adapter then uses for single subscribes too.
-	 * Mixed shared and tenant batches are partitioned by ctx.scope.
+	 * Mixed tenant, shared, and unscoped batches are partitioned by `ctx.scope`.
 	 */
-	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform; tenantId: string | null; wireTopics: string[]; scope: SurfaceScope }) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
+	subscribeBatch?: (ws: WebSocket<RegisteredUser>, topics: string[], ctx: { platform: Platform; tenantId: string | null; wireTopics: string[]; scope: SurfaceScope | 'unscoped' }) => Record<string, boolean | string> | void | Promise<Record<string, boolean | string> | void>;
+	/**
+	 * Opt-in escape hatch allowing tenanted connections to reach application
+	 * `subscribe` / `subscribeBatch` hooks for unscoped wire topics (topics
+	 * lacking `@t/<tenant>/` or `@s/`, including unscoped `__`-prefixed topics).
+	 * By default (`false`), unscoped wire topics on tenanted sockets fail closed
+	 * with `FORBIDDEN`. When enabled, they are delivered with `ctx.scope === 'unscoped'`.
+	 * @default false
+	 */
+	allowUnscopedTopics?: boolean;
 	/**
 	 * Opt-in admin / observability plane. When set, `realtime()` returns an
 	 * `admin(request)` handler (a Web `Request` -> `Response` router) for the

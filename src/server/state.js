@@ -225,7 +225,7 @@ export const _topicVolatile = new Map();
  *   pending: symbol[] | null
  * }} InvalidationWatcher
  */
-/** @type {Map<string, { regex: RegExp, prefix: string, prefixOnly: boolean, watchers: InvalidationWatcher[] }>} */
+/** @type {Map<string, { match: (topic: string) => boolean, prefix: string, prefixOnly: boolean, watchers: InvalidationWatcher[] }>} */
 export const _topicInvalidationWatch = new Map();
 
 /** @type {WeakMap<any, { publish: Function, publishThrottled: Function, publishDebounced: Function, throttle: Function, debounce: Function, signal: Function, batch: Function, shed: Function, skip: Function }>} */

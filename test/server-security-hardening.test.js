@@ -1,0 +1,440 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+	live,
+	guard,
+	realtime,
+	pushHooks,
+	combineCounts,
+	combineMerge,
+	createDeadLetterStore,
+	__register,
+	__registerGuard,
+	handleRpc,
+	close,
+	_prepareHmr,
+	_resetRevocationRegistry,
+	_resetPushRegistry,
+	_setCapsForTest,
+	_resetCapsForTest,
+	_resetInvalidationWatch
+} from '../src/server.js';
+import { _resetTenantResolver } from '../src/server/tenant.js';
+import { mockWs } from './helpers/mock-ws.js';
+import { mockPlatform } from './helpers/mock-platform.js';
+import { toArrayBuffer } from './helpers/encode.js';
+import { installFakeRuntimeClock, releaseRuntimeClock } from './helpers/runtime-clock.js';
+
+function deferred() {
+	let resolve, reject;
+	const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+	return { promise, resolve, reject };
+}
+
+function uploadChunk({ streamId = 1, seq = 0, path = 'up/file', size = 0, last = false, credit = false, fill = 0x41 } = {}) {
+	const header = seq === 0
+		? new TextEncoder().encode(JSON.stringify(credit ? { path, args: [] } : { rpc: path, args: [] }))
+		: null;
+	const offset = header ? 12 + header.length : 10;
+	const bytes = new Uint8Array(offset + size);
+	const view = new DataView(bytes.buffer);
+	bytes[0] = 1;
+	bytes[1] = (header ? 1 : 0) | (last ? 2 : 0);
+	view.setUint32(2, streamId);
+	view.setUint32(6, seq);
+	if (header) {
+		view.setUint16(10, header.length);
+		bytes.set(header, 12);
+	}
+	if (size > 0) bytes.fill(fill, offset);
+	return bytes.buffer;
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+const streamHex = (streamId) => (streamId >>> 0).toString(16).padStart(8, '0');
+const uploadResponses = (platform, streamId = 1) =>
+	platform.sent.filter((f) => f.topic === '__upload' && f.event === streamHex(streamId) && typeof f.data.ok === 'boolean');
+const creditFrames = (platform, streamId = 1) =>
+	platform.sent.filter((f) => f.topic === '__upload' && f.event === streamHex(streamId) && f.data.flow === 1);
+
+describe('live.upload timeout, chunkTimeoutMs, pendingChunks cap, and reauthEvery chunk gating', () => {
+	let ws, platform;
+
+	beforeEach(() => {
+		_prepareHmr();
+		_resetTenantResolver();
+		_resetInvalidationWatch();
+		ws = mockWs({ id: 'u1' });
+		platform = mockPlatform();
+	});
+
+	afterEach(async () => {
+		releaseRuntimeClock();
+		vi.useRealTimers();
+		close(ws, { platform });
+		await flush();
+		_prepareHmr();
+		_resetTenantResolver();
+		_resetInvalidationWatch();
+		_resetRevocationRegistry();
+		_resetPushRegistry();
+		_resetCapsForTest();
+	});
+
+	it('validates chunkTimeoutMs and enforces both timeout and chunkTimeoutMs', async () => {
+		expect(() => live.upload(async () => {}, { chunkTimeoutMs: 0 })).toThrow(/chunkTimeoutMs/);
+		expect(() => live.upload(async () => {}, { chunkTimeoutMs: -5 })).toThrow(/chunkTimeoutMs/);
+		expect(() => live.upload(async () => {}, { chunkTimeoutMs: 1.5 })).toThrow(/chunkTimeoutMs/);
+		expect(() => live.upload(async () => {}, { chunkTimeoutMs: 2147483648 })).toThrow(/chunkTimeoutMs/);
+		expect(() => live.upload(async () => {}, { chunkTimeoutMs: Infinity })).not.toThrow();
+
+		vi.useFakeTimers();
+		installFakeRuntimeClock();
+
+		// 1. chunkTimeoutMs aborts a stalled upload and frees its concurrency slot.
+		let abortedChunk = false;
+		const started1 = deferred();
+		__register('up/stall', live.upload(async (ctx) => {
+			started1.resolve();
+			try {
+				for await (const _ of ctx.stream) {}
+			} finally {
+				abortedChunk = ctx.abortSignal.aborted;
+			}
+			return 'done';
+		}, { chunkTimeoutMs: 50, maxConcurrentPerSession: 1 }));
+
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 0, path: 'up/stall', size: 2, last: false }), platform);
+		await started1.promise;
+		await vi.advanceTimersByTimeAsync(60);
+		expect(uploadResponses(platform, 1)).toHaveLength(1);
+		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: false, code: 'TIMEOUT', error: 'upload chunk timeout' });
+		expect(abortedChunk).toBe(true);
+
+		// Concurrency slot was released, so a fresh upload succeeds immediately.
+		handleRpc(ws, uploadChunk({ streamId: 2, seq: 0, path: 'up/stall', size: 2, last: true }), platform);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(uploadResponses(platform, 2)).toHaveLength(1);
+		expect(uploadResponses(platform, 2)[0].data).toMatchObject({ ok: true, data: 'done' });
+
+		// 2. Total timeout aborts a long-running upload even when chunks keep arriving.
+		const started2 = deferred();
+		let abortedTotal = false;
+		__register('up/total', live.upload(async (ctx) => {
+			started2.resolve();
+			try {
+				for await (const _ of ctx.stream) {}
+			} finally {
+				abortedTotal = ctx.abortSignal.aborted;
+			}
+			return 'never';
+		}, { timeout: 100, chunkTimeoutMs: 80 }));
+
+		handleRpc(ws, uploadChunk({ streamId: 3, seq: 0, path: 'up/total', size: 1, last: false }), platform);
+		await started2.promise;
+		await vi.advanceTimersByTimeAsync(40);
+		handleRpc(ws, uploadChunk({ streamId: 3, seq: 1, path: 'up/total', size: 1, last: false }), platform);
+		await vi.advanceTimersByTimeAsync(40);
+		handleRpc(ws, uploadChunk({ streamId: 3, seq: 2, path: 'up/total', size: 1, last: false }), platform);
+		await vi.advanceTimersByTimeAsync(30);
+		expect(uploadResponses(platform, 3)).toHaveLength(1);
+		expect(uploadResponses(platform, 3)[0].data).toMatchObject({ ok: false, code: 'TIMEOUT', error: 'upload timed out' });
+		expect(abortedTotal).toBe(true);
+	});
+
+	it('pauses chunkTimeoutMs while credit window is exhausted and clears it on EOF', async () => {
+		vi.useFakeTimers();
+		installFakeRuntimeClock();
+
+		const allowConsume = deferred();
+		const allowFinish = deferred();
+		const started = deferred();
+		__register('up/slow', live.upload(async (ctx) => {
+			started.resolve();
+			await allowConsume.promise;
+			let total = 0;
+			for await (const chunk of ctx.stream) total += chunk.byteLength;
+			await allowFinish.promise;
+			return total;
+		}, { maxBufferedChunks: 1, chunkTimeoutMs: 50, timeout: 5000 }));
+
+		// Credit mode starts with creditEnd = 1 (chunk 0 uses the sole credit).
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 0, path: 'up/slow', size: 3, last: false, credit: true }), platform);
+		await started.promise;
+		// Handler hasn't consumed chunk 0 -> credit window is full -> chunkTimeoutMs must NOT fire!
+		await vi.advanceTimersByTimeAsync(150);
+		expect(uploadResponses(platform, 1)).toHaveLength(0);
+
+		// Handler consumes chunk 0 -> server grants credit -> client sends final chunk.
+		allowConsume.resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(creditFrames(platform, 1).length).toBeGreaterThanOrEqual(1);
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 1, path: 'up/slow', size: 4, last: true, credit: true }), platform);
+
+		// Post-EOF handler work lasts 150ms (> chunkTimeoutMs=50ms) and must NOT trigger chunk timeout.
+		await vi.advanceTimersByTimeAsync(150);
+		expect(uploadResponses(platform, 1)).toHaveLength(0);
+
+		allowFinish.resolve();
+		await vi.advanceTimersByTimeAsync(10);
+		expect(uploadResponses(platform, 1)).toHaveLength(1);
+		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: true, data: 7 });
+	});
+
+	it('enforces maxBufferedChunks when draining pendingChunks on upload start', async () => {
+		const gate = deferred();
+		__registerGuard('up', guard(() => gate.promise));
+		__register('up/pending', live.upload(async (ctx) => {
+			let n = 0;
+			for await (const _ of ctx.stream) n++;
+			return n;
+		}, { maxBufferedChunks: 2 }));
+
+		// Send 4 non-empty legacy chunks while guard is still pending.
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 0, path: 'up/pending', size: 2, last: false }), platform);
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 1, path: 'up/pending', size: 2, last: false }), platform);
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 2, path: 'up/pending', size: 2, last: false }), platform);
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 3, path: 'up/pending', size: 2, last: true }), platform);
+		gate.resolve();
+		await vi.waitFor(() => expect(uploadResponses(platform, 1)).toHaveLength(1));
+		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: false, code: 'FLOW_BACKPRESSURE' });
+	});
+
+	it('gates chunks and credits during async reauthEvery, re-triggers grantCredit on success, and releases byte quotas on reject', async () => {
+		const reauthGate = deferred();
+		const started = deferred();
+		let checks = 0;
+		const seenBytes = [];
+		__registerGuard('up', guard(() => (++checks === 1 ? undefined : reauthGate.promise)));
+		__register('up/gated', live.upload(async (ctx) => {
+			started.resolve();
+			for await (const chunk of ctx.stream) seenBytes.push(chunk[0]);
+			return seenBytes.length;
+		}, { reauthEvery: 4, maxBufferedChunks: 2, maxBufferedBytesTotal: 10 }));
+
+		// Credit mode upload. Chunk 0 (2 bytes, below reauthEvery=4) is delivered immediately.
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 0, path: 'up/gated', size: 2, last: false, credit: true, fill: 0x11 }), platform);
+		await started.promise;
+		await flush();
+		expect(seenBytes).toEqual([0x11]);
+		const creditsBeforeReauth = creditFrames(platform, 1).length;
+		expect(creditsBeforeReauth).toBeGreaterThanOrEqual(1);
+
+		// Chunk 1 (4 bytes) crosses reauthEvery=4 -> must be HELD until reauthGate settles!
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 1, path: 'up/gated', size: 4, last: false, credit: true, fill: 0x22 }), platform);
+		await flush();
+		expect(checks).toBe(2);
+		expect(seenBytes).toEqual([0x11]); // Triggering chunk NOT delivered yet!
+		expect(creditFrames(platform, 1).length).toBe(creditsBeforeReauth); // Credits withheld!
+
+		// Resolve re-auth -> held chunk delivers AND grantCredit re-triggers so upload does not deadlock.
+		reauthGate.resolve();
+		await vi.waitFor(() => expect(seenBytes).toEqual([0x11, 0x22]));
+		await vi.waitFor(() => expect(creditFrames(platform, 1).length).toBeGreaterThan(creditsBeforeReauth));
+
+		// Send final chunk (2 bytes, below next reauthEvery) -> completes cleanly.
+		handleRpc(ws, uploadChunk({ streamId: 1, seq: 2, path: 'up/gated', size: 2, last: true, credit: true, fill: 0x33 }), platform);
+		await vi.waitFor(() => expect(uploadResponses(platform, 1)).toHaveLength(1));
+		expect(uploadResponses(platform, 1)[0].data).toMatchObject({ ok: true, data: 3 });
+		expect(seenBytes).toEqual([0x11, 0x22, 0x33]);
+
+		// Now test REJECT path: triggering chunk never reaches handler AND held bytes are freed for a subsequent upload.
+		const rejectGate = deferred();
+		const started2 = deferred();
+		let checks2 = 0;
+		const seen2 = [];
+		__registerGuard('up2', guard(() => (++checks2 === 1 ? undefined : rejectGate.promise)));
+		__register('up2/rej', live.upload(async (ctx) => {
+			started2.resolve();
+			for await (const chunk of ctx.stream) seen2.push(chunk[0]);
+			return seen2.length;
+		}, { reauthEvery: 4, maxBufferedChunks: 4, maxBufferedBytesTotal: 8 }));
+
+		handleRpc(ws, uploadChunk({ streamId: 2, seq: 0, path: 'up2/rej', size: 2, last: false, fill: 0x44 }), platform);
+		await started2.promise;
+		await flush();
+		expect(seen2).toEqual([0x44]);
+
+		handleRpc(ws, uploadChunk({ streamId: 2, seq: 1, path: 'up2/rej', size: 6, last: false, fill: 0x55 }), platform);
+		await flush();
+		expect(seen2).toEqual([0x44]); // Held!
+		rejectGate.reject(new Error('session revoked'));
+		await vi.waitFor(() => expect(uploadResponses(platform, 2)).toHaveLength(1));
+		expect(uploadResponses(platform, 2)[0].data).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(seen2).toEqual([0x44]); // Triggering chunk NEVER reached handler!
+
+		// Held 6 bytes were released -> a new 8-byte upload fits within maxBufferedBytesTotal=8!
+		checks2 = 0;
+		handleRpc(ws, uploadChunk({ streamId: 3, seq: 0, path: 'up2/rej', size: 3, last: true, fill: 0x66 }), platform);
+		await vi.waitFor(() => expect(uploadResponses(platform, 3)).toHaveLength(1));
+		expect(uploadResponses(platform, 3)[0].data).toMatchObject({ ok: true, data: 2 });
+
+		// Zero-byte non-final frames during pending reauth do not grow _reauthHeld or block completion,
+		// and quota overflow fails immediately without triggering an async guard.
+		const gate3 = deferred();
+		const started3 = deferred();
+		let checks3 = 0;
+		__registerGuard('up3', guard(() => (++checks3 === 1 ? undefined : gate3.promise)));
+		__register('up3/zb', live.upload(async (ctx) => {
+			started3.resolve();
+			let sum = 0;
+			for await (const chunk of ctx.stream) sum += chunk.byteLength;
+			return sum;
+		}, { reauthEvery: 4, maxBufferedChunks: 2, maxBufferedBytesTotal: 10 }));
+
+		handleRpc(ws, uploadChunk({ streamId: 4, seq: 0, path: 'up3/zb', size: 2, last: false }), platform);
+		await started3.promise;
+		await flush();
+		// Chunk 1 (4 bytes) triggers async reauth.
+		handleRpc(ws, uploadChunk({ streamId: 4, seq: 1, path: 'up3/zb', size: 4, last: false }), platform);
+		// Flood 100 zero-byte non-final frames while reauth is in flight -> ignored, no OOM/backpressure.
+		for (let s = 2; s < 102; s++) {
+			handleRpc(ws, uploadChunk({ streamId: 4, seq: s, path: 'up3/zb', size: 0, last: false }), platform);
+		}
+		handleRpc(ws, uploadChunk({ streamId: 4, seq: 102, path: 'up3/zb', size: 0, last: true }), platform);
+		gate3.resolve();
+		await vi.waitFor(() => expect(uploadResponses(platform, 4)).toHaveLength(1));
+		expect(uploadResponses(platform, 4)[0].data).toMatchObject({ ok: true, data: 6 });
+
+		// Overflowing byte quota on the triggering chunk fails immediately without calling the reauth guard.
+		let checks4 = 0;
+		const started4 = deferred();
+		__registerGuard('up4', guard(() => { checks4++; }));
+		__register('up4/over', live.upload(async (ctx) => {
+			started4.resolve();
+			for await (const _ of ctx.stream) {}
+		}, { reauthEvery: 4, maxBufferedBytesTotal: 5 }));
+		handleRpc(ws, uploadChunk({ streamId: 5, seq: 0, path: 'up4/over', size: 1, last: false }), platform);
+		await started4.promise;
+		await flush();
+		expect(checks4).toBe(1);
+		handleRpc(ws, uploadChunk({ streamId: 5, seq: 1, path: 'up4/over', size: 8, last: false }), platform);
+		await vi.waitFor(() => expect(uploadResponses(platform, 5)).toHaveLength(1));
+		expect(uploadResponses(platform, 5)[0].data).toMatchObject({ ok: false, code: 'OVERLOADED' });
+		expect(checks4).toBe(1);
+	});
+});
+
+describe('prototype-safe combineCounts, combineMerge, and dead-letter summary', () => {
+	it('handles Object.prototype keys and __proto__ safely while preserving plain object prototype', () => {
+		const b1 = JSON.parse('{"toString":2,"constructor":3,"valueOf":1,"__proto__":4,"normal":5}');
+		const b2 = JSON.parse('{"toString":7,"constructor":1,"__proto__":6,"normal":2}');
+		const counts = combineCounts(b1, b2);
+
+		expect(Object.getPrototypeOf(counts)).toBe(Object.prototype);
+		expect(counts.toString).toBe(9);
+		expect(counts.constructor).toBe(4);
+		expect(counts.valueOf).toBe(1);
+		expect(Object.hasOwn(counts, '__proto__')).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(counts, '__proto__')?.value).toBe(10);
+		expect(counts.normal).toBe(7);
+		expect(combineCounts({ a: 1 }, { a: 2, b: 3 })).toStrictEqual({ a: 3, b: 3 });
+
+		const m1 = JSON.parse('{"a":1,"__proto__":{"polluted":true},"constructor":"safe"}');
+		const m2 = JSON.parse('{"b":2}');
+		const merged = combineMerge(m1, m2);
+		expect(Object.getPrototypeOf(merged)).toBe(Object.prototype);
+		expect(/** @type {any} */ (merged).polluted).toBeUndefined();
+		expect(Object.hasOwn(merged, '__proto__')).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(merged, '__proto__')?.value).toEqual({ polluted: true });
+		expect(merged.constructor).toBe('safe');
+		expect(combineMerge({ a: 1 }, { b: 2 })).toStrictEqual({ a: 1, b: 2 });
+
+		const dlq = createDeadLetterStore();
+		dlq.add({ webhookId: 'w', topic: 'toString', event: 'e', data: 1, attempts: 1, error: 'x', failedAt: 10 });
+		dlq.add({ webhookId: 'w', topic: 'toString', event: 'e', data: 2, attempts: 1, error: 'x', failedAt: 20 });
+		dlq.add({ webhookId: 'w', topic: 'constructor', event: 'e', data: 3, attempts: 1, error: 'x', failedAt: 30 });
+		dlq.add({ webhookId: 'w', topic: '__proto__', event: 'e', data: 4, attempts: 1, error: 'x', failedAt: 40 });
+		const sum = dlq.summary();
+		expect(Object.getPrototypeOf(sum.byTopic)).toBe(Object.prototype);
+		expect(sum.byTopic.toString).toBe(2);
+		expect(sum.byTopic.constructor).toBe(1);
+		expect(Object.getOwnPropertyDescriptor(sum.byTopic, '__proto__')?.value).toBe(1);
+	});
+});
+
+describe('linear-time invalidation matching and revocation cap fail-closed', () => {
+	afterEach(() => {
+		_prepareHmr();
+		_resetInvalidationWatch();
+		_resetRevocationRegistry();
+		_resetPushRegistry();
+		_resetCapsForTest();
+	});
+
+	it('evaluates multi-wildcard invalidateOn patterns in linear time without backtracking', async () => {
+		let reloads = 0;
+		const stream = live.stream('watch:1', async () => ++reloads, {
+			invalidateOn: ['a*b*c*d*e*f*g']
+		});
+		__register('inv/watch', stream);
+		const ws = mockWs({ id: 'u1' });
+		const platform = mockPlatform();
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/watch', id: 's1', args: [], stream: true }), platform);
+		await flush();
+		expect(reloads).toBe(1);
+
+		const pub = live(async (ctx, topic) => ctx.publish(topic, 'updated', {}));
+		__register('inv/pub', pub);
+
+		const t0 = performance.now();
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p1', args: ['a' + 'b'.repeat(20000) + '!'] }), platform);
+		await flush();
+		const elapsed = performance.now() - t0;
+		expect(elapsed).toBeLessThan(200);
+		expect(reloads).toBe(1);
+
+		// Matching multi-star topic triggers invalidation cleanly.
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p2', args: ['a1b2c3d4e5f6g'] }), platform);
+		await vi.waitFor(() => expect(reloads).toBe(2));
+
+		// Coalesce/transform topic verifier with prefixed ambiguous non-':'/'/' separators:
+		// rejects adversarial non-matching topic in linear time and matches valid topics.
+		const transformed = [];
+		const streamWithTransform = live.stream((_ctx, a, b, c, d) => `c:${a}-${b}-${c}-${d}`, async () => [], {
+			transform: (data) => { transformed.push(data); return { ...data, tagged: true }; }
+		});
+		__register('inv/xform', streamWithTransform);
+		const t1 = performance.now();
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p3', args: ['c:' + 'x-'.repeat(2000) + ':!'] }), platform);
+		await flush();
+		expect(performance.now() - t1).toBeLessThan(200);
+		expect(transformed).toEqual([]);
+
+		handleRpc(ws, toArrayBuffer({ rpc: 'inv/pub', id: 'p4', args: ['c:a-b-c-d'] }), platform);
+		await vi.waitFor(() => expect(transformed).toHaveLength(1));
+		expect(transformed[0]).toEqual({});
+	});
+
+	it('closes untrackable sockets fail-closed when revocation registry hits MAX_PUSH_REGISTRY without clobbering live push routes', async () => {
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			_setCapsForTest({ pushRegistry: 1 });
+			const platform = mockPlatform();
+			const ended = [];
+			const w1 = { getUserData: () => ({ userId: 'u1' }), end: (c, r) => ended.push({ w: 1, c, r }) };
+			const w2 = { getUserData: () => ({ userId: 'u1' }), end: (c, r) => ended.push({ w: 2, c, r }) };
+			const w3 = { getUserData: () => ({ userId: 'u2' }), end: (c, r) => ended.push({ w: 3, c, r }) };
+			pushHooks.open(w1, { platform });
+			// Second socket for same userId hits revocation cap -> rejected & closed, live route w1 preserved!
+			pushHooks.open(w2, { platform });
+			// Distinct userId also hits revocation cap -> rejected & closed.
+			pushHooks.open(w3, { platform });
+			expect(ended).toEqual([
+				{ w: 2, c: 1013, r: 'revocation_registry_full' },
+				{ w: 3, c: 1013, r: 'revocation_registry_full' }
+			]);
+			expect(warn).toHaveBeenCalled();
+
+			// Verify live notify still routes to w1, NOT the rejected/closed w2.
+			const delivered = [];
+			platform.request = (targetWs, event, data) => { delivered.push({ targetWs, event, data }); return Promise.resolve(); };
+			await live.notify({ userId: 'u1' }, 'ping', { ok: true });
+			expect(delivered).toHaveLength(1);
+			expect(delivered[0].targetWs).toBe(w1);
+			expect(delivered[0].event).toBe('ping');
+			expect(delivered[0].data).toEqual({ ok: true });
+		} finally {
+			warn.mockRestore();
+		}
+	});
+});

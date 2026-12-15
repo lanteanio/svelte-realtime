@@ -1,6 +1,6 @@
 // @ts-check
 import { copyErrorIssues, copyErrorMetadata } from '../shared/error-metadata.js';
-import { monotonicNow } from '../shared/runtime.js';
+import { monotonicNow, setTimer, clearTimer } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
 import { CALL_HANDLER, CALL_PATH, _assertRegistrationRevision } from './registration.js';
 import { _IS_DEV } from './env.js';
@@ -148,7 +148,97 @@ function _recordUploadLimit(limit) {
 	state.metricsInstruments?.uploadLimits?.inc({ limit });
 }
 
+function _clearUploadTimers(upload) {
+	if (!upload) return;
+	if (upload._totalTimer !== null) { clearTimer(upload._totalTimer); upload._totalTimer = null; }
+	if (upload._chunkTimer !== null) { clearTimer(upload._chunkTimer); upload._chunkTimer = null; }
+}
+
+function _armTotalTimer(upload) {
+	const ms = upload.options?.timeout;
+	if (!ms || !Number.isFinite(ms) || ms <= 0 || upload.phase !== 'running') return;
+	if (upload._totalTimer !== null) clearTimer(upload._totalTimer);
+	upload._totalTimer = setTimer(() => {
+		upload._totalTimer = null;
+		if (upload.phase !== 'settled') upload.fail('TIMEOUT', 'upload timed out');
+	}, ms);
+}
+
+function _resetChunkTimer(upload) {
+	if (upload._chunkTimer !== null) { clearTimer(upload._chunkTimer); upload._chunkTimer = null; }
+	if (upload.phase !== 'running' || upload.lastReceived || upload._reauthInflight) return;
+	// Do not blame the client while the server has withheld flow-control credit.
+	if (upload.flow && upload.expectedSeq >= upload.creditEnd) return;
+	const ms = upload.options?.chunkTimeoutMs;
+	if (!ms || !Number.isFinite(ms) || ms <= 0) return;
+	upload._chunkTimer = setTimer(() => {
+		upload._chunkTimer = null;
+		if (upload.phase !== 'settled' && !upload.lastReceived) upload.fail('TIMEOUT', 'upload chunk timeout');
+	}, ms);
+}
+
+function _releaseReauthHeldBytes(upload) {
+	if (!upload) return;
+	if (upload._reauthHeldBytes > 0) {
+		_bufferedUploadBytes = Math.max(0, _bufferedUploadBytes - upload._reauthHeldBytes);
+		if (upload._bucket) upload._bucket.entry.bytes = Math.max(0, upload._bucket.entry.bytes - upload._reauthHeldBytes);
+		upload._reauthHeldBytes = 0;
+	}
+	upload._reauthHeldChunks = 0;
+	upload._reauthHeld = null;
+}
+
+function _startReauth(upload) {
+	upload._lastReauthBytes = upload.bytesReceived;
+	if (upload._chunkTimer !== null) { clearTimer(upload._chunkTimer); upload._chunkTimer = null; }
+	const run = (async () => {
+		try {
+			await _runGuard(upload._reauthGuardFn, upload._reauthCtx);
+		} catch (err) {
+			if (upload.phase !== 'settled') {
+				const code = (err && /** @type {any} */ (err).code) || 'UNAUTHENTICATED';
+				const msg = (err && /** @type {any} */ (err).message) || 'reauth failed';
+				upload.fail(code, msg, err instanceof LiveError ? err : undefined);
+			}
+			return;
+		}
+		if (upload.phase !== 'running') {
+			_releaseReauthHeldBytes(upload);
+			return;
+		}
+		const held = upload._reauthHeld;
+		while (held && held.length > 0 && upload.phase === 'running') {
+			const next = held[0];
+			// If chunks arrived while this guard ran and crossed another
+			// reauthEvery threshold, gate them behind a follow-up guard check.
+			if (upload._reauthEvery > 0 && next.bytesAt - upload._lastReauthBytes >= upload._reauthEvery) {
+				upload._reauthInflight = _startReauth(upload);
+				return;
+			}
+			held.shift();
+			if (next.payload) {
+				const len = next.payload.byteLength;
+				_bufferedUploadBytes = Math.max(0, _bufferedUploadBytes - len);
+				if (upload._bucket) upload._bucket.entry.bytes = Math.max(0, upload._bucket.entry.bytes - len);
+				upload._reauthHeldBytes = Math.max(0, upload._reauthHeldBytes - len);
+				upload._reauthHeldChunks = Math.max(0, upload._reauthHeldChunks - 1);
+				upload.streamWrap.push(next.payload);
+			}
+			if (next.isLast && upload.phase === 'running') upload.streamWrap.end();
+		}
+		if (upload._reauthHeld && upload._reauthHeld.length === 0) upload._reauthHeld = null;
+		if (upload._reauthInflight === run) upload._reauthInflight = null;
+		if (upload.phase === 'running') {
+			upload._grantCredit?.();
+			_resetChunkTimer(upload);
+		}
+	})();
+	return run;
+}
+
 function _releaseUploadSlot(upload) {
+	_clearUploadTimers(upload);
+	_releaseReauthHeldBytes(upload);
 	if (!upload._slot) return;
 	upload._slot = false;
 	upload.streamWrap?.release();
@@ -524,6 +614,8 @@ function _releasePendingUploadStart(ws, upload) {
  */
 function _cleanupUpload(ws, perWs, streamId, upload) {
 	if (upload) {
+		_clearUploadTimers(upload);
+		_releaseReauthHeldBytes(upload);
 		upload.pendingChunks = null;
 		_releasePendingUploadBytes(upload);
 	}
@@ -576,6 +668,12 @@ function _createUploadEntry(ws, perWs, streamId, platform, path) {
 		_reauthCtx: null,
 		_lastReauthBytes: 0,
 		_reauthInflight: null,
+		_reauthHeld: null,
+		_reauthHeldBytes: 0,
+		_reauthHeldChunks: 0,
+		_grantCredit: null,
+		_totalTimer: null,
+		_chunkTimer: null,
 		recordOutcome(code) {
 			if (outcomeRecorded) return;
 			outcomeRecorded = true;
@@ -589,6 +687,8 @@ function _createUploadEntry(ws, perWs, streamId, platform, path) {
 		fail(code, error, metadata = undefined) {
 			if (upload.phase === 'settled') return;
 			upload.phase = 'settled';
+			_clearUploadTimers(upload);
+			_releaseReauthHeldBytes(upload);
 			upload.pendingChunks = null;
 			_releasePendingUploadBytes(upload);
 			upload.recordOutcome(code);
@@ -748,6 +848,46 @@ export function _handleUploadChunkFrame(ws, data, platform, options) {
 		);
 		return;
 	}
+	// reauthEvery: check BEFORE delivering this chunk to the handler so no
+	// bytes past the threshold reach ctx.stream while async re-auth is pending.
+	const needsReauth = upload._reauthInflight !== null || (
+		upload._reauthEvery > 0 && upload._reauthGuardFn !== null &&
+		upload.bytesReceived - upload._lastReauthBytes >= upload._reauthEvery
+	);
+	if (needsReauth) {
+		// Enforce chunk and byte quotas BEFORE starting an async guard so an
+		// overflowing frame fails immediately without pinning the upload slot.
+		if (payloadLen > 0) {
+			if (upload.streamWrap.queueLength + upload._reauthHeldChunks >= upload.options.maxBufferedChunks) {
+				upload.fail('FLOW_BACKPRESSURE', 'upload buffer overflow - handler not draining fast enough');
+				return;
+			}
+			const limit = _bufferedUploadBytes + payloadLen > upload.options.maxBufferedBytesTotal ? 'process_bytes'
+				: upload._bucket && upload._bucket.entry.bytes + payloadLen > upload.options.maxBufferedBytesPerTenant ? 'tenant_bytes' : null;
+			if (limit !== null) {
+				_recordUploadLimit(limit);
+				upload.fail('OVERLOADED', 'unread upload bytes exceed the buffer quota; retry shortly');
+				return;
+			}
+		}
+		if (!upload._reauthInflight) upload._reauthInflight = _startReauth(upload);
+		// Skip appending empty non-final frames so zero-byte floods cannot grow _reauthHeld.
+		if (payloadLen > 0 || isLast) {
+			if (payloadLen > 0) {
+				_bufferedUploadBytes += payloadLen;
+				if (upload._bucket) upload._bucket.entry.bytes += payloadLen;
+				upload._reauthHeldBytes += payloadLen;
+				upload._reauthHeldChunks++;
+			}
+			if (!upload._reauthHeld) upload._reauthHeld = [];
+			upload._reauthHeld.push({
+				payload: payloadLen > 0 ? new Uint8Array(payload) : null,
+				isLast,
+				bytesAt: upload.bytesReceived
+			});
+		}
+		return;
+	}
 	if (payloadLen > 0) {
 		if (upload.streamWrap.queueLength >= upload.options.maxBufferedChunks) {
 			upload.fail('FLOW_BACKPRESSURE', 'upload buffer overflow - handler not draining fast enough');
@@ -765,40 +905,11 @@ export function _handleUploadChunkFrame(ws, data, platform, options) {
 		}
 		upload.streamWrap.push(new Uint8Array(payload));
 	}
-	// reauthEvery: re-run the module guard against the live ctx whenever
-	// the upload crosses a configured byte threshold. The check is
-	// fire-and-forget because the receive path is sync and the guard is
-	// async; EOF and successful completion wait for required checks. If the
-	// guard rejects, upload.fail aborts the stream and the
-	// handler observes the abort signal. A re-auth already in flight is
-	// honored to avoid running parallel guards on the same ctx (the most
-	// recent one is what matters; the sync byte counter does the
-	// scheduling).
-	if (upload._reauthEvery > 0 && upload._reauthGuardFn && !upload._reauthInflight) {
-		const sinceLast = upload.bytesReceived - upload._lastReauthBytes;
-		if (sinceLast >= upload._reauthEvery) {
-			upload._lastReauthBytes = upload.bytesReceived;
-			upload._reauthInflight = (async () => {
-				try {
-					await _runGuard(upload._reauthGuardFn, upload._reauthCtx);
-				} catch (err) {
-					if (upload.phase !== 'settled') {
-						const code = (err && /** @type {any} */ (err).code) || 'UNAUTHENTICATED';
-						const msg = (err && /** @type {any} */ (err).message) || 'reauth failed';
-						upload.fail(code, msg, err instanceof LiveError ? err : undefined);
-					}
-				} finally {
-					upload._reauthInflight = null;
-				}
-			})();
-		}
-	}
 	if (isLast) {
-		if (upload._reauthInflight) {
-			upload._reauthInflight.then(() => {
-				if (upload.phase !== 'settled') upload.streamWrap.end();
-			}, () => {}); // The guard failure path already aborts and settles it.
-		} else upload.streamWrap.end();
+		if (upload._chunkTimer !== null) { clearTimer(upload._chunkTimer); upload._chunkTimer = null; }
+		upload.streamWrap.end();
+	} else {
+		_resetChunkTimer(upload);
 	}
 }
 
@@ -908,14 +1019,16 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 		// least half the window is free, so a fast consumer costs one small
 		// envelope per half window rather than one per chunk.
 		const grantCredit = () => {
-			if (!upload.flow || upload.phase !== 'running' || upload.lastReceived) return;
+			if (!upload.flow || upload.phase !== 'running' || upload.lastReceived || upload._reauthInflight) return;
 			const win = upload.options.maxBufferedChunks;
-			const end = upload.expectedSeq + win - upload.streamWrap.queueLength;
+			const end = upload.expectedSeq + win - (upload.streamWrap.queueLength + upload._reauthHeldChunks);
 			if (end - upload.creditEnd >= Math.max(1, win >>> 1)) {
 				upload.creditEnd = end;
 				_respondUpload(ws, platform, streamId, { flow: 1, creditEnd: end });
+				_resetChunkTimer(upload);
 			}
 		};
+		upload._grantCredit = grantCredit;
 		upload.streamWrap = _createUploadStream(upload.ctrl, grantCredit, delta => {
 			_bufferedUploadBytes += delta;
 			if (upload._bucket) upload._bucket.entry.bytes += delta;
@@ -1021,11 +1134,18 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 				_releasePendingUploadBytes(upload);
 				for (let i = 0; i < drained.length; i++) {
 					const chunk = drained[i];
-					if (chunk.payload && chunk.payload.byteLength > 0) upload.streamWrap.push(new Uint8Array(chunk.payload));
+					if (chunk.payload && chunk.payload.byteLength > 0) {
+						if (upload.streamWrap.queueLength >= uploadOptions.maxBufferedChunks) {
+							throw new LiveError('FLOW_BACKPRESSURE', 'upload buffer overflow - handler not draining fast enough');
+						}
+						upload.streamWrap.push(new Uint8Array(chunk.payload));
+					}
 					if (chunk.isLast) upload.streamWrap.end();
 				}
 			}
+			_armTotalTimer(upload);
 			grantCredit();
+			_resetChunkTimer(upload);
 
 			// Capture guard + ctx for reauthEvery so the chunk pump can
 			// re-run the same gate against the live ctx without re-resolving
@@ -1045,6 +1165,7 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 			_assertRegistrationRevision(registrationRevision);
 			if (upload.phase !== 'settled') {
 				upload.phase = 'settled';
+				_clearUploadTimers(upload);
 				answeredByServer = true;
 				upload.recordOutcome('');
 				if (upload._diag) _uploadStreamEnded(upload, 'completed', null);
@@ -1100,6 +1221,8 @@ async function _startUpload(ws, perWs, streamId, upload, argsHeader, platform, o
 	} catch (err) {
 		if (upload.phase !== 'settled') {
 			upload.phase = 'settled';
+			_clearUploadTimers(upload);
+			_releaseReauthHeldBytes(upload);
 			answeredByServer = true;
 			// Queued bytes go back now; a chain still running keeps only its
 			// start slot, released when it ends.
@@ -1168,6 +1291,8 @@ export function _drainUploadsOnClose(ws) {
 	const perWs = _wsUploads.get(ws);
 	if (!perWs) return;
 	for (const [streamId, upload] of perWs) {
+		_clearUploadTimers(upload);
+		_releaseReauthHeldBytes(upload);
 		if (upload.phase !== 'settled' && upload._diag) _uploadStreamEnded(upload, 'disconnected', 'DISCONNECTED');
 		upload.phase = 'settled';
 		upload.recordOutcome('DISCONNECTED');

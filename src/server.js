@@ -845,29 +845,52 @@ export function _resetVolatileRegistry() {
 }
 
 /**
- * Convert an `invalidateOn` pattern into a fast matcher. `*` matches any
- * sequence of one or more characters (greedy, including colons); other
- * regex specials are escaped. Patterns must be non-empty strings.
+ * Convert an `invalidateOn` pattern into a linear-time matcher. `*` matches any
+ * sequence of one or more non-newline characters (including colons and slashes).
+ * Uses segment `indexOf` scanning instead of a backtracking RegExp, guaranteeing
+ * O(N + M) evaluation even on adversarial patterns or topics.
  *
- * Returns the compiled regex along with the literal-prefix and `prefixOnly`
- * flag so the publish hot path can short-circuit without entering the regex
- * engine for the common `prefix*` shape.
+ * Returns `{ match, prefix, prefixOnly }` so the publish hot path can
+ * short-circuit for the common `prefix*` shape.
  *
  * @param {string} pattern
  * @param {'none' | 'shared' | 'both'} [exclude] Exclude reserved wire namespaces from an unscoped watcher.
- * @returns {{ regex: RegExp, prefix: string, prefixOnly: boolean }}
+ * @returns {{ match: (topic: string) => boolean, prefix: string, prefixOnly: boolean }}
  */
 function _compileInvalidatePattern(pattern, exclude = 'none') {
-	const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.+');
-	const guard = exclude === 'both' ? '(?!@(?:t|s)/)' : (exclude === 'shared' ? '(?!@s/)' : '');
-	const regex = new RegExp('^' + guard + escaped + '$');
+	const parts = pattern.split('*');
 	const firstStar = pattern.indexOf('*');
 	const prefix = firstStar === -1 ? pattern : pattern.slice(0, firstStar);
 	const lastStar = pattern.lastIndexOf('*');
 	const overlapsExcluded = (exclude === 'both' && (prefix.startsWith(_TENANT_TOPIC_NS) || _TENANT_TOPIC_NS.startsWith(prefix)))
 		|| (exclude !== 'none' && (prefix.startsWith(_SHARED_TOPIC_NS) || _SHARED_TOPIC_NS.startsWith(prefix)));
 	const prefixOnly = firstStar !== -1 && lastStar === pattern.length - 1 && firstStar === lastStar && !overlapsExcluded;
-	return { regex, prefix, prefixOnly };
+
+	/** @param {string} topic */
+	const match = (topic) => {
+		if (exclude === 'both' && (topic.startsWith(_TENANT_TOPIC_NS) || topic.startsWith(_SHARED_TOPIC_NS))) return false;
+		if (exclude === 'shared' && topic.startsWith(_SHARED_TOPIC_NS)) return false;
+		if (topic.includes('\n') || topic.includes('\r')) return false;
+		if (parts.length === 1) return topic === parts[0];
+		const first = parts[0];
+		if (first.length > 0 && !topic.startsWith(first)) return false;
+		const last = parts[parts.length - 1];
+		const endLimit = topic.length - last.length;
+		let pos = first.length;
+		if (endLimit < pos) return false;
+		if (last.length > 0 && !topic.endsWith(last)) return false;
+		for (let i = 1; i < parts.length - 1; i++) {
+			pos += 1;
+			const seg = parts[i];
+			if (seg.length === 0) continue;
+			const idx = topic.indexOf(seg, pos);
+			if (idx === -1 || idx + seg.length > endLimit) return false;
+			pos = idx + seg.length;
+		}
+		return endLimit - pos >= 1;
+	};
+
+	return { match, prefix, prefixOnly };
 }
 
 /**
@@ -1091,8 +1114,8 @@ function _registerInvalidationWatch(topic, fn, ctx, args, platform) {
 		const key = _invalidationKey(scope, p);
 		let entry = _topicInvalidationWatch.get(key);
 		if (!entry) {
-			const { regex, prefix, prefixOnly } = _compileInvalidatePattern(scope + p, exclude);
-			entry = { regex, prefix, prefixOnly, watchers: [] };
+			const { match, prefix, prefixOnly } = _compileInvalidatePattern(scope + p, exclude);
+			entry = { match, prefix, prefixOnly, watchers: [] };
 			_topicInvalidationWatch.set(key, entry);
 		}
 		if (!watcher) {
@@ -2017,13 +2040,19 @@ function _topicPatternsOf(factory, scope, onContext) {
 }
 
 function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
+	const parts = pattern.split(/(\{arg\d+\})/);
 	const positions = [];
-	const source = pattern.split(/(\{arg\d+\})/).map(part => {
+	/** @type {string[]} */
+	const literals = [];
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i];
 		const token = /^\{arg(\d+)\}$/.exec(part);
-		if (token) { positions.push(Number(token[1])); return wholeArgument ? '([\\s\\S]*)' : '([^/:]+)'; }
-		return part.replace(/[.*+?^$\{\}()|[\]\\]/g, '\\$&');
-	}).join('');
-	const matcher = new RegExp('^' + source + '$');
+		if (token) {
+			positions.push(Number(token[1]));
+		} else {
+			literals.push(part);
+		}
+	}
 	// Pure factories have stable results; bound retained resolved topic strings.
 	const verdicts = new Map();
 	function remember(topic, valid) {
@@ -2031,14 +2060,86 @@ function _coalesceTopicVerifier(factory, pattern, wholeArgument = false) {
 		verdicts.set(topic, valid);
 		return valid;
 	}
+	/**
+	 * Extract placeholder arguments without catastrophic regex backtracking:
+	 * - Single-placeholder whole-argument patterns slice by literal prefix/suffix in O(1).
+	 * - Multi-placeholder patterns require disjoint delimiters (`/` or `:`) between
+	 *   adjacent placeholders for linear-time regex matching, or fall back to
+	 *   non-backtracking earliest-delimiter scanning when delimiters lack `/` or `:`.
+	 * @param {string} topic
+	 * @returns {string[] | null}
+	 */
+	let extract;
+	if (positions.length === 0) {
+		extract = (topic) => (topic === pattern ? [] : null);
+	} else if (wholeArgument && positions.length === 1) {
+		const lead = literals[0] || '';
+		const trail = literals[1] || '';
+		extract = (topic) => {
+			if (topic.length < lead.length + trail.length) return null;
+			if (lead.length > 0 && !topic.startsWith(lead)) return null;
+			if (trail.length > 0 && !topic.endsWith(trail)) return null;
+			return [topic.slice(lead.length, topic.length - trail.length)];
+		};
+	} else {
+		let hasAmbiguousBoundary = false;
+		for (let i = 1; i < literals.length - 1; i++) {
+			const sep = literals[i];
+			if (!sep || (!sep.includes('/') && !sep.includes(':'))) {
+				hasAmbiguousBoundary = true;
+				break;
+			}
+		}
+		if (!hasAmbiguousBoundary) {
+			const source = parts.map(part => {
+				if (/^\{arg(\d+)\}$/.test(part)) return '([^/:]+)';
+				return part.replace(/[.*+?^$\{\}()|[\]\\]/g, '\\$&');
+			}).join('');
+			const matcher = new RegExp('^' + source + '$');
+			extract = (topic) => {
+				const match = matcher.exec(topic);
+				if (!match) return null;
+				const values = new Array(positions.length);
+				for (let i = 0; i < positions.length; i++) values[i] = match[i + 1];
+				return values;
+			};
+		} else {
+			// Ambiguous or adjacent placeholders inside a single segment: extract
+			// greedily in linear time without backtracking, refusing empty separators.
+			const lead = literals[0] || '';
+			const trail = literals[literals.length - 1] || '';
+			const hasAdjacent = literals.slice(1, -1).some(sep => sep.length === 0);
+			extract = hasAdjacent ? () => null : (topic) => {
+				if (lead.length > 0 && !topic.startsWith(lead)) return null;
+				const endLimit = topic.length - trail.length;
+				if (endLimit <= lead.length) return null;
+				if (trail.length > 0 && !topic.endsWith(trail)) return null;
+				const values = new Array(positions.length);
+				let pos = lead.length;
+				for (let i = 0; i < positions.length - 1; i++) {
+					const sep = literals[i + 1];
+					const idx = topic.indexOf(sep, pos + 1);
+					if (idx === -1 || idx + sep.length >= endLimit) return null;
+					const seg = topic.slice(pos, idx);
+					if (!seg || seg.includes('/') || seg.includes(':')) return null;
+					values[i] = seg;
+					pos = idx + sep.length;
+				}
+				const lastVal = topic.slice(pos, endLimit);
+				if (!lastVal || lastVal.includes('/') || lastVal.includes(':')) return null;
+				values[positions.length - 1] = lastVal;
+				return values;
+			};
+		}
+	}
 	return topic => {
 		const cached = verdicts.get(topic);
 		if (cached !== undefined) return cached;
-		const match = matcher.exec(topic);
-		if (!match) return remember(topic, false);
+		const extracted = extract(topic);
+		if (!extracted) return remember(topic, false);
 		const args = new Array(Math.max(2, factory.length));
 		for (let index = 0; index < positions.length; index++) {
-			const position = positions[index], value = match[index + 1];
+			const position = positions[index], value = extracted[index];
 			if (args[position] !== undefined && args[position] !== value) return remember(topic, false);
 			args[position] = value;
 		}
@@ -2711,7 +2812,7 @@ live.binary = function binary(fn, options) {
  * kicks in, and 256 MiB of unread chunks per tenant and 1 GiB per process.
  *
  * @param {(ctx: any, ...args: any[]) => Promise<any>} fn
- * @param {{ timeout?: number, maxSize?: number, maxConcurrentPerSession?: number, maxConcurrentPerUser?: number, maxConcurrentPerTenant?: number, maxConcurrentTotal?: number, maxBufferedChunks?: number, maxBufferedBytesPerTenant?: number, maxBufferedBytesTotal?: number, reauthEvery?: number, diagnostics?: boolean }} [options]
+ * @param {{ timeout?: number, chunkTimeoutMs?: number, maxSize?: number, maxConcurrentPerSession?: number, maxConcurrentPerUser?: number, maxConcurrentPerTenant?: number, maxConcurrentTotal?: number, maxBufferedChunks?: number, maxBufferedBytesPerTenant?: number, maxBufferedBytesTotal?: number, reauthEvery?: number, diagnostics?: boolean }} [options]
  * @returns {Function}
  */
 live.upload = function upload(fn, options) {
@@ -2742,6 +2843,10 @@ live.upload = function upload(fn, options) {
 			throw new Error('live.upload: ' + name + ' must be a positive integer or Infinity');
 		}
 	}
+	const chunkTimeoutMs = options?.chunkTimeoutMs;
+	if (chunkTimeoutMs !== undefined && chunkTimeoutMs !== Infinity && (!Number.isInteger(chunkTimeoutMs) || chunkTimeoutMs < 1 || chunkTimeoutMs > 2147483647)) {
+		throw new Error('live.upload: chunkTimeoutMs must be an integer between 1 and 2147483647 milliseconds or Infinity');
+	}
 	const diagnostics = options?.diagnostics;
 	if (diagnostics !== undefined && typeof diagnostics !== 'boolean') {
 		throw new Error('live.upload: diagnostics must be a boolean');
@@ -2757,6 +2862,8 @@ live.upload = function upload(fn, options) {
 		maxBufferedBytesPerTenant: options?.maxBufferedBytesPerTenant ?? 268435456,
 		maxBufferedBytesTotal: options?.maxBufferedBytesTotal ?? 1073741824,
 		reauthEvery: reauthEvery ?? 0,
+		timeout: options?.timeout ?? 0,
+		chunkTimeoutMs: chunkTimeoutMs ?? 30000,
 		diagnostics: diagnostics === true
 	};
 	return fn;
@@ -3822,7 +3929,12 @@ function _nextBoundaryForDuration(now, durationMs, anchor = 0) {
  * ```js
  * counts: {
  *   init: () => ({}),
- *   reduce: (acc, event, data) => ({ ...acc, [data.id]: (acc[data.id] ?? 0) + 1 }),
+ *   reduce: (acc, event, data) => {
+ *     const next = { ...acc };
+ *     const prev = Object.hasOwn(next, data.id) ? next[data.id] : 0;
+ *     Object.defineProperty(next, data.id, { value: prev + 1, enumerable: true, configurable: true, writable: true });
+ *     return next;
+ *   },
  *   combine: combineCounts
  * }
  * ```
@@ -3842,16 +3954,27 @@ export const combineMin = (...buckets) => {
 	return seen ? best : 0;
 };
 export const combineCounts = (...buckets) => {
-	const merged = {};
+	const acc = new Map();
 	for (const b of buckets) {
-		if (!b) continue;
-		for (const [k, v] of Object.entries(b)) merged[k] = (merged[k] ?? 0) + v;
+		if (!b || typeof b !== 'object') continue;
+		for (const k of Object.keys(b)) {
+			acc.set(k, (acc.get(k) ?? 0) + b[k]);
+		}
+	}
+	const merged = {};
+	for (const [k, v] of acc) {
+		Object.defineProperty(merged, k, { value: v, enumerable: true, configurable: true, writable: true });
 	}
 	return merged;
 };
 export const combineMerge = (...buckets) => {
 	const merged = {};
-	for (const b of buckets) { if (b) Object.assign(merged, b); }
+	for (const b of buckets) {
+		if (!b || typeof b !== 'object') continue;
+		for (const k of Object.keys(b)) {
+			Object.defineProperty(merged, k, { value: b[k], enumerable: true, configurable: true, writable: true });
+		}
+	}
 	return merged;
 };
 
@@ -6406,7 +6529,7 @@ export function realtime(config) {
 	const cfg = config || {};
 	const messageHook = cfg.message === undefined ? message : cfg.message;
 	if (typeof messageHook !== 'function') throw new TypeError('[svelte-realtime] realtime({ message }) requires a message hook function');
-	const { bus, leader, upgrade: upgradeFn, onError, tenant, admin, webhooks, protocolVersion, maskNotFound, authorizeWireSubscribe, privacySecret, aggregateGenerationStore, authorizeDelivery, deliveryAuthorizationOptions, rpc, subscribe: appSubscribe, subscribeBatch: appSubscribeBatch, platformContract } = cfg;
+	const { bus, leader, upgrade: upgradeFn, onError, tenant, admin, webhooks, protocolVersion, maskNotFound, authorizeWireSubscribe, allowUnscopedTopics, privacySecret, aggregateGenerationStore, authorizeDelivery, deliveryAuthorizationOptions, rpc, subscribe: appSubscribe, subscribeBatch: appSubscribeBatch, platformContract } = cfg;
 	if (authorizeWireSubscribe !== undefined && typeof authorizeWireSubscribe !== 'boolean') {
 		throw new Error('[svelte-realtime] realtime({ authorizeWireSubscribe }): must be a boolean');
 	}
@@ -6418,7 +6541,10 @@ export function realtime(config) {
 	const platformCaps = resolvePlatformContract(platformContract, 'realtime', requiredContractMembers);
 	// The subscribe hooks scope every subscribed topic to the connection's tenant
 	// before the application's own gate sees it. Validated here, at startup.
-	const subscribeHooks = _createSubscribeHooks(appSubscribe, appSubscribeBatch);
+	if (allowUnscopedTopics !== undefined && typeof allowUnscopedTopics !== 'boolean') {
+		throw new TypeError('[svelte-realtime] realtime({ allowUnscopedTopics }): must be a boolean');
+	}
+	const subscribeHooks = _createSubscribeHooks(appSubscribe, appSubscribeBatch, allowUnscopedTopics === true);
 
 	// RPC admission limits for this worker. Validated here, so a bad value
 	// fails at startup; omitted keys keep their defaults.

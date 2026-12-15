@@ -301,7 +301,7 @@ function _fireInvalidation(topic) {
 		if (entry.prefix && !topic.startsWith(entry.prefix)) continue;
 		if (entry.prefixOnly) {
 			if (topic.length <= entry.prefix.length) continue;
-		} else if (!entry.regex.test(topic)) continue;
+		} else if (!entry.match(topic)) continue;
 		for (const watcher of entry.watchers) {
 			if (watcher.fn.__streamInvalidateOn.length > 1) {
 				seen ??= new Set();

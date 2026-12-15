@@ -336,12 +336,16 @@ const NATIVE_TENANT_PREFIXES = [_TENANT_TOPIC_NS, _SHARED_TOPIC_NS, ..._scopedFr
  * Scope a requested wire topic to the connection. A tenant-scoped topic of the
  * connection's own tenant yields its logical topic; one of another tenant, or
  * any tenant-scoped topic of an untenanted connection, is refused. Shared
- * surfaces keep the caller's tenant and expose a separate scope.
+ * surfaces keep the caller's tenant and expose a separate scope. Any wire
+ * topic on a tenanted connection lacking `@t/<ownTenant>/` or `@s/` (optionally
+ * after a scoped framework prefix) fails closed unless `allowUnscoped` is
+ * explicitly enabled, in which case it is tagged with `scope: 'unscoped'`.
  * @param {string} topic
  * @param {string | null | undefined} tenantId - the resolved connection tenant
- * @returns {{ denial: string } | { denial: null, logical: string, tenantId: string | null, scope: 'tenant' | 'shared' }}
+ * @param {boolean} [allowUnscoped]
+ * @returns {{ denial: string } | { denial: null, logical: string, tenantId: string | null, scope: 'tenant' | 'shared' | 'unscoped' }}
  */
-function _scopeTopic(topic, tenantId) {
+function _scopeTopic(topic, tenantId, allowUnscoped = false) {
 	if (tenantId === undefined) return { denial: 'FORBIDDEN' };
 	const prefix = typeof topic === 'string' && topic.startsWith('__')
 		? _scopedFrameworkPrefixes.find(prefix => topic.startsWith(prefix)) ?? ''
@@ -360,6 +364,10 @@ function _scopeTopic(topic, tenantId) {
 			return { denial: 'FORBIDDEN' };
 		}
 		return { denial: null, logical: prefix + logical, tenantId, scope: 'shared' };
+	}
+	if (tenantId !== null) {
+		if (!allowUnscoped) return { denial: 'FORBIDDEN' };
+		return { denial: null, logical: topic, tenantId, scope: 'unscoped' };
 	}
 	return { denial: null, logical: topic, tenantId, scope: 'tenant' };
 }
@@ -504,8 +512,9 @@ function _isUngrantedPreArmSubscribe(ws, topic) {
  * keeps deciding.
  * @param {((ws: any, topic: string, ctx: any) => any) | undefined} appSubscribe
  * @param {((ws: any, topics: string[], ctx: any) => any) | undefined} appSubscribeBatch
+ * @param {boolean} [allowUnscopedTopics]
  */
-export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
+export function _createSubscribeHooks(appSubscribe, appSubscribeBatch, allowUnscopedTopics = false) {
 	if (appSubscribe !== undefined && typeof appSubscribe !== 'function') {
 		throw new Error('[svelte-realtime] realtime({ subscribe }): must be a function (ws, topic, ctx) => boolean | string | void');
 	}
@@ -537,7 +546,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		_noteSubscribeArm(ws, armStatus);
 		const wire = typeof ctx?.wireTopic === 'string' ? ctx.wireTopic : topic;
 		if (_isUngrantedPreArmSubscribe(ws, wire)) return 'FORBIDDEN';
-		const scoped = _scopeTopic(wire, _connectionTenant(ws));
+		const scoped = _scopeTopic(wire, _connectionTenant(ws), allowUnscopedTopics);
 		if (scoped.denial !== null) return scoped.denial;
 		// Preserve a rewrite performed by another adapter prefix gate.
 		const logical = scoped.logical === wire ? topic : scoped.logical;
@@ -576,7 +585,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 		_noteSubscribeArm(ws, armStatus);
 		// An application may decide differently for a shared and a tenant
 		// surface with the same logical name. Give it one batch per scope.
-		/** @type {Map<'tenant' | 'shared', Array<{ topic: string, wire: string, logical: string, captured: GuardCandidate | null }>>} */
+		/** @type {Map<'tenant' | 'shared' | 'unscoped', Array<{ topic: string, wire: string, logical: string, captured: GuardCandidate | null }>>} */
 		const batches = new Map();
 		const connectionTenant = _connectionTenant(ws);
 		for (let i = 0; i < topics.length; i++) {
@@ -584,7 +593,7 @@ export function _createSubscribeHooks(appSubscribe, appSubscribeBatch) {
 			const original = ctx?.wireTopics?.[i];
 			const wire = typeof original === 'string' ? original : topic;
 			if (_isUngrantedPreArmSubscribe(ws, wire)) { result[topic] = 'FORBIDDEN'; continue; }
-			const scoped = _scopeTopic(wire, connectionTenant);
+			const scoped = _scopeTopic(wire, connectionTenant, allowUnscopedTopics);
 			if (scoped.denial !== null) { result[topic] = scoped.denial; continue; }
 			let batch = batches.get(scoped.scope);
 			if (!batch) { batch = []; batches.set(scoped.scope, batch); }

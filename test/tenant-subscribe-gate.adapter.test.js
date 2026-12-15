@@ -280,8 +280,9 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 		await start({
 			subscribe: undefined,
 			authorizeWireSubscribe: false,
+			allowUnscopedTopics: true,
 			subscribeBatch(_ws, topics, ctx) {
-				seen.push([topics, ctx.wireTopics, ctx.tenantId]);
+				seen.push([topics, ctx.wireTopics, ctx.tenantId, ctx.scope]);
 				return { 'audit:restricted': false };
 			}
 		});
@@ -292,8 +293,27 @@ describe('an application subscribe gate under tenancy, on the real adapter', () 
 			{ type: 'subscribed', topic: topics[1] },
 			{ type: 'subscribe-denied', topic: topics[2], reason: 'FORBIDDEN' }
 		]);
-		expect(seen).toEqual([[['audit:acme', 'audit:acme', 'audit:restricted'], topics, 'acme']]);
+		expect(seen).toEqual([
+			[['audit:acme'], ['audit:acme'], 'acme', 'unscoped'],
+			[['audit:acme', 'audit:restricted'], ['@t/acme/audit:acme', '@t/acme/audit:restricted'], 'acme', 'tenant']
+		]);
 		expect(await alice.stream('auditlog/count', 'acme')).toMatchObject({ ok: true, topic: topics[1] });
+	});
+
+	it('denies bare wire topics on tenanted sockets under authorizeWireSubscribe:false unless allowUnscopedTopics is set', async () => {
+		const seen = [];
+		await start({
+			authorizeWireSubscribe: false,
+			subscribe(_ws, topic, ctx) {
+				seen.push([topic, ctx.wireTopic, ctx.scope]);
+				return true;
+			}
+		});
+		const alice = await connect({ id: 'alice', org: 'acme', tenant: 'acme' });
+		expect(await alice.wire('audit:acme')).toMatchObject({ type: 'subscribe-denied', topic: 'audit:acme', reason: 'FORBIDDEN' });
+		expect(seen).toEqual([]);
+		expect(await alice.wire('@t/acme/audit:acme')).toMatchObject({ type: 'subscribed', topic: '@t/acme/audit:acme' });
+		expect(seen).toEqual([['audit:acme', '@t/acme/audit:acme', 'tenant']]);
 	});
 
 	it('keeps supported wire names that the adapter cannot rewrite', async () => {

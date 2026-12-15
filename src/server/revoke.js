@@ -326,7 +326,7 @@ export function _resumeRevocationChannels(platform) {
  */
 export function _registerRevocationConnection(ws, platform, userId, sessionId, tenantId) {
 	_bindRevocationPlatform(platform);
-	if (!ws || (typeof ws !== 'object' && typeof ws !== 'function')) return;
+	if (!ws || (typeof ws !== 'object' && typeof ws !== 'function')) return true;
 	const uid = typeof userId === 'string' && userId.length > 0 ? userId : null;
 	const sid = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : null;
 	const tid = typeof tenantId === 'string' && tenantId.length > 0 ? tenantId : null;
@@ -334,18 +334,22 @@ export function _registerRevocationConnection(ws, platform, userId, sessionId, t
 	// If this socket was previously registered (e.g. manual re-open), replace cleanly.
 	_deregisterRevocationConnection(ws);
 
-	if (uid === null && sid === null && tid === null) return;
+	if (uid === null && sid === null && tid === null) return true;
 
 	if (_wsToRevocationRecord.size + _erased.size >= state.maxPushRegistry) {
 		if (!_revocationCapWarnFired) {
 			_revocationCapWarnFired = true;
 			console.warn(
 				'[svelte-realtime] revocation registry reached MAX_PUSH_REGISTRY=' + state.maxPushRegistry +
-				'; new connections will not be tracked for `live.revoke()` until existing connections close.\n' +
+				'; rejecting new connections until existing connections close so untrackable sockets are not admitted.\n' +
 				'  Check that hooks.ws.js wires `close` (or `pushHooks.close`).'
 			);
 		}
-		return;
+		try {
+			if (typeof ws.end === 'function') ws.end(1013, 'revocation_registry_full');
+			else if (typeof ws.close === 'function') ws.close(1013, 'revocation_registry_full');
+		} catch {}
+		return false;
 	}
 
 	/** @type {RevocationRecord} */
@@ -354,6 +358,7 @@ export function _registerRevocationConnection(ws, platform, userId, sessionId, t
 	if (uid !== null) _indexAdd(_revocationByUserId, uid, rec);
 	if (sid !== null) _indexAdd(_revocationBySessionId, sid, rec);
 	if (tid !== null) _indexAdd(_revocationByTenantId, tid, rec);
+	return true;
 }
 
 /**

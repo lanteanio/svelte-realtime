@@ -605,14 +605,18 @@ export function createDeadLetterStore(options = {}) {
 		 */
 		summary() {
 			_expire();
-			/** @type {Record<string, number>} */
-			const byTopic = {};
+			const counts = new Map();
 			let oldest = null;
 			let newest = null;
 			for (const rec of records.values()) {
-				byTopic[rec.topic] = (byTopic[rec.topic] || 0) + 1;
+				counts.set(rec.topic, (counts.get(rec.topic) || 0) + 1);
 				if (oldest === null || rec.failedAt < oldest) oldest = rec.failedAt;
 				if (newest === null || rec.failedAt > newest) newest = rec.failedAt;
+			}
+			/** @type {Record<string, number>} */
+			const byTopic = {};
+			for (const [topic, count] of counts) {
+				Object.defineProperty(byTopic, topic, { value: count, enumerable: true, configurable: true, writable: true });
 			}
 			return { total: records.size, byTopic, oldest, newest };
 		},

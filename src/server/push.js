@@ -264,11 +264,34 @@ export function _openPushConnection(ws, ctx) {
 		if (_isTenancyEnabled()) {
 			try { tenant = _resolveTenant(ws.getUserData?.()); } catch { /* No route for an unresolved identity. */ }
 		}
-		_registerRevocationConnection(ws, platform, null, null, tenant);
-		return true;
+		return _registerRevocationConnection(ws, platform, null, null, tenant);
 	}
 	const tenantId = _isTenancyEnabled() ? _resolveTenant(ws.getUserData?.()) : null;
-	_registerRevocationConnection(ws, platform, userId || null, sessionId || null, tenantId);
+	if (!_registerRevocationConnection(ws, platform, userId || null, sessionId || null, tenantId)) {
+		// Revocation cap rejected and closed this socket: never clobber a live
+		// push route with the closed socket or bind ingress policy onto it.
+		if (userId != null && userId !== '' && _pushRegistry.size >= state.maxPushRegistry && !_pushRegistry.has(userId) && !_pushRegistryWarnFired) {
+			_pushRegistryWarnFired = true;
+			console.warn(
+				"[svelte-realtime] push registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
+				"; new userIds will not be registered for `live.push({ userId })` until existing entries clear.\n" +
+				"  This usually indicates push registrations are not being released on disconnect.\n" +
+				"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream identify(ws) is stable per-user.\n" +
+				"  See: https://svti.me/push-registry"
+			);
+		}
+		if (sessionId != null && sessionId !== '' && _pushSessionRegistry.size >= state.maxPushRegistry && !_pushSessionRegistry.has(sessionId) && !_pushSessionRegistryWarnFired) {
+			_pushSessionRegistryWarnFired = true;
+			console.warn(
+				"[svelte-realtime] push session registry reached MAX_PUSH_REGISTRY=" + state.maxPushRegistry +
+				"; new sessionIds will not be registered for `live.push({ sessionId })` until existing entries clear.\n" +
+				"  This usually indicates push registrations are not being released on disconnect.\n" +
+				"  Check that hooks.ws.js wires `pushHooks.close` and that the upstream sessionIdentify(ws) is stable per-session.\n" +
+				"  See: https://svti.me/push-registry"
+			);
+		}
+		return false;
+	}
 
 	// Anonymous connections may still register a session below.
 	if (userId != null && userId !== '') {
