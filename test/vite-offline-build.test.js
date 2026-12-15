@@ -5,7 +5,7 @@
 // running dev server follows the project in both directions.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -643,6 +643,36 @@ describe('resolved Vite browser builds', () => {
 		resolve: { alias: { 'svelte-realtime/client': join(repo, 'src/client.js') } },
 		plugins: [realtime({ typedImports: false, devtools: false })]
 	});
+	it.each([
+		['package', '@rt', '@rt', 'svelte-realtime/client'],
+		['file', '@rt', '@rt', join(repo, 'src/client.js')],
+		['extensionless', '@rt', '@rt', join(repo, 'src/client')],
+		['prefix', '@rt/client.js', '@rt', join(repo, 'src')],
+		['pattern', '@rt/client', /^@rt\/(.+)$/, join(repo, 'src/$1.js')],
+		['package pattern', '@rt/client', /^@rt\/(.+)$/, 'svelte-realtime/$1'],
+		['trim prefix', '~svelte-realtime/client', /^~(.+)$/, '$1'],
+		['project prefix', '@rt/src/client.js', '@rt', repo],
+		['disabled', '@rt', '@rt', join(repo, 'src/client.js')]
+	])('respects a client alias in the browser build (%s)', async (form, id, find, replacement) => {
+		const root = project({
+			'index.html': '<script type="module" src="/src/main.js"></script>',
+			'src/main.js': configureOffline.replace('svelte-realtime/client', id)
+		});
+		const config = configFor(root);
+		const link = join(root, 'node_modules/svelte-realtime');
+		mkdirSync(dirname(link));
+		symlinkSync(repo, link, 'junction');
+		try {
+			config.resolve.alias = [{ find, replacement }];
+			if (form === 'disabled') config.plugins = [realtime({ typedImports: false, devtools: false, offline: false })];
+			const output = await build({ ...config, build: { minify: false, write: false, target: 'esnext' } });
+			expect([output].flat().flatMap(result => result.output)
+				.some(chunk => chunk.type === 'chunk' && includesQueue(chunk.code))).toBe(form !== 'disabled');
+		} finally {
+			unlinkSync(link);
+		}
+	});
+
 	it.each([
 		['namespace export', "import { client } from './api.js';", "export * as client from 'svelte-realtime/client';"],
 		['template import', "const client = await import(`svelte-realtime/client`);", '']

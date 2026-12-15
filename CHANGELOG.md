@@ -96,6 +96,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Fixed
 
+- Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.
+
 - Replay streams whose topic functions validate, convert (`Number`, `live.topic`) or branch on their arguments are now recognized and buffered on cold workers without a local subscriber, without consuming exact-topic reservations, and topic factories that depend on `ctx` or cannot be inferred emit `replay.factory.unresolved` once per stream on shared or multi-worker setups. Live frames carrying a foreign generation are confirmed with a jittered cursor resume instead of immediately wiping views, and jittered publishes that bypass a replay buffer send `{ seq: false }`.
 - Application-numbered streams (`delta.fromSeq`, with or without `replay`) deliver unseen late events instead of dropping frames below the highest seen sequence, deduplicate exact repeat deliveries by sequence, event and payload, keep deleted CRUD rows removed against older late events, deliver events refused by the replay store for order or mode mismatch live while reporting the refusal once per streak, and route sparse buffer resumes to `delta.fromSeq`.
 - Buffer-numbered replay streams hold out-of-order live frames briefly and apply them in sequence order once earlier numbers arrive, ignore duplicate frames already covered by the confirmed cursor or a replay reply, and stagger cursor resumes over the open socket only when a gap stays open.

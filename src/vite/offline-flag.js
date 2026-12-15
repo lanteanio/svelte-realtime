@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { _offlineUsage, _scannedSourcePath } from './offline-usage.js';
 
 /** The identifier the client modules read to know whether the queue is built in. */
@@ -129,6 +130,22 @@ export function _offlineBrowserInputs(config, root, plugins) {
 	const options = setup?.api?.options;
 	const kit = options?.kit ?? options;
 	const htmlEntries = [];
+	// A browser alias can hide configure() from the literal import scan. A
+	// remapping of the canonical client id itself leaves that spelling visible.
+	for (const browser of browsers) {
+		const aliases = browser.resolve?.alias;
+		if (!Array.isArray(aliases)) continue;
+		for (const { find, replacement } of aliases) {
+			if (find === 'svelte-realtime/client' || typeof replacement !== 'string') continue;
+			// A prefix or capture can supply the client subpath and extension.
+			const target = replacement.replace(/\\/g, '/').replace(/[?#].*|\$(?:&|\d+).*$/, '').replace(/\/(?:client(?:\.js)?)?$/, '');
+			const src = fileURLToPath(new URL('../', import.meta.url));
+			if (!target || /(?:^|\/)svelte-realtime(?:\/src)?$/.test(target) ||
+				(isAbsolute(target) && (!relative(src, target) || !relative(dirname(src), target)))) {
+				return { outsideSource: true, htmlEntries, watch };
+			}
+		}
+	}
 	if (kit2 || setup) {
 		const files = kit?.files;
 		if (!files || [files.src, files.routes, files.params, files.lib, files.hooks?.client,
