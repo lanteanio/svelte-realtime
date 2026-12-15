@@ -4,6 +4,7 @@
 // __directCall, and the message/createMessage hooks. The stateful staying machinery
 // (subscription bookkeeping, registry/guard/lazy resolvers, middleware, shared
 // validators) lives in server.js and is injected once at init via installDispatch.
+import { isPromise, isProxy } from 'node:util/types';
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { microtask, monotonicNow, randomUuid } from '../shared/runtime.js';
@@ -930,6 +931,49 @@ function _finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestI
 }
 
 /**
+ * Check whether an object/function return value must pass through JS `await`
+ * without triggering any Proxy `getPrototypeOf` or `has` traps.
+ * @param {object | Function} value
+ */
+function _needsAwait(value) {
+	if (isPromise(value) || isProxy(value)) return true;
+	let proto = Object.getPrototypeOf(value);
+	while (proto !== null && proto !== Object.prototype) {
+		if (isProxy(proto)) return true;
+		proto = Object.getPrototypeOf(proto);
+	}
+	return 'then' in value;
+}
+
+/**
+ * Await a Promise, thenable, or Proxy returned from the synchronous fast path
+ * using standard JS `await` settlement semantics so native Promises (including
+ * ones with throwing or overridden own `then` properties), Promise subclasses,
+ * and custom thenables match `_executeSingleRpcInner` identically.
+ * @param {any} ws
+ * @param {import('svelte-adapter-uws').Platform} platform
+ * @param {string} path
+ * @param {string} id
+ * @param {Function} fn
+ * @param {any} ctx
+ * @param {any} route
+ * @param {import('./rpc-admission.js').RpcConn} conn
+ * @param {string} requestId
+ * @param {number} metricsStart
+ * @param {number} registrationRevision
+ * @param {any} options
+ * @param {any} value
+ */
+async function _awaitSyncRpc(ws, platform, path, id, fn, ctx, route, conn, requestId, metricsStart, registrationRevision, options, value) {
+	try {
+		const resolved = await value;
+		_finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, metricsStart, registrationRevision, resolved);
+	} catch (err) {
+		_finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, metricsStart, options, err);
+	}
+}
+
+/**
  * Finalize a failed synchronous-fast-path RPC (hoisted to avoid per-RPC
  * closure allocation).
  * @param {any} ws
@@ -1051,35 +1095,14 @@ function _tryExecuteSyncRpc(ws, msg, platform, options) {
 			}
 			_assertRegistrationRevision(registrationRevision);
 			const value = fn(ctx, ...args);
-			if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-				if (value instanceof Promise && value.constructor === Promise && value.then === Promise.prototype.then) {
-					value.then(
-						resolved => {
-							try { _finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, resolved); }
-							catch (err) { _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err); }
-						},
-						err => _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err)
-					);
-					return;
-				}
-				const then = value.then;
-				if (typeof then === 'function') {
-					new Promise((resolve, reject) => {
-						microtask(() => {
-							try { then.call(value, resolve, reject); }
-							catch (err) { reject(err); }
-						});
-					}).then(
-						resolved => {
-							try { _finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, resolved); }
-							catch (err) { _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err); }
-						},
-						err => _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err)
-					);
-					return;
-				}
+			if (value !== null && (typeof value === 'object' || typeof value === 'function') && _needsAwait(value)) {
+				_awaitSyncRpc(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, options, value);
+				return;
 			}
-			_finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, value);
+			microtask(() => {
+				try { _finishSyncRpcOk(ws, platform, path, id, fn, ctx, route, conn, requestId, _metricsStart, registrationRevision, value); }
+				catch (err) { _finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err); }
+			});
 		} catch (err) {
 			_finishSyncRpcErr(ws, platform, path, id, ctx, route, conn, requestId, _metricsStart, options, err);
 		}

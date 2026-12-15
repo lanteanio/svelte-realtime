@@ -713,6 +713,80 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 		expect(byId['5']).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 	});
 
+	it('preserves the await microtask boundary and native Promise settlement on the warm fast path', async () => {
+		const platform = mockPlatform();
+		const ws = mockWs({ id: 'alice' });
+		const base = 'batch/warm-boundary-' + ++seq;
+		const timeline = [];
+		let thenReads = 0;
+
+		__register(base + '/queued', live((ctx) => {
+			const box = { count: 0 };
+			queueMicrotask(() => {
+				box.count++;
+				ctx.publish('warm-topic', 'tick', box.count);
+				timeline.push('published');
+			});
+			return box;
+		}));
+		__register(base + '/native-throw-then', live(() => {
+			const p = Promise.resolve('native');
+			Object.defineProperty(p, 'then', {
+				configurable: true,
+				get() { throw new Error('throwing own then getter'); }
+			});
+			return p;
+		}));
+		__register(base + '/native-override-then', live(() => {
+			const p = Promise.resolve('native');
+			Object.defineProperty(p, 'then', {
+				configurable: true,
+				value: (resolve) => { resolve('overridden'); }
+			});
+			return p;
+		}));
+		__register(base + '/single-read-thenable', live(() => ({
+			get then() {
+				thenReads++;
+				return (resolve) => resolve('once');
+			}
+		})));
+		__register(base + '/proxy-throw-proto', live(() => new Proxy({ ok: true }, {
+			getPrototypeOf() { throw new Error('unexpected getPrototypeOf'); }
+		})));
+		__register(base + '/proxy-proto-then', live(() => Object.create(new Proxy({}, {
+			has() { throw new Error('unexpected has'); },
+			get(_t, k) { if (k === 'then') return (resolve) => resolve('from-proto'); }
+		}))));
+
+		const call = (name, id) => handleRpc(ws, toArrayBuffer({ rpc: base + '/' + name, id, args: [] }), platform);
+		// Cold call + warm call must observe identical publish-before-reply and count: 1.
+		call('queued', 'cold');
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+		call('queued', 'warm');
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(2));
+
+		expect(platform.sent[0].data).toMatchObject({ id: 'cold', ok: true, data: { count: 1 } });
+		expect(platform.sent[1].data).toMatchObject({ id: 'warm', ok: true, data: { count: 1 } });
+		expect(platform.published.filter(p => p.topic === 'warm-topic')).toHaveLength(2);
+		expect(timeline).toEqual(['published', 'published']);
+
+		platform.sent.length = 0;
+		call('native-throw-then', 'nt');
+		call('native-override-then', 'no');
+		call('single-read-thenable', 'sr');
+		call('proxy-throw-proto', 'ptp');
+		call('proxy-proto-then', 'ppt');
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(5));
+		const byId = Object.fromEntries(platform.sent.map(f => [f.data.id, f.data]));
+		expect(byId['nt']).toMatchObject({ ok: true, data: 'native' });
+		expect(byId['no']).toMatchObject({ ok: true, data: 'native' });
+		expect(byId['sr']).toMatchObject({ ok: true, data: 'once' });
+		expect(byId['ptp']).toMatchObject({ ok: true, data: { ok: true } });
+		expect(byId['ppt']).toMatchObject({ ok: true, data: 'from-proto' });
+		expect(thenReads).toBe(1);
+	});
+
 	it('keeps unrelated publishes and background reloads independent of a suspended collector', async () => {
 		const { platform } = makeNativePlatform();
 		const ctx = _buildCtx(null, null, platform, _getCtxHelpers(platform), null);
