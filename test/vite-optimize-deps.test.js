@@ -27,9 +27,14 @@ describe('dependency optimization for generated modules', () => {
 
 	function installRealtime(dir) {
 		mkdirSync(dir, { recursive: true });
-		writeFileSync(resolve(dir, 'package.json'), JSON.stringify({ name: 'svelte-realtime', exports }));
+		const manifestPath = resolve(dir, 'package.json');
+		writeFileSync(manifestPath, JSON.stringify({ name: 'svelte-realtime', exports }));
 		for (const entry of Object.keys(exports)) {
-			const file = resolve(dir, exports[entry].default);
+			const spec = exports[entry];
+			const target = typeof spec === 'string' ? spec : spec?.default;
+			if (!target) continue;
+			const file = resolve(dir, target);
+			if (file === manifestPath) continue;
 			mkdirSync(dirname(file), { recursive: true });
 			writeFileSync(file, '');
 		}
