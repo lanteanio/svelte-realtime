@@ -9,6 +9,7 @@ import { _maybeReplayPublish, _confirmedReplayPublish, _withReplayTopic } from '
 import { _platformPublish, UNSEQUENCED } from './publish-helpers.js';
 import {
 	_registerRoomInstanceOps, _instTrackMemberAcquire, _instTrackMemberRelease,
+	_instFenceMemberRelease, _instCompleteFencedMemberRelease, _instRestoreFencedMemberRelease,
 	_instScrubMember, _instUpdateMemberData, _reconcileRoomInstances, _isRoomInstanceShuttingDown,
 	_INST_FLAG_PRESENCE, _INST_FLAG_CURSOR
 } from './room-instances.js';
@@ -383,21 +384,43 @@ export async function _clusterPresenceRelease(platform, topic, key, opts = {}) {
 	const dataField = 'd:' + key;
 	const isCursor = topic.startsWith(_CURSOR_CONTROL_PREFIX);
 	const flag = isCursor ? _INST_FLAG_CURSOR : _INST_FLAG_PRESENCE;
-	try {
-		const count = await redis.hincrby(hKey, countField, -1);
-		if (count <= 0) {
-			await redis.hdel(hKey, countField, dataField);
-			if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag);
+	/** @type {{ status: 'skip' | 'claimed' | 'fenced' | 'error', instId?: string, error?: unknown }} */
+	let fence = { status: 'skip' };
+	if (!opts.skipInstanceTrack) {
+		fence = await _instFenceMemberRelease(platform, topic, key, flag);
+		if (fence.status === 'fenced') return { isLast: false, fenced: true };
+		if (fence.status === 'error') {
+			if (opts.strict) throw fence.error;
+			await _instTrackMemberRelease(platform, topic, key, flag, { failed: true });
 			return { isLast: true };
 		}
-		if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag);
+	}
+	let canonicalCommitted = false;
+	try {
+		const count = await redis.hincrby(hKey, countField, -1);
+		canonicalCommitted = true;
+		if (count <= 0) {
+			try { await redis.hdel(hKey, countField, dataField); } catch { /* best-effort after hincrby */ }
+			if (fence.status === 'claimed') await _instCompleteFencedMemberRelease(platform, topic, key, flag, /** @type {string} */ (fence.instId));
+			else if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag);
+			return { isLast: true };
+		}
+		if (fence.status === 'claimed') await _instCompleteFencedMemberRelease(platform, topic, key, flag, /** @type {string} */ (fence.instId));
+		else if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag);
 		return { isLast: false };
 	} catch (err) {
+		if (!canonicalCommitted) {
+			if (fence.status === 'claimed') {
+				await _instRestoreFencedMemberRelease(platform, topic, key, flag, /** @type {string} */ (fence.instId));
+			}
+			if (opts.strict) throw err;
+			if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag, { failed: true });
+			// Redis blip: assume last so we publish a leave. A late observer reading
+			// HGETALL might still see the stale field until the next acquire or
+			// recovery resync reconciles it.
+			return { isLast: true };
+		}
 		if (opts.strict) throw err;
-		if (!opts.skipInstanceTrack) await _instTrackMemberRelease(platform, topic, key, flag, { failed: true });
-		// Redis blip: assume last so we publish a leave. A late observer reading
-		// HGETALL might still see the stale field until the next acquire or
-		// recovery resync reconciles it.
 		return { isLast: true };
 	}
 }

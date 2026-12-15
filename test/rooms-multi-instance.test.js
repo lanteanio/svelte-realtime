@@ -369,11 +369,11 @@ describe('multi-instance rooms - graceful shutdown', () => {
 		await ds.__onSubscribe(alice, 'lobby:3', ['3']);
 		const idA = _getRoomInstanceIdForTests(platformA);
 		expect(idA).toBeTruthy();
-		expect(await redis.pttl('__live-inst:alive:' + idA)).toBeGreaterThan(30_000);
+		expect(await redis.pttl('__live-inst:alive:{' + idA + '}')).toBeGreaterThan(30_000);
 
 		let pttlAtAppShutdown = null;
 		onShutdown(async () => {
-			pttlAtAppShutdown = await redis.pttl('__live-inst:alive:' + idA);
+			pttlAtAppShutdown = await redis.pttl('__live-inst:alive:{' + idA + '}');
 			redis.down = true; // simulate app closing Redis in onShutdown
 		});
 
@@ -418,7 +418,7 @@ describe('multi-instance rooms - crash expiry and Redis outage recovery', () => 
 		}
 
 		// A's 45-second lease has expired and B's background reconcile reaped A.
-		expect(await redis.get('__live-inst:alive:' + idA)).toBeNull();
+		expect(await redis.get('__live-inst:alive:{' + idA + '}')).toBeNull();
 		expect(await _ownerGet(platformB, 'lobby:busy')).toBe('bob');
 		expect((await _clusterPresenceList(platformB, 'lobby:busy')).map(e => e.key)).toEqual(['bob']);
 		expect(await _clusterRoomsList(platformB, 'test/multi-room')).toMatchObject([{ topic: 'lobby:busy', count: 1 }]);
@@ -723,7 +723,7 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 
 		// Expire A's lease to trigger reaping from B.
 		const idA = _getRoomInstanceIdForTests(platformA);
-		await redis.del('__live-inst:alive:' + idA);
+		await redis.del('__live-inst:alive:{' + idA + '}');
 
 		// Inject a failure right on the presence decrement during reap so owner
 		// release commits first and presence release fails.
@@ -781,7 +781,7 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 
 		// Alice's presence released, owner leave failed; ledger must STILL hold OWNER flag.
 		const id = _getRoomInstanceIdForTests(platform);
-		const held = await redis.hgetall('__live-inst:held:' + id);
+		const held = await redis.hgetall('__live-inst:held:{' + id + '}');
 		expect(held['m:lobby:conc\0alice']).toBe('2');
 
 		// Once Redis recovers, resync drains the failed owner release and promotes Bob.
@@ -904,11 +904,11 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 		// Even after reconcile deletes the now-inactive watched room, recoveryTimer
 		// must stay scheduled so the orphaned ledger entry is cleaned once Redis recovers.
 		await vi.advanceTimersByTimeAsync(300);
-		expect(Object.keys(await redis.hgetall('__live-inst:held:' + id))).not.toEqual([]);
+		expect(Object.keys(await redis.hgetall('__live-inst:held:{' + id + '}'))).not.toEqual([]);
 
 		failLedger = false;
 		await vi.advanceTimersByTimeAsync(200);
-		expect(await redis.hgetall('__live-inst:held:' + id)).toEqual({});
+		expect(await redis.hgetall('__live-inst:held:{' + id + '}')).toEqual({});
 	});
 
 	it('tracks repeated failed leaves across rejoin without losing decrements', async () => {
@@ -999,7 +999,7 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 		const { _instTrackMemberRelease, _INST_FLAG_OWNER } = await import('../src/server/room-instances.js');
 		await _instTrackMemberRelease(platformA, 'lobby:partial', 'alice', _INST_FLAG_OWNER, { failed: true });
 		await _flushRoomRecoveryNowForTests(platformA);
-		expect((await redis.hgetall('__live-inst:held:' + idA))['m:lobby:partial\0alice']).toBe('3');
+		expect((await redis.hgetall('__live-inst:held:{' + idA + '}'))['m:lobby:partial\0alice']).toBe('3');
 		failOwner = false;
 		await _flushRoomRecoveryNowForTests(platformA);
 
@@ -1009,7 +1009,7 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 		expect(await _ownerGet(platformB, 'lobby:partial')).toBe('alice');
 
 		// Crash A and reap from B: B's live Alice session must survive intact.
-		await redis.del('__live-inst:alive:' + idA);
+		await redis.del('__live-inst:alive:{' + idA + '}');
 		await _reconcileRoomInstanceNowForTests(platformB);
 		expect((await redis.hgetall('__live-room-owner:lobby:partial'))['n:alice']).toBe('1');
 		expect((await redis.hgetall('__live-presence:lobby:partial'))['c:alice']).toBe('1');
@@ -1037,7 +1037,7 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 		const origHgetall = redis.hgetall.bind(redis);
 		let resyncReadLedger = false;
 		redis.hgetall = async (k) => {
-			if (String(k) === '__live-inst:held:' + idA) resyncReadLedger = true;
+			if (String(k) === '__live-inst:held:{' + idA + '}') resyncReadLedger = true;
 			return origHgetall(k);
 		};
 
@@ -1081,5 +1081,302 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 		expect((await redis.hgetall('__live-room-owner:lobby:race'))['n:alice']).toBe('1');
 		expect((await redis.hgetall('__live-presence:lobby:race'))['c:alice']).toBe('1');
 		expect(await _ownerGet(platformB, 'lobby:race')).toBe('alice');
+	});
+
+	it('fences post-partition presence, owner, and room-directory releases after a peer reaped the dead lease', async () => {
+		vi.useFakeTimers();
+		_setRoomInstanceTimingForTests({ leaseTtlMs: 45_000, heartbeatMs: 15_000, reconcileMs: 5_000 });
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+		const platformB = makePlatform(redis);
+
+		const ctxA = makeCtx('alice', platformA);
+		const ctxB = makeCtx('alice', platformB);
+		await ds.__onSubscribe(ctxA, 'lobby:part', ['part']);
+		const refA = _presenceRefForTest().get('lobby:part\0alice');
+		_presenceRefForTest().delete('lobby:part\0alice');
+		await ds.__onSubscribe(ctxB, 'lobby:part', ['part']);
+		_presenceRefForTest().set('lobby:part\0alice', refA);
+
+		expect((await redis.hgetall('__live-presence:lobby:part'))['c:alice']).toBe('2');
+		expect((await redis.hgetall('__live-room-owner:lobby:part'))['n:alice']).toBe('2');
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(2);
+
+		// Simulate a 45s network partition isolating A from Redis while B stays healthy.
+		const savedRedisA = platformA.redis;
+		const deadRedis = createMockRedis();
+		deadRedis.down = true;
+		platformA.redis = deadRedis;
+
+		for (let i = 0; i < 4; i++) {
+			await vi.advanceTimersByTimeAsync(15_000);
+			await _heartbeatRoomInstanceNowForTests(platformB);
+		}
+		await _reconcileRoomInstanceNowForTests(platformB);
+
+		// B reaped A's expired lease; Alice's live tab on B remains at count 1 everywhere.
+		expect((await redis.hgetall('__live-presence:lobby:part'))['c:alice']).toBe('1');
+		expect((await redis.hgetall('__live-room-owner:lobby:part'))['n:alice']).toBe('1');
+		expect(await _ownerGet(platformB, 'lobby:part')).toBe('alice');
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(1);
+
+		// Partition heals: reconnect A to Redis and close Alice's socket on A BEFORE A's next heartbeat.
+		platformA.redis = savedRedisA;
+		platformA._published.length = 0;
+		await ds.__onUnsubscribe(ctxA, 'lobby:part', 0);
+		await vi.advanceTimersByTimeAsync(5_000);
+		await Promise.resolve();
+
+		// Every release on A must be fenced: B's healthy live Alice tab stays untouched,
+		// and A emits zero spurious leave/deleted/owner events.
+		expect((await redis.hgetall('__live-presence:lobby:part'))['c:alice']).toBe('1');
+		expect((await redis.hgetall('__live-room-owner:lobby:part'))['n:alice']).toBe('1');
+		expect(await _ownerGet(platformB, 'lobby:part')).toBe('alice');
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(1);
+		expect(platformA._published.filter(e => e.event === 'leave' || e.event === 'deleted' || e.topic.endsWith(':owner'))).toEqual([]);
+	});
+
+	it('fences releases on Node A while a peer is mid-reap (reap lock held while held ledger still populated)', async () => {
+		vi.useFakeTimers();
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+		const platformB = makePlatform(redis);
+
+		const ctxA = makeCtx('alice', platformA);
+		const ctxB = makeCtx('alice', platformB);
+		await ds.__onSubscribe(ctxA, 'lobby:midreap', ['midreap']);
+		const refA = _presenceRefForTest().get('lobby:midreap\0alice');
+		_presenceRefForTest().delete('lobby:midreap\0alice');
+		await ds.__onSubscribe(ctxB, 'lobby:midreap', ['midreap']);
+		_presenceRefForTest().set('lobby:midreap\0alice', refA);
+		const idA = _getRoomInstanceIdForTests(platformA);
+
+		// Simulate Peer B having just claimed reap:{idA} after alive:{idA} expired,
+		// BEFORE Peer B finishes decrementing held:{idA}.
+		await redis.del('__live-inst:alive:{' + idA + '}');
+		await redis.set('__live-inst:reap:{' + idA + '}', '1', 'PX', 300_000);
+
+		await ds.__onUnsubscribe(ctxA, 'lobby:midreap', 0);
+		await vi.advanceTimersByTimeAsync(5_000);
+		await Promise.resolve();
+
+		// Node A must NOT decrement while reap:{idA} is held; counts remain at 2 for Peer B's reap.
+		expect((await redis.hgetall('__live-presence:lobby:midreap'))['c:alice']).toBe('2');
+		expect((await redis.hgetall('__live-room-owner:lobby:midreap'))['n:alice']).toBe('2');
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(2);
+	});
+
+	it('schedules self-reap recovery when a sole instance fences a release after its lease expired', async () => {
+		vi.useFakeTimers();
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+
+		const ctxA = makeCtx('alice', platformA);
+		await ds.__onSubscribe(ctxA, 'lobby:sole', ['sole']);
+		const idA = _getRoomInstanceIdForTests(platformA);
+
+		// Lease expired with no peer present to reap idA.
+		await redis.del('__live-inst:alive:{' + idA + '}');
+		await ds.__onUnsubscribe(ctxA, 'lobby:sole', 0);
+		await vi.advanceTimersByTimeAsync(5_000);
+		await Promise.resolve();
+
+		// Immediate release was fenced, but recovery rotates idA and reaps old ledger once.
+		await _flushRoomRecoveryNowForTests(platformA);
+		expect(_getRoomInstanceIdForTests(platformA)).not.toBe(idA);
+		expect(await redis.hgetall('__live-presence:lobby:sole')).toEqual({});
+		expect(await redis.hgetall('__live-room-owner:lobby:sole')).toEqual({});
+		expect(await _clusterRoomsList(platformA, 'test/multi-room')).toEqual([]);
+	});
+
+	it('does not resurrect an expired lease key during graceful shutdown', async () => {
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+
+		await ds.__onSubscribe(makeCtx('alice', platformA), 'lobby:shut', ['shut']);
+		const idA = _getRoomInstanceIdForTests(platformA);
+		await redis.del('__live-inst:alive:{' + idA + '}');
+
+		await _shutdownRoomInstances(platformA);
+		expect(await redis.get('__live-inst:alive:{' + idA + '}')).toBeNull();
+	});
+
+	it('co-locates instance keys with {instId} hash tags and falls back cleanly on Redis Cluster mget CROSSSLOT', async () => {
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+		const platformB = makePlatform(redis);
+		const platformC = makePlatform(redis);
+
+		await ds.__onSubscribe(makeCtx('alice', platformA), 'lobby:cluster', ['cluster']);
+		await ds.__onSubscribe(makeCtx('bob', platformB), 'lobby:cluster', ['cluster']);
+		await ds.__onSubscribe(makeCtx('carol', platformC), 'lobby:cluster', ['cluster']);
+
+		const idA = _getRoomInstanceIdForTests(platformA);
+		const idB = _getRoomInstanceIdForTests(platformB);
+		expect(await redis.get('__live-inst:alive:{' + idA + '}')).toBe('1');
+		expect(Object.keys(await redis.hgetall('__live-inst:held:{' + idA + '}'))).not.toEqual([]);
+
+		// Expire A and simulate Redis Cluster rejecting multi-key mget with CROSSSLOT.
+		await redis.del('__live-inst:alive:{' + idA + '}');
+		redis.mget = async (...keys) => {
+			if (keys.length > 1) throw new Error("CROSSSLOT Keys in request don't hash to the same slot");
+			return [await redis.get(keys[0])];
+		};
+
+		await _reconcileRoomInstanceNowForTests(platformC);
+		expect((await _clusterPresenceList(platformC, 'lobby:cluster')).map(e => e.key).sort()).toEqual(['bob', 'carol']);
+		expect(await redis.get('__live-inst:alive:{' + idB + '}')).toBe('1');
+	});
+
+	it('does not overwrite an in-flight fenced room release when a concurrent join writes the ledger', async () => {
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+		const platformB = makePlatform(redis);
+
+		const ctx1 = makeCtx('alice', platformA);
+		await ds.__onSubscribe(ctx1, 'lobby:inflight', ['inflight']);
+		const idA = _getRoomInstanceIdForTests(platformA);
+
+		// Pause Tab 1's canonical room-directory decrement AFTER _instFenceRoomRelease decremented held:{idA}.
+		const origHincrby = redis.hincrby.bind(redis);
+		let releaseGate;
+		const paused = new Promise(r => { releaseGate = r; });
+		let entered;
+		const enteredPromise = new Promise(r => { entered = r; });
+		let armed = true;
+		redis.hincrby = async (k, f, d) => {
+			if (armed && String(k) === '__live-rooms:test/multi-room' && f === 'c:lobby:inflight' && d === -1) {
+				armed = false;
+				entered();
+				await paused;
+			}
+			return origHincrby(k, f, d);
+		};
+
+		const unsubPromise = ds.__onUnsubscribe(ctx1, 'lobby:inflight', 0);
+		await enteredPromise;
+
+		// Tab 2 joins while Tab 1's fenced canonical hincrby(-1) is still in flight.
+		const ctx2 = makeCtx('bob', platformA);
+		await ds.__onSubscribe(ctx2, 'lobby:inflight', ['inflight']);
+
+		// Unblock Tab 1 and wait for completion.
+		releaseGate();
+		await unsubPromise;
+
+		// Held ledger must record 1 (Tab 2 only), never 2, so reaping A leaves canonical count at 0.
+		expect((await redis.hgetall('__live-inst:held:{' + idA + '}'))['r:test/multi-room\0lobby:inflight']).toBe('1');
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(1);
+
+		await redis.del('__live-inst:alive:{' + idA + '}');
+		await _reconcileRoomInstanceNowForTests(platformB);
+		expect(await _clusterRoomsList(platformB, 'test/multi-room')).toEqual([]);
+	});
+
+	it('rotates away from a reaped lease on post-partition acquire without leaking ghost counts', async () => {
+		vi.useFakeTimers();
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+		const platformB = makePlatform(redis);
+
+		const ctxA = makeCtx('alice', platformA);
+		await ds.__onSubscribe(ctxA, 'lobby:postacq', ['postacq']);
+		const idA = _getRoomInstanceIdForTests(platformA);
+
+		// Peer B joins so room stays active, then A's lease expires and B reaps A (sets reap:{idA}).
+		await ds.__onSubscribe(makeCtx('carol', platformB), 'lobby:postacq', ['postacq']);
+		await redis.del('__live-inst:alive:{' + idA + '}');
+		await _reconcileRoomInstanceNowForTests(platformB);
+		expect(await redis.get('__live-inst:reap:{' + idA + '}')).toBe('1');
+
+		// Partition heals: Bob joins on A before A's heartbeat or recovery runs.
+		const ctxBob = makeCtx('bob', platformA);
+		await ds.__onSubscribe(ctxBob, 'lobby:postacq', ['postacq']);
+		const idA2 = _getRoomInstanceIdForTests(platformA);
+		expect(idA2).not.toBe(idA);
+		expect(await redis.hgetall('__live-inst:held:{' + idA + '}')).toEqual({});
+
+		// Recovery resync re-registers Alice once and does NOT double-acquire Bob.
+		await _flushRoomRecoveryNowForTests(platformA);
+		expect((await redis.hgetall('__live-presence:lobby:postacq'))['c:bob']).toBe('1');
+		expect((await redis.hgetall('__live-presence:lobby:postacq'))['c:alice']).toBe('1');
+		expect((await redis.hgetall('__live-room-owner:lobby:postacq'))['n:bob']).toBe('1');
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(3);
+
+		// Bob leaves cleanly: Bob's counts drop to 0 with zero ghosts.
+		await ds.__onUnsubscribe(ctxBob, 'lobby:postacq', 1);
+		await vi.advanceTimersByTimeAsync(5_000);
+		await Promise.resolve();
+		expect((await redis.hgetall('__live-presence:lobby:postacq'))['c:bob']).toBeUndefined();
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(2);
+	});
+
+	it('tracks multi-tab ledgerMissingCount accurately when held-ledger writes fail on subscribe', async () => {
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+
+		// First subscribe succeeds so alive key exists.
+		const ctx0 = makeCtx('seed', platformA);
+		await ds.__onSubscribe(ctx0, 'lobby:seed', ['seed']);
+		const idA = _getRoomInstanceIdForTests(platformA);
+
+		// Fail held:{idA} hset for lobby:miss across two tabs while canonical Redis succeeds.
+		const origHset = redis.hset.bind(redis);
+		redis.hset = async (k, f, v) => {
+			if (String(k) === '__live-inst:held:{' + idA + '}' && String(f) === 'r:test/multi-room\0lobby:miss') {
+				throw new Error('ECONNRESET: held blip');
+			}
+			return origHset(k, f, v);
+		};
+
+		const ctx1 = makeCtx('alice', platformA);
+		const ctx2 = makeCtx('bob', platformA);
+		await ds.__onSubscribe(ctx1, 'lobby:miss', ['miss']);
+		await ds.__onSubscribe(ctx2, 'lobby:miss', ['miss']);
+		expect((await _clusterRoomsList(platformA, 'test/multi-room')).find(r => r.topic === 'lobby:miss')?.count).toBe(2);
+
+		// Both tabs leave while alive:{idA} is still alive and unreaped: neither leaks.
+		await ds.__onUnsubscribe(ctx1, 'lobby:miss', 1);
+		await ds.__onUnsubscribe(ctx2, 'lobby:miss', 0);
+		expect((await _clusterRoomsList(platformA, 'test/multi-room')).find(r => r.topic === 'lobby:miss')).toBeUndefined();
+	});
+
+	it('releases in-flight room fence even when canonical room hash already expired (decremented === 0)', async () => {
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+
+		const ctx1 = makeCtx('alice', platformA);
+		await ds.__onSubscribe(ctx1, 'lobby:ttl', ['ttl']);
+		const idA = _getRoomInstanceIdForTests(platformA);
+
+		// Simulate canonical __live-rooms hash expiring (1h TTL) while alive:{idA} stays fresh.
+		await redis.del('__live-rooms:test/multi-room');
+		await ds.__onUnsubscribe(ctx1, 'lobby:ttl', 0);
+
+		// A subsequent join must write '1' into held:{idA} (not 0 due to a leaked in-flight fence)
+		// and its leave must decrement cleanly without being falsely fenced.
+		const ctx2 = makeCtx('bob', platformA);
+		await ds.__onSubscribe(ctx2, 'lobby:ttl', ['ttl']);
+		expect((await redis.hgetall('__live-inst:held:{' + idA + '}'))['r:test/multi-room\0lobby:ttl']).toBe('1');
+		await ds.__onUnsubscribe(ctx2, 'lobby:ttl', 0);
+		expect((await _clusterRoomsList(platformA, 'test/multi-room')).find(r => r.topic === 'lobby:ttl')).toBeUndefined();
 	});
 });

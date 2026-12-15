@@ -437,10 +437,19 @@ export const _roomRegister = function room(config) {
 			const res = await _clusterRoomsRelease(ctx.platform, rosterId, dataTopic);
 			const curTracker = countsMap.get(countKey);
 			const latestCount = curTracker ? (curTracker.sockets.size + curTracker.wsless) : 0;
+			if (res?.fenced) {
+				await _instTrackRoomDir(ctx.platform, rosterId, dataTopic, latestCount, {
+					channel, hasPredicate: Boolean(listPredicate), fenced: true, fencedInstId: res.fencedInstId
+				});
+				return;
+			}
 			await _instTrackRoomDir(ctx.platform, rosterId, dataTopic, latestCount, {
 				channel, args: res ? res.args : undefined, meta: res ? res.meta : undefined,
 				hasPredicate: Boolean(listPredicate), failed: !res,
-				delta: res ? -(res.decremented ?? 1) : -1
+				delta: res ? -(res.fencedClaimed ?? 1) : -1,
+				alreadyFenced: Boolean(res?.fencedInstId),
+				fencedInstId: res?.fencedInstId,
+				fencedClaimed: res?.fencedClaimed
 			});
 			if (!res) return;
 			if (res.isLast) ctx._publishWire(channel, 'deleted', { topic: dataTopic }, UNSEQUENCED);

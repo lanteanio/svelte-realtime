@@ -3,6 +3,7 @@ import { _roomHashStore, _OWNER_KEY_PREFIX } from './room-redis.js';
 import { _stripTenantTopic, _isSharedTopic, _stripSharedTopic } from './tenant.js';
 import {
 	_registerRoomInstanceOps, _instTrackMemberAcquire, _instTrackMemberRelease,
+	_instFenceMemberRelease, _instCompleteFencedMemberRelease, _instRestoreFencedMemberRelease,
 	_reconcileRoomInstances, _resetRoomInstancesForTests, _INST_FLAG_OWNER
 } from './room-instances.js';
 
@@ -555,8 +556,25 @@ export async function _ownerOnLeave(platform, topic, key) {
 		} else {
 			entry.members.set(key, local - 1);
 		}
+		const fence = await _instFenceMemberRelease(platform, topic, key, _INST_FLAG_OWNER);
+		if (fence.status === 'fenced') return null;
+		if (fence.status === 'error') {
+			await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { failed: true });
+			return null;
+		}
 		const raw = await _runOwnerScript(store.redis, _OWNER_LEAVE_SCRIPT, store.key(_OWNER_KEY_PREFIX + topic), [key, String(_OWNER_TTL_SEC)]);
-		await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { failed: raw === null });
+		if (raw === null) {
+			if (fence.status === 'claimed') {
+				await _instRestoreFencedMemberRelease(platform, topic, key, _INST_FLAG_OWNER, /** @type {string} */ (fence.instId));
+			}
+			await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER, { failed: true });
+			return null;
+		}
+		if (fence.status === 'claimed') {
+			await _instCompleteFencedMemberRelease(platform, topic, key, _INST_FLAG_OWNER, /** @type {string} */ (fence.instId));
+		} else {
+			await _instTrackMemberRelease(platform, topic, key, _INST_FLAG_OWNER);
+		}
 		const change = _asChange(raw);
 		return change ? { ...change, _hook: hook } : null;
 	}

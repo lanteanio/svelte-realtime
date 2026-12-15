@@ -40,6 +40,162 @@ const _INST_REAP_PREFIX = '__live-inst:reap:';
 const _CURSOR_CONTROL_PREFIX = '\0cursors:';
 const _ENUM_TOPIC_PREFIX = 'rooms-enum:';
 
+// Co-locate alive, held, and reap keys for one instance on the same Redis Cluster
+// hash slot via `{<instId>}` so multi-key Lua fencing scripts never hit CROSSSLOT.
+/** @param {string} id */
+function _instAliveKey(id) { return _INST_ALIVE_PREFIX + '{' + id + '}'; }
+/** @param {string} id */
+function _instHeldKey(id) { return _INST_HELD_PREFIX + '{' + id + '}'; }
+/** @param {string} id */
+function _instReapKey(id) { return _INST_REAP_PREFIX + '{' + id + '}'; }
+
+// Same-slot Lua 5.1 scripts (pure arithmetic, no bit library dependency).
+// Never combine per-instance keys with canonical room hashes in one script.
+const _FENCE_MEMBER_RELEASE_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
+  return -1
+end
+local raw = redis.call('HGET', KEYS[3], ARGV[1])
+if not raw then
+  return 0
+end
+local p, o, c = 0, 0, 0
+local mp, mo, mc = string.match(raw, '^v2:(%d+):(%d+):(%d+)$')
+if mp then
+  p = tonumber(mp) or 0
+  o = tonumber(mo) or 0
+  c = tonumber(mc) or 0
+else
+  local n = tonumber(raw) or 0
+  p = n % 2
+  o = math.floor(n / 2) % 2
+  c = math.floor(n / 4) % 2
+end
+local flag = tonumber(ARGV[2]) or 0
+if flag == 1 then
+  if p <= 0 then return 0 end
+  p = p - 1
+elseif flag == 2 then
+  if o <= 0 then return 0 end
+  o = o - 1
+elseif flag == 4 then
+  if c <= 0 then return 0 end
+  c = c - 1
+else
+  return 0
+end
+if p <= 0 and o <= 0 and c <= 0 then
+  redis.call('HDEL', KEYS[3], ARGV[1])
+else
+  local enc
+  if p <= 1 and o <= 1 and c <= 1 then
+    enc = tostring(p + o * 2 + c * 4)
+  else
+    enc = 'v2:' .. tostring(p) .. ':' .. tostring(o) .. ':' .. tostring(c)
+  end
+  redis.call('HSET', KEYS[3], ARGV[1], enc)
+  redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
+end
+return 1
+`;
+
+const _RESTORE_MEMBER_LEDGER_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+local raw = redis.call('HGET', KEYS[3], ARGV[1])
+local p, o, c = 0, 0, 0
+if raw then
+  local mp, mo, mc = string.match(raw, '^v2:(%d+):(%d+):(%d+)$')
+  if mp then
+    p = tonumber(mp) or 0
+    o = tonumber(mo) or 0
+    c = tonumber(mc) or 0
+  else
+    local n = tonumber(raw) or 0
+    p = n % 2
+    o = math.floor(n / 2) % 2
+    c = math.floor(n / 4) % 2
+  end
+end
+local flag = tonumber(ARGV[2]) or 0
+if flag == 1 then p = p + 1
+elseif flag == 2 then o = o + 1
+elseif flag == 4 then c = c + 1
+else return 0 end
+local enc
+if p <= 1 and o <= 1 and c <= 1 then
+  enc = tostring(p + o * 2 + c * 4)
+else
+  enc = 'v2:' .. tostring(p) .. ':' .. tostring(o) .. ':' .. tostring(c)
+end
+redis.call('HSET', KEYS[3], ARGV[1], enc)
+redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
+return 1
+`;
+
+const _FENCE_ROOM_RELEASE_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
+  return -1
+end
+local raw = redis.call('HGET', KEYS[3], ARGV[1])
+local cur = tonumber(raw) or 0
+if cur <= 0 then
+  return 0
+end
+local step = tonumber(ARGV[2]) or 1
+if step < 1 then step = 1 end
+local claim = cur < step and cur or step
+local nextVal = cur - claim
+if nextVal <= 0 then
+  redis.call('HDEL', KEYS[3], ARGV[1])
+else
+  redis.call('HSET', KEYS[3], ARGV[1], tostring(nextVal))
+  redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
+end
+return claim
+`;
+
+const _WRITE_HELD_IF_ALIVE_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
+redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
+return 1
+`;
+
+const _RESTORE_ROOM_LEDGER_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+local raw = redis.call('HGET', KEYS[3], ARGV[1])
+local cur = tonumber(raw) or 0
+local add = tonumber(ARGV[2]) or 0
+if add <= 0 then return 0 end
+redis.call('HSET', KEYS[3], ARGV[1], tostring(cur + add))
+redis.call('EXPIRE', KEYS[3], tonumber(ARGV[3]))
+return 1
+`;
+
+const _CHECK_ALIVE_UNREAPED_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 0 then
+  return 1
+end
+return 0
+`;
+
+const _CLAIM_REAP_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  return -1
+end
+local ok = redis.call('SET', KEYS[2], '1', 'PX', tonumber(ARGV[1]), 'NX')
+if ok then
+  return 1
+end
+return 0
+`;
+
 export const _INST_FLAG_PRESENCE = 1;
 export const _INST_FLAG_OWNER = 2;
 export const _INST_FLAG_CURSOR = 4;
@@ -259,7 +415,9 @@ function _safeOwnerEmit(inst, topic, change) {
  *   data: any,
  *   cursorPublisher: boolean,
  *   isSticky: Function | null,
- *   erased: boolean
+ *   erased: boolean,
+ *   ledgerMissingFlags?: number,
+ *   ledgerMissingInstId?: string | null
  * }} HeldMemberEntry
  */
 
@@ -284,7 +442,9 @@ function _safeOwnerEmit(inst, topic, change) {
  *   meta: any,
  *   count: number,
  *   canonicalCount: number,
- *   hasPredicate: boolean
+ *   hasPredicate: boolean,
+ *   ledgerMissingCount?: number,
+ *   ledgerMissingInstId?: string | null
  * }} HeldRoomEntry
  */
 
@@ -307,6 +467,8 @@ function _safeOwnerEmit(inst, topic, change) {
  *   heldRooms: Map<string, HeldRoomEntry>,
  *   pendingRoomReleases: Map<string, { enumId: string, dataTopic: string, channel: string, count: number }>,
  *   inFlightRoomAdjusts: Map<string, number>,
+ *   inFlightMemberFences: Map<string, { instId: string, p: number, o: number, c: number }>,
+ *   inFlightRoomFences: Map<string, { instId: string, count: number }>,
  *   pendingReapIds: Set<string>,
  *   peerAliveUntil: Map<string, number>,
  *   watchedRooms: Map<string, { topic: string, isSticky: Function | null }>,
@@ -316,7 +478,9 @@ function _safeOwnerEmit(inst, topic, change) {
  *   heartbeatTimer: any,
  *   reconcileTimer: any,
  *   recoveryTimer: any,
- *   reaping: Set<string>
+ *   reaping: Set<string>,
+ *   scriptlessQueue: Promise<any>,
+ *   mgetCrossSlot: boolean
  * }} InstanceRecord
  */
 
@@ -357,6 +521,8 @@ function _instanceFor(platform, create = true) {
 			heldRooms: new Map(),
 			pendingRoomReleases: new Map(),
 			inFlightRoomAdjusts: new Map(),
+			inFlightMemberFences: new Map(),
+			inFlightRoomFences: new Map(),
 			pendingReapIds: new Set(),
 			peerAliveUntil: new Map(),
 			watchedRooms: new Map(),
@@ -366,12 +532,15 @@ function _instanceFor(platform, create = true) {
 			heartbeatTimer: null,
 			reconcileTimer: null,
 			recoveryTimer: null,
-			reaping: new Set()
+			reaping: new Set(),
+			scriptlessQueue: Promise.resolve(),
+			mgetCrossSlot: false
 		};
 		_instancesByRoot.set(root, inst);
 	} else if (inst.store.redis !== store.redis) {
 		inst.store = store;
 		inst.leases = _supportsRoomLeases(store.redis);
+		inst.mgetCrossSlot = false;
 	} else {
 		inst.store = store;
 	}
@@ -460,7 +629,7 @@ async function _ensureAlive(inst) {
 	if (!inst.leases || inst.shuttingDown) return false;
 	if (inst.aliveEnsured) return true;
 	const { redis, key } = inst.store;
-	await _setKeyPx(redis, key(_INST_ALIVE_PREFIX + inst.id), '1', _leaseTtlMs);
+	await _setKeyPx(redis, key(_instAliveKey(inst.id)), '1', _leaseTtlMs);
 	inst.aliveEnsured = true;
 	inst.ledgerRefreshAt = wallEpoch();
 	return true;
@@ -491,7 +660,7 @@ function _hasHeldRoomInDir(inst, enumId) {
 /** Refresh TTL on this instance's held ledger and all active room/dir participant indices. */
 async function _refreshLedgerTtls(inst) {
 	const { redis, key } = inst.store;
-	const heldKey = key(_INST_HELD_PREFIX + inst.id);
+	const heldKey = key(_instHeldKey(inst.id));
 	const roomTopics = new Set();
 	for (const entry of inst.heldMembers.values()) roomTopics.add(entry.storageTopic);
 	for (const pend of inst.pendingMemberReleases.values()) roomTopics.add(pend.storageTopic);
@@ -570,17 +739,50 @@ export async function _instTrackMemberAcquire(platform, storageTopic, userId, fl
 	}
 	try {
 		await _ensureAlive(inst);
+		const attemptInstId = inst.id;
 		const { redis, key } = inst.store;
-		const heldKey = key(_INST_HELD_PREFIX + inst.id);
 		const roomKey = key(_INST_ROOM_PREFIX + storageTopic);
-		const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), inst.pendingMemberReleases.get(mapKey));
-		await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
-		await redis.expire(heldKey, _ledgerTtlSec);
-		if (_hasHeldMemberInTopic(inst, storageTopic)) {
-			await redis.hset(roomKey, inst.id, '1');
-			await redis.expire(roomKey, _ledgerTtlSec);
+		const counts = _memberLedgerCountsFor(inst, mapKey);
+		const wroteAlive = await _writeHeldMemberIfAlive(inst, redis, key, attemptInstId, mapKey, counts.p, counts.o, counts.c);
+		if (!wroteAlive) {
+			_markLeaseDead(inst, attemptInstId);
+			const postEntry = inst.heldMembers.get(mapKey);
+			if (postEntry && (postEntry.flags & flag)) {
+				postEntry.canonicalFlags |= flag;
+			}
+			await _ensureAlive(inst);
+			const nextCounts = _memberLedgerCountsFor(inst, mapKey);
+			const freshHeldKey = key(_instHeldKey(inst.id));
+			await _writeMemberLedger(redis, freshHeldKey, 'm:' + mapKey, nextCounts.p, nextCounts.o, nextCounts.c);
+			if (nextCounts.p > 0 || nextCounts.o > 0 || nextCounts.c > 0) {
+				await redis.expire(freshHeldKey, _ledgerTtlSec);
+			}
+			const liveAfterRotate = inst.heldMembers.get(mapKey);
+			if (liveAfterRotate) {
+				liveAfterRotate.ledgerMissingFlags = 0;
+				liveAfterRotate.ledgerMissingInstId = null;
+			}
+			if (_hasHeldMemberInTopic(inst, storageTopic)) {
+				await redis.hset(roomKey, inst.id, '1');
+				await redis.expire(roomKey, _ledgerTtlSec);
+			}
+		} else {
+			const liveEntry = inst.heldMembers.get(mapKey);
+			if (liveEntry) {
+				liveEntry.ledgerMissingFlags = 0;
+				liveEntry.ledgerMissingInstId = null;
+			}
+			if (inst.id === attemptInstId && _hasHeldMemberInTopic(inst, storageTopic)) {
+				await redis.hset(roomKey, attemptInstId, '1');
+				await redis.expire(roomKey, _ledgerTtlSec);
+			}
 		}
 	} catch {
+		const liveEntry = inst.heldMembers.get(mapKey);
+		if (liveEntry) {
+			liveEntry.ledgerMissingFlags = (liveEntry.ledgerMissingFlags || 0) | flag;
+			liveEntry.ledgerMissingInstId = inst.id;
+		}
 		_markNeedsResync(inst);
 		_ensureTimers(inst);
 		_scheduleRecoveryTimer(inst);
@@ -599,6 +801,524 @@ export function _instUpdateMemberData(platform, storageTopic, userId, data) {
 	if (!inst) return;
 	const entry = inst.heldMembers.get(storageTopic + '\0' + userId);
 	if (entry && !entry.erased) entry.data = data;
+}
+
+/**
+ * Serialize scriptless per-instance ledger mutations when `redis.eval` is unavailable
+ * (e.g. minimal Redis mocks in unit tests) so concurrent owner + presence releases
+ * on the same `m:<topic>\0<userId>` field never suffer a lost read-modify-write update.
+ * @template T
+ * @param {InstanceRecord} inst
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+function _withScriptlessLedgerLock(inst, fn) {
+	const next = inst.scriptlessQueue.then(fn, fn);
+	inst.scriptlessQueue = next.catch(() => {});
+	return next;
+}
+
+/** @param {any} redis @param {string} heldKey @param {string} field */
+async function _readHashField(redis, heldKey, field) {
+	if (typeof redis.hget === 'function') return redis.hget(heldKey, field);
+	const all = await redis.hgetall(heldKey);
+	return all && Object.hasOwn(all, field) ? all[field] : null;
+}
+
+/**
+ * Effective Redis ledger counts for one member, subtracting any fenced release
+ * claims currently in flight for `inst.id` so concurrent ledger writers never
+ * restore a count that was already decremented in `held:{inst.id}`.
+ * @param {InstanceRecord} inst
+ * @param {string} mapKey
+ */
+function _memberLedgerCountsFor(inst, mapKey) {
+	const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), inst.pendingMemberReleases.get(mapKey));
+	const inflight = inst.inFlightMemberFences.get(mapKey);
+	if (inflight && inflight.instId === inst.id) {
+		return {
+			p: Math.max(0, counts.p - inflight.p),
+			o: Math.max(0, counts.o - inflight.o),
+			c: Math.max(0, counts.c - inflight.c)
+		};
+	}
+	return counts;
+}
+
+/**
+ * Effective Redis ledger count for one room directory entry, subtracting any
+ * fenced release claims currently in flight for `inst.id`.
+ * @param {InstanceRecord} inst
+ * @param {string} mapKey
+ */
+function _roomLedgerCountFor(inst, mapKey) {
+	const raw = (inst.heldRooms.get(mapKey)?.canonicalCount || 0)
+		+ (inst.pendingRoomReleases.get(mapKey)?.count || 0);
+	const inflight = inst.inFlightRoomFences.get(mapKey);
+	if (inflight && inflight.instId === inst.id) {
+		return Math.max(0, raw - inflight.count);
+	}
+	return raw;
+}
+
+/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} flag */
+function _addInFlightMemberFence(inst, mapKey, instId, flag) {
+	let rec = inst.inFlightMemberFences.get(mapKey);
+	if (!rec || rec.instId !== instId) {
+		rec = { instId, p: 0, o: 0, c: 0 };
+		inst.inFlightMemberFences.set(mapKey, rec);
+	}
+	if (flag === _INST_FLAG_PRESENCE) rec.p++;
+	else if (flag === _INST_FLAG_OWNER) rec.o++;
+	else if (flag === _INST_FLAG_CURSOR) rec.c++;
+}
+
+/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} flag */
+function _releaseInFlightMemberFence(inst, mapKey, instId, flag) {
+	const rec = inst.inFlightMemberFences.get(mapKey);
+	if (!rec || rec.instId !== instId) return;
+	if (flag === _INST_FLAG_PRESENCE && rec.p > 0) rec.p--;
+	else if (flag === _INST_FLAG_OWNER && rec.o > 0) rec.o--;
+	else if (flag === _INST_FLAG_CURSOR && rec.c > 0) rec.c--;
+	if (rec.p <= 0 && rec.o <= 0 && rec.c <= 0) inst.inFlightMemberFences.delete(mapKey);
+}
+
+/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} amount */
+function _addInFlightRoomFence(inst, mapKey, instId, amount) {
+	if (amount <= 0) return;
+	let rec = inst.inFlightRoomFences.get(mapKey);
+	if (!rec || rec.instId !== instId) {
+		rec = { instId, count: 0 };
+		inst.inFlightRoomFences.set(mapKey, rec);
+	}
+	rec.count += amount;
+}
+
+/** @param {InstanceRecord} inst @param {string} mapKey @param {string} instId @param {number} amount */
+function _releaseInFlightRoomFence(inst, mapKey, instId, amount) {
+	const rec = inst.inFlightRoomFences.get(mapKey);
+	if (!rec || rec.instId !== instId) return;
+	rec.count = Math.max(0, rec.count - Math.max(0, amount));
+	if (rec.count <= 0) inst.inFlightRoomFences.delete(mapKey);
+}
+
+/**
+ * Rotate away from an expired or reaped instance lease immediately so no
+ * subsequent acquire writes into a dead `held:{deadId}` ledger.
+ * @param {InstanceRecord} inst
+ * @param {string} deadInstId
+ */
+function _markLeaseDead(inst, deadInstId) {
+	if (inst.id !== deadInstId) return;
+	if (inst.aliveEnsured) inst.pendingReapIds.add(deadInstId);
+	inst.aliveEnsured = false;
+	inst.pendingMemberReleases.clear();
+	inst.pendingRoomReleases.clear();
+	inst.inFlightMemberFences.clear();
+	inst.inFlightRoomFences.clear();
+	inst.id = randomUuid();
+	for (const entry of inst.heldMembers.values()) {
+		entry.canonicalFlags = 0;
+		entry.ledgerMissingFlags = 0;
+		entry.ledgerMissingInstId = null;
+	}
+	for (const entry of inst.heldRooms.values()) {
+		entry.canonicalCount = 0;
+		entry.ledgerMissingCount = 0;
+		entry.ledgerMissingInstId = null;
+	}
+	_markNeedsResync(inst);
+	_ensureTimers(inst);
+	_scheduleRecoveryTimer(inst);
+}
+
+/**
+ * Write a member ledger field only while `alive:{instId}` exists and `reap:{instId}` does not.
+ * Returns `false` if the lease is already dead or being reaped.
+ * @param {InstanceRecord} inst
+ * @param {any} redis
+ * @param {(name: string) => string} key
+ * @param {string} instId
+ * @param {string} mapKey
+ * @param {number} p
+ * @param {number} o
+ * @param {number} c
+ * @returns {Promise<boolean>}
+ */
+async function _writeHeldMemberIfAlive(inst, redis, key, instId, mapKey, p, o, c) {
+	const aliveKey = key(_instAliveKey(instId));
+	const reapKey = key(_instReapKey(instId));
+	const heldKey = key(_instHeldKey(instId));
+	const field = 'm:' + mapKey;
+	if (p <= 0 && o <= 0 && c <= 0) {
+		if (typeof redis.eval === 'function') {
+			return (Number(await redis.eval(_CHECK_ALIVE_UNREAPED_LUA, 2, aliveKey, reapKey)) || 0) === 1;
+		}
+		return (await redis.get(aliveKey)) !== null && (await redis.get(reapKey)) === null;
+	}
+	const enc = _encodeMemberLedger(p, o, c);
+	if (typeof redis.eval === 'function') {
+		return (Number(await redis.eval(_WRITE_HELD_IF_ALIVE_LUA, 3, aliveKey, reapKey, heldKey, field, enc, String(_ledgerTtlSec))) || 0) === 1;
+	}
+	return _withScriptlessLedgerLock(inst, async () => {
+		if ((await redis.get(aliveKey)) === null) return false;
+		if ((await redis.get(reapKey)) !== null) return false;
+		await redis.hset(heldKey, field, enc);
+		await redis.expire(heldKey, _ledgerTtlSec);
+		return true;
+	});
+}
+
+/**
+ * Write a room-directory ledger field only while `alive:{instId}` exists and `reap:{instId}` does not.
+ * Returns `false` if the lease is already dead or being reaped.
+ * @param {InstanceRecord} inst
+ * @param {any} redis
+ * @param {(name: string) => string} key
+ * @param {string} instId
+ * @param {string} mapKey
+ * @param {number} count
+ * @returns {Promise<boolean>}
+ */
+async function _writeHeldRoomIfAlive(inst, redis, key, instId, mapKey, count) {
+	const aliveKey = key(_instAliveKey(instId));
+	const reapKey = key(_instReapKey(instId));
+	const heldKey = key(_instHeldKey(instId));
+	const field = 'r:' + mapKey;
+	if (typeof redis.eval === 'function') {
+		return (Number(await redis.eval(_WRITE_HELD_IF_ALIVE_LUA, 3, aliveKey, reapKey, heldKey, field, String(count), String(_ledgerTtlSec))) || 0) === 1;
+	}
+	return _withScriptlessLedgerLock(inst, async () => {
+		if ((await redis.get(aliveKey)) === null) return false;
+		if ((await redis.get(reapKey)) !== null) return false;
+		await redis.hset(heldKey, field, String(count));
+		await redis.expire(heldKey, _ledgerTtlSec);
+		return true;
+	});
+}
+
+/**
+ * Atomically check that this instance's lease is alive and unreaped and claim
+ * one release decrement from `held:{inst.id}` BEFORE touching a canonical
+ * presence/owner/cursor hash. Prevents post-reap double-decrement after a
+ * network partition exceeds the instance lease TTL.
+ *
+ * @param {any} platform
+ * @param {string} storageTopic
+ * @param {string} userId
+ * @param {number} flag
+ * @returns {Promise<{ status: 'skip' | 'claimed' | 'fenced' | 'error', instId?: string, error?: unknown }>}
+ */
+export async function _instFenceMemberRelease(platform, storageTopic, userId, flag) {
+	const inst = _instanceFor(platform, false);
+	if (!inst || !inst.leases || inst.shuttingDown) return { status: 'skip' };
+	const mapKey = storageTopic + '\0' + userId;
+	if (!inst.aliveEnsured && !inst.heldMembers.has(mapKey) && !inst.pendingMemberReleases.has(mapKey)) {
+		return { status: 'skip' };
+	}
+	const instId = inst.id;
+	const { redis, key } = inst.store;
+	const aliveKey = key(_instAliveKey(instId));
+	const reapKey = key(_instReapKey(instId));
+	const heldKey = key(_instHeldKey(instId));
+	const field = 'm:' + mapKey;
+	let claimed = 0;
+	let reservedMissing = false;
+	try {
+		if (typeof redis.eval === 'function') {
+			claimed = Number(await redis.eval(_FENCE_MEMBER_RELEASE_LUA, 3, aliveKey, reapKey, heldKey, field, String(flag), String(_ledgerTtlSec))) || 0;
+		} else {
+			claimed = await _withScriptlessLedgerLock(inst, async () => {
+				if ((await redis.get(aliveKey)) === null) return -1;
+				if ((await redis.get(reapKey)) !== null) return -1;
+				const raw = await _readHashField(redis, heldKey, field);
+				if (!raw) return 0;
+				const counts = _decodeMemberLedger(String(raw));
+				if (flag === _INST_FLAG_PRESENCE) {
+					if (counts.p <= 0) return 0;
+					counts.p--;
+				} else if (flag === _INST_FLAG_OWNER) {
+					if (counts.o <= 0) return 0;
+					counts.o--;
+				} else if (flag === _INST_FLAG_CURSOR) {
+					if (counts.c <= 0) return 0;
+					counts.c--;
+				} else {
+					return 0;
+				}
+				await _writeMemberLedger(redis, heldKey, field, counts.p, counts.o, counts.c);
+				if (counts.p > 0 || counts.o > 0 || counts.c > 0) {
+					await redis.expire(heldKey, _ledgerTtlSec);
+				}
+				return 1;
+			});
+		}
+		if (claimed === 0) {
+			// If an earlier acquire wrote canonical Redis but its ledger write blipped
+			// under this exact still-alive, unreaped lease, synchronously reserve the
+			// missing flag before verifying the lease so concurrent releases cannot double-bypass.
+			const entry = inst.heldMembers.get(mapKey);
+			if (entry && ((entry.ledgerMissingFlags || 0) & flag) && entry.ledgerMissingInstId === instId) {
+				entry.ledgerMissingFlags = (entry.ledgerMissingFlags || 0) & ~flag;
+				if (!entry.ledgerMissingFlags) entry.ledgerMissingInstId = null;
+				reservedMissing = true;
+				let aliveUnreaped = 0;
+				if (typeof redis.eval === 'function') {
+					aliveUnreaped = Number(await redis.eval(_CHECK_ALIVE_UNREAPED_LUA, 2, aliveKey, reapKey)) || 0;
+				} else {
+					aliveUnreaped = ((await redis.get(aliveKey)) !== null && (await redis.get(reapKey)) === null) ? 1 : 0;
+				}
+				if (aliveUnreaped === 1) {
+					_addInFlightMemberFence(inst, mapKey, instId, flag);
+					return { status: 'claimed', instId };
+				}
+				claimed = -1;
+			}
+		}
+	} catch (error) {
+		if (reservedMissing) {
+			const entry = inst.heldMembers.get(mapKey);
+			if (entry && inst.id === instId) {
+				entry.ledgerMissingFlags = (entry.ledgerMissingFlags || 0) | flag;
+				entry.ledgerMissingInstId = instId;
+			}
+		}
+		return { status: 'error', error };
+	}
+	if (claimed > 0) {
+		_addInFlightMemberFence(inst, mapKey, instId, flag);
+		return { status: 'claimed', instId };
+	}
+
+	// Fenced: lease expired, peer is reaping/already reaped this instance, or
+	// field absent from ledger. Drop this departed flag locally and, if the lease
+	// itself is dead/reaped (claimed < 0), rotate `inst.id` immediately so future
+	// acquires never write into the dead `held:{instId}` ledger.
+	if (inst.id === instId) {
+		const entry = inst.heldMembers.get(mapKey);
+		if (entry) {
+			entry.flags &= ~flag;
+			entry.canonicalFlags &= ~flag;
+			if (entry.ledgerMissingFlags) entry.ledgerMissingFlags &= ~flag;
+			if (entry.flags === 0) inst.heldMembers.delete(mapKey);
+		}
+	}
+	if (claimed < 0) {
+		_markLeaseDead(inst, instId);
+	} else {
+		_markNeedsResync(inst);
+		_ensureTimers(inst);
+		_scheduleRecoveryTimer(inst);
+	}
+	return { status: 'fenced' };
+}
+
+/**
+ * Complete local bookkeeping after a fenced member release committed in canonical Redis.
+ * The Redis `held` ledger was already decremented atomically by `_instFenceMemberRelease`.
+ * @param {any} platform
+ * @param {string} storageTopic
+ * @param {string} userId
+ * @param {number} flag
+ * @param {string} instId
+ */
+export async function _instCompleteFencedMemberRelease(platform, storageTopic, userId, flag, instId) {
+	const inst = _instanceFor(platform, false);
+	if (!inst || inst.shuttingDown) return;
+	const mapKey = storageTopic + '\0' + userId;
+	_releaseInFlightMemberFence(inst, mapKey, instId, flag);
+	if (inst.id === instId) {
+		const entry = inst.heldMembers.get(mapKey);
+		if (entry) {
+			entry.flags &= ~flag;
+			entry.canonicalFlags &= ~flag;
+			if (entry.ledgerMissingFlags) entry.ledgerMissingFlags &= ~flag;
+			if (entry.flags === 0) inst.heldMembers.delete(mapKey);
+		}
+	}
+	if (!inst.leases) return;
+	try {
+		if (inst.id === instId && !_hasHeldMemberInTopic(inst, storageTopic)) {
+			const { redis, key } = inst.store;
+			await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), instId);
+		}
+	} catch {
+		_markNeedsResync(inst);
+		_ensureTimers(inst);
+		_scheduleRecoveryTimer(inst);
+	} finally {
+		_maybeIdleStop(inst);
+	}
+}
+
+/**
+ * Best-effort restore of a member ledger flag when canonical Redis release threw
+ * after `_instFenceMemberRelease` decremented `held:{instId}`. Gated on
+ * `EXISTS alive == 1 AND EXISTS reap == 0` so a dead/reaped ledger is never resurrected.
+ * @param {any} platform
+ * @param {string} storageTopic
+ * @param {string} userId
+ * @param {number} flag
+ * @param {string} instId
+ */
+export async function _instRestoreFencedMemberRelease(platform, storageTopic, userId, flag, instId) {
+	const inst = _instanceFor(platform, false);
+	if (!inst || !inst.leases || inst.shuttingDown) return;
+	const mapKey = storageTopic + '\0' + userId;
+	_releaseInFlightMemberFence(inst, mapKey, instId, flag);
+	if (inst.id !== instId) return;
+	const { redis, key } = inst.store;
+	const aliveKey = key(_instAliveKey(instId));
+	const reapKey = key(_instReapKey(instId));
+	const heldKey = key(_instHeldKey(instId));
+	const field = 'm:' + mapKey;
+	try {
+		if (typeof redis.eval === 'function') {
+			await redis.eval(_RESTORE_MEMBER_LEDGER_LUA, 3, aliveKey, reapKey, heldKey, field, String(flag), String(_ledgerTtlSec));
+		} else {
+			await _withScriptlessLedgerLock(inst, async () => {
+				if ((await redis.get(aliveKey)) === null) return;
+				if ((await redis.get(reapKey)) !== null) return;
+				const raw = await _readHashField(redis, heldKey, field);
+				const counts = _decodeMemberLedger(raw ? String(raw) : undefined);
+				if (flag === _INST_FLAG_PRESENCE) counts.p++;
+				else if (flag === _INST_FLAG_OWNER) counts.o++;
+				else if (flag === _INST_FLAG_CURSOR) counts.c++;
+				else return;
+				await _writeMemberLedger(redis, heldKey, field, counts.p, counts.o, counts.c);
+				await redis.expire(heldKey, _ledgerTtlSec);
+			});
+		}
+	} catch { /* best-effort; recovery resync reconciles */ }
+}
+
+/**
+ * Atomically fence a room-directory release against `alive:{id}`, `reap:{id}`,
+ * and `held:{id}` before decrementing the canonical `__live-rooms:<enumId>` hash.
+ * @param {any} platform
+ * @param {string} enumId
+ * @param {string} dataTopic
+ * @param {number} amount
+ * @returns {Promise<{ status: 'skip' | 'claimed' | 'fenced' | 'error', claimed?: number, instId?: string, error?: unknown }>}
+ */
+export async function _instFenceRoomRelease(platform, enumId, dataTopic, amount) {
+	const inst = _instanceFor(platform, false);
+	if (!inst || !inst.leases || inst.shuttingDown) return { status: 'skip' };
+	const mapKey = enumId + '\0' + dataTopic;
+	if (!inst.aliveEnsured && !inst.heldRooms.has(mapKey) && !inst.pendingRoomReleases.has(mapKey)) {
+		return { status: 'skip' };
+	}
+	const step = Math.max(1, Math.trunc(amount));
+	const instId = inst.id;
+	const { redis, key } = inst.store;
+	const aliveKey = key(_instAliveKey(instId));
+	const reapKey = key(_instReapKey(instId));
+	const heldKey = key(_instHeldKey(instId));
+	const field = 'r:' + mapKey;
+	let claimed = 0;
+	let reservedMissing = 0;
+	try {
+		if (typeof redis.eval === 'function') {
+			claimed = Number(await redis.eval(_FENCE_ROOM_RELEASE_LUA, 3, aliveKey, reapKey, heldKey, field, String(step), String(_ledgerTtlSec))) || 0;
+		} else {
+			claimed = await _withScriptlessLedgerLock(inst, async () => {
+				if ((await redis.get(aliveKey)) === null) return -1;
+				if ((await redis.get(reapKey)) !== null) return -1;
+				const raw = await _readHashField(redis, heldKey, field);
+				const cur = parseInt(raw ? String(raw) : '0', 10) || 0;
+				if (cur <= 0) return 0;
+				const take = Math.min(cur, step);
+				const nextVal = cur - take;
+				if (nextVal <= 0) await redis.hdel(heldKey, field);
+				else {
+					await redis.hset(heldKey, field, String(nextVal));
+					await redis.expire(heldKey, _ledgerTtlSec);
+				}
+				return take;
+			});
+		}
+		if (claimed === 0) {
+			const entry = inst.heldRooms.get(mapKey);
+			const missing = entry && entry.ledgerMissingInstId === instId ? (entry.ledgerMissingCount || 0) : 0;
+			if (entry && missing > 0) {
+				reservedMissing = Math.min(step, missing);
+				entry.ledgerMissingCount = missing - reservedMissing;
+				if (entry.ledgerMissingCount <= 0) {
+					entry.ledgerMissingCount = 0;
+					entry.ledgerMissingInstId = null;
+				}
+				let aliveUnreaped = 0;
+				if (typeof redis.eval === 'function') {
+					aliveUnreaped = Number(await redis.eval(_CHECK_ALIVE_UNREAPED_LUA, 2, aliveKey, reapKey)) || 0;
+				} else {
+					aliveUnreaped = ((await redis.get(aliveKey)) !== null && (await redis.get(reapKey)) === null) ? 1 : 0;
+				}
+				if (aliveUnreaped === 1) {
+					_addInFlightRoomFence(inst, mapKey, instId, reservedMissing);
+					return { status: 'claimed', claimed: reservedMissing, instId };
+				}
+				claimed = -1;
+			}
+		}
+	} catch (error) {
+		if (reservedMissing > 0) {
+			const entry = inst.heldRooms.get(mapKey);
+			if (entry && inst.id === instId) {
+				entry.ledgerMissingCount = (entry.ledgerMissingCount || 0) + reservedMissing;
+				entry.ledgerMissingInstId = instId;
+			}
+		}
+		return { status: 'error', error };
+	}
+	if (claimed > 0) {
+		_addInFlightRoomFence(inst, mapKey, instId, claimed);
+		return { status: 'claimed', claimed, instId };
+	}
+	if (claimed < 0) {
+		_markLeaseDead(inst, instId);
+	} else {
+		_markNeedsResync(inst);
+		_ensureTimers(inst);
+		_scheduleRecoveryTimer(inst);
+	}
+	return { status: 'fenced', instId };
+}
+
+/**
+ * Best-effort restore of a room-directory ledger count when canonical release failed
+ * after `_instFenceRoomRelease` decremented `held:{instId}`.
+ * @param {any} platform
+ * @param {string} enumId
+ * @param {string} dataTopic
+ * @param {number} amount
+ * @param {string} instId
+ */
+export async function _instRestoreFencedRoomRelease(platform, enumId, dataTopic, amount, instId) {
+	const inst = _instanceFor(platform, false);
+	if (!inst || !inst.leases || inst.shuttingDown) return;
+	const add = Math.max(0, Math.trunc(amount));
+	const mapKey = enumId + '\0' + dataTopic;
+	_releaseInFlightRoomFence(inst, mapKey, instId, add);
+	if (inst.id !== instId || add <= 0) return;
+	const { redis, key } = inst.store;
+	const aliveKey = key(_instAliveKey(instId));
+	const reapKey = key(_instReapKey(instId));
+	const heldKey = key(_instHeldKey(instId));
+	const field = 'r:' + mapKey;
+	try {
+		if (typeof redis.eval === 'function') {
+			await redis.eval(_RESTORE_ROOM_LEDGER_LUA, 3, aliveKey, reapKey, heldKey, field, String(add), String(_ledgerTtlSec));
+		} else {
+			await _withScriptlessLedgerLock(inst, async () => {
+				if ((await redis.get(aliveKey)) === null) return;
+				if ((await redis.get(reapKey)) !== null) return;
+				const raw = await _readHashField(redis, heldKey, field);
+				const cur = parseInt(raw ? String(raw) : '0', 10) || 0;
+				await redis.hset(heldKey, field, String(cur + add));
+				await redis.expire(heldKey, _ledgerTtlSec);
+			});
+		}
+	} catch { /* best-effort; recovery resync reconciles */ }
 }
 
 /**
@@ -654,10 +1374,10 @@ export async function _instTrackMemberRelease(platform, storageTopic, userId, fl
 	}
 	if (!inst.leases) return;
 	if (!entry && !meta.strict) return;
-	const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), inst.pendingMemberReleases.get(mapKey));
+	const counts = _memberLedgerCountsFor(inst, mapKey);
 	try {
 		const { redis, key } = inst.store;
-		const heldKey = key(_INST_HELD_PREFIX + inst.id);
+		const heldKey = key(_instHeldKey(inst.id));
 		await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
 		if (counts.p === 0 && counts.o === 0 && counts.c === 0) {
 			if (!_hasHeldMemberInTopic(inst, storageTopic)) {
@@ -684,16 +1404,57 @@ export async function _instTrackMemberRelease(platform, storageTopic, userId, fl
  * @param {string} enumId
  * @param {string} dataTopic
  * @param {number} localCount
- * @param {{ channel: string, args?: any[], meta?: any, hasPredicate?: boolean, failed?: boolean, delta?: number }} meta
+ * @param {{ channel: string, args?: any[], meta?: any, hasPredicate?: boolean, failed?: boolean, delta?: number, fenced?: boolean, alreadyFenced?: boolean, fencedInstId?: string, fencedClaimed?: number }} meta
  */
 export async function _instTrackRoomDir(platform, enumId, dataTopic, localCount, meta) {
 	const inst = _instanceFor(platform);
 	if (!inst || inst.shuttingDown) return;
 	const mapKey = enumId + '\0' + dataTopic;
 	const prev = inst.heldRooms.get(mapKey);
+	if (meta.fenced) {
+		const rotated = Boolean(meta.fencedInstId && inst.id !== meta.fencedInstId);
+		if (localCount > 0) {
+			const nextArgs = meta.args !== undefined ? meta.args : (prev ? prev.args : []);
+			const nextMeta = meta.meta !== undefined ? meta.meta : (prev ? prev.meta : undefined);
+			inst.heldRooms.set(mapKey, {
+				enumId, dataTopic,
+				channel: meta.channel,
+				args: nextArgs,
+				meta: nextMeta,
+				count: localCount,
+				canonicalCount: rotated && prev ? prev.canonicalCount : 0,
+				hasPredicate: Boolean(meta.hasPredicate),
+				ledgerMissingCount: rotated ? prev?.ledgerMissingCount : 0,
+				ledgerMissingInstId: rotated ? prev?.ledgerMissingInstId : null
+			});
+			inst.watchedDirs.set(enumId, { enumId, channel: meta.channel, hasPredicate: Boolean(meta.hasPredicate) });
+		} else {
+			inst.heldRooms.delete(mapKey);
+			if (rotated && prev && prev.canonicalCount > 0) {
+				const prevPend = inst.pendingRoomReleases.get(mapKey);
+				inst.pendingRoomReleases.set(mapKey, {
+					enumId, dataTopic, channel: meta.channel,
+					count: (prevPend ? prevPend.count : 0) + prev.canonicalCount
+				});
+			}
+		}
+		if (inst.leases) {
+			_markNeedsResync(inst);
+			_ensureTimers(inst);
+			_scheduleRecoveryTimer(inst);
+		}
+		return;
+	}
+	if (meta.alreadyFenced && meta.fencedInstId) {
+		const releaseAmount = typeof meta.fencedClaimed === 'number'
+			? meta.fencedClaimed
+			: (typeof meta.delta === 'number' ? Math.abs(meta.delta) : 1);
+		_releaseInFlightRoomFence(inst, mapKey, meta.fencedInstId, releaseAmount);
+	}
+	const staleFencedCompletion = Boolean(meta.alreadyFenced && meta.fencedInstId && inst.id !== meta.fencedInstId);
 	const prevCanonical = prev ? prev.canonicalCount : 0;
 	let nextCanonical = prevCanonical;
-	if (!meta.failed) {
+	if (!meta.failed && !staleFencedCompletion) {
 		if (typeof meta.delta === 'number') {
 			const raw = prevCanonical + meta.delta;
 			nextCanonical = Math.max(0, raw);
@@ -714,7 +1475,9 @@ export async function _instTrackRoomDir(platform, enumId, dataTopic, localCount,
 			meta: nextMeta,
 			count: localCount,
 			canonicalCount: nextCanonical,
-			hasPredicate: Boolean(meta.hasPredicate)
+			hasPredicate: Boolean(meta.hasPredicate),
+			ledgerMissingCount: prev?.ledgerMissingCount,
+			ledgerMissingInstId: prev?.ledgerMissingInstId
 		});
 		inst.watchedDirs.set(enumId, { enumId, channel: meta.channel, hasPredicate: Boolean(meta.hasPredicate) });
 	} else {
@@ -736,33 +1499,92 @@ export async function _instTrackRoomDir(platform, enumId, dataTopic, localCount,
 		_scheduleRecoveryTimer(inst);
 		if (meta.failed) return;
 	}
+	if (meta.alreadyFenced) {
+		try {
+			if (inst.id === meta.fencedInstId && !_hasHeldRoomInDir(inst, enumId)) {
+				const { redis, key } = inst.store;
+				await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + enumId), inst.id);
+			}
+		} catch {
+			_markNeedsResync(inst);
+			_ensureTimers(inst);
+			_scheduleRecoveryTimer(inst);
+		} finally {
+			if (localCount <= 0) _maybeIdleStop(inst);
+		}
+		return;
+	}
+	const acquiredDelta = (!meta.failed && typeof meta.delta === 'number' && meta.delta > 0)
+		? meta.delta
+		: (!meta.failed && meta.delta === undefined && localCount > 0 ? localCount : 0);
 	try {
 		const { redis, key } = inst.store;
 		const dirKey = key(_INST_ROOMS_DIR_PREFIX + enumId);
-		const initialLedger = (inst.heldRooms.get(mapKey)?.canonicalCount || 0)
-			+ (inst.pendingRoomReleases.get(mapKey)?.count || 0);
+		const initialLedger = _roomLedgerCountFor(inst, mapKey);
 		if (initialLedger > 0) await _ensureAlive(inst);
-		const heldKey = key(_INST_HELD_PREFIX + inst.id);
-		const ledgerCount = (inst.heldRooms.get(mapKey)?.canonicalCount || 0)
-			+ (inst.pendingRoomReleases.get(mapKey)?.count || 0);
+		const attemptInstId = inst.id;
+		const ledgerCount = _roomLedgerCountFor(inst, mapKey);
 		if (ledgerCount > 0) {
 			if (!inst.aliveEnsured) await _ensureAlive(inst);
-			const activeHeldKey = key(_INST_HELD_PREFIX + inst.id);
-			await redis.hset(activeHeldKey, 'r:' + mapKey, String(ledgerCount));
-			await redis.expire(activeHeldKey, _ledgerTtlSec);
-			if (_hasHeldRoomInDir(inst, enumId)) {
-				await redis.hset(dirKey, inst.id, '1');
-				await redis.expire(dirKey, _ledgerTtlSec);
+			const activeInstId = inst.id;
+			const wroteAlive = await _writeHeldRoomIfAlive(inst, redis, key, activeInstId, mapKey, ledgerCount);
+			if (!wroteAlive) {
+				_markLeaseDead(inst, activeInstId);
+				if (acquiredDelta > 0) {
+					const postRoom = inst.heldRooms.get(mapKey);
+					if (postRoom) {
+						postRoom.canonicalCount += acquiredDelta;
+					} else {
+						const prevPend = inst.pendingRoomReleases.get(mapKey);
+						inst.pendingRoomReleases.set(mapKey, {
+							enumId, dataTopic, channel: meta.channel,
+							count: (prevPend ? prevPend.count : 0) + acquiredDelta
+						});
+					}
+				}
+				const freshCount = _roomLedgerCountFor(inst, mapKey);
+				if (freshCount > 0) {
+					await _ensureAlive(inst);
+					const freshHeldKey = key(_instHeldKey(inst.id));
+					await redis.hset(freshHeldKey, 'r:' + mapKey, String(freshCount));
+					await redis.expire(freshHeldKey, _ledgerTtlSec);
+					const curRoom = inst.heldRooms.get(mapKey);
+					if (curRoom) {
+						curRoom.ledgerMissingCount = 0;
+						curRoom.ledgerMissingInstId = null;
+					}
+					if (_hasHeldRoomInDir(inst, enumId)) {
+						await redis.hset(dirKey, inst.id, '1');
+						await redis.expire(dirKey, _ledgerTtlSec);
+					}
+				}
 			} else {
-				await redis.hdel(dirKey, inst.id);
+				const curRoom = inst.heldRooms.get(mapKey);
+				if (curRoom) {
+					curRoom.ledgerMissingCount = 0;
+					curRoom.ledgerMissingInstId = null;
+				}
+				if (inst.id === activeInstId) {
+					if (_hasHeldRoomInDir(inst, enumId)) {
+						await redis.hset(dirKey, activeInstId, '1');
+						await redis.expire(dirKey, _ledgerTtlSec);
+					} else {
+						await redis.hdel(dirKey, activeInstId);
+					}
+				}
 			}
 		} else {
-			await redis.hdel(heldKey, 'r:' + mapKey);
-			if (!_hasHeldRoomInDir(inst, enumId)) {
-				await redis.hdel(dirKey, inst.id);
+			await redis.hdel(key(_instHeldKey(attemptInstId)), 'r:' + mapKey);
+			if (inst.id === attemptInstId && !_hasHeldRoomInDir(inst, enumId)) {
+				await redis.hdel(dirKey, attemptInstId);
 			}
 		}
 	} catch {
+		const curRoom = inst.heldRooms.get(mapKey);
+		if (curRoom && acquiredDelta > 0) {
+			curRoom.ledgerMissingCount = (curRoom.ledgerMissingInstId === inst.id ? (curRoom.ledgerMissingCount || 0) : 0) + acquiredDelta;
+			curRoom.ledgerMissingInstId = inst.id;
+		}
 		_markNeedsResync(inst);
 		_ensureTimers(inst);
 		_scheduleRecoveryTimer(inst);
@@ -822,10 +1644,23 @@ async function _findDeadPeers(inst, peerIds) {
 	}
 	if (toQuery.length === 0) return [];
 	const { redis, key } = inst.store;
-	const keys = toQuery.map(id => key(_INST_ALIVE_PREFIX + id));
-	const states = typeof redis.mget === 'function'
-		? await redis.mget(...keys)
-		: await Promise.all(keys.map(k => redis.get(k)));
+	const keys = toQuery.map(id => key(_instAliveKey(id)));
+	let states;
+	if (typeof redis.mget === 'function' && (!inst.mgetCrossSlot || keys.length === 1)) {
+		try {
+			states = await redis.mget(...keys);
+		} catch (err) {
+			const msg = String(/** @type {any} */ (err)?.message || '');
+			if (keys.length > 1 && (msg.includes('CROSSSLOT') || msg.toLowerCase().includes('same slot'))) {
+				inst.mgetCrossSlot = true;
+				states = await Promise.all(keys.map(k => redis.get(k)));
+			} else {
+				throw err;
+			}
+		}
+	} else {
+		states = await Promise.all(keys.map(k => redis.get(k)));
+	}
 	const cacheUntil = wallEpoch() + maxCacheMs;
 	/** @type {string[]} */
 	const dead = [];
@@ -866,18 +1701,29 @@ async function _reapDeadInstance(inst, deadId, origin = {}) {
 	}
 	inst.reaping.add(deadId);
 	const { redis, key } = inst.store;
-	const reapKey = key(_INST_REAP_PREFIX + deadId);
+	const aliveKey = key(_instAliveKey(deadId));
+	const reapKey = key(_instReapKey(deadId));
 	let won = false;
 	try {
-		const alive = await redis.get(key(_INST_ALIVE_PREFIX + deadId));
-		if (alive !== null) {
-			inst.peerAliveUntil.set(deadId, wallEpoch() + _aliveCacheMs());
-			return { reaped: false, roomKeys: reapedRoomKeys };
+		if (typeof redis.eval === 'function') {
+			const claim = Number(await redis.eval(_CLAIM_REAP_LUA, 2, aliveKey, reapKey, String(_REAP_LOCK_TTL_MS))) || 0;
+			if (claim === -1) {
+				inst.peerAliveUntil.set(deadId, wallEpoch() + _aliveCacheMs());
+				return { reaped: false, roomKeys: reapedRoomKeys };
+			}
+			inst.peerAliveUntil.delete(deadId);
+			won = claim === 1;
+		} else {
+			const alive = await redis.get(aliveKey);
+			if (alive !== null) {
+				inst.peerAliveUntil.set(deadId, wallEpoch() + _aliveCacheMs());
+				return { reaped: false, roomKeys: reapedRoomKeys };
+			}
+			inst.peerAliveUntil.delete(deadId);
+			won = (await _setKeyPx(redis, reapKey, '1', _REAP_LOCK_TTL_MS, true)) === 'OK';
 		}
-		inst.peerAliveUntil.delete(deadId);
-		won = (await _setKeyPx(redis, reapKey, '1', _REAP_LOCK_TTL_MS, true)) === 'OK';
 		if (!won) return { reaped: false, roomKeys: reapedRoomKeys };
-		const heldKey = key(_INST_HELD_PREFIX + deadId);
+		const heldKey = key(_instHeldKey(deadId));
 		const held = await redis.hgetall(heldKey);
 		const heldFields = Object.keys(held);
 		/** @type {Set<string>} */
@@ -1021,6 +1867,7 @@ function _syncStore(inst) {
 	if (inst.store.redis !== latest.redis) {
 		inst.store = latest;
 		inst.leases = _supportsRoomLeases(latest.redis);
+		inst.mgetCrossSlot = false;
 	} else {
 		inst.store = latest;
 	}
@@ -1087,6 +1934,7 @@ function _queuePendingMemberRelease(inst, mapKey, entry, delta) {
 async function _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, recorded) {
 	let wrote = false;
 	let dirty = false;
+	const resyncInstId = inst.id;
 	const isLive = (cur, ref) => Boolean(cur && !cur.erased && !(ref && (ref.gone || ref.erasure)));
 
 	let cur = inst.heldMembers.get(mapKey);
@@ -1100,8 +1948,11 @@ async function _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, re
 		ref = _presenceRef.get(mapKey);
 		if (isLive(cur, ref) && (cur.flags & _INST_FLAG_OWNER) && !(cur.canonicalFlags & _INST_FLAG_OWNER)) {
 			cur.canonicalFlags |= _INST_FLAG_OWNER;
-			const counts = _memberLedgerCounts(cur, inst.pendingMemberReleases.get(mapKey));
+			if (inst.id !== resyncInstId) return { wrote, dirty: true };
+			const counts = _memberLedgerCountsFor(inst, mapKey);
 			await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
+			cur.ledgerMissingFlags = 0;
+			cur.ledgerMissingInstId = null;
 			wrote = true;
 			if (isLive(inst.heldMembers.get(mapKey), _presenceRef.get(mapKey))) {
 				_safeOwnerEmit(inst, entry.topic, change);
@@ -1109,12 +1960,14 @@ async function _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, re
 		} else {
 			_queuePendingMemberRelease(inst, mapKey, entry, { o: 1 });
 			dirty = true;
-			const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), inst.pendingMemberReleases.get(mapKey));
+			if (inst.id !== resyncInstId) return { wrote, dirty: true };
+			const counts = _memberLedgerCountsFor(inst, mapKey);
 			await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
 			wrote = true;
 		}
 	}
 
+	if (inst.id !== resyncInstId) return { wrote, dirty: true };
 	cur = inst.heldMembers.get(mapKey);
 	ref = _presenceRef.get(mapKey);
 	if (isLive(cur, ref)) {
@@ -1126,8 +1979,11 @@ async function _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, re
 			ref = _presenceRef.get(mapKey);
 			if (isLive(cur, ref) && (cur.flags & missingPres) && !(cur.canonicalFlags & missingPres)) {
 				cur.canonicalFlags |= (cur.flags & missingPres);
-				const counts = _memberLedgerCounts(cur, inst.pendingMemberReleases.get(mapKey));
+				if (inst.id !== resyncInstId) return { wrote, dirty: true };
+				const counts = _memberLedgerCountsFor(inst, mapKey);
 				await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
+				cur.ledgerMissingFlags = 0;
+				cur.ledgerMissingInstId = null;
 				wrote = true;
 				const liveNow = inst.heldMembers.get(mapKey);
 				if (isLive(liveNow, _presenceRef.get(mapKey)) && res?.isFirst && data != null && !liveNow.cursorPublisher && _ops.presenceRosterEntry) {
@@ -1137,29 +1993,42 @@ async function _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, re
 				const comp = (missingPres & _INST_FLAG_PRESENCE) ? { p: 1 } : { c: 1 };
 				_queuePendingMemberRelease(inst, mapKey, entry, comp);
 				dirty = true;
-				const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), inst.pendingMemberReleases.get(mapKey));
+				if (inst.id !== resyncInstId) return { wrote, dirty: true };
+				const counts = _memberLedgerCountsFor(inst, mapKey);
 				await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
 				wrote = true;
 			}
 		}
 	}
 
+	if (inst.id !== resyncInstId) return { wrote, dirty: true };
 	if (recorded) {
-		const desired = _memberLedgerCounts(inst.heldMembers.get(mapKey), inst.pendingMemberReleases.get(mapKey));
-		const desiredStr = (desired.p || desired.o || desired.c)
-			? _encodeMemberLedger(desired.p, desired.o, desired.c)
-			: undefined;
-		if (recorded['m:' + mapKey] !== desiredStr) {
-			await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, desired.p, desired.o, desired.c);
-			if (desiredStr) wrote = true;
+		const inflight = inst.inFlightMemberFences.get(mapKey);
+		if (inflight && inflight.instId === inst.id) {
+			dirty = true;
+		} else {
+			const desired = _memberLedgerCountsFor(inst, mapKey);
+			const desiredStr = (desired.p || desired.o || desired.c)
+				? _encodeMemberLedger(desired.p, desired.o, desired.c)
+				: undefined;
+			if (recorded['m:' + mapKey] !== desiredStr) {
+				await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, desired.p, desired.o, desired.c);
+				if (desiredStr) wrote = true;
+			}
+			const liveAfter = inst.heldMembers.get(mapKey);
+			if (liveAfter && inst.id === resyncInstId) {
+				liveAfter.ledgerMissingFlags = 0;
+				liveAfter.ledgerMissingInstId = null;
+			}
 		}
 	}
+	if (inst.id !== resyncInstId) return { wrote, dirty: true };
 	const roomKey = key(_INST_ROOM_PREFIX + entry.storageTopic);
 	if (_hasHeldMemberInTopic(inst, entry.storageTopic)) {
-		await redis.hset(roomKey, inst.id, '1');
+		await redis.hset(roomKey, resyncInstId, '1');
 		await redis.expire(roomKey, _ledgerTtlSec);
 	} else {
-		await redis.hdel(roomKey, inst.id);
+		await redis.hdel(roomKey, resyncInstId);
 	}
 	return { wrote, dirty };
 }
@@ -1172,34 +2041,41 @@ async function _runResyncInstance(inst) {
 	const startEpoch = inst.resyncEpoch;
 	let dirty = false;
 	try {
-		const aliveKey = key(_INST_ALIVE_PREFIX + inst.id);
+		const aliveKey = key(_instAliveKey(inst.id));
 		const kept = inst.aliveEnsured ? await _setKeyTtl(redis, aliveKey, _leaseTtlMs) : 0;
 		if (kept === 1) {
-			const heldKey = key(_INST_HELD_PREFIX + inst.id);
+			const resyncInstId = inst.id;
+			const heldKey = key(_instHeldKey(resyncInstId));
 			const recorded = await redis.hgetall(heldKey);
 
 			// Step 1: Reconcile held members (skipping erased/departed refs whose
 			// in-flight release or erasure owns the canonical Redis decrement).
 			for (const [mapKey, entry] of [...inst.heldMembers]) {
+				if (inst.id !== resyncInstId) { dirty = true; break; }
 				const out = await _reconcileHeldMember(inst, redis, key, heldKey, mapKey, entry, recorded);
 				if (out.dirty) dirty = true;
 			}
 
 			// Step 2: Drain failed member releases strictly (per-flag integer counts).
 			for (const [mapKey, pend] of [...inst.pendingMemberReleases]) {
+				if (inst.id !== resyncInstId) { dirty = true; break; }
 				while (pend.o > 0 && _ops.ownerReleaseRemote) {
+					if (inst.id !== resyncInstId) { dirty = true; break; }
 					const change = await _ops.ownerReleaseRemote(inst.root, pend.topic, pend.userId, { strict: true });
+					if (inst.id !== resyncInstId) { dirty = true; break; }
 					pend.o--;
-					const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), pend);
+					const counts = _memberLedgerCountsFor(inst, mapKey);
 					await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
 					_safeOwnerEmit(inst, pend.topic, change);
 				}
 				while ((pend.p > 0 || pend.c > 0) && _ops.presenceRelease) {
+					if (inst.id !== resyncInstId) { dirty = true; break; }
 					const hadPresence = pend.p > 0;
 					const res = await _ops.presenceRelease(inst.root, pend.storageTopic, pend.userId, { skipInstanceTrack: true, strict: true });
+					if (inst.id !== resyncInstId) { dirty = true; break; }
 					if (pend.p > 0) pend.p--;
 					else pend.c--;
-					const counts = _memberLedgerCounts(inst.heldMembers.get(mapKey), pend);
+					const counts = _memberLedgerCountsFor(inst, mapKey);
 					await _writeMemberLedger(redis, heldKey, 'm:' + mapKey, counts.p, counts.o, counts.c);
 					if (res?.isLast) {
 						if (hadPresence && !pend.cursorPublisher) {
@@ -1210,20 +2086,23 @@ async function _runResyncInstance(inst) {
 						}
 					}
 				}
+				if (inst.id !== resyncInstId) { dirty = true; break; }
 				if (pend.p === 0 && pend.o === 0 && pend.c === 0) {
 					inst.pendingMemberReleases.delete(mapKey);
 					if (!_hasHeldMemberInTopic(inst, pend.storageTopic)) {
-						await redis.hdel(key(_INST_ROOM_PREFIX + pend.storageTopic), inst.id);
+						await redis.hdel(key(_INST_ROOM_PREFIX + pend.storageTopic), resyncInstId);
 					}
 				}
 			}
 
 			// Step 3: Drain failed room-directory releases strictly.
 			for (const [mapKey, pend] of [...inst.pendingRoomReleases]) {
+				if (inst.id !== resyncInstId) { dirty = true; break; }
 				if (pend.count > 0 && _ops.roomsReleaseBy) {
 					const res = await _ops.roomsReleaseBy(inst.root, pend.enumId, pend.dataTopic, pend.count, { skipInstanceTrack: true, strict: true });
+					if (inst.id !== resyncInstId) { dirty = true; break; }
 					inst.pendingRoomReleases.delete(mapKey);
-					const rem = inst.heldRooms.get(mapKey)?.canonicalCount || 0;
+					const rem = _roomLedgerCountFor(inst, mapKey);
 					if (rem === 0) await redis.hdel(heldKey, 'r:' + mapKey);
 					else await redis.hset(heldKey, 'r:' + mapKey, String(rem));
 					if (res) {
@@ -1233,14 +2112,16 @@ async function _runResyncInstance(inst) {
 				} else {
 					inst.pendingRoomReleases.delete(mapKey);
 				}
+				if (inst.id !== resyncInstId) { dirty = true; break; }
 				if (!_hasHeldRoomInDir(inst, pend.enumId)) {
-					await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + pend.enumId), inst.id);
+					await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + pend.enumId), resyncInstId);
 				}
 			}
 
 			// Step 4: Clean any orphaned ledger fields absent from local held state
 			// (e.g. a canonical release succeeded earlier, only its ledger HDEL failed).
 			for (const field of Object.keys(recorded)) {
+				if (inst.id !== resyncInstId) { dirty = true; break; }
 				if (field.startsWith('m:')) {
 					const mapKey = field.slice(2);
 					if (inst.heldMembers.has(mapKey) || inst.pendingMemberReleases.has(mapKey)) continue;
@@ -1248,8 +2129,8 @@ async function _runResyncInstance(inst) {
 					const sep = mapKey.lastIndexOf('\0');
 					if (sep > 0) {
 						const storageTopic = mapKey.slice(0, sep);
-						if (!_hasHeldMemberInTopic(inst, storageTopic)) {
-							await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), inst.id);
+						if (inst.id === resyncInstId && !_hasHeldMemberInTopic(inst, storageTopic)) {
+							await redis.hdel(key(_INST_ROOM_PREFIX + storageTopic), resyncInstId);
 						}
 					}
 				} else if (field.startsWith('r:')) {
@@ -1259,8 +2140,8 @@ async function _runResyncInstance(inst) {
 					const sep = mapKey.lastIndexOf('\0');
 					if (sep > 0) {
 						const rosterId = mapKey.slice(0, sep);
-						if (!_hasHeldRoomInDir(inst, rosterId)) {
-							await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + rosterId), inst.id);
+						if (inst.id === resyncInstId && !_hasHeldRoomInDir(inst, rosterId)) {
+							await redis.hdel(key(_INST_ROOMS_DIR_PREFIX + rosterId), resyncInstId);
 						}
 					}
 				}
@@ -1269,6 +2150,7 @@ async function _runResyncInstance(inst) {
 			// Step 5: Reconcile held room directory counts using canonicalCount so
 			// ledger-only write failures never double-increment canonical Redis.
 			for (const [mapKey, entry] of [...inst.heldRooms]) {
+				if (inst.id !== resyncInstId) { dirty = true; break; }
 				const delta = entry.count - entry.canonicalCount;
 				if (delta !== 0 && _ops.roomsAdjust) {
 					inst.inFlightRoomAdjusts.set(mapKey, 0);
@@ -1280,26 +2162,50 @@ async function _runResyncInstance(inst) {
 						absorbed = inst.inFlightRoomAdjusts.get(mapKey) || 0;
 						inst.inFlightRoomAdjusts.delete(mapKey);
 					}
-					const netDelta = delta > 0 ? Math.max(0, delta - absorbed) : delta;
-					const cur = inst.heldRooms.get(mapKey);
-					if (cur) {
-						cur.canonicalCount = Math.max(0, cur.canonicalCount + netDelta);
-					} else {
-						const prevPend = inst.pendingRoomReleases.get(mapKey);
-						const nextPend = Math.max(0, (prevPend ? prevPend.count : 0) + netDelta);
-						if (nextPend > 0) {
-							inst.pendingRoomReleases.set(mapKey, {
-								enumId: entry.enumId, dataTopic: entry.dataTopic, channel: entry.channel,
-								count: nextPend
-							});
-							dirty = true;
-						} else if (prevPend) {
-							inst.pendingRoomReleases.delete(mapKey);
-						}
+					if (res?.fenced) {
+						dirty = true;
+						break;
 					}
-					const ledgerCount = (cur?.canonicalCount || 0) + (inst.pendingRoomReleases.get(mapKey)?.count || 0);
-					if (ledgerCount > 0) await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
-					else await redis.hdel(heldKey, 'r:' + mapKey);
+					if (delta < 0 && res?.fencedInstId) {
+						const releaseAmount = typeof res.fencedClaimed === 'number'
+							? res.fencedClaimed
+							: (res.decremented || 0);
+						_releaseInFlightRoomFence(inst, mapKey, res.fencedInstId, releaseAmount);
+					}
+					const actualNeg = delta < 0 ? -(res?.fencedClaimed ?? -delta) : 0;
+					if (delta < 0 && -actualNeg < -delta) dirty = true;
+					const netDelta = delta > 0 ? Math.max(0, delta - absorbed) : actualNeg;
+					if (inst.id === resyncInstId) {
+						const cur = inst.heldRooms.get(mapKey);
+						if (cur) {
+							cur.canonicalCount = Math.max(0, cur.canonicalCount + netDelta);
+						} else {
+							const prevPend = inst.pendingRoomReleases.get(mapKey);
+							const nextPend = Math.max(0, (prevPend ? prevPend.count : 0) + netDelta);
+							if (nextPend > 0) {
+								inst.pendingRoomReleases.set(mapKey, {
+									enumId: entry.enumId, dataTopic: entry.dataTopic, channel: entry.channel,
+									count: nextPend
+								});
+								dirty = true;
+							} else if (prevPend) {
+								inst.pendingRoomReleases.delete(mapKey);
+							}
+						}
+						if (!(delta < 0 && res?.fencedInstId === resyncInstId)) {
+							const ledgerCount = _roomLedgerCountFor(inst, mapKey);
+							if (ledgerCount > 0) await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
+							else await redis.hdel(heldKey, 'r:' + mapKey);
+							if (cur) {
+								cur.ledgerMissingCount = 0;
+								cur.ledgerMissingInstId = null;
+							}
+						} else if (cur && (cur.ledgerMissingCount || 0) > 0) {
+							dirty = true;
+						}
+					} else {
+						dirty = true;
+					}
 					if (res) {
 						if (res.isLast) _safePublish(inst.root, entry.channel, 'deleted', { topic: entry.dataTopic });
 						else _safePublish(inst.root, entry.channel, res.isFirst ? 'created' : 'updated', {
@@ -1307,30 +2213,42 @@ async function _runResyncInstance(inst) {
 						});
 					}
 				} else {
-					const cur = inst.heldRooms.get(mapKey);
-					const ledgerCount = (cur?.canonicalCount || 0) + (inst.pendingRoomReleases.get(mapKey)?.count || 0);
-					const recCount = parseInt(recorded['r:' + mapKey] || '0', 10) || 0;
-					if (recCount !== ledgerCount) {
-						if (ledgerCount > 0) await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
-						else await redis.hdel(heldKey, 'r:' + mapKey);
+					const inflight = inst.inFlightRoomFences.get(mapKey);
+					if (inflight && inflight.instId === inst.id) {
+						dirty = true;
+					} else {
+						const cur = inst.heldRooms.get(mapKey);
+						const ledgerCount = _roomLedgerCountFor(inst, mapKey);
+						const recCount = parseInt(recorded['r:' + mapKey] || '0', 10) || 0;
+						if (recCount !== ledgerCount) {
+							if (ledgerCount > 0) await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
+							else await redis.hdel(heldKey, 'r:' + mapKey);
+						}
+						if (cur) {
+							cur.ledgerMissingCount = 0;
+							cur.ledgerMissingInstId = null;
+						}
 					}
 				}
-				const dirKey = key(_INST_ROOMS_DIR_PREFIX + entry.enumId);
-				if (_hasHeldRoomInDir(inst, entry.enumId)) {
-					await redis.hset(dirKey, inst.id, '1');
-					await redis.expire(dirKey, _ledgerTtlSec);
-				} else {
-					await redis.hdel(dirKey, inst.id);
+				if (inst.id === resyncInstId) {
+					const dirKey = key(_INST_ROOMS_DIR_PREFIX + entry.enumId);
+					if (_hasHeldRoomInDir(inst, entry.enumId)) {
+						await redis.hset(dirKey, resyncInstId, '1');
+						await redis.expire(dirKey, _ledgerTtlSec);
+					} else {
+						await redis.hdel(dirKey, resyncInstId);
+					}
 				}
 			}
 
 			// Step 6: Finish reaping any previously rotated instance ids.
 			for (const oldId of [...inst.pendingReapIds]) {
+				if (oldId === inst.id) { inst.pendingReapIds.delete(oldId); continue; }
 				await _reapDeadInstance(inst, oldId);
 				inst.pendingReapIds.delete(oldId);
 			}
 
-			if (_hasHeldOrPending(inst)) {
+			if (inst.id === resyncInstId && _hasHeldOrPending(inst)) {
 				await redis.expire(heldKey, _ledgerTtlSec);
 				inst.ledgerRefreshAt = wallEpoch();
 			}
@@ -1351,12 +2269,27 @@ async function _runResyncInstance(inst) {
 		if (inst.aliveEnsured) inst.pendingReapIds.add(inst.id);
 		inst.pendingMemberReleases.clear();
 		inst.pendingRoomReleases.clear();
+		inst.inFlightMemberFences.clear();
+		inst.inFlightRoomFences.clear();
 		inst.id = randomUuid();
-		for (const entry of inst.heldMembers.values()) entry.canonicalFlags = 0;
-		for (const entry of inst.heldRooms.values()) entry.canonicalCount = 0;
-		await _setKeyPx(redis, key(_INST_ALIVE_PREFIX + inst.id), '1', _leaseTtlMs);
-		inst.aliveEnsured = true;
-		const heldKey = key(_INST_HELD_PREFIX + inst.id);
+		for (const entry of inst.heldMembers.values()) {
+			entry.canonicalFlags = 0;
+			entry.ledgerMissingFlags = 0;
+			entry.ledgerMissingInstId = null;
+		}
+		for (const entry of inst.heldRooms.values()) {
+			entry.canonicalCount = 0;
+			entry.ledgerMissingCount = 0;
+			entry.ledgerMissingInstId = null;
+		}
+		const hasLiveHold = inst.heldMembers.size > 0 || inst.heldRooms.size > 0;
+		if (hasLiveHold) {
+			await _setKeyPx(redis, key(_instAliveKey(inst.id)), '1', _leaseTtlMs);
+			inst.aliveEnsured = true;
+		} else {
+			inst.aliveEnsured = false;
+		}
+		const heldKey = key(_instHeldKey(inst.id));
 		let wroteLedger = false;
 		/** @type {Array<{ mapKey: string, channel: string, event: string, payload: any }>} */
 		const roomDeltas = [];
@@ -1396,7 +2329,7 @@ async function _runResyncInstance(inst) {
 					});
 					dirty = true;
 				}
-				const ledgerCount = (cur?.canonicalCount || 0) + (inst.pendingRoomReleases.get(mapKey)?.count || 0);
+				const ledgerCount = _roomLedgerCountFor(inst, mapKey);
 				if (ledgerCount > 0) {
 					await redis.hset(heldKey, 'r:' + mapKey, String(ledgerCount));
 					wroteLedger = true;
@@ -1469,7 +2402,7 @@ async function _onHeartbeat(inst) {
 			return;
 		}
 		const { redis, key } = inst.store;
-		const kept = await _setKeyTtl(redis, key(_INST_ALIVE_PREFIX + inst.id), _leaseTtlMs);
+		const kept = await _setKeyTtl(redis, key(_instAliveKey(inst.id)), _leaseTtlMs);
 		if (kept === 0) {
 			await _resyncInstance(inst);
 			if (!_needsHeartbeat(inst)) _maybeIdleStop(inst);
@@ -1692,15 +2625,14 @@ export async function _shutdownRoomInstances(platform) {
 		if (!inst.leases) return;
 		if (!_hasHeldOrPending(inst) && !inst.aliveEnsured) return;
 		const { redis, key } = inst.store;
-		const aliveKey = key(_INST_ALIVE_PREFIX + inst.id);
+		const aliveKey = key(_instAliveKey(inst.id));
 		let timer;
 		try {
 			await Promise.race([
 				(async () => {
-					const updated = await _setKeyTtl(redis, aliveKey, _shutdownTtlMs);
-					if (updated === 0 && _hasHeldOrPending(inst)) {
-						await _setKeyPx(redis, aliveKey, '1', _shutdownTtlMs);
-					}
+					// Never resurrect an expired lease during shutdown: a peer may
+					// already be reaping or have reaped this instance id.
+					await _setKeyTtl(redis, aliveKey, _shutdownTtlMs);
 				})(),
 				new Promise(resolve => {
 					timer = setTimer(resolve, _SHUTDOWN_REDIS_BUDGET_MS);

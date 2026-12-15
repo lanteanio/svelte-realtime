@@ -1,6 +1,6 @@
 // @ts-check
 import { _roomRedis } from './room-redis.js';
-import { _registerRoomInstanceOps, _reconcileDirInstances } from './room-instances.js';
+import { _registerRoomInstanceOps, _reconcileDirInstances, _instFenceRoomRelease, _instRestoreFencedRoomRelease } from './room-instances.js';
 
 /**
  * Cluster-shared roster for `live.room` enumeration (`<export>.rooms()`). Used
@@ -183,27 +183,48 @@ export async function _clusterRoomsAcquire(platform, enumId, topic, args, getMet
  * @param {string} topic
  * @param {number} amount
  * @param {{ skipInstanceTrack?: boolean, strict?: boolean }} [opts]
- * @returns {Promise<{ isLast: boolean, count: number, decremented: number, args: any[], meta: any } | null>}
+ * @returns {Promise<{ isLast: boolean, count: number, decremented: number, args: any[], meta: any, fenced?: boolean, fencedInstId?: string, fencedClaimed?: number } | null>}
  */
 export async function _clusterRoomsReleaseBy(platform, enumId, topic, amount, opts = {}) {
 	const store = _roomRedis(platform);
 	const redis = store?.redis;
 	if (!redis || typeof redis.hincrby !== 'function') return null;
 	const step = Math.max(1, Math.trunc(amount));
+	/** @type {{ status: 'skip' | 'claimed' | 'fenced' | 'error', claimed?: number, instId?: string, error?: unknown }} */
+	let fence = { status: 'skip', claimed: step };
+	if (!opts.skipInstanceTrack) {
+		fence = await _instFenceRoomRelease(platform, enumId, topic, step);
+		if (fence.status === 'fenced') {
+			return { isLast: false, count: 0, decremented: 0, args: [], meta: undefined, fenced: true, fencedInstId: fence.instId };
+		}
+		if (fence.status === 'error') {
+			if (opts.strict) throw fence.error;
+			return null;
+		}
+	}
+	const effectiveStep = fence.status === 'claimed' ? /** @type {number} */ (fence.claimed) : step;
 	const hKey = store.key(_ROOMS_KEY_PREFIX + enumId);
 	const countField = 'c:' + topic;
 	const metaField = 'm:' + topic;
+	let canonicalCommitted = false;
 	try {
-		const count = await redis.hincrby(hKey, countField, -step);
-		const decremented = count >= 0 ? step : Math.max(0, step + count);
+		const count = await redis.hincrby(hKey, countField, -effectiveStep);
+		canonicalCommitted = true;
+		const decremented = count >= 0 ? effectiveStep : Math.max(0, effectiveStep + count);
+		const fencedInstId = fence.status === 'claimed' ? fence.instId : undefined;
+		const fencedClaimed = fence.status === 'claimed' ? effectiveStep : undefined;
 		if (count <= 0) {
-			await redis.hdel(hKey, countField, metaField);
-			return { isLast: true, count: 0, decremented, args: [], meta: undefined };
+			try { await redis.hdel(hKey, countField, metaField); } catch { /* best-effort after hincrby */ }
+			return { isLast: true, count: 0, decremented, args: [], meta: undefined, fencedInstId, fencedClaimed };
 		}
-		const card = await _readCard(redis, hKey, metaField);
+		let card = null;
+		try { card = await _readCard(redis, hKey, metaField); } catch { /* best-effort after hincrby */ }
 		try { await redis.expire(hKey, _ROOMS_TTL_SEC); } catch { /* best-effort */ }
-		return { isLast: false, count, decremented, args: card ? card.args : [], meta: card ? card.meta : undefined };
+		return { isLast: false, count, decremented, args: card ? card.args : [], meta: card ? card.meta : undefined, fencedInstId, fencedClaimed };
 	} catch (err) {
+		if (!canonicalCommitted && fence.status === 'claimed') {
+			await _instRestoreFencedRoomRelease(platform, enumId, topic, effectiveStep, /** @type {string} */ (fence.instId));
+		}
 		if (opts.strict) throw err;
 		// Redis blip: fail closed (no spurious 'deleted'). The decrement did not
 		// land, so the count is unchanged; an inflated count is less disruptive
@@ -225,7 +246,7 @@ export async function _clusterRoomsReleaseBy(platform, enumId, topic, amount, op
  * @param {any[]} args
  * @param {any} meta
  * @param {{ strict?: boolean }} [opts]
- * @returns {Promise<{ isFirst?: boolean, isLast: boolean, count: number, args: any[], meta: any } | null>}
+ * @returns {Promise<{ isFirst?: boolean, isLast: boolean, count: number, decremented?: number, args: any[], meta: any, fenced?: boolean, fencedInstId?: string, fencedClaimed?: number } | null>}
  */
 export async function _clusterRoomsAdjust(platform, enumId, topic, delta, args, meta, opts = {}) {
 	if (delta === 0) return null;
@@ -280,7 +301,7 @@ export async function _clusterRoomsAdjust(platform, enumId, topic, delta, args, 
  * @param {any} platform
  * @param {string} enumId
  * @param {string} topic
- * @returns {Promise<{ isLast: boolean, count: number, decremented: number, args: any[], meta: any } | null>}
+ * @returns {Promise<{ isLast: boolean, count: number, decremented: number, args: any[], meta: any, fenced?: boolean, fencedInstId?: string, fencedClaimed?: number } | null>}
  */
 export async function _clusterRoomsRelease(platform, enumId, topic) {
 	return _clusterRoomsReleaseBy(platform, enumId, topic, 1);

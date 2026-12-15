@@ -172,4 +172,84 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 		expect(await bobB.subscribe('room/__rooms', [])).toMatchObject([{ topic: 'room:g2', count: 1 }]);
 		expect(await bobB.call('room/start', ['g2'])).toMatchObject({ ok: true, data: { started: 'g2', by: 'bob' } });
 	}, 20_000);
+
+	it('executes real Redis Lua fencing scripts to prevent post-reap double-decrement across presence, owner, and room directory', async () => {
+		const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
+		const { live } = await import('../src/server.js');
+		const { _clusterPresenceList, _presenceRefForTest } = await import('../src/server/presence.js');
+		const { _ownerGet, _resetOwnerForTests } = await import('../src/server/room-owner.js');
+		const { _clusterRoomsList } = await import('../src/server/rooms-cluster.js');
+		const {
+			_getRoomInstanceIdForTests, _reconcileRoomInstanceNowForTests,
+			_resetRoomInstancesForTests, _setRoomInstanceTimingForTests
+		} = await import('../src/server/room-instances.js');
+
+		const client = createRedisClient({ url, keyPrefix, autoShutdown: false });
+		const noopPublish = () => true;
+		const makePlatform = () => ({ redis: client, publish: noopPublish });
+		const makeCtx = (userId, platform) => ({
+			user: { id: userId },
+			ws: { getUserData: () => ({ id: userId }), subscribe: () => true, unsubscribe: () => true },
+			platform,
+			tenantId: null,
+			publish: noopPublish,
+			_publishWire: noopPublish
+		});
+		const room = live.room({
+			topic: (_ctx, id) => 'lua-room:' + id,
+			init: async () => [],
+			presence: ctx => ({ id: ctx.user.id }),
+			owner: true,
+			enumerable: true
+		});
+		room.__setEnumId('test/lua-room');
+		const ds = room.__dataStream;
+		const platformA = makePlatform();
+		const platformB = makePlatform();
+		try {
+			await client.redis.ping();
+			_setRoomInstanceTimingForTests({ leaseTtlMs: 45_000, heartbeatMs: 15_000, reconcileMs: 5_000 });
+			const ctxA = makeCtx('alice', platformA);
+			const ctxB = makeCtx('alice', platformB);
+			await ds.__onSubscribe(ctxA, 'lua-room:f1', ['f1']);
+			const refA = _presenceRefForTest().get('lua-room:f1\0alice');
+			_presenceRefForTest().delete('lua-room:f1\0alice');
+			await ds.__onSubscribe(ctxB, 'lua-room:f1', ['f1']);
+			_presenceRefForTest().set('lua-room:f1\0alice', refA);
+
+			const idA = _getRoomInstanceIdForTests(platformA);
+			expect(idA).toBeTruthy();
+			// Verify same-slot `{idA}` keys exist in real Redis and both processes acquired.
+			expect(await client.redis.get(keyPrefix + '__live-inst:alive:{' + idA + '}')).toBe('1');
+			expect(Object.keys(await client.redis.hgetall(keyPrefix + '__live-inst:held:{' + idA + '}'))).not.toEqual([]);
+			expect((await client.redis.hgetall(keyPrefix + '__live-presence:lua-room:f1'))['c:alice']).toBe('2');
+			expect((await client.redis.hgetall(keyPrefix + '__live-room-owner:lua-room:f1'))['n:alice']).toBe('2');
+			expect((await _clusterRoomsList(platformB, 'test/lua-room'))[0]?.count).toBe(2);
+
+			// Expire A's lease and let B reap A using real Redis Lua `_CLAIM_REAP_LUA`.
+			await client.redis.del(keyPrefix + '__live-inst:alive:{' + idA + '}');
+			await _reconcileRoomInstanceNowForTests(platformB);
+
+			expect((await _clusterPresenceList(platformB, 'lua-room:f1')).map(e => e.key)).toEqual(['alice']);
+			expect(await _ownerGet(platformB, 'lua-room:f1')).toBe('alice');
+			expect((await _clusterRoomsList(platformB, 'test/lua-room'))[0]?.count).toBe(1);
+
+			// Now Alice disconnects on A: wait past the 5s grace timer so real Lua
+			// `_FENCE_MEMBER_RELEASE_LUA` (presence + owner) and `_FENCE_ROOM_RELEASE_LUA`
+			// all run on real Redis and fence all 3 releases, keeping B's live tab intact.
+			await ds.__onUnsubscribe(ctxA, 'lua-room:f1', 0);
+			await new Promise(r => setTimeout(r, 5_300));
+
+			expect((await client.redis.hgetall(keyPrefix + '__live-presence:lua-room:f1'))['c:alice']).toBe('1');
+			expect((await client.redis.hgetall(keyPrefix + '__live-room-owner:lua-room:f1'))['n:alice']).toBe('1');
+			expect(await _ownerGet(platformB, 'lua-room:f1')).toBe('alice');
+			expect((await _clusterRoomsList(platformB, 'test/lua-room'))[0]?.count).toBe(1);
+		} finally {
+			_presenceRefForTest().clear();
+			_setRoomInstanceTimingForTests(null);
+			_resetRoomInstancesForTests();
+			_resetOwnerForTests();
+			await client.quit();
+		}
+	}, 25_000);
 });
