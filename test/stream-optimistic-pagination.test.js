@@ -353,6 +353,33 @@ describe('relative function mutators do not double-apply or flicker', () => {
 		s.unsub();
 	});
 
+	it('an unchanged set supersedes pending writes but leaves later writes alone', async () => {
+		const s = await openStream('opt/unchanged', 't-unchanged', 0, { merge: 'set' });
+		try {
+			const first = deferred();
+			const second = deferred();
+			const a = s.store.mutate(() => first.promise, (n) => n + 1);
+			const b = s.store.mutate(() => second.promise, (n) => n + 2);
+			emit('t-unchanged', { event: 'set', data: 0 });
+			expect(s.last()).toBe(3);
+
+			const third = deferred();
+			const c = s.store.mutate(() => third.promise, (n) => n + 4);
+			expect(s.last()).toBe(7);
+			second.resolve();
+			await b;
+			expect(s.last()).toBe(5);
+			first.resolve();
+			await a;
+			expect(s.last()).toBe(4);
+			third.resolve();
+			await c;
+			expect(s.last()).toBe(4);
+		} finally {
+			s.unsub();
+		}
+	});
+
 	it('does not double-apply relative function mutator on set or latest streams', async () => {
 		const s = await openStream('opt/set-inc', 't-set-inc', 0, { merge: 'set' });
 		const d1 = deferred();

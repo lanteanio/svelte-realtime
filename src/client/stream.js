@@ -2686,9 +2686,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			assert(_serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerIndex: _serverIndex !== null });
 			const result = _applyMergeFn(_serverValue, _serverIndex, envelope, !!manual);
 			_serverValue = result.value;
-			// A crud row dropped as stale or a no-op set event is not the write
-			// a pending change is waiting for, nor one that supersedes it.
-			if (!result.modified && (merge === 'crud' || merge === 'set')) return null;
+			if (!result.modified && (merge === 'crud' || merge === 'set')) {
+				// An unchanged server set wins at settlement without confirming
+				// an in-flight write. Stale CRUD rows carry no such decision.
+				if (!manual && merge === 'set') {
+					for (const entry of _optimisticQueue) entry.superseded = true;
+				}
+				return null;
+			}
 			if (result.modified) _serverChangedInQueue = true;
 			if (!manual) _absorbCheck(envelope);
 			return false;
