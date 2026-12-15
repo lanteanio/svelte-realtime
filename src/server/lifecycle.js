@@ -58,6 +58,14 @@ let _onPlatformReplaced = null;
 let _shutdownRooms = null;
 /** @type {Promise<ShutdownDrainResult> | null} latched so concurrent shutdown calls share one run. */
 let _shutdownPromise = null;
+/** @type {Promise<{ ctx: { platform?: any }, drain: ShutdownDrainResult, claimedHandlers: any } > | null} latched drain promise. */
+let _drainPromise = null;
+/** @type {Promise<ShutdownDrainResult> | null} latched post-drain teardown promise. */
+let _disposePromise = null;
+/** @type {WeakMap<object, Promise<{ ctx: { platform?: any }, drain: ShutdownDrainResult, claimedHandlers: any }>>} */
+let _retiredDrainStates = new WeakMap();
+/** @type {WeakMap<object, Promise<ShutdownDrainResult>>} */
+let _retiredDisposePromises = new WeakMap();
 
 /** The adapter gives each Vite hooks instance a new platform. */
 let _devPlatform = null;
@@ -290,10 +298,14 @@ export function _activateLifecyclePlatform(platform, generation = 0) {
 function _activateDevPlatform(platform) {
 	const previous = _devPlatform ?? _shutdownPlatform;
 	if (previous !== null && previous !== platform) {
-		const drained = _shutdownPromise !== null;
+		const drained = _shutdownPromise !== null || _drainPromise !== null;
 		_retiredDevPlatforms.set(previous, _shutdownPromise);
+		if (_drainPromise) _retiredDrainStates.set(previous, _drainPromise);
+		if (_disposePromise) _retiredDisposePromises.set(previous, _disposePromise);
 		_shutdownPlatform = null;
 		_shutdownPromise = null;
+		_drainPromise = null;
+		_disposePromise = null;
 		_shuttingDown = false;
 		_devPlatform = platform;
 		_onPlatformReplaced?.();
@@ -519,45 +531,137 @@ function reportTeardownFailure(err) {
  * concurrent one) returns the first run's promise rather than draining twice.
  * Wired as the `realtime()` `shutdown` hook the adapter invokes on SIGTERM.
  *
- * @param {{ platform?: any }} [ctx]
+ * When `ctx.deferDispose` is `true`, runs the drain only (raise shutdown gate,
+ * stop scheduler, drain in-flight work, stop revocation channels, shorten room
+ * leases) and leaves `_platformTeardowns` and `onShutdown` handlers until
+ * `_runDispose(ctx)` runs after WebSocket `1001` close hooks and HTTP drain.
+ * Standalone `shutdown(ctx)` without `deferDispose` runs both phases together.
+ *
+ * @param {{ platform?: any, deferDispose?: boolean }} [ctx]
  * @param {number} [generation]
  * @returns {Promise<ShutdownDrainResult>}
  */
 export function _runShutdown(ctx, generation = 0) {
+	const deferDispose = ctx?.deferDispose === true;
 	const platform = ctx?.platform;
+	const handlerCtx = ctx && deferDispose
+		? (() => { const { deferDispose: _ignored, ...rest } = ctx; return rest; })()
+		: (ctx || { platform: undefined });
 	if (_IS_DEV && platform && typeof platform === 'object') {
 		// If replacePlatform already rotated globalThis.__uws_dev_platform before
 		// the next instance activated, a repeated shutdown for _shutdownPlatform
 		// still returns its original drain promise instead of synthesizing a fresh one.
-		if (platform === _shutdownPlatform && _shutdownPromise) {
-			return _shutdownPromise;
+		if (platform === _shutdownPlatform) {
+			if (deferDispose && _drainPromise) return _drainPromise.then(s => s.drain);
+			if (_shutdownPromise) return _shutdownPromise;
+			if (!deferDispose && _drainPromise) {
+				if (!_disposePromise) {
+					_disposePromise = _drainPromise.then(s => _runTeardown(s.ctx, s.drain, s.claimedHandlers));
+				}
+				_shutdownPromise = _disposePromise;
+				return _shutdownPromise;
+			}
 		}
 		if (!_retiredDevPlatforms.has(platform)) observeRequestPlatform(platform);
 		// A timed-out dev init can settle after its replacement is serving. A
 		// late cleanup observes the old drain without stopping the new instance.
 		if ((_devPlatform !== null && platform !== _devPlatform) || _isRetiredLifecyclePlatform(platform)) {
-			let retired = _retiredDevPlatforms.get(platform);
+			const existingDispose = _retiredDisposePromises.get(platform) || _retiredDevPlatforms.get(platform);
+			if (deferDispose) {
+				if (existingDispose) return existingDispose;
+				let retiredState = _retiredDrainStates.get(platform);
+				if (!retiredState) {
+					const claimed = _claimHandlers(platform, generation, true);
+					retiredState = _drainInFlight(0).then(drain => ({ ctx: handlerCtx, drain, claimedHandlers: claimed }));
+					_retiredDrainStates.set(platform, retiredState);
+					if (!_retiredDevPlatforms.has(platform)) _retiredDevPlatforms.set(platform, null);
+					_verdictRevision++;
+				}
+				return retiredState.then(s => s.drain);
+			}
+			let retired = existingDispose;
 			if (!retired) {
-				const claimed = _claimHandlers(platform, generation, true);
-				retired = _drainInFlight(0).then(drain => _runTeardown(ctx, drain, claimed));
+				const existingState = _retiredDrainStates.get(platform);
+				if (existingState) {
+					retired = existingState.then(s => _runTeardown(s.ctx, s.drain, s.claimedHandlers));
+				} else {
+					const claimed = _claimHandlers(platform, generation, true);
+					retired = _drainInFlight(0).then(drain => _runTeardown(handlerCtx, drain, claimed));
+				}
 				_retiredDevPlatforms.set(platform, retired);
+				_retiredDisposePromises.set(platform, retired);
 				_verdictRevision++;
 			}
 			return retired;
 		}
-		if (!_shutdownPromise) _shutdownPlatform = platform;
+		if (!_shutdownPromise && !_drainPromise) _shutdownPlatform = platform;
+	}
+	if (deferDispose) {
+		if (_shutdownPromise) return _shutdownPromise;
+		if (!_drainPromise) _drainPromise = _doDrain(handlerCtx, generation);
+		return _drainPromise.then(s => s.drain);
 	}
 	if (_shutdownPromise) return _shutdownPromise;
-	_shutdownPromise = _doShutdown(ctx || { platform: undefined }, generation);
+	const statePromise = _drainPromise ?? (_drainPromise = _doDrain(handlerCtx, generation));
+	if (!_disposePromise) {
+		_disposePromise = statePromise.then(s => _runTeardown(s.ctx, s.drain, s.claimedHandlers));
+	}
+	_shutdownPromise = _disposePromise;
 	return _shutdownPromise;
 }
 
 /**
- * @param {{ platform?: any }} ctx
+ * Post-drain teardown: runs `_platformTeardowns` and registered
+ * `onShutdown` handlers after WebSocket close hooks and HTTP drain finish.
+ * Idempotent: returns the existing promise if teardown already ran (including
+ * via standalone single-phase `shutdown(ctx)`). If called directly without a
+ * prior `shutdown(ctx)`, runs the drain and then the teardown so nothing is leaked.
+ *
+ * @param {{ platform?: any }} [ctx]
  * @param {number} [generation]
  * @returns {Promise<ShutdownDrainResult>}
  */
-async function _doShutdown(ctx, generation = 0) {
+export function _runDispose(ctx, generation = 0) {
+	const platform = ctx?.platform;
+	if (_IS_DEV && platform && typeof platform === 'object') {
+		if (platform === _shutdownPlatform) {
+			if (_disposePromise) return _disposePromise;
+			if (_drainPromise) {
+				_disposePromise = _drainPromise.then(s => _runTeardown(s.ctx, s.drain, s.claimedHandlers));
+				_shutdownPromise = _disposePromise;
+				return _disposePromise;
+			}
+		}
+		if (!_retiredDevPlatforms.has(platform)) observeRequestPlatform(platform);
+		if ((_devPlatform !== null && platform !== _devPlatform) || _isRetiredLifecyclePlatform(platform)) {
+			const existingDispose = _retiredDisposePromises.get(platform) || _retiredDevPlatforms.get(platform);
+			if (existingDispose) return existingDispose;
+			const existingState = _retiredDrainStates.get(platform);
+			const retired = existingState
+				? existingState.then(s => _runTeardown(s.ctx, s.drain, s.claimedHandlers))
+				: _runShutdown({ platform }, generation);
+			_retiredDevPlatforms.set(platform, retired);
+			_retiredDisposePromises.set(platform, retired);
+			_verdictRevision++;
+			return retired;
+		}
+	}
+	if (_disposePromise) return _disposePromise;
+	if (_drainPromise) {
+		_disposePromise = _drainPromise.then(s => _runTeardown(s.ctx, s.drain, s.claimedHandlers));
+		_shutdownPromise = _disposePromise;
+		return _disposePromise;
+	}
+	return _runShutdown({ platform }, generation);
+}
+
+/**
+ * The drain: stop accepting new work, stop background schedulers, drain
+ * in-flight handlers, stop revocation channels, and shorten room leases.
+ * @param {{ platform?: any }} ctx
+ * @param {number} [generation]
+ */
+async function _doDrain(ctx, generation = 0) {
 	_shuttingDown = true; // gate up: new RPC / SSR / cron work is now rejected
 	const claimedHandlers = _IS_DEV && ctx.platform ? _claimHandlers(ctx.platform, generation, false) : null;
 	if (_stopScheduler) {
@@ -590,7 +694,7 @@ async function _doShutdown(ctx, generation = 0) {
 	if (_shutdownRooms) {
 		try { await _shutdownRooms(ctx.platform); } catch {}
 	}
-	return _runTeardown(ctx, drain, claimedHandlers);
+	return { ctx, drain, claimedHandlers };
 }
 
 async function _runTeardown(ctx, drain, claimedHandlers) {
@@ -664,4 +768,8 @@ export function _resetLifecycle() {
 	_handlers = [];
 	_platformTeardowns = new WeakMap();
 	_shutdownPromise = null;
+	_drainPromise = null;
+	_disposePromise = null;
+	_retiredDrainStates = new WeakMap();
+	_retiredDisposePromises = new WeakMap();
 }

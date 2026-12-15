@@ -131,7 +131,7 @@ import { createForgetJobStore } from './server/forget-jobs.js';
 export { configureForget, _resetForget, listForgetJobs, resumeForgetJobs, abandonForgetJob, createForgetJobStore };
 import { configureRpc, _validateRouteConcurrent, _openRpcConnection, _closeRpcConnection, _rpcRoute, RPC_ROUTE } from './server/rpc-admission.js';
 export { configureRpc };
-import { onShutdown, _onPlatformShutdown, _runShutdown, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
+import { onShutdown, _onPlatformShutdown, _runShutdown, _runDispose, _installLifecycle, _resetLifecycle, _isShuttingDown, _activateLifecyclePlatform, _isRetiredLifecycleInit, _beginLifecycleGeneration } from './server/lifecycle.js';
 import { _shutdownRoomInstances } from './server/room-instances.js';
 export { onShutdown, _resetLifecycle };
 import { introspect } from './server/introspect.js';
@@ -6869,6 +6869,14 @@ export function realtime(config) {
 		// handler registered). Composes with an app's own teardown via onShutdown.
 		shutdown(ctx) {
 			return _runShutdown(ctx, lifecycleGen);
+		},
+		// Post-drain teardown for two-phase adapter shutdown: when an adapter
+		// calls `shutdown({ platform, deferDispose: true })`, call `dispose(ctx)`
+		// after WS 1001 close hooks and HTTP drain complete to run platform
+		// teardowns (bus deactivation) and registered onShutdown() handlers.
+		// Idempotent when standalone `shutdown(ctx)` already ran teardown.
+		dispose(ctx) {
+			return _runDispose(ctx, lifecycleGen);
 		},
 	};
 	if (deliveryPolicy !== null) {

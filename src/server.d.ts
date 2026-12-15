@@ -6122,7 +6122,7 @@ export interface AlarmStore {
 	 */
 	requeue(topic: string, generation: string, attempt: number, options: { at: number; allowAbandoned?: boolean }): boolean | Promise<boolean>;
 	/** Return due rows with their exact generations for conditional recovery claims. */
-	due?(nowMs: number): AlarmDue[] | Promise<AlarmDue[]>;
+	due?(nowMs: number, options?: { after?: { fireAt: number; topic: string } | null }): AlarmDue[] | Promise<AlarmDue[]>;
 }
 
 /**
@@ -7559,7 +7559,15 @@ export interface RealtimeHooks {
 	 * handlers in order. Returns the immutable pre-teardown drain outcome.
 	 * Idempotent; zero-config (drains even with no handler).
 	 */
-	shutdown(ctx: { platform: Platform }): Promise<ShutdownDrainResult>;
+	shutdown(ctx: { platform: Platform; deferDispose?: boolean }): Promise<ShutdownDrainResult>;
+	/**
+	 * Post-drain teardown for two-phase adapter shutdown. When
+	 * `shutdown({ platform, deferDispose: true })` ran the drain only, call
+	 * `dispose({ platform })` after WebSocket `1001` close hooks and HTTP
+	 * drain finish to run platform teardowns and `onShutdown` handlers.
+	 * Idempotent when standalone `shutdown(ctx)` already completed teardown.
+	 */
+	dispose(ctx: { platform: Platform }): Promise<ShutdownDrainResult>;
 	upgrade?: (...args: any[]) => any;
 	/**
 	 * Admin / observability request handler (a Web `Request` -> `Response` router

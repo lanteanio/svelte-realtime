@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import 'svelte-adapter-uws/vite';
 import {
 	onShutdown,
+	_onPlatformShutdown,
 	_runShutdown,
+	_runDispose,
 	_resetLifecycle,
 	_isShuttingDown,
 	_activateLifecyclePlatform,
@@ -946,5 +948,121 @@ describe('graceful shutdown - onShutdown + in-flight drain + reject-new', () => 
 		const resp = platform.sent.find((m) => m.topic === '__upload');
 		expect(resp.data.ok).toBe(false);
 		expect(inFlightCount()).toBe(0);
+	});
+
+	it('supports two-phase shutdown(deferDispose) + dispose() so platform teardown runs after WS close hooks', async () => {
+		const platform = mockPlatform();
+		const hooks = realtime();
+		const order = [];
+		const seenCtxs = [];
+		_onPlatformShutdown(platform, async () => { order.push('platform-teardown'); });
+		onShutdown((ctx) => { seenCtxs.push(ctx); order.push('onShutdown'); });
+
+		// First call: drain in-flight work and raise the shutdown gate without tearing down coordinators/bus.
+		const drain = await hooks.shutdown({ platform, deferDispose: true });
+		expect(drain).toMatchObject({ drained: true, timedOut: false, remaining: 0 });
+		expect(_isShuttingDown()).toBe(true);
+		expect(order).toEqual([]);
+
+		// Simulated adapter WS 1001 close hooks + HTTP drain run while bus/coordinators are still alive.
+		order.push('ws-close-1001');
+		order.push('http-drain');
+
+		// Then dispose: post-drain teardown runs platform teardowns and onShutdown handlers once.
+		const disposed = await hooks.dispose({ platform });
+		expect(disposed).toEqual(drain);
+		expect(order).toEqual(['ws-close-1001', 'http-drain', 'platform-teardown', 'onShutdown']);
+		expect(seenCtxs).toHaveLength(1);
+		expect('deferDispose' in seenCtxs[0]).toBe(false);
+
+		// Repeated dispose() or shutdown() is idempotent and does not run teardown again.
+		expect(await hooks.dispose({ platform })).toEqual(drain);
+		expect(await hooks.shutdown({ platform })).toEqual(drain);
+		expect(order).toEqual(['ws-close-1001', 'http-drain', 'platform-teardown', 'onShutdown']);
+	});
+
+	it('preserves onShutdown handlers across a dev platform rotation between the drain and the teardown', async () => {
+		const p1 = mockPlatform();
+		const p2 = mockPlatform();
+		p1.processId = p2.processId = 'dev-two-phase';
+		vi.stubGlobal('__uws_dev_platform', p1);
+		const hooks = realtime();
+		hooks.init({ platform: p1 });
+
+		const order = [];
+		_onPlatformShutdown(p1, async () => { order.push('p1-teardown'); });
+		onShutdown((ctx) => { order.push(['p1-handler', ctx.drain.drained]); });
+
+		const drain = await hooks.shutdown({ platform: p1, deferDispose: true });
+		expect(order).toEqual([]);
+
+		// Rotate global dev platform before p2 activates or p1 finishes its teardown.
+		vi.stubGlobal('__uws_dev_platform', p2);
+		const disposed = await hooks.dispose({ platform: p1 });
+		expect(disposed).toEqual(drain);
+		expect(order).toEqual(['p1-teardown', ['p1-handler', true]]);
+
+		// Calling shutdown/dispose again on retired p1 is idempotent.
+		expect(await hooks.shutdown({ platform: p1, deferDispose: true })).toEqual(drain);
+		expect(await hooks.dispose({ platform: p1 })).toEqual(drain);
+		expect(order).toEqual(['p1-teardown', ['p1-handler', true]]);
+	});
+
+	it('handles retired-platform two-phase drain/dispose and direct dispose() after dev rotation without init', async () => {
+		const p1 = mockPlatform();
+		const p2 = mockPlatform();
+		p1.processId = p2.processId = 'dev-retired-two-phase';
+		vi.stubGlobal('__uws_dev_platform', p1);
+		const hooks1 = realtime();
+		hooks1.init({ platform: p1 });
+		const events = [];
+		_onPlatformShutdown(p1, async () => { events.push('p1-teardown'); });
+
+		// Activate p2 so p1 becomes retired before p1 shuts down.
+		vi.stubGlobal('__uws_dev_platform', p2);
+		const hooks2 = realtime();
+		hooks2.init({ platform: p2 });
+
+		const retiredDrain = await hooks1.shutdown({ platform: p1, deferDispose: true });
+		expect(retiredDrain.drained).toBe(true);
+		expect(events).toEqual([]);
+		await hooks1.dispose({ platform: p1 });
+		expect(events).toEqual(['p1-teardown']);
+
+		// Rotate to p3 without calling init() and invoke dispose() directly on p3.
+		const p3 = mockPlatform();
+		p3.processId = 'dev-retired-two-phase';
+		vi.stubGlobal('__uws_dev_platform', p3);
+		_onPlatformShutdown(p3, async () => { events.push('p3-teardown'); });
+		onShutdown(() => { events.push('p3-handler'); });
+		await hooks2.dispose({ platform: p3 });
+		expect(events).toEqual(['p1-teardown', 'p3-teardown', 'p3-handler']);
+	});
+
+	it('preserves standalone single-call shutdown() and makes a later dispose() a no-op', async () => {
+		const platform = mockPlatform();
+		const hooks = realtime();
+		let platformCalls = 0;
+		let handlerCalls = 0;
+		_onPlatformShutdown(platform, async () => { platformCalls++; });
+		onShutdown(() => { handlerCalls++; });
+
+		await hooks.shutdown({ platform });
+		expect(platformCalls).toBe(1);
+		expect(handlerCalls).toBe(1);
+
+		await hooks.dispose({ platform });
+		expect(platformCalls).toBe(1);
+		expect(handlerCalls).toBe(1);
+	});
+
+	it('allows direct dispose() without prior shutdown() to drain and tear down safely', async () => {
+		const platform = mockPlatform();
+		let tornDown = false;
+		onShutdown(() => { tornDown = true; });
+		const drain = await _runDispose({ platform });
+		expect(drain).toMatchObject({ drained: true, timedOut: false, remaining: 0 });
+		expect(_isShuttingDown()).toBe(true);
+		expect(tornDown).toBe(true);
 	});
 });
