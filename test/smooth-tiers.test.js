@@ -9,11 +9,22 @@ import { mockContractPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
+// Grouped cell frames (CELL_BATCH_MAX) and room entity ids (createEntityIdRegistry)
+// change the frames a cell sends. Tests pin both instead of inheriting them from
+// the installed adapter.
+const pinned = ({ grouped = false, ids = false } = {}, limit = 256) => ({
+	...runtime,
+	CELL_BATCH_MAX: grouped ? limit : undefined,
+	createEntityIdRegistry: ids ? runtime.createEntityIdRegistry : undefined
+});
+const capabilities = [false, true].flatMap(grouped =>
+	(typeof runtime.createEntityIdRegistry === 'function' ? [false, true] : [false]).map(ids => ({ grouped, ids })));
+
 beforeEach(() => {
 	vi.useFakeTimers();
 	vi.setSystemTime(10000);
 	setRuntimeEnv({ clock: { monotonic: () => Date.now() } });
-	_setSmoothRuntime(runtime);
+	_setSmoothRuntime(pinned());
 });
 
 afterEach(() => {
@@ -318,7 +329,7 @@ it.each([false, true])('gives a late subscriber the latest sleeping state after 
 });
 
 it('groups resting peers within the codec limit on the owner clock', async () => {
-	_setSmoothRuntime({ ...runtime, CELL_BATCH_MAX: 2 });
+	_setSmoothRuntime(pinned({ grouped: true }, 2));
 	const { platform, viewer, start, center, relayCell } = room({ sleepKey, radius: 2, cell: 10 }, true);
 	await start();
 	const t = Date.now() - 300;
@@ -355,8 +366,10 @@ it.each([false, true])('refreshes a join when a peer rests during cell admission
 	expect(reply.data.states.filter(row => row.key === 'overflow').map(row => row.state)).toEqual([state]);
 });
 
-it('sends many resting peers in a few frames, and not again when the camera swings back and forth', async () => {
+it.each(capabilities)('sends many resting peers in a few frames, and not again when the camera swings back and forth (grouped=$grouped, ids=$ids)', async caps => {
+	_setSmoothRuntime(pinned(caps));
 	const { platform, topic, viewer, start, center, relayCell } = room({ sleepKey, radius: 2, cell: 10 }, true);
+	const rows = m => m.data.entries ?? m.data.updates;
 	await start();
 	const rest = (key, revision) => relayCell('50,0', 'update', { key, t: Date.now(), data: { x: 505, y: 0, revision } });
 	for (let i = 0; i < 600; i++) rest('e' + i, 1);
@@ -365,9 +378,10 @@ it('sends many resting peers in a few frames, and not again when the camera swin
 	received();
 	await center(viewer, 505);
 	let frames = received();
-	expect(frames.map(m => [m.topic, m.event, m.data.updates.length])).toEqual(
-		[256, 256, 88].map(n => ['__smooth:' + topic, 'update-batch', n]));
-	expect(new Set(frames.flatMap(m => m.data.updates.map(u => u.key))).size).toBe(600);
+	expect(frames.map(m => [m.topic, m.event, rows(m).length])).toEqual([256, 256, 88].map(n => caps.grouped
+		? ['__smoothcell:' + topic + '#50,0', 'cell-batch', n]
+		: ['__smooth:' + topic, 'update-batch', n]));
+	expect(new Set(frames.flatMap(m => rows(m).map(u => u.key))).size).toBe(600);
 	for (let i = 0; i < 20; i++) await center(viewer, i % 2 ? 505 : 0);
 	expect(received()).toEqual([]);
 	await center(viewer, 0);
@@ -395,21 +409,31 @@ it.each([false, true])('leaves a peer that departs during cell admission out of 
 	expect(reply.data.states.map(row => row.key).sort()).toEqual(['late', 'near']);
 });
 
-it.each([false, true])('repeats a resting state before its cell removal unless cells are grouped (grouped=%s)', async grouped => {
-	if (grouped) _setSmoothRuntime({ ...runtime, CELL_BATCH_MAX: 8 });
+it.each(capabilities)('repeats a resting state before its cell removal unless cells are grouped (grouped=$grouped, ids=$ids)', async ({ grouped, ids }) => {
+	_setSmoothRuntime(pinned({ grouped, ids }, 8));
 	const { platform, topic, start, command, near, overflow } = room({ sleepKey, seed: key => ({ ...initial(key), revision: 1 }) });
 	await start();
-	const spoken = () => platform.published.splice(0).flatMap(m => (m.event === 'cell-batch' ? m.data.entries : [m.data])
-		.map(d => [m.topic.slice(('__smoothcell:' + topic).length), m.event === 'remove' || d.remove ? 'remove' : 'update', d.key, d.data?.x]));
+	const cellOf = m => m.topic.slice(('__smoothcell:' + topic).length);
+	// Data and control frames are checked on their own: an id announcement
+	// is not movement, and it only has to precede the data of its own cell.
+	const data = frames => frames.filter(m => m.event !== 'entity-keys').flatMap(m => (m.event === 'cell-batch' ? m.data.entries : [m.data])
+		.map(d => [cellOf(m), m.event === 'remove' || d.remove ? 'remove' : 'update', d.key, d.data?.x]));
+	const control = frames => frames.filter(m => m.event === 'entity-keys').map(m => [cellOf(m), m.data.keys.map(([, key]) => key)]);
+	const firstOf = (frames, cell, event) => frames.findIndex(m => cellOf(m) === cell && (event ? m.event === event : m.event !== 'entity-keys'));
 	// A viewer of both cells keeps the peer, because its new cell speaks first.
 	await command(near, 1, { x: 300, revision: 2 });
 	await tick();
-	expect(spoken()).toEqual(grouped
+	let frames = platform.published.splice(0);
+	expect(data(frames)).toEqual(grouped
 		? [['#0,0', 'remove', 'near', undefined], ['#1,0', 'update', 'near', 300]]
 		: [['#0,0', 'update', 'near', 10], ['#1,0', 'update', 'near', 300], ['#0,0', 'remove', 'near', undefined]]);
+	expect(control(frames)).toEqual(ids ? [['#1,0', ['near']]] : []);
+	if (ids) expect(firstOf(frames, '#1,0', 'entity-keys')).toBeLessThan(firstOf(frames, '#1,0'));
 	_drainSmoothOnClose(overflow);
 	await tick();
-	expect(spoken()).toEqual([...(grouped ? [] : [['#0,0', 'update', 'overflow', 70]]), ['#0,0', 'remove', 'overflow', undefined]]);
+	frames = platform.published.splice(0);
+	expect(data(frames)).toEqual([...(grouped ? [] : [['#0,0', 'update', 'overflow', 70]]), ['#0,0', 'remove', 'overflow', undefined]]);
+	expect(control(frames)).toEqual([]);
 });
 
 it('gives the nearest active peer the full rate when a closer peer sleeps', async () => {

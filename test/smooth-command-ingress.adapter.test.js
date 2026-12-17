@@ -16,6 +16,8 @@ import {
 } from '../src/server.js';
 import { configureRpc } from '../src/server/rpc-admission.js';
 import { _smoothTopics } from '../src/server/smooth.js';
+import { __events } from '../src/client.js';
+import { cellKeys } from '../src/client/smooth-cell-keys.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 
 const smoothUrl = new URL(import.meta.resolve('svelte-adapter-uws/plugins/smooth'));
@@ -237,9 +239,11 @@ it('syncs a peer that comes to rest during cell admission and removes it on depa
 		conn = connectAdapter({ url: server.wsUrl });
 		const sync = __rpc(shape.sync);
 		delayed = true;
+		// Resolve room entity ids the way the shipped client does.
+		const keys = cellKeys(__events, () => channel?.resync());
 		channel = smoothClient.createSmoothChannel({
-			initial, apply,
-			transport: { sendCommand() {}, async sync() { return reply = await sync('r1'); } }
+			initial, apply, resolveEntityKey: keys.resolveEntityKey,
+			transport: { sendCommand() {}, async sync() { reply = await sync('r1'); keys.sync(reply); return reply; } }
 		});
 		await until(() => waiting, 'cell hook');
 		author.fire(shape.command, ['r1', [{ id: 1, cmd: { x: 33, revision: 1 } }]]);
@@ -293,7 +297,11 @@ it.each([false, true])('removes resting peers the client met on a camera move wh
 		const { __rpc } = await import('../src/client.js');
 		conn = connectAdapter({ url: server.wsUrl });
 		const sync = __rpc(shape.sync), center = __rpc(shape.center);
-		channel = smoothClient.createSmoothChannel({ initial, apply, transport: { sendCommand() {}, sync: () => sync('r1') } });
+		const keys = cellKeys(__events, () => channel?.resync());
+		channel = smoothClient.createSmoothChannel({
+			initial, apply, resolveEntityKey: keys.resolveEntityKey,
+			transport: { sendCommand() {}, sync: async () => { const basis = await sync('r1'); keys.sync(basis); return basis; } }
+		});
 		await until(() => channel.self, 'viewer sync');
 		const shown = () => {
 			const keys = new Set();
