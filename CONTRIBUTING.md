@@ -207,6 +207,11 @@ the command for each affected app.
 prints them. The chaos and lifecycle suites test the same builds and stop when
 `test/fixture` holds different ones.
 
+When a cut archive has been pruned, smoke and the chaos suites still accept
+a fixture whose files equal the root's and report the build as `no verified cut`.
+The lifecycle check needs the archive and stops; run `npm run siblings` to
+rebuild it.
+
 ## Trace a live module
 
 Start with a file such as `src/live/chat.ts` in an application. A client
