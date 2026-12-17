@@ -4,7 +4,7 @@
 
 All Redis extensions accept an optional circuit breaker. The breaker trips after a configurable number of consecutive failures (default 5). Once broken, cross-instance pub/sub, presence writes, replay buffering, and distributed rate limiting are skipped entirely - no retries, no queuing, no thundering herd.
 
-Local delivery continues normally: `ctx.publish()` still reaches subscribers on the same instance and across workers.
+Local delivery continues normally: `ctx.publish()` still reaches subscribers on the same instance and, with `{ seq: false }` under [`CLUSTER_WORKERS`](clustering.md#multiple-worker-threads-cluster_workers), across workers.
 
 After a configurable timeout (default 30s), the breaker enters a probing state where a single request is allowed through. If it succeeds, the breaker resets to healthy and all extensions resume.
 
