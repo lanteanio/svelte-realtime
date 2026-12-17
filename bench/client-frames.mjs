@@ -59,6 +59,12 @@ const SCENARIOS = {
 	// Small appended messages that each carry a field nested 40 levels deep:
 	// light, so they wait for the animation frame like the rest.
 	deep: { path: 'bench/deep', topic: 'bench-deep', options: { merge: 'latest', max: 100 }, total: 20000, burst: 100, hidden: false },
+	// Field updates for 100 present members.
+	presence: { path: 'bench/presence', topic: 'bench-presence', options: { merge: 'presence' }, total: 50000, burst: 100, hidden: false },
+	// The presence and cursor traffic while an unrelated optimistic join or
+	// cursor sample stays live for the whole run.
+	presenceHeld: { path: 'bench/presence', topic: 'bench-presence', options: { merge: 'presence' }, total: 50000, burst: 100, hidden: false },
+	cursorHeld: { path: 'bench/cursor', topic: 'bench-cursor', options: { merge: 'cursor' }, total: 100000, burst: 200, hidden: false },
 	// Cursor samples while rendering is held, exercising the switch to direct merges.
 	hiddenCursor: { path: 'bench/cursor', topic: 'bench-cursor', options: { merge: 'cursor' }, total: 50000, burst: 200, hidden: true },
 	// The crud traffic while no animation frame runs, as in a hidden tab.
@@ -67,7 +73,7 @@ const SCENARIOS = {
 	hiddenLarge: { path: 'bench/large', topic: 'bench-large', options: { merge: 'crud', key: 'id' }, total: 3000, burst: 16, hidden: true }
 };
 /** @type {Record<string, string>} */
-const kinds = { pending: 'crud', confirmed: 'crud', hidden: 'crud', hiddenLarge: 'large', hiddenCursor: 'cursor' };
+const kinds = { pending: 'crud', confirmed: 'crud', hidden: 'crud', hiddenLarge: 'large', hiddenCursor: 'cursor', presenceHeld: 'presence', cursorHeld: 'cursor' };
 const kindOf = (/** @type {string} */ name) => kinds[name] ?? name;
 // Scenarios whose stream appends messages: `latest`, and `deep` with its nested field.
 const appends = (/** @type {string} */ kind) => kind === 'latest' || kind === 'deep';
@@ -86,6 +92,7 @@ function eventFor(kind, i) {
 		const key = 'u' + (i % 50);
 		return { event: 'update', data: { key, x: (i * 7) % 1000, y: (i * 13) % 1000, _p: 'p' + (i % 50), _n: Math.floor(i / 50) + 1 } };
 	}
+	if (kind === 'presence') return { event: 'update', data: { key: 'm' + (i % 100), n: i, x: (i * 7) % 1000 } };
 	// created replaces a held row: the stream starts empty, as no answer may exceed one message.
 	if (kind === 'large') return { event: 'created', data: { id: 'r' + (i % 100), n: i, body: 'b'.repeat(65536) } };
 	if (kind === 'crud') {
@@ -100,6 +107,7 @@ function eventFor(kind, i) {
 
 function endEvent(kind) {
 	if (kind === 'cursor') return { event: 'update', data: { key: 'end', x: 0, y: 0 } };
+	if (kind === 'presence') return { event: 'join', data: { key: 'end' } };
 	if (kind === 'crud' || kind === 'large') return { event: 'created', data: { id: 'end' } };
 	return { event: 'msg', data: { end: true } };
 }
@@ -118,6 +126,13 @@ function wrongFinal(kind, value, total) {
 		}
 		return null;
 	}
+	if (kind === 'presence') {
+		for (let i = total - 100; i < total; i++) {
+			const row = value.find((r) => r.key === 'm' + (i % 100));
+			if (!row || row.n !== i || row.x !== (i * 7) % 1000 || row.name !== 'Member ' + (i % 100)) return 'member m' + (i % 100) + ' is ' + JSON.stringify(row);
+		}
+		return null;
+	}
 	for (let i = total - 100; i < total; i++) {
 		const row = value.find((r) => r.id === 'r' + (i % 100));
 		if (!row || row.n !== i) return 'row r' + (i % 100) + ' holds n=' + (row && row.n);
@@ -128,7 +143,7 @@ function wrongFinal(kind, value, total) {
 function isEnd(kind, value) {
 	if (!Array.isArray(value) || value.length === 0) return false;
 	if (appends(kind)) return value[value.length - 1]?.end === true;
-	const field = kind === 'cursor' ? 'key' : 'id';
+	const field = kind === 'cursor' || kind === 'presence' ? 'key' : 'id';
 	return value.some((row) => row && row[field] === 'end');
 }
 
@@ -146,7 +161,9 @@ async function server() {
 		if (registered.has(s.path)) continue;
 		registered.add(s.path);
 		const kind = kindOf(name);
-		const rows = kind === 'crud' ? Array.from({ length: 100 }, (_, i) => eventFor(kind, i).data) : [];
+		const rows = kind === 'crud' ? Array.from({ length: 100 }, (_, i) => eventFor(kind, i).data)
+			: kind === 'presence' ? Array.from({ length: 100 }, (_, i) => ({ key: 'm' + i, n: -1, x: 0, name: 'Member ' + i }))
+				: [];
 		__register(s.path, live.public(live.stream(s.topic, async () => rows, s.options)));
 	}
 	const srv = await createTestServer({ handler: realtime() });
@@ -287,8 +304,13 @@ async function client() {
 		if (isEnd(kind, v)) done();
 	});
 	while (!loaded) await new Promise((r) => setTimeout(r, 5));
+	// Hold the handle: a dropped one is finalized at the next collection.
+	/** @type {unknown} */
+	let handle;
+	if (scenario === 'presenceHeld') handle = store.optimistic('join', { key: 'local', name: 'Me' });
+	if (scenario === 'cursorHeld') handle = store.optimistic('update', { key: 'local', x: 0, y: 0 });
 	if (scenario === 'confirmed' || scenario === 'pending') {
-		store.optimistic('created', { id: 'local' });
+		handle = store.optimistic('created', { id: 'local' });
 		if (scenario === 'confirmed') {
 			beforeDelivery = envelope => {
 				if (envelope.event === 'updated') store.optimistic('updated', { ...envelope.data, n: -1 });
@@ -324,6 +346,9 @@ async function client() {
 	if (jitterMs > 0 && timerCalls === 0) throw new Error('no jitter timer ran while measuring');
 	const wrong = wrongFinal(kind, latest, s.total);
 	if (wrong) throw new Error('wrong final value: ' + wrong);
+	// Reading the handle here keeps it reachable until the run has ended.
+	const shown = typeof handle === 'function' && (/** @type {any[]} */ (latest)).some((row) => row && (row.key ?? row.id) === 'local');
+	if ((scenario === 'presenceHeld' || scenario === 'cursorHeld') && !shown) throw new Error('the optimistic change is no longer shown');
 	process.send?.({ result: { scenario, events, dispatches, frames, microtasks, timerCalls, timerMs, publishes, activeMs: elu.active, wallMs: wall, frameMs, microMs, dispatchMs, held } });
 	setTimeout(() => process.exit(0), 50);
 }
