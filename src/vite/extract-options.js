@@ -1530,6 +1530,12 @@ export function _extractBraceContent(str) {
 // runtime metadata preserves derived, aggregate, flag and channel behavior.
 // Codegen reads declarations as `export const name = live.<stream kind>(...)`,
 // so a wrapped stream is read as the stream it wraps.
+//
+// The patterns also match `live.validated`, `live.rateLimit`, `live.idempotent`,
+// `live.lock` and `live.volatile`. One of the first four around a stream throws
+// STREAM_RPC_WRAPPER_ORDER, and `live.volatile` around `live.upload` throws its
+// own error. Around `live.binary` (`live.public`, `live.deprecate`) and
+// `live.upload` (the wrappers an upload accepts) the wrappers are read away too.
 
 const _WRAPPER_EXPORT_RE = /export\s+const\s+(\w+)\s*=\s*(?:live\.(public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock|volatile)|(pipe))\s*\(/g;
 const _STREAM_KIND_RE = /live\.(stream|channel|derived|aggregate|flag)\s*\(/y;
@@ -1542,8 +1548,12 @@ const _UPLOAD_WRAPPER_KINDS = new Set(['public', 'deprecate', 'rateLimit', 'scop
 /**
  * Recovery for incomplete source while editing, when parsing fails.
  * The ranges to blank so each wrapped stream declaration
- * (`live.public`, `live.gate`, `live.scoped`, `live.breaker`, `pipe`, in any
- * nesting) reads as the underlying `live.<stream kind>(...)`.
+ * (`live.public`, `live.gate`, `live.scoped`, `live.breaker`, `live.deprecate`,
+ * `pipe`, in any nesting) reads as the underlying `live.<stream kind>(...)`, and a
+ * wrapped `live.binary` or `live.upload` as the call it wraps. Throws
+ * STREAM_RPC_WRAPPER_ORDER for `live.validated`, `live.rateLimit`,
+ * `live.idempotent` or `live.lock` around a stream, and refuses `live.volatile`
+ * around `live.upload`.
  * @param {string} scan - the source with non-code declarations hidden
  * @param {string} [file]
  * @returns {{ cuts: Array<[number, number]>, publicMarked: boolean }}
