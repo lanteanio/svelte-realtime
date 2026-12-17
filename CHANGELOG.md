@@ -97,6 +97,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Fixed
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.
+- Vite leaves the offline queue out when `offline` appears only in unrelated code, such as a `{ offline: true }` game state, a `player.offline` read, a `.json` data file or another object's `configure()` method. In the source scan, only `configure()` from `svelte-realtime/client` counts.
 
 - Replay streams whose topic functions validate, convert (`Number`, `live.topic`) or branch on their arguments are now recognized and buffered on cold workers without a local subscriber, without consuming exact-topic reservations, and topic factories that depend on `ctx` or cannot be inferred emit `replay.factory.unresolved` once per stream on shared or multi-worker setups. Live frames carrying a foreign generation are confirmed with a jittered cursor resume instead of immediately wiping views, and jittered publishes that bypass a replay buffer send `{ seq: false }`.
 - Application-numbered streams (`delta.fromSeq`, with or without `replay`) deliver unseen late events instead of dropping frames below the highest seen sequence, deduplicate exact repeat deliveries by sequence, event and payload, keep deleted CRUD rows removed against older late events, deliver events refused by the replay store for order or mode mismatch live while reporting the refusal once per streak, and route sparse buffer resumes to `delta.fromSeq`.
