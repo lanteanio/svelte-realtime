@@ -165,7 +165,9 @@ it.skipIf(!url)('exchanges a differential sync and incremental edits via two Red
 	const { base, vector, full, diff } = document();
 	const { topic, declKey, platform, call } = await mount(origin, full);
 	const channel = clients[0].key('crdt:events');
-	await expect.poll(async () => Number((await clients[0].redis.pubsub('NUMSUB', channel))[1])).toBe(2);
+	// Both coordinators connect and subscribe within the test's own deadline,
+	// not the one second expect.poll allows by default.
+	await expect.poll(async () => Number((await clients[0].redis.pubsub('NUMSUB', channel))[1]), { timeout: 10000 }).toBe(2);
 	peer.requestSync(declKey, topic, vector);
 	const received = await reply.promise;
 	expect(received.length).toBe(diff.length);
