@@ -270,7 +270,7 @@ first dependency and browser downloads take longer. CI uses the same scripts.
 | SvelteKit integration and dev HMR | `npm run verify:kit` (install the locked fixtures as described in `test/kit-compat/README.md`) | Varies by platform |
 | Broad refactor | `npm run verify:full` | 10-30 minutes |
 | Release candidate | `npm run verify:release` | 15-45 minutes |
-| Cluster erasure, document storage, replay or shared surfaces over Redis | [Redis tests](#redis-tests) | half a minute |
+| Cluster erasure, documents, replay, rooms, locks or shared surfaces over Redis | [Redis tests](#redis-tests) | a few minutes |
 | Native adapter delivery or batch wire | `npm run test:smooth-stack` | 1-3 minutes |
 | Installation and production smoke | `npm run smoke` | 1-5 minutes |
 | Concurrent chaos fixture lifecycle | `npm run test:chaos:parallel` | 5-20 minutes |
@@ -310,16 +310,20 @@ runtime. The chaos CI job runs this packed artifact check before browser tests.
 
 Some tests need a real Redis server and are skipped without `REDIS_URL`, so
 `npm run verify:pr` passes without them. Run them when you change cluster
-erasure, document storage, replay or shared surfaces.
+erasure, document storage, replay, rooms across instances, distributed locks
+or shared surfaces. The command finds every test file that reads `REDIS_URL`.
 
 ```sh
 docker run --rm -d --name realtime-redis -p 6379:6379 redis:7.4-alpine
 export REDIS_URL=redis://127.0.0.1:6379
-npx vitest run test/forget-cluster-redis.test.js test/forget-cluster-workers.test.js test/doc-admission-store.test.js test/doc-coordinator.test.js test/stream-replay-application.redis.test.js test/shared-surfaces.adapter.test.js
+npx vitest run $(git grep -l 'process.env.REDIS_URL' -- 'test/*.test.js')
 docker stop realtime-redis
 ```
 
-In PowerShell set the variable with `$env:REDIS_URL='redis://127.0.0.1:6379'`.
+In PowerShell set the variable with `$env:REDIS_URL='redis://127.0.0.1:6379'`
+and run `npx vitest run (git grep -l 'process.env.REDIS_URL' -- 'test/*.test.js')`.
+`test/application-replicas.redis.test.js` also runs its Postgres cases when
+`POSTGRES_URL` points at a Postgres server.
 
 ### Smooth socket tests
 
