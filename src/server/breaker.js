@@ -177,10 +177,10 @@ export const _breakerRegister = function breaker(options, fn) {
 	}
 	if (typeof fn !== 'function') throw new TypeError('[svelte-realtime] live.breaker({ breaker }, fn) expects a function as the second argument');
 	const name = typeof options.name === 'string' ? options.name.trim().slice(0, 120) || 'unnamed' : 'unnamed';
-	if (
-		_scopedLoaderChecks(fn).length > 0 ||
-		(/** @type {any} */ (fn)?.__windowStreams && Object.values(/** @type {any} */ (fn).__windowStreams).some((w) => _scopedLoaderChecks(w).length > 0))
-	) {
+	// A window stream gets a live.scoped layer only from a live.scoped around
+	// its aggregate, and every wrapper that carries the windows records the
+	// root it wraps, so this walk also finds the windows' predicates.
+	if (_scopedLoaderChecks(fn).length > 0) {
 		throw new LiveError(
 			realtimeErrorCode(REALTIME_ERROR_IDS.BREAKER_AROUND_SCOPED),
 			realtimeErrorMessage(REALTIME_ERROR_IDS.BREAKER_AROUND_SCOPED, ' (breaker "' + name + '"): declare the predicate outside it, live.scoped(predicate, live.breaker(options, fn))')
