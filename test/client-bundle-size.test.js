@@ -18,7 +18,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = '\0size-entry';
 
 /**
- * @param {string} code Entry source; `#/` stands for this package's src/
+ * @param {string} code Entry source; `#/` stands for this package's src/, and
+ *   `svelte-realtime/<subpath>` resolves through package.json exports
  * @param {boolean} [offlineLeftOut]
  */
 async function measure(code, offlineLeftOut = false) {
@@ -122,7 +123,7 @@ describe('browser bundle composition', () => {
 	});
 
 	it('keeps the compiled multiplayer entry on its own runtime and shared error class', async () => {
-		const result = await measure("import { MultiplayerRoom } from '#/client-multiplayer.svelte.js'; console.log(MultiplayerRoom);");
+		const result = await measure("import { MultiplayerRoom } from 'svelte-realtime/multiplayer'; console.log(MultiplayerRoom);");
 		expect(result.modules).toEqual(expect.arrayContaining([
 			'src/client-multiplayer.svelte.js',
 			'src/client/rpc-error.js',
@@ -141,9 +142,8 @@ describe('browser bundle composition', () => {
 		['doc', '_acquireDoc'],
 		['smooth', 'SmoothEntity']
 	])('keeps the compiled %s entry connected to shared health without loading the general client', async (entry, name) => {
-		const path = 'client-' + entry + '.svelte.js';
-		const result = await measure('import { ' + name + ' } from "#/' + path + '"; console.log(' + name + ');');
-		expect(result.modules).toContain('src/' + path);
+		const result = await measure('import { ' + name + ' } from "svelte-realtime/' + entry + '"; console.log(' + name + ');');
+		expect(result.modules).toContain('src/client-' + entry + '.svelte.js');
 		expect(result.modules).toContain('src/client/health.js');
 		expect(result.modules).not.toContain('src/client.js');
 		expect(result.modules).not.toContain('src/client/misc.js');
