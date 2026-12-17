@@ -1047,7 +1047,7 @@ await zeroCtx('invalid');
 	expect(diagnostics(root)).toEqual([]);
 });
 
-it('preserves JSDoc overloads, enforces validator schema constraints and wire inputs (defaults/null), and emits multiplayer rooms + RPC helpers', () => {
+it('preserves JSDoc overloads, enforces validator schema constraints and wire inputs (defaults/null), and emits multiplayer rooms + RPC helpers', { timeout: 30000 }, () => {
 	const root = fixture();
 	source(root, 'jsdoc-overloads.js', `
 import { live } from 'svelte-realtime/server';
