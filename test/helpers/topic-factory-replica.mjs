@@ -94,8 +94,10 @@ globalThis.WebSocket = class extends WebSocket {
 		this.addEventListener('message', ({ data }) => {
 			if (typeof data !== 'string') return;
 			const frame = JSON.parse(data);
-			// A provisional attach precedes the final subscribe answer.
-			if (frame.topic === '__rpc' && frame.data?.topic === feed && !frame.data.attach) answers.push(frame.data);
+			// A provisional attach precedes the final subscribe answer. Answers to
+			// subscribes sent in the same tick arrive together in one batch frame.
+			const replies = frame.topic !== '__rpc' ? [] : frame.event === '__batch' ? frame.data?.batch ?? [] : [frame.data];
+			for (const reply of replies) if (reply?.topic === feed && !reply.attach) answers.push(reply);
 			if (frame.topic === feed) frames.push(frame);
 		});
 	}
