@@ -636,6 +636,37 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 		expect(second.mock.calls.map(args => args[0])).toEqual(['second']);
 	});
 
+	it('does not let a handler change a collector ctx.shared for another call', async () => {
+		const platform = mockPlatform();
+		const rpc = 'batch/shared-scope-' + ++seq;
+		const frozenOutside = [];
+		__register(rpc, live((ctx, n, tamper) => {
+			frozenOutside.push(Object.isFrozen(ctx.shared));
+			ctx.batch(() => {
+				ctx.shared.publish('room', 'e', n);
+				// Whether or not the object is frozen, the change must not reach another call.
+				if (tamper) try { ctx.shared.publish = () => { throw new Error('tampered'); }; } catch {}
+			});
+			ctx.batch(() => { if (!tamper) ctx.shared.publish('room', 'e', n + 10); });
+			return n;
+		}));
+		const alice = mockWs({ id: 'alice' });
+		const bob = mockWs({ id: 'bob' });
+		const send = (ws, n, tamper) => handleRpc(ws, toArrayBuffer({ rpc, id: String(n), args: [n, tamper] }), platform);
+		send(alice, 1, true);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
+		send(alice, 2, false);
+		send(bob, 3, false);
+		await vi.waitFor(() => expect(platform.sent).toHaveLength(3));
+		expect(platform.sent.map(f => f.data)).toMatchObject([
+			{ ok: true, data: 1 }, { ok: true, data: 2 }, { ok: true, data: 3 }
+		]);
+		expect(platform.published.map(p => [p.topic, p.data]).sort((a, b) => a[1] - b[1])).toEqual([
+			['@s/room', 1], ['@s/room', 2], ['@s/room', 3], ['@s/room', 12], ['@s/room', 13]
+		]);
+		expect(frozenOutside).toEqual([true, true, true]);
+	});
+
 	it('keeps a synchronous RPC on the calling branch while another collector is open', async () => {
 		const platform = mockPlatform();
 		const ws = mockWs({ id: 'alice' });
