@@ -180,7 +180,8 @@ describe('replay buffer routing for a publisher without a local subscriber', () 
 	it('refuses a static literal topic starting with the reserved tenant prefix @t/', () => {
 		expect(() => live.stream('@t/nested/leaf', async () => [], { replay: true })).toThrow(/reserved tenant prefix '@t\/'/);
 		expect(() => live.channel('@t/nested/leaf')).toThrow(/reserved tenant prefix '@t\/'/);
-		expect(() => live.flag('@t/nested/leaf', false)).toThrow(/reserved tenant prefix '@t\/'/);
+		expect(() => live.flag('@t/nested/leaf', false)).toThrow(/^\[svelte-realtime\] live\.flag topic '@t\/nested\/leaf' uses reserved tenant prefix '@t\/'/);
+		expect(() => live.flag('__nested', false)).toThrow(/^\[svelte-realtime\] live\.flag topic '__nested' uses reserved prefix '__'/);
 	});
 
 	it('does not retain dynamic wire entries for pattern-covered factory streams across rooms and tenants', async () => {

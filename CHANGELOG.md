@@ -238,6 +238,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A retry of a partial aggregate reset preserves the windows that already reset successfully.
 - `live.forget` reads `cascade.crdt` once, including document names supplied by a class getter or a non-enumerable property.
 - The lockfile check reports missing dependencies even when npm runs the suite with `--silent`.
+- The declaration error for a `live.flag` topic that starts with `__` or `@t/` names `live.flag` instead of `live.stream`. Static stream, channel and flag topics that start with `@t/` throw at declaration.
 
 ## [0.6.0-next.93] - 2026-12-11
 

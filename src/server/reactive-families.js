@@ -100,10 +100,10 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 		throw new Error('[svelte-realtime] live.flag topic must be a non-empty string');
 	}
 	if (topic.startsWith('__')) {
-		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
+		throw new Error(`[svelte-realtime] live.flag topic '${topic}' uses reserved prefix '__'\n  See: https://svti.me/streams`);
 	}
 	if (topic.startsWith('@t/')) {
-		throw new Error(`[svelte-realtime] live.stream topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
+		throw new Error(`[svelte-realtime] live.flag topic '${topic}' uses reserved tenant prefix '@t/'\n  See: https://svti.me/streams`);
 	}
 	if (topic.startsWith(_SHARED_TOPIC_NS)) {
 		throw new Error(`[svelte-realtime] live.flag topic '${topic}' uses reserved shared prefix '@s/' - pass the logical topic with { scope: 'shared' }\n  See: https://svti.me/streams`);
