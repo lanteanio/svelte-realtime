@@ -5111,37 +5111,41 @@ describe('__stream() pagination', () => {
 		unsub();
 	});
 
-	it('keeps keyed snapshot and page rows sanitized without modifying the input', async () => {
+	it('removes top-level reserved keys from keyed snapshot and page rows without modifying the input', async () => {
 		const store = __stream('pag/nested', { merge: 'crud', key: 'id' });
 		const values = [];
 		const unsub = store.subscribe(value => values.push(value));
 		await flush();
-		const tags = [{ name: 'first', prototype: 'ignored' }];
+		const tags = [{ name: 'first', prototype: 'kept' }];
+		const first = JSON.parse('{"id":1,"prototype":"dropped","__proto__":{"polluted":1}}');
+		first.tags = tags;
 		simulateRpcResponse(sendQueuedFn.mock.calls[0][0].id, {
-			ok: true, data: [{ id: 1, tags }], topic: 'pag-nested', merge: 'crud', key: 'id', cursor: 'next', hasMore: true
+			ok: true, data: [first], topic: 'pag-nested', merge: 'crud', key: 'id', cursor: 'next', hasMore: true
 		});
-		expect(values.at(-1)).toEqual([{ id: 1, tags: [{ name: 'first' }] }]);
+		expect(Object.keys(values.at(-1)[0])).toEqual(['id', 'tags']);
+		expect(values.at(-1)[0].tags).toBe(tags);
 		const more = store.loadMore();
-		simulateRpcResponse(sendQueuedFn.mock.calls[1][0].id, {
-			ok: true, data: [{ id: 2, tags }], hasMore: false
-		});
+		const second = JSON.parse('{"id":2,"constructor":{"prototype":{"polluted":1}}}');
+		second.tags = tags;
+		simulateRpcResponse(sendQueuedFn.mock.calls[1][0].id, { ok: true, data: [second], hasMore: false });
 		await more;
-		expect(values.at(-1)[1]).toEqual({ id: 2, tags: [{ name: 'first' }] });
-		expect(tags[0].prototype).toBe('ignored');
+		expect(Object.keys(values.at(-1)[1])).toEqual(['id', 'tags']);
+		expect(Object.keys(first)).toEqual(['id', 'prototype', '__proto__', 'tags']);
+		expect(Object.keys(second)).toEqual(['id', 'constructor', 'tags']);
 		unsub();
 	});
 
-	it('sanitizes nested reserved keys on hydrate and live keyed updates while preserving clean identity', async () => {
+	it('removes top-level reserved keys on hydrate and live keyed updates and keeps clean rows by identity', async () => {
 		const store = __stream('pag/hydrate-live', { merge: 'crud', key: 'id' });
 		const cleanRows = [{ id: 1, geometry: { type: 'Polygon', coordinates: [[[0, 0], [1, 0], [1, 1], [0, 0]]] } }];
 		store.hydrate(cleanRows);
 		expect(store.current[0]).toBe(cleanRows[0]);
 
-		const dirtyHydrate = JSON.parse('[{"id":1,"meta":{"\\u005f_proto__":{"polluted":1},"ok":true}}]');
+		const dirtyHydrate = JSON.parse('[{"id":1,"\\u005f_proto__":{"polluted":1},"meta":{"__proto__":{"kept":1}}}]');
 		store.hydrate(dirtyHydrate);
-		expect(store.current[0]).not.toBe(dirtyHydrate[0]);
-		expect(Object.hasOwn(store.current[0].meta, '__proto__')).toBe(false);
-		expect(store.current[0].meta).toEqual({ ok: true });
+		expect(Object.keys(store.current[0])).toEqual(['id', 'meta']);
+		// Nested values stay as parsed: an own __proto__ there is ordinary data.
+		expect(store.current[0].meta).toBe(dirtyHydrate[0].meta);
 
 		const unsub = store.subscribe(() => {});
 		await flush();
@@ -5154,12 +5158,59 @@ describe('__stream() pagination', () => {
 		simulateTopicMessage('pag-hydrate-live', { event: 'created', data: cleanLive });
 		expect(store.current[1]).toBe(cleanLive);
 
-		const dirtyLive = JSON.parse('{"id":2,"nested":[{"constructor":"bad","keep":"yes"}]}');
+		const dirtyLive = JSON.parse('{"id":2,"constructor":"bad","nested":[{"constructor":"kept"}]}');
 		simulateTopicMessage('pag-hydrate-live', { event: 'updated', data: dirtyLive });
-		expect(store.current[1]).not.toBe(dirtyLive);
-		expect(Object.hasOwn(store.current[1].nested[0], 'constructor')).toBe(false);
-		expect(store.current[1].nested).toEqual([{ keep: 'yes' }]);
+		expect(Object.keys(store.current[1])).toEqual(['id', 'nested']);
+		expect(store.current[1].nested).toBe(dirtyLive.nested);
 		unsub();
+	});
+
+	it('never changes a prototype while merging keyed rows that carry reserved keys at any depth', async () => {
+		const evil = (head) => JSON.parse('{' + head + ',"__proto__":{"polluted":1},"constructor":{"prototype":{"polluted":2}},"prototype":{"polluted":3},'
+			+ '"meta":{"__proto__":{"polluted":4},"constructor":{"prototype":{"polluted":5}}},"list":[{"__proto__":{"polluted":6}}]}');
+		const prototypes = (value, seen = new Set()) => {
+			if (value === null || typeof value !== 'object' || seen.has(value)) return [];
+			seen.add(value);
+			const proto = Object.getPrototypeOf(value);
+			const own = proto === Object.prototype || proto === Array.prototype || proto === null ? [] : [proto];
+			return own.concat(...Object.keys(value).map(k => prototypes(value[k], seen)));
+		};
+		const cases = [
+			['crud', 'id', i => evil('"id":' + i), [['created', 1], ['created', 2], ['updated', 1], ['deleted', 2]]],
+			['presence', 'key', i => evil('"key":"k' + i + '"'), [['update', 1], ['join', 1], ['join', 2], ['update', 2], ['leave', 2]]],
+			['cursor', 'key', i => evil('"key":"k' + i + '"'), [['update', 1], ['update', 2], ['update', 1]]]
+		];
+		for (const [merge, key, row, events] of cases) {
+			const topic = 'proto-' + merge;
+			const store = __stream('proto/' + merge, { merge, key });
+			const unsub = store.subscribe(() => {});
+			await flush();
+			const seen = [];
+			const check = label => { if (prototypes(store.current).length) seen.push(merge + ' ' + label); };
+			const sent = sendQueuedFn.mock.calls.at(-1)[0];
+			simulateRpcResponse(sent.id, { ok: true, data: [row(9)], topic, merge, key, cursor: 'next', hasMore: true });
+			check('snapshot');
+			for (const [event, i] of events) {
+				simulateTopicMessage(topic, { event, data: row(i) });
+				check(event + ' ' + i);
+			}
+			simulateTopicMessage(topic, { event: merge === 'crud' ? 'refreshed' : 'set', data: [row(3), row(4)] });
+			check('replace');
+			simulateTopicMessage(topic, { event: merge === 'crud' ? 'created' : 'update', data: row(5) });
+			check('after replace');
+			if (merge === 'crud') {
+				const more = store.loadMore();
+				simulateRpcResponse(sendQueuedFn.mock.calls.at(-1)[0].id, { ok: true, data: [row(6)], hasMore: false });
+				await more;
+				check('page');
+			}
+			store.hydrate([row(7)]);
+			check('hydrate');
+			expect(seen).toEqual([]);
+			unsub();
+		}
+		expect(Object.prototype).not.toHaveProperty('polluted');
+		expect(Function.prototype).not.toHaveProperty('polluted');
 	});
 
 	it('loadMore returns false when no cursor or hasMore', async () => {
@@ -13180,9 +13231,7 @@ describe('__stream() received frames waiting for an animation frame', () => {
 				const s = await open(mod.__stream, 'fq/cgetter', { merge: 'cursor' }, { topic: 'fq-cgetter' });
 				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'before' } });
 				const marker = vi.fn(() => { s.store.hydrate([{ key: 'hydrated' }]); });
-				const data = { key: 'after' };
-				Object.defineProperty(data, 'reqId', { enumerable: false, get: marker });
-				simulateTopicMessage('fq-cgetter', { event: 'update', data });
+				simulateTopicMessage('fq-cgetter', { event: 'update', data: { key: 'after', get reqId() { return marker(); } } });
 				expect(marker).not.toHaveBeenCalled();
 				frames.run();
 				expect(s.last().map(row => row.key)).toEqual(['before', 'after']);

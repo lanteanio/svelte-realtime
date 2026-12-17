@@ -138,4 +138,10 @@ export const moveCursor = live(async (ctx, docId, x, y) => {
 
 Events: `update` (add/update by key), `remove` (remove by key), `set` (replace all).
 
+## Reserved keys in keyed rows
+
+`crud`, `presence` and `cursor` rows arrive without own `__proto__`, `constructor` and `prototype` keys at their top level, whether they come from the first load, `loadMore()`, `hydrate()` or a live event. A clean row keeps its identity. A row that carried one of these keys is replaced by a copy without it; the data you passed in is not modified. This covers plain objects, which is what `JSON.parse` produces. Class instances and objects from another realm that you pass to `hydrate()` are kept as they are.
+
+Values below the top level are delivered exactly as `JSON.parse` produced them. There a `__proto__` key is an ordinary own property and changes no prototype. The client never copies row data into existing objects by assignment, so these keys cannot reach `Object.prototype` through a stream. They only matter to code that copies or merges received JSON with assignment semantics (`copy[key] = value`), such as a hand-written deep merge or clone helper; Svelte's `$state.snapshot()` copies plain objects this way too. A copy made like that from an object with an own `__proto__` key inherits from that key's value. That holds for every JSON source alike, RPC results and `set` or `latest` streams included: merge received data with a function that skips these three keys.
+
 See [stream options](stream-options.md) for more ways to control delivery.

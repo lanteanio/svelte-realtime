@@ -252,7 +252,7 @@ import { derived, writable } from 'svelte/store';
 import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _sampleCurrent, _notifyCurrent } from './current.js';
 import { assert } from '../shared/assert.js';
 import { mergeKeyField, rebuildIndex, isStaleRow } from '../shared/merge.js';
-import { sanitizeRowData } from '../shared/safe-assign.js';
+import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
 import { createManualRollbacks } from './manual-rollback.js';
@@ -1919,12 +1919,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** Validate array ingress without modifying the caller's snapshot. */
 	function _prepareRows(value, sanitized = false) {
-		if (!sanitized && (merge === 'crud' || merge === 'presence' || merge === 'cursor')) value = sanitizeRowData(value);
-		if (!Array.isArray(value)) return value;
+		if (!Array.isArray(value)) return !sanitized && (merge === 'crud' || merge === 'presence' || merge === 'cursor') ? sanitizeRowData(value) : value;
 		if (merge !== 'set' && merge !== 'latest') {
 			const field = mergeKeyField(merge, key);
 			let hasMissing = false;
 			let hasDuplicate = false;
+			let hasReserved = false;
 			const seen = new Set();
 			for (let i = 0; i < value.length; i++) {
 				const row = value[i];
@@ -1932,10 +1932,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					hasMissing = true;
 					continue;
 				}
+				if (!sanitized && hasReservedKey(row)) hasReserved = true;
 				const kv = row[field];
 				if (seen.has(kv)) hasDuplicate = true;
 				else seen.add(kv);
 			}
+			if (hasReserved) value = sanitizeRowData(value);
 			if (hasMissing) _warnMissingKey();
 			if (hasMissing || hasDuplicate) {
 				const deduped = [];
@@ -2055,17 +2057,17 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		let base = value;
 		let fresh = page;
 		if (merge !== 'set' && merge !== 'latest') {
-			page = sanitizeRowData(page);
 			const k = mergeKeyField(merge, key);
 			/** @type {Map<any, number>} key -> position in `fresh`, so a page that repeats a key keeps only its last row */
 			const pagePos = new Map();
 			fresh = [];
-			for (const item of page) {
+			for (let item of page) {
 				const kv = item != null && typeof item === 'object' ? item[k] : undefined;
 				if (kv === undefined) {
 					_warnMissingKey();
 					continue;
 				}
+				if (hasReservedKey(item)) item = sanitizeRowData(item);
 				const existing = index.get(kv);
 				if (existing !== undefined && merge === 'crud' && isStaleRow(rowVersion, item, base[existing])) continue;
 				if (accepted) accepted.push(item);

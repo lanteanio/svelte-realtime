@@ -4,9 +4,12 @@
  * Defense-in-depth helpers for sanitizing user-supplied object data
  * before it lands in framework-owned reactive state.
  *
- * JSON can contain ordinary own properties named `__proto__`, `constructor`
- * or `prototype`. Keep those names out of keyed rows and snapshot copies
- * before application code uses the data in property assignments.
+ * JSON.parse turns a `__proto__`, `constructor` or `prototype` key into an
+ * ordinary own data property; it only becomes dangerous when code copies it
+ * with assignment semantics (`Object.assign`, `target[key] = value`). Keyed
+ * rows lose these keys at the top level on every ingress path. Nested values
+ * stay exactly as parsed: the client never merges row data into existing
+ * objects by assignment.
  *
  * @module svelte-realtime/shared/safe-assign
  */
@@ -32,239 +35,74 @@ export const PROTO_POLLUTION_KEYS = Object.freeze(['__proto__', 'constructor', '
  */
 export function safeAssign(dst, src) {
 	for (const k of Object.keys(src)) {
-		if (reserved(k)) continue;
+		if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
 		/** @type {any} */ (dst)[k] = /** @type {any} */ (src)[k];
 	}
 	return dst;
 }
 
 const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
-const getDesc = Object.getOwnPropertyDescriptor;
 const getProto = Object.getPrototypeOf;
+const getDesc = Object.getOwnPropertyDescriptor;
 const objProto = Object.prototype;
-const arrProto = Array.prototype;
-const isArray = Array.isArray;
-const emptyObj = {};
+const ObjectCtor = Object;
 
-/** @param {unknown} value */
-function rowContainer(value) {
-	if (typeof value !== 'object' || value === null) return false;
-	if (isArray(value)) return true;
-	const proto = getProto(value);
-	return proto === objProto || proto === null;
-}
-
-/** @param {string} key */
-function reserved(key) {
-	return key === '__proto__' || key === 'constructor' || key === 'prototype';
-}
-
-/** @param {object} value */
-function hasReserved(value) {
-	return ('prototype' in value && hasOwn(value, 'prototype'))
-		|| hasOwn(value, '__proto__')
-		|| hasOwn(value, 'constructor');
+/**
+ * Cheap pre-filter: three inline-cached loads. A plain object without an own
+ * reserved key always answers false. True only means "check precisely": a
+ * null-prototype object, a class instance or an own reserved key. Reads the
+ * three names with [[Get]], so an own accessor of that name runs; JSON never
+ * produces accessors.
+ * @param {any} row
+ */
+function mayHaveReservedKey(row) {
+	return row.constructor !== ObjectCtor || row.__proto__ !== objProto || row.prototype !== undefined;
 }
 
 /**
- * True when `Object.prototype` carries no enumerable properties, so `for..in`
- * on a plain object only visits own enumerable keys without touching inherited
- * getters.
+ * True when `row` has an own `__proto__`, `constructor` or `prototype` key
+ * whose value differs from the one the row inherits under that name. An own
+ * key that repeats the inherited value (`constructor: Object`, `prototype:
+ * undefined`) passes the pre-filter: it changes nothing, and JSON cannot
+ * produce it.
+ * @param {object} row
  */
-function hasCleanObjectProto() {
-	for (const _ in emptyObj) return false;
-	return true;
+export function hasReservedKey(row) {
+	return mayHaveReservedKey(row) && (hasOwn(row, '__proto__') || hasOwn(row, 'constructor') || hasOwn(row, 'prototype'));
 }
 
-/**
- * Slow descriptor-based array scan used when `Object.prototype` has enumerable
- * properties or an array uses a custom prototype.
- * @param {any[]} arr
- * @param {number} depth
- * @param {number} remaining
- * @returns {number}
- */
-function scanArraySlow(arr, depth, remaining) {
-	if (depth === 0 || --remaining < 0) return -1;
-	if (('prototype' in arr && hasOwn(arr, 'prototype')) || hasOwn(arr, '__proto__') || hasOwn(arr, 'constructor')) return -1;
-	for (let i = 0, len = arr.length; i < len; i++) {
-		if (!hasOwn(arr, i)) continue;
-		const desc = getDesc(arr, i);
-		if (!desc || !hasOwn(desc, 'value')) continue;
-		const child = desc.value;
-		if (typeof child !== 'object' || child === null) continue;
-		if (isArray(child)) {
-			remaining = scanArraySlow(child, depth - 1, remaining);
-			if (remaining < 0) return -1;
-		} else {
-			const proto = getProto(child);
-			if (proto === objProto || proto === null) {
-				remaining = scanObjectSlow(child, depth - 1, remaining);
-				if (remaining < 0) return -1;
-			}
-		}
+/** @param {any} row */
+function sanitizeRow(row) {
+	if (typeof row !== 'object' || row === null || Array.isArray(row) || !hasReservedKey(row)) return row;
+	const proto = getProto(row);
+	if (proto !== objProto && proto !== null) return row;
+	// Copy descriptors: accessors stay accessors and no inherited setter runs.
+	const clone = Object.create(proto);
+	for (const k of Object.keys(row)) {
+		if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+		Object.defineProperty(clone, k, /** @type {PropertyDescriptor} */ (getDesc(row, k)));
 	}
-	return remaining;
+	return clone;
 }
 
 /**
- * Slow descriptor-based plain-object scan used when `Object.prototype` has
- * enumerable properties so inherited getters never run.
- * @param {Record<string, any>} obj
- * @param {number} depth
- * @param {number} remaining
- * @returns {number}
- */
-function scanObjectSlow(obj, depth, remaining) {
-	if (depth === 0 || --remaining < 0) return -1;
-	if (('prototype' in obj && hasOwn(obj, 'prototype')) || hasOwn(obj, '__proto__') || hasOwn(obj, 'constructor')) return -1;
-	for (const key in obj) {
-		const desc = getDesc(obj, key);
-		if (desc === undefined || !hasOwn(desc, 'value')) continue;
-		const child = desc.value;
-		if (typeof child !== 'object' || child === null) continue;
-		if (isArray(child)) {
-			remaining = scanArraySlow(child, depth - 1, remaining);
-			if (remaining < 0) return -1;
-		} else {
-			const proto = getProto(child);
-			if (proto === objProto || proto === null) {
-				remaining = scanObjectSlow(child, depth - 1, remaining);
-				if (remaining < 0) return -1;
-			}
-		}
-	}
-	return remaining;
-}
-
-/**
- * Fast array scan for clean plain JSON/row payloads. Skips holes via `hasOwn`
- * so `Array.prototype` or custom-prototype getters on missing indices never run.
- * Returns negative when a reserved key is found or when the depth/node budget
- * is exhausted so the caller falls back to `filterGraph`.
- * @param {any[]} arr
- * @param {number} depth
- * @param {number} remaining
- * @returns {number}
- */
-function scanArray(arr, depth, remaining) {
-	if (depth === 0 || --remaining < 0) return -1;
-	if (('prototype' in arr && hasOwn(arr, 'prototype')) || hasOwn(arr, '__proto__') || hasOwn(arr, 'constructor')) return -1;
-	if (getProto(arr) !== arrProto) return scanArraySlow(arr, depth, remaining + 1);
-	for (let i = 0, len = arr.length; i < len; i++) {
-		if (i in arrProto && !hasOwn(arr, i)) continue;
-		const child = arr[i];
-		if (typeof child !== 'object' || child === null) continue;
-		if (isArray(child)) {
-			remaining = scanArray(child, depth - 1, remaining);
-			if (remaining < 0) return -1;
-		} else {
-			const proto = getProto(child);
-			if (proto === objProto || proto === null) {
-				remaining = scanObject(child, depth - 1, remaining);
-				if (remaining < 0) return -1;
-			}
-		}
-	}
-	return remaining;
-}
-
-/**
- * Fast plain-object scan for clean JSON/row payloads when `Object.prototype`
- * has no enumerable properties. Checks reserved own keys first before reading
- * any property values so reserved-name getters are stripped without running.
- * @param {Record<string, any>} obj
- * @param {number} depth
- * @param {number} remaining
- * @returns {number}
- */
-function scanObject(obj, depth, remaining) {
-	if (depth === 0 || --remaining < 0) return -1;
-	if (('prototype' in obj && hasOwn(obj, 'prototype')) || hasOwn(obj, '__proto__') || hasOwn(obj, 'constructor')) return -1;
-	for (const key in obj) {
-		const child = obj[key];
-		if (typeof child !== 'object' || child === null) continue;
-		if (isArray(child)) {
-			remaining = scanArray(child, depth - 1, remaining);
-			if (remaining < 0) return -1;
-		} else {
-			const proto = getProto(child);
-			if (proto === objProto || proto === null) {
-				remaining = scanObject(child, depth - 1, remaining);
-				if (remaining < 0) return -1;
-			}
-		}
-	}
-	return remaining;
-}
-
-/**
- * Remove reserved own keys throughout plain row objects and array elements. Preserve
- * untouched branches, shared references, cycles and non-plain values.
+ * Return a keyed row, or an array of rows, without own `__proto__`,
+ * `constructor` and `prototype` keys at the row's top level. A clean row
+ * or array is returned as is. A dirty plain row is replaced by a copy; the
+ * input is never modified. Nested values and non-plain rows are left alone.
  * @template T
  * @param {T} data
  * @returns {T}
  */
 export function sanitizeRowData(data) {
-	if (typeof data !== 'object' || data === null) return data;
-	if (isArray(data)) {
-		// Allow large pages proportionally more work than a single row.
-		const budget = data.length > 1024 ? data.length * 64 : 65536;
-		const ok = hasCleanObjectProto()
-			? scanArray(data, 64, budget) >= 0
-			: scanArraySlow(data, 64, budget) >= 0;
-		if (ok) return data;
-		return filterGraph(data);
+	if (!Array.isArray(data)) return sanitizeRow(data);
+	let out = null;
+	for (let i = 0; i < data.length; i++) {
+		const row = data[i];
+		const clean = sanitizeRow(row);
+		if (clean !== row) (out ??= data.slice())[i] = clean;
 	}
-	const proto = getProto(data);
-	if (proto !== objProto && proto !== null) return data;
-	const ok = hasCleanObjectProto()
-		? scanObject(/** @type {Record<string, any>} */ (data), 64, 65536) >= 0
-		: scanObjectSlow(/** @type {Record<string, any>} */ (data), 64, 65536) >= 0;
-	if (ok) return data;
-	return filterGraph(data);
-}
-
-/** @param {any} data */
-function filterGraph(data) {
-	const nodes = [data];
-	/** @type {Map<object, object[]>} */
-	const parents = new Map([[data, []]]);
-	const copies = new Map();
-	/** @param {any} value */
-	function copyNode(value) {
-		if (!copies.has(value)) copies.set(value, isArray(value) ? new Array(value.length) : Object.create(getProto(value)));
-	}
-	for (const node of nodes) {
-		if (hasReserved(node)) copyNode(node);
-		for (const key of Object.keys(node)) {
-			if (reserved(key)) continue;
-			const desc = getDesc(node, key);
-			if (!desc || !hasOwn(desc, 'value')) continue;
-			const child = desc.value;
-			if (!rowContainer(child)) continue;
-			let refs = parents.get(child);
-			if (!refs) {
-				parents.set(child, refs = []);
-				nodes.push(child);
-			}
-			refs.push(node);
-		}
-	}
-	// Copy only affected ancestors. Map iteration includes newly added parents.
-	for (const node of copies.keys()) {
-		for (const parent of parents.get(node) ?? []) copyNode(parent);
-	}
-	for (const [node, copy] of copies) {
-		for (const key of Object.keys(node)) {
-			if (reserved(key)) continue;
-			const desc = getDesc(node, key);
-			if (!desc) continue;
-			if (hasOwn(desc, 'value')) copy[key] = copies.get(desc.value) ?? desc.value;
-			else Object.defineProperty(copy, key, desc);
-		}
-	}
-	return copies.get(data) ?? data;
+	return /** @type {any} */ (out ?? data);
 }
 
 /**
