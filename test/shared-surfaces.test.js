@@ -191,6 +191,34 @@ describe('scope validation and reserved @s/ namespace invariants', () => {
 		expect(() => acmeCtx.batch([{ topic: '@s/gallery', event: 'add', data: {} }])).toThrow(/refuses '@s\/'/);
 		expect(() => guestCtx.batch([{ topic: '@s/gallery', event: 'add', data: {} }])).toThrow(/refuses '@s\/'/);
 	});
+
+	it('refuses a tenant-scoped topic factory that resolves into the shared namespace', async () => {
+		// A shared stream admits callers through its own access check. A tenant-scoped
+		// stream whose factory returns a client-chosen name must not reach the same wire topic.
+		__register('gate/shared', live.public(live.stream('gallery', async () => ['shared row'], {
+			scope: 'shared', merge: 'set', access: () => false
+		})));
+		__register('gate/echo', live.public(live.stream((_ctx, name) => name, async () => ['echo'], { merge: 'set' })));
+		const platform = mockPlatform();
+		const reply = async (ws, id, path, args) => {
+			handleRpc(ws, toArrayBuffer({ rpc: path, id, args, stream: true }), platform);
+			await flush();
+			return platform.sent.find((f) => f.event === id)?.data;
+		};
+
+		const visitor = mockWs({ id: 'v1' });
+		expect(await reply(visitor, 'e1', 'gate/shared', [])).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+		expect(await reply(visitor, 'e2', 'gate/echo', ['@s/gallery'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(visitor.isSubscribed('@s/gallery')).toBe(false);
+
+		_setTenantResolver((u) => u?.org ?? null);
+		const guest = mockWs({ id: 'g1' });
+		const acme = mockWs({ id: 'a1', org: 'acme' });
+		expect(await reply(guest, 'e3', 'gate/echo', ['@s/gallery'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(await reply(acme, 'e4', 'gate/echo', ['@s/gallery'])).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+		expect(guest.isSubscribed('@s/gallery')).toBe(false);
+		expect(acme.isSubscribed('@t/acme/@s/gallery')).toBe(false);
+	});
 });
 
 describe('ctx.shared, live.shared, atomic ctx.batch(fn), and createTestContext', () => {
