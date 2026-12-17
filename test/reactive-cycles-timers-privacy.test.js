@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
 	live,
 	combineMax,
@@ -128,20 +128,27 @@ describe('async reactive cycle guards', () => {
 		__registerAggregate('dagg/b', aggB);
 		_activateDerived(platform);
 
-		platform.publish('dagg:a', 'seed', { x: 1 });
-		await wait(300);
+		// Every hop waits on a debounce timer. Windows rounds 1 ms up to its
+		// 15.6 ms tick, so the hops run on fake time instead of a wall clock.
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			platform.publish('dagg:a', 'seed', { x: 1 });
+			await vi.advanceTimersByTimeAsync(300);
 
-		const total = reducesA + reducesB;
-		expect(total).toBeGreaterThan(0);
-		expect(total).toBeLessThanOrEqual(12);
+			const total = reducesA + reducesB;
+			expect(total).toBeGreaterThan(0);
+			expect(total).toBeLessThanOrEqual(12);
 
-		await wait(60);
-		expect(reducesA + reducesB).toBe(total);
+			await vi.advanceTimersByTimeAsync(60);
+			expect(reducesA + reducesB).toBe(total);
 
-		// Fresh independent publish is not poisoned by the earlier stopped cycle.
-		platform.publish('dagg:a', 'seed', { x: 2 });
-		await wait(300);
-		expect(reducesA + reducesB).toBeGreaterThan(total);
+			// Fresh independent publish is not poisoned by the earlier stopped cycle.
+			platform.publish('dagg:a', 'seed', { x: 2 });
+			await vi.advanceTimersByTimeAsync(300);
+			expect(reducesA + reducesB).toBeGreaterThan(total);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 
@@ -371,7 +378,8 @@ describe('reactive diamond glitch elimination', () => {
 		expect(fxEvents).toEqual(['c1']);
 	});
 
-	it('does not downgrade wave 2 on blocker C when a slower wave 1 branch arrives (success and error paths)', async () => {
+	// D settles before B arrives at C, or after it when the machine stalls.
+	it.each([0, 20])('does not downgrade wave 2 on blocker C when a slower wave 1 branch arrives (success and error paths, D after %i ms)', async (dDelay) => {
 		const { platform } = createMockPlatform();
 		const mRuns = [];
 		let cCalls = 0;
@@ -383,7 +391,7 @@ describe('reactive diamond glitch elimination', () => {
 			if (failC) throw new Error('c failed');
 			return 'c' + cCalls;
 		}, { debounce: 25 });
-		const dD = live.derived(['mono:a2'], async () => { await tick(); return 'd2'; });
+		const dD = live.derived(['mono:a2'], async () => { await (dDelay ? wait(dDelay) : tick()); return 'd2'; });
 		const dM = live.derived(['mono:c', 'mono:d'], async () => { mRuns.push(cCalls); return cCalls; });
 
 		__registerDerived('mono:b', dB);
@@ -392,22 +400,28 @@ describe('reactive diamond glitch elimination', () => {
 		__registerDerived('mono:m', dM);
 		_activateDerived(platform);
 
-		// Success path: wave 1 starts slow B; wave 2 starts debounced C + fast D (M defers on C for wave 2);
-		// wave 1's B arrives at C mid-debounce -> C must retain wave 2 and fire M once without leaking waiters.
-		platform.publish('mono:a1', 'go', {});
-		await wait(5);
-		platform.publish('mono:a2', 'go', {});
-		await wait(80);
-		expect(mRuns).toEqual([1]);
+		// Real timers do not keep this order on a loaded machine.
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate'] });
+		try {
+			// Success path: wave 1 starts slow B; wave 2 starts debounced C + fast D (M defers on C for wave 2);
+			// wave 1's B arrives at C mid-debounce -> C must retain wave 2 and fire M once without leaking waiters.
+			platform.publish('mono:a1', 'go', {});
+			await vi.advanceTimersByTimeAsync(5);
+			platform.publish('mono:a2', 'go', {});
+			await vi.advanceTimersByTimeAsync(80);
+			expect(mRuns).toEqual([1]);
 
-		// Error path: wave 3 starts slow B, wave 4 starts debounced failing C + fast D ->
-		// M must still wake once (not hang!) and must NOT spuriously re-fire wave 2.
-		failC = true;
-		platform.publish('mono:a1', 'go', {});
-		await wait(5);
-		platform.publish('mono:a2', 'go', {});
-		await wait(80);
-		expect(mRuns).toEqual([1, 2]);
+			// Error path: wave 3 starts slow B, wave 4 starts debounced failing C + fast D ->
+			// M must still wake once (not hang!) and must NOT spuriously re-fire wave 2.
+			failC = true;
+			platform.publish('mono:a1', 'go', {});
+			await vi.advanceTimersByTimeAsync(5);
+			platform.publish('mono:a2', 'go', {});
+			await vi.advanceTimersByTimeAsync(80);
+			expect(mRuns).toEqual([1, 2]);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('keeps wave 2 deferred when a debounced blocker is invalidated mid-compute by stale wave 1', async () => {
