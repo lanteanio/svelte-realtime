@@ -99,6 +99,7 @@ Note also that the signature, timestamp, and `idempotency-key` headers are **not
 | `maxRedirects` | `5` | Redirect hops to follow; every hop is re-gated. `0` refuses all redirects. |
 | `urlMode` | `'strict'` | SSRF posture: `strict` (range-check + DNS pin), `allowlist` (+ host in `allow`), or `off` (no range check / no pin; scheme gate stays on). |
 | `allow` | - | Allowlisted hostnames for `urlMode: 'allowlist'`. |
+| `nat64Prefix` | - | Your network's NAT64 prefix, for example `'64:ff9b::/96'`. The URL check reads the IPv4 embedded in that prefix exactly instead of trying every length (at registration; on deliveries and redirect hops with `svelte-adapter-uws` later than 0.6.0-next.99). Only for NAT64 networks; declare the exact prefix your translator uses, because a wrong length can admit an address the check would refuse. |
 | `validateUrl` | - | Additional restriction `(url) => boolean \| Promise<boolean>`, ANDed with the built-in guard on every hop. Narrows only. |
 | `resolve` | `node:dns` | Custom DNS resolver `(hostname) => address \| address[] \| Promise<...>` for the pin. |
 | `onFailure` | - | Called on delivery failure after retries (or on a blocked URL / payload / redirect, or an event past the limits below). |
