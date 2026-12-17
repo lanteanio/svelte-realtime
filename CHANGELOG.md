@@ -96,6 +96,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Security
 
 - The documented login check `if (!ctx.user)` never refused anyone, because the adapter supplies a user object for every visitor. If you copied it and also serve anonymous visitors, use `guard({ authenticated: true })` or `if (!ctx.user?.id)`. See [requiring a signed-in user](docs/access-control.md#require-a-signed-in-user).
+- The Postgres NOTIFY example loaded each customer's own orders but published every new row to the shared `orders` topic, so every subscriber received every customer's orders. The stream and the trigger now use the per-user topic `orders:<user id>`. If you copied it, change both. See [Postgres NOTIFY](docs/postgres-notify.md).
 - Stream publishers now apply declared projections before relay and replay even without local subscribers. For context-dependent or opaque topic factories, supply `transformTopic` on every worker. Existing replay entries keep their original values. See [stream projections](docs/0.6-upgrade.md#stream-projections).
 
 ### Deprecated

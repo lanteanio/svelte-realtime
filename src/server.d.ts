@@ -5691,7 +5691,13 @@ export interface PipeTransform {
  * @example
  * ```js
  * export const notifications = pipe(
- *   live.stream('notifications', async (ctx) => db.notifications.all()),
+ *   live.stream(
+ *     (ctx) => {
+ *       if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
+ *       return `notifications:${ctx.user.id}`;
+ *     },
+ *     async (ctx) => db.notifications.forUser(ctx.user.id)
+ *   ),
  *   pipe.filter((ctx, item) => !item.dismissed),
  *   pipe.sort('createdAt', 'desc'),
  *   pipe.limit(20)

@@ -4,10 +4,13 @@ Composable server-side stream transforms for initial data. Fixed-source `live.de
 
 ```js
 // src/live/notifications.js
-import { live, pipe } from 'svelte-realtime/server';
+import { live, pipe, LiveError } from 'svelte-realtime/server';
 
 export const myNotifications = pipe(
-  live.stream((ctx) => `notifications:${ctx.user.id}`, async (ctx) => {
+  live.stream((ctx) => {
+    if (!ctx.user?.id) throw new LiveError('UNAUTHENTICATED');
+    return `notifications:${ctx.user.id}`;
+  }, async (ctx) => {
     return db.notifications.forUser(ctx.user.id);
   }, { merge: 'crud', key: 'id' }),
 
