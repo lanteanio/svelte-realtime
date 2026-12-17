@@ -2159,23 +2159,32 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * Only an unpublished browser frame can have gaps. Move the surviving
 	 * suffix once before anyone can see the array.
 	 * @param {any[]} value
-	 * @param {any} index
+	 * @param {CrudIndex} index
 	 * @param {DeletedRows} gaps
 	 */
 	function _compactCrud(value, index, gaps) {
-		if (index instanceof CrudIndex) {
-			index.compact(value, gaps.first, gaps.count);
-		} else {
-			let next = gaps.first;
-			for (let i = next + 1; i < value.length; i++) {
-				const row = value[i];
-				if (row === null) continue;
-				value[next] = row;
-				index.set(row[key], next++);
-			}
-			value.length = next;
-		}
+		index.compact(value, gaps.first, gaps.count);
 		gaps.count = 0;
+	}
+
+	/**
+	 * Release the keys of rows [from, to) that the index still maps to them.
+	 * A surviving duplicate of a released key needs a rebuild afterwards.
+	 * @param {any[]} value
+	 * @param {CrudIndex} index
+	 * @param {number} from
+	 * @param {number} to
+	 */
+	function _releaseEvicted(value, index, from, to) {
+		let mapped = false;
+		for (let i = from; i < to; i++) {
+			const ek = value[i][key];
+			if (index.map.get(ek) === index.ranks[i]) {
+				index.map.delete(ek);
+				mapped = true;
+			}
+		}
+		return mapped && index.hasDuplicates;
 	}
 
 	/**
@@ -2212,17 +2221,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (index instanceof CrudIndex) {
 					index.unshiftKey(k, value, key);
 					if (max && value.length > max) {
-						let evictedMapped = false;
-						for (let i = max; i < value.length; i++) {
-							const ek = value[i][key];
-							if (index.map.get(ek) === index.ranks[i]) {
-								index.map.delete(ek);
-								evictedMapped = true;
-							}
-						}
+						const rebuild = _releaseEvicted(value, index, max, value.length);
 						value.length = max;
 						index.truncate(max);
-						if (evictedMapped && index.hasDuplicates) index.rebuild(value, key);
+						if (rebuild) index.rebuild(value, key);
 					}
 				} else {
 					for (const [ek, i] of index) index.set(ek, i + 1);
@@ -2242,23 +2244,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						if (gaps?.count) _compactCrud(value, index, gaps);
 						const drop = value.length - max;
 						if (drop > 0) {
-							let evictedMapped = false;
-							for (let i = 0; i < drop; i++) {
-								const ek = value[i][key];
-								if (index.map.get(ek) === index.ranks[i]) {
-									index.map.delete(ek);
-									evictedMapped = true;
-								}
-							}
+							const rebuild = _releaseEvicted(value, index, 0, drop);
 							value.splice(0, drop);
 							index.dropFront(drop);
-							if (evictedMapped && index.hasDuplicates) index.rebuild(value, key);
+							if (rebuild) index.rebuild(value, key);
 						}
 					}
 				} else {
 					index.set(k, value.length - 1);
-					if (max && value.length - (gaps?.count || 0) > max) {
-						if (gaps?.count) _compactCrud(value, index, gaps);
+					if (max && value.length > max) {
 						const removed = value.splice(0, value.length - max);
 						for (const item of removed) index.delete(item[key]);
 						_rebuildIndexFn(value, index);
