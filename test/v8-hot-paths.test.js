@@ -6,7 +6,7 @@ import {
 	_resetRateLimits
 } from '../src/server.js';
 import { _buildCtx, _getCtxHelpers } from '../src/server/ctx.js';
-import { _ctxHelpersCache, _rateLimits } from '../src/server/state.js';
+import { _ctxHelpersCache, _presenceRef, _rateLimits } from '../src/server/state.js';
 import {
 	_admitRpc,
 	_closeRpcConnection,
@@ -15,7 +15,7 @@ import {
 	_rpcRoute
 } from '../src/server/rpc-admission.js';
 import { _consumeRateLimitBucket } from '../src/server/rate-limit.js';
-import { _presenceRosterEntry } from '../src/server/presence.js';
+import { _clusterPresenceMerge, _presenceRosterEntry } from '../src/server/presence.js';
 import { createInterestState } from '../src/server/interest.js';
 import { createRttTracker } from '../src/server/rtt.js';
 import { exceedsEnvelopeDepth } from '../src/server/validate.js';
@@ -190,6 +190,21 @@ describe('server and client hot-path optimizations', () => {
 		expect(() => _consumeRateLimitBucket('u-new', 5, 60000, { user: { id: 'u-new' }, tenantId: null }, 'u-new'))
 			.toThrow(/Too many concurrent rate-limit identities/);
 		expect(_rateLimits.has('direct-no-points')).toBe(true);
+	});
+
+	it('drops __proto__, constructor and prototype from a merged presence row', () => {
+		const ref = 'room\0alice';
+		const data = JSON.parse('{"name":"Alice","constructor":"c","prototype":"p","__proto__":{"polluted":true},"lock:doc":true}');
+		_presenceRef.set(ref, { count: 1, timer: null, data, platform: {}, gone: false });
+		try {
+			expect(_clusterPresenceMerge({}, 'room', 'alice', { 'lock:doc': null, selection: { from: 1 } })).toBeNull();
+			const merged = _presenceRef.get(ref).data;
+			expect(Object.keys(merged)).toEqual(['name', 'selection']);
+			expect(Object.getPrototypeOf(merged)).toBe(Object.prototype);
+			expect(merged.polluted).toBeUndefined();
+		} finally {
+			_presenceRef.delete(ref);
+		}
 	});
 
 	it('lifts presence sticky fields cleanly, enforces Uint8Array depth limits, ranks hotspot/budgeted interest via typed arrays, and rotates RTT tracker', () => {

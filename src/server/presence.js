@@ -262,18 +262,10 @@ export const _PRESENCE_REFUSED_CAP = 'the roster entry would exceed ' + _PRESENC
 export const _PRESENCE_REFUSED_PAYLOAD = 'selection and lock fields need an object presence payload';
 
 /**
- * Merge a sticky delta into a serialized roster row. With `stamps` false only
- * the releases apply. Returns the merged row, or the refusal reason: the cap,
- * or a payload that is not a plain object (a string, number, array or null
- * has nowhere to carry a field; the row is left as it is).
- * @param {string} raw
- * @param {Record<string, any>} delta
- * @param {boolean} [stamps]
- * @returns {{ row: string, refused: string | null }}
- */
-/**
  * Apply a presence delta into a fresh fast-mode object without `delete`
- * (avoiding V8 dictionary-mode transitions on presence payloads).
+ * (avoiding V8 dictionary-mode transitions on presence payloads). Fields named
+ * `__proto__`, `constructor` or `prototype` are not carried into the result,
+ * the same names the roster lift leaves out.
  * @param {Record<string, any>} src
  * @param {Record<string, any>} delta
  * @param {boolean} stamps
@@ -303,6 +295,16 @@ function _applyPresenceDelta(src, delta, stamps) {
 	return next;
 }
 
+/**
+ * Merge a sticky delta into a serialized roster row. With `stamps` false only
+ * the releases apply. Returns the merged row, or the refusal reason: the cap,
+ * or a payload that is not a plain object (a string, number, array or null
+ * has nowhere to carry a field; the row is left as it is).
+ * @param {string} raw
+ * @param {Record<string, any>} delta
+ * @param {boolean} [stamps]
+ * @returns {{ row: string, refused: string | null }}
+ */
 function _mergePresenceRow(raw, delta, stamps = true) {
 	let cur;
 	try { cur = JSON.parse(raw); } catch { cur = null; }

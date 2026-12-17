@@ -53,6 +53,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
+- Merging a lock or selection into a presence row drops fields named `__proto__`, `constructor` or `prototype`, the names the roster already leaves out while a lock or selection is held.
 - `svelte_realtime_assertion_violations_total` carries a `severity` label (`soft` or `fatal`), matching the adapter and extensions counters. Queries on the exact label set need the new `severity` label, while sums such as `sum by (category)` keep working.
 
 - The README opens with the quick start and a working counter. Each feature has its own guide under `docs/`, which ships in the npm package.
