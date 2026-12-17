@@ -31,7 +31,8 @@ replaced one is retired for good, with one `delivery-authorization.replaced`
 warning. Hooks of a retired call never take back over: `init` throws, and the
 other hooks close their connection with 1011 and log
 `delivery-authorization.stale` once. A dev reload of `hooks.ws` therefore
-switches to the new policy without reinstalling it when
+installs the bridge again on the new platform the dev server hands the new
+hooks, and switches to the new policy when
 `deliveryAuthorizationOptions` are unchanged and the server runtime remains a
 single module instance (the dev server closes the old connections and runs only
 the new hooks), and a `realtime()` call whose hooks are never mounted changes
@@ -121,7 +122,7 @@ realtime({
 
 `maxPendingBytes` defaults to the adapter's `websocket.maxBackpressure` and is
 counted together with the transport's unflushed bytes. With adapter
-`0.6.0-next.97`, each held application text frame is charged twice its encoded
+`0.6.0-next.99`, each held application text frame is charged twice its encoded
 size, each held control or binary frame is charged its encoded size, and each
 entry also costs 128 bytes (exact per-frame byte accounting is adapter-defined
 and may change in newer adapter builds). The adapter checks the bytes already

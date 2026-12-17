@@ -41,6 +41,8 @@ At a store, tenant or reserve limit, or with nothing replaceable, a new key gets
 
 For multiple instances, pass `store: createIdempotencyStore(redis)` from `svelte-adapter-uws-extensions/redis/idempotency` or use `svelte-adapter-uws-extensions/postgres/idempotency`.
 
+The stored key is built from the RPC path, the tenant and your key, plus the caller for an envelope key. When a release changes how that key is built, the [changelog](../CHANGELOG.md) says so, and old and new instances do not share durable results across the change: during a rolling deploy a retry that reaches the other version runs the handler again, and results stored before the upgrade are not found after it.
+
 ## Concurrent requests and isolation
 
 A duplicate waits for the active handler in memory and receives its result, even when `ttlSeconds: 0` or a concurrent `live.forget` keeps that result out of the cache. If the active handler throws, one waiting duplicate runs the handler. For stores that report a pending slot, Realtime polls with backoff for up to five seconds, including follow-up reads. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload. The original handler continues.

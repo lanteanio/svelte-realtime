@@ -6,7 +6,7 @@ Match the adapter and extensions to your Realtime release. Check the [CI support
 | --- | --- | --- | --- |
 | `0.4.x` | `0.4.x` | `0.4.x` | Legacy. |
 | `^0.5.11` | `0.5.x` | `0.5.x` | Stable. Node `>=22.0.0` required. |
-| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Minimum uWS adapter for current development. Node `>=22.0.0` required. |
+| `0.6.0-next.99` | `0.6.0-next.93` | `0.6.0-next.66` | Minimum uWS adapter for current development. Node `>=22.0.0` required; Vite 8 / Rolldown development needs Node 22.12 or later. |
 
 For uWS, choose one of the installs below. Pin the three packages together and commit the lockfile. If you skip extensions, pin just the adapter and Realtime.
 

@@ -37,7 +37,14 @@ one warning per coordinator:
   cannot adopt (for example, a grant that arrives after a concurrent demotion,
   clock fence, or hot reload). Coordinators should bound `releaseOwner(topic)`
   with a command timeout; realtime caps its local wait at 30 s so an unsettled
-  release cannot fence a topic permanently.
+  release cannot fence a topic permanently. A pre-v1 release that completes
+  after that wait can delete the new lease, so a new owner on the same instance
+  steps down at once and stops ticking without a lease.
+- Realtime also stops waiting for `acquireOwner(topic)` and
+  `readSnapshot(topic)` after 30 s. An acquisition that has not answered by
+  then counts as not granted, and a grant that arrives later is released. A
+  snapshot read that has not answered ends the tenure instead of starting an
+  empty world that could overwrite the stored one.
 - Nothing fences a replaced owner. During a takeover, its late broadcasts can
   interleave with the new owner's until it learns it lost the lease.
 

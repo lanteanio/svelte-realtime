@@ -42,7 +42,7 @@ Complex arguments travel separately so sizing never invokes application serializ
 
 ## Server-side batching
 
-Use `ctx.batch(messages)` to publish individual events, or `ctx.publishBatched(messages, options?)` for a wire batch. Both accept an array or iterable (non-iterable or array-like values throw `TypeError` before anything is published), map logical topics into the handler's tenant scope, and honor every stream declaration (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog).
+Use `ctx.batch(messages)` to publish individual events, or `ctx.publishBatched(messages, options?)` for a wire batch. Both accept an array or iterable (non-iterable or array-like values throw `VALIDATION` before anything is published), map logical topics into the handler's tenant scope, and honor every stream declaration (`replay`, `transform`, `piiRedact`, `invalidateOn`, `staleAfterMs`, `volatile`, `coalesceBy`, and the dev silent-topic watchdog).
 
 Members targeting `replay`, `coalesceBy`, or `jitterMs` divert through those paths in order while remaining contiguous members share one native batch or wire batch (the adapter sends one frame when all interested local subscribers support batching and receive the same event list). On a custom platform without native `publishBatched`, `ctx.publishBatched` falls back to `ctx.batch` / per-entry publish, dropping batch-level `compress` and per-entry wire-batch `coalesceKey`.
 <!-- doc-code: ambient names="live" -->
