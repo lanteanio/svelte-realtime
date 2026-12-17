@@ -43,7 +43,7 @@ For multiple instances, pass `store: createIdempotencyStore(redis)` from `svelte
 
 ## Concurrent requests and isolation
 
-A duplicate waits for the active handler in memory. For stores that report a pending slot, Realtime polls with backoff for up to five seconds, including follow-up reads. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload. The original handler continues.
+A duplicate waits for the active handler in memory and receives its result, even when `ttlSeconds: 0` or a concurrent `live.forget` keeps that result out of the cache. If the active handler throws, one waiting duplicate runs the handler. For stores that report a pending slot, Realtime polls with backoff for up to five seconds, including follow-up reads. Retry `IDEMPOTENCY_IN_PROGRESS` with the same key and payload. The original handler continues.
 
 Each RPC path and tenant gets separate slots.
 
@@ -61,7 +61,7 @@ Each RPC path and tenant gets separate slots.
 |---|---|---|
 | `keyFrom` | - | `(ctx, ...args) => string \| null \| undefined`. A `null`/`undefined` result runs the handler without the cache; the envelope key is used only when `keyFrom` is not set |
 | `store` | in-process | Any object exposing `acquire(key, ttlSec)` matching the extensions store contract |
-| `ttlSeconds` | `172800` (48h) | Non-negative integer TTL in seconds. `0` skips the cache write (concurrent waiters re-run after the first finishes) |
+| `ttlSeconds` | `172800` (48h) | Non-negative integer TTL in seconds. `0` skips the cache write. With the in-process store, duplicates that arrive while the first call runs share its result; later calls run the handler again |
 | `ttl` | - | Alias for `ttlSeconds` (in seconds). Setting both to different values throws at registration |
 
 `__rpc().with({ ... })` composes options on the same surface:
