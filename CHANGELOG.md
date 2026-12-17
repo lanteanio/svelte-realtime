@@ -31,6 +31,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Added
 
 - Client `configure()` types include `upload.frameSize`, `upload.highWaterMark`, `upload.lowWaterMark` and the deprecated `upload.chunkSize` alias.
+- `createTestContext()` provides `now`, `random`, `hlc`, `skip`, `tenant`, `publishThrottled`, `publishDebounced`, `compensate`, `setAlarm`, `getAlarm` and `deleteAlarm`, and its `TestContext` type is assignable to `LiveContext` under strict TypeScript.
+- `createTestEnv()` clients have `upload(path, source, ...args)`, which streams bytes, a Blob, a ReadableStream or an async iterable to a `live.upload()` endpoint over the real upload protocol. `register()` also registers `live.smooth`, `live.doc`/`map`/`array` and `live.webhooks.outbound` exports.
 - `live.idempotent` accepts `ttlSeconds`. The existing `ttl` alias still uses seconds; setting both to different values throws at registration.
 - `live.webhooks.outbound` accepts `nat64Prefix`, the NAT64 prefix of your network (for example `'64:ff9b::/96'`). The URL check then reads the IPv4 address embedded in that prefix exactly. Registration always applies it; deliveries and redirect hops apply it with `svelte-adapter-uws` later than 0.6.0-next.99, which reads every prefix length and refuses an address if any reading is private. Set it only on a NAT64 network and declare the exact prefix your translator uses.
 - `ctx.lockSignal` tells a `live.lock` handler while it runs that its lock is gone, for example after a lost Redis lease. It used to exist only with `maxExecutionMs`. The in-process lock has it too. A handler that ignores it runs as before. See [when the lock is lost](docs/concurrency.md#stop-when-the-lock-is-lost).
@@ -53,6 +55,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
+- `TestEnv.cleanup()` also releases the server state of its connections: topic counts, stale-stream timers, room presence, upload slots and push entries. Uploads in flight end with `DISCONNECTED`; calls in flight and the client handles stay usable.
+- `runLiveSim()` and `runSmoothSim()` throw when a second run starts before the first has finished. `runCrdtConvergence()` loads the test server of the configured adapter and accepts a `createTestServer` override.
 - Merging a lock or selection into a presence row drops fields named `__proto__`, `constructor` or `prototype`, the names the roster already leaves out while a lock or selection is held.
 - `svelte_realtime_assertion_violations_total` carries a `severity` label (`soft` or `fatal`), matching the adapter and extensions counters. Queries on the exact label set need the new `severity` label, while sums such as `sum by (category)` keep working.
 

@@ -23,6 +23,9 @@ if (!result.ok) throw new Error(JSON.stringify(result.failures));
 console.log(result.seed, result.executed, result.digest, result.provenance);
 ```
 
+Pass `createTestServer` to supply the test server factory; by default the runner
+loads it from the configured adapter's `/testing` export.
+
 Each transaction edits a map, an array and text. Map writers also contend on
 one shared key; fixed distinct actor IDs make the winning concurrent writer
 independently predictable. Older per-writer entries are deleted as edits

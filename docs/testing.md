@@ -65,6 +65,7 @@ Pass your `hooks.ws` exports or the result of `realtime(...)` as `createTestEnv(
 | `call(path, ...args)` | Call a `live()` function |
 | `subscribe(path, ...args)` | Subscribe to a `live.stream()` |
 | `binary(path, buffer, ...args)` | Call a `live.binary()` function |
+| `upload(path, source, ...args)` | Stream a Uint8Array, ArrayBuffer, Blob, ReadableStream, async iterable or string to a `live.upload()` endpoint over the real upload protocol |
 | `sendRaw(frame)` / `onMessage(fn)` | Send an encoded frame through the dispatcher; observe direct server messages (test a hand-written wire client) |
 | `disconnect()` / `reconnect()` | Simulate connection state changes |
 
@@ -119,7 +120,7 @@ For genuine concurrent Yjs map, array and text operations over native document R
 
 ## Direct ctx unit tests
 
-`createTestContext({ user })` builds a `ctx`-shaped object suitable for direct unit tests of guards and predicates - helper methods are no-ops, and the user / cursor / connectionId / requestId / traceContext / rerun can be overridden. A supplied Platform's `trace` surface is mirrored onto the context. Use this when the function under test takes `ctx` and synchronously returns a value; reach for `createTestEnv()` only when you need full publish/subscribe round-trips.
+`createTestContext({ user })` builds a `ctx`-shaped object suitable for direct unit tests of guards and predicates. Publish helpers do nothing; `now`, `random` and `hlc` use the platform's clock and random sources; `setAlarm`, `deleteAlarm` and `compensate` throw as they do outside an alarm stream or history. The user / cursor / connectionId / requestId / traceContext / rerun can be overridden. A supplied Platform's `trace` surface is mirrored onto the context. Use this when the function under test takes `ctx` and synchronously returns a value; reach for `createTestEnv()` only when you need full publish/subscribe round-trips.
 
 ```js
 import { createTestContext } from 'svelte-realtime/testing';
@@ -131,7 +132,7 @@ expect(adminOnly(createTestContext({ user: { role: 'viewer' } }))).toBe(false);
 expect(adminOnly(createTestContext())).toBe(false);
 ```
 
-The context carries `user`, `ws`, `platform`, `publish`, `cursor`, `throttle`, `debounce`, `signal`, `batch`, `shed`, `connectionId`, `requestId`, `traceContext` and `trace`. Helpers default to stubs that do nothing (`publish` returns `true`, `shed` returns `false`), which suits predicates that only read `ctx.user` or `ctx.cursor`.
+The context carries `user`, `ws`, `platform`, `publish`, `cursor`, `throttle`, `debounce`, `signal`, `batch`, `shed`, `connectionId`, `requestId`, `traceContext`, `trace`, `tenant`, `skip`, `now`, `random`, `hlc`, `publishThrottled`, `publishDebounced`, `compensate`, `setAlarm`, `getAlarm` and `deleteAlarm`. Helpers default to stubs that do nothing (`publish` returns `true`, `shed` returns `false`), which suits predicates that only read `ctx.user` or `ctx.cursor`.
 
 `ctx.batch` mirrors the production semantics in both forms - the list form publishes through `ctx.publish` (observable when your test overrides it), and the collector form buffers/flushes/drops exactly like the server, so handler code that relies on the all-or-nothing guarantee tests truthfully.
 

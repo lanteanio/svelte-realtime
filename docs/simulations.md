@@ -34,6 +34,8 @@ for (const run of [runLiveSimSwarm, runSmoothSimSwarm]) {
   `replaySmoothSim(result)` to check the outcome again.
 - Both replay helpers return a fresh result with a `reproduced` flag. A repeated
   failure can reproduce perfectly. Inspect `invariantViolations` separately.
+- Await one run before starting the next; an overlapping `runLiveSim` or
+  `runSmoothSim` throws.
 - Omitting `seed` selects `DEFAULT_LIVE_SEED` or `DEFAULT_SMOOTH_SEED`.
   `FIXED_EPOCH` is the simulation clock's reference time in milliseconds.
 
