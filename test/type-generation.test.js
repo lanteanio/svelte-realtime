@@ -738,7 +738,7 @@ chat.owner();
 		], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }));
 		const installed = join(root, 'node_modules/svelte-realtime');
 		mkdirSync(installed, { recursive: true });
-		execFileSync('tar', ['-xzf', packed.filename, '-C', installed, '--strip-components=1'], { cwd: root });
+		execFileSync('tar', ['-xzf', packed.filename, '-C', 'node_modules/svelte-realtime', '--strip-components=1'], { cwd: root });
 		source(root, 'catalog.ts', `
 import { live } from 'svelte-realtime/server';
 export const names = live.stream('names', async (): Promise<string[]> => []);

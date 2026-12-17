@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
 import { resolveNpmCli } from '../scripts/npm-cli.js';
 import { lifecycleInstallArgs, resolveLifecycleCuts } from '../scripts/check-production-lifecycle.js';
@@ -21,7 +21,8 @@ function pack(root, name, build) {
 	writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version }));
 	writeFileSync(join(dir, 'index.js'), build);
 	const tarball = join(root, name + '-' + build + '.tgz');
-	execFileSync('tar', ['-czf', tarball, 'package'], { cwd: root });
+	// Relative paths: GNU tar reads a drive letter as a remote host.
+	execFileSync('tar', ['-czf', basename(tarball), 'package'], { cwd: root });
 	return tarball;
 }
 
