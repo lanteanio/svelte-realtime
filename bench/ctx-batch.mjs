@@ -17,6 +17,7 @@ const frames = rpc => Array.from({ length: iterations }, (_, i) =>
 	encoder.encode(JSON.stringify({ rpc, id: String(i), args: [i] })).buffer);
 const requests = frames('bench/echo');
 const withBatch = frames('bench/collect');
+const objects = frames('bench/object');
 const user = { id: 'alice' };
 const ws = { getUserData: () => user };
 let ctx;
@@ -33,7 +34,8 @@ const platform = {
 		return true;
 	},
 	send(socket, topic, id, payload) {
-		if (socket !== ws || topic !== '__rpc' || id !== String(expected) || !payload.ok || payload.data !== expected) {
+		const value = payload.data !== null && typeof payload.data === 'object' ? payload.data.i : payload.data;
+		if (socket !== ws || topic !== '__rpc' || id !== String(expected) || !payload.ok || value !== expected) {
 			throw new Error('Unexpected echo reply');
 		}
 		expected++;
@@ -46,6 +48,7 @@ __register('bench/collect', live((context, i) => {
 	context.batch(() => context.publish('items', 'changed', issued++));
 	return i;
 }));
+__register('bench/object', live((_context, i) => ({ i })));
 
 async function dispatch(inputs = requests) {
 	expected = 0;
@@ -110,3 +113,9 @@ await measure('16 publishes per sync collector (per publish)', () => {
 }, 16 * iterations);
 await measure('RPC after repeated collectors', dispatch);
 await measure('RPC with one publish in a fresh sync collector', () => dispatch(withBatch), iterations);
+await measure('RPC returning an object', () => dispatch(objects));
+let releaseLast;
+const last = ctx.batch(() => new Promise(resolve => { releaseLast = resolve; }));
+await measure('RPC returning an object during pending collector', () => dispatch(objects));
+releaseLast();
+await last;
