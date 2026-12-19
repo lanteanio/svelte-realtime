@@ -5896,7 +5896,8 @@ function _wrapPlatformPublish(platform) {
 		return result;
 	}
 
-	// Older adapters fall back to platform.publish for each recipient set.
+	// The adapter falls back to platform.publish per event when subscribers
+	// need separate frames.
 	// Count those writes for recovery, but let the batch notify and relay once.
 	let fallback = null;
 	let relayingPrefix = false;
@@ -5905,7 +5906,7 @@ function _wrapPlatformPublish(platform) {
 		let result;
 		if (originalPublishBatched) {
 			const previous = fallback;
-			const progress = { batch, sent: 0 };
+			const progress = { batch, queue: null, sent: 0 };
 			fallback = progress;
 			try {
 				result = originalPublishBatched(batch);
@@ -5915,7 +5916,7 @@ function _wrapPlatformPublish(platform) {
 				// split the prefix, so suppress both local entry points on relay.
 				fallback = previous;
 				if (progress.sent) {
-					const prefix = batch.slice(0, progress.sent);
+					const prefix = progress.queue.slice(0, progress.sent);
 					fireBatchWatchers(prefix);
 					if (_busPublishBatched) {
 						relayingPrefix = true;
@@ -5930,6 +5931,14 @@ function _wrapPlatformPublish(platform) {
 		}
 		fireBatchWatchers(batch);
 		return result;
+	}
+
+	// The entries an adapter sends from a batch: the last one per coalesceKey.
+	function sentEntries(batch) {
+		const last = new Map();
+		batch.forEach((item, i) => { if (item.coalesceKey !== undefined) last.set(item.coalesceKey, i); });
+		if (last.size === 0) return batch;
+		return batch.filter((item, i) => item.coalesceKey === undefined || last.get(item.coalesceKey) === i);
 	}
 
 	function fireBatchWatchers(batch) {
@@ -5947,7 +5956,8 @@ function _wrapPlatformPublish(platform) {
 	// Without a bus, identical to the legacy local-only path.
 	platform.publish = function derivedPublish(topic, event, data, opts) {
 		if (fallback) {
-			const item = fallback.batch[fallback.sent];
+			fallback.queue ??= sentEntries(fallback.batch);
+			const item = fallback.queue[fallback.sent];
 			if (item && item.topic === topic && item.event === event && Object.is(item.data, data)) {
 				const result = originalPublish(topic, event, data, opts);
 				fallback.sent++;
@@ -5973,7 +5983,8 @@ function _wrapPlatformPublish(platform) {
 			// A publish-only bus can inherit the local batch method by spreading
 			// its input. That method has no relay of its own.
 			if (_busPublish) {
-				for (const item of batch) {
+				if (!Array.isArray(batch)) return;
+				for (const item of sentEntries(batch)) {
 					try { _busPublish(item.topic, item.event, item.data, item.options); }
 					catch (error) {
 						if (!_inBatchFlush) throw error;

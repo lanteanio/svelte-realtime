@@ -619,6 +619,99 @@ describe('batch flush failure isolation on both batched and per-event fallback p
 		}
 	});
 
+	it.each([
+		['shared frame', true, true, false, [1, 2, 3]],
+		['legacy subscriber', false, true, false, [1, 2, 3]],
+		['disjoint subscribers', true, false, false, [1, 2, 3]],
+		['a publish-only bus', true, true, true, [2, 3]]
+	])('keeps one relay and one watcher run per entry of a coalesced batch with %s', async (_, batchCap, shared, singleOnly, once) => {
+		const server = await createRealtimeTestServer();
+		const a = await connectClient(server.url, { batchCap });
+		const b = await connectClient(server.url, { batchCap });
+		const relayed = [];
+		try {
+			setBus({ wrap(local) {
+				const bus = {
+					publish(topic, event, data, options) {
+						const result = local.publish(topic, event, data, options);
+						if (topic !== 'keyed:total') relayed.push(data);
+						return result;
+					}
+				};
+				if (!singleOnly) bus.publishBatched = (messages) => {
+					local.publishBatched(messages);
+					for (const { data } of messages) relayed.push(data);
+				};
+				return bus;
+			} });
+			const agg = live.aggregate('keyed:a', {
+				seen: { init: () => [], reduce: (seen, event, data) => [...seen, data] }
+			}, { topic: 'keyed:total' });
+			__registerAggregate('keyed/total', agg);
+			await a.subscribe('keyed:a');
+			await b.subscribe('keyed:b');
+			if (shared) {
+				await a.subscribe('keyed:b');
+				await b.subscribe('keyed:a');
+			}
+			await a.subscribe('keyed:total');
+			a.clearFrames();
+			b.clearFrames();
+			__register('keyed/send', live(ctx => {
+				ctx.platform.publishBatched([
+					{ topic: 'keyed:a', event: 'move', data: 1, coalesceKey: 'cursor:u1' },
+					{ topic: 'keyed:b', event: 'add', data: 2 },
+					{ topic: 'keyed:a', event: 'move', data: 3, coalesceKey: 'cursor:u1' }
+				]);
+				return true;
+			}));
+			expect((await a.rpc('keyed/send')).ok).toBe(true);
+			await b.waitFor(f => f.topic === 'keyed:b' || f.events?.some(e => e.topic === 'keyed:b'));
+			expect(a.topicEvents('keyed:a').map(e => e.data)).toEqual([3]);
+			expect(b.topicEvents('keyed:b').map(e => e.data)).toEqual([2]);
+			expect(a.topicEvents('keyed:total').at(-1).data.seen).toEqual(once.filter(n => n !== 2));
+			expect(relayed).toEqual(once);
+		} finally {
+			await Promise.all([a.close(), b.close()]);
+			await server.close();
+		}
+	});
+
+	it.each([['shared frame', true], ['legacy subscriber', false]])('relays a publish made during or after a batch with %s on its own', async (_, batchCap) => {
+		const server = await createRealtimeTestServer();
+		const client = await connectClient(server.url, { batchCap });
+		const relayed = [];
+		try {
+			setBus({ wrap: (local) => ({
+				publish(topic, event, data, options) {
+					const result = local.publish(topic, event, data, options);
+					relayed.push([topic, event]);
+					return result;
+				},
+				publishBatched(messages) {
+					local.publishBatched(messages);
+					for (const { topic, event } of messages) relayed.push([topic, event]);
+				}
+			}) });
+			await client.subscribe('nested:a');
+			client.clearFrames();
+			__register('nested/send', live(async ctx => {
+				ctx.publish('nested:a', 'first', 1);
+				ctx.publish('nested:a', 'outer', { toJSON() { ctx.platform.publish('nested:a', 'inner', 2); return 3; } });
+				await Promise.resolve();
+				await Promise.resolve();
+				ctx.platform.publish('nested:a', 'first', 1);
+				return true;
+			}));
+			expect((await client.rpc('nested/send')).ok).toBe(true);
+			expect(client.topicEvents('nested:a').map(e => e.event).sort()).toEqual(['first', 'first', 'inner', 'outer']);
+			expect(relayed.map(([, event]) => event).sort()).toEqual(['first', 'first', 'inner', 'outer']);
+		} finally {
+			await client.close();
+			await server.close();
+		}
+	});
+
 	it('delivers sibling valid events exactly once on the batched fast path (and keeps functions/symbols working)', async () => {
 		const server = await createRealtimeTestServer();
 		const client = await connectClient(server.url, { batchCap: true });
