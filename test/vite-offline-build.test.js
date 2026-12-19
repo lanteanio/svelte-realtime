@@ -5,14 +5,14 @@
 // running dev server follows the project in both directions.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build, createServer } from 'vite';
 import { compile } from 'svelte/compiler';
 import realtime from '../src/vite.js';
-import { _projectUsesOffline, _realtimeDependents, _scannedSourcePath, _sourceUsesOffline } from '../src/vite/offline-usage.js';
+import { _offlineUsage, _projectUsesOffline, _realtimeDependents, _scannedSourcePath, _sourceUsesOffline } from '../src/vite/offline-usage.js';
 import { OFFLINE_FLAG, OFFLINE_FLAG_FILES, _writeOfflineFlag } from '../src/vite/offline-flag.js';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -263,6 +263,31 @@ bindingInput?.configure({ key: 'Shift' });
 
 	it('can exclude the queue when the HTML entry is under src', () => {
 		expect(_projectUsesOffline(project({ 'index.html': '<script type="module" src="/src/main.js"></script>', 'src/main.js': 'export {};' }))).toBe(false);
+	});
+
+	it('does not trust an ancestor resolution when a nearer package folder is unreadable', () => {
+		const root = project({
+			'node_modules/ui/package.json': manifest('ui', { setup: '*' }),
+			'node_modules/setup/package.json': manifest('setup')
+		}, { ui: '*' });
+		const nested = join(root, 'node_modules/ui/node_modules');
+		symlinkSync(nested, nested, 'junction');
+		const snapshot = {};
+		try {
+			expect(_offlineUsage(root, [], snapshot).dependents).toBe(true);
+			expect(snapshot.reuse).toBeUndefined();
+		} finally {
+			unlinkSync(nested);
+		}
+		expect(_offlineUsage(root, [], snapshot).dependents).toBe(false);
+	});
+
+	it('reads the project on a disk without the system realpath call', () => {
+		const root = project({ 'src/main.js': 'export {};', 'node_modules/ui/package.json': manifest('ui') }, { ui: '*' });
+		vi.spyOn(realpathSync, 'native').mockImplementation(() => { throw Object.assign(new Error('EISDIR: illegal operation on a directory'), { code: 'EISDIR' }); });
+		expect(_projectUsesOffline(root)).toBe(false);
+		write(root, { 'src/main.js': OFFLINE_SETUP });
+		expect(_projectUsesOffline(root)).toBe(true);
 	});
 
 	it('keeps the queue when a required dependency cannot be read', () => {
@@ -837,6 +862,14 @@ describe('a dev server following the project', () => {
 		expect(second.info.mock.calls[0][0]).toContain('src/c.js changed');
 	});
 
+	it('detects an equal-size source replacement between configuration and watcher readiness', async () => {
+		const { root, watcher, server } = serve({ 'src/a.js': 'export {};'.padEnd(OFFLINE_SETUP.length) });
+		write(root, { 'replacement': OFFLINE_SETUP });
+		renameSync(join(root, 'replacement'), join(root, 'src/a.js'));
+		watcher.emit('ready');
+		await restarted(server, 1);
+	});
+
 	it('scans again once the watcher is ready, catching changes made before it looked', async () => {
 		const late = serve({ 'src/routes/+page.svelte': '<h1>App</h1>' });
 		write(late.root, { 'src/hooks.client.js': OFFLINE_SETUP });
@@ -894,6 +927,49 @@ describe('a dev server following the project', () => {
 		watcher.emit('change', join(workspace, 'packages/setup/index.js'));
 		await restarted(server, 1);
 	});
+
+	it('rechecks changed manifests and newly installed nested packages at watcher readiness', async () => {
+		for (const nested of [false, true]) {
+			const { root, watcher, server } = serve({
+				'node_modules/ui/package.json': manifest('ui', { setup: '*' }),
+				'node_modules/setup/package.json': manifest('setup')
+			}, { dependencies: { ui: '*' } });
+			const folder = nested ? 'node_modules/ui/node_modules/setup' : 'node_modules/setup';
+			write(root, {
+				[folder + '/package.json']: manifest('setup', { 'svelte-realtime': '*' }),
+				[folder + '/index.js']: OFFLINE_SETUP
+			});
+			watcher.emit('ready');
+			await restarted(server, 1);
+		}
+	});
+
+	it('watches a linked package when the last source match goes away', async () => {
+		const dep = write(folder(), { 'package.json': manifest('setup', { 'svelte-realtime': '*' }), 'index.js': OFFLINE_SETUP });
+		const root = project({ 'src/a.js': OFFLINE_SETUP }, { setup: '*' });
+		mkdirSync(join(root, 'node_modules'));
+		symlinkSync(dep, join(root, 'node_modules/setup'), 'junction');
+		let starts = 0;
+		const server = await createServer({
+			root, configFile: false, logLevel: 'silent',
+			server: { middlewareMode: true, watch: { usePolling: true, interval: 25 } },
+			optimizeDeps: { noDiscovery: true },
+			plugins: [realtime({ typedImports: false, devtools: false }), { name: 'starts', configureServer() { starts++; } }]
+		});
+		const watching = name => Object.values(server.watcher.getWatched()).some(files => files.includes(name));
+		try {
+			await vi.waitFor(() => expect(watching('a.js')).toBe(true), { timeout: 5000 });
+			expect(watching('index.js')).toBe(false);
+			rmSync(join(root, 'src/a.js'));
+			await vi.waitFor(() => expect(watching('index.js')).toBe(true), { timeout: 5000 });
+			expect(starts).toBe(1);
+			write(dep, { 'index.js': 'export {};' });
+			await vi.waitFor(() => expect(starts).toBe(2), { timeout: 15000 });
+		} finally {
+			await server.close();
+			unlinkSync(join(root, 'node_modules/setup'));
+		}
+	}, 30000);
 
 	it('does not restart while a dependency keeps the queue', async () => {
 		const { root, server, emit } = serve({ 'node_modules/setup/package.json': manifest('setup', { 'svelte-realtime': '*' }), 'node_modules/setup/index.js': OFFLINE_SETUP }, { dependencies: { setup: '*' } });

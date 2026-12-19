@@ -7,6 +7,9 @@ import { _MULTIPLAYER_NAMESPACE_MEMBERS } from '../shared/multiplayer-members.js
 import { validateFunctionTimeout } from '../shared/function-timeout.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 
+/** @type {Map<string, ReturnType<typeof _inspectExports>>} */
+const _exportInspections = new Map();
+
 /**
  * Read a declaration's client budget without evaluating server code.
  * @param {string} source
@@ -1890,7 +1893,16 @@ const _PUBLIC_EXPORT_RE = /export\s+const\s+\w+\s*=\s*live\.public\s*\(/;
  * @returns {{ scan: string, text: string, publicMarked: boolean, hasDefault: boolean }}
  */
 export function _liveSource(source, file) {
-	const inspected = _inspectExports(source, file);
+	// Declarations, the registry and both stubs inspect the same exports.
+	// Reuse only the compact result, never the parser tree or diagnostics.
+	let inspected = _exportInspections.get(source);
+	if (inspected === undefined) {
+		inspected = _inspectExports(source, file);
+		if (inspected) {
+			if (_exportInspections.size >= 512) _exportInspections.delete(/** @type {string} */ (_exportInspections.keys().next().value));
+			_exportInspections.set(source, inspected);
+		}
+	}
 	const hasDefault = inspected?.hasDefault ?? false;
 	if (hasDefault && file && !_warnedExports.has('default\0' + file)) {
 		_warnedExports.add('default\0' + file);

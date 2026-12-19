@@ -8,6 +8,8 @@ Changes to files in `src/live/` are hot-reloaded on the server without restartin
 
 This applies to all handler types - `live()`, `live.stream()`, `live.cron()`, `live.derived()`, `live.effect()`, `live.aggregate()`, `live.room()`, `guard()`, and everything else. Adding or deleting files in `src/live/` also triggers a full re-registration.
 
+**Open pages:** a page that imports the module through `$live` receives the new client code without a reload and keeps the key it passed to `identify(...)` on a [multiplayer](multiplayer.md) export. Saving a module that no page imports, such as one with only cron jobs, leaves open pages as they are. A `*.shared.js` or `*.shared.ts` file updates like any other Vite module, and also registers the handlers again when one of them imports it.
+
 **Error recovery:** if the edited file has a syntax error, the previous handlers are restored so the server keeps working. Fix the error and save again.
 
 **Active subscriptions:** existing stream subscribers keep their current data and connection. They will receive new events published by the updated handler, but the init function only runs on new subscriptions. A full page reload picks up the latest init logic.

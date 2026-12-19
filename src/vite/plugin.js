@@ -18,7 +18,7 @@ import { _createRegistryQueue } from './registry-queue.js';
 import { _includeGeneratedDeps, _generatedClientImports, CLIENT_DEPS, DEVTOOLS_DEPS, ADAPTER_CLIENT_DEPS } from './optimize-deps.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 import { _installedSvelteVersion, _runeSubpathError } from './svelte-version.js';
-import { _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
+import { _offlineSourceFiles, _offlineUsage, _scannedSourcePath, _sourceUsesOffline } from './offline-usage.js';
 import { _isVitest, _leaveOfflineOutOfOptimizer, _offlineBrowserInputs, _offlineDecision, _writeOfflineFlag } from './offline-flag.js';
 
 let _loadVite = () => import('vite');
@@ -93,6 +93,9 @@ export default function svelteRealtime(options) {
 	/** @type {{ major: number, minor: number, version: string } | null} */
 	let svelteVersion = null;
 	let registryStarting = false;
+	/** @type {ReturnType<typeof _buildTopicsRegistry> | undefined} */
+	let topics;
+	let watchingTopics = false;
 	const enqueueRegistry = _createRegistryQueue();
 	// How long the first requests of a dev server wait for the live handlers.
 	const STARTUP_HOLD_MS = 10000;
@@ -102,6 +105,13 @@ export default function svelteRealtime(options) {
 	 * @param {string} file
 	 */
 	const ownedLiveFile = (file) => _canonicalLiveFile(liveDir, resolve(root, file));
+	/** @param {any} server @param {string} file @param {string} reported */
+	const unusedSharedFile = (server, file, reported) => {
+		if (!/\.shared\.[jt]s$/.test(file)) return false;
+		// The combined graph also contains helpers imported only in the browser.
+		const graph = server.environments?.ssr?.moduleGraph ?? server.moduleGraph;
+		return ![file, resolve(root, reported)].some(path => graph.getModulesByFile(path.split(sep).join('/'))?.size);
+	};
 	/** @type {Map<string, string>} */
 	const handledVersions = new Map();
 	/**
@@ -207,8 +217,9 @@ export default function svelteRealtime(options) {
 				server.watcher.add?.(path);
 			}
 		};
-		const rescan = () => {
-			const usage = _offlineUsage(projectRoot, started.htmlEntries);
+		/** @param {typeof started.startup} [snapshot] */
+		const rescan = (snapshot) => {
+			const usage = _offlineUsage(projectRoot, started.htmlEntries, snapshot);
 			matching.clear();
 			for (const file of usage.sourceFiles) matching.add(key(file));
 			dependents = usage.dependents;
@@ -267,6 +278,7 @@ export default function svelteRealtime(options) {
 					? 'The dependencies now configure the offline queue; restarting the dev server to include it.'
 					: 'The dependencies no longer configure the offline queue; restarting the dev server to leave it out.');
 			}
+			const hadSource = matching.size > 0;
 			if (event === 'unlinkDir') {
 				const prefix = key(inside) + '/';
 				for (const file of [...matching]) if (file.startsWith(prefix)) matching.delete(file);
@@ -277,6 +289,8 @@ export default function svelteRealtime(options) {
 				else if (source !== undefined || event === 'unlink') matching.delete(key(inside));
 				else matching.add(key(inside));
 			}
+			// A source hit deferred the rest of the scan, including dependencies.
+			if (hadSource && !matching.size) rescan();
 			return restartIfChanged((keeps) => keeps
 				? 'src/' + inside + ' configures the offline queue; restarting the dev server to include it.'
 				: 'src/' + inside + ' changed and no file under src/ configures the offline queue any more; restarting the dev server to leave it out.');
@@ -293,8 +307,15 @@ export default function svelteRealtime(options) {
 		for (const event of ['add', 'change', 'unlink', 'unlinkDir']) {
 			server.watcher.on(event, (/** @type {string} */ reported) => enqueue(reported, () => apply(event, reported)));
 		}
-		const ready = () => enqueue(projectRoot, () => {
-			rescan();
+		const ready = () => enqueue(projectRoot, async () => {
+			const snapshot = started.startup;
+			started.startup = undefined;
+			if (started.sourceFiles.length && matching.has(key(started.sourceFiles[0]))) {
+				const file = resolve(spelled, started.sourceFiles[0]);
+				const source = await _readChangedSource(file);
+				if (source !== undefined && _sourceUsesOffline(file, source)) return;
+			}
+			rescan(snapshot);
 			return restartIfChanged((keeps) => 'Files changed while the dev server started; restarting it to ' + (keeps ? 'include' : 'leave out') + ' the offline queue.');
 		});
 		// Vite creates its watcher before this hook runs, so it may be ready.
@@ -307,6 +328,11 @@ export default function svelteRealtime(options) {
 		enforce: 'pre',
 
 		configResolved(config) {
+			topics = undefined;
+			watchingTopics = false;
+			_fileCache.clear();
+			_codeCache.clear();
+			_warnedExports.clear();
 			const selected = activeAdapter(config.plugins ?? [], config.command === 'build', { define: config.define, root: config.root });
 			if (selected && selected !== (alternate ?? 'svelte-adapter-uws')) {
 				throw new Error('[svelte-realtime] SvelteKit resolved ' + selected + ' after Vite selected ' +
@@ -331,7 +357,10 @@ export default function svelteRealtime(options) {
 			}
 			isKitBuild = config.command === 'build' && !!config.plugins?.some(plugin => plugin?.name === 'vite-plugin-sveltekit-compile');
 			const { outsideSource, htmlEntries, watch } = _offlineBrowserInputs(config, root, config.plugins ?? []);
+			const deps = isDev && !config.isPreview && config.optimizeDeps;
+			const imports = deps && !deps.noDiscovery && deps.disabled !== true && deps.disabled !== 'dev' ? new Set() : undefined;
 			offline = _offlineDecision({
+				imports,
 				option: offlineOption,
 				command: config.command,
 				isPreview: !!config.isPreview,
@@ -354,19 +383,18 @@ export default function svelteRealtime(options) {
 			}
 			// Vite otherwise discovers these client entries on the first page
 			// load and reloads the page once for each, which can abort the
-			// first navigation. Runs before the caches below are cleared, so
+			// first navigation. Runs before the warning cache is cleared, so
 			// generating the client modules here leaves no warning recorded.
 			if (isDev && !config.isPreview && config.optimizeDeps) {
 				const provider = alternate;
 				/** @param {string} id */
 				const resolveAdapter = id => provider ? id.replace(/^svelte-adapter-uws\//, provider + '/') : id;
-				_includeGeneratedDeps(config.root, config.optimizeDeps, !!config.resolve?.preserveSymlinks, devtools ? DEVTOOLS_DEPS : CLIENT_DEPS,
-					() => _generatedClientImports(liveDir, dir, reconcileIntervalMs, svelteVersion).map(resolveAdapter),
-					ADAPTER_CLIENT_DEPS.map(resolveAdapter));
+				_includeGeneratedDeps(config.root, config.optimizeDeps, !!config.resolve?.preserveSymlinks, devtools ? DEVTOOLS_DEPS : CLIENT_DEPS, () => {
+					if (!offline.scanned && imports) _offlineSourceFiles(resolve(root, 'src'), { mode: 'imports', imports });
+					return [..._generatedClientImports(liveDir, dir, reconcileIntervalMs, svelteVersion), ...(imports ?? [])].map(resolveAdapter);
+				}, ADAPTER_CLIENT_DEPS.map(resolveAdapter));
 			}
-			_fileCache.clear();
-				_codeCache.clear();
-				_warnedExports.clear();
+			_warnedExports.clear();
 			// Vite resolves the configuration once per environment; say it once.
 			if (offline.leftOut && !isSsr && !offlineReported) {
 				offlineReported = true;
@@ -411,9 +439,11 @@ export default function svelteRealtime(options) {
 			if (!isDev && serverBuild && options?.input?.['__live-registry'] !== REGISTRY_ID) {
 				this.emitFile({ type: 'chunk', id: REGISTRY_ID, fileName: '__live-registry.js' });
 			}
+			// Optimizer discovery may have read a live module before the
+			// watcher started. Keep edits from that interval visible to warmup.
 			_fileCache.clear();
-				_codeCache.clear();
-				_warnedExports.clear();
+			_codeCache.clear();
+			_warnedExports.clear();
 			if (!existsSync(liveDir)) {
 				// Kit 2 creates a separate plugin for the client build. Report
 				// the missing directory in Kit's server build only.
@@ -423,7 +453,9 @@ export default function svelteRealtime(options) {
 					`[svelte-realtime] Plugin loaded but no live modules found in ${dir}/\n  See: https://svti.me/start`
 				);
 			} else {
-				if (typedImports) {
+				// With an HTTP server the listening hook enumerates the final
+				// files, including changes made while Vite was starting.
+				if (typedImports && !registryStarting) {
 					_writeTypeDeclarations(liveDir, dir);
 				}
 				_checkHooksFile(root, liveDir, dir);
@@ -501,9 +533,8 @@ export default function svelteRealtime(options) {
 				// /@id/-prefixed or query-suffixed request) can carry the id straight
 				// here. Do not drop this as redundant.
 				if (!ssr) return null;
-				const srcDir = resolve(root, 'src');
-				const topicsRegistry = _buildTopicsRegistry(srcDir, liveDir);
-				return _generateRegistry(liveDir, dir, topicsRegistry, isDev);
+				if (!watchingTopics || topics === undefined) topics = _buildTopicsRegistry(resolve(root, 'src'), liveDir);
+				return _generateRegistry(liveDir, dir, topics, isDev);
 			}
 
 			// $live/ virtual module
@@ -656,6 +687,15 @@ export default function svelteRealtime(options) {
 
 		configureServer(server) {
 			registryStarting = !!server.httpServer;
+			// defineTopics lives outside the live directory. An edit to a
+			// handler need not walk all of src/ while a watcher tracks it.
+			watchingTopics = server.config?.server?.watch !== null;
+			for (const event of ['add', 'change', 'unlink', 'unlinkDir']) {
+				server.watcher.on(event, (reported) => {
+					if (topics !== undefined && (event === 'unlinkDir' || /\.[jt]s$/.test(reported)) && !ownedLiveFile(reported)) topics = undefined;
+				});
+			}
+			server.watcher.once?.('ready', () => { topics = undefined; });
 			// On first transform, load the registry to populate server-side state
 			let registryLoaded = false;
 			/** @type {Promise<unknown> | null} */
@@ -734,7 +774,7 @@ export default function svelteRealtime(options) {
 				server.watcher.on(event, (reported) => {
 					const file = ownedLiveFile(reported);
 					if (!file) return;
-					if (!/\.[jt]s$/.test(file) || file.endsWith('.d.ts') || file.endsWith('.test.js') || file.endsWith('.test.ts')) return;
+					if (!/\.[jt]s$/.test(file) || file.endsWith('.d.ts') || file.endsWith('.test.js') || file.endsWith('.test.ts') || unusedSharedFile(server, file, reported)) return;
 					// Startup enumeration sees additions made before the listener runs.
 					if (registryStarting) return;
 					// A rejected watcher listener would end the dev server, so log
@@ -779,7 +819,7 @@ export default function svelteRealtime(options) {
 			await _closeDevEvaluations(id);
 		},
 
-		async handleHotUpdate({ file: reported, server, read }) {
+		async handleHotUpdate({ file: reported, server, read, modules = [] }) {
 			const file = ownedLiveFile(reported);
 			if (!file) return;
 			// The generated $types.d.ts must never re-enter this handler: the
@@ -789,7 +829,7 @@ export default function svelteRealtime(options) {
 			// affected, so it does not fall back to a full reload.
 			if (file.endsWith('.d.ts')) return [];
 			// Same non-module filter as the add/unlink watcher.
-			if (!/\.[jt]s$/.test(file) || file.endsWith('.test.js') || file.endsWith('.test.ts')) return;
+			if (!/\.[jt]s$/.test(file) || file.endsWith('.test.js') || file.endsWith('.test.ts') || unusedSharedFile(server, file, reported)) return;
 			if (registryStarting) return [];
 			return enqueueRegistry(async () => {
 				// A repeated event for an already handled write skips the server
@@ -800,14 +840,21 @@ export default function svelteRealtime(options) {
 				// make Vite reload the whole server graph, and the WebSocket hooks
 				// would then load a new runtime without the restored handlers.
 				if (reloaded === false) return [];
+				if (/\.shared\.[jt]s$/.test(file)) return;
 
-				// Client-side: invalidate the virtual module so the browser picks up new stubs
+				// The legacy hook expects Vite's combined module even on Vite 6+.
 				const rel = relative(liveDir, file).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
 				const mod = server.moduleGraph.getModuleById(VIRTUAL_PREFIX + rel);
-				if (mod) {
-					server.moduleGraph.invalidateModule(mod);
-					return [mod];
-				}
+				if (mod) server.moduleGraph.invalidateModule(mod);
+				const client = server.environments?.client?.moduleGraph;
+				if (mod && (!client || client.getModuleById(VIRTUAL_PREFIX + rel))) return [mod];
+				// A browser that never imported the stub needs no update, unless a
+				// page imports the file itself: then Vite updates that module. Before
+				// Vite 6 one graph serves both sides, so there any importer besides
+				// the registry counts.
+				const byPath = client ? client.getModulesByFile(reported)?.size
+					: modules.some(node => [...node.importers].some(importer => importer.id !== REGISTRY_ID));
+				return byPath ? undefined : [];
 			});
 		}
 	};

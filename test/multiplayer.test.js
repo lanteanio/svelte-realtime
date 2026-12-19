@@ -237,7 +237,7 @@ export const game = live.room({
 		// rune-class imported from the dedicated subpath; the namespace owns a
 		// local-key holder and exposes identify(key) + a room(...args) factory.
 		expect(code).toContain("import { MultiplayerRoom, localKeySource } from 'svelte-realtime/multiplayer';");
-		expect(code).toContain('const _room_me = localKeySource();');
+		expect(code).toContain('_room_me ??= localKeySource();');
 		expect(code).toContain('identify(key) { _room_me.set(key); }');
 		expect(code).toContain('room(...args) { return new MultiplayerRoom({');
 		expect(code).toContain('me: _room_me');
@@ -496,8 +496,8 @@ export const doc = live.multiplayer({
 
 		const importHits = code.split("import { MultiplayerRoom, localKeySource } from 'svelte-realtime/multiplayer';").length - 1;
 		expect(importHits).toBe(1);
-		expect(code).toContain('const _board_me = localKeySource();');
-		expect(code).toContain('const _doc_me = localKeySource();');
+		expect(code).toContain('_board_me ??= localKeySource();');
+		expect(code).toContain('_doc_me ??= localKeySource();');
 	});
 
 	it('omits the rune-class wiring from a data-only multiplayer export', () => {

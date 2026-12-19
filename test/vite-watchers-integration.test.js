@@ -17,6 +17,13 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 	mkdirSync(foreignDir, { recursive: true });
 	const moduleSource = "import { live } from 'svelte-realtime/server'; export const send = live(async () => 'ready');";
 	writeFileSync(join(liveDir, 'chat.js'), moduleSource);
+	const browserFile = join(liveDir, 'size.shared.js');
+	const browserSource = 'export const size = window.innerHeight; if (import.meta.hot) import.meta.hot.accept();';
+	writeFileSync(browserFile, browserSource);
+	// A plain module in the live folder that the browser imports by its path.
+	const plainFile = join(liveDir, 'palette.js');
+	const plainSource = "export const color = 'red'; if (import.meta.hot) import.meta.hot.accept();";
+	writeFileSync(join(root, 'src/entry.js'), "import { send } from '$live/chat'; export { send };");
 	let server;
 	const errors = [];
 	try {
@@ -66,11 +73,45 @@ it('keeps nested repositories isolated while actual Vite add and unlink reload o
 		await new Promise(resolve => setImmediate(resolve));
 		expect(loaded).not.toContain('/@svelte-realtime-registry');
 		expect(paths()).toEqual(['chat/send']);
+		await server.transformRequest('/src/entry.js');
+		const stub = server.moduleGraph.getModuleById('\0live:chat');
+		expect((await server.transformRequest(stub.url)).code).toContain('chat/send');
+		const updates = [];
+		const hot = server.environments?.client?.hot ?? server.ws;
+		const send = hot.send.bind(hot);
+		hot.send = (message, ...args) => {
+			updates.push(message);
+			return send(message, ...args);
+		};
+		if (server.environments?.ssr) {
+			await server.transformRequest('/src/live/size.shared.js');
+			writeFileSync(browserFile, browserSource.replace('innerHeight', 'innerWidth'));
+			await expect.poll(() => updates.flatMap(message => message.updates ?? []).map(update => update.path), { timeout: 10000 })
+				.toContain('/src/live/size.shared.js');
+			expect(loaded).not.toContain('/@svelte-realtime-registry');
+		}
 		writeFileSync(join(liveDir, 'chat.js'), moduleSource.replace('const send', 'const updated'));
 		await expect.poll(paths, { timeout: 10000 }).toEqual(['chat/updated']);
+		await expect.poll(() => updates.flatMap(message => message.updates ?? []).map(update => update.path), { timeout: 10000 })
+			.toContainEqual(expect.stringContaining('live:chat'));
+		expect(updates.some(message => message.type === 'full-reload')).toBe(false);
+		expect((await server.transformRequest(stub.url)).code).toContain('chat/updated');
 		// Every reload runs on one registry queue, so one the nested file had
 		// scheduled has finished by now: only the owned edit reloaded the registry.
 		expect(loaded.filter(id => id === '/@svelte-realtime-registry')).toHaveLength(1);
+		writeFileSync(plainFile, plainSource);
+		await expect.poll(() => evaluated.map(watchPath), { timeout: 10000 }).toContain(watchPath(plainFile));
+		const updatesOf = path => updates.flatMap(message => message.updates ?? []).filter(update => update.path === path);
+		updates.length = 0;
+		writeFileSync(plainFile, plainSource.replace('red', 'green'));
+		const reloads = count => expect.poll(() => evaluated.filter(id => watchPath(id) === watchPath(plainFile)).length, { timeout: 10000 }).toBe(count);
+		await reloads(2);
+		expect(updates).toEqual([]);
+		expect((await server.transformRequest('/src/live/palette.js')).code).toContain('green');
+		writeFileSync(plainFile, plainSource.replace('red', 'blue'));
+		await expect.poll(() => updatesOf('/src/live/palette.js'), { timeout: 10000 }).toHaveLength(1);
+		expect((await server.transformRequest('/src/live/palette.js')).code).toContain('blue');
+		await reloads(3);
 		const owned = join(liveDir, 'added.js');
 		writeFileSync(owned, moduleSource);
 		await expect.poll(paths, { timeout: 10000 }).toEqual(['added/send', 'chat/updated']);

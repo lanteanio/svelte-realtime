@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import svelteRealtime from '../src/vite.js';
@@ -40,6 +40,87 @@ function fixture(options = {}) {
 	plugin.configureServer(server);
 	return { plugin, server, runtime, start: () => server.httpServer.listeners('listening')[0]() };
 }
+
+it('reloads unloaded handlers without a page refresh and leaves shared modules to Vite', async () => {
+	const { plugin, server, runtime, start } = fixture();
+	await start();
+	const handler = join(liveDir, 'job.js');
+	writeFileSync(handler, "export const job = live.cron('0 * * * *', () => {});");
+	expect(await plugin.handleHotUpdate({ file: handler, server, modules: [] })).toEqual([]);
+	// Vite 5 keeps one graph: the registry's own import is no page.
+	const loadedBy = (...ids) => [{ id: handler, importers: new Set(ids.map(id => ({ id }))) }];
+	expect(await plugin.handleHotUpdate({ file: handler, server, modules: loadedBy('\0live:__registry') })).toEqual([]);
+	expect(await plugin.handleHotUpdate({ file: handler, server, modules: loadedBy('\0live:__registry', '/src/routes/+page.svelte') })).toBeUndefined();
+	expect(runtime._prepareHmr).toHaveBeenCalledTimes(1);
+	const shared = join(liveDir, 'values.shared.js');
+	writeFileSync(shared, 'export const limit = 5;');
+	await notifyWatcher(server, 'add', shared);
+	expect(await plugin.handleHotUpdate({ file: shared, server, modules: [{ id: shared }] })).toBeUndefined();
+	expect(runtime._prepareHmr).toHaveBeenCalledTimes(1);
+	// A helper already imported by a server handler also refreshes the registry.
+	server.moduleGraph.getModulesByFile.mockReturnValue(new Set([{ id: shared }]));
+	expect(await plugin.handleHotUpdate({ file: shared, server, modules: [{ id: shared }] })).toBeUndefined();
+	expect(runtime._prepareHmr).toHaveBeenCalledTimes(2);
+});
+
+it('writes the type declarations when the server listens, not before', async () => {
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const types = join(liveDir, '$types.d.ts');
+	const { plugin, start } = fixture({ typedImports: true });
+	plugin.buildStart.call({}, {});
+	expect(existsSync(types)).toBe(false);
+	await start();
+	expect(readFileSync(types, 'utf8')).toContain('send');
+});
+
+// Whether loading the registry warns that its stream topic is not declared.
+function missingTopic(plugin) {
+	writeFileSync(join(liveDir, 'feed.js'), "export const feed = live.stream('feed', () => []);");
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	return () => {
+		warn.mockClear();
+		plugin.load('\0live:__registry', { ssr: true });
+		return warn.mock.calls.some(([line]) => line.includes("topic 'feed' is not in your TOPICS registry"));
+	};
+}
+
+it('refreshes registered topics when a non-handler file changes', async () => {
+	const { plugin, server, start } = fixture();
+	const missing = missingTopic(plugin);
+	await start();
+	expect(missing()).toBe(false);
+	const path = join(root, 'src/topics.js');
+	writeFileSync(path, "export const topics = defineTopics({ chat: 'chat' });");
+	await notifyWatcher(server, 'add', path);
+	expect(missing()).toBe(true);
+	writeFileSync(path, "export const topics = defineTopics({ feed: 'feed' });");
+	await notifyWatcher(server, 'change', path);
+	expect(missing()).toBe(false);
+});
+
+it.each([['once the watcher is ready', undefined], ['on every load without a watcher', null]])('reads the topics again %s', async (_, watch) => {
+	const { plugin, server, start } = fixture();
+	server.config = { server: { watch } };
+	plugin.configureServer(server);
+	const missing = missingTopic(plugin);
+	await start();
+	expect(missing()).toBe(false);
+	// A file the watcher has not reported yet, or never will.
+	writeFileSync(join(root, 'src/topics.js'), "export const topics = defineTopics({ chat: 'chat' });");
+	if (watch === undefined) server.watcher.emit('ready');
+	expect(missing()).toBe(true);
+});
+
+it('invalidates an SSR-only stub without requesting a client update', async () => {
+	const { plugin, server, start } = fixture();
+	await start();
+	const stub = { id: '\0live:chat' };
+	server.moduleGraph.getModuleById.mockImplementation(id => id === stub.id ? stub : null);
+	server.environments = { client: { moduleGraph: { getModuleById: () => undefined, getModulesByFile: () => undefined } } };
+	const result = await plugin.handleHotUpdate({ server, file: join(liveDir, 'chat.js'), modules: [] });
+	expect(result).toEqual([]);
+	expect(server.moduleGraph.invalidateModule).toHaveBeenCalledWith(stub);
+});
 
 it('loads the server registry without starting a client dependency crawl before navigation', async () => {
 	const { server, start } = fixture();

@@ -94,7 +94,8 @@ async function setup() {
 	vi.spyOn(console, 'warn').mockImplementation(() => {});
 	cleanups = [];
 	env = createTestEnv();
-	env.register('collab', { board: new Function('live', `return live.multiplayer(${CONFIG});`)(live) });
+	const source = `const board = live.multiplayer(${CONFIG});\nconst doc = live.multiplayer(${CONFIG.replace("'ns:'", "'doc:'")});`;
+	env.register('collab', new Function('live', source + '\nreturn { board, doc };')(live));
 	const listeners = new Map(), frames = [];
 	const emit = (topic, event, data) => {
 		for (const fn of [...(listeners.get(topic) || [])]) fn(JSON.parse(JSON.stringify({ event, data })));
@@ -147,12 +148,21 @@ async function setup() {
 	const runes = await import(pathToFileURL(resolve(dir, 'room.js')).href);
 	const probe = await import(pathToFileURL(resolve(dir, 'probe.js')).href);
 	const fixture = resolve(dir, 'collab.js');
-	writeFileSync(fixture, `// realtime-allow-public\nimport { live } from 'svelte-realtime/server';\nexport const board = live.multiplayer(${CONFIG});`);
+	writeFileSync(fixture, `// realtime-allow-public\nimport { live } from 'svelte-realtime/server';\n${source.replace(/^const /gm, 'export const ')}`);
 	const generated = _generateClientStubs(fixture, 'collab', 'src/live')
 		.replace(/^import .*;\r?\n/gm, '').replace(/^export \{.*;\r?\n/gm, '')
-		.replace(/export const /g, 'const ').replace(/^if \(import.meta.hot\).*\r?\n?/gm, '');
-	const board = new Function(...Object.keys(client), 'MultiplayerRoom', 'localKeySource', generated + '\nreturn board;')(
-		...Object.values(client), runes.MultiplayerRoom, runes.localKeySource);
+		.replace(/export const /g, 'const ').replaceAll('import.meta.hot', 'hot');
+	const load = new Function(...Object.keys(client), 'MultiplayerRoom', 'localKeySource', 'hot', generated + '\nreturn { board, doc };');
+	const data = {};
+	let dispose;
+	const reload = () => {
+		dispose?.(data);
+		dispose = undefined;
+		return load(...Object.values(client), runes.MultiplayerRoom, runes.localKeySource, {
+			data, dispose: fn => { dispose = fn; }, accept() {}
+		});
+	};
+	const { board, doc } = reload();
 	board.identify('alice');
 	const peer = env.connect({ id: 'bob' });
 	const watch = id => ({
@@ -161,8 +171,27 @@ async function setup() {
 		reactions: peer.subscribe('collab/board/__reactions', id)
 	});
 	const sent = path => frames.flatMap(frame => frame.batch || [frame]).filter(frame => frame.rpc === 'collab/board/' + path);
-	return { board, probe, frames, sent, watch };
+	return { board, doc, probe, frames, sent, watch, reload };
 }
+
+it('preserves the reactive identity across client module replacements', async () => {
+	const { board, doc, reload, probe } = await setup();
+	doc.identify('bob');
+	const page = probe.mountSend(board, 'r', () => {});
+	cleanups.push(() => page.stop());
+	expect(page.room.me).toBe('alice');
+	const next = reload();
+	const other = probe.mountSend(next.board, 's', () => {});
+	cleanups.push(() => other.stop());
+	const document = probe.mountSend(next.doc, 's', () => {});
+	cleanups.push(() => document.stop());
+	expect(other.room.me).toBe('alice');
+	expect(document.room.me).toBe('bob');
+	next.board.identify('eve');
+	expect(page.room.me).toBe('eve');
+	expect(other.room.me).toBe('eve');
+	expect(document.room.me).toBe('bob');
+});
 
 it('a namespace move and field sent in a mount effect beside board.room() reach every peer after the join', async () => {
 	const { board, probe, sent, watch } = await setup();

@@ -276,7 +276,11 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 					lines.push(`import { MultiplayerRoom, localKeySource } from 'svelte-realtime/multiplayer';`);
 					mpRuntimeImported = true;
 				}
-				lines.push(`const _${name}_me = localKeySource();`);
+				const me = `_${name}_me`;
+				lines.push(`let ${me};`);
+				lines.push(`if (import.meta.hot) ${me} = import.meta.hot.data.${me};`);
+				lines.push(`${me} ??= localKeySource();`);
+				lines.push(`if (import.meta.hot) import.meta.hot.data.${me} = ${me};`);
 			}
 			const mpLines = [];
 			mpLines.push(`export const ${name} = {`);

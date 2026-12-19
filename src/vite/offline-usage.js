@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { createRequire } from 'node:module';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse } from '@babel/parser';
+import { _runtimeImports } from './scanner.js';
 
 const CLIENT_PACKAGE = 'svelte-realtime/client';
 
@@ -364,6 +365,9 @@ function _scanFallbackComponent(source) {
 export function _sourceUsesOffline(file, source) {
 	if (/\.d\.[cm]?ts$/.test(file)) return false;
 	if (!/\.(?:svelte|svx)$/.test(file)) return _uncertainConfigure(source, file);
+	// Most components neither reference the client nor load an external
+	// script. Keep the full parser for escaped imports and script sources.
+	if (!source.includes(CLIENT_PACKAGE) && !source.includes('\\') && !/src/i.test(source)) return false;
 	const isSvx = /\.svx$/i.test(file);
 	const parsed = (!isSvx && _parseSvelteComponent(file, source)) || _scanFallbackComponent(source);
 	if (parsed.unsafe) return true;
@@ -384,16 +388,16 @@ export function _scannedSourcePath(path) {
 }
 
 /**
- * The files below `directory` that can configure the offline queue, as
- * paths relative to it with forward slashes. Symbolic links are followed
- * once each; a file reached through a link is named by its path through it.
+ * The first file found below `directory` that can configure the offline queue,
+ * as a path relative to it with forward slashes. With `imports`, the rest is
+ * read for the adapter clients it imports. Symbolic links are followed once
+ * each; a file reached through a link is named by its path through it.
  * @param {string} directory
- * @param {boolean} [first] Stop at the first match
- * @param {(real: string) => boolean} [skip] Real folders never read, even through a link
- * @param {() => void} [uncertain] Called when a relevant path cannot be read
+ * @param {{ mode?: 'first'|'imports', skip?: (real: string) => boolean, uncertain?: () => void,
+ *    imports?: Set<string>, negatives?: Map<string, string> }} [options]
  * @returns {string[]}
  */
-export function _offlineSourceFiles(directory, first = false, skip, uncertain) {
+export function _offlineSourceFiles(directory, { mode = 'first', skip, uncertain, imports, negatives } = {}) {
 	/** @type {string[]} */
 	const found = [];
 	const seen = new Set();
@@ -401,7 +405,7 @@ export function _offlineSourceFiles(directory, first = false, skip, uncertain) {
 	while (pending.length > 0) {
 		const current = /** @type {string} */ (pending.pop());
 		let real;
-		try { real = realpathSync(current); }
+		try { real = _realpath(current); }
 		catch (error) {
 			if (current !== directory || error?.code !== 'ENOENT') uncertain?.();
 			continue;
@@ -422,16 +426,40 @@ export function _offlineSourceFiles(directory, first = false, skip, uncertain) {
 			}
 			if (isDirectory) pending.push(path);
 			else if (isFile && _scannedSourcePath(entry.name)) {
+				// Still enumerate new names on watcher readiness. Only an unchanged
+				// file that was read successfully can skip its second read and parse.
+				const before = negatives && mode !== 'imports' ? stamp(path) : undefined;
+				if (typeof before === 'string' && negatives?.get(path) === before) continue;
 				let source;
 				try { source = readFileSync(path, 'utf8'); }
 				catch { uncertain?.(); continue; }
-				if (!_sourceUsesOffline(path, source)) continue;
+				if (imports && /plugins\/(cursor|presence)\/client/.test(source)) collectClientImports(imports, directory, path, source);
+				if (mode === 'imports') continue;
+				if (!_sourceUsesOffline(path, source)) {
+					if (typeof before === 'string') negatives?.set(path, before);
+					continue;
+				}
 				found.push(relative(directory, path).split(sep).join('/'));
-				if (first) return found;
+				if (!imports) return found;
+				mode = 'imports';
 			}
 		}
 	}
-	return found.sort();
+	return found;
+}
+
+// Check only actual imports, never examples in strings or prose.
+/** @param {Set<string>} found @param {string} directory @param {string} file @param {string} source */
+function collectClientImports(found, directory, file, source) {
+	if (/(?:^|[\\/])(?:server|tests?|__tests__)[\\/]|(?:^|[.\\/])(?:server|test|spec)\.[cm]?[jt]sx?$/.test(relative(directory, file))) return;
+	const scripts = file.endsWith('.svelte') ? _parseSvelteComponent(file, source)?.scripts : [source];
+	for (const code of scripts ?? []) {
+		try {
+			for (const id of _runtimeImports(code)) {
+				if (/^svelte-adapter-(uws|ws|bunserve)\/plugins\/(cursor|presence)\/client$/.test(id)) found.add(id);
+			}
+		} catch { /* Leave preprocessed sources to Vite. */ }
+	}
 }
 
 /**
@@ -439,8 +467,10 @@ export function _offlineSourceFiles(directory, first = false, skip, uncertain) {
  * `node_modules/<name>` walking up, and names each by its real folder. Each
  * `node_modules` folder is listed once per scan and each link resolved once,
  * instead of probing the disk for every dependency at every level.
+ * @param {((path: string) => void) | undefined} track
+ * @param {() => void} uncertain
  */
-function _packageResolver() {
+function _packageResolver(track, uncertain) {
 	/** @type {Map<string, Map<string, import('node:fs').Dirent> | null>} */
 	const listings = new Map();
 	/** @type {Map<string, string>} */
@@ -449,8 +479,12 @@ function _packageResolver() {
 	const list = (directory) => {
 		let listing = listings.get(directory);
 		if (listing === undefined) {
+			track?.(directory);
 			try { listing = new Map(readdirSync(directory, { withFileTypes: true }).map((entry) => [entry.name, entry])); }
-			catch { listing = null; }
+			catch (error) {
+				if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') uncertain();
+				listing = null;
+			}
 			listings.set(directory, listing);
 		}
 		return listing;
@@ -459,7 +493,9 @@ function _packageResolver() {
 	const real = (directory) => {
 		let path = reals.get(directory);
 		if (path === undefined) {
-			path = _realpath(directory);
+			track?.(directory);
+			try { path = _realpath(directory); }
+			catch { uncertain(); path = resolve(directory); }
 			reals.set(directory, path);
 		}
 		return path;
@@ -486,10 +522,14 @@ function _packageResolver() {
 	};
 }
 
-/** @param {string} path */
+/**
+ * The faster system call fails on some Windows RAM disks, where every folder
+ * would otherwise count as unreadable.
+ * @param {string} path
+ */
 function _realpath(path) {
-	try { return realpathSync(path); }
-	catch { return resolve(path); }
+	try { return realpathSync.native(path); }
+	catch { return realpathSync(path); }
 }
 
 /**
@@ -522,6 +562,8 @@ function _appPackage(root) {
 	}
 }
 
+/** @typedef {{ app: string | null, dependents: string[], files: string[], uncertain: boolean }} DependencyGraph */
+
 /**
  * What the app's dependencies are made of: the real folders of the packages
  * it depends on, directly or through other packages, that themselves depend
@@ -533,9 +575,10 @@ function _appPackage(root) {
  * the app's own link in a workspace, never counts, and pnpm's nested copies
  * do.
  * @param {string} root
- * @returns {{ app: string | null, dependents: string[], files: string[], uncertain: boolean }}
+ * @param {{ reuse?: (app: string, manifest: unknown) => DependencyGraph | undefined }} [startup]
+ * @returns {DependencyGraph}
  */
-function _dependencies(root) {
+function _dependencies(root, startup) {
 	const app = _appPackage(root);
 	/** @type {string[]} */
 	const dependents = [];
@@ -553,8 +596,18 @@ function _dependencies(root) {
 		directory = up;
 	}
 	const appReal = app.directory;
+	// Between config resolution and watcher readiness, reuse the dependency
+	// graph only if every manifest and resolution directory is unchanged.
+	// A newly installed nested package can change an ancestor resolution.
+	const cached = startup?.reuse?.(appReal, app.manifest);
+	if (cached && !pnp && files.join('\0') === cached.files.join('\0')) return cached;
+	const stamps = startup && !startup.reuse && !pnp ? new Map() : null;
+	const track = stamps ? (/** @type {string} */ path) => {
+		if (!stamps.has(path)) stamps.set(path, stamp(path));
+	} : undefined;
+	for (const file of files) track?.(file);
 	let uncertain = pnp;
-	const resolvePackage = _packageResolver();
+	const resolvePackage = _packageResolver(track, () => { uncertain = true; });
 	const visited = new Set([appReal]);
 	/** @type {Array<{ directory: string, manifest: any, fields: string[] }>} */
 	const pending = [{ directory: appReal, manifest: app.manifest, fields: ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] }];
@@ -578,6 +631,7 @@ function _dependencies(root) {
 			}
 			if (visited.has(real)) continue;
 			visited.add(real);
+			track?.(join(real, 'package.json'));
 			let child;
 			try { child = JSON.parse(readFileSync(join(real, 'package.json'), 'utf8')); }
 			catch { uncertain = true; continue; }
@@ -590,7 +644,24 @@ function _dependencies(root) {
 			pending.push({ directory: real, manifest: child, fields: ['dependencies', 'optionalDependencies', 'peerDependencies'] });
 		}
 	}
-	return { app: appReal, dependents: dependents.sort(), files, uncertain };
+	const result = { app: appReal, dependents: dependents.sort(), files, uncertain };
+	if (startup && stamps && !uncertain) {
+		const manifest = JSON.stringify(app.manifest);
+		startup.reuse = (directory, current) => {
+			if (directory !== appReal || JSON.stringify(current) !== manifest) return;
+			for (const [path, before] of stamps) if (stamp(path) !== before) return;
+			return result;
+		};
+	}
+	return result;
+}
+
+/** @param {string} path */
+function stamp(path) {
+	try {
+		const s = statSync(path, { throwIfNoEntry: false });
+		return s && [s.ino, s.mtimeMs, s.ctimeMs, s.size].join(':');
+	} catch { return NaN; }
 }
 
 /**
@@ -605,25 +676,32 @@ export function _realtimeDependents(root) {
 
 /**
  * What can configure the client offline queue in the project at `root`: the
- * matching files under `src/`, whether a package the app depends on that
+ * first match under `src/` or, if none, whether a package the app depends on that
  * uses svelte-realtime has an offline configuration, and the files and
  * folders whose changes can change that answer. Under Yarn Plug'n'Play the
  * dependencies cannot be read, so they count as configuring the queue.
  * @param {string} root
  * @param {string[]} [additionalHtml] Framework templates read by the browser build
+ * @param {{ imports?: Set<string>, negatives?: Map<string, string>, reuse?: (app: string, manifest: unknown) => DependencyGraph | undefined }} [startup]
  * @returns {{ sourceFiles: string[], dependents: boolean, dependentFolders: string[], watchFiles: string[] }}
  */
-export function _offlineUsage(root, additionalHtml = []) {
+export function _offlineUsage(root, additionalHtml = [], startup) {
 	const entries = [...new Set([join(resolve(root), 'index.html'), ...additionalHtml])];
 	let sourceUncertain = entries.some(entry => _uncertainHtmlEntry(entry, root, additionalHtml.includes(entry)));
-	const sourceFiles = _offlineSourceFiles(join(resolve(root), 'src'), false, undefined, () => { sourceUncertain = true; });
-	const { app, dependents: dependentFolders, files, uncertain } = _dependencies(root);
+	const negatives = startup && (startup.negatives ??= new Map());
+	const sourceFiles = _offlineSourceFiles(join(resolve(root), 'src'), {
+		mode: 'first', imports: startup?.imports, negatives, uncertain: () => { sourceUncertain = true; }
+	});
+	// The watcher looks again when this match disappears. Until then no
+	// dependency can change the decision, including a linked workspace.
+	if (sourceFiles.length) return { sourceFiles, dependents: false, dependentFolders: [], watchFiles: entries };
+	const { app, dependents: dependentFolders, files, uncertain } = _dependencies(root, startup);
 	let dependents = uncertain || sourceUncertain;
 	for (const directory of dependentFolders) {
 		if (dependents) break;
 		// A link inside the package can lead into the app and its build output.
 		const skip = app === null ? undefined : (/** @type {string} */ real) => _within(app, real) && !_within(directory, real);
-		if (_offlineSourceFiles(directory, true, skip, () => { dependents = true; }).length > 0) dependents = true;
+		if (_offlineSourceFiles(directory, { mode: 'first', skip, negatives, uncertain: () => { dependents = true; } }).length > 0) dependents = true;
 	}
 	return { sourceFiles, dependents, dependentFolders, watchFiles: [...files, ...entries] };
 }

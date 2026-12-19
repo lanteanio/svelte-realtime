@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
@@ -105,6 +105,37 @@ it.each(['source', 'compiled'])('renders the correct store and diagnoses the wro
 	expect(run('ok')).toMatch(/module.*waiting.*empty.*found.*shadow/s);
 	for (const mode of ['script', 'template']) {
 		expect(() => run(mode)).toThrow(/inbox.*0\.6.*ctx.*inbox\.current or \$inbox.*REALTIME-ERR-STORE-CALLED/);
+	}
+});
+
+it('keeps template guards after unmatched quotes and escaped imports beside ordinary calls', () => {
+	writeFileSync(join(root, 'src/live/ping.js'), 'export const ping = live(() => 1);');
+	const id = join(root, 'Widget.svelte');
+	const rpc = "import { ping } from '$live/ping'; ping();";
+	expect(plugin.transform(`<script>${rpc}</script>`, id, {})).toBeNull();
+	for (const entry of ["// don't '$live/foo\nimport { inbox } from '$live/mail';", "import { inbox } from '$live/m\\u0061il';"]) {
+		const code = `<script>${rpc}\n${entry}</script><p>{inbox()}</p>`;
+		const guarded = plugin.transform(code, id, {});
+		expect(guarded.code).toContain('REALTIME-ERR-STORE-CALLED');
+		expect(guarded.code).toContain('ping();');
+		expect(() => compile(guarded.code, { filename: id })).not.toThrow();
+	}
+});
+
+it('parses a component only when a live module it imports declares a stream or channel', () => {
+	writeFileSync(join(root, 'src/live/ping.js'), 'export const ping = live(() => 1);');
+	const compiler = createRequire(import.meta.url)('svelte/compiler');
+	const parse = vi.spyOn(compiler, 'parse');
+	try {
+		const id = join(root, 'Widget.svelte');
+		expect(plugin.transform("<script>import { ping } from '$live/ping';</script><p>{ping()}</p>", id, {})).toBeNull();
+		expect(parse).not.toHaveBeenCalled();
+		const guarded = plugin.transform("<script>import { ping } from '$live/ping';\nimport { inbox } from '$live/mail';</script><p>{ping()} {inbox()}</p>", id, {});
+		expect(parse).toHaveBeenCalledOnce();
+		expect(guarded.code).toContain('REALTIME-ERR-STORE-CALLED');
+		expect(guarded.code).toContain('{ping()}');
+	} finally {
+		parse.mockRestore();
 	}
 });
 

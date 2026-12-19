@@ -496,6 +496,18 @@ describe('Windows root spelling', () => {
 		expect(s.graph.invalidateModule).toHaveBeenCalledWith(s.changed);
 		expect(s.runtime._prepareHmr).toHaveBeenCalledExactlyOnceWith();
 	});
+	it('refreshes shared helpers loaded by SSR under the reported drive spelling', async () => {
+		onWindows();
+		const p = viteRespelledRoot();
+		const s = server();
+		const file = join(root, 'src/live/values.shared.js');
+		const reported = posix(respell(file));
+		writeFileSync(file, 'export const limit = 5;');
+		s.graph.getModulesByFile.mockImplementation(id => id === reported ? new Set([s.changed]) : undefined);
+		expect(await p.handleHotUpdate({ file: reported, server: s })).toBeUndefined();
+		expect(s.runtime._prepareHmr).toHaveBeenCalledOnce();
+		expect(s.graph.invalidateModule).toHaveBeenCalledWith(s.changed);
+	});
 	it('co-locates the registry with hooks loaded under either spelling', () => {
 		onWindows();
 		const p = viteRespelledRoot();
@@ -602,10 +614,13 @@ describe('repeated live module updates', () => {
 			expect(s.runtime._restoreHmr).toHaveBeenCalledExactlyOnceWith(snapshot);
 			expect(error).toHaveBeenCalledWith(expect.stringContaining('HMR failed for src/live/count'), 'Unexpected token');
 		} finally { error.mockRestore(); }
-		// The fixed save reloads and keeps the new handlers.
+		// The fixed save reloads the client stub and keeps the new handlers.
 		broken = false;
+		const stub = { id: '\0live:count' };
+		s.moduleGraph.getModuleById.mockReturnValue(stub);
 		writeFileSync(file, "import { live } from 'svelte-realtime/server';\nexport const count = live(() => 2);\n");
-		expect(await p.handleHotUpdate({ file: id, server: s })).not.toEqual([]);
+		expect(await p.handleHotUpdate({ file: id, server: s })).toEqual([stub]);
+		expect(s.moduleGraph.invalidateModule).toHaveBeenCalledWith(stub);
 		expect(s.runtime._prepareHmr).toHaveBeenCalledTimes(2);
 		expect(s.runtime._restoreHmr).toHaveBeenCalledTimes(1);
 	});

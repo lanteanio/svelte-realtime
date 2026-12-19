@@ -214,6 +214,7 @@ export function _isVitest(plugins) {
  *   dependents: boolean,
  *   dependentFolders: string[],
  *   watchFiles: string[],
+ *   startup?: Parameters<typeof _offlineUsage>[2],
  *   htmlEntries: string[]
  * }} OfflineDecision
  */
@@ -225,16 +226,18 @@ export function _isVitest(plugins) {
  * in. Dev with watching disabled also keeps the queue. Otherwise
  * `realtime({ offline })` decides, then the scan of the
  * project. A custom build entry outside src/ cannot be inferred by the scan.
- * @param {{ option: boolean | undefined, command: string, isPreview: boolean, watch: boolean, devCanWatch?: boolean, vitest: boolean, root: string, outsideSource?: boolean, htmlEntries?: string[] }} input
+ * @param {{ option: boolean | undefined, command: string, isPreview: boolean, watch: boolean, devCanWatch?: boolean, vitest: boolean, root: string, outsideSource?: boolean, htmlEntries?: string[], imports?: Set<string> }} input
  * @returns {OfflineDecision}
  */
-export function _offlineDecision({ option, command, isPreview, watch, devCanWatch = true, vitest, root, outsideSource, htmlEntries = [] }) {
+export function _offlineDecision({ option, command, isPreview, watch, devCanWatch = true, vitest, root, outsideSource, htmlEntries = [], imports }) {
 	/** @type {OfflineDecision} */
 	const keep = { leftOut: false, reason: null, scanned: false, sourceFiles: [], dependents: false, dependentFolders: [], watchFiles: [], htmlEntries };
 	if (isPreview || vitest) return keep;
 	if (option === true) return keep;
 	if (option === false) return { ...keep, leftOut: true, reason: 'option' };
 	if (outsideSource || (command === 'build' && watch) || (command === 'serve' && !devCanWatch)) return keep;
-	const usage = _offlineUsage(root, htmlEntries);
-	return { htmlEntries, leftOut: usage.sourceFiles.length === 0 && !usage.dependents, reason: 'scan', scanned: true, ...usage };
+	const startup = command === 'serve' ? { imports } : undefined;
+	const usage = _offlineUsage(root, htmlEntries, startup);
+	if (startup) delete startup.imports;
+	return { htmlEntries, startup, leftOut: usage.sourceFiles.length === 0 && !usage.dependents, reason: 'scan', scanned: true, ...usage };
 }

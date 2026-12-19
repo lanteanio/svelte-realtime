@@ -12,6 +12,8 @@ const DEPS = [CLIENT, HOOKS, 'svelte-realtime/devtools'];
 const ADAPTER = ['svelte-adapter-uws/client', 'svelte-adapter-uws/plugins/smooth/random'];
 const SMOOTH_CHANNEL = 'svelte-adapter-uws/plugins/smooth/client';
 const CRDT_CHANNEL = 'svelte-adapter-uws/plugins/crdt/channel';
+const PRESENCE = 'svelte-adapter-uws/plugins/presence/client';
+const CURSOR = 'svelte-adapter-uws/plugins/cursor/client';
 const { exports } = JSON.parse(readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8'));
 
 describe('dependency optimization for generated modules', () => {
@@ -42,7 +44,7 @@ describe('dependency optimization for generated modules', () => {
 	const installed = () => installRealtime(resolve(appRoot, 'node_modules/svelte-realtime'));
 	function installAdapter(dir, version = '0.6.0') {
 		const adapterExports = {};
-		for (const id of [...ADAPTER, SMOOTH_CHANNEL, CRDT_CHANNEL]) {
+		for (const id of [...ADAPTER, SMOOTH_CHANNEL, CRDT_CHANNEL, PRESENCE, CURSOR]) {
 			const file = './src/' + id.slice('svelte-adapter-uws/'.length) + '.js';
 			adapterExports['.' + id.slice('svelte-adapter-uws'.length)] = { default: file };
 			mkdirSync(dirname(resolve(dir, file)), { recursive: true });
@@ -234,6 +236,34 @@ describe('dependency optimization for generated modules', () => {
 			installed();
 			installAdapter(resolve(appRoot, 'node_modules/svelte-adapter-uws'));
 			installPackage('yjs');
+		});
+
+		it('optimizes adapter clients used by lazy components while respecting exclusions', () => {
+			link(resolve(import.meta.dirname, '../node_modules/svelte'), resolve(appRoot, 'node_modules/svelte'));
+			writeFileSync(resolve(appRoot, 'node_modules/svelte-adapter-uws/src/plugins/cursor/client.js'),
+				'// Derived from "reactive data" in the component.\nexport const cursor = 1;');
+			writeFileSync(resolve(appRoot, 'src/overlay.test.ts'), `import { presence } from '${PRESENCE}';`);
+			writeFileSync(resolve(appRoot, 'src/overlay.ts'), `
+				import { cursor } from '${CURSOR}';
+				import type { User } from '${PRESENCE}';
+				const example = "import { presence } from '${PRESENCE}'";
+			`);
+			expect(resolveWith()).toEqual([...DEPS, CURSOR]);
+			writeFileSync(resolve(appRoot, 'src/Roster.svelte'), `<script>import { presence } from '${PRESENCE}';</script>`);
+			expect(resolveWith({}, { exclude: [CURSOR] })).toEqual([...DEPS, PRESENCE]);
+			expect(resolveWith({}, { noDiscovery: true })).toEqual([]);
+		});
+
+		it('finds lazy clients after an offline setup and with an explicit offline choice', () => {
+			writeFileSync(resolve(appRoot, 'src/app.js'), "import { configure } from 'svelte-realtime/client'; configure({ offline: { queue: true } });");
+			mkdirSync(resolve(appRoot, 'src/routes'));
+			writeFileSync(resolve(appRoot, 'src/routes/+page.svelte'), `<script>
+				export const load = () => import('${CURSOR}');
+			</script>`);
+			writeFileSync(resolve(appRoot, 'src/routes/roster.js'), `export { presence } from '${PRESENCE}';`);
+			for (const options of [{}, { offline: false }, { offline: true }]) {
+				expect(resolveWith(options)).toEqual([...DEPS, CURSOR, PRESENCE]);
+			}
 		});
 
 		it('optimizes the smoothed-entity runtime for a live.smooth export', () => {

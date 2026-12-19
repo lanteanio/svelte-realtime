@@ -1,6 +1,34 @@
 // @ts-check
+import { parse } from '@babel/parser';
 import { _validSegmentReVite } from './patterns.js';
 import { _warnedExports } from './source-cache.js';
+
+/**
+ * Literal imports and re-exports that survive TypeScript erasure, including
+ * lazy imports. Text in comments and examples is not a dependency.
+ * @param {string} source
+ * @returns {Set<string>}
+ */
+export function _runtimeImports(source) {
+	const ids = new Set();
+	const { program } = parse(source, { sourceType: 'module', plugins: ['typescript'], createImportExpressions: true });
+	/** @type {any[]} */
+	const pending = [program];
+	while (pending.length) {
+		const node = pending.pop();
+		if (node.source?.type === 'StringLiteral' && node.importKind !== 'type' && node.exportKind !== 'type') {
+			if (!node.specifiers?.length || node.specifiers.some((/** @type {any} */ spec) => spec.importKind !== 'type' && spec.exportKind !== 'type')) {
+				ids.add(node.source.value);
+			}
+		}
+		for (const value of Object.values(node)) {
+			if (Array.isArray(value)) {
+				for (const child of value) if (child?.type) pending.push(child);
+			} else if (value?.type) pending.push(value);
+		}
+	}
+	return ids;
+}
 
 /**
  * Check if an export name is a valid RPC path segment. Warn once per name if not.

@@ -8,6 +8,29 @@ import { _readCached } from './source-cache.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 
 /**
+ * Avoid parsing the whole importer for an RPC-only module. Scan every
+ * occurrence, including markup. Escaped or ambiguous names still go to
+ * the parser, which decides which bindings and calls actually match.
+ * @param {string} code
+ * @param {string} liveDir
+ */
+function mayImportStore(code, liveDir) {
+	if (code.includes('\\')) return true;
+	for (let i = code.indexOf('$live/'); i !== -1; i = code.indexOf('$live/', i + 6)) {
+		const quote = code[i - 1];
+		if (quote !== '"' && quote !== "'") return true;
+		const end = code.indexOf(quote, i + 6);
+		if (end === -1) return true;
+		const path = code.slice(i + 6, end);
+		if (!/^[\w./-]+$/.test(path)) return true;
+		if (/\.shared(?:\.[jt]s)?$/.test(path)) continue;
+		const live = _resolveFile(liveDir, path);
+		if (!live || /\b(?:stream|channel)\b/.test(_readCached(live))) return true;
+	}
+	return false;
+}
+
+/**
  * A callable wrapper changes typeof, JSON serialization and store identity.
  * Instead guard only direct calls to a ctx-only import. The helper lives by
  * the import so it can check identity even inside a shadowing JS or template
@@ -26,6 +49,7 @@ export function _guardStoreCalls(code, id, liveDir, dir) {
 	/** @type {any} */
 	let template;
 	try {
+		if (!mayImportStore(code, liveDir)) return null;
 		if (file.endsWith('.svelte') && /<script\b/.test(code)) {
 			// Before the Svelte plugin, parse both script contexts and markup
 			// with the application's own compiler (Svelte 4 or 5).

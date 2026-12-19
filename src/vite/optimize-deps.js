@@ -5,6 +5,7 @@ import { dirname, relative, resolve, sep } from 'node:path';
 import { _findLiveFiles } from './codegen-registry.js';
 import { _generateClientStubs } from './codegen-client.js';
 import { _runeSubpathError } from './svelte-version.js';
+import { _runtimeImports } from './scanner.js';
 import { REALTIME_ERROR_IDS, realtimeErrorMessage } from '../error-registry.js';
 
 const CLIENT_DEP = 'svelte-realtime/client';
@@ -110,12 +111,16 @@ function importsResolve(file) {
 		return false;
 	}
 	const from = createRequire(file);
+	let imports;
 	for (const m of code.matchAll(BARE_IMPORT_RE)) {
 		if (m[1].startsWith('node:')) continue;
 		try {
 			from.resolve(m[1]);
 		} catch {
-			return false;
+			// A quoted phrase after "from" in a comment can match too.
+			try { imports ??= _runtimeImports(code); }
+			catch { return false; }
+			if (imports.has(m[1])) return false;
 		}
 	}
 	return true;

@@ -133,14 +133,17 @@ export function _findTopicsFiles(srcDir, liveDir) {
 	const liveResolved = liveDir;
 	function walk(dir) {
 		let entries;
-		try { entries = readdirSync(dir); } catch { return; }
-		for (const name of entries) {
+		try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+		for (const entry of entries) {
+			const name = entry.name;
 			if (name.startsWith('.') || name === 'node_modules') continue;
 			const full = resolve(dir, name);
 			if (full === liveResolved) continue;
-			let s;
-			try { s = statSync(full); } catch { continue; }
-			if (s.isDirectory()) { walk(full); continue; }
+			let isDir = entry.isDirectory();
+			if (entry.isSymbolicLink()) {
+				try { isDir = statSync(full).isDirectory(); } catch { continue; }
+			}
+			if (isDir) { walk(full); continue; }
 			if (!/\.[jt]s$/.test(name) || name.endsWith('.d.ts') || name.endsWith('.test.js') || name.endsWith('.test.ts')) continue;
 			let content;
 			try { content = readFileSync(full, 'utf-8'); } catch { continue; }
@@ -233,6 +236,9 @@ function liveCallKind(node) {
 	}
 	return null;
 }
+
+/** @type {Map<string, { raw: string, development: boolean, plan: ReturnType<typeof projectionPlan> }>} Projection plans by live file, reused while its source is unchanged */
+const _plans = new Map();
 
 /**
  * An exported handler may be an imported stream, an alias or the result of a
@@ -374,7 +380,12 @@ export function _generateRegistry(liveDir, dir, topicsRegistry, development = fa
 		const rel = relative(liveDir, filePath).replace(/\\/g, '/').replace(/\.[jt]s$/, '');
 		const raw = _readCached(filePath);
 		const { scan, text: source } = _liveSource(raw, `${dir}/${rel}`);
-		return { filePath, rel, scan, source, plan: projectionPlan(raw, scan, filePath, development) };
+		let known = _plans.get(filePath);
+		if (known?.raw !== raw || known.development !== development) {
+			known = { raw, development, plan: projectionPlan(raw, scan, filePath, development) };
+			_plans.set(filePath, known);
+		}
+		return { filePath, rel, scan, source, plan: known.plan };
 	});
 	const dynamic = modules.some(mod => mod.plan === 'dynamic');
 	const imports = [];
@@ -714,10 +725,10 @@ export function _findLiveFiles(dir) {
 	const results = [];
 	if (!existsSync(dir)) return results;
 
-	for (const entry of readdirSync(dir)) {
+	for (const item of readdirSync(dir, { withFileTypes: true })) {
+		const entry = item.name;
 		const full = resolve(dir, entry);
-		const stat = statSync(full);
-		if (stat.isDirectory()) {
+		if (item.isDirectory() || (item.isSymbolicLink() && statSync(full).isDirectory())) {
 			results.push(..._findLiveFiles(full));
 		} else if (/\.[jt]s$/.test(entry) && !entry.endsWith('.d.ts') && !entry.endsWith('.test.js') && !entry.endsWith('.test.ts') && !/\.shared\.[jt]s$/.test(entry)) {
 			results.push(full);
