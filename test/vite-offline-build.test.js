@@ -617,7 +617,7 @@ describe('how the flag reaches the client modules', () => {
 			const { config } = configured(project({}), {}, { command: 'serve', config: { optimizeDeps } }, rolldown);
 			const { plugins, ...rest } = config.optimizeDeps.rolldownOptions;
 			expect(rest).toEqual(expected);
-			expect(plugins.slice(0, -1).flat()).toEqual(existingPlugins);
+			expect(plugins.slice(0, -1)).toEqual(existingPlugins);
 			const plugin = plugins.at(-1);
 			expect(plugin.name).toBe('svelte-realtime:offline-left-out');
 			expect(plugin.transform(GUARD, MISC)).toContain(FLAG_FALSE);

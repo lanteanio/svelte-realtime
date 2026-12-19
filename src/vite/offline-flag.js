@@ -60,7 +60,8 @@ export function _leaveOfflineOutOfOptimizer(config, rolldown) {
 		const options = optimizeDeps.rolldownOptions ?? optimizeDeps.rollupOptions ?? {};
 		const transform = options.transform ?? {};
 		const define = transform.define ?? optimizeDeps.esbuildOptions?.define;
-		const plugins = options.plugins === undefined ? [] : [options.plugins];
+		// Keep the list flat: vite-plugin-svelte finds its own entries in it by name.
+		const plugins = options.plugins === undefined ? [] : Array.isArray(options.plugins) ? options.plugins : [options.plugins];
 		optimizeDeps.rolldownOptions = {
 			...options,
 			...(define === undefined ? {} : { transform: { ...transform, define } }),

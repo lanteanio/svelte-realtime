@@ -217,6 +217,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Server error handlers receive the registered export path for failed effects and derived recomputations in an optional third argument. Existing two-argument handlers continue to work.
 - Vite dev and preview no longer warn about a deprecated alias resolver for the bare `svelte-realtime` import. The plugin preserves application aliases and the shared server registry.
 - `live.validated` now types server handlers with the Standard Schema output and accepts raw schema input at the RPC boundary. Check explicit handler annotations against the parsed value and pass untransformed arguments when calling the RPC.
+- `vite dev` on Vite 8 no longer stops with a parse error when the app imports an installed library with Svelte components. It did whenever the offline queue was left out, which is the default.
 - The Vite dev server pre-bundles `svelte-realtime/hooks` alongside the installed client so a shared SvelteKit hook can load without an extra dependency discovery during hydration.
 - Vite 7 SSR builds import only the registration hooks the app uses, eliminating unused import warnings from the generated registry.
 - `invalidateOn` reloads the latest rows once more when matching changes arrive during a read, even if the read fails. Subscribers no longer need a later publication to see those changes.
