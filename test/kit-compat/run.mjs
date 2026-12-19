@@ -819,7 +819,9 @@ async function runFixture() {
 			);
 			await waitForRpc('extra/read', result => result.ok === true);
 			const count = await sharedStores(addedAt);
-			await sameState((await rpc('extra/read')).data, count, 'the new live file reads another count');
+			// The reload may close the socket only after the call above was answered.
+			const read = await waitForRpc('extra/read', result => result.ok === true);
+			await sameState(read.data, count, 'the new live file reads another count');
 		});
 		if (viteMajor === '5') await check('existing cron jobs fire after adding a live file', async () => {
 			const added = await scheduledTick(3);
