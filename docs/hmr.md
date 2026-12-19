@@ -12,6 +12,6 @@ This applies to all handler types - `live()`, `live.stream()`, `live.cron()`, `l
 
 **Error recovery:** if the edited file has a syntax error, the previous handlers are restored so the server keeps working. Fix the error and save again.
 
-**Active subscriptions:** existing stream subscribers keep their current data and connection. They will receive new events published by the updated handler, but the init function only runs on new subscriptions. A full page reload picks up the latest init logic.
+**Active subscriptions:** after a handler change the dev server closes the open WebSocket connections. Clients reconnect on their own within a few seconds, and their streams keep the last data on screen until they have [subscribed again](reconnection.md) to the updated handlers.
 
 **Cron jobs:** old intervals are cleared and restarted with the updated schedule and handler.
