@@ -79,9 +79,13 @@ describe('push erasure uses registration identity', () => {
 		const limit = state.maxPushRegistry;
 		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 		try {
+			// Revocation and push routes share the cap and a new socket over it is
+			// refused, so the user registry fills first when a socket changes identity.
 			state.maxPushRegistry = 1;
-			open('retained', null, 'a');
-			const member = open('same', 'session', 'a');
+			const member = open('retained', null, 'a');
+			member.data.userId = 'same';
+			member.data.sessionId = 'session';
+			pushHooks.open(member.ws, { platform: strictPlatform });
 			expect(_pushRegistry.has('same')).toBe(false);
 			expect(_pushSessionRegistry.get('session').ws).toBe(member.ws);
 			expect(_purgePushUser('a', 'same')).toBe(1);
