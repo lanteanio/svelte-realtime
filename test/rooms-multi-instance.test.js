@@ -474,15 +474,18 @@ describe('multi-instance rooms - crash expiry and Redis outage recovery', () => 
 			redis.down = false;
 			await _flushRoomRecoveryNowForTests(platformA);
 			await _flushRoomRecoveryNowForTests(platformB);
+			// The clients reload once more after Redis answers again. These reach
+			// the shared count, so only the per-socket dedup keeps them out of it.
+			for (const member of [a1, a2, b1, b2]) await ds.__onSubscribe(member, 'lobby:reload', ['reload']);
 		}
 
 		// Still exactly 4 visitors, never 36.
 		expect(await _clusterRoomsList(platformA, 'test/multi-room')).toMatchObject([{ topic: 'lobby:reload', count: 4 }]);
 
-		// Draining all 9 subscribes per socket (1 initial + 8 reloads, matching
+		// Draining all 17 subscribes per socket (1 initial + 16 reloads, matching
 		// server.js close draining entry.count times) returns the room cleanly to 0.
 		for (const member of [a1, a2, b1, b2]) {
-			for (let i = 0; i < 9; i++) {
+			for (let i = 0; i < 17; i++) {
 				await ds.__onUnsubscribe(member, 'lobby:reload', 0);
 			}
 		}
