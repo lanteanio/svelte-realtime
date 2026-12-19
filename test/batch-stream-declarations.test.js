@@ -13,6 +13,7 @@ import {
 	_resetCoalesceRegistry,
 	_resetTransformRegistry,
 	_resetRedactRegistry,
+	_resetRateLimits,
 	_resetSilentTopicWarning
 } from '../src/server.js';
 import { _buildCtx, _getCtxHelpers, _rerunCtx } from '../src/server/ctx.js';
@@ -713,22 +714,20 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 		expect(byId['5']).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' });
 	});
 
-	it('preserves the await microtask boundary and native Promise settlement on the warm fast path', async () => {
+	it('settles native Promises, thenables and Proxies on the warm fast path like an await', async () => {
 		const platform = mockPlatform();
+		// The reply envelope is the live result object; snapshot it as it is sent.
+		const replies = [];
+		const send = platform.send.bind(platform);
+		platform.send = (target, topic, event, data) => {
+			replies.push(JSON.parse(JSON.stringify(data)));
+			return send(target, topic, event, data);
+		};
 		const ws = mockWs({ id: 'alice' });
 		const base = 'batch/warm-boundary-' + ++seq;
-		const timeline = [];
 		let thenReads = 0;
 
-		__register(base + '/queued', live((ctx) => {
-			const box = { count: 0 };
-			queueMicrotask(() => {
-				box.count++;
-				ctx.publish('warm-topic', 'tick', box.count);
-				timeline.push('published');
-			});
-			return box;
-		}));
+		__register(base + '/warm', live(() => 'warm'));
 		__register(base + '/native-throw-then', live(() => {
 			const p = Promise.resolve('native');
 			Object.defineProperty(p, 'then', {
@@ -758,32 +757,44 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 			has() { throw new Error('unexpected has'); },
 			get(_t, k) { if (k === 'then') return (resolve) => resolve('from-proto'); }
 		}))));
+		// `await` settles a native Promise without Promise.prototype in its chain
+		// only if it carries its own `then` or names Promise as its constructor.
+		__register(base + '/moved-promise', live(() => Object.setPrototypeOf(Promise.resolve('moved'), Object.prototype)));
+		__register(base + '/moved-promise-then', live(() => {
+			const p = Object.setPrototypeOf(Promise.resolve('moved'), null);
+			p.then = (resolve) => resolve('own-then');
+			return p;
+		}));
+		__register(base + '/moved-rejection', live(() => {
+			const p = Object.setPrototypeOf(Promise.reject(new LiveError('NOT_FOUND', 'moved')), Object.prototype);
+			p.constructor = Promise;
+			return p;
+		}));
 
 		const call = (name, id) => handleRpc(ws, toArrayBuffer({ rpc: base + '/' + name, id, args: [] }), platform);
-		// Cold call + warm call must observe identical publish-before-reply and count: 1.
-		call('queued', 'cold');
-		await vi.waitFor(() => expect(platform.sent).toHaveLength(1));
-		call('queued', 'warm');
-		await vi.waitFor(() => expect(platform.sent).toHaveLength(2));
+		// The first call on a socket takes the general dispatcher; later ones the fast path.
+		call('warm', 'w');
+		await vi.waitFor(() => expect(replies).toHaveLength(1));
+		replies.length = 0;
 
-		expect(platform.sent[0].data).toMatchObject({ id: 'cold', ok: true, data: { count: 1 } });
-		expect(platform.sent[1].data).toMatchObject({ id: 'warm', ok: true, data: { count: 1 } });
-		expect(platform.published.filter(p => p.topic === 'warm-topic')).toHaveLength(2);
-		expect(timeline).toEqual(['published', 'published']);
-
-		platform.sent.length = 0;
 		call('native-throw-then', 'nt');
 		call('native-override-then', 'no');
 		call('single-read-thenable', 'sr');
 		call('proxy-throw-proto', 'ptp');
 		call('proxy-proto-then', 'ppt');
-		await vi.waitFor(() => expect(platform.sent).toHaveLength(5));
-		const byId = Object.fromEntries(platform.sent.map(f => [f.data.id, f.data]));
+		call('moved-promise', 'mp');
+		call('moved-promise-then', 'mpt');
+		call('moved-rejection', 'mr');
+		await vi.waitFor(() => expect(replies).toHaveLength(8));
+		const byId = Object.fromEntries(replies.map(r => [r.id, r]));
 		expect(byId['nt']).toMatchObject({ ok: true, data: 'native' });
 		expect(byId['no']).toMatchObject({ ok: true, data: 'native' });
 		expect(byId['sr']).toMatchObject({ ok: true, data: 'once' });
 		expect(byId['ptp']).toMatchObject({ ok: true, data: { ok: true } });
 		expect(byId['ppt']).toMatchObject({ ok: true, data: 'from-proto' });
+		expect(byId['mp']).toEqual({ id: 'mp', ok: true, data: {} });
+		expect(byId['mpt']).toMatchObject({ ok: true, data: 'own-then' });
+		expect(byId['mr']).toMatchObject({ ok: false, code: 'NOT_FOUND' });
 		expect(thenReads).toBe(1);
 	});
 
@@ -990,6 +1001,131 @@ describe('ctx.batch(fn) atomic collector with ctx.publishBatched and ctx.batch(l
 		});
 		await Promise.resolve();
 		expect(platform.published.map((p) => p.topic)).toEqual(['@t/blue/a', '@t/blue/b', '@t/blue/c']);
+	});
+});
+
+describe('reply order on the first and later calls of a socket', () => {
+	beforeEach(resetAll);
+	afterEach(resetAll);
+
+	// The adapter's platform has publishBatched, so a single worker groups bare
+	// publishes until the next microtask. The first call on a socket takes the
+	// general dispatcher, later calls the synchronous fast path; both must order
+	// the reply and the handler's queued work the same way.
+	function batchingPlatform() {
+		const platform = mockPlatform();
+		const wire = [];
+		const publish = platform.publish.bind(platform);
+		platform.publish = (topic, event, data, options) => {
+			wire.push('publish:' + event);
+			return publish(topic, event, data, options);
+		};
+		platform.publishBatched = (entries) => {
+			for (const m of entries) platform.publish(m.topic, m.event, m.data, m.options);
+			return true;
+		};
+		const send = platform.send.bind(platform);
+		platform.send = (target, topic, event, data) => {
+			wire.push('send:' + JSON.stringify(data.ok ? data.data : data.code));
+			return send(target, topic, event, data);
+		};
+		return { platform, wire };
+	}
+
+	function queued(depth, ctx, box) {
+		let p = Promise.resolve();
+		for (let i = 1; i < depth; i++) p = p.then(() => {});
+		p.then(() => { box.count++; ctx.publish('t', 'queued', box.count); });
+	}
+
+	const shapes = {
+		value: (ctx, depth) => { const box = { count: 0 }; queued(depth, ctx, box); return box; },
+		throw: (ctx, depth) => { queued(depth, ctx, { count: 0 }); throw new LiveError('CONFLICT', 'c'); },
+		promise: (ctx, depth) => { const box = { count: 0 }; queued(depth, ctx, box); return Promise.resolve(box); },
+		rejected: (ctx, depth) => { queued(depth, ctx, { count: 0 }); return Promise.reject(new LiveError('NOT_FOUND', 'n')); },
+		thenable: (ctx, depth) => { const box = { count: 0 }; queued(depth, ctx, box); return { then(r) { r(box); } }; }
+	};
+
+	for (const [shape, handler] of Object.entries(shapes)) {
+		for (const depth of [1, 2, 3, 4, 5, 6]) {
+			it(shape + ' with work queued ' + depth + ' turns deep', async () => {
+				const path = 'batch/warm-order-' + ++seq + '/call';
+				__register(path, live((ctx) => handler(ctx, depth)));
+				const { platform, wire } = batchingPlatform();
+				const ws = mockWs({ id: 'u' + seq });
+				const runs = [];
+				for (let i = 0; i < 3; i++) {
+					wire.length = 0;
+					handleRpc(ws, toArrayBuffer({ rpc: path, id: 'c' + i, args: [] }), platform);
+					await new Promise(r => setTimeout(r, 5));
+					runs.push(wire.slice());
+				}
+				expect(runs[0]).toHaveLength(2);
+				expect(runs[1]).toEqual(runs[0]);
+				expect(runs[2]).toEqual(runs[0]);
+			});
+		}
+	}
+
+	it('publishes work queued one turn deep before the reply that carries its count', async () => {
+		const path = 'batch/warm-order-' + ++seq + '/call';
+		__register(path, live((ctx) => shapes.value(ctx, 1)));
+		const { platform, wire } = batchingPlatform();
+		const ws = mockWs({ id: 'u' + seq });
+		for (let i = 0; i < 3; i++) {
+			handleRpc(ws, toArrayBuffer({ rpc: path, id: 'c' + i, args: [] }), platform);
+			await new Promise(r => setTimeout(r, 5));
+		}
+		expect(wire).toEqual([
+			'publish:queued', 'send:{"count":1}',
+			'publish:queued', 'send:{"count":1}',
+			'publish:queued', 'send:{"count":1}'
+		]);
+	});
+
+	it('orders replies, publishes and error hooks of a burst the same on the first and later calls', async () => {
+		const base = 'batch/burst-' + ++seq + '/';
+		const { platform, wire } = batchingPlatform();
+		const send = platform.send;
+		platform.send = (target, topic, id, data) => { wire.push('reply ' + id); return send(target, topic, id, data); };
+		const onError = path => wire.push('onError ' + path.slice(base.length));
+		live.rateLimits({ overrides: { [base + 'limited']: { points: 1, window: 60_000 } } });
+		_setTenantResolver(user => { if (user.unresolved) throw new Error('no tenant'); return null; });
+		const handlers = {
+			value: ctx => { ctx.publish('t', 'value', 1); return { ok: true }; },
+			limited: () => 'limited',
+			unresolved: () => 'never runs',
+			single: ctx => { ctx.publish('t', 'single', 1); return 1; },
+			throws: () => { throw new Error('boom'); },
+			rejects: () => Promise.reject(new Error('boom')),
+			refused: () => { throw new LiveError('CONFLICT', 'c'); },
+			later: ctx => { queued(3, ctx, { count: 0 }); return 'later'; }
+		};
+		for (const [name, handler] of Object.entries(handlers)) {
+			__register(base + name, live(handler, name === 'single' ? { perRouteConcurrent: 1 } : undefined));
+		}
+		const order = ['value', 'limited', 'single', 'single', 'unresolved', 'value', 'throws', 'later', 'rejects', 'refused', 'value', 'limited'];
+		const user = (name, i) => ({ id: 'burst-' + seq + '-' + i, unresolved: name === 'unresolved' });
+		const call = (ws, name, id) => handleRpc(ws, toArrayBuffer({ rpc: base + name, id, args: [] }), platform, { onError });
+		try {
+			// Spend the rate limit of each limited caller on a socket of its own.
+			order.forEach((name, i) => { if (name === 'limited') call(mockWs(user(name, i)), name, 'spent'); });
+			await new Promise(r => setTimeout(r, 5));
+			const sockets = order.map((name, i) => mockWs(user(name, i)));
+			const runs = [];
+			for (let run = 0; run < 3; run++) {
+				wire.length = 0;
+				order.forEach((name, i) => call(sockets[i], name, i + ' ' + name));
+				await new Promise(r => setTimeout(r, 5));
+				runs.push(wire.slice());
+			}
+			expect(runs[0].filter(entry => entry.startsWith('reply '))).toHaveLength(order.length);
+			expect(runs[0].filter(entry => entry.startsWith('onError '))).toHaveLength(3);
+			expect(runs[1]).toEqual(runs[0]);
+			expect(runs[2]).toEqual(runs[0]);
+		} finally {
+			_resetRateLimits();
+		}
 	});
 });
 
