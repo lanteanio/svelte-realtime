@@ -218,7 +218,7 @@ The `ctx` object passed to every server function contains:
 | `ctx.user` | Whatever `upgrade()` returned (your user data) |
 | `ctx.ws` | The raw WebSocket connection |
 | `ctx.platform` | The adapter platform API |
-| `ctx.publish` | Shorthand for `platform.publish()`. Rejects `__`-prefixed topics with `LiveError('INVALID_TOPIC')` (those are framework-internal channels; use `ctx.platform.publish()` directly if you genuinely need to broadcast on one) |
+| `ctx.publish` | Shorthand for `platform.publish()`. Throws `LiveError('INVALID_TOPIC')` or `LiveError('INVALID_EVENT')` for a name with a quote, a backslash or a control character. Rejects `__`-prefixed topics with `LiveError('INVALID_TOPIC')` (those are framework-internal channels; use `ctx.platform.publish()` directly if you genuinely need to broadcast on one) |
 | `ctx.cursor` | Cursor from a `loadMore()` call, or `null` |
 | `ctx.requestId` | Correlation id from `platform.requestId` (per WS connection or per HTTP request); honors `X-Request-ID` |
 | `ctx.throttle` | `(topic, event, data, ms)` - publish at most once per `ms` ms |
@@ -2351,7 +2351,7 @@ Behavior with a leader configured:
 
 With only `leader` configured, the elected worker's cron publishes still go to uWS subscribers on that worker's process only. Subscribers connected to non-leader instances see nothing - because no other worker independently produced the publish. Wiring `bus` routes every cron fire through `bus.wrap(platform)` so the leader's publishes relay over the bus's pubsub channel and reach every cluster instance. This applies to both the `return value` auto-publish and the cron handler's own `ctx.publish(...)`.
 
-`bus` is the extensions-package pubsub bus (`redis/pubsub` for the broadcast channel, `redis/sharded-pubsub` for per-shard channels at scale). svelte-realtime consumes it structurally as `{ wrap(platform): wrapped }` - any pubsub primitive exposing that shape works.
+`bus` is the extensions-package pubsub bus (`redis/pubsub` for the broadcast channel, `redis/sharded-pubsub` for per-shard channels at scale). svelte-realtime consumes it structurally as `{ wrap(platform): wrapped }` - any pubsub primitive exposing that shape works. When the wrapped platform has no `publishBatched`, each `ctx.publish` event goes through its `publish` as a separate frame.
 
 Setting `leader` without `bus` emits a single dev warning at `configureCron` time, since cluster intent without cluster fan-out is almost always a misconfig. Production deployments don't see the warning (it's `_IS_DEV`-gated like the rest of the cron diagnostics), so suppress is via fixing the wiring rather than via a config flag.
 
@@ -3722,7 +3722,7 @@ Import from `svelte-realtime/server`.
 | `unsubscribe` | Ready-made unsubscribe hook (fires onUnsubscribe in real time) |
 | `setCronPlatform(platform)` | Capture platform for cron jobs (call from `init({ platform })`) |
 | `configureCron({ leader, bus })` | Cluster-mode leader gate for cron (default: every worker fires); `bus` also wires the process-wide bus |
-| `onError(handler)` | Global error handler for cron, effects, and derived |
+| `onError(handler)` | Global error handler for cron, effects, derived, aggregates, and publishes that fail after the call returned |
 | `onCronError(handler)` | Deprecated alias for `onError` |
 | `enableSignals(ws)` | Enable point-to-point signal delivery |
 | `_activateDerived(platform)` | Enable derived stream listeners |
