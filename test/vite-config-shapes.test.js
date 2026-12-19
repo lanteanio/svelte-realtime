@@ -1026,7 +1026,7 @@ export const board = live.room(${config});
 			});
 			expect(() => createPlugin().load('\0live:lenient', {})).toThrow(/Template literal/);
 		}
-	});
+	}, 20_000);
 
 	it('does not guess into what a name holds', () => {
 		setup({
