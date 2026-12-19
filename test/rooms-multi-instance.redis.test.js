@@ -234,11 +234,13 @@ describe.skipIf(!url)('multi-instance rooms across real Redis-backed processes',
 			expect(await _ownerGet(platformB, 'lua-room:f1')).toBe('alice');
 			expect((await _clusterRoomsList(platformB, 'test/lua-room'))[0]?.count).toBe(1);
 
-			// Now Alice disconnects on A: wait past the 5s grace timer so real Lua
-			// `_FENCE_MEMBER_RELEASE_LUA` (presence + owner) and `_FENCE_ROOM_RELEASE_LUA`
-			// all run on real Redis and fence all 3 releases, keeping B's live tab intact.
+			// Now Alice disconnects on A. The room-directory release is fenced at once
+			// and rotates A's lease; A's recovery then re-registers Alice, who is still
+			// inside her grace window, and the grace release takes that count back.
+			// Wait for the release to settle instead of a fixed sleep: a stalled event
+			// loop fires the grace timer and a 5.3 s sleep in the same tick.
 			await ds.__onUnsubscribe(ctxA, 'lua-room:f1', 0);
-			await new Promise(r => setTimeout(r, 5_300));
+			await expect.poll(() => _presenceRefForTest().has('lua-room:f1\0alice'), { timeout: 10_000, interval: 50 }).toBe(false);
 
 			expect((await client.redis.hgetall(keyPrefix + '__live-presence:lua-room:f1'))['c:alice']).toBe('1');
 			expect((await client.redis.hgetall(keyPrefix + '__live-room-owner:lua-room:f1'))['n:alice']).toBe('1');
