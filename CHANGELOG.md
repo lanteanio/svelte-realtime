@@ -50,6 +50,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Topic factories can return a `live.topic` tagged template. Each substitution must be a string, a finite number or a boolean. See [topic factories](docs/0.6-upgrade.md#topic-factories).
 
 - External replay stores can use `authorizeReplay` from `svelte-realtime/server` to wait for confirmed membership and guard each send against subscription changes.
+- Generated `$live` RPCs and room actions type `.fresh`, `.with()`, `.fireAndForget()`, `.send()` and `.createOptimistic()` with the handler's arguments and result, including each of up to twelve overloads.
 
 ### Changed
 
@@ -92,6 +93,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Realtime checks the worker platform at startup and reports missing capabilities together. Custom adapters must declare their worker surface with `platformContract`. Setting `authorizeWireSubscribe: false` alone still requires the standard platform. See [custom adapter migration](./MIGRATION.md#custom-adapters-in-06) for the new startup requirements.
 - The package declares `sideEffects` (the CLI, devtools, server modules, the shared runtime clock and the client configure module), so bundlers drop unused client modules.
 - `svelte-realtime/package.json` is exported, so `require.resolve('svelte-realtime/package.json')` and JSON imports of the manifest resolve.
+- Smooth view options are declared one by one, so a misspelled option is a type error. The validator of `live.validated()` and of the `args` option of `live.stream()` must be a Standard Schema, a Zod `safeParse()` or a Valibot `_run()` validator at the type level too, the shapes accepted at runtime.
 
 ### Security
 
@@ -114,7 +116,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - An unchanged server value on a `set` stream keeps optimistic edits visible until they settle and prevents an older edit from overwriting the server value on success.
 - Uploads release stalled stream readers on cancellation, disconnect, timeout and early completion. Nested RPC batches now keep separate calls and deadlines, and failed callbacks clean up pending calls and DevTools entries.
-- Generated RPC clients retain the early signatures of TypeScript and JSDoc handlers with more than twelve overloads, including their argument and return types.
+- Generated RPC clients keep the argument and return types of up to twelve TypeScript or JSDoc overloads. A handler with more keeps its last twelve, and a call that matches only an earlier overload is a type error.
 - The demo scaffolder reserves its destination before running Git. A failed checkout leaves competing checkouts intact. Runtime error links and the testing client reference now point to published 0.6 sources.
 - Replay streams whose topic functions validate, convert (`Number`, `live.topic`) or branch on their arguments are now recognized and buffered on cold workers without a local subscriber, without consuming exact-topic reservations, and topic factories that depend on `ctx` or cannot be inferred emit `replay.factory.unresolved` once per stream on shared or multi-worker setups. Live frames carrying a foreign generation are confirmed with a jittered cursor resume instead of immediately wiping views, and jittered publishes that bypass a replay buffer send `{ seq: false }`.
 - Application-numbered streams (`delta.fromSeq`, with or without `replay`) deliver unseen late events instead of dropping frames below the highest seen sequence, deduplicate exact repeat deliveries by sequence, event and payload, keep deleted CRUD rows removed against older late events, deliver events refused by the replay store for order or mode mismatch live while reporting the refusal once per streak, and route sparse buffer resumes to `delta.fromSeq`.

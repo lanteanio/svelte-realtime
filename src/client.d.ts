@@ -130,9 +130,7 @@ type RpcOptimisticHelper<
  * Matches the runtime stub created by `__rpc()`.
  */
 export interface RpcClientHelpers<
-	Fn extends (...args: any[]) => Promise<any> = (...args: any[]) => Promise<any>,
-	Args extends any[] = Parameters<Fn>,
-	Result = Awaited<ReturnType<Fn>>
+	Fn extends (...args: any[]) => Promise<any> = (...args: any[]) => Promise<any>
 > {
 	/** Bypass deduplication - always send a fresh request. */
 	fresh: Fn;
@@ -152,6 +150,19 @@ export interface RpcClientHelpers<
 	 *
 	 * Calling `.with({})` (or omitting both options) returns the base
 	 * callable unchanged.
+	 *
+	 * @example
+	 * ```js
+	 * // Idempotent retry
+	 * const key = crypto.randomUUID();
+	 * await createOrder.with({ idempotencyKey: key })(payload);
+	 *
+	 * // Long-running query: wait up to 2 minutes
+	 * const report = await generateReport.with({ timeout: 120_000 })(params);
+	 *
+	 * // Both at once
+	 * await charge.with({ idempotencyKey: 'k1', timeout: 90_000 })(payload);
+	 * ```
 	 */
 	with: (opts: { idempotencyKey?: string; timeout?: number }) => Fn;
 	/**
@@ -159,21 +170,72 @@ export interface RpcClientHelpers<
 	 * call shapes:
 	 *
 	 * - **Direct**: `rpc.createOptimistic(store, callArgs, change)` runs
-	 *   immediately and returns the asyncOp's result Promise.
+	 *   immediately and returns the asyncOp's result Promise. Equivalent
+	 *   to `store.mutate(() => rpc(...callArgs), wrapped)` where `wrapped`
+	 *   forwards `callArgs` into a `(current, args)` callback so users
+	 *   don't have to capture them in a closure at the call site.
 	 * - **Curried**: `rpc.createOptimistic(store, change)` returns a
-	 *   `(...callArgs) => Promise` callable bound to that store + change.
+	 *   `(...callArgs) => Promise` callable bound to that store +
+	 *   change. Useful when one optimistic-update setup applies to many
+	 *   call sites with different args.
+	 *
+	 * @example
+	 * ```js
+	 * import { sendMessage, messages } from '$live/chat';
+	 *
+	 * // Direct form - one-shot
+	 * await sendMessage.createOptimistic(
+	 *   messages,
+	 *   ['Hello!'],
+	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 * );
+	 *
+	 * // Curried form - bind once, call many times
+	 * const optimisticSend = sendMessage.createOptimistic(
+	 *   messages,
+	 *   (current, args) => [...current, { id: tempId(), text: args[0] }]
+	 * );
+	 * await optimisticSend('Hi');
+	 * await optimisticSend('There');
+	 * ```
 	 */
-	createOptimistic: RpcOptimisticHelper<Fn, Args, Result>;
+	createOptimistic: RpcOptimisticHelper<Fn>;
 	/**
 	 * Send a fire-and-forget RPC. Returns `void` synchronously - no Promise,
-	 * no pending entry, no timeout, no devtools-pending.
+	 * no pending entry, no timeout, no devtools-pending. The wire frame is
+	 * `{rpc, args}` with no `id` field; the server runs the full handler
+	 * chain but does not write a response. Errors are silently dropped on
+	 * the wire.
+	 *
+	 * Pair with `live.volatile(fn)` server-side. Use for high-frequency
+	 * one-way RPCs - cursor moves, drag updates, typing indicators,
+	 * telemetry beacons, heartbeats.
+	 *
+	 * Safety:
+	 * - Offline: silent no-op (no offline queue).
+	 * - Backpressure: dropped when `conn.bufferedAmount` exceeds the
+	 *   configured `volatileBackpressureBytes` (default 4 MB);
+	 *   `__devtools.volatileDropped` ticks.
+	 * - Inside `batch()`: throws in dev, no-op in prod.
+	 *
+	 * @example
+	 * ```js
+	 * import { moveCursor } from '$live/cursors';
+	 * moveCursor.fireAndForget('board-1', { x, y });
+	 * ```
 	 */
-	fireAndForget: RpcVoidCallable<Fn, Args>;
+	fireAndForget: RpcVoidCallable<Fn>;
 	/**
 	 * Send a RELIABLE no-reply RPC. Same `{rpc, args}` no-`id` wire frame as
-	 * `fireAndForget`, but with NO drop tiers: queues offline and under backpressure.
+	 * `fireAndForget`, but with NO drop tiers: not dropped while offline (the
+	 * frame queues and flushes FIFO on reconnect) and not dropped under WS
+	 * backpressure. For one-way sends whose payloads are precious rather than
+	 * lossy-by-contract (a CRDT document update is the canonical case).
+	 *
+	 * Pair with `live.volatile(fn)` server-side. Inside `batch()`: throws in
+	 * dev, no-op in prod (one-way sends bypass batching by design).
 	 */
-	send: RpcVoidCallable<Fn, Args>;
+	send: RpcVoidCallable<Fn>;
 }
 
 /** A generated RPC callable (possibly overloaded) together with its client helper methods. */
@@ -194,23 +256,6 @@ export type RpcClientHandle<Args extends any[] = any[], Result = any> =
  */
 export function __rpc(path: string, defaults?: { timeout?: number }): RpcClientHandle<any[], any>;
 
-/**
- * Create a reactive stream store for a given path.
- * Used by generated client stubs - not called directly by users.
- *
- * The store value is:
- * - `undefined` while loading
- * - The initial data once loaded
- * - Automatically updated with live pub/sub events
- *
- * Errors never replace the store value. On failure, the last known data
- * is preserved and the error is available via the `.error` store.
- *
- * @param path - Stream path (e.g. `'chat/messages'`)
- * @param options - Merge strategy and options
- *
- * @internal
- */
 /**
  * A reactive stream store with live update merging, optimistic updates,
  * SSR hydration, and cursor-based pagination.
@@ -443,6 +488,23 @@ export interface MappedStore<U> extends CurrentReadable<U[]> {
 	map<V>(fn: (item: U) => V): MappedStore<V>;
 }
 
+/**
+ * Create a reactive stream store for a given path.
+ * Used by generated client stubs - not called directly by users.
+ *
+ * The store value is:
+ * - `undefined` while loading
+ * - The initial data once loaded
+ * - Automatically updated with live pub/sub events
+ *
+ * Errors never replace the store value. On failure, the last known data
+ * is preserved and the error is available via the `.error` store.
+ *
+ * @param path - Stream path (e.g. `'chat/messages'`)
+ * @param options - Merge strategy and options
+ *
+ * @internal
+ */
 export function __stream(
 	path: string,
 	options?: {
