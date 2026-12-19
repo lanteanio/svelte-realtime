@@ -146,12 +146,12 @@ test('reconnect after mid-mutate disconnect: subsequent mutate works on the reco
 		await a.page.evaluate(() => window.__test.waitTodos([]));
 
 		// After the WS closes, the realtime client auto-reconnects on the
-		// next outgoing RPC. `mutateOk` runs the asyncOp, which triggers
-		// reconnect if needed, then settles normally.
+		// next outgoing RPC. The server stores and publishes this item, so it
+		// is there whether the stream's own refetch answers before or after.
 		await a.page.evaluate(() => window.__test.ready());
-		const r = await a.page.evaluate(() => window.__test.mutateOk({ id: 'after', name: 'After' }));
+		const r = await a.page.evaluate(() => window.__test.mutateOkPublish({ id: 'after', name: 'After' }));
 		expect(r.id).toBe('after');
-		await a.page.evaluate(() => window.__test.waitTodos([{ id: 'after', name: 'After' }]));
+		await a.page.evaluate(() => window.__test.waitTodos([{ id: 'after', name: 'Confirmed:After' }]));
 	} finally {
 		await a.ctx.close();
 	}
