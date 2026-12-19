@@ -1020,6 +1020,36 @@ async function _writeHeldRoomIfAlive(inst, redis, key, instId, mapKey, count) {
 }
 
 /**
+ * Forget one flag of a member whose release was answered under `instId`.
+ * The owner and the presence release of a member run side by side, so the lease
+ * may have been rotated since. The member is gone all the same: a flag kept
+ * here would be written back by every resync for as long as this instance
+ * lives. If a resync already wrote it under the new lease, queue its release.
+ * @param {InstanceRecord} inst
+ * @param {string} instId
+ * @param {string} mapKey
+ * @param {number} flag
+ */
+function _dropDepartedFlag(inst, instId, mapKey, flag) {
+	const entry = inst.heldMembers.get(mapKey);
+	if (!entry) return;
+	if (inst.id !== instId && (entry.canonicalFlags & flag)) {
+		_queuePendingMemberRelease(inst, mapKey, entry, {
+			p: flag === _INST_FLAG_PRESENCE ? 1 : 0,
+			o: flag === _INST_FLAG_OWNER ? 1 : 0,
+			c: flag === _INST_FLAG_CURSOR ? 1 : 0
+		});
+		_markNeedsResync(inst);
+		_ensureTimers(inst);
+		_scheduleRecoveryTimer(inst);
+	}
+	entry.flags &= ~flag;
+	entry.canonicalFlags &= ~flag;
+	if (entry.ledgerMissingFlags) entry.ledgerMissingFlags &= ~flag;
+	if (entry.flags === 0) inst.heldMembers.delete(mapKey);
+}
+
+/**
  * Atomically check that this instance's lease is alive and unreaped and claim
  * one release decrement from `held:{inst.id}` BEFORE touching a canonical
  * presence/owner/cursor hash. Prevents post-reap double-decrement after a
@@ -1116,15 +1146,7 @@ export async function _instFenceMemberRelease(platform, storageTopic, userId, fl
 	// field absent from ledger. Drop this departed flag locally and, if the lease
 	// itself is dead/reaped (claimed < 0), rotate `inst.id` immediately so future
 	// acquires never write into the dead `held:{instId}` ledger.
-	if (inst.id === instId) {
-		const entry = inst.heldMembers.get(mapKey);
-		if (entry) {
-			entry.flags &= ~flag;
-			entry.canonicalFlags &= ~flag;
-			if (entry.ledgerMissingFlags) entry.ledgerMissingFlags &= ~flag;
-			if (entry.flags === 0) inst.heldMembers.delete(mapKey);
-		}
-	}
+	_dropDepartedFlag(inst, instId, mapKey, flag);
 	if (claimed < 0) {
 		_markLeaseDead(inst, instId);
 	} else {
@@ -1149,15 +1171,7 @@ export async function _instCompleteFencedMemberRelease(platform, storageTopic, u
 	if (!inst || inst.shuttingDown) return;
 	const mapKey = storageTopic + '\0' + userId;
 	_releaseInFlightMemberFence(inst, mapKey, instId, flag);
-	if (inst.id === instId) {
-		const entry = inst.heldMembers.get(mapKey);
-		if (entry) {
-			entry.flags &= ~flag;
-			entry.canonicalFlags &= ~flag;
-			if (entry.ledgerMissingFlags) entry.ledgerMissingFlags &= ~flag;
-			if (entry.flags === 0) inst.heldMembers.delete(mapKey);
-		}
-	}
+	_dropDepartedFlag(inst, instId, mapKey, flag);
 	if (!inst.leases) return;
 	inst.inFlightLedgerOps++;
 	try {

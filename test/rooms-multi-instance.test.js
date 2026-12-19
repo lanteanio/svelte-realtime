@@ -1138,6 +1138,32 @@ describe('multi-instance rooms - failure atomicity, ledger TTL refresh, and comm
 		expect(platformA._published.filter(e => e.event === 'leave' || e.event === 'deleted' || e.topic.endsWith(':owner'))).toEqual([]);
 	});
 
+	it('does not bring departed members back when their grace releases hit a lost lease', async () => {
+		vi.useFakeTimers();
+		_setRoomInstanceTimingForTests({ leaseTtlMs: 45_000, heartbeatMs: 15_000, reconcileMs: 5_000 });
+		const redis = createMockRedis();
+		const room = makeRoom();
+		const ds = room.__dataStream;
+		const platformA = makePlatform(redis);
+		const platformB = makePlatform(redis);
+		const leaving = ['a1', 'a2', 'a3'].map(id => makeCtx(id, platformA));
+		for (const ctx of leaving) await ds.__onSubscribe(ctx, 'lobby:gone', ['gone']);
+		await ds.__onSubscribe(makeCtx('bob', platformB), 'lobby:gone', ['gone']);
+
+		// Everybody on A drops at once. The lease is gone before their grace
+		// window ends, so the owner and the presence release of each member are
+		// both refused, side by side, against the same lost lease.
+		for (const ctx of leaving) await ds.__onUnsubscribe(ctx, 'lobby:gone', 0);
+		await vi.advanceTimersByTimeAsync(4_900);
+		await redis.del('__live-inst:alive:{' + _getRoomInstanceIdForTests(platformA) + '}');
+		await vi.advanceTimersByTimeAsync(60_000);
+
+		expect((await _clusterPresenceList(platformB, 'lobby:gone')).map(e => e.key)).toEqual(['bob']);
+		expect(await _ownerGet(platformB, 'lobby:gone')).toBe('bob');
+		expect(Object.keys(await redis.hgetall('__live-room-owner:lobby:gone')).filter(f => f.startsWith('n:'))).toEqual(['n:bob']);
+		expect((await _clusterRoomsList(platformB, 'test/multi-room'))[0].count).toBe(1);
+	});
+
 	it('fences releases on Node A while a peer is mid-reap (reap lock held while held ledger still populated)', async () => {
 		vi.useFakeTimers();
 		const redis = createMockRedis();
