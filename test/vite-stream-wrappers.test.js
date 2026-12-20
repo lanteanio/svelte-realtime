@@ -187,12 +187,15 @@ describe('codegen for wrapped streams', () => {
 		}
 	});
 
-	it('builds typed local aliases as stores while keeping a stream loader callable', async () => {
+	it('builds typed local aliases as stores and preserves callable loaders and uploads', async () => {
 		const source = header + [
+			"import type { UploadContext } from 'svelte-realtime/server';",
 			"type AnyStream = ReturnType<typeof live.stream>;",
 			"const base = live.stream('alias', async () => [], { merge: 'set', timeout: 9000 }) as AnyStream;",
 			"const gated = live.gate(() => true, base satisfies AnyStream);",
 			"const read = live.stream('other', async () => []).load;",
+			"const save = live.upload<(ctx: UploadContext, id: string) => Promise<string>>(async (ctx, id) => id, { timeout: 1111 });",
+			"export const avatar = live.lock('a', save);",
 			"export const feed = live.breaker({ breaker: cb }, gated);",
 			"export const legacy = live.deprecate(live.stream('old', async () => [], { merge: 'latest' }), { use: 'feed' });",
 			"export const readOld = live.deprecate(async (ctx, id: number) => id, { use: 'onDemand' });",
@@ -223,7 +226,7 @@ describe('codegen for wrapped streams', () => {
 		});
 		expect(warnings.filter(w => w.includes('not wrapped in live()'))).toEqual([]);
 		const entry = resolve(testRoot, 'src/main.js');
-		writeFileSync(entry, "export { feed, legacy, inline, paged, onDemand, readOld, timed, limited } from '$live/aliases';");
+		writeFileSync(entry, "export { feed, legacy, inline, paged, onDemand, readOld, timed, limited, avatar } from '$live/aliases';");
 		const output = await build({
 			root: testRoot, configFile: false, logLevel: 'silent',
 			resolve: { alias: { 'svelte-realtime/client': resolve(import.meta.dirname, '../src/client.js') } },
@@ -237,6 +240,9 @@ describe('codegen for wrapped streams', () => {
 		}
 		expect(client.onDemand).toBeTypeOf('function');
 		for (const rpc of [client.readOld, client.timed, client.limited]) expect(rpc).toBeTypeOf('function');
+		const handle = client.avatar(new Uint8Array([1]), 'photo');
+		expect(handle.total).toBe(1);
+		handle.cancel();
 	});
 
 	const deprecated = handler => `live.deprecate(${handler}, { use: 'next', message: 'a, (b)' })`;
@@ -555,7 +561,10 @@ describe('codegen for wrapped streams', () => {
 	}
 
 	const uploadPlain = `live.upload(async (ctx, name) => name, { timeout: 15000 })`;
+	const uploadVolatileHandler = `live.upload(live.volatile(async (ctx, name) => name), { timeout: 15000 })`;
 	it.each([
+		['live.upload(live.volatile)', uploadVolatileHandler],
+		['live.public(live.upload(live.volatile))', `live.public(${uploadVolatileHandler})`],
 		['live.public(live.upload)', `live.public(${uploadPlain})`],
 		['live.rateLimit(cfg, live.upload)', `live.rateLimit({ points: 5, window: 60000 }, ${uploadPlain})`],
 		['live.scoped(pred, live.upload)', `live.scoped((ctx) => !!ctx.user, ${uploadPlain})`],
@@ -589,6 +598,35 @@ describe('codegen for wrapped streams', () => {
 		expect(line('wrapped')).toBe(line('plain'));
 	});
 
+	it.each([
+		'live.upload<(ctx: UploadContext, id: string) => Promise<string>>',
+		'live . upload',
+		'(live.upload)',
+		'(live).upload',
+		'live. /* files */ upload'
+	])('keeps direct and wrapped calls to %s as uploads', (callee) => {
+		setup({ 'files.ts': header + [
+			"import type { UploadContext } from 'svelte-realtime/server';",
+			`export const avatar = live.lock('a', ${callee}(async (ctx, id) => id, { timeout: 1111 }));`,
+			`export const photo = ${callee}(async (ctx, id) => id, { timeout: 2222 });`,
+			`export const save = live(async () => ${callee}(async (ctx, id) => id));`
+		].join('\n') });
+		const plugin = createPlugin();
+		const warnings = captureWarns(() => {
+			const client = code(plugin.load('\0live:files', { ssr: false }));
+			const registry = code(plugin.load('\0live:__registry', { ssr: true }));
+			const types = _generateTypeDeclarations(liveDir, 'src/live');
+			for (const [name, timeout] of [['avatar', 1111], ['photo', 2222]]) {
+				expect(client).toContain(`export const ${name} = __upload("files/${name}", {"timeout":${timeout}})`);
+				expect(registry).toContain(`__register("files/${name}"`);
+				expect(types).toContain(`$Client.UploadHandle<$Server.LiveResult<__Live["${name}"]>>`);
+			}
+			expect(client).toContain('export const save = __rpc("files/save")');
+			expectRpcType(types, 'save');
+		});
+		expect(warnings).toEqual([]);
+	});
+
 	it('unwraps wrapped uploads in the fallback scanner and suppresses no-_guard warnings for live.public()', () => {
 		setup({
 			'fallback.js': [
@@ -610,7 +648,7 @@ describe('codegen for wrapped streams', () => {
 	it.each([
 		['live.volatile(live.upload(...))', 'live.volatile(live.upload(async (ctx) => 1))'],
 		['live.public(live.volatile(live.upload(...)))', 'live.public(live.volatile(live.upload(async (ctx) => 1)))'],
-		['live.upload(live.volatile(...))', 'live.upload(live.volatile(async (ctx) => 1))']
+		['live.volatile(live.lock(key, upload))', "live.volatile(live.lock('a', (live.upload)(async (ctx) => 1)))"]
 	])('rejects %s during codegen and type generation', (_label, expr) => {
 		setup({ 'bad.js': header + `export const up = ${expr};\n` });
 		const plugin = createPlugin();
@@ -620,7 +658,7 @@ describe('codegen for wrapped streams', () => {
 			() => plugin.load('\0live:__registry', { ssr: true }),
 			() => _generateTypeDeclarations(liveDir, 'src/live')
 		]) {
-			expect(run).toThrow(/cannot wrap/);
+			expect(run).toThrow('live.volatile() cannot wrap live.upload()');
 		}
 	});
 });

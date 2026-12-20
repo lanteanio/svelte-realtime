@@ -2890,13 +2890,10 @@ live.binary = function binary(fn, options) {
  */
 live.upload = function upload(fn, options) {
 	_assertRpcWrapperTarget('live.upload()', fn);
-	for (let cur = /** @type {any} */ (fn), depth = 0; typeof cur === 'function' && depth < 16; cur = cur.__wrappedFn, depth++) {
-		if (cur.__volatileRpc === true) {
-			throw new LiveError('VALIDATION', '[svelte-realtime] live.upload() cannot wrap live.volatile(); uploads require a response frame');
-		}
-	}
 	validateFunctionTimeout(options?.timeout);
 	fn = _handlerExport(fn);
+	// Uploads always answer, even when the callback also serves a volatile RPC.
+	delete /** @type {any} */ (fn).__volatileRpc;
 	/** @type {any} */ (fn).__isLive = true;
 	/** @type {any} */ (fn).__isUpload = true;
 	// reauthEvery (bytes): when >0, every N bytes received past the last

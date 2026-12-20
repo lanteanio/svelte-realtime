@@ -231,12 +231,10 @@ describe('server wrappers around live.upload()', () => {
 		});
 	});
 
-	it('rejects composing live.volatile() with live.upload() in either order', async () => {
+	it('rejects marking an upload as volatile, even through a wrapper', async () => {
 		const { live } = await setup();
 		const base = live.upload(async (ctx) => drainBytes(ctx));
 		expect(() => live.volatile(base)).toThrow(/live\.volatile\(\) cannot wrap live\.upload\(\)/);
 		expect(() => live.volatile(live.rateLimit({ points: 1, window: 1000 }, base))).toThrow(/live\.volatile\(\) cannot wrap live\.upload\(\)/);
-		expect(() => live.upload(live.volatile(async () => 1))).toThrow(/live\.upload\(\) cannot wrap live\.volatile\(\)/);
-		expect(() => live.upload(live.rateLimit({ points: 1, window: 1000 }, live.volatile(async () => 1)))).toThrow(/live\.upload\(\) cannot wrap live\.volatile\(\)/);
 	});
 });

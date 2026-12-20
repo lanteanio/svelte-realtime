@@ -2107,6 +2107,17 @@ export interface UploadContext<UserData = RegisteredUser> extends Omit<LiveConte
 	upload: { id: string };
 }
 
+// Wrappers must distinguish an upload even when the handler ignores ctx.
+type UploadHandler = ((ctx: UploadContext, ...args: any[]) => any) & { readonly __isUpload?: true };
+type RegularHandler = ((ctx: LiveContext, ...args: any[]) => any) & { readonly __isUpload?: never };
+type AccessContext = LiveContext | UploadContext;
+type AccessPredicate<C> = (ctx: C, ...args: any[]) => boolean | Promise<boolean>;
+// The consuming endpoint types inline predicates. A set of shared checks
+// such as owner() and team() stays usable with either kind of endpoint.
+type CombineAccess = <C extends AccessContext = LiveContext, P extends AccessPredicate<NoInfer<C>>[] = AccessPredicate<C>[]>(
+	...predicates: P
+) => (ctx: C | (P extends AccessPredicate<AccessContext>[] ? AccessContext : never), ...args: any[]) => Promise<boolean>;
+
 /** Runtime validator shapes supported by `live.validated()` and `live.stream({ args })`. */
 export type ValidationSchema =
 	| {
@@ -2539,7 +2550,7 @@ export namespace live {
 	function upload<T extends (ctx: UploadContext, ...args: any[]) => any>(
 		fn: T,
 		options?: UploadOptions
-	): T;
+	): T & { readonly __isUpload: true };
 
 	/**
 	 * Register a global middleware that runs before per-module guards for every RPC/stream call.
@@ -2600,7 +2611,7 @@ export namespace live {
 	 * moveCursor.fireAndForget('board-1', { x: 100, y: 200 });
 	 * ```
 	 */
-	function volatile<T extends (ctx: LiveContext, ...args: any[]) => any>(fn: T): T;
+	function volatile<T extends RegularHandler>(fn: T): T;
 
 	/**
 	 * Mark a live function (RPC, stream, or channel) as deprecated. Additive -
@@ -2683,7 +2694,7 @@ export namespace live {
 	 * });
 	 * ```
 	 */
-	function rateLimit<T extends (ctx: LiveContext, ...args: any[]) => any>(
+	function rateLimit<T extends RegularHandler>(
 		config: {
 			/** Maximum number of calls allowed within the window. */
 			points: number;
@@ -2694,7 +2705,7 @@ export namespace live {
 		},
 		fn: T
 	): T;
-	function rateLimit<T extends (ctx: UploadContext, ...args: any[]) => any>(
+	function rateLimit<T extends UploadHandler>(
 		config: {
 			/** Maximum number of calls allowed within the window. */
 			points: number;
@@ -2702,17 +2713,6 @@ export namespace live {
 			window: number;
 			/** Custom key function. Defaults to `ctx.user.id`. */
 			key?(ctx: UploadContext): string;
-		},
-		fn: T
-	): T;
-	function rateLimit<T extends (ctx: UploadContext, ...args: any[]) => any>(
-		config: {
-			/** Maximum number of calls allowed within the window. */
-			points: number;
-			/** Time window in milliseconds. */
-			window: number;
-			/** Custom key function. Defaults to `ctx.user.id`. */
-			key?(ctx: LiveContext): string;
 		},
 		fn: T
 	): T;
@@ -2942,7 +2942,7 @@ export namespace live {
 	 * await charge.with({ idempotencyKey: crypto.randomUUID() })(payload);
 	 * ```
 	 */
-	function idempotent<T extends (ctx: LiveContext, ...args: any[]) => any>(
+	function idempotent<T extends RegularHandler>(
 		config: {
 			/** Derive the idempotency key from the call. Returning a falsy value disables idempotency for that call. */
 			keyFrom?(ctx: LiveContext, ...args: any[]): string | null | undefined;
@@ -2955,23 +2955,10 @@ export namespace live {
 		},
 		fn: T
 	): T;
-	function idempotent<T extends (ctx: UploadContext, ...args: any[]) => any>(
+	function idempotent<T extends UploadHandler>(
 		config: {
 			/** Derive the idempotency key from the call. Returning a falsy value disables idempotency for that call. */
 			keyFrom?(ctx: UploadContext, ...args: any[]): string | null | undefined;
-			/** Idempotency store. Defaults to a bounded in-process map. */
-			store?: IdempotencyStore;
-			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
-			ttlSeconds?: number;
-			/** Alias in seconds. If both are set, this must equal `ttlSeconds`. */
-			ttl?: number;
-		},
-		fn: T
-	): T;
-	function idempotent<T extends (ctx: UploadContext, ...args: any[]) => any>(
-		config: {
-			/** Derive the idempotency key from the call. Returning a falsy value disables idempotency for that call. */
-			keyFrom?(ctx: LiveContext, ...args: any[]): string | null | undefined;
 			/** Idempotency store. Defaults to a bounded in-process map. */
 			store?: IdempotencyStore;
 			/** Cache TTL in non-negative integer seconds. Defaults to 172800 (48 hours). Use 0 to skip cache writes. */
@@ -3076,7 +3063,7 @@ export namespace live {
 	 * );
 	 * ```
 	 */
-	function lock<T extends (ctx: LiveContext, ...args: any[]) => any>(
+	function lock<T extends RegularHandler>(
 		keyOrConfig:
 			| string
 			| ((ctx: LiveContext, ...args: any[]) => string | null | undefined)
@@ -3101,7 +3088,7 @@ export namespace live {
 			},
 		fn: T
 	): T;
-	function lock<T extends (ctx: UploadContext, ...args: any[]) => any>(
+	function lock<T extends UploadHandler>(
 		keyOrConfig:
 			| string
 			| ((ctx: UploadContext, ...args: any[]) => string | null | undefined)
@@ -3109,21 +3096,6 @@ export namespace live {
 				key:
 					| string
 					| ((ctx: UploadContext, ...args: any[]) => string | null | undefined);
-				lock?: Lock;
-				maxWaitMs?: number;
-				maxWaitersPerKey?: number;
-				maxExecutionMs?: number;
-			},
-		fn: T
-	): T;
-	function lock<T extends (ctx: UploadContext, ...args: any[]) => any>(
-		keyOrConfig:
-			| string
-			| ((ctx: LiveContext, ...args: any[]) => string | null | undefined)
-			| {
-				key:
-					| string
-					| ((ctx: LiveContext, ...args: any[]) => string | null | undefined);
 				lock?: Lock;
 				maxWaitMs?: number;
 				maxWaitersPerKey?: number;
@@ -4259,11 +4231,12 @@ export namespace live {
 		 * connections. A boolean or plain object is rejected too; `0` and object ids
 		 * (ObjectId, Buffer uuid, Decimal) are accepted.
 		 */
-		owner(field?: string): (ctx: LiveContext) => boolean;
+		owner(field?: string): (ctx: AccessContext) => boolean;
 		/** Role-based access: map role names to boolean or predicate. */
-		role(map: Record<string, true | ((ctx: LiveContext) => boolean)>): (ctx: LiveContext) => boolean;
+		role(map: Record<string, true>): (ctx: AccessContext) => boolean;
+		role<C extends AccessContext = LiveContext>(map: Record<string, true | ((ctx: C) => boolean)>): (ctx: C) => boolean;
 		/** Only allow subscription if `ctx.user.teamId` identifies a team (same rule as `owner`). */
-		team(): (ctx: LiveContext) => boolean;
+		team(): (ctx: AccessContext) => boolean;
 		/**
 		 * Org-scoped access: an extracted value (default arg 0) must equal
 		 * `ctx.user.organization_id` (default field). Returns false when
@@ -4279,12 +4252,13 @@ export namespace live {
 		 * );
 		 * ```
 		 */
-		org(opts?: {
+		org(opts?: { orgField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
+		org<C extends AccessContext = LiveContext>(opts?: {
 			/** Extract the value to compare against. Default: arg 0. */
-			from?: (ctx: LiveContext, ...args: any[]) => any;
+			from?: (ctx: C, ...args: any[]) => any;
 			/** Field on `ctx.user` that holds the org id. Default: `'organization_id'`. */
 			orgField?: string;
-		}): (ctx: LiveContext, ...args: any[]) => boolean;
+		}): (ctx: C, ...args: any[]) => boolean;
 		/**
 		 * User-scoped access: an extracted value (default arg 0) must equal
 		 * `ctx.user.user_id` (default field, matching `[table]_id`
@@ -4301,12 +4275,13 @@ export namespace live {
 		 * );
 		 * ```
 		 */
-		user(opts?: {
+		user(opts?: { userField?: string; from?: never }): (ctx: AccessContext, ...args: any[]) => boolean;
+		user<C extends AccessContext = LiveContext>(opts?: {
 			/** Extract the value to compare against. Default: arg 0. */
-			from?: (ctx: LiveContext, ...args: any[]) => any;
+			from?: (ctx: C, ...args: any[]) => any;
 			/** Field on `ctx.user` to compare to. Default: `'user_id'`. */
 			userField?: string;
-		}): (ctx: LiveContext, ...args: any[]) => boolean;
+		}): (ctx: C, ...args: any[]) => boolean;
 		/**
 		 * OR logic: any predicate returning true allows the subscription.
 		 * Args are forwarded so `org` / `user` predicates compose. Sub-predicates
@@ -4314,13 +4289,13 @@ export namespace live {
 		 * (the runtime awaits the top-level predicate, so this composes with
 		 * `live.stream({ access })`, `pipe.filter()`, and `live.gate(...)`).
 		 */
-		any(...predicates: Array<(ctx: LiveContext, ...args: any[]) => boolean | Promise<boolean>>): (ctx: LiveContext, ...args: any[]) => Promise<boolean>;
+		any: CombineAccess;
 		/**
 		 * AND logic: all predicates must return true. Args are forwarded so
 		 * `org` / `user` predicates compose. Sub-predicates may be sync OR async;
 		 * each is awaited in order. Returns a Promise<boolean>.
 		 */
-		all(...predicates: Array<(ctx: LiveContext, ...args: any[]) => boolean | Promise<boolean>>): (ctx: LiveContext, ...args: any[]) => Promise<boolean>;
+		all: CombineAccess;
 	};
 
 	/**
@@ -4367,16 +4342,12 @@ export namespace live {
 	 * );
 	 * ```
 	 */
-	function scoped<T extends (ctx: LiveContext, ...args: any[]) => any>(
+	function scoped<T extends RegularHandler>(
 		predicate: (ctx: LiveContext, ...args: Parameters<T> extends [any, ...infer R] ? R : any[]) => boolean | Promise<boolean>,
 		fn: T
 	): T;
-	function scoped<T extends (ctx: UploadContext, ...args: any[]) => any>(
+	function scoped<T extends UploadHandler>(
 		predicate: (ctx: UploadContext, ...args: Parameters<T> extends [any, ...infer R] ? R : any[]) => boolean | Promise<boolean>,
-		fn: T
-	): T;
-	function scoped<T extends (ctx: UploadContext, ...args: any[]) => any>(
-		predicate: (ctx: LiveContext, ...args: Parameters<T> extends [any, ...infer R] ? R : any[]) => boolean | Promise<boolean>,
 		fn: T
 	): T;
 }

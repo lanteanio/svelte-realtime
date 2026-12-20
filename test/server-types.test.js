@@ -590,7 +590,7 @@ const baseUpload = live.upload(async (ctx, fileName: string, size: number) => {
 }, { maxSize: 1024 });
 const pubUpload = live.public(baseUpload);
 const rlUpload = live.rateLimit({ points: 5, window: 60_000, key: (ctx) => ctx.upload.id }, baseUpload);
-const rlUploadLiveKey = live.rateLimit({ points: 5, window: 60_000, key: (ctx: import('svelte-realtime/server').LiveContext) => String(ctx.user) }, baseUpload);
+const rlUploadLiveKey = live.rateLimit({ points: 5, window: 60_000, key: (ctx: Pick<import('svelte-realtime/server').LiveContext, 'user'>) => String(ctx.user) }, baseUpload);
 const scopedUpload = live.scoped((ctx, fileName, size) => !ctx.abortSignal.aborted && fileName.length > 0 && size > 0, baseUpload);
 const scopedUploadAccess = live.scoped(live.access.owner(), baseUpload);
 const scopedUploadOrg = live.scoped(live.access.org(), baseUpload);
@@ -602,6 +602,49 @@ const uploadCheck: Promise<{ id: string; fileName: string; size: number }> = nes
 void pubUpload; void rlUpload; void rlUploadLiveKey; void scopedUpload; void scopedUploadAccess; void scopedUploadOrg; void lockedUpload; void lockedUploadCfg; void idemUpload; void uploadCheck;
 // @ts-expect-error live.volatile() does not accept upload handlers
 live.volatile(baseUpload);
+const noParams = live.upload(async () => 1);
+const opaque = live.upload(async (_ctx: unknown, id: string) => id);
+live.lock(ctx => ctx.upload.id, noParams);
+live.rateLimit({ points: 1, window: 100, key: ctx => ctx.upload.id }, live.public(noParams));
+live.idempotent({ keyFrom: ctx => ctx.upload.id }, live.lock('upload', opaque));
+live.scoped((ctx, id) => ctx.abortSignal.aborted || id.length > 0, opaque);
+const isAdmin = live.access.role({ admin: true });
+live.scoped(isAdmin, opaque);
+live.access.role({ admin: ctx => { ctx.signal('id', 'event', {}); return true; } });
+live.scoped(live.access.role({ admin: (ctx: import('svelte-realtime/server').UploadContext) => !!ctx.upload.id }), opaque);
+live.scoped(live.access.org({ from: (_ctx, id) => id }), opaque);
+live.scoped(live.access.user({ from: (_ctx, id) => id }), opaque);
+live.scoped(live.access.any(live.access.owner(), live.access.team()), opaque);
+live.scoped(live.access.all(live.access.owner(), live.access.user()), opaque);
+const members = live.access.all(live.access.owner(), live.access.team());
+live.scoped(members, opaque);
+live.access.any(live.access.owner(), ctx => { ctx.signal('id', 'event', {}); return true; });
+live.scoped(live.access.all(live.access.owner(), ctx => !!ctx.upload.id), opaque);
+live.upload(live.public(async (ctx: import('svelte-realtime/server').UploadContext, id: string) => ctx.upload.id + id));
+const fileOrg = live.access.org<import('svelte-realtime/server').UploadContext>({ from: (_ctx, id) => id });
+live.scoped(live.access.all(fileOrg, live.access.any(live.access.owner(), live.access.team())), opaque);
+live.lock('rpc', ctx => ctx.signal('id', 'event', {}));
+live.scoped(() => true, ctx => ctx.signal('id', 'event', {}));
+live.idempotent({}, ctx => ctx.signal('id', 'event', {}));
+live.rateLimit({ points: 2, window: 10 }, ctx => ctx.signal('id', 'event', {}));
+// @ts-expect-error a regular callback has no upload stream
+live.rateLimit({ points: 2, window: 10 }, ctx => ctx.stream);
+const read = async (ctx: import('svelte-realtime/server').UploadContext, id: string) => ctx.upload.id + id;
+live.upload(live.lock('files', read));
+live.upload(live.idempotent({ keyFrom: ctx => ctx.upload.id }, read));
+live.upload(live.scoped(ctx => !!ctx.upload.id, read));
+live.upload(live.rateLimit({ points: 2, window: 10 }, read));
+live.upload(live.volatile(async () => 1));
+// @ts-expect-error a parameterless upload still requires a reply
+live.volatile(live.public(noParams));
+// @ts-expect-error upload predicates receive an AbortSignal in place of the RPC signal method
+live.scoped(ctx => { ctx.signal('id', 'event', {}); return true; }, noParams);
+// @ts-expect-error a predicate that needs a full RPC context cannot run on an upload
+live.scoped((ctx: import('svelte-realtime/server').LiveContext) => !!ctx.signal, baseUpload);
+// @ts-expect-error a key that needs a full RPC context cannot run on an upload
+live.rateLimit({ points: 1, window: 100, key: (ctx: import('svelte-realtime/server').LiveContext) => String(ctx.user) }, baseUpload);
+// @ts-expect-error a regular handler cannot rely on upload fields
+live.lock(ctx => ctx.upload.id, async () => 1);
 
 // Dynamic live.derived() contextually types ctx and source arguments without implicit any
 const dynamicDerived = live.derived(

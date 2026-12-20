@@ -41,6 +41,31 @@ The handler signature is `(ctx, ...args)` like a regular RPC. `ctx` carries the 
 - `ctx.signal` - deprecated alias for `ctx.abortSignal`. It replaces the point-to-point `ctx.signal(userId, event, data)` method inside upload handlers. Send point-to-point events from a regular `live()` handler.
 - `ctx.upload` - `{ id }` for log correlation.
 
+## Wrapping an upload
+
+You can wrap an upload with `live.public`, `live.deprecate`, `live.rateLimit`, `live.scoped`, `live.lock` and `live.idempotent`. The client still gets an upload handle with progress and cancellation. The endpoint keeps its upload limits and timeout.
+
+```js
+import { live } from 'svelte-realtime/server';
+
+export const measure = live.rateLimit(
+  { points: 5, window: 60000 },
+  live.upload(async (ctx) => {
+    let bytes = 0;
+    for await (const chunk of ctx.stream) bytes += chunk.byteLength;
+    return bytes;
+  })
+);
+```
+
+Wrapper predicates and keys receive `UploadContext`. Use `ctx.abortSignal` to check for cancellation. To reuse a key function across RPCs and uploads, type its argument with just the fields it reads, such as `Pick<LiveContext, 'user'>`.
+
+When defining an access predicate separately, give its callback the upload context explicitly, for example `live.access.org<UploadContext>({ from: (_ctx, id) => id })`. Without a surrounding endpoint, TypeScript defaults such callbacks to the RPC context.
+
+With `live.idempotent`, derive a key from the upload arguments using `keyFrom`. Use a new key for each distinct upload. The server compares the JSON arguments on a retry. The file bytes are outside that comparison, so the same key and arguments can return the previous result even if the bytes changed. Include a content digest in the arguments if you need changes to produce a key conflict. Put access checks and rate limits outside `live.idempotent` to apply them on replays too.
+
+Uploads always return a result. An existing `live.upload(live.volatile(fn))` declaration works as an ordinary upload. Wrapping the upload itself in `live.volatile` fails at declaration and during the Vite build. Avoid `live.validated` and `live.breaker` around an upload. Upload responses carry no deprecation notice, so tell callers about a deprecated endpoint separately.
+
 ## Authorization during upload
 
 Guards and global middleware run before the first chunk reaches the handler. By default this is the only check. For revocable sessions, set `reauthEvery` to a byte count. The module guard rechecks the live `ctx` each time that many more bytes arrive.

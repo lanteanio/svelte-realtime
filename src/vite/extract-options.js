@@ -1871,7 +1871,7 @@ function _inlineObjectProperties(expression) {
 	return properties;
 }
 
-/** @typedef {{ from: number, to: number, start?: number, end?: number, replace?: string }} StreamEdit */
+/** @typedef {{ from: number, to: number, start?: number, end?: number, prefix?: string }} StreamEdit */
 
 /**
  * Use the same parse for wrapper, transport and default-export checks.
@@ -1882,7 +1882,9 @@ function _inlineObjectProperties(expression) {
 function _inspectExports(source, file) {
 	const wrapped = /\b(?:live\s*\.\s*(?:public|gate|scoped|breaker|deprecate|validated|rateLimit|idempotent|lock)|pipe)\b/.test(source)
 		&& /\blive\s*\.\s*(?:stream|derived|channel|aggregate|flag|doc|map|array|smooth|public)\b/.test(source);
-	if (!wrapped && !source.includes('default') && !/\blive\s*\.\s*(?:deprecate|binary|upload|room|multiplayer)\b/.test(source)) return;
+	// Parentheses or comments can separate live, the dot and upload.
+	const possibleUpload = source.includes('upload') && /\.\s*(?:upload\b|\/[/*])/.test(source);
+	if (!wrapped && !possibleUpload && !source.includes('default') && !/\blive\s*\.\s*(?:deprecate|binary|room|multiplayer)\b/.test(source)) return;
 	let body;
 	try {
 		body = parse(source, {
@@ -1949,22 +1951,19 @@ function _inspectExports(source, file) {
 			// A schedule, effect, webhook, or namespace is never a callable client RPC, even when deprecated.
 			if (wrappers.includes('deprecate') && kind && _NON_CALLABLE_KINDS.has(kind)
 				&& init?.start != null && init.end != null) {
-				edits.push({ from: init.start, to: init.end, replace: 'void 0' });
+				edits.push({ from: init.start, to: init.end, prefix: 'void 0' });
 			}
 			// These wrappers preserve the endpoint's upload/binary transport, so the client still needs its transport stub.
 			if (kind === 'upload') {
 				if (wrappers.includes('volatile')) {
 					throw new Error('[svelte-realtime] live.volatile() cannot wrap live.upload() (export ' + id.name + inFile + ')');
 				}
-				/** @type {string[]} */
-				const innerWrappers = [];
-				_unwrapInlineHandler(call.arguments[0], bindings, innerWrappers);
-				if (innerWrappers.includes('volatile')) {
-					throw new Error('[svelte-realtime] live.upload() cannot wrap live.volatile() (export ' + id.name + inFile + ')');
-				}
-				if (wrappers.length && wrappers.every(name => _UPLOAD_WRAPPER_KINDS.has(name))
-					&& init?.start != null && init.end != null) {
-					edits.push({ from: init.start, to: init.end, start: call.start, end: call.end });
+				if (init?.start != null && init.end != null && (call !== init || !source.startsWith('live.upload(', call.start))
+					&& wrappers.every(name => _UPLOAD_WRAPPER_KINDS.has(name))) {
+					// The scanners expect live.upload(...) even for a parenthesized
+					// callee or explicit type arguments. Keep the original argument list.
+					const open = _skipBlank(source, call.typeParameters?.end ?? call.callee.end);
+					edits.push({ from: init.start, to: init.end, prefix: 'live.upload', start: open, end: call.end });
 				}
 			} else if (kind === 'binary' && wrappers.length && wrappers.every(name => name === 'public' || name === 'deprecate')
 				&& init?.start != null && init.end != null) {
@@ -1992,7 +1991,8 @@ function _applyStreamEdits(source, edits) {
 	let result = '';
 	let last = 0;
 	for (const edit of edits) {
-		result += source.slice(last, edit.from) + (edit.replace ?? source.slice(edit.start, edit.end));
+		result += source.slice(last, edit.from) + (edit.prefix ?? '');
+		if (edit.start !== undefined) result += source.slice(edit.start, edit.end);
 		last = edit.to;
 	}
 	return result + source.slice(last);

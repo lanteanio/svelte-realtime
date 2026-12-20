@@ -31,6 +31,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 ### Added
 
 - The client `failure` store exposes the adapter's [wire revision mismatch](docs/reconnection.md) on retry and exhaustion. Subscribers that arrive after the final attempt can still read its cause.
+- [Upload endpoints](docs/uploads.md#wrapping-an-upload) support `live.public`, `live.deprecate`, `live.rateLimit`, `live.scoped`, `live.lock` and `live.idempotent` in any order. Generated clients keep the upload handle and timeout. Wrapper keys and predicates receive `UploadContext` even if the handler takes no arguments.
 
 - Client `configure()` types include `upload.frameSize`, `upload.highWaterMark`, `upload.lowWaterMark` and the deprecated `upload.chunkSize` alias.
 - `createTestContext()` provides `now`, `random`, `hlc`, `skip`, `tenant`, `publishThrottled`, `publishDebounced`, `compensate`, `setAlarm`, `getAlarm` and `deleteAlarm`, and its `TestContext` type is assignable to `LiveContext` under strict TypeScript.
@@ -59,6 +60,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Durable browser queues now use `q:<persistKey>:<12 digits>:t<12 hex>` keys and coordinate replay across tabs. A peer can return the real result or refusal. Missing rows with no reply reject with `OFFLINE_OUTCOME_UNKNOWN`. After a failed restore the browser retries on `pageshow` or a later write. **Before downgrading**, [drain or clear the queue](docs/offline-queue.md#sharing-a-queue-across-tabs). Version 0.6.0-next.93 and earlier cannot replay or clear suffixed rows.
 - The feature guides now group defaults in tables and explain room reconnects, document refusals and spatial interest limits in shorter sections.
 - `live.idempotent` uses NUL-free `rpc2:` keys so signed-in and tenant-scoped calls work with PostgreSQL. All durable stores see a one-time cold miss per key. A retry reaching a different version during a rolling deploy can run again. See [idempotency](docs/idempotency.md).
+- `live.volatile(live.upload(fn))` now fails at declaration and in Vite. Its old client generated a regular RPC that could never start an upload. The reverse order still works as a reliable upload. For key functions shared with RPCs, type only the fields they use because `ctx.signal` is an abort signal on uploads.
+- Room and multiplayer `init` callbacks accept synchronous results. Dynamic `live.derived` declarations infer the compute and `scopeKey` arguments from the sources function. Supply its type first when passing explicit type arguments. Generated Smooth and collaborative document declarations list their supported members.
 
 - Presence and cursor streams can update other members without rebuilding the roster while a [manual optimistic edit](docs/optimistic-rollback.md#presence-and-cursors) is pending.
 - The client reuses the active connection's serialized RPC sender and builds each binary request in its own exact-sized frame. A presence update to one field can now copy the member directly.
