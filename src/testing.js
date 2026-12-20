@@ -11,7 +11,7 @@ import { _reopenCursorSocket } from './server/presence.js';
 import { _unretireEnumSocket } from './server/rooms-gate.js';
 import { _rpcClosedSockets } from './server/metrics.js';
 import { _restoreCronEntry, _cronTimerActive, _ensureCronInterval } from './server/cron-engine.js';
-import { isStaleRow } from './shared/merge.js';
+import { isPage, isStaleRow, prepareRows } from './shared/merge.js';
 import { sanitizeRowData } from './shared/safe-assign.js';
 import { _noteTopicPublish } from './server/publish-helpers.js';
 import { _assertAdapterWireName } from './server/publish-guard.js';
@@ -422,7 +422,10 @@ function _applyTestMerge(current, envelope, merge, key, opts) {
 		? sanitizeRowData(envelope.data)
 		: envelope.data;
 
-	if (event === 'refreshed' || merge === 'set') return data;
+	if (event === 'refreshed') {
+		return prepareRows(data, merge, key, opts?.rowVersion, opts?.max ?? (merge === 'latest' ? 50 : 0), prepend, true);
+	}
+	if (merge === 'set') return data;
 
 	if (merge === 'latest') {
 		const arr = Array.isArray(current) ? [...current] : [];
@@ -1108,6 +1111,12 @@ export function createTestEnv(options) {
 			let attached = false;
 			const applyEnvelope = (envelope) => {
 				state.events.push(envelope);
+				if (envelope.event === 'refreshed') {
+					const page = isPage(envelope.data) ? envelope.data : null;
+					state.hasMore = page?.hasMore ?? false;
+					state.cursor = page?.cursor ?? null;
+					if (page) envelope = { event: 'refreshed', data: page.data };
+				}
 				const current = state.values.length > 0 ? state.values[state.values.length - 1] : undefined;
 				const merged = _applyTestMerge(current, envelope, state._merge, state._key, state._mergeOpts);
 				state.values.push(merged);

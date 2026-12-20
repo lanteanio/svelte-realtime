@@ -36,6 +36,10 @@ export const posts = live.stream('posts', async (ctx) => {
 
 The server detects the `{ data, hasMore }` shape automatically. In Svelte 5, templates, `$derived` and `$effect` can read `posts.hasMore` and `posts.cursor` directly. Plain reads outside a reaction do not start a subscription.
 
-`ctx.cursor` contains the cursor value sent by the client on subsequent `loadMore()` calls (`null` on the first request). The read-only `posts.cursor` getter exposes that retained opaque value without reconstructing it from rows; live events leave it unchanged. A page or full snapshot without a cursor clears it to `null`, as does session reset; replay-only reconnects retain it.
+`ctx.cursor` contains the cursor sent by the client on subsequent `loadMore()` calls (`null` on the first request). The read-only `posts.cursor` getter exposes that opaque value. Live row updates and replay-only reconnects retain it. A page or full snapshot without a cursor clears it to `null`, as does a session reset.
 
 When `prepend: true` is set, older pages loaded by `loadMore()` attach at the tail on `crud` streams and at the front on `latest` streams. On `latest` streams and on `crud` streams with `prepend: true`, `loadMore()` grows the active `max` window to retain every fetched page until the next full snapshot, `refreshed` event or session reset.
+
+A reload triggered by [`invalidateOn` or `staleAfterMs`](stream-lifecycle.md) replaces all loaded pages with page 1, including its `hasMore` and `cursor`. As on first load, `transform` runs on each row and `piiRedact` receives the resulting list. The next `loadMore()` fetches page 2.
+
+If a reload or full reconnect snapshot replaces the list while `loadMore()` is waiting, the client discards the old answer and retries with the new cursor. It resolves with `false` if there is no next page. If the list changes again on each of three retries, the call rejects with `OVERLOADED`.

@@ -22,6 +22,46 @@ describe('background reload isolation and refusal fallback', () => {
 		_resetStaleWatch();
 	});
 
+	it.each([
+		[{ merge: 'latest', max: 2 }, [4, 5]],
+		[{ merge: 'crud', max: 2, prepend: true }, [3, 4]],
+		[{ merge: 'crud', rowVersion: 'v' }, [3, 4, 5]]
+	])('normalizes the rows of a refreshed page with %j', async (options, expected) => {
+		env.register('feed', {
+			list: live.stream('feed', ctx => ({
+				data: ctx.rerun ? [{ id: 3, v: 2 }, { id: 3, v: 1 }, { id: 4 }, { id: 5 }] : [{ id: 1 }],
+				hasMore: true, cursor: 5
+			}), { ...options, invalidateOn: 'source' }),
+			bump: live(ctx => ctx.publish('source', 'changed', {}))
+		});
+		const client = env.connect({ id: 'alice' });
+		const feed = client.subscribe('feed/list');
+		await feed.waitFor(value => value?.[0]?.id === 1);
+		await client.call('feed/bump');
+		await expect.poll(() => feed.events.length).toBe(1);
+		expect(feed.value.map(row => row.id)).toEqual(expected);
+		if (options.rowVersion) expect(feed.value[0].v).toBe(2);
+		expect(feed.hasMore).toBe(true);
+	});
+
+	it.each(['crud', 'set'])('replaces a paginated %s value and its position together', async merge => {
+		env.register('feed', {
+			list: live.stream('feed', ctx => ctx.rerun
+				? { data: [{ id: 2 }], hasMore: false }
+				: { data: [{ id: 1 }], hasMore: true, cursor: 1 }, { merge, invalidateOn: 'source' }),
+			bump: live(ctx => ctx.publish('source', 'changed', {}))
+		});
+		const client = env.connect({ id: 'alice' });
+		const feed = client.subscribe('feed/list');
+		await feed.waitFor(value => value?.[0]?.id === 1);
+		expect(feed.hasMore).toBe(true);
+		await client.call('feed/bump');
+		await expect.poll(() => feed.events.length).toBe(1);
+		expect(feed.events[0].data).toEqual({ data: [{ id: 2 }], hasMore: false });
+		expect(feed.value).toEqual([{ id: 2 }]);
+		expect(feed.hasMore).toBe(false);
+	});
+
 	describe('pipe() per-subscriber transform refusal on reloadable streams', () => {
 		it('refuses pipe.filter around a staleAfterMs or invalidateOn stream', () => {
 			expect(() => pipe(

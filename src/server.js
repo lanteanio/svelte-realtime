@@ -1,6 +1,7 @@
 // @ts-check
 import { assert, fatal, wireAssertionMetrics } from './shared/assert.js';
 import { safeAssign as _safeAssignSnapshot } from './shared/safe-assign.js';
+import { isPage } from './shared/merge.js';
 import {
 	monotonicNow,
 	wallEpoch,
@@ -1086,8 +1087,10 @@ async function _reportReloadFailure(failure, run, topic) {
  * @param {any} result
  */
 function _publishReload(fn, topic, platform, result) {
+	const paginated = isPage(result);
+	let finalData = paginated ? result.data : result;
 	const initTransform = /** @type {any} */ (fn).__streamTransform;
-	let finalData = initTransform ? _applyTransform(initTransform, result) : result;
+	if (initTransform) finalData = _applyTransform(initTransform, finalData);
 	const redactor = /** @type {any} */ (fn).__streamPiiRedact;
 	if (redactor && finalData != null) {
 		// Fail-closed: a throwing redactor must never broadcast un-redacted
@@ -1099,6 +1102,8 @@ function _publishReload(fn, topic, platform, result) {
 		finalData = _redactOrDrop(topic, finalData);
 		if (finalData === REDACT_DROP) return;
 	}
+	// Copy only the page controls. A loader's toJSON could restore raw rows.
+	if (paginated) finalData = { data: finalData, hasMore: result.hasMore, cursor: result.cursor };
 	try { _platformPublish(platform, topic, 'refreshed', finalData, UNSEQUENCED); } catch {}
 }
 

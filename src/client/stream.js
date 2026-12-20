@@ -251,7 +251,7 @@ function _orphanSubscribe(id, ticket, heldTopic, parked, timeout) {
 import { derived, writable } from 'svelte/store';
 import { _withCurrent, _peekCurrent, _hasCurrent, _currentVersion, _fromStore, _sampleCurrent, _notifyCurrent } from './current.js';
 import { assert } from '../shared/assert.js';
-import { mergeKeyField, rebuildIndex, isStaleRow } from '../shared/merge.js';
+import { mergeKeyField, rebuildIndex, dedupeRows, isPage, isStaleRow, limitRows, prepareRows } from '../shared/merge.js';
 import { sanitizeRowData, hasReservedKey } from '../shared/safe-assign.js';
 import { now, monotonicNow, randomFloat, setTimer, clearTimer, microtask } from '../client-runtime.js';
 import { createJitterDispatch } from './jitter-dispatch.js';
@@ -1837,8 +1837,15 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (changed) cursorControl?.set(++cursorVersion);
 	}
 
-	/** @type {boolean} Whether a loadMore request is in flight */
-	let _loadingMore = false;
+	/** @type {string | null} Id of the loadMore request in flight */
+	let _loadingMore = null;
+	let _pageGeneration = 0;
+
+	// A replacement invalidates pending pages even if its cursor is identical.
+	function _replacePage(page) {
+		_pageGeneration++;
+		_setPage(page?.hasMore ?? false, page?.cursor ?? null);
+	}
 
 	/** @type {number | undefined} Schema version from server */
 	let _schemaVersion = initialSchemaVersion;
@@ -1954,60 +1961,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	}
 
 	function _limitRows(value) {
-		if (!Array.isArray(value) || merge === 'set' || !max || value.length <= max) return value;
-		return prepend && merge === 'crud' ? value.slice(0, max) : value.slice(-max);
+		return limitRows(value, merge, max, prepend);
 	}
 
-	/**
-	 * Collapse duplicate keys (first position kept, last non-stale value wins)
-	 * and drop keyless/non-object entries from a keyed snapshot array.
-	 * @param {any[]} value
-	 * @param {string} field
-	 */
-	function _dedupeRows(value, field) {
-		const deduped = [];
-		const pos = new Map();
-		for (let i = 0; i < value.length; i++) {
-			const row = value[i];
-			if (row == null || typeof row !== 'object' || row[field] === undefined) continue;
-			const kv = row[field];
-			const prevIdx = pos.get(kv);
-			if (prevIdx !== undefined) {
-				if (merge === 'crud' && rowVersion && isStaleRow(rowVersion, row, deduped[prevIdx])) continue;
-				deduped[prevIdx] = row;
-			} else {
-				pos.set(kv, deduped.length);
-				deduped.push(row);
-			}
-		}
-		return deduped;
-	}
-
-	/** Validate array ingress without modifying the caller's snapshot (unindexed path). */
 	function _prepareRows(value, sanitized = false) {
-		if (!Array.isArray(value)) return !sanitized && (merge === 'crud' || merge === 'presence' || merge === 'cursor') ? sanitizeRowData(value) : value;
-		if (merge !== 'set' && merge !== 'latest') {
-			const field = mergeKeyField(merge, key);
-			let hasMissing = false;
-			let hasDuplicate = false;
-			let hasReserved = false;
-			const seen = new Set();
-			for (let i = 0; i < value.length; i++) {
-				const row = value[i];
-				if (row == null || typeof row !== 'object' || row[field] === undefined) {
-					hasMissing = true;
-					continue;
-				}
-				if (!sanitized && hasReservedKey(row)) hasReserved = true;
-				const kv = row[field];
-				if (seen.has(kv)) hasDuplicate = true;
-				else seen.add(kv);
-			}
-			if (hasReserved) value = sanitizeRowData(value);
-			if (hasMissing) _warnMissingKey();
-			if (hasMissing || hasDuplicate) value = _dedupeRows(value, field);
-		}
-		return _limitRows(value);
+		return prepareRows(value, merge, key, rowVersion, max, prepend, sanitized, _warnMissingKey);
 	}
 
 	/**
@@ -2049,7 +2007,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		if (hasMissing || hasDuplicate) {
 			if (hasMissing) _warnMissingKey();
-			value = _limitRows(_dedupeRows(value, field));
+			value = _limitRows(dedupeRows(value, field, merge === 'crud' ? rowVersion : null));
 			_rebuildIndexFn(value, index);
 			return value;
 		}
@@ -2760,6 +2718,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (envelope.seq !== undefined && _lastReplayEpoch === undefined && (_lastSeq === null || envelope.seq > _lastSeq)) {
 			_lastSeq = envelope.seq;
 		}
+		if (!manual && envelope.event === 'refreshed') {
+			const page = isPage(envelope.data) ? envelope.data : null;
+			if (frame) _framePage = page;
+			else _replacePage(page);
+			if (page) envelope = { event: 'refreshed', data: page.data };
+		}
 		if (manual || _manualRollbacks) {
 			const corrected = _trackManualMerge(envelope, manual, frame);
 			if (corrected === null || corrected === true) return corrected;
@@ -3194,6 +3158,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	// Merge into the next display as messages arrive. The store and its
 	// synchronous getters retain the previously published value until delivery.
 	/** @type {any} */ let _frameValue;
+	/** @type {any} Last replacement's page, null for a plain snapshot. */
+	let _framePage;
 	let _frameCount = 0;
 	let _latestHead = 0;
 	/** @type {DeletedRows} */
@@ -3290,6 +3256,11 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_frameDeletes.count = 0;
 		_frameChanged = false;
 		_drainQueued = false;
+		if (_framePage !== undefined) {
+			const page = _framePage;
+			_framePage = undefined;
+			_replacePage(page);
+		}
 		if (!changed) return;
 		if (_optimisticQueue.length > 0) _recomputeDisplay(reporting);
 		else _publish(reporting);
@@ -4043,7 +4014,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// if an app callback delivers a later burst during settlement.
 				const incremental = (response.delta === true || response.replay === true) && Array.isArray(response.data);
 				const oldServer = _serverValue;
-				let replaceManual = false;
+				let replacedRows = false;
 
 				if (response.delta === true && Array.isArray(response.data)) {
 					// Delta rows update the same baseline that _applyMerge writes.
@@ -4075,7 +4046,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					// hydration, or during a disconnect) reaches this client only
 					// through this response.
 				} else {
-					replaceManual = true;
+					replacedRows = true;
 					max = _configuredMax;
 					if (_optimisticQueue.length > 0) {
 						_serverValue = _prepareAndIndex(response.data, /** @type {Map<any, number>} */ (_serverIndex));
@@ -4098,18 +4069,18 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					}
 					currentValue = displayed;
 					_rebuildIndex();
-				} else if (!replaceManual) {
+				} else if (!replacedRows) {
 					_rebuildIndex();
 				}
-				if (replaceManual) _replaceManualSnapshot();
+				if (replacedRows) _replaceManualSnapshot();
 
 				if (response.delta === true || response.replay === true) {
 					// A gap-fill does not replace the retained pagination position.
 					if (response.cursor !== undefined || response.hasMore !== undefined) {
 						_setPage(response.hasMore === undefined ? _hasMore : response.hasMore, response.cursor ?? null);
 					}
-				} else if (!keepsValue) {
-					_setPage(response.hasMore ?? false, response.cursor ?? null);
+				} else if (replacedRows) {
+					_replacePage(response);
 				}
 				if (response.schemaVersion !== undefined) _schemaVersion = response.schemaVersion;
 
@@ -4282,6 +4253,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_cursorNext = 0;
 		_cursorDirect = false;
 		_frameValue = undefined;
+		_framePage = undefined;
 		_frameCount = 0;
 		_latestHead = 0;
 		_frameDeletes.count = 0;
@@ -4301,7 +4273,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _dropResumeCursors() {
 		_dropCursors();
-		_setPage(false, null);
+		_replacePage(null);
 	}
 
 	function _dropCursors() {
@@ -4355,7 +4327,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_setSelf(null);
 		_schemaVersion = initialSchemaVersion;
 		_setPage(false, null);
-		_loadingMore = false;
+		_loadingMore = null;
 		max = _configuredMax;
 		_downAt = null;
 		_graceStartAt = null;
@@ -5064,13 +5036,14 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			if (clientState.terminated) {
 				throw new RpcError('CONNECTION_CLOSED', 'Connection permanently closed');
 			}
-			_loadingMore = true;
-
 			ensureListener();
-			const id = _nextId();
 			const conn = _conn();
-
-			return new Promise((resolve, reject) => {
+			let retries = 0;
+			/** @returns {Promise<boolean>} */
+			const request = () => new Promise((resolve, reject) => {
+				const id = _nextId();
+				_loadingMore = id;
+				const generation = _pageGeneration;
 				// The server subscribes the socket again for a page (the request
 				// takes the stream path), so the page holds the stream's topic
 				// until it is answered: a release in between stays off the wire.
@@ -5083,13 +5056,26 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				const timeout = _streamTimeout();
 				const timer = setTimer(() => {
 					_orphanSubscribe(id, ticket, heldTopic, false, timeout);
-					_loadingMore = false;
+					if (_loadingMore === id) _loadingMore = null;
 					if (now() - _startTime > Math.max(90000, timeout * 3)) {
 						reject(new RpcError('DISCONNECTED', 'Connection interrupted (device sleep)'));
 						return;
 					}
 					reject(new RpcError('TIMEOUT', `loadMore '${path}' timed out after ${formatTimeout(timeout)}`));
 				}, timeout);
+
+				// A cursor can expire on the server when the list is replaced.
+				// Its refusal is as stale as a successful answer for the old page.
+				function currentPage() {
+					_drainReceivedFrames();
+					if (_loadingMore !== id) { resolve(false); return false; }
+					_loadingMore = null;
+					if (generation === _pageGeneration) return true;
+					if (!_hasMore || _cursor == null) resolve(false);
+					else if (retries++ < 3) resolve(request());
+					else reject(new RpcError('OVERLOADED', `Stream '${path}' changed repeatedly during loadMore`));
+					return false;
+				}
 
 				pending.set(id, new PendingEntry(
 					(response) => {
@@ -5101,8 +5087,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							_sendManagedRelease(response.topic);
 						}
 						if (heldTopic) _sendManagedRelease(heldTopic);
-						_loadingMore = false;
-						_drainReceivedFrames();
+						if (!currentPage()) return;
 						const page = response.data;
 						const manual = _manualRollbacks;
 						let model;
@@ -5175,7 +5160,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						// send queue, which goes out on the next open.
 						if (err && err.code === 'DISCONNECTED') _orphanSubscribe(id, ticket, heldTopic, true, _streamTimeout());
 						else if (heldTopic) _sendManagedRelease(heldTopic);
-						_loadingMore = false;
+						if (err?.code !== 'DISCONNECTED' && err?.code !== 'CONNECTION_CLOSED' && !currentPage()) return;
+						if (_loadingMore === id) _loadingMore = null;
 						reject(err instanceof RpcError ? err : new RpcError('LOAD_MORE_ERROR', err?.message || 'Load more failed'));
 					},
 					timer,
@@ -5194,6 +5180,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					cursor: _cursor
 				});
 			});
+			return request();
 		},
 
 		/**
@@ -5222,6 +5209,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 */
 		hydrate(initialData) {
 			_drainReceivedFrames();
+			_loadingMore = null;
 			_replaceManualSnapshot();
 			// Dev-only shape check: keyed and array-shaped merge strategies
 			// (crud, latest, presence, cursor) hand later code an array; if a

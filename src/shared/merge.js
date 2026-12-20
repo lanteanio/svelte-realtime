@@ -18,6 +18,82 @@
  * @module svelte-realtime/shared/merge
  */
 
+import { sanitizeRowData, hasReservedKey } from './safe-assign.js';
+
+/** @param {any} value @param {string} merge @param {number} max @param {boolean} prepend */
+export function limitRows(value, merge, max, prepend) {
+	if (!Array.isArray(value) || merge === 'set' || !max || value.length <= max) return value;
+	return prepend && merge === 'crud' ? value.slice(0, max) : value.slice(-max);
+}
+
+/**
+ * Collapse duplicate keys (first position kept, last non-stale value wins)
+ * and drop keyless/non-object entries from a keyed snapshot array.
+ * @param {any[]} value
+ * @param {string} field
+ * @param {string | null | undefined} rowVersion
+ */
+export function dedupeRows(value, field, rowVersion) {
+	const deduped = [];
+	const pos = new Map();
+	for (let i = 0; i < value.length; i++) {
+		const row = value[i];
+		if (row == null || typeof row !== 'object' || row[field] === undefined) continue;
+		const kv = row[field];
+		const prevIdx = pos.get(kv);
+		if (prevIdx !== undefined) {
+			if (isStaleRow(rowVersion, row, deduped[prevIdx])) continue;
+			deduped[prevIdx] = row;
+		} else {
+			pos.set(kv, deduped.length);
+			deduped.push(row);
+		}
+	}
+	return deduped;
+}
+
+/**
+ * Validate array ingress without modifying the caller's snapshot.
+ * @param {any} value
+ * @param {string} merge
+ * @param {string} key
+ * @param {string | null | undefined} rowVersion
+ * @param {number} max
+ * @param {boolean} prepend
+ * @param {boolean} sanitized
+ * @param {() => void} [warnMissingKey]
+ */
+export function prepareRows(value, merge, key, rowVersion, max, prepend, sanitized, warnMissingKey) {
+	if (!Array.isArray(value)) return !sanitized && (merge === 'crud' || merge === 'presence' || merge === 'cursor') ? sanitizeRowData(value) : value;
+	if (merge !== 'set' && merge !== 'latest') {
+		const field = mergeKeyField(merge, key);
+		let hasMissing = false;
+		let hasDuplicate = false;
+		let hasReserved = false;
+		const seen = new Set();
+		for (let i = 0; i < value.length; i++) {
+			const row = value[i];
+			if (row == null || typeof row !== 'object' || row[field] === undefined) {
+				hasMissing = true;
+				continue;
+			}
+			if (!sanitized && hasReservedKey(row)) hasReserved = true;
+			const kv = row[field];
+			if (seen.has(kv)) hasDuplicate = true;
+			else seen.add(kv);
+		}
+		if (hasReserved) value = sanitizeRowData(value);
+		if (hasMissing) warnMissingKey?.();
+		if (hasMissing || hasDuplicate) value = dedupeRows(value, field, merge === 'crud' ? rowVersion : null);
+	}
+	return limitRows(value, merge, max, prepend);
+}
+
+/** A loader can return a page with any merge strategy. @param {any} value */
+export function isPage(value) {
+	return value !== null && typeof value === 'object' && !Array.isArray(value) && 'data' in value && 'hasMore' in value;
+}
+
 /**
  * Resolve the field on each item that identifies its slot in the indexed
  * value. `presence` and `cursor` strategies always use `'key'` (their data

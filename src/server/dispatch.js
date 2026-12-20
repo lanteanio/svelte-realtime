@@ -5,6 +5,7 @@
 // (subscription bookkeeping, registry/guard/lazy resolvers, middleware, shared
 // validators) lives in server.js and is injected once at init via installDispatch.
 import { MAX_RPC_BATCH_CALLS } from '../shared/rpc-limits.js';
+import { isPage } from '../shared/merge.js';
 import { diagnosticErrorMessage, emitOperationalEvent, formatDiagnostic } from '../shared/diagnostic.js';
 import { monotonicNow, randomUuid } from '../shared/runtime.js';
 import { LiveError } from './live-error.js';
@@ -1840,6 +1841,9 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// one that resumed from a replay or a delta without running the loader.
 	const armReloads = () => {
 		_assertRegistrationRevision(registrationRevision);
+		// A queued loadMore can finish before the reconnect snapshot. Never
+		// bind its cursor or extra arguments to the topic's first-page loader.
+		if (msg.cursor != null) return;
 		// A close, unsubscribe or revoke during a resume await already drained
 		// this subscription; binding it now would arm reloads for a dead socket.
 		if ((subscribedRef.isActive && !subscribedRef.isActive()) || !_topicWsCounts.get(topic)?.has(ws)) return;
@@ -2043,7 +2047,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// per topic, or per (pattern, topic)) and record this subscriber.
 	armReloads();
 
-	const isPaginated = result && typeof result === 'object' && !Array.isArray(result) && 'data' in result && 'hasMore' in result;
+	const isPaginated = isPage(result);
 	let resultData = isPaginated ? result.data : result;
 
 	// Apply transform to initial data: per-item for arrays

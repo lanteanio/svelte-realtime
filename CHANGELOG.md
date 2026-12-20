@@ -124,6 +124,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Reconnecting clients could receive fields omitted by a stream's `transform` or custom `piiRedact`. Return original rows from `delta.diff` and original event payloads from `delta.fromSeq`. Realtime now projects them before redaction. See [stream projections](docs/0.6-upgrade.md#stream-projections).
 - `live.upload({ reauthEvery })` holds chunks crossing the re-authorization threshold (and any following chunks) before delivering them to `ctx.stream` and withholds flow-control credits while async re-authorization is in flight. `live.upload({ timeout })` is enforced on the server as a total upload deadline, and `maxBufferedChunks` is enforced when draining chunks queued during upload authorization.
 
+- [Paginated streams](docs/pagination.md) could expose private fields when `invalidateOn` or `staleAfterMs` triggered a reload. Reloads now transform and redact the rows just as the first load does. The client returns to page 1 and retries an outstanding `loadMore()` with the new cursor.
+
 - Lobby updates received together from another instance now respect each viewer's `enumerable` predicate. Effects, derived streams and aggregates on the receiving instance also observe these updates.
 
 - The documented login check `if (!ctx.user)` never refused anyone, because the adapter supplies a user object for every visitor. If you copied it and also serve anonymous visitors, use `guard({ authenticated: true })` or `if (!ctx.user?.id)`. See [requiring a signed-in user](docs/access-control.md#require-a-signed-in-user).
