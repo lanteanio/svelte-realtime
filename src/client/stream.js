@@ -525,7 +525,7 @@ import { _devtoolsStream, _devtoolsStreamEvent, _devtoolsStreamError } from './d
 import { formatTimeout } from './rpc-error.js';
 import { clientState, RpcError, _isConnectionLoss, _IS_DEV, _useRAF, _nextId, PendingEntry, pending } from './internal-state.js';
 import { _addInFlight, _removeInFlight } from './quiescence.js';
-import { _conn, _closedForGoodNow, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
+import { _conn, _closedForGoodNow, _explicitlyClosed, ensureListener, ensureDisconnectListener, ensureDenialsListener, _getTimeout, _getResumeGraceMs, _getResumeMaxCursorAgeMs, _registerTopicErrorSetter, _unregisterTopicErrorSetter } from './connection.js';
 import { _maybeHintPublishRate } from './rpc.js';
 
 /**
@@ -1059,6 +1059,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 
 	/** @type {any} */
 	let currentValue;
+	let sessionEpoch = clientState.closedEpoch;
 	const store = writable(undefined);
 	let currentVersion = 0;
 	const setValue = store.set;
@@ -1883,7 +1884,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 *
 	 * @type {Array<{ change: any, optimisticKey: any, touched: Map<any, 'write' | 'remove'> | null | undefined, pendingKeys: Map<any, 'write' | 'remove'> | null | undefined, serverConfirmed: boolean, superseded: boolean, hidden: boolean }>}
 	 */
-	const _optimisticQueue = [];
+	let _optimisticQueue = [];
 	/** @type {ReturnType<typeof createManualRollbacks> | null} */
 	let _manualRollbacks = null;
 	let _manualSnapshot = 0;
@@ -1926,8 +1927,8 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	/** @type {number} Maximum history entries */
 	let _historyMax = 50;
 
-	const canUndo = () => _historyEnabled && _historyIndex > 0 && _optimisticQueue.length === 0;
-	const canRedo = () => _historyEnabled && _historyIndex < _history.length - 1 && _optimisticQueue.length === 0;
+	const canUndo = () => _historyEnabled && _historyIndex > 0 && _optimisticQueue.length === 0 && !_staleSession();
+	const canRedo = () => _historyEnabled && _historyIndex < _history.length - 1 && _optimisticQueue.length === 0 && !_staleSession();
 	function _syncHistoryControls() {
 		undoControl?.set(canUndo());
 		redoControl?.set(canRedo());
@@ -3629,10 +3630,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 */
 	function _bindTopic(nextTopic) {
 		if (topic && topic !== nextTopic) {
-			_unregisterTopicErrorSetter(topic, _setError);
 			if (topicUnsub) { topicUnsub(); topicUnsub = null; }
-			_lastSourceGap = null;
-			resetBuffer();
+			// A reconnect can authenticate as a different user even when
+			// the application never explicitly closed the connection.
+			_discardRows();
 			// Another topic is another list, such as the one of another user.
 			_replaced = null;
 		}
@@ -4023,7 +4024,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			}
 			if (_lastVersion !== undefined) request.version = _lastVersion;
 		}
-		const resumeTopic = request.epoch !== undefined || request.applicationSeq !== undefined ? topic : null;
+		const resumeTopic = topic;
 		if (_schemaVersion !== undefined) request.schemaVersion = _schemaVersion;
 		/** @type {SubscribeTicket} */
 		const ticket = { request, state: 'queued', topic: null };
@@ -4102,8 +4103,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// stream subscribes again without a cursor and takes the full
 				// snapshot. A `delta.fromSeq` answer carries the application's own
 				// numbering and is applied as given.
-				const replayTopicChanged = resumeTopic !== null && response.topic !== resumeTopic;
-				if ((response.replay === true && replayTopicChanged) || (replayAnswer && !_replayContinues(response, ticket.request))) {
+				const changedTopic = resumeTopic !== null && response.topic !== resumeTopic;
+				if ((changedTopic && (response.replay || response.unchanged || response.delta)) ||
+					(replayAnswer && !_replayContinues(response, ticket.request))) {
 					retryFullSubscribe();
 					return;
 				}
@@ -4451,6 +4453,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			_removeInFlight();
 		}
 		_cancelReconnect();
+		_discardScheduledFrames();
+		fetching = false;
+		_setPhase('detached');
+	}
+
+	function _discardScheduledFrames() {
 		_cancelScheduledFlush();
 		_jitter.clear();
 		_cursorFrames = null;
@@ -4464,8 +4472,38 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		if (_frameChanged && _optimisticQueue.length === 0) _rebuildIndex();
 		_frameChanged = false;
 		_drainQueued = false;
-		fetching = false;
-		_setPhase('detached');
+	}
+
+	function _discardRows(keepClose = false) {
+		_discardScheduledFrames();
+		if (_optimisticQueue.length) {
+			_optimisticQueue.length = 0;
+			_optimisticQueue = [];
+		}
+		_serverValue = null;
+		_serverIndex = null;
+		_serverChangedInQueue = false;
+		_resetSession(keepClose);
+	}
+
+	// Mounted streams keep their last snapshot while offline. A replacement
+	// connection has no proof it belongs to the previous account.
+	function _switchSession(epoch = clientState.closedEpoch) {
+		if (sessionEpoch >= epoch) return;
+		sessionEpoch = epoch;
+		_releaseTopicSubscription();
+		_discardRows(clientState.terminated && _closedError !== null && _error === _closedError);
+	}
+
+	function _staleSession() {
+		return sessionEpoch < clientState.closedEpoch &&
+			(!clientState.terminated || sessionEpoch + 1 < clientState.closedEpoch || (subCount === 0 && _explicitlyClosed()));
+	}
+
+	function _enterSession() {
+		if (_staleSession()) _switchSession();
+		// During another store's notification the close can still be queued.
+		else if (!subCount && !clientState.terminated && _explicitlyClosed()) _switchSession(clientState.closedEpoch + 1);
 	}
 
 	/**
@@ -4496,7 +4534,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 * on cleanup when resumeGraceMs is 0. After this runs, the next
 	 * subscribe() is a true cold start.
 	 */
-	function _resetSession() {
+	function _resetSession(keepClose = false) {
 		_endFallback();
 		_replaced = null;
 		_stopResume();
@@ -4511,17 +4549,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		initialLoaded = false;
 		resetBuffer();
 		currentValue = undefined;
-		store.set(undefined);
-		_error = null;
-		_errorStore.set(null);
-		_status = 'loading';
-		_statusStore.set('loading');
 		_index.clear();
 		_presenceFieldOrder.clear();
 		_presenceSeeded.clear();
 		_cursorOrder.clear();
 		_history = [];
-		_setHistoryIndex(-1);
+		_historyIndex = -1;
 		_reconnectAttempts = 0;
 		_resnapshotOwed = false;
 		_lastSeq = null;
@@ -4529,14 +4562,23 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		_lastReplayEpoch = undefined;
 		_replayNeedsSnapshot = false;
 		_lastVersion = undefined;
-		_setSelf(null);
 		_schemaVersion = initialSchemaVersion;
-		_setPage(false, null);
 		_loadingMore = null;
 		_hydratingPage = false;
 		max = _configuredMax;
 		_downAt = null;
 		_graceStartAt = null;
+		// A store subscriber can synchronously ask for a page or undo.
+		_setPage(false, null);
+		_syncHistoryControls();
+		_setSelf(null);
+		store.set(undefined);
+		if (!keepClose) {
+			_error = null;
+			_errorStore.set(null);
+			_status = 'loading';
+			_statusStore.set('loading');
+		}
 		// The phase is owned by the lifecycle transitions ('detached' from the
 		// release that precedes every reset, 'attaching' from the next
 		// subscribe); the documented machine has no edge back into
@@ -4547,7 +4589,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		// stamp it inside the grace window, and the error itself is cleared
 		// just above - a phase reporting a failure with no error to show
 		// would outlive it for as long as the store is cached.
-		if (_phase === 'failed') _setPhase('detached');
+		if (!keepClose && _phase === 'failed') _setPhase(subCount ? 'attaching' : 'detached');
 		_devtoolsStream(path, null, 0, merge);
 	}
 
@@ -4616,6 +4658,10 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		/** True while `status.subscribe` reports the value current at attach. */
 		let attaching = true;
 		statusUnsub = _conn().status.subscribe((s) => {
+			if (s !== 'failed') {
+				_switchSession();
+				if (_phase === 'failed' && _error === _closedError) _setPhase('attaching');
+			}
 			// A tab hidden over an open socket ('suspended') is up: the socket
 			// still carries this stream's subscription and frames.
 			if (s !== 'open' && s !== 'suspended') {
@@ -4843,6 +4889,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		},
 
 		subscribe(fn) {
+			if (!subCount) _enterSession();
 			if (subCount++ === 0) {
 				if (_pendingCleanup) {
 					// Rapid sync resub (same microtask) - cancel the pending cleanup,
@@ -4974,6 +5021,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {() => void} Rollback function
 		 */
 		optimistic(event, data) {
+			_enterSession();
 			_drainReceivedFrames();
 			_devtoolsStreamEvent(path, event, data);
 			const manual = { snapshot: _manualSnapshot, cancelled: false, owner: null, entry: null, discarded: false };
@@ -5057,6 +5105,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {Promise<T>}
 		 */
 		async mutate(asyncOp, optimisticChange) {
+			_enterSession();
 			if (typeof asyncOp !== 'function') {
 				throw new Error('[svelte-realtime] mutate(asyncOp, optimisticChange): asyncOp must be a function');
 			}
@@ -5118,10 +5167,13 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				superseded: false,
 				hidden: false
 			};
-			const enteredQueue = _optimisticQueue.length === 0;
+			const queue = _optimisticQueue;
+			const enteredQueue = queue.length === 0;
 			_optimisticQueue.push(entry);
 			const _discard = () => {
-				_optimisticQueue.splice(_optimisticQueue.indexOf(entry), 1);
+				const idx = _optimisticQueue.indexOf(entry);
+				if (idx < 0) return;
+				_optimisticQueue.splice(idx, 1);
 				if (_optimisticQueue.length === 0) {
 					_serverValue = null;
 					_serverIndex = null;
@@ -5147,6 +5199,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				if (_hiddenCount !== hiddenBefore && _optimisticQueue.length > 0) _recomputeDisplay(true);
 				throw err;
 			}
+			if (queue !== _optimisticQueue) return op;
 			currentValue = replayed.value;
 			_index = replayed.index;
 			if (enteredQueue) _syncHistoryControls();
@@ -5159,12 +5212,12 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// call, so its own event can still be waiting for jitter or a
 				// render. Apply it first so it can confirm this entry.
 				_drainReceivedFrames();
-				// optimistic.queue invariant: settle is the only consumer that
-				// removes its own entry; the queue-replay refactor relies on
-				// the entry shape staying intact between push and settle.
+				// A session change discards outstanding edits. Their operations
+				// still settle, but cannot update another account's baseline.
 				assert(entry.change != null && typeof entry.serverConfirmed === 'boolean', 'realtime/optimistic.queue.entry.shape', { hasChange: entry.change != null, serverConfirmedType: typeof entry.serverConfirmed });
 				const idx = _optimisticQueue.indexOf(entry);
-				if (idx >= 0) _optimisticQueue.splice(idx, 1);
+				if (idx < 0) return;
+				_optimisticQueue.splice(idx, 1);
 				// A change hidden after it threw on a replay is not applied either.
 				const applies = success && !entry.serverConfirmed && !entry.superseded;
 				// It can throw on the page data and still fit the rows before.
@@ -5224,6 +5277,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {Promise<boolean>} Whether more pages are available after this load
 		 */
 		async loadMore(...extraArgs) {
+			_enterSession();
 			if (_hydratingPage && subCount > 0) await _waitForAttach();
 			if (_loadingMore?.generation === _pageGeneration || !_hasMore || _cursor == null) return false;
 			if (clientState.terminated) {
@@ -5235,6 +5289,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			/** @returns {Promise<boolean>} */
 			const request = () => new Promise((resolve, reject) => {
 				const id = _nextId();
+				const pageTopic = topic;
 				const mine = _loadingMore = { generation: _pageGeneration };
 				// The server subscribes the socket again for a page (the request
 				// takes the stream path), so the page holds the stream's topic
@@ -5283,6 +5338,16 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 						}
 						if (heldTopic) _sendManagedRelease(heldTopic);
 						if (!currentPage()) return;
+						if (pageTopic && response.topic && response.topic !== pageTopic) {
+							// A page can answer during the grace period, before a
+							// fresh subscription has had a chance to change the topic.
+							if (topic === pageTopic) {
+								_releaseTopicSubscription();
+								_discardRows();
+							}
+							resolve(false);
+							return;
+						}
 						const page = response.data;
 						const manual = _manualRollbacks;
 						let model;
@@ -5383,7 +5448,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {boolean}
 		 */
 		get hasMore() {
-			return (moreControl ??= _control(() => _hasMore)).current;
+			return (moreControl ??= _control(() => _hasMore && !_staleSession())).current;
 		},
 
 		/** The opaque cursor supplied for the next page, or null if none was supplied. */
@@ -5391,7 +5456,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// A detached Svelte bridge may cache its last value across a reset.
 			// Keep the opaque cursor only in the stream session.
 			void (cursorControl ??= _control(() => cursorVersion)).current;
-			return _cursor;
+			return _staleSession() ? null : _cursor;
 		},
 
 		/**
@@ -5403,6 +5468,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @returns {{ subscribe: Function, optimistic: Function, hydrate: Function }}
 		 */
 		hydrate(initialData) {
+			// close() can run inside another store notification, before the
+			// adapter delivers its terminal status to the client listener.
+			_switchSession(clientState.closedEpoch + (!clientState.terminated && _closedForGoodNow() ? 1 : 0));
 			// Dev-only shape check: keyed and array-shaped merge strategies
 			// (crud, latest, presence, cursor) hand later code an array; if a
 			// load() callsite returns the wrong shape (a forgotten `.data`
@@ -5474,6 +5542,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * @param {number} [maxSize] - Maximum history entries (default 50)
 		 */
 		enableHistory(maxSize) {
+			_enterSession();
 			_historyEnabled = true;
 			if (maxSize !== undefined) _historyMax = maxSize;
 			// Record authoritative baseline (never a transient optimistic overlay)
@@ -5490,6 +5559,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * from another user. Changes only this tab, sends nothing to the server.
 		 */
 		undo() {
+			_enterSession();
 			_drainReceivedFrames();
 			if (_optimisticQueue.length > 0) return;
 			if (!_historyEnabled) {
@@ -5518,6 +5588,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		 * sends nothing to the server.
 		 */
 		redo() {
+			_enterSession();
 			_drainReceivedFrames();
 			if (_optimisticQueue.length > 0) return;
 			if (!_historyEnabled) {
@@ -5740,9 +5811,9 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				}
 			},
 			() => subCount > 0 ? currentVal : (readCondition() ? _peekCurrent(self) : undefined),
-			() => subCount > 0 ? (active ? valVersion : -1) : (readCondition() ? currentVersion : -1)
+			() => subCount > 0 ? (active ? valVersion : -1) : (readCondition() ? _currentVersion(self) : -1)
 			);
 		}
-	}, () => currentValue, () => currentVersion);
+	}, () => _staleSession() ? undefined : currentValue, () => _staleSession() ? -1 : currentVersion);
 	return stream;
 }

@@ -167,6 +167,37 @@ Avoid `onDestroy`, which also runs during server rendering. The client
 module holds state for the lifetime of the page in a browser and for the
 lifetime of the server process during SSR.
 
+## Signing out and switching accounts
+
+Reloading the page after sign-in gives the new account a fresh copy of the
+app. If you keep the page open, take these steps in the browser.
+
+1. Stop accepting edits. Save any unsent changes you want to keep. Unmount
+   shared documents or call their `destroy()` method. A mounted replica keeps
+   its text across a disconnect and can send pending edits on the next
+   connection. This also lets a returning user recover work after expiry.
+2. Await `clearOffline()` from `svelte-realtime/client` before changing the
+   credentials or disabling persistence. This clears the
+   [stored mutation queue](offline-queue.md#durable-persistence-survive-a-reload).
+3. Call `connection.close({ leave: true })` to leave presence. Hide private
+   views on sign-out. Mounted streams still show their rows while closed.
+   Reopening a released stream after this close starts with an empty list.
+4. After sign-in, call `connect(options)` with the new credentials. Streams
+   start over without the old rows, undo history or page cursors. This also
+   happens when the same user signs back in. The list stays empty until the
+   server answers. You can supply the new user's rows with `hydrate()`
+   between the close and the new connection.
+
+If the app uses the adapter directly before Realtime first subscribes, reload
+the page on account changes. A stream hydrated without a connection listener
+cannot observe an earlier change of account.
+
+A dropped connection keeps its rows during retries. If the server names a
+different topic, a channel discards the old rows and a stream needs a full
+snapshot. A refused subscription or a shared topic cannot identify a change
+of account. Revoke the old session on the server (close code `4403`) so that
+a tab cannot reconnect with a different user's cookie.
+
 ## Reusable error boundary component
 
 For Svelte 5, you can build a reusable boundary that handles loading and error states:

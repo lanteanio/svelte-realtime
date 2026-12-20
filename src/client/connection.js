@@ -501,6 +501,12 @@ export function _closedForGoodNow() {
 	return s === 'failed';
 }
 
+// An explicit close clears the adapter's failure. A terminal socket error
+// keeps its cause, so a detached view can still show its last good snapshot.
+export function _explicitlyClosed() {
+	return _closedForGoodNow() && (!_bound?.failure || _localValue(_bound.failure) === null);
+}
+
 /** @returns {RpcError} */
 export function _connectionClosedError() {
 	return _connectionLost('CONNECTION_CLOSED', 'Connection permanently closed');

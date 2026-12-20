@@ -364,6 +364,12 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - A room member whose `presence` data has no JSON form, such as a BigInt, no longer leaves later visitors with an empty list. That connection is not listed, and `room.presence.failed` names the room and the position of the value.
 - Typing, the selection and the locks of a room member end with the tab that set them, five seconds after it has closed or lost its connection. They used to stay for as long as the user had the room open anywhere, also after a reload. See [field lifetime](docs/multiplayer.md#field-lifetime).
 - Rooms on several servers keep the right members, host and lobby count through crashes, Redis outages, lost answers and erasures. When a server dies, each of its rooms gets one new host, with one `onOwnerChange` call. Stop every server on `0.6.0-next.93` or older before you start this version. See [upgrading a cluster](docs/rooms.md#room-enumeration-lobby-browser).
+- Streams drop the previous account's rows, pagination and undo history on
+  `connect()` after `close()`, even for the same user. Reopening a released
+  list after an explicit close starts empty. A reconnect to another topic
+  discards old channel rows and requires a fresh stream snapshot. See
+  [signing out](docs/error-handling.md#signing-out-and-switching-accounts).
+
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 - The first `onConnect` waits until a hidden tab is shown, also when the first connection attempts failed. A reconnect in a hidden tab fires it at once and sends the queued calls. See [connection hooks](docs/connection-hooks.md).
 - A stream that the server refuses for the moment (`OVERLOADED`, `UNAVAILABLE`, `SERVICE_UNAVAILABLE` or `RATE_LIMITED`) [asks again](docs/reconnection.md#when-the-server-refuses-a-subscription) while its view is open. Before, it stayed empty or out of date until the next reconnect: a page with more than 64 streams, a page opened during load shedding or an open breaker, or a reload after a source gap.
