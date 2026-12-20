@@ -2759,9 +2759,19 @@ export namespace live {
 		default?: { points: number; window: number } | null;
 		overrides?: Record<string, { points: number; window: number }>;
 		exempt?: string[];
-		/** Maximum tracked rate-limit identities per pool (guest / authenticated) before reserve/overflow applies. @default 5000 */
+		/**
+		 * Windows one worker keeps for guests, and again for signed-in callers.
+		 * A caller has one window per limited path. Also covers `live.rateLimit()`.
+		 * @default 5000
+		 */
 		maxBuckets?: number;
-		/** Behavior when the table is full after sweeping expired buckets: `'reject'` (fail-closed) or `'evict'` (sampled least-active non-exhausted eviction within the same pool and tenant). @default 'reject' */
+		/**
+		 * What a caller without a window gets when the table is full. `'reject'`
+		 * refuses the call. `'evict'` drops a little-used window of the same pool
+		 * and tenant, never a used-up one; a dropped window starts again at zero,
+		 * so keep `'reject'` when a limit protects a login or a payment.
+		 * @default 'reject'
+		 */
 		overflow?: 'reject' | 'evict';
 	} | null): void;
 

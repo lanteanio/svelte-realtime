@@ -54,11 +54,11 @@ If you reach the cap, check whether the server has stopped responding or the cli
 
 ## Rate-limit identities (5,000 per pool plus reserve)
 
-Declared limits and `live.rateLimit()` share a table of sliding windows on each worker. Guests and signed-in callers have separate pools of 5,000 slots each.
+Declared limits and `live.rateLimit()` share a table of sliding windows on each worker. Guests and signed-in callers have separate pools of 5,000 slots each. `maxBuckets` in `live.rateLimits()` changes that number.
 
-Each pool reserves an additional 1,000 slots for tenants with fewer than 50 windows in that pool. All unscoped callers count as one tenant.
+Each pool reserves an additional 1,000 slots (a fifth of `maxBuckets` below 5,000) for tenants with fewer than 50 windows in that pool. All unscoped callers count as one tenant.
 
-Under pressure, a worker can sweep stale windows once per second. When no eligible slots remain, new keys get `RATE_LIMITED`. Existing windows stay available.
+Under pressure, a worker can sweep stale windows once per second. When no eligible slots remain, new keys get `RATE_LIMITED`, or replace a little-used window with [`overflow: 'evict'`](rate-limiting.md#how-many-callers-fit). Existing windows stay available under the default `'reject'`.
 
 Closing a socket releases its default guest windows. Account windows and custom keys survive disconnects. A shared custom key counts once, against the pool of the first caller.
 

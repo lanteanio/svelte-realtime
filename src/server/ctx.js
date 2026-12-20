@@ -72,18 +72,24 @@ function _assertNotReservedTopic(topic, surface = 'ctx.publish') {
  * @type {WeakMap<Function, Map<string, Function>>}
  */
 const _scopedPublishCache = new WeakMap();
+/**
+ * Tenants whose wrappers one helper bag keeps. The bag lives as long as the
+ * worker and tenants come and go, so a full cache starts over.
+ */
+const _MAX_CACHED_TENANTS = 1000;
 function _getScopedPublish(rawPublish, tenantId) {
 	let byTenant = _scopedPublishCache.get(rawPublish);
 	if (!byTenant) { byTenant = new Map(); _scopedPublishCache.set(rawPublish, byTenant); }
 	let scoped = byTenant.get(tenantId);
 	if (!scoped) {
-		scoped = function publish(topic, event, data, options) {
+		scoped = function publish(topic, event, data, options, sender) {
 			_assertNotReservedTopic(topic);
 			if (typeof topic === 'string' && topic.charCodeAt(0) === 64 && topic.startsWith(_SHARED_TOPIC_NS)) {
 				_assertNotSharedPrefix(topic, 'ctx.publish');
 			}
-			return rawPublish(typeof topic === 'string' ? _tenantTopic(tenantId, topic) : topic, event, data, options, topic);
+			return rawPublish(typeof topic === 'string' ? _tenantTopic(tenantId, topic) : topic, event, data, options, topic, sender);
 		};
+		if (byTenant.size >= _MAX_CACHED_TENANTS) byTenant.clear();
 		byTenant.set(tenantId, scoped);
 	}
 	return scoped;
@@ -103,8 +109,8 @@ const _unscopedPublishCache = new WeakMap();
 function _getUnscopedPublish(rawPublish) {
 	let scoped = _unscopedPublishCache.get(rawPublish);
 	if (!scoped) {
-		scoped = function publish(topic, event, data, options) {
-			return rawPublish(_ctxTopic(null, topic, 'ctx.publish'), event, data, options);
+		scoped = function publish(topic, event, data, options, sender) {
+			return rawPublish(_ctxTopic(null, topic, 'ctx.publish'), event, data, options, sender);
 		};
 		_unscopedPublishCache.set(rawPublish, scoped);
 	}
@@ -331,6 +337,7 @@ function _getScopedHelpers(helpers, tenantId) {
 			// reaches another scope's gate.
 			skip: (key, ms) => helpers.skip(typeof key === 'string' ? skipPrefix + key : key, ms)
 		};
+		if (byTenant.size >= _MAX_CACHED_TENANTS) byTenant.clear();
 		byTenant.set(key, wrapped);
 		if (tenantId === null) _unscopedHelperCache.set(helpers, wrapped);
 	}
@@ -495,15 +502,11 @@ export function _getCtxHelpers(platform) {
 	if (!helpers) {
 		platform = target;
 		if (_IS_DEV) _activatePublishRateWarning(platform);
-		// Per-platform microtask-scoped batch buffer. Single-worker calls that
-		// can route through platform.publishBatched (no per-topic coalesce or
-		// sendCoalesced fanout) is queued here; the buffer drains in one
-		// queueMicrotask and is handed to the adapter as a single batched
-		// frame, fanning out as one WebSocket frame per subscriber. The
-		// adapter handles capability negotiation and per-event fallback for
-		// non-batch-capable subscribers.
-		/** @type {Array<{ topic: string, event: string, data: any, options: any }> | null} */
-		let pendingBatch = null;
+		// The platform is shared. Only calls from the same socket may share
+		// an egress decision and the async context of the scheduled flush.
+		// A socket stays in the map only until its current batch drains.
+		/** @type {Map<any, any[]>} */
+		const pending = new Map();
 		const _hasBatched = hasPlatformCapability(platform, 'publishBatched');
 		const _hasBatch = hasPlatformCapability(platform, 'batch');
 		const _hasSendCoalesced = hasPlatformCapability(platform, 'sendCoalesced');
@@ -511,13 +514,14 @@ export function _getCtxHelpers(platform) {
 		const _sendBatched = (entries) => { /** @type {any} */ (platform).publishBatched(entries); };
 		// The calls that queued these events have returned, so nothing may
 		// throw out of here.
-		const _flushBatch = () => {
-			const batch = pendingBatch;
-			pendingBatch = null;
-			if (batch === null || batch.length === 0) return;
+		const _flushBatch = (sender, batch = pending.get(sender)) => {
+			// A synchronous flush can be followed by a new batch in the same
+			// turn. Its earlier microtask must not drain the replacement.
+			if (!batch || pending.get(sender) !== batch) return;
+			pending.delete(sender);
 			try { _sendBatched(batch); } catch (err) { _sendRemaining(batch, err, _sendBatched); }
 		};
-		const _deliverPlain = (topic, event, data, finalOptions, jittered, logical) => {
+		const _deliverPlain = (sender, topic, event, data, finalOptions, jittered, logical) => {
 			if (jittered && _wouldReplayPublish(platform, topic, logical)) finalOptions = { ...finalOptions, seq: false };
 			if (jittered || !_hasBatched) {
 				try { return platform.publish(topic, event, data, finalOptions); }
@@ -528,20 +532,21 @@ export function _getCtxHelpers(platform) {
 			// it may refuse. Keep its decision inside the caller's error boundary,
 			// including through a bus wrapper.
 			if (multiWorker || (opts != null && !_canDeferOptions(opts))) {
-				if (pendingBatch !== null) _flushBatch();
+				if (pending.size) _flushBatch(sender);
 				try { _sendBatched([{ topic, event, data, options: opts }]); }
 				catch (err) { throw _publishRefusal(err, topic, event, data); }
 				return true;
 			}
 			if (opts && opts.onCommit) opts.onCommit = _containCommit(opts.onCommit, topic);
-			if (!pendingBatch) {
-				pendingBatch = [];
-				microtask(_flushBatch);
+			let batch = pending.get(sender);
+			if (!batch) {
+				pending.set(sender, batch = []);
+				microtask(() => _flushBatch(sender, batch));
 			}
-			pendingBatch.push({ topic, event, data, options: opts });
+			batch.push({ topic, event, data, options: opts });
 			return true;
 		};
-		const _plainPublish = (topic, event, data, finalOptions, firstChar) => {
+		const _plainPublish = (sender, topic, event, data, finalOptions, firstChar) => {
 			// A jittered publish carries a de-herd window `j` only on the single
 			// `platform.publish` envelope - not the replay buffer or the batch
 			// frame - so it takes the direct path. That is the right shape: jitter
@@ -557,14 +562,14 @@ export function _getCtxHelpers(platform) {
 			if (!_jittered && (firstChar !== 64
 				? _maybeReplayPublishPlain(platform, topic, event, data, finalOptions)
 				: _maybeReplayPublish(platform, topic, event, data, finalOptions))) return true;
-			return _deliverPlain(topic, event, data, finalOptions, _jittered);
+			return _deliverPlain(sender, topic, event, data, finalOptions, _jittered);
 		};
-		const _plainPublishScoped = (topic, event, data, finalOptions, logical) => {
+		const _plainPublishScoped = (sender, topic, event, data, finalOptions, logical) => {
 			const _jittered = !!(finalOptions && finalOptions.jitterMs > 0);
 			if (!_jittered && _maybeReplayPublishScoped(platform, topic, event, data, logical, finalOptions)) return true;
-			return _deliverPlain(topic, event, data, finalOptions, _jittered, logical);
+			return _deliverPlain(sender, topic, event, data, finalOptions, _jittered, logical);
 		};
-		const _publishComplex = (topic, event, data, finalOptions, c, logical, t) => {
+		const _publishComplex = (sender, topic, event, data, finalOptions, c, logical, t) => {
 			// coalesceBy reads the ORIGINAL data (before transform) so the key
 			// extractor sees the un-projected fields it was written against.
 			let coalesceKey;
@@ -619,10 +624,10 @@ export function _getCtxHelpers(platform) {
 				if (!_jittered && (logical !== undefined
 					? _maybeReplayPublishScoped(platform, topic, event, wireData, logical, finalOptions)
 					: _maybeReplayPublish(platform, topic, event, wireData, finalOptions))) return _afterPublish(topic, event, true);
-				return _afterPublish(topic, event, _deliverPlain(topic, event, wireData, finalOptions, _jittered, logical));
+				return _afterPublish(topic, event, _deliverPlain(sender, topic, event, wireData, finalOptions, _jittered, logical));
 			}
 			// coalesceBy topic: per-ws sendCoalesced replacement.
-			if (pendingBatch !== null) _flushBatch();
+			if (pending.size) _flushBatch(sender);
 			const shouldRelay = finalOptions?.relay !== false;
 			const canRelay = shouldRelay && _canRelayCoalesced(platform, _hasNativeRelay);
 			const hasLocal = (c.ws.size ?? c.ws.length) > 0;
@@ -634,8 +639,8 @@ export function _getCtxHelpers(platform) {
 			if (!hasLocal) {
 				if (canRelay && platform.relayCoalesced(topic, event, wireData, coalesceKey) !== false) return _afterPublish(topic, event, true);
 				const res = logical !== undefined
-					? _plainPublishScoped(topic, event, wireData, finalOptions, logical)
-					: _plainPublish(topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
+					? _plainPublishScoped(sender, topic, event, wireData, finalOptions, logical)
+					: _plainPublish(sender, topic, event, wireData, finalOptions, typeof topic === 'string' ? topic.charCodeAt(0) : -1);
 				return _afterPublish(topic, event, res);
 			}
 			const fullKey = topic + '\0' + (coalesceKey == null ? '' : coalesceKey);
@@ -647,9 +652,7 @@ export function _getCtxHelpers(platform) {
 			if (canRelay) platform.relayCoalesced(topic, event, wireData, coalesceKey);
 			return _afterPublish(topic, event, last);
 		};
-		// Direct 4-arg function (no Function.prototype.bind wrapper) so the
-		// single-tenant / null-tenant hot path pays zero extra call overhead.
-		const publish = function publish(topic, event, data, options) {
+		const publish = function publish(topic, event, data, options, sender) {
 			const first = typeof topic === 'string' ? topic.charCodeAt(0) : -1;
 			if (first === 95 && topic.charCodeAt(1) === 95) _assertNotReservedTopic(topic);
 			if (first === 64 && topic.startsWith(_SHARED_TOPIC_NS)) _assertNotSharedPrefix(topic, 'ctx.publish');
@@ -665,15 +668,15 @@ export function _getCtxHelpers(platform) {
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const t = _hasTransforms() ? _resolveTransform(topic) : null;
 			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0 && !_hasReplayRedactors()) {
-				const res = _plainPublish(topic, event, data, finalOptions, first);
+				const res = _plainPublish(sender, topic, event, data, finalOptions, first);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
-			return _publishComplex(topic, event, data, finalOptions, c, undefined, t);
+			return _publishComplex(sender, topic, event, data, finalOptions, c, undefined, t);
 		};
 		// Framework-internal tenant-scoped variant: carries the already-known
 		// logical topic so replay routing avoids re-stripping `@t/<id>/`.
-		const publishScoped = function publishScoped(topic, event, data, options, logical) {
+		const publishScoped = function publishScoped(topic, event, data, options, logical, sender) {
 			_assertNotReservedTopic(topic);
 			_assertPublishNames(topic, event);
 			_validatePublishJitter(options);
@@ -687,11 +690,11 @@ export function _getCtxHelpers(platform) {
 			const noCoalesce = (_topicCoalesce.size === 0 && _declaredCoalesce.size === 0 && _declaredCoalescePattern.size === 0) || !(c = _topicCoalesce.get(topic) || (_hasNativeRelay || _getBus() ? _resolveCoalesce(topic) : null));
 			const t = _hasTransforms() ? _resolveTransform(topic, logical) : null;
 			if (noCoalesce && !t && _topicRedact.size === 0 && _declaredRedact.size === 0 && _declaredRedactPattern.size === 0 && !_hasReplayRedactors()) {
-				const res = _plainPublishScoped(topic, event, data, finalOptions, logical);
+				const res = _plainPublishScoped(sender, topic, event, data, finalOptions, logical);
 				if (_topicInvalidationWatch.size > 0 && event !== 'refreshed') _fireInvalidation(topic);
 				return res;
 			}
-			return _publishComplex(topic, event, data, finalOptions, c, logical, t);
+			return _publishComplex(sender, topic, event, data, finalOptions, c, logical, t);
 		};
 		// Single bare platform.batch choke point for scripts/check-publish-routing.js.
 		const _callNativeBatch = (list) => platform.batch(list);
@@ -708,11 +711,11 @@ export function _getCtxHelpers(platform) {
 				throw err;
 			}
 		};
-		const _dispatchBatch = (messages, tenantId, surface, useWireBatch, batchOptions) => {
+		const _dispatchBatch = (messages, tenantId, surface, useWireBatch, batchOptions, sender) => {
 			const raw = _requireBatchArray(messages, surface);
 			const len = raw.length;
 			if (len === 0) {
-				if (pendingBatch !== null) _flushBatch();
+				if (pending.size) _flushBatch(sender);
 				if (useWireBatch && _hasBatched) return /** @type {any} */ (platform).publishBatched([], batchOptions);
 				if (_hasBatch) return _callNativeBatch([]);
 				return;
@@ -732,7 +735,7 @@ export function _getCtxHelpers(platform) {
 				|| _silentTopicWatch.size > 0;
 			// Single-pass atomic snapshot & validation: read raw[i] and every entry
 			// field ONCE into fresh plain objects before anything publishes or
-			// flushes pendingBatch. Defeats getter/Proxy/array-mutation TOCTOU and
+			// flushes the sender's batch. Defeats getter/Proxy/array-mutation TOCTOU and
 			// rejects non-object entries, non-string topics, forbidden prefixes,
 			// and out-of-range jitterMs atomically.
 			const entries = new Array(len);
@@ -791,12 +794,12 @@ export function _getCtxHelpers(platform) {
 			}
 			// Flush any prior microtask-queued ctx.publish calls only after the
 			// entire batch passes validation so a rejected batch has zero side effects.
-			if (pendingBatch !== null) _flushBatch();
+			if (pending.size) _flushBatch(sender);
 			if (!hasFeatures && !needsSlow) {
 				if ((useWireBatch && _hasBatched) || _hasBatch) return _sendNativeBatch(entries, useWireBatch, batchOptions);
 				for (let i = 0; i < len; i++) {
 					const e = entries[i];
-					_deliverPlain(e.topic, e.event, e.data, e.options, false);
+					_deliverPlain(sender, e.topic, e.event, e.data, e.options, false);
 				}
 				return;
 			}
@@ -814,7 +817,7 @@ export function _getCtxHelpers(platform) {
 			/** @type {any[] | null} */
 			let plainRun = null;
 			const flushPlain = () => {
-				if (pendingBatch !== null) _flushBatch();
+				if (pending.size) _flushBatch(sender);
 				if (!plainRun || plainRun.length === 0) return undefined;
 				const run = plainRun;
 				plainRun = null;
@@ -891,14 +894,14 @@ export function _getCtxHelpers(platform) {
 				}
 				if (jittered) {
 					flushPlain();
-					_deliverPlain(wireTopic, event, wireData, entryOptions, true, logicals !== null ? logicals[i] : undefined);
+					_deliverPlain(sender, wireTopic, event, wireData, entryOptions, true, logicals !== null ? logicals[i] : undefined);
 					if (hasInval) _afterPublish(wireTopic, event, undefined);
 					continue;
 				}
 				if (hasReplay) {
 					const logical = logicals !== null ? logicals[i] : undefined;
 					let routed = false;
-					const hasPending = (plainRun !== null && plainRun.length > 0) || (pendingBatch !== null && pendingBatch.length > 0);
+					const hasPending = (plainRun !== null && plainRun.length > 0) || pending.has(sender);
 					if (hasPending) {
 						if (_wouldReplayPublish(platform, wireTopic, logical)) {
 							flushPlain();
@@ -930,18 +933,38 @@ export function _getCtxHelpers(platform) {
 					if (entryOptions !== e.options) e.options = entryOptions;
 					plainRun.push(e);
 				} else {
-					_deliverPlain(wireTopic, event, wireData, entryOptions, false);
+					_deliverPlain(sender, wireTopic, event, wireData, entryOptions, false);
 					if (hasInval) _afterPublish(wireTopic, event, undefined);
 				}
 			}
 			return flushPlain();
 		};
+		// Bind only the publishing entry points. A detached method must still
+		// select its socket's queue, including after an await or inside a batch.
+		const bindPublisher = (ctx, ws) => {
+			const scoped = ctx.publish;
+			const tenantId = ctx.tenantId;
+			const wire = (topic, event, data, options, logical) => publishScoped(topic, event, data, options, logical, ws);
+			ctx.publish = (topic, event, data, options) => scoped(topic, event, data, options, ws);
+			ctx._publishWire = (topic, event, data, options) => helpers.publishWire(topic, event, data, options, ws);
+			ctx.batch = messages => _dispatchBatch(messages, tenantId, 'ctx.batch', false, undefined, ws);
+			ctx.publishBatched = (messages, options) => _dispatchBatch(messages, tenantId, 'ctx.publishBatched', true, options, ws);
+			ctx.tenant = id => _makeTenantScope(wire, id);
+			ctx.shared = Object.freeze({
+				publish: (topic, event, data, options) => _publishShared(wire, topic, event, data, options, 'ctx.shared.publish'),
+				batch: messages => _dispatchBatch(messages, _SHARED_BATCH, 'ctx.shared.batch', false, undefined, ws),
+				publishBatched: (messages, options) => _dispatchBatch(messages, _SHARED_BATCH, 'ctx.shared.publishBatched', true, options, ws),
+				publishThrottled: ctx.shared.publishThrottled,
+				publishDebounced: ctx.shared.publishDebounced
+			});
+		};
 		helpers = {
+			bindPublisher: _hasBatched ? bindPublisher : null,
 			publish,
 			publishScoped,
-			publishWire: (topic, event, data, options) => typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)
-				? publishScoped(topic, event, data, options, topic)
-				: publish(topic, event, data, options),
+			publishWire: (topic, event, data, options, sender) => typeof topic === 'string' && topic.startsWith(_SHARED_TOPIC_NS)
+				? publishScoped(topic, event, data, options, topic, sender)
+				: publish(topic, event, data, options, sender),
 			publishThrottled: (...args) => {
 				_checkPublishHelperArgs('publishThrottled', args);
 				return _throttlePublish(platform, /** @type {string} */ (args[0]), /** @type {string} */ (args[1]), args[2], /** @type {number} */ (args[3]));
@@ -1600,6 +1623,7 @@ export function _buildCtx(user, ws, platform, helpers, cursor, idempotencyKey, o
 	// collector shadows THIS invocation's ctx.publish - per-call by
 	// construction, so concurrent handlers never interfere); a value swap on
 	// an existing slot, so the hidden class is unchanged.
-	ctx.batch = _makeBatch(ctx, scopedHelpers.batch);
+	if (ws && helpers.bindPublisher) helpers.bindPublisher(ctx, ws);
+	ctx.batch = _makeBatch(ctx, ctx.batch);
 	return ctx;
 }

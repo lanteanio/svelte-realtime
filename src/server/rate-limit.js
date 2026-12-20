@@ -20,6 +20,13 @@ let _rateLimitOverflow = 'reject';
 const _RESERVE = 1000;
 const _TENANT_SHARE = 50;
 const _EVICT_SAMPLE_LIMIT = 64;
+/**
+ * Windows for one pool and tenant. Reading the buckets directly avoids a
+ * hash lookup for every sample. `at` resumes past the previous sample.
+ * @typedef {{ buckets: import('./state.js').RateLimitBucket[], at: number }} Partition
+ */
+/** @type {{ guest: Map<string | null, Partition>, member: Map<string | null, Partition> } | null} Kept only while `overflow` is 'evict'. */
+let _partitions = null;
 /** @type {Map<string | null, number>} */
 const _guestTenants = new Map();
 /** @type {Map<string | null, number>} */
@@ -30,7 +37,40 @@ let _lastPressureSweep = -Infinity;
 let _guestKeys = new WeakMap();
 
 /** @param {string} key @param {import('./state.js').RateLimitBucket} bucket */
+function indexBucket(key, bucket) {
+	const pool = bucket.guest ? _partitions.guest : _partitions.member;
+	let partition = pool.get(bucket.tenant);
+	if (!partition) pool.set(bucket.tenant, partition = { buckets: [], at: 0 });
+	bucket.key = key;
+	bucket.slot = partition.buckets.push(bucket) - 1;
+}
+
+/** @param {import('./state.js').RateLimitBucket} bucket */
+function unindexBucket(bucket) {
+	const pool = bucket.guest ? _partitions.guest : _partitions.member;
+	const partition = pool.get(bucket.tenant);
+	if (!partition || bucket.slot < 0) return;
+	const moved = partition.buckets.pop();
+	if (bucket.slot < partition.buckets.length) {
+		partition.buckets[bucket.slot] = moved;
+		moved.slot = bucket.slot;
+	}
+	bucket.slot = -1;
+	if (partition.buckets.length === 0) pool.delete(bucket.tenant);
+}
+
+/** @param {'reject' | 'evict'} overflow */
+function setOverflow(overflow) {
+	_rateLimitOverflow = overflow;
+	if (overflow === 'reject') { _partitions = null; return; }
+	if (_partitions) return;
+	_partitions = { guest: new Map(), member: new Map() };
+	for (const [key, bucket] of _rateLimits) indexBucket(key, bucket);
+}
+
+/** @param {string} key @param {import('./state.js').RateLimitBucket} bucket */
 function removeBucket(key, bucket) {
+	if (_partitions) unindexBucket(bucket);
 	_rateLimits.delete(key);
 	bucket.connectionKeys?.delete(key);
 	if (bucket.guest) _guestCount--;
@@ -63,57 +103,42 @@ function sweep(now) {
 	}
 }
 
+/** @param {import('./state.js').RateLimitBucket} bucket @param {number} now */
+function estimate(bucket, now) {
+	const { windowMs, prev, curr } = bucket;
+	const elapsed = now - bucket.windowStart;
+	if (elapsed >= windowMs * 2) return 0;
+	// Match the exact rotation and rounding used when charging a request.
+	if (elapsed >= windowMs) return curr * Math.max(0, 1 - (now - (bucket.windowStart + windowMs)) / windowMs);
+	return prev * Math.max(0, 1 - elapsed / windowMs) + curr;
+}
+
 /**
- * Evict one least-active, non-exhausted bucket within the same `(guest, tenant)`
- * partition. Never crosses tenant/pool boundaries and never evicts a bucket
- * whose sliding window is currently exhausted.
+ * Evict the least-used of the next windows of the same pool and tenant. A
+ * window that is used up, or whose limit is unknown, is never evicted.
  * @param {boolean} guest
  * @param {string | null} tenant
  * @param {number} now
  * @returns {boolean}
  */
 function evictPartitionBucket(guest, tenant, now) {
-	let scanned = 0;
-	let bestKey = null;
-	let bestBucket = null;
-	let bestEst = Infinity;
-	let bestStart = Infinity;
-	for (const [key, bucket] of _rateLimits) {
-		if (bucket.guest !== guest || bucket.tenant !== tenant) continue;
-		scanned++;
-		const wMs = bucket.windowMs;
-		const elapsed = now - bucket.windowStart;
-		let est;
-		if (elapsed >= wMs * 2) {
-			est = 0;
-		} else {
-			let prev = bucket.prev;
-			let curr = bucket.curr;
-			let start = bucket.windowStart;
-			if (elapsed >= wMs) {
-				prev = curr;
-				curr = 0;
-				start += wMs;
-			}
-			const weight = Math.max(0, 1 - (now - start) / wMs);
-			est = prev * weight + curr;
+	const partition = (guest ? _partitions.guest : _partitions.member).get(tenant);
+	if (!partition) return false;
+	const { buckets } = partition;
+	let best = null;
+	let bestUsed = Infinity;
+	for (let n = Math.min(_EVICT_SAMPLE_LIMIT, buckets.length); n > 0 && bestUsed > 0; n--) {
+		if (partition.at >= buckets.length) partition.at = 0;
+		const bucket = buckets[partition.at++];
+		const used = estimate(bucket, now);
+		if (bucket.points === undefined || used >= bucket.points) continue;
+		if (used < bestUsed || (used === bestUsed && bucket.windowStart < best.windowStart)) {
+			best = bucket;
+			bestUsed = used;
 		}
-		const limit = bucket.points;
-		if (limit === undefined || est >= limit) {
-			if (scanned >= _EVICT_SAMPLE_LIMIT) break;
-			continue;
-		}
-		if (est < bestEst || (est === bestEst && bucket.windowStart < bestStart)) {
-			bestKey = key;
-			bestBucket = bucket;
-			bestEst = est;
-			bestStart = bucket.windowStart;
-			if (est === 0) break;
-		}
-		if (scanned >= _EVICT_SAMPLE_LIMIT) break;
 	}
-	if (bestKey === null || bestBucket === null) return false;
-	removeBucket(bestKey, bestBucket);
+	if (best === null) return false;
+	removeBucket(best.key, best);
 	return true;
 }
 
@@ -133,6 +158,8 @@ function createBucket(key, now, windowMs, points, ctx, identity) {
 	const guest = identity === undefined
 		? ctx != null && _getAuthenticatedId(ctx) === null
 		: identity === _SHARED_ANONYMOUS_KEY || identity.startsWith('__guest_');
+	// A wrapper may have waited across close. It cannot displace a live guest.
+	if (guest && identity !== undefined && ctx.ws && ctx[_RPC_DISCONNECTED]) throw new LiveError('CONNECTION_CLOSED', 'The connection closed');
 	const tenants = guest ? _guestTenants : _memberTenants;
 	let size = guest ? _guestCount : _rateLimits.size - _guestCount;
 	if (size >= _rateLimitMax) {
@@ -155,14 +182,13 @@ function createBucket(key, now, windowMs, points, ctx, identity) {
 	}
 	let connectionKeys;
 	if (guest && identity !== undefined && ctx.ws) {
-		// A wrapper may have waited across close before reaching its limiter.
-		if (ctx[_RPC_DISCONNECTED]) throw new LiveError('CONNECTION_CLOSED', 'The connection closed');
 		connectionKeys = _guestKeys.get(ctx.ws);
 		if (!connectionKeys) _guestKeys.set(ctx.ws, connectionKeys = new Set());
 		connectionKeys.add(key);
 	}
 	const bucket = { prev: 0, curr: 0, windowStart: now, windowMs, points, guest, tenant, connectionKeys };
 	_rateLimits.set(key, bucket);
+	if (_partitions) indexBucket(key, bucket);
 	if (guest) _guestCount++;
 	tenants.set(tenant, (tenants.get(tenant) ?? 0) + 1);
 	return bucket;
@@ -204,6 +230,7 @@ export function _consumeRateLimitBucket(bucketKey, points, windowMs, ctx, identi
 		bucket = createBucket(bucketKey, now, windowMs, points, ctx, identity);
 	} else {
 		bucket.points = points;
+		bucket.windowMs = windowMs;
 		if (identity === undefined && bucket.connectionKeys) {
 			// If a reload starts sharing a formerly socket-local key, retain
 			// its active window beyond the original socket's lifetime.
@@ -385,7 +412,7 @@ const _liveRateLimits = function rateLimits(config) {
 	if (config === null) {
 		_rateLimitConfig = null;
 		_rateLimitMax = _DEFAULT_RATE_LIMIT_MAX;
-		_rateLimitOverflow = 'reject';
+		setOverflow('reject');
 		return;
 	}
 	if (!config || typeof config !== 'object') {
@@ -424,7 +451,7 @@ const _liveRateLimits = function rateLimits(config) {
 		}
 	}
 	_rateLimitMax = nextMax;
-	_rateLimitOverflow = nextOverflow;
+	setOverflow(nextOverflow);
 	_rateLimitConfig = { default: def, overrides, exempt };
 };
 
@@ -490,7 +517,7 @@ export function _checkRegistryRateLimit(fn, path, ctx) {
 export function _resetRateLimits() {
 	_rateLimitConfig = null;
 	_rateLimitMax = _DEFAULT_RATE_LIMIT_MAX;
-	_rateLimitOverflow = 'reject';
+	setOverflow('reject');
 	_rateLimits.clear();
 	_memberTenants.clear();
 	_guestTenants.clear();

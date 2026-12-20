@@ -6,6 +6,17 @@ import { describe, it, expect } from 'vitest';
 import { createRttTracker } from '../src/server/rtt.js';
 
 describe('rtt tracker (server-anchored latency)', () => {
+	it('shares the sampling methods while keeping each connection independent', () => {
+		const a = createRttTracker();
+		const b = createRttTracker();
+		expect(a.sample).toBe(b.sample);
+		expect(a.maxUplink).toBe(b.maxUplink);
+		expect(a.minUplink).toBe(b.minUplink);
+		a.sample(23, 100);
+		expect(a.maxUplink()).toBe(23);
+		expect(b.maxUplink()).toBeNull();
+	});
+
 	it('returns null before any sample', () => {
 		const t = createRttTracker();
 		expect(t.maxUplink()).toBe(null);

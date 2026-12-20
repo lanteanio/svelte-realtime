@@ -237,7 +237,7 @@ export const CODE_GUIDANCE = Object.freeze({
 		cause: 'A `live.rateLimit` or registry `rateLimits` bucket is exhausted, the limiter reaches its cap on tracked identities, a smooth client re-syncs more often than its per-identity window allows, or a connection reaches the CRDT document mount limit (128 mounts per document or 1,024 per connection).',
 		consequence: 'For rate limiters, the call is refused before the handler runs and client and direct-call errors carry `retryAfter` in milliseconds when supplied. For the CRDT document mount limit, the refusal runs inside document sync after the guard and leaves existing mounts intact without acquiring a new slot.',
 		automaticRecovery: 'None. Rate-limit buckets refill as their window passes; CRDT document mount capacity frees only when mounts close or the socket disconnects. Refused calls are not retried.',
-		nextAction: 'Wait for `retryAfter` before retrying when present, or close unused document stores when the document mount limit is reached. If legitimate traffic is refused, tune points and window or look for clients calling or mounting in a loop.'
+		nextAction: 'Wait for `retryAfter` before retrying when present, or close unused document stores when the document mount limit is reached. If legitimate traffic is refused, tune points and window, raise `maxBuckets` in `live.rateLimits()` when the message names too many identities, or look for clients calling or mounting in a loop.'
 	}),
 	ROOT_TYPES_LIMIT_EXCEEDED: Object.freeze({
 		cause: 'A CRDT update or persisted snapshot would exceed the adapter authority\'s distinct root-type limit (default 1,024 root types per document), typically from creating one named root map or array per row.',

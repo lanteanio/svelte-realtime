@@ -21,7 +21,7 @@ Import from `svelte-realtime/server`.
 | `live.webhook(topic, config)` | HTTP webhook-to-stream bridge |
 | `live.gate(predicate, fn)` | Conditional stream activation |
 | `live.rateLimit(config, fn)` | Per-function sliding window rate limiter |
-| `live.rateLimits(config)` | Registry-level rate limits with `default` / `overrides` / `exempt` |
+| `live.rateLimits(config)` | Registry-level rate limits with `default` / `overrides` / `exempt`, and the size of the limiter table with `maxBuckets` / `overflow` |
 | `live.middleware(fn)` | Global middleware (runs before guards) |
 | `live.access.*` | Subscribe-time access control helpers |
 | `guard(...fns)` | Per-module auth middleware |

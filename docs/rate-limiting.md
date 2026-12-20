@@ -43,6 +43,29 @@ JSON and binary RPCs, upload starts and binary smooth commands use this order. S
 
 Pass `null` to clear the registry.
 
+## How many callers fit
+
+Each worker keeps one window per limited path and caller, or per custom key. Guests and signed-in callers have 5,000 windows each, and `live.rateLimit()` uses the same table. When the table is full, a new caller gets `RATE_LIMITED` on the first call. Callers who already have a window are not affected.
+
+If you expect more callers, raise `maxBuckets`:
+
+```js
+import { live } from 'svelte-realtime/server';
+
+live.rateLimits({
+  default: { points: 200, window: 10_000 },
+  maxBuckets: 50_000
+});
+```
+
+A window takes about 200 bytes for a signed-in caller and 500 bytes for a guest. With a tenant resolver, 1,000 more windows (or a fifth of `maxBuckets`, if that is less) stay open for tenants with fewer than 50 windows.
+
+Every `live.rateLimits()` call replaces the whole config. A later call without `maxBuckets` goes back to 5,000.
+
+Set `overflow: 'evict'` to admit a new caller by dropping a window instead. The limiter looks at up to 64 windows of the same pool and tenant and drops the least used one. It never drops a window that is used up. If it finds nothing to drop, it refuses the call.
+
+A dropped window starts again at zero. Someone who can open many guest sockets, accounts or custom keys can use this to reset a limit before it is used up. Keep the default `'reject'` when a limit protects a login or a payment. The setting applies to every limit on the worker.
+
 ## Global rate limiting with Redis
 
 Use the `beforeExecute` hook with the rate limit extension for one limit across all instances.

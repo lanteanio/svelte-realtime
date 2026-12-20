@@ -1,5 +1,5 @@
 // @ts-check
-import { assert, fatal, wireAssertionMetrics } from './shared/assert.js';
+import { fatal, wireAssertionMetrics } from './shared/assert.js';
 import { safeAssign as _safeAssignSnapshot } from './shared/safe-assign.js';
 import { isPage } from './shared/merge.js';
 import {
@@ -6322,6 +6322,16 @@ export function _cleanupTestConnection(ws, ctx) {
  * @param {boolean} forTest
  */
 function _closeConnectionState(ws, ctx, forTest) {
+	try {
+		_drainConnectionState(ws, ctx, forTest);
+	} finally {
+		// The registry shared by live.push, live.notify and live.revoke holds
+		// the socket strongly, so it is released even if a drain throws.
+		_deregisterRevocationConnection(ws);
+	}
+}
+
+function _drainConnectionState(ws, ctx, forTest) {
 	const { platform, subscriptions } = ctx;
 	_closeEnumVisibility(ws);
 	forgetDeliverySubscription(ws);
@@ -6447,19 +6457,16 @@ function _closeConnectionState(ws, ctx, forTest) {
 	if (forTest) _drainUploadsForTest(ws);
 	else _drainUploadsOnClose(ws);
 
-	// Drain smoothed entities owned by this socket: departures broadcast to
-	// the remaining subscribers and emptied topics drop their tick records.
-	_drainSmoothOnClose(ws);
-
-	// Release the document replica references this socket held: emptied
-	// documents run their final persist-on-empty store and unload.
-	_drainCrdtOnClose(ws);
-
-	// Drain the connection registry (shared by live.push, live.notify, and
-	// live.revoke) so a single `export { close }` re-export from hooks.ws.js
-	// covers both stream subscriptions and connection routing. Idempotent
-	// against repeat calls.
-	_deregisterRevocationConnection(ws);
+	try {
+		// Drain smoothed entities owned by this socket: departures broadcast to
+		// the remaining subscribers and emptied topics drop their tick records.
+		// Throws when a departure could not be sent.
+		_drainSmoothOnClose(ws);
+	} finally {
+		// Release the document replica references this socket held: emptied
+		// documents run their final persist-on-empty store and unload.
+		_drainCrdtOnClose(ws);
+	}
 }
 
 /**

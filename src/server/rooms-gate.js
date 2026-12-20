@@ -663,7 +663,8 @@ function _deliver(channel, job) {
 			};
 			if (event === 'deleted') { send(false); return; }
 			try {
-				const ctx = { user, ws, platform, publish: helpers.publish, cursor: null, tenantId: _resolveTenant(user), _publishWire: helpers.publish };
+				const publish = (topic, event, data, options) => helpers.publish(topic, event, data, options, ws);
+				const ctx = { user, ws, platform, publish, cursor: null, tenantId: _resolveTenant(user), _publishWire: publish };
 				const result = _check(predicate, ctx, room, copy.bytes, topic, channel.controller.signal, until, valid, () => _requestSnapshot(platform, topic, ws));
 				if (typeof result === 'boolean') send(result);
 				else waits.push(result.then(send));
