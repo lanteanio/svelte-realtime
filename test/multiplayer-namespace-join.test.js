@@ -88,13 +88,13 @@ export function lockEffect(board, first) {
 }
 `;
 
-async function setup() {
+async function setup(docConfig = CONFIG) {
 	vi.resetModules();
 	vi.useFakeTimers();
 	vi.spyOn(console, 'warn').mockImplementation(() => {});
 	cleanups = [];
 	env = createTestEnv();
-	const source = `const board = live.multiplayer(${CONFIG});\nconst doc = live.multiplayer(${CONFIG.replace("'ns:'", "'doc:'")});`;
+	const source = `const board = live.multiplayer(${CONFIG});\nconst doc = live.multiplayer(${docConfig.replace("'ns:'", "'doc:'")});`;
 	env.register('collab', new Function('live', source + '\nreturn { board, doc };')(live));
 	const listeners = new Map(), frames = [];
 	const emit = (topic, event, data) => {
@@ -173,6 +173,40 @@ async function setup() {
 	const sent = path => frames.flatMap(frame => frame.batch || [frame]).filter(frame => frame.rpc === 'collab/board/' + path);
 	return { board, doc, probe, frames, sent, watch, reload };
 }
+
+it('keeps disabled cursor RPC helpers inert even while the room is joining', async () => {
+	const { doc, frames } = await setup(CONFIG.replace('cursors: true', '...(() => ({ cursors: true }))(), cursors: (false)'));
+	expect(doc.cursors).toBeUndefined();
+	const room = doc.room('r');
+	cleanups.push(() => room.destroy());
+	const store = doc.data('r');
+	const mutate = vi.spyOn(store, 'mutate');
+	const args = ['r', { x: 1, y: 2 }];
+	for (const rpc of [doc.move, doc.reportViewport]) {
+		await expect(rpc(...args)).resolves.toBeUndefined();
+		await expect(rpc.fresh(...args)).resolves.toBeUndefined();
+		await expect(rpc.with({ timeout: 100 })(...args)).resolves.toBeUndefined();
+		await expect(rpc.createOptimistic(store, args, () => [])).resolves.toBeUndefined();
+		await expect(rpc.createOptimistic(store, () => [])(...args)).resolves.toBeUndefined();
+		expect(rpc.fireAndForget(...args)).toBeUndefined();
+		expect(rpc.send(...args)).toBeUndefined();
+	}
+	await vi.advanceTimersByTimeAsync(0);
+	expect(mutate).not.toHaveBeenCalled();
+	expect(frames.flatMap(frame => frame.batch || [frame]).some(frame => frame.rpc?.includes('/__cursor/'))).toBe(false);
+});
+
+it('preserves cursor sends when server defaults can enable cursors', async () => {
+	const { doc, frames } = await setup(CONFIG.replace('cursors: true', '...(() => ({ cursors: true }))()'));
+	const room = doc.room('r');
+	cleanups.push(() => room.destroy());
+	room.move({ x: 1 });
+	doc.reportViewport('r', { w: 2 });
+	await vi.advanceTimersByTimeAsync(0);
+	const sent = frames.flatMap(frame => frame.batch || [frame]).map(frame => frame.rpc);
+	expect(sent).toContain('collab/doc/__cursor/move');
+	expect(sent).toContain('collab/doc/__cursor/reportViewport');
+});
 
 it('preserves the reactive identity across client module replacements', async () => {
 	const { board, doc, reload, probe } = await setup();

@@ -5,6 +5,17 @@ import { _liveSource, _extractFunctionTimeout, _extractStreamOptions, _extractCh
 import { _warnUnsafeExports } from './scanner.js';
 import { RPC_EXPORT_PATTERNS, STREAM_EXPORT_RE, GUARD_EXPORT_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, PUBLIC_COMMENT_RE } from './patterns.js';
 
+// Cursor methods stay callable without a cursor stream. Keep the RPC helpers
+// and their return shapes without sending or applying optimistic changes.
+export const _NOOP_RPC = `function $noopRpc() {
+  const call = async () => {};
+  call.fresh = call;
+  call.with = () => call;
+  call.send = call.fireAndForget = () => {};
+  call.createOptimistic = (...args) => args.length === 2 ? call : call();
+  return call;
+}`;
+
 /**
  * Generate client stubs for a live module.
  * @param {string} filePath
@@ -250,6 +261,7 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 	// declares several multiplayer exports, so the generated module never has a
 	// duplicate import declaration.
 	let mpRuntimeImported = false;
+	let needsNoopRpc = false;
 	MULTIPLAYER_EXPORT_RE.lastIndex = 0;
 	while ((match = MULTIPLAYER_EXPORT_RE.exec(scan)) !== null) {
 		const name = match[1];
@@ -311,8 +323,13 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				mpLines.push(`  _emitReaction: __rpc(${JSON.stringify(modulePath + '/' + name + '/__reaction/emit')}),`);
 			}
 			mpLines.push(`  status: status,`);
-			mpLines.push(`  move: __rpc(${JSON.stringify(modulePath + '/' + name + '/__cursor/move')}),`);
-			mpLines.push(`  reportViewport: __rpc(${JSON.stringify(modulePath + '/' + name + '/__cursor/reportViewport')}),`);
+			if (mpInfo.canSendCursors) {
+				mpLines.push(`  move: __rpc(${JSON.stringify(modulePath + '/' + name + '/__cursor/move')}),`);
+				mpLines.push(`  reportViewport: __rpc(${JSON.stringify(modulePath + '/' + name + '/__cursor/reportViewport')}),`);
+			} else {
+				needsNoopRpc = true;
+				mpLines.push(`  move: $noopRpc(),`, `  reportViewport: $noopRpc(),`);
+			}
 			for (const action of mpInfo.actions) {
 				mpLines.push(`  ${action}: __rpc(${JSON.stringify(modulePath + '/' + name + '/__action/' + action)}),`);
 			}
@@ -354,10 +371,10 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				// sends for the join, and the namespace members below are wrapped to
 				// wait for the same join.
 				const sends = mpInfo.joins ? `_${name}_sends` : name;
-				const sendDeps = [
+				const sendDeps = mpInfo.canSendCursors ? [
 					`move: (...a) => ${sends}.move(...args, ...a)`,
 					`reportViewport: (...a) => ${sends}.reportViewport(...args, ...a)`
-				];
+				] : [];
 				if (mpInfo.typing || mpInfo.selections || mpInfo.hasLocks) {
 					sendDeps.push(`restorePresence: (...a) => ${sends}._setField(...args, ...a)`);
 				}
@@ -404,10 +421,10 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 				// while a view holds the same room (a mount effect beside
 				// board.room(() => id)), wait for that view's join like its own
 				// sends do; with no view holding the room they send as before.
-				const held = [['move', 'move'], ['reportViewport', 'reportViewport']];
+				const held = mpInfo.canSendCursors ? [['move', 'move'], ['reportViewport', 'reportViewport']] : [];
 				if (hasPresenceField) held.push(['_setField', 'field']);
 				if (mpInfo.reactions) held.push(['_emitReaction', 'react']);
-				mpLines.push(`const _${name}_sends = { ${held.map(([member]) => `${member}: ${name}.${member}`).join(', ')} };`);
+				if (held.length) mpLines.push(`const _${name}_sends = { ${held.map(([member]) => `${member}: ${name}.${member}`).join(', ')} };`);
 				for (const [member, kind] of held) {
 					mpLines.push(`${name}.${member} = MultiplayerRoom.bindRpc(_${name}_sends.${member}, ${JSON.stringify(kind)}, ${name}.data);`);
 				}
@@ -415,6 +432,8 @@ export function _generateClientStubs(filePath, modulePath, dir, reconcileInterva
 			lines.push(mpLines.join('\n'));
 		}
 	}
+
+	if (needsNoopRpc) lines.push(_NOOP_RPC);
 
 	// Detect live.room() exports - generates data stream + presence stream + cursor stream + actions
 	// (and the lobby-browser `rooms()` view when the room opts into enumeration).

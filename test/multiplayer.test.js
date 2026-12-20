@@ -3,10 +3,12 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { flushSync } from 'svelte';
+import { readable } from 'svelte/store';
 import { compileModule } from 'svelte/compiler';
 import svelteRealtime from '../src/vite.js';
 import { _generateTypeDeclarations } from '../src/vite/codegen-types.js';
 import { live } from '../src/server.js';
+import { createTestEnv } from '../src/testing.js';
 import {
 	_clusterPresenceAcquire,
 	_clusterPresenceList,
@@ -4643,6 +4645,41 @@ describe('MultiplayerRoom roster aggregation', () => {
 			['react', 'wave']
 		]);
 		r.destroy();
+	});
+
+	it('checks reactions before sending and delivers the full byte allowance regardless of identity', async () => {
+		await loadShippedRuneModule();
+		const env = createTestEnv();
+		env.register('collab', { game: live.multiplayer({
+			topic: (_ctx, id) => 'game:' + id, topicArgs: 1, reactions: true
+		}) });
+		const sender = env.connect({ id: 'alice' });
+		const peer = env.connect({ id: 'bob' }).subscribe('collab/game/__reactions', 'g1');
+		const calls = [];
+		const room = new MultiplayerRoom({
+			me: 'alice', presence: readable([]), cursors: readable([]), status: readable('open'),
+			react: (...args) => calls.push(sender.call('collab/game/__reaction/emit', 'g1', ...args))
+		});
+		try {
+			await vi.waitFor(() => expect(peer.value).toEqual([]));
+			const token = 'wave';
+			const prefix = '\u20ac\u0000"';
+			const used = Buffer.byteLength(JSON.stringify({ token, label: prefix }));
+			const label = prefix + 'a'.repeat(2048 - used);
+			room.react(token, { label: label + 'a' });
+			room.here().react(token, { x: Infinity });
+			room.react('\u20ac'.repeat(86));
+			expect(calls).toHaveLength(0);
+
+			await sender.call('collab/game/__reaction/emit', 'g1', token, { label: label + 'a' });
+			room.react(token, { label });
+			expect(calls).toHaveLength(1);
+			await Promise.all(calls);
+			await vi.waitFor(() => expect(peer.value).toEqual([{ key: 'alice', token, label }]));
+		} finally {
+			room.destroy();
+			env.cleanup();
+		}
 	});
 
 	it('reflects the reactions ring from the injected reactions store', async () => {

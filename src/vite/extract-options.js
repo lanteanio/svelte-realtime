@@ -1434,7 +1434,7 @@ export function _extractRoomInfo(source, name) {
  * a config the build cannot fully see may declare either.
  * @param {string} source
  * @param {string} name
- * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, actions: string[], typing: boolean, hasLocks: boolean, reactions: boolean, selections: string | null, hasOwner: boolean, joins: boolean, hasGuard: boolean, isEnumerable: boolean }}
+ * @returns {{ dataOpts: any, hasPresence: boolean, hasCursors: boolean, canSendCursors: boolean, actions: string[], typing: boolean, hasLocks: boolean, reactions: boolean, selections: string | null, hasOwner: boolean, joins: boolean, hasGuard: boolean, isEnumerable: boolean }}
  */
 export function _extractMultiplayerInfo(source, name) {
 	const startPattern = new RegExp(
@@ -1446,6 +1446,7 @@ export function _extractMultiplayerInfo(source, name) {
 		dataOpts: { merge: 'crud', key: 'id' },
 		hasPresence: false,
 		hasCursors: false,
+		canSendCursors: true,
 		actions: /** @type {string[]} */ ([]),
 		typing: false,
 		hasLocks: false,
@@ -1460,7 +1461,18 @@ export function _extractMultiplayerInfo(source, name) {
 
 	const view = _configArgument(source, source.slice(startMatch.index + startMatch[0].length));
 	info.hasPresence = _flagOn(view, 'presence');
+	// A parenthesized flag can itself name another module-local constant.
+	let cursors = view.values.get('cursors');
+	for (let depth = 0; cursors && depth < _MAX_RESOLVE_DEPTH; depth++) {
+		const inner = _unwrap(cursors);
+		if (inner === cursors) break;
+		cursors = _resolveValue(source, inner, depth);
+		view.values.set('cursors', cursors);
+	}
 	info.hasCursors = _flagOn(view, 'cursors');
+	// An opaque spread can supply cursor handlers even when the build sees
+	// no stream. Keep sends unless a later explicit flag rules them out.
+	info.canSendCursors = info.hasCursors || (view.open && !view.stable.has('cursors'));
 	info.typing = _flagOn(view, 'typing');
 	info.hasLocks = _flagOn(view, 'locks');
 	info.reactions = _flagOn(view, 'reactions');

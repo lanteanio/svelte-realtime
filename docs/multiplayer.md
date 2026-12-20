@@ -120,6 +120,8 @@ Taken outside an effect - an event handler, `onMount`, `untrack` - `here()` is b
 
 Rooms with presence or an owner accept cursor samples, field changes and reactions only from members on the same server instance. A watch-only view, an unheld namespace send or a former member past the grace window cannot send. Development builds warn once about dropped sends.
 
+When Vite can see that `cursors` is missing or `false`, the generated `move` and `reportViewport` methods send nothing. If an imported configuration could enable cursors, Vite keeps the send methods active. Put `cursors: false` after the spread to disable them explicitly.
+
 While a view holds the room, both view and namespace sends such as `board.move(id, ...)` wait for the join to complete with the room data. This includes locks on mount or after a switch and keystrokes while loading. The client keeps the latest value per field, the newest cursor position and the latest 64 reactions in order.
 
 Rooms without presence or ownership accept every send. Cursor-only publishers join neither the roster nor the owner rotation.
@@ -210,7 +212,9 @@ export const board = live.multiplayer({
 - **Locks** - `room.locks` is a `{ lockKey: holderUserKey }` map. `room.acquireLock('title')` announces an advisory claim on a key and `room.releaseLock('title')` clears it; an effect that releases in its cleanup takes the lock through `room.here()` (see [The roster view](#the-roster-view)).
 
   A holder disconnecting drops its claims on the next roster push. These are soft, collaborative-awareness locks (they tell collaborators who is editing what), not distributed mutual exclusion - a second caller is not blocked. A held lock is stamped on the caller's roster entry, so a late joiner sees who holds what from the roster snapshot.
-- **Reactions** - `room.reactions` is a bounded ring of recent ephemeral emotes; `room.react('heart', { x, y })` emits one with a non-empty string token (up to 256 UTF-8 bytes) and an optional JSON-safe metadata object (such as `{ x, y, color }`, up to 2 KB serialized). Reactions are never coalesced, so a burst of taps all arrive (a view whose join is still in flight keeps the latest 64 until it lands), and old entries fall off the ring.
+- **Reactions.** Send an emote with `room.react('heart', { x, y })`. Each tap sends a separate reaction. While a join is pending, the view keeps the latest 64 taps in order. `room.reactions` holds a bounded list of recent emotes and drops older ones as new ones arrive.
+
+Use a non-empty token of at most 256 UTF-8 bytes. Optional metadata such as `{ x, y, color }` must be a plain JSON object. The client and server limit the serialized `{ token, ...metadata }` to 2,048 UTF-8 bytes after removing reserved fields and before adding the sender's key.
 
 ## Field lifetime
 
@@ -226,10 +230,12 @@ The Vite plugin and `live.multiplayer()` require a `presence` function for typin
 
 | Input | Rule |
 | --- | --- |
-| Field delta | Only updates the caller's entry. `key` and `data` are ignored. The presence function supplies `data`. |
-| Cursor or reaction | `key` is ignored. Reactions also ignore reserved `token`, `_p`, `_n` in metadata; tokens are non-empty strings up to 256 UTF-8 bytes and metadata is a JSON-safe plain object up to 2,048 UTF-8 bytes (max 32 entries/elements, depth 4, 64-byte keys). Invalid or oversized reactions are dropped whole with a one-shot dev warning. |
+| Field delta | Only enabled typing, selection and lock fields update the caller's entry. The server ignores `key` and `data`. The presence function supplies `data`. |
+| Cursor or reaction | Ignores `key`. Reaction metadata also ignores `token`, `_p` and `_n`. |
+| Reaction metadata | At most 32 entries or elements in total, depth 4 and 64 UTF-8 bytes per key. Invalid or oversized reactions are dropped in full. The browser warns once per reason, including in production. The server warns in development. |
 | New sticky values | Up to 64 per delta. Declare the feature and respect the locks allowlist, value size bound and serialized roster entry limit of 16 KB. |
-| Releases (`null`) | Can clear an undeclared field. Up to 2,048 releases per delta. Send any remainder separately. |
+| Releases (`null`) | Up to 2,048 releases per delta for enabled features. Send any remainder separately. |
+| Lock releases outside the allowlist | Share a limit of 16 fields and a 2,048-byte budget with typing. The server silently skips any that exceed either limit. |
 | Lock names, including releases | Up to 128 UTF-8 bytes excluding `lock:`. |
 
 Undeclared values and updates over the applicable bound are neither stored nor broadcast.

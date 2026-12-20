@@ -1,6 +1,7 @@
 // @ts-check
 import { sep, posix } from 'node:path';
 import { _readCached } from './source-cache.js';
+import { _NOOP_RPC } from './codegen-client.js';
 import { _isDynamicExport } from './extract-types.js';
 import { _extractAggregateWindows, _extractRoomInfo, _extractMultiplayerInfo, _liveSource } from './extract-options.js';
 import { LIVE_EXPORT_RE, VALIDATED_EXPORT_RE, STREAM_EXPORT_RE, GUARD_EXPORT_RE, DYNAMIC_STREAM_RE, CRON_EXPORT_RE, BINARY_EXPORT_RE, UPLOAD_EXPORT_RE, DERIVED_EXPORT_RE, DYNAMIC_DERIVED_RE, ROOM_EXPORT_RE, MULTIPLAYER_EXPORT_RE, SMOOTH_EXPORT_RE, DOC_EXPORT_RE, WEBHOOK_EXPORT_RE, WEBHOOK_INBOUND_EXPORT_RE, WEBHOOK_OUTBOUND_EXPORT_RE, CHANNEL_EXPORT_RE, DYNAMIC_CHANNEL_RE, RATE_LIMIT_EXPORT_RE, EFFECT_EXPORT_RE, AGGREGATE_EXPORT_RE, FLAG_EXPORT_RE, LOCK_EXPORT_RE, PUBLIC_EXPORT_RE, PUBLIC_COMMENT_RE, IDEMPOTENT_EXPORT_RE, VOLATILE_EXPORT_RE } from './patterns.js';
@@ -208,6 +209,7 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 		lines.push(`export { _${name} as ${name} };`);
 	}
 
+	if (multiplayers.some(({ info }) => !info.canSendCursors)) lines.push(_NOOP_RPC);
 	for (const { name, info } of multiplayers) {
 		// Multiplayer namespace: the same factory-shaped sub-streams a room
 		// uses, plus an empty connection-status readable and no-op cursor
@@ -228,8 +230,8 @@ export function _generateSsrStubs(filePath, modulePath, dir = 'src/live') {
 			mpFactories.push(`owner: _${name}_owner`);
 		}
 		mpFactories.push(`status: readable('connecting')`);
-		mpFactories.push(`move: () => {}`);
-		mpFactories.push(`reportViewport: () => {}`);
+		const cursor = info.canSendCursors ? '() => {}' : '$noopRpc()';
+		mpFactories.push(`move: ${cursor}`, `reportViewport: ${cursor}`);
 		// Field-surface members rendered as their empty server-side state before
 		// hydration (live values arrive on the client once the room subscribes).
 		mpFactories.push(`typing: []`);

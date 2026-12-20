@@ -40,7 +40,8 @@ function roomDeclaration(name, module, info, isMultiplayer) {
 	if (isMultiplayer) {
 		const mp = /** @type {ReturnType<typeof _extractMultiplayerInfo>} */ (info);
 		const fields = mp.typing || mp.hasLocks || mp.selections;
-		members.push("status: import('svelte-realtime/client').CurrentReadable<string>", `move: ${rpc}`, `reportViewport: ${rpc}`);
+		const cursor = mp.canSendCursors ? rpc : '$Client.RpcClientHandle<any[], void>';
+		members.push("status: import('svelte-realtime/client').CurrentReadable<string>", `move: ${cursor}`, `reportViewport: ${cursor}`);
 		if (fields) members.push(`_setField: ${rpc}`);
 		if (mp.reactions) members.push(`reactions: ${stream}`, `_emitReaction: ${rpc}`);
 		else members.push('reactions: any[]');

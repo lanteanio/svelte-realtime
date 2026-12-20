@@ -199,11 +199,13 @@ export class MultiplayerRoom {
 	/** Forward a viewport report to the injected send callback. */
 	reportViewport(...args: any[]): any;
 	/**
-	 * Emit an ephemeral reaction (a non-empty token up to 256 UTF-8 bytes and an
-	 * optional JSON-safe plain metadata object up to 2,048 UTF-8 bytes, 32 entries,
-	 * and depth 4). Invalid or oversized payloads are dropped with a one-shot dev warning.
+	 * Emit a reaction with a non-empty token (up to 256 UTF-8 bytes) and optional
+	 * plain JSON metadata (32 entries, depth 4, 64 UTF-8 bytes per key).
+	 * The serialized { token, ...metadata } must fit in 2,048 UTF-8 bytes before
+	 * the server adds the sender key. The browser drops invalid payloads and
+	 * warns once per reason.
 	 */
-	react(token: string, at?: Record<string, unknown>): any;
+	react<T extends object>(token: string, at?: Record<string, unknown> | (T extends readonly unknown[] | Function ? never : T) | null): any;
 	/** Toggle the local typing flag, published onto the presence roster. */
 	setTyping(on: boolean): any;
 	/** Claim an advisory lock on a key (collaborative awareness, not exclusion). */

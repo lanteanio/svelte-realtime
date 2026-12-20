@@ -1240,6 +1240,20 @@ uploadFile.fresh;
 // live.multiplayer emits all multiplayer members and typed RPC action helpers; non-enumerable omits rooms().
 const room = collab.room('r1');
 const view = collab.watch('r1');
+interface ReactionPoint { x: number; y: number }
+const point: ReactionPoint = { x: 1, y: 2 };
+room.react('wave', point);
+room.here().react('heart', point);
+function sendReaction<T extends Record<string, unknown>>(metadata: T) {
+	room.react('wave', metadata);
+}
+sendReaction({ color: 'blue' });
+// @ts-expect-error metadata must be an object
+room.react('wave', 'red');
+// @ts-expect-error arrays are not metadata objects
+room.react('wave', [1, 2]);
+// @ts-expect-error callbacks are not metadata objects
+room.react('wave', () => 1);
 collab.identify('me');
 const saveRes: { saved: number } = await collab.save.with({ idempotencyKey: 's1' })('r1', 'hello');
 void [room, view, saveRes, collab.status, collab.typing, collab.locks, collab.selections, collab.reactions];

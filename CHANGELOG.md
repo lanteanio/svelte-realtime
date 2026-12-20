@@ -97,6 +97,9 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 ### Security
 
+- Multiplayer presence updates carry only enabled fields. Lock names cannot shadow object methods, and selections and locks use dictionaries without inherited keys. Cursor methods on rooms without cursors send nothing.
+- Reactions preserve the sender and token. Both ends enforce the same 2,048-byte limit on the serialized token and metadata before adding the sender key. The client accepts interface-typed metadata again. See [multiplayer limits](docs/multiplayer.md#which-fields-persist).
+
 - Lobby updates received together from another instance now respect each viewer's `enumerable` predicate. Effects, derived streams and aggregates on the receiving instance also observe these updates.
 
 - The documented login check `if (!ctx.user)` never refused anyone, because the adapter supplies a user object for every visitor. If you copied it and also serve anonymous visitors, use `guard({ authenticated: true })` or `if (!ctx.user?.id)`. See [requiring a signed-in user](docs/access-control.md#require-a-signed-in-user).

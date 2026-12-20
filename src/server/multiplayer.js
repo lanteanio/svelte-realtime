@@ -105,7 +105,7 @@ function _warnReactionDrop(reason) {
 	_stickyDropWarned.add(key);
 	console.warn(
 		'[svelte-realtime] live.multiplayer(): dropping a reaction - ' + reason + '.\n' +
-		'  Tokens must be non-empty strings up to ' + REACTION_TOKEN_MAX_BYTES + ' UTF-8 bytes and metadata must be a JSON-safe plain object up to ' + REACTION_MAX_BYTES + ' UTF-8 bytes (max ' + REACTION_MAX_NODES + ' entries/elements, depth ' + REACTION_MAX_DEPTH + '). This warning fires once per reason per process.\n' +
+		'  Use a non-empty token up to ' + REACTION_TOKEN_MAX_BYTES + ' UTF-8 bytes and plain JSON metadata (max ' + REACTION_MAX_NODES + ' entries/elements, depth ' + REACTION_MAX_DEPTH + '). The serialized { token, ...metadata } must fit in ' + REACTION_MAX_BYTES + ' UTF-8 bytes before the server adds the sender key. This warning fires once per reason per process.\n' +
 		'  See: https://svti.me/multiplayer'
 	);
 }
