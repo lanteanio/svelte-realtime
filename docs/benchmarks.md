@@ -24,6 +24,18 @@ The merge examples use `Map<key, index>` lookups and array copies. CRUD and pres
 
 Before timing starts, the benchmark checks each rejection fixture against the real dispatcher. An invalid RPC outcome fails the run and never counts toward successful throughput.
 
+## Updates to a 1,000-row list
+
+Run the production client against a local WebSocket server. For an A/B comparison, put the other checkout's `src/` under a directory that resolves the same installed adapter and pass that directory to `--baseline`.
+
+```bash
+node bench/client-frames.mjs --scenarios crudSingle,crudBurst --rounds 7
+```
+
+Both scenarios start with 1,000 rows. The server sends one or ten updates every 16 ms for 400 ticks. Each run checks the event count, final row order and values, including untouched rows.
+
+The Node client uses a 16 ms timer to simulate animation frames. `pathUsPerEvent` measures topic callbacks, queued work and subscriber publication in microseconds per event. It excludes network latency and WebSocket decoding. Timer scheduling can combine bursts, so check `eventsPerFrame` too. Compare the individual runs as well as the medians, since garbage collection and code warmup can affect short runs.
+
 ## Event batching (browser)
 
 In the browser, a stream folds incoming pub/sub events into its next display value in arrival order. Cursor streams group short bursts of samples. The stream publishes the resulting value to Svelte subscribers on the next `requestAnimationFrame`. This batching is automatic.

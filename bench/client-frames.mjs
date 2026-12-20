@@ -50,6 +50,9 @@ const SCENARIOS = {
 	cursor: { path: 'bench/cursor', topic: 'bench-cursor', options: { merge: 'cursor' }, total: 100000, burst: 200, hidden: false },
 	// Row updates of about 600 bytes each over 100 rows.
 	crud: { path: 'bench/crud', topic: 'bench-crud', options: { merge: 'crud', key: 'id' }, total: 50000, burst: 100, hidden: false },
+	// Smaller updates, with the same number of server ticks in both runs.
+	crudSingle: { path: 'bench/rows', topic: 'bench-rows', options: { merge: 'crud', key: 'id' }, total: 400, burst: 1, hidden: false },
+	crudBurst: { path: 'bench/rows', topic: 'bench-rows', options: { merge: 'crud', key: 'id' }, total: 4000, burst: 10, hidden: false },
 	// Keep an unrelated optimistic handle live. Confirm a local write on
 	// every row update in the second run, including the cost of the edit.
 	pending: { path: 'bench/held', topic: 'bench-held', options: { merge: 'crud', key: 'id', max: 102 }, total: 5000, burst: 25, hidden: false },
@@ -73,7 +76,7 @@ const SCENARIOS = {
 	hiddenLarge: { path: 'bench/large', topic: 'bench-large', options: { merge: 'crud', key: 'id' }, total: 3000, burst: 16, hidden: true }
 };
 /** @type {Record<string, string>} */
-const kinds = { pending: 'crud', confirmed: 'crud', hidden: 'crud', hiddenLarge: 'large', hiddenCursor: 'cursor', presenceHeld: 'presence', cursorHeld: 'cursor' };
+const kinds = { crudSingle: 'rows', crudBurst: 'rows', pending: 'crud', confirmed: 'crud', hidden: 'crud', hiddenLarge: 'large', hiddenCursor: 'cursor', presenceHeld: 'presence', cursorHeld: 'cursor' };
 const kindOf = (/** @type {string} */ name) => kinds[name] ?? name;
 // Scenarios whose stream appends messages: `latest`, and `deep` with its nested field.
 const appends = (/** @type {string} */ kind) => kind === 'latest' || kind === 'deep';
@@ -87,6 +90,7 @@ function nest(depth) {
 }
 
 function eventFor(kind, i) {
+	if (kind === 'rows') return { event: 'updated', data: { id: i % 1000, n: i } };
 	if (kind === 'deep') return { event: 'msg', data: { i, text: 'message ' + i, meta: nest(40) } };
 	if (kind === 'cursor') {
 		const key = 'u' + (i % 50);
@@ -108,13 +112,21 @@ function eventFor(kind, i) {
 function endEvent(kind) {
 	if (kind === 'cursor') return { event: 'update', data: { key: 'end', x: 0, y: 0 } };
 	if (kind === 'presence') return { event: 'join', data: { key: 'end' } };
-	if (kind === 'crud' || kind === 'large') return { event: 'created', data: { id: 'end' } };
+	if (kind === 'crud' || kind === 'large' || kind === 'rows') return { event: 'created', data: { id: 'end' } };
 	return { event: 'msg', data: { end: true } };
 }
 
 /** Why the final value is not the one the published events lead to, or null. */
 function wrongFinal(kind, value, total) {
 	if (!Array.isArray(value)) return 'not an array';
+	if (kind === 'rows') {
+		if (value.length !== 1001 || value[1000]?.id !== 'end') return 'missing rows or end marker';
+		for (let id = 0; id < 1000; id++) {
+			const expected = id >= total ? -1 : id + 1000 * Math.floor((total - 1 - id) / 1000);
+			if (value[id]?.id !== id || value[id].n !== expected) return 'wrong row at ' + id;
+		}
+		return null;
+	}
 	if (appends(kind)) {
 		const last = value[value.length - 2];
 		return last && last.i === total - 1 ? null : 'latest ends on ' + JSON.stringify(last);
@@ -141,6 +153,9 @@ function wrongFinal(kind, value, total) {
 }
 
 function isEnd(kind, value) {
+	// Only the marker changes the length. Scanning 1,000 rows here would
+	// charge the benchmark's own verification to every animation frame.
+	if (kind === 'rows') return Array.isArray(value) && value.length !== 1000;
 	if (!Array.isArray(value) || value.length === 0) return false;
 	if (appends(kind)) return value[value.length - 1]?.end === true;
 	const field = kind === 'cursor' || kind === 'presence' ? 'key' : 'id';
@@ -162,11 +177,13 @@ async function server() {
 		registered.add(s.path);
 		const kind = kindOf(name);
 		const rows = kind === 'crud' ? Array.from({ length: 100 }, (_, i) => eventFor(kind, i).data)
+			: kind === 'rows' ? Array.from({ length: 1000 }, (_, id) => ({ id, n: -1 }))
 			: kind === 'presence' ? Array.from({ length: 100 }, (_, i) => ({ key: 'm' + i, n: -1, x: 0, name: 'Member ' + i }))
 				: [];
 		__register(s.path, live.public(live.stream(s.topic, async () => rows, s.options)));
 	}
 	const srv = await createTestServer({ handler: realtime() });
+	process.once('disconnect', () => process.exit(1));
 	process.send?.({ ready: srv.wsUrl });
 	process.on('message', (/** @type {any} */ msg) => {
 		if (msg.cmd === 'close') { srv.close().then(() => process.exit(0)); return; }
@@ -207,6 +224,9 @@ async function client() {
 	const scenario = /** @type {keyof typeof SCENARIOS} */ (flag('--scenario', 'cursor'));
 	const kind = kindOf(scenario);
 	const s = SCENARIOS[scenario];
+	if (kind === 'rows') {
+		setTimeout(() => { throw new Error('Timed out waiting for ' + scenario); }, 30000 + jitterMs).unref();
+	}
 	const wsUrl = flag('--url', '');
 	let measuring = false;
 	let frameMs = 0;
