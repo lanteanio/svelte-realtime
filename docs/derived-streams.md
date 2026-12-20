@@ -32,6 +32,15 @@ On the client, derived streams work like regular streams:
 
 ## Recomputing a value
 
+A derived stream can recompute as soon as any source publishes. It can show
+the result of a fast query while a slower query is still running, then update
+again when the slow result arrives. Several synchronous aggregate updates
+from one publish trigger one recomputation after the reducers finish.
+
+Chained publishes can trigger nine rounds of watchers per process. Awaiting
+a result keeps the count. A timer created inside a handler starts a new chain
+if it runs after that handler settles. See [chained publishes](effects.md#chained-publishes).
+
 Each derived instance normally runs one recomputation at a time. Source changes during a
 computation invalidate its result and schedule one fresh computation of the latest
 state. Debounced streams also discard stale results while the next timer is
@@ -120,6 +129,6 @@ Dynamic derived compute functions receive `ctx.user` from the subscribing client
 | Option | Default | Description |
 |---|---|---|
 | `merge` | `'set'` | Merge strategy for the derived topic |
-| `debounce` | `0` | Debounce recomputation by this many milliseconds |
+| `debounce` | `0` | Wait for a quiet period before recomputing. Use a finite number from 0 to 2147483647 ms. |
 | `timeoutMs` | - | Discard a background recomputation that takes longer. `100` to `2147483647`, or `Infinity` to wait without a limit. |
 | `scopeKey` | per user | `(ctx, ...args) => string \| number`. Callers with the same key and arguments share one output. Dynamic streams only. |

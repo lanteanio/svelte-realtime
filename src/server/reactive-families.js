@@ -2,6 +2,7 @@
 import { live, getPlatform, publish } from '../server.js';
 import { _activateDynamicDerived, _deactivateDynamicDerived, _computeAggregateState, _createAggregateState, _computeWindowState, _rollTumblingWindow } from './reactive.js';
 import { wallEpoch } from '../shared/runtime.js';
+import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { _derivedScope, _derivedTopic } from './derived-topic.js';
 import { _aggregateByTopic } from './state.js';
 import { _normalizeAggregatePrivacy } from './differential-privacy.js';
@@ -196,8 +197,6 @@ export const _flagRegister = function flag(topic, initialValue, options) {
 	_installFlagWatcher(wireTopic);
 	return /** @type {any} */ (stream);
 };
-
-const _MAX_TIMER_DELAY_MS = 2147483647;
 
 /**
  * Validate an optional debounce delay against the 32-bit timer cap.

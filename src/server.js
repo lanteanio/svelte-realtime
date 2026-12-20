@@ -116,7 +116,7 @@ export function _beginHmrReload(timeoutMs) {
 		if (!_isHmrReloading()) _holdTransforms(null);
 	};
 }
-import { validateFunctionTimeout } from './shared/function-timeout.js';
+import { _MAX_TIMER_DELAY_MS, validateFunctionTimeout } from './shared/function-timeout.js';
 import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry, _removeCronRegistration } from './server/cron-engine.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
 export { setOperationalEventSink, emitOperationalEvent } from './shared/diagnostic.js';
@@ -155,8 +155,6 @@ import { createDeadLetterStore } from './server/dead-letter.js';
 export { configureWebhooks, getDeadLetter, replayDeadLetter, createDeadLetterStore };
 import { _multiplayerRegister, installMultiplayer } from './server/multiplayer.js';
 import { _roomRegister, installRoom } from './server/room.js';
-const _MAX_TIMER_DELAY_MS = 2147483647;
-
 import { _flagRegister, _derivedRegister, _configureDynamicDerived, _effectRegister, _aggregateRegister, installReactiveFamilies } from './server/reactive-families.js';
 import { handleRpc, _runGuard, _unknownPathReply, guard, __directCall, message, createMessage, installDispatch, _clearLoadFailureReports, _invalidateRpcLanes, _bindIngressRpcPolicy, _registerFixedMessageAlias } from './server/dispatch.js';
 export { handleRpc, guard, __directCall, message, createMessage };
@@ -3586,7 +3584,7 @@ export function __registerEffect(path, fn) {
 	const debounce = /** @type {any} */ (fn).__effectDebounce || 0;
 	if (!sources) return;
 	_removeEffectRegistration(path);
-	const entry = { id: path, sources, fn, debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__effectLeaderOnly), timer: null, active: true, limits: /** @type {any} */ (fn).__effectLimits, _declaration: fn };
+	const entry = { id: path, sources, fn, debounce, leaderOnly: Boolean(/** @type {any} */ (fn).__effectLeaderOnly), timer: null, limits: /** @type {any} */ (fn).__effectLimits, _declaration: fn };
 	effectRegistry.set(path, entry);
 	for (const src of sources) {
 		let set = _effectBySource.get(src);
@@ -4340,15 +4338,6 @@ function _registerWindowedAggregate(path, fn) {
 		}
 	}
 }
-
-/**
- * `setTimeout` stores its delay in a 32-bit int: anything longer (~24.85 days)
- * is clamped to 1 ms and fires almost at once. A monthly window armed early in
- * a 31-day month waits longer than that, so a long wait is chased in hops.
- */
-// Largest safe 32-bit signed setTimeout delay (2^31 - 1 ms, ~24.85 days);
-// a 31-day month waits longer than that, so a long wait is chased in hops
-// (constant `_MAX_TIMER_DELAY_MS` hoisted at module top).
 
 /**
  * Arm the boundary timer for a tumbling window. It wakes `_TUMBLE_LEAD_MS`
@@ -5886,22 +5875,12 @@ export function _prepareHmr() {
 
 	if (_isHmrReloading()) _holdTransforms(snap);
 
-	// Retire in-flight recomputes and clear debounce timers. Mark every derived
-	// and effect entry inactive BEFORE settling wave blockers so stopping an
-	// upstream derived never wakes a downstream waiter during HMR teardown.
-	for (const e of derivedRegistry.values()) {
-		const entries = e.instances ? e.instances.values() : [e];
-		for (const entry of entries) {
-			entry.active = false;
-			entry._deferredWave = null;
-			entry._waitingOn = null;
-		}
-	}
-	for (const e of effectRegistry.values()) _stopEffectEntry(e);
+	// Retire in-flight recomputes and clear debounce timers.
 	for (const e of derivedRegistry.values()) {
 		const entries = e.instances ? e.instances.values() : [e];
 		for (const entry of entries) _stopDerivedEntry(entry);
 	}
+	for (const e of effectRegistry.values()) _stopEffectEntry(e);
 	for (const e of aggregateRegistry.values()) {
 		_invalidateAggregateGeneration(e);
 		e._aggregateBlocked = true;
@@ -6064,7 +6043,6 @@ export function _restoreHmr(snap) {
 	// Restore effects
 	for (const [k, v] of snap.effects) {
 		v.timer = null;
-		v.active = true;
 		effectRegistry.set(k, v);
 		for (const src of v.sources) {
 			let set = _effectBySource.get(src);

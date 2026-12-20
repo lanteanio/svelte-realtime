@@ -19,6 +19,7 @@
 export const ALARM_STORE_MIN_EXTENSIONS_VERSION = '0.6.0-next.65';
 
 export const REALTIME_ERROR_IDS = Object.freeze({
+	REACTIVE_CHAIN_STOPPED: 'REALTIME-ERR-REACTIVE-CHAIN-STOPPED',
 	AGGREGATE_GENERATION_STORE: 'REALTIME-ERR-AGGREGATE-GENERATION-STORE',
 	ALARM_STORE_CONTRACT: 'REALTIME-ERR-ALARM-STORE-CONTRACT',
 	BREAKER_AROUND_SCOPED: 'REALTIME-ERR-BREAKER-AROUND-SCOPED',
@@ -44,6 +45,19 @@ export const REALTIME_ERROR_IDS = Object.freeze({
 
 /** @type {ReadonlyArray<Readonly<RealtimeErrorDefinition>>} */
 export const REALTIME_ERROR_REGISTRY = Object.freeze([
+	Object.freeze({
+		id: REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED,
+		code: null,
+		event: 'reactive.chain.stopped',
+		messagePrefix: '[svelte-realtime] A chain of reactive handlers exceeded nine hops.',
+		cause: 'An effect, derived stream or aggregate triggered a tenth round of handlers in one process. A cycle or a long pipeline can reach this limit.',
+		consequence: 'The publish went through. Its watchers did not run.',
+		automaticRecovery: 'An independent publish starts a new chain.',
+		nextAction: 'Check the source topics for a cycle. Shorten long chains or use a separate job to continue work after the handler has settled. See [effects](effects.md#chained-publishes).',
+		sources: Object.freeze(['src/server/reactive.js']),
+		anchor: 'realtime-err-reactive-chain-stopped',
+		help: 'docs/errors.md#realtime-err-reactive-chain-stopped'
+	}),
 	Object.freeze({
 		id: REALTIME_ERROR_IDS.DEPLOYMENT_CAPABILITY,
 		code: null,

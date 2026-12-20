@@ -15,6 +15,27 @@ export const orderNotifications = live.effect(['orders'], async (event, data, pl
 });
 ```
 
+When an effect watches both `orders` and an aggregate of `orders`, it receives
+the order event and the aggregate update in publish order. Synchronous reducers
+finish before the effect starts. Set `debounce` to keep only the latest event
+after a quiet period. Use a finite delay from 0 to 2147483647 ms. The default
+is 0, which disables debouncing.
+
+## Chained publishes
+
+One publish can trigger up to nine rounds of effects, derived streams and
+aggregates in a process. A publish from the ninth round still reaches
+subscribers, but its watchers stop. The server reports
+[`reactive.chain.stopped`](errors.md#realtime-err-reactive-chain-stopped)
+once per affected topic for up to 1000 distinct topics.
+
+An `await` inside a handler and a configured debounce carry the count forward.
+A timer you create in the handler starts a new chain if it fires after the
+handler settles. This also applies to work you start without awaiting it or
+returning its promise. Each process counts separately. Avoid cycles that cross
+workers or start fresh timers. For a long queue, use a worker that drains the
+queue directly.
+
 ## Multi-node deployments
 
 By default, every worker on the cluster bus runs the effect once per

@@ -5,15 +5,18 @@ import {
 	combineMin,
 	combineSum,
 	configureAlarm,
-	realtime,
+	setOperationalEventSink,
 	__registerDerived,
 	__registerEffect,
 	__registerAggregate,
 	_activateDerived,
 	_prepareHmr,
+	_restoreHmr,
 	_resetStaleWatch
 } from '../src/server.js';
+import { _purgeAggregateCohorts } from '../src/server/reactive.js';
 import { _applyAggregatePrivacy, _resetNoiseBlockCache } from '../src/server/differential-privacy.js';
+import { createTestEnv } from '../src/testing.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 
 function createMockPlatform() {
@@ -21,8 +24,11 @@ function createMockPlatform() {
 	return { platform, published: platform.published };
 }
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const tick = () => new Promise((r) => setImmediate(r));
+// Each async cycle below yields at least once per hop.
+async function advanceTicks(count) {
+	for (let i = 0; i < count; i++) await tick();
+}
 
 beforeEach(() => {
 	_prepareHmr();
@@ -59,24 +65,16 @@ describe('async reactive cycle guards', () => {
 		_activateDerived(platform);
 
 		platform.publish('cyc:a', 'created', { seed: 1 });
-		await wait(60);
-
-		const afterFirstA = countA;
-		const afterFirstB = countB;
-		expect(afterFirstA).toBeGreaterThan(0);
-		expect(afterFirstB).toBeGreaterThan(0);
-		expect(afterFirstA + afterFirstB).toBeLessThanOrEqual(12);
-
-		// Confirm loop truly terminated (no further increments after settling).
-		await wait(40);
-		expect(countA).toBe(afterFirstA);
-		expect(countB).toBe(afterFirstB);
+		await advanceTicks(12);
+		expect([countA, countB]).toEqual([4, 5]);
+		expect(published).toHaveLength(10);
+		expect(published.at(-1)).toMatchObject({ topic: 'cyc:b', data: { b: 5 } });
 
 		// A fresh independent root publish still triggers normally.
 		platform.publish('cyc:a', 'created', { seed: 2 });
-		await wait(60);
-		expect(countB).toBeGreaterThan(afterFirstB);
-		expect(published.length).toBeGreaterThan(0);
+		await advanceTicks(12);
+		expect([countA, countB]).toEqual([8, 10]);
+		expect(published).toHaveLength(20);
 	});
 
 	it('breaks async live.effect cycles instead of looping indefinitely', async () => {
@@ -97,19 +95,33 @@ describe('async reactive cycle guards', () => {
 		_activateDerived(platform);
 
 		platform.publish('fx:a', 'start', { n: 0 });
-		await wait(60);
-
-		const total = hitsA + hitsB;
-		expect(total).toBeGreaterThan(0);
-		expect(total).toBeLessThanOrEqual(12);
-
-		await wait(40);
-		expect(hitsA + hitsB).toBe(total);
+		await advanceTicks(12);
+		expect([hitsA, hitsB]).toEqual([5, 4]);
 
 		// Independent publish still fires afterwards.
 		platform.publish('fx:a', 'fresh', { n: 1 });
-		await wait(60);
-		expect(hitsA + hitsB).toBeGreaterThan(total);
+		await advanceTicks(12);
+		expect([hitsA, hitsB]).toEqual([10, 8]);
+	});
+
+	it('publishes the last synchronous aggregate hop and lets a fresh event continue from there', () => {
+		const { platform, published } = createMockPlatform();
+		const topics = Array.from({ length: 12 }, (_, i) => 'step:' + i);
+		for (let i = 1; i < topics.length; i++) {
+			__registerAggregate('steps/' + i, live.aggregate(topics[i - 1], {
+				n: { init: () => 0, reduce: (_n, _event, data) => data.n + 1 }
+			}, { topic: topics[i] }));
+		}
+		_activateDerived(platform);
+
+		platform.publish(topics[0], 'seed', { n: 0 });
+		expect(published.map(item => item.topic)).toEqual(topics.slice(0, 10));
+		expect(published.at(-1).data).toEqual({ n: 9 });
+
+		platform.reset();
+		platform.publish(topics[9], 'seed', { n: 9 });
+		expect(published.map(item => item.topic)).toEqual(topics.slice(9));
+		expect(published.at(-1).data).toEqual({ n: 11 });
 	});
 
 	it('breaks debounced live.aggregate cycles without poisoning independent root publishes', async () => {
@@ -135,17 +147,12 @@ describe('async reactive cycle guards', () => {
 			platform.publish('dagg:a', 'seed', { x: 1 });
 			await vi.advanceTimersByTimeAsync(300);
 
-			const total = reducesA + reducesB;
-			expect(total).toBeGreaterThan(0);
-			expect(total).toBeLessThanOrEqual(12);
-
-			await vi.advanceTimersByTimeAsync(60);
-			expect(reducesA + reducesB).toBe(total);
+			expect([reducesA, reducesB]).toEqual([4, 5]);
 
 			// Fresh independent publish is not poisoned by the earlier stopped cycle.
 			platform.publish('dagg:a', 'seed', { x: 2 });
 			await vi.advanceTimersByTimeAsync(300);
-			expect(reducesA + reducesB).toBeGreaterThan(total);
+			expect([reducesA, reducesB]).toEqual([8, 10]);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -207,303 +214,298 @@ describe('32-bit timer cap and finite window spec validation', () => {
 	});
 });
 
-describe('reactive diamond glitch elimination', () => {
-	it('fires live.effect once with settled state on a synchronous aggregate diamond A -> B, C -> D', async () => {
-		const { platform } = createMockPlatform();
+describe('reactive delivery across multiple sources', () => {
+	const values = (published, topic) => published.filter(item => item.topic === topic).map(item => item.data);
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('delivers each aggregate event in breadth-first order and recomputes once with settled state', async () => {
+		const { platform, published } = createMockPlatform();
 		const aggB = live.aggregate('dia:a', {
 			x: { init: () => 0, reduce: (_s, _e, d) => d.v * 2 }
 		}, { topic: 'dia:b' });
 		const aggC = live.aggregate('dia:a', {
 			y: { init: () => 0, reduce: (_s, _e, d) => d.v * 3 }
 		}, { topic: 'dia:c' });
+		const aggD = live.aggregate('dia:b', {
+			z: { init: () => 0, reduce: (_s, _e, d) => d.x + 1 }
+		}, { topic: 'dia:d' });
 
+		const sources = ['dia:b', 'dia:c', 'dia:d'];
+		const snapshot = () => Promise.all([aggB({}), aggC({}), aggD({})]);
+		const compute = vi.fn(snapshot);
 		const observed = [];
 		__registerAggregate('dia/b', aggB);
 		__registerAggregate('dia/c', aggC);
-		__registerEffect('dia/d', live.effect(['dia:b', 'dia:c'], async () => {
-			observed.push({ b: (await aggB({})).x, c: (await aggC({})).y });
+		__registerAggregate('dia/d', aggD);
+		__registerDerived('dia:summary', live.derived(sources, compute));
+		__registerEffect('dia/log', live.effect(sources, async (event, data) => {
+			observed.push({ event, data, state: await snapshot() });
 		}));
 		_activateDerived(platform);
 
 		platform.publish('dia:a', 'set', { v: 10 });
-		await wait(20);
+		expect(published.map(item => item.topic)).toEqual(['dia:a', 'dia:b', 'dia:c', 'dia:d']);
+		await tick();
 
-		expect(observed).toEqual([{ b: 20, c: 30 }]);
+		const state = [{ x: 20 }, { y: 30 }, { z: 21 }];
+		expect(observed).toEqual(state.map(data => ({ event: 'set', data, state })));
+		expect(compute).toHaveBeenCalledTimes(1);
+		expect(values(published, 'dia:summary')).toEqual([state]);
 	});
 
-	it('waits for both async derived branches in a diamond before firing downstream derived and aggregate', async () => {
-		const { platform } = createMockPlatform();
-		let valB = 0;
-		let valC = 0;
-		const mRuns = [];
-		const aggSnapshots = [];
-
-		const dB = live.derived(['adia:a'], async () => {
-			await wait(5);
-			valB += 1;
-			return valB;
-		});
-		const dC = live.derived(['adia:a'], async () => {
-			await wait(25);
-			valC += 1;
-			return valC;
-		});
-		const dM = live.derived(['adia:b', 'adia:c'], async () => {
-			const snap = { b: valB, c: valC };
-			mRuns.push(snap);
-			return snap;
-		});
-		const aggE = live.aggregate('adia:m', {
-			last: { init: () => null, reduce: (_s, _e, d) => { aggSnapshots.push(d); return d; } }
-		}, { topic: 'adia:e' });
-
-		__registerDerived('adia:b', dB);
-		__registerDerived('adia:c', dC);
-		__registerDerived('adia:m', dM);
-		__registerAggregate('adia/e', aggE);
+	it('discards an aggregate output queued before another reducer resets it', () => {
+		const { platform, published } = createMockPlatform();
+		__registerAggregate('stats/count', live.aggregate('orders', {
+			n: { init: () => 0, reduce: n => n + 1 }
+		}, { topic: 'count', forget: 'reset' }));
+		__registerAggregate('stats/total', live.aggregate('orders', {
+			total: { init: () => 0, reduce: (n, event) => {
+				// The count has folded this event. Its output is still queued.
+				if (event === 'reset') _purgeAggregateCohorts('person', platform);
+				return n + 1;
+			} }
+		}, { topic: 'total', forget: 'retain' }));
 		_activateDerived(platform);
 
-		platform.publish('adia:a', 'tick', { n: 1 });
-		await wait(80);
-
-		// M must run ONCE with (1, 1), never with torn (1, 0), and E must fold ONCE.
-		expect(mRuns).toEqual([{ b: 1, c: 1 }]);
-		expect(aggSnapshots).toEqual([{ b: 1, c: 1 }]);
+		platform.publish('orders', 'add', {});
+		platform.publish('orders', 'reset', {});
+		platform.publish('orders', 'add', {});
+		expect(values(published, 'count')).toEqual([{ n: 1 }, { n: 0 }, { n: 1 }]);
+		expect(values(published, 'total')).toEqual([{ total: 1 }, { total: 2 }, { total: 3 }]);
 	});
 
-	it('does not hang downstream diamond waiters when one sibling derived throws', async () => {
-		const { platform } = createMockPlatform();
-		let valB = 0;
-		const mRuns = [];
-
-		const dB = live.derived(['edia:a'], async () => {
-			await wait(5);
-			valB += 1;
-			return valB;
-		});
-		const dC = live.derived(['edia:a'], async () => {
-			await wait(20);
-			throw new Error('branch C failed');
-		});
-		const dM = live.derived(['edia:b', 'edia:c'], async () => {
-			mRuns.push(valB);
-			return valB;
-		});
-
-		__registerDerived('edia:b', dB);
-		__registerDerived('edia:c', dC);
-		__registerDerived('edia:m', dM);
+	it.each([false, true])('updates downstream streams before a slow sibling settles (failure: %s)', async fail => {
+		const { platform, published } = createMockPlatform();
+		const slow = Promise.withResolvers();
+		let fastValue = 0;
+		let slowValue = 0;
+		__registerDerived('branch:fast', live.derived(['input'], async () => ++fastValue));
+		__registerDerived('branch:slow', live.derived(['input'], async () => {
+			await slow.promise;
+			if (fail) throw new Error('slow branch failed');
+			return ++slowValue;
+		}));
+		__registerDerived('summary', live.derived(['branch:fast', 'branch:slow'], () => [fastValue, slowValue]));
+		__registerAggregate('stats/history', live.aggregate('summary', {
+			last: { init: () => null, reduce: (_s, _e, data) => data }
+		}, { topic: 'history' }));
 		_activateDerived(platform);
 
-		platform.publish('edia:a', 'tick', {});
-		await wait(70);
+		platform.publish('input', 'go', {});
+		await tick();
+		expect(values(published, 'history')).toEqual([{ last: [1, 0] }]);
 
-		expect(mRuns).toEqual([1]);
+		slow.resolve();
+		await tick();
+		const expected = fail ? [[1, 0]] : [[1, 0], [1, 1]];
+		expect(values(published, 'summary')).toEqual(expected);
+		expect(values(published, 'history')).toEqual(expected.map(last => ({ last })));
 	});
 
-	it('does not release wave 2 diamond waiters prematurely when overlapping wave 1 settles', async () => {
-		const { platform } = createMockPlatform();
-		let valB = 0;
-		let valC = 0;
-		const resolversC = [];
-		const mRuns = [];
-
-		const dB = live.derived(['ov:a'], async () => {
-			await tick();
-			valB += 1;
-			return valB;
-		});
-		const dC = live.derived(['ov:a'], async () => {
-			await new Promise((r) => resolversC.push(r));
-			valC += 1;
-			return valC;
-		});
-		const dM = live.derived(['ov:b', 'ov:c'], async () => {
-			const snap = { b: valB, c: valC };
-			mRuns.push(snap);
-			return snap;
-		});
-		__registerDerived('ov:b', dB);
-		__registerDerived('ov:c', dC);
-		__registerDerived('ov:m', dM);
-		_activateDerived(platform);
-
-		// The first wave starts B (fast) and C (held).
-		platform.publish('ov:a', 'tick', { w: 1 });
-		await wait(20);
-		expect(valB).toBe(1);
-		expect(valC).toBe(0);
-		expect(mRuns).toEqual([]);
-
-		// The second wave arrives while C's wave 1 run is still in flight.
-		platform.publish('ov:a', 'tick', { w: 2 });
-		await wait(20);
-		expect(valB).toBe(2);
-		expect(mRuns).toEqual([]);
-
-		// Completing C's stale wave 1 run must NOT prematurely wake M for wave 2!
-		resolversC.shift()();
-		await wait(20);
-		expect(mRuns).toEqual([]);
-
-		// Completing C's wave 2 run wakes M once with settled (2, 2).
-		resolversC.shift()();
-		await wait(30);
-		expect(mRuns).toEqual([{ b: 2, c: 2 }]);
-	});
-
-	it('does not double-fire a downstream effect or derived for stale wave 1 when wave 2 supersedes blocker C', async () => {
-		const { platform } = createMockPlatform();
-		const fxEvents = [];
-		const mRuns = [];
-		let cVal = 0;
-
-		const dB = live.derived(['sup:a1'], async () => { await tick(); return 'b1'; });
-		const dC = live.derived(['sup:a1', 'sup:a2'], async () => { cVal++; return 'c' + cVal; }, { debounce: 15 });
-		const dM = live.derived(['sup:b', 'sup:c'], async () => { mRuns.push(cVal); return cVal; });
-		__registerDerived('sup:b', dB);
-		__registerDerived('sup:c', dC);
-		__registerDerived('sup:m', dM);
-		__registerEffect('sup/fx', live.effect(['sup:b', 'sup:c'], async (_ev, data) => { fxEvents.push(data); }));
-		_activateDerived(platform);
-
-		// The first wave triggers B (fast) and C (debounced 15ms) -> M and fx defer on C for wave 1.
-		platform.publish('sup:a1', 'go', {});
-		await wait(5);
-		// The second wave resets C's debounce under wave 2 -> when C finishes, M and fx must fire ONCE (not twice!).
-		platform.publish('sup:a2', 'go', {});
-		await wait(60);
-
-		expect(mRuns).toEqual([1]);
-		expect(fxEvents).toEqual(['c1']);
-	});
-
-	// D settles before B arrives at C, or after it when the machine stalls.
-	it.each([0, 20])('does not downgrade wave 2 on blocker C when a slower wave 1 branch arrives (success and error paths, D after %i ms)', async (dDelay) => {
-		const { platform } = createMockPlatform();
-		const mRuns = [];
-		let cCalls = 0;
-		let failC = false;
-
-		const dB = live.derived(['mono:a1'], async () => { await wait(15); return 'b1'; });
-		const dC = live.derived(['mono:b', 'mono:a2'], async () => {
-			cCalls++;
-			if (failC) throw new Error('c failed');
-			return 'c' + cCalls;
-		}, { debounce: 25 });
-		const dD = live.derived(['mono:a2'], async () => { await (dDelay ? wait(dDelay) : tick()); return 'd2'; });
-		const dM = live.derived(['mono:c', 'mono:d'], async () => { mRuns.push(cCalls); return cCalls; });
-
-		__registerDerived('mono:b', dB);
-		__registerDerived('mono:c', dC);
-		__registerDerived('mono:d', dD);
-		__registerDerived('mono:m', dM);
-		_activateDerived(platform);
-
-		// Real timers do not keep this order on a loaded machine.
-		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate'] });
+	it('keeps delivering fast updates while new input repeatedly supersedes a slow computation', async () => {
+		const env = createTestEnv();
+		const releases = [];
+		const seen = [];
+		let revision = 0;
+		const sources = ['stats/fast', 'stats/slow'];
 		try {
-			// Success path: wave 1 starts slow B; wave 2 starts debounced C + fast D (M defers on C for wave 2);
-			// wave 1's B arrives at C mid-debounce -> C must retain wave 2 and fire M once without leaking waiters.
-			platform.publish('mono:a1', 'go', {});
-			await vi.advanceTimersByTimeAsync(5);
-			platform.publish('mono:a2', 'go', {});
-			await vi.advanceTimersByTimeAsync(80);
-			expect(mRuns).toEqual([1]);
+			env.register('stats', {
+				fast: live.derived(['input'], async () => revision),
+				slow: live.derived(['input'], () => {
+					const start = revision;
+					return new Promise(resolve => releases.push(() => resolve('slow-' + start)));
+				}),
+				summary: live.derived(sources, () => revision),
+				log: live.effect(sources, (_event, data) => { seen.push(data); })
+			});
+			const stream = env.connect().subscribe('stats/summary');
+			await stream.waitFor(value => value === 0);
 
-			// Error path: wave 3 starts slow B, wave 4 starts debounced failing C + fast D ->
-			// M must still wake once (not hang!) and must NOT spuriously re-fire wave 2.
-			failC = true;
-			platform.publish('mono:a1', 'go', {});
-			await vi.advanceTimersByTimeAsync(5);
-			platform.publish('mono:a2', 'go', {});
-			await vi.advanceTimersByTimeAsync(80);
-			expect(mRuns).toEqual([1, 2]);
+			const revisions = Array.from({ length: 24 }, (_, i) => i + 1);
+			for (const next of revisions) {
+				revision = next;
+				env.platform.publish('input', 'set', revision);
+				await tick();
+				if (next % 3 === 0) {
+					// The old result is stale. Only the latest input should be retried.
+					expect(releases).toHaveLength(1);
+					releases.shift()();
+					await tick();
+				}
+			}
+			expect(stream.events.map(event => event.data)).toEqual(revisions);
+			expect(seen).toEqual(revisions);
+
+			expect(releases).toHaveLength(1);
+			releases.shift()();
+			await tick();
+			expect(seen).toEqual([...revisions, 'slow-24']);
+			expect(stream.events.map(event => event.data)).toEqual([...revisions, 24]);
+			expect(releases).toHaveLength(0);
 		} finally {
-			vi.useRealTimers();
+			env.cleanup();
 		}
 	});
 
-	it('keeps wave 2 deferred when a debounced blocker is invalidated mid-compute by stale wave 1', async () => {
-		const { platform } = createMockPlatform();
-		const mRuns = [];
-		let releaseB;
-		const releasesC = [];
-		let cFinished = 0;
-
-		const dB = live.derived(['midc:a1'], async () => {
-			await new Promise((r) => { releaseB = r; });
-			return 'b1';
+	it('keeps processing fast results while a sibling is stalled after two timeouts', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		const { platform, published } = createMockPlatform();
+		const pending = [];
+		const timeouts = [];
+		const restore = setOperationalEventSink(event => {
+			if (event.event === 'reactive.derived.timeout') timeouts.push(event.attributes.path);
 		});
-		const dC = live.derived(['midc:b', 'midc:a2'], async () => {
-			if (releasesC.length === 0) {
-				await new Promise((r) => releasesC.push(r));
+		try {
+			let revision = 0;
+			__registerDerived('slow', live.derived(['input'], () => {
+				const run = Promise.withResolvers();
+				pending.push({ revision, resolve: run.resolve });
+				return run.promise;
+			}, { timeoutMs: 100 }));
+			__registerDerived('fast', live.derived(['input'], () => revision));
+			__registerDerived('summary', live.derived(['fast', 'slow'], () => revision));
+			_activateDerived(platform);
+
+			for (const next of [1, 2, 3, 4]) {
+				revision = next;
+				platform.publish('input', 'set', next);
+				await tick();
+				expect(values(published, 'summary').at(-1)).toBe(next);
+				if (next <= 2) await vi.advanceTimersByTimeAsync(100);
 			}
-			cFinished++;
-			return 'c' + cFinished;
-		}, { debounce: 35 });
-		const dD = live.derived(['midc:a2'], async () => { await tick(); return 'd2'; });
-		const dM = live.derived(['midc:c', 'midc:d'], async () => { mRuns.push(cFinished); return cFinished; });
+			expect(timeouts).toEqual(['slow', 'slow']);
+			expect(pending.map(run => run.revision)).toEqual([1, 2]);
 
-		__registerDerived('midc:b', dB);
-		__registerDerived('midc:c', dC);
-		__registerDerived('midc:d', dD);
-		__registerDerived('midc:m', dM);
-		_activateDerived(platform);
-
-		// The first wave starts held B. The second wave starts debounced C (35ms) + fast D (M defers on C for wave 2).
-		platform.publish('midc:a1', 'go', {});
-		platform.publish('midc:a2', 'go', {});
-		// Wait for C's 35ms debounce to fire so C is actively computing wave 2 mid-await.
-		await wait(55);
-		expect(releasesC.length).toBe(1);
-		expect(mRuns).toEqual([]);
-
-		// Release wave 1 B -> invalidates C mid-compute and arms a fresh 35ms debounce timer (C.timer !== null).
-		releaseB();
-		await tick();
-		// Release C's invalidated wave 2 compute while C.timer is still armed -> must NOT wake M yet!
-		releasesC[0]();
-		await tick();
-		expect(mRuns).toEqual([]);
-
-		// Once C's debounced rerun completes, M runs ONCE with settled state [2].
-		await wait(70);
-		expect(mRuns).toEqual([2]);
+			pending[0].resolve(1);
+			await tick();
+			expect(pending.map(run => run.revision)).toEqual([1, 2, 4]);
+			pending[2].resolve(4);
+			pending[1].resolve(2);
+			await tick();
+			expect(values(published, 'slow')).toEqual([4]);
+			expect(values(published, 'summary')).toEqual([1, 2, 3, 4, 4]);
+		} finally {
+			restore();
+		}
 	});
 
-	it('does not let stale wave 1 run M early while M is deferred on a wave 2 blocker', async () => {
-		const { platform } = createMockPlatform();
-		const mRuns = [];
-		let cDone = false;
-		let releaseC;
-
-		const dB = live.derived(['stlm:a1'], async () => { await wait(15); return 'b1'; });
-		const dC = live.derived(['stlm:a2'], async () => {
-			await new Promise((r) => { releaseC = r; });
-			cDone = true;
-			return 'c2';
-		});
-		const dD = live.derived(['stlm:a2'], async () => { await tick(); return 'd2'; });
-		const dM = live.derived(['stlm:b', 'stlm:c', 'stlm:d'], async () => { mRuns.push(cDone); return cDone; });
-
-		__registerDerived('stlm:b', dB);
-		__registerDerived('stlm:c', dC);
-		__registerDerived('stlm:d', dD);
-		__registerDerived('stlm:m', dM);
+	it('resets the debounce of one branch without deferring effects or derived streams on the other', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		const { platform, published } = createMockPlatform();
+		const seen = [];
+		let runs = 0;
+		const sources = ['branch:fast', 'branch:slow'];
+		__registerDerived('branch:fast', live.derived(['first'], async () => 'fast'));
+		__registerDerived('branch:slow', live.derived(['first', 'second'], () => 'slow', { debounce: 15 }));
+		__registerDerived('summary', live.derived(sources, () => ++runs));
+		__registerEffect('stats/log', live.effect(sources, (_event, data) => { seen.push(data); }));
 		_activateDerived(platform);
 
-		// The first wave starts slow B (15ms). The second wave starts held C + fast D -> M defers on C for wave 2.
-		platform.publish('stlm:a1', 'go', {});
-		platform.publish('stlm:a2', 'go', {});
-		// Wait for slow wave 1 B to arrive at M while C is still held -> M must NOT run early!
-		await wait(35);
-		expect(mRuns).toEqual([]);
+		platform.publish('first', 'go', {});
+		await vi.advanceTimersByTimeAsync(5);
+		platform.publish('second', 'go', {});
+		await vi.advanceTimersByTimeAsync(14);
+		expect(values(published, 'summary')).toEqual([1]);
+		expect(seen).toEqual(['fast']);
 
-		// Release C -> M runs ONCE with cDone === true.
-		releaseC();
-		await wait(30);
-		expect(mRuns).toEqual([true]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(values(published, 'summary')).toEqual([1, 2]);
+		expect(seen).toEqual(['fast', 'slow']);
+	});
+
+	it('skips an obsolete result when a late source invalidates a debounced computation mid-run', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		const { platform, published } = createMockPlatform();
+		const late = Promise.withResolvers();
+		const held = Promise.withResolvers();
+		let runs = 0;
+		const seen = [];
+		__registerDerived('late', live.derived(['first'], () => late.promise));
+		__registerDerived('slow', live.derived(['late', 'second'], () => {
+			if (++runs === 1) return held.promise;
+			return 'fresh';
+		}, { debounce: 35 }));
+		__registerDerived('fast', live.derived(['second'], async () => 'fast'));
+		__registerEffect('stats/log', live.effect(['slow', 'fast'], (_event, data) => { seen.push(data); }));
+		_activateDerived(platform);
+
+		platform.publish('first', 'go', {});
+		platform.publish('second', 'go', {});
+		await vi.advanceTimersByTimeAsync(35);
+		expect(runs).toBe(1);
+		expect(seen).toEqual(['fast']);
+
+		late.resolve('changed');
+		await tick();
+		held.resolve('obsolete');
+		await vi.advanceTimersByTimeAsync(34);
+		expect(runs).toBe(1);
+		expect(values(published, 'slow')).toEqual([]);
+		expect(seen).toEqual(['fast']);
+
+		await vi.advanceTimersByTimeAsync(1);
+		expect(runs).toBe(2);
+		expect(values(published, 'slow')).toEqual(['fresh']);
+		expect(seen).toEqual(['fast', 'fresh']);
+	});
+
+	it('delivers independent completions from overlapping roots in publication order', async () => {
+		const { platform, published } = createMockPlatform();
+		const first = Promise.withResolvers();
+		const second = Promise.withResolvers();
+		const sources = ['first:slow', 'second:slow', 'second:fast'];
+		const seen = [];
+		let runs = 0;
+		__registerDerived('first:slow', live.derived(['first'], () => first.promise));
+		__registerDerived('second:slow', live.derived(['second'], () => second.promise));
+		__registerDerived('second:fast', live.derived(['second'], async () => 'fast'));
+		__registerDerived('summary', live.derived(sources, () => ++runs));
+		__registerEffect('stats/log', live.effect(sources, (_event, data) => { seen.push(data); }));
+		_activateDerived(platform);
+
+		platform.publish('first', 'go', {});
+		platform.publish('second', 'go', {});
+		await tick();
+		expect(seen).toEqual(['fast']);
+
+		first.resolve('first');
+		await tick();
+		expect(seen).toEqual(['fast', 'first']);
+		expect(values(published, 'summary')).toEqual([1, 2]);
+
+		second.resolve('second');
+		await tick();
+		expect(seen).toEqual(['fast', 'first', 'second']);
+		expect(values(published, 'summary')).toEqual([1, 2, 3]);
+	});
+
+	it('invalidates a derived result when it republishes its source before returning', async () => {
+		const { platform, published } = createMockPlatform();
+		const seen = [];
+		let revision = 1;
+		__registerDerived('primary', live.derived(['input'], () => {
+			const start = revision;
+			if (start === 1) {
+				revision = 2;
+				platform.publish('input', 'set', revision);
+			}
+			return start;
+		}));
+		__registerDerived('sibling', live.derived(['input'], () => revision));
+		__registerEffect('stats/log', live.effect(['input'], (_event, data) => { seen.push(data); }));
+		_activateDerived(platform);
+
+		platform.publish('input', 'set', revision);
+		await tick();
+		revision = 3;
+		platform.publish('input', 'set', revision);
+		await tick();
+		expect(seen).toEqual([1, 2, 3]);
+		expect(values(published, 'primary')).toEqual([2, 3]);
+		expect(values(published, 'sibling')).toEqual([2, 3]);
 	});
 
 	it('delivers synchronous aggregate updates triggered by a synchronous publish inside live.derived', async () => {
@@ -524,37 +526,44 @@ describe('reactive diamond glitch elimination', () => {
 		_activateDerived(platform);
 
 		platform.publish('syncp:in', 'go', {});
-		await wait(20);
+		await tick();
 		expect(aggSeen).toEqual([42]);
+		expect(values(platform.published, 'syncp:out')).toEqual([{ last: 42 }]);
 		expect((await agg({})).last).toBe(42);
 	});
 
-	it('does not invoke deferred derived or effect waiters during _prepareHmr teardown', async () => {
-		const { platform } = createMockPlatform();
-		const releases = [];
-		let mCalls = 0;
-		let fxCalls = 0;
-
-		const dB = live.derived(['hmr:a'], async () => { await tick(); return 1; });
-		const dC = live.derived(['hmr:a'], async () => { await new Promise((r) => releases.push(r)); return 1; });
-		const dM = live.derived(['hmr:b', 'hmr:c'], async () => { mCalls++; return 1; });
-		__registerDerived('hmr:b', dB);
-		__registerDerived('hmr:c', dC);
-		__registerDerived('hmr:m', dM);
-		__registerEffect('hmr/fx', live.effect(['hmr:b', 'hmr:c'], async () => { fxCalls++; }));
+	it('cancels debounces and ignores stale sibling results across HMR restore', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		const { platform, published } = createMockPlatform();
+		const slow = Promise.withResolvers();
+		const sources = ['hmr:fast', 'hmr:slow'];
+		const seen = [];
+		let revision = 1;
+		__registerDerived('hmr:fast', live.derived(['input'], () => revision));
+		__registerDerived('hmr:slow', live.derived(['input'], () => revision === 1 ? slow.promise : 'fresh'));
+		__registerDerived('hmr:summary', live.derived(sources, () => revision, { debounce: 10 }));
+		__registerEffect('hmr/log', live.effect(sources, (_event, data) => { seen.push(data); }, { debounce: 10 }));
 		_activateDerived(platform);
 
-		platform.publish('hmr:a', 'go', {});
-		await wait(20);
-		expect(mCalls).toBe(0);
-		expect(fxCalls).toBe(0);
+		platform.publish('input', 'go', {});
+		await tick();
+		expect(values(published, 'hmr:fast')).toEqual([1]);
 
-		// Teardown while M and fx are deferred waiting on C must not fire either one.
-		_prepareHmr();
-		for (const r of releases) r();
-		await wait(30);
-		expect(mCalls).toBe(0);
-		expect(fxCalls).toBe(0);
+		const snap = _prepareHmr();
+		_restoreHmr(snap);
+		slow.resolve('stale');
+		await vi.advanceTimersByTimeAsync(20);
+		expect(values(published, 'hmr:slow')).toEqual([]);
+		expect(values(published, 'hmr:summary')).toEqual([]);
+		expect(seen).toEqual([]);
+
+		revision = 2;
+		platform.publish('input', 'go', {});
+		await vi.advanceTimersByTimeAsync(10);
+		expect(values(published, 'hmr:fast')).toEqual([1, 2]);
+		expect(values(published, 'hmr:slow')).toEqual(['fresh']);
+		expect(values(published, 'hmr:summary')).toEqual([2]);
+		expect(seen).toEqual(['fresh']);
 	});
 
 	it('breaks mutual derived cycles triggered by a common root without deadlocking', async () => {
@@ -569,13 +578,13 @@ describe('reactive diamond glitch elimination', () => {
 		_activateDerived(platform);
 
 		platform.publish('mcyc:a', 'go', {});
-		await wait(60);
+		await advanceTicks(24);
 
 		const total = runsB + runsC;
 		expect(runsB).toBeGreaterThan(0);
 		expect(runsC).toBeGreaterThan(0);
 		expect(total).toBeLessThanOrEqual(20);
-		await wait(40);
+		await advanceTicks(2);
 		expect(runsB + runsC).toBe(total);
 	});
 });

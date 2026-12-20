@@ -80,6 +80,7 @@ const _MIN_TIMEOUT_MS = 100;
  * @property {boolean} metered - false for framework-internal watchers kept out of the app's series
  * @property {{ inflight: number, queued: number }} totals - the counts the lane adds to: its kind's, or its own when not metered
  * @property {(a: any, b: any, c: any, d: any) => any} run - returns `LANE_FAILED` (or a promise of it) when the job failed
+ * @property {import('node:async_hooks').AsyncLocalStorage<{ depth: number, active: boolean }>} [effectScope]
  * @property {((err: unknown) => void) | undefined} onError - hears a throw from `run` or the rejection of a promise it returned
  * @property {(lane: WorkLane, a: any, b: any, c: any, d: any) => void} [onReject]
  * @property {(lane: WorkLane, rejected: number) => void} [onOverflowEnded]
@@ -263,19 +264,38 @@ function _wait(lane, a, b, c, d) {
  * @param {any} d
  */
 function _start(lane, a, b, c, d) {
+	// Enter only for admitted effects. Attach the normal settlement handlers
+	// inside the same scope so each can retire its own chain without another
+	// promise or a per-job closure.
+	if (lane.effectScope) return lane.effectScope.run({ depth: d, active: true }, _runJob, lane, a, b, c, d);
+	_runJob(lane, a, b, c, d);
+}
+
+/** @param {WorkLane} lane */
+function _endEffect(lane) {
+	const frame = lane.effectScope?.getStore();
+	if (frame) frame.active = false;
+}
+
+/** @param {WorkLane} lane @param {any} a @param {any} b @param {any} c @param {any} d */
+function _runJob(lane, a, b, c, d) {
 	const startedAt = lane.metered && state.metricsInstruments ? monotonicNow() : 0;
 	let result;
 	/** @type {Promise<unknown> | null} */
 	let promise = null;
 	try {
 		result = lane.run(a, b, c, d);
-		// Promise.resolve returns a native promise as it is and turns any other
-		// thenable into one, so a `then` that throws becomes a rejection and one
-		// that calls back twice settles the job once.
-		if (result && typeof result.then === 'function') promise = Promise.resolve(result);
+		// Promise.resolve can return a native promise with a custom then.
+		// Only the built-in then may receive the lane's settlement callbacks.
+		const then = result && result.then;
+		if (typeof then === 'function') {
+			promise = then === Promise.prototype.then ? Promise.resolve(result) : _adoptJob(result, then);
+		}
 	} catch (err) {
+		_endEffect(lane);
 		_reportRejection(lane, err);
-		result = LANE_FAILED;
+		_settle(lane, startedAt, 'error');
+		return;
 	}
 	if (promise) {
 		const tick = lane.timeoutMs === Infinity ? -1 : _holdPending(lane);
@@ -283,10 +303,17 @@ function _start(lane, a, b, c, d) {
 		// in the same deadline tick share one pair of handlers and a pending job
 		// allocates no closures.
 		const h = startedAt ? _handlers(lane, tick, startedAt) : lane.shared && lane.shared.tick === tick ? lane.shared : (lane.shared = _handlers(lane, tick, 0));
-		promise.then(h.ok, h.err);
+		try { Promise.prototype.then.call(promise, h.ok, h.err); }
+		catch (error) { h.err(error); }
 	} else {
+		_endEffect(lane);
 		_settle(lane, startedAt, _jobResult(result));
 	}
+}
+
+/** @param {any} result @param {Function} then */
+function _adoptJob(result, then) {
+	return Promise.resolve({ then(resolve, reject) { Reflect.apply(then, result, [resolve, reject]); } });
 }
 
 /**
@@ -301,10 +328,12 @@ function _handlers(lane, tick, startedAt) {
 	return {
 		tick,
 		ok: (v) => {
+			_endEffect(lane);
 			if (tick < 0 || _releasePending(lane, tick)) _settle(lane, startedAt, _jobResult(v));
 			else _abandonedSettled(lane);
 		},
 		err: (e) => {
+			_endEffect(lane);
 			_reportRejection(lane, e);
 			if (tick < 0 || _releasePending(lane, tick)) _settle(lane, startedAt, 'error');
 			else _abandonedSettled(lane);
@@ -402,7 +431,7 @@ function _settle(lane, startedAt, result) {
 	lane.active--;
 	lane.totals.inflight--;
 	if (lane.metered) _bgChanged();
-	if (lane.rejected) _overflowEnded(lane);
+	if (lane.rejected && lane.queue.length - lane.head <= lane.resumeDepth) _overflowEnded(lane);
 }
 
 /**

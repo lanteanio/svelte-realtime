@@ -90,21 +90,55 @@ export function _normalizeAggregatePrivacy(privacy, label) {
 }
 
 /**
- * Per-window, per-field memo for keyed uniform blocks. The outer map is bounded
- * to 64 active window seeds and each window caches up to 128 fields so dynamic
- * keys cannot grow memory unboundedly while wide aggregates avoid re-hashing.
- * @type {Map<string, Map<string, Buffer[]>>}
+ * Window seeds share one block budget. Each field needs at most two draws,
+ * so only its first block is cached. Limit the number of window maps too
+ * for workloads with many small aggregates.
+ * @typedef {{ seed: string, seedBuf: Buffer, blocks: Map<string, Buffer> }} NoiseWindow
  */
+/** @type {Map<string, NoiseWindow>} */
 const _noiseBlockCache = new Map();
-const _NOISE_BLOCK_CACHE_MAX = 64;
-const _NOISE_FIELD_CACHE_MAX = 128;
+const _NOISE_BLOCK_CACHE_MAX = 8192;
+const _NOISE_WINDOW_CACHE_MAX = 64;
+let _noiseBlockCount = 0;
 /**
- * The secret every cached block was derived under. Blocks are a function of
- * (secret, seedStr), so a changed secret invalidates all of them - keeping the
- * secret out of the cache KEYS while still making it part of cache identity.
+ * A secret change invalidates every block, so the secret stays out of
+ * individual cache keys while remaining part of cache identity.
  * @type {string | null}
  */
 let _noiseBlockCacheSecret = null;
+
+/**
+ * Drop the oldest other window. If dynamic fields fill the entire cache
+ * in a single window, keep its map and discard the stale blocks.
+ * @param {NoiseWindow} [active]
+ */
+function _evictNoiseWindow(active) {
+	const windows = _noiseBlockCache.values();
+	let oldest = windows.next().value;
+	if (oldest === active && _noiseBlockCache.size > 1) oldest = windows.next().value;
+	_noiseBlockCount -= oldest.blocks.size;
+	if (oldest === active) oldest.blocks.clear();
+	else _noiseBlockCache.delete(oldest.seed);
+}
+
+/**
+ * @param {string} seed
+ * @param {string} secret
+ * @returns {NoiseWindow}
+ */
+function _noiseWindow(seed, secret) {
+	if (_noiseBlockCacheSecret !== secret) {
+		_resetNoiseBlockCache();
+		_noiseBlockCacheSecret = secret;
+	}
+	let entry = _noiseBlockCache.get(seed);
+	if (!entry) {
+		if (_noiseBlockCache.size >= _NOISE_WINDOW_CACHE_MAX) _evictNoiseWindow();
+		entry = { seed, seedBuf: Buffer.from(seed, 'utf8'), blocks: new Map() };
+		_noiseBlockCache.set(seed, entry);
+	}
+	return entry;
+}
 
 /**
  * Keyed uniform stream for a single field's noise draws: counter-mode
@@ -112,14 +146,15 @@ let _noiseBlockCacheSecret = null;
  * length-prefixed `(seedStr, field)` so adding/removing fields or a field
  * transitioning between null/NaN and finite never shifts another field's draw.
  *
- * @param {string} str - `${tenantId} ${topic} ${windowStart}` (public material)
+ * @param {NoiseWindow} entry - blocks for this tenant, topic, window and generation
  * @param {string} field - aggregate field name
  * @param {string} secret - operator privacy secret (never published)
+ * @param {boolean} cache - admit new blocks within the per-publish budget
  * @returns {{ float: () => number }}
  */
-function _keyedFieldUniforms(str, field, secret) {
+function _keyedFieldUniforms(entry, field, secret, cache) {
+	const { seedBuf, blocks } = entry;
 	const derive = (counter) => {
-		const seedBuf = Buffer.from(str, 'utf8');
 		const fieldBuf = Buffer.from(field, 'utf8');
 		const hdr = Buffer.alloc(12);
 		hdr.writeUInt32BE(counter, 0);
@@ -131,38 +166,22 @@ function _keyedFieldUniforms(str, field, secret) {
 			.update(fieldBuf)
 			.digest();
 	};
-	if (_noiseBlockCacheSecret !== secret) {
-		_noiseBlockCache.clear();
-		_noiseBlockCacheSecret = secret;
-	}
-	let fieldCache = _noiseBlockCache.get(str);
-	if (fieldCache === undefined) {
-		if (_noiseBlockCache.size >= _NOISE_BLOCK_CACHE_MAX) {
-			_noiseBlockCache.delete(/** @type {string} */ (_noiseBlockCache.keys().next().value));
+	let block = blocks.get(field);
+	if (block === undefined) {
+		block = derive(0);
+		// A reentrant publish can evict this window between field reads.
+		if (cache && _noiseBlockCache.get(entry.seed) === entry) {
+			while (_noiseBlockCount >= _NOISE_BLOCK_CACHE_MAX) _evictNoiseWindow(entry);
+			blocks.set(field, block);
+			_noiseBlockCount++;
 		}
-		fieldCache = new Map();
-		_noiseBlockCache.set(str, fieldCache);
 	}
-	let blocks = fieldCache.get(field);
-	if (blocks === undefined) {
-		if (fieldCache.size >= _NOISE_FIELD_CACHE_MAX) {
-			fieldCache.delete(/** @type {string} */ (fieldCache.keys().next().value));
-		}
-		blocks = [];
-		fieldCache.set(field, blocks);
-	}
-	const blockAt = (i) => {
-		let b = blocks[i];
-		if (b === undefined) { b = derive(i); blocks[i] = b; }
-		return b;
-	};
-	let block = blockAt(0);
 	let off = 0;
 	let counter = 0;
 	return {
 		float() {
 			if (off + 6 > block.length) {
-				block = blockAt(++counter);
+				block = derive(++counter);
 				off = 0;
 			}
 			// 48 bits: exactly representable in a double, so no precision loss.
@@ -177,6 +196,7 @@ function _keyedFieldUniforms(str, field, secret) {
 /** Drop every memoized noise block (test/reset seam). */
 export function _resetNoiseBlockCache() {
 	_noiseBlockCache.clear();
+	_noiseBlockCount = 0;
 	_noiseBlockCacheSecret = null;
 }
 
@@ -237,9 +257,13 @@ export function _applyAggregatePrivacy(computed, cohortSize, seedStr, cfg, secre
 	const sample = cfg.noise === 'gaussian' ? _gaussian : _laplace;
 	const out = Array.isArray(computed) ? computed.slice() : { ...computed };
 	const fields = cfg.fields || Object.keys(out).sort();
+	// Oversized publishes must not evict their own first fields on every pass.
+	let remaining = _NOISE_BLOCK_CACHE_MAX;
+	let entry;
 	for (const f of fields) {
 		if (typeof out[f] === 'number' && Number.isFinite(out[f])) {
-			out[f] = out[f] + sample(_keyedFieldUniforms(seedStr, String(f), secret), scale);
+			entry ??= _noiseWindow(seedStr, secret);
+			out[f] = out[f] + sample(_keyedFieldUniforms(entry, String(f), secret, remaining-- > 0), scale);
 		}
 	}
 	return { suppress: false, value: out };

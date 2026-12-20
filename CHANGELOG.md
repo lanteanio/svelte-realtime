@@ -128,6 +128,11 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Socket tests send the adapter's revision 1 `welcome` on each connection, count each incoming frame once across handler changes and verify how strict mode treats early room subscriptions. Smooth test workers now start with strict subscription checks. See [testing local adapter builds](docs/releasing.md#test-and-publish-locally).
 - CI now runs every Redis test suite, including distributed locks, document bursts and replica recovery. To run them locally, set `REDIS_URL` and `POSTGRES_URL` for disposable services and run `npm run test:redis`.
 - [Piped streams](docs/pipes.md) reload the full list on a version change so filters, joins, sorting and limits still apply after reconnecting.
+- An effect that times out while the queue is still above half capacity no longer reports that the queue has recovered.
+
+- Effects keep each matching publish in order. A stalled or debounced derived stream no longer holds up its siblings. A throwing reducer still lets effects and derived streams handle the source event. [Chained publishes](docs/effects.md#chained-publishes) stop triggering watchers after nine rounds per process and report `reactive.chain.stopped`.
+
+- Reactive declarations reject invalid [timer delays](docs/0.6-upgrade.md#reactive-handlers-and-timers) before they can overflow. `combineMax` and `combineMin` skip `NaN` buckets. Aggregate noise is stable per field even when keys change. [Upgrade all replicas together](docs/0.6-upgrade.md#aggregate-privacy) when using keyed noise.
 
 - Browser tests and the Svelte 4 fixture share Playwright 1.66.1. Chromium installation now completes on Node 26. The browser and recovery suites use SvelteKit 3 with cookie 2 and Vite 8.3.7. The [Vite 5 fixtures](docs/ci-support.md#runtime-jobs) use esbuild 0.25.12, and the Kit 2 fixture on Vite 6 uses 6.4.6. Updated the development lock to semver 7.8.6. Room checks now work when Vite listens on IPv6 localhost.
 - Development installs require semver 7.8.6 or newer in the 7.x line. The [compatibility guide](docs/ci-support.md#legacy-fixture-advisories) lists the remaining advisories in the Kit 2 test apps.

@@ -390,6 +390,7 @@ export const EVENT_GUIDANCE = Object.freeze({
 	'room.history.capture-failed': registryGuidance(REALTIME_ERROR_IDS.ROOM_HISTORY_CAPTURE),
 	'smooth.tick.callback-failed': registryGuidance(REALTIME_ERROR_IDS.SMOOTH_DRAIN),
 	'lazy.registration.failed': registryGuidance(REALTIME_ERROR_IDS.LAZY_REGISTRATION),
+	'reactive.chain.stopped': registryGuidance(REALTIME_ERROR_IDS.REACTIVE_CHAIN_STOPPED),
 	'lazy.configuration.failed': Object.freeze({
 		cause: 'A configuration assertion failed after the lazy registration queue drained.',
 		consequence: 'Requests can continue. The privacy gate still rejects invalid publishes.',

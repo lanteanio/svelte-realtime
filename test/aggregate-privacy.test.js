@@ -2,11 +2,13 @@
 // noise. Unit-tests the privacy module (validation, k-anon gate, noise math,
 // determinism) plus the gate helper that the aggregate publish sites call.
 
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { Hmac } from 'node:crypto';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
 	_normalizeAggregatePrivacy,
 	_applyAggregatePrivacy,
 	_gateAggregate,
+	_resetNoiseBlockCache,
 	_cohortAdd
 } from '../src/server/differential-privacy.js';
 import { createSharedRandom } from 'svelte-adapter-uws/plugins/smooth/random';
@@ -208,6 +210,73 @@ describe('_applyAggregatePrivacy - keyed noise seed', () => {
 	});
 });
 
+describe('aggregate noise block reuse', () => {
+	const privacy = _normalizeAggregatePrivacy({ strategy: 'perturb', noise: 'gaussian' }, 'wide');
+	const fields = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => ['f' + i, 0]));
+	const draw = (seed, values) => _applyAggregatePrivacy(values, Infinity, seed, privacy, SECRET).value;
+
+	beforeEach(_resetNoiseBlockCache);
+	afterEach(() => {
+		vi.restoreAllMocks();
+		_resetNoiseBlockCache();
+		state.privacySecret = null;
+	});
+
+	it('reuses every draw across wide publishes and separates tenants and secrets', () => {
+		state.privacySecret = SECRET;
+		const wide = fields(200);
+		const publish = (tenant) => _gateAggregate({ privacy, _tenantId: tenant, _windowStart: 42 }, wide, 'wide').value;
+		const digest = vi.spyOn(Hmac.prototype, 'digest');
+		const first = publish('alpha');
+		expect(digest).toHaveBeenCalledTimes(200);
+		expect(Object.values(first).every(Number.isFinite)).toBe(true);
+		expect(new Set(Object.values(first)).size).toBe(200);
+
+		wide.f0 = 5;
+		const next = publish('alpha');
+		expect(next).toEqual({ ...first, f0: first.f0 + 5 });
+		expect(digest).toHaveBeenCalledTimes(200);
+		expect(publish('beta').f0).not.toBe(next.f0);
+		expect(publish('alpha')).toEqual(next);
+		expect(digest).toHaveBeenCalledTimes(400);
+
+		state.privacySecret = SECRET + '-other';
+		expect(publish('alpha').f0).not.toBe(next.f0);
+		state.privacySecret = SECRET;
+		expect(publish('alpha')).toEqual(next);
+		expect(digest).toHaveBeenCalledTimes(800);
+	});
+
+	it('shares the 8192-block budget across seeds and only rehashes overflow fields', () => {
+		// Expanding the older window should reclaim space from the other seed.
+		const first = draw('one', { f0: 0 });
+		const second = draw('two', { f0: 0 });
+		const wide = fields(8193);
+		expect(draw('one', wide).f0).toBe(first.f0);
+		const digest = vi.spyOn(Hmac.prototype, 'digest');
+		expect(draw('one', wide).f0).toBe(first.f0);
+		expect(digest).toHaveBeenCalledTimes(1);
+
+		// Neither evicted window may change its draws when it returns.
+		expect(draw('two', { f0: 0 }).f0).toBe(second.f0);
+		expect(draw('one', { f0: 0 }).f0).toBe(first.f0);
+		expect(digest).toHaveBeenCalledTimes(3);
+	});
+
+	it('bounds small windows, reuses the survivors and drops all blocks on reset', () => {
+		const first = draw('seed0', { count: 0 });
+		for (let i = 1; i <= 64; i++) draw('seed' + i, { count: 0 });
+		const digest = vi.spyOn(Hmac.prototype, 'digest');
+		draw('seed1', { count: 0 });
+		expect(digest).not.toHaveBeenCalled();
+		expect(draw('seed0', { count: 0 })).toEqual(first);
+		expect(digest).toHaveBeenCalledTimes(1);
+		_resetNoiseBlockCache();
+		expect(draw('seed0', { count: 0 })).toEqual(first);
+		expect(digest).toHaveBeenCalledTimes(2);
+	});
+});
+
 describe('_gateAggregate', () => {
 	afterEach(() => { state.privacySecret = null; });
 
@@ -332,31 +401,6 @@ describe('live.aggregate({ privacy }) - through the real engine', () => {
 			expect(() => _activateDerived(mockPlatform())).toThrow(/privacySecret/);
 		});
 	}
-
-	// A 32-byte block yields 5 draws. Gaussian takes 2 per field, so 6 fields
-	// needs 3 blocks - the counter-mode refill is what makes this a stream rather
-	// than a 256-bit one-shot, and nothing else exercises it.
-	it('expands past one block: many fields stay deterministic and independently noised', () => {
-		const wide = {};
-		for (let i = 0; i < 12; i++) wide['f' + i] = 1000;
-		const cfg = _normalizeAggregatePrivacy({ strategy: 'perturb', noise: 'gaussian', epsilon: 1, sensitivity: 1 }, 'wide');
-
-		const a = _applyAggregatePrivacy(wide, Infinity, 't 0', cfg, SECRET);
-		const b = _applyAggregatePrivacy(wide, Infinity, 't 0', cfg, SECRET);
-		// Same seed material -> byte-identical vector (cross-replica determinism),
-		// across the block boundary as well as within the first block.
-		expect(a.value).toEqual(b.value);
-
-		const vals = Object.values(a.value);
-		expect(vals.every((v) => Number.isFinite(v))).toBe(true);
-		// Every field is noised, and the draws past the first block are not a
-		// repeat of the ones inside it.
-		expect(new Set(vals).size).toBe(vals.length);
-
-		// A different secret gives a different vector all the way through.
-		const c = _applyAggregatePrivacy(wide, Infinity, 't 0', cfg, SECRET + '-other');
-		expect(c.value).not.toEqual(a.value);
-	});
 
 	it('a suppress-only aggregate activates fine without a secret', () => {
 		const agg = live.aggregate('orders-suppress-only', counter(), {

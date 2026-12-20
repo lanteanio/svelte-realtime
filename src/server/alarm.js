@@ -15,6 +15,7 @@ import { REALTIME_ERROR_IDS, ALARM_STORE_MIN_EXTENSIONS_VERSION, realtimeErrorMe
 import { state, registry } from './state.js';
 import { _IS_DEV } from './env.js';
 import { wallEpoch, monotonicNow, setTimer, clearTimer, setIntervalTimer, clearIntervalTimer } from '../shared/runtime.js';
+import { _MAX_TIMER_DELAY_MS } from '../shared/function-timeout.js';
 import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _resolveAllLazy, _isLazyResolved, _isHmrReloading } from './lazy.js';
 import { _getCtxHelpers, _buildPersistedCtx } from './ctx.js';
@@ -137,7 +138,7 @@ export function configureAlarm(config) {
 		throw new Error('[svelte-realtime] configureAlarm: config must include at least one of store or leader');
 	}
 	if (pollMs !== undefined) {
-		if (typeof pollMs !== 'number' || !Number.isFinite(pollMs) || pollMs < 1 || pollMs > 2147483647) {
+		if (typeof pollMs !== 'number' || !Number.isFinite(pollMs) || pollMs < 1 || pollMs > _MAX_TIMER_DELAY_MS) {
 			throw new Error('[svelte-realtime] configureAlarm: pollMs must be a positive finite number <= 2147483647');
 		}
 	}
@@ -350,14 +351,6 @@ function _setAlarm(wireTopic, at, onAlarm, meta = null, misfireMs = undefined) {
 		if (epoch === _alarmEpoch) _armAlarm(wireTopic, at, onAlarm, meta, misfireMs, store, generation);
 	});
 }
-
-/**
- * `setTimeout` stores its delay in a 32-bit int: any delay greater than this (~24.85
- * days) is clamped to 1ms and fires almost immediately. A TTL-cleanup alarm (days
- * to weeks - the headline use case) is exactly that range, so we must NOT arm a
- * single long timer.
- */
-const _MAX_TIMER_DELAY_MS = 2147483647;
 
 /**
  * Keep a single timer per alarm and reject a callback superseded by a clock

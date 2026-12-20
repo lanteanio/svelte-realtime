@@ -143,6 +143,11 @@ Each window has its own cohort and fresh noise draw. A sliding window counts eac
 
 ### What noise protects
 
+Each field has its own noise draw. Reordering keys, adding a field or skipping
+a `null` or `NaN` value leaves other fields unchanged. [Upgrade all replicas
+together](0.6-upgrade.md#aggregate-privacy) when moving from a release that
+assigned draws by position.
+
 Noise stays constant within a window. Differences between releases reveal exact changes, and one known value reveals the offset for that field throughout the window and generation. Single-state and lifetime aggregates reuse their offset until an erasure reset.
 
 A sliding window draws fresh noise only when a slide changes the value. Idle slides publish nothing. A continuous subscriber can still link changing slides, learn exact bucket changes and average independent draws over many slides.
@@ -168,6 +173,9 @@ For the common reducer shapes:
 | `combineMin`      | `number`                     |
 | `combineCounts`   | `Record<string, number>`     |
 | `combineMerge`    | `Record<string, any>` (last-write-wins per key) |
+
+`combineMax` and `combineMin` skip `NaN`, `null` and `undefined` buckets.
+Both return 0 when there are no remaining buckets.
 
 Hand-roll your own `combine(...buckets)` for non-trivial reducers (top-K, percentile sketches, custom shapes).
 
