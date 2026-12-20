@@ -121,7 +121,13 @@ live.notify({ topic: 'room:42' }, 'tab:refresh', {}); // fire-and-forget broadca
 
 Choose exactly one target (`{ userId }`, `{ sessionId }` or `{ topic }`). A subscriber timeout or error appears in `errors`. Other subscribers can still succeed.
 
-A topic broadcast reaches this worker's subscribers by default. To reach every instance and aggregate the responses, set `platform.topicBroadcast = createTopicBroadcast(redis)` using `svelte-adapter-uws-extensions/redis/topic-broadcast`.
+A topic broadcast reaches this worker's subscribers by default. To reach subscribers across workers, set `platform.topicBroadcast = createTopicBroadcast(redis)` on each worker using `svelte-adapter-uws-extensions/redis/topic-broadcast`.
+
+Assign the coordinator before `hooks.init(ctx)` or, with [manual hooks](redis.md#manual-wiring), before `setCronPlatform(platform)`. Realtime starts the Redis subscription at that point. It also checks once on the next event loop turn for a coordinator assigned immediately after either call returns. If you attach it later, the next `hooks.open` or `pushHooks.open` starts it.
+
+Redis subscribes asynchronously. A worker can miss broadcasts sent before Redis accepts its subscription. Once subscribed, it can receive `live.notify` and answer `live.push` without ever sending either one.
+
+Each configured worker uses one extra Redis connection and sends a periodic heartbeat, even if it only receives broadcasts. Call `await coordinator.destroy()` when replacing the coordinator or shutting down the worker.
 
 > **Qualify topics with the tenant before sending.** Like publishes from `live.cron`, `live.push({ topic })` and `live.notify({ topic })` use the topic verbatim. They lack the `ctx` that lets `ctx.publish` apply tenant scoping automatically.
 

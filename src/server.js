@@ -117,7 +117,8 @@ export function _beginHmrReload(timeoutMs) {
 	};
 }
 import { _MAX_TIMER_DELAY_MS, validateFunctionTimeout } from './shared/function-timeout.js';
-import { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry, _removeCronRegistration } from './server/cron-engine.js';
+import { __registerCron, setCronPlatform, _captureCronPlatform, configureCron, _clearCron, _tickCron, onCronError, _ensureCronInterval, _getCronLeader, _cronTimerActive, _stopCronScheduler, _resumeCronScheduler, _restoreCronEntry, _removeCronRegistration } from './server/cron-engine.js';
+import { _startTopicBroadcast } from './server/topic-broadcast.js';
 export { __registerCron, setCronPlatform, configureCron, _clearCron, _tickCron, onCronError };
 export { setOperationalEventSink, emitOperationalEvent } from './shared/diagnostic.js';
 export { sourceGap } from './server/source-gap.js';
@@ -6809,18 +6810,18 @@ export function realtime(config) {
 			}
 			if (deliveryPolicy !== null) ensureDeliveryAuthorization(ctx.platform, deliveryPolicy);
 			try {
-				setCronPlatform(ctx.platform);
+				_captureCronPlatform(ctx.platform);
 				_activateDerived(ctx.platform);
 				_activateLifecyclePlatform(ctx.platform, lifecycleGen);
 				activateRevocation();
 				const ready = _resumeRevocationChannels(ctx.platform);
-				if (ready) return ready.then(() => {
-					if (typeof bus?.activate === 'function') return startSubscriber(ctx.platform);
-				}, (error) => {
+				const activate = () => typeof bus?.activate === 'function' ? startSubscriber(ctx.platform) : undefined;
+				const started = ready ? ready.then(activate, (error) => {
 					if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 					throw error;
-				});
-				if (typeof bus?.activate === 'function') return startSubscriber(ctx.platform);
+				}) : activate();
+				if (started) return started.then(() => _startTopicBroadcast(ctx.platform));
+				_startTopicBroadcast(ctx.platform);
 			} catch (error) {
 				if (deliveryPolicy !== null) abandonDeliveryAuthorization(ctx.platform);
 				throw error;

@@ -1792,6 +1792,18 @@ Structured events emitted through `emitOperationalEvent()` go to the sink instal
 - Next action: Inspect the `hook`, `phase`, and `errorName` attributes and fix the throwing gate or return a boolean or string denial reason explicitly.
 - Owning sources: [src/testing.js](../src/testing.js)
 
+<a id="diagnostic-topic-broadcast.registration.failed"></a>
+### `topic-broadcast.registration.failed`
+
+- Severity: error
+- Delivered to: operational event sink
+- Message patterns: <code>Could not start the topic broadcast coordinator. The next connection or topic broadcast will retry.</code>
+- Cause: Reading `platform.topicBroadcast` or registering its request handler threw during the check after initialization.
+- Consequence: This worker can miss topic requests from other workers until registration succeeds.
+- Automatic recovery: The next Realtime connection or outgoing topic broadcast tries to register the handler again.
+- Next action: Check the coordinator and its Redis client. Assign the coordinator before `hooks.init(ctx)` or `setCronPlatform(platform)` to surface registration errors during startup.
+- Owning sources: [src/server/topic-broadcast.js](../src/server/topic-broadcast.js)
+
 <a id="diagnostic-upload.execution.failed"></a>
 ### `upload.execution.failed`
 

@@ -739,6 +739,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. The test hook is invoked again on the next subscribe attempt.',
 		nextAction: 'Inspect the `hook`, `phase`, and `errorName` attributes and fix the throwing gate or return a boolean or string denial reason explicitly.'
 	}),
+	'topic-broadcast.registration.failed': Object.freeze({
+		cause: 'Reading `platform.topicBroadcast` or registering its request handler threw during the check after initialization.',
+		consequence: 'This worker can miss topic requests from other workers until registration succeeds.',
+		automaticRecovery: 'The next Realtime connection or outgoing topic broadcast tries to register the handler again.',
+		nextAction: 'Check the coordinator and its Redis client. Assign the coordinator before `hooks.init(ctx)` or `setCronPlatform(platform)` to surface registration errors during startup.'
+	}),
 	'upload.execution.failed': Object.freeze({
 		cause: 'A `live.upload` handler, its guard, `beforeExecute`, or a middleware throws something that is not a LiveError, including a middleware that returns without calling `next()` or a failure envelope.',
 		consequence: 'The upload fails. The client gets INTERNAL_ERROR with a generic message, queued chunk bytes are released, and the upload stream is aborted. The `onError` option, if set, receives the error.',

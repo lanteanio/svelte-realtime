@@ -10,6 +10,7 @@ import { state, _closedWs } from './state.js';
 import { _isTenancyEnabled, _resolveTenant } from './tenant.js';
 import { _armWireSubscribe } from './reactive.js';
 import { hasPlatformCapability } from './platform-contract.js';
+import { _ensureTopicBroadcastWired } from './topic-broadcast.js';
 import { close } from '../server.js';
 
 /**
@@ -239,6 +240,8 @@ export function _openPushConnection(ws, ctx) {
 	}
 	if (_closedWs.has(ws)) return false;
 	if (!_armWireSubscribe(ctx.platform, ws, true, true)) return false;
+	// Apps can attach the coordinator after realtime().init returns.
+	_ensureTopicBroadcastWired();
 	// Declare the connection's RPC admission slot before any call reads it.
 	// A socket at open is new, so it never inherits a record.
 	_openRpcConnection(typeof ws.getUserData === 'function' ? ws.getUserData() : undefined, ws, true);
@@ -703,32 +706,6 @@ async function _localPushRequest(entry, event, data, options, label, id) {
 }
 
 /**
- * Cluster coordinators (`platform.topicBroadcast`) whose local-serve handler has
- * been wired. Keyed by the coordinator so a re-wrapped platform that exposes the
- * same coordinator does not double-register the handler.
- * @type {WeakSet<object>}
- */
-const _topicBroadcastWired = new WeakSet();
-
-/**
- * Wire a topic-broadcast coordinator's local-serve handler once. The handler
- * runs the adapter's single-instance `platform.requestTopic` over THIS instance's
- * subscribers; the coordinator calls it both for the origin's own subscribers and
- * for inbound peer broadcasts. Reads `state.cronPlatform` live so a re-init that
- * swaps the platform reference still serves through the current one.
- * @param {any} cluster
- */
-function _ensureTopicBroadcastWired(cluster) {
-	if (!cluster || typeof cluster.onRequest !== 'function' || _topicBroadcastWired.has(cluster)) return;
-	_topicBroadcastWired.add(cluster);
-	cluster.onRequest((topic, event, data, opts) => {
-		const p = state.cronPlatform;
-		if (p && hasPlatformCapability(p, 'requestTopic')) return p.requestTopic(topic, event, data, opts);
-		return Promise.resolve([]);
-	});
-}
-
-/**
  * Fold a list of per-subscriber outcomes (`{ ok, reply } | { ok: false, error }`)
  * into the aggregate shape `{ replies, errors, count, delivered }`. Shared by the
  * single-instance and cluster topic paths so both return an identical shape.
@@ -759,10 +736,9 @@ function _aggregateTopicResults(results) {
  */
 async function _broadcastTopicRequest(topic, event, data, options) {
 	const platform = state.cronPlatform;
-	const cluster = platform && platform.topicBroadcast;
+	const cluster = _ensureTopicBroadcastWired();
 	let results;
-	if (cluster && typeof cluster.broadcast === 'function') {
-		_ensureTopicBroadcastWired(cluster);
+	if (cluster) {
 		try {
 			results = await cluster.broadcast(topic, event, data, options || undefined);
 		} catch (err) {
@@ -946,10 +922,9 @@ const _liveNotify = function notify(target, event, data) {
 	// prefers the cluster coordinator when wired, else the single-instance fan-out.
 	if (targetKey === 'topic') {
 		const platform = state.cronPlatform;
-		const cluster = platform && platform.topicBroadcast;
 		try {
-			if (cluster && typeof cluster.broadcast === 'function') {
-				_ensureTopicBroadcastWired(cluster);
+			const cluster = _ensureTopicBroadcastWired();
+			if (cluster) {
 				cluster.broadcast(/** @type {any} */ (target).topic, event, data, { timeoutMs: _NOTIFY_INTERNAL_TIMEOUT_MS })
 					.catch(() => { /* discarded by design: notify never surfaces delivery state */ });
 			} else if (platform && hasPlatformCapability(platform, 'requestTopic')) {

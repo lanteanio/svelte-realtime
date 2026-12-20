@@ -7,6 +7,7 @@ import { _isShuttingDown, _enterInFlight, _exitInFlight } from './lifecycle.js';
 import { _cronDateParts, _cronFieldMatch } from './cron.js';
 import { _getCtxHelpers, _buildCtx, _markWorkOrigin, _publishApplicationEvent } from './ctx.js';
 import { _ensureWrap } from './reactive.js';
+import { _startTopicBroadcast } from './topic-broadcast.js';
 import { _projectAndRedactOrDrop, REDACT_DROP, UNSEQUENCED } from './publish-helpers.js';
 import { _setBus } from './bus.js';
 import { _requireClusterGenerationStore, _refreshAggregateTopology } from './aggregate-generation.js';
@@ -225,6 +226,12 @@ export function _restoreCronEntry(path, entry) {
  * ```
  */
 export function setCronPlatform(platform) {
+	_captureCronPlatform(platform);
+	if (platform) _startTopicBroadcast(platform);
+}
+
+/** @param {import('svelte-adapter-uws').Platform} platform */
+export function _captureCronPlatform(platform) {
 	state.cronPlatform = platform;
 	// Re-arm the dedup so a subsequent platform-loss (defensive only --
 	// platform never goes null in practice) gets one fresh warning.
@@ -233,7 +240,7 @@ export function setCronPlatform(platform) {
 	// never call `_activateDerived` (no reactive primitives wired) still
 	// need cluster routing when a bus is configured. The wrap is idempotent
 	// via `_activatedPlatforms`, so when `realtime().init` calls both
-	// `setCronPlatform` and `_activateDerived` the second call is a no-op.
+	// `_captureCronPlatform` and `_activateDerived` the second call is a no-op.
 	if (platform) _ensureWrap(platform);
 }
 
