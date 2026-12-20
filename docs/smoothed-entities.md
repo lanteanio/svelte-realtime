@@ -241,6 +241,10 @@ Ordinary interest falls back to a bounded flat scan when the index is unsafe or 
 
 A configuration that exceeds that bound throws at declaration. Increase `interest.cell` or reduce `interest.radius`.
 
+The spatial index keeps the last tick's coordinates available for hit tests
+while clients join. A rewind to an exact sample uses its recorded position.
+The gap and teleport checks prevent interpolation between separated samples.
+
 ## Restrict camera reports
 
 Choose `interest.centerPolicy` to control what the client can ask to see. This also controls cell subscriptions. Use `guard` separately for authorization. A viewer with no resolvable center gets the whole board.

@@ -5,7 +5,8 @@
 // only the cost).
 
 import { describe, it, expect } from 'vitest';
-import { createSpatialIndex, packCell, INDEX_CROSSOVER } from '../src/server/spatial.js';
+import { createSpatialIndex, cellSlot, INDEX_CROSSOVER } from '../src/server/spatial.js';
+import { coordinates } from './helpers/coordinates.js';
 
 /** Resolve a query result (entry indices) to a sorted key set for comparison. */
 function keysOf(indices, keys) {
@@ -13,14 +14,69 @@ function keysOf(indices, keys) {
 }
 
 describe('spatial index (relevancy grid)', () => {
-	it('packCell is collision-free across the +-32k cell range it claims', () => {
-		expect(packCell(0, 0)).not.toBe(packCell(1, 0));
-		expect(packCell(0, 0)).not.toBe(packCell(0, 1));
-		expect(packCell(-1, -1)).not.toBe(packCell(0, 0));
-		expect(packCell(100, 200)).toBe(packCell(100, 200));
+	it.each([
+		[8192, 0], [0, 8192], [3610, 0], [0, 3620], [2 ** 32, 0], [0, 2 ** 32],
+		[33928, 14744], [20955, 135697]
+	])(
+		'keeps linear probes short for cells separated by (%i, %i)', (dx, dy) => {
+			const n = 3000;
+			const points = coordinates(Array.from({ length: n }, (_, i) => ({ x: i * dx, y: i * dy })));
+			const index = createSpatialIndex({ cell: 1 });
+			index.buildSoA(...points);
+			// Count probes for this insertion order without timing the test or
+			// adding counters to every lookup in a running world.
+			const capacity = 2 ** Math.ceil(Math.log2(2 * n));
+			const used = new Uint8Array(capacity);
+			let probes = 0;
+			for (let i = n - 1; i >= 0; i--) {
+				let slot = cellSlot(i * dx, i * dy, 32 - Math.log2(capacity));
+				while (used[slot]) { probes++; slot = (slot + 1) & (capacity - 1); }
+				used[slot] = 1;
+				if (i % 6 === 0) {
+					const expected = index.cullDirectSoA(i * dx, i * dy, 1, ...points, []).slice();
+					expect(index.cullIndexedSoA(i * dx, i * dy, 1, ...points, [])).toEqual(expected);
+				}
+			}
+			expect(probes).toBeLessThan(n * 2);
+		}
+	);
+
+	it('keeps positions beyond the grid domain available to a flat query', () => {
+		const index = createSpatialIndex({ cell: 1 });
+		const x = 2 ** 64;
+		const points = coordinates([{ x, y: 0 }, { x: 2 * x, y: 0 }, null]);
+		index.buildSoA(...points);
+		expect(index.cullIndexedSoA(x, 0, 1, ...points, [2])).toEqual([2, 0]);
+		expect(index.cullIndexedSoA(0, 0, 1, ...points, [2])).toEqual([2]);
+		index.release();
+		expect(index.cullIndexedSoA(x, 0, 1, ...points, [2])).toEqual([2]);
 	});
 
-	it('cullDirect returns entities within the radius (distance-squared) plus always-visible', () => {
+	it.each([false, true])('clears stale chains at generation rollover (release: %s)', release => {
+		const index = createSpatialIndex({ cell: 16, generationLimit: 3 });
+		const points = coordinates(Array.from({ length: 8 }, (_, x) => ({ x: x + 1, y: 8 })));
+		index.buildSoA(...points);
+		if (release) {
+			index.buildSoA(...points);
+			index.release();
+		} else {
+			// Leave the first generation's stamp untouched until the wrap.
+			index.buildSoA(...coordinates([]));
+		}
+		index.buildSoA(...points);
+		// Stop a cyclic list immediately even when the generation clear is broken.
+		let reads = 0;
+		const xs = new Proxy(points[0], {
+			get(target, key) {
+				if (++reads > 8) throw new Error('repeated grid entry');
+				return target[key];
+			}
+		});
+		expect(index.cullIndexedSoA(5, 8, 5, xs, points[1], points[2], 8, []))
+			.toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+	});
+
+	it('the flat scan returns entities within the radius (distance-squared) plus always-visible', () => {
 		const idx = createSpatialIndex({ cell: 256 });
 		const positions = [
 			{ x: 0, y: 0 }, // 0: at center
@@ -30,11 +86,11 @@ describe('spatial index (relevancy grid)', () => {
 			null // 4: always-visible
 		];
 		const keys = ['a', 'b', 'c', 'd', 'ALWAYS'];
-		const res = idx.cullDirect(0, 0, 100, positions, positions.length, [4]);
+		const res = idx.cullDirectSoA(0, 0, 100, ...coordinates(positions), [4]);
 		expect(keysOf(res, keys)).toEqual(['ALWAYS', 'a', 'b', 'c']); // d excluded, ALWAYS always in
 	});
 
-	it('cullIndexed returns the SAME set as cullDirect across radii and centers (the crossover invariant)', () => {
+	it('the grid matches the flat scan across radii and centers (the crossover invariant)', () => {
 		const idx = createSpatialIndex({ cell: 64 });
 		const keys = [];
 		const positions = [];
@@ -43,9 +99,9 @@ describe('spatial index (relevancy grid)', () => {
 			keys.push('e' + i);
 			positions.push({ x: (i * 137) % 2000, y: (i * 311) % 2000 });
 		}
-		const n = positions.length;
 		const alwaysVisible = [];
-		idx.build(positions, n);
+		const points = coordinates(positions);
+		idx.buildSoA(...points);
 		for (const [cx, cy, r] of [
 			[0, 0, 100],
 			[1000, 1000, 300],
@@ -53,8 +109,8 @@ describe('spatial index (relevancy grid)', () => {
 			[1999, 1999, 500],
 			[250, 250, 1] // tiny radius
 		]) {
-			const direct = keysOf(idx.cullDirect(cx, cy, r, positions, n, alwaysVisible), keys);
-			const indexed = keysOf(idx.cullIndexed(cx, cy, r, positions, n, alwaysVisible), keys);
+			const direct = keysOf(idx.cullDirectSoA(cx, cy, r, ...points, alwaysVisible), keys);
+			const indexed = keysOf(idx.cullIndexedSoA(cx, cy, r, ...points, alwaysVisible), keys);
 			expect(indexed).toEqual(direct);
 		}
 	});
@@ -67,22 +123,25 @@ describe('spatial index (relevancy grid)', () => {
 			{ x: -500, y: -500 }
 		];
 		const keys = ['a', 'b', 'c'];
-		idx.build(positions, positions.length);
+		const points = coordinates(positions);
+		idx.buildSoA(...points);
 		// radius 2000 over 16-unit cells spans ~250x250 = 62500 cells >> 3 entities -> deliver-all path,
 		// and every entity is in fact within 2000 of the origin so the result is everything anyway.
-		const res = idx.cullIndexed(0, 0, 2000, positions, positions.length, []);
+		const res = idx.cullIndexedSoA(0, 0, 2000, ...points, []);
 		expect(keysOf(res, keys)).toEqual(['a', 'b', 'c']);
 	});
 
 	it('build/release recycles buckets without leaking or mixing ticks', () => {
 		const idx = createSpatialIndex({ cell: 100 });
 		const a = [{ x: 0, y: 0 }, { x: 50, y: 50 }];
-		idx.build(a, a.length);
-		expect(keysOf(idx.cullIndexed(0, 0, 100, a, a.length, []), ['a', 'b'])).toEqual(['a', 'b']);
+		const aPoints = coordinates(a);
+		idx.buildSoA(...aPoints);
+		expect(keysOf(idx.cullIndexedSoA(0, 0, 100, ...aPoints, []), ['a', 'b'])).toEqual(['a', 'b']);
 		// A second tick with a different population must not see the first tick's entries.
 		const b = [{ x: 1000, y: 1000 }];
-		idx.build(b, b.length);
-		expect(idx.cullIndexed(0, 0, 100, b, b.length, [])).toEqual([]); // far away, none in radius
+		const bPoints = coordinates(b);
+		idx.buildSoA(...bPoints);
+		expect(idx.cullIndexedSoA(0, 0, 100, ...bPoints, [])).toEqual([]); // far away, none in radius
 	});
 
 	it('INDEX_CROSSOVER is the documented 512 default', () => {

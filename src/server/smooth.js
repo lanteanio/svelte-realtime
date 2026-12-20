@@ -819,6 +819,7 @@ export function _smoothRecord(name, cfg, platform, rt, source = platform) {
 		rec = {
 			name,
 			views: new WeakMap(),
+			_cullCatalog: null,
 			wireTopic: rt.SMOOTH_TOPIC_PREFIX + name,
 			authority: rt.createSmoothAuthority({
 				apply: _smoothApply(cfg.apply, stampEventEntity),

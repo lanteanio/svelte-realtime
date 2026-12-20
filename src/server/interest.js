@@ -220,10 +220,8 @@ export function createInterestState(interest, isObserver) {
 	const sendCadence = new Map();
 	/** @type {Map<string, Set<string>>} the last computed relevancy (the lag-comp candidate set) */
 	let last = new Map();
-	// The last tick's snapshot, retained so the lag-comp candidate broadphase
-	// (candidatesAt) can query it between ticks: `lastN` positioned entries live in
-	// `positions`/`keys`, and `lastUseIndex` says whether the spatial index holds
-	// this snapshot's bins (built) or the flat path applies.
+	// Between ticks candidatesAt reads the first lastN catalog slots. hasPos
+	// excludes entries without coordinates, including slots reused this tick.
 	let lastN = 0;
 	let lastUseIndex = false;
 
@@ -492,12 +490,8 @@ export function createInterestState(interest, isObserver) {
 	}
 
 	/**
-	 * Resolve an entity's {x,y} for the join snapshot WITHOUT touching the pooled
-	 * per-tick scratch: `resolvePosition` writes into `posPool`, whose objects the
-	 * retained `positions` snapshot references between ticks (the candidatesAt
-	 * broadphase reads it), so a join must never route through the pool. Same
-	 * polarity otherwise - null on no position fn, a null/malformed result, or a
-	 * throw (all treated as always-visible by the caller).
+	 * Joining must leave posX, posY and hasPos intact for hit tests against the
+	 * previous tick. An unavailable or malformed position stays always visible.
 	 * @param {any} state
 	 */
 	function snapshotPosition(state) {
@@ -800,7 +794,7 @@ export function createInterestState(interest, isObserver) {
 
 		// Keep the index + positions queryable between ticks for the lag-comp candidate
 		// broadphase (candidatesAt) - a shot resolves against this last-tick snapshot. The
-		// next compute's build() (or the else-branch release above) frees the retained
+		// next compute's buildSoA() (or the else-branch release above) frees the retained
 		// bins, so nothing leaks.
 		last = relevancy;
 		lastN = n;

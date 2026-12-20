@@ -7,25 +7,10 @@
 // cells than there are entities (the deliver-all clamp), a flat scan is cheaper
 // than building/probing the index.
 //
-// Grounded in the proven cursor viewport culler (the shipped
-// `svelte-adapter-uws-extensions/redis/cursor/spatial.js` /
-// `svelte-adapter-uws/plugins/cursor/server.js`): identical packCell binning,
-// bucket pool, and deliver-all clamp. The one generalization is the cull
-// predicate - distance-squared against a radius (the open-arena area of
-// interest) rather than the cursor's rect-bounds. The cross-repo unification of
-// all three grids onto one shared primitive is a deferred follow-up; this stays
-// realtime-local so area-of-interest relevancy ships without touching the
-// working cursor hot path.
-//
-// Zero per-call allocation once warm: the cell index, its bucket pool, and the
-// query-output buffer are reused across ticks.
+// Slots identify catalog entries only for the current tick. The next build
+// reuses the coordinate arrays, bucket chains and query buffer.
 
-/**
- * Entity count past which a query builds the spatial index instead of a flat
- * distance test over every entity. Below it the flat scan is cheaper than the
- * per-cell Map probes; above it the index earns a multiple-x win at the
- * thousands-of-entities mega-lobby tail.
- */
+/** Up to this count, scan the coordinates directly. */
 export const INDEX_CROSSOVER = 512;
 
 /** Maximum spatial cells retained by one cells-mode subscriber, including hysteresis. */
@@ -78,27 +63,34 @@ export function cellRange(x, y, radius, cell, limit, out) {
 }
 
 /**
- * Pack a grid cell coordinate pair into one numeric key. Covers +-32k cells per
- * axis (at the default 256-unit cell, +-8.3M position units). A key collision
- * can only over-deliver - every pulled entry is re-tested against the exact
- * radius - never blank a region.
- * @param {number} cx
- * @param {number} cy
+ * Select a bucket from the high bits so aligned cells spread across the
+ * table. Fold in the upper word for coordinates outside the signed 32-bit
+ * range. The bucket still compares both original coordinates for equality.
+ * @param {number} x @param {number} y @param {number} shift
+ * @internal
  */
-export function packCell(cx, cy) {
-	return ((cx & 0xffff) << 16) | (cy & 0xffff);
+export function cellSlot(x, y, shift) {
+	let hx = Math.imul(x, 73856093);
+	let hy = Math.imul(y, 19349663);
+	if (x !== (x | 0) || y !== (y | 0)) {
+		hx ^= Math.imul(x / 0x100000000, 83492791);
+		hy ^= Math.imul(y / 0x100000000, 49979687);
+	}
+	// Different shifts prevent matching products on a diagonal cancelling out.
+	return Math.imul(hx ^ (hx >>> 16) ^ hy ^ (hy >>> 15), 0x9e3779b1) >>> shift;
 }
 
 /**
  * Create a per-topic spatial index. Owns the per-tick scratch (a generation-stamped
  * open-addressing typed-array grid with intrusive linked lists and a reused query
  * output buffer).
- * @param {{ cell?: number }} [opts] - grid cell size in position units (default 256).
+ * @param {{ cell?: number, generationLimit?: number }} [opts] - grid cell size in position units (default 256).
  */
-export function createSpatialIndex({ cell = 256 } = {}) {
+export function createSpatialIndex({ cell = 256, generationLimit = 0x7fffffff } = {}) {
 	if (!Number.isFinite(cell) || cell <= 0) throw new RangeError('spatial cell must be a finite positive number');
 	let tableCap = 128;
 	let tableMask = tableCap - 1;
+	let tableShift = 32 - Math.log2(tableCap);
 	/** @type {Int32Array} generation stamp per open-addressing bucket */
 	let bucketGen = new Int32Array(tableCap);
 	/** @type {Int32Array} head entity index (-1 if empty) per bucket */
@@ -110,7 +102,7 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 	/** @type {Int32Array} intrusive next-entity-index chain (sized >= n) */
 	let slotNext = new Int32Array(64);
 	let gen = 0;
-	let builtCount = 0;
+	let built = false;
 	/** @type {number[]} reused query result (entry indices) */
 	const out = [];
 	const range = { x: 0, y: 0, width: 0, height: 0 };
@@ -132,19 +124,15 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 			while (nextCap < minCap) nextCap *= 2;
 			tableCap = nextCap;
 			tableMask = nextCap - 1;
+			tableShift = 32 - Math.log2(nextCap);
 			bucketGen = new Int32Array(nextCap);
 			bucketHead = new Int32Array(nextCap);
 			bucketX = new Float64Array(nextCap);
 			bucketY = new Float64Array(nextCap);
 			gen = 1;
 		} else {
-			gen++;
-			if (gen >= 0x7fffffff) {
-				bucketGen.fill(0);
-				gen = 1;
-			}
+			release();
 		}
-		builtCount = 0;
 	}
 
 	/**
@@ -153,12 +141,14 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 	 * @param {number} i @param {number} cx @param {number} cy
 	 */
 	function insertCell(i, cx, cy) {
-		let slot = ((Math.imul(cx | 0, 73856093) ^ Math.imul(cy | 0, 19349663)) >>> 0) & tableMask;
+		// No indexed query can reach these cells. A query outside the safe
+		// grid domain still scans all of the original coordinates.
+		if (!Number.isSafeInteger(cx) || !Number.isSafeInteger(cy)) return;
+		let slot = cellSlot(cx, cy, tableShift);
 		while (bucketGen[slot] === gen) {
 			if (bucketX[slot] === cx && bucketY[slot] === cy) {
 				slotNext[i] = bucketHead[slot];
 				bucketHead[slot] = i;
-				builtCount++;
 				return;
 			}
 			slot = (slot + 1) & tableMask;
@@ -168,7 +158,6 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 		bucketY[slot] = cy;
 		bucketHead[slot] = i;
 		slotNext[i] = -1;
-		builtCount++;
 	}
 
 	/**
@@ -180,33 +169,19 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 	 */
 	function buildSoA(xs, ys, hasPos, n) {
 		prepareTable(n);
-		for (let i = 0; i < n; i++) {
+		built = n > 0;
+		// Prepending in reverse preserves catalog order inside each cell.
+		for (let i = n - 1; i >= 0; i--) {
 			if (hasPos[i] === 0) continue;
 			insertCell(i, Math.floor(xs[i] / cell), Math.floor(ys[i] / cell));
 		}
 	}
 
-	/**
-	 * Bin this tick's positioned entities into cells. A null position is
-	 * always-visible (delivered to every subscriber) and is never binned - the
-	 * caller passes those indices to every query via `alwaysVisible`.
-	 * @param {Array<{ x: number, y: number } | null>} positions - resolved position per entry index
-	 * @param {number} n - positions.length
-	 */
-	function build(positions, n) {
-		prepareTable(n);
-		for (let i = 0; i < n; i++) {
-			const p = positions[i];
-			if (p === null) continue;
-			insertCell(i, Math.floor(p.x / cell), Math.floor(p.y / cell));
-		}
-	}
-
 	/** Invalidate the current tick's bins in O(1) via generation bump. */
 	function release() {
-		builtCount = 0;
+		built = false;
 		gen++;
-		if (gen >= 0x7fffffff) {
+		if (gen >= generationLimit) {
 			bucketGen.fill(0);
 			gen = 1;
 		}
@@ -249,12 +224,15 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 	 * @returns {number[]}
 	 */
 	function cullIndexedSoA(cx, cy, radius, xs, ys, hasPos, n, alwaysVisible) {
-		if (builtCount === 0) {
+		if (!built) {
 			out.length = 0;
 			for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
 			return out;
 		}
-		if (!cellRange(cx, cy, radius, cell, n, range)) {
+		// Subtraction and squaring can round a point in the adjacent cell
+		// onto the boundary. Widen only the cell search, never the distance test.
+		const searchRadius = radius * (1 + 2 * Number.EPSILON);
+		if (!cellRange(cx, cy, searchRadius, cell, n, range)) {
 			return cullDirectSoA(cx, cy, radius, xs, ys, hasPos, n, alwaysVisible);
 		}
 		const r2 = radius * radius;
@@ -266,10 +244,9 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 		const { x: x0, y: y0, width, height } = range;
 		for (let iy = 0; iy < height; iy++) {
 			const qcy = y0 + iy;
-			const hy = Math.imul(qcy | 0, 19349663);
 			for (let ix = 0; ix < width; ix++) {
 				const qcx = x0 + ix;
-				let slot = ((Math.imul(qcx | 0, 73856093) ^ hy) >>> 0) & tableMask;
+				let slot = cellSlot(qcx, qcy, tableShift);
 				while (bucketGen[slot] === gen) {
 					if (bucketX[slot] === qcx && bucketY[slot] === qcy) {
 						for (let i = bucketHead[slot]; i !== -1; i = slotNext[i]) {
@@ -286,97 +263,13 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 		return out;
 	}
 
-	/**
-	 * Flat distance-squared cull over every entity. Used below INDEX_CROSSOVER,
-	 * where the set is small enough that building an index does not pay. Writes
-	 * the in-radius entry indices (plus every always-visible index) into the
-	 * shared `out` buffer.
-	 * @param {number} cx @param {number} cy @param {number} radius
-	 * @param {Array<{ x: number, y: number } | null>} positions
-	 * @param {number} n
-	 * @param {number[]} alwaysVisible - entry indices with no resolvable position
-	 * @returns {number[]}
-	 */
-	function cullDirect(cx, cy, radius, positions, n, alwaysVisible) {
-		const r2 = radius * radius;
-		out.length = 0;
-		for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
-		// Keep the ordinary squared-distance loop unchanged. At the numeric
-		// extremes, normalize bounded deltas before squaring them. An infinite
-		// broadphase radius deliberately over-delivers instead of losing targets.
-		if (r2 < MIN_NORMAL_SQUARE || !Number.isFinite(r2)) {
-			for (let i = 0; i < n; i++) {
-				const p = positions[i];
-				if (p === null) continue;
-				if (withinRadius(p.x - cx, p.y - cy, radius, r2)) out.push(i);
-			}
-			return out;
-		}
-		for (let i = 0; i < n; i++) {
-			const p = positions[i];
-			if (p === null) continue;
-			const dx = p.x - cx;
-			const dy = p.y - cy;
-			if (dx * dx + dy * dy <= r2) out.push(i);
-		}
-		return out;
-	}
-
-	/**
-	 * Spatial-index cull: walk only the cells the radius's bounding box spans and
-	 * distance-squared-test their entities. Per-subscriber cost is O(spanned
-	 * cells + entities in them), not O(all entities). A radius spanning more cells
-	 * than there are entities sees ~the whole board, so it falls back to the flat
-	 * scan (the deliver-all clamp), bounding worst-case cost at O(entities).
-	 * @param {number} cx @param {number} cy @param {number} radius
-	 * @param {Array<{ x: number, y: number } | null>} positions
-	 * @param {number} n
-	 * @param {number[]} alwaysVisible
-	 * @returns {number[]}
-	 */
-	function cullIndexed(cx, cy, radius, positions, n, alwaysVisible) {
-		if (builtCount === 0) {
-			out.length = 0;
-			for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
-			return out;
-		}
-		if (!cellRange(cx, cy, radius, cell, n, range)) {
-			return cullDirect(cx, cy, radius, positions, n, alwaysVisible);
-		}
-		const r2 = radius * radius;
-		if (r2 < MIN_NORMAL_SQUARE || !Number.isFinite(r2)) return cullDirect(cx, cy, radius, positions, n, alwaysVisible);
-		out.length = 0;
-		for (let a = 0; a < alwaysVisible.length; a++) out.push(alwaysVisible[a]);
-		const { x: x0, y: y0, width, height } = range;
-		for (let iy = 0; iy < height; iy++) {
-			const qcy = y0 + iy;
-			const hy = Math.imul(qcy | 0, 19349663);
-			for (let ix = 0; ix < width; ix++) {
-				const qcx = x0 + ix;
-				let slot = ((Math.imul(qcx | 0, 73856093) ^ hy) >>> 0) & tableMask;
-				while (bucketGen[slot] === gen) {
-					if (bucketX[slot] === qcx && bucketY[slot] === qcy) {
-						for (let i = bucketHead[slot]; i !== -1; i = slotNext[i]) {
-							const p = positions[i];
-							const dx = p.x - cx;
-							const dy = p.y - cy;
-							if (dx * dx + dy * dy <= r2) out.push(i);
-						}
-						break;
-					}
-					slot = (slot + 1) & tableMask;
-				}
-			}
-		}
-		return out;
-	}
-
 	/** Reset all scratch (topic teardown). */
 	function reset() {
 		out.length = 0;
-		builtCount = 0;
+		built = false;
 		tableCap = 128;
 		tableMask = tableCap - 1;
+		tableShift = 32 - Math.log2(tableCap);
 		bucketGen = new Int32Array(tableCap);
 		bucketHead = new Int32Array(tableCap);
 		bucketX = new Float64Array(tableCap);
@@ -385,5 +278,5 @@ export function createSpatialIndex({ cell = 256 } = {}) {
 		gen = 0;
 	}
 
-	return { build, buildSoA, release, cullDirect, cullDirectSoA, cullIndexed, cullIndexedSoA, reset };
+	return { buildSoA, release, cullDirectSoA, cullIndexedSoA, reset };
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSpatialIndex, INDEX_CROSSOVER } from '../src/server/spatial.js';
+import { coordinates } from './helpers/coordinates.js';
 import { createInterestState } from '../src/server/interest.js';
 
 const cases = [
@@ -22,16 +23,30 @@ const catalogFor = ({ radius, outside }) => [
 ];
 
 describe('spatial radius comparisons at numeric boundaries', () => {
+	it.each([
+		{ cell: 0.1, center: 0.8, radius: 0.5, boundary: 0.3, outside: 0.299 },
+		{ cell: 256, center: 500, radius: 500, boundary: -1e-14, outside: -1e-12 }
+	])('keeps the inclusive boundary when subtraction rounds into an adjacent cell of size $cell',
+		({ cell, center, radius, boundary, outside }) => {
+			const index = createSpatialIndex({ cell });
+			const points = coordinates([{ x: boundary, y: 0 }, { x: outside, y: 0 },
+				{ x: center, y: boundary - center }, ...Array(INDEX_CROSSOVER).fill(null)]);
+			index.buildSoA(...points);
+			expect(index.cullDirectSoA(center, 0, radius, ...points, [])).toEqual([0, 2]);
+			expect(index.cullIndexedSoA(center, 0, radius, ...points, []).slice().sort()).toEqual([0, 2]);
+		});
+
 	for (const mode of ['direct', 'indexed']) {
 		it.each(cases)('keeps axial boundaries and excludes outside points for $label through ' + mode, ({ radius, outside }) => {
 			const positions = [{ x: 0, y: 0 }, { x: radius, y: 0 }, { x: -radius, y: 0 },
 				{ x: outside, y: 0 }, { x: radius, y: radius }, ...Array(INDEX_CROSSOVER).fill(null)];
 			const always = positions.length - 1;
 			const index = createSpatialIndex();
-			index.build(positions, positions.length);
+			const points = coordinates(positions);
+			index.buildSoA(...points);
 			const visible = mode === 'indexed'
-				? index.cullIndexed(0, 0, radius, positions, positions.length, [always])
-				: index.cullDirect(0, 0, radius, positions, positions.length, [always]);
+				? index.cullIndexedSoA(0, 0, radius, ...points, [always])
+				: index.cullDirectSoA(0, 0, radius, ...points, [always]);
 			// The expected set follows the axis and diagonal geometry directly.
 			expect([...visible].sort((a, b) => a - b)).toEqual([0, 1, 2, always]);
 		});
@@ -40,10 +55,11 @@ describe('spatial radius comparisons at numeric boundaries', () => {
 			const positions = [{ x: 0, y: 0 }, { x: Number.MIN_VALUE, y: 0 },
 				{ x: 0, y: -Number.MIN_VALUE }, null];
 			const index = createSpatialIndex();
-			index.build(positions, positions.length);
+			const points = coordinates(positions);
+			index.buildSoA(...points);
 			const visible = mode === 'indexed'
-				? index.cullIndexed(0, 0, 0, positions, positions.length, [3])
-				: index.cullDirect(0, 0, 0, positions, positions.length, [3]);
+				? index.cullIndexedSoA(0, 0, 0, ...points, [3])
+				: index.cullDirectSoA(0, 0, 0, ...points, [3]);
 			expect([...visible].sort((a, b) => a - b)).toEqual([0, 3]);
 		});
 
@@ -51,10 +67,11 @@ describe('spatial radius comparisons at numeric boundaries', () => {
 			const radius = Number.MAX_VALUE;
 			const positions = [{ x: 0, y: 0 }, { x: radius, y: 0 }, { x: -radius, y: 0 }, { x: radius, y: radius }];
 			const index = createSpatialIndex();
-			index.build(positions, positions.length);
+			const points = coordinates(positions);
+			index.buildSoA(...points);
 			const visible = mode === 'indexed'
-				? index.cullIndexed(0, 0, radius, positions, positions.length, [])
-				: index.cullDirect(0, 0, radius, positions, positions.length, []);
+				? index.cullIndexedSoA(0, 0, radius, ...points, [])
+				: index.cullDirectSoA(0, 0, radius, ...points, []);
 			expect([...visible].sort((a, b) => a - b)).toEqual([0, 1, 2]);
 		});
 	}
@@ -86,10 +103,11 @@ describe('spatial radius comparisons at numeric boundaries', () => {
 	it('retains the reusable query buffer for ordinary radii', () => {
 		const index = createSpatialIndex();
 		const positions = [{ x: 0, y: 0 }, { x: 2, y: 0 }, { x: 20, y: 0 }];
-		index.build(positions, positions.length);
-		const first = index.cullDirect(0, 0, 10, positions, positions.length, []);
+		const points = coordinates(positions);
+		index.buildSoA(...points);
+		const first = index.cullDirectSoA(0, 0, 10, ...points, []);
 		expect([...first]).toEqual([0, 1]);
-		const next = index.cullDirect(20, 0, 1, positions, positions.length, []);
+		const next = index.cullDirectSoA(20, 0, 1, ...points, []);
 		expect(next).toBe(first);
 		expect([...next]).toEqual([2]);
 	});

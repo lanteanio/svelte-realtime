@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as spatial from '../src/server/spatial.js';
+import { coordinates } from './helpers/coordinates.js';
 import { createInterestState } from '../src/server/interest.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { createTestEnv } from '../src/testing.js';
@@ -13,14 +14,13 @@ import { mockWs } from './helpers/mock-ws.js';
 import { toArrayBuffer } from './helpers/encode.js';
 
 const huge = 1e30;
-const { createSpatialIndex, cellRange, MAX_CELL_BLOCK } = spatial;
+const { createSpatialIndex, cellRange, MAX_CELL_BLOCK, INDEX_CROSSOVER } = spatial;
 const position = state => state.global ? null : { x: state.x, y: state.y };
 
 // Instance-scoped work-bound assertions without patching Map.prototype or Set.prototype process-wide.
-function indexedQuery(index, x, y, radius, positions, always = []) {
+function indexedQuery(index, x, y, radius, [xs, ys, hasPos, n], always = [], maxReads = n * 4 + 32) {
 	let reads = 0;
-	const maxReads = positions.length * 4 + 32;
-	const tracked = new Proxy(positions, {
+	const tracked = new Proxy(xs, {
 		get(target, prop, receiver) {
 			if (typeof prop === 'string' && /^\d+$/.test(prop) && ++reads > maxReads) {
 				throw new Error('spatial query exceeded its entity work bound');
@@ -28,10 +28,21 @@ function indexedQuery(index, x, y, radius, positions, always = []) {
 			return Reflect.get(target, prop, receiver);
 		}
 	});
-	return [...index.cullIndexed(x, y, radius, tracked, positions.length, always)];
+	return [...index.cullIndexedSoA(x, y, radius, tracked, ys, hasPos, n, always)];
 }
 
 describe('finite spatial numeric domain', () => {
+	it.each([2, INDEX_CROSSOVER + 1])('clears non-finite positions on the next tick with %i entities', n => {
+		const state = createInterestState({ radius: 5, cell: 32, position });
+		const catalog = Array.from({ length: n }, (_, i) => ({ key: 'p' + i, state: { x: 100 * i, y: 0 } }));
+		state.reportCenter('viewer', 0, 0);
+		state.compute(catalog, ['viewer'], 0);
+		expect(state.candidatesAt(0, 0, 5)).toEqual(['p0']);
+		catalog[0].state = { x: NaN, y: 0 };
+		state.reportCenter('viewer', -100, 0);
+		expect([...state.compute(catalog, ['viewer'], 1).get('viewer')]).toEqual(['p0']);
+		expect(state.candidatesAt(0, 0, 5)).toEqual([]);
+	});
 	it.each([0, -1, NaN, Infinity, -Infinity])('rejects the invalid cell size %s before indexing', cell => {
 		expect(() => createSpatialIndex({ cell })).toThrow('cell');
 	});
@@ -55,17 +66,20 @@ describe('finite spatial numeric domain', () => {
 		const index = createSpatialIndex({ cell: 1 });
 		const positions = [
 			{ x, y: 0 }, { x: x - 1, y: 0 }, { x: x + 1, y: 0 }, { x, y: 1 },
-			{ x, y: 2 }, { x: 0, y: 10 }, { x: 0, y: 20 }, { x: 0, y: 30 }, null
+			{ x, y: 2 }, { x: 0, y: 10 }, { x: 0, y: 20 }, { x: 0, y: 30 }, null,
+			{ x: 0, y: 40 }, { x: 0, y: 50 }, { x: 0, y: 60 }
 		];
-		index.build(positions, positions.length);
-		expect(indexedQuery(index, x, 0, 1, positions, [8]).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 8]);
+		const points = coordinates(positions);
+		index.buildSoA(...points);
+		expect(indexedQuery(index, x, 0, 1, points, [8], 4).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 8]);
 	});
 
 	it.each([256, Number.MIN_VALUE])('falls back to a bounded exact cull for an enormous center with cell %s', cell => {
 		const index = createSpatialIndex({ cell });
 		const positions = [{ x: huge, y: 0 }, { x: 0, y: 0 }, null];
-		index.build(positions, positions.length);
-		expect(indexedQuery(index, huge, 0, 100, positions, [2])).toEqual([2, 0]);
+		const points = coordinates(positions);
+		index.buildSoA(...points);
+		expect(indexedQuery(index, huge, 0, 100, points, [2])).toEqual([2, 0]);
 	});
 
 	it('does not turn overflowing squared distances into in-range entities', () => {
@@ -74,17 +88,19 @@ describe('finite spatial numeric domain', () => {
 			{ x: Number.MAX_VALUE, y: 0 }, { x: -Number.MAX_VALUE, y: 0 },
 			{ x: 0, y: 0 }, { x: 0, y: Number.MAX_VALUE }
 		];
-		index.build(positions, positions.length);
-		expect(indexedQuery(index, Number.MAX_VALUE, 0, Number.MAX_VALUE, positions)).toEqual([0, 2]);
-		expect([...index.cullDirect(Number.MAX_VALUE, 0, Number.MAX_VALUE, positions, positions.length, [])]).toEqual([0, 2]);
+		const points = coordinates(positions);
+		index.buildSoA(...points);
+		expect(indexedQuery(index, Number.MAX_VALUE, 0, Number.MAX_VALUE, points)).toEqual([0, 2]);
+		expect([...index.cullDirectSoA(Number.MAX_VALUE, 0, Number.MAX_VALUE, ...points, [])]).toEqual([0, 2]);
 	});
 
 	it('does not turn underflowing squared distances into in-range entities', () => {
 		const index = createSpatialIndex({ cell: Number.MIN_VALUE });
 		const positions = [{ x: 0, y: 0 }, { x: Number.MIN_VALUE, y: 0 }, { x: 2 * Number.MIN_VALUE, y: 0 }, { x: Number.MIN_VALUE, y: Number.MIN_VALUE }];
-		index.build(positions, positions.length);
-		expect(indexedQuery(index, 0, 0, Number.MIN_VALUE, positions)).toEqual([0, 1]);
-		expect([...index.cullDirect(0, 0, Number.MIN_VALUE, positions, positions.length, [])]).toEqual([0, 1]);
+		const points = coordinates(positions);
+		index.buildSoA(...points);
+		expect(indexedQuery(index, 0, 0, Number.MIN_VALUE, points)).toEqual([0, 1]);
+		expect([...index.cullDirectSoA(0, 0, Number.MIN_VALUE, ...points, [])]).toEqual([0, 1]);
 	});
 
 	it('ignores an unsafe report without poisoning the prior center above the index crossover', () => {
