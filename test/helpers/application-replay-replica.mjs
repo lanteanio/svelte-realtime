@@ -5,7 +5,7 @@ import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
 import { createTestServer } from 'svelte-adapter-uws/testing';
 import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
 import { createPubSubBus } from 'svelte-adapter-uws-extensions/redis/pubsub';
-import { __register, live, realtime } from '../../src/server.js';
+import { __register, __registerEffect, live, realtime } from '../../src/server.js';
 import { __rpc, __stream, resumeOnline, simulateOffline } from '../../src/client.js';
 
 const [name, storage, writer, history] = process.argv.slice(2);
@@ -37,6 +37,10 @@ async function rows(after = offset) {
 	return ids.map((id, i) => ({ id, seq: offset + start + i + 1 }));
 }
 const merge = { merge: 'latest', max: 512 };
+let tailArrived = false;
+__registerEffect('items/watch', live.effect([topic], (_event, data) => {
+	if (data.id === 'tail') tailArrived = true;
+}));
 __register('items/read', live.public(live.stream(topic, () => {
 	loads++;
 	return rows();
@@ -102,6 +106,7 @@ async function until(ready) {
 let held;
 async function command({ action, ids, count }) {
 	if (action === 'offline') simulateOffline();
+	if (action === 'waitForTail') await until(() => tailArrived);
 	if (action === 'resume') resumeOnline();
 	if (action === 'hold') {
 		held = write(heldId);

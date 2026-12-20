@@ -318,19 +318,22 @@ runtime. The chaos CI job runs this packed artifact check before browser tests.
 Some tests need a real Redis server and are skipped without `REDIS_URL`, so
 `npm run verify:pr` passes without them. Run them when you change cluster
 erasure, document storage, replay, rooms across instances, distributed locks
-or shared surfaces. The command finds every test file that reads `REDIS_URL`.
+or shared surfaces. The onboarding job and the command below use Git to find
+every `test/**/*.test.js` file that mentions `REDIS_URL`, including new files
+you haven't staged. The command fails if the URL is missing or blank.
 
 ```sh
 docker run --rm -d --name realtime-redis -p 6379:6379 redis:7.4-alpine
 export REDIS_URL=redis://127.0.0.1:6379
-npx vitest run $(git grep -l 'process.env.REDIS_URL' -- 'test/*.test.js')
+npm run test:redis
 docker stop realtime-redis
 ```
 
 In PowerShell set the variable with `$env:REDIS_URL='redis://127.0.0.1:6379'`
-and run `npx vitest run (git grep -l 'process.env.REDIS_URL' -- 'test/*.test.js')`.
-`test/application-replicas.redis.test.js` also runs its Postgres cases when
-`POSTGRES_URL` points at a Postgres server.
+and run `npm run test:redis`.
+The onboarding job also starts PostgreSQL 17 for the two replica cases that
+use a Redis bus with a PostgreSQL replay buffer. To include those locally,
+set `POSTGRES_URL` to a disposable database before running the command.
 
 ### Smooth socket tests
 

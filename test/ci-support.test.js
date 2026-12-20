@@ -1,8 +1,57 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
-import { readSupport, supportMatrices, validateSupport, combinationId } from '../scripts/check-ci-support.js';
+import { readSupport, redisUrlKey, supportMatrices, validateSupport, combinationId } from '../scripts/check-ci-support.js';
 import { resolvePeerVersions } from '../scripts/run-peer-compat.js';
 
 const input = readSupport();
+
+describe('Redis coverage', () => {
+	it('rejects a disabled Redis step or a missing connection to the service', () => {
+		const changed = structuredClone(input);
+		const step = changed.workflow.jobs.onboarding.steps.find(step => step.run === 'npm run test:redis');
+		step['continue-on-error'] = true;
+		expect(() => validateSupport(changed)).toThrow(/unconditional CI command/);
+		delete step['continue-on-error'];
+		delete step.env[redisUrlKey];
+		expect(() => validateSupport(changed)).toThrow(/onboarding service/);
+		expect(input.pkg.scripts['test:redis']).toBe('node scripts/test-redis.js');
+	});
+
+	it('requires the URL and runs even newly added, nested Redis suites', () => {
+		const cwd = mkdtempSync(join(tmpdir(), 'redis-suites-'));
+		const run = url => {
+			const env = { ...process.env };
+			delete env[redisUrlKey];
+			if (url !== undefined) env[redisUrlKey] = url;
+			return spawnSync(process.execPath, [resolve('scripts/test-redis.js')], { cwd, env, encoding: 'utf8' });
+		};
+		try {
+			execFileSync('git', ['init', '-q'], { cwd });
+			mkdirSync(join(cwd, 'test/nested'), { recursive: true });
+			writeFileSync(join(cwd, 'test/other.test.js'), 'throw Error("unrelated suite")');
+			for (const url of [undefined, '   ']) {
+				const missing = run(url);
+				expect(missing.status).toBe(1);
+				expect(missing.stderr).toContain(redisUrlKey + ' is required');
+			}
+			const url = 'redis://127.0.0.1:6379';
+			const empty = run(url);
+			expect(empty.status).toBe(1);
+			expect(empty.stderr).not.toContain('unrelated suite');
+			writeFileSync(join(cwd, 'test/nested/new suite.test.js'),
+				'if (process.env.' + redisUrlKey + ') throw Error("selected new suite")');
+			const failure = run(url);
+			expect(failure.status).toBe(1);
+			expect(failure.stderr).toContain('selected new suite');
+			expect(failure.stderr).not.toContain('unrelated suite');
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	}, 15000);
+});
 
 describe('runtime coverage', () => {
 	it('keeps the full peer product on development pushes, nightly and manual runs', () => {

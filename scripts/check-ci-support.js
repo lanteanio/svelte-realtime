@@ -8,6 +8,7 @@ import { parse } from 'yaml';
 import { isScriptEntry } from './script-entry.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+export const redisUrlKey = 'REDIS_URL';
 const load = (file) => JSON.parse(readFileSync(resolve(root, file), 'utf8'));
 const matrixExpression = '${{ fromJSON(needs.support.outputs.node) }}';
 const peersExpression = '${{ fromJSON(needs.support.outputs.peers) }}';
@@ -104,6 +105,7 @@ export function validatePeerCoverage(input) {
 function requiredCommand(job, command) {
 	const step = job?.steps?.find(step => step.run === command);
 	assert.ok(step && !Object.hasOwn(step, 'if') && !Object.hasOwn(step, 'continue-on-error'), 'Missing unconditional CI command: ' + command);
+	return step;
 }
 
 function runtimeJob(job, expression = matrixExpression, condition) {
@@ -140,6 +142,12 @@ export function validateSupport(input) {
 	requiredCommand(workflow.jobs.verify, 'npm run test:smooth-stack');
 	requiredCommand(workflow.jobs.smoke, 'npm run smoke');
 	requiredCommand(workflow.jobs.kit, 'npm run test:kit');
+	const { onboarding } = workflow.jobs;
+	assert.ok(onboarding && !Object.hasOwn(onboarding, 'if') && !Object.hasOwn(onboarding, 'continue-on-error'), 'Redis tests must run unconditionally');
+	const redis = requiredCommand(onboarding, 'npm run test:redis');
+	assert.ok(onboarding.services?.redis?.ports?.includes('6379:6379'), 'Redis service must expose port 6379');
+	assert.equal(redis.env?.[redisUrlKey], 'redis://127.0.0.1:6379', 'Redis tests must use the onboarding service');
+	assert.ok(onboarding.services.postgres && redis.env.POSTGRES_URL, 'Replica tests need PostgreSQL');
 	runtimeJob(chaos.jobs['recovery-chaos']);
 	requiredCommand(chaos.jobs['recovery-chaos'], 'npm run test:lifecycle');
 	requiredCommand(chaos.jobs['recovery-chaos'], 'npm run test:chaos:parallel');

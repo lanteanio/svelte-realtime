@@ -73,6 +73,9 @@ for (const storage of ['log', 'sortedset', 'stream', 'postgres']) {
 				// must take an authoritative snapshot, even after 103 arrived.
 				await call(b, 'offline');
 				await call(a, 'write', expected.length + 1, ['tail']);
+				// A's acknowledgement can beat delivery to B. Keep B offline
+				// through that delivery so it cannot overlap the loader snapshot.
+				await call(b, 'waitForTail');
 				const snapshot = await call(b, 'resume', expected.length + 1);
 				expect(snapshot.loads).toBe(2);
 				expect(snapshot.rows.map(row => row.id).sort()).toEqual([...expected, 'tail'].sort());

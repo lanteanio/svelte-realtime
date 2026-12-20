@@ -167,10 +167,11 @@ jobs:
         run: npx vitest run test/idempotency.postgres.test.js
         env:
           INTEGRATION_POSTGRES_URL: postgresql://postgres:realtime_test@127.0.0.1:5432/realtime
-      - name: Run the tests that need a Redis
-        run: npx vitest run test/forget-cluster-redis.test.js test/forget-cluster-workers.test.js test/doc-admission-store.test.js test/doc-coordinator.test.js test/stream-replay-application.redis.test.js test/shared-surfaces.adapter.test.js test/rooms-multi-instance.redis.test.js test/rooms-lease-fencing.redis.test.js test/received-watchers.adapter.test.js
+      - name: Run all Redis tests
+        run: npm run test:redis
         env:
           REDIS_URL: redis://127.0.0.1:6379
+          POSTGRES_URL: postgresql://postgres:realtime_test@127.0.0.1:5432/realtime
       - run: npx playwright install --with-deps chromium
       - run: npm run test:coverage:sim
       - name: Run every CLI template through cold dev, restarted dev and production
