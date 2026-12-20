@@ -121,7 +121,11 @@ export const join = live(async (ctx, roomId) => {
 {/each}
 ```
 
-Events: `join` (add/update by key), `leave` (remove by key), `set` (replace all).
+Use `join` to add or replace a member, `leave` to remove one and `set` to
+replace the roster. An `update` changes only the supplied fields for that
+key. For example, a typing update preserves the member's selection. An
+optimistic update captures its accepted fields so a later rollback can
+restore the previous entry without reading the input again.
 
 ## cursor
 

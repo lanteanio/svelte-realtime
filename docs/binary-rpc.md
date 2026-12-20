@@ -27,3 +27,7 @@ export const uploadAvatar = live.binary(async (ctx, buffer, filename) => {
 ```
 
 The wire format uses a compact binary frame: `0x00` marker byte + uint16 BE header length + JSON header + raw binary payload. This avoids base64 overhead entirely.
+
+The client copies only the bytes in the supplied view into a frame owned by
+that call. Concurrent calls keep separate frames, even if a transport queues
+them or retains them after sending.

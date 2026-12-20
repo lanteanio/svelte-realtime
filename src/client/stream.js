@@ -2426,7 +2426,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 	 *   server frame: it applies as given and neither reads nor moves the
 	 *   cursor / presence publisher marks, which describe the server state's
 	 *   ordering only.
-	 * @param {{fields?: any} | null} [presenceDelta] Accepted fields for whole-list overlays.
+	 * @param {{data?: any} | null} [presenceDelta] Accepted fields for rollback.
 	 * @returns {{ value: any, replaced: boolean, modified: boolean }}
 	 *   - `value`: the (possibly new) value reference. May be a fresh
 	 *     reference (e.g. after `data` replacement) or the same reference
@@ -2514,19 +2514,19 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				// A delta that overtook its join (no entry yet) seeds an entry
 				// without `data`, which the join lands on (see above) and which
 				// the multiplayer room views leave out until then.
-				const idx = index.get(data.key);
+				const member = data.key;
+				const ordered = !local && _isOrdered(data);
+				let order = ordered ? _presenceFieldOrder.get(member) : undefined;
+				// Hold a single change without a temporary patch object. A getter
+				// can deliver another update, so read all fields before copying the row.
+				let pendingField, pendingValue;
 				let fields = null;
-				if (!local && _isOrdered(data)) {
-					// Ordered delta: apply each field only when its publisher
-					// has not already delivered a newer frame for that field, so
-					// a reordered pair (`typing: false` behind `typing: true`)
-					// cannot park a stale flag. The token itself stays out of the
-					// entry, a seeded one included; the entry carries only the
-					// presence fields.
-					let order = _presenceFieldOrder.get(data.key);
-					for (const field of Object.keys(data)) {
-						if (field === 'key' || field === '_p' || field === '_n' || field === '__proto__' || field === 'constructor' || field === 'prototype') continue;
-						if (!order) { order = new Map(); _presenceFieldOrder.set(data.key, order); }
+				for (const field of Object.keys(data)) {
+					if (field === 'key' || field === '__proto__' || field === 'constructor' || field === 'prototype') continue;
+					if (ordered) {
+						// A publisher can supersede one field without replacing the others.
+						if (field === '_p' || field === '_n') continue;
+						if (!order) { order = new Map(); _presenceFieldOrder.set(member, order); }
 						let marks = order.get(field);
 						if (!marks) {
 							if (order.size >= _PRESENCE_FIELD_ORDER_MAX) {
@@ -2540,23 +2540,23 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 							order.set(field, marks);
 						}
 						if (!_admitOrdered(marks, data)) continue;
-						(fields ??= { key: data.key })[field] = data[field];
 					}
-					if (fields === null) return { value, replaced: false, modified: false };
-				} else {
-					fields = { key: data.key };
-					for (const field of Object.keys(data)) {
-						if (field === 'key' || field === '__proto__' || field === 'constructor' || field === 'prototype') continue;
-						fields[field] = data[field];
-					}
+					if (pendingField !== undefined) (fields ??= { key: member })[pendingField] = pendingValue;
+					pendingField = field;
+					pendingValue = data[field];
 				}
-				if (presenceDelta) presenceDelta.fields = fields;
+				if (pendingField === undefined && ordered) return { value, replaced: false, modified: false };
+				const idx = index.get(member);
+				const direct = fields === null && idx !== undefined && !presenceDelta;
+				fields ??= direct ? { ...value[idx], key: member } : { key: member };
+				if (pendingField !== undefined) fields[pendingField] = pendingValue;
+				if (presenceDelta) presenceDelta.data = idx === undefined ? { ...fields } : fields;
 				if (idx !== undefined) {
-					value[idx] = { ...value[idx], ...fields };
+					value[idx] = direct ? fields : { ...value[idx], ...fields };
 				} else {
-					index.set(data.key, value.length);
+					index.set(member, value.length);
 					value.push(fields);
-					if (!local) _presenceSeeded.add(data.key);
+					if (!local) _presenceSeeded.add(member);
 				}
 			} else if (event === 'set') {
 				if (!local) {
@@ -2700,7 +2700,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					evictedCandidate !== undefined && evictedCandidate !== rowKey && !base.index.has(evictedCandidate);
 				if (result.modified && keyedWrite) {
 					const row = rollback.hasWhole && !base.index.has(rowKey) ? sanitizeRowData(change.data) : undefined;
-					rollback.row(change.event, rowKey, last, wasEvicted ? evictedCandidate : undefined, row, presenceDelta?.fields);
+					rollback.row(change.event, rowKey, last, wasEvicted ? evictedCandidate : undefined, row, presenceDelta?.data);
 				}
 				if (merge === 'latest') {
 					rollback.append(1);
@@ -2789,7 +2789,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			// are paired across mutate-push and _drainQueue. The index marks it:
 			// the value itself is null for a `set` stream that holds null.
 			assert(_serverIndex !== null, 'realtime/optimistic.queue.serverValue-iff-nonempty', { queueLen: _optimisticQueue.length, hasServerIndex: _serverIndex !== null });
-			const result = _applyMergeFn(_serverValue, _serverIndex, envelope, !!manual);
+			const result = _applyMergeFn(_serverValue, _serverIndex, envelope, !!manual, manual?.entry?.change);
 			_serverValue = result.value;
 			if (!result.modified && (merge === 'crud' || merge === 'set')) {
 				// An unchanged server set wins at settlement without confirming
@@ -2829,7 +2829,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 				return _writeCursorSample(_frameValue, _index, data, false) ? false : null;
 			}
 		}
-		const result = _applyMergeFn(frame ? _frameValue : currentValue, _index, envelope, !!manual);
+		const result = _applyMergeFn(frame ? _frameValue : currentValue, _index, envelope, !!manual, manual?.entry?.change);
 		if (frame) {
 			if (result.replaced) _frameDeletes.count = 0;
 			_latestHead = 0;

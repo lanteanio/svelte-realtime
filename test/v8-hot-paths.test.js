@@ -264,6 +264,46 @@ describe('server and client hot-path optimizations', () => {
 		expect(rtt.minUplink()).toBe(10);
 	});
 
+	it('updates a member moved by a leave while reading the delta', async () => {
+		const { __stream } = await import('../src/client.js');
+		const roster = __stream('people/move', { merge: 'presence' });
+		const original = [{ key: 'a' }, { key: 'b' }, { key: 'c' }];
+		roster.hydrate(original);
+		let undoLeave;
+		const undo = roster.optimistic('update', {
+			key: 'c',
+			get typing() {
+				undoLeave = roster.optimistic('leave', { key: 'a' });
+				return true;
+			}
+		});
+		expect(roster.current).toEqual([{ key: 'c', typing: true }, { key: 'b' }]);
+		undo();
+		expect(roster.current).toEqual([{ key: 'c' }, { key: 'b' }]);
+		undoLeave();
+		expect(roster.current).toEqual([{ key: 'a' }, { key: 'b' }, { key: 'c' }]);
+	});
+
+	it('keeps the presence index on the original key when reading a field changes the input', async () => {
+		const { __stream } = await import('../src/client.js');
+		const roster = __stream('people/list', { merge: 'presence' });
+		roster.hydrate([]);
+		let member = 'alice';
+		const undo = roster.optimistic('update', {
+			get key() { return member; },
+			get typing() { member = 'bob'; return true; }
+		});
+		const before = roster.current[0];
+		member = 'alice';
+		const undoEdit = roster.optimistic('update', { key: member, idle: false });
+		expect(roster.current).toEqual([{ key: 'alice', typing: true, idle: false }]);
+		expect(before).toEqual({ key: 'alice', typing: true });
+		undoEdit();
+		expect(roster.current).toEqual([before]);
+		undo();
+		expect(roster.current).toEqual([]);
+	});
+
 	it('caches bound sendSerialized across RPCs, rebinds on connection swap, and isolates concurrent binary RPC buffers', async () => {
 		vi.resetModules();
 		const statusSubs = new Set();

@@ -61,6 +61,8 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - `live.idempotent` uses NUL-free `rpc2:` keys so signed-in and tenant-scoped calls work with PostgreSQL. All durable stores see a one-time cold miss per key. A retry reaching a different version during a rolling deploy can run again. See [idempotency](docs/idempotency.md).
 
 - Presence and cursor streams can update other members without rebuilding the roster while a [manual optimistic edit](docs/optimistic-rollback.md#presence-and-cursors) is pending.
+- The client reuses the active connection's serialized RPC sender and builds each binary request in its own exact-sized frame. A presence update to one field can now copy the member directly.
+
 - Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
 - `TestEnv.cleanup()` also releases the server state of its connections: topic counts, stale-stream timers, room presence, upload slots and push entries. Uploads in flight end with `DISCONNECTED`; calls in flight and the client handles stay usable.
@@ -157,6 +159,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Durable alarms of a stopped or restarted worker fire on time in a built app, even if no browser has opened that stream or room on the leader. The leader loads the unused live modules when it finds such an alarm, and reports two declarations with the same `alarm.id`. See [keeping alarms across restarts](docs/room-alarms.md#keep-alarms-across-restarts).
 - Alarms set by a room action store the `alarm.id` of the room. [Before you rename such a room](docs/durable-alarms.md#renaming-an-alarmed-stream), wait for the alarms that an older release wrote without it.
 - `room.move()` and `room.reportViewport()` now send without waiting for a reply, including through `room.here()`. A stalled connection no longer lets cursor traffic fill the pending RPC limit or cause unhandled rejections. For a server reply, call `board.move(id, pos)` or `board.reportViewport(id, bounds)` on the [multiplayer export](docs/multiplayer.md#who-can-send).
+- Presence updates keep the correct member when reading a field triggers another roster change. Rolling back an optimistic update uses the fields captured when the update ran.
 
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 - The fallback of `live.breaker()` no longer empties a page. A stream that reconnects or reloads while the breaker is open keeps its rows and its place in the list, and it loads the real data by itself after the outage. The fallback still fills a page that has nothing to show, `loadMore()` rejects with `SERVICE_UNAVAILABLE`, and `invalidateOn` reloads and derived streams run again later. See [streams during an outage](docs/circuit-breaker.md#streams-during-an-outage).
