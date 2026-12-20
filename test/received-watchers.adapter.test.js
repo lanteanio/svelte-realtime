@@ -152,6 +152,10 @@ for (const kind of ['pubsub', 'sharded']) {
 				target.deliverReceivedBatch([messages[0], ordinary], { compress: true });
 				expect(delivered.mock.calls).toEqual([[[ordinary], { compress: true }]]);
 				await expect.poll(() => effects).toEqual([...expected, expected[0]]);
+				target.deliverReceivedBatch([messages[0]], { compress: true });
+				expect(delivered).toHaveBeenCalledTimes(1);
+				await expect.poll(() => effects).toEqual([...expected, expected[0], expected[0]]);
+				expect(JSON.stringify(guest)).not.toContain('private-game');
 			}
 		} finally {
 			delivered?.mockRestore();
