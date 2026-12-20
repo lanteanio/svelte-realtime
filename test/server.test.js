@@ -11665,7 +11665,7 @@ describe('live.idempotent()', () => {
 
 		// Key is namespaced by registered RPC path so the same userKey
 		// across different RPCs cannot read each other's cached results.
-		expect(acquireCalls).toEqual([{ key: 'rpc:idem/custom:custom-key', ttl: 60 }]);
+		expect(acquireCalls).toEqual([{ key: 'rpc2::idem/custom:k:custom-key', ttl: 60 }]);
 		expect(platform.sent[0].data.data).toBe('from-custom-store');
 	});
 
@@ -11718,8 +11718,8 @@ describe('live.idempotent()', () => {
 
 		// Two distinct cache keys: each handler ran exactly once.
 		expect(acquireCalls).toEqual([
-			'rpc:iso/private:a:abc',
-			'rpc:iso/public:a:abc'
+			'rpc2::iso/private:a:abc',
+			'rpc2::iso/public:a:abc'
 		]);
 		expect(platform.sent[0].data.data).toEqual({ from: 'private', secret: 'do-not-leak' });
 		expect(platform.sent[1].data.data).toEqual({ from: 'public' });

@@ -141,6 +141,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: realtime_test
+          POSTGRES_DB: realtime
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres -d realtime" --health-interval 5s --health-timeout 3s --health-retries 10
       redis:
         image: redis:7-alpine
         ports:
@@ -155,6 +163,10 @@ jobs:
           node-version: ${{ fromJSON(needs.support.outputs.node).include[0].node }}
           cache: npm
       - run: npm ci
+      - name: Run PostgreSQL idempotency tests
+        run: npx vitest run test/idempotency.postgres.test.js
+        env:
+          INTEGRATION_POSTGRES_URL: postgresql://postgres:realtime_test@127.0.0.1:5432/realtime
       - name: Run the tests that need a Redis
         run: npx vitest run test/forget-cluster-redis.test.js test/forget-cluster-workers.test.js test/doc-admission-store.test.js test/doc-coordinator.test.js test/stream-replay-application.redis.test.js test/shared-surfaces.adapter.test.js test/rooms-multi-instance.redis.test.js test/rooms-lease-fencing.redis.test.js test/received-watchers.adapter.test.js
         env:

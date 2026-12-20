@@ -10,6 +10,7 @@ import { _tenantKey, _isTenancyEnabled } from './tenant.js';
 import { _getAuthenticatedId } from './identity.js';
 import { _workOrigin } from './ctx.js';
 import { createHash } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Reserved keys for the cached-value envelope that carries the request
@@ -192,7 +193,39 @@ function _fingerprintArgs(args) {
  * @returns {string}
  */
 function _fingerprintIdentity(id) {
-	return createHash('sha256').update(String(id)).digest('hex').slice(0, 32);
+	return createHash('sha256').update(String(id), 'utf16le').digest('hex').slice(0, 32);
+}
+
+// Keep ordinary components readable. The reserved marker distinguishes an
+// encoded component even from literal text spelling its Base64 representation.
+// UTF-16 preserves every JS code unit, including an unpaired surrogate.
+/** @param {string} value */
+function keyPart(value) {
+	return value.startsWith('~') || /[:\0\ud800-\udfff]/.test(value)
+		? '~' + Buffer.from(value, 'utf16le').toString('base64url') : value;
+}
+
+/**
+ * Tenant ids are validated non-empty ASCII labels, or absent. Application
+ * keys can be deliberately shared across callers. Envelope keys never are.
+ * @internal
+ * @param {string | null | undefined} tenant
+ * @param {string | undefined} path
+ * @param {string | null} user
+ * @param {boolean} application
+ * @param {string} key
+ */
+export function _rpcIdempotencyKey(tenant, path, user, application, key) {
+	const owner = application ? 'k' : user === null ? 'a' : 'u' + _fingerprintIdentity(user);
+	const prefix = 'rpc2:' + (tenant ?? '') + ':';
+	const suffix = ':' + owner + ':' + keyPart(key);
+	const encoded = prefix + keyPart(path || '') + suffix;
+	// Bound long route names for both store limits (1024 characters and the
+	// PostgreSQL index byte limit). A leading '~~' cannot occur in keyPart.
+	if (encoded.length > 1024 || Buffer.byteLength(encoded) > 2692) {
+		return prefix + '~~' + createHash('sha256').update(path || '', 'utf16le').digest('hex') + suffix;
+	}
+	return encoded;
 }
 
 /** @type {{ acquire: (key: string, ttlSec: number) => Promise<any> } | null} */
@@ -1141,7 +1174,7 @@ const _liveIdempotent = function idempotent(config, fn) {
 	const bind = (/** @type {Function} */ target) => async function idempotentWrapper(ctx, ...args) {
 		const userKey = keyFrom ? keyFrom(ctx, ...args) : ctx._idempotencyKey;
 		if (!userKey) return target(ctx, ...args);
-		// Cap key length at 256 bytes - matches isValidWireTopic and
+		// Cap key length at 256 UTF-16 code units. This
 		// keeps the cache key from growing into a per-attacker memory
 		// pressure or a Redis/Postgres B-tree depth amplifier.
 		if (typeof userKey !== 'string' || userKey.length > 256) {
@@ -1161,43 +1194,9 @@ const _liveIdempotent = function idempotent(config, fn) {
 				}
 			}
 		}
-		// Identity-scope the CLIENT-SUPPLIED envelope key (the keyFrom path is
-		// app-owned - the app encodes identity there if it wants per-user, and a
-		// deliberately shared key must keep working). The client controls the
-		// envelope key, so two different users sending the SAME key under the same
-		// RPC + tenant would otherwise collide in one slot and the second caller
-		// would receive the first's cached result - a cross-user leak / authz
-		// bypass. Folding a non-privileged 32-hex fingerprint of the authenticated
-		// user id into the key gives each user their own slot, and giving anonymous
-		// callers their own colon-delimited segment ('a:') keeps anonymous keys
-		// structurally disjoint from authenticated slots (index 1 is ':' rather
-		// than hex) without introducing NUL bytes into single-tenant anonymous
-		// keys stored in PostgreSQL TEXT columns (authenticated keys and
-		// tenant-scoped keys still embed NUL `\0` delimiters). Legacy entries
-		// (old anonymous, unstamped, cron keyFrom, alarm, and room init key
-		// shapes) cold-miss once in durable stores or across rolling deploys
-		// and age out.
-		// The caller's authenticated identity (null for anonymous). Folded into
-		// the envelope key for per-user slotting (below) and recorded under the
-		// user for `live.forget` right-to-erasure (further down).
 		const uid = _getAuthenticatedId(ctx);
-		let scopedKey = userKey;
-		if (!keyFrom) {
-			scopedKey = uid !== null
-				? _fingerprintIdentity(uid) + '\0' + userKey
-				: 'a:' + userKey;
-		}
-		// Namespace the cache key by registered RPC path so the same
-		// userKey across different RPCs lands in different slots (always carrying
-		// a leading `rpc:` prefix so even an unstamped wrapper cannot collide with
-		// a `<tenantId>\0...` tenanted slot), then by the connection's tenant
-		// (when one is resolved) so the same key under two tenants can NEVER share
-		// a slot - the framework auto-scopes the security boundary; the app's
-		// keyFrom no longer has to encode the tenant. The tenant segment is first
-		// and `\0`-delimited (a validated tenant id has no `\0` or `:`), so it
-		// stays unambiguous. Null tenant -> unchanged.
 		const path = _wrapperPath(ctx, idempotentWrapper, /** @type {any} */ (idempotentWrapper).__idempotencyPath);
-		const key = _tenantKey(ctx.tenantId, (path ? 'rpc:' + path + ':' : 'rpc::') + scopedKey);
+		const key = _rpcIdempotencyKey(ctx.tenantId, path, uid, !!keyFrom, userKey);
 		// Fingerprint the request payload so a replayed key carrying a DIFFERENT
 		// body is rejected, not silently answered with the first call's result.
 		const fp = _fingerprintArgs(args);

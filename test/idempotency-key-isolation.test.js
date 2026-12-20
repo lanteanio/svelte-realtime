@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { live, realtime, __register, handleRpc, _prepareHmr, _resetIdempotencyStore } from '../src/server.js';
 import { _resetTenantResolver } from '../src/server/tenant.js';
+import { _rpcIdempotencyKey } from '../src/server/idempotency.js';
 import { mockWs } from './helpers/mock-ws.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { toArrayBuffer } from './helpers/encode.js';
@@ -51,6 +52,26 @@ afterEach(() => {
 });
 
 describe('envelope idempotencyKey isolation and control-character rejection', () => {
+	it('keeps tenant, path, owner and key components disjoint in durable text keys', () => {
+		const seen = new Set();
+		for (const tenant of [null, 'rpc', 'rpc2', 'orders', 'a', 'k', 'x'.repeat(64)]) {
+			for (const path of [undefined, 'orders', 'a', 'orders:a', 'orders\0a', '~', '雪', 'p/' + 'x'.repeat(234), '雪'.repeat(900)]) {
+				for (const [user, app] of [[null, true], [null, false], ['a', false], ['alice', false], ['bob', false]]) {
+					for (const key of ['a', 'k', 'a:a', 'orders:a', 'a\0a', '\0', '~AAA', '~', '😀', '\ud800', '\ud801', '\ufffd', '\0'.repeat(256), ':'.repeat(256)]) {
+						const encoded = _rpcIdempotencyKey(tenant, path, user, app, key);
+						expect(encoded).not.toContain('\0');
+						expect(encoded.length).toBeLessThanOrEqual(1024);
+						expect(Buffer.byteLength(encoded)).toBeLessThanOrEqual(2692);
+						expect(seen.has(encoded)).toBe(false);
+						seen.add(encoded);
+					}
+				}
+			}
+		}
+		expect(_rpcIdempotencyKey('a', 'orders', 'alice', true, 'k'))
+			.toBe(_rpcIdempotencyKey('a', 'orders', 'bob', true, 'k'));
+	});
+
 	it('rejects NUL, C0, and DEL control characters in both orders without leaking IDEMPOTENCY_KEY_REUSED', async () => {
 		let calls = 0;
 		const createOrder = live.idempotent({}, async (ctx, payload) => {
@@ -62,7 +83,7 @@ describe('envelope idempotencyKey isolation and control-character rejection', ()
 		const platform = mockPlatform();
 		const victim = mockWs({ id: '42' });
 		const attacker = mockWs({});
-		const forgedHash = createHash('sha256').update('42').digest('hex').slice(0, 32);
+		const forgedHash = createHash('sha256').update('42', 'utf16le').digest('hex').slice(0, 32);
 		const forgedKey = forgedHash + '\0' + 'order-1001';
 
 		// Reverse-order attempt: anonymous caller sends forged key BEFORE victim runs.
@@ -148,11 +169,10 @@ describe('envelope idempotencyKey isolation and control-character rejection', ()
 			.toMatchObject({ ok: true, data: { owner: '42', seq: 2 } });
 		expect(calls).toBe(2);
 
-		// Anonymous key uses 'a:' (no NUL byte, PostgreSQL TEXT-safe) and is disjoint from <32-hex>\0.
-		expect(seenKeys[0]).toBe('rpc:orders/isolated:a:same-key');
+		expect(seenKeys[0]).toBe('rpc2::orders/isolated:a:same-key');
 		expect(seenKeys[0]).not.toContain('\0');
 		expect(seenKeys[1]).not.toBe(seenKeys[0]);
-		expect(seenKeys[1]).toMatch(/^rpc:orders\/isolated:[0-9a-f]{32}\0same-key$/);
+		expect(seenKeys[1]).toMatch(/^rpc2::orders\/isolated:u[0-9a-f]{32}:same-key$/);
 	});
 
 	it('prevents unscoped anonymous and unstamped/room idempotent wrappers from colliding with tenant "a" slots', async () => {
@@ -204,9 +224,9 @@ describe('envelope idempotencyKey isolation and control-character rejection', ()
 		const roomRes = await rpcCall(unscopedAnon, platform, 'rooms/idem/__data', ['order-1001'], 'rpc:orders/tenant-a:order-1001', { stream: true });
 		expect(roomRes).toMatchObject({ ok: true, data: [{ id: 'room-row' }] });
 
-		expect(seenKeys[0]).toBe('a\0rpc:orders/tenant-a:order-1001');
-		expect(seenKeys[1]).toBe('rpc::a:rpc:orders/tenant-a:order-1001');
-		expect(seenKeys[2]).toBe('rpc:rooms/idem/__data:a:rpc:orders/tenant-a:order-1001');
+		expect(seenKeys[0]).toBe('rpc2:a:orders/tenant-a:k:order-1001');
+		expect(seenKeys[1]).toMatch(/^rpc2:::a:~/);
+		expect(seenKeys[2]).toMatch(/^rpc2::rooms\/idem\/__data:a:~/);
 	});
 
 	it('isolates same-tenant anonymous vs authenticated callers, batch/volatile RPCs, edge user shapes, and leaves keyFrom untouched', async () => {

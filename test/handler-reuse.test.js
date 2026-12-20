@@ -271,8 +271,8 @@ it('sends a durable store the same key for a handler with one export and separat
 		const client = env.connect({ id: 'user' });
 		for (const name of ['direct', 'declared', 'validated', 'limited', 'nested', 'sh1', 'sh2']) await client.call('orders/' + name);
 		expect(keys).toEqual([
-			'rpc:orders/direct:k', 'rpc:orders/declared:k', 'rpc:orders/validated:k', 'rpc:orders/limited:k', 'rpc:orders/direct:k',
-			'rpc:orders/sh1:shared', 'rpc:orders/sh2:shared'
+			'rpc2::orders/direct:k:k', 'rpc2::orders/declared:k:k', 'rpc2::orders/validated:k:k', 'rpc2::orders/limited:k:k', 'rpc2::orders/direct:k:k',
+			'rpc2::orders/sh1:k:shared', 'rpc2::orders/sh2:k:shared'
 		]);
 	} finally { env.cleanup(); }
 });

@@ -56,6 +56,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 
 - Durable browser queues now use `q:<persistKey>:<12 digits>:t<12 hex>` keys and coordinate replay across tabs. A peer can return the real result or refusal. Missing rows with no reply reject with `OFFLINE_OUTCOME_UNKNOWN`. After a failed restore the browser retries on `pageshow` or a later write. **Before downgrading**, [drain or clear the queue](docs/offline-queue.md#sharing-a-queue-across-tabs). Version 0.6.0-next.93 and earlier cannot replay or clear suffixed rows.
 - The feature guides now group defaults in tables and explain room reconnects, document refusals and spatial interest limits in shorter sections.
+- `live.idempotent` uses NUL-free `rpc2:` keys so signed-in and tenant-scoped calls work with PostgreSQL. All durable stores see a one-time cold miss per key. A retry reaching a different version during a rolling deploy can run again. See [idempotency](docs/idempotency.md).
 
 - Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.

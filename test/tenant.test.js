@@ -132,8 +132,8 @@ describe('live.tenant: idempotency + lock keys are auto-scoped', () => {
 		await handler(ctxFor(p, { org: 'a' }));
 		await handler(ctxFor(p, { org: 'b' }));
 		expect(keys).toHaveLength(2);
-		expect(keys[0].startsWith('a\0')).toBe(true);
-		expect(keys[1].startsWith('b\0')).toBe(true);
+		expect(keys[0].startsWith('rpc2:a:')).toBe(true);
+		expect(keys[1].startsWith('rpc2:b:')).toBe(true);
 		expect(keys[0]).not.toBe(keys[1]);
 	});
 

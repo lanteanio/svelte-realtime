@@ -44,13 +44,9 @@ At a store, tenant or reserve limit, or with nothing replaceable, a new key gets
 
 For multiple instances, pass `store: createIdempotencyStore(redis)` from `svelte-adapter-uws-extensions/redis/idempotency` or use `svelte-adapter-uws-extensions/postgres/idempotency`.
 
-The stored key includes the RPC path, tenant and your key. For an
-envelope key, it also includes the caller.
+Store keys now start with `rpc2:`. They separate the tenant, RPC path, caller and request key without NUL bytes, so PostgreSQL can store them as text. Anonymous calls, authenticated calls and application-defined `keyFrom` values use separate namespaces. Treat the full stored key as opaque.
 
-Check the [changelog](../CHANGELOG.md) for changes to this format.
-When the format changes, old and new instances can't share durable results.
-A retry that reaches the other version during a rolling deploy runs the
-handler again. The new version can't find results stored before the upgrade.
+**Upgrading from `0.6.0-next.93` or earlier causes a one-time cold miss per durable key.** Old records expire on their normal schedule. During a rolling deploy, old and new workers cannot reuse each other's results. A retry routed to the other version can repeat the effect. Drain outstanding retries before switching workers or enforce uniqueness at the point where the effect commits.
 
 ## Concurrent requests and isolation
 
