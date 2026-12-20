@@ -32,7 +32,7 @@ process.on('message', async message => {
 	if (!handlers) pending.push(message);
 	else handlers[message.method](...message.args);
 });
-const server = await createTestServer({ handler: {
+const server = await createTestServer({ authorizeWireSubscribe: 'strict', handler: {
 	message(ws, ctx) {
 		if (!ctx.isBinary && ctx.msg === undefined) handleRpc(ws, ctx.data, server.platform);
 	},

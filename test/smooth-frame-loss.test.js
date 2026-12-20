@@ -10,43 +10,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { compileModule } from 'svelte/compiler';
-
-class MockWebSocket {
-	static CONNECTING = 0;
-	static OPEN = 1;
-	static CLOSING = 2;
-	static CLOSED = 3;
-	/** @type {MockWebSocket[]} */
-	static sockets = [];
-
-	constructor(url) {
-		this.url = url;
-		this.readyState = MockWebSocket.CONNECTING;
-		this.sent = [];
-		MockWebSocket.sockets.push(this);
-		queueMicrotask(() => {
-			if (this.readyState !== MockWebSocket.CONNECTING) return;
-			this.readyState = MockWebSocket.OPEN;
-			this.onopen?.();
-		});
-	}
-
-	send(data) { this.sent.push(data); }
-
-	close(code = 1000, reason = '') {
-		if (this.readyState === MockWebSocket.CLOSED) return;
-		this.readyState = MockWebSocket.CLOSED;
-		queueMicrotask(() => this.onclose?.({ code, reason }));
-	}
-
-	/** The network drops the socket. */
-	serverClose(code, reason = '') {
-		this.readyState = MockWebSocket.CLOSED;
-		this.onclose?.({ code, reason });
-	}
-
-	receive(msg) { this.onmessage?.({ data: JSON.stringify(msg) }); }
-}
+import { MockWebSocket } from './helpers/mock-websocket.js';
 
 const SHIPPED_RUNE_PATH = resolve(import.meta.dirname, '../src/client-smooth.svelte.js');
 const runeProbeRoot = resolve(import.meta.dirname, '__smooth_frame_loss_rune__');

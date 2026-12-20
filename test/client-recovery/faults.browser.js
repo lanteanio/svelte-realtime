@@ -23,6 +23,9 @@ export function installNativeFaults() {
 			&& (rule.key === undefined || frame.data?.id === rule.key || frame.data?.key === rule.key || frame.data?.data?.id === rule.key));
 	}
 	class FaultSocket extends Native {
+		// The client saves and restores this handler around the welcome frame.
+		#handler = null;
+
 		constructor(...args) { super(...args); this.wireTopics = new Map(); this.requests = new Map(); sockets.push(this); }
 		send(data) {
 			if (typeof data === 'string') {
@@ -35,8 +38,9 @@ export function installNativeFaults() {
 			}
 			return super.send(data);
 		}
-		get onmessage() { return super.onmessage; }
+		get onmessage() { return this.#handler; }
 		set onmessage(handler) {
+			this.#handler = typeof handler === 'function' ? handler : null;
 			if (typeof handler !== 'function') { super.onmessage = handler; return; }
 			super.onmessage = event => {
 				const frames = records(event);

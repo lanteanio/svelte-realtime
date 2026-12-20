@@ -10,42 +10,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync
 import { resolve } from 'path';
 import { pathToFileURL } from 'url';
 import { compileModule } from 'svelte/compiler';
-
-class MockWebSocket {
-	static CONNECTING = 0;
-	static OPEN = 1;
-	static CLOSING = 2;
-	static CLOSED = 3;
-	/** @type {MockWebSocket[]} */
-	static sockets = [];
-
-	constructor(url) {
-		this.url = url;
-		this.readyState = MockWebSocket.CONNECTING;
-		/** @type {any[]} */
-		this.sent = [];
-		MockWebSocket.sockets.push(this);
-		queueMicrotask(() => {
-			if (this.readyState !== MockWebSocket.CONNECTING) return;
-			this.readyState = MockWebSocket.OPEN;
-			this.onopen?.();
-		});
-	}
-
-	send(data) { this.sent.push(data); }
-
-	close(code = 1000, reason = '') {
-		if (this.readyState === MockWebSocket.CLOSED) return;
-		this.readyState = MockWebSocket.CLOSED;
-		queueMicrotask(() => this.onclose?.({ code, reason }));
-	}
-
-	frames() {
-		return this.sent.filter((d) => typeof d === 'string').map((d) => JSON.parse(d)).flatMap((f) => f.batch || [f]);
-	}
-
-	receive(msg) { this.onmessage?.({ data: JSON.stringify(msg) }); }
-}
+import { MockWebSocket } from './helpers/mock-websocket.js';
 
 const SHIPPED_RUNE_PATH = resolve(import.meta.dirname, '../src/client-multiplayer.svelte.js');
 const SHIPPED_COLOR_PATH = resolve(import.meta.dirname, '../src/shared/color.js');
@@ -83,7 +48,7 @@ let client;
 let MultiplayerRoom;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
-const subscribes = (ws, path) => ws.frames().filter((f) => f.rpc === path && f.stream === true);
+const subscribes = (ws, path) => ws.messages().filter((f) => f.rpc === path && f.stream === true);
 const answer = (ws, frame, data) => ws.receive({ topic: '__rpc', event: frame.id, data });
 
 beforeEach(async () => {

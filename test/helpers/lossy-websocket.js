@@ -12,6 +12,9 @@ export function installLossyWebSocket() {
 	const Native = globalThis.WebSocket;
 	const link = { inbound: null, sockets: [], sent: [] };
 	class LossyWebSocket extends Native {
+		// The client saves and restores this handler around the welcome frame.
+		#handler = null;
+
 		constructor(...args) {
 			super(...args);
 			link.sockets.push(this);
@@ -28,10 +31,11 @@ export function installLossyWebSocket() {
 		}
 
 		get onmessage() {
-			return super.onmessage;
+			return this.#handler;
 		}
 
 		set onmessage(handler) {
+			this.#handler = typeof handler === 'function' ? handler : null;
 			if (typeof handler !== 'function') {
 				super.onmessage = handler;
 				return;

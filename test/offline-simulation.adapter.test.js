@@ -1,44 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
+import { MockWebSocket } from './helpers/mock-websocket.js';
 
 // The real adapter client over a scripted WebSocket: simulateOffline() and
 // resumeOnline() reach the adapter's own pause, and the realtime client sees
 // it as a dropped network.
-
-class MockWebSocket {
-	static CONNECTING = 0;
-	static OPEN = 1;
-	static CLOSING = 2;
-	static CLOSED = 3;
-	/** @type {MockWebSocket[]} */
-	static sockets = [];
-
-	constructor(url) {
-		this.url = url;
-		this.readyState = MockWebSocket.CONNECTING;
-		/** @type {any[]} */
-		this.sent = [];
-		MockWebSocket.sockets.push(this);
-		queueMicrotask(() => {
-			if (this.readyState !== MockWebSocket.CONNECTING) return;
-			this.readyState = MockWebSocket.OPEN;
-			this.onopen?.();
-		});
-	}
-
-	send(data) { this.sent.push(data); }
-
-	close(code = 1000, reason = '') {
-		if (this.readyState === MockWebSocket.CLOSED) return;
-		this.readyState = MockWebSocket.CLOSED;
-		queueMicrotask(() => this.onclose?.({ code, reason }));
-	}
-
-	frames() {
-		return this.sent.filter((d) => typeof d === 'string').map((d) => JSON.parse(d)).flatMap((f) => f.batch || [f]);
-	}
-
-	receive(msg) { this.onmessage?.({ data: JSON.stringify(msg) }); }
-}
 
 const savedWebSocket = globalThis.WebSocket;
 const savedWindow = globalThis.window;
@@ -46,7 +11,7 @@ let adapter, client;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const sockets = () => MockWebSocket.sockets;
-const rpcFrames = (ws) => ws.frames().filter((f) => f.rpc !== undefined);
+const rpcFrames = (ws) => ws.messages().filter((f) => f.rpc !== undefined);
 const answer = (ws, frame, data) => ws.receive({ topic: '__rpc', event: frame.id, data });
 
 beforeEach(async () => {

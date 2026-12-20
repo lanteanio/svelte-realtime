@@ -1,56 +1,7 @@
 // A relay-gap marker on __replay:<topic> makes a mounted stream re-snapshot
 // its topic. Driven through the real adapter client over a mock WebSocket.
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
-
-class MockWebSocket {
-	static CONNECTING = 0;
-	static OPEN = 1;
-	static CLOSING = 2;
-	static CLOSED = 3;
-	/** @type {MockWebSocket[]} */
-	static sockets = [];
-
-	constructor(url) {
-		this.url = url;
-		this.readyState = MockWebSocket.CONNECTING;
-		/** @type {any[]} */
-		this.sent = [];
-		MockWebSocket.sockets.push(this);
-		queueMicrotask(() => {
-			if (this.readyState !== MockWebSocket.CONNECTING) return;
-			this.readyState = MockWebSocket.OPEN;
-			this.onopen?.();
-		});
-	}
-
-	send(data) { this.sent.push(data); }
-
-	/** The client closes the socket: as in a browser, the close event comes later. */
-	close(code = 1000, reason = '') {
-		if (this.readyState === MockWebSocket.CLOSED) return;
-		this.readyState = MockWebSocket.CLOSED;
-		queueMicrotask(() => this.onclose?.({ code, reason }));
-	}
-
-	/** The server or the network closes the socket. */
-	serverClose(code, reason = '') {
-		this.readyState = MockWebSocket.CLOSED;
-		this.onclose?.({ code, reason });
-	}
-
-	/** Text frames the client sent, parsed. */
-	frames() {
-		return this.sent.filter((d) => typeof d === 'string').map((d) => JSON.parse(d));
-	}
-
-	receive(msg) { this.onmessage?.({ data: JSON.stringify(msg) }); }
-
-	receiveBinary(bytes) {
-		const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-		const buf = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
-		this.onmessage?.({ data: buf });
-	}
-}
+import { MockWebSocket } from './helpers/mock-websocket.js';
 
 /** Build a raw 0x03 game-lane binary frame for [event, { source }] with seq=0. */
 function buildGameLaneBinaryFrame(topicId, event, source) {

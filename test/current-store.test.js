@@ -163,14 +163,7 @@ import assert from 'node:assert/strict';
 globalThis.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 0);
 globalThis.cancelAnimationFrame = handle => clearTimeout(handle);
 const { watch, State, roomView, createOwnedDerived, createLocalDerived } = await import('./watch.js');
-class Socket {
-	static sockets = [];
-	static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
-	constructor() { this.readyState = 0; this.sent = []; Socket.sockets.push(this); queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.(); } }); }
-	send(frame) { this.sent.push(JSON.parse(frame)); }
-	close(code = 1000) { this.readyState = 3; queueMicrotask(() => this.onclose?.({ code, reason: '' })); }
-	receive(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
-}
+import { MockWebSocket as Socket } from '../helpers/mock-websocket.js';
 globalThis.WebSocket = Socket;
 globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' }, addEventListener() {}, removeEventListener() {} };
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -321,7 +314,7 @@ const v1Observer = watch(() => v1Stream.current);
 await tick(); await tick();
 assert.equal(Socket.sockets.length, 1);
 const ws = Socket.sockets[0];
-const sentRequests = ws.sent.flatMap(frame => Array.isArray(frame.batch) ? frame.batch : [frame]);
+const sentRequests = ws.messages();
 const request = sentRequests.find(frame => frame.rpc === 'current/rows' && frame.schemaVersion === undefined);
 assert.ok(request, 'effect attaches the real stream');
 const v1Request = sentRequests.find(frame => frame.rpc === 'current/rows' && frame.schemaVersion === 1);
@@ -527,7 +520,7 @@ for (const namespace of namespaces) {
 		assert.equal(ws.sent.length, before, member + ' cold read sends nothing');
 		const observer = watch(() => child.current);
 		await tick(); await tick();
-		const request = ws.sent.findLast(frame => frame.rpc === child.__streamPath);
+		const request = ws.frames().findLast(frame => frame.rpc === child.__streamPath);
 		assert.ok(request, member + ' reaction attaches');
 		const value = member === 'owner' ? { key: 'one', reason: 'join' } : [{ id: 1, key: 'one' }];
 		ws.receive({ topic: '__rpc', event: request.id, data: { ok: true, data: value, topic: child.__streamPath, merge: child.__streamOptions.merge || 'crud' } });
@@ -553,7 +546,7 @@ if (hasCreateSubscriber) {
 	const mixed = client.combine(mixedStream, factor, (value, n) => value * n);
 	const leave = mixed.subscribe(() => {});
 	await tick(); await tick();
-	const frames = () => ws.sent.flatMap(f => Array.isArray(f.batch) ? f.batch : [f]);
+	const frames = () => ws.messages();
 	const request = frames().find(f => f.rpc === 'current/mixed');
 	assert.ok(request);
 	ws.receive({ topic: '__rpc', event: request.id, data: { ok: true, data: 4, topic: 'current-mixed', merge: 'set' } });
@@ -592,7 +585,7 @@ if (hasCreateSubscriber) {
 	// Connect next-tick and verify subscription and live reactivity.
 	const w1 = watch(() => detachedState.value);
 	await tick(); await tick();
-	const lifeReq = ws.sent.flatMap(f => Array.isArray(f.batch) ? f.batch : [f]).find(f => f.rpc === 'current/derived-lifecycle');
+	const lifeReq = ws.messages().find(f => f.rpc === 'current/derived-lifecycle');
 	assert.ok(lifeReq, 'connecting a previously disconnected derived subscribes on the wire');
 	ws.receive({ topic: '__rpc', event: lifeReq.id, data: { ok: true, data: [{ id: 10, value: 2 }], topic: 'current-derived-lifecycle', merge: 'crud' } });
 	await tick();
@@ -975,18 +968,8 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { compileModule } from 'svelte/compiler';
 globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' }, addEventListener() {}, removeEventListener() {} };
-globalThis.WebSocket = class {
-	static CONNECTING = 0;
-	static OPEN = 1;
-	static CLOSING = 2;
-	static CLOSED = 3;
-	constructor() {
-		this.readyState = 0;
-		queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.(); } });
-	}
-	send() {}
-	close(code = 1000) { this.readyState = 3; queueMicrotask(() => this.onclose?.({ code, reason: '' })); }
-};
+import { MockWebSocket } from '../helpers/mock-websocket.js';
+globalThis.WebSocket = MockWebSocket;
 const { setRuntimeEnv, resetRuntimeEnv } = await import('../../src/client-runtime.js');
 const { __stream } = await import('../../src/client.js');
 const adapter = await import('svelte-adapter-uws/client');
@@ -1115,14 +1098,7 @@ it('avoids opening a socket on a tick-0 disconnected $derived read before intern
 		`, { filename: 'state.svelte.js', generate: 'client' }).js.code);
 		writeFileSync(resolve(dir, 'run.js'), `
 import assert from 'node:assert/strict';
-class Socket {
-	static sockets = [];
-	static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
-	constructor() { this.readyState = 0; this.sent = []; Socket.sockets.push(this); queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.(); } }); }
-	send(frame) { this.sent.push(JSON.parse(frame)); }
-	close(code = 1000) { this.readyState = 3; queueMicrotask(() => this.onclose?.({ code, reason: '' })); }
-	receive(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
-}
+import { MockWebSocket as Socket } from '../helpers/mock-websocket.js';
 globalThis.WebSocket = Socket;
 globalThis.window = { location: { protocol: 'http:', host: 'localhost:5173' }, addEventListener() {}, removeEventListener() {} };
 globalThis.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 0);
@@ -1140,7 +1116,7 @@ const obs = watch(() => state.value);
 await new Promise(setImmediate);
 assert.equal(Socket.sockets.length, 1, 'connecting after tick-0 read opens the socket');
 const ws = Socket.sockets[0];
-const req = ws.sent.flatMap(f => Array.isArray(f.batch) ? f.batch : [f]).find(f => f.rpc === 'current/tick0');
+const req = ws.messages().find(f => f.rpc === 'current/tick0');
 assert.ok(req, 'subscribes to current/tick0');
 ws.receive({ topic: '__rpc', event: req.id, data: { ok: true, data: 'server-value', topic: 'current-tick0', merge: 'set' } });
 await new Promise(setImmediate);

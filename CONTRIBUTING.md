@@ -188,8 +188,15 @@ For isolated worktrees or non-sibling paths, add `--repo <absolute-path>` for ea
 selected checkout. Retain the reported SHAs, tarballs, dependency tree and results.
 This consumer check complements each repository's own required verification lanes.
 
-Run `npm run siblings` to test the adapter and extensions from their committed
-heads. It installs the same archives at the root and in each fixture that
+In the Realtime checkout, test the committed adapter and extensions together.
+The suite expects a single adapter. Select both packages explicitly to keep
+the optional WebSocket and Bun adapters out of the install.
+
+```bash
+npm run siblings -- --only svelte-adapter-uws,svelte-adapter-uws-extensions
+```
+
+This installs the same archives at the root and in each fixture that
 uses the corresponding package. The packed Kit and Svelte 4 fixtures also get
 a fresh copy of the current Realtime checkout. Manifests and locks stay intact.
 
@@ -209,8 +216,8 @@ prints them. The chaos and lifecycle suites test the same builds and stop when
 
 When a cut archive has been pruned, smoke and the chaos suites still accept
 a fixture whose files equal the root's and report the build as `no verified cut`.
-The lifecycle check needs the archive and stops; run `npm run siblings` to
-rebuild it.
+The lifecycle check needs the archive. Rerun the command above with `--only`
+to rebuild it.
 
 ## Trace a live module
 
@@ -340,7 +347,7 @@ Native support is required, and skipped cases fail the gate. CI runs the matrix.
 
 After root `npm ci`, run `npm run smoke`. The command prints Node, npm, OS,
 architecture and actual fixture package versions, installs the locked fixture
-dependencies (or keeps the builds from `npm run siblings`) and Chromium, starts development and production servers on free
+dependencies (or keeps the [local builds](#test-coordinated-sibling-changes)) and Chromium, starts development and production servers on free
 ports, and opens two independent browser contexts against each server. An RPC
 from one client must update the other client's subscribed data. Production is
 built before starting its server. The command exits nonzero on install, build,

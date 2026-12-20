@@ -14,7 +14,8 @@ an uncertain write. A reconnect alone cannot guarantee exactly-once delivery.
    [local setup](https://github.com/lanteanio/svelte-realtime/blob/dev/CONTRIBUTING.md#local-setup). Check the version and
    `publishConfig.tag` in package.json. Prereleases use `next` and stable
    releases use `latest`.
-2. Run `npm run siblings` to install the committed local package heads.
+2. Run `npm run siblings -- --only svelte-adapter-uws,svelte-adapter-uws-extensions`
+   to install both committed local heads. The suite expects one adapter.
    Use `npm run siblings -- --status` to see which copies are installed.
    Run `npm test`. Repeat with locked registry dependencies using `npm ci`
    to test the install a consumer gets.
