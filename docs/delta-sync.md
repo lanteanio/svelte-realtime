@@ -56,11 +56,18 @@ On first connection the client receives the full dataset and a `version`. On rec
 | Version check | Server response |
 | --- | --- |
 | Versions match | A short `{ unchanged: true }` reply. |
-| Versions differ | The changes returned by `diff(sinceVersion)`, or a fresh loader snapshot if the diff is unavailable. |
+| Versions differ | The changes returned by `diff(sinceVersion)`, or a fresh loader snapshot if the diff is unavailable. A [piped stream](pipes.md) always reloads the full list. |
 
 When resuming from a sequence, the server first tries the atomic replay buffer. If the buffer cannot cover the gap, `delta.fromSeq` can read an application log before the server falls back to the loader.
 
 A backend without `read()` can use an independent application version if the client has no replay generation. If that diff is unavailable, the loader supplies a snapshot.
+
+Return original rows from `delta.diff` and put original event payloads in `data` for `delta.fromSeq`. Realtime runs `transform` before `piiRedact`. If either throws, the loader supplies a fresh snapshot. Events in the replay buffer were already projected at publish time.
+
+- For a diff, Realtime transforms each row and redacts the resulting list, just as on the initial load. Mark a removed row with `_deleted: true` and include the fields needed to project its key. Realtime preserves the marker.
+- A log event is projected like a live event, including `deleted` events: arrays item by item, `null` unchanged. Realtime keeps `event` and `seq` outside the projection.
+
+Keep the projected keys and row order intact in a custom diff redactor. Realtime reloads the snapshot if the list length changes, if a deletion no longer matches the projected key at that position, or if copying the list or deleted row would bypass a custom `toJSON` method.
 
 ## Sequence-based reconnect with `delta.fromSeq`
 <a id="three-tier-reconnect-with-deltafromseq"></a>

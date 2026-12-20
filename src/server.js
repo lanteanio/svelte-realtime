@@ -647,6 +647,7 @@ function _copyStreamMeta(target, source) {
 	if (source.__roomSelf) target.__roomSelf = source.__roomSelf;
 	if (source.__replay) target.__replay = source.__replay;
 	if (source.__delta) target.__delta = source.__delta;
+	if (source.__isPiped) target.__isPiped = true;
 	if (source.__onSubscribe) target.__onSubscribe = source.__onSubscribe;
 	if (source.__onSubscribeSuccess) target.__onSubscribeSuccess = source.__onSubscribeSuccess;
 	if (source.__onUnsubscribe) target.__onUnsubscribe = source.__onUnsubscribe;

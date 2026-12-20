@@ -1072,12 +1072,16 @@ export interface StreamOptions<
 	delta?: {
 		/** Return the current version/hash of this topic's data. Must be fast. */
 		version?(ctx: LiveContext, ...args: any[]): any | Promise<any>;
-		/** Return only the items of this topic that changed since `sinceVersion`. Return null to try sequence recovery or reload through the loader. */
+		/**
+		 * Return original changed rows, including `_deleted: true` for removals.
+		 * Keep projected keys and row order intact in a custom redactor.
+		 * Return null to try sequence recovery or reload. Piped streams reload on a version change.
+		 */
 		diff?(sinceVersion: any, ctx: LiveContext, ...args: any[]): any[] | Promise<any[] | null> | null;
 		/**
 		 * Read missed events when a complete replay is unavailable. Returns the `{ event, data, seq }` envelopes the client
-		 * missed, oldest first, or `null`/`undefined` to fall through to full
-		 * rehydrate.
+		 * missed, oldest first, or `null`/`undefined` to reload. Supply the original
+		 * payload in `data` for projection and redaction as on a live publish.
 		 *
 		 * @example
 		 * ```js
@@ -1138,8 +1142,8 @@ export interface StreamOptions<
 	classOfService?: string;
 
 	/**
-	 * Server-side projection applied to BOTH the initial loader result
-	 * AND every subsequent live publish for this stream's topic. Lets
+	 * Server-side projection applied to the loader result, changed rows from
+	 * `delta.diff`, each `delta.fromSeq` payload and live publishes. Lets
 	 * you ship a wide row from the database and emit a narrow shape on
 	 * the wire (typically 80-90% payload reduction on data-heavy streams).
 	 *

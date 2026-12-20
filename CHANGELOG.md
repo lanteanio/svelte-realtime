@@ -109,6 +109,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Reactions preserve the sender and token. Both ends enforce the same 2,048-byte limit on the serialized token and metadata before adding the sender key. The client accepts interface-typed metadata again. See [multiplayer limits](docs/multiplayer.md#which-fields-persist).
 - Tenant connections receive `FORBIDDEN` for bare wire subscriptions. Move shared data to `scope: 'shared'` (`@s/`) or set `realtime({ allowUnscopedTopics: true })` and [authorize legacy names](docs/multi-tenancy.md#bare-topic-names).
 - Idle uploads now abort with `TIMEOUT` after two minutes while the sender has credit. Raise `chunkTimeoutMs` on `live.upload` for longer pauses, or set it to `Infinity` to restore [unlimited waiting](docs/uploads.md#upload-deadlines).
+- Reconnecting clients could receive fields omitted by a stream's `transform` or custom `piiRedact`. Return original rows from `delta.diff` and original event payloads from `delta.fromSeq`. Realtime now projects them before redaction. See [stream projections](docs/0.6-upgrade.md#stream-projections).
 
 - Lobby updates received together from another instance now respect each viewer's `enumerable` predicate. Effects, derived streams and aggregates on the receiving instance also observe these updates.
 
@@ -126,6 +127,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The npm README links directly to the 0.6 guides on GitHub's `dev` branch.
 - Socket tests send the adapter's revision 1 `welcome` on each connection, count each incoming frame once across handler changes and verify how strict mode treats early room subscriptions. Smooth test workers now start with strict subscription checks. See [testing local adapter builds](docs/releasing.md#test-and-publish-locally).
 - CI now runs every Redis test suite, including distributed locks, document bursts and replica recovery. To run them locally, set `REDIS_URL` and `POSTGRES_URL` for disposable services and run `npm run test:redis`.
+- [Piped streams](docs/pipes.md) reload the full list on a version change so filters, joins, sorting and limits still apply after reconnecting.
 
 - Browser tests and the Svelte 4 fixture share Playwright 1.66.1. Chromium installation now completes on Node 26. The browser and recovery suites use SvelteKit 3 with cookie 2 and Vite 8.3.7. The [Vite 5 fixtures](docs/ci-support.md#runtime-jobs) use esbuild 0.25.12, and the Kit 2 fixture on Vite 6 uses 6.4.6. Updated the development lock to semver 7.8.6. Room checks now work when Vite listens on IPv6 localhost.
 - Development installs require semver 7.8.6 or newer in the 7.x line. The [compatibility guide](docs/ci-support.md#legacy-fixture-advisories) lists the remaining advisories in the Kit 2 test apps.

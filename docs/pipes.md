@@ -29,6 +29,10 @@ export const myNotifications = pipe(
 
 A loader that filters by user does not filter live events. The topic does.
 
+Piped streams skip [`delta.diff`](delta-sync.md#delta-sync). Sorting and limiting only the changed rows could leave the wrong items in view. If the client's version is stale or the server cannot verify it, the loader rebuilds the full list, even when the client also sends a sequence number.
+
+A matching version can still return `unchanged` when no replay check is required. A sequence-only resume uses replay or `delta.fromSeq` as usual. These events follow the same rules as live events and skip the pipes.
+
 | Transform | Initial data | Live events |
 |-----------|-------------|-------------|
 | `pipe.filter(predicate)` | Filters the array (per-subscriber) | Initial data only |

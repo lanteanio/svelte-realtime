@@ -1416,6 +1416,35 @@ function _continuesApplicationLog(read, since) {
 	return read.seq === since;
 }
 
+// A diff has the loader's row shape. Keep deletion markers outside both
+// projections, which can return fresh or frozen objects and lists.
+function _projectDiff(rows, transform, redact, key = 'id') {
+	if (!transform && !redact) return rows;
+	const length = rows.length;
+	const projected = transform ? new Array(length) : rows;
+	let deleted;
+	for (let i = 0; i < length; i++) {
+		const row = rows[i];
+		const removed = row?._deleted === true;
+		if (transform) projected[i] = transform(row);
+		if (removed) (deleted ??= []).push({ index: i, id: projected[i]?.[key] });
+	}
+	const data = redact ? redact(projected) : projected;
+	if (!Array.isArray(data) || data.length !== length) return null;
+	if (!deleted) return data;
+	// Copying can bypass a custom serializer. A redactor can also move a
+	// different key into the deleted row's slot. Reload in either case.
+	if (typeof /** @type {any} */ (data).toJSON === 'function') return null;
+	const diff = data.slice();
+	for (const { index, id } of deleted) {
+		const item = data[index];
+		if (typeof item?.toJSON === 'function') return null;
+		diff[index] = { ...item, _deleted: true };
+		if (id == null || diff[index][key] !== id) return null;
+	}
+	return diff;
+}
+
 /**
  * Stream branch of `_executeSingleRpc`: validate args, gate, resolve topic,
  * subscribe, run optional channel/delta/replay/seq-delta short-circuits, run
@@ -1796,6 +1825,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// arguments the loader receives, so a stream whose topic depends on them
 	// can read only that topic's changes.
 	const deltaOpts = /** @type {any} */ (fn).__delta;
+	const transform = /** @type {any} */ (fn).__streamTransform;
 	const clientVersion = msg.version;
 	const replay = replayOpts ? platform.replay : undefined;
 	const hasLog = typeof deltaOpts?.fromSeq === 'function';
@@ -1809,25 +1839,30 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// A backend without atomic reads can still use an independent application
 	// version. A generation-bound cursor always requires a checked read.
 	const needsReplayCheck = (applicationReplay && (logResume || tentative)) || clientEpoch !== undefined || (resumesFromBuffer && typeof replay.read === 'function');
-	if (!olderSchema && !needsReplayCheck && deltaOpts && clientVersion !== undefined && deltaOpts.version && deltaOpts.diff) {
+	// A pipe needs the whole list when the version changed or cannot be
+	// checked. Read the replay head before loading, even on a full snapshot.
+	const versionedPipe = clientVersion !== undefined && !!(/** @type {any} */ (fn).__isPiped);
+	let snapshot = olderSchema || versionedPipe;
+	if (!olderSchema && clientVersion !== undefined && deltaOpts?.version && (versionedPipe || (!needsReplayCheck && deltaOpts.diff))) {
 		try {
 			const currentVersion = await deltaOpts.version(ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
 			if (currentVersion === clientVersion) {
-				armReloads();
-				return { id, ok: true, data: [], topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, unchanged: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
-			}
-			let diff = await deltaOpts.diff(clientVersion, ctx, ...streamArgs);
-			_assertRegistrationRevision(registrationRevision);
-			if (diff !== null && diff !== undefined) {
-				// piiRedact on the user-bridged delta egress (this diff is computed
-				// fresh by the app, not served from the redacted replay buffer). A
-				// redactor throw is caught by the enclosing try and falls through to
-				// the loader - fail-closed, never returning raw diff.
-				const _redact = /** @type {any} */ (fn).__streamPiiRedact;
-				if (_redact) diff = _redact(diff);
-				armReloads();
-				return { id, ok: true, data: diff, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, delta: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
+				snapshot = false;
+				if (!needsReplayCheck && deltaOpts.diff) {
+					armReloads();
+					return { id, ok: true, data: [], topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, unchanged: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
+				}
+			} else if (!versionedPipe) {
+				const rows = await deltaOpts.diff(clientVersion, ctx, ...streamArgs);
+				_assertRegistrationRevision(registrationRevision);
+				// A null diff permits log recovery. A failed projection requires a snapshot.
+				snapshot = rows != null;
+				const diff = Array.isArray(rows) && _projectDiff(rows, transform, redact, streamOpts.key);
+				if (diff) {
+					armReloads();
+					return { id, ok: true, data: diff, topic, merge: streamOpts.merge, key: streamOpts.key, rowVersion: streamOpts.rowVersion, prepend: streamOpts.prepend, max: streamOpts.max, delta: true, version: currentVersion, ...(roomSelf !== undefined && { self: roomSelf }) };
+				}
 			}
 		} catch {}
 	}
@@ -1844,7 +1879,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 		// the old cursor, since the log may be ahead of the buffer.
 		if (typeof replay?.read === 'function') {
 			try {
-				if (logResume || tentative) {
+				if (!snapshot && (logResume || tentative)) {
 					const read = await replay.read(topic, clientSeq);
 					_assertRegistrationRevision(registrationRevision);
 					if (_continuesApplicationLog(read, clientSeq)) {
@@ -1866,7 +1901,7 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 			// Read before the loader so a publish during the load cannot move the
 			// returned cursor beyond the snapshot. An out-of-range cursor requests
 			// just the head when there is no incremental read or flag to seed.
-			const checkedResume = !olderSchema && resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
+			const checkedResume = !snapshot && resumesFromBuffer && Number.isSafeInteger(clientEpoch) && Number.isSafeInteger(clientSeq) && clientSeq >= 0;
 			let read = await replay.read(topic, checkedResume ? clientSeq : sharedFlag ? 0 : Number.MAX_SAFE_INTEGER, checkedResume ? clientEpoch : undefined);
 			_assertRegistrationRevision(registrationRevision);
 			if (_hasReplayHead(read)) {
@@ -1908,17 +1943,21 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	}
 
 	// An incomplete or unavailable buffer falls through to the durable log.
-	if (logResume) {
+	if (!snapshot && logResume) {
 		try {
 			let events = await deltaOpts.fromSeq(clientSeq, ctx, ...streamArgs);
 			_assertRegistrationRevision(registrationRevision);
 			if (Array.isArray(events)) {
-				// piiRedact on the user-bridged seq-delta egress (these events come
-				// from the app's fromSeq bridge, not the redacted replay buffer).
-				// Fail-closed via the enclosing try; seq fields are preserved (not
-				// matched by the sensitive-key set).
-				const _redact = /** @type {any} */ (fn).__streamPiiRedact;
-				if (_redact) events = _redact(events);
+				// The log supplies original event payloads. Buffered events
+				// above already passed through both hooks at publish time.
+				// Arrays and empty payloads follow the same rules as live events.
+				if (transform || redact) {
+					events = events.map(({ event, data, seq }) => {
+						if (transform) data = _applyInitTransform(transform, data);
+						if (redact && data != null) data = redact(data);
+						return { event, data, seq };
+					});
+				}
 				// The cursor stays in the application's numbering: an answer without
 				// a numbered event carries no seq, so the client keeps its cursor.
 				let respSeq;
@@ -1964,19 +2003,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	// Apply transform to initial data: per-item for arrays
 	// (crud/latest/presence/cursor merge), whole-value for non-arrays
 	// (set merge). Live-event transforms run separately at publish time.
-	const initTransform = /** @type {any} */ (fn).__streamTransform;
-	if (initTransform && resultData != null) {
-		resultData = _applyInitTransform(initTransform, resultData);
+	if (transform && resultData != null) {
+		resultData = _applyInitTransform(transform, resultData);
 	}
 
 	// PII redaction on the initial-load egress, after transform. The redactor
 	// is non-mutating and handles arrays itself, so it applies to the whole
 	// result. Fail-closed: a throwing redactor must never return un-redacted
 	// initial data, so drop to null and surface to the stream's onError.
-	const initRedact = /** @type {any} */ (fn).__streamPiiRedact;
-	if (initRedact && resultData != null) {
+	if (redact && resultData != null) {
 		try {
-			resultData = initRedact(resultData);
+			resultData = redact(resultData);
 		} catch (err) {
 			const onErr = /** @type {any} */ (fn).__streamOnError;
 			if (onErr) { try { onErr(err, ctx, topic); } catch {} }
