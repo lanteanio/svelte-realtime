@@ -6,6 +6,7 @@ import { now as runtimeNow, wallEpoch, setTimer, clearTimer } from '../shared/ru
 import { SOURCE_GAP_EVENT, isValidSourceGapPayload } from '../shared/source-gap.js';
 import { state, _derivedBySource, _effectBySource, _webhookOutBySource, _aggregateBySource, _aggregateByTopic, _watchedTopics, _dynamicDerivedByFn, _silentTopicWatch } from './state.js';
 import { _getBus, _registerBusRelaySync, COALESCED_RELAY_AVAILABLE } from './bus.js';
+import { releaseWatcherSource, refreshWatcherSources } from './watcher-sources.js';
 import { _getCtxHelpers, _buildCtx } from './ctx.js';
 import { _submitWebhookOut } from './webhook-out.js';
 import { _createLane, _laneSubmit, EFFECT_MAX_CONCURRENT, EFFECT_MAX_QUEUED, EFFECT_TIMEOUT_MS } from './work-lane.js';
@@ -700,9 +701,10 @@ export function _armWireSubscribe(platform, ws, failClosed = false, early = fals
  * miss every watcher (aggregate / effect / static derived). Manifests
  * as empty leaderboards and `silentTopicWarning` after 30s.
  */
-export function _maybeLateActivate() {
+export function _maybeLateActivate(dynamic = false) {
 	if (!state.derivedPlatform) return;
 	_ensureWrap(state.derivedPlatform);
+	if (!dynamic) refreshWatcherSources();
 }
 
 /**
@@ -2019,7 +2021,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
 	// entries existed, wrap platform.publish now that we have something
 	// to watch. Shared with the static aggregate / effect / derived
 	// registration paths via `_maybeLateActivate`.
-	_maybeLateActivate();
+	_maybeLateActivate(true);
 
 	const args = subscribeArgs;
 	if (!args) return;
@@ -2070,6 +2072,7 @@ export function _activateDynamicDerived(fn, resolvedTopic, ctx, subscribeArgs, p
  * @param {string} src
  */
 export function _pruneWatchedTopic(src) {
+	releaseWatcherSource(src);
 	if (!_derivedBySource.has(src) && !_effectBySource.has(src) && !_webhookOutBySource.has(src) && !_aggregateBySource.has(src)) {
 		_watchedTopics.delete(src);
 	}

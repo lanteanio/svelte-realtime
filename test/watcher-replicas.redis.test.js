@@ -1,0 +1,127 @@
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { createTestServer } from 'svelte-adapter-uws/testing';
+import { TEST_PLATFORM_CONTRACT } from 'svelte-adapter-uws/platform-contract';
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
+import { __register, __registerDerived, __registerEffect, _prepareHmr, live, realtime, setBus } from '../src/server.js';
+import { receive, stop, clear } from './helpers/replica-process.mjs';
+
+const replica = new URL('./helpers/watcher-replica.mjs', import.meta.url);
+function call(worker, action, id) {
+	const answer = receive(worker);
+	worker.send({ action, id });
+	return answer;
+}
+
+it.skipIf(!process.env.REDIS_URL).each(['pubsub', 'sharded'])(
+	'updates server watchers across Redis %s workers without sockets through a leader change',
+	async kind => {
+		const name = 'watchers_' + randomBytes(10).toString('hex');
+		const workers = ['leader', 'follower'].map(role => fork(replica, [name, kind, role], { execArgv: [] }));
+		const [first, second] = workers;
+		const both = action => Promise.all(workers.map(worker => call(worker, action)));
+		const effects = [];
+		async function send(publisher, id, firstRuns, secondRuns) {
+			await call(publisher, 'publish', id);
+			effects.push(id);
+			await expect.poll(() => both('snapshot'), { timeout: 5000 }).toEqual(
+				[firstRuns, secondRuns].map(runs => ({
+					flag: id, effects, derived: id, sales: { count: id }, shipped: { count: id },
+					leaderEffects: runs, leaderDerived: runs.length, leaderOutputs: runs
+				}))
+			);
+		}
+
+		try {
+			expect(await Promise.all(workers.map(receive))).toEqual(['ready', 'ready']);
+			await send(second, 1, [1], []);
+			await send(first, 2, [1, 2], []);
+			await both('flip');
+			await send(first, 3, [1, 2], [3]);
+		} finally {
+			await Promise.all(workers.map(stop));
+			await clear(name);
+		}
+	}, 45000
+);
+
+it.skipIf(!process.env.REDIS_URL)('shares and releases sharded watcher subscriptions independently of socket references', async () => {
+	const prefix = 'watch_' + randomBytes(10).toString('hex') + ':';
+	const redis = createRedisClient({ url: process.env.REDIS_URL, autoShutdown: false });
+	const effect = topic => __registerEffect('events/' + topic, live.effect([topic], () => {}));
+	const bus = createShardedBus(redis, {
+		channelPrefix: prefix, platformContract: TEST_PLATFORM_CONTRACT,
+		shardKey(topic) {
+			if (topic === 'orders' && late) {
+				late = false;
+				effect('stock');
+			}
+			if (topic === 'private') throw new Error('Rejected source');
+			return topic;
+		}
+	});
+	let late = true;
+	const count = async topic => Number((await redis.redis.pubsub('SHARDNUMSUB', prefix + topic))[1]);
+	const sockets = [];
+	let server;
+	try {
+		const activity = live.public(live.derived(key => [key], () => 'ready'));
+		__register('shop/activity', activity);
+		__registerDerived('shop/activity', activity);
+		const hooks = realtime({ bus, subscribe: () => true });
+		server = await createTestServer({ handler: {
+			...hooks,
+			async subscribe(ws, topic, ctx) {
+				const result = await hooks.subscribe(ws, topic, ctx);
+				if (result !== false) await bus.hooks.subscribe(ws, topic, ctx);
+				return result;
+			},
+			close(ws, ctx) {
+				hooks.close(ws, ctx);
+				bus.hooks.close(ws, ctx);
+			}
+		} });
+		effect('orders');
+		await expect.poll(() => Promise.all(['orders', 'stock'].map(count))).toEqual([1, 1]);
+		const watch = async (socket, key) => {
+			const frames = [];
+			socket.onmessage = event => frames.push(JSON.parse(event.data));
+			socket.send(JSON.stringify({ rpc: 'shop/activity', args: [key], stream: true, id: key }));
+			await expect.poll(() => frames.find(f => f.event === key)?.data).toBeDefined();
+			return frames.find(f => f.event === key).data;
+		};
+		for (let i = 0; i < 2; i++) {
+			const ws = new WebSocket(server.wsUrl);
+			sockets.push(ws);
+			await once(ws, 'open');
+		}
+		const denied = await watch(sockets[0], 'private');
+		expect(denied).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(JSON.stringify(denied)).not.toContain('Rejected source');
+		const answers = await Promise.all(sockets.map(socket => watch(socket, 'prices')));
+		expect(answers.map(answer => answer.ok)).toEqual([true, true]);
+		expect(await count('prices')).toBe(1);
+		sockets[0].close();
+		await once(sockets[0], 'close');
+		expect(await count('prices')).toBe(1);
+		sockets[1].close();
+		await expect.poll(() => count('prices')).toBe(0);
+
+		await bus.follow('orders');
+		_prepareHmr();
+		__registerEffect('events/new', Object.assign(async () => live.effect(['replacement'], () => {}), { __lazy: true }));
+		await expect.poll(() => Promise.all(['orders', 'stock', 'replacement'].map(count))).toEqual([1, 0, 1]);
+		await bus.unfollow('orders');
+		expect(await count('orders')).toBe(0);
+	} finally {
+		for (const socket of sockets) socket.close();
+		await server?.close();
+		await bus.deactivate();
+		await redis.quit();
+		setBus(null);
+		_prepareHmr();
+	}
+}, 20000);

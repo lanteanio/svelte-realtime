@@ -6992,6 +6992,10 @@ export interface ClusterBus {
 	resolvePublishData?(data: unknown): unknown;
 	/** Start the inbound subscriber. A rejection fails adapter startup. */
 	activate?(platform: Platform): void | Promise<void>;
+	/** Sharded buses reserve one reference per distinct watcher source after activation. */
+	followBatch?(topics: string[]): void | Promise<void>;
+	/** Release one reference when the last watcher leaves a source. */
+	unfollow?(topic: string): void | Promise<void>;
 	/** Stop the subscriber and cancel any pending activation. */
 	deactivate?(): void | Promise<void>;
 }

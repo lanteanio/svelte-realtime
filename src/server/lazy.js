@@ -23,7 +23,7 @@ let _lazyInitPromise = null;
 
 /** @type {boolean} Set to true once all lazy entries have been resolved */
 let _lazyResolved = false;
-let _lazyGeneration = 0;
+export let _lazyGeneration = 0;
 /** @type {{ queue: any[], index: number, promise: Promise<any> | null } | null} */
 let _activeQueue = null;
 

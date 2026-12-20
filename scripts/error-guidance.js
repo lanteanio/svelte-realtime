@@ -415,6 +415,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'The timer stays active. The next boundary can publish and initialize again.',
 		nextAction: 'Check the reducer initialization and combine functions. For perturb or hybrid privacy settings, check that `privacySecret` is configured.'
 	}),
+	'reactive.source.follow-failed': Object.freeze({
+		cause: 'The sharded bus could not update a server-side watcher subscription after startup.',
+		consequence: 'A watcher can miss remote updates or keep receiving traffic for a source it no longer uses.',
+		automaticRecovery: 'The next registration refresh reconciles the active sources. Events missed during the gap are not replayed.',
+		nextAction: 'Check the Redis connection and topic limit, then reload the affected modules or restart the worker and refresh its state.'
+	}),
 	'reactive.derived.empty-sources': Object.freeze({
 		cause: 'A dynamic derived source factory returned no source topics.',
 		consequence: 'The subscription has no source watches to trigger recomputation.',

@@ -102,6 +102,7 @@ import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTrans
 import { ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
 import { _setBus, _getBus } from './server/bus.js';
+import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
 import { _releaseEnumVisibility, _closeEnumVisibility } from './server/rooms-gate.js';
 import { _pruneWatchedTopic, _stopDerivedEntry, _stopEffectEntry, _ensureWrap, _noteInitWireArmed, _maybeLateActivate, _computeAggregateState, _createAggregateState, _copyAggregateState, _computeWindowState, _publishWindow, _warnAggregateWindowFailure, _rollTumblingWindow, _TUMBLE_LEAD_MS, installReactive } from './server/reactive.js';
@@ -114,7 +115,10 @@ export function _beginHmrReload(timeoutMs) {
 	const finish = _beginReload(timeoutMs);
 	return () => {
 		finish();
-		if (!_isHmrReloading()) _holdTransforms(null);
+		if (!_isHmrReloading()) {
+			_holdTransforms(null);
+			refreshWatcherSources();
+		}
 	};
 }
 import { _MAX_TIMER_DELAY_MS, validateFunctionTimeout } from './shared/function-timeout.js';
@@ -3596,6 +3600,7 @@ live.effect = function effect(...args) { return _effectRegister(...args); };
 export function __registerEffect(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'effect', path, loader: fn });
+		refreshWatcherSources();
 		_hasLazyReactive = true;
 		return;
 	}
@@ -4142,6 +4147,7 @@ function _restoreAggregateRegistration(path, entry) {
 export function __registerAggregate(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'aggregate', path, loader: fn });
+		refreshWatcherSources();
 		_hasLazyReactive = true;
 		return;
 	}
@@ -5697,6 +5703,7 @@ function _removeDerivedRegistration(path) {
 export function __registerDerived(path, fn) {
 	if (/** @type {any} */ (fn).__lazy) {
 		_queueLazy({ type: 'derived', path, loader: fn });
+		refreshWatcherSources();
 		_hasDynamicDerived = true;
 		_hasLazyReactive = true;
 		return;
@@ -5982,6 +5989,7 @@ export function _prepareHmr() {
 	state.activateDerivedCalled = false;
 	state.warnedActivateDerived = false;
 
+	refreshWatcherSources();
 	return snap;
 }
 
@@ -6763,10 +6771,16 @@ export function realtime(config) {
 			if (!bus || subscriberOwners.get(bus) !== unregister) return;
 			subscriberOwners.delete(bus);
 			unregister();
+			const released = stopWatcherSources(bus);
+			if (released) await released;
 			await bus.deactivate?.();
 		}
 		try {
 			await bus.activate(platform);
+			if (typeof bus.followBatch === 'function' && typeof bus.unfollow === 'function' && subscriberOwners.get(bus) === unregister) {
+				await _resolveAllLazy();
+				if (subscriberOwners.get(bus) === unregister) await startWatcherSources(bus);
+			}
 		} catch (error) {
 			// A rejected Redis activation can keep retrying. Do not retain a
 			// subscriber for a server whose init failed.

@@ -47,7 +47,7 @@ Already-subscribed clients stay in sync wherever they connected, because `.set()
 
 On every running replica an internal watcher keeps the cached value behind `.get()` fresh from boot.
 
-The watcher starts when the registry module loads, before anything imports the flag or subscribes to it. A `set` relayed from any replica updates the cached value within a tick, so `.get()` is current on every running instance.
+The registry installs the watcher before anything subscribes to the flag. With a [sharded Redis bus](redis.md), `realtime({ bus })` follows the flag topic during startup. A relayed `set` updates the value returned by `.get()` even on a worker with no connected clients.
 
 A replica that started after the last `set` has not received it yet. To read the right value there at once, use the asynchronous `getLatest()`, which reads the shared buffer directly:
 

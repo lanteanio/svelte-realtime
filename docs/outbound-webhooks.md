@@ -13,9 +13,11 @@ export const slackAlerts = live.webhooks.outbound(['alerts'], {
 
 This example forwards every application event published to `alerts`, whether local or relayed across the cluster. [Source gap notices](delta-sync.md#external-change-source-gaps) skip both `transform` and the request. You don't need a `+server.js` route or client code. The default body is `{ event, data }`. Return `null` from `transform` to skip an event.
 
-### Cluster delivery: at-least-once, leader-gated
+### Cluster delivery and retries
 
 In a single process, each publish starts one delivery. In a cluster, every replica receives the event and every worker sends it unless you configure a leader. Use the same leader as cron to let only the leader send.
+
+On a [sharded Redis bus](redis.md), a webhook alone does not make a worker follow its source. The leader can then miss events from another worker. Use a broadcast bus, or follow the webhook topics on every worker that can become leader. A flag, effect, derived stream or aggregate on the same source also makes the worker receive it.
 <!-- doc-code: ambient names="configureCron" -->
 ```js
 import { createLeader } from 'svelte-adapter-uws-extensions/redis/leader';

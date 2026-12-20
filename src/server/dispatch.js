@@ -21,6 +21,7 @@ import { _validPathRe, _DEFAULT_MAX_ENVELOPE_DEPTH, exceedsEnvelopeDepth } from 
 import { state, registry, guards, cronRegistry, _pendingSubscribeHooks, _closedWs, _topicWsCounts } from './state.js';
 import { _getBus } from './bus.js';
 import { _ensureWrap, _armWireSubscribe, _prepareDynamicDerivedSources } from './reactive.js';
+import { reserveDerivedSources } from './watcher-sources.js';
 import { _endStreamAdmissions } from './stream-admission.js';
 import { _contextFailure, _getCtxHelpers, _buildCtx, _startCall, _endCall } from './ctx.js';
 import { _rateLimitConfig, _checkRegistryRateLimit } from './rate-limit.js';
@@ -41,7 +42,7 @@ import { _UPLOAD_FRAME_CHUNK, _UPLOAD_FRAME_CONTROL, _handleUploadChunkFrame, _h
 import { _isShuttingDown, _enterInFlight, _exitInFlight, _isRetiredLifecyclePlatform, _observeLifecyclePlatform, _linkLifecyclePlatform } from './lifecycle.js';
 import { protocolMismatchMessage, protocolMismatchReason } from './protocol-policy.js';
 import { beginDeliveryAdmission, endDeliveryAdmission } from './delivery-authorization.js';
-import { RPC_ROUTE, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc } from './rpc-admission.js';
+import { RPC_ROUTE, _RPC_DISCONNECTED, rpcTick, _rpcRoute, _tryImmediateRpc, _admitRpc, _releaseRpc } from './rpc-admission.js';
 
 const textDecoder = new TextDecoder();
 
@@ -1525,7 +1526,7 @@ function _projectDiff(rows, transform, redact, key = 'id') {
  * @param {any} ctx
  * @param {any[]} args
  * @param {{ id: string, seq?: number, epoch?: number, applicationSeq?: boolean, schemaVersion?: number, version?: any, attach?: boolean }} msg
- * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
+ * @param {{ topic: any, roomClaims?: ReturnType<typeof _beginRoomClaims>, sources?: ReturnType<typeof reserveDerivedSources>, cancelled?: boolean, validate?: () => void, isActive?: () => boolean }} subscribedRef
  * @returns {Promise<any>}
  */
 async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision) {
@@ -1533,6 +1534,7 @@ async function _executeStreamRpc(ws, platform, fn, ctx, args, msg, subscribedRef
 	try {
 		result = await _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscribedRef, registrationRevision);
 	} finally {
+		subscribedRef.sources?.release();
 		_settleClaimBarriers(ws, subscribedRef);
 		// A scoped stream's access filter records its admission for the loader;
 		// answers that never call the loader leave it, so drop it here.
@@ -1701,6 +1703,17 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 	if (family && !matchesFamily(fn, family)) {
 		return { id, ok: false, code: 'VALIDATION', error: 'Stream policy conflicts with its topicMetadata family' };
 	}
+	if (resolvedDerivedSources?.length) {
+		const reservation = reserveDerivedSources(resolvedDerivedSources);
+		if (reservation) {
+			subscribedRef.sources = reservation;
+			try { await reservation.ready; }
+			catch { return { id, ok: false, code: 'UNAVAILABLE', error: 'Could not subscribe to the derived stream sources' }; }
+			if (ctx[_RPC_DISCONNECTED]) return { id, ok: false, code: 'CONNECTION_CLOSED', error: 'WebSocket closed' };
+			_assertRegistrationRevision(registrationRevision);
+			if (subscribedRef.cancelled) throw _CALL_ANSWERED;
+		}
+	}
 	const settleReplay = replayOpts && typeof topic === 'string' && (dynamic || ctx.tenantId) &&
 		!(/** @type {any} */ (fn).__implicitReplay)
 		? _reserveReplayTopic(topic, Boolean(platform.replay), ctx, dynamic ? fn : undefined) : null;
@@ -1839,6 +1852,12 @@ async function _executeStreamRpcInner(ws, platform, fn, ctx, args, msg, subscrib
 				}
 			}
 		}
+	}
+	// The derived instance now owns its inputs. A close during a slow
+	// snapshot must be able to release them immediately.
+	if (subscribedRef.sources) {
+		subscribedRef.sources.release();
+		subscribedRef.sources = undefined;
 	}
 	_assertRegistrationRevision(registrationRevision);
 	// Settle both claim barriers this subscribe opened on the happy path: a no-op

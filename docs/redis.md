@@ -68,8 +68,25 @@ system channel, keep the Realtime `open(ws, ctx)` call and also call
 `bus.hooks.open(ws, ctx)`. This uses a subscription slot. Ordinary
 cross-instance delivery works without this extra subscription.
 
-With `redis/sharded-pubsub`, activation alone follows no topic. Use the
-bus's `subscribe` and `subscribeBatch` hooks to follow shard channels, and
+With `redis/sharded-pubsub`, `realtime({ bus })` loads watcher declarations at
+startup and follows the sources of flags, effects, derived streams and
+aggregates. Each distinct source costs one subscription per worker even when
+no local socket follows it. A failure to follow these sources rejects startup.
+Manual `setBus` wiring leaves subscription management to the application.
+
+An ordinary watcher runs on each worker that receives the event. With
+`leaderOnly`, every worker follows the static source so leadership can move.
+Configure a leader callback on every worker for this restriction to apply.
+Only the leader runs the effect or derived calculation and publishes the
+aggregate output. Other workers also fold events into the aggregate so
+they have current state on promotion.
+
+A derived stream with dynamic sources follows them while a local view is
+open. If the bus refuses a source, the join fails with `UNAVAILABLE`. Choose
+static sources when a leader must compute even without a local view.
+See [outbound webhooks](outbound-webhooks.md) for webhook-only sources.
+
+For socket subscriptions use the bus's `subscribe` and `subscribeBatch` hooks to follow shard channels, and
 call both the Realtime and bus hooks on `unsubscribe` and `close`. Preserve
 the original subscription hooks when exporting them. If you have custom
 authorization, follow only topics your application has authorized.
