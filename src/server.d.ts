@@ -1018,8 +1018,10 @@ export interface StreamOptions<
 	prepend?: boolean;
 
 	/**
-	 * Maximum items to keep. When the buffer exceeds this size, the oldest
-	 * items are dropped. Works with `crud` and `latest` merge strategies.
+	 * Initial window size for `crud` and `latest`. The oldest items are
+	 * dropped once the window fills. For `latest` and for `crud` with
+	 * `prepend: true`, `loadMore()` expands the window to retain fetched
+	 * history until the next full snapshot or session reset.
 	 *
 	 * For `latest`, defaults to 50. For `crud`, defaults to 0 (unlimited).
 	 */
