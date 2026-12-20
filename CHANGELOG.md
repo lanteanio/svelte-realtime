@@ -60,6 +60,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - The feature guides now group defaults in tables and explain room reconnects, document refusals and spatial interest limits in shorter sections.
 - `live.idempotent` uses NUL-free `rpc2:` keys so signed-in and tenant-scoped calls work with PostgreSQL. All durable stores see a one-time cold miss per key. A retry reaching a different version during a rolling deploy can run again. See [idempotency](docs/idempotency.md).
 
+- Presence and cursor streams can update other members without rebuilding the roster while a [manual optimistic edit](docs/optimistic-rollback.md#presence-and-cursors) is pending.
 - Publish helpers (`ctx.publish`, `ctx.batch`, `ctx.publishBatched`, `ctx.publishThrottled`, `ctx.publishDebounced`, `ctx.signal` and `publish`) validate topic and event names at call time (`INVALID_TOPIC` and `INVALID_EVENT`) and contain post-call delivery failures without interrupting sibling events.
 - `live.metrics` accepts the `createMetrics()` registry from `svelte-adapter-uws-extensions/prometheus` directly, including with `{ lifeline: true }`.
 - `TestEnv.cleanup()` also releases the server state of its connections: topic counts, stale-stream timers, room presence, upload slots and push entries. Uploads in flight end with `DISCONNECTED`; calls in flight and the client handles stay usable.

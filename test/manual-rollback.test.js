@@ -115,6 +115,22 @@ describe('createManualRollbacks compaction and invariants', () => {
 		expect(tracker.display().value).toEqual([{ id: 'first' }, { id: 'new', price: 3 }]);
 	});
 
+	it.each(['presence', 'cursor'])('rebuilds the %s order after compacting a swap-delete', merge => {
+		const tracker = createManualRollbacks([{ key: 'a' }], new Map([['a', 0]]), 'key', false, merge, 0);
+		const add = key => tracker.add({ event: merge === 'presence' ? 'join' : 'update', data: { key } }, key, {}, false);
+		const c = add('c');
+		add('d');
+		add('e');
+		const remove = tracker.add({ event: merge === 'presence' ? 'leave' : 'remove', data: { key: 'c' } }, 'c', {}, true);
+		expect(tracker.display().value.map(row => row.key)).toEqual(['a', 'e', 'd']);
+		tracker.finalize(c);
+		tracker.finalize(remove);
+		tracker.compact();
+		expect(tracker.canPatchRoster('a', 0)).toBe(false);
+		expect(tracker.display().value.map(row => row.key)).toEqual(['a', 'd', 'e']);
+		expect(tracker.canPatchRoster('a', 0)).toBe(true);
+	});
+
 	it('keeps a presence seed after the same peer permanently leaves', () => {
 		const tracker = createManualRollbacks([{ key: 'a', name: 'Old' }, { key: 'b' }], new Map([['a', 0], ['b', 1]]), 'key', false, 'presence', 2);
 		const live = tracker.add({ event: 'join', data: { key: 'live' } }, 'live', {}, false);

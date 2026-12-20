@@ -32,11 +32,13 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 	const wholeSnapshots = new Set();
 	const positions = new Map(index);
 	let first = 0, last = index.size, arrivals = 0, liveCount = 0, wholeCount = 0, fixedCount = 0;
+	let removals = 0, needsDisplay = false;
 	const position = () => prepend ? --first : ++last;
 	let scheduled = false;
 
 	/** @param {Entry} entry */
 	function indexAdd(entry) {
+		if (isRemoval(entry.change?.event)) removals++;
 		let set = byKey.get(entry.key);
 		if (!set) { set = new Set(); byKey.set(entry.key, set); }
 		set.add(entry);
@@ -44,6 +46,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 
 	/** @param {Entry} entry */
 	function indexDelete(entry) {
+		if (isRemoval(entry.change?.event)) removals--;
 		const set = byKey.get(entry.key);
 		if (!set) return;
 		set.delete(entry);
@@ -181,6 +184,9 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 			onEmpty?.();
 			return 0;
 		}
+		// Folding a creation and a later swap-delete can change row order.
+		// The stream still shows the pre-compaction order until it next merges.
+		if (merge === 'presence' || merge === 'cursor') needsDisplay = true;
 		const fixed = new Map();
 		const liveKeys = new Set();
 		const samples = [];
@@ -272,6 +278,10 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		get size() { return edits.size; },
 		get hasLive() { return liveCount > 0; },
 		get hasWhole() { return wholeCount > 0; },
+		// A new key may cause an eviction or move into a pending deletion's slot.
+		canPatchRoster(key, slot) {
+			return !needsDisplay && !wholeCount && !byKey.has(key) && (slot !== undefined || (!max && !removals));
+		},
 		hasLocalCreate,
 		/** @param {Change} change @param {any} key @param {object} handle @param {boolean} present */
 		add(change, key, handle, present) {
@@ -322,6 +332,9 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 				if (key === undefined || (change.event !== 'update' &&
 					(change.event !== 'remove' || !present))) return null;
 			}
+			// A local join can inherit fields from an early presence update.
+			// A capped view can also treat a hidden server row as a new one.
+			if (max || (merge === 'presence' && change.event === 'join' && present)) needsDisplay = true;
 			let rank = positions.get(key);
 			if (keyed && present) {
 				const set = byKey.get(key);
@@ -431,7 +444,10 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 		/** Test seam to mark an entry as discarded (equivalent to its finalizer firing). */
 		finalize,
 		/** @param {number} nextMax */
-		setMax(nextMax) { max = nextMax; },
+		setMax(nextMax) {
+			if (max !== nextMax) needsDisplay = true;
+			max = nextMax;
+		},
 		clear,
 		display() {
 			const model = { value: Array.isArray(base.value) ? base.value.slice() : base.value, index: new Map(base.index) };
@@ -486,6 +502,7 @@ export function createManualRollbacks(value, index, keyField, prepend, merge, ma
 				model.value = visible;
 				model.index.clear();
 				for (let i = 0; i < visible.length; i++) model.index.set(visible[i][keyField], i);
+				needsDisplay = false;
 			} else {
 				for (const entry of edits) model.value = entry.change?.data;
 			}

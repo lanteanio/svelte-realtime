@@ -1,7 +1,8 @@
 # Manual optimistic rollback
 
-On `crud`, `latest` and `set` streams, `stream.optimistic(event, data)` applies
-the change immediately and returns a rollback function. Call it before or after
+On `crud`, `latest`, `set`, `presence` and `cursor` streams,
+`stream.optimistic(event, data)` applies the change immediately and returns
+a rollback function. Call it before or after
 a server event. In a browser, both the edit and the rollback publish any server
 frames already received before changing the view.
 
@@ -9,6 +10,14 @@ Rollback removes your edit and keeps accepted updates. For example, start with
 A, create B locally, then receive C from the server. Rolling back B leaves A
 and C. See [optimistic updates](optimistic-updates.md) for merge rules and
 automatic rollback.
+
+## Presence and cursors
+
+While a local join or cursor move is pending, the client can update another
+member's row without rebuilding the roster. A server update for the edited
+key supersedes the local edit once accepted. A stale update leaves it in place.
+Removing a member can move the last row into the vacated slot, so use each
+row's `key` to identify it across updates.
 
 ## Capped lists
 

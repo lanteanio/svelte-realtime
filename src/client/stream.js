@@ -2654,6 +2654,25 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 			} else {
 				const rowKey = keyed && envelope.data != null && typeof envelope.data === 'object' ? envelope.data[keyField] : undefined;
 				const base = rollback.base;
+				const rosterWrite = (merge === 'presence' || merge === 'cursor') && !_serverIndex && !materialize &&
+					rowKey !== undefined && (envelope.event === 'update' || (merge === 'presence' && envelope.event === 'join'));
+				const slot = rosterWrite ? _index.get(rowKey) : undefined;
+				if (rosterWrite && rollback.canPatchRoster(rowKey, slot)) {
+					// Admit publisher marks once. The server and visible slots may
+					// differ because optimistic insertions have their own ranks.
+					const result = _applyMergeFn(base.value, base.index, envelope);
+					if (!result.modified) return null;
+					base.value = result.value;
+					const row = base.value[base.index.get(rowKey)];
+					const visible = frame ? _frameValue : currentValue.slice();
+					if (slot === undefined) {
+						rollback.row(envelope.event, rowKey);
+						_index.set(rowKey, visible.length);
+						visible.push(row);
+					} else visible[slot] = row;
+					if (!frame) currentValue = visible;
+					return true;
+				}
 				// A server update can confirm a row introduced by a local create,
 				// but must not re-insert a server row the bounded window evicted.
 				const confirmed = merge === 'crud' && rowKey !== undefined && envelope.event === 'updated' &&
@@ -2689,8 +2708,6 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 					if (!result.modified) stale = true;
 					else {
 						if (keyedWrite) rollback.confirm(rowKey);
-						// Presence and cursor consume per-publisher ordering marks once on
-						// base; rebuild the visible display here instead of merging twice.
 						corrected = rollback.display();
 					}
 				} else if (keyedWrite && result.modified && rollback.confirm(rowKey)) {
@@ -2745,7 +2762,7 @@ function _createStream(path, options, dynamicArgs, initialSchemaVersion) {
 		}
 		if (manual || _manualRollbacks) {
 			const corrected = _trackManualMerge(envelope, manual, frame);
-			if (corrected === null) return null;
+			if (corrected === null || corrected === true) return corrected;
 			if (corrected) {
 				if (_optimisticQueue.length > 0) {
 					_serverValue = corrected.value;

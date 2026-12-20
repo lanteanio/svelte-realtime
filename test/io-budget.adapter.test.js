@@ -200,6 +200,109 @@ it('detects lost row deduplication with the real client and unchanged final data
 	expect(() => { if (notifications !== 0) throw new Error('no-op emitted ' + notifications); }).toThrow('no-op emitted 6');
 });
 
+async function openRoster(merge, max) {
+	await start();
+	const path = 'budget/' + merge;
+	const topic = 'budget:' + merge;
+	const options = { merge, max };
+	__register(path, live.public(live.stream(topic, () => [{ key: 'a' }, { key: 'b' }], options)));
+	__register('budget/barrier', live.public(live(() => true)));
+	connection = connect({ url: server.wsUrl });
+	const stream = __stream(path, options);
+	const off = stream.subscribe(() => {});
+	await until(() => stream.current?.length === 2, 'roster snapshot');
+	const send = async (event, data) => {
+		server.platform.publish(topic, event, data, { seq: false });
+		await __rpc('budget/barrier')();
+	};
+	return { stream, send, off };
+}
+
+it.each(['presence', 'cursor'])('unrelated %s writes do not revisit the optimistic row', async merge => {
+	const { stream, send, off } = await openRoster(merge);
+	try {
+		let reads = 0;
+		const undo = stream.optimistic(merge === 'presence' ? 'join' : 'update', {
+			get key() { reads++; return 'local'; }
+		});
+		expect(reads).toBeGreaterThan(0);
+		const before = stream.current;
+		reads = 0;
+		await send('update', { key: 'b', x: 1 });
+		await send('update', { key: 'c', x: 2 });
+		await send('update', { key: 'c', x: 3, _p: 'p', _n: 2 });
+		await send('update', { key: 'c', x: 4, _p: 'p', _n: 1 });
+		expect(reads).toBe(0);
+		const c = merge === 'presence' ? { key: 'c', x: 3 } : { key: 'c', x: 3, _p: 'p', _n: 2 };
+		expect(before).toEqual([{ key: 'a' }, { key: 'b' }, { key: 'local' }]);
+		expect(stream.current).toEqual([{ key: 'a' }, { key: 'b', x: 1 }, { key: 'local' }, c]);
+		undo();
+		expect(stream.current).toEqual([{ key: 'a' }, { key: 'b', x: 1 }, c]);
+	} finally { off(); }
+});
+
+it.each(['presence', 'cursor'])('%s keeps the full rollback order across removals and confirmations', async merge => {
+	const { stream, send, off } = await openRoster(merge);
+	const write = merge === 'presence' ? 'join' : 'update';
+	const remove = merge === 'presence' ? 'leave' : 'remove';
+	async function check(event, data) {
+		await send(event, data);
+		const delivered = stream.current.slice();
+		// Rolling back a temporary row forces a full display of the same edits.
+		stream.optimistic(write, { key: 'temp' })();
+		expect(delivered).toEqual(stream.current);
+	}
+	try {
+		const local = stream.optimistic(write, { key: 'local' });
+		const restore = stream.optimistic(remove, { key: 'a' });
+		await check(write, { key: 'c' });
+		expect(stream.current).toEqual([{ key: 'c' }, { key: 'b' }, { key: 'local' }]);
+		await check('update', { key: 'c', x: 1 });
+		restore();
+		await check(remove, { key: 'b' });
+		await check(write, { key: 'local', x: 2 });
+		local();
+		expect(stream.current).toEqual([{ key: 'a' }, { key: 'c', x: 1 }, { key: 'local', x: 2 }]);
+		const reset = stream.optimistic('set', [{ key: 'local', name: 'Me' }]);
+		await check('update', { key: 'local', x: 4 });
+		await check('update', { key: 'a', x: 3 });
+		await check(remove, { key: 'local' });
+		reset();
+		expect(stream.current).toEqual([{ key: 'a', x: 3 }, { key: 'c', x: 1 }]);
+	} finally { off(); }
+});
+
+it('replays a local join over seeded presence when another member changes', async () => {
+	const { stream, send, off } = await openRoster('presence');
+	try {
+		await send('update', { key: 'c', typing: true });
+		const undo = stream.optimistic('join', { key: 'c', name: 'Me' });
+		await send('update', { key: 'a', x: 1 });
+		expect(stream.current).toEqual([{ key: 'a', x: 1 }, { key: 'b' }, { key: 'c', name: 'Me' }]);
+		undo();
+		expect(stream.current[2]).toEqual({ key: 'c', typing: true });
+	} finally { off(); }
+});
+
+it.each(['presence', 'cursor'])('a capped roster keeps hidden %s updates and evicts the right row', async merge => {
+	const { stream, send, off } = await openRoster(merge, 2);
+	try {
+		const undo = stream.optimistic('update', { key: 'local' });
+		await send('update', { key: 'a', x: 1 });
+		expect(stream.current).toEqual([{ key: 'b' }, { key: 'local' }]);
+		const second = stream.optimistic('update', { key: 'second' });
+		await send('update', { key: 'c', x: 2 });
+		expect(stream.current).toEqual([{ key: 'second' }, { key: 'c', x: 2 }]);
+		const hidden = stream.optimistic('update', { key: 'local', x: 3 });
+		await send('update', { key: 'c', x: 4 });
+		expect(stream.current).toEqual([{ key: 'second' }, { key: 'c', x: 4 }]);
+		hidden();
+		second();
+		undo();
+		expect(stream.current).toEqual([{ key: 'b' }, { key: 'c', x: 4 }]);
+	} finally { off(); }
+});
+
 it.each([false, true])('an unchanged server set prevents stale optimistic graduation (accepted=%s)', async accepted => {
 	await start();
 	const path = 'budget/optimistic-' + accepted;
