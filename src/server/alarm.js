@@ -85,6 +85,9 @@ let _alarmClockOffset = 0;
 let _alarmPollMs = 15000;
 /** @type {any} */ let _alarmPollTimer = null;
 /** @type {any} */ let _alarmStartupTimer = null;
+// A new object invalidates progress from polls still awaiting a page or handler.
+/** @type {{ after?: { fireAt: number, topic: string }, cutoff?: number }} */
+let _alarmSweep = {};
 
 /**
  * Emit `alarm.store.incompatible` and throw the registered contract error.
@@ -190,6 +193,8 @@ export function configureAlarm(config) {
 		}
 		if (typeof leader === 'function') _requireClusterGenerationStore('alarm-leader');
 	}
+	const resetSweep = (store !== undefined && store !== _alarmStore)
+		|| (leader !== undefined && leader !== state.alarmLeader);
 	if (pollMs !== undefined) _alarmPollMs = pollMs;
 	if (store !== undefined) _alarmStore = store;
 	if (leader !== undefined) {
@@ -198,7 +203,7 @@ export function configureAlarm(config) {
 	}
 	// (Re)start or stop the recovery poll to match the current store. A store with
 	// `due` polls; anything else does not (and a store without `due` warns once).
-	_clearAlarmPoll();
+	_clearAlarmPoll(resetSweep);
 	if (_alarmStore && typeof _alarmStore.due === 'function') {
 		_ensureAlarmPoll();
 	} else if (_alarmStore && !_alarmDueWarnFired && _IS_DEV) {
@@ -698,10 +703,22 @@ export async function _pollAlarms() {
 	finally { _exitInFlight(); }
 }
 
+function _canRecoverAlarms() {
+	const leader = state.alarmLeader;
+	if (leader === null) return true;
+	try { return leader(); }
+	catch (err) {
+		_reportLeaderFailure(err, true);
+		return false;
+	}
+}
+
 async function _pollAlarmRows() {
 	if (_isShuttingDown()) return;
 	const store = _alarmStore;
 	if (!store || typeof store.due !== 'function') return;
+	const sweep = _alarmSweep;
+	const epoch = _alarmEpoch;
 	// Resolve lazy stream modules so `registry.get(path).__streamOptions.alarm` is
 	// populated before we decide a row is stale (mirrors the cron tick).
 	if (!_isLazyResolved()) {
@@ -714,41 +731,20 @@ async function _pollAlarmRows() {
 			return;
 		}
 	}
-	if (_isShuttingDown() || _isHmrReloading()) return;
 
-	// Leader gate: exactly one instance sweeps the shared store. A throwing leader
-	// fails closed (skip this tick) - the next tick retries.
-	const leader = state.alarmLeader;
-	if (leader !== null) {
-		let isLeader;
-		try { isLeader = leader(); }
-		catch (err) {
-			_reportLeaderFailure(err, true);
-			return;
-		}
-		if (!isLeader) return;
-	}
-
-	const pollNow = wallEpoch();
+	// Keep the cutoff across ticks so newly due alarms cannot keep extending
+	// the tail while earlier rows wait for the next sweep.
+	const pollNow = sweep.cutoff ?? wallEpoch();
 	/** @type {Set<string>} */
 	const seen = new Set();
-	/** @type {{ fireAt: number, topic: string } | null} */
-	let cursor = null;
+	let cursor = sweep.after;
 	const maxPages = 50;
 
-	for (let page = 0; page < maxPages; page++) {
-		if (page > 0) {
-			if (_isShuttingDown() || _isHmrReloading() || _alarmStore !== store) return;
-			if (leader !== null) {
-				let isLeader;
-				try { isLeader = leader(); }
-				catch (err) {
-					_reportLeaderFailure(err, true);
-					return;
-				}
-				if (!isLeader) return;
-			}
-		}
+	let page = 0;
+	pages: for (; page < maxPages; page++) {
+		if (_isShuttingDown() || _isHmrReloading() || _alarmStore !== store || epoch !== _alarmEpoch) return;
+		if (!_canRecoverAlarms()) break;
+		if (_alarmSweep !== sweep) return;
 		let due;
 		try {
 			due = cursor ? await store.due(pollNow, { after: cursor }) : await store.due(pollNow);
@@ -757,29 +753,30 @@ async function _pollAlarmRows() {
 				component: 'server.alarm', event: 'alarm.due.failed', severity: 'error',
 				message: 'The alarm store failed to list due alarms. This recovery poll was skipped.'
 			}, { error: err });
-			return;
+			break;
 		}
-		if (!Array.isArray(due) || due.length === 0) return;
+		if (!Array.isArray(due) || due.length === 0) break;
 
-		let unseenCount = 0;
+		let repeated = false;
 		/** @type {{ fireAt: number, topic: string } | null} */
 		let nextCursor = null;
 
 		for (const row of due) {
-			if (_isShuttingDown()) return;
+			if (_isShuttingDown() || _isHmrReloading() || epoch !== _alarmEpoch) return;
 			const wireTopic = row && row.topic;
 			const rowAt = typeof row?.at === 'number' && Number.isFinite(row.at) ? row.at : null;
 			if (typeof wireTopic === 'string' && wireTopic.length > 0 && rowAt !== null) {
 				const seenKey = rowAt + '\0' + wireTopic;
-				if (seen.has(seenKey)) continue;
+				if (seen.has(seenKey)) {
+					repeated = true;
+					continue;
+				}
 				seen.add(seenKey);
-				unseenCount++;
 				nextCursor = { fireAt: rowAt, topic: wireTopic };
 			} else if (typeof wireTopic === 'string') {
 				const seenKey = 'na\0' + wireTopic + '\0' + String(row?.generation ?? '');
 				if (seen.has(seenKey)) continue;
 				seen.add(seenKey);
-				unseenCount++;
 			}
 			if (typeof wireTopic !== 'string' || !_validGeneration(row.generation)) continue;
 			// The owner's live timer fires this one precisely - don't race it from the poll.
@@ -838,6 +835,9 @@ async function _pollAlarmRows() {
 			const at = rowAt;
 			const dueAt = wallEpoch();
 			if (at !== null && dueAt < at) continue;
+			// A page belongs to its original store, but the worker can lose
+			// leadership while awaiting due(), a claim or an earlier handler.
+			if (!_alarmStore || !_canRecoverAlarms()) break pages;
 			let claimed;
 			try { claimed = await store.claim(wireTopic, row.generation); }
 			catch { continue; }
@@ -858,9 +858,11 @@ async function _pollAlarmRows() {
 			await _settleAlarm(store, wireTopic, row.generation, claimed.attempt, succeeded);
 		}
 
-		// Stop when a custom 1-arg store repeats already-seen rows or no valid cursor exists.
-		if (unseenCount === 0 || !nextCursor) return;
+		if (repeated || !nextCursor) break;
 		cursor = nextCursor;
+	}
+	if (_alarmSweep === sweep) {
+		_alarmSweep = page === maxPages ? { after: cursor, cutoff: pollNow } : {};
 	}
 }
 
@@ -877,7 +879,8 @@ function _ensureAlarmPoll() {
 }
 
 /** Stop the recovery poll (clears both timers). */
-function _clearAlarmPoll() {
+function _clearAlarmPoll(resetSweep = true) {
+	if (resetSweep) _alarmSweep = {};
 	if (_alarmPollTimer) { clearIntervalTimer(_alarmPollTimer); _alarmPollTimer = null; }
 	if (_alarmStartupTimer) { clearTimer(_alarmStartupTimer); _alarmStartupTimer = null; }
 }

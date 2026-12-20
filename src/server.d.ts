@@ -6180,7 +6180,11 @@ export interface AlarmStore {
 	 * due(), a successful requeue remains stored and does not execute.
 	 */
 	requeue(topic: string, generation: string, attempt: number, options: { at: number; allowAbandoned?: boolean }): boolean | Promise<boolean>;
-	/** Return due rows with their exact generations for conditional recovery claims. */
+	/**
+	 * Return due rows with their exact generations for conditional recovery claims.
+	 * Paged stores order by (at, topic) and return rows strictly after the cursor,
+	 * where fireAt is the last row's at. Return an empty array at the end.
+	 */
 	due?(nowMs: number, options?: { after?: { fireAt: number; topic: string } | null }): AlarmDue[] | Promise<AlarmDue[]>;
 }
 

@@ -10,7 +10,7 @@ A durable store must implement this generation contract:
 | `get(topic)` | Return `{ topic, at, meta, generation }` for the current schedule, or `null`. Read acknowledged writes: cancellation deletes the generation this returns. |
 | `set(topic, at, meta, generation)` | Commit only the latest reserved generation, strictly newer than the retained committed/deleted watermark. Return `true` after durable commit; return `false` for an obsolete generation without modifying the row. Reject storage failures. |
 | `delete(topic, generation)` | Atomically remove only a matching current generation and return whether it was removed. Resolve after commit. Retain allocation and committed watermarks so delayed writes cannot resurrect consumed schedules. |
-| `due(nowMs, options?)` | Optional: return due rows ordered by `(at ASC, topic ASC)` with their exact generations for restart recovery. Supports `{ after: { fireAt, topic } }` keyset pagination so retained unresolved rows cannot starve later due alarms; 1-argument custom stores remain supported (the poll stops when a page repeats seen rows or reaches the per-tick page cap). |
+| `due(nowMs, options?)` | Optional. Return rows with `at <= nowMs` and their exact generations, ordered by `(at ASC, topic ASC)`. A paged store must honor the exclusive `{ after: { fireAt, topic } }` cursor. Return an empty array at the end. |
 
 All methods may return promises. Timers and recovery pass the observed generation to `claim`; cancellation passes it to `delete`; a replacement cannot be consumed by an older timer or cancellation. Failed precise claims are retried without invoking the handler. Stores without `due` support live timers but cannot recover alarms after restart or dispatch explicitly requeued executions. Legacy topic-only stores are rejected by `configureAlarm`: upgrade the Redis/PostgreSQL implementation and migrate existing rows to generations together with the realtime release. A claim retains an execution before `onAlarm` runs; successful completion removes that execution. Callback side effects are not transactional with completion, so retries require application idempotency.
 
@@ -22,7 +22,21 @@ Keep both the allocation counter and the last committed generation after a row i
 
 Both precise timers and recovery pass the generation of the row they observed. The runtime never refreshes the generation merely to obtain a successful claim. A stale timer, stale recovery snapshot or cancellation therefore cannot consume a replacement. `deleteAlarm()` reads the current durable row with `get` before conditionally deleting it, even when this worker has an older local timer. A replacement committed after that read survives the conditional delete.
 
-`ctx.setAlarm()` and `ctx.deleteAlarm()` resolve only after the store acknowledges the mutation. A rejected or superseded schedule does not replace an acknowledged local timer. `ctx.getAlarm()` is synchronous and worker-local: it returns the epoch-ms deadline scheduled in this worker's in-memory pending map (or `null`), not a remote store read across replicas. For cluster-wide inspection from any worker, call `store.get(wireTopic)` directly on the durable store. Storage claim failures do not run callbacks; precise timers retry their same generation, while recovery retries on a later poll. Graceful shutdown counts an active claim through callback completion and persisted outcome before teardown.
+`ctx.setAlarm()` and `ctx.deleteAlarm()` resolve only after the store acknowledges the mutation. A rejected or superseded schedule does not replace an acknowledged local timer. `ctx.getAlarm()` synchronously returns this worker's timer deadline in epoch milliseconds, or `null`. Another worker can schedule or replace the durable alarm without changing this value.
+
+To read the durable schedule, use `await store.get(wireTopic)` on the server. Start with the logical topic returned by the room or stream's topic function. Use it unchanged for an unscoped room, prefix it with `@t/<tenantId>/` for a tenant room using the trusted `ctx.tenantId`, or use `live.shared.topic(logical)` for a [shared room](shared-surfaces.md). Never accept the wire topic directly from a client.
+
+Storage claim failures do not run callbacks. Precise timers retry their same generation, while recovery retries on a later sweep. Graceful shutdown counts an active claim through callback completion and persisted outcome before teardown.
+
+### Recovery pages
+
+The leader starts with `due(nowMs)`, then passes the last row's `at` as `fireAt` and its wire topic as `topic`. For equal deadlines, return the topics that sort strictly after the cursor, even if the store has already removed the cursor row. This lets recovery pass rows whose handler is missing or whose claim fails.
+
+Each poll reads at most 50 pages. At that limit the next poll resumes with the same cutoff and cursor, so newly due alarms cannot keep extending the sweep. An empty page or a failed read starts the next poll at the beginning with a fresh cutoff. Changing the store or leader, losing leadership or reloading the registry also resets the cursor.
+
+The worker checks leadership before each page and claim. Replacing a store lets the current page finish against its original store. Disabling recovery or losing leadership stops new claims. A claim already in progress settles against the store that granted it.
+
+One-argument `due(nowMs)` stores still work. A page with a repeated deadline and topic ends the sweep. If the store always returns a limited first page and ignores `after`, retained rows can still hide later alarms.
 
 ## Migration
 
@@ -31,6 +45,8 @@ Always await `ctx.setAlarm(at)` and `ctx.deleteAlarm()`, or return their promise
 Upgrade every durable store implementation to the complete contract, including the generation fields returned by `get` and `due`. Assign existing scheduled rows valid generations and retain their resolver metadata. Keep allocation and committed watermarks at least as high as the assigned values. Legacy topic-only workers can delete arbitrary replacements, so do not run them concurrently with generation-aware workers against the same alarm namespace.
 
 The Redis and PostgreSQL alarm stores require `svelte-adapter-uws-extensions` 0.6.0-next.65 or later. Install that package when using one of those stores. In-memory alarms and custom stores work independently of the extensions package. `configureAlarm` checks for the required methods and names them in the [store contract error](errors.md#realtime-err-alarm-store-contract). Custom stores must also enforce the generation match in each conditional delete.
+
+For [recovery pagination](#recovery-pages), Redis and PostgreSQL require the first `svelte-adapter-uws-extensions` release after `0.6.0-next.66` that supports `due(nowMs, { after })`. Versions `0.6.0-next.65` and `0.6.0-next.66` implement the required store methods but ignore the cursor.
 
 ## Renaming an alarmed stream
 

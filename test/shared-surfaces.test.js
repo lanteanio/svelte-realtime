@@ -739,18 +739,24 @@ describe('reactive families, flags, cron, webhooks, Vite codegen, and alarms on 
 		__register('alarm/shared/arm', live.public(room.__actions.arm));
 
 		const rows = new Map();
+		const scheduled = Promise.withResolvers();
+		const completed = Promise.withResolvers();
 		let gen = 0;
 		const store = {
 			async nextGeneration() { return String(++gen); },
 			async get(topic) { return rows.get(topic) || null; },
-			async set(topic, at, meta, generation) { rows.set(topic, { topic, at, meta, generation }); return true; },
+			async set(topic, at, meta, generation) {
+				rows.set(topic, { topic, at, meta, generation });
+				scheduled.resolve({ topic, meta });
+				return true;
+			},
 			async delete(topic) { return rows.delete(topic); },
 			async claim(topic, generation) {
 				const row = rows.get(topic);
 				if (!row || row.generation !== generation) return null;
 				return { attempt: 1 };
 			},
-			async complete(topic) { rows.delete(topic); },
+			async complete(topic) { rows.delete(topic); completed.resolve(topic); },
 			async fail() {},
 			async getExecution() { return null; },
 			async executions() { return []; },
@@ -762,10 +768,9 @@ describe('reactive families, flags, cron, webhooks, Vite codegen, and alarms on 
 		// Arm from Tenant A: persisted metadata must store tenantId: null.
 		const acmeWs = mockWs({ id: 'a1', org: 'acme' });
 		handleRpc(acmeWs, toArrayBuffer({ rpc: 'alarm/shared/arm', id: 'a1', args: ['r1', 15] }), platform);
-		await flush();
-		expect(rows.get('@s/alarm-room:r1')?.meta).toMatchObject({ tenantId: null });
+		expect(await scheduled.promise).toMatchObject({ topic: '@s/alarm-room:r1', meta: { tenantId: null } });
 
-		await new Promise((r) => setTimeout(r, 35));
+		expect(await completed.promise).toBe('@s/alarm-room:r1');
 		expect(fired).toEqual([{ tenantId: null }]);
 		expect(platform.published.some((p) => p.topic === '@s/alarm-room:r1' && p.event === 'expired')).toBe(true);
 
@@ -779,6 +784,7 @@ describe('reactive families, flags, cron, webhooks, Vite codegen, and alarms on 
 		});
 		await _pollAlarms();
 		expect(fired).toHaveLength(0);
+		expect(rows.has('@s/alarm-room:r1')).toBe(true);
 	});
 });
 
