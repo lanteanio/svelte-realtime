@@ -127,6 +127,7 @@ Published artifact identities are recorded in the [release manifest](docs/releas
 - Socket tests send the adapter's revision 1 `welcome` on each connection, count each incoming frame once across handler changes and verify how strict mode treats early room subscriptions. Smooth test workers now start with strict subscription checks. See [testing local adapter builds](docs/releasing.md#test-and-publish-locally).
 - CI now runs every Redis test suite, including distributed locks, document bursts and replica recovery. To run them locally, set `REDIS_URL` and `POSTGRES_URL` for disposable services and run `npm run test:redis`.
 
+- Browser tests and the Svelte 4 fixture share Playwright 1.66.1. Chromium installation now completes on Node 26. The browser and recovery suites use SvelteKit 3 with cookie 2 and Vite 8.3.7. The [Vite 5 fixtures](docs/ci-support.md#runtime-jobs) use esbuild 0.25.12, and the Kit 2 fixture on Vite 6 uses 6.4.6. Updated the development lock to semver 7.8.6. Room checks now work when Vite listens on IPv6 localhost.
 - The first `onConnect` callback waits for a hidden tab to become visible. A later disconnect and reconnect still drains queued calls in the background without repeating the callback on visibility changes.
 
 - Vite keeps the offline queue when a browser alias hides the client import. An explicit `offline: false` still leaves it out.

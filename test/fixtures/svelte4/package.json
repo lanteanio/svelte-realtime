@@ -18,13 +18,16 @@
     "svelte-realtime": "file:../../.."
   },
   "devDependencies": {
-    "@playwright/test": "1.59.1",
+    "@playwright/test": "1.66.1",
     "@sveltejs/vite-plugin-svelte": "3.1.2",
     "svelte-check": "4.7.7",
     "typescript": "5.9.3",
     "vite": "5.4.21"
   },
   "overrides": {
-    "cookie": "^0.7.2"
+    "cookie": "^0.7.2",
+    "vite": {
+      "esbuild": "0.25.12"
+    }
   }
 }

@@ -22,7 +22,7 @@ export default async function setup() {
 	}
 	try {
 		cpSync(join(import.meta.dirname, 'fixture'), app, { recursive: true });
-		for (const file of ['package.json', 'src/app.html', 'svelte.config.js']) cpSync(join(fixture, file), join(app, file));
+		for (const file of ['package.json', 'src/app.html', 'adapter.js']) cpSync(join(fixture, file), join(app, file));
 		symlinkSync(join(fixture, 'node_modules'), deps, process.platform === 'win32' ? 'junction' : 'dir');
 		linked = true;
 		execFileSync(process.execPath, [join(deps, 'vite/bin/vite.js'), 'build'], { cwd: app, env, windowsHide: true });

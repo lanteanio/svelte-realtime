@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import semver from 'semver';
 import { execFileSync, PROCESS_TEST_TIMEOUT, removeFixture } from './process-fixtures.js';
 import { checkLockSync, committedLocks, installModes, npmCli, readWorkflows, validateInstallModes, workflowInstalls } from '../scripts/check-lockfiles.js';
 
@@ -21,6 +22,43 @@ function writeLock(app, ...flags) {
 }
 
 describe('committed lockfile sync guard', () => {
+	function packages(dir) {
+		return JSON.parse(readFileSync(join(import.meta.dirname, '..', dir, 'package-lock.json'), 'utf8')).packages;
+	}
+
+	it.each(['.', 'test/fixtures/svelte4'])('locks a Node 26 browser installer in %s', dir => {
+		const lock = packages(dir);
+		const version = lock['node_modules/@playwright/test'].version;
+		expect(semver.gte(version, '1.66.1'), version).toBe(true);
+		expect(lock[''].devDependencies['@playwright/test']).toBe(version);
+		expect(lock['node_modules/playwright'].version).toBe(version);
+		expect(lock['node_modules/playwright-core'].version).toBe(version);
+	});
+
+	it('matches the Svelte 4 Playwright version to the root browser installer', () => {
+		const root = packages('.');
+		const svelte4 = packages('test/fixtures/svelte4');
+		expect(svelte4['node_modules/@playwright/test'].version).toBe(root['node_modules/@playwright/test'].version);
+	});
+
+	it.each(['.', 'test/fixture', 'test/fixtures/kit3'])('resolves Kit 3 with its required cookie API and Vite 8 in %s', dir => {
+		const lock = packages(dir);
+		const kit = lock['node_modules/@sveltejs/kit'];
+		const cookie = lock['node_modules/@sveltejs/kit/node_modules/cookie'] ?? lock['node_modules/cookie'];
+		expect(semver.major(kit.version)).toBe(3);
+		expect(semver.satisfies(cookie.version, kit.dependencies.cookie), cookie.version).toBe(true);
+		const vite = lock['node_modules/vite'].version;
+		expect(semver.satisfies(vite, '^8.3.7'), vite).toBe(true);
+	});
+
+	it.each(['test/fixtures/kit2-vite5', 'test/fixtures/svelte4'])('keeps Kit 2 and Vite 5 with updated esbuild in %s', dir => {
+		const lock = packages(dir);
+		expect(semver.major(lock['node_modules/@sveltejs/kit'].version)).toBe(2);
+		expect(semver.major(lock['node_modules/vite'].version)).toBe(5);
+		const esbuild = lock['node_modules/vite/node_modules/esbuild'] ?? lock['node_modules/esbuild'];
+		expect(semver.gte(esbuild.version, '0.25.12'), esbuild.version).toBe(true);
+	});
+
 	it('registers every committed lock and matches the npm ci flags CI uses', () => {
 		const locks = committedLocks();
 		const installs = workflowInstalls(readWorkflows());

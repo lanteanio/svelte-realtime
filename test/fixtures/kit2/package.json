@@ -17,7 +17,7 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "5.1.1",
     "picocolors": "1.1.1",
-    "vite": "6.4.5"
+    "vite": "6.4.6"
   },
   "overrides": {
     "cookie": "^0.7.2"

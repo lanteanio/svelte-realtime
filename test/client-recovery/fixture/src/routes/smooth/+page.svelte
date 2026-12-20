@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { configure, simulateOffline, resumeOnline } from 'svelte-realtime/client';
 	import { motion, inspect } from '$live/gaps';
-	import { applyMotion } from '$lib/motion.js';
+	import { applyMotion } from '../../lib/motion.js';
 	let view = $state.raw(null);
 	let events = $state([]);
 	// The channel's identity is imperative; rendered local/remote frames are

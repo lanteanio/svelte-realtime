@@ -1,5 +1,5 @@
 import { live, guard, LiveError } from 'svelte-realtime/server';
-import { applyMotion } from '$lib/motion.js';
+import { applyMotion } from '../lib/motion.js';
 
 const rooms = new Map();
 function room(name) {

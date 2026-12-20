@@ -15,6 +15,17 @@ simulation, browser and DevTools suites, scaffold checks, native smooth-stack
 tests, smoke tests, locked Kit fixtures, production lifecycle and recovery
 tests. Native preflight runs before the unit suite.
 
+The browser and recovery suites use SvelteKit 3 and Vite 8 in `test/fixture`.
+Install it with `npm ci --prefix test/fixture` after the root `npm ci`.
+The standalone [Svelte 4 fixture](svelte-support.md) uses Node 22.12.0 and
+installs Chromium itself. Svelte 4 peer jobs also run on Node 26 and use
+Chromium installed at the repository root. Pin Playwright to the same exact
+version in both manifests so the browser builds match.
+
+The Kit 2 compatibility fixtures still exercise Vite 5 and 6.4.6. The two
+Vite 5 fixtures override only Vite's esbuild dependency. Keep the cookie
+override local to Kit 2, since Kit 3 needs the cookie 2 API.
+
 ## Peer jobs
 
 On pushes to dev, nightly schedules and manual runs, CI tests each compatible

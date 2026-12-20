@@ -132,7 +132,7 @@ test('cross-client data: A addCard publishes created; B sees the new card', asyn
 //
 // The most reliable cross-client presence assertion against the
 // current adapter (no platform.presence plugin enabled in
-// svelte.config.js) is one-directional: A subscribes first, lets the
+// adapter.js) is one-directional: A subscribes first, lets the
 // room presence settle, then B opens and B's data-stream subscribe
 // fires the room's onSubscribe hook which publishes a `join` event
 // to `board:r1:presence`. A is already subscribed to that topic and
@@ -195,7 +195,7 @@ test('auto-leave on disconnect: B closes context; A eventually sees B removed fr
 		// assertion that follows observes B being removed, not B never
 		// being there. We do not assert the symmetric "B sees A" case
 		// because that requires platform.presence.list replay (not
-		// enabled in this fixture's svelte.config.js).
+		// enabled in this fixture's adapter.js).
 		await waitPresenceContains(a.page, bobId);
 		await b.ctx.close();
 		// Room presence has a 5s grace window before publishing the
