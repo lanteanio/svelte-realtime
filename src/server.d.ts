@@ -5321,6 +5321,15 @@ export interface CrdtClusterHandlers {
 	hasTopic(declKey: string, topic: string): boolean;
 }
 
+type CrdtLoadResult = CrdtClusterBytes | null | undefined;
+
+interface CrdtPersistInfo {
+	/** Compare strictly against the stored fence and check the revision read under this lease. */
+	readonly fence: number;
+	/** Shared with the merge load. Aborted on lease loss, erasure or teardown. */
+	readonly signal: AbortSignal;
+}
+
 interface CrdtClusterTransport<Bytes extends CrdtClusterBytes> {
 	onMessage(handlers: CrdtClusterHandlers): void;
 	relayUpdate: (declKey: string, topic: string, bytes: Bytes) => void;
@@ -5328,6 +5337,15 @@ interface CrdtClusterTransport<Bytes extends CrdtClusterBytes> {
 	sendSyncReply: (declKey: string, topic: string, bytes: Bytes, toInstance: string) => void;
 	acquirePersist?(topic: string): Promise<boolean>;
 	acquirePersistDetailed?(topic: string): Promise<{ acquired: boolean; fresh: boolean }>;
+	/** Renew the lease through load, merge and store and release it when the write settles. */
+	persistWithLease?(
+		topic: string,
+		persist: {
+			load?(topic: string, info: { signal: AbortSignal }): Promise<CrdtLoadResult> | CrdtLoadResult;
+			store(topic: string, state: Uint8Array, info: CrdtPersistInfo): unknown;
+		},
+		hooks: { getState(): Uint8Array | null; merge(loaded: CrdtClusterBytes): void; alwaysLoad: boolean }
+	): Promise<{ acquired: boolean; fresh: boolean; stored: boolean; fence: number | null; aborted: boolean }>;
 }
 
 /**
@@ -5449,8 +5467,10 @@ export interface DocConfig {
 	 * `load` to merge the stored snapshot before its first write.
 	 */
 	persist?: {
-		load?: (topic: string, info: { signal: AbortSignal }) => Promise<Uint8Array | number[] | null | undefined> | Uint8Array | number[] | null | undefined;
-		store?: (topic: string, bytes: Uint8Array) => Promise<void> | void;
+		load?: (topic: string, info: { signal: AbortSignal }) => Promise<CrdtLoadResult> | CrdtLoadResult;
+		/** A coordinator with persistWithLease supplies info. Throw on a failed or conflicting write.
+		 * Return false only if the edits are safe elsewhere and the replica can unload. */
+		store?: (topic: string, bytes: Uint8Array, info?: CrdtPersistInfo) => Promise<void | boolean> | void | boolean;
 	};
 	/** Persist this long after the last edit (ms). @default 2000 */
 	debounceWait?: number;

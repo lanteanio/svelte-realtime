@@ -30,7 +30,7 @@ import { resolvePlatformContract } from '../src/server/platform-contract.js';
 import { _setTenantResolver, _resetTenantResolver } from '../src/server/tenant.js';
 import { enforceClusterPublishPolicy } from './helpers/cluster-publish-policy.js';
 import svelteRealtime from '../src/vite.js';
-import { _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
+import { _crdtDecls, _drainCrdtOnClose, _purgeCrdtDocs } from '../src/server/crdt.js';
 import { REALTIME_ERROR_IDS, realtimeErrorDefinition } from '../src/error-registry.js';
 import * as Y from 'yjs';
 import { createCrdtAuthority, normalizeCrdtAccess } from 'svelte-adapter-uws/plugins/crdt/replica';
@@ -135,6 +135,7 @@ function fakeCrdtCluster(overrides = {}) {
 		calls,
 		instanceId: 'fake-instance',
 		onMessage(h) { handlers = h; },
+		hasTopic(declKey, topic) { return handlers.hasTopic(declKey, topic); },
 		deliverUpdate(declKey, topic, bytes) { if (handlers && handlers.onUpdate) handlers.onUpdate(declKey, topic, bytes); },
 		deliverSyncRequest(declKey, topic, sv, from) { if (handlers && handlers.onSyncRequest) handlers.onSyncRequest(declKey, topic, sv, from); },
 		deliverSyncReply(declKey, topic, bytes) { if (handlers && handlers.onSyncReply) handlers.onSyncReply(declKey, topic, bytes); },
@@ -1012,7 +1013,7 @@ describe('live.doc cluster wiring (platform.crdt)', () => {
 		expect(persist.store).toHaveBeenCalledWith(topic, new Uint8Array([1, 2, 3]));
 	});
 
-	it('leader-gates the persist store: writes when it holds the lease, skips when it does not', async () => {
+	it('writes under a boolean lease and rejects a refusal so the replica can retry', async () => {
 		const stores = [];
 		const persist = { load: async () => null, store: (t, b) => { stores.push({ t, b }); } };
 
@@ -1031,9 +1032,21 @@ describe('live.doc cluster wiring (platform.crdt)', () => {
 		const denied = declareStringBoard({ persist });
 		const crdtNo = fakeCrdtCluster({ acquirePersist: () => Promise.resolve(false) });
 		await call(mockWs({ id: 'u2' }), clusterPlatform(crdtNo), denied.name + '/board/__doc/sync', []);
-		await rt.authority._persist().store(denied.topic, new Uint8Array([2]));
+		await expect(rt.authority._persist().store(denied.topic, new Uint8Array([2]))).rejects.toThrow();
 		expect(crdtNo.calls.acquirePersist).toEqual([denied.topic]);
-		expect(stores).toEqual([]); // skipped: the lease holder persists
+		expect(stores).toEqual([]);
+	});
+
+	it('preserves a decline from a two-argument store under a renewed lease', async () => {
+		const { name, topic } = declareStringBoard({ persist: { store: async (t, b) => false } });
+		const crdt = fakeCrdtCluster();
+		crdt.persistWithLease = vi.fn(async (key, persist, hooks) => {
+			await persist.store(key, hooks.getState(), { fence: 7, signal: new AbortController().signal });
+			return { acquired: true, stored: true, aborted: false };
+		});
+		await call(mockWs({ id: 'u1' }), clusterPlatform(crdt), name + '/board/__doc/sync', []);
+		expect(await rt.authority._persist().store(topic, new Uint8Array([1]))).toBe(false);
+		expect(crdt.persistWithLease).toHaveBeenCalledOnce();
 	});
 
 	it('a Redis error from acquirePersist propagates so the schedule retries', async () => {
@@ -1351,6 +1364,21 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		expect(decode(state.stored)).toEqual({ y: 2 });
 	});
 
+	it('keeps a fresh lease pending when the flush timed out before acquisition', async () => {
+		const first = Promise.withResolvers();
+		const { state, platform, ws, name, topic, declKey } = await handover([first.promise, { acquired: true, fresh: false }]);
+		await fire(ws, platform, name + '/board/__doc/update', [Array.from(edit('local', 1))]);
+		const flush = _crdtDecls.get(declKey).authority.persistNow(topic, { timeout: 10 });
+		await vi.advanceTimersByTimeAsync(10);
+		expect((await flush).timedOut).toEqual([topic]);
+		state.stored = edit('remote', 2);
+		first.resolve({ acquired: true, fresh: true });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(state.stores).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(decode(state.stores[0])).toEqual({ local: 1, remote: 2 });
+	});
+
 	it('keeps the merge pending after a failed write, though the lease reports fresh only once', async () => {
 		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 		try {
@@ -1441,6 +1469,122 @@ describe('live.doc cluster persistence and sync replies (real replica)', () => {
 		await vi.advanceTimersByTimeAsync(1);
 		expect(state.loads).toBe(1);
 		expect(state.stores).toEqual([]);
+	});
+
+	async function saveOnClose(crdt, persist, onError) {
+		const { name, topic, declKey } = declare({ persist, onError });
+		const platform = wirePlatform();
+		platform.crdt = crdt;
+		const ws = mockWs({ id: 'editor' });
+		await call(ws, platform, name + '/board/__doc/sync', []);
+		await fire(ws, platform, name + '/board/__doc/update', [Array.from(edit('local', 1))]);
+		await fire(ws, platform, name + '/board/__doc/close', []);
+		return { name, topic, declKey, platform };
+	}
+
+	// Like the Redis coordinator, report whether the callback completed,
+	// regardless of its return value. The lease can expire in either hook.
+	function renewedLease(controller = new AbortController()) {
+		return vi.fn(async (topic, persist, hooks) => {
+			const { signal } = controller;
+			const loaded = await persist.load?.(topic, { signal });
+			if (!signal.aborted && loaded != null) await hooks.merge(loaded);
+			const bytes = !signal.aborted ? await hooks.getState() : null;
+			if (bytes != null) await persist.store(topic, bytes, { fence: 7000000000000001, signal });
+			return { acquired: true, stored: bytes != null, aborted: signal.aborted };
+		});
+	}
+
+	it('merges under the renewed lease, relays recovered edits and shares the read signal with the fenced write', async () => {
+		const crdt = fakeCrdtCluster({ acquirePersistDetailed: vi.fn() });
+		crdt.persistWithLease = renewedLease();
+		const load = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(edit('other', 2));
+		const store = vi.fn();
+		const { topic } = await saveOnClose(crdt, { load, store });
+		expect(crdt.calls.acquirePersistDetailed).toBeUndefined();
+		expect(crdt.calls.acquirePersist).toEqual([]);
+		// The merge can dirty the replica again. Check the first write.
+		const { signal } = load.mock.calls[1][1];
+		expect(signal).toBeInstanceOf(AbortSignal);
+		expect(store.mock.calls[0][0]).toBe(topic);
+		expect(decode(store.mock.calls[0][1])).toEqual({ local: 1, other: 2 });
+		expect(store.mock.calls[0][2].signal).toBe(signal);
+		expect(store.mock.calls[0][2].fence).toBe(7000000000000001);
+		expect(crdt.calls.relayed.map(r => decode(r.bytes))).toContainEqual({ other: 2 });
+	});
+
+	it.each(['acquirePersist', 'acquirePersistDetailed', 'persistWithLease'])('retries %s contention quietly after the last visitor leaves', async (method) => {
+		const crdt = fakeCrdtCluster();
+		const boolean = method === 'acquirePersist';
+		crdt[method] = method === 'persistWithLease' ? renewedLease() : vi.fn().mockResolvedValue(boolean ? true : { acquired: true, fresh: true });
+		crdt[method].mockResolvedValueOnce(boolean ? false : { acquired: false });
+		const onError = vi.fn();
+		const store = vi.fn();
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const { declKey, topic } = await saveOnClose(crdt, { store }, onError);
+			expect(crdt[method]).toHaveBeenCalledOnce();
+			expect(store).not.toHaveBeenCalled();
+			expect(crdt.hasTopic(declKey, topic)).toBe(true);
+			expect(onError).not.toHaveBeenCalled();
+			expect(log).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(store).toHaveBeenCalledOnce();
+			expect(decode(store.mock.calls[0][1])).toEqual({ local: 1 });
+			expect(crdt.hasTopic(declKey, topic)).toBe(false);
+		} finally {
+			log.mockRestore();
+		}
+	});
+
+	it.each(['load', 'store'])('keeps unsaved edits after losing a lease during %s', async (phase) => {
+		const crdt = fakeCrdtCluster();
+		const lease = new AbortController();
+		crdt.persistWithLease = renewedLease(lease);
+		const gate = Promise.withResolvers();
+		const load = vi.fn().mockResolvedValueOnce(null).mockImplementation(() => phase === 'load' ? gate.promise : null);
+		const store = vi.fn(() => gate.promise);
+		const onError = vi.fn();
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const { declKey, topic } = await saveOnClose(crdt, { load, store }, onError);
+			const signal = phase === 'load' ? load.mock.calls[1][1].signal : store.mock.calls[0][2].signal;
+			expect(signal.aborted).toBe(false);
+			lease.abort();
+			expect(signal.aborted).toBe(true);
+			gate.resolve();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(store).toHaveBeenCalledTimes(phase === 'load' ? 0 : 1);
+			expect(crdt.hasTopic(declKey, topic)).toBe(true);
+			expect(onError).toHaveBeenCalledOnce();
+			expect(log.mock.calls[0][0]).toContain('doc.persist.failed');
+			crdt.persistWithLease = renewedLease();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(store).toHaveBeenCalledTimes(phase === 'load' ? 1 : 2);
+			expect(decode(store.mock.calls.at(-1)[1])).toEqual({ local: 1 });
+			expect(crdt.hasTopic(declKey, topic)).toBe(false);
+		} finally {
+			log.mockRestore();
+		}
+	});
+
+	it.each(['load', 'store'])('erasure aborts a pending fenced %s and prevents a late merge or write', async (phase) => {
+		const crdt = fakeCrdtCluster();
+		crdt.persistWithLease = renewedLease();
+		const gate = Promise.withResolvers();
+		const load = vi.fn().mockResolvedValueOnce(null).mockImplementationOnce(() => phase === 'load' ? gate.promise : null);
+		const store = vi.fn(() => gate.promise);
+		const { name, topic, platform } = await saveOnClose(crdt, { load, store });
+		const signal = phase === 'load' ? load.mock.calls[1][1].signal : store.mock.calls[0][2].signal;
+		expect(_purgeCrdtDocs([topic])).toBe(1);
+		expect(signal.aborted).toBe(true);
+		const ws = mockWs({ id: 'reader' });
+		await call(ws, platform, name + '/board/__doc/sync', []);
+		gate.resolve(edit('secret', 2));
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(store).toHaveBeenCalledTimes(phase === 'load' ? 0 : 1);
+		const again = await call(ws, platform, name + '/board/__doc/sync', []);
+		expect(decode(again.data.diff)).toEqual({});
 	});
 
 	it('fans out only what a peer sync reply adds and nothing for a reply it already holds', async () => {

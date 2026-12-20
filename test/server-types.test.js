@@ -77,6 +77,32 @@ const arrays: CrdtCluster = legacy;
 const wrongTransport: CrdtCluster = { ...legacy, binaryBytes: true };
 declare const provider: ReturnType<typeof createCrdtCluster>;
 const typed: CrdtCluster = Object.assign(provider, { binaryBytes: true });
+const save: NonNullable<CrdtCluster['persistWithLease']> = async (topic, persist, hooks) => {
+	const signal = new AbortController().signal;
+	const fence = 1;
+	// @ts-expect-error a coordinator must supply the signal
+	await persist.load?.(topic);
+	const bytes = hooks.getState();
+	if (bytes) {
+		// @ts-expect-error a coordinator must supply a fence and signal
+		await persist.store(topic, bytes);
+		await persist.store(topic, bytes, { fence, signal });
+	}
+	return { acquired: true, fresh: true, fence, stored: !!bytes, aborted: false };
+};
+live.doc({ topic: 'legacy', persist: { store(topic, bytes) {} } });
+live.map({ topic: 'shared', persist: {
+	async store(topic, bytes, info) {
+		// @ts-expect-error a single worker or older coordinator omits the lease
+		const required: number = info.fence;
+		if (!info) throw new Error('Missing lease');
+		const fence: number = info.fence;
+		const signal: AbortSignal = info.signal;
+		// @ts-expect-error a fence is numeric
+		const text: string = info.fence;
+		return false;
+	}
+} });
 import { TOPIC_WS_COUNTS_WARN_THRESHOLD, SILENT_TOPIC_WARN_DEDUP_MAX, PUBLISH_RATE_WARN_DEDUP_MAX } from 'svelte-realtime/server';
 import { configure as configureClient, MAX_OPTIMISTIC_QUEUE_DEPTH, assert, getAssertionCounters } from 'svelte-realtime/client';
 configureClient({ upload: { frameSize: 65536, highWaterMark: 4194304, lowWaterMark: 1048576 } });

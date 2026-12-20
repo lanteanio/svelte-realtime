@@ -724,6 +724,75 @@ function _announceCommit(rec, name) {
 const NEVER_ABORTED = new AbortController().signal;
 const DEFAULT_MAX_DOCUMENT_BYTES = 1048576;
 
+// Only rejection keeps an empty replica for retry. The current lease holder
+// may never have seen the last edit, even if the relay accepted it.
+const LEASE_BUSY = new Error('Document persist lease unavailable');
+
+async function _storeClusterSnapshot(rec, crdt, topic, p, attemptSignal) {
+	// Use the same signal for both calls so storage can associate a revision
+	// read by load with this write, even if another attempt starts meanwhile.
+	let signal = attemptSignal;
+	function bindLease(lease) {
+		if (signal === attemptSignal) signal = AbortSignal.any([attemptSignal, lease.signal]);
+		signal.throwIfAborted();
+	}
+
+	async function load() {
+		try {
+			return await p.load(topic, { signal });
+		} catch (err) {
+			throw new Error('Could not load the stored snapshot of "' + topic + '" to merge it before the first write of a new persist lease', { cause: err });
+		}
+	}
+
+	// Recover edits the previous writer stored but this replica never saw.
+	function merge(stored) {
+		signal.throwIfAborted();
+		if (!stored?.length || !rec.authority.has(topic)) return;
+		const added = _mergeAndFanOut(rec, topic, stored, true);
+		if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(rec.key, topic, _clusterBytes(crdt, added));
+	}
+
+	function getState() {
+		signal.throwIfAborted();
+		// Include edits received while waiting for the lease and the merge.
+		return rec.authority.diff(topic, null);
+	}
+
+	let result;
+	if (typeof crdt.persistWithLease === 'function') {
+		const outcome = await crdt.persistWithLease(topic, {
+			load: typeof p.load === 'function' ? (_, lease) => {
+				bindLease(lease);
+				return load();
+			} : undefined,
+			async store(_, current, lease) {
+				bindLease(lease);
+				// The coordinator only reports whether the callback completed.
+				result = await p.store(topic, current, { fence: lease.fence, signal });
+			}
+		}, { merge, getState, alwaysLoad: true });
+		if (!outcome.acquired) throw LEASE_BUSY;
+		signal.throwIfAborted();
+		if (outcome.aborted || !outcome.stored) throw new Error('Document persist lease ended without a confirmed write');
+	} else {
+		const lease = typeof crdt.acquirePersistDetailed === 'function'
+			? await crdt.acquirePersistDetailed(topic)
+			: { acquired: await crdt.acquirePersist(topic) };
+		if (!lease?.acquired) throw LEASE_BUSY;
+		// Older coordinators report a fresh lease once, even when the flush
+		// timed out while waiting for it. The next attempt must still merge.
+		if (lease.fresh && rec.authority.has(topic)) rec.mergePending.add(topic);
+		if (signal.aborted) return false;
+		if (rec.mergePending.has(topic) && typeof p.load === 'function') merge(await load());
+		const current = getState();
+		if (current === null) return false;
+		result = await p.store(topic, current);
+	}
+	if (result !== false && !signal.aborted) rec.mergePending.delete(topic);
+	return result;
+}
+
 /** @param {string} code @param {number} [limit] @param {number} [actual] */
 function _docRefusalError(code, limit, actual) {
 	const metadata = limit !== undefined || actual !== undefined ? {
@@ -946,8 +1015,6 @@ export function _crdtRegister(kind, config) {
 				current: cfg,
 				maxUpdateBytes,
 				accessByWs: new WeakMap(),
-				// Topics whose persist lease this instance newly took and whose
-				// stored snapshot it has not merged into a successful write yet.
 				createAuthority: rt.createCrdtAuthority,
 				limits: { maxUpdateBytes, maxDocumentBytes, gc: cfg.gc },
 				refusal: _docRefusalError,
@@ -960,6 +1027,7 @@ export function _crdtRegister(kind, config) {
 				announce: _announceCommit,
 				retire: _retireDoc,
 				releaseGeneration,
+				// Fresh leases still awaiting a successful merge and write.
 				mergePending: new Set()
 			};
 			// The authority reads its hooks and knobs through `rec.current`,
@@ -977,68 +1045,12 @@ export function _crdtRegister(kind, config) {
 					store: async (topic, bytes, options) => {
 						const p = rec.current.persist;
 						if (!p || typeof p.store !== 'function') return;
-						// Clustered: gate the write behind a per-topic persist
-						// lease so exactly one instance writes a topic's
-						// snapshot - no divergent-snapshot clobber. Acquiring
-						// throws on a Redis error (the authority then retries) and
-						// declines when another instance is the writer (skip;
-						// that instance persists the converged state). Single
-						// instance (no platform.crdt): always write.
-						const crdt = rec.platform && rec.platform.crdt;
+						const crdt = rec.platform?.crdt;
 						if (crdt && _localAdmissionOnly(rec.current)) return false;
-						const detailed = crdt && typeof crdt.acquirePersistDetailed === 'function';
-						if (crdt && (detailed || typeof crdt.acquirePersist === 'function')) {
-							let mayWrite;
-							if (detailed) {
-								const lease = await crdt.acquirePersistDetailed(topic);
-								mayWrite = !!(lease && lease.acquired);
-								// The coordinator reports a new lease as fresh
-								// once; the flag stays here until a write lands.
-								if (mayWrite && lease.fresh) rec.mergePending.add(topic);
-							} else {
-								mayWrite = await crdt.acquirePersist(topic);
-							}
-							// Decline (not fail): the lease holder writes the
-							// converged state. Returning false keeps the topic
-							// dirty so this instance re-probes the lease and
-							// takes over if the holder dies, without pinning the
-							// replica or surfacing a spurious error.
-							if (!mayWrite) return false;
-							const signal = options && options.signal ? options.signal : NEVER_ABORTED;
-							// The bytes were captured before the lease round
-							// trip. An erasure or teardown in the meantime
-							// aborted this write: never persist what it erased.
-							if (signal.aborted) return false;
-							if (rec.mergePending.has(topic) && typeof p.load === 'function') {
-								// The previous writer may have stored an edit this
-								// replica never received (its relay was lost).
-								// Merge the stored snapshot before replacing it,
-								// and pass what it adds to local subscribers and
-								// peers so every replica converges on it.
-								// A failed read blocks the write rather than skipping
-								// the merge: writing unmerged would replace the very
-								// edit the merge exists to keep. The authority retries
-								// the store; the error names the read that failed.
-								let stored;
-								try {
-									stored = await p.load(topic, { signal });
-								} catch (err) {
-									throw new Error('Could not load the stored snapshot of "' + topic + '" to merge it before the first write of a new persist lease', { cause: err });
-								}
-								if (signal.aborted) return false;
-								if (stored && stored.length > 0 && rec.authority.has(topic)) {
-									const added = _mergeAndFanOut(rec, topic, stored, true);
-									if (added && typeof crdt.relayUpdate === 'function') crdt.relayUpdate(rec.key, topic, _clusterBytes(crdt, added));
-								}
-							}
-							// Edits and peer state merged while waiting are part
-							// of the replica now, so the write takes its current
-							// full state rather than the older capture.
-							const current = rec.authority.diff(topic, null);
-							if (current === null) return false;
-							const result = await p.store(topic, current);
-							if (result !== false) rec.mergePending.delete(topic);
-							return result;
+						if (typeof crdt?.persistWithLease === 'function' ||
+							typeof crdt?.acquirePersistDetailed === 'function' ||
+							typeof crdt?.acquirePersist === 'function') {
+							return _storeClusterSnapshot(rec, crdt, topic, p, options?.signal ?? NEVER_ABORTED);
 						}
 						return p.store(topic, bytes);
 					}
@@ -1051,6 +1063,7 @@ export function _crdtRegister(kind, config) {
 				maxDocumentBytes,
 				maxUpdateBytes,
 				onError: (err, info) => {
+					if (err === LEASE_BUSY) return;
 					const handler = rec.current.onError;
 					// Observe the original failure before the application can mutate info.
 					emitRuntimeFailure({

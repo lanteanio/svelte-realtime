@@ -102,7 +102,7 @@ Up to 1,024 sync requests can wait for admission on each socket. Excess requests
 
 ## Persistence and sync
 
-- **Persistence is two hooks on a framework schedule.** `load` runs once per cold document (simultaneous joiners coalesce onto one call); `store` receives the compacted full state - debounced 2s after the last edit, forced at least every 10s under sustained editing, compacted every 200 updates, and flushed once when the last subscriber leaves, so an edit-then-disconnect is never lost. Knobs: `debounceWait`, `debounceMaxWait`, `snapshotEvery`, `persistOnEmpty`, `onError`. Omit `persist` entirely for an in-memory document.
+- **Persistence is two hooks on a framework schedule.** Simultaneous joiners share one cold `load`. A [cluster writer](#persistence-and-ownership) also loads the snapshot to merge it. The server calls `store` with the full state 2s after the last edit, at least every 10s under sustained editing, every 200 updates and when the last subscriber leaves. Configure `debounceWait`, `debounceMaxWait`, `snapshotEvery`, `persistOnEmpty` and `onError`. Omit `persist` for an in-memory document.
 
   Snapshot size or format refusals have typed codes on budget-aware authorities. For unexpected loading or adapter-plugin failures, inspect the server RPC `onError` cause and correlate the request ID with the operational event.
 - **Status is on the store**: `synced` (this connection completed its exchange), `degraded` (the exchange is failing and retrying - also folded into the shared `health` store), `access`, `readOnly`. Documents survive dev-server hot reloads with their unsaved edits intact. An edited guard, validator, store or persistence hook applies at once. `maxUpdateBytes`, `maxDocumentBytes`, `gc` and the persistence schedule keep their values until the dev server restarts, and the console names the document when its limits changed.
@@ -197,10 +197,21 @@ and how to opt into typed state vectors and replies with `binaryBytes: true`.
 
 ## Persistence and ownership
 
-For documents using ordinary persistence, the document layer detects `platform.crdt` and routes through it automatically: every instance keeps its own replica and serves its own subscribers (no extra hop), edits relay to peers within their retained limits, and a cold-joining instance pulls the latest from a live peer. One instance at a time writes a topic's snapshot (a per-topic lease), and it writes its replica's full state at write time, so instances never store divergent snapshots side by side.
+Each worker serves its own replica and relays edits to peers. With `persist` and a coordinator that offers `persistWithLease`, the worker takes a lease for each write. It syncs with peers, merges the stored snapshot into its replica and sends recovered edits to local subscribers and peers. It then writes the current full state. The Redis coordinator renews the lease during storage and releases it when the write settles. Budget for a snapshot read and a sync round per write. Redis Cluster waits the full sync window, 2 seconds by default.
 
-When the lease moves to another instance, the new writer first merges the stored snapshot into its replica and passes what that adds to its subscribers and peers, so an edit that only the previous writer held (its relay was lost) survives the handover.
+If another worker holds the lease, the replica stays in memory even after the last subscriber leaves. It can still answer sync requests and retries quietly after `max(1000, debounceMaxWait)` ms. A lost lease or failed storage call also keeps the replica for retry and reports the failure through `onError`. Unsaved edits in memory can still be lost if the process exits.
 
-That merge needs a coordinator that reports fresh leases (`acquirePersistDetailed`); with one that only offers `acquirePersist`, the new writer replaces the stored snapshot with the state its peers agreed on, and such an edit is lost. Without it the document family still works - it just runs single-instance, which is correct on one process and divergent across a cluster.
+### Protecting a snapshot from late writes
+
+`persist.store(topic, bytes, { fence, signal })` receives the same `AbortSignal` as the merge `load(topic, { signal })`. It aborts on detected lease loss, erasure or teardown. Cancel pending I/O when possible. A write already sent to storage can still complete after a new worker takes over.
+
+To prevent that overwrite, merge updates atomically in storage or enforce both checks below in the same transaction that writes the snapshot.
+
+1. Store the numeric fence in a 64-bit integer column and require `stored_fence < incoming_fence`. Fences can skip values.
+2. Require the exact revision read by the merge load, then advance it. If that read found no row, insert only if still absent. A `WeakMap` keyed by `signal` can carry the revision between hooks. This check also protects against a stalled writer with a larger fence after Redis loses its counter and the clock moves backwards.
+
+Throw on a conflict or an uncertain result so the next attempt reloads and merges. Return `false` only when the edits are safe elsewhere and an idle replica may unload. For [erasure](right-to-erasure.md), drop the replica on every worker and drain outstanding writes before deleting durable data.
+
+Two-argument stores still run but receive no protection from late writes unless they merge atomically. A single worker without a coordinator and older coordinators call `store(topic, bytes)` without lease information. `acquirePersistDetailed` still merges the snapshot on a fresh lease. With only `acquirePersist`, an edit missing from the relay can be overwritten. Upgrade all writers before relying on fences.
 
 The stores use rune classes and require Svelte 5.

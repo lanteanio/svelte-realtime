@@ -89,7 +89,21 @@ topic receive no reply. For a held topic, Realtime calls `sendSyncReply`
 synchronously when a diff is available. A coordinator reading its own state
 can capture that reply before `onSyncRequest` returns.
 
-With durable storage, coordinate writers using `acquirePersistDetailed(topic)`.
-Return `{ acquired, fresh }` so the first writer under a new lease merges the
-previous snapshot and relays any recovered updates before replacing it.
-The older `acquirePersist(topic)` boolean cannot signal that handover.
+For [snapshot persistence](shared-documents.md#persistence-and-ownership),
+Realtime prefers `persistWithLease(topic, persist, hooks)`. Keep the lease
+renewed through the following calls and release it when they settle.
+
+1. Call `persist.load(topic, { signal })` when present on a fresh lease or
+   when `hooks.alwaysLoad` is true. Pass a non-null result to `hooks.merge`.
+2. Read `hooks.getState()` after the merge. For a non-null state, await
+   `persist.store(topic, state, { fence, signal })`. Supply a positive safe
+   integer fence and the same signal as for the load.
+3. Abort the signal if ownership is lost and skip any remaining calls.
+   Return `{ acquired, fresh, fence, stored, aborted }`. Set `aborted` even
+   if the store completed after lease loss. Let hook failures reject.
+
+Older coordinators can return `{ acquired, fresh }` from
+`acquirePersistDetailed(topic)` to trigger the merge on a new lease.
+The `acquirePersist(topic)` boolean cannot signal that handover.
+With any of these methods, a refusal keeps the replica for retry. Every
+waiting worker eventually needs a turn to save its own edits and unload.
