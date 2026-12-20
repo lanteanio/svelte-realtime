@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTestServer } from 'svelte-adapter-uws/testing';
-import { enableSignals } from '../src/server.js';
+import { createRedisClient } from 'svelte-adapter-uws-extensions/redis';
+import { createShardedBus } from 'svelte-adapter-uws-extensions/redis/sharded-pubsub';
+import { enableSignals, setBus, setOperationalEventSink } from '../src/server.js';
 
 function deferred() {
 	let resolve;
@@ -13,6 +15,41 @@ describe('enableSignals after asynchronous connection setup', () => {
 	afterEach(async () => {
 		client?.close();
 		await server?.close();
+	});
+
+	it('reports a failed shard subscription without user data and permits a retry', async context => {
+		// A manually installed bus rejects follow until its subscriber starts.
+		const redis = createRedisClient({ options: { lazyConnect: true }, autoShutdown: false });
+		const bus = createShardedBus(redis);
+		const failures = [];
+		const restore = setOperationalEventSink(event => {
+			if (event.component === 'server.signals') failures.push(event);
+		});
+		try {
+			if (!bus[Symbol.for('svelte-realtime.follow-signals.v1')]) context.skip('Installed bus does not support signals');
+			setBus(bus);
+			const done = deferred();
+			server = await createTestServer({ handler: {
+				upgrade: () => ({ id: 'alice' }),
+				async open(ws) {
+					enableSignals(ws);
+					enableSignals(ws);
+					await new Promise(resolve => setImmediate(resolve));
+					enableSignals(ws);
+					await new Promise(resolve => setImmediate(resolve));
+					done.resolve();
+				}
+			} });
+			client = new WebSocket(server.wsUrl);
+			await done.promise;
+			const failure = { event: 'signal.subscription.failed', attributes: { operation: 'follow' } };
+			expect(failures).toMatchObject([failure, failure]);
+			expect(JSON.stringify(failures)).not.toContain('alice');
+		} finally {
+			restore();
+			setBus(null);
+			await redis.quit();
+		}
 	});
 
 	it('ignores a real native socket that closed while its open hook awaited setup', async () => {

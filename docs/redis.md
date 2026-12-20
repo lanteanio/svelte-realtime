@@ -2,7 +2,7 @@
 
 Pass `bus` and `leader` to `realtime()` in `src/hooks.ws.js`. Keep the same `src/live/*.js` handlers on one replica or many.
 
-The bus relays RPC `ctx.publish` calls, cron ticks and the top-level `publish()` helper. It also relays updates from `live.effect`, `live.derived`, `live.aggregate` and `live.webhook`.
+The bus relays RPC `ctx.publish` and [`ctx.signal`](signals.md) calls, cron ticks and the top-level `publish()` helper. It also relays updates from `live.effect`, `live.derived`, `live.aggregate` and `live.webhook`.
 
 ```js
 // src/hooks.ws.js
@@ -35,6 +35,27 @@ export async function upgrade({ cookies }) {
 
 Keep `open`, and delegate to `hooks.init(ctx)` so the framework can arm
 subscription authorization and start the subscriber.
+
+## Signals
+
+Upgrade Realtime and the Redis extensions on all workers together. Both
+Redis buses accept `__signal:<userId>` by default. Anyone who can publish on
+the Redis channel can send a signal. Restrict publish access to trusted
+workers. Explicit `allowSystemTopics: false` keeps signals within the process.
+Remove that option to relay signals without opening other reserved topics.
+
+On the sharded bus, [`enableSignals(ws)`](signals.md#across-redis-instances)
+follows the user's topic automatically. Keep the Realtime `close` hook to
+release it. With the default `shardKey`, each worker needs one shard
+subscription per connected user with signals enabled. A pending subscription
+counts toward the bus's topic limit. Remote delivery starts when Redis
+confirms it.
+
+With `svelte-realtime@0.6.0-next.93` and the updated extensions, explicitly
+`await bus.activate(ctx.platform)` in `init` on every worker. The classic bus
+then relays signals across instances. That Realtime release does not follow
+signal topics on the sharded bus, so signals still use the adapter's relay
+between workers in the same process.
 
 ## Share room lists between instances
 
@@ -145,6 +166,12 @@ For process exit and development reloads, [export the shutdown hook](graceful-sh
 
 For a per-route bus, custom hook composition or conditional cluster setup, wire the hooks individually. When you supply a bus, `live.effect`, `live.derived` and `live.aggregate` use it automatically at publish time.
 
+Call `setBus(bus)` before each activation on every worker, including workers
+that only send signals. Call `setBus(null)` before `await bus.deactivate()`
+so connections from this activation cannot release a later subscription.
+If sockets stay open across a restart or a change of bus, call
+`enableSignals(ws)` again after the new subscriber starts.
+
 ```js
 // src/hooks.ws.js (manual primitives)
 export { unsubscribe } from 'svelte-realtime/server';
@@ -172,6 +199,7 @@ export async function init({ platform }) {
 
 export async function shutdown() {
   await leader.stop();
+  setBus(null);
   await bus.deactivate();
 }
 

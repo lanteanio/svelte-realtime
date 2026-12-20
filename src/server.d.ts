@@ -7331,8 +7331,9 @@ export interface ClusterBus {
  * `configureCron({ bus })` is equivalent for the bus field - they
  * write the same backing state. Most apps reach for
  * `realtime({ bus, leader })` instead and never call this directly.
- * With manual wiring, await `bus.activate?.(platform)` in `init` and stop
- * the subscriber during shutdown. This setter only configures publishes.
+ * With manual wiring, call `setBus(bus)` before each activation on every
+ * worker so sharded buses can route signals. Await `bus.activate?.(platform)`
+ * in `init`. Call `setBus(null)` before `await bus.deactivate?.()` at shutdown.
  */
 export function setBus(bus: ClusterBus | null): void;
 

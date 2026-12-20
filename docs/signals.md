@@ -30,3 +30,31 @@ export function open(ws, ctx) {
   enableSignals(ws);
 }
 ```
+
+## Across Redis instances
+
+With [`realtime({ bus })`](redis.md), `ctx.signal` reaches every connection
+that enabled signals for the user, including connections on other instances.
+Upgrade Realtime and the Redis extensions on all workers together. The
+classic and sharded buses accept `__signal:<userId>` by default. Sibling
+workers then rely on Redis too. Signals sent during an outage have no replay.
+
+Anyone who can publish on the Redis channel can send a signal. Restrict
+publish access to trusted workers. Set `allowSystemTopics: false` on the bus
+to keep signals within the process. Remove that option to relay signals
+without accepting other reserved topics.
+
+With `createShardedBus`, keep the Realtime `close` hook. The first
+`enableSignals(ws)` for a user on a worker starts a shard subscription
+with the default `shardKey`. Other connections for the same user share it.
+The last close releases it. Local delivery starts immediately. Remote delivery
+starts when Redis confirms the subscription. Pending subscriptions count
+toward the bus's topic limit. If setup fails, Realtime emits
+[`signal.subscription.failed`](errors.md#diagnostic-signal.subscription.failed)
+with `operation: 'follow'` and you can call `enableSignals(ws)` again. For a
+manually managed bus, follow the [startup and shutdown steps](redis.md#manual-wiring).
+
+On `svelte-realtime@0.6.0-next.93` with the updated Redis extensions,
+explicitly `await bus.activate(ctx.platform)` in `init` on each worker.
+The classic bus then relays signals across instances. The sharded bus
+keeps delivery within the process through the adapter's worker relay.

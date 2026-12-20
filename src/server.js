@@ -107,7 +107,7 @@ import { installRateLimit, _consumeRateLimitBucket, _resolveRegistryRateLimit, _
 import { _assertMergeStrategy, _assertRpcWrapperTarget, _assertStreamLoaderTransport, _copyUploadMeta, _exportOf, _handlerOf, _hasNestedStream, _isOwnLayer, _made, _markLayer, _nthName, _routeLimit, _routeWrapperOf, _setExport, _setRouteWrapper, _shownRouteWrapper, HANDLER, ROUTE_WRAPPER } from './server/stream-declaration.js';
 import { CALL_PATH, ON_CALL_REFUSED } from './server/registration.js';
 export { _resetRateLimits } from './server/rate-limit.js';
-import { _setBus, _getBus } from './server/bus.js';
+import { _setBus, _getBus, _startSignalRouting, _stopSignalRouting, _followSignal, _closeSignals } from './server/bus.js';
 import { _createFlagCell, _storeFlag } from './server/flag-value.js';
 import { startWatcherSources, stopWatcherSources, refreshWatcherSources } from './server/watcher-sources.js';
 import { _publishTransformedAndRedacted, _getCtxHelpers, _flushWaiting, _buildCtx, _rerunCtx, installCtx } from './server/ctx.js';
@@ -6445,7 +6445,8 @@ export function enableSignals(ws, options) {
 	// tenant prefix), so a tenant-scoped channel would silently never reach the
 	// client. Under multi-tenancy, use globally-unique user ids (the norm) so signals
 	// stay isolated; see docs/multi-tenancy.md.
-	_subscribeTracked(ws, '__signal:' + userId);
+	const topic = '__signal:' + userId;
+	if (_subscribeTracked(ws, topic) === null && state.bus) _followSignal(ws, topic);
 }
 
 /**
@@ -6569,6 +6570,7 @@ function _closeConnectionState(ws, ctx, forTest) {
 
 function _drainConnectionState(ws, ctx, forTest) {
 	const { platform, subscriptions } = ctx;
+	_closeSignals(ws);
 	_closeEnumVisibility(ws);
 	forgetDeliverySubscription(ws);
 	_forgetGuardedTopic(ws);
@@ -6732,8 +6734,8 @@ export function _resetManualPlatformCallbackWarn() {
  * field - they write the same backing state. Pick whichever reads more
  * naturally at the call site; the typical app uses
  * `realtime({ bus, leader })` instead and never calls either directly.
- * Manual wiring must start and stop the subscriber separately. This
- * setter has no adapter platform and only configures outgoing publishes.
+ * Manual wiring must call this before activation on each worker and
+ * call `setBus(null)` before deactivating the subscriber.
  *
  * @param {{ wrap: (platform: any) => any } | null} bus
  *
@@ -6754,7 +6756,10 @@ export function _resetManualPlatformCallbackWarn() {
  *   await bus.activate(ctx.platform);
  *   await hooks.init(ctx);
  * }
- * onShutdown(() => bus.deactivate());
+ * onShutdown(() => {
+ *   setBus(null);
+ *   return bus.deactivate();
+ * });
  * ```
  */
 export function setBus(bus) {
@@ -7021,6 +7026,7 @@ export function realtime(config) {
 			if (!bus || subscriberOwners.get(bus) !== unregister) return;
 			subscriberOwners.delete(bus);
 			unregister();
+			_stopSignalRouting(bus);
 			const released = stopWatcherSources(bus);
 			if (released) await released;
 			await bus.deactivate?.();
@@ -7093,6 +7099,7 @@ export function realtime(config) {
 			}
 			if (deliveryPolicy !== null) ensureDeliveryAuthorization(ctx.platform, deliveryPolicy);
 			try {
+				_startSignalRouting(bus);
 				_captureCronPlatform(ctx.platform);
 				_activateDerived(ctx.platform);
 				_activateLifecyclePlatform(ctx.platform, lifecycleGen);

@@ -871,6 +871,12 @@ export const EVENT_GUIDANCE = Object.freeze({
 		automaticRecovery: 'None. `onShutdown` handlers still run and receive the drain outcome; the adapter `SHUTDOWN_TIMEOUT` is the hard cap.',
 		nextAction: 'Find long-running handlers, or raise `drainMs` while keeping it below the adapter shutdown timeout. Make interrupted work safe to retry, for example with `live.idempotent`.'
 	}),
+	'signal.subscription.failed': Object.freeze({
+		cause: 'The sharded Redis bus rejected a signal subscription change. The operation attribute identifies `follow` or `unfollow`.',
+		consequence: 'After a failed follow, local signals still work but the socket cannot rely on signals from other workers. A failed unfollow can leave an unused shard subscription.',
+		automaticRecovery: 'Realtime does not retry the operation. A new connection can subscribe again. Deactivating the bus clears its subscriptions.',
+		nextAction: 'Check Redis connectivity, bus activation, the topic limit and your shardKey function. After fixing a failed follow, call `enableSignals(ws)` again on the open connection.'
+	}),
 	'smooth.command.frame-refused': Object.freeze({
 		cause: 'A client sent a binary smooth command frame that the server will not run. The `reason` attribute says why: `target` (invalid destination or room arity, with omitted room accepted for zero-argument topics), `handler` (the destination is not a smooth command handler), `connection` (the connection did not run the open hook or it belongs to a previous hook generation), `options` (the realtime configuration did not declare a message hook with a binary policy), `depth` (the command exceeds the JSON envelope depth limit) or `platform` (the configured transform threw or returned no platform).',
 		consequence: 'Nothing runs for the frame and the client gets no answer, the same as for a refused fire-and-forget call. The event is emitted at most once a minute per reason per process; `refused` counts the frames refused for that reason since its previous event.',
