@@ -397,7 +397,7 @@ describe('real adapter: shared surfaces across replicas alongside tenant-isolate
 		});
 	});
 
-	async function startWorker(api, persisted, client) {
+	async function startWorker(api, persisted, client, snapshot = false) {
 		const { live, __register } = api;
 		const sharedDoc = live.doc({
 			scope: 'shared',
@@ -419,6 +419,7 @@ describe('real adapter: shared surfaces across replicas alongside tenant-isolate
 
 		const sharedSmooth = live.smooth({
 			scope: 'shared',
+			snapshot,
 			topic: (_ctx, id) => 'arena:' + id,
 			topicArgs: 1,
 			tickMs: 20,
@@ -501,6 +502,54 @@ describe('real adapter: shared surfaces across replicas alongside tenant-isolate
 		servers.push(srv);
 		return user => connectSocket(srv, users, user);
 	}
+
+	it.skipIf(!process.env.REDIS_URL).each(['acquireOwner', 'readSnapshot'])(
+		'answers an idle visitor while the owner awaits Redis %s', async method => {
+			const { createRedisClient } = await import('svelte-adapter-uws-extensions/redis');
+			const keyPrefix = 'rt-join-' + randomUUID() + ':';
+			const peers = [];
+			for (const id of ['local', 'remote']) {
+				const client = createRedisClient({ url: process.env.REDIS_URL, keyPrefix, autoShutdown: false });
+				clients.push(client);
+				vi.resetModules();
+				const connect = await startWorker(await import('../src/server.js'), new Map(), client, method === 'readSnapshot');
+				peers.push(await connect({ id }));
+			}
+			// Delay only the return of a real Redis operation. Release it once
+			// the owner's handler has processed the other worker's request.
+			const owner = workers[0].smooth;
+			const blocked = Promise.withResolvers();
+			const resume = Promise.withResolvers();
+			const operation = owner[method].bind(owner);
+			owner[method] = async (...args) => {
+				const result = await operation(...args);
+				blocked.resolve();
+				await resume.promise;
+				return result;
+			};
+			const listen = owner.onMessage.bind(owner);
+			let arrivals = 0;
+			owner.onMessage = handlers => listen({
+				...handlers,
+				onSync(...args) {
+					arrivals++;
+					handlers.onSync(...args);
+					resume.resolve();
+				}
+			});
+			const join = peer => peer.rpc('sh/sm/__smooth/sync', ['idle']);
+			const local = join(peers[0]);
+			try {
+				await Promise.race([blocked.promise, local.then(() => { throw new Error('Owner did not wait for Redis'); })]);
+				const channel = clients[0].key('smooth:events');
+				await expect.poll(() => clients[0].redis.pubsub('NUMSUB', channel)).toEqual([channel, 1]);
+				const [home, visitor] = await Promise.all([local, join(peers[1])]);
+				expect(home.ok).toBe(true);
+				expect(visitor.data.states.map(row => row.key).sort()).toEqual(['local', 'remote']);
+				expect(arrivals).toBe(1);
+			} finally { resume.resolve(); }
+		}, 15000
+	);
 
 	async function exerciseSurfaces(clustered) {
 		const persisted = new Map();

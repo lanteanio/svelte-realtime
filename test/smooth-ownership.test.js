@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as runtime from 'svelte-adapter-uws/plugins/smooth';
 import { live, handleRpc, close, __register, _setSmoothRuntime, _resetSmooth, _prepareHmr, _restoreHmr } from '../src/server.js';
-import { _smoothTopics } from '../src/server/smooth.js';
+import { _smoothTopics, _purgeSmoothUser } from '../src/server/smooth.js';
 import { setRuntimeEnv, resetRuntimeEnv } from '../src/shared/runtime.js';
 import { mockPlatform } from './helpers/mock-platform.js';
 import { mockWs } from './helpers/mock-ws.js';
@@ -55,6 +55,206 @@ async function answerSync(pending, epoch = '2') {
 	handlers.onSyncReply(wire, corr, { ack: 0, states: [] }, epoch);
 	return pending;
 }
+
+it.each(['acquireOwner', 'readSnapshot'])('answers forwarded joins that arrive during %s', async method => {
+	let resume;
+	const snapshot = method === 'readSnapshot';
+	platform.smooth[method].mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
+	declare({ snapshot });
+	const local = rpc('sync');
+	await settle();
+	const rec = _smoothTopics.get(topic);
+	expect(resume).toBeTypeOf('function');
+	handlers.onSync(rec.wireTopic, 'remote', 'edge', 'join');
+	handlers.onSync(rec.wireTopic, 'remote', 'edge', 'join');
+	handlers.onSync(rec.wireTopic, 'gone', 'edge', 'left');
+	handlers.onLeave(rec.wireTopic, 'gone', 'edge');
+	expect(rec.authority.size).toBe(0);
+	expect(platform.smooth.sendSyncReply).not.toHaveBeenCalled();
+
+	const state = { x: snapshot ? 42 : 0, y: 0 };
+	resume(snapshot ? [{ key: 'remote', state }] : grant);
+	expect((await local).ok).toBe(true);
+	expect(rec.authority.get('remote')?.state).toEqual(state);
+	expect(rec.authority.get('gone')).toBeUndefined();
+	expect(platform.smooth.sendSyncReply.mock.calls).toEqual([[rec.wireTopic, 'join', 'edge', {
+		ack: 0, states: [{ key: 'player', state: { x: 0, y: 0 } }, { key: 'remote', state }]
+	}, '1']]);
+	fire();
+	expect(platform.smooth.relayBroadcast.mock.calls.map(call => call[2].key)).toContain('remote');
+});
+
+it('preserves join order across edges and cancels held joins on erasure', async () => {
+	let resume;
+	platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
+	declare();
+	const pending = rpc('sync');
+	await settle();
+	const rec = _smoothTopics.get(topic);
+	handlers.onSync(rec.wireTopic, 'remote', 'first', 'a');
+	handlers.onSync(rec.wireTopic, 'remote', 'second', 'b');
+	handlers.onSync(rec.wireTopic, 'remote', 'first', 'c');
+	handlers.onSync(rec.wireTopic, 'gone', 'first', 'd');
+	_purgeSmoothUser(null, 'gone');
+	resume(grant);
+	expect((await pending).ok).toBe(true);
+	expect(platform.smooth.sendSyncReply.mock.calls.map(call => call[1])).toEqual(['a', 'b', 'c']);
+	expect(rec.authority.get('remote').ws.originInstance).toBe('first');
+	expect(rec.authority.get('gone')).toBeUndefined();
+});
+
+it('answers a retry without reseeding or taking control from a later join', async () => {
+	const initial = vi.fn(() => ({ x: 0, y: 0 }));
+	declare({ initial });
+	await rpc('sync');
+	const rec = _smoothTopics.get(topic);
+	const join = (edge, order) => handlers.onSync(rec.wireTopic, 'remote', edge, edge + ':' + order);
+	join('one', 1);
+	join('one', 1);
+	expect(platform.smooth.sendSyncReply).toHaveBeenCalledTimes(2);
+	expect(initial).toHaveBeenCalledTimes(2); // local and remote
+	join('one', 2);
+	join('two', 1);
+	join('one', 1);
+	join('one', 2);
+	expect(rec.authority.get('remote').ws.originInstance).toBe('two');
+	expect(platform.smooth.sendSyncReply).toHaveBeenCalledTimes(4);
+	join('one', 3);
+	expect(rec.authority.get('remote').ws.originInstance).toBe('one');
+});
+
+it('drops forwarded joins if acquisition fails, even after a later grant', async () => {
+	let refuse;
+	platform.smooth.acquireOwner.mockImplementationOnce(() => new Promise(resolve => { refuse = resolve; }));
+	declare();
+	const pending = rpc('sync');
+	await settle();
+	const rec = _smoothTopics.get(topic);
+	handlers.onSync(rec.wireTopic, 'remote', 'edge', 'join');
+	refuse(null);
+	expect((await answerSync(pending, '1')).ok).toBe(true);
+	grant = { epoch: '2', leaseMs: 10000 };
+	expect((await rpc('sync')).ok).toBe(true);
+	expect(rec.owned).toBe(true);
+	expect(rec.authority.get('remote')).toBeUndefined();
+	expect(platform.smooth.sendSyncReply).not.toHaveBeenCalled();
+});
+
+it.each(['request', 'reply'])('recovers a lost sync %s without another client action', async lost => {
+	// Give each side its own record. Only the transport maps their wire names.
+	grant = { epoch: '1', leaseMs: 10000 };
+	declare();
+	await rpc('sync');
+	const owner = _smoothTopics.get(topic), receiver = handlers;
+	const edge = { ...platform.smooth, instanceId: 'edge', acquireOwner: vi.fn(async () => null) };
+	platform = mockPlatform();
+	platform.smooth = edge;
+	topic += '-edge';
+	declare();
+	ws = mockWs({ id: 'remote' });
+	edge.requestSync.mockImplementation((_wire, key, origin, corr) => {
+		if (lost === 'request' && edge.requestSync.mock.calls.length === 1) return;
+		receiver.onSync(owner.wireTopic, key, origin, corr);
+	});
+	edge.sendSyncReply.mockImplementation((_wire, corr, _origin, payload, epoch) => {
+		if (lost === 'reply' && edge.sendSyncReply.mock.calls.length === 1) return;
+		handlers.onSyncReply('__smooth:' + topic, corr, payload, epoch);
+	});
+	const pending = rpc('sync', [{ __smoothView: crypto.randomUUID() }]);
+	await settle();
+	const rec = _smoothTopics.get(topic);
+	expect(rec.registry.size).toBe(0);
+	expect(owner.authority.size).toBe(lost === 'request' ? 1 : 2);
+	const [token, timeout] = [...timers].find(([, timer]) => timer.at === 2000);
+	timers.delete(token);
+	mono = timeout.at;
+	timeout.fn();
+	const reply = await pending;
+	expect(reply.data.states.map(item => item.key)).toEqual(['player', 'remote']);
+	expect(owner.authority.size).toBe(2);
+	expect(rec.registry.get('remote')).toBe(ws);
+	expect(rec.pendingSync.size).toBe(0);
+	expect(edge.acquireOwner).toHaveBeenCalledTimes(2);
+	expect(edge.requestSync.mock.calls[1]).toEqual(edge.requestSync.mock.calls[0]);
+});
+
+it.each(['reply', 'takeover'])('keeps the newer socket after a delayed %s for the same identity', async reason => {
+	grant = null;
+	declare();
+	const first = rpc('sync', [{ __smoothView: crypto.randomUUID() }]);
+	await settle();
+	ws = mockWs({ id: 'player' });
+	const second = rpc('sync', [{ __smoothView: crypto.randomUUID() }]);
+	await settle();
+	const rec = _smoothTopics.get(topic);
+	const reply = index => handlers.onSyncReply(rec.wireTopic, platform.smooth.requestSync.mock.calls[index][3],
+		{ ack: 0, states: [{ key: 'player', state: { x: 0, y: 0 } }] }, '1');
+	reply(1);
+	expect((await second).ok).toBe(true);
+	if (reason === 'reply') reply(0);
+	else {
+		grant = { epoch: '2', leaseMs: 10000 };
+		fire();
+	}
+	expect(await first).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+	expect(rec.registry.get('player')).toBe(ws);
+	expect(rec.pendingSync.size).toBe(0);
+	expect(rec.joiningSockets).toBeNull();
+	expect(platform.smooth.acquireOwner).toHaveBeenCalledTimes(2);
+});
+
+it('acquires after a stopped owner lease expires and resumes the local player from the snapshot', async () => {
+	platform.smooth.acquireOwner.mockImplementation(async () => mono < 10000 ? null : grant);
+	platform.smooth.readSnapshot.mockResolvedValue([{ key: 'player', state: { x: 14, y: 0 } }]);
+	declare({ snapshot: true });
+	const pending = rpc('sync');
+	await settle();
+	const rec = _smoothTopics.get(topic);
+	for (let i = 0; i < 5; i++) {
+		expect(rec.registry.size).toBe(0);
+		fire();
+		await settle();
+	}
+	expect(mono).toBe(10000);
+	expect((await pending).data.states).toEqual([{ key: 'player', state: { x: 14, y: 0 } }]);
+	expect(rec.authority.get('player').ws).toBe(ws);
+	expect(rec.registry.get('player')).toBe(ws);
+	expect(rec.pendingSync.size).toBe(0);
+	expect(rec.joiningSockets).toBeNull();
+});
+
+it.each(['close', 'deadline', 'refusal'])('settles a join on %s while the next lease check is pending', async reason => {
+	let resume;
+	platform.smooth.acquireOwner.mockResolvedValueOnce(null).mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
+	platform.smooth.relayLeave = vi.fn();
+	declare();
+	const pending = rpc('sync');
+	await settle();
+	const rec = _smoothTopics.get(topic);
+	const corr = platform.smooth.requestSync.mock.calls[0][3];
+	fire();
+	handlers.onSyncReply(rec.wireTopic, corr, { ack: 0, states: [] }, '1');
+	await settle();
+	expect(resume).toBeTypeOf('function');
+	expect(rec.lastSeenEpoch).toBe('1');
+	if (reason === 'refusal') handlers.onSync(rec.wireTopic, 'remote', 'edge', 'held');
+	if (reason === 'deadline') {
+		platform.smooth.relayLeave.mockImplementationOnce(() => { throw Error('coordinator offline'); });
+		fire();
+		expect(mono).toBe(12000);
+	} else close(ws, { platform });
+	expect((await pending).code).toBe(reason === 'deadline' ? 'UNAVAILABLE' : 'CONNECTION_CLOSED');
+	expect(rec.pendingSync.size).toBe(0);
+	expect(rec.registry.size).toBe(0);
+	expect(platform.smooth.relayLeave).toHaveBeenCalledOnce();
+	resume(reason === 'refusal' ? null : { epoch: '2', leaseMs: 20000 });
+	await settle();
+	if (reason !== 'refusal') expect(platform.smooth.releaseOwner).toHaveBeenCalledWith(rec.wireTopic, '2');
+	expect(platform.smooth.sendSyncReply).not.toHaveBeenCalled();
+	expect(rec.syncPending).toBe(0);
+	expect(_smoothTopics.has(topic)).toBe(false);
+	expect(timers.size).toBe(0);
+});
 
 it.each(['v1', 'pre-v1'])('releases a %s grant that arrives after a concurrent renewal demotes its owner', async version => {
 	const coordinator = platform.smooth;

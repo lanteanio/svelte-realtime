@@ -1979,18 +1979,25 @@ describe('live.smooth cluster (platform.smooth)', () => {
 		expect(rt.calls.ensure).toHaveLength(0); // a non-owner never ensures locally
 	});
 
-	it('non-owner sync degrades to an empty basis when the owner does not reply', async () => {
+	it('retries through the default lease and rolls back an unanswered join', async () => {
 		const { name } = declareShape();
 		const sc = scriptedSmoothCluster({ owner: false });
 		const platform = clusterPlatform(sc);
-		const before = platform.sent.length;
-		fire(mockWs({ id: 'u2' }), platform, name + '/shape/__smooth/sync', ['r1']);
-		await vi.advanceTimersByTimeAsync(1);
-		expect(sc.calls.requestSync).toHaveLength(1);
-		await vi.advanceTimersByTimeAsync(2000); // past the sync timeout
-		const reply = platform.sent[before]?.data;
-		expect(reply.data.ack).toBe(0);
-		expect(reply.data.states).toEqual([]);
+		const ws = mockWs({ id: 'u2' });
+		fire(ws, platform, name + '/shape/__smooth/sync', ['r1']);
+		await vi.advanceTimersByTimeAsync(10001);
+		expect(sc.calls.acquireOwner).toHaveLength(6);
+		expect(sc.calls.requestSync).toHaveLength(6);
+		expect(platform.sent).toHaveLength(0);
+		const rec = _smoothTopics.get('shape:r1');
+		expect(rec.registry.size).toBe(0);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(platform.sent[0].data).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+		expect(ws.isSubscribed(WT)).toBe(false);
+		expect(sc.calls.relayLeave).toEqual([[WT, 'u2', 'A']]);
+		expect(rec.pendingSync.size).toBe(0);
+		expect(rec.joiningSockets).toBeNull();
+		expect(_smoothTopics.has('shape:r1')).toBe(false);
 	});
 
 	it('forwards a command to the owner when this instance is not the owner, and drops unsynced or wrong-socket commands', async () => {

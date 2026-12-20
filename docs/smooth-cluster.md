@@ -138,6 +138,17 @@ owner restores it before answering sync requests. `snapshotDebounceMs` controls
 the write cadence (default 1000 ms). Without snapshots, takeover starts each
 entity from its declared initial state.
 
+If a forwarded join arrives while a worker is acquiring the lease or loading a
+snapshot, the worker holds it until acquisition finishes. Only the worker that
+acquired the lease answers. A matching leave cancels a held join.
+
+After two seconds without a reply, the requesting worker tries to acquire the
+lease again. If another worker still owns the room, it forwards the same join
+again. This continues for up to 12 seconds from the first request, covering the
+default 10-second lease even if the previous owner stopped. If no owner answers
+and the worker cannot take over, the sync fails with `UNAVAILABLE` and the new
+subscription is rolled back. Call `view.resync()` to try again.
+
 Commands, sync requests, leaves, and shots are requests to the current owner.
 They retain their existing argument order. The owner checks its local lease
 before accepting them, before draining, and again before every local or relayed

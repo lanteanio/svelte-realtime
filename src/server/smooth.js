@@ -392,8 +392,9 @@ function _smoothCellRecByWire(wireTopic) {
  */
 const _smoothClustersWired = new WeakSet();
 
-/** How long a non-owner waits for the owner's sync reply before degrading to a local-empty basis. */
+/** Check ownership again after each missed reply, through the default 10 s lease. */
 const _SMOOTH_SYNC_TIMEOUT_MS = 2000;
+const _SMOOTH_SYNC_WINDOW_MS = 12000;
 
 /**
  * How often the owner refreshes its ownership lease from the tick. Comfortably
@@ -542,6 +543,7 @@ export function _purgeSmoothUser(tenantId, identity) {
 		else if (_topicInTenant(tenantId, name)) targetKey = identity;
 		else continue;
 		const surrogateSuffix = '\u0000' + targetKey;
+		count += _smoothCancelHeldSync(rec, targetKey);
 		if (rec.pendingJoins?.delete(targetKey)) count++;
 		if (rec.entityPhase && !rec.authority.get(targetKey)) _releasePhase(rec, targetKey);
 		// A live entity keeps its marker until it leaves, so its departure
@@ -1629,7 +1631,7 @@ function _smoothPruneKey(rec, key, ws) {
 	_smoothUntrack(rec, ws, member);
 }
 
-export function _smoothRegisterSocket(rec, key, ws) {
+export function _smoothRegisterSocket(rec, key, ws, order = 0) {
 	const previous = rec.registry.get(key);
 	rec.registry.set(key, ws);
 	if (rec.lcDeparted?.size) _smoothRejoinLc(rec, key);
@@ -1640,6 +1642,7 @@ export function _smoothRegisterSocket(rec, key, ws) {
 	}
 	const member = _smoothTrack(rec, ws);
 	if (member) {
+		if (order > (member.syncOrder ?? 0)) member.syncOrder = order;
 		member.keys.add(key);
 		// Taking over control does not end a previous tab's wire subscription.
 		if (!rec.caps.forEachSubscriber && !rec.cells && !rec.interest) member.wire = true;
@@ -5008,24 +5011,96 @@ function _smoothRelayRemove(rec, key) {
 	}
 }
 
-/**
- * Ask the topic's owner for the catalog and resolve with its reply, or with
- * null if the owner does not answer within the timeout (the caller then returns
- * a local-empty basis and reconciles from incoming broadcasts).
- * @param {any} rec @param {any} cluster @param {string} identity @param {string} corr @param {any} ws
- * @returns {Promise<any>}
- */
-function _smoothRequestSync(rec, cluster, identity, corr, ws) {
-	return new Promise((resolve, reject) => {
-		const timer = setTimer(() => {
-			rec.pendingSync.delete(corr);
-			resolve(null);
-		}, _SMOOTH_SYNC_TIMEOUT_MS);
-		rec.pendingSync.set(corr, { resolve, timer, ws, identity });
-		try { cluster.requestSync(rec.wireTopic, identity, cluster.instanceId, corr); } catch (error) {
-			clearTimer(timer); rec.pendingSync.delete(corr); reject(error);
+// A failed send is a lost frame. Report it without interrupting the requester's
+// retry timer or replacing the original error during a failed join's rollback.
+function _smoothSendSyncFrame(rec, send) {
+	try {
+		const sent = send();
+		if (sent?.then) Promise.resolve(sent).catch(error => _smoothReportFailure(rec, error, false, 'publish'));
+	} catch (error) { _smoothReportFailure(rec, error, false, 'publish'); }
+}
+
+// One reservation and correlation span all attempts. Keep it cancellable by
+// close and reload even while a retry waits for the shared acquisition.
+async function _smoothRequestSync(rec, cluster, identity, corr, ws, assertActive) {
+	const deadline = monotonicNow() + _SMOOTH_SYNC_WINDOW_MS;
+	const pending = { resolve: null, timer: null, ws, identity, acquiring: false };
+	const wait = (acquiring, ms) => new Promise((resolve, reject) => {
+		pending.resolve = resolve;
+		pending.acquiring = acquiring;
+		pending.timer = setTimer(() => {
+			// A reply in the same turn must not remove the next waiter's slot.
+			pending.acquiring = true;
+			resolve(_SMOOTH_TIMED_OUT);
+		}, ms);
+		if (acquiring) {
+			_smoothAcquire(rec, cluster).then(resolve, reject);
+			return;
 		}
+		_smoothSendSyncFrame(rec, () => cluster.requestSync(rec.wireTopic, identity, cluster.instanceId, corr));
 	});
+	rec.pendingSync.set(corr, pending);
+	try {
+		for (;;) {
+			const left = deadline - monotonicNow();
+			if (left <= 0) break;
+			const reply = await wait(false, Math.min(_SMOOTH_SYNC_TIMEOUT_MS, left));
+			if (reply !== _SMOOTH_TIMED_OUT) return reply;
+			assertActive();
+			const remaining = deadline - monotonicNow();
+			if (remaining <= 0) break;
+			const owned = await wait(true, remaining);
+			clearTimer(pending.timer);
+			if (owned === _SMOOTH_TIMED_OUT) break;
+			if (owned !== false) return owned;
+			assertActive();
+		}
+		throw new LiveError('UNAVAILABLE', 'Smooth owner did not answer sync; retry');
+	} finally {
+		clearTimer(pending.timer);
+		rec.pendingSync.delete(corr);
+	}
+}
+
+// A forwarded join can beat the lease response or the snapshot read. Hold
+// requests only for that acquisition and coalesce retries of the same join.
+function _smoothHoldSync(rec, cluster, identity, origin, corr, answer) {
+	const operation = _smoothAcquisitions.get(cluster)?.get(rec.wireTopic);
+	if (operation?.record !== rec || operation.generation !== rec.ownerGeneration) return;
+	if (rec.heldSync?.operation !== operation) {
+		const held = rec.heldSync = { operation, joins: new Map() };
+		// The local join that started the acquisition can close before it settles.
+		rec.syncPending++;
+		const resume = owned => {
+			try {
+				if (!owned) return;
+				for (const request of held.joins.values()) {
+					if (_smoothTopics.get(rec.name) !== rec || rec.ownerGeneration !== operation.generation || !_smoothOwnerValid(rec)) return;
+					try { answer(rec.wireTopic, request.identity, request.origin, request.corr); }
+					catch (error) { _smoothReportFailure(rec, error, false, 'publish'); }
+				}
+			} finally {
+				if (rec.heldSync === held) rec.heldSync = null;
+				rec.syncPending--;
+				if (!rec.syncPending && !rec.registry.size && (!rec.owned || !rec.authority.size) && _smoothTopics.get(rec.name) === rec) {
+					_smoothForget(rec);
+				}
+			}
+		};
+		operation.pending.then(resume, () => resume(false));
+	}
+	// Preserve arrival order across edges when the same identity changes sockets.
+	rec.heldSync.joins.set(origin + '\u0000' + corr, { origin, identity, corr });
+}
+
+function _smoothCancelHeldSync(rec, identity, origin = undefined) {
+	const held = rec.heldSync;
+	if (!held) return 0;
+	const before = held.joins.size;
+	for (const [id, request] of held.joins) {
+		if (request.identity === identity && (origin === undefined || request.origin === origin)) held.joins.delete(id);
+	}
+	return before - held.joins.size;
 }
 
 /**
@@ -5084,44 +5159,60 @@ function _ensureSmoothCluster(smooth) {
 		// seeds the requesting instance's receive-side shadow, which serves EVERY
 		// local subscriber there - scoping it to this one joiner would under-seed
 		// the others' cull (a stationary in-range entity would turn invisible).
-		onSync: (wireTopic, identity, originInstance, corr) => {
+		onSync: function onSync(wireTopic, identity, originInstance, corr) {
 			const rec = _smoothRecByWire(wireTopic);
-			if (!rec || !_smoothOwnerValid(rec)) return;
+			if (!rec || rec.platform?.smooth !== smooth) return;
+			if (!_smoothOwnerValid(rec)) {
+				_smoothHoldSync(rec, smooth, identity, originInstance, corr, onSync);
+				return;
+			}
 			const observer = _smoothObserver(rec.cfg, identity, rec.name);
 			if (observer === null || !_smoothOwnerValid(rec)) return;
 			let ack = 0;
 			if (!observer) {
 				const surrogate = _smoothSurrogate(rec, originInstance, identity);
-				const suffix = typeof corr === 'string' && corr.startsWith(originInstance + ':') && corr.slice(-42, -36) === ':view:' ? corr.slice(-36) : undefined;
-				const order = _validView(suffix) ? Number(corr.slice(originInstance.length + 1, -42)) : 0;
-				const view = Number.isSafeInteger(order) && order > 0 ? suffix : undefined;
-				if (view && _staleSmoothView(rec, surrogate, view, order)) return;
-				ack = _smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity), view, order).lastAckedId;
-				// Even a rejoin from the same instance may have a fresh edge clock.
-				// Compare its first measured frame with the owner's prior frame.
-				const previous = rec.lcState?.get(identity);
-				if (previous) previous.lastOrigin = null;
+				if (typeof corr === 'string' && surrogate.syncCorr === corr) {
+					// The reply was lost. A retry must not displace a newer join.
+					const entity = rec.authority.get(identity);
+					if (entity?.ws !== surrogate) return;
+					ack = entity.lastAckedId;
+				} else {
+					const value = typeof corr === 'string' && corr.startsWith(originInstance + ':') ? corr.slice(originInstance.length + 1) : '';
+					const suffix = value.slice(-42, -36) === ':view:' ? value.slice(-36) : undefined;
+					const order = Number(suffix ? value.slice(0, -42) : value);
+					const ordered = Number.isSafeInteger(order) && order > 0;
+					if (ordered && order < surrogate.syncOrder) return;
+					const view = ordered && _validView(suffix) ? suffix : undefined;
+					ack = _smoothEnsureJoined(rec, identity, surrogate, _smoothSeed(rec, identity), view, order).lastAckedId;
+					surrogate.syncCorr = corr;
+					if (ordered) surrogate.syncOrder = order;
+					// Even a rejoin from the same instance may have a fresh edge clock.
+					// Compare its first measured frame with the owner's prior frame.
+					const previous = rec.lcState?.get(identity);
+					if (previous) previous.lastOrigin = null;
+				}
 			} else {
 				_smoothRetirePlayer(rec, identity);
 				const local = rec.registry.get(identity);
 				if (local && rec.cells) _placeCellSubscriber(rec, identity, local, () => _smoothOwnerValid(rec), false, true);
 			}
 			if (typeof smooth.sendSyncReply === 'function') {
-				if (_smoothOwnerValid(rec)) smooth.sendSyncReply(wireTopic, corr, originInstance, {
+				if (_smoothOwnerValid(rec)) _smoothSendSyncFrame(rec, () => smooth.sendSyncReply(wireTopic, corr, originInstance, {
 					ack, states: _cellRoster(rec, rec.authority.catalog()), ...(rec.cells?.sleepers && { t: wallEpoch() })
-				}, rec.ownerEpoch);
+				}, rec.ownerEpoch));
 			}
 		},
 		// Requester: the owner answered our cold-join sync. Resolve the pending.
 		onSyncReply: (wireTopic, corr, payload, epoch) => {
 			const rec = _smoothRecByWire(wireTopic);
+			// Even a late reply fences earlier epochs on other active joins.
 			const accepted = rec ? deliveredUnder(rec, epoch) : null;
 			if (accepted === null) return;
 			const pending = rec.pendingSync.get(corr);
-			if (!pending) return;
+			if (!pending || pending.acquiring || !Array.isArray(payload?.states)) return;
 			rec.pendingSync.delete(corr);
 			if (pending.timer !== null) clearTimer(pending.timer);
-			if (rec.cells?.sleepers && !rec.owned && Array.isArray(payload?.states)) {
+			if (rec.cells?.sleepers && !rec.owned) {
 				if (Number.isFinite(payload.t)) rec.cells.ownerOffset = payload.t - wallEpoch();
 				// The owner sends its full roster. Seed off-screen sleepers too,
 				// before a later cell relay can replace or remove one.
@@ -5276,10 +5367,13 @@ function _ensureSmoothCluster(smooth) {
 		// the removal so every instance forgets it.
 		onLeave: (wireTopic, identity, originInstance) => {
 			const rec = _smoothRecByWire(wireTopic);
-			if (!rec || !_smoothOwnerValid(rec)) return;
-			const surrogate = rec.surrogates.get(originInstance + '\u0000' + identity);
+			if (!rec || rec.platform?.smooth !== smooth) return;
+			const key = originInstance + '\u0000' + identity;
+			_smoothCancelHeldSync(rec, identity, originInstance);
+			if (!_smoothOwnerValid(rec)) return;
+			const surrogate = rec.surrogates.get(key);
 			if (surrogate === undefined) return;
-			rec.surrogates.delete(originInstance + '\u0000' + identity);
+			rec.surrogates.delete(key);
 			const removed = rec.authority.removeWs(surrogate);
 			for (let i = 0; i < removed.length; i++) {
 				if (rec.lcState) _smoothDepartLc(rec, removed[i]);
@@ -6499,8 +6593,14 @@ export const _smoothRegister = function smooth(config) {
 			if (rec.authority.size === 0 && rec.registry.size === 0) _smoothForget(rec);
 			throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
 		}
+		const superseded = () => {
+			// A delayed reply or retry can also race a newer tab on this edge.
+			const current = rec.registry.get(key);
+			return (current && current !== ctx.ws && rec.closeMembers?.get(current)?.syncOrder > order)
+				|| (view && _staleSmoothView(rec, ctx.ws, view, order));
+		};
 		const assertCurrent = () => {
-			if (view && _staleSmoothView(rec, ctx.ws, view, order)) throw new LiveError('UNAVAILABLE', 'Smooth sync superseded by a newer view');
+			if (superseded()) throw new LiveError('UNAVAILABLE', 'Smooth sync superseded by a newer view');
 		};
 		assertCurrent();
 		let join = rec.syncJoins.get(ctx.ws);
@@ -6587,8 +6687,34 @@ export const _smoothRegister = function smooth(config) {
 				// Bind the registry only after initialization succeeds, so a failed
 				// replacement cannot displace a live socket with the same identity.
 				_ensureSmoothCluster(cluster);
-				const owned = await _smoothAcquire(rec, cluster);
-				assertCurrent();
+				const assertActive = () => {
+					assertCurrent();
+					if (ctx.ws && _smoothClosedWs.has(ctx.ws)) throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
+					if (_smoothTopics.get(name) !== rec || generation !== _smoothReloadGeneration) {
+						throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
+					}
+					assertLiteralTopic(ctx, name);
+				};
+				let owned = await _smoothAcquire(rec, cluster);
+				assertActive();
+				let received;
+				if (!owned) {
+					// The relay echoes this id unchanged. Preserve view order on retries.
+					remoteCorr = cluster.instanceId + ':' + order + (view ? ':view:' + view : '');
+					if (ctx.ws) {
+						const member = _smoothTrack(rec, ctx.ws);
+						(member.joins ??= new Map()).set(remoteCorr, key);
+						const joiningSockets = rec.joiningSockets ??= new Map();
+						joining = joiningSockets.get(key);
+						if (!joining) joiningSockets.set(key, joining = []);
+						joining.push(ctx.ws);
+					}
+					received = await _smoothRequestSync(rec, cluster, key, remoteCorr, ctx.ws, assertActive);
+					if (received === _SMOOTH_SYNC_DROPPED) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
+					assertActive();
+					if (!received) throw new LiveError('UNAVAILABLE', 'Smooth owner did not answer sync; retry');
+					owned = received === true;
+				}
 				// Became the ticking owner: the authoritative catalog supersedes any
 				// receive-side shadow built while this instance was a non-owner, so drop it
 				// (a later demotion rebuilds it from inbound relays). No-op when this
@@ -6598,14 +6724,6 @@ export const _smoothRegister = function smooth(config) {
 					rec.pendingRelay.clear();
 					rec.shadowDirty = false;
 				}
-				if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
-					if (rec.authority.size === 0 && rec.registry.size === 0 && rec.timer === null) _smoothForget(rec);
-					throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
-				}
-				if (_smoothTopics.get(name) !== rec) {
-					throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
-				}
-				assertLiteralTopic(ctx, name);
 				if (owned) {
 					// This instance ticks the topic: ensure the entity against the real
 					// socket (seeded from the snapshot when one was recovered, else the
@@ -6622,7 +6740,7 @@ export const _smoothRegister = function smooth(config) {
 							await _awaitCellSync(rec, placement, states);
 							_refreshCellPlayer(rec, key, initial, states, placement, before);
 						}
-						_commitCellSync(rec, key, ctx.ws, placement, order, current() && !_staleSmoothView(rec, ctx.ws, view, order));
+						_commitCellSync(rec, key, ctx.ws, placement, order, current() && !superseded());
 					}
 					const ack = _smoothCommitParticipant(rec, key, ctx.ws, initial, view, order);
 					if (rec.pendingSnapshot !== null) rec.pendingSnapshot.delete(key);
@@ -6630,40 +6748,18 @@ export const _smoothRegister = function smooth(config) {
 					// rejoin an idle world, which must resume even without a new command.
 					if (rec.world !== null && initial !== _SMOOTH_OBSERVER) _armSmoothTick(rec);
 					if (!_smoothOwnerValid(rec)) throw new LiveError('UNAVAILABLE', 'Smooth owner lease expired during sync; retry');
-					if (ctx.ws) _smoothRegisterSocket(rec, key, ctx.ws);
+					if (ctx.ws) _smoothRegisterSocket(rec, key, ctx.ws, order);
 					if (join) join.retained = true;
 					const epoch = rec.ownerEpoch, generation = rec.ownerGeneration;
 					_setResponseFence(ctx, () => _smoothTopics.get(name) === rec && rec.ownerGeneration === generation && _smoothOwnerValid(rec, epoch));
 					return { topic: name, t: wallEpoch(), you: key, ack, states, ...(rec.lagComp !== null && { lc: 1 }), ...(rec.cells && { cells: 1 }) };
 				}
-				// Non-owner: ask the owner for the catalog. On a timeout, return a
-				// local-empty basis - incoming broadcasts reconcile the client.
-				// The relay echoes this opaque correlation id unchanged. New owners
-				// also read the optional view suffix to detect same-socket remounts.
-				const corr = cluster.instanceId + ':' + order + (view ? ':view:' + view : '');
-				remoteCorr = corr;
-				if (ctx.ws) {
-					const member = _smoothTrack(rec, ctx.ws);
-					(member.joins ??= new Map()).set(corr, key);
-					const joiningSockets = rec.joiningSockets ??= new Map();
-					joining = joiningSockets.get(key);
-					if (!joining) joiningSockets.set(key, joining = []);
-					joining.push(ctx.ws);
-				}
-				const received = await _smoothRequestSync(rec, cluster, key, corr, ctx.ws);
-				assertCurrent();
-				if (received === _SMOOTH_SYNC_DROPPED) throw new LiveError('UNAVAILABLE', 'Smooth topic reloaded during sync; retry');
-				assertLiteralTopic(ctx, name);
-				const reply = received && received.payload;
-				const valid = () => _smoothTopics.get(name) === rec && (!received || received.epoch === rec.lastSeenEpoch);
+				const reply = received.payload;
+				const valid = () => _smoothTopics.get(name) === rec && received.epoch === rec.lastSeenEpoch;
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
-				if (ctx.ws && _smoothClosedWs.has(ctx.ws)) {
-					if (rec.authority.size === 0 && rec.registry.size === 0 && rec.timer === null) _smoothForget(rec);
-					throw new LiveError('CONNECTION_CLOSED', 'WebSocket closed during smooth sync');
-				}
 				// Scope and pack before committing any local subscriber state.
 				const observer = _smoothJoinRole(cfg, key, name);
-				let catalog = reply && Array.isArray(reply.states) ? reply.states : [];
+				let catalog = reply.states;
 				if (observer) {
 					// A delayed reply or ack can still carry the previous player's identity.
 					if (catalog.some(entry => entry.key === key)) catalog = catalog.filter(entry => entry.key !== key);
@@ -6682,13 +6778,13 @@ export const _smoothRegister = function smooth(config) {
 						? _updateCellSubs(rec, key, ctx.ws, p.x, p.y, true)
 						: _placeCellSubscriber(rec, key, ctx.ws, valid, true, observer);
 					if (placement?.ready) await _awaitCellSync(rec, placement, states);
-					_commitCellSync(rec, key, ctx.ws, placement, order, valid() && !_staleSmoothView(rec, ctx.ws, view, order));
+					_commitCellSync(rec, key, ctx.ws, placement, order, valid() && !superseded());
 					if (p) rec.cells.lastPos.set(key, { x: p.x, y: p.y });
 				}
 				if (!valid()) throw new LiveError('UNAVAILABLE', 'Smooth owner changed during sync; retry');
 				if (observer) rec.cells?.lastPos.delete(key);
 				if (ctx.ws) {
-					_smoothRegisterSocket(rec, key, ctx.ws);
+					_smoothRegisterSocket(rec, key, ctx.ws, order);
 					if (view && order >= (rec.views.get(ctx.ws)?.order ?? 0)) rec.views.set(ctx.ws, { id: view, order });
 				}
 				// Seed the receive-side shadow catalog from the owner's snapshot so the cull
@@ -6697,7 +6793,7 @@ export const _smoothRegister = function smooth(config) {
 				// the seed it would be invisible - an under-delivery). Keep the full catalog
 				// here even though the client-facing snapshot above is scoped: a later
 				// center change must reveal stationary entities outside the initial view.
-				if (rec.interest !== null && reply && Array.isArray(reply.states)) {
+				if (rec.interest !== null) {
 					for (let i = 0; i < reply.states.length; i++) rec.shadow.set(reply.states[i].key, reply.states[i].state);
 				}
 				if (join) join.retained = true;
@@ -6707,7 +6803,7 @@ export const _smoothRegister = function smooth(config) {
 					topic: name,
 					t: Math.max(0, wallEpoch() + (rec.cells?.ownerOffset ?? 0)),
 					you: key,
-					ack: !observer && reply ? reply.ack : 0,
+					ack: observer ? 0 : reply.ack,
 					states,
 					...(rec.lagComp !== null && { lc: 1 }),
 					...(rec.cells && { cells: 1 })
@@ -6784,7 +6880,9 @@ export const _smoothRegister = function smooth(config) {
 				const liveRec = _smoothTopics.get(name);
 				const stillJoining = _smoothJoinPending(rec, key) ||
 					(liveRec && liveRec !== rec && (liveRec.registry.has(key) || _smoothJoinPending(liveRec, key)));
-				if (!stillJoining && typeof cluster.relayLeave === 'function') cluster.relayLeave(rec.wireTopic, key, cluster.instanceId);
+				if (!stillJoining && typeof cluster.relayLeave === 'function') {
+					_smoothSendSyncFrame(rec, () => cluster.relayLeave(rec.wireTopic, key, cluster.instanceId));
+				}
 			}
 			if (rec.syncPending === 0 && rec.registry.size === 0 && (!rec.owned && cluster || rec.authority.size === 0)) _smoothForget(rec);
 		}

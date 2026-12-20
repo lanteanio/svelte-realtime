@@ -215,7 +215,7 @@ it('delivers multi-exclude broadcasts to superseded tabs of other identities, pa
 		acquireOwner: async () => null, renewOwner: async () => null, releaseOwner() {},
 		onMessage(next) { handlers = next; },
 		requestSync(wire, key, origin, corr) {
-			const reply = () => handlers.onSyncReply(wire, corr, { ack: 0, states: [{ key, state }] }, '1');
+			const reply = (epoch = '1') => handlers.onSyncReply(wire, corr, { ack: 0, states: [{ key, state }] }, epoch);
 			if (key !== 'dup') { reply(); return; }
 			pendingReplies.push(reply);
 		}
@@ -261,7 +261,9 @@ it('delivers multi-exclude broadcasts to superseded tabs of other identities, pa
 	}
 	expect(deliveredOnStale).toBe(1);
 	pendingReplies.forEach(reply => reply());
-	await Promise.all([sync1, sync2]);
+	expect(_smoothTopics.get(topic).pendingSync.size).toBe(2);
+	pendingReplies.forEach(reply => reply('2'));
+	expect((await Promise.all([sync1, sync2])).every(reply => reply.ok)).toBe(true);
 });
 
 describe('smooth observer placement against the installed adapter', () => {
